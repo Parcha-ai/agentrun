@@ -12,13 +12,15 @@ import { KINDS } from "../journal-kinds.js";
 
 /** One command (KINDS.commandCut). `ended` as CutCommand says it; absent, nobody saw it end: `left` names it then, where
  *  the daemon had named it, for the claim that takes its computer back. An entry with both is what that claim found
- *  (`left` as the first one has it), in place of the first. */
+ *  (`left` as the first one has it), in place of the first. `killed`: the runner that left it had sent it KILL; in what the
+ *  claim found, that is what ended it. */
 export interface CutCommandData {
   readonly callId: string;
   readonly ranMs: number;
   readonly ended?: "stopped" | "itself";
   readonly exitCode?: number;
   readonly left?: LeftCommand;
+  readonly killed?: true;
 }
 type Entries = readonly { readonly kind: string; readonly data?: unknown }[];
 
@@ -31,9 +33,9 @@ const keep = async (harness: Pick<Harness, "commit">, rows: readonly CutCommandD
 
 /** Keeps `cut` on the run's root, in one commit: the commands of a call of the run's, none of any other. */
 export async function keepCutCommands(harness: Pick<Harness, "commit">, cut: readonly CutCommand[]): Promise<void> {
-  await keep(harness, cut.flatMap(({ call, on, id, pid, at, ranMs, ended, exitCode }): CutCommandData[] => {
+  await keep(harness, cut.flatMap(({ call, on, id, pid, at, ranMs, ended, exitCode, killed }): CutCommandData[] => {
     if (call === undefined) return [];
-    if (!ended) return [{ callId: call, ranMs, ...(on === undefined || id === undefined || pid === undefined ? {} : { left: { on, id, pid, at } }) }];
+    if (!ended) return [{ callId: call, ranMs, ...(on === undefined || id === undefined || pid === undefined ? {} : { left: { on, id, pid, at }, ...(killed ? { killed } : {}) }) }];
     return [{ callId: call, ranMs, ended, ...(exitCode === undefined ? {} : { exitCode }) }];
   }), BACKGROUND_CONTEXT);
 }
@@ -60,7 +62,10 @@ export async function lookAtLeftCommands(harness: Pick<Harness, "commit">, entri
   const found = await look(open.map(({ left }) => left));
   const rows = open.flatMap((one, n): CutCommandData[] => {
     const { ended, exitCode } = found[n] ?? {};
-    return ended ? [{ ...one, ended, ...(exitCode === undefined ? {} : { exitCode }) }] : [];
+    const { killed, ...left } = one;
+    // Gone with no exit code after the KILL of the runner that left it: that ended it.
+    if (killed && ended === "itself" && exitCode === undefined) return [{ ...left, ended: "stopped", killed }];
+    return ended ? [{ ...left, ended, ...(exitCode === undefined ? {} : { exitCode }) }] : [];
   });
   await keep(harness, rows, context);
   return rows.length > 0;
@@ -80,9 +85,11 @@ export function cutWordsOf(entries: Entries): (callId: string) => string | undef
     if (its.length === 0 || its.some(({ ended }) => ended === undefined)) return undefined;
     const stopped = its.filter(({ ended }) => ended === "stopped");
     const after = "What it had done by then is done: look at that before you run it again.";
-    // Ended by a later claim: how long it ran is not known, since its computer may have stood still meanwhile.
-    if (stopped.some(({ left }) => left)) return `interrupted: the server running this command had to stop. The command still ran when the next server took over, which ended it before it was finished. Nothing of it runs any more. ${after}`;
-    if (stopped.length > 0) return `interrupted: the server running this command had to stop, so it ended the command after ${seconds(Math.max(...stopped.map(({ ranMs }) => ranMs)))}, before it was finished. Nothing of it runs any more. ${after}`;
+    // Ended by a later claim.
+    if (stopped.some(({ left, killed }) => left && !killed)) return `interrupted: the server running this command had to stop. The command still ran when the next server took over, which ended it before it was finished. Nothing of it runs any more. ${after}`;
+    // Not seen to end by the runner that ended it: how long it ran is not known, since its computer may have stood still meanwhile.
+    const ran = stopped.some(({ left }) => left) ? "" : ` after ${seconds(Math.max(...stopped.map(({ ranMs }) => ranMs)))},`;
+    if (stopped.length > 0) return `interrupted: the server running this command had to stop, so it ended the command${ran} before it was finished. Nothing of it runs any more. ${after}`;
     const unread = "The server running it had to stop before its output was read, so the output is not here. Look at what it did before you run it again.";
     // No exit code: a signal ended it, none of a runner's (its computer ran out of memory, say). One a later claim found may
     // have ended after its server did.

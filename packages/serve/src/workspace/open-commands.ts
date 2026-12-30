@@ -31,9 +31,9 @@ export const COMMANDS_END_MS = 5_000;
 /** What became of a command that was running as its runner closed. `ended`: "stopped", this runner ended it; "itself", it
  *  had ended before that, with `exitCode`; absent, nothing said it ended within the time. `ranMs`: from its start until it
  *  was seen ended, or until it was given up. `call`: the tool call that started it, where one did. `on`: the computer it
- *  ran in, and `at`: when it was started, by this runner's clock (LeftCommand). `id` and `pid`: the daemon's for a program
- *  it named (process.start); a run of its own (exec.run) has none. */
-export type CutCommand = { readonly id?: string; readonly call?: string; readonly on?: string; readonly at: number; readonly pid?: number; readonly argv: readonly string[]; readonly ranMs: number; readonly ended?: "stopped" | "itself"; readonly exitCode?: number };
+ *  ran in, and `at`: when it was started, by this runner's clock (LeftCommand). `killed`: this runner sent it KILL. `id`
+ *  and `pid`: the daemon's for a program it named (process.start); a run of its own (exec.run) has none. */
+export type CutCommand = { readonly id?: string; readonly call?: string; readonly on?: string; readonly at: number; readonly pid?: number; readonly argv: readonly string[]; readonly ranMs: number; readonly ended?: "stopped" | "itself"; readonly exitCode?: number; readonly killed?: true };
 
 /** A command an earlier claim's runner did not see end: the computer it ran in, the daemon's id for it, its pid and when it
  *  was started. A daemon counts its programs from its own start and a pid is given again, so only all of them together
@@ -57,7 +57,7 @@ export type OpenCommands = {
   look(left: readonly LeftCommand[]): Promise<readonly LeftEnd[]>;
 };
 
-type Started = { readonly on: string | undefined; readonly call: string | undefined; readonly id: string; readonly pid: number; readonly argv: readonly string[]; readonly at: number };
+type Started = { readonly on: string | undefined; readonly call: string | undefined; readonly id: string; readonly pid: number; readonly argv: readonly string[]; readonly at: number; killed?: true };
 /** A call the daemon ends when it is cancelled. */
 type Sent = { readonly answer: Promise<Result<unknown>>; readonly cancel: () => void };
 /** A process.start not answered yet. `over`: it was, or was given up. */
@@ -134,6 +134,13 @@ export function openCommands(client: ComputerClient, machine: () => string | und
       if (!waitGroup && orphans !== "keep" && !options.signal?.aborted) return start(method, params, options);
     }
     if (method === "exec.run" && !options.signal?.aborted) return exec(method, params, options);
+    // The run's own, as its call is cut: the program may be gone before this step looks. Noted as it is sent, for a close may
+    // come before it is answered.
+    if (method === "process.signal" && !options.signal?.aborted) {
+      const { id, signal } = params as DaemonMethods["process.signal"]["params"];
+      const one = signal === "KILL" ? running.get(id) : undefined;
+      if (one) one.killed = true;
+    }
     const answer = await send(method, params, options);
     if (answer.ok && ((method === "process.wait" && !(answer.value as ProcessExit).running) || (method === "process.read" && (answer.value as DaemonMethods["process.read"]["result"]).exited))) running.delete((params as { id: string }).id);
     return answer;
@@ -153,15 +160,16 @@ export function openCommands(client: ComputerClient, machine: () => string | und
       const answer = await Promise.race([send(method, params, { signal: cut }).catch(() => undefined), cutOff]);
       return answer?.ok ? (answer.value as DaemonMethods[M]["result"]) : undefined;
     };
-    /** Ends program `id` with all it started: how it ended, or undefined where nothing said that it did. */
-    const kill = async (id: string): Promise<LeftEnd | undefined> => {
+    /** Ends program `id` with all it started: how it ended, or nothing of that where nothing said that it did. `killed`: this
+     *  runner sent it KILL before. */
+    const kill = async (id: string, killed?: true): Promise<LeftEnd & { readonly killed?: true }> => {
       // Asked first: a KILL to a program that has ended is answered like any other, and one the machine itself killed (its
-      // memory ran out) has no exit code either, so only what still runs now was ended from here.
+      // memory ran out) has no exit code either, so only what still runs now, or was sent one before, was ended from here.
       const now = await ask("process.wait", { id, timeoutMs: 0 });
-      if (now && !now.running) return { ended: "itself", ...(now.exitCode === null ? {} : { exitCode: now.exitCode }) };
+      if (now && !now.running) return now.exitCode === null ? { ended: killed ? "stopped" : "itself" } : { ended: "itself", exitCode: now.exitCode };
       const signalled = await ask("process.signal", { id, signal: "KILL" });
       const exit = signalled && (await ask("process.wait", { id, timeoutMs: Math.max(1, by - Date.now()) }));
-      if (!exit || exit.running) return undefined;
+      if (!exit || exit.running) return signalled || killed ? { killed: true } : {};
       return exit.exitCode === null ? { ended: "stopped" } : { ended: "itself", exitCode: exit.exitCode };
     };
     return { ask, kill, cutOff, close: () => clearTimeout(timer) };
@@ -187,9 +195,9 @@ export function openCommands(client: ComputerClient, machine: () => string | und
       const { exitCode } = answer.value as DaemonMethods["exec.run"]["result"];
       return { ...seen, ended: "itself", ...(exitCode === null ? {} : { exitCode }) };
     });
-    const killed = [...running.values()].filter(({ on }) => on === here).map(async ({ call, id, pid, argv, at }): Promise<CutCommand> => {
-      const how = await kill(id);
-      if (how) running.delete(id);
+    const killed = [...running.values()].filter(({ on }) => on === here).map(async ({ call, id, pid, argv, at, killed: before }): Promise<CutCommand> => {
+      const how = await kill(id, before);
+      if (how.ended) running.delete(id);
       return { id, ...(call === undefined ? {} : { call }), ...where, at, pid, argv, ranMs: Date.now() - at, ...how };
     });
     return await Promise.all([...killed, ...cancelled]).finally(close);
@@ -209,7 +217,7 @@ export function openCommands(client: ComputerClient, machine: () => string | und
     return await Promise.all(left.map(async ({ on, id, pid, at }): Promise<LeftEnd> => {
       const program = on === here ? programs.find((one) => one.id === id && one.pid === pid && Math.abs(one.startedAt - at) <= START_SLACK_MS) : undefined;
       if (!program) return {};
-      if (program.running) return (await kill(id)) ?? {};
+      if (program.running) return await kill(id);
       return { ended: "itself", ...(program.exitCode === null ? {} : { exitCode: program.exitCode }) };
     })).finally(close);
   };

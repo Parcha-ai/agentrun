@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 const { cutWordsOf, keepCutCommands, lookAtLeftCommands } = await import("../dist/runner/loop/cut-commands.js");
+const { INTERRUPTED_TEXT } = await import("@parcha/agentrun-kernel/kernel");
 const { KINDS } = await import("../dist/runner/journal-kinds.js");
 
 /** The root's entries after keepCutCommands(cut), and how many commits that took. */
@@ -72,7 +73,34 @@ test("found still running and ended by the next claim, found ended by itself, an
   assert.deepEqual([unknown.words, unknown.wrote], [undefined, false]);
 });
 
+test("one its own runner sent KILL and did not see end: found gone with no exit code, that runner ended it; found running, the next one did", async () => {
+  const open = [command({ ended: undefined, killed: true })];
+  const gone = await looked(open, [{ ended: "itself" }]);
+  assert.equal(gone.words, "interrupted: the server running this command had to stop, so it ended the command before it was finished. Nothing of it runs any more. What it had done by then is done: look at that before you run it again.");
+  assert.deepEqual(gone.asked, [{ on: "box-1", id: "p1", pid: 40, at: 1_000 }]);
+  assert.match((await looked(open, [{ ended: "stopped" }])).words, /still ran when the next server took over, which ended it/);
+  assert.match((await looked(open, [{ ended: "itself", exitCode: 0 }])).words, /^this command ended by itself with exit code 0/);
+});
+
 test("looked for once: what a claim found is not asked for again by the next one", async () => {
   const { entries } = await looked([command({ ended: undefined })], [{ ended: "stopped" }]);
   assert.equal(await lookAtLeftCommands({ commit: async () => assert.fail("nothing to keep") }, entries, async () => assert.fail("nothing to look for"), {}), false);
+});
+
+test("on Pi, a script's call cut off says what is known of its command's end, and the usual words where nothing is", async () => {
+  const { piTool } = await import("../dist/runner/adapters/pi.js");
+  const ended = [];
+  const known = new Map([["call-1/k1", "interrupted: what the host knows"]]);
+  const io = { onEvent: () => {}, signal: new AbortController().signal, cutWords: (callId) => known.get(callId), nestedEnded: async (...told) => void ended.push(told) };
+  const api = {
+    callId: "call-1",
+    agent: async () => ({ model: undefined }),
+    models: { getModel: () => undefined },
+    output: () => {},
+    executeTool: async () => ({ isError: true, diagnostics: [{ code: "interrupted", message: "Tool bash was interrupted and may have partially run" }] }),
+  };
+  const script = { name: "exec", description: "Run a script.", inputSchema: { type: "object" }, nests: true, call: async (_args, { nested }) => ({ text: [await nested.call("bash", {}, "k1"), await nested.call("bash", {}, "k2")].map(({ text }) => text).join("\n") }) };
+  const answered = await piTool(script, io).execute({}, api, {});
+  assert.equal(answered.output[0].text, `interrupted: what the host knows\n${INTERRUPTED_TEXT}`);
+  assert.deepEqual(ended, [["call-1/k1", "interrupted", "interrupted: what the host knows"], ["call-1/k2", "interrupted", INTERRUPTED_TEXT]], "its row says the same");
 });

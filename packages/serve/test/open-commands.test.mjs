@@ -384,3 +384,16 @@ test("a program that has ended with no exit code before the runner asks (its mem
   assert.deepEqual((await commands.end()).map(({ ended, exitCode }) => [ended, exitCode]), [["itself", undefined]]);
   assert.ok(!one.sent.some((call) => call.startsWith("process.signal")));
 });
+
+test("one the run's own KILL ended a moment before the close was ended by this runner; one a KILL did not end in time is left with that said", async () => {
+  const cutFirst = async (computerOf, withinMs) => {
+    const one = computer(computerOf), held = claim(), commands = openCommands(one.client, machine, held.of, withinMs);
+    await run(commands.client, "make");
+    void commands.client.call("process.signal", { id: "p1", signal: "KILL" });
+    await tick(10);
+    held.close();
+    return (await commands.end()).map(({ ended, exitCode, killed }) => ({ ended, exitCode, killed }));
+  };
+  assert.deepEqual(await cutFirst({}), [{ ended: "stopped", exitCode: undefined, killed: undefined }]);
+  assert.deepEqual(await cutFirst({ deaf: true }, 60), [{ ended: undefined, exitCode: undefined, killed: true }]);
+});
