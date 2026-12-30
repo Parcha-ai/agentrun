@@ -33,3 +33,17 @@ test("a recovery note's prompt and tool output end at whole characters", async (
   assert.match(text, /> p{998}… \[5 more characters\]/);
   assert.match(text, /oooo… \[5 more characters\]/);
 });
+
+test("a recovery note says whose each message is when the user did not write it", async () => {
+  const store = memorySessionStore();
+  const first = await openDrive({ writer: await store.open("whose"), signal: new AbortController().signal });
+  const outside = { kind: "trigger", trigger_id: "trigger-1", source: "webhook", owner: false };
+  await first.submit({ id: "s1", kind: "prompt", text: "a new order", origin: outside });
+  await placeSubmissions(first, [first.pending()[0]]);
+  await first.submit({ id: "s2", kind: "followUp", text: "the cap was raised", origin: { kind: "server", reason: "cap_raised" } });
+  await first.submit({ id: "s3", kind: "followUp", text: "count the herons" });
+  const next = await openDrive({ writer: await store.open("whose"), signal: new AbortController().signal });
+  const { text } = recoveryNote(next.state(), { prompts: true, maxBytes: 2_000 });
+  assert.ok(text.includes("The messages in that turn:\n(brought by a trigger, not the user's words:)\n> a new order\n"), text);
+  assert.ok(text.endsWith("New messages since then:\n(from the host, not the user's words:)\n> the cap was raised\n> count the herons"), text);
+});

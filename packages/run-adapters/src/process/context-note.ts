@@ -55,6 +55,14 @@ export function wholeMessages(texts: readonly string[], max: number, crosses?: C
 export const NOTE_UNFINISHED = "[this turn ended here, unfinished]";
 /** What a note that cut something says of it, so the agent never takes its own shortened copy for the thing itself. */
 export const NOTE_CUT = 'Where it says "more characters" or "left out here", only this note is shortened: what was read or written then was whole. When you need a part that is missing here, look it up again, a file by reading it, and say so when you cannot; never say that the file or the earlier answer ended there.';
+/** Whose a message is, as the note names it: the user's own (their own trigger's too), what another trigger brought (an
+ *  event, a run's news or wake), or the host's; the host's on a declined approval holds what the user said. */
+export function writerOf(origin: { readonly [key: string]: unknown } | undefined): string {
+  if (origin === undefined || origin.owner === true) return "user";
+  if (origin.kind === "trigger") return "brought by a trigger, not the user's words";
+  return origin.reason === "approval_declined" ? "from the host, with the user's answer in it" : "from the host, not the user's words";
+}
+
 /** A context note's first line, by which a harness finds it in what the session already holds. */
 export const NOTE_HEAD = "[Context] This conversation began in an earlier session of yours, which this one does not hold. What was said and done so far:";
 
@@ -75,7 +83,7 @@ const outputText = (output: unknown): string => {
 export function contextNote(state: SessionState, crosses?: CutSpan, max = NOTE_BYTES): string | undefined {
   const since = openTurn(state)?.since;
   const lines: { at: number; line: string; given?: true }[] = [];
-  const given: { at: number; text: string }[] = [];
+  const given: { at: number; text: string; who: string }[] = [];
   state.effectOrder.forEach((effect, at) => {
     if (since !== undefined && at > since) return;
     if (effect.name.startsWith("tool.")) {
@@ -96,12 +104,12 @@ export function contextNote(state: SessionState, crosses?: CutSpan, max = NOTE_B
     for (const id of effect.placed) {
       const submission = state.submissions.find((s) => s.id === id);
       if (!submission?.text || (submission.kind !== "prompt" && submission.kind !== "followUp" && submission.kind !== "steer")) continue;
-      given.push({ at, text: submission.text });
+      given.push({ at, text: submission.text, who: writerOf(submission.origin) });
     }
   });
   const whole = wholeMessages(given.map((each) => each.text), Math.min(NOTE_MESSAGE_BYTES, max / 2), crosses, 2);
-  for (const [n, { at, text }] of given.entries())
-    lines.push({ at, line: `- user: ${(whole.get(n) ?? clip(text, 2000, crosses)).replace(/\n/g, "\n  ")}`, ...(whole.has(n) ? { given: true } : {}) });
+  for (const [n, { at, text, who }] of given.entries())
+    lines.push({ at, line: `- ${who}: ${(whole.get(n) ?? clip(text, 2000, crosses)).replace(/\n/g, "\n  ")}`, ...(whole.has(n) ? { given: true } : {}) });
   const records = transcriptOf(state);
   // The host's own notes (SessionIO.hostNotes), the open turn's too: a new session has them from nowhere else.
   for (const { at, data } of records)
