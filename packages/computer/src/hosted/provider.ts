@@ -19,13 +19,14 @@ import { noDaemonWords } from "../daemon-fix.js";
 import { DAEMON_VERSION } from "../daemon-version.js";
 import { dialVolumesRefusal, mountsOf, syncs } from "../descriptor.js";
 import { type DesktopOptions, desktopOf, startDisplay } from "../desktop.js";
-import { COMPUTER_LABEL, DAEMON_IN_COMPUTER, DEADLINE_LABEL, helloDrift, type ProbeReport, probeNetworkDrift, probeNotes, probeReportOf, show, WORK } from "../drift.js";
+import { COMPUTER_LABEL, DAEMON_IN_COMPUTER, DEADLINE_LABEL, diagnosisOf, helloDrift, type ProbeReport, probeNetworkDrift, probeNotes, probeReportOf, show, WORK } from "../drift.js";
 import { BACKSTOP_MARGIN_MS, type BakedImage, type HostCall, type HostFacts, type Machine, type MachineHost, type MachineRequest } from "../host.js";
 import { builtImageName, type ImageSpec, imageSpecIssues } from "../image-spec.js";
 import { declaredNetwork, readOwnNetwork, TOOL_USER } from "../isolation.js";
 import { releaseOlder, runServerMatches } from "../janitor.js";
 import type { KindCapabilities } from "../kinds.js";
 import { EPOCH_LABEL, epochOf, IDLE_TTL_LABEL, OWNER_LABEL, OWNER_SERVER_LABEL, ownerLabels, ownerOf, RUN_LABEL, RUN_SERVER_LABEL, RUN_START_LABEL, serverRequestId } from "../labels.js";
+import type { LastingState } from "../lasting.js";
 import { checkMount, type MountKind, type MountReadBack, type Unmounted } from "../mount.js";
 import {
 	ARCHIL_TOOL_UID,
@@ -42,6 +43,7 @@ import {
 	archilRelease,
 	archilSync,
 	claimEpoch,
+	endPrograms,
 	MOUNT_LABEL,
 	mountDrift,
 	type ProviderNote,
@@ -59,6 +61,8 @@ import {
 	type ConnectContext,
 	type BulkRecoveryFilter,
 	type CallContext,
+	type ExistingComputer,
+	type ExistingContext,
 	type ComputerCapabilities,
 	type ComputerClaim,
 	type ComputerConnection,
@@ -68,6 +72,7 @@ import {
 	type ComputerResources,
 	type ComputerSpec,
 	type CreateContext,
+	type ListContext,
 	type CreatedComputer,
 	type CreateMark,
 	checkGpu,
@@ -97,11 +102,16 @@ import {
 	ARCHIL_GATE,
 	BAKED_START,
 	bakedStart,
+	closedCommand,
 	closedSocketsOf,
 	type DaemonExpected,
 	type DaemonReads,
 	daemonDrift,
 	daemonReads,
+	diagnoseCommand,
+	FOLDER_MISSING,
+	FOLDER_READ_ONLY,
+	folderCommand,
 	type HostedCommands,
 	hostedCommands,
 	initFlags,
@@ -110,7 +120,9 @@ import {
 	installerOf,
 	NOT_HELD,
 	portCommands,
+	READ_CLOSED,
 	READY_DONE,
+	runningStdioCommand,
 	START_REFUSED,
 	volumesCommand,
 } from "./scripts.js";
@@ -360,6 +372,11 @@ const USER = /^(\d+):(\d+)$/;
 /** A spec's user, where the host takes one: a uid, or uid:gid, in numbers (a uid alone is its own gid). */
 const SPEC_USER = /^(\d+)(?::(\d+))?$/;
 const MAX_ID = 4_294_967_294;
+/** The most a delete of a parked computer waits for it to run again and let its folder go: under the 60 s its callers
+ *  give the whole delete. */
+const LET_GO_PARKED_MS = 30_000;
+/** The provider whose own disks an Archil mount is of: the one that may pause a computer with such a mount. */
+const ARCHIL_VENDOR = "archil";
 const DEFAULTS: HostedTimeouts = {
 	requestMs: 30_000,
 	createMs: 120_000,
@@ -374,7 +391,7 @@ const DEFAULTS: HostedTimeouts = {
 	listedStableMs: 1_000,
 	mountMs: 120_000,
 	// A first pause writes all of the memory: up to 229 s measured on an Archil 4 vCPU / 8 GB box with 6 GB in use.
-	parkedMs: 300_000,
+	parkedMs: 1_800_000,
 };
 /** The adapter's timeouts, the caller's over its defaults: what a host reads for its own requestMs or pollMs. */
 export const timeoutsOf = (timeouts: Partial<HostedTimeouts> = {}): HostedTimeouts => ({ ...DEFAULTS, ...timeouts });
@@ -470,6 +487,19 @@ export function isoOf(written: string | undefined): Date | undefined {
  */
 export const deadlineOf = (machine: Pick<Machine, "labels">): Date | undefined => isoOf(machine.labels[DEADLINE_LABEL]);
 
+/** A computer's own name as it was made here (computerNameFor), with what a vendor's adapter puts after it. */
+const NAMED_HERE = /^computer-[0-9a-f]{12}(?:-|$)/;
+/** What an existing machine that does not run is, for ComputerError.standing; one in a state its vendor has no known word
+ *  for has none. */
+const EXISTING_STANDING: Readonly<Partial<Record<LastingState, NonNullable<ComputerError["standing"]>>>> = {
+	starting: "starting",
+	pausing: "paused",
+	paused: "paused",
+	stopping: "stopped",
+	stopped: "stopped",
+	failed: "failed",
+};
+
 /** Only a machine this adapter made counts: its label, a name of its making, and the name asked for when one is. */
 export const ours = (labels: Record<string, string> | undefined, name?: string) =>
 	labels?.[COMPUTER_LABEL] === "1" && NAME.test(labels[NAME_LABEL] ?? "") && (name === undefined || labels[NAME_LABEL] === name);
@@ -526,6 +556,8 @@ interface Made extends DaemonRead {
 	bake?: string;
 	/** The machine as the vendor's create answered it, where it did (MachineHost.create): read with no get. */
 	machine?: Machine;
+	/** When the vendor's create request was sent, where the machine holds nothing of the caller's until it runs (#launch). */
+	bareSince?: number;
 }
 
 type Extend = (ref: ComputerRef, ttlMs: number, context?: CallContext) => Promise<Result<{ deadline: Date }>>;
@@ -968,11 +1000,13 @@ export class HostedProvider implements ComputerProvider {
 				// A pane folder's takeover, the request's, read by the mount step by the computer's name (#mountArchil).
 				if (context.archilTakeOver !== undefined) this.#takeOvers.set(name, context.archilTakeOver);
 				if (context.attachAhead === true) this.#asksAhead.add(name);
+				if (context.startWithinMs !== undefined) this.#startsWithin.set(name, context.startWithinMs);
 				try {
 					return await (dialed === undefined ? this.#createOnce(spec, name, context.signal, undefined, context.mark, context.choice, context.onProgress) : this.#inTurn(dialed.dial.hub, name, context.signal, () => this.#createOnce(spec, name, context.signal, undefined, context.mark)));
 				} finally {
 					this.#takeOvers.delete(name);
 					this.#asksAhead.delete(name);
+					this.#startsWithin.delete(name);
 				}
 			},
 		});
@@ -983,6 +1017,8 @@ export class HostedProvider implements ComputerProvider {
 
 	/** The names of the computers whose create in flight was asked to begin attach's read (CreateContext.attachAhead). */
 	readonly #asksAhead = new Set<string>();
+	/** How long each create in flight waits for its machine to start, where asked (CreateContext.startWithinMs), by its computer's name. */
+	readonly #startsWithin = new Map<string, number>();
 	/** Each such read begun (#start), by machine id, until its create takes it (CreatedComputer.attached). */
 	readonly #ahead = new Map<string, Promise<Result<AttachedComputer>>>();
 
@@ -1447,6 +1483,7 @@ export class HostedProvider implements ComputerProvider {
 		const { createMs } = this.#timeouts;
 		// The vendor's create request, sent to answered.
 		const sent = performance.now();
+		const sentAt = Date.now();
 		// Never signalled, only raced: an aborted call could leave a machine made whose id never came back. One that lands
 		// after this gave up is deleted by its id; one that fails after it, by its name where it may have made one.
 		// Only the caller still waiting for the create owns its progress. Keep the late cleanup independent.
@@ -1475,7 +1512,10 @@ export class HostedProvider implements ComputerProvider {
 		this.#requests.made(name);
 		const bakes = key === undefined ? {} : image === undefined ? { bake: key } : { baked: { key, image } };
 		const { machine } = created.value;
-		return ok({ ref: { id: created.value.id, name }, made: { deadline, maxDeadline, labels, daemon: read.daemon, sha256, gz: read.gz, commands, user, ...bakes, ...(machine === undefined ? {} : { machine }) } });
+		// What this request put in the machine: a boot env holds its token, a named volume the caller's files, and an Archil
+		// computer's or an agent's own machine may be held elsewhere by its name. With none of them it is bare until it runs.
+		const bare = request.boot === undefined && request.volumes === undefined && !archil && !kept;
+		return ok({ ref: { id: created.value.id, name }, made: { ...(bare ? { bareSince: sentAt } : {}), deadline, maxDeadline, labels, daemon: read.daemon, sha256, gz: read.gz, commands, user, ...bakes, ...(machine === undefined ? {} : { machine }) } });
 	}
 
 	/**
@@ -1720,9 +1760,12 @@ export class HostedProvider implements ComputerProvider {
 		});
 	}
 
-	/** Deletes a machine create gives up on, then waits, under the caller's signal, until get answers none for it. */
-	async #abandon(ref: ComputerRef, error: { code: ComputerError["code"]; message: string; vendor?: string }, signal?: AbortSignal, mounted = false): Promise<Result<never>> {
+	/** Deletes a machine create gives up on, then waits, under the caller's signal, until get answers none for it. One given
+	 *  up as unstarted is left to the caller to delete. */
+	async #abandon(ref: ComputerRef, error: ComputerError, signal?: AbortSignal, mounted = false): Promise<Result<never>> {
 		this.#end(ref.name);
+		// Given up before anything was put in it: its delete is the caller's (ComputerError.unstarted), never waited for here.
+		if (error.unstarted !== undefined) return { ok: false, error };
 		// A computer create made whole (its Archil folder mounted) lets go of the folder first, as release does.
 		const read = mounted ? await this.#get(ref.id) : undefined;
 		const { gone } = await this.#remove(ref, read?.ok ? read.value : undefined, signal);
@@ -1787,9 +1830,10 @@ export class HostedProvider implements ComputerProvider {
 		return readMachine(this.host, id, this.#timeouts.requestMs, signal);
 	}
 
-	/** The machine running, read while it starts (within createMs); gone or failed is refused in words. */
-	async #running(ref: ComputerRef, signal?: AbortSignal): Promise<Result<Machine>> {
-		const until = Date.now() + this.#timeouts.createMs;
+	/** The machine running, read while it starts (within createMs, or until `giveUp`, where one still starting is given up as
+	 *  unstarted); gone or failed is refused in words. */
+	async #running(ref: ComputerRef, signal?: AbortSignal, giveUp?: { readonly at: number; readonly withinMs: number }): Promise<Result<Machine>> {
+		const until = giveUp?.at ?? Date.now() + this.#timeouts.createMs;
 		for (;;) {
 			// Its labels are read after this, as written (#prepare).
 			const read = await readMachine(this.host, ref.id, this.#timeouts.requestMs, signal);
@@ -1799,7 +1843,10 @@ export class HostedProvider implements ComputerProvider {
 			if (machine?.why !== undefined && (machine.state === "gone" || machine.state === "stopped")) return this.#fail("vendor", `${this.#label} could not start ${ref.name}: ${machine.why}`);
 			if (machine === undefined || machine.state === "gone") return this.#fail("gone", `${ref.name} was gone before it ran`);
 			if (machine.state !== "starting") return ok(machine);
-			if (Date.now() + this.#startPollMs() >= until) return this.#fail("timeout", `${ref.name} did not start within ${seconds(this.#timeouts.createMs)}`);
+			if (Date.now() + this.#startPollMs() >= until) {
+				if (giveUp === undefined) return this.#fail("timeout", `${ref.name} did not start within ${seconds(this.#timeouts.createMs)}`);
+				return { ok: false, error: { code: "timeout", message: `${ref.name} did not start within ${seconds(giveUp.withinMs)} of its create`, unstarted: ref } };
+			}
 			await pause(this.#startPollMs(), signal);
 			if (signal?.aborted) return this.#fail("aborted", "create was aborted while the machine started");
 		}
@@ -1820,14 +1867,16 @@ export class HostedProvider implements ComputerProvider {
 	 * Everything between the vendor's answer and a computer that passed the read-back, whose value is what the read-back
 	 * recorded that does not refuse it (notes).
 	 */
-	async #prepare(spec: ComputerSpec, ref: ComputerRef, { labels, gz, sha256, commands, user, baked, machine }: Made, signal?: AbortSignal, mark?: CreateMark): Promise<Result<string[]>> {
+	async #prepare(spec: ComputerSpec, ref: ComputerRef, { labels, gz, sha256, commands, user, baked, machine, bareSince }: Made, signal?: AbortSignal, mark?: CreateMark): Promise<Result<string[]>> {
 		const { execMs } = this.#timeouts;
 		let at = performance.now();
 		// The machine as the vendor's create answered it, where it reads as declared (running, its labels): no get. Else read
 		// while it starts.
 		const answered = machine === undefined ? undefined : unpacked(this.host, machine);
 		const asAnswered = answered !== undefined && this.#machineDrift(answered, labels).length === 0;
-		const running = asAnswered ? ok(answered) : await this.#running(ref, signal);
+		const withinMs = this.#startsWithin.get(ref.name);
+		const giveUp = withinMs !== undefined && bareSince !== undefined && this.host.facts.startsInSeconds === true && spec.gpu === undefined ? { at: bareSince + withinMs, withinMs } : undefined;
+		const running = asAnswered ? ok(answered) : await this.#running(ref, signal, giveUp);
 		if (!asAnswered) marked(mark, "running", at);
 		if (!running.ok) return running;
 		if (running.value.resources !== undefined) this.#given.set(ref.id, running.value.resources);
@@ -2247,7 +2296,7 @@ export class HostedProvider implements ComputerProvider {
 			root,
 			mount,
 			self: computer,
-			releaseOlder: () => releaseOlder(this, run, epoch, { serverId, leaveParking: mount.view !== true, ...(startedAt === undefined ? {} : { labels: { [RUN_START_LABEL]: startedAt } }), ...(signal ? { signal } : {}) }),
+			releaseOlder: () => releaseOlder(this, run, epoch, { serverId, leaveStarting: true, leaveParking: mount.view !== true, ...(startedAt === undefined ? {} : { labels: { [RUN_START_LABEL]: startedAt } }), ...(signal ? { signal } : {}) }),
 			timeoutMs: this.#timeouts.mountMs,
 			...(this.#takeOvers.has(computer.name) ? { takeOver: this.#takeOvers.get(computer.name)! } : {}),
 			holders: () => this.#boxesOf(mount, signal),
@@ -3019,11 +3068,11 @@ export class HostedProvider implements ComputerProvider {
 	 * read finds gone or under another name is let go, and its listing's check stopped. Its network is the one its label
 	 * records, as create made it (none without one); attach and network() read it from inside.
 	 */
-	async list(labels: Record<string, string>, { signal }: CallContext = {}): Promise<Result<ComputerInfo[]>> {
-		return this.#list(labels, signal);
+	async list(labels: Record<string, string>, { signal, starting }: ListContext = {}): Promise<Result<ComputerInfo[]>> {
+		return this.#list(labels, signal, undefined, starting);
 	}
 
-	async #list(labels: Record<string, string>, signal?: AbortSignal, recovery?: BulkRecoveryFilter): Promise<Result<ComputerInfo[]>> {
+	async #list(labels: Record<string, string>, signal?: AbortSignal, recovery?: BulkRecoveryFilter, starting?: true): Promise<Result<ComputerInfo[]>> {
 		const problem = filterProblem(labels);
 		if (problem) return this.#fail("invalid", problem);
 		const { listMs, requestMs } = this.#timeouts;
@@ -3056,7 +3105,7 @@ export class HostedProvider implements ComputerProvider {
 		}
 		const infos: ComputerInfo[] = [];
 		for (const machine of machines) {
-			if (!ours(machine.labels) || (machine.state !== "running" && machine.state !== "stopped")) continue;
+			if (!ours(machine.labels) || (machine.state !== "running" && machine.state !== "stopped" && !(starting && machine.state === "starting"))) continue;
 			const labels = { ...machine.labels };
 			const owned = entries !== undefined && labels[OWNER_LABEL] !== undefined;
 			const entry = owned ? entries?.get(machine.id) : undefined;
@@ -3115,6 +3164,186 @@ export class HostedProvider implements ComputerProvider {
 		}
 		if (policy === undefined || isDeepStrictEqual(networkOfForm(formOf(policy)), read)) return ok(read);
 		return this.#fail("refused", `${fixed}: ${ref.name} reads back network ${policyWords(read)}, not ${policyWords(policy)}`);
+	}
+
+	/**
+	 * Lets in a machine that outlives a run (MachineHost.lasting) and runs now: its daemon started where none runs, then
+	 * the machine held to what a computer with network none is held to. The caller has set its outbound rule and read it back.
+	 * Its value is what was read that does not refuse it (notes). Asked again, it does what is left to do.
+	 *
+	 * A daemon that runs is kept, whatever release of ours started it: ending it would end the programs under it. Where none
+	 * runs, the one on the disk is started if it reads this release's sha256; any other, or none, is replaced first, and is
+	 * never run, as a bridge either (running-stdio).
+	 *
+	 * Code invalid: the machine holds a program the vendor starts by itself as it boots, and so does every other of its
+	 * template. Code refused: something in it reaches the outside, or is not as declared. Any other: it could not be read.
+	 */
+	async admit(id: string, { signal }: CallContext = {}): Promise<Result<string[]>> {
+		const problem = this.#lastingProblem(id);
+		if (problem) return problem;
+		const admitted = await this.#admitted({ id, name: `the machine ${id}` }, signal);
+		if (!admitted.ok) return admitted;
+		await admitted.value.connection.close();
+		return ok(admitted.value.notes);
+	}
+
+	/** ComputerProvider.openExisting, on a vendor whose machines outlive a run (MachineHost.lasting). */
+	async openExisting(id: string, { holder, folder, signal }: ExistingContext): Promise<Result<ExistingComputer>> {
+		const problem = this.#lastingProblem(id);
+		if (problem) return problem;
+		if (!Number.isSafeInteger(holder) || holder < 1) return this.#fail("invalid", `a holder's number is a whole number from 1, not ${show(holder)}`);
+		if (typeof folder !== "string" || !folder.startsWith("/") || folder.includes("\0")) return this.#fail("invalid", `the folder to work in is an absolute path, not ${show(folder)}`);
+		const opened = await this.#openedExisting({ id, name: "the machine" }, { holder, folder, ...(signal ? { signal } : {}) });
+		// The machine's id is its owner's to tell: whoever reads why a run failed may not know it.
+		return opened.ok ? opened : { ok: false, error: { ...opened.error, message: opened.error.message.replaceAll(id, "the machine's id") } };
+	}
+
+	async #openedExisting(ref: ComputerRef, { holder, folder, signal }: ExistingContext): Promise<Result<ExistingComputer>> {
+		const lasting = this.host.lasting!;
+		const { requestMs, execMs } = this.#timeouts;
+		// None of the three wakes it. The host's own read is for its labels, unpacked, and gives the host a new handle of the
+		// machine: a pause since the last one, by its owner, ended that handle's connection for good.
+		const [read, closed, listed] = await Promise.all([
+			this.#call(`the read of ${ref.name}`, (ctx) => lasting.read(ref.id, ctx), requestMs, signal),
+			this.#call(`the read of the outbound rule of ${ref.name}`, (ctx) => lasting.denied(ref.id, ctx), requestMs, signal),
+			this.#get(ref.id, signal),
+		]);
+		if (!read.ok) return read;
+		const machine = read.value;
+		if (machine === undefined) return this.#fail("not_found", `${this.#label} has no such machine`);
+		if (machine.state === "deleting") return { ok: false, error: { code: "gone", goneReason: "provider_deleted", message: `${ref.name} is being deleted` } };
+		if (!listed.ok) return listed;
+		if (NAMED_HERE.test(machine.name) || ours(listed.value?.labels)) return this.#fail("invalid", `${ref.name} is a computer made here, for a run or an agent of its own: only a machine somebody else made is opened by its id`);
+		if (machine.state !== "running") return stood(this.#fail("refused", `${ref.name} does not run: ${this.#label} reads it ${machine.state}. Nothing was sent to it`), EXISTING_STANDING[machine.state]);
+		if (!closed.ok) return closed;
+		if (!closed.value) return this.#fail("invalid", `the outbound rule ${this.#label} holds for ${ref.name} does not read "deny everything". Nothing was sent to it`);
+		const admitted = await this.#admitted(ref, signal);
+		if (!admitted.ok) return admitted;
+		const { connection, notes } = admitted.value;
+		const done = await this.#heldBy(connection, ref, holder, folder, execMs, signal);
+		if (done.ok) return ok({ connection, notes });
+		await connection.close();
+		return done;
+	}
+
+	/** An admitted machine taken for holder, then the folder it works in read as its programs would. */
+	async #heldBy(connection: ComputerConnection, ref: ComputerRef, holder: number, folder: string, ms: number, signal?: AbortSignal): Promise<Result<void>> {
+		const took = await connection.client.takeHolder!(holder, { signal: bounded(ms, signal) });
+		if (!took.ok) {
+			const { code, message } = took.error;
+			if (code === "refused") return stood(this.#fail("refused", `${ref.name} has a later holder than ${holder}`), "other");
+			if (code === "unsupported") return this.#fail("unsupported", `the daemon that runs in ${ref.name}, ${show(connection.hello.version)}, is of a release before holders. Stop the machine and start it again: this release's is started there then`);
+			if (code === "aborted" && !signal?.aborted) return this.#fail("timeout", `what an earlier holder left in ${ref.name} has not ended within ${seconds(ms)}`);
+			return this.#fail(code, `${ref.name} was not taken: ${message}`);
+		}
+		const user = `${this.#uid}:${this.#gid}`;
+		const looked = await connection.client.call("exec.run", { argv: folderCommand(folder), timeoutMs: ms }, signal ? { signal } : {});
+		if (!looked.ok) return looked.error.code === "refused" ? stood(looked, "other") : looked;
+		const { exitCode, timedOut } = looked.value;
+		if (exitCode === 0) return ok(undefined);
+		if (timedOut || (exitCode !== FOLDER_MISSING && exitCode !== FOLDER_READ_ONLY)) return this.#fail("vendor", `the folder ${show(folder)} in ${ref.name} could not be read: ${timedOut ? `no answer within ${seconds(ms)}` : `exit ${exitCode}`}`);
+		return this.#fail("invalid", exitCode === FOLDER_MISSING ? `${ref.name} has no folder ${show(folder)} that its programs' user, ${user}, can reach` : `the folder ${show(folder)} in ${ref.name} can't be written in by its programs' user, ${user}`);
+	}
+
+	/** Why the machine id of a lasting machine is not taken here; undefined where it is. */
+	#lastingProblem(id: unknown): Result<never> | undefined {
+		if (typeof id !== "string" || !MACHINE_ID.test(id)) return this.#fail("invalid", `${String(id)} is not ${a(this.#label)} machine id`);
+		if (this.host.lasting === undefined || this.#dialing || this.host.facts.daemon !== "child") return this.#fail("unsupported", `${a(this.#label)} computer does not outlive its run`);
+		return undefined;
+	}
+
+	/** admit, and the connection it was read over, still open. */
+	async #admitted(ref: ComputerRef, signal?: AbortSignal): Promise<Result<{ connection: ComputerConnection; notes: string[] }>> {
+		const { id } = ref;
+		const user = `${this.#uid}:${this.#gid}`;
+		const services = this.host.services?.bind(this.host);
+		const [held, first] = await Promise.all([
+			services === undefined ? ok<string[]>([]) : this.#call(`reading what ${this.#label} starts by itself in ${ref.name}`, (ctx) => services(id, ctx), this.#timeouts.execMs, signal),
+			this.#open(ref, signal, undefined, undefined, runningStdioCommand()),
+		]);
+		let opened: Opened = first;
+		let kept = false;
+		try {
+			if (!held.ok) return held;
+			if (held.value.length > 0) return this.#fail("invalid", `${this.#label} starts programs of its own in ${ref.name} as it boots, before anything can check them: ${held.value.join(", ").slice(0, 300)}. Its template must hold none`);
+			const notes: string[] = [];
+			if (!first.ok && first.notListening) {
+				const started = await this.#startLasting(ref, user, signal);
+				if (!started.ok) return started;
+				notes.push(...started.value);
+				opened = await this.#openWhenListening(ref, signal);
+				if (!opened.ok && opened.error.code !== "aborted") {
+					const why = await this.#initWords(ref);
+					return this.#fail(opened.error.code, `the daemon did not answer: ${opened.error.message}${why ? `; init wrote: ${why}` : ""}`);
+				}
+			}
+			if (!opened.ok) return opened;
+			const connection = opened.value;
+			const [daemon, programs, machine] = await Promise.all([
+				daemonDrift(connection, this.#daemonExpected(user, connection.hello.version), this.#timeouts.helloMs, signal, "none"),
+				this.#networkDrift(connection, ref.name, "none", signal),
+				this.#machineNetwork(ref, signal),
+			]);
+			const drift = [...(daemon.ok ? daemon.value : []), ...(programs.ok ? programs.value.drift : []), ...(machine.ok ? machine.value.drift : [])];
+			if (drift.length > 0) return this.#fail("refused", `${ref.name} is not let in: ${drift.join("; ")}`);
+			if (!daemon.ok) return daemon;
+			if (!programs.ok) return programs;
+			if (!machine.ok) return machine;
+			kept = true;
+			return ok({ connection, notes: [...notes, ...probeNotes(programs.value.probe, "none"), ...machine.value.notes] });
+		} finally {
+			if (opened.ok && !kept) await opened.value.close();
+		}
+	}
+
+	/** The daemon started in a lasting machine where none runs (admit): the one on its disk, else this release's put there first. */
+	async #startLasting(ref: ComputerRef, user: string, signal?: AbortSignal): Promise<Result<string[]>> {
+		let read: DaemonRead;
+		try {
+			read = daemonAt(this.#daemonPath);
+		} catch {
+			return this.#fail("no_daemon", noDaemonWords(this.#daemonPath));
+		}
+		const { sha256, gz } = read;
+		// Init must be given an end: the vendor's limit and its caller's clean-up are what end a lasting machine.
+		const commands = hostedCommands({ staging: `${STAGING}${randomBytes(8).toString("hex")}`, deadline: OWNED_DEADLINE, maxDeadline: OWNED_DEADLINE, user, sha256, rootOnly: this.host.facts.rootOnly ?? [] });
+		const bounds = { ms: this.#timeouts.execMs, ...(signal ? { signal } : {}) };
+		const ready = await runToExit(this.host, ref.id, commands.ready, { ...bounds, what: `reading the daemon back and starting it in ${ref.name}` });
+		if (!ready.ok) return ready;
+		const printed = `${ready.value.stdout} ${ready.value.stderr}`;
+		const there = /^sha256 ([0-9a-f]{64})$/m.exec(ready.value.stdout)?.[1];
+		if (there === sha256 || (there === undefined && !printed.includes(NOT_HELD))) return this.#startSaid(ready.value);
+		const uploaded = await this.#upload(ref, commands, gz, signal);
+		if (!uploaded.ok) return uploaded;
+		const boot = await runToExit(this.host, ref.id, commands.boot, { ...bounds, what: `installing the daemon and starting it in ${ref.name}` });
+		if (!boot.ok) return boot;
+		const { exitCode, stdout, stderr } = boot.value;
+		const lines = stdout.split("\n");
+		const installed = this.#installed(boot.value, sha256, exitCode !== 0 && lines.includes(INSTALL_REFUSED), `${lines.filter((line) => line !== INSTALL_REFUSED).join("\n")} ${stderr}`.trim());
+		if (!installed.ok) return installed;
+		const said = this.#startSaid(boot.value);
+		return said.ok && installed.value !== undefined ? ok([installed.value, ...said.value]) : said;
+	}
+
+	/** Whether anything outside answers root in the machine's own network, which only the vendor's outbound rule closes: read
+	 *  once a boot, until a read of it shows no way out. */
+	async #machineNetwork(ref: ComputerRef, signal?: AbortSignal): Promise<Result<{ drift: string[]; notes: string[] }>> {
+		const what = `the check of the machine's own network in ${ref.name}`;
+		const ran = await runToExit(this.host, ref.id, diagnoseCommand(), { ms: this.#timeouts.probeMs, ...(signal ? { signal } : {}), what });
+		if (!ran.ok) return ran;
+		const { exitCode, stdout, stderr } = ran.value;
+		if (exitCode !== 0) return this.#fail("vendor", `${what} exited with ${exitCode}: ${`${stdout} ${stderr}`.trim().slice(0, 300)}`);
+		if (stdout.trim() === READ_CLOSED) return ok({ drift: [], notes: [] });
+		const read = diagnosisOf(stdout);
+		if ("not" in read) return this.#fail("vendor", `${what} ${read.not}`);
+		if (read.answered.length > 0) return ok({ drift: [`the machine's own network: declared closed, read back an answer from ${read.answered.join(", ")}`], notes: [] });
+		// Where this is not kept, the next admit reads the network again.
+		const kept = await runToExit(this.host, ref.id, closedCommand(), { ms: this.#timeouts.execMs, ...(signal ? { signal } : {}), what: `keeping that ${ref.name} has no way out` });
+		if (!kept.ok && kept.error.code === "aborted") return kept;
+		return ok({
+			drift: [],
+			notes: read.accepted.length > 0 ? [`the machine's own network: accepted with no answer (no bytes came back): ${read.accepted.join(", ")}`] : [],
+		});
 	}
 
 	/** One extend of a computer at a time, each reading the deadline the one before it left. */
@@ -3241,9 +3470,10 @@ export class HostedProvider implements ComputerProvider {
 	 * has is ok. The vendor answers a delete before the machine is gone, so release then waits (#settle) until get
 	 * answers none (twice running), within goneMs and the caller's signal, the one step the signal ends. A running
 	 * Archil computer lets go of the run's folder first (archilRelease: the final sync through computerd, then checkin as
-	 * root); the delete runs whatever that answers. A folder not let go cleanly loses nothing (every call that changed it
-	 * synced, and the next claim revokes the hold), so it is said through onNote, and the release succeeds once the
-	 * machine is gone. Where the host parks by pause, stop parks a run's computer and detach keeps an agent's own.
+	 * root), and a parked one runs again for it (#letGoParked); the delete runs whatever that answers. A folder not let go
+	 * cleanly loses nothing (every call that changed it synced, and the next claim revokes the hold), so it is said through
+	 * onNote, and the release succeeds once the machine is gone. Where the host parks by pause, stop parks a run's
+	 * computer and detach keeps an agent's own.
 	 */
 	async release(ref: ComputerRef, how: ReleaseHow, { signal, claim }: ReleaseContext = {}): Promise<Result<void>> {
 		const problem = this.#refProblem(ref);
@@ -3320,6 +3550,9 @@ export class HostedProvider implements ComputerProvider {
 		if (this.#ledger && machine.labels[OWNER_LABEL] !== undefined) this.#closeKept(ref.id, ref.name);
 		if (machine.state === "stopped" && machine.parked) return ok(undefined);
 		if (machine.state !== "running") return this.#fail("refused", `${ref.name} is ${machine.state}, so it cannot be parked`);
+		// Only Archil pauses a computer with a folder of an Archil disk mounted.
+		const folder = recordedFolder(machine.labels);
+		if (folder !== undefined && folder.mount?.kind !== "sync" && this.id !== ARCHIL_VENDOR) return this.#fail("refused", `${ref.name} mounts a folder of an Archil disk, so ${this.#label} does not pause it: only Archil does`);
 		const paused = await this.#call(`the pause of ${ref.name}`, (ctx) => this.host.pause!(ref.id, ctx), this.#timeouts.requestMs, signal);
 		if (paused.ok) return ok(undefined);
 		// A pause can outlast the request, and goes on at the vendor: what the machine reads says whether it took.
@@ -3371,8 +3604,8 @@ export class HostedProvider implements ComputerProvider {
 	}
 
 	/**
-	 * The one delete: machine's folder let go first (where it is a running Archil computer, as read; none for undefined),
-	 * then the host's delete, then the wait until get answers none for it. The callers word what failed.
+	 * The one delete: machine's folder let go first (where it is a running or parked Archil computer, as read; none for
+	 * undefined), then the host's delete, then the wait until get answers none for it. The callers word what failed.
 	 */
 	async #remove(ref: ComputerRef, machine: Machine | undefined, signal?: AbortSignal): Promise<{ letGo: Result<void>; gone: Result<void> }> {
 		const letGo = await this.#letGoOf(ref, machine, signal);
@@ -3382,12 +3615,47 @@ export class HostedProvider implements ComputerProvider {
 	}
 
 	/**
-	 * #letGo where machine, as read, is a running Archil computer: a stopped one holds no folder, and a synced folder's
-	 * final delta is its runner's, before it releases.
+	 * #letGo where machine, as read, is a running Archil computer, or a parked one, run again first (#letGoParked): its
+	 * mount still holds the folder. One stopped otherwise holds none, and a synced folder's final delta is its runner's,
+	 * before it releases.
 	 */
 	#letGoOf(ref: ComputerRef, machine: Machine | undefined, signal?: AbortSignal): Promise<Result<void>> {
 		const folder = machine === undefined ? undefined : recordedFolder(machine.labels);
-		return folder !== undefined && folder.mount?.kind !== "sync" && machine?.state === "running" ? this.#letGo(ref, signal) : Promise.resolve(ok(undefined));
+		if (machine === undefined || folder === undefined || folder.mount?.kind === "sync") return Promise.resolve(ok(undefined));
+		if (machine.state === "running") return this.#letGo(ref, signal);
+		return machine.state === "stopped" && machine.parked && this.#parks ? this.#letGoParked(ref, machine, signal) : Promise.resolve(ok(undefined));
+	}
+
+	/**
+	 * A parked Archil computer's folder let go: a pause keeps the mount and its hold, and a delete alone would leave the
+	 * hold behind. It runs again only for this, and nothing of a run is sent to it. The run's programs are
+	 * ended first (endPrograms); where they can't be, nothing is let go and the delete ends them. No connection is opened:
+	 * every step runs as root. LET_GO_PARKED_MS bounds all of it together, whatever any step is waiting for, so the delete
+	 * after it never waits longer.
+	 */
+	async #letGoParked(ref: ComputerRef, machine: Machine, signal?: AbortSignal): Promise<Result<void>> {
+		const bound = new AbortController();
+		const until = signal ? AbortSignal.any([signal, bound.signal]) : bound.signal;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const late = new Promise<Result<void>>((done) => {
+			timer = setTimeout(() => {
+				done(this.#fail("timeout", `its folder was not let go within ${seconds(LET_GO_PARKED_MS)} of being run again for it`));
+				bound.abort();
+			}, LET_GO_PARKED_MS);
+		});
+		const letGo = async (): Promise<Result<void>> => {
+			const resumed = await this.#resumed(machine, until);
+			if (!resumed.ok) return resumed;
+			const bounds = { timeoutMs: this.#timeouts.mountMs, signal: until };
+			const root = rootOf(this.host, ref.id, ref.name);
+			const ended = await endPrograms(root, bounds);
+			return ended.ok ? archilRelease({ root, client: undefined, programsEnded: true, ...bounds }) : ended;
+		};
+		try {
+			return await Promise.race([letGo(), late]);
+		} finally {
+			clearTimeout(timer);
+		}
 	}
 
 	/** A running Archil computer's folder let go: the final sync through a connection when it answers, then checkin as root. */
@@ -3626,6 +3894,7 @@ function deletedSaid(host: MachineHost, ref: ComputerRef, label: string, request
 				const found = await untilAborted((ended ??= read()), [options?.signal, closing.signal]);
 				return found ? { ok: false, error: found } : answered;
 			},
+			...(client.takeHolder === undefined ? {} : { takeHolder: (holder: number, options?: { signal?: AbortSignal }) => client.takeHolder!(holder, options) }),
 			close() {
 				void close();
 			},

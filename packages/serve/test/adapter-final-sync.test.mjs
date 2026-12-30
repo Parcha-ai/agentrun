@@ -12,7 +12,7 @@ const { createAdapterLoop, hostLifecycle } = await import("../dist/runner/adapte
 const { suiteTools, MAX_RESTARTS } = await import("../dist/runner/conformance/harness.js");
 const { journalRecords } = await import("../dist/runner/journal-reader.js");
 const { registerComputerRelease } = await import("../dist/runner/final-sync.js");
-const { FOLDER_SYNC_FAILED } = await import("../dist/timeline/index.js");
+const { FOLDER_SYNC_FAILED, FOLDER_SYNC_LANDED } = await import("../dist/timeline/index.js");
 const { viewOverStore } = await import("../dist/store-view.js");
 const { StoreDeadline } = await import("../dist/store/store.js");
 const { Unanswered } = await import("../dist/store/postgres/connection.js");
@@ -379,4 +379,50 @@ test("a run that captures a moved project after a final sync that landed: the ca
   assert.deepEqual(landed.asked, ["final", "capture", "settle"], "the settle after the capture, so its time is the run's");
   assert.equal(landed.receipt?.status, "discarded", "the capture's receipt, not an uncertain one");
   assert.deepEqual(landed.said, []);
+});
+
+/** A run whose first runner stops in the middle of its turn, its last sync hanging, and whose second one's claim answers
+ *  `savedWhole` for the computer it took back: the view after each, the root's entries and the timeline. */
+async function handedOver(t, savedWhole, again = () => ({ ok: true, value: undefined })) {
+  const opened = await stores({ runners: 2 });
+  await queue(opened.server, "run-1");
+  const suite = suiteTools();
+  const spec = piAdapterSpec({ script: [{ call: "slow" }, { say: "done" }], tools: suite.tools, hooks: quiet });
+  const loopOf = (sync, extra) => createAdapterLoop(async (claim, run) => {
+    const life = hostLifecycle();
+    registerComputerRelease(life.register, { finalSync: { provider: "daytona", computer: async () => "c1", sync } }, { runId: claim.runId, log: () => {}, deadlineMs: 200 });
+    return { ...(await spec(claim, run)), ...extra, lifecycle: life };
+  }, { restartLimit: MAX_RESTARTS });
+  const a = startRunner({ store: opened.runners[0], createLoop: loopOf(() => new Promise(() => {}), {}), name: "runner-a", ...TIMING });
+  await suite.slowStarted;
+  await a.close();
+  const view = () => viewOverStore(opened.server, "run-1", { origin: "http://127.0.0.1:7100", serverSecrets: () => [] });
+  const between = await view();
+  suite.letSlowGo();
+  const b = startRunner({ store: opened.runners[1], createLoop: loopOf(async () => again(), savedWhole ? { savedWhole } : {}), name: "runner-b", ...TIMING });
+  t.after(() => b.close());
+  const row = await until(async () => {
+    const now = await opened.server.runs.get("run-1");
+    return now.state === "ended" && now.runner === null && now;
+  }, "the run ended and released", 20_000);
+  const { entries } = await journalRecords(opened.server.journal({ runId: "run-1", runner: "reader", epoch: row.epoch, until: 0, from: row.state }), BACKGROUND_CONTEXT);
+  return { row, between, after: await view(), kinds: entries.map((entry) => entry.kind).filter((kind) => kind === FOLDER_SYNC_FAILED || kind === FOLDER_SYNC_LANDED), entries };
+}
+
+test("a run whose runner stopped while its files were still being saved says so until its next runner saved the same computer's folder whole; saved from another one, or not whole, it goes on saying it", async (t) => {
+  const whole = await handedOver(t, "c1");
+  assert.equal(whole.between.folder_sync_failed?.reason, "timeout", "said while no runner has it");
+  assert.deepEqual(whole.kinds, [FOLDER_SYNC_FAILED, FOLDER_SYNC_LANDED]);
+  assert.ok(!("folder_sync_failed" in whole.after), "taken back");
+  for (const savedWhole of ["c2", undefined]) {
+    const not = await handedOver(t, savedWhole);
+    assert.deepEqual(not.kinds, [FOLDER_SYNC_FAILED]);
+    assert.equal(not.after.folder_sync_failed?.reason, "timeout");
+  }
+});
+
+test("a copy that does not land after such a save is said again", async (t) => {
+  const run = await handedOver(t, "c1", () => ({ ok: false, error: { code: "unavailable", message: "the disk is away" } }));
+  assert.deepEqual(run.kinds, [FOLDER_SYNC_FAILED, FOLDER_SYNC_LANDED, FOLDER_SYNC_FAILED]);
+  assert.equal(run.after.folder_sync_failed?.reason, "failed");
 });

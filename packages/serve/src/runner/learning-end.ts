@@ -23,6 +23,7 @@
 // A run whose seed could not be read keeps that drop. A run whose seed was read at or before a reset of its agent's
 // learning learns nothing at all, dropped at its entry with reason `reset`. Every read of the agent's runs here reads
 // only those after the reset (learn/compile.ts sinceReset).
+import { holdsPlace } from "../given-place.js";
 import type { RunLedger } from "./adapter-loop.js";
 import { createHash } from "node:crypto";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -177,6 +178,7 @@ export function learningEndOfRun(launch: RunLaunch, deps: LearningEndDeps): EndO
       // A source hook uploads task dialogue, not owner feedback addressed to AgentRun.
       // CLI corrections are written explicitly through the owner corrections API.
       if (launch.cli_learning) return [];
+      if (await holdsPlace(deps.store, runId)) return [];
       const [entries, rows, commands, submissions] = await Promise.all([runEntries(deps.store, runId, BACKGROUND_CONTEXT), runTimeline(deps.store, runId, BACKGROUND_CONTEXT, { settled: false }), deps.store.commands(runId, 0), journalSubmissions(deps.store.readJournal(runId), BACKGROUND_CONTEXT)]);
       return ownerWords(entries, rows, messagesOf(commands), submissions);
     },
@@ -927,6 +929,7 @@ const TRACE_TEXT = 600;
 
 /** One earlier run as the compile turn reads it (learn/compile.ts CompileTrace), from its timeline (traceFrom). */
 export async function traceOf(store: Store, runId: string, refuse: readonly string[]): Promise<CompileTrace> {
+  if (await holdsPlace(store, runId)) throw new Error("the run holds where a person is");
   const [timeline, commands, entries, submissions] = await Promise.all([runTimeline(store, runId, BACKGROUND_CONTEXT, { settled: false }), store.commands(runId, 0), runEntries(store, runId, BACKGROUND_CONTEXT), journalSubmissions(store.readJournal(runId), BACKGROUND_CONTEXT)]);
   return traceFrom(timeline, refuse, messagesOf(commands), requestsOf(entries, submissions));
 }
@@ -1258,6 +1261,8 @@ export async function compileAskOf(deps: LearningEndDeps, input: { runId: string
   }
   // A revise the host did not keep asks nothing else: refused, said so.
   if (!held && (stopped || !dueWith(read.workflows))) return sayLeftOut(), skip(hookWithheld || withheldAtClaim ? { outcome: "refused", reason: "hook_withheld" } : notDue(read.workflows));
+  // Its input and its trace are in the ask: a run that holds a person's place is never compiled, nor read by another's (traceOf).
+  if (await holdsPlace(deps.store, input.runId)) return sayLeftOut(), skip({ outcome: "not_due" });
   // An earlier run's trace is cut of each value it held (traceFrom); one that still holds a secret (a value in a call's
   // input spelled in JSON escapes, a shape the cut does not take) is left out whole.
   const traces = (await Promise.all((await learnedRuns(deps.store, done, COMPILE_TRACES)).reverse().map((run) => traceOf(deps.store, run.id, input.refuse).catch(() => undefined)))).filter((one): one is CompileTrace => {
@@ -1296,11 +1301,12 @@ export async function compileAskOf(deps: LearningEndDeps, input: { runId: string
 }
 
 /** Of runs `ids`, those whose launch names `caller` (run-caller.ts): what a compile may be told of a check's or an audit's
- *  rows. A run whose launch can't be read is none of them. */
-async function sameCallerRuns(store: Pick<Store, "runs">, caller: string, ids: readonly string[]): Promise<Set<string>> {
+ *  rows. A run whose launch can't be read, or that was given where a person is, is none of them. */
+async function sameCallerRuns(store: Store, caller: string, ids: readonly string[]): Promise<Set<string>> {
   const unique = [...new Set(ids)];
   const callers = await Promise.all(unique.map((id) => store.runs.launch(id).then((one) => readLaunchBody(one?.body)?.caller, () => undefined)));
-  return new Set(unique.filter((_, at) => callers[at] === caller));
+  const held = await Promise.all(unique.map((id) => holdsPlace(store, id).catch(() => true)));
+  return new Set(unique.filter((_, at) => callers[at] === caller && !held[at]));
 }
 
 /** The tools a workflow draft may name: the revision's own, as its run's gate reads them with the server's settings

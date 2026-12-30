@@ -20,7 +20,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, normalize } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
-import type { GateAnswer, GateCall, HostNotes } from "@parcha/agentrun-kernel";
+import type { GateAnswer, GateCall, HostNotes, CutSpan } from "@parcha/agentrun-kernel";
 import { SessionHalt, type Drive, type DriveContext, type HostTool, type SessionState } from "@parcha/agentrun-kernel/kernel";
 import { hostNoteEntry, hostNoteText, journalRecords, journalTurn, NativeJournal, placeSubmissions, recoveryNote, resumeUnstartedCalls, stoppedCalls, toolBridge, transcriptOf, type ResultBudget, type TranscriptEntry } from "@parcha/agentrun-kernel/process";
 import { peerModeOf, startModelProxy, type ModelProxyHooks, type ModelProxyOptions, type ParentWatch } from "@parcha/agentrun-kernel/host";
@@ -29,6 +29,7 @@ import { askedForSummary, ownMessage, stopAtSummary, unfinishedSummaries, dangli
 import { startMcpServer } from "./host/mcp.js";
 import { openCodePolicy, TOOL_PREFIX, type WatchedCall } from "./host/policy.js";
 import type { OpenCodeEgress } from "./host/egress.js";
+import { GO_ENDS } from "./host/go.js";
 import { childEnv, startOpenCodeServer, type ConfineChild, type OpenCodeServer } from "./host/server.js";
 import { checkProjectRoot, layProjectRoot, onlyRepository, refuseConfigAbove, removeProjectRoot } from "./project-root.js";
 import { evidenceOf, turnRouting, type Outcome, type ReadBack, type ReadScope, type RoutingTurn } from "./turn-routing.js";
@@ -85,7 +86,7 @@ export interface OpenCodeHarnessOptions {
   egress?: OpenCodeEgress;
   parentWatch?: ParentWatch;
   /** The provider the proxy forwards to and its credential, read per request. */
-  provider: { origin: string; credential: () => Promise<string> | string; headers?: Readonly<Record<string, string>>; gateway?: "litellm" };
+  provider: { origin: string; credential: () => Promise<string> | string; headers?: Readonly<Record<string, string>>; gateway?: "litellm"; go?: boolean; refused?: ModelProxyOptions["credentialRefused"]; planRefused?: ModelProxyOptions["planRefused"] };
   hooks: ModelProxyHooks;
   price?: ModelProxyOptions["price"];
   maxOutputTokens?: number;
@@ -103,6 +104,8 @@ export interface OpenCodeHarnessOptions {
   /** The host's gate (SessionIO.gate), which the kernel's tool bridge asks about each call before anything of it is
    *  written: allow, a deny in the host's words, or a park. Absent: every call runs. */
   gate?: (call: GateCall) => Promise<GateAnswer>;
+  /** The host's finder of spans no cut of a tool result may stand inside (SessionIO.crosses). */
+  crosses?: CutSpan;
 }
 
 /** What the adapter holds of the drive in flight, to stop its turn. */
@@ -379,6 +382,7 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
       ...(gate ? { gate: async (call: GateCall) => (await barrier(), gate(call)) } : {}),
       beforeNever: () => barrier(),
       ...(options.resultBudget ? { budget: options.resultBudget } : {}),
+      ...(options.crosses ? { crosses: options.crosses } : {}),
     });
     // A resumed session: each call OpenCode started and never ended goes through the shared decision before OpenCode
     // starts again. A call that never reached its intent runs through the bridge under its own id (the gate, its intent,
@@ -427,7 +431,7 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
     };
     const proxyKey = randomBytes(32).toString("base64url");
     const proxy = await startModelProxy({
-      policy: openCodePolicy({ model: options.model, tools: options.tools.map((t) => t.name), ...(options.maxOutputTokens ? { maxOutputTokens: options.maxOutputTokens } : {}), ...(shown === undefined ? {} : { directory: { opened: () => driveDir, shown } }), onCall: (call) => calls.add(call) }),
+      policy: openCodePolicy({ model: options.model, tools: options.tools.map((t) => t.name), ...(options.maxOutputTokens ? { maxOutputTokens: options.maxOutputTokens } : {}), ...(shown === undefined ? {} : { directory: { opened: () => driveDir, shown } }), ...(options.provider.go ? { go: true } : {}), onCall: (call) => calls.add(call) }),
       hooks,
       // The turn budget the bridge's calls share: the proxy opens it with each answer's facts.
       ...(options.resultBudget?.turn ? { turn: options.resultBudget.turn } : {}),
@@ -436,13 +440,16 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
       credential: async () => (await options.provider.credential()) ?? "",
       ...(options.provider.headers ? { headers: options.provider.headers } : {}),
       ...(options.provider.gateway ? { gateway: options.provider.gateway } : {}),
+      ...(options.provider.refused ? { credentialRefused: options.provider.refused } : {}),
+      ...(options.provider.planRefused ? { planRefused: options.provider.planRefused } : {}),
       ...(options.price ? { price: options.price } : {}),
       log,
       ...(options.fetch ? { fetch: options.fetch } : {}),
       // The provider stopped the turn's answer on its content filter: no retry of it can pass, so the turn ends at once.
       onFiltered: (message) => ctx.halt?.(new Error(message)),
-      // The proxy stopped a request the provider sent nothing on for its stall bound: the turn ends in its words.
-      onFinal: (message) => ctx.halt?.(new Error(message)),
+      // The proxy stopped a request the provider sent nothing on for its stall bound: the turn ends in its words. On a
+      // person's plan, one it refused or stopped paying for ends the turn for good (endOnPlan).
+      onFinal: (message, code) => (options.provider.go && GO_ENDS.has(code) ? endOnPlan(message) : ctx.halt?.(new Error(message))),
       // Its key is checked to come from OpenCode's own process (onSpawn, below), never from its children. Enforced,
       // unless the host's environment asks for log only or off (PEER_CHECK_ENV).
       peers: { mode: peerModeOf(process.env), session: ctx.runId },
@@ -509,6 +516,17 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
       } });
       const phase = turns.current()?.phase;
       return phase?.kind === "aborting" ? phase.done : Promise.resolve();
+    };
+
+    /** The words the running turn ends in where the person's plan ended it. */
+    let planEnded: string | undefined;
+    /** Ends the turn as OpenCode's own failed turn ends, with its end in the records: a halt would leave it open, and the
+     *  next message, or the next open, would take up a turn the plan refused. */
+    const endOnPlan = (message: string): void => {
+      const turn = turns.current();
+      if (!turn || turn.phase.kind === "ended") return ctx.halt?.(new Error(message));
+      if (turn.phase.kind !== "aborting") planEnded = message;
+      void abort(turn, { status: "failed", error: message });
     };
 
     // The host's interrupt stopped this drive's turn (OpenCode ended it, so the drive is not halted): its end goes straight
@@ -847,6 +865,8 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
         noted = words.length ? { messageID: id, words } : undefined;
         await journal.flush();
         const current = turns.open(id);
+        planEnded = undefined;
+        if (options.provider.go) proxy.openTurn();
         // The stream is gone (read with the turn set and nothing awaited between, so a later end reaches the turn itself):
         // nothing is sent, and the turn ends here, in the records, with why.
         if (streamDown !== undefined) {
@@ -887,7 +907,11 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
         // Interrupted, by a person's stop or the server's own: no end is written, as codex's interrupt writes none. The
         // turn stays open in the session: its host settles a person's stop (settleOpenTurn), and the next open resumes a
         // turn the server's stop cut, which is no one's stop (#1578).
-        if (outcome.status === "interrupted") return outcome;
+        if (outcome.status === "interrupted") {
+          // Ended by the plan, and OpenCode's records of it did not come back in time: failed in its words, still open.
+          if (planEnded !== undefined && !interrupted) throw new Error(planEnded);
+          return outcome;
+        }
         if (!current.refused && !current.abortMirrored) await barrier();
         if (!current.refused && current.finalText) journal.message({ type: "message", role: "assistant", text: current.finalText });
         journal.message({ type: "turn", ...outcome } satisfies TranscriptEntry);

@@ -62,6 +62,22 @@ describe("a run's cost on a ChatGPT plan", () => {
   });
 });
 
+describe("a run's cost on an OpenCode Go plan", () => {
+  it("says its tokens and that plan, no dollars, and no link to ChatGPT", () => {
+    const onGo: Cost = { ...ON_PLAN, plan: { requests: 3, tokens: 41_230, on: "opencode_go" } };
+    expect(cost(onGo)).toBe("41.2K tokens · On an OpenCode Go plan");
+    expect(cost({ ...onGo, usd: 0.0123 })).toBe("$0.01 est. + OpenCode Go plan");
+    const host = document.body.appendChild(document.createElement("div"));
+    root = createRoot(host);
+    act(() => root!.render(createElement(RunHeader, { run: run(onGo), agentName: "Hello" })));
+    const header = host.querySelector("header")!;
+    expect(header.textContent).toContain("41.2K tokens · On an OpenCode Go plan");
+    expect(header.textContent).not.toMatch(/\$0\.00|ChatGPT|Claude|Manage usage/);
+    const shown = [...header.querySelectorAll("[title]")].map((e) => e.getAttribute("title")).join(" ");
+    expect(shown).toContain("Requests on an OpenCode Go plan cost no dollars here");
+  });
+});
+
 describe("a run's cost on Claude Code's login", () => {
   it("says its tokens and your Claude plan, no dollars, and no link to ChatGPT", () => {
     expect(cost(ON_CLAUDE)).toBe("41.2K tokens · On your Claude plan");

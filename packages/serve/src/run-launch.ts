@@ -1,4 +1,6 @@
 import { turnRatesOf, type TurnRates } from "./turn-rates.js";
+import { deviceKindsOf } from "./device-answers.js";
+import type { DeviceKind } from "./questions.js";
 import { sdkBindingOf, type SdkBinding } from "./sdk/runtimes.js";
 import type { SdkWorkflowTool, SdkWorkflowAdapter } from "./sdk/workflows.js";
 import type { NativeBinding } from "./native/types.js";
@@ -25,6 +27,7 @@ import { readRunToolSettings, type RunToolSettings } from "./run-tool-settings.j
 import type { RunTrigger } from "./triggers.js";
 import { limitsBody, runLimitsOf, type RunLimits } from "./run-limits.js";
 import { hostScopeOf, type HostScope } from "./host-scope.js";
+import { goalOnLaunch, type GoalOnLaunch } from "./goal-says.js";
 import { ID, isObject, type Json } from "./validate.js";
 import { type BrowserSendLimits, browserSendsBody, readBrowserSends } from "./browser-sends.js";
 import type { Place } from "./workspace/place.js";
@@ -60,6 +63,8 @@ function storedFeatures(value: unknown): value is RunFeatures {
 }
 
 export interface RunLaunch {
+  /** What the run's questions may want from the person's device (device-answers.ts), as the server had it at the start. */
+  readonly deviceAnswers?: readonly DeviceKind[];
   /** Pinned for this run. A later startup may have different capabilities. */
   readonly features?: RunFeatures;
   readonly heldUsageDigest?: string;
@@ -86,6 +91,9 @@ export interface RunLaunch {
   readonly model?: { readonly provider: string; readonly modelId: string };
   readonly effort?: string;
   readonly maxCostUsd?: number;
+  /** What its host says of the run for a server that keeps it going (going-on.ts; RunCreate `goal`). `hostKey`: its model
+   *  key is the host's, made for its own gateway, so another model may be asked on it. */
+  readonly goal?: GoalOnLaunch;
   /** The run's budgets as its start named them (run-limits.ts), which add up to `maxCostUsd`; absent for a run started
    *  without them. A raise's are on its command row (limitsNowOf). */
   readonly limits?: RunLimits;
@@ -95,6 +103,8 @@ export interface RunLaunch {
   readonly raises?: "never";
   /** The start asked the run to wait, not end, when the gateway refuses its own model key (RunCreate `on_model_key_spent`). */
   readonly onModelKeySpent?: "wait";
+  /** The start brought a model key of the run's own (never the key): run-wakes.ts needsOwnKey. */
+  readonly ownKey?: true;
   /** "expected": the start said the run's cap prices its model requests at what their cache is expected to make them
    *  cost (RunCreate `cap_pricing`; kernel cap BeforeRequestOptions.capPricing). Absent: the worst case, as ever. */
   readonly capPricing?: "expected";
@@ -362,6 +372,7 @@ export function launchBody(launch: RunLaunch): Json {
   return {
     input: launch.input,
     ...(launch.features ? { features: launch.features } : {}),
+    ...(launch.deviceAnswers?.length ? { device_answers: [...launch.deviceAnswers] } : {}),
     ...(launch.heldUsageDigest ? { held_usage_digest: launch.heldUsageDigest } : {}),
     ...(launch.initialTurnId ? { turn_id: launch.initialTurnId } : {}),
     ...(launch.turnRates && { turn_rates: launch.turnRates }),
@@ -382,7 +393,9 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.limits ? { limits: limitsBody(launch.limits) } : {}),
     ...(launch.raises ? { raises: launch.raises } : {}),
     ...(launch.onModelKeySpent ? { on_model_key_spent: launch.onModelKeySpent } : {}),
+    ...(launch.ownKey ? { own_key: true } : {}),
     ...(launch.capPricing ? { cap_pricing: launch.capPricing } : {}),
+    ...(launch.goal ? { goal: { ...(launch.goal.hostKey ? { host_key: true } : {}), ...(launch.goal.byHost ? { by_host: true } : {}) } } : {}),
     ...(launch.github ? { github: launch.github } : {}),
     ...(launch.modelAccess ? { model_access: modelAccessBody(launch.modelAccess) } : {}),
     ...(launch.modelAccessMoved ? { model_access_moved: modelAccessMovedBody(launch.modelAccessMoved) } : {}),
@@ -473,6 +486,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
   if (stored.host_scope !== undefined && !hostScope) return undefined;
   const features = stored.features;
   if (features !== undefined && (!hostScope || !storedFeatures(features))) return undefined;
+  const deviceAnswers = deviceKindsOf(stored.device_answers);
   const mediaProgram = mediaLaunch(stored.media_program);
   if (stored.media_program !== undefined && !mediaProgram) return undefined;
   const sourceProject = sourceProjectOf(stored.source_project);
@@ -513,6 +527,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(hostScope ? { hostScope } : {}),
     ...(hostScope && typeof stored.turn_id === "string" ? { initialTurnId: stored.turn_id } : {}),
     ...(features ? { features } : {}),
+    ...(deviceAnswers.length ? { deviceAnswers } : {}),
     ...(typeof stored.held_usage_digest === "string" ? { heldUsageDigest: stored.held_usage_digest } : {}),
     ...(mediaProgram ? { mediaProgram } : {}),
     ...(isObject(stored.sdk) && sdkBindingOf(stored.sdk) && typeof stored.sdk.instructions === "string" ? {sdk: stored.sdk as unknown as NonNullable<RunLaunch["sdk"]>} : {}),
@@ -528,7 +543,9 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(limits ? { limits } : {}),
     ...(stored.raises === "never" ? { raises: "never" as const } : {}),
     ...(stored.on_model_key_spent === "wait" ? { onModelKeySpent: "wait" as const } : {}),
+    ...(stored.own_key === true ? { ownKey: true as const } : {}),
     ...(stored.cap_pricing === "expected" ? { capPricing: "expected" as const } : {}),
+    ...goalOnLaunch(stored.goal),
     ...(stored.github === "operator" ? { github: "operator" as const } : {}),
     ...(modelAccess ? { modelAccess } : {}),
     ...(readModelAccessMoved(stored.model_access_moved) ? { modelAccessMoved: readModelAccessMoved(stored.model_access_moved)! } : {}),

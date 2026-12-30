@@ -448,6 +448,10 @@ function checkSegment(folder: Folder, start: string, words: string[]) {
   const exempt = new Set<number>(); // never opened as files: the sed script, git's subcommand and -C, a rev:path
   const patterns = new Set<number>(); // grep/rg patterns: a relaxed check (checkPattern)
   if (dd >= 0) exempt.add(dd);
+  // Past the first `--` no word may begin with `-`.
+  const firstDashes = rest.indexOf("--");
+  const dashed = firstDashes < 0 ? undefined : rest.slice(firstDashes + 1).find((word) => word.startsWith("-"));
+  if (dashed !== undefined) throw new Error(`${dashed} after -- is not allowed: no word there may start with - (a grep pattern: give it with -e; a file: ./${dashed})`);
   // The words an option takes as its value (grep's `-e --pre`, sed's `-e`): text, never an option of their own.
   const values = optionValues(program, rest, dd);
   for (let idx = 0; idx < rest.length; idx++) {
@@ -480,14 +484,15 @@ function checkSegment(folder: Folder, start: string, words: string[]) {
       exempt.add(k);
       for (let idx = k + 1; idx < rest.length; idx++) {
         const a = rest[idx]!;
+        // git's own path words (`:(top)`, `:/`, `:!`, `:^`) are no plain paths; past `--`, none that begins with `:`.
+        if (/^:[(/!^]/.test(a) || (firstDashes >= 0 && idx > firstDashes && a.startsWith(":"))) throw new Error(`git ${sub} ${a} is not allowed: name the path itself`);
         if (gitOptionBad(sub, a)) throw new Error(`git ${sub} option ${a} is not allowed (it reads or writes a file, runs a program, pages or points git elsewhere)`);
         const ban = GIT_CLUSTER_BAN[sub];
         if (ban && isOption(idx) && shortCluster(a) && ban.test(a.slice(1))) throw new Error(`git ${sub} option ${a} is not allowed`);
-        if ((dd < 0 || idx < dd) && /^[^/:]*:/.test(a) && !a.startsWith("-")) {
-          // <rev>:<path> reads an object: its path part is checked as a path.
-          const p = a.slice(a.indexOf(":") + 1);
-          if (p) checkPath(folder, here, p);
-          exempt.add(idx);
+        // <rev>:<path> (`HEAD:a`, `origin/main:a`, `:0:a`) and log's -L<range>:<path> name a path: what follows each `:` is checked as one.
+        if ((dd < 0 || idx < dd) && !a.startsWith("--")) {
+          for (let at = a.indexOf(":"); at >= 0; at = a.indexOf(":", at + 1)) if (a.slice(at + 1)) checkPath(folder, here, a.slice(at + 1));
+          if (!a.startsWith("-") && /^[^/:]*:/.test(a)) exempt.add(idx);
         }
       }
       break;

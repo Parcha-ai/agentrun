@@ -6,7 +6,8 @@
 // in one. A path is resolved against it (posix, no link followed: the port refuses links), and one that leaves it is
 // refused as "outside the workspace", which fileTools names by the path the call gave ("../x: outside the workspace").
 // `aliases` are other absolute names of the same folder a path may come by (a harness's own working directory, the
-// folder's real path), taken as `cwd`. `~` and a `file:` URL are outside.
+// folder's real path), taken as `cwd`. `~` and a `file:` URL are outside. A run that works on a machine's own disk has a
+// second folder there, of its own files (`files`, machine-disk.ts): a path in it goes to that folder's Workspace.
 //
 // bash. A command runs as `bash -c <command>` (sh where there is no bash) through Workspace.exec, in the run's folder,
 // with the environment it is given and nothing of this process's. Its output streams to pi as it comes; past pi's spill
@@ -24,6 +25,7 @@ import {
 import { CodingTools } from "@earendil-works/pi-durable/tools";
 import { forModelBlocks } from "../result.js";
 import { OUTPUT_DIR } from "./attach.js";
+import { editArguments } from "./edit-arguments.js";
 import { portPath, relativePath } from "./paths.js";
 import type { CommandEnv } from "../runner/operator-github.js";
 import { noteLine, type Stat, type Workspace, WorkspaceError } from "./workspace.js";
@@ -61,6 +63,9 @@ export type PiEnvOptions = {
   readonly cwd: string;
   /** Other absolute names of the same folder, taken as `cwd`. */
   readonly aliases?: readonly string[];
+  /** The folder of the run's own files where it is not `cwd` (machine-disk.ts), by its absolute name `at`: a path in it
+   *  goes to `workspace`, and bash's long outputs are kept there. Absent: the run's folder is the one there is. */
+  readonly files?: { readonly workspace: Workspace; readonly at: string };
   /** bash's whole environment: nothing of this process's is passed. */
   readonly env: Readonly<Record<string, string>>;
   /** Shell text bash runs before each command string (a bash policy's, bash-read-only.ts policyPrelude). */
@@ -78,26 +83,31 @@ const CODES: Partial<Record<WorkspaceError["code"], FileErrorCode>> = { NOT_FOUN
 
 let envs = 0;
 
+/** Where a path is: the Workspace that holds it, its path there, and the model's absolute path of it. */
+type Place = { readonly workspace: Workspace; readonly rel: string; readonly abs: string };
+
 /** pi's ExecutionEnv over `workspace`, the run's folder named `options.cwd`. */
 export function piEnv(workspace: Workspace, options: PiEnvOptions): ExecutionEnv {
   const id = `workspace-${++envs}`;
   const cwd = posix.resolve(options.cwd);
   const names = [cwd, ...(options.aliases ?? []).map((alias) => posix.resolve(alias))];
 
-  /** `path` relative to the run's folder, for the port, or the refusal of one outside it. */
-  const relative = (path: string): Result<string, FileError> => {
-    const port = portPath(path, names);
+  const here = { workspace, at: cwd };
+  /** Where the run's own files are: its folder, or the one apart from it. */
+  const own = options.files === undefined ? here : { workspace: options.files.workspace, at: posix.resolve(options.files.at) };
+
+  /** Where `path` is: the Workspace that holds it, its path there for the port, and the model's absolute path of it; or
+   *  the refusal of one outside the run's folder and the folder of its own files. */
+  const placeOf = (path: string): Result<Place, FileError> => {
+    const inHere = portPath(path, names);
+    const { port, holder } = inHere === undefined && own !== here ? { port: portPath(path, [cwd, own.at]), holder: own } : { port: inHere, holder: here };
     if (port === undefined) return err(new OutsideWorkspace(path));
     try {
-      return ok(relativePath(port));
+      const rel = relativePath(port);
+      return ok({ workspace: holder.workspace, rel, abs: rel === "" ? holder.at : `${holder.at}/${rel}` });
     } catch {
       return err(new OutsideWorkspace(path));
     }
-  };
-  /** `path` as the model's absolute path (under `cwd`), or the refusal of one outside the run's folder. */
-  const absolute = (path: string): Result<string, FileError> => {
-    const rel = relative(path);
-    return rel.ok ? ok(rel.value === "" ? cwd : `${cwd}/${rel.value}`) : rel;
   };
   /** A port failure as pi's FileError, naming the path as the model named it. */
   const failure = (error: unknown, path: string): FileError => {
@@ -109,27 +119,25 @@ export function piEnv(workspace: Workspace, options: PiEnvOptions): ExecutionEnv
     }
     return new FileError("unknown", `${path}: ${(error as Error)?.message ?? String(error)}`, path);
   };
-  /** `use` on the port's path of `path`, its failure as pi's. */
-  async function on<T>(path: string, use: (rel: string, abs: string) => Promise<T>): Promise<Result<T, FileError>> {
-    const abs = absolute(path);
-    if (!abs.ok) return abs;
-    const rel = relative(abs.value);
-    if (!rel.ok) return rel;
+  /** `use` on the place of `path`, its failure as pi's. */
+  async function on<T>(path: string, use: (place: Place) => Promise<T>): Promise<Result<T, FileError>> {
+    const place = placeOf(path);
+    if (!place.ok) return place;
     try {
-      return ok(await use(rel.value, abs.value));
+      return ok(await use(place.value));
     } catch (error) {
-      return err(failure(error, abs.value));
+      return err(failure(error, place.value.abs));
     }
   }
   /** A file whole, its wait for other large reads (pieced.ts) ended by a stop of the tool call that asked. */
-  const wholeRead = (rel: string, context: Context | undefined) => workspace.read(rel, context?.abortSignal ? { signal: context.abortSignal } : undefined);
+  const wholeRead = ({ workspace, rel }: Place, context: Context | undefined) => workspace.read(rel, context?.abortSignal ? { signal: context.abortSignal } : undefined);
   const infoOf = (stat: Stat, abs: string): FileInfo => ({
     name: posix.basename(abs), path: abs, kind: stat.kind === "dir" ? "directory" : stat.kind === "link" ? "symlink" : "file", size: stat.size, mtimeMs: stat.mtimeMs,
   });
   /** A folder a file tool was pointed at, refused as pi's with what is in it: the run's tools have no listing tool of
    *  their own, and bash may be off, so `read` of a folder (".") is how a model finds the files it was given. At most
    *  FOLDER_ENTRIES names, a folder's with a trailing "/"; a folder that can't be listed is refused in pi's words alone. */
-  const folderRefusal = async (rel: string, abs: string): Promise<FileError> => {
+  const folderRefusal = async ({ workspace, rel, abs }: Place): Promise<FileError> => {
     const words = `EISDIR: illegal operation on a directory, read '${abs}'`;
     let entries: string[];
     try {
@@ -142,13 +150,14 @@ export function piEnv(workspace: Workspace, options: PiEnvOptions): ExecutionEnv
     const more = entries.length > shown.length ? `\n…and ${entries.length - shown.length} more` : "";
     return new FileError("is_directory", `${words}. It is a folder; read opens a file in it by its path. Its ${entries.length} entries:\n${shown.join("\n")}${more}`, abs);
   };
-  /** What is at `rel`, a file to read: not there, a folder, a link or anything else is refused as pi's (a folder with
+  /** What is at `place`, a file to read: not there, a folder, a link or anything else is refused as pi's (a folder with
    *  its entries, folderRefusal). */
-  const fileAt = async (rel: string, abs: string): Promise<Stat> => {
-    if (rel === "") throw await folderRefusal(rel, abs);
+  const fileAt = async (place: Place): Promise<Stat> => {
+    const { workspace, rel, abs } = place;
+    if (rel === "") throw await folderRefusal(place);
     const stat = await workspace.stat(rel);
     if (stat === undefined) throw new FileError("not_found", `ENOENT: no such file or directory, open '${abs}'`, abs);
-    if (stat.kind === "dir") throw await folderRefusal(rel, abs);
+    if (stat.kind === "dir") throw await folderRefusal(place);
     if (stat.kind === "link") throw failure(new WorkspaceError("ESCAPE", "a link"), abs);
     if (stat.kind !== "file") throw new FileError("permission_denied", `${abs}: refused: it is not a regular file`, abs);
     return stat;
@@ -161,7 +170,8 @@ export function piEnv(workspace: Workspace, options: PiEnvOptions): ExecutionEnv
    *  what it has: its first info() is the stat it was opened with, and a file of at most WHOLE_READ_BYTES is read whole
    *  at its first read (one read bounded at that size, keep) and its ranges cut from that. Any later info() is a fresh stat and drops the kept bytes, so pi's
    *  re-read of a file that changed while it was read (read.ts: one retry) reads it anew. */
-  const reader = (rel: string, abs: string, opened: Stat): BinaryReader => {
+  const reader = (place: Place, opened: Stat): BinaryReader => {
+    const { workspace, rel, abs } = place;
     let first: Stat | undefined = opened;
     let kept: Uint8Array | undefined;
     let size = opened.size;
@@ -182,7 +192,7 @@ export function piEnv(workspace: Workspace, options: PiEnvOptions): ExecutionEnv
           return ok(infoOf(stat, abs));
         }
         kept = undefined;
-        const stat = await fileAt(rel, abs);
+        const stat = await fileAt(place);
         size = stat.size;
         return ok(infoOf(stat, abs));
       } catch (error) {
@@ -221,7 +231,7 @@ export function piEnv(workspace: Workspace, options: PiEnvOptions): ExecutionEnv
   };
 
   async function exec(command: string | readonly string[], given: ShellExecOptions | undefined, context: Context): Promise<Result<ShellExecResult, ExecutionError>> {
-    const where = relative(given?.cwd ?? cwd);
+    const where = placeOf(given?.cwd ?? cwd);
     if (!where.ok) return err(new ExecutionError("spawn_error", `Working directory is outside the workspace: ${given?.cwd}\nCannot execute bash commands.`));
     const timeoutS = given?.timeout ?? options.defaultTimeoutS;
     const decoders = { stdout: new StreamDecoder(), stderr: new StreamDecoder() };
@@ -251,7 +261,7 @@ export function piEnv(workspace: Workspace, options: PiEnvOptions): ExecutionEnv
       held = [];
       heldBytes = 0;
       const to = spillRel;
-      flushing = flushing.then(() => workspace.append(to, data)).catch((error: unknown) => { spillError ??= error; });
+      flushing = flushing.then(() => own.workspace.append(to, data)).catch((error: unknown) => { spillError ??= error; });
     };
     const keep = (chunk: Uint8Array): void => {
       if (spill === undefined || chunk.length === 0) return;
@@ -269,15 +279,16 @@ export function piEnv(workspace: Workspace, options: PiEnvOptions): ExecutionEnv
     // The command's environment, asked once as it starts (a fallback to sh runs with the same).
     const fixed = { ...options.env, ...(given?.env ?? {}) };
     const env = options.commandEnv ? await options.commandEnv(fixed) : fixed;
-    const run = (argv: readonly string[]) => workspace.exec(argv, {
-      cwd: where.value, env, timeoutMs: Math.max(1, Math.round(timeoutS * 1000)), maxOutput: 0,
+    const run = (argv: readonly string[]) => where.value.workspace.exec(argv, {
+      cwd: where.value.rel, env, timeoutMs: Math.max(1, Math.round(timeoutS * 1000)), maxOutput: 0,
       ...(context.abortSignal ? { signal: context.abortSignal } : {}), ...(options.network ? { network: options.network } : {}),
       onOutput: ({ stream, data }) => {
         emit(decoders[stream].decode(data), stream);
         keep(data);
       },
     });
-    const line = typeof command === "string" ? `${options.prelude ?? ""}${command}` : undefined;
+    // Merge at the shell so writes stay ordered. Keep the prefix on the same line for shell diagnostics.
+    const line = typeof command === "string" ? `${options.prelude ?? ""}exec 2>&1; ${command}` : undefined;
     const argvs = line !== undefined ? [["bash", "-c", line], ["sh", "-c", line]] : [[...command]];
     let ran: Awaited<ReturnType<typeof run>> | undefined;
     try {
@@ -294,18 +305,24 @@ export function piEnv(workspace: Workspace, options: PiEnvOptions): ExecutionEnv
       await flushing;
       if (context.abortSignal?.aborted) {
         const aborted = new ExecutionError("aborted", "aborted");
-        if (spillRel !== undefined) aborted.spillPath = `${cwd}/${spillRel}${unsure()}`;
+        if (spillRel !== undefined) aborted.spillPath = `${own.at}/${spillRel}${unsure()}`;
         return err(aborted);
       }
       return err(new ExecutionError("spawn_error", (error as Error)?.message ?? String(error), error as Error));
     }
     emit(decoders.stdout.decode(), "stdout");
     emit(decoders.stderr.decode(), "stderr");
+    // Said in the log too, which else reads as the whole output.
+    if (ran!.lost !== undefined) {
+      const said = noteLine(`${ran!.lost} bytes of this command's output were lost: it wrote faster than they could be read. Send the output to a file to keep all of it.`);
+      emit(said, "stderr");
+      keep(Buffer.from(said));
+    }
     if (ran!.note !== undefined) emit(noteLine(ran!.note), "stderr");
     flush();
     await flushing;
     if (callbackError) return err(callbackError);
-    const spillPath = spillRel === undefined ? undefined : `${cwd}/${spillRel}`;
+    const spillPath = spillRel === undefined ? undefined : `${own.at}/${spillRel}`;
     if (ran!.timedOut) {
       const timedOut = new ExecutionError("timeout", `timeout:${given?.timeout}`);
       if (spillPath !== undefined) timedOut.spillPath = `${spillPath}${unsure()}`;
@@ -320,39 +337,42 @@ export function piEnv(workspace: Workspace, options: PiEnvOptions): ExecutionEnv
   return {
     id,
     cwd,
-    absolutePath: async (path) => absolute(path),
+    absolutePath: async (path) => {
+      const place = placeOf(path);
+      return place.ok ? ok(place.value.abs) : place;
+    },
     joinPath: async (parts) => ok(posix.join(...parts)),
     // The mutation queue then keys a file by its absolute path: the port follows no link, so that is the file.
     canonicalPath: unoffered("canonicalPath"),
     exists: async (path) => {
-      const found = await on(path, async (rel) => (await workspace.stat(rel)) !== undefined);
+      const found = await on(path, async ({ workspace, rel }) => (await workspace.stat(rel)) !== undefined);
       // A path refused is there: the operation that follows says why.
       return found.ok ? found : found.error instanceof OutsideWorkspace ? found : ok(true);
     },
-    fileInfo: (path) => on(path, async (rel, abs) => {
-      const stat = rel === "" ? await workspace.stat("") : await workspace.stat(rel);
+    fileInfo: (path) => on(path, async ({ workspace, rel, abs }) => {
+      const stat = await workspace.stat(rel);
       if (stat === undefined) throw new FileError("not_found", `ENOENT: no such file or directory, open '${abs}'`, abs);
       return infoOf(stat, abs);
     }),
-    readTextFile: (path, context) => on(path, async (rel, abs) => {
-      await fileAt(rel, abs);
-      return Buffer.from(await wholeRead(rel, context)).toString("utf8");
+    readTextFile: (path, context) => on(path, async (place) => {
+      await fileAt(place);
+      return Buffer.from(await wholeRead(place, context)).toString("utf8");
     }),
-    readBinaryFile: (path, context) => on(path, async (rel, abs) => {
-      await fileAt(rel, abs);
-      return wholeRead(rel, context);
+    readBinaryFile: (path, context) => on(path, async (place) => {
+      await fileAt(place);
+      return wholeRead(place, context);
     }),
-    openBinaryReader: (path) => on(path, async (rel, abs) => reader(rel, abs, await fileAt(rel, abs))),
+    openBinaryReader: (path) => on(path, async (place) => reader(place, await fileAt(place))),
     openTextLineReader: unoffered("openTextLineReader"),
     readTextLines: unoffered("readTextLines"),
-    writeFile: (path, content) => on(path, async (rel, abs) => {
+    writeFile: (path, content) => on(path, async ({ workspace, rel, abs }) => {
       if (rel === "") throw new FileError("is_directory", `${abs}: is the run's folder, not a file`, abs);
       await workspace.write(rel, content);
     }),
-    appendFile: (path, content) => on(path, (rel) => workspace.append(rel, content)),
-    createDir: (path) => on(path, (rel) => workspace.mkdir(rel)),
-    remove: (path, options) => on(path, (rel) => workspace.remove(rel, { ...(options?.recursive ? { recursive: true } : {}), ...(options?.force ? { force: true } : {}) })),
-    listDir: (path) => on(path, async (rel, abs) => (await workspace.list(rel)).map((entry) => ({
+    appendFile: (path, content) => on(path, ({ workspace, rel }) => workspace.append(rel, content)),
+    createDir: (path) => on(path, ({ workspace, rel }) => workspace.mkdir(rel)),
+    remove: (path, options) => on(path, ({ workspace, rel }) => workspace.remove(rel, { ...(options?.recursive ? { recursive: true } : {}), ...(options?.force ? { force: true } : {}) })),
+    listDir: (path) => on(path, async ({ workspace, rel, abs }) => (await workspace.list(rel)).map((entry) => ({
       name: entry.name, path: posix.join(abs, entry.name), kind: entry.kind === "dir" ? "directory" as const : "file" as const, size: entry.size, mtimeMs: 0,
     }))),
     truncateFile: unoffered("truncateFile"),
@@ -431,13 +451,23 @@ export function bashTool(): ToolRegistration {
   return bash;
 }
 
+/** An edit call's arguments as pi's edit takes them: its replacements under pi's names (edit-arguments.ts), then pi's own
+ *  repair. Every harness's call gets it: the executors' and, before pi checks them against the schema, pi's own. */
+export function preparedEdit(args: unknown): unknown {
+  const given = editArguments(args);
+  const edit = ((CodingTools.tools ?? []) as readonly ToolRegistration[]).find((tool) => tool.name === "edit");
+  return edit?.prepareArguments ? edit.prepareArguments(given) : given;
+}
+
 /** pi's read, write and edit, each refusal of a path outside the run's folder named by the path the call gave, as it
  *  gave it ("../../.token: outside the workspace"), and nothing else of a tool changed but read's replay: safe, as it
- *  always was (a read changes nothing, so a call a crash cut off runs again). */
+ *  always was (a read changes nothing, so a call a crash cut off runs again), and edit's repair of its arguments, which
+ *  takes the names other edit tools give a replacement too (edit-arguments.ts). */
 export function fileTools(): ToolRegistration[] {
   return ((CodingTools.tools ?? []) as readonly ToolRegistration[]).filter((tool) => tool.name !== "bash").map((tool): ToolRegistration => ({
     ...tool,
     ...(tool.name === "read" ? { replay: "safe" as const } : {}),
+    ...(tool.name === "edit" ? { prepareArguments: (args: unknown) => preparedEdit(args) as never } : {}),
     async execute(args, api, context) {
       try {
         return await tool.execute(args, api, context);

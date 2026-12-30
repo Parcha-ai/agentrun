@@ -11,7 +11,7 @@ import type { Claim } from "../store/store.js";
 import { HOST_PHASE } from "../timeline/index.js";
 import type { AdapterSpecDeps } from "./adapter-run-spec.js";
 import { claimLiveAt } from "./adapter-run-spec.js";
-import { ATTACH_FIRST_MS, type AttachableSession, attachCheck, attachMessage, CHECK_FAILED, DOOR_FAILED, handedAttachFd, heldDoor, type RunFront, type RunFrontOptions, startRunFront } from "./codex-run-front.js";
+import { ATTACH_FIRST_MS, type AttachableSession, type AttachDoor, attachCheck, attachMessage, CHECK_FAILED, DOOR_FAILED, handedAttachFd, heldDoor, type RunFront, type RunFrontOptions, startRunFront } from "./codex-run-front.js";
 import { RUN_ENDED, RUN_PAUSED, SESSION_GONE } from "./codex-front.js";
 import { heldOrThrow } from "./held.js";
 import { HOLD_TURN, KINDS } from "./journal-kinds.js";
@@ -42,8 +42,12 @@ export interface RunFrontOpen {
   /** What differs by harness: its screen, a person's `!command` shell and its row, its bounds, its notice. */
   readonly options: Pick<RunFrontOptions, "screen" | "shell" | "shellRow" | "firstMs" | "graceMs" | "idleMs" | "heldSinceEnd" | "heldAt" | "woken" | "alive" | "backgroundMs" | "notice">;
   readonly log: (line: string) => void;
+  /** Called as a client presses its stop of the turn, before the turn is stopped (AdapterRun.escape). */
+  readonly pressed: () => Promise<void>;
   /** A client's stop of one background command (the door's `stopTask`); absent: it is told to ask the agent. */
   readonly stopTask?: (id: string) => Promise<void>;
+  /** The names a client is offered after `@` (the door's `files`); absent: it is told the run does not offer them. */
+  readonly files?: AttachDoor["files"];
 }
 
 /** The front opened on `session`, a client's stop its `interrupt`: the front (none when its runner handed this process
@@ -74,8 +78,10 @@ export async function openRunFront(session: AttachableSession, interrupt: () => 
       check: (text, caller) => (sealKey ? attachCheck(deps.store, sealKey, claim.runId, redact(text), refuseHarnessOff, caller, deps.data) : heldDoor(() => heldOrThrow("a Codex client's command").codexAttachCheck(redact(text), caller), CHECK_FAILED)),
       interrupt,
       ...(open.stopTask ? { stopTask: open.stopTask } : {}),
+      ...(open.files ? { files: open.files } : {}),
     },
     ...open.options,
+    pressed: open.pressed,
     listen: fd !== undefined ? { fd } : { bind: live?.bind ?? "127.0.0.1" },
     redact,
     ahead: (make) => cutAhead(open.layers, make),
@@ -120,7 +126,7 @@ export const heldSince = (entries: readonly { readonly kind: string; readonly da
  *  claim woke a paused run. `pausedOnce`: it was paused since its last end. `options`: its front's bounds for both. */
 export async function idlePauseOf(deps: Pick<AdapterSpecDeps, "journal">, claim: Claim, run: { readonly checkout?: unknown; readonly summary?: string | null }, attaches: boolean) {
   // A pull request's checkout is removed at every claim's release and fetched anew, so a pause would lose what was edited
-  // in it: such a run stays held (idle-pause.ts).
+  // in it: such a run stays held (idle-pause.ts), for a message left for its next claim too.
   const pauses = run.checkout !== "pull_request";
   const woken = run.summary === IDLE_PAUSED_WORDS;
   // A woken claim writes the pause's words off the row, so one handed back after that leaves the next only the journal's
@@ -141,6 +147,7 @@ export async function idlePauseOf(deps: Pick<AdapterSpecDeps, "journal">, claim:
     }
   }
   return {
+    pauses,
     woken,
     pausedOnce,
     options: (bounds?: { readonly attachIdleMs?: number; readonly attachFirstMs?: number }) => ({

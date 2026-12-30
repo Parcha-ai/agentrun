@@ -12,6 +12,7 @@ import { storeOn, T0 } from "./store-helpers.mjs";
 const [{ NEW_RUNNER_PREFIX, NEW_RUNNER_WAIT_MS, passedOnKey, wasPassedOn }, { runsDaemon, runDials }, { RUNNER_VERSION }, { DAEMON_VERSION }, { waitingForRunner }] = await Promise.all([
   import("../dist/store/new-runner-wait.js"), import("../dist/dial-runners.js"), import("../dist/runner/presence.js"), import("@parcha/agentrun-computer"), import("../dist/capacity.js"),
 ]);
+const { KEEP_MS, keptKeyOf } = await import("../dist/workspace/computer-kept.js");
 const OLD = { runner: "old", incarnation: "i-old", refused: null, host: null, port: null, slots: 4, version: "0.1.0-beta.1", knows: null };
 const NEW = { ...OLD, runner: "new", incarnation: "i-new", version: RUNNER_VERSION };
 const DIALS = { kind: "sandbox", provider: "render" };
@@ -129,6 +130,34 @@ test("a follow-up waits; a second message keeps the first moment, and both are t
   assert.deepEqual([claim.from, claim.lost], ["running", undefined]);
   assert.deepEqual((await f.store.commands("run-1", 0)).map((row) => [row.body.content, row.takenAt]), [["one", null], ["two", null]]);
   assert.equal((await f.store.runs.get("run-1")).costUsd, 0.5, "the earlier turn's cost stands");
+});
+
+test("a run opened again whose computer a runner still there keeps gets no wait, and that runner takes it", async (t) => {
+  const f = await fixture(t, { runners: [NEW] });
+  await f.start();
+  const held = await f.claim();
+  const { startedAt } = await f.store.runs.get("run-1");
+  await f.store.release(held, { state: "parked" });
+  await f.store.settings.put(keptKeyOf("run-1"), { provider: "render", kind: "sandbox", id: "s1", name: "s1", epoch: held.epoch, until: T0 + KEEP_MS, started: startedAt, runner: "old", incarnation: "i-old" });
+  await f.there(OLD);
+  await f.store.command("run-1", { kind: "stop" });
+  await f.store.runs.update(await f.claim(), { state: "stopped", outcome: "stopped" });
+  await f.store.runs.reopen("run-1", { kind: "steer", body: { content: "one" } });
+  assert.equal(await f.mark(), undefined, "no wait");
+  assert.equal((await f.store.runs.get("run-1")).backoffUntil, null);
+  assert.equal(await f.claim(), undefined, "another runner leaves it");
+  assert.equal((await f.claim("run-1", "old")).from, "running");
+
+  // Its keeper gone: it waits as any follow-up does.
+  const gone = await fixture(t, { runners: [NEW, OLD] });
+  await gone.start();
+  const first = await gone.claim();
+  await gone.store.release(first, { state: "parked" });
+  await gone.store.settings.put(keptKeyOf("run-1"), { provider: "render", kind: "sandbox", id: "s1", name: "s1", epoch: first.epoch, until: T0 + KEEP_MS, started: (await gone.store.runs.get("run-1")).startedAt, runner: "left", incarnation: "i-left" });
+  await gone.store.command("run-1", { kind: "stop" });
+  await gone.store.runs.update(await gone.claim(), { state: "stopped", outcome: "stopped" });
+  await gone.store.runs.reopen("run-1", { kind: "steer", body: { content: "one" } });
+  assert.equal((await gone.mark()).daemon, DAEMON_VERSION);
 });
 
 test("each wait has its own time: a mark an earlier wait left is not read again", async (t) => {

@@ -15,7 +15,7 @@ import { GRAPH_CACHE_BYTES, PartCache, servedGraphView } from "./graph-served.js
 import { runGraph } from "./graph-view.js";
 import { checkedPath, decodedPath } from "./home-path.js";
 import { CUT_MS, cutInWorker, CutUnserved } from "./cut-pool.js";
-import { censusCut, censusDigest } from "./run-census.js";
+import { fileUnderCut } from "./file-under-cut.js";
 import { cutFileText } from "./run-file-cut.js";
 import { type RunCut, underCut } from "./run-cut.js";
 import { graphPaused } from "./run-pause-state.js";
@@ -141,10 +141,6 @@ export async function unlessPurged<T>(store: RunReadsStore, runId: string, deps:
   }
 }
 
-/** Why a cut read of a file of an ended run is withheld (403) when its census can't say where the secrets the run was
- *  handed sat in it (run-census.ts censusCut). */
-export const WITHHELD_UNCOUNTED = "This run was handed secrets of its own, and its end erased them; this file was not counted at that end as it is now (written or changed since, past the count's limits, or the run ended with no count), so it is not shown cut. Read it raw.";
-
 /** File `rel` of the run's `workspace` as UTF-8 text cut of everything the run's own cut holds (deps.cutValues, the set its
  *  timeline's calls are cut of: the server's keys, the keys a person saved, its secret stores' values, the sign-in refs
  *  the run was handed, and while its launch holds them what its caller handed it: its own model key, tool keys and MCP
@@ -173,14 +169,6 @@ async function cutRunFile(store: RunReadsStore, runId: string, workspace: Worksp
     throw error;
   });
   if (res.destroyed) return;
-  let text: string;
-  try {
-    // A byte order mark is kept as the character it is: the text is the file's bytes, as the census counted them.
-    text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
-  } catch {
-    throw new ApiError("unsupported_media_type", "a cut read answers UTF-8 text, and this file's bytes are not");
-  }
-  if (text.includes("\u0000")) throw new ApiError("unsupported_media_type", "a cut read answers text, and this file holds a NUL byte");
   // The cut is made in the cut worker, off this server's event loop, under one deadline for the whole read: every cut
   // underCut asks for, and every read of the run's cut and census around them. Past it, or when the worker fails, the read
   // is refused 503, never answered uncut, and never answered late.
@@ -189,10 +177,12 @@ async function cutRunFile(store: RunReadsStore, runId: string, workspace: Worksp
   const until = performance.now() + timeMs;
   const unmade = (why: string) => new ApiError("unavailable", `this file's cut was not made (${why}), and it is never served uncut: read it again`);
   const lateRead = `the read did not finish within ${timeMs} ms`;
-  const cutText = (values: readonly string[], held: readonly (readonly [number, number])[] = []): Promise<string> => {
+  const cutText = async (text: string, values: readonly string[], held: readonly (readonly [number, number])[] = []): Promise<string> => {
+    // The reader left: its answer is dropped, so no worker is started for it.
+    if (res.destroyed) return "";
     // Asked for past the deadline (the read has already been refused): no worker is started for it.
     const left = until - performance.now();
-    if (left <= 0) return Promise.reject(unmade(lateRead));
+    if (left <= 0) throw unmade(lateRead);
     return (deps.cut ?? cutInWorker)(text, values, Buffer.byteLength(text), held, left).catch((error: unknown) => {
       if (error instanceof CutUnserved) throw unmade(error.message);
       throw error;
@@ -202,25 +192,17 @@ async function cutRunFile(store: RunReadsStore, runId: string, workspace: Worksp
   const late = new Promise<never>((_, reject) => {
     deadline = setTimeout(() => reject(unmade(lateRead)), timeMs);
   });
-  // Once the reader leaves, let underCut settle on a closed result without another store read.
-  const readCut = async (): Promise<RunCut> => res.destroyed ? "unreadable" : deps.cutValues(store, runId);
-  const made = underCut(readCut, async (cut): Promise<{ withheld: string } | { text: string } | undefined> => {
-    if (res.destroyed) return;
-    if (cut === "unreadable") return { withheld: WITHHELD_SIGN_IN };
-    if (cut.censusDigest === undefined) return { text: await cutText(cut.values) };
-    // The run's end erased what its caller handed it: where those sat in this file is its census's to say. Read here, the
-    // one read that cuts by it; the cut names it by digest, so a census written since withholds this answer and the cut
-    // read again after it (underCut) builds it anew.
-    const census = await store.runs.launchWithCensus(runId).then((row) => row.census, () => null);
-    if (res.destroyed) return;
-    if (census === null || censusDigest(census) !== cut.censusDigest) return { withheld: WITHHELD_UNCOUNTED };
-    const held = censusCut(census, rel, bytes, text, deps.sealKey);
-    if (held === "unreadable") return { withheld: WITHHELD_UNCOUNTED };
-    return { text: held === "whole" ? "[redacted]" : await cutText(cut.values, held) };
-  });
+  // Once the reader leaves, before the cut is read or while it is, let fileUnderCut settle on a closed result without
+  // another store read.
+  const readCut = async (): Promise<RunCut> => {
+    const cut = res.destroyed ? "unreadable" : await deps.cutValues(store, runId);
+    return res.destroyed ? "unreadable" : cut;
+  };
+  const made = fileUnderCut(store, runId, { rel, bytes }, deps.sealKey, readCut, cutText);
   // Whichever settles first. A read refused at its deadline leaves underCut to finish on its own, its answer dropped.
   const shown = await Promise.race([made, late]).finally(() => clearTimeout(deadline));
-  if (res.destroyed || shown === undefined) return;
+  if (res.destroyed) return;
+  if ("notText" in shown) throw new ApiError("unsupported_media_type", shown.notText === "not UTF-8" ? "a cut read answers UTF-8 text, and this file's bytes are not" : "a cut read answers text, and this file holds a NUL byte");
   if ("withheld" in shown) throw new ApiError("forbidden", shown.withheld);
   const body = Buffer.from(shown.text);
   res.writeHead(200, {

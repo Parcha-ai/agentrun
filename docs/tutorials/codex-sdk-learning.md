@@ -2,7 +2,7 @@
 
 Wrap the existing `Codex` instance and keep creating a fresh thread per backend request. AgentRun adds the agent's learning (its owner's corrections) to the input and records the outcome; the native SDK still runs the task with your existing configuration, tools and credentials.
 
-Use the client and server from the same reviewed development checkout. Install its built `packages/client` package into your backend until the wrapper exports are released. The example and type compatibility check use `@openai/codex-sdk` 0.167.2. This is the Codex SDK, not the separate OpenAI Agents SDK.
+The published beta of `@parcha/agentrun-client` exports `/codex`. For this tested setup, [build and start the server](platform-sdk-runs.md#start-a-matching-server) and use the client from the same reviewed checkout. In your backend, run `npm install /path/to/agentrun/packages/client` with the path to that checkout. Keep your native SDK credentials and configure the server model before using `learning: true`. The example and type compatibility check use `@openai/codex-sdk` 0.167.2. This is the Codex SDK, not the separate OpenAI Agents SDK.
 
 ## Decorate the existing client
 
@@ -32,7 +32,7 @@ async function reportRelease(prompt: string, projectDirectory: string) {
 }
 ```
 
-Keep your real `startThread` and `run` options, including the model, output schema and AbortSignal. The wrapper delegates to the existing instance; it does not recreate its private configuration. The required `instructions` snapshot must include the standing policy used by your backend and relevant project instructions. It is evidence for the independent grader, not a replacement for `AGENTS.md` or native instructions.
+Keep your real `startThread` and `run` options, including the model, output schema and AbortSignal. The wrapper delegates to the existing instance; it does not recreate its private configuration. The required `instructions` snapshot must include the standing policy used by your backend and relevant project instructions. It is recorded with the run and does not replace `AGENTS.md` or native instructions.
 
 `learning: true` applies only on first registration of a missing id. Existing agents retain the console's self-improving toggle. Use the same id across fresh requests to share owner corrections and promoted workflows. Your backend owns job triggering and cancellation; AgentRun does not take over its queue or launch another Codex process to run the task.
 
@@ -51,7 +51,7 @@ Here `existingThreadOptions`, `prompt`, `abortController` and `deliverOriginalEv
 
 AgentRun stores the original text input, instructions, assistant text, tool names/status, session id and reported token counters. It excludes raw tool arguments/stdout, reasoning, configuration and image bytes/paths. Text-plus-image input still reaches the native SDK unchanged apart from added text context, but a run containing images cannot produce new learning because the compile turn has not seen those images. `flushLearning()` reports that limitation; it does not replace the SDK's result.
 
-An SDK task carries no owner feedback of its own. The agent's `corrections.md` changes when its owner edits it: in the console's Learning tab, or with `PUT /v2/agents/{id}/learning/corrections` on the version just read. That file appears whole, under `# Learned`, as task context on the next fresh thread. No extra Codex turn enters the user's thread. The basic wrapper installs no project files or native tools. Once the agent has its `learning.compile_after` completed runs (20 by default), the server's compile turn may draft a workflow from them; to execute a promoted workflow with existing callbacks, explicitly configure the [workflow MCP bridge](sdk-workflow-learning.md) in your native Codex constructor and wrapper. Configure the server's model for the compile turn separately; those calls add usage, and your native SDK credentials remain in your backend.
+An SDK task carries no owner feedback of its own. The agent's `corrections.md` changes when its owner edits it: in the console's Learning tab, or with `PUT /v2/agents/{id}/learning/corrections` on the version just read. That file appears whole, under `# Learned`, as task context on the next fresh thread. No extra Codex turn enters the user's thread. The basic wrapper installs no project files or native tools. To compile workflows and let them call your existing tools, configure the [workflow MCP bridge](sdk-workflow-learning.md) in your native Codex constructor and wrapper. With the bridge, the server can draft a workflow after `learning.compile_after` completed runs (20 by default). Configure the server's model for the compile turn separately; those calls add usage, and your native SDK credentials remain in your backend.
 
 Flush before a worker exits, and before a run that should see an earlier run's learning. A failed upload or incomplete trace prevents new learning and is reported by `flushLearning()`. A compiled workflow held by its check is not a transport failure; inspect it in the agent's Learning tab. Model calls are never blindly repeated after an uncertain failure.
 

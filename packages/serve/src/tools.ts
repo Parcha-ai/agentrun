@@ -11,9 +11,11 @@ import "./email/labels.js";
 import { CALENDAR_EVENTS, CALENDAR_SUMMARY } from "./calendar/names.js";
 // calendar_events' timeline line (registerLabel), registered as this module loads.
 import "./calendar/labels.js";
-import { RUN_WAKES_ENV, runWakes } from "./env-switch.js";
+import { RUN_WAKES_ENV, runTeams, runWakes } from "./env-switch.js";
 import { ASK_WITH_WAKE, WAKE_SUMMARY, WAKE_TOOL } from "./wake-names.js";
 import "./wake-label.js";
+import "./team-label.js";
+import { RUN_TEAMS_ENV, TEAM_SUMMARY, TEAM_TOOL } from "./team.js";
 import { mcpNameOf } from "./tool-names.js";
 import type { TSchema } from "typebox";
 import { isUtf8 } from "node:buffer";
@@ -69,7 +71,7 @@ import type { Claim, Store } from "./store/store.js";
 import { type RunSignIn, runSignIn, verifyRunSignIn } from "./sign-ins-store.js";
 import { held } from "./runner/held.js";
 import { browserNoPerson, NO_PERSON_WORDS } from "./browser-no-person.js";
-import { askParameters, fitQuestions, prepareAsk, questionsOf, questionText } from "./questions.js";
+import { askParametersWith, type DeviceKind, fitQuestions, prepareAsk, questionsOf, questionText } from "./questions.js";
 
 export const ASK_TOOL = "ask_person";
 /** Under `--faux` only: a module whose default export gives the browser's `{ computer, driver }` for the run's
@@ -84,15 +86,15 @@ export const FAUX_VENDOR_API_ENV = "AGENTRUN_SERVE_FAUX_VENDOR_API";
 /** What the result of `ask_person` says; the person's page shows the question as a waiting row. */
 export const asked = (question: string) => `Asked the person: ${question.slice(0, 500)}. Waiting for their answer.`;
 
-export const askPerson = defineTool({
+const askTool = (kinds: readonly DeviceKind[]) => defineTool({
   name: ASK_TOOL,
   description: "Ask the person who started this run when you need a decision or information you cannot get yourself. Supply question or questions. Use short, distinct labels and explain each choice. Do not list Other, the person can always write their own words. Use previews only for things to compare in a single choice. Call it alone. It ends your turn and the reply comes as the next message.",
-  parameters: askParameters as unknown as TSchema,
-  prepareArguments: prepareAsk,
+  parameters: askParametersWith(kinds) as unknown as TSchema,
+  prepareArguments: (input: unknown) => prepareAsk(input, kinds),
   replay: "safe",
   execute: async (args) => {
     const input = args as Record<string, unknown>;
-    const questions = questionsOf(input);
+    const questions = questionsOf(input, undefined, kinds);
     if (!questions.length) throw new Error("question is required");
     // With a wake standing the run sleeps rather than wait: the question is not asked, and as a failed call ends no turn.
     // Where that can't be read just now, it is asked.
@@ -106,6 +108,9 @@ export const askPerson = defineTool({
     return forModel(asked(question), { details: { question }, control: { terminate: true } });
   },
 });
+export const askPerson = askTool([]);
+/** ask_person, on a run whose questions may want `kinds` from the person's device: the one tool where there are none. */
+export const askPersonWith = (kinds: readonly DeviceKind[]) => (kinds.length ? askTool(kinds) : askPerson);
 // ask_person ends its turn (control.terminate), so the run waits on the person after it. Registered here, where the tool
 // is defined, so every reader of it agrees: the view reads a question row by this (run-view withAsks), and the runner's
 // loop parks on it or waits on it in its claim (adapter-loop endedOnTurnEndingTool), whichever module loads — the loop
@@ -119,9 +124,9 @@ const EndAfterQuestion = defineTask<Record<string, never>, { phase: "end" }, { t
   abort: async (_task, runtime, context) => void (await runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context)),
 });
 /** ask_person on pi: the tool, and the turn's end after a round that holds an answered one, beside whatever other calls. */
-export const askPersonExtension: Extension = defineExtension({
+const askExtension = (kinds: readonly DeviceKind[]): Extension => defineExtension({
   name: "ask_person",
-  tools: [askPerson],
+  tools: [askPersonWith(kinds)],
   tasks: [EndAfterQuestion],
   hooks: [hook(GenerationTask, {
     afterTools: async (_assistant, results, api, context) => {
@@ -133,6 +138,8 @@ export const askPersonExtension: Extension = defineExtension({
     },
   })],
 });
+export const askPersonExtension = askExtension([]);
+export const askPersonExtensionWith = (kinds: readonly DeviceKind[]): Extension => (kinds.length ? askExtension(kinds) : askPersonExtension);
 
 /** Where a run's tools are bound: the run, by its id, its folder and the folder its tools work in. */
 export type RunWhere = { readonly ref: { readonly id: string }; readonly root: string; readonly work: string };
@@ -1118,6 +1125,14 @@ export const TOOLS: Readonly<Record<string, ToolEntry>> = Object.freeze({
     off: (env) => (runWakes(env) ? undefined : `Needs ${RUN_WAKES_ENV}=1 on the server`),
     nodes: false,
     bind: async (host) => (await import("./wake-tool.js")).bindWake(host),
+  },
+  // A lead's workers, and a worker's half (team-tool.ts); offered where AGENTRUN_RUN_TEAMS is on.
+  [TEAM_TOOL]: {
+    summary: TEAM_SUMMARY,
+    needs: [],
+    off: (env) => (runTeams(env) ? undefined : `Needs ${RUN_TEAMS_ENV}=1 and ${RUN_WAKES_ENV}=1 on the server`),
+    nodes: false,
+    bind: async (host) => (await import("./team-tool.js")).bindTeam(host),
   },
   browser: browserTool,
   // A pi run's subagent (runner/subagent.ts): a native tool of the run's root agent, bound by the runner's pi spec

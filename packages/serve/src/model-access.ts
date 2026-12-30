@@ -1,13 +1,14 @@
 // A run on a model login its host supplies (RunCreate `model_access`, modellogin/1): the host names one of its own
 // connections to a person's plan, `{ kind: "host_login", provider, connection_id, generation }`, and the run's model
 // requests go to the plan's vendor on that login, never on a model key: `claude`, a Claude plan, to Anthropic from the
-// claude-agent harness; `chatgpt`, a ChatGPT plan, to OpenAI from Codex. AgentRun keeps no credential for it: the
-// connection is the host's, named by an opaque id and the generation the host holds it at.
+// claude-agent harness; `chatgpt`, a ChatGPT plan, to OpenAI from Codex; `opencode`, an OpenCode Go plan, to OpenCode Go
+// from OpenCode. AgentRun keeps no credential for it: the connection is the host's, named by an opaque id and the
+// generation the host holds it at.
 //
 // Such a run spends nothing on any key, so everything that would spend on one is refused rather than paid in silence: a
 // model key beside it (which would otherwise win), a model other than the login's own (Anthropic's Claude; a ChatGPT
-// plan's, `chatgpt/<model-id>`), a harness other than the login's, any other way of running (a workflow, a pane, a
-// trigger's run, a held computer, a native, SDK or media run), learning (its compile turn and its learned workflows'
+// plan's, `chatgpt/<model-id>`; an OpenCode Go plan's, `opencode-go/<model-id>`), a harness other than the login's, any
+// other way of running (a workflow, a pane, a trigger's run, a held computer, a native, SDK or media run), learning (its compile turn and its learned workflows'
 // tiers), sub-agents, and the fal tool. Its web tools are taken with Jev's ranking and picking off (tool-plane.ts
 // planeFor hostLogin): only the server's safety check of what they read spends its key, booked to no run. Each refusal is
 // a field issue at `model_access` with its own `code`, before anything is written. A claim checks the same again
@@ -21,9 +22,11 @@
 // carrier (withHostModelLogin), never the local login's (claude-login.ts), so switching this machine's Claude Code login
 // off never touches it, and it never falls back to the local one; a ChatGPT login as the env's plan reader
 // (chatgpt-plan.ts withPlan, runner/host-model-login.ts hostPlanOf), in the place of this server's own sign-in, which the
-// claim never reads (claim-secrets.ts).
+// claim never reads (claim-secrets.ts); an OpenCode Go login as the same reader, carried as its own (opencode-go.ts
+// withGoPlan).
 import type { ClaudeLoginToken } from "@parcha/agentrun-harness-claude";
 import type { InputIssue } from "./errors.js";
+import { GO_DEFAULT_MODEL, GO_HARNESS, GO_HOST_LOGIN, GO_MODELS, GO_PROVIDER, goServes } from "./opencode-go.js";
 import type { Json } from "./validate.js";
 
 /** validate.ts isObject, kept here: provider.ts imports this module, and validate.ts at run time would close an import
@@ -35,14 +38,16 @@ export const MODEL_ACCESS_FIELD = "model_access";
 /** Its one kind: a login the run's host supplies. */
 export const HOST_LOGIN = "host_login";
 /** The providers a host's login is taken for, and the harness that runs each. */
-export const HOST_LOGIN_HARNESSES = Object.freeze({ claude: "claude-agent", chatgpt: "codex" } as const);
+export const HOST_LOGIN_HARNESSES = Object.freeze({ claude: "claude-agent", chatgpt: "codex", [GO_HOST_LOGIN]: GO_HARNESS } as const);
 export type HostLoginProvider = keyof typeof HOST_LOGIN_HARNESSES;
 export const HOST_LOGIN_PROVIDERS = Object.freeze(Object.keys(HOST_LOGIN_HARNESSES)) as readonly HostLoginProvider[];
 const isProvider = (value: unknown): value is HostLoginProvider => (HOST_LOGIN_PROVIDERS as readonly unknown[]).includes(value);
+const GO_NAMES = Object.keys(GO_MODELS).map((id) => `${GO_PROVIDER}/${id}`);
 /** What each provider's login and models are called in a refusal's words. */
 const LOGIN_WORDS = Object.freeze({
   claude: { login: "Claude", models: "Anthropic's own Claude models (anthropic/claude-...)", own: "Anthropic's own Claude model", name: "an anthropic/claude-... model" },
   chatgpt: { login: "ChatGPT", models: "a ChatGPT plan's models (chatgpt/<model-id>)", own: "a ChatGPT plan's (chatgpt/<model-id>)", name: "a chatgpt/<model-id> model" },
+  [GO_HOST_LOGIN]: { login: "OpenCode Go", models: `an OpenCode Go plan's models (${GO_NAMES.join(", ")})`, own: "one of an OpenCode Go plan's (opencode-go/<model-id>)", name: `one of ${GO_NAMES.join(", ")}` },
 });
 /** chatgpt-plan.ts PLAN_PROVIDER, kept here for isObject's reason. */
 const CHATGPT_MODELS = "chatgpt";
@@ -112,6 +117,8 @@ export const MODEL_LOGIN_FAILURES = {
   unopened: "model_login_unopened",
   /** The answer's expiry has passed, or comes too soon to start on. */
   expired: "model_login_expired",
+  /** The answer's expiry is further off than a login of this provider may last (runner/host-model-login.ts). */
+  expiryTooFar: "model_login_expiry_too_far",
   /** The host answered with the very token the provider refused, or the provider refused the new one, too. */
   tokenRefused: "model_login_token_refused",
   /** A limit of the login's plan is reached: the run's `pending` names it and when it resets. */
@@ -239,14 +246,21 @@ export function hostLoginModel(model: { readonly provider: string; readonly mode
 const hostPlanModel = (model: { readonly provider: string; readonly modelId: string } | undefined): { provider: string; modelId: string } | undefined =>
   model?.provider === CHATGPT_MODELS && CHATGPT_MODEL_ID.test(model.modelId) ? { provider: model.provider, modelId: model.modelId } : undefined;
 
+/** The model a run of `model` on its host's OpenCode Go login runs: one of the plan's this server lists
+ *  (opencode-go.ts GO_MODELS), as it is named; any other is undefined, by hostPlanModel's rule. */
+const hostGoModel = (model: { readonly provider: string; readonly modelId: string } | undefined): { provider: string; modelId: string } | undefined =>
+  model?.provider === GO_PROVIDER && goServes(model.modelId) ? { provider: model.provider, modelId: model.modelId } : undefined;
+
 /** The model a run of `model` on its host's `provider` login runs, or undefined where the login runs no such model. */
 export const hostLoginModelOf = (provider: HostLoginProvider, model: { readonly provider: string; readonly modelId: string } | undefined, gatewayProvider?: string): { provider: string; modelId: string } | undefined =>
-  provider === "chatgpt" ? hostPlanModel(model) : hostLoginModel(model, gatewayProvider);
+  provider === "chatgpt" ? hostPlanModel(model) : provider === GO_HOST_LOGIN ? hostGoModel(model) : hostLoginModel(model, gatewayProvider);
 
-/** The model a revision's `model` names for a run on its host's ChatGPT login, read from the reference alone: this
- *  server's own sign-in, keys and gateway choose nothing for it, and a server with none of them takes the run. A reference
- *  with no provider, or none, names none. */
-export function planModelNamed(model: unknown): { provider: string; modelId: string } | undefined {
+/** The model a revision's `model` names for a run on its host's ChatGPT or OpenCode Go login, read from the reference
+ *  alone: this server's own sign-in, keys and gateway choose nothing for it, and a server with none of them takes the run.
+ *  A reference with no provider names none. An agent that names no model runs Go's default on an OpenCode Go login, and
+ *  none on a ChatGPT one. */
+export function planModelNamed(provider: Exclude<HostLoginProvider, "claude">, model: unknown): { provider: string; modelId: string } | undefined {
+  if (provider === GO_HOST_LOGIN && model === undefined) return { provider: GO_PROVIDER, modelId: GO_DEFAULT_MODEL };
   const slash = typeof model === "string" ? model.indexOf("/") : -1;
   return slash > 0 ? { provider: (model as string).slice(0, slash), modelId: (model as string).slice(slash + 1) } : undefined;
 }
@@ -274,6 +288,7 @@ export function modelAccessRunIssues(run: ModelAccessRun, gatewayProvider: strin
 export const LOGIN_CLI_WORDS: Readonly<Record<HostLoginProvider, string>> = {
   claude: "its Claude CLI only where its network is held to Anthropic alone",
   chatgpt: "its Codex only where its network is held to the run's own model proxy alone",
+  [GO_HOST_LOGIN]: "its OpenCode only where its network is held to the run's own model proxy and tools alone",
 };
 
 /** What a claim of a run on its host's login knows of itself. */

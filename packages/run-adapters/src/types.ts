@@ -254,6 +254,15 @@ export interface SessionSpec {
  *  price, so the side request still fits under the cap after it. Absent: none kept back. */
 export type OutputShare = { readonly inFlight: number; readonly least: number; readonly most: number; readonly beside?: number };
 
+/** A request's bounds by itself, where the session's earlier answers may have set its own lower: what a new run that
+ *  carries the same input is held at. Its input's (its bytes or a count of it), the least output it may be limited to, and
+ *  what it asks where that is not what the request itself asks (a share of what the run has left). */
+export interface RequestAlone {
+  readonly inputTokensMax: number;
+  readonly outputTokensLeast?: number;
+  readonly outputTokensAsked?: number;
+}
+
 export interface ModelRequest {
   model: string;
   /** The most input tokens the request can be billed for (the model proxy's `inputTokensMaxOf`: the body's UTF-8 bytes
@@ -315,14 +324,21 @@ export interface ModelRequest {
    *  `inputTokensMaxWithoutNote`: its input measured as its client sent it, before the note was placed. */
   noted?: true;
   inputTokensMaxWithoutNote?: number;
+  /** Its bounds by itself (RequestAlone). Only a refusal's figures read them (RefusalFigures.freshNeedsUsd), never what is
+   *  admitted or held. Absent: not known. */
+  alone?: RequestAlone;
   /** Its size as it left (booking.ts InputSize), and the same without the note: kept on its record, a number and its
    *  kind, for a stop's own cost. */
   inputSize?: import("./booking.js").InputSize;
   inputSizeWithoutNote?: import("./booking.js").InputSize;
+  /** What tells a later request that carries this one's input whole (ProviderPolicy.inputMark): kept on its record. */
+  inputMark?: import("./host/overhead.js").InputMark;
   /** The conversation the proxy's policy tells it apart by, where the client names none (ProviderPolicy.conversationOf). */
   thread?: string;
   /** The share of a follow-up's input its provider reads from its cache (ProviderPolicy.cachedAcrossTurns). */
   cachedAcrossTurns?: number;
+  /** Whether what the last answer reported cached counts where it is more (ProviderPolicy.cachedAsReported). */
+  cachedAsReported?: true;
   /** What its client's next request adds to its input when this one is refused for the cap's room and asked again
    *  (ProviderPolicy.againOf: agy keeps the refusal's words as the model's turn, and its person sends the prompt again):
    *  the refusal names the cap that sends that next request, not this one. */
@@ -352,6 +368,9 @@ export interface ModelRequest {
 export interface ModelUsage {
   /** Only a paid step answered at unknown cost can carry a later charge. */
   awaitingCharge?: import("./reported-charge.js").AwaitingCharge;
+  /** A paid step that finished and whose result states no price at all: booked at $0 for the cap, its cost unknown
+   *  (`usd` null). A charge reported later still takes its place. */
+  unstated?: true;
   /** Record any amount the provider stated above the admission hold. */
   trackOverage?: true;
   input: number;
@@ -411,6 +430,8 @@ export interface ModelPort {
   afterRequest(usage: ModelUsage, ticket?: ModelTicket, ended?: Ended): Promise<void>;
   /** Set by a host whose run waits when the gateway refuses its own key for a spent budget (ModelProxyHooks.keySpent). */
   keySpent?(said?: string): void;
+  /** What the session's answered requests have cost; null when one's price is unknown (ModelProxyHooks.spentUsd). */
+  spentUsd?(): number | null;
   /** Records the ids a paid request's response gave it, as its headers arrive and before its answer is read. */
   responded?(ids: Record<string, string>, ticket?: ModelTicket): Promise<void>;
   /** Told once per request, as its stream first shows the model's output (ModelProxyHooks.began): a timing mark only. */
@@ -423,6 +444,9 @@ export interface ModelPort {
    *  conversation and thread; none where they recorded none. The session's model proxy takes the least output a request
    *  can be limited to from it until it has read an answer itself. */
   outputMost?(model: string, of: { conversation?: string; thread?: string }): number | undefined;
+  /** The last of the session's own requests on this model, conversation and thread that was answered with a bill: its mark
+   *  and the input billed. None where that request's record has no mark. */
+  lastAnswered?(model: string, of: { conversation?: string; thread?: string }): import("./host/overhead.js").RecordedRequest | undefined;
   /** The note `note` gave back: the request that took it left before its admission (its client gone, a refusal or an
    *  error before `beforeRequest`), so it was never sent, and the host may give it to the next request at once. */
   noteReturned?(note: string): void;
@@ -509,7 +533,14 @@ export interface SessionIO {
   /** What the host has to say to the model beside the session's next message. A harness that keeps its own conversation
    *  reads it whenever it sends one (a person's, or its own that takes a cut turn up again). Absent: nothing. */
   hostNotes?: HostNotes;
+  /** Where no cut of a tool result may stand (CutSpan): inside the values the host keeps secret. A harness's tool bridge
+   *  takes it (ToolBridgeOptions.crosses). Absent: a result is cut at its bound. */
+  crosses?: CutSpan;
 }
+
+/** The span of `text` no cut may stand inside that covers place `at` (its start < `at` < its end), undefined when none
+ *  does, or 'unread' when the host could not read there. */
+export type CutSpan = (text: string, at: number) => readonly [number, number] | undefined | 'unread';
 
 /** The host's own words to the model, said once and kept in the conversation (SessionIO.hostNotes). */
 export interface HostNotes {
@@ -619,6 +650,9 @@ export interface PlanLimit {
   usedPercent?: number;
   /** When the limit resets, in milliseconds since the epoch. */
   resetsAt?: number;
+  /** What paid for an answer in the plan's place once the limit was reached, where the provider goes on past it: the
+   *  person's own `balance` with it. */
+  paidFrom?: "balance";
 }
 
 /** Why a provider refused a request made on a person's plan, where its credential was not the reason:
@@ -671,6 +705,9 @@ export const TURN_UNANSWERED = "The last message may not have been answered.";
 
 export interface AdapterSession {
   readonly state: SessionState;
+  /** Whether a turn runs now and no stop has reached it: a stop that comes while none does is no running turn's. Absent:
+   *  the session cannot tell. */
+  readonly turning?: boolean;
   /** Place the input, then send it: a new turn. `id`: the input's own request id (a follow-up's, such as a raised run's
    *  turn), so placing it again is the same input, never the run's first one. `origin`: who wrote it when the person did
    *  not (a trigger's first input, its launch's): an adapter that keeps the run's record writes it with the input. */
@@ -687,13 +724,15 @@ export interface AdapterSession {
   settleOpenTurn(options?: { opening?: string; stopped?: boolean }): Promise<void>;
   /** Answer as stopped each call the open turn left with no answer, its sub-agents' too, and leave the turn open: a person
    *  stopped the turn and the session goes on, so what comes next runs none of them. A call whose end is recorded keeps it.
-   *  Only when `state` is `open_turn`. Absent: the harness's next turn never runs a call an earlier turn left. */
+   *  A turn stopped before its harness had the person's message is settled instead, the session `idle` after: the message
+   *  is no turn of its own any more, and the next prompt carries its words. Only when `state` is `open_turn`. Absent: the harness's next turn never runs a call an earlier turn left. */
   stopCalls?(): Promise<void>;
   /** Whether the turn last sent was told to stop here (interrupt), so a host that parks on one of its calls can tell that
    *  the call goes with the turn. Absent: the harness's calls never park beside others that still run. */
   readonly stopped?: boolean;
-  /** Resolves when the turn in flight ends. */
-  turnEnd(): Promise<{ status: TurnStatus; error?: string }>;
+  /** Resolves when the turn in flight ends. `reason`: its engine's own word for a failed end, for the host's log alone:
+   *  it is no error of the turn's, so the run's end never reads it. */
+  turnEnd(): Promise<{ status: TurnStatus; error?: string; reason?: string }>;
   /** Asked once a turn ended: the end of a turn the session's records still hold open, or whose input they hold with no
    *  turn for it yet; undefined when they hold none. It sends nothing: a turn already running is waited for, and one that
    *  nothing runs ends failed (TURN_UNANSWERED). Absent: the harness cannot tell, and the host ends as the last turn did. */
@@ -719,6 +758,10 @@ export interface AdapterSession {
   /** Whether the session holds the message of this id, whether or not its model has it yet: `steer` under that id places
    *  nothing again. One withdrawn before it was placed is not held. Absent: the adapter cannot tell. */
   holds?(id: string): boolean;
+  /** Whether the message placed under `id` will never reach the model: its turn is over and the program's history does not
+   *  have it (it was handed to the program, which ended before it wrote it). `steer` under the same id places nothing, so
+   *  only a new turn delivers it. False while a turn runs or is open. */
+  lost?(id: string): Promise<boolean>;
   /** The session's own model route, for a request the host sends beside the harness's own (a learned workflow's model
    *  node): its model proxy's address with a side key minted for `label` (ModelProxy.sideKey), the model its policy
    *  takes and the API it speaks. Undefined while no proxy is up (no turn has attached one yet). Every model request of
@@ -762,6 +805,9 @@ export interface AdapterFacts {
   readonly recoversCutAnswers?: number;
   /** What one run of it holds in memory, in MiB: the host admits runs by it. */
   readonly runMib: number;
+  /** The most UTF-8 bytes of one tool result it hands its model: a longer one is cut at its bound (boundResult), so a
+   *  host that ends a result with words the model needs keeps the whole within it. Absent: the host's bound alone. */
+  readonly resultMaxBytes?: number;
   /** The thinking levels it takes, lowest first: a run's level above its highest runs at that highest. */
   readonly thinking: readonly ("low" | "medium" | "high" | "xhigh" | "max")[];
   /** Its own web search, when the provider runs it: `native`, the provider's search through the session's proxy (its

@@ -13,6 +13,7 @@ import { text } from "node:stream/consumers";
 import { test } from "node:test";
 import { raw } from "./store-target.mjs";
 import { WebSocket, WebSocketServer } from "ws";
+import { goingOn, wakesStanding } from "./goes-on-support.mjs";
 import { agent, call, client, cookieOf, follow, scratch, serve, startInProcessRunner, withEnv } from "./support.mjs";
 import { copyStandIn } from "../../run-adapters-codex/test/stand-in.mjs";
 import { stranger } from "./fixtures/stranger.mjs";
@@ -285,6 +286,20 @@ test("the front holds the run while a client is attached, with no cap; then the 
   assert.equal(waiting.held(), true, "a run with no input waits for its first client");
   assert.equal(waiting.held(Date.now() + 5_001), false, "and no longer than that");
 });
+
+// The run's record hears of a client's stop before the turn does (a runner may be lost in between), by either road: the
+// run's own stop, and Codex's of its main thread alone while sub-agents work, which reaches no door.
+for (const [road, method, order] of [["the run's turn", "stop", ["pressed", "stopped"]], ["Codex's main thread alone", "turn/interrupt", ["pressed", "sent on"]]]) {
+  test(`a client's stop of ${road} is told as it is pressed, before the turn is stopped`, async (t) => {
+    const heard = [];
+    const session = { attach: (_client, door) => ({ receive: (m) => (m.method === "stop" ? void door.interrupt() : heard.push("sent on")), close: () => {} }) };
+    const { front } = await echoFront(t, { session, pressed: async () => { heard.push("pressed"); await new Promise((resolve) => setTimeout(resolve, 20)); }, door: { submit: async () => {}, interrupt: async () => void heard.push("stopped") } });
+    const { ws } = await dialFront(t, front, front.token);
+    ws.send(JSON.stringify({ id: 1, method, params: { threadId: "t", turnId: "u" } }));
+    await until(() => heard.length === 2, "both");
+    assert.deepEqual(heard, order);
+  });
+}
 
 test("the front drops a client it no longer hears from, and keeps one that answers its pings", async (t) => {
   const { front } = await echoFront(t, { graceMs: 200, liveness: { heartbeatMs: 50, silentMs: 300 } });
@@ -1432,6 +1447,32 @@ test("an attached TUI's Esc mid-turn ends the turn alone: the run reads between 
   assert.ok(JSON.stringify(rows).includes("go on after the Esc"), "on the run's own timeline");
 });
 
+test("after Esc with a command running, the sender and a second terminal see the next message once under its own id", { timeout: 240_000 }, async (t) => {
+  const { api, url, token, store } = await codexServe(t);
+  const id = (await api("POST", "/agents/coder/runs", { input: { content: "" } })).body.run_id;
+  await until(async () => (await store.agentAttaches.of(id)).some((row) => row.cli === "codex"), "the session's front handed over", 60_000);
+  const tui = await attachWhenUp(t, url, token, id);
+  const other = await attachWhenUp(t, url, token, id);
+  for (const terminal of [tui, other]) await terminal.ask("initialize", { clientInfo: { name: "codex-tui" } });
+  const threadId = (await tui.ask("thread/resume", { threadId: "any" })).result.thread.id;
+  assert.equal((await other.ask("thread/resume", { threadId })).result.thread.id, threadId);
+  const start = (clientUserMessageId, text) => tui.ask("turn/start", { threadId, clientUserMessageId, input: [{ type: "text", text }] });
+  const turnId = (await start("first", "busy item")).result.turn.id;
+  await until(() => tui.got.some((m) => m.method === "item/started" && m.params.item.type === "commandExecution"), "command running", 60_000);
+  assert.deepEqual((await tui.ask("turn/interrupt", { threadId, turnId })).result, {});
+  await until(() => completed(tui) && completed(other), "both terminals hear the stop", 60_000);
+  const before = [tui.got.length, other.got.length];
+  assert.ok((await start("second", "after the stop")).result.turn.id);
+  await until(() => completed(tui) === 2 && completed(other) === 2, "both terminals hear the reply", 60_000);
+  for (const [i, terminal] of [tui, other].entries()) {
+    const messages = terminal.got.slice(before[i]).filter((m) => m.method === "warning" || m.params?.item?.type === "userMessage");
+    assert.deepEqual(messages.map(({ method, params }) => [method, params.item?.clientId, params.item?.content[0].text]), [
+      ["item/started", "second", "after the stop"], ["item/completed", "second", "after the stop"],
+    ]);
+    await terminal.close();
+  }
+});
+
 // A message Codex would not take into its turn (the stand-in refuses every steer) waits for that turn's end: an Esc then
 // stops the turn, not the message.
 test("a message steered into a turn and not read yet when an attached TUI's Esc comes is the run's next turn, once, and the run never ends", { timeout: 240_000 }, async (t) => {
@@ -1871,11 +1912,22 @@ async function pausedAfterEsc(t, server, extra, agentId, before) {
   const { id, tui } = await opened(t, server, extra, agentId);
   const turnId = (await tui.ask("turn/start", { threadId: "any", clientUserMessageId: "tui-1", input: [{ type: "text", text: "idle" }] })).result.turn.id;
   await until(() => server.gw.seen.length >= 1, "the turn's model request", 60_000);
-  await before?.(tui);
+  await before?.(tui, id);
   await tui.ask("turn/interrupt", { threadId: "any", turnId });
   await pausedSoon(server, id);
   return id;
 }
+
+// AGENTRUN_RUN_GOES_ON: a turn its person's Esc ended is theirs to go on with.
+test("a codex run the server keeps going, paused after an Esc: no reader is asked, no wake is set, and the server's that stood is gone", { timeout: 300_000 }, async (t) => {
+  goingOn(t);
+  const server = await codexServe(t, {}, { attachIdleMs: IDLE });
+  assert.equal((await server.api("POST", "/agents", agent("goer", { harness: "codex", tools: ["wake"] }))).status, 201);
+  let standing;
+  const id = await pausedAfterEsc(t, server, {}, "goer", async (_, run) => { standing = await wakesStanding(server, "goer", run); });
+  await standing.gone();
+  assert.equal(server.gw.seen.length, 1, "nothing was asked of a model after it");
+});
 
 /** Until the claim that woke `id` (after `epoch`) is over, the run paused again, and nothing has woken it since: a turn
  *  sent twice goes out on a later claim. */

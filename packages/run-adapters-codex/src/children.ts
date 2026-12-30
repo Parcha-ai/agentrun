@@ -12,13 +12,14 @@ import type { GateAnswer, GateCall, OwnCalls } from '@parcha/agentrun-kernel';
 import type { RpcNotification } from './app-server.js';
 import { untilLogged } from './barrier.js';
 import { CallLine } from './call-line.js';
-import { codeMode, type CodeModeDeps, endedTurnSince } from './code-mode.js';
+import { codeMode, type CodeModeDeps, endedTurnSince, NESTED_STREAM } from './code-mode.js';
 import { CUT_CALL_TEXT, repairOutput } from './harness.js';
+import type { CutSpan } from '@parcha/agentrun-kernel';
 import type { Drive } from '@parcha/agentrun-kernel/kernel';
 import type { DriveContext, HostTool } from './host/kernel.js';
-import { type ExtrasBridge, type MachineTail, Mutex, NativeJournal, recoveryNote, type ResultBudget, resumeUnstartedCalls, type SessionMachine, stoppedCalls, toolBridges } from './host/process.js';
+import { type ExtrasBridge, type MachineTail, Mutex, NativeJournal, recoveryNote, type ResultBudget, resumeUnstartedCalls, type SessionMachine, stoppedCalls, toolBridges, toolKey } from './host/process.js';
 import { callIdOf, endsTurn, isRolloutPath, isSessionMeta, parseLine, rolloutPathIn, rolloutStream, rolloutText, summarizeRollout, THREAD_STREAM, type ThreadRecord } from './rollout.js';
-import { NESTED_CALL } from './scripts.js';
+import { completedNested, NESTED_CALL, type NestedTie, parkedKey } from './scripts.js';
 import { danglingCalls, itemLine, lostTokenCount, nextRolloutOrdinal, settleCall } from './transcript.js';
 
 /** The stream naming each sub-agent's thread: a `ChildRecord`, the last one of a thread wins. */
@@ -64,6 +65,7 @@ export interface ChildrenDeps {
   tools: HostTool[];
   gate?: (call: GateCall) => Promise<GateAnswer>;
   budget?: ResultBudget;
+  crosses?: CutSpan;
   /** The CODEX_HOMEs a rollout's path may be under. */
   homes(): readonly string[];
   rpc: CodeModeDeps['rpc'];
@@ -108,7 +110,7 @@ function messageIn(raw: string): { from: string; to: string; at: string } | unde
 }
 
 /** The last turn a rollout holds: its id, and how it ended, if it did. */
-function lastTurn(lines: readonly string[], not?: ReadonlySet<string>): { id: string; ended?: 'completed' | 'aborted'; at: string } | undefined {
+function lastTurn(lines: readonly string[], not?: ReadonlySet<string>): { id: string; start: number; ended?: 'completed' | 'aborted'; at: string } | undefined {
   for (let i = lines.length - 1, ended: 'completed' | 'aborted' | undefined, at = ''; i >= 0; i--) {
     const line = parseLine(lines[i]!);
     if (line?.type !== 'event_msg') continue;
@@ -118,7 +120,7 @@ function lastTurn(lines: readonly string[], not?: ReadonlySet<string>): { id: st
       at = line.timestamp ?? '';
     } else if (type === 'task_started') {
       const id = String(line.payload?.turn_id ?? i);
-      return not?.has(id) ? undefined : { id, ...(ended ? { ended } : {}), at };
+      return not?.has(id) ? undefined : { id, start: i, ...(ended ? { ended } : {}), at };
     }
   }
   return undefined;
@@ -286,6 +288,7 @@ export class Children {
         return answer === 'allow' && this.cut(turn) ? { deny: CUT_CALL_TEXT } : answer;
       } } : {}),
       ...(deps.budget ? { budget: deps.budget } : {}),
+      ...(deps.crosses ? { crosses: deps.crosses } : {}),
       outsideTurn: (callId) => NESTED_CALL.test(callId),
     }).fan;
     const logged = new Set(lines.flatMap((line) => callIdOf(line) ?? []));
@@ -339,11 +342,7 @@ export class Children {
   async restore(root: string, settle: boolean, parentLines: readonly string[]): Promise<boolean> {
     const { ctx, journal } = this.deps;
     this.root = root;
-    const records = new Map(journal.records<ChildRecord>(CHILD_STREAM).filter((r) => r.data.root === root).map((r) => [r.data.threadId, r.data] as const));
-    for (const record of records.values()) {
-      const lines = (await journal.read<string>(rolloutStream(record.threadId))).map((r) => r.data);
-      // One whose first line never reached the log did nothing the log holds: Codex has no thread to go on with.
-      if (!isSessionMeta(lines[0]) || !isRolloutPath(record.path, record.threadId)) continue;
+    for await (const { record, lines } of childLogs(journal, root)) {
       const child = this.make(record, lines);
       this.known.set(record.threadId, child);
       this.all.set(record.threadId, Promise.resolve(child));
@@ -628,9 +627,105 @@ export class Children {
     }
   }
 
+  notice(): ChildNotice {
+    return new ChildNotice(this.deps, this.root, this.known, { cutOff: (id) => this.sayState(id, 'unknown') });
+  }
+
+  /** The session's turn is over: no script's row waits for its thread's words any longer. */
+  wordsOver(): void {
+    for (const child of this.known.values()) child.code.wordsOver();
+  }
+
+  async waitForEnds(): Promise<void> {
+    await Promise.all([...this.known.values()].map((child) => child.code.waitForEnds()));
+  }
+
+  /** The session's turn ended: what a restart armed was for it alone. */
+  turnEnded(): void {
+    for (const child of this.known.values()) child.code.turnEnded();
+  }
+
+  close(): void {
+    for (const child of this.known.values()) child.tail?.close();
+  }
+}
+
+type ChildLog = Pick<Child, 'record' | 'lines'>;
+
+async function* childLogs(journal: NativeJournal, root: string): AsyncGenerator<ChildLog> {
+  const records = new Map(journal.records<ChildRecord>(CHILD_STREAM).filter((r) => r.data.root === root).map((r) => [r.data.threadId, r.data] as const));
+  for (const record of records.values()) {
+    const lines = (await journal.read<string>(rolloutStream(record.threadId))).map((r) => r.data);
+    // One whose first line never reached the log did nothing the log holds: Codex has no thread to go on with.
+    if (!isSessionMeta(lines[0]) || !isRolloutPath(record.path, record.threadId)) continue;
+    yield { record, lines };
+  }
+}
+
+type NoticeDeps = Pick<ChildrenDeps, 'ctx' | 'journal' | 'guard' | 'rpc'>;
+
+const CUT_OUTCOME = 'interrupted and may have taken effect';
+/** A tool's name comes from the log, where a model may have written any text as one: only a plain name goes into the note. */
+const PLAIN_NAME = /^[A-Za-z0-9.:_-]{1,64}$/;
+
+/** The same accounting with or without live children. Only a live session can offer to continue their work. */
+export class ChildNotice {
+  constructor(
+    private readonly deps: NoticeDeps,
+    private readonly root: string,
+    private readonly known: ReadonlyMap<string, ChildLog>,
+    private readonly live?: { cutOff(id: string): void },
+  ) {}
+
+  /** With sub-agents off, read only the log. No child files, tool bridges or call recovery. */
+  static async fromLog(deps: NoticeDeps, root: string): Promise<ChildNotice | undefined> {
+    if (!deps.journal.length(CHILD_STREAM) && !deps.journal.length(TURN_STREAM)) return undefined;
+    const known = new Map<string, ChildLog>();
+    for await (const child of childLogs(deps.journal, root)) known.set(child.record.threadId, child);
+    return new ChildNotice(deps, root, known);
+  }
+
+  /** Only names and outcomes belong in a developer message. A script's host calls are tied to its exec in the child's journal. */
+  private async outcomes(children: ChildLog[]): Promise<string[]> {
+    const { ctx, journal } = this.deps;
+    const effects = ctx.state().effects;
+    const out = new Map<string, number>();
+    for (const { record, lines } of children) {
+      const turn = lastTurn(lines)!;
+      const own = lines.slice(turn.start);
+      const { calls } = summarizeRollout(own);
+      const finished = completedNested(own);
+      const report = (id: string, name: string, answered = false) => {
+        const effect = effects.get(toolKey(id));
+        const outcome = effects.has(parkedKey(id)) ? CUT_OUTCOME
+          : effect?.status === 'completed' ? 'completed'
+          : effect?.status === 'failed' && !effect.error?.interrupted ? 'failed'
+          // A refused call leaves no effect, only its answer.
+          : !effect && answered ? 'answered, but it may have been refused or have failed; its result is not here'
+          : CUT_OUTCOME;
+        const line = `${record.agentPath} — ${PLAIN_NAME.test(name) ? name : 'a tool'}: ${outcome}`;
+        out.set(line, (out.get(line) ?? 0) + 1);
+      };
+      const scripts = new Set(calls.filter((c) => c.name === 'exec' && c.type === 'custom_tool_call').map((c) => c.callId));
+      const nested = await journal.read<NestedTie & { turn?: string; tool?: string }>(`${NESTED_STREAM}:${record.threadId}`);
+      const covered = new Set<string>();
+      for (const { data } of nested) {
+        if (data.exec === null ? data.turn !== turn.id : !scripts.has(data.exec)) continue;
+        const name = data.tool ?? effects.get(toolKey(data.callId))?.name.replace(/^tool\./, '');
+        if (!name) continue;
+        report(data.callId, name, finished.has(data.callId));
+        if (data.exec) covered.add(data.exec);
+      }
+      // For a script with host calls, report those calls instead of the wrapper's output (which may only be a yield).
+      for (const call of calls) if (!covered.has(call.callId)) report(call.callId, call.name, call.answered);
+    }
+    // Equal ones share a line, so a long turn makes no long note.
+    return [...out].map(([line, n]) => (n === 1 ? `${line}.` : `${line} (${n} calls).`));
+  }
+
   /** The sub-agents' last turns that ended with the session and not by themselves, those interrupted with nothing of that in
    *  the log of the thread that gave them work, and those whose answer the main thread has not read: what it is told once. */
-  private async owed(rootLines: readonly string[]): Promise<{ cut: Child[]; unread: Child[]; idle: string[]; lost: string[]; turns: Map<string, string> }> {
+  private async owed(rootLines: readonly string[]): Promise<{ cut: ChildLog[]; unread: ChildLog[]; idle: string[]; lost: string[]; turns: Map<string, string> }> {
     const marks = (await this.deps.journal.read<TurnMark>(TURN_STREAM)).map((r) => r.data);
     const marked = (kind: 'stopped' | 'told', threadId: string, turn: string) => marks.some((m) => m[kind] && m.threadId === threadId && m.turn === turn);
     // When the main thread last read a message of each.
@@ -639,9 +734,9 @@ export class Children {
       const message = messageIn(raw);
       if (message) heard.set(message.from, message.at);
     }
-    const out = { cut: [] as Child[], unread: [] as Child[], idle: [] as string[], lost: [] as string[], turns: new Map<string, string>() };
+    const out = { cut: [] as ChildLog[], unread: [] as ChildLog[], idle: [] as string[], lost: [] as string[], turns: new Map<string, string>() };
     const ofRoot = turnsIn(rootLines);
-    const inherited = (child: Child) => {
+    const inherited = (child: ChildLog) => {
       const parent = child.record.parent === undefined ? undefined : this.known.get(child.record.parent);
       return parent ? turnsIn(parent.lines) : ofRoot;
     };
@@ -660,7 +755,7 @@ export class Children {
     }
     const interrupted = interruptions([rootLines, ...[...this.known.values()].map((child) => child.lines)]);
     // Codex's word of the interrupt, or the call for it (a restart answers that one itself), tells the thread that gave the work.
-    const unheard = ({ record, lines }: Child) => {
+    const unheard = ({ record, lines }: ChildLog) => {
       const began = lastBegan(lines);
       return (interrupted.get(record.threadId) ?? '') < began && !interruptCalled(record.parent === undefined ? rootLines : (this.known.get(record.parent)?.lines ?? []), record, began);
     };
@@ -681,44 +776,32 @@ export class Children {
     return noticeUnread(rootLines) || (await this.owed(rootLines)).turns.size > 0;
   }
 
-  /** Tell the main thread, once, which sub-agents were cut off and which finished unread. Codex starts none of them again
-   *  by itself; the main thread goes on with one as it would with any that rests. */
+  /** Tell the main thread, once, which sub-agents were cut off and which finished unread. */
   async tell(rootLines: readonly string[], synced: () => Promise<void>): Promise<void> {
     const { deps } = this;
     const { cut, unread, idle, lost, turns } = await this.owed(rootLines);
-    for (const child of cut) this.sayState(child.record.threadId, 'unknown');
+    for (const child of cut) this.live?.cutOff(child.record.threadId);
     if (turns.size === 0) return;
-    const names = (children: Child[]) => children.map((child) => child.record.agentPath).join(', ');
-    const text = [
+    const names = (children: ChildLog[]) => children.map((child) => child.record.agentPath).join(', ');
+    const text = this.live ? [
       ...(cut.length ? [`${NOTICE}were interrupted before they finished, and are not running now: ${names(cut)}. Each keeps its conversation, with the outcome of every call it had made.`] : []),
       ...(unread.length ? [`${NOTICE}finished, and their last answer did not reach you: ${names(unread)}.`] : []),
       ...(idle.length ? [`${NOTICE}are not running now, and nothing is kept of the work you last gave them: ${idle.join(', ')}. It may have run in part.`] : []),
       ...(cut.length + unread.length + idle.length ? ['To go on with one, or to ask for its answer, send it a followup_task by that name; do not spawn it again.'] : []),
       ...(lost.length ? [`${NOTICE}are not running now, and there is nothing of them to go on with: ${lost.join(', ')}. Their work may have run in part. Spawn one again if it is still needed.`] : []),
+    ].join('\n') : [
+      ...(cut.length ? [`${NOTICE}were interrupted before they finished: ${names(cut)}.`] : []),
+      ...(unread.length ? [`${NOTICE}finished, and their last answer did not reach you: ${names(unread)}.`] : []),
+      ...(idle.length + lost.length ? [`${NOTICE}did not report back: ${[...idle, ...lost].join(', ')}. Their work may have run in part.`] : []),
+      'Sub-agents cannot be continued here.',
+      ...await this.outcomes([...cut, ...unread]),
+      'Check the actual state before repeating anything.',
     ].join('\n');
     await deps.guard(deps.rpc().request('thread/inject_items', { threadId: this.root, items: [{ type: 'message', role: 'developer', content: [{ type: 'input_text', text }] }] }));
     // In the log before it is recorded as told, so a crash between the two tells it again and never leaves it out.
     await deps.guard(synced());
     for (const [threadId, turn] of turns) deps.journal.append(TURN_STREAM, { threadId, turn, told: true });
     await deps.guard(deps.journal.flush());
-  }
-
-  /** The session's turn is over: no script's row waits for its thread's words any longer. */
-  wordsOver(): void {
-    for (const child of this.known.values()) child.code.wordsOver();
-  }
-
-  async waitForEnds(): Promise<void> {
-    await Promise.all([...this.known.values()].map((child) => child.code.waitForEnds()));
-  }
-
-  /** The session's turn ended: what a restart armed was for it alone. */
-  turnEnded(): void {
-    for (const child of this.known.values()) child.code.turnEnded();
-  }
-
-  close(): void {
-    for (const child of this.known.values()) child.tail?.close();
   }
 }
 

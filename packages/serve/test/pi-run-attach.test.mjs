@@ -18,6 +18,7 @@ import { MODEL, scriptedOrigin } from "./conformance-pi-adapter.mjs";
 import { queue, STEADY_LEASE, stores } from "./runner-support.mjs";
 import { streamingSandbox } from "./fixtures/streaming-sandbox.mjs";
 import { raw } from "./store-target.mjs";
+import { goingOn, wakesStanding } from "./goes-on-support.mjs";
 import { agent, follow, serve, withEnv } from "./support.mjs";
 import { RUN_ATTACH_CLIS, runAttachCliOf, runAttachHarnessOf } from "../dist/attach-clis.js";
 import { putAgentAttach, readAgentAttach } from "../dist/agent-attach.js";
@@ -181,16 +182,18 @@ async function piFront(t, { script = [{ say: "the key is hold-me" }], submit = a
   const runner = startRunner({ store, createLoop, name: "runner-a", ...TIMING });
   t.after(async () => ((holding = false), await runner.close()));
   const turns = [];
+  const order = [];
   let stops = 0;
   const front = await startRunFront({
     session: await session,
-    door: { submit: async (text, id, caller) => (turns.push({ text, id, caller }), submit(text, id, caller)), interrupt: async () => (stops += 1, await interrupt()) },
+    door: { submit: async (text, id, caller) => (turns.push({ text, id, caller }), submit(text, id, caller)), interrupt: async () => (stops += 1, order.push("stopped"), await interrupt()) },
+    pressed: async () => void order.push("pressed"),
     listen: { bind: "127.0.0.1" },
     redact: redactor,
     screen: "pi",
   });
   t.after(() => front.close());
-  return { front, turns, stops: () => stops, go };
+  return { front, turns, order, stops: () => stops, go };
 }
 
 async function dialPi(t, front, headers = {}) {
@@ -205,7 +208,7 @@ async function dialPi(t, front, headers = {}) {
 const events = (client, type) => client.got.filter((f) => f.message?.type === type).map((f) => f.message);
 
 test("a pi client's turn goes through the run's door as the person its attach named, answered under its ack; the run's events reach it redacted; Esc is the run's stop; every other command is refused in words", async (t) => {
-  const { front, turns, stops, go } = await piFront(t);
+  const { front, turns, order, stops, go } = await piFront(t);
   const caller = "token:t1/user:alice";
   const proof = callerProof(Buffer.alloc(32, 9), "run-1", caller);
   const client = await dialPi(t, front, { "agentrun-caller": caller, "agentrun-caller-proof": proof });
@@ -221,9 +224,12 @@ test("a pi client's turn goes through the run's door as the person its attach na
   assert.equal(turns[0].text, "from the tui");
   assert.deepEqual(turns[0].caller, { caller, proof }, "as the person it named, with the proof the runner checks");
   assert.equal(front.held(), true);
+  // Its turn runs: an Esc before that is the message's own (stop-right-after-a-message.test.mjs).
+  front.begun(turns[0].id);
   client.send({ event: { type: "abort" }, ack: "a2" });
   await until(() => client.answer("a2"), "the stop answered");
   assert.equal(stops(), 1);
+  assert.deepEqual(order, ["pressed", "stopped"], "the run's record hears of the Esc first");
   const refused = { a3: { type: "set_model", provider: "x", modelId: "y" }, a4: { type: "new_session" }, a5: { type: "bash", command: "ls" }, a6: { type: "prompt", message: "look", images: [] }, a7: { type: "prompt", message: "x".repeat(PI_TURN_MAX + 1) }, a8: { type: "Not-A-Command" } };
   for (const [ack, event] of Object.entries(refused)) client.send({ event, ack });
   await until(() => Object.keys(refused).every((ack) => client.answer(ack)), "each answered");
@@ -352,7 +358,7 @@ async function sandboxServe(t, more = {}) {
   // The hold for clients past the last one's leave, shortened as the CLI spec's tests shorten it (adapters.ts codexStandIn).
   const server = await serve(t, { fauxDocker: true, computerForClaim: async (launch) => streamingSandbox(runFolder(data, launch.agentId, launch.runId)), envWith: { AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify({ attachGraceMs: 1_500 }) }, ...more });
   data = server.data;
-  for (const [id, extra] of [["box", { computer: { kind: "sandbox", provider: "docker" } }], ["plain", { computer: { kind: "none" } }]]) {
+  for (const [id, extra] of [["box", { computer: { kind: "sandbox", provider: "docker" } }], ["plain", { computer: { kind: "none" } }], ["goer", { computer: { kind: "sandbox", provider: "docker" }, tools: ["wake"] }]]) {
     const made = await server.api("POST", "/agents", agent(id, extra));
     assert.equal(made.status, 201, JSON.stringify(made.body));
   }
@@ -386,8 +392,8 @@ const transcript = (client) => client.got.flatMap((f) => (f.history ?? (f.messag
 const answered = (client, words) => transcript(client).includes(`assistant: ${words}`);
 
 /** A sandbox pi run started blank, once its front is handed over: its id. */
-async function blankRun(api, store) {
-  const run = await api("POST", "/agents/box/runs", { input: { content: "" } });
+async function blankRun(api, store, agentId = "box") {
+  const run = await api("POST", `/agents/${agentId}/runs`, { input: { content: "" } });
   assert.equal(run.status, 202, JSON.stringify(run.body));
   await until(async () => (await store.agentAttaches.of(run.body.run_id)).some((row) => row.cli === "pi"), "the session's front handed over", 120_000);
   return run.body.run_id;
@@ -877,4 +883,19 @@ test("a pi client's turn reaches the door under an id the hub makes, never one t
   assert.deepEqual(turns.map((turn) => turn.text), ["same words", "same words", "same words", "same words"]);
   assert.ok(turns.every((turn) => /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(turn.id)), `each id the hub's own: ${JSON.stringify(turns.map((turn) => turn.id))}`);
   assert.equal(new Set(turns.map((turn) => turn.id)).size, turns.length, "each turn under an id of its own");
+});
+
+// AGENTRUN_RUN_GOES_ON: a turn its person's Esc ended is theirs to go on with.
+test("a pi run the server keeps going, paused after an Esc: no reader is asked, no wake is set, and the server's that stood is gone", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+  goingOn(t);
+  const served = await sandboxServe(t, { envWith: { AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify(PAUSE_BOUNDS) } });
+  const { api, url, token, store } = served;
+  const id = await blankRun(api, store, "goer");
+  const tui = await attachPi(t, url, token, id);
+  tui.send({ event: { type: "prompt", message: "Take your time" }, ack: "a1" });
+  await until(() => transcript(tui).includes("user: Take your time"), "the turn going", 60_000);
+  const standing = await wakesStanding(served, "goer", id);
+  tui.send({ event: { type: "abort" }, ack: "a2" });
+  await paused(api, id);
+  await standing.gone();
 });

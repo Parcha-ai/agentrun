@@ -18,6 +18,8 @@
 import { createHash } from "node:crypto";
 import { packageSha256 } from "./agent-package.js";
 import { ApiError } from "./errors.js";
+import { GOAL_OPEN, GOAL_WAITS } from "./going-on.js";
+import { GOAL_OPENS } from "./run-wakes.js";
 import { type Cut, type ScrubCount, SCRUB_BUDGET_MS, SCRUB_RULES, scrubFailure, ScrubOverBudget, scrubWith, type ScrubLimits, type ScrubOptions, type ScrubResult } from "./secret-cut.js";
 import { type CommandFacts, commandFacts, isPlaceholder } from "./secret-rules.js";
 import { type CallContext, callContexts, effectContext, rowOutput } from "./share-context.js";
@@ -138,6 +140,9 @@ type CutContext = CallContext & { readonly flattened?: true };
 function runOf(view: Readonly<Record<string, unknown>>): Record<string, unknown> {
   const run: Record<string, unknown> = {};
   for (const field of SHARE_RUN_FIELDS) if (Object.hasOwn(view, field)) run[field] = view[field];
+  // A run that waits for its person says so; what the server's reader made of its goal is no part of a share.
+  const review = view.review as { kind?: unknown } | null | undefined;
+  if (review?.kind === GOAL_OPEN) run.review = { ...review, reason: GOAL_WAITS };
   const imported = view.imported_from as { source?: unknown } | null | undefined;
   run.imported_from = imported && typeof imported.source === "string" ? { source: imported.source } : null;
   return run;
@@ -237,11 +242,15 @@ const RUNNER_NAMED: readonly (readonly [RegExp, string])[] = [
   [/^Resumed after its runner \([^]*\) was lost$/, "Resumed after its runner was lost"],
 ];
 
+const GOES_ON = "The run goes on.";
+
 function rowsShared(rows: readonly unknown[]): unknown[] {
   return rows.flatMap((row) => {
     if (row === null || typeof row !== "object" || Array.isArray(row)) return [row];
-    const { kind, summary } = row as Record<string, unknown>;
+    const { kind, summary, origin, text } = row as Record<string, unknown>;
     if (kind !== "phase" || typeof summary !== "string") return [row];
+    // The server's own wake: a share says that the run goes on, not why, which is the owner's alone.
+    if (origin === "trigger" && typeof text === "string" && text.startsWith(GOAL_OPENS)) return [{ ...row, summary: `${summary.split(": ", 1)[0]}: ${GOES_ON}`, text: GOES_ON }];
     const named = RUNNER_NAMED.find(([pattern]) => pattern.test(summary));
     // Sandbox policy is for the owner. Keep the anonymized claim row and omit standalone
     // policy phases, whose summaries also describe the runner's settings.
@@ -548,6 +557,8 @@ export interface ExportReads {
   files(): Promise<{ files: readonly ExportFile[]; truncated: boolean }>;
   /** Agent `agentId`'s name. */
   agentName(agentId: string): Promise<string | undefined>;
+  /** Whether a person gave the run what stays with it (device-kinds): where they are. */
+  stays(): Promise<boolean>;
   /** The run's cut set (run-cut.ts runCutValues). */
   cut(): Promise<{ values: string[]; censusDigest?: string } | "unreadable">;
 }
@@ -561,11 +572,18 @@ export async function runExport(runId: string, reads: ExportReads, options: Pick
   // Settled: terminal, its end in the store, and nothing more of it in flight (its view's poll_after_ms is 0).
   if (view.poll_after_ms !== 0) throw new ApiError("run_not_final", `The run ${runId} has not ended: a run exports once it has.`);
   if (await reads.withheld()) throw new ApiError("forbidden", WITHHELD_SIGN_IN);
+  // The agent says a place again in its searches and its answer, so no part of such a run is one to share.
+  // Asked again at the end: one given while the rest was read may be in it.
+  const kept = async () => {
+    if (await reads.stays()) throw new ApiError("not_exportable", `The run ${runId}, or a run of its team, was given where a person is: it can't be exported or shared.`, { details: { reason: "location" } });
+  };
+  await kept();
   const rows = await reads.rows();
   const contexts = callContexts(await reads.calls());
   const graph = view.kind === "workflow" ? await reads.graph() : null;
   const { files, truncated } = await reads.files();
   const name = (typeof view.agent_id === "string" ? await reads.agentName(view.agent_id) : undefined) ?? "";
+  await kept();
   const cut = await reads.cut();
   if (cut === "unreadable") throw new ApiError("forbidden", WITHHELD_SIGN_IN);
   // `make`: the server's export worker (export-pool.ts exportOffLoop); exportBundle on this thread where none is given.

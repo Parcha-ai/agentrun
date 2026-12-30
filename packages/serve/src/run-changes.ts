@@ -11,6 +11,7 @@ import { type ServedTimelineDeps, servedTimelineRows } from "./run-timeline-serv
 import { WITHHELD_SIGN_IN } from "./run-view.js";
 import { FINAL_STATES, type Store } from "./store/index.js";
 import type { TimelineEvent } from "./timeline/index.js";
+import { editArguments } from "./workspace/edit-arguments.js";
 
 /** One step's change of one file. `whole`: the file was written whole, or its texts are not there to compare. */
 export interface StepChange { tool_use_id: string; added: number | null; removed: number | null; whole: boolean; patch?: string }
@@ -32,10 +33,6 @@ const EDITS: ReadonlySet<string> = new Set(["edit", "multiedit"]);
  *  server's `edit` is not one of a file here and keeps its whole name. */
 const toolOf = (name: string | null): string => (name ?? "").replace(/^(mcp__hands__|hands_)/, "").toLowerCase();
 
-const listOf = (value: unknown): unknown[] => {
-  if (typeof value === "string") try { value = JSON.parse(value); } catch { return []; }
-  return Array.isArray(value) ? value : [];
-};
 /** A text as the row has all of it. A cut one ends in "..." (timeline/util.ts cut, key-refusal.ts redactedCall), and so may
  *  a whole one: that one is not compared either, since half a change must not look like all of it. */
 const known = (value: unknown): value is string => typeof value === "string" && !value.endsWith("...") && value !== "[redacted]";
@@ -62,6 +59,15 @@ function hunkOf(before: string, after: string, ms: number): { added: number; rem
   return { added, removed, patch: `@@ -${span(same + removed)} +${span(same + added)} @@\n${lines.join("")}` };
 }
 
+/** The replacements an edit call makes, in the tool's order: its `edits`, then a lone pair beside them. None when `edits`
+ *  is there and can't be read, since the pair alone would be half the change. */
+function replacementsOf(input: Record<string, unknown>): unknown[] {
+  const { edits = [], oldText, newText } = editArguments(input) as Record<string, unknown>;
+  const list = Array.isArray(edits) ? edits : typeof edits === "object" && edits ? [edits] : undefined;
+  if (!list) return [];
+  return typeof oldText === "string" && typeof newText === "string" ? [...list, { oldText, newText }] : list;
+}
+
 /** What a call changed, by its arguments as served: undefined for one whose file is not told. `left`: ms to compare. */
 function changeOf(tool: string, input: Record<string, unknown>, left: number): ({ path: string } & Omit<StepChange, "tool_use_id">) | undefined {
   const path = input.file_path ?? input.path;
@@ -69,11 +75,11 @@ function changeOf(tool: string, input: Record<string, unknown>, left: number): (
   const unknown = { path, added: null, removed: null, whole: true };
   if (tool === "write") return known(input.content) ? { ...unknown, added: linesIn(plain(input.content)).length } : unknown;
   const until = performance.now() + Math.min(left, COMPARE_MS.step);
-  const parts = input.edits === undefined ? [input] : listOf(input.edits);
+  const parts = replacementsOf(input);
   let [added, removed, patch] = [0, 0, ""];
   for (const part of parts) {
-    const { oldText, newText, old_string: before = oldText, new_string: after = newText } = (part ?? {}) as Record<string, unknown>;
-    const hunk = known(before) && known(after) ? hunkOf(before, after, until - performance.now()) : undefined;
+    const { oldText, newText } = (part ?? {}) as Record<string, unknown>;
+    const hunk = known(oldText) && known(newText) ? hunkOf(oldText, newText, until - performance.now()) : undefined;
     if (!hunk) return unknown;
     added += hunk.added;
     removed += hunk.removed;

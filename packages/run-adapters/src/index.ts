@@ -1,5 +1,5 @@
-export { evidenceOf, limitsOf, reportedTurns, type AwaitingCharge, type AmendCharge, type ChargeEvidence, type ReceiptLimits } from "./reported-charge.js";
-export { answeredUnpriced, billedToPlan, bookPendingReceipts, chargersOf, costOfParts, countsAtMost, createHarnessRunner, CUT_AT_HOLD, modelPortFor, PENDING_AT_HOLD, rebooked, sessionSpendOf, STOPPED_RULE, stoppedCachedOf, SUBMIT_TOOL, RUNNER_RECORDS, turnCostOf } from "./runner.js";
+export { evidenceOf, limitsOf, reportedTurns, type AwaitingCharge, countedReport, priceParts, type AmendCharge, type ChargeEvidence, type ReceiptLimits, type ReportedPrice } from "./reported-charge.js";
+export { answeredUnpriced, billedToPlan, bookPendingReceipts, chargersOf, costOfParts, countsAtMost, createHarnessRunner, CUT_AT_HOLD, modelPortFor, PENDING_AT_HOLD, rebooked, sessionSpendOf, STOPPED_RULE, stoppedCachedOf, SUBMIT_TOOL, RUNNER_RECORDS, turnCostOf, UNSTATED_RULE } from "./runner.js";
 export { bookingNumbersValid, ratedRecords, ratedSessions, type RateOf, RECORD_WAIT_MS, runBooking, type RunBookingOptions, type RunSessions, WAIT_POLL_FIRST_MS, WAIT_POLL_MOST_MS, WAIT_STALL_MS } from "./run-booking.js";
 export type { Admission, BeforeRequest, Refusal, HarnessRunner, HarnessRunnerOptions, HoldShort, InFlight, ModelBooking, ModelPortEvent, NoUsage, ModelPortOptions, CostParts, SessionCost } from "./runner.js";
 export { AdmissionClosed, HarnessRunError, SessionFenced, TurnParked } from "./errors.js";
@@ -14,5 +14,5 @@ export { bookRequest, inputReadOf, isConnectCode, isGatewayTimeout, rejectionCod
 export type { Booked, Ended, InputRead, Priced } from "./booking.js";
 export type {
   AdapterEvent, AdapterSession, AgentAdapter, AdapterFacts, GateAnswer, GateCall, SessionPort, HarnessWire, ProxyWire, Wire, HarnessEvent, InConversation, ChildEvent, ChildState, SubagentFacts, HostTool, McpCallResult, McpTool, NestedCalls, NestedResult, ToolImage, EditHunk, JsonValue, ModelPort, ModelTicket, CapCut, CapCutAgain, ModelRequest, ModelUsage, NoteRequest, OutputShare, PlanLimit, PlanRefusal,
-  NodeRequest, OwnCalls, HostNotes, SessionIO, SessionRecord, SessionSpec, SessionState, SessionStore, SessionWriter, ToolPermission, TurnStatus,
+  NodeRequest, OwnCalls, HostNotes, SessionIO, SessionRecord, SessionSpec, SessionState, SessionStore, SessionWriter, ToolPermission, TurnStatus, CutSpan,
 } from "./types.js";

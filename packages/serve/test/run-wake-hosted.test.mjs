@@ -636,6 +636,61 @@ for (const [what, end] of [
   });
 }
 
+/** The server started again with AGENTRUN_RUN_WAKES on or off. */
+const switched = async (at, on) => {
+  if (on) process.env.AGENTRUN_RUN_WAKES = "1";
+  else delete process.env.AGENTRUN_RUN_WAKES;
+  await at.again();
+};
+test("a wake its host brings while AGENTRUN_RUN_WAKES is off writes nothing and stays as it was; the same firing goes in once the switch is on, once", { timeout: 120_000 }, async (t) => {
+  const at = await hosted(t);
+  await at.wake("w");
+  await at.on(T + MINUTE, 1);
+  await atHost(at);
+  const [hand] = at.hands();
+  await switched(at, false);
+  const was = [await at.fired("w"), (await at.row("w")).disabled];
+  for (let n = 0; n < 2; n++) {
+    const { status, body } = await at.deliver(hand);
+    assert.deepEqual([status, body.error?.code, body.error?.details?.reason], [409, "not_continuable", "wakes_off"], JSON.stringify(body));
+  }
+  assert.deepEqual([await at.fired("w"), (await at.row("w")).disabled], was);
+  assert.equal((await at.messages(1)).length, 1);
+  await switched(at, true);
+  assert.equal((await at.deliver(hand)).status, 202);
+  assert.equal((await at.messages(2)).length, 2);
+  // Taken, its answer lost, and the switch off again: still the answer it had.
+  await switched(at, false);
+  const again = await at.deliver(hand);
+  assert.deepEqual([again.status, again.headers.get("idempotent-replayed")], [202, "true"], JSON.stringify(again.body));
+  assert.equal((await at.messages(2)).length, 2);
+});
+
+test("a wake its person's stop ended is over with AGENTRUN_RUN_WAKES off too", { timeout: 120_000 }, async (t) => {
+  const at = await hosted(t);
+  await at.wake("w");
+  await at.on(T + MINUTE, 1);
+  await atHost(at);
+  assert.ok((await at.api("POST", `/runs/${at.run}/stop`)).status < 300);
+  await switched(at, false);
+  const over = await at.deliver(at.hands()[0]);
+  assert.deepEqual([over.status, refusal(over)], [422, "not_due"], JSON.stringify(over.body));
+});
+
+test("with AGENTRUN_RUN_WAKES off a person's own trigger still reaches a run at work", { timeout: 120_000 }, async (t) => {
+  const at = await hosted(t, { wakes: false, faux: fixture("faux-held-turn.mjs") });
+  const made = await at.api("POST", "/triggers", { name: "later", source: { kind: "schedule", at: iso(T + MINUTE) }, target: { kind: "message_run", run_id: at.run, input: { content: "Look again." } } });
+  assert.equal(made.status, 201, JSON.stringify(made.body));
+  const go = join(await scratch(t), "go");
+  assert.ok((await at.api("POST", `/runs/${at.run}/messages`, { content: `One more thing. Hold until ${go}.` })).status < 300);
+  await until(async () => (await at.api("GET", `/runs/${at.run}`)).body.status === "working", 10_000, "at work");
+  await at.on(T + MINUTE, 1);
+  await atHost(at, made.body.id);
+  assert.equal((await at.deliver(at.hands()[0])).status, 202);
+  await writeFile(go, "");
+  assert.equal((await at.messages(3)).filter((text) => text.includes("Look again.")).length, 1);
+});
+
 test("a run still sleeps for a wake its host took, until the host brings it", { timeout: 120_000 }, async (t) => {
   const at = await hosted(t);
   await at.wake("w");

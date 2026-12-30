@@ -17,6 +17,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { WebSocket, WebSocketServer } from "ws";
 import { ClaudeAttachHub, CLAUDE_ATTACH_NOT_OFFERED } from "@parcha/agentrun-harness-claude";
 import { fakeAnthropic } from "@parcha/agentrun-harness-claude/testing";
+import { goingOn, wakesStanding } from "./goes-on-support.mjs";
 import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
 import { streamingSandbox } from "./fixtures/streaming-sandbox.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
@@ -235,10 +236,12 @@ test("in: a client's {event, ack} alone, its event a turn with an ack or a contr
 async function claudeFront(t, { submit = async () => {}, interrupt = async () => {}, history = [], liveness, graceMs, held } = {}) {
   const hub = new ClaudeAttachHub({ history: async () => ({ lines: history, submissionOf: () => undefined }), open: () => false, used: () => false });
   const turns = [];
+  const order = [];
   let stops = 0;
   const front = await startRunFront({
     session: { attach: (client, door) => hub.join(client, door) },
-    door: { submit: async (text, id, caller) => (turns.push({ text, id, caller }), submit(text, id, caller)), interrupt: async () => (stops += 1, await interrupt()) },
+    door: { submit: async (text, id, caller) => (turns.push({ text, id, caller }), submit(text, id, caller)), interrupt: async () => (stops += 1, order.push("stopped"), await interrupt()) },
+    pressed: async () => void order.push("pressed"),
     listen: { bind: "127.0.0.1" },
     redact,
     ...(held ? { held: () => held } : {}),
@@ -247,7 +250,7 @@ async function claudeFront(t, { submit = async () => {}, interrupt = async () =>
     ...(graceMs !== undefined ? { graceMs } : {}),
   });
   t.after(() => front.close());
-  return { hub, front, turns, stops: () => stops };
+  return { hub, front, turns, order, stops: () => stops };
 }
 
 async function dialClaude(t, front, headers = {}) {
@@ -278,7 +281,7 @@ test("an Esc while the door holds a Claude client's turn goes again once the doo
 });
 
 test("a Claude client's turn goes through the run's door as the person its attach named, answered under its ack; the run's messages reach it redacted; Esc is the run's stop; any other request is refused in words", async (t) => {
-  const { hub, front, turns, stops } = await claudeFront(t);
+  const { hub, front, turns, order, stops } = await claudeFront(t);
   const caller = "token:t1/user:alice";
   const proof = callerProof(Buffer.alloc(32, 9), "run-1", caller);
   const client = await dialClaude(t, front, { "agentrun-caller": caller, "agentrun-caller-proof": proof });
@@ -294,6 +297,7 @@ test("a Claude client's turn goes through the run's door as the person its attac
   client.send({ event: { type: "control_request", request_id: "r2", request: { subtype: "set_model", model: "other" } } });
   await until(() => client.got.filter((f) => f.message?.type === "control_response").length === 2, "both answered");
   assert.equal(stops(), 1);
+  assert.deepEqual(order, ["pressed", "stopped"], "the run's record hears of the Esc first");
   const answers = Object.fromEntries(client.got.filter((f) => f.message?.type === "control_response").map((f) => [f.message.response.request_id, f.message.response]));
   assert.equal(answers.r1.subtype, "success");
   assert.deepEqual([answers.r2.subtype, answers.r2.error], ["error", "agentrun: this run keeps the model it was started with. For another one, start another run"]);
@@ -713,11 +717,15 @@ async function attachClaude(t, url, token, runId, more = {}) {
 const results = (client) => client.got.filter((f) => f.message?.type === "result").length;
 const said = (client, type, words) => client.got.some((f) => f.message?.type === type && JSON.stringify(f.message).includes(words));
 
+// Short enough that rows not checking the 30 s default do not sit on it, long enough for a close and reconnect under load.
+const SHORT_ATTACH_GRACE_MS = 3_000;
+const shortGraceStandIn = JSON.stringify({ command: process.execPath, attachGraceMs: SHORT_ATTACH_GRACE_MS });
+
 for (const [where, more] of [["in the runner", {}], ["in a run's own process", { childRuns: {} }]]) {
   test(`${where}: a message sent as the connection closes is sent once more after it is back`, { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
     const fake = await fakeAnthropic({ reply: () => ({ text: "Claude answered." }) });
     t.after(() => fake.close());
-    withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), ANTHROPIC_API_KEY: KEY, ANTHROPIC_BASE_URL: fake.url, AGENT_MODEL: `anthropic/${MODEL}` }, ["AGENT_MODEL_BASE_URL", "AGENTRUN_EXPERIMENTAL_CODEX_TUI"]);
+    withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), ANTHROPIC_API_KEY: KEY, ANTHROPIC_BASE_URL: fake.url, AGENT_MODEL: `anthropic/${MODEL}`, AGENTRUN_SERVE_CODEX_STANDIN: shortGraceStandIn }, ["AGENT_MODEL_BASE_URL", "AGENTRUN_EXPERIMENTAL_CODEX_TUI"]);
     const { api, url, token, store } = await serve(t, { faux: undefined, ...more });
     assert.equal((await api("POST", "/agents", agent("claude", { harness: "claude-agent", model: `anthropic/${MODEL}` }))).status, 201);
     const run = await api("POST", "/agents/claude/runs", { input: { content: "" } });
@@ -753,7 +761,8 @@ for (const [where, more] of [["in the runner", {}], ["in a run's own process", {
     // Long enough that its redaction, live and in the history, is made in the worker (INLINE_CUT_CHARS).
     const fake = await fakeAnthropic({ reply: () => ({ text: `Claude answered. ${"At length. ".repeat(2_000)}` }) });
     t.after(() => fake.close());
-    withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), ANTHROPIC_API_KEY: KEY, ANTHROPIC_BASE_URL: fake.url, AGENT_MODEL: `anthropic/${MODEL}` }, ["AGENT_MODEL_BASE_URL", "AGENTRUN_EXPERIMENTAL_CODEX_TUI"]);
+    // Keep the real 30 s default grace in the runner; shorten it in a run's own process.
+    withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), ANTHROPIC_API_KEY: KEY, ANTHROPIC_BASE_URL: fake.url, AGENT_MODEL: `anthropic/${MODEL}`, ...(more.childRuns ? { AGENTRUN_SERVE_CODEX_STANDIN: shortGraceStandIn } : {}) }, ["AGENT_MODEL_BASE_URL", "AGENTRUN_EXPERIMENTAL_CODEX_TUI"]);
     const { api, url, token, store } = await serve(t, { faux: undefined, ...more });
     assert.equal((await api("POST", "/agents", agent("claude", { harness: "claude-agent", model: `anthropic/${MODEL}` }))).status, 201);
     const run = await api("POST", "/agents/claude/runs", { input: { content: "" } });
@@ -796,7 +805,7 @@ for (const [where, more] of [["in the runner", {}], ["in a run's own process", {
       reply: (request) => request.text.includes("mid-turn") ? { text: "Claude read the steer." } : Object.keys(request.results).length === 0 ? { hold: held, then: { tool: { name: "no_such_tool", input: {} } } } : { text: "Claude answered." },
     });
     t.after(() => (release(), fake.close()));
-    withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), ANTHROPIC_API_KEY: KEY, ANTHROPIC_BASE_URL: fake.url, AGENT_MODEL: `anthropic/${MODEL}` }, ["AGENT_MODEL_BASE_URL", "AGENTRUN_EXPERIMENTAL_CODEX_TUI"]);
+    withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), ANTHROPIC_API_KEY: KEY, ANTHROPIC_BASE_URL: fake.url, AGENT_MODEL: `anthropic/${MODEL}`, AGENTRUN_SERVE_CODEX_STANDIN: shortGraceStandIn }, ["AGENT_MODEL_BASE_URL", "AGENTRUN_EXPERIMENTAL_CODEX_TUI"]);
     const { api, url, token, store } = await serve(t, { faux: undefined, ...more });
     assert.equal((await api("POST", "/agents", agent("claude", { harness: "claude-agent", model: `anthropic/${MODEL}` }))).status, 201);
     const run = await api("POST", "/agents/claude/runs", { input: { content: "" } });
@@ -977,6 +986,47 @@ test("a claude-agent run with a computer and bash granted gives its clients no !
   assert.deepEqual(rows.filter((row) => row.source === "user_shell"), [], "a person's command on the run's timeline");
 });
 
+for (const [where, more] of [["in the runner", {}], ["in a run's own process", { childRuns: {} }]]) {
+  test(`${where}: a Claude terminal's \`@\` is offered a file the run's tool made, from the run's folder as its tools name it, and starts no computer`, { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+    const fake = await fakeAnthropic({ reply: (request) => (Object.keys(request.results).length ? { text: "Made it." } : { tool: { name: "mcp__hands__bash", input: { command: "mkdir -p src && touch src/alpha.ts" } } }) });
+    t.after(() => fake.close());
+    withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), ANTHROPIC_API_KEY: KEY, ANTHROPIC_BASE_URL: fake.url, AGENT_MODEL: `anthropic/${MODEL}` }, ["AGENT_MODEL_BASE_URL", "AGENTRUN_EXPERIMENTAL_CODEX_TUI"]);
+    const data = join(await scratch(t), "agents");
+    // A sandbox made at the run's first tool call of it, as a runner's claim makes one (LazySandbox).
+    let made = false;
+    let makes = 0;
+    const computerForClaim = async (launch) => {
+      const claimed = streamingSandbox(runFolder(data, launch.agentId, launch.runId));
+      let setUp;
+      const lazy = { made: () => made, make: async () => ((makes += 1), made || (await setUp(claimed.computer.computer), (made = true)), claimed.computer.computer.id), starting: async () => {}, setUp: (step) => void (setUp = step) };
+      return { ...claimed, computer: { ...claimed.computer, lazy } };
+    };
+    const { api, url, token, store } = await serve(t, { faux: undefined, data, computerForClaim, ...more });
+    await store.agents.create({ id: "claude", name: "claude" }, { id: "rev-files", kind: "agentic", body: { instructions: "Answer.", harness: "claude-agent", model: `anthropic/${MODEL}`, tools: ["bash"] } });
+    const id = `run-files-${randomBytes(4).toString("hex")}`;
+    await store.runs.create({ id, agentId: "claude", revisionId: "rev-files" }, { body: launchBody({ input: { content: "" }, title: "t", place: { mode: "runner" }, harness: "claude-agent", model: { provider: "anthropic", modelId: MODEL }, caller: "token:default" }) });
+    await until(async () => (await store.agentAttaches.of(id)).some((row) => row.cli === "claude"), "the session's front handed over", 120_000).catch(async (error) => assert.fail(`${error.message}: ${JSON.stringify((await api("GET", `/runs/${id}`)).body).slice(0, 1500)}`));
+    const tui = await attachClaude(t, url, token, id);
+    const ask = async (requestId) => {
+      tui.send({ event: { type: "control_request", request_id: requestId, request: { subtype: "file_suggestions", query: "al" } } });
+      const answer = () => tui.got.find((f) => f.message?.response?.request_id === requestId)?.message.response;
+      await until(answer, "the names");
+      return answer();
+    };
+    assert.deepEqual(await ask("r0"), { subtype: "success", request_id: "r0", response: { suggestions: [], cwd: "/workspace" } }, "no computer yet");
+    assert.equal(makes, 0, "the list made a computer");
+    tui.send({ event: { type: "user", uuid: randomUUID(), message: { role: "user", content: [{ type: "text", text: "make the file" }] } }, ack: "u1" });
+    await until(() => results(tui) >= 1, "the model's turn ends", 120_000);
+    const timeline = async () => (await api("GET", `/runs/${id}/timeline`)).body.rows.map((row) => row.kind);
+    // The turn's last rows land a moment after the client hears its end.
+    await until(async () => { const kinds = await timeline(); return kinds.includes("final_answer") && kinds.includes("usage"); }, "the turn's rows");
+    const rows = await timeline();
+    assert.deepEqual(await ask("r1"), { subtype: "success", request_id: "r1", response: { suggestions: [{ path: "src/alpha.ts" }], cwd: "/workspace" } });
+    assert.deepEqual(await timeline(), rows, "nothing written on the run's timeline");
+    assert.equal(fake.messages().length, 2, "no turn of the model's");
+  });
+}
+
 test("the list of background commands reaches a client rebuilt from its fields, each description redacted; a stop_task request is refused in words", async () => {
   const redact = (text) => text.replaceAll("hunter2", "[redacted]");
   const out = claudeFrameOut({ message: { type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "1", task_type: "x", description: "run --token hunter2", extra: 1 }] } }, redact, "withheld");
@@ -1045,7 +1095,7 @@ async function readPaused({ api, store }, id) {
 
 /** A claude-agent run with bash and background commands, held for a TUI: each of its claims handed a box of its own over
  *  the run's folder. `say` runs a model turn on a message holding the word: a command, else words. */
-async function idleClaude(t, launch = {}, more = {}) {
+async function idleClaude(t, launch = {}, { tools = [], ...more } = {}) {
   const asked = (request) => JSON.stringify(request.messages.findLast((message) => message.role === "user")?.content ?? "");
   const commands = { "write them": ["bash", "echo one > changed.txt && echo two >> changed.txt && echo new > untracked.txt"], "read them": ["bash", "cat changed.txt untracked.txt > read-back.txt"], "start the watcher": ["bash_background", "sleep 15; touch watcher-done"], "start the sleeper": ["bash_background", "exec sleep 600"] };
   let release;
@@ -1074,7 +1124,7 @@ async function idleClaude(t, launch = {}, more = {}) {
     return box;
   } });
   await releasedRunners(server);
-  await server.store.agents.create({ id: "claude", name: "claude" }, { id: "rev-idle", kind: "agentic", body: { instructions: "Answer.", harness: "claude-agent", model: `anthropic/${MODEL}`, tools: ["bash", "bash_background"] } });
+  await server.store.agents.create({ id: "claude", name: "claude" }, { id: "rev-idle", kind: "agentic", body: { instructions: "Answer.", harness: "claude-agent", model: `anthropic/${MODEL}`, tools: ["bash", "bash_background", ...tools] } });
   const id = `run-idle-${randomBytes(4).toString("hex")}`;
   await server.store.runs.create({ id, agentId: "claude", revisionId: "rev-idle" }, { body: launchBody({ ...launch, input: { content: "" }, title: "t", place: { mode: "runner" }, harness: "claude-agent", model: { provider: "anthropic", modelId: MODEL }, caller: "token:default" }) });
   await until(async () => (await server.store.agentAttaches.of(id)).some((row) => row.cli === "claude"), "the session's front handed over", 120_000);
@@ -1125,11 +1175,12 @@ test("an idle claude-agent run pauses with its TUI open; a message wakes it once
 });
 
 /** A claude-agent run whose first turn its TUI's Esc stopped, then paused: the run, its claim and its model requests. */
-async function claudePausedAfterEsc(t, launch) {
-  const run = await idleClaude(t, launch);
+async function claudePausedAfterEsc(t, launch, more, before) {
+  const run = await idleClaude(t, launch, more);
   const tui = await attachClaude(t, run.url, run.token, run.id);
   run.send(tui, "hang here");
   await until(() => run.askedWith("hang here") === 1, "the turn's model request", 120_000);
+  await before?.(run);
   tui.send({ event: { type: "control_request", request_id: "esc-1", request: { subtype: "interrupt" } } });
   await run.paused();
   const { epoch } = await run.row();
@@ -1151,6 +1202,41 @@ test("a message after an Esc and a pause runs once on claude-agent, and the stop
   // one, said to be stopped. Never as a turn of their own.
   const sent = JSON.stringify(run.fake.messages().at(-1).body.messages.findLast((message) => message.role === "user").content);
   assert.ok(!sent.includes("hang here") || sent.includes("was stopped before any work on it began"), sent);
+});
+
+// AGENTRUN_RUN_GOES_ON: only a turn that broke off by itself opens the run again, never one its person's Esc ended.
+test("a claude-agent run the server keeps going, its turn ended by an Esc: no reader is asked, no wake is set, and the server's that stood is gone", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+  goingOn(t);
+  const wakes = [];
+  let standing;
+  const { run, requests } = await claudePausedAfterEsc(t, {}, { tools: ["wake"], watchRunnerStore: (store) => {
+    const close = store.closeToMessages.bind(store);
+    store.closeToMessages = (claim, options) => (wakes.push(options?.wake), close(claim, options));
+  } }, async (held) => { standing = await wakesStanding(held, "claude", held.id); });
+  // At the press already, not only at the end: a turn can take long to stop, and its runner can be lost before it has, and
+  // a wake still standing then would bring back a run its person has just stopped.
+  assert.deepEqual(wakes.filter((wake) => wake !== undefined), [{ clear: true, stays: true }, { clear: true }], "taken away as it is pressed, and again by the turn's end; none is set");
+  assert.equal(run.fake.messages().length, requests);
+  await standing.gone();
+});
+
+test("a claude-agent run the server keeps going, stopped right after its first message: the model is not asked, no wake is set, and the next message is sent with the stopped words", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+  goingOn(t);
+  const wakes = [];
+  const run = await idleClaude(t, {}, { tools: ["wake"], watchRunnerStore: (store) => {
+    const close = store.closeToMessages.bind(store);
+    store.closeToMessages = (claim, options) => (wakes.push(options?.wake), close(claim, options));
+  } });
+  const tui = await attachClaude(t, run.url, run.token, run.id);
+  run.send(tui, "hang here");
+  tui.send({ event: { type: "control_request", request_id: "esc-1", request: { subtype: "interrupt" } } });
+  await run.paused();
+  assert.equal(run.fake.messages().length, 0, "the model is not asked");
+  assert.deepEqual(wakes.filter((wake) => wake?.set), [], "no wake is set");
+  assert.equal((await run.api("POST", `/runs/${run.id}/messages`, { content: "after esc" })).status, 202);
+  await until(() => run.askedWith("after esc") === 1, "the next message on the model", 120_000);
+  await run.paused();
+  assert.deepEqual([run.askedWith("after esc"), run.askedWith("hang here"), run.askedWith("was stopped before any work on it began")], [1, 1, 1], "one request, with the stopped words and the note");
 });
 
 test("a raise of a claude-agent run paused after an Esc sends the model nothing", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {

@@ -27,7 +27,7 @@
 import { logLine } from "../print.js";
 import { ByteBudget, type ComputerClient, fail, type FolderMeta, folderPathProblem, FolderSync, ok, type Release, type Result, SYNC_MAX_BYTES, SYNC_MAX_ENTRIES, SYNC_WINDOW_BYTES, type SyncAsked, syncBudget, type SyncSink, type TarEntry, WORKSPACE } from "@parcha/agentrun-computer";
 import { WRITE_TRIES_MS } from "./archil-disk.js";
-import { SyncTally, syncTally } from "./sync-tally.js";
+import { fetchTallied, SyncTally, syncTally } from "./sync-tally.js";
 import { within } from "./computer-reconnect.js";
 import { asOwnWords, ownWords, saidAlready } from "./provider-error-words.js";
 import { openStep } from "../open-steps.js";
@@ -252,6 +252,12 @@ async function* tarEntries(store: Pick<FolderStore, "read">, { entries, meta }: 
  *  in place of a lost one (holdSynced). */
 export type HeldFolder = {
   folder?: FolderSync;
+  /** A kept computer's folder was pulled whole at the claim's start (pullFolder): what the store holds is what the computer
+   *  held. */
+  whole?: boolean;
+  /** Aborted once the computer is handed to another runner (computer-for-claim.ts park): this runner's syncs send nothing
+   *  more, and a write they still have out is cut, so none lands after the next runner has saved the folder whole. */
+  cut?: AbortController;
   /** How often its syncs got further (FolderSync.sync's `moved`), counted up: two reads that differ, and one moved. */
   moves?: number;
   /** Told each time `moves` counts one more, while someone waits for the syncs (earlyAnswers' `open`). */
@@ -307,7 +313,7 @@ export async function holdSynced(store: FolderStore, client: ComputerClient, sto
     figures.largest = Math.max(figures.largest, size);
   }
   const timed = timedPush(store, client, figures);
-  const folder = new FolderSync(timed.client, store);
+  const folder = new FolderSync(fetchTallied(timed.client), store);
   const options = signal ? { signal } : {};
   const queue = stored.entries.filter(large).sort(byPath);
   if (queue.length > 0) {
@@ -334,19 +340,21 @@ export async function holdSynced(store: FolderStore, client: ComputerClient, sto
 
 /**
  * The folder of a kept computer attached again (no manifest), pulled whole through `client`: every file the computer
- * holds put on the store, and what the store holds beyond them removed. Throws in words where it fails.
+ * holds put on the store, and what the store holds beyond them removed. `whole` false: some of it did not land, and is
+ * sent again at the claim's next sync, as after any sync that failed: the computer still holds it, so it is not let go.
+ * Throws in words where the computer is gone or the claim's signal cut it.
  */
-export async function pullFolder(store: FolderStore, client: ComputerClient, signal?: AbortSignal): Promise<FolderSync> {
+export async function pullFolder(store: FolderStore, client: ComputerClient, signal?: AbortSignal): Promise<{ readonly folder: FolderSync; readonly whole: boolean }> {
   const held: [string, "file" | "dir"][] = [];
   for await (const entry of store.entries()) {
     held.push([entry.path, entry.type]);
     if (held.length > SYNC_MAX_ENTRIES) throw ownWords(tooMany);
   }
-  const folder = new FolderSync(client, store);
+  const folder = new FolderSync(fetchTallied(client), store);
   folder.adopt(held);
   const pulled = await folder.sync(signal ? { signal } : {});
-  if (!pulled.ok) throw failedWith(`the run's folder in the kept computer could not be made durable: ${pulled.error.message}`, pulled.error);
-  return folder;
+  if (!pulled.ok && (pulled.error.code === "gone" || signal?.aborted)) throw failedWith(`the run's folder in the kept computer could not be made durable: ${pulled.error.message}`, pulled.error);
+  return { folder, whole: pulled.ok };
 }
 
 /**
@@ -457,7 +465,8 @@ export const claimHolds = (run: (runId: string) => Promise<{ readonly epoch: num
 /**
  * `store` fenced by the run's claim (Q1): each write asks `holds` (claimHolds) first, and once a later claim has taken the
  * run it is refused in words and never sent; one whose check fails is not sent either. Reads are not fenced. What is left is
- * a write sent before the other claim landed in the store: it lands, at most one write's flight per write in flight.
+ * a write sent before the other claim landed in the store: it lands, at most one write's flight per write in flight. A
+ * runner that hands its computer over cuts those first (HeldFolder.cut).
  * Writes asked while a check is out share the next one, begun after each was asked.
  */
 export function fencedStore(store: FolderStore, holds: () => Promise<boolean>): FolderStore {
@@ -504,8 +513,9 @@ type FolderSyncs = (asked?: SyncAsked, how?: SyncHow) => Promise<Result<void>>;
  *  at release), as syncingClient takes it. `held` is set before the first. `mark`: the run's step marks, told each sync
  *  (computer.sync) with the call that asked it (`why`: its computerd method; `claim`, the claim's own, asked by none), the
  *  entries the computer listed, the entries it put (files and directories), whether its answer is shared by more than
- *  one call (`coalesced`), `failed` where it failed, and how many files it left not saved (`unsaved`) where that is all, and the
- *  tries of its store calls that broke off and the time its large files' checks took (SyncTally.fields). `runId`: each sync is open under it while it runs (open-steps.ts),
+ *  one call (`coalesced`), `failed` where it failed, and how many files it left not saved (`unsaved`) where that is all, the
+ *  bytes it read out of the computer with the time it waited for them, the tries of its store calls that broke off and the
+ *  time its large files' checks took (SyncTally.fields). `runId`: each sync is open under it while it runs (open-steps.ts),
  *  with the bytes it has taken of its budget, for a runner's stall profile. */
 export function syncOf(held: HeldFolder, mark?: StepMarks, runId?: string): FolderSyncs {
   let before: Promise<unknown> = Promise.resolve();
@@ -516,7 +526,7 @@ export function syncOf(held: HeldFolder, mark?: StepMarks, runId?: string): Fold
         const why = asked?.why ?? "claim";
         const coalesced = (asked?.calls ?? 1) > 1 ? 1 : 0;
         let listed = 0;
-        const tally = new SyncTally();
+        const tally = new SyncTally(held.cut?.signal);
         const open = runId === undefined ? undefined : openStep(runId, "computer.sync");
         try {
           const once = () => syncTally.run(tally, () => held.folder!.sync({ ...(how?.last ? { last: true } : {}), ...(how?.quiet ? { quiet: true } : {}), ...(mark ? { listed: (entries) => void (listed = entries) } : {}), ...(open ? { taken: (bytes) => void (open.bytes = bytes) } : {}), moved: () => { held.moves = (held.moves ?? 0) + 1; held.moved?.(); } }));

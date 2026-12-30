@@ -76,6 +76,7 @@ import { pinAnnotations, type Recorded, recordedCalls, type ReplayCalls, replayC
 import { listed } from "../learning-words.js";
 import { isObject, type Json } from "../validate.js";
 import { egressUnread } from "../run-egress.js";
+import { holdsPlace } from "../given-place.js";
 import { agentRun, deniedInLaunch, lastOwnRuns, newCompileAttempt, sinceReset, STOP_RESTARTS, stoppedRecord, stopsOf } from "../learn/compile.js";
 import { answerAt, answerValue, type CheckBar, type CheckDisagreement, type CheckKnown, type CheckRecord, type CheckTurns, checkShares, CHECK_TEXT_MAX, championOf, compareAnswers, type Compared, comparedGrade, comparedOf, correctionCounts, gradesOf, knownAnswerText, type PromotionRecord, promotionOf, promotionStartOf, promotionsOf, recordPromotion, servedLastOf, type ReplayLaunch, type ReplayOutcomes, type ReplayScore, replayingOf, sameAnswer, type SkippedTool, skippedToolsOf, valueAtPath } from "../learn/promote.js";
 import { CORRECTIONS_CAP, correctionWords } from "../learn/corrections.js";
@@ -688,12 +689,13 @@ async function checkInputs(deps: Pick<PromotionDeps, "store" | "agentId" | "runI
   // A run whose start denied tools (RunCreate tool_settings) is outside learning (runs-over-store.ts learningStartFor):
   // lastOwnRuns passes over it, and the named, audited and self runs read by bare id are held to it here, where a replay
   // would run its caller's input with the tools that caller denied.
+  // Nor is a run that holds where a person is (given-place.ts): its answer, which may say it, would go to the grader.
   // Nor is a run whose launch keeps an egress this server does not read (run-launch.ts unreadEgress): its replay's claim is
   // refused (workspace/computer-deps.ts claimComputer), so it would be scored a failed input of a workflow that never ran.
   const own = (await Promise.all(listed.map(async (row) => {
     const body = await deps.store.runs.launch(row.id).then((one) => one.body, () => undefined);
-    return { row, launch: readLaunchBody(body), denied: deniedInLaunch(body) };
-  }))).filter(({ launch, denied }) => !denied && (launch?.unreadEgress === undefined || (unread += 1, false)) && (!("caller" in of) || launch?.caller === of.caller));
+    return { row, launch: readLaunchBody(body), denied: deniedInLaunch(body), place: await holdsPlace(deps.store, row.id).catch(() => true) };
+  }))).filter(({ launch, denied, place }) => !denied && !place && (launch?.unreadEgress === undefined || (unread += 1, false)) && (!("caller" in of) || launch?.caller === of.caller));
   // A run whose agent answered through this very revision (its learned_workflow call ran it and answered: an unchecked
   // draft the agent may call, toolFlowsFor) holds the draft's own answer, so the draft would agree with itself there: no
   // input, unless its newest grade gives the owner's known answer for what the check compares (trustedGrade). A grade

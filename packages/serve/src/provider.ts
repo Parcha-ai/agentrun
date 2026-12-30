@@ -23,6 +23,8 @@ import { modelFormWhy } from "./model-form.js";
 import { hostLoginModel, hostModelLoginOf } from "./model-access.js";
 import { gatewayHeadersOf } from "./request-metadata.js";
 import { EXPIRED, PLAN_ORIGIN, PLAN_PROVIDER, planOf, type PlanReader, SIGNED_OUT } from "./chatgpt-plan.js";
+import { GO_BASE, GO_HARNESS, GO_LOGIN_PROVIDER, GO_MODELS, GO_PROVIDER, type GoPlan, goPlanOf, goServes } from "./opencode-go.js";
+import { FETCH_USER_AGENT } from "./fetch-user-agent.js";
 
 // Each wire's own settings live in a leaf module (wires.ts), which the harness table reads as it loads.
 export { modelWire, WIRES, wireOf };
@@ -159,7 +161,8 @@ export function anthropicModelId(model: ModelRef): string {
  *  with it, to `origin` (ROUTE_ORIGIN), and nothing goes to the network but what the route sends. */
 /** `egress`: the jail that holds the harness's network to its own model proxy (runner/login-egress.ts), on a login the run's
  *  host supplies where its network must be held; absent on every other route. */
-export type Provider = { origin: string; credential: () => string | Promise<string>; auth: "bearer" | "x-api-key"; modelId: string; priceModel: ModelRef; billing?: "plan"; refused?: ModelProxyOptions["credentialRefused"]; planRefused?: ModelProxyOptions["planRefused"]; egress?: { readonly jail: string }; login?: RunLogin; headers?: Readonly<Record<string, string>>; gateway?: "litellm"; fetch?: typeof fetch };
+/** `go`: OpenCode Go's route (opencode-go.ts), whose rules the opencode adapter keeps (harness-opencode/host/go.ts). */
+export type Provider = { origin: string; credential: () => string | Promise<string>; auth: "bearer" | "x-api-key"; modelId: string; priceModel: ModelRef; billing?: "plan"; refused?: ModelProxyOptions["credentialRefused"]; planRefused?: ModelProxyOptions["planRefused"]; egress?: { readonly jail: string }; login?: RunLogin; headers?: Readonly<Record<string, string>>; gateway?: "litellm"; fetch?: typeof fetch; go?: true };
 
 /** The provider of a held run its model kept from running at its create (run-launch.ts hold.refused), on pi and on every
  *  CLI harness's proxy: its model's route chooses no model and reads no key, so a host with no key for its model still
@@ -219,6 +222,10 @@ const gatewayProvider = (env: NodeJS.ProcessEnv, model: ModelRef): Provider => (
 /** OpenAI's Responses API on a ChatGPT plan's token, asked of `plan` for each request. */
 const planProvider = (plan: PlanReader, model: ModelRef, origin: string = PLAN_ORIGIN): Provider => ({ origin, credential: () => plan.token(), auth: "bearer", modelId: model.modelId, priceModel: model, billing: "plan", refused: (sent, refusal) => plan.refused(sent, refusal), ...(plan.hostLogin ? { planRefused: plan.hostLogin.planRefused } : {}), ...(plan.hostLogin?.egress ? { egress: plan.hostLogin.egress } : {}) });
 
+/** OpenCode Go's Responses API on a person's own key, asked of `plan` for each request, with a user agent of our own (Go
+ *  asks each client for one). Billed to the plan, never priced here. */
+const goProvider = (plan: GoPlan, modelId: string): Provider => ({ origin: `${plan.hostLogin?.testBaseUrl ?? GO_BASE}/openai`, credential: () => plan.token(), auth: "bearer", modelId, priceModel: { provider: GO_LOGIN_PROVIDER, modelId }, billing: "plan", go: true, headers: { "user-agent": FETCH_USER_AGENT }, refused: (sent, refusal) => plan.refused(sent, refusal), ...(plan.hostLogin?.planRefused ? { planRefused: plan.hostLogin.planRefused } : {}) });
+
 /** A Gemini model OpenRouter serves, as OpenRouter names it: what the route translates onto Gemini's API. */
 const OPENROUTER_GEMINI = /^google\/gemini-[A-Za-z0-9.-]+$/;
 
@@ -253,6 +260,12 @@ export function providerFor(wire: Wire, env: NodeJS.ProcessEnv, model: ModelRef,
   if (hostPlan) {
     if (wire !== "openai-responses" || model.provider !== PLAN_PROVIDER || !hostPlan.models.includes(model.modelId)) throw new HarnessUnavailable(`${who} runs on a model login its host supplies, which runs ${hostPlan.models.map((id) => `${PLAN_PROVIDER}/${id}`).join(", ")} alone; the run's model is ${named}.`);
     return planProvider(hostPlan, model, hostPlan.hostLogin?.testBaseUrl);
+  }
+  // A run on a person's OpenCode Go plan, by the same rule: one of its models, on the opencode harness, to Go alone.
+  const go = goPlanOf(env);
+  if (go) {
+    if (who !== GO_HARNESS || model.provider !== GO_PROVIDER || !goServes(model.modelId)) throw new HarnessUnavailable(`A run on an OpenCode Go plan runs ${Object.keys(GO_MODELS).map((id) => `${GO_PROVIDER}/${id}`).join(", ")} on the ${GO_HARNESS} harness alone; this one is ${named} on ${who}.`);
+    return goProvider(go, model.modelId);
   }
   // Gemini's API runs on serve's gateway (wires.ts): no Google key of the host's is read, and a model that is not the
   // gateway's is refused. With no gateway, a Gemini model OpenRouter serves runs through the route's translation onto

@@ -3,7 +3,7 @@
 // taken while one is there. A message, a raise of its cap, an approval's answer and an attach that wakes it are 503
 // `unavailable`, retryable, with nothing written; a tool setting that would answer its call leaves it parked. Once every
 // runner knows the login each is taken. A run on a Claude login is taken by those runners as before, and stopping or
-// cancelling a run never waits on a runner's release.
+// cancelling a run never waits on a runner's release. A run on an OpenCode Go login (provider `opencode`) waits the same way.
 //
 // No runner is started: each row in `runners` is put there, and each run is left as its runner leaves it.
 import assert from "node:assert/strict";
@@ -13,9 +13,9 @@ import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { WebSocket } from "ws";
 import { IDLE_PAUSED_WORDS } from "../dist/idle-pause.js";
 import { KINDS } from "../dist/runner/journal-kinds.js";
-import { CHATGPT_LOGIN_FLOOR, MODEL_LOGIN_FLOOR } from "../dist/runner/presence.js";
+import { CHATGPT_LOGIN_FLOOR, MODEL_LOGIN_FLOOR, OPENCODE_LOGIN_FLOOR } from "../dist/runner/presence.js";
 import { loginTurnReadable } from "../dist/settings-wake.js";
-import { call, clientOwnerSession, serve } from "./support.mjs";
+import { asOwner, call, clientOwnerSession, serve } from "./support.mjs";
 import { evidence } from "./turn-evidence.mjs";
 
 const ROOT = 1;
@@ -29,17 +29,18 @@ async function answer(at, id) {
   return { status, body: json };
 }
 
-/** A server with no runner of its own, a Codex and a Claude agent, and one runner row whose version `runner` sets. */
+const HARNESSES = { chatgpt: "codex", claude: "claude-agent", opencode: "opencode" };
+/** A server with no runner of its own, an agent of each login's harness, and one runner row whose version `runner` sets. */
 async function server(t) {
   const made = await serve(t, { runner: false, accounts: true, openSetup: true });
   const { store } = made;
-  for (const harness of ["codex", "claude-agent"]) await store.agents.create({ id: harness, name: harness }, { id: `rev-${harness}`, kind: "agentic", body: { instructions: "Answer.", harness, tools: ["web_fetch"] } });
+  for (const harness of Object.values(HARNESSES)) await store.agents.create({ id: harness, name: harness }, { id: `rev-${harness}`, kind: "agentic", body: { instructions: "Answer.", harness, tools: ["web_fetch"] } });
   const runner = (version) => store.runners.put({ runner: "runner-old", incarnation: "i-old", refused: null, slots: 4, version });
   // This release takes a Claude login, and can't read a launch on a ChatGPT one.
   await runner(MODEL_LOGIN_FLOOR);
   /** Run `id` on its host's `provider` login, its `entries` written under a claim, let go as `end` says. */
   async function run(id, { provider = "chatgpt", entries = [], end = { state: "ended" }, launch = {} } = {}) {
-    const harness = provider === "chatgpt" ? "codex" : "claude-agent";
+    const harness = HARNESSES[provider];
     await store.runs.create({ id, agentId: harness, revisionId: `rev-${harness}` }, { body: {
       input: { content: "Start." }, title: id, place: { mode: "runner" }, harness, max_cost_usd: 1, model_access: { ...LOGIN, provider }, ...launch,
     } });
@@ -94,6 +95,23 @@ for (const [name, { run: as, act, writes }] of Object.entries(ACTS)) {
     assert.deepEqual((await at.kept("run-1")).commands, writes);
   });
 }
+
+test("each of them on a run on an OpenCode Go login is 503 while a runner of the ChatGPT login's release is there, nothing written, and is taken once each knows this one", { timeout: 60_000 }, async (t) => {
+  const at = await server(t);
+  for (const [i, [name, { run: as, act, writes }]] of Object.entries(ACTS).entries()) {
+    await at.runner(CHATGPT_LOGIN_FLOOR);
+    await at.run(`run-${i}`, { ...as, provider: "opencode" });
+    const before = await at.kept(`run-${i}`);
+    const refused = await act(at, `run-${i}`);
+    assert.equal(refused.status, 503, `${name}: ${JSON.stringify(refused.body)}`);
+    assert.match(refused.body.error.message, /runner-old at .*can't run it on its host's OpenCode Go login/);
+    assert.deepEqual(await at.kept(`run-${i}`), before, `${name}: nothing was written`);
+    await at.runner(OPENCODE_LOGIN_FLOOR);
+    const taken = await act(at, `run-${i}`);
+    assert.ok(taken.status < 300, `${name}: ${taken.status} ${JSON.stringify(taken.body)}`);
+    assert.deepEqual((await at.kept(`run-${i}`)).commands, writes, name);
+  }
+});
 
 test("an approval's answer already written answers its retry whatever runners are there: nothing more would be written", { timeout: 60_000 }, async (t) => {
   const at = await server(t);
@@ -155,7 +173,7 @@ test("an attach that would wake a run paused with nothing to do is 503 while a r
 
 test("a tool setting that answers a waiting call wakes no run on a ChatGPT login while a runner that can't read its launch is there: its call still waits for its person", { timeout: 60_000 }, async (t) => {
   const at = await server(t);
-  const set = async (permission) => assert.equal((await at.api("PUT", "/settings/tools", { web_fetch: { permission } })).status, 200);
+  const set = async (permission) => assert.equal((await asOwner(at)("PUT", "/settings/tools", { web_fetch: { permission } })).status, 200);
   await set("ask");
   await at.run("run-1", { entries: [ASKS], end: WAITS });
   await at.run("run-claude", { provider: "claude", entries: [ASKS], end: WAITS });
@@ -168,11 +186,11 @@ test("a tool setting that answers a waiting call wakes no run on a ChatGPT login
   assert.notEqual((await at.kept("run-1")).wakeAt, null, "woken once each runner can read it");
 });
 
-test("while the runners can't be read, a tool setting wakes no run on a ChatGPT login, and the read's failure stops no other run's wake", async () => {
+test("while the runners can't be read, a tool setting wakes no run on a ChatGPT or an OpenCode Go login, and the read's failure stops no other run's wake", async () => {
   const model_access = { kind: "host_login", connection_id: "conn-0001", generation: 1 };
   const store = {
     runs: { launch: async (id) => ({ body: id === "keyed" ? {} : { model_access: { ...model_access, provider: id } } }) },
     runners: { live: async () => { throw new Error("the store is away"); } },
   };
-  assert.deepEqual([await loginTurnReadable(store, "chatgpt"), await loginTurnReadable(store, "claude"), await loginTurnReadable(store, "keyed")], [false, true, true]);
+  assert.deepEqual(await Promise.all(["chatgpt", "opencode", "claude", "keyed"].map((id) => loginTurnReadable(store, id))), [false, false, true, true]);
 });

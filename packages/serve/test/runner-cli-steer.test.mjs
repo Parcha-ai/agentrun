@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 import { setImmediate as drain } from "node:timers/promises";
-import { createTurnMessages } from "../dist/runner/loop/turn-messages.js";
+import { createTurnMessages as turnMessages } from "../dist/runner/loop/turn-messages.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { stores, queue, until, STEADY_LEASE, commandRow } from "./runner-support.mjs";
 import { claudeAgentSpec, closeOpenSessions } from "./conformance-claude-agent.mjs";
@@ -13,6 +13,9 @@ import { createAdapterLoop } from "../dist/runner/adapter-loop.js";
 import { startRunner } from "../dist/runner/runner.js";
 import { sendCommand } from "../dist/runner/commands.js";
 import { journalRecords } from "../dist/runner/journal-reader.js";
+
+/** A claim in which no message was stopped (createTurnMessages' stopIfStopped). */
+const createTurnMessages = (live) => turnMessages(Object.assign(live, { stopIfStopped: () => undefined }));
 
 const id = "agentrun:command:7";
 const other = "agentrun:command:8";

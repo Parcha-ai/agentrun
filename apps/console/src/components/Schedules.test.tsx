@@ -186,6 +186,7 @@ describe("the schedules list", () => {
     const message = { ...NIGHTLY, id: "trg_msg", name: "nudge", target: { kind: "message_run", run_id: "r1", input: { content: "Go on." } } } as unknown as Trigger;
     const t = await open(server({ triggers: [NIGHTLY, hook, message] }).v2, {});
     expect([...t.host.querySelectorAll("[data-trigger]")].map((r) => r.getAttribute("data-trigger"))).toEqual(["trg_1", "trg_hook", "trg_msg"]);
+    expect([...t.host.querySelectorAll("[data-trigger] a")].map((a) => a.getAttribute("href"))).toEqual(["#/triggers/trg_1", "#/triggers/trg_hook", "#/runs/r1"]);
     expect(t.text()).not.toContain("not shown here");
     expect(t.text()).not.toContain("undefined");
   });

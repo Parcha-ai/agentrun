@@ -176,11 +176,13 @@ test('a sub-agent reads the host\'s words as it starts, and one that goes on tho
   const ofChild = (name) => w.bodies.filter((one) => one.who === `CHILD-${name}`);
   const count = (one, words) => one.text.split(words).length - 1;
   const id = (name) => w.children().get(name).id;
+  const notices = () => w.events.filter((e) => e.type === 'notice');
 
   w.notes = { startNote: 'STARTS IN HERE' };
   const a = await w.open();
   await turn(a, { tools: [spawn('a'), spawn('b')] });
   for (const name of ['a', 'b']) assert.equal(count(ofChild(name)[0], 'STARTS IN HERE'), 1, 'with its first request');
+  assert.deepEqual(notices(), [], 'startNote emits no notice');
   await a.close();
 
   w.notes = { startNote: 'STARTS IN HERE', resumeNote: 'ANOTHER COMPUTER' };
@@ -195,6 +197,7 @@ test('a sub-agent reads the host\'s words as it starts, and one that goes on tho
     assert.equal(count(ofChild(name).at(-1), 'ANOTHER COMPUTER'), name === 'a' ? 1 : 0, `${name}: not again in a later turn`);
     assert.equal(count(ofChild(name).at(-1), 'STARTS IN HERE'), 1);
   }
+  assert.deepEqual(notices(), [{ type: 'notice', text: 'ANOTHER COMPUTER', conversation: id('a') }], 'one notice for a, none for c or a later send');
   await b.close();
 
   // One that was sent nothing in that session is told in the next, though that one brings no words of its own.
@@ -204,6 +207,14 @@ test('a sub-agent reads the host\'s words as it starts, and one that goes on tho
     await turn(c, send(id('b')));
     assert.equal(count(ofChild('b').at(-1), 'ANOTHER COMPUTER'), 1, again ? 'once' : 'kept until it goes on');
   }
+  assert.deepEqual(
+    notices(),
+    [
+      { type: 'notice', text: 'ANOTHER COMPUTER', conversation: id('a') },
+      { type: 'notice', text: 'ANOTHER COMPUTER', conversation: id('b') },
+    ],
+    'one notice for b in the third session',
+  );
   await c.close();
   for (const one of w.bodies.filter((body) => body.who === MAIN)) assert.doesNotMatch(one.text + system(one), /STARTS IN HERE|ANOTHER COMPUTER/, 'the main conversation reads its own call as it made it');
 });
@@ -662,4 +673,28 @@ test('a main conversation that keeps sending a broken call ends its turn after f
   assert.equal(JSON.stringify(w.bodies.at(-1).body).split('a waiting message').length - 1, 1, 'the waiting message is there once');
   assert.deepEqual(w.ran, []);
   await session.close();
+});
+
+test('reopened without sub-agents, the system note reports a background or foreground call once', { skip, timeout: 120_000 }, async (t) => {
+  for (const background of [true, false]) {
+    const w = await world(t, async (who, k) => {
+      if (who !== MAIN) return lookupBy('pay');
+      return k === 0 ? { tools: [spawn('a', { run_in_background: background })] } : { text: 'main rests' };
+    }, { call: (_, { signal }) => new Promise((_, no) => signal.addEventListener('abort', () => no(signal.reason), { once: true })) });
+    const stop = new AbortController();
+    const a = await w.open(stop.signal);
+    await a.send('go');
+    await until(() => w.ran.length === 1);
+    stop.abort();
+    await a.turnEnd().catch(() => undefined);
+    await a.close();
+    const off = await world(t, async () => ({ text: 'done' }), { subagents: false });
+    off.store = w.store;
+    const b = await off.open();
+    await b.recover();
+    await completed(b);
+    assert.match(system(off.bodies[0]), /lookup, call .*?interrupted.*?may have taken effect/);
+    assert.deepEqual([...w.ran, ...off.ran], ['pay']);
+    await b.close();
+  }
 });

@@ -57,12 +57,14 @@ export function hostEnvOf(env: NodeJS.ProcessEnv, names: readonly string[]): Rec
  *  (providerFor) from its options, plus the server's ledger as the option its descriptor names, when it declares one, and
  *  `env`'s values of the host variables it declares (hostEnv) as its `env`. Without `env`, no `env` option is added, and
  *  the package gives such a provider none. */
-export function computerProviderMakers({ load = providerFor as unknown as ProviderLoad, entries = PROVIDERS, env }: { readonly load?: ProviderLoad; readonly entries?: readonly Pick<ProviderEntry, "id" | "ledger" | "hostEnv">[]; readonly env?: NodeJS.ProcessEnv } = {}): ProviderMakers {
+export function computerProviderMakers({ load = providerFor as unknown as ProviderLoad, entries = PROVIDERS, env, through }: { readonly load?: ProviderLoad; readonly entries?: readonly Pick<ProviderEntry, "id" | "ledger" | "hostEnv" | "calls">[]; readonly env?: NodeJS.ProcessEnv; /** The `fetch` a provider whose descriptor declares `calls` is given where the server makes its calls (phone-calls.ts phoneFetchOf), by its id and the claim that makes it; undefined: it calls its vendor itself. */ readonly through?: (id: string, claim?: ProviderExtras["claim"]) => Promise<typeof fetch | undefined> } = {}): ProviderMakers {
   return Object.fromEntries(
-    entries.map(({ id, ledger, hostEnv }) => [
+    entries.map(({ id, ledger, hostEnv, calls }) => [
       id,
-      (options: Readonly<Record<string, unknown>>, extras: ProviderExtras) =>
-        load(id, { ...options, ...(ledger === undefined ? {} : { [ledger.option]: extras.ledger }), ...(hostEnv && env ? { env: hostEnvOf(env, hostEnv) } : {}) }, extras.boxAllow === undefined ? {} : { boxAllow: extras.boxAllow }),
+      async (options: Readonly<Record<string, unknown>>, extras: ProviderExtras) => {
+        const fetcher = calls && through ? await through(id, extras.claim) : undefined;
+        return load(id, { ...options, ...(fetcher ? { [calls!.option]: fetcher } : {}), ...(ledger === undefined ? {} : { [ledger.option]: extras.ledger }), ...(hostEnv && env ? { env: hostEnvOf(env, hostEnv) } : {}) }, extras.boxAllow === undefined ? {} : { boxAllow: extras.boxAllow });
+      },
     ]),
   ) as ProviderMakers;
 }

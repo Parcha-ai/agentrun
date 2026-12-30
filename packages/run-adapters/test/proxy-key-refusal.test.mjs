@@ -1,6 +1,7 @@
 // The model gateway's refusal of the request's own key (a spent budget, a blocked team or key): a host that gives
-// ModelProxyHooks.keySpent is told the gateway's words and its client is answered them as final; every other error answer,
-// and every answer to a host that gives no keySpent, passes as before. No network.
+// ModelProxyHooks.keySpent is told the gateway's words and its client is answered them as final. So is the client of a host
+// that gives none, where a spent budget comes at 429, which it would read as a rate limit. Every other error answer passes
+// as before. No network.
 import assert from 'node:assert/strict';
 import { request } from 'node:http';
 import { test } from 'node:test';
@@ -68,7 +69,7 @@ async function answered(t, status, text, waits) {
   return { ...got, told, booked };
 }
 
-test('a host that waits is told the words, the credential cut, and its client is answered them as final, booked at nothing; any other answer and any other host are as before', async (t) => {
+test('a host that waits is told the words, the credential cut, and its client is answered them as final, booked at nothing; any other answer is as before', async (t) => {
   const spent = body(`Budget has been exceeded! Key=${CREDENTIAL}`, 'budget_exceeded');
   const waits = await answered(t, 429, spent, true);
   assert.deepEqual(waits.told, ['Budget has been exceeded! Key=[redacted]']);
@@ -76,11 +77,24 @@ test('a host that waits is told the words, the credential cut, and its client is
   assert.match(waits.text, /model_key_spent/);
   assert.ok(!waits.text.includes(CREDENTIAL));
   assert.deepEqual(waits.booked.map((usage) => usage.usd), [0]);
-  const plain = await answered(t, 429, spent, false);
-  assert.deepEqual([plain.status, plain.told, plain.text], [429, [], spent.replace(CREDENTIAL, '[redacted]')]);
   const upstream = body('Insufficient credits');
   const other = await answered(t, 402, upstream, true);
   assert.deepEqual([other.status, other.told, other.text], [402, [], upstream]);
+});
+
+test('a host that does not wait: a spent budget at 429 is answered as final too, in the same words; at another status, and a rate limit, as before', async (t) => {
+  const spent = body(`Budget has been exceeded! Key=${CREDENTIAL}`, 'budget_exceeded');
+  const plain = await answered(t, 429, spent, false);
+  assert.equal(plain.status, 400, 'a status the client never asks again on');
+  assert.deepEqual(JSON.parse(plain.text).error, { message: 'Budget has been exceeded! Key=[redacted]', type: 'agentrun_proxy', code: 'model_key_spent' });
+  assert.deepEqual([plain.told, plain.booked.map((usage) => usage.usd)], [[], [0]]);
+  const team = 'Budget has been exceeded! Team=ws:t-1 Current cost: 3.02, Max budget: 3.0';
+  assert.equal(JSON.parse((await answered(t, 429, body(team, 'budget_exceeded'), false)).text).error.message, team, "a team's budget, its sentence whole");
+  const elsewhere = await answered(t, 422, spent, false);
+  assert.deepEqual([elsewhere.status, elsewhere.text], [422, spent.replace(CREDENTIAL, '[redacted]')]);
+  const limit = body('Rate limit reached for requests', 'rate_limit_error');
+  const limited = await answered(t, 429, limit, false);
+  assert.deepEqual([limited.status, limited.text], [429, limit]);
 });
 
 test("an answer to the turn takes back a refusal before it, so a harness that goes on past one does not leave the run waiting; a side call's refusal says nothing", async (t) => {

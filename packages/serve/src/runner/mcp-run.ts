@@ -88,6 +88,9 @@ export interface McpForClaimOptions {
   readonly harness: Pick<Harness, "commit">;
   /** The run's work folder, where an answer too long for the model is filed. */
   readonly work: McpGatewayOptions["work"];
+  /** The most bytes of one tool result the run's harness hands its model, as its facts state it
+   *  (AdapterFacts.resultMaxBytes; McpGatewayOptions.resultMaxBytes). Absent: its facts state none. */
+  readonly resultMaxBytes?: number;
   /** What the run was started with (its launch body's input): the repository a github_app server's token is made for. */
   readonly launchInput?: unknown;
   /** The GitHub App access for a github_app server (githubAppAccess). None: such a server's calls are refused in words
@@ -365,6 +368,7 @@ export async function mcpForClaim(options: McpForClaimOptions): Promise<ClaimMcp
     const strictAtClaim = new Set<string>();
     for (const [server, pinned] of Object.entries(pin)) if (await strictNow(pinned.url, server)) strictAtClaim.add(server);
     gateway = mcpGateway({
+      resultMaxBytes: options.resultMaxBytes,
       ...(options.falEvidence && step.generation && !options.protectedMcp && {
         falEvidence: { ...options.falEvidence, generation: step.generation },
       }),

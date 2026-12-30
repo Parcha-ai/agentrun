@@ -103,7 +103,9 @@ const after = (note: string | undefined): string => (note === undefined ? "" : `
 const noSuch = (id: string) => new Error(`there is no background process ${id} in this run: bash_list shows them`);
 /** A refusal of the computer's that no word of a call's explains. */
 const unanswered = (error: unknown) => new Error(`the run's box did not answer: ${wordsOf(error)}`);
-const linkDir = () => new Error(`work/${BACKGROUND_DIR} is a link, so no background process starts: remove it, and its logs go in a directory of their own again`);
+/** `path` of the run's own files as the model finds it: under work/, or by its absolute path (Hands.filesAt). */
+const placed = (hands: Hands, path: string): string => `${hands.filesAt ?? "work"}/${path}`;
+const linkDir = (hands: Hands) => new Error(`${placed(hands, BACKGROUND_DIR)} is a link, so no background process starts: remove it, and its logs go in a directory of their own again`);
 
 /** A process's id as a call gives it: digits only, so no call names a path. */
 function idOf(value: unknown): string {
@@ -187,7 +189,7 @@ async function takenIn(hands: Hands): Promise<Set<string>> {
   const taken = new Set<string>();
   const stat = await hands.stat(BACKGROUND_DIR).catch((error: unknown) => Promise.reject(unanswered(error)));
   if (stat === undefined) return taken;
-  if (stat.kind === "link") throw linkDir();
+  if (stat.kind === "link") throw linkDir(hands);
   if (stat.kind !== "dir") return taken;
   for (const entry of await hands.list(BACKGROUND_DIR).catch((error: unknown) => Promise.reject(unanswered(error)))) {
     if (/^[1-9][0-9]*$/.test(entry.name)) taken.add(entry.name);
@@ -225,7 +227,7 @@ const bashBackground = async (processes: Processes, args: unknown, hands: Hands,
       const shell = await startShell(processes, [String(next), command], { cwd: ".", log: logOf(String(next)), waitGroup: true, orphans: "keep", ...(tty ? { pty: { ...TTY_SIZE } } : { stdin: true as const }) });
       return { id: String(next), pid: shell.pid, note: shell.note };
     } catch (error) {
-      if (codeOf(error) === "denied" && / is a link/.test(wordsOf(error))) throw linkDir();
+      if (codeOf(error) === "denied" && / is a link/.test(wordsOf(error))) throw linkDir(hands);
       throw new Error(`the run's box did not start the process: ${wordsOf(error)}`);
     }
   });
@@ -237,7 +239,7 @@ const bashBackground = async (processes: Processes, args: unknown, hands: Hands,
   watch.quiet = undefined; // one runs now, whatever an older end still waits for
   changed(processes);
   const told = [...watch.listeners.values()].map((tells) => tells()).find((words) => words) ?? "";
-  return { text: `Started background process ${id} (process group ${pid})${tty ? " on a terminal" : ""}.${told} Its output goes to ${log} in work/: read it with bash_output {"id": "${id}"}, write its stdin with bash_input, end it with bash_signal. It is ended when this run ends: say so to a person who expects it to stay.${after(note)}`, details: { id, log, pid, ...(tty ? { tty } : {}) } };
+  return { text: `Started background process ${id} (process group ${pid})${tty ? " on a terminal" : ""}.${told} Its output goes to ${hands.filesAt === undefined ? `${log} in work/` : placed(hands, log)}: read it with bash_output {"id": "${id}"}, write its stdin with bash_input, end it with bash_signal. It is ended when this run ends: say so to a person who expects it to stay.${after(note)}`, details: { id, log, pid, ...(tty ? { tty } : {}) } };
 };
 
 const bashOutput = async (processes: Processes, args: unknown): Promise<ToolAnswer> => {

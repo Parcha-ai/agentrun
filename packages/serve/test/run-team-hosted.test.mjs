@@ -1,0 +1,217 @@
+// A team behind the launch hook (trigger-launch-hook.ts): what the host is handed of a lead's start and of a message, and
+// what becomes of its answers. The hook's receiver here plays the host: it starts and delivers through the API.
+import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import { test } from "node:test";
+import { teamCall } from "../dist/runner/team-rows.js";
+import { startRowId, TEAM_STOPPED } from "../dist/team.js";
+import { LAUNCH_HOOK_LATE_START_MS } from "../dist/trigger-launch-hook.js";
+import { isMessageRow } from "../dist/timeline/index.js";
+import { mintSecret } from "../dist/standard-webhooks.js";
+import { teamGoals } from "./goes-on-support.mjs";
+import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
+import { armed, fakeClock, hookServer, until } from "./trigger-support.mjs";
+
+const FAUX_TEAM = new URL("./fixtures/faux-team.mjs", import.meta.url).pathname;
+const answers = (status, body) => (res) => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
+
+/** A server whose starts and messages go to a host that takes them, each through the API, unless `host.no` answers. */
+async function hosted(t, { env = {}, faux = FAUX_TEAM, tools: its = ["ask_person"] } = {}) {
+  const dir = await scratch(t);
+  const log = join(dir, "log.ndjson");
+  const sealKey = randomBytes(32);
+  withEnv(t, { AGENTRUN_RUN_WAKES: "1", AGENTRUN_RUN_TEAMS: "1", AGENTRUN_TEST_TEAM_LOG: log, AGENTRUN_SEAL_KEY: sealKey.toString("base64"), ...env });
+  const token = randomBytes(24).toString("hex");
+  const headers = { authorization: `Bearer ${token}`, "agentrun-workspace": "org:one" };
+  const host = { no: undefined, hold: false, taken: [] };
+  let up;
+  const hook = await hookServer(t, (res, sent) => {
+    if (!sent.made_by_run && host.no?.[sent.kind ?? "start"]) return host.no[sent.kind ?? "start"](res);
+    answers(202, {})(res);
+    if (!host.hold && !sent.made_by_run) void up.then((server) => take(server, sent)).then((taken) => host.taken.push([sent.kind ?? "start", taken.status, taken.body.error?.message]));
+  });
+  const take = (server, sent) => {
+    const trigger_firing = { trigger_id: sent.trigger_id, firing_id: sent.firing_id };
+    return sent.kind === "message"
+      ? server.api("POST", `/runs/${sent.run_id}/messages`, { content: `HOST SAYS ANOTHER AGENT WROTE: ${sent.input.content}`, trigger_firing }, headers)
+      : server.api("POST", `/agents/${sent.agent_id}/runs`, { input: sent.input, trigger_firing }, headers);
+  };
+  const clock = fakeClock(new Date().toISOString());
+  const data = join(dir, "agents");
+  const server = await (up = serve(t, { data, triggerClock: clock, faux, childRuns: {}, apiOnly: true, launchHook: { url: hook.url, secret: mintSecret() }, tokens: [{ id: "host", token }], workspaceTokens: ["host"] }));
+  const api = (method, path, body) => server.api(method, path, body, headers);
+  for (const [id, tools, agents] of [["w1", its], ["lead", ["team", "wake", "ask_person"], ["w1"]]]) {
+    const made = await api("POST", "/agents", agent(id, { tools, ...(agents ? { tool_settings: { team: { agents } } } : {}) }));
+    assert.equal(made.status, 201, JSON.stringify(made.body));
+  }
+  const run = await api("POST", "/agents/lead/runs", { input: { content: "Calls []" } });
+  const lead = run.body.run_id;
+  await follow(api, lead, ["completed"], { deadlineMs: 60_000 });
+  const store = server.store;
+  const call = async (args, of = lead, cap = undefined) => {
+    const row = await store.runs.get(of);
+    const answer = await teamCall({ store, env: process.env, data, sealKey }, { runId: of, agentId: row.agentId, labels: row.labels, ...(cap ? { maxCostUsd: cap } : {}) }, args, randomBytes(8).toString("hex"), Math.max(clock.now(), Date.now()));
+    const text = answer.output.map((part) => part.text).join("");
+    return answer.isError ? text : JSON.parse(text);
+  };
+  const tick = async (by = 31_000) => {
+    const at = Math.max(clock.now(), Date.now()) + by;
+    await armed(clock, at, 10_000).catch(() => undefined);
+    clock.to(new Date(at).toISOString());
+  };
+  const sent = (kind) => hook.got.map((one) => one.sent).filter((one) => one.team && one.kind === kind);
+  const worker = async (name, content = "Hello.") => {
+    assert.equal((await call({ action: "start", agent_id: "w1", name, content })).name, name);
+    return until(async () => (await tick(), (await store.runs.list({ labels: { started_by: lead } })).find((one) => one.labels.worker === name)?.id), 60_000, `worker ${name}`);
+  };
+  const told = async (of) => (await api("GET", `/runs/${of}/timeline`)).body.rows.filter(isMessageRow).map((row) => row.text ?? row.summary);
+  const listed = async (name) => (await call({ action: "list" })).workers.find((one) => one.name === name);
+  /** What the lead's own wakes told the host, as one text. */
+  const news = () => hook.got.map((one) => one.sent).filter((one) => one.made_by_run && one.run_id === lead).map((one) => one.input.content).join("\n");
+  return { api, call, clock, headers, hook, host, lead, listed, news, sent, store, take: (one) => take(server, one), tick, told, worker };
+}
+
+test("the host is handed whose worker a start makes and who wrote a message, the words as they were written", { timeout: 200_000 }, async (t) => {
+  const at = await hosted(t);
+  const a = await at.worker("a", "The task.");
+  const b = await at.worker("b");
+  for (const run of [a, b]) await follow(at.api, run, ["completed"], { deadlineMs: 60_000 });
+  const [start] = at.sent(undefined);
+  assert.deepEqual([start.team, start.agent_id, start.input], [{ lead: at.lead, name: "a" }, "w1", { content: "The task." }]);
+  await at.call({ action: "message", name: "a", content: "One more thing." });
+  await at.call({ action: "message", to: "a", content: "Mine is ready." }, b);
+  await until(async () => (await at.tick(), at.sent("message").length === 2), 60_000, "both handed");
+  assert.deepEqual(at.sent("message").map((one) => [one.run_id, one.team, one.input]).sort((x, y) => (x[1].from < y[1].from ? -1 : 1)), [
+    [a, { lead: at.lead, name: "a", from: "b" }, { content: "Mine is ready." }],
+    [a, { lead: at.lead, name: "a", from: "lead" }, { content: "One more thing." }],
+  ]);
+  // The ended worker is opened by them, in the host's words.
+  await until(async () => (await at.told(a)).filter((text) => text.startsWith("HOST SAYS")).length === 2, 60_000, "read").catch((error) => { throw new Error(`${error.message}: ${JSON.stringify(at.host.taken)}`); });
+  // Nothing else says a team: not the lead's own wake.
+  assert.ok(at.hook.got.map((one) => one.sent).filter((one) => one.made_by_run).every((one) => one.team === undefined));
+});
+
+test("a host's final no is told to the lead with its words, tried once, and a busy one is tried again", { timeout: 200_000 }, async (t) => {
+  const at = await hosted(t);
+  at.host.no = { start: answers(409, { code: "team_cap_over", message: "The team's cost cap\n does not fit $5 more." }) };
+  await at.call({ action: "start", agent_id: "w1", name: "a", content: "x" });
+  await until(async () => (await at.tick(), (await at.listed("a")).state.startsWith("ended")), 60_000, "refused");
+  assert.equal((await at.listed("a")).state, "ended: did not start: team_cap_over: The team's cost cap does not fit $5 more.");
+  await until(async () => (await at.tick(), at.news().includes("A worker you started did not start")), 60_000, "the lead is told");
+  assert.doesNotMatch(at.news(), /cost cap/, "in fixed words");
+  assert.equal(at.sent(undefined).length, 1);
+
+  at.host.no = { start: answers(503, { code: "team_check_unread", message: "Later." }) };
+  await at.call({ action: "start", agent_id: "w1", name: "b", content: "x" });
+  await until(async () => (await at.tick(), at.sent(undefined).length > 1), 60_000, "handed");
+  at.host.no = undefined;
+  const b = await until(async () => (await at.tick(120_000), (await at.store.runs.list({ labels: { started_by: at.lead } }))[0]?.id), 60_000, "started later");
+  await follow(at.api, b, ["completed"], { deadlineMs: 60_000 });
+
+  at.host.no = { message: answers(409, { code: "team_words_refused", message: "Not sent." }) };
+  await at.call({ action: "message", name: "b", content: "bad words" });
+  await until(async () => (await at.tick(), (await at.listed("b")).messages_not_delivered), 60_000, "refused");
+  assert.deepEqual((await at.listed("b")).messages_not_delivered, ["team_words_refused: Not sent."]);
+  await until(async () => (await at.tick(), at.news().includes("A message in your team was not delivered")), 60_000, "the lead is told");
+  assert.equal(at.sent("message").length, 1);
+});
+
+test("a refused start tried again counts as open and against the cap before it is looked at, and frees its place when its host never runs it", { timeout: 200_000 }, async (t) => {
+  const at = await hosted(t);
+  at.host.no = { start: answers(409, { code: "team_cap_over", message: "Not yet." }) };
+  const start = (name, max_cost_usd) => at.call({ action: "start", agent_id: "w1", name, content: "x", max_cost_usd }, at.lead, 10);
+  assert.equal((await start("a", 6)).name, "a");
+  await until(async () => (await at.tick(), (await at.listed("a")).state.startsWith("ended: did not start")), 60_000, "refused");
+
+  at.host.no = undefined;
+  at.host.hold = true;
+  assert.equal((await start("a", 6)).name, "a");
+  assert.equal((await at.listed("a")).state, "starting");
+  assert.match(await start("b", 6), /open workers may spend \$6 .*this start asks \$6/);
+  assert.match((await start("a", 6)).note, /already started/);
+  await until(async () => (await at.tick(), at.sent(undefined).length === 2), 60_000, "handed again");
+  assert.equal((await at.listed("a")).state, "starting");
+
+  await at.tick(LAUNCH_HOOK_LATE_START_MS + 60_000);
+  assert.match((await at.listed("a")).state, /^ended: did not start: its host took it/);
+  assert.equal((await start("b", 6)).name, "b");
+});
+
+test("a message to a worker that asks its person is held by the host's word and handed again", { timeout: 200_000 }, async (t) => {
+  const at = await hosted(t);
+  const a = await at.worker("a");
+  await follow(at.api, a, ["completed"], { deadlineMs: 60_000 });
+  at.host.no = { message: answers(409, { code: "run_asks", message: "It waits for its person." }) };
+  await at.call({ action: "message", name: "a", content: "Wait for me." });
+  await until(async () => (await at.tick(), at.sent("message").length === 1), 60_000, "handed");
+  // One step of the clock for one hold: a clock that runs on while the host answers would pass the next one too.
+  const { id } = (await at.store.triggers.all()).find((one) => one.target.kind === "message_run" && one.target.team);
+  const held = (after) => until(async () => {
+    const [{ status, retryAt }] = await at.store.triggers.firings(id);
+    return status === "due" && retryAt > after && retryAt;
+  }, 30_000, "held");
+  const first = await held(0);
+  await at.tick(first - Math.max(at.clock.now(), Date.now()) + 1_000);
+  await until(() => at.sent("message").length === 2, 30_000, "handed again");
+  assert.equal(new Set(at.sent("message").map((one) => one.firing_id)).size, 1);
+  // It waits longer each time: a minute on, nothing is asked again.
+  const again = await held(first);
+  assert.ok(again - at.clock.now() > 61_000, `again in ${again - at.clock.now()} ms`);
+  await at.tick(61_000);
+  await sleep(1_000);
+  assert.equal(at.sent("message").length, 2);
+  assert.equal((await at.listed("a")).messages_not_delivered, undefined);
+  at.host.no = undefined;
+  await at.tick(again - Math.max(at.clock.now(), Date.now()) + 1_000);
+  await until(() => at.sent("message").length === 3, 60_000, "handed once more");
+  await until(async () => (await at.told(a)).some((text) => text.endsWith("Wait for me.")), 60_000, "read").catch((error) => { throw new Error(`${error.message}: ${JSON.stringify(at.host.taken)}`); });
+});
+
+test("a message the host took, whose worker asks its person by the time it is brought, is handed again and read after the answer", { timeout: 200_000 }, async (t) => {
+  const at = await hosted(t);
+  const a = await at.worker("a", `Calls ${JSON.stringify([["ask_person", { question: "Which?" }]])}`);
+  await follow(at.api, a, ["input_required"], { deadlineMs: 60_000 });
+  await at.call({ action: "message", name: "a", content: "Read me later." });
+  await until(async () => (await at.tick(), at.sent("message").length === 1), 60_000, "handed");
+  // The clock stands while the host brings it: one that runs on would pass the hold, and hand it a second time.
+  await until(() => at.host.taken.some(([kind]) => kind === "message"), 60_000, "brought");
+  assert.deepEqual(at.host.taken.filter(([kind]) => kind === "message").map(([, status]) => status), [409]);
+  const { id } = (await at.store.triggers.all()).find((one) => one.target.kind === "message_run" && one.target.team);
+  const [now] = await at.store.triggers.firings(id);
+  assert.equal(now.status, "due", "it waits to be handed again");
+  assert.equal((await at.listed("a")).messages_not_delivered, undefined);
+  assert.ok(!at.news().includes("not delivered"), "the lead is not told it was lost");
+  assert.ok((await at.api("POST", `/runs/${a}/messages`, { content: "The first." })).status < 300);
+  await follow(at.api, a, ["completed"], { deadlineMs: 60_000 });
+  // Once past the wait, and it stands again while the host brings it.
+  await at.tick(901_000);
+  await until(() => at.sent("message").length === 2, 60_000, "handed again");
+  await until(async () => (await at.told(a)).some((text) => text.endsWith("Read me later.")), 60_000, "read").catch((error) => { throw new Error(`${error.message}: ${JSON.stringify(at.host.taken)}`); });
+  assert.equal((await at.told(a)).filter((text) => text.endsWith("Read me later.")).length, 1, "once");
+});
+
+test("a start the host took is no run once its team was stopped", { timeout: 200_000 }, async (t) => {
+  const at = await hosted(t);
+  at.host.hold = true;
+  await at.call({ action: "start", agent_id: "w1", name: "a", content: "x" });
+  await until(async () => (await at.tick(), at.sent(undefined).length === 1), 60_000, "handed");
+  assert.ok((await at.api("POST", `/runs/${at.lead}/cancel`)).status < 300);
+  await until(async () => (await at.store.triggers.get(startRowId(at.lead, "a"))).disabled?.reason === TEAM_STOPPED, 60_000, "called off");
+  const late = await at.take(at.sent(undefined)[0]);
+  assert.match(late.body.error?.message ?? "", /its team was stopped|whose team was stopped/, JSON.stringify(late.body));
+  assert.equal((await at.store.runs.list({ labels: { started_by: at.lead } })).length, 0);
+});
+
+test("a worker its host starts and hands its lead's message to has no goal by them; a person's word to it is one", { timeout: 200_000 }, async (t) => {
+  const goals = await teamGoals(t);
+  const at = await hosted(t, { env: goals.env, faux: goals.faux, tools: ["wake", "ask_person"] });
+  const run = await at.worker("a", "Count the jars.");
+  const turns = (n) => until(async () => (await at.tick(), (await goals.ends(at.store, run)) === n), 60_000, `turn ${n} is over`);
+  await turns(1);
+  await at.call({ action: "message", name: "a", content: "Count the lids." });
+  await turns(2);
+  const say = async (content, to) => assert.equal((await at.api("POST", `/runs/${to}/messages`, { content })).status, 202);
+  await goals.check({ store: at.store, run, wrote: ["Count the jars.", "Count the lids."], say });
+});

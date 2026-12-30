@@ -79,6 +79,17 @@ export interface ProviderSecrets {
  * A provider, declared once. Every field is data but load(), which imports the provider module only when called:
  * reading a descriptor loads no provider and no vendor SDK.
  */
+/** The calls a server makes for a provider (ProviderDescriptor.calls). */
+export const CALL_OPERATIONS = ["create", "read-request", "read", "end", "adb-on", "adb-off", "list", "credit"] as const;
+export type CallOperationName = (typeof CALL_OPERATIONS)[number];
+export interface ProviderCalls {
+	readonly option: string;
+	readonly base: string;
+	readonly maxSessionSeconds: number;
+	/** Each operation's HTTP method and path, `:id` or `:key` naming the one id it takes. */
+	readonly operations: Readonly<Record<CallOperationName, { readonly method: "GET" | "POST" | "DELETE"; readonly path: string }>>;
+}
+
 export interface ProviderDescriptor<Module extends ProviderModule = ProviderModule> {
 	/** Its id, in the provider registry and in Settings: lowercase letters, digits and hyphens. */
 	readonly id: string;
@@ -211,6 +222,13 @@ export interface ProviderDescriptor<Module extends ProviderModule = ProviderModu
 	 * the server setting for a one-session plan so the router checks this ledger before a start. */
 	readonly ledger?: { readonly option: string; readonly sessionLimitEnv?: string };
 	/**
+	 * Its vendor calls can be made by the server for it: create() then takes a `fetch` as `options[calls.option]` in place of
+	 * its own, and the server answers only the calls listed here, built from `base` (https, fixed) and these paths alone.
+	 * A session's calls: create (the Idempotency-Key header and a body of platform, kind and timeout_seconds, the last no
+	 * more than `maxSessionSeconds`), read-request (by key), read, end, adb-on and adb-off (by id), list and credit.
+	 */
+	readonly calls?: ProviderCalls;
+	/**
 	 * create() takes the server's store of secrets the provider makes for itself (ProviderSecrets: Agent37's SSH key), as
 	 * `options[secrets.option]`: one per server store, sealed at rest, never shown. Without one, a provider keeps what it
 	 * makes for its process alone.
@@ -333,6 +351,8 @@ export function descriptorProblems(value: unknown): string[] {
 	if (d.connect !== undefined && d.connect !== "dial" && d.connect !== "either") problems.push("connect is dial or either");
 	else if ((d.connect === "either") !== (Array.isArray(d.settings) && d.settings.some((setting) => setting?.option === "connect"))) problems.push("connect is either exactly where a setting fills the connect option");
 	if (d.ledger !== undefined && (typeof d.ledger?.option !== "string" || d.ledger.option === "")) problems.push("ledger names the option it fills");
+	const calls = d.calls;
+	if (calls !== undefined && (typeof calls?.option !== "string" || !calls.base?.startsWith("https://") || !Number.isSafeInteger(calls.maxSessionSeconds) || CALL_OPERATIONS.some((name) => typeof calls.operations?.[name]?.path !== "string"))) problems.push("calls names its option, its https base, its longest session and each operation's method and path");
 	if (d.secrets !== undefined && (typeof d.secrets?.option !== "string" || d.secrets.option === "")) problems.push("secrets names the option it fills");
 	if (d.imageEnv !== undefined && (typeof d.imageEnv !== "string" || !/^[A-Z][A-Z0-9_]*$/.test(d.imageEnv))) problems.push("imageEnv is an environment variable name (capital letters, digits and underscores)");
 	if (d.boxImageSize !== undefined) {

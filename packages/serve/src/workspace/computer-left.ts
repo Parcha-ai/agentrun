@@ -15,7 +15,7 @@
 // end, or the janitor's sweep at its deadline.
 import type { MountKind } from "@parcha/agentrun-computer";
 import type { ClaimIdentity } from "./computer-for-claim.js";
-import type { KeptHolder } from "./computer-kept.js";
+import type { KeptHolder, Untold } from "./computer-kept.js";
 import { leftToRemove } from "./run-computer-event.js";
 
 /** How long a computer a lost claim left waits for the same runner's next claim: one minute. */
@@ -40,6 +40,8 @@ export type Left = {
   readonly region?: string;
   /** The daemon version this process had recorded for it (computer-kept.ts Kept.daemon). */
   readonly daemon?: string;
+  /** Who is still to be told of a loss before it (computer-kept.ts Kept.untold). */
+  readonly untold?: readonly Untold[];
   /** Its delete, its interval's end and its mount credential's remove: what the lost claim's release would have done. */
   readonly drop: () => Promise<void>;
 };

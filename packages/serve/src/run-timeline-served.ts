@@ -12,6 +12,7 @@ import type { Context } from "@earendil-works/chord/context";
 import { sameRound, TRIGGER_LABELS, type TimelineEvent } from "./timeline/index.js";
 import { isMessageRow, originOf } from "./timeline/origin.js";
 import { ASK_TOOL } from "./tools.js";
+import type { DeviceKind } from "./questions.js";
 import { bookingEntries, type TimelineBookings } from "./in-flight.js";
 import { outsideSnapshot, readAheadSaid } from "./read-ahead.js";
 import { withDecisions } from "./decision-rows.js";
@@ -28,7 +29,7 @@ import { launchOf } from "./handed-values.js";
 import { capNowOf, type EndData, KINDS } from "./runner/journal-kinds.js";
 import { redactedOutputWhole } from "./key-refusal.js";
 import { commandRequest } from "./runner/loop.js";
-import { type JournalRecords, journalRecords } from "./runner/journal-reader.js";
+import { type JournalRecords, journalRecords, requestsOf } from "./runner/journal-reader.js";
 import { decisionsOverStore } from "./store-reads/decisions.js";
 import { runKindAndState } from "./store-reads/runs.js";
 import { callCutsOnce, runTimeline, servedSince, wholeAnswerFor, wholeAnswers, paneReadsAhead, SERVED_JOURNAL } from "./store-reads/journal.js";
@@ -48,6 +49,8 @@ export type ServedTimelineDeps = {
   readonly statuses?: (agentId: string) => Promise<ReadonlyMap<string, ItemStatus> | undefined>;
   /** False: no row's words say a cost; its usage alone carries it (TimelineOptions.costWords). */
   readonly costWords?: boolean;
+  /** TimelineOptions.deviceAnswers. */
+  readonly deviceAnswers?: readonly DeviceKind[];
 };
 
 /** The last read of each run's rows asked of a store's readers and not over yet, by run (inTurn). */
@@ -96,17 +99,8 @@ function withQuestionAnswers(rows: TimelineEvent[], commands: readonly Command[]
     byRequest.set(commandRequest(command.id), { places, shown: Array.isArray(shown) ? shown : undefined });
   }
   if (!byRequest.size && !marked.size) return rows;
-  const requests = new Map<number, string>();
-  for (const item of records.submissions ?? []) {
-    if (item.type === "input" && item.entry !== undefined && item.requestId) requests.set(Number(item.entry), item.requestId);
-  }
-  for (const entry of records.entries) {
-    if (entry.kind !== KINDS.message) continue;
-    const data = entry.data as { requestId?: unknown; commandId?: unknown } | null;
-    if (typeof data?.requestId === "string") requests.set(Number(entry.id), data.requestId);
-    else if (typeof data?.commandId === "number") requests.set(Number(entry.id), commandRequest(data.commandId));
-  }
-  const requestOf = (row: TimelineEvent) => requests.get(Number(row.id.split(":")[1]))?.replace(/(:again)+$/, "");
+  const requests = requestsOf(records);
+  const requestOf = (row: TimelineEvent) => requests.get(Number(row.id.split(":")[1]));
   const ofRequest = new Map<string, number>();
   for (const [row, of] of marked) {
     const request = requestOf(row);
@@ -207,7 +201,7 @@ async function timelineRowsNow(deps: ServedTimelineDeps, store: Store, runId: st
       // A call's arguments, or a web call's output, split across two strings are withheld whole in every read, with calls
       // or without (TimelineOptions.holds).
       const costWords = deps.costWords !== false;
-      const options = { redact, holds, webHolds, held, settled: ended, ended: view ? view.state !== "running" : false, ...(costWords ? {} : { costWords }), ...(calls ? { calls: calls === "inputs" ? { ...wholeCalls, noOutput: true as const } : wholeCalls } : {}) };
+      const options = { redact, holds, webHolds, held, settled: ended, ended: view ? view.state !== "running" : false, ...(costWords ? {} : { costWords }), ...(deps.deviceAnswers?.length ? { deviceAnswers: deps.deviceAnswers } : {}), ...(calls ? { calls: calls === "inputs" ? { ...wholeCalls, noOutput: true as const } : wholeCalls } : {}) };
       const timeline = await wholeAnswers(snapshot, runId, context, await runTimeline(snapshot, runId, context, options), options, wholeAnswerFor(values), since);
       // A run whose booked spend passed its cap says so, by how much, after its usage row (run-view.ts withOverCap, as main's
       // served Timeline did): at the cap as it stands (a raise taken counts, capNowOf).

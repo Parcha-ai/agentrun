@@ -506,14 +506,10 @@ export const TRIGGER_HOLDS = `CREATE TABLE IF NOT EXISTS trigger_holds (
     PRIMARY KEY (trigger_id, key, holder, kind)
   ) STRICT`;
 
-/** The computers that live as long as a coding task (store.taskComputers, task-computers.ts): one row per task, and one
- *  event per write of it that says what was done and who asked. A task's name (`task_id`) is its workspace's own, or its
- *  own among those of no workspace (`workspace` null): `task_key` holds the two as one value that is never null, so one
- *  UNIQUE of the table keeps both, where a null in it would match nothing. What is written during a change of a row's
- *  state names the change (`change_id`), which holds the row until `change_until`. `running_since` is set while a machine
- *  of it may run.
- *  No foreign key to runs: a computer outlives the run that took it last (`run_id`). Tables no earlier build reads: in
- *  STORE_DDL, and made at a server open on a store an earlier build made. On Postgres: 0053_task_computers.sql. */
+/** Two empty tables that nothing reads or writes. They were made for a record of computers kept over many runs, which no
+ *  server or runner used, and which is gone. The tables stay while a server may still be rolled back to a release that has
+ *  that record; a later release drops them. Until then a new store holds them too, so it is the same as one made earlier,
+ *  on SQLite as on Postgres (0053_task_computers.sql). */
 export const TASK_COMPUTERS: readonly string[] = [
   `CREATE TABLE IF NOT EXISTS task_computers (
     id TEXT PRIMARY KEY,

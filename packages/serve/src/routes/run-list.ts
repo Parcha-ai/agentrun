@@ -16,6 +16,7 @@ import { utcOf } from "../stats.js";
 import { ID } from "../validate.js";
 import type { RunCut } from "../run-cut.js";
 import { workingSpend } from "../working-spend.js";
+import { teamsOf } from "../run-team-view.js";
 import { runWakesOf } from "../run-wake-view.js";
 
 /** GET /runs' `source`, once: a source's name (claude-code, codex, ...) keeps the runs imported from it, `live` the runs not imported. */
@@ -78,13 +79,15 @@ const LIST_BUILD_MS = 5_000;
 interface RunListDeps {
   readonly store: Store;
   readonly ctx: Context;
-  readonly lister: Pick<Lister, "build" | "recent">;
+  readonly lister: Pick<Lister, "build" | "recent"> & Partial<Pick<Lister, "listBuilding">>;
   viewDepsFor(origin: string): ViewDeps;
   serverSecrets(): string[];
   /** A run's cut (run-cut.ts runCutValues), which the names in its spend are cut by. */
   runCut(runId: string): Promise<RunCut>;
   /** Runs are woken here (AGENTRUN_RUN_WAKES): a completed run that will wake says so. */
   readonly wakes?: boolean;
+  /** Runs lead teams here (AGENTRUN_RUN_TEAMS): a run says how many workers it started, or whose it is. */
+  readonly teams?: boolean;
   scopeOf(): { workspace?: string };
   needAgent(id: string): Promise<AgentEntry>;
   linkOrigin(req: IncomingMessage): string;
@@ -93,11 +96,21 @@ interface RunListDeps {
 }
 
 export function runListRoutes({
-  store, ctx, lister, viewDepsFor, serverSecrets, runCut, scopeOf, needAgent, linkOrigin, wakes = false, clock = () => performance.now(),
+  store, ctx, lister, viewDepsFor, serverSecrets, runCut, scopeOf, needAgent, linkOrigin, wakes = false, teams = false, clock = () => performance.now(),
 }: RunListDeps) {
+  /** `work`, which calls `begin` before it builds a listing: from there to its end the lister renews none. */
+  async function building<T>(work: (begin: () => void) => Promise<T>): Promise<T> {
+    let end: (() => void) | undefined;
+    try {
+      return await work(() => void (end ??= lister.listBuilding?.()));
+    } finally {
+      end?.();
+    }
+  }
+
   /** A page of runs from the store, newest first: `agent`, `revision` and `status` narrow it. `res` is the answer it is
    *  for: once that is closed (its client left), no further listing is built. */
-  async function runsPage(res: ServerResponse, url: URL, filter: { agent?: string; revision?: string }, origin: string, only: Pick<ListedFilter, "source" | "startedFrom" | "startedBefore" | "model"> = {}) {
+  async function runsPage(begin: () => void, res: ServerResponse, url: URL, filter: { agent?: string; revision?: string }, origin: string, only: Pick<ListedFilter, "source" | "startedFrom" | "startedBefore" | "model"> = {}) {
     const vd = viewDepsFor(origin);
     // The Agent Factory's page, from the rows too: each run's list item and what its listing keeps for the factory
     // (store-view.ts KeptFactory), built once per change of the run as the list below builds them, so a refresh builds no
@@ -121,6 +134,7 @@ export function runListRoutes({
         // A run purged since the page's rows were read has no listing to show (Runs.listings).
         if (!read) continue;
         const held = read.listing !== null && !read.behind && builtOfNow(read.listing, secrets, passing) && keptFactory(read.listing, secrets, passing) ? read.listing : undefined;
+        if (!held) begin();
         const listing = held ?? (await lister.build(row.id, read.listMark, vd)).listing;
         const factory = listing && keptFactory(listing, secrets, passing);
         if (!listing || !factory) continue;
@@ -182,6 +196,7 @@ export function runListRoutes({
             // The offset counts matches, so a page cut short before its first one would be given again: it goes on to that.
             if (res.destroyed || (runs.length > 0 && spent())) return { runs, next_cursor: nextCursor(offset + runs.length, Infinity) };
             began ??= clock();
+            begin();
             kept = (await lister.build(row.id, listMark, vd)).listing;
           }
           if (!kept || kept.item.status !== status) continue;
@@ -204,6 +219,7 @@ export function runListRoutes({
         // The offset counts the rows read, listed or not.
         if (res.destroyed || spent()) return { runs, next_cursor: nextCursor(offset + i, Infinity) };
         began ??= clock();
+        begin();
         kept = await listNow(row, listMark);
       }
       if (kept) runs.push(listedItem(kept, origin, row.archivedAt ?? agentArchivedAt, secrets, passing, agentName));
@@ -227,23 +243,24 @@ export function runListRoutes({
     return { runs: [], working, next_cursor: nextCursor(offset + limit, offset + limit + (more ? 1 : 0)) };
   }
 
-  /** `page` with each run's next wake and missed one (run-wake-view.ts), read once for them all. */
+  /** `page` with each run's next wake and missed one (run-wake-view.ts), and how many workers it leads or whose it is
+   *  (run-team-view.ts), each read once for them all. */
   async function withWakes<P extends { runs: Record<string, unknown>[] }>(page: P): Promise<P> {
-    if (!wakes) return page;
-    const next = await runWakesOf(store, page.runs, runCut);
-    return next.size === 0 ? page : { ...page, runs: page.runs.map((run) => ({ ...run, ...next.get(String(run.run_id)) })) };
+    const [next, led] = await Promise.all([wakes ? runWakesOf(store, page.runs, runCut) : undefined, teams ? teamsOf(store, page.runs) : undefined]);
+    if (!next?.size && !led?.size) return page;
+    return { ...page, runs: page.runs.map((run) => ({ ...run, ...next?.get(String(run.run_id)), ...led?.get(String(run.run_id)) })) };
   }
 
   async function listRuns(req: IncomingMessage, res: ServerResponse, url: URL, id: string) {
     await needAgent(id);
-    return send(res, 200, await withWakes(await runsPage(res, url, { agent: id }, linkOrigin(req))));
+    return send(res, 200, await withWakes(await building((begin) => runsPage(begin, res, url, { agent: id }, linkOrigin(req)))));
   }
 
   async function listAllRuns(req: IncomingMessage, res: ServerResponse, url: URL) {
     if (url.searchParams.has("view")) return send(res, 200, await lightRunsPage(url));
     const agent = url.searchParams.get("agent") ?? undefined;
     const revision = url.searchParams.get("revision") ?? undefined;
-    return send(res, 200, await withWakes(await runsPage(res, url, { ...(agent ? { agent } : {}), ...(revision ? { revision } : {}) }, linkOrigin(req), runsOnly(url))));
+    return send(res, 200, await withWakes(await building((begin) => runsPage(begin, res, url, { ...(agent ? { agent } : {}), ...(revision ? { revision } : {}) }, linkOrigin(req), runsOnly(url)))));
   }
 
   /** How the runs of each of `agentIds` stand (Runs.standing), as an agent's `runs` says it: the numbers, when its newest
@@ -251,7 +268,7 @@ export function runListRoutes({
    *  or cut of other secrets, and if it then says another status, the runs are read again: another may be the one to show,
    *  and the numbers are of the same moment as it. Each run is built once at most, all within LIST_BUILD_MS: past it, `top`
    *  is left out rather than waited for. */
-  async function standingOf(agentIds: readonly string[], origin: string): Promise<Map<string, Record<string, unknown>>> {
+  async function standingOf(begin: () => void, agentIds: readonly string[], origin: string): Promise<Map<string, Record<string, unknown>>> {
     const vd = viewDepsFor(origin);
     const secrets = serverSecrets(), passing = vd.passingSecrets?.() ?? [];
     const shown = new Map<string, KeptListing | undefined>();
@@ -269,6 +286,7 @@ export function runListRoutes({
           listing = row && (await lister.recent(row, vd));
           if (!listing && (began === undefined || clock() - began < LIST_BUILD_MS)) {
             began ??= clock();
+            begin();
             listing = (await lister.build(read.id, read.listMark, vd)).listing;
           }
           if (listing && saysOf(listing) !== saysOf(read.listing)) moved = true;
@@ -286,5 +304,5 @@ export function runListRoutes({
     return out;
   }
 
-  return { listRuns, listAllRuns, standingOf };
+  return { listRuns, listAllRuns, standingOf: (agentIds: readonly string[], origin: string) => building((begin) => standingOf(begin, agentIds, origin)) };
 }

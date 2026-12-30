@@ -19,6 +19,9 @@
 //   conn-lost      MARKER_A for the first claim that asks, after a refusal of it too; "connection_revoked" for each later one
 //   conn-old       422 {"code": "unknown_kind"}, as a host from before the kind answers
 //   conn-expired   MARKER_A, already expired
+//   conn-far       MARKER_A, for a day longer than 90
+//   conn-quarter   MARKER_A, for a minute less than 90 days
+//   conn-endless   MARKER_A, with no expires_at
 //   conn-elsewhere MARKER_A sealed for another run
 //   conn-otherkey  MARKER_A sealed to another worker key
 //   conn-silent    500
@@ -63,6 +66,7 @@ const SHORT_MS = 3_000;
 const short = () => new Date(Date.now() + 60_000 + SHORT_MS).toISOString();
 /** The runs that have had their first token. */
 const answered = new Set();
+const DAY_MS = 86_400_000;
 const later = () => new Date(Date.now() + 3_600_000).toISOString();
 
 /** The epoch of the first claim conn-lost was asked by. */
@@ -83,6 +87,8 @@ const server = createServer((req, res) => {
       say({ ask, headers: { "user-agent": req.headers["user-agent"], "webhook-id": req.headers["webhook-id"] }, verified: ok, answered });
       res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(answer));
     };
+    // A trigger's message to a run, a run's wake among them: taken, to be sent back by the test.
+    if (ok && ask.kind === "message") return send(202, {}, "a firing, taken");
     if (!ok || ask.kind !== "model_login") return send(401, { code: "unsigned" }, "refused: unsigned or another kind");
     const answerWith = (token, over = {}, expires = later()) => {
       const binding = { ...ask, ...over, expires_at: expires };
@@ -116,6 +122,12 @@ const server = createServer((req, res) => {
         return send(422, { code: "unknown_kind" }, "unknown_kind");
       case "conn-expired":
         return answerWith(MARKER_A, {}, new Date(Date.now() - 1_000).toISOString());
+      case "conn-far":
+        return answerWith(MARKER_A, {}, new Date(Date.now() + 91 * DAY_MS).toISOString());
+      case "conn-quarter":
+        return answerWith(MARKER_A, {}, new Date(Date.now() + 90 * DAY_MS - 60_000).toISOString());
+      case "conn-endless":
+        return send(200, { envelope: seal(MARKER_A, { ...ask, expires_at: "" }) }, "sealed A, no expiry");
       case "conn-elsewhere":
         return answerWith(MARKER_A, { run_id: `${ask.run_id}-other` });
       case "conn-otherkey":

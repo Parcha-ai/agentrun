@@ -8,6 +8,7 @@ import { Chip } from "@/components/ui/chip";
 import { Spinner } from "@/components/ui/spinner";
 import { embedKind } from "@/lib/artifact";
 import { chargeWords, clock, markdown, openLinkedFile } from "@/lib/format";
+import { wakeStepParts } from "@/lib/wake";
 import { mcpToolLabel } from "@/lib/mcp";
 import { rowDetail, rowFailed, rowInterrupted, rowPaused, rowRefused, type Step, steps } from "@/lib/timeline";
 import { kindWithModel, ranOnWords } from "@/workflow-ui/lib/nodeModel";
@@ -189,8 +190,14 @@ function Row({ step, last, ended, waitingChip, files, onOpen, fileUrl, shared }:
           <span className="caps shrink-0 pt-0.5 text-label text-muted-foreground">{clock(row.timestamp)}</span>
           {detail && <ChevronRight className={cn("mt-0.5 size-4 shrink-0 text-muted-foreground transition-transform", open && "rotate-90")} aria-hidden />}
         </button>
+        {row.wake && (
+          <p className="mt-0.5 break-words text-small text-muted-foreground">
+            {wakeStepParts(row.wake).map((part, i) => typeof part === "string" ? part
+              : <a key={i} href={part.href} target="_blank" rel="noopener noreferrer" className="underline underline-offset-2 hover:text-foreground">{part.label}</a>)}
+          </p>
+        )}
         {questions?.map((q, i) => (
-          <Fragment key={i}>
+          <Fragment key={q.place}>
             {i > 0 && <p className="mt-3 break-words text-prose leading-snug">{inline(q.question)}</p>}
             {q.options?.length ? (
               <ul aria-label={q.question} className="mt-2 space-y-1 text-body">

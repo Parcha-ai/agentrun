@@ -271,7 +271,7 @@ test("agentrun muse: a new run, Muse attached to it with nothing of the person's
   assert.equal(tui.repository, tui.cwd, "Muse's workspace is its own folder, never the person's repository");
   // A socket's path holds 104 characters on macOS, and Muse's is 54 below its data folder.
   assert.ok(tui.env.XDG_DATA_HOME.length + 54 < 104, tui.env.XDG_DATA_HOME);
-  assert.match(out.err, /run-7 holds a short while for a client/);
+  assert.match(out.err, /run-7 keeps its conversation, so you can continue with agentrun muse --run run-7/);
   assert.equal(seen.cancels, 0);
   clean(tui);
   const other = await cli(env, ["muse", "--agent", "coder", "--base-url", base], { cwd: dir });

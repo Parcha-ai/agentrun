@@ -411,3 +411,73 @@ test("each sync of a synced folder is said: the call that asked it, the entries 
   ]);
   for (const line of lines) assert.ok(!line.includes("secret-name") && !line.includes("/workspace"), `a sync line carries a path: ${line}`);
 });
+
+test("a sync's line says the bytes it read out of the computer and the time it waited for them, reads at once counted once; one that read nothing says neither", async () => {
+  const { holdSynced, syncOf } = await import("../dist/workspace/synced-folder.js");
+  const lines = [];
+  const mark = stepMarks(RUN, (line) => void lines.push(line));
+  const bodies = new Map([["a.txt", Buffer.alloc(1001, "a")], ["b.txt", Buffer.alloc(2000, "b")]]);
+  const waits = [];
+  let files = [];
+  const client = {
+    async call(method, params) {
+      if (method === "tar.push.begin") return { ok: true, value: { id: "push" } };
+      if (method === "files.list") return { ok: true, value: { entries: files, truncated: false } };
+      if (method !== "files.read") return { ok: true, value: {} };
+      await new Promise((resolve) => waits.push(resolve));
+      const body = bodies.get(params.path.slice("/workspace/".length));
+      return { ok: true, value: { data: body.toString("base64"), eof: true, size: body.length } };
+    },
+    close() {},
+  };
+  const put = [];
+  const done = { ok: true, value: undefined };
+  const store = { async *entries() {}, async *read() {}, async readMeta() {}, async put(path) { put.push(path); return done; }, async mkdir() { return done; }, async remove() { return done; }, async meta() { return done; } };
+  const sync = syncOf({ folder: await holdSynced(store, client, { entries: [], linkObjects: [], meta: { modes: {}, links: {} } }) }, mark);
+  const syncs = () => stepMarksOf(lines.join("\n")).filter((one) => one.step === "computer.sync").map((one) => one.fields);
+  assert.equal((await sync()).ok, true);
+  assert.deepEqual(syncs(), [{ why: "claim", listed: "0", put: "0", coalesced: "0" }]);
+  files = [...bodies].map(([path, body], n) => ({ path: `/workspace/${path}`, type: "file", size: body.length, mode: 0o644, mtimeMs: 1_000 + n * 10_000 }));
+  const began = performance.now();
+  const second = sync();
+  await until(() => waits.length === 2, "both files are being read");
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  for (const answer of waits) answer();
+  assert.equal((await second).ok, true);
+  const took = performance.now() - began;
+  assert.deepEqual(put.toSorted(), ["a.txt", "b.txt"]);
+  const { fetch_bytes, fetch_ms, ...rest } = syncs()[1];
+  assert.deepEqual([fetch_bytes, rest], ["3001", { why: "claim", listed: "2", put: "2", coalesced: "0" }]);
+  assert.ok(Number(fetch_ms) >= 119 && Number(fetch_ms) <= Math.ceil(took), `waited ${fetch_ms} ms of the sync's ${took}`);
+});
+
+test("a read that failed is waited for but brings no bytes, and a tar's pieces add up", async () => {
+  const { fetchTallied, SyncTally, syncTally } = await import("../dist/workspace/sync-tally.js");
+  const answers = [{ ok: true, value: { data: Buffer.alloc(700).toString("base64"), eof: false } }, { ok: true, value: { data: Buffer.alloc(41).toString("base64"), eof: true } }, { ok: false, error: { code: "gone", message: "the computer is gone" } }];
+  const client = fetchTallied({ async call(method) { if (method !== "tar.pull.read") return { ok: true, value: { data: "AAAA" } }; const answer = answers.shift(); if (answer === undefined) throw new Error("no more"); return answer; }, close() {} });
+  const tally = new SyncTally();
+  await syncTally.run(tally, async () => {
+    await client.call("files.stat", {});
+    for (let n = 0; n < 3; n++) await client.call("tar.pull.read", { id: "1" });
+    await assert.rejects(client.call("tar.pull.read", { id: "1" }), /no more/);
+  });
+  // Outside a sync nothing is told.
+  await assert.rejects(client.call("tar.pull.read", { id: "1" }), /no more/);
+  assert.equal(tally.fields().fetch_bytes, 741);
+});
+
+test("a read still out when the line is written counts up to then, and its time is not counted again once it ends", async () => {
+  const { SyncTally } = await import("../dist/workspace/sync-tally.js");
+  const tally = new SyncTally();
+  assert.deepEqual(tally.fields(), {}, "nothing was read");
+  const began = performance.now();
+  const ended = tally.fetching();
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  const out = tally.fields();
+  assert.equal(out.fetch_bytes, 0);
+  assert.ok(out.fetch_ms >= 59 && out.fetch_ms <= Math.ceil(performance.now() - began), `counted ${out.fetch_ms} ms`);
+  ended(10);
+  const over = tally.fields();
+  assert.equal(over.fetch_bytes, 10);
+  assert.ok(over.fetch_ms >= out.fetch_ms && over.fetch_ms <= Math.ceil(performance.now() - began), `counted ${over.fetch_ms} ms`);
+});

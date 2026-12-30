@@ -103,9 +103,8 @@ page.
 
 ## Learning for existing backend SDK agents
 
-The development build includes `withClaudeAgentLearning` from `@parcha/agentrun-client/claude` and
-`withCodexAgentLearning` from `@parcha/agentrun-client/codex`. Use the client and server from the same reviewed
-checkout; these new exports are not a guarantee about the current npm release.
+The package has `withClaudeAgentLearning` in `@parcha/agentrun-client/claude` and `withCodexAgentLearning` in
+`@parcha/agentrun-client/codex`. Use the client and the server of the same release.
 
 | Existing backend | Cookbook |
 | --- | --- |

@@ -1,6 +1,10 @@
-export type Answer = { question: number; picked?: string[]; text?: string; note?: string };
+import { ASKS, type Asks, DEVICE_KINDS, type DeviceKind, type Given, kindSpec } from "./device-kinds/index.js";
+import { visibleQuestionPlaces } from "./timeline/question-places.js";
+
+export { DEVICE_KINDS, type DeviceKind, type Given } from "./device-kinds/index.js";
+export type Answer = { question: number; picked?: string[]; given?: Given; text?: string; note?: string };
 export type Choice = { label: string; description?: string; preview?: string; left_out?: ("description" | "preview")[] };
-export type Question = { question: string; header?: string; multiSelect: boolean; options?: Choice[] };
+export type Question = { question: string; header?: string; multiSelect: boolean; options?: Choice[]; wants?: DeviceKind } & Asks;
 
 const string = { type: "string" };
 export const askParameters = {
@@ -20,6 +24,22 @@ export const askParameters = {
     answers: {}, annotations: {}, metadata: {},
   },
 };
+
+/** askParameters where a question may ask for something from the person's device. */
+export function askParametersWith(kinds: readonly DeviceKind[]) {
+  if (!kinds.length) return askParameters;
+  const parameters = structuredClone(askParameters) as { properties: { questions: { items: { properties: Record<string, unknown> } } } };
+  const { properties } = parameters.properties.questions.items;
+  const on = DEVICE_KINDS.filter((kind) => kinds.includes(kind));
+  const says = [
+    "What the person can hand over from their device as the answer, never beside options.",
+    ...on.map((kind) => kindSpec(kind).tool),
+    "They may answer in words, or say no.",
+  ];
+  properties.wants = { type: "string", enum: on, description: says.join(" ") };
+  for (const kind of on) Object.assign(properties, kindSpec(kind).asks?.tool);
+  return parameters;
+}
 
 type Fields = Record<string, unknown>;
 const record = (value: unknown): value is Fields => !!value && typeof value === "object" && !Array.isArray(value);
@@ -65,8 +85,8 @@ function choices(list: unknown, multi: boolean, redact: (s: string) => string): 
   return options.length >= 2 ? options : undefined;
 }
 
-/** Read the original arguments, including on harnesses that keep no result details. */
-export function questionsOf(args: Fields, redact: (s: string) => string = s => s): Question[] {
+/** Read the original arguments, including on harnesses that keep no result details. `kinds`: what a question may want. */
+export function questionsOf(args: Fields, redact: (s: string) => string = s => s, kinds: readonly DeviceKind[] = []): Question[] {
   const questions: Question[] = [];
   const list = Array.isArray(args.questions) ? args.questions : [];
   for (const item of [{ question: args.question }, ...list]) {
@@ -86,6 +106,10 @@ export function questionsOf(args: Fields, redact: (s: string) => string = s => s
     const options = length(text) <= 2000 && question === q.question && (item.multiSelect === undefined || typeof item.multiSelect === "boolean")
       ? choices(item.options, multiSelect, redact) : undefined;
     if (options) q.options = options;
+    else if (kinds.includes(item.wants as DeviceKind)) {
+      q.wants = item.wants as DeviceKind;
+      Object.assign(q, kindSpec(q.wants).asks?.read(item));
+    }
     questions.push(q);
   }
   return questions;
@@ -93,12 +117,12 @@ export function questionsOf(args: Fields, redact: (s: string) => string = s => s
 
 /** Pi validates before execute. Repair each entry separately so a malformed choice cannot reject
  *  its question. Leave the grouping of excess questions to execute, just as on the other harnesses. */
-export function prepareAsk(input: unknown) {
+export function prepareAsk(input: unknown, kinds: readonly DeviceKind[] = []) {
   if (!record(input)) return {};
   const plain = typeof input.question === "string" && input.question ? { question: input.question } : {};
   if (input.questions === undefined) return plain;
   const list = Array.isArray(input.questions) ? input.questions : [];
-  const questions = list.flatMap(item => questionsOf({ questions: [item] }));
+  const questions = list.flatMap(item => questionsOf({ questions: [item] }, undefined, kinds));
   for (const q of questions) for (const option of q.options ?? []) {
     // An empty field is the schema-valid spelling of an omitted value. Execute records the omission.
     for (const key of option.left_out ?? []) option[key] = "";
@@ -112,7 +136,11 @@ export function fitQuestions(questions: Question[]) {
   let size = 0;
   const optionSize = (o: Choice) => length(o.label) + length(o.description) + length(o.preview);
   for (const [i, q] of questions.entries()) {
-    if (i >= 4) delete q.options;
+    if (i >= 4) {
+      delete q.options;
+      delete q.wants;
+      for (const field of ASKS) delete q[field];
+    }
     size += length(q.question) + length(q.header);
     for (const o of q.options ?? []) size += optionSize(o);
   }
@@ -143,6 +171,7 @@ export function fitQuestions(questions: Question[]) {
   }
 }
 
-export const questionText = (questions: Question[]) => questions.map((q, i) =>
-  (questions.length > 1 ? `${i + 1}. ` : "") + q.question + (q.options ? ` [${q.options.map(o => o.label).join(", ")}]` : "")
-).join("\n\n");
+export const questionText = (questions: Question[]) => visibleQuestionPlaces(questions).map((place, i, places) => {
+  const q = questions[place]!;
+  return (places.length > 1 ? `${i + 1}. ` : "") + q.question + (q.options ? ` [${q.options.map(o => o.label).join(", ")}]` : "");
+}).join("\n\n");

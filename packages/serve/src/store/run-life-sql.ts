@@ -33,8 +33,8 @@ export const costPersonStop = `state = '${state}' AND COALESCE(outcome, '') = '$
 export const idleStoppedTurn = `${stoppedTurn} AND imported_from IS NULL AND purged_at IS NULL AND ${agenticRevision}`;
 
 /** Reopening checks the launch harness, even before a proposal links the learning run.
- *  The caller supplies its dialect's JSON expression for the harness. */
-export const reopenableRun = (harness: string): string => `(state = 'ended' OR (${stoppedTurn})) AND imported_from IS NULL AND purged_at IS NULL
+ *  The caller supplies its dialect's JSON expression for the harness. `orFailed`: the one failed end a goal's wake opens. */
+export const reopenableRun = (harness: string, orFailed = ""): string => `(state = 'ended' OR (${stoppedTurn})${orFailed}) AND imported_from IS NULL AND purged_at IS NULL
   AND ${agenticRevision}
   AND NOT EXISTS (SELECT 1 FROM run_launch WHERE run_launch.run_id = runs.id AND ${harness} = 'learning')`;
 

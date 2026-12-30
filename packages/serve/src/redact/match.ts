@@ -504,7 +504,7 @@ function keyLineStart(text: string, from: number): number {
  *  escaped) and what stands before that run (`lead`). What ends a string literal's line (`\n" +`) is passed over. */
 function keyLineBack(text: string, end: number): { at: number; from: number; to: number; count: number; lead: string } {
   let to = end;
-  while (to > 0 && end - to < 16 && " \t\"'`,+".includes(text[to - 1]!) && !(text[to - 1] === "+" && KEY_BASE64(text.charCodeAt(to - 2)))) to--;
+  while (to > 0 && end - to < 16 && " \t\"'`,+".includes(text[to - 1]!) && !(text[to - 1] === "+" && (text[to - 2] === "/" || KEY_BASE64(text.charCodeAt(to - 2))))) to--;
   if (to < end) to = breakStart(text, to);
   let from = to;
   let count = 0;
@@ -1133,11 +1133,12 @@ export const SEPARATOR = "\uffff";
  *  a reader reads a value through: U+FFFE, the interlinear annotation characters (U+FFF9-FFFB), the noncharacters
  *  U+FDD0-FDEF, a private use character (U+E000-F8FF), the braille blank (U+2800, no whitespace) and a lone surrogate
  *  (with the u flag a surrogate pair is one character, and stays). */
-const IGNORABLE = /[\p{Default_Ignorable_Code_Point}\u0000-\u0008\u000e-\u001f\u007f-\u009f\u2800\ud800-\udfff\ue000-\uf8ff\ufdd0-\ufdef\ufff9-\ufffb\ufffe\uffff]+/gu;
-const GONE = /[\s\p{Default_Ignorable_Code_Point}]+/gu;
+// Each in bounded steps: one match over millions of characters can run out of the engine's stack.
+const IGNORABLE = /[\p{Default_Ignorable_Code_Point}\u0000-\u0008\u000e-\u001f\u007f-\u009f\u2800\ud800-\udfff\ue000-\uf8ff\ufdd0-\ufdef\ufff9-\ufffb\ufffe\uffff]{1,65536}/gu;
+const GONE = /[\s\p{Default_Ignorable_Code_Point}]{1,65536}/gu;
 
 /** Combining marks: an accent, a cedilla, an enclosing circle. */
-const MARKS = /\p{M}+/gu;
+const MARKS = /\p{M}{1,65536}/gu;
 
 /** `text` as a view reads it, and as a held value's needles are read: decomposed (NFKD), its combining marks dropped,
  *  then NFKC, with its whitespace and its characters that render as nothing gone, before (so one between a letter and

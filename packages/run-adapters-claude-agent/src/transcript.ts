@@ -86,6 +86,9 @@ export function echoes(held: string, result: unknown): boolean {
   return typeof result === 'string' && result !== '' && held === result;
 }
 
+/** What the run reads after a text that broke off, once the next try shows itself. */
+const BROKE_OFF = 'The answer above broke off before its end. The model was asked again.';
+
 // The SDK's message union, structurally (the SDK is a peer dependency).
 type SdkMessage = { type: string; subtype?: string; parent_tool_use_id?: string | null; [k: string]: unknown };
 
@@ -128,7 +131,18 @@ export class TranscriptBuilder {
     if (m.type !== 'result' && !(m.type === 'assistant' && (m.message as { model?: unknown } | undefined)?.model === SYNTHETIC_MODEL)) this.sayHeld();
     if (m.type === 'stream_event') {
       const ev = m.event as { type?: string; message?: { id?: unknown }; delta?: { type?: string; text?: string; stop_reason?: string | null } } | undefined;
-      if (ev?.type === 'message_start') this.streaming = typeof ev.message?.id === 'string' ? ev.message.id : undefined;
+      if (ev?.type === 'message_start') {
+        // Text no whole message claimed, and a new message: the answer broke off and this is the next try, a message of
+        // its own.
+        if (this.partial !== '' && !this.cutPending) {
+          this.sink.live({ type: 'text_end' });
+          this.saying = false;
+          this.sayBrokeOff();
+          this.partial = '';
+          this.unclaimed = false;
+        }
+        this.streaming = typeof ev.message?.id === 'string' ? ev.message.id : undefined;
+      }
       // A message the model's output limit cut: the CLI resumes it in the same turn ("Output token limit hit"), and the
       // message that follows is the model's next one, not more of this one.
       if (ev?.type === 'message_delta' && ev.delta?.stop_reason === 'max_tokens') this.cutPending = true;
@@ -243,9 +257,9 @@ export class TranscriptBuilder {
   }
 
   /** A text block of an `assistant` message (`id` its id): in the turn's text, and said live unless it streamed. */
-  private say(id: string | undefined, text: string): void {
+  private say(id: string | undefined, text: string, synthetic = false): void {
     this.said = this.said ? `${this.said}\n\n${text}` : text;
-    this.sayUnstreamed(id, text);
+    this.sayUnstreamed(id, text, synthetic);
   }
 
   /** Drop the held answer that only echoes `result`, a turn's error. */
@@ -267,6 +281,9 @@ export class TranscriptBuilder {
    *  said from an answer, so what it made itself is never said or written as one. With `tell` it is told as a notice, in
    *  the CLI's words, marked `error` when the CLI says it reports one. */
   cut(tell: boolean): void {
+    // A stopped answer did not break off: the next turn's first message says nothing of it.
+    this.partial = '';
+    this.unclaimed = false;
     const held = this.held;
     this.held = [];
     if (!tell) return;
@@ -277,7 +294,7 @@ export class TranscriptBuilder {
   sayHeld(): void {
     const held = this.held;
     this.held = [];
-    for (const one of held) this.say(one.id, one.text);
+    for (const one of held) this.say(one.id, one.text, true);
   }
 
   /**
@@ -286,9 +303,10 @@ export class TranscriptBuilder {
    * came under its `message_start`; one with none, when the deltas since the last text block say its text exactly (a
    * streamed block's text is its deltas; a whole retry's runs past them). A whole message's text
    * blocks are one message live, as a streamed one's are. A whole retry that begins with what its stalled stream already
-   * said goes on from there, as the same message: only the rest is said.
+   * said goes on from there, as the same message: only the rest is said. One with an id that does not begin with it is
+   * the next try after an answer that broke off, unless the CLI made it itself (`synthetic`).
    */
-  private sayUnstreamed(id: string | undefined, text: string): void {
+  private sayUnstreamed(id: string | undefined, text: string, synthetic: boolean): void {
     const partial = this.partial;
     this.partial = '';
     const streamed = id === undefined ? this.unclaimed && text === partial : this.streamed.has(id);
@@ -301,12 +319,18 @@ export class TranscriptBuilder {
     }
     const more = this.whole !== undefined && this.whole.id === id;
     const goesOn = !more && !this.cutPending && partial !== '' && text.startsWith(partial);
+    const brokeOff = !synthetic && id !== undefined && !more && !goesOn && !this.cutPending && partial !== '';
     if (!goesOn && (this.cutPending || (this.saying && !more))) this.sink.live({ type: 'text_end' });
+    if (brokeOff) this.sayBrokeOff();
     this.cutPending = false;
     this.saying = true;
     this.whole = { id };
     const rest = goesOn ? text.slice(partial.length) : text;
     if (rest) this.sink.live({ type: 'text', delta: rest });
+  }
+
+  private sayBrokeOff(): void {
+    this.sink.live({ type: 'notice', text: BROKE_OFF });
   }
 
   private call(id: string, name: string): void {

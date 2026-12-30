@@ -21,7 +21,7 @@ import { anthropicPolicy, withWebSearches } from "@parcha/agentrun-harness-claud
 import { type AdapterSession, type AgentAdapter, HOST_RESULT_MAX_CHARS, type HostTool, type InConversation, LET_GO_TEXT, letGoAfter, type NestedCalls, type SessionIO, type SessionSpec, type ToolImage, type TurnStatus, type Wire } from "@parcha/agentrun-kernel";
 import { conversationLabel, LOCAL_MODEL_STALL_MS, messagesBrokenRow, type ModelProxy, type ModelProxyOptions, NATIVE_SEARCH_USD, peerModeOf, type ProviderPolicy, responsesBrokenRow, startModelProxy } from "@parcha/agentrun-kernel/host";
 import { INTERRUPTED_TEXT } from "@parcha/agentrun-kernel/kernel";
-import { boundTo, firstLineOf, resultMaxChars, TurnBudget, type TurnRecord } from "@parcha/agentrun-kernel/process";
+import { boundTo, type CutRule, cutRuleOf, resultMaxChars, TurnBudget, type TurnRecord } from "@parcha/agentrun-kernel/process";
 import { randomBytes } from "node:crypto";
 import { harnessLog } from "../../adapters.js";
 import { DEFAULT_HARNESS } from "../../harness.js";
@@ -36,6 +36,7 @@ import { TOOL_VALUE } from "../../result.js";
 import { NESTED_TOO_DEEPLY, omitNestedArguments, omittedArguments } from "../tool-input-depth.js";
 import { type HeldRedact, mustHold } from "../redact.js";
 import type { KeyWatch } from "../../key-refusals.js";
+import { preparedEdit } from "../../workspace/pi-env.js";
 import { piAttachHub } from "./pi-attach.js";
 
 /** What the adapter loop lends pi for one claim: the run's Harness, its registry, and where pi's models go. */
@@ -640,7 +641,7 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
           // replaced by an error the model would answer by running it again.
           const turn = call.parent === undefined && (await restoreOf(api.conversationId, hookContext).then(() => true, () => false)) ? turnOf(api.conversationId) : undefined;
           const schema = hostTools.find((tool) => tool.name === call.name)?.inputSchema;
-          return (await boundPiResult(result, windowOf(agent?.model), turn ? { turn, callId: call.id } : undefined, firstLineOf(schema, call.arguments))) as never;
+          return (await boundPiResult(result, windowOf(agent?.model), turn ? { turn, callId: call.id } : undefined, { ...cutRuleOf(schema, call.arguments), ...(io.crosses ? { crosses: io.crosses } : {}) })) as never;
         },
       }),
       // An answer's cost is the runner's booking of its request, never pi's $0 for a model it has no price for: set on
@@ -789,7 +790,7 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
     return false;
   };
   let state: AdapterSession["state"] = later ? "open_turn" : existing === undefined ? ((await hadTurn()) ? "idle" : "new") : existing.status === "done" ? "idle" : "open_turn";
-  let running: Promise<{ status: TurnStatus; error?: string }> | undefined;
+  let running: Promise<{ status: TurnStatus; error?: string; reason?: string }> | undefined;
   /** The turn's answer (its entry, `answer`), as pi kept it: a `text` and `text_end` per message of the model's in it. */
   const answerSaid = async (answer: EntryId): Promise<void> => {
     try {
@@ -814,7 +815,7 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
           const stopped = io.attached && stopping && record.status === "unanswered" && record.reason === "aborted";
           const status: TurnStatus = record.status === "done" ? "completed" : stopped ? "interrupted" : "failed";
           io.onEvent({ type: "turn_end", status });
-          return { status };
+          return { status, ...(status === "failed" && record.status === "unanswered" && record.reason !== undefined ? { reason: record.reason } : {}) };
         };
         // Where the runner captures content, the answer pi kept is said first, inside the turn; a read that fails says
         // nothing and never fails the turn. Unset, the turn ends as it always did.
@@ -844,6 +845,9 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
     },
     get stopped() {
       return stopping;
+    },
+    get turning() {
+      return state === "open_turn" && !stopping;
     },
     ...(hub ? { attach: hub.attach, background: hub.background } : {}),
     async send(text, options) {
@@ -1062,12 +1066,12 @@ export async function turnRecordsOf(
  * Return undefined when neither text nor details change. Join cut text parts and include the cut note or, where
  * too little fits, a refusal. Keep the images after the text.
  */
-export async function boundPiResult<R extends { readonly output?: readonly { readonly type: string; readonly text?: string }[]; readonly isError?: boolean; readonly details?: unknown }>(result: R, contextWindow: number | undefined, claim?: { readonly turn: TurnBudget; readonly callId: string }, firstLine?: number): Promise<R | undefined> {
+export async function boundPiResult<R extends { readonly output?: readonly { readonly type: string; readonly text?: string }[]; readonly isError?: boolean; readonly details?: unknown }>(result: R, contextWindow: number | undefined, claim?: { readonly turn: TurnBudget; readonly callId: string }, rule: CutRule = {}): Promise<R | undefined> {
   const parts = result.output;
   if (!parts) return undefined;
   const whole = parts.map((part) => (part.type === "text" ? (part.text ?? "") : "")).join("");
   const max = await maxOf(contextWindow, claim);
-  const { text, truncated, charge, bound } = await boundText(whole, max, Boolean(result.isError), claim, firstLine);
+  const { text, truncated, charge, bound } = await boundText(whole, max, Boolean(result.isError), claim, rule);
   claim?.turn.settle(claim.callId, charge);
   const changed = truncated ? withoutEndsRead({ ...result, output: [{ type: "text", text }, ...parts.filter((part) => part.type !== "text")] }) : undefined;
   const details = (changed ?? result).details;
@@ -1084,9 +1088,9 @@ export async function boundPiResult<R extends { readonly output?: readonly { rea
   return changed as R | undefined;
 }
 
-async function boundText(text: string, max: number, error: boolean, claim?: { readonly turn: TurnBudget; readonly callId: string }, firstLine?: number) {
-  if (claim) return claim.turn.bound(claim.callId, text, max, error, firstLine);
-  const result = boundTo(text, max, { error, firstLine });
+async function boundText(text: string, max: number, error: boolean, claim?: { readonly turn: TurnBudget; readonly callId: string }, rule: CutRule = {}) {
+  if (claim) return claim.turn.bound(claim.callId, text, max, error, rule);
+  const result = boundTo(text, max, { error, ...rule });
   return { ...result, charge: result.text.length };
 }
 
@@ -1148,6 +1152,7 @@ export function piTool(tool: HostTool, io: PiSessionIO, attemptOf: (callId: stri
     // record by its key (executeTool), never run twice.
     replay: tool.replay === "safe" || tool.nests ? "safe" : "unsafe",
     outputLimits: HOST_TOOL_OUTPUT,
+    ...(tool.name === "edit" ? { prepareArguments: preparedEdit as never } : {}),
     // A catalog tool the run defers: pi never offers it, and a nested call (tools_call, a script) runs it by its name.
     ...(tool.deferred ? { deferred: true as const } : {}),
     execute: async (args: unknown, api, toolContext: Context) => {
@@ -1180,7 +1185,7 @@ export function piTool(tool: HostTool, io: PiSessionIO, attemptOf: (callId: stri
       }), letGo);
       // The answer's text within the bound for the calling agent's model (its window, when the host knows it), as the
       // tool bridge holds a bridged harness's; the host's record of the call (its tool_end) carries the same text.
-      const { text, truncated, bound } = await boundText(answer.text, max, Boolean(answer.isError), claim, firstLineOf(tool.inputSchema, args));
+      const { text, truncated, bound } = await boundText(answer.text, max, Boolean(answer.isError), claim, { ...cutRuleOf(tool.inputSchema, args), ...(io.crosses ? { crosses: io.crosses } : {}) });
       // A call let go while the session stops its turn has no outcome: it gets no tool_end, so the stopped turn's end closes
       // it as interrupted, never as failed. One let go while the turn goes on (a script's deadline cut a nested call) ends
       // here, an error in the let-go words, so its record closes.

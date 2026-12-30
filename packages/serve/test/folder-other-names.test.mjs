@@ -124,9 +124,9 @@ test("the link stands ahead of a bash policy's line, and is not made for the fol
   const { root, other } = folders(t);
   const { bash, sent } = await computerOver(root, { aliases: [other], bashPolicy: "read-only" });
   await bash("true");
-  assert.equal(sent.at(-1)[2], `${linkScript(other)}${policyPrelude("read-only")}true`);
+  assert.equal(sent.at(-1)[2], `${linkScript(other)}${policyPrelude("read-only")}exec 2>&1; true`);
   assert.equal(linkScript("/workspace"), "");
   const plain = await computerOver(root);
   await plain.bash("true");
-  assert.equal(plain.sent.at(-1)[2], "true");
+  assert.equal(plain.sent.at(-1)[2], "exec 2>&1; true");
 });

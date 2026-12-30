@@ -44,6 +44,13 @@ const writeTimeout = 10 * time.Second
 
 const maxWaitTimeoutMs = 24 * 60 * 60 * 1000
 
+// EndLogs waits logsDrain for the streams of programs that have ended to end by themselves, then closes them, and waits
+// up to logsEnd more, past the write a stream's end may wait for. A test shortens them.
+var (
+	logsDrain = 2 * time.Second
+	logsEnd   = writeTimeout + 5*time.Second
+)
+
 const (
 	// maxListBytes keeps a process.list reply, in JSON, well inside a line.
 	maxListBytes = 768 << 10
@@ -68,6 +75,8 @@ type Table struct {
 	lastSeq int64
 	// held is what every ring's buffer holds, in bytes.
 	held int64
+	// logged is every process a holder started (execrun.WithHolder) whose log is still written, in the table or not.
+	logged map[*proc]struct{}
 }
 
 func NewTable(opts Options) *Table {
@@ -83,7 +92,7 @@ func NewTable(opts Options) *Table {
 	if opts.LogBytes <= 0 {
 		opts.LogBytes = LogBytes
 	}
-	return &Table{opts: opts, startSlot: make(chan struct{}, 1)}
+	return &Table{opts: opts, startSlot: make(chan struct{}, 1), logged: map[*proc]struct{}{}}
 }
 
 type proc struct {
@@ -105,6 +114,8 @@ type proc struct {
 
 	// log is the file the first output goes to, when the start named one; nil otherwise.
 	log *logFile
+	// logEnded is closed once nothing writes log any more; nil for a process not in the table's logged.
+	logEnded chan struct{}
 
 	mu       sync.Mutex
 	terminal *os.File
@@ -230,15 +241,64 @@ func (t *Table) Start(ctx context.Context, params StartParams) (StartResult, err
 	p.seq, p.pid, p.g, p.started = t.lastSeq, g.Pid, g, time.Now()
 	p.id = "p" + strconv.FormatInt(p.seq, 10)
 	t.procs = append(t.procs, p)
+	if p.log != nil && g.Holder() > 0 {
+		p.logEnded = make(chan struct{})
+		t.logged[p] = struct{}{}
+	}
 	t.mu.Unlock()
 	if dropped != nil {
 		dropped.release()
 	}
+	var collecting sync.WaitGroup
 	for _, s := range p.streams {
-		go p.collect(s)
+		collecting.Go(func() { p.collect(s) })
+	}
+	if p.logEnded != nil {
+		go func() {
+			collecting.Wait()
+			t.mu.Lock()
+			delete(t.logged, p)
+			t.mu.Unlock()
+			close(p.logEnded)
+		}()
 	}
 	go p.watch()
 	return StartResult{ID: p.id, Pid: p.pid}, nil
+}
+
+// EndLogs returns once nothing writes the log of a process that a holder numbered below holder started: the daemon
+// writes a program's last output after the program has ended. Its caller ends those programs first (execrun.EndHeld),
+// so each stream ends by itself, unless a process of another caller's was handed it: that one is closed.
+func (t *Table) EndLogs(holder int64) error {
+	t.mu.Lock()
+	var written []*proc
+	for p := range t.logged {
+		if p.g.Holder() < holder {
+			written = append(written, p)
+		}
+	}
+	t.mu.Unlock()
+	drain, drained := context.WithTimeout(context.Background(), logsDrain)
+	defer drained()
+	for _, p := range written {
+		select {
+		case <-p.logEnded:
+		case <-drain.Done():
+			for _, s := range p.streams {
+				_ = s.reader.Close()
+			}
+		}
+	}
+	end, ended := context.WithTimeout(context.Background(), logsEnd)
+	defer ended()
+	for _, p := range written {
+		select {
+		case <-p.logEnded:
+		case <-end.Done():
+			return rpc.Errorf(rpc.KindTimeout, "the log of an earlier holder's process %s is still being written %v after its output was closed", p.id, logsEnd)
+		}
+	}
+	return nil
 }
 
 // checkRoom refuses a start into a full table whose every process runs. It drops nothing: a start drops an ended

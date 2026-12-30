@@ -22,6 +22,7 @@ import { ADAPTER_FACTS } from "./adapter-facts.js";
 import { modelWire, routedId, WIRES, wireOf } from "./wires.js";
 import { authContextOf } from "./secrets.js";
 import { EXPIRED, PLAN_DEFAULT_MODEL, PLAN_ORIGIN, PLAN_PROVIDER, planOf, signedIn, SIGNED_OUT } from "./chatgpt-plan.js";
+import { GO_PROVIDER, goPlanOf, goServes } from "./opencode-go.js";
 import { LOGIN_DEFAULT_MODEL, onClaudeLogin } from "./claude-login.js";
 import { OLLAMA_PROVIDER, ollamaBase, ollamaHostRefused, ollamaModels, ollamaProvider, ollamaRelisted, ollamaShown, ollamaToolsModel } from "./ollama-provider.js";
 
@@ -309,6 +310,8 @@ async function choose(env: NodeJS.ProcessEnv, ref: string | PinnedModel | undefi
   // In a person's words (a first run from npx sees them): what to add and where. Operator detail is the README's.
   const none = tier === "default" ? "No model yet" : `No model yet for this workflow's ${tier} tier`;
   if (named?.startsWith(`${PLAN_PROVIDER}/`)) return planChoice(env, named.slice(PLAN_PROVIDER.length + 1));
+  // On a person's OpenCode Go plan its models need no key: the run asks for the login's token at each request.
+  if (goPlanOf(env) && named?.startsWith(`${GO_PROVIDER}/`) && goServes(named.slice(GO_PROVIDER.length + 1))) return { model: { provider: GO_PROVIDER, modelId: named.slice(GO_PROVIDER.length + 1) } };
   if (env.AGENT_MODEL_BASE_URL) {
     // A gateway its key may not go to (the one base rule, gatewayBase) runs no model, in its words: capabilities read it
     // not ready, a save warns, and a run is refused before its process starts, so the key is never handed to one.

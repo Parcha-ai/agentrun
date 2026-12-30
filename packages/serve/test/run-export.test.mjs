@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { EXPORT_CAPS, ExportFailed, exportBundle, restoreIdsOf, runExport, SHARE_FORMAT, SHARE_RUN_FIELDS } from "../dist/run-export.js";
 import { ApiError } from "../dist/errors.js";
+import { wakeInput } from "../dist/run-wakes.js";
 import { SCRUB_RULES, scrub } from "../dist/secret-cut.js";
 import { stable } from "../dist/validate.js";
 import { unixHome } from "./scrub-positives.mjs";
@@ -109,6 +110,25 @@ test("golden: the bundle of a synthetic run with a planted secret of every kind 
   const actual = `${JSON.stringify(JSON.parse(body), null, 2)}\n`.replaceAll(unixHome(""), "{home}/");
   if (process.env.UPDATE_GOLDEN) writeFileSync(GOLDEN, actual);
   assert.equal(actual, readFileSync(GOLDEN, "utf8"));
+});
+
+test("a run that waits for its person on an open goal is shared with that alone, never why the goal is open", async () => {
+  const view = { ...viewOf(), review: { kind: "goal_open", reason: "The goal is still open, and the run waits for you: write to it to go on. Still open: The offer to the bakery is not sent." } };
+  const { doc } = await build({ view });
+  assert.deepEqual(doc.run.review, { kind: "goal_open", reason: "The goal is still open, and the run waits for you: write to it to go on." });
+  assert.ok(!JSON.stringify(doc).includes("bakery"));
+});
+
+test("a shared run shows that the server keeps it going, not why; a wake the run set itself as it is", async () => {
+  const at = { times: ["2026-12-29T10:05:00Z"], source: "schedule" };
+  const server = wakeInput([{ id: "trg_1", goal: true, reason: "The offer to the bakery is not sent.", ...at }], { messages: [{ text: "Write to the bakery." }], before: [], missing: 0 }).content;
+  const own = wakeInput([{ id: "trg_2", reason: "Look for the bakery's answer.", ...at }]).content;
+  const rows = [server, own].map((text, n) => ({ id: `${n + 1}`, seq: n + 1, kind: "phase", conv: "main", origin: "trigger", trigger: { id: `trg_${n + 1}`, source: "schedule" }, summary: `Schedule trg_${n + 1}: ${text.split("\n")[0]}`, text }));
+  const { body } = await exportBundle(inputOf({ rows }));
+  const shared = JSON.parse(body).rows;
+  assert.deepEqual([shared[0].summary, shared[0].text], ["Schedule trg_1: The run goes on.", "The run goes on."]);
+  assert.equal(body.includes("The offer to the bakery"), false);
+  assert.equal(shared[1].text, own);
 });
 
 test("the bundle is agentrun.share/1: the allowlisted run fields, the agent's name and kind, rows, graph, files, omitted, cuts, restored and its sha256", async () => {
@@ -442,6 +462,7 @@ function readsOf({ rows = [], calls = rows, graph = null }) {
     calls: async () => calls,
     graph: async () => graph,
     files: async () => ({ files: [], truncated: false }),
+    stays: async () => false,
     agentName: async () => "Context agent",
     cut: async () => ({ values: [] }),
   };
@@ -451,6 +472,16 @@ const exported = async (reads, restore = []) => {
   const { body } = await runExport("run_ctx", reads, { restore, version: "0.0.0-ctx" });
   return { body, doc: JSON.parse(body) };
 };
+
+test("a place given to the run while its export is read refuses the export, as one given before does", async () => {
+  const order = [];
+  const reads = (after) => ({ ...readsOf({ rows: [] }), stays: async () => (order.push("stays"), order.length > after), rows: async () => (order.push("rows"), []) });
+  const refused = { code: "not_exportable" };
+  await assert.rejects(exported(reads(0)), refused);
+  assert.deepEqual(order.splice(0), ["stays"], "nothing of it is read");
+  await assert.rejects(exported(reads(1)), refused);
+  assert.deepEqual(order, ["stays", "rows", "stays"]);
+});
 
 /** The cuts at `pointer`. */
 const cutsAt = (doc, pointer) => doc.cuts.filter((cut) => cut.at === pointer);

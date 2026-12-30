@@ -558,7 +558,7 @@ for (const [listed, launch, handed] of [
 
 // A sub-agent never sees the session's prompt on every harness, so on a computer that mounts the run's folder the adapter is
 // handed the words that name it, and, on one that replaced an earlier claim's, the note the main conversation gets.
-for (const replaced of [undefined, { kind: "sandbox", folderKept: true }]) test(`on a computer that mounts the run's folder${replaced ? " and replaced an earlier claim's" : ""}, an adapter is handed what its sub-agents are told`, async (t) => {
+for (const replaced of [undefined, { kind: "sandbox", folder: "archil" }]) test(`on a computer that mounts the run's folder${replaced ? " and replaced an earlier claim's" : ""}, an adapter is handed what its sub-agents are told`, async (t) => {
   const table = join(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "subagents-table-")), "table.mjs");
   t.after(() => rmSync(dirname(table), { recursive: true, force: true }));
   writeFileSync(table, `export const entries = () => ({ codex: { adapter: async (env, needs) => { throw new Error("handed " + JSON.stringify(needs.subagents ?? null)); } } });\n`);
@@ -1256,4 +1256,101 @@ test("a claim's spec built again tells a Codex client nothing it was told of the
   assert.equal(first.length, 1, JSON.stringify(first));
   assert.match(first[0], /same sandbox/);
   assert.deepEqual(await warned(await made.rebuild()), [], "told once in the claim");
+});
+
+// When a claude-agent sub-agent is sent on in a later claim whose computer replaced an earlier one's, the timeline shows
+// the sentence it was told under that sub-agent (without the server-note prefix or XML tags) and not on the main conversation.
+test("a claude-agent sub-agent sent on after the computer was replaced shows its owed sentence under the sub-agent on the timeline, not on the main conversation", { timeout: 180_000 }, async (t) => {
+  let spawned = false;
+  let sentOn = false;
+  const fake = await fakeAnthropic({
+    reply: (req) => {
+      const text = JSON.stringify(req.body?.messages ?? []);
+      const isChild = text.includes("CHILD-a") && !text.includes("Say hello.");
+      if (isChild) return { text: text.includes("go on please") ? "child continued" : "child ready" };
+      if (!spawned) {
+        spawned = true;
+        return { tool: { name: "Agent", input: { description: "helper a", name: "a", prompt: "CHILD-a do it", subagent_type: "general-purpose" } } };
+      }
+      if (text.includes("follow up") && !sentOn) {
+        sentOn = true;
+        return { tool: { name: "SendMessage", input: { to: "a", summary: "go on", message: "go on please" } } };
+      }
+      return { text: sentOn ? "turn 2 done" : "turn 1 done" };
+    },
+  });
+  t.after(() => fake.close());
+
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-cli-spec-"));
+  linkHarnesses(dir);
+  const server = await openSqliteStore({ dataDir: dir, role: "server" });
+  const store = await openSqliteStore({ dataDir: dir, role: "runner" });
+  let runner;
+  t.after(async () => {
+    await runner?.close().catch(() => {});
+    await store.close().catch(() => {});
+    await server.close().catch(() => {});
+    rmSync(dir, { recursive: true, force: true });
+  });
+  await server.agents.create(
+    { id: "agent-1", name: "Agent" },
+    { id: "rev-1", kind: "agentic", body: { instructions: "Answer briefly.", harness: "claude-agent", tools: ["read"], subagents: { enabled: true } } },
+  );
+  await server.runs.create(
+    { id: RUN, agentId: "agent-1", revisionId: "rev-1" },
+    { body: { input: { content: "Say hello." }, title: "t", place: { mode: "runner" }, harness: "claude-agent", model: { provider: "anthropic", modelId: "claude-haiku-5-5" } } },
+  );
+  await server.flush?.();
+
+  let claims = 0;
+  const box = sandboxForClaim();
+  const deps = {
+    env: {
+      [DATA_ENV]: dir,
+      ANTHROPIC_API_KEY: `not-a-secret-${"anthropic"}`,
+      ANTHROPIC_BASE_URL: fake.url,
+      AGENTRUN_SUBAGENTS_HARNESSES: "claude-agent",
+    },
+    data: dir,
+    journal: (claim) => store.journal(claim),
+    store,
+    sealKey: SEAL_KEY,
+    routeOf: async () => assert.fail("a CLI run takes no pi route"),
+    computerForClaim: async (...args) => ({ ...(await box.forClaim(...args)), ...(++claims > 1 ? { replaced: { kind: "sandbox", folder: "archil" } } : {}) }),
+    serverFacts: OWN_MACHINE,
+  };
+  runner = startRunner({
+    store,
+    name: "runner-a",
+    leaseMs: 30_000,
+    stopMarginMs: 5_000,
+    createLoop: createDispatchLoop({
+      launchOf: (runId) => store.runs.launch(runId),
+      resolve: (name, given) => (name === "claude-agent" ? createAdapterLoop((claim, run) => spec.cliRunSpecFromLaunch(given, run, deps, claim)) : undefined),
+    }),
+  });
+
+  const first = await until(async () => {
+    const now = await server.runs.get(RUN);
+    return now.state === "ended" && now.runner === null && now;
+  }, "turn 1 end", 60_000);
+  assert.equal(first.state, "ended");
+
+  await server.runs.reopen(RUN, { kind: "steer", body: { text: "follow up" } });
+  const second = await until(async () => {
+    const now = await server.runs.get(RUN);
+    return now.epoch > first.epoch && now.state === "ended" && now.runner === null && now;
+  }, "turn 2 end", 60_000);
+  assert.equal(second.state, "ended");
+
+  const rows = await runTimeline(server, RUN, ctx, { settled: true });
+  const expected = "Your computer was replaced. The earlier one is gone, with its files and processes. The run folder is kept; anything outside it is gone.";
+  const childId = rows.find((r) => r.kind === "text_block" && r.summary === "child ready")?.parent_tool_use_id;
+  assert.ok(childId, `sub-agent parent_tool_use_id present: ${JSON.stringify(rows.map((r) => [r.kind, r.summary, r.parent_tool_use_id]))}`);
+
+  const underChild = rows.filter((r) => r.kind === "phase" && r.parent_tool_use_id === childId && r.summary === expected);
+  assert.equal(underChild.length, 1, `one phase row under the sub-agent: ${JSON.stringify(rows.filter((r) => r.kind === "phase"))}`);
+
+  const onMain = rows.filter((r) => r.kind === "phase" && r.parent_tool_use_id === undefined && r.summary === expected);
+  assert.equal(onMain.length, 0, `no bare sub-agent notice row on the main conversation: ${JSON.stringify(onMain)}`);
 });

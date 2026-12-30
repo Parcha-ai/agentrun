@@ -29,16 +29,18 @@ const until = async (ok, what, ms = 20_000) => {
   }
 };
 
-/** A session on the stand-in whose turns follow `script`; `booked`: each model request the session's hooks admitted. */
-async function session(script, tools, standInEnv = {}, answer = Promise.resolve()) {
+/** A session on the stand-in whose turns follow `script`; `booked`: each model request the session's hooks admitted;
+ *  `refused`: the requests, by number, the provider answers with an error Codex does not try again. */
+async function session(script, tools, standInEnv = {}, answer = Promise.resolve(), refused = []) {
   const dir = mkdtempSync(join(ROOT, `s${n++}-`));
   const file = join(dir, 'script.json');
   writeFileSync(file, JSON.stringify(script));
   const methods = join(dir, 'methods');
   const requests = [];
   const fetch = async (_url, init) => {
-    requests.push(JSON.parse(init.body));
+    const nth = requests.push(JSON.parse(init.body));
     await answer;
+    if (refused.includes(nth)) return new Response('{"error":{"type":"invalid_request_error","message":"refused by the test"}}', { status: 400, headers: { 'content-type': 'application/json' } });
     const events = [{ delta: 'ok' }, { delta: '', type: 'response.completed', response: { usage: { input_tokens: 12, output_tokens: 3 } } }];
     return new Response(`${events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join('')}data: [DONE]\n\n`, { status: 200, headers: { 'content-type': 'text/event-stream' } });
   };
@@ -134,6 +136,46 @@ test('a steer Codex refuses mid-turn (turn/steer answered with an error) is carr
   assert.deepEqual(s.events.filter((e) => e.type === 'message_taken').map((e) => e.ids), [['steer-1']], 'said taken once');
   assert.ok(s.requests.length > 0);
   assert.deepEqual([s.booked.length, s.answered.length], [s.requests.length, s.requests.length], 'every request that reached the gateway was admitted and booked by the session\'s hooks');
+  await a.close();
+});
+
+// Codex takes the steer, its request fails, and it records the steer as the turn ends: on the thread, in no request.
+for (const [said, steers, refused, requests, end] of [
+  ['one message', ['check the totals'], [1], 2, 'completed'],
+  ['two messages', ['check the totals', 'and the dates'], [1], 2, 'completed'],
+  ['one message, and the next request fails too', ['check the totals'], [1, 2], 2, 'failed'],
+]) test(`a steer Codex records as its turn fails is asked in one more Codex turn of the same session turn, with its words once: ${said}`, { timeout: 60_000 }, async () => {
+  let answer;
+  const s = await session(['', '', ''], [], { FAKE_CODEX_MODEL: 'responses', FAKE_CODEX_STEER: 'late' }, new Promise((resolve) => (answer = resolve)), refused);
+  const a = await s.open();
+  await a.send('go');
+  await until(() => s.requests.length === 1, 'the first request');
+  for (const [i, words] of steers.entries()) await a.steer(words, `steer-${i}`);
+  await until(() => s.sent().filter((m) => m === 'turn/steer').length === steers.length, 'Codex has the steers');
+  answer();
+  assert.equal((await a.turnEnd()).status, end);
+  assert.equal(s.requests.length, requests, 'one more request, and no other');
+  const times = (text, words) => text.split(words).length - 1;
+  for (const words of steers) assert.deepEqual(s.requests.map((body) => times(JSON.stringify(body.input), words)), [0, 1], `in the next request once: ${words}`);
+  assert.equal(turnsOf(await s.folded()).length, 1, 'one session turn');
+  assert.deepEqual(s.events.filter((e) => e.type === 'message_taken').flatMap((e) => e.ids), steers.map((_, i) => `steer-${i}`), 'each said taken once');
+  assert.deepEqual([s.booked.length, s.answered.length], [requests, requests], 'each request admitted and booked');
+  await a.close();
+});
+
+for (const [mode, lost] of [['lost', true], ['late', false]]) test(`after a failed turn, a steer Codex ${lost ? 'took and never recorded' : 'recorded'} is ${lost ? '' : 'not '}said lost`, { timeout: 60_000 }, async () => {
+  let answer;
+  const s = await session(['', '', ''], [], { FAKE_CODEX_MODEL: 'responses', FAKE_CODEX_STEER: mode }, new Promise((resolve) => (answer = resolve)), [1, 2]);
+  const a = await s.open();
+  await a.send('go');
+  await until(() => s.requests.length === 1, 'the first request');
+  await a.steer('check the totals', 'steer-1');
+  await until(() => s.sent().includes('turn/steer'), 'Codex has the steer');
+  assert.equal(await a.lost('steer-1'), false, 'not while the turn runs');
+  answer();
+  assert.equal((await a.turnEnd()).status, 'failed');
+  assert.equal(await a.lost('steer-1'), lost);
+  assert.equal(await a.lost('never-placed'), false);
   await a.close();
 });
 

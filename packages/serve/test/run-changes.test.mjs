@@ -49,6 +49,27 @@ test("a line is the same line with either line break, and a piece's last line wi
   assert.deepEqual(await stepsOf(call("edit", { path: "a", oldText: "one\r\ntwo\r\n", newText: "one\ntwo" })), [{ added: 0, removed: 0, whole: false, patch: "@@ -1,2 +1,2 @@\n one\n two\n" }]);
 });
 
+test("an edit whose texts are named old_text and new_text has its numbers", async () => {
+  assert.deepEqual(await stepsOf(call("edit", { path: "a", old_text: "1", new_text: "2" })), [{ added: 1, removed: 1, whole: false, patch: "@@ -1,1 +1,1 @@\n-1\n+2\n" }]);
+});
+
+test("an edit's lone pair beside its list is counted with it, last, as the tool makes both", async () => {
+  const list = [{ oldText: "a", newText: "A\nA2" }];
+  const pair = { old_string: "c", new_string: "" };
+  const { files } = await changesIn([
+    call("edit", { path: "a", edits: list, ...pair }),
+    call("edit", { path: "b", edits: JSON.stringify(list), oldText: "c", newText: "" }),
+    call("edit", { path: "c", edits: list[0], ...pair }),
+    call("edit", { path: "d", edits: list, old_string: "c...", new_string: "" }),
+    call("edit", { path: "e", edits: '[{"oldText":"a...', ...pair }),
+  ].flat());
+  for (const file of files.slice(0, 3)) {
+    assert.deepEqual([file.added, file.removed, file.steps[0].whole], [2, 2, false], file.path);
+    assert.match(file.steps[0].patch, /\+A2\n@@ [^\n]+\n-c\n$/);
+  }
+  for (const file of files.slice(3)) assert.deepEqual([file.added, file.removed, file.steps[0].whole], [null, null, true], file.path);
+});
+
 test("a text cut or withheld gives no numbers, never those of its half, and takes no other step along", async () => {
   const unknown = { added: null, removed: null, whole: true };
   const good = { path: "a", oldText: "1", newText: "2" };

@@ -61,7 +61,7 @@ interface TemplateCatalogDeps {
   updateDefinition(entry: AgentEntry, definition: Json): Promise<Json>;
   agentWorkspace(id: string): Promise<string | null | undefined>;
   saveWarnings(revision: NewRevision, previous: RevisionRow | null, options: { toolsUnnamed: boolean; workspace: string | null; asker: "package" }): Promise<{ warnings: InputIssue[] }>;
-  triggerUnavailable(kind: string): Promise<ApiError | undefined>;
+  triggerUnavailable(kind: string, agentId?: string): Promise<ApiError | undefined>;
   twinsOf(onto: AgentEntry | undefined, pkgId: string, digest: string): Promise<string[]>;
   linkOrigin(req: IncomingMessage): string;
   send(res: ServerResponse, status: number, body: unknown, headers?: Record<string, string>): void;
@@ -161,7 +161,7 @@ export function templateCatalogRoutes({
       // Made (again), on unless the owner had turned the old one off: a connection this server lacks skips it, as the
       // apply's create does (notSetUpYet), or refuses the apply. A Composio trigger is skipped for want of a public URL
       // (any trigger, on or off), read here; its account and subscription are Composio's to answer, which a plan never asks.
-      const refusal = kind === "composio" && !hasPublicUrl() ? composioNoPublicUrl() : trigger.enabled !== false && !(was && !was.enabled) ? await triggerUnavailable(kind) : undefined;
+      const refusal = kind === "composio" && !hasPublicUrl() ? composioNoPublicUrl() : trigger.enabled !== false && !(was && !was.enabled) ? await triggerUnavailable(kind, p.onto?.agent.id) : undefined;
       if (refusal && notSetUpYet(kind, refusal.code)) planned.push({ name, kind, action: "skip", code: NOT_SET_UP, reason: refusal.message });
       else if (refusal) throw refusal;
       else planned.push({ name, kind, action: "create", ...(was ? { reason: `The agent's ${name} trigger is removed and made again: its kind or its Composio server, event or config changed.` } : {}) });
