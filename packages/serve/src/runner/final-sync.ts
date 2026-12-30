@@ -42,15 +42,21 @@ const finalSyncFailedWords = (timedOutAfterMs: number | undefined): string =>
 /** What the run's root says of a last copy of a folder over a cap: how many entries stayed out, never which. The answer of
  *  the command that left them names their folders. */
 const leftOutWords = (entries: number): string =>
-  `The run's folder holds more than can be saved, so ${entries} ${entries === 1 ? "file or folder of it was" : "files and folders of it were"} not saved. The rest is saved.`;
+  `The run's folder holds more than can be saved, so ${entries} ${entries === 1 ? "file or folder of it was" : "files and folders of it were"} not saved.`;
+
+/** What it says last, of every other entry: saved, or not known (LostCopy.leftOut). */
+const restWords = (lost: LostCopy): string => (lost.leftOut !== undefined ? "The rest is saved." : "Other files written since the last sync may be missing too.");
 
 /** What `lost` says on the run's root (FOLDER_SYNC_FAILED). Entries that can't be kept are named, with why and what to do,
  *  through the run's `redact` (unkeptWords): a name is a program's own text. `left_out`: how many entries are missing,
  *  where all the rest is saved. */
 export function lostNote(lost: LostCopy, provider: string, deadlineMs: number, redact: (text: string) => string, computer?: string): CopyLostNote {
   const timedOut = lost.late === true;
-  const over = lost.left === undefined ? undefined : leftOutWords(lost.left);
-  const words = lost.unkept === undefined ? (over ?? finalSyncFailedWords(timedOut ? deadlineMs : undefined)) : `${over === undefined ? "" : `${over} `}Not saved in the run's folder: ${unkeptWords(lost.unkept, redact)}.${over === undefined && lost.leftOut !== undefined ? " The rest is saved." : ""}`;
+  const out = [
+    ...(lost.left === undefined ? [] : [leftOutWords(lost.left)]),
+    ...(lost.unkept === undefined ? [] : [`Not saved in the run's folder: ${unkeptWords(lost.unkept, redact)}.`]),
+  ];
+  const words = out.length === 0 ? finalSyncFailedWords(timedOut ? deadlineMs : undefined) : [...out, restWords(lost)].join(" ");
   return { words, code: lost.code, timed_out: timedOut, deadline_ms: deadlineMs, provider, at: Date.now(), ...(lost.leftOut === undefined ? {} : { left_out: lost.leftOut }), ...(computer === undefined ? {} : { computer }) };
 }
 
@@ -180,9 +186,9 @@ function finalSyncHooks(final: Pick<FinalSync, "provider" | "sync" | "moves" | "
         if (mine.cut) return;
         await (mine.saying = tellLost(lost, final, deadlineMs, told, harness));
         // At the run's end the computer holds the only copy of those files, so it is kept for the run's next message. Not
-        // for what the folder's cap left out (`left`), nor where every entry but those no save can keep is saved
-        // (`leftOut`): no later copy takes them either.
-        if (!how || lost.left !== undefined || lost.leftOut !== undefined || !final.keepUnsaved) return;
+        // where all is saved but what the folder's cap left out and what no save can keep (LostCopy.leftOut): no later copy
+        // takes those either.
+        if (!how || lost.leftOut !== undefined || !final.keepUnsaved) return;
         room?.extend(KEEP_UNSAVED_MS);
         await final.keepUnsaved().catch(() => false);
       };

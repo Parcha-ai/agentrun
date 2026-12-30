@@ -347,17 +347,20 @@ test("a copy read over the run's channel that still moves at its deadline is let
   assert.ok(room.ms > 0);
 });
 
-test("a copy that left out entries names them on the run's root, across the run's channel and at a park's keep too, cut of the run's secrets, and how many there and on the log, never which; one that left more unsaved gives no number", async (t) => {
+test("a copy that left out entries names them on the run's root, across the run's channel and at a park's keep too, cut of the run's secrets, and how many there and on the log, never which; one that left more unsaved says that other files may be missing, with no number", async (t) => {
   const unkept = { named: [{ path: "made-up-secret\\b", dir: false, reason: "name" }], count: 1, entries: 3 };
   const cut = (text) => text.replaceAll("made-up-secret", "[redacted]");
   const shown = 'Not saved in the run\'s folder: "[redacted]\\\\b" (its name holds a backslash: rename or remove it).';
-  const over = "The run's folder holds more than can be saved, so 7 files and folders of it were not saved. The rest is saved.";
-  const answer = (code, more) => ({ ok: false, error: { code, message: "not saved", unsaved: { paths: [], left: () => true, ...more } } });
+  const over = "The run's folder holds more than can be saved, so 7 files and folders of it were not saved.";
+  const [rest, more] = ["The rest is saved.", "Other files written since the last sync may be missing too."];
+  const answer = (code, unsaved) => ({ ok: false, error: { code, message: "not saved", unsaved: { paths: [], left: () => true, ...unsaved } } });
   for (const [final, words, leftOut] of [
-    [answer("refused", { unkept }), `${shown} The rest is saved.`, 3],
-    [answer("limit", { leftEntries: 7 }), over, 7],
-    [answer("limit", { leftEntries: 7, unkept }), `${over} ${shown}`, 10],
-    [answer("refused", { unkept, paths: ["slow.bin"] }), shown, undefined],
+    [answer("refused", { unkept }), `${shown} ${rest}`, 3],
+    [answer("limit", { leftEntries: 7 }), `${over} ${rest}`, 7],
+    [answer("limit", { leftEntries: 7, unkept }), `${over} ${shown} ${rest}`, 10],
+    [answer("refused", { unkept, paths: ["slow.bin"] }), `${shown} ${more}`, undefined],
+    [answer("limit", { leftEntries: 7, paths: ["slow.bin"] }), `${over} ${more}`, undefined],
+    [answer("limit", { leftEntries: 7, unkept, paths: ["slow.bin"] }), `${over} ${shown} ${more}`, undefined],
     [{ ok: false, error: { code: "unreachable", message: "the computer is away" } }, "The run's final sync failed, so files written in its computer since the last sync may be missing from the run's folder.", undefined],
     [{ ok: false, error: { code: "refused", message: "a folder was still changing", changing: true } }, "The run's final sync failed, so files written in its computer since the last sync may be missing from the run's folder.", undefined],
   ]) {
