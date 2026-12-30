@@ -21,7 +21,7 @@ import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/conte
 import type { Models } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { type Conversation, type ConversationId, type ConversationRetryPolicy, type ConversationStreamOptions, createRegistry, type EntryRecord, Harness, LiveDoc, ROOT_CONVERSATION_ID, type Tx } from "@earendil-works/pi-durable";
-import { type AdapterFacts, type AdapterSession, type AgentAdapter, type BeforeRequest, billedToPlan, chargersOf, CUT_AT_HOLD, type HostNotes, type HostTool, type ModelBooking, modelPortFor, type NestedCalls, type NoteRequest, type RecordedCache, type OwnCalls, ratedRecords, type Refusal, RUNNER_RECORDS, type SessionRecord, type SessionSpec, sessionSpendOf, turnCostOf } from "@parcha/agentrun-kernel";
+import { type AdapterFacts, type AdapterSession, type AgentAdapter, type BeforeRequest, billedToPlan, chargersOf, CUT_AT_HOLD, type HostNotes, type HostTool, inputReadOf, type ModelBooking, modelPortFor, type NestedCalls, type NoteRequest, type RecordedCache, type OwnCalls, ratedRecords, type Refusal, RUNNER_RECORDS, type SessionRecord, type SessionSpec, sessionSpendOf, turnCostOf } from "@parcha/agentrun-kernel";
 import type { KernelHooks, ToolCall } from "./conformance/subject.js";
 import { heldForClients } from "../store-view.js";
 import { heldSince } from "./run-front-open.js";
@@ -2953,7 +2953,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           const own = typeof data.usd === "number" && data.usd > 0 && !data.cut && !data.unsent && !data.givenBack && !data.stopped && data.rule !== "owed";
           return own && (data.turn === undefined || !notOwn.has(data.turn)) ? [data.usd as number] : [];
         });
-        const capNote: { costs: number[]; restUsd: number | null; live?: true; lastFigures?: RequestFigures; lastModel?: string; lastEffort?: string; lastRate?: number } = {
+        const capNote: { costs: number[]; restUsd: number | null; live?: true } = {
           costs: pricedAnswers(costRecords),
           restUsd: await restOf(),
         };
@@ -2969,6 +2969,37 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           const read = { ...own, ...cache };
           return theCap().asked({ ...read, ...countedInput(read.inputTokensCounted, read.inputTokensMax, read.inputTokensCached), model });
         };
+        // Only the last main request on this claim can replace its bound with a bill. Keep its pricing
+        // inputs so the next prompt can cross a tier without changing the rates, fee or output limits.
+        type LastRequest = {
+          turn: number;
+          model: string;
+          effort?: string;
+          priced: ReturnType<typeof pricedOf>;
+          admitted: RequestFigures;
+          billedTokens?: number;
+          resultBytes: number;
+          unknownResultSize?: true;
+          pending: Set<string>;
+        };
+        let lastRequest: LastRequest | undefined;
+        const lastFigures = (last: LastRequest): RequestFigures => {
+          if (last.billedTokens === undefined || last.unknownResultSize) return last.admitted;
+          // A new runner has no warm prefix. Price all carried tokens cold, including the answer
+          // and the results new since admission, but never raise either admitted figure.
+          const next = requestFigures({ ...last.priced, cachedInputTokens: 0, inputTokens: last.billedTokens + last.resultBytes });
+          if (!next || next.leastUsd > last.admitted.leastUsd || next.step0Usd > last.admitted.step0Usd) return last.admitted;
+          return next;
+        };
+        // A host tool can report its result again through the adapter. Count the text once, at the
+        // byte bound, and only for the outer call whose result goes back to the model.
+        // Images and adapter-only ends with no result leave the size unknown. Keep the admitted
+        // figures in either case. A host tool's structured value goes only to programs.
+        const countResult = (callId: string, text: string | undefined) => {
+          if (!lastRequest?.pending.delete(callId)) return;
+          if (text === undefined) lastRequest.unknownResultSize = true;
+          else lastRequest.resultBytes += Buffer.byteLength(text);
+        };
         /** A main-model request's figures as the run's cap prices them (kernel cap requestFigures), for what it keeps back. */
         const figuresOf = (model: string, asked?: Omit<PricedRequest, "model">): RequestFigures | undefined => {
           const config = specNow?.runCap;
@@ -2979,7 +3010,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         const reserveOf = (figures: RequestFigures | undefined): number | undefined => reserveFor(figures, (step0Usd) => typicalCost(capNote.costs, step0Usd));
         // A CLI harness's request of the session's own (no side call, no host's, no unanswered one, no paid step) keeps
         // back that same reserve, priced on itself as the wrap-up's gate prices it once it is admitted
-        // (capNote.lastFigures): admitted at an output whose worst case leaves it free, a tool call it makes while it
+        // (lastFigures): admitted at an output whose worst case leaves it free, a tool call it makes while it
         // streams is not refused for the reserve (the kernel rule's keepUsd says when it cannot be kept, and why the cap
         // holds either way). A CLI may start a call with its response still open (Codex) or book its cost after its calls
         // (Claude Code); pi starts a tool once its response is complete, so its requests keep none back.
@@ -3132,6 +3163,15 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             // (A price from the host's table, `estimated`, is a cost; what bookCut tells of an earlier claim's requests, owed
             // at their hold or cut, comes before `capNote.live` and is never one.)
             if (capNote.live && event.type === "request_end" && event.host === undefined && !notOwn.has(event.turn) && typeof event.usage.usd === "number" && event.usage.usd > 0 && !event.usage.cut && !event.usage.givenBack) capNote.costs.push(event.usage.usd * (bookingNow?.capRate(event.turn) ?? 1));
+            // request_end follows the booking write. A late answer to an older turn cannot
+            // reprice a newer admission, even if the two asked the same model.
+            if (event.type === "request_end" && event.turn === lastRequest?.turn && event.ended?.end === "answered" && !event.ended.label) {
+              const { usage } = event;
+              const read = inputReadOf({ ...usage, cacheRead: usage.cacheRead ?? 0 });
+              if (read && !usage.estimated && !usage.cut && !usage.givenBack && usage.usd !== null && Number.isFinite(usage.usd) && Number.isSafeInteger(usage.output) && usage.output >= 0) {
+                lastRequest.billedTokens = read.input + read.cacheRead + (read.cacheWrite ?? 0) + usage.output;
+              }
+            }
             // A request that billed more input than the bound its hold was priced on (the booking's holdShort): one warn
             // line, ids and figures only (print.ts warnHoldShort). Its booking, the hold and the cap are as they were.
             warnHoldShort(claim.runId, spec.adapter.id, event);
@@ -3210,14 +3250,17 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // booked cut at this claim's open (bookCut, the paid and decision cuts above). Its answer is the words a call reads once the run wraps up (wrap-up.ts wrapUpText), with the cap it was
         // judged under (read once, before the spend reads it awaits: a raise landing meanwhile is the next call's),
         // undefined while it does not.
-        const wrapUpRead = async (): Promise<{ readonly capUsd: number; readonly reserveUsd: number | undefined; readonly takenUsd: number | null } | undefined> => {
+        const wrapUpRead = async () => {
           // A run whose spec gives no cap (no runCap) has none to wrap up at, as overCap reads it.
           if (!spec.runCap) return undefined;
           const capUsd = capNow();
           if (capUsd === undefined) return undefined;
-          // What the run keeps back to answer, priced on the main model's last request admitted on this claim (its next one
-          // is priced at least as high): none yet, no wrap-up, as no tool call comes before a request.
-          const reserveUsd = reserveOf(capNote.lastFigures);
+          // Snapshot both the gate and its words before reading spend. Another admission or
+          // booking during those reads belongs to the next call.
+          const last = lastRequest;
+          const figures = last && lastFigures(last);
+          const reserveUsd = reserveOf(figures);
+          const needUsd = stepAndAnswerFor(figures, (step0Usd) => typicalCost(capNote.costs, step0Usd));
           // What was spent beside the run on its behalf counts as taken, as its sessions' spend does. On a run with rates,
           // each at its provider's rate (capSessions), as the cap counts them.
           const beside = await capSessions.beside();
@@ -3225,7 +3268,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // A step a provider the server absorbs charged is left out, spent or in flight, as the cap's admission leaves it.
           const absorbed = runAbsorbed();
           for (const key of await capSessions.keys()) reads.push({ read: sessionSpendOf(withoutAbsorbed(await capSessions.read(key), absorbed)) });
-          return { capUsd, reserveUsd, takenUsd: wrapUpTaken(reads, beside, reserveUsd) };
+          return { capUsd, last, needUsd, reserveUsd, takenUsd: wrapUpTaken(reads, beside, reserveUsd) };
         };
         const wrapUpAt = async (): Promise<{ words: string; capUsd: number } | undefined> => {
           const read = await wrapUpRead();
@@ -3235,7 +3278,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           const reachUsd = capReachOf(capUsd, ceilingNow())!;
           if (!wrappingUp(reachUsd, read.takenUsd, read.reserveUsd)) return undefined;
           // A cap below what the model needs for one more step and an answer is named in the words, by the same rule.
-          return { words: wrapUpText(reachUsd, capNote.lastModel, stepAndAnswerFor(capNote.lastFigures, (step0Usd) => typicalCost(capNote.costs, step0Usd)), capNote.lastEffort, capNote.lastRate), capUsd };
+          return { words: wrapUpText(reachUsd, read.last?.model, read.needUsd, read.last?.effort, read.last?.priced.rate), capUsd };
         };
         /** The wrap-up's words alone (wrapUpAt). */
         const wrapUp = async (): Promise<string | undefined> => (await wrapUpAt())?.words;
@@ -3423,6 +3466,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               // as pi's ends here (TurnCut), once the other calls of the same answer have finished.
               if (ofMain && endsTurn(tool.name) && !answer.isError && !stopAbort.signal.aborted) askCut.arm(toolContext.callId);
               else if (ofMain && !mainAsked) askCut.disarm();
+              countResult(toolContext.callId, answer.images?.length ? undefined : answer.text);
               if (marking) observation.toolReturned();
               return answer;
             } catch (error) {
@@ -3530,12 +3574,15 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
                 else carried = undefined;
               }
               // Refresh the wrap-up's reading outside serialized admission, before the last check and registration.
-              if (!request.side && request.host === undefined) {
+              if (ticket && !request.side && request.host === undefined && !request.paid && !request.unanswered) {
                 // Its rate beside its figures, on a run with rates (the model's provider's): the wrap-up's words name the cap
                 // as its host set it and the share of it left for the model (wrap-up.ts capBelowText).
                 const priced = specNow?.runCap?.modelOf(request.model) ? pricedOf(request.model, { ...request, ...(ticket?.inputTokensCounted === undefined ? {} : { inputTokensCounted: ticket.inputTokensCounted }) }) : undefined;
                 const figures = priced && requestFigures(priced);
-                if (figures) Object.assign(capNote, { lastFigures: figures, lastModel: request.model, lastEffort: request.effort, lastRate: priced.rate });
+                // A turn budget can admit an unpriced request. It supplies no replacement reserve.
+                if (priced && figures) {
+                  lastRequest = { turn: ticket.turn, model: request.model, effort: request.effort, priced, admitted: figures, resultBytes: 0, pending: new Set() };
+                }
               }
               try {
                 capNote.restUsd = await restOf();
@@ -3824,6 +3871,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             }
           }
           const answer = await bridgeGate(call, hookContext);
+          if (answer === "allow" && !call.nested) lastRequest?.pending.add(call.callId);
           if (answer === "allow" || "deny" in answer) await learnedEntry(call, answer);
           return answer;
         };
@@ -3834,6 +3882,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // After a CLI's question to the person (TurnCut armed): what its model says is not on the record, as pi's turn says
         // nothing after the question; a call of another tool lets the turn go on.
         const onEvent = (event: Parameters<PiSessionIO["onEvent"]>[0]) => {
+          if (event.type === "tool_end") countResult(event.callId, event.result);
           // Trace every harness event before the optional CLI record sees it.
           observation.event(event);
           if (!record) return;
