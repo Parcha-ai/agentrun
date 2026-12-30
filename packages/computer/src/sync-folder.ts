@@ -46,6 +46,12 @@ const SMALL_IN_FLIGHT = 32;
 const SMALL_BYTES = 256 * 1024;
 /** The fewest files worth one tar of their directory: a tar takes three requests, a file read on its own takes one. */
 const TREE_FILES = 4;
+/** A tree of more calls than this is cut into several tars (treesOf), so more than one of its pieces is on its way at once. */
+const TREE_CALLS = 16;
+/** How many parts of a cut tree are pulled at once: computerd reads them on the computer the run's own programs work on. */
+const PARTS_IN_FLIGHT = 4;
+/** How many times the calls of the one tar its parts may come to in all: PARTS_IN_FLIGHT of them are out at once. */
+const CUT_CALLS = 3;
 /** What one file of a directory can end its tar with: what the tar did not reach is read file by file. */
 const ENDS_TAR: ReadonlySet<ComputerErrorCode> = new Set(["not_found", "denied", "invalid"]);
 /** A file whose mtime is within this of the newest in its listing may be rewritten unseen in the same millisecond. */
@@ -382,6 +388,60 @@ async function joined(chunks: AsyncIterable<Uint8Array>, size: number): Promise<
 }
 
 /**
+ * The directories under `dir` to pull as a tar each in place of its one tar, with the files of `wanted` each holds, or
+ * undefined where the one tar is as good. A file in none of them is read on its own. A tar is asked for a piece at a
+ * time, and each piece is a call, as its begin and end are: `dir` is cut where the calls of its parts come to at most
+ * CUT_CALLS times its own and none of them to more than half of it, so many small directories, many files in one, or a
+ * file larger than all beside it stay one tar.
+ */
+function treesOf(dir: string, wanted: ReadonlyMap<string, FileEntry>): Map<string, Map<string, FileEntry>> | undefined {
+	interface Node {
+		bytes: number;
+		readonly files: string[];
+		readonly dirs: Map<string, Node>;
+	}
+	const node = (): Node => ({ bytes: 0, files: [], dirs: new Map() });
+	const root = node();
+	for (const [path, entry] of wanted) {
+		// A tar's header and padding come with each file.
+		const bytes = entry.size + 1024;
+		let at = root;
+		at.bytes += bytes;
+		const names = path.slice(dir.length + 1).split("/");
+		for (const name of names.slice(0, -1)) {
+			let next = at.dirs.get(name);
+			if (next === undefined) at.dirs.set(name, (next = node()));
+			next.bytes += bytes;
+			at = next;
+		}
+		at.files.push(path);
+	}
+	const callsOf = (one: Node) => 2 + Math.ceil(one.bytes / MAX_CHUNK_BYTES);
+	const plan = (path: string, one: Node): { readonly calls: number; readonly most: number; readonly trees: readonly string[]; readonly cut: boolean } => {
+		const whole = { calls: callsOf(one), most: callsOf(one), trees: [path], cut: false };
+		if (whole.calls <= TREE_CALLS) return whole;
+		const parts = [...one.dirs].map(([name, under]) => plan(`${path}/${name}`, under));
+		// A file on its own is a tar of its own.
+		const alone = one.files.map((file) => 2 + Math.ceil(((wanted.get(file) as FileEntry).size + 1024) / MAX_CHUNK_BYTES));
+		const calls = [...parts.map((part) => part.calls), ...alone].reduce((sum, some) => sum + some, 0);
+		const most = [...parts.map((part) => part.most), ...alone].reduce((largest, some) => Math.max(largest, some), 0);
+		return calls <= whole.calls * CUT_CALLS && most * 2 <= whole.calls ? { calls, most, trees: parts.flatMap((part) => part.trees), cut: true } : whole;
+	};
+	const best = plan(dir, root);
+	if (!best.cut) return undefined;
+	const trees = new Map<string, Map<string, FileEntry>>(best.trees.map((tree) => [tree, new Map()]));
+	for (const [path, entry] of wanted) {
+		for (let at = parentOf(path); at.length > dir.length; at = parentOf(at)) {
+			const files = trees.get(at);
+			if (files === undefined) continue;
+			files.set(path, entry);
+			break;
+		}
+	}
+	return trees;
+}
+
+/**
  * Of `files`, those to read by their directory: by each topmost directory at least TREE_FILES of them are under, where
  * they are half or more of its files and of its bytes, so its tar brings no more to pass over than to keep. One with a
  * file larger than SYNC_WINDOW_BYTES under it, which is read in pieces on its own, or one already `treed`, is none, nor is
@@ -685,6 +745,23 @@ export class FolderSync {
 			wantedIn.set(dir, wanted);
 			for (const path of wanted.keys()) treed.add(path);
 		}
+		// One large tree would come a piece at a time: it is cut at its directories, so several come at once.
+		const partTrees = new Set<string>();
+		const partFiles = new Set<string>();
+		for (const [dir, wanted] of [...wantedIn]) {
+			const parts = treesOf(dir, wanted);
+			if (parts === undefined) continue;
+			wantedIn.delete(dir);
+			for (const path of wanted.keys()) {
+				treed.delete(path);
+				partFiles.add(path);
+			}
+			for (const [part, files] of parts) {
+				wantedIn.set(part, files);
+				partTrees.add(part);
+				for (const path of files.keys()) treed.add(path);
+			}
+		}
 		const trees = [...wantedIn.keys()];
 
 		// The bytes this sync may still read: each body takes its size before it is held, so a file grown since the listing
@@ -708,6 +785,7 @@ export class FolderSync {
 		// The puts, IN_FLIGHT pulls at once, and IN_FLIGHT puts of a tree's files at once with SMALL_IN_FLIGHT of its small
 		// ones beside them; each advances its entry once it answered.
 		const pulls = new Slots(IN_FLIGHT);
+		const partPulls = new Slots(PARTS_IN_FLIGHT);
 		const large = new Slots(IN_FLIGHT);
 		const small = new Slots(SMALL_IN_FLIGHT);
 		const puts = (size: number): Slots => (size > SMALL_BYTES ? large : small);
@@ -780,10 +858,11 @@ export class FolderSync {
 		for (const dir of trees) {
 			const wanted = wantedIn.get(dir) as Map<string, FileEntry>;
 			// What a tar that stopped did not reach waits for places of its own, once the tar's place is free.
-			const tree = pulls.run(() => this.#pullTree(dir, wanted, puts, put, pieces, failed, (path) => void went.push(path), take, giveBack, signal));
+			const pull = () => pulls.run(() => this.#pullTree(dir, wanted, puts, put, pieces, failed, (path) => void went.push(path), take, giveBack, signal));
+			const tree = partTrees.has(dir) ? partPulls.run(pull) : pull();
 			tasks.push(tree.then((left) => Promise.all(left.map(([path, entry]) => alone(path, entry)))));
 		}
-		for (const [path, entry] of files) if (!treed.has(path)) tasks.push(alone(path, entry));
+		for (const [path, entry] of files) if (!treed.has(path)) tasks.push(partFiles.has(path) ? partPulls.run(() => alone(path, entry)) : alone(path, entry));
 		await Promise.all(tasks);
 
 		// Directories and links carry no bytes. An empty directory is recorded (new, or emptied since: a file or directory

@@ -30,6 +30,7 @@ import type { FauxComputers } from "../faux-computers.js";
 import { envValue, type KeyEnv, keyReader } from "../key-meta.js";
 import { boxAllowOf, boxAllowSetIn } from "../box-settings.js";
 import { BOX_CPUS_ENV, BOX_MAX_TUNNELS_ENV, BOX_MEMORY_ENV, BOX_PIDS_ENV, DOCKER_IMAGE_ENV, DOCKER_IMAGES_ENV } from "../start-switches.js";
+import { computerAskOf } from "../learning-judge.js";
 import { readLaunchBody } from "../run-launch.js";
 import type { Store } from "../store/index.js";
 import { SERVER_NOTE_LABEL } from "@parcha/agentrun-kernel/kernel/cap";
@@ -40,6 +41,7 @@ import { type ClaimComputer, type ClaimLaunch, computerForClaim, type ComputerFo
 import { computerHeldWords, computerLostWords, computerRefusedWords, KEEP_WORDS, keptExpiredWords } from "./computer-kept.js";
 import { storeLedger } from "./computer-ledger.js";
 import { PHONE_KEY_PLACEHOLDER, phoneFetchOf, readPhoneCalls } from "../phone-calls.js";
+import { existingForClaim } from "./existing-for-claim.js";
 import { computerProviderFactories, computerProviderMakers, type ProviderLoad, providerSecretsOf } from "./computer-providers.js";
 import { filesKeepWords } from "./own-disk.js";
 import { servesOthers, type ServesOthersFacts } from "../serves-others.js";
@@ -214,6 +216,9 @@ export interface ComputerDepsOptions {
   readonly hostWhy?: Readonly<Record<string, string>>;
   /** The live view's registration for a desktop or a phone (proxy-only): absent, no view is opened. */
   readonly openComputerView?: OpenComputerView;
+  /** The server's data directory, for a claim's asks of the server's host (learning-judge.ts computerAskOf): in this
+   *  process where the server runs here, else through the store. */
+  readonly data?: string;
   /** --faux's computers (faux-computers.ts), beside the computer package's: their providers in the kind registry, their
    *  keys and factories with the package's, and their launch for their own providers. */
   readonly faux?: FauxComputers;
@@ -437,8 +442,13 @@ export const claimComputer = async (
   const row = await store.runs.get(launch.runId);
   if (!row) throw new Error(`run ${launch.runId}: its row is gone from the store, so no computer is made for it`);
   const identified: ClaimLaunch = { ...launch, server: await serverIdOf(store), startedAt: row.startedAt };
-  if (identified.boxAllow !== undefined) return computerForClaim(identified, store, deps);
   const kept = (await store.runs.launch(launch.runId)).body;
+  // A machine somebody else made, in place of the agent's own setting. A launch that names one this server can't read
+  // gets no computer: never another in its place.
+  const existing = readLaunchBody(kept)?.existingComputer;
+  if (existing) return existingForClaim(identified, existing, row, store, deps);
+  if ((kept as { existing_computer?: unknown } | null)?.existing_computer !== undefined) throw refused(`Run ${launch.runId}'s launch names a computer this server can't read, so no computer is made for it.`);
+  if (identified.boxAllow !== undefined) return computerForClaim(identified, store, deps);
   // An egress there that this server does not read (a later server's value, or a damaged field: run-egress.ts
   // egressUnread) makes no computer: readLaunchBody reads it as none, and the list in its place is not what the run asked.
   if (egressUnread(kept)) throw refused(`Run ${launch.runId}'s launch names an egress this server does not read, so no computer is made for it: a server that reads it can run it.`);
@@ -537,6 +547,7 @@ export function computerDepsFrom(options: ComputerDepsOptions): { computerForCla
     check: { readBackOf },
     keyOf: callingKeyOf(keyReader(store, sealKey, env), new Set(calling.flatMap((one) => one.keys.map((key) => key.name))), serverMakes),
     archilCleanup: () => ({ env }),
+    ...(store.settings ? { askComputer: computerAskOf(store.settings, options.data) } : {}),
     // Under --faux, its launch makes a faux provider's computer, its keys beside the package's: any other provider's is
     // made as without it.
     ...(faux ? {

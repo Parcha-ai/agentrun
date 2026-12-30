@@ -25,6 +25,32 @@ const termCodex = () => {
   return codex.length;
 };
 
+for (const [model, through] of [[CODE, 'a script'], [CLASSIC, 'another tool']]) {
+  test(`${model}: a tool a sub-agent calls through ${through} is asked about by its own name, as the sub-agent's`, { skip, timeout: 60_000 }, async (t) => {
+    const ran = [];
+    const tools = [
+      { name: 'wake', description: 'Wake the run later.', inputSchema: { type: 'object', properties: { action: { type: 'string' } } }, replay: 'safe', call: async ({ action }) => (ran.push(action), { text: 'woken' }) },
+      { name: 'tools_call', description: 'Call a tool by its name.', inputSchema: { type: 'object', properties: { name: { type: 'string' }, args: { type: 'object' } } }, replay: 'safe', nests: true, call: ({ name, args }, { nested }) => nested.call(name, args, 'call') },
+    ];
+    const call = model === CODE
+      ? { type: 'custom_tool_call', name: 'exec', input: "text(await tools.wake({ action: 'set' }))" }
+      : { type: 'function_call', name: 'tools_call', arguments: JSON.stringify({ name: 'wake', args: { action: 'set' } }) };
+    const w = world(t, model, async (who, k) => (who === ROOT ? [k === 0 ? spawn('child_a') : words(`main ${k}`)] : [k === 0 ? call : words('child done')]), {
+      tools,
+      gate: async ({ tool, conversation }) => (tool === 'wake' && conversation !== undefined ? { deny: 'The main agent alone.' } : 'allow'),
+    });
+    const session = await w.open_();
+    await session.send('go');
+    const end = await session.turnEnd();
+    assert.equal(end.status, 'completed', JSON.stringify(end));
+    const { id } = w.children().get('child_a');
+    assert.deepEqual(w.gated.map(({ tool, conversation }) => [tool, conversation]), [...(model === CODE ? [] : [['tools_call', id]]), ['wake', id]]);
+    assert.deepEqual(ran, []);
+    assert.match(outputs(w.bodies.filter((one) => one.who !== ROOT).at(-1).body).join(), /The main agent alone/);
+    await session.close();
+  });
+}
+
 for (const model of [CODE, CLASSIC]) {
   test(`${model}: sub-agents are told, gated and booked apart, wake the main thread, and go on after a restart`, { skip, timeout: 120_000 }, async (t) => {
     const w = world(t, model, async (who, k, body) => {

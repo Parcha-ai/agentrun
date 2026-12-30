@@ -7,9 +7,9 @@ import type { TomlValue } from "../config.js";
 import type { DriveContext } from "./kernel.js";
 
 export {
-  boundKey, boundResult, BuiltinCalls, contextNote, failureText, hostNoteEntry, hostNoteText, journalRecords, journalTurn, Mutex, NativeJournal, NOTE_HEAD, openTurn, placeSubmissions, recoveryNote, recoverySystemNote, recoveryUserTurn, restartEvent, resultMaxChars, resumeUnstartedCalls, STOPPED_CALL, stoppedCalls, toolKey, transcriptOf, unstartedCalls, withoutHunks,
+  boundKey, boundResult, BuiltinCalls, contextNote, failureText, hostNoteEntry, hostNoteText, cutPlace, journalRecords, journalTurn, Mutex, NativeJournal, NOTE_HEAD, openTurn, placeSubmissions, recoveryNote, recoverySystemNote, recoveryUserTurn, restartEvent, resultMaxChars, resumeUnstartedCalls, STOPPED_CALL, stoppedCalls, toolKey, transcriptOf, unstartedCalls, withoutHunks,
 } from "@parcha/agentrun-kernel/process";
-export type { BuiltinStart, ResultBudget, ToolResult, TranscriptEntry, TurnBudget } from "@parcha/agentrun-kernel/process";
+export type { BuiltinStart, CutBudget, ResultBound, ResultBudget, ToolResult, TranscriptEntry, TurnBudget } from "@parcha/agentrun-kernel/process";
 
 /** What a call answered beside its text: its images, and its value (a computer tool's, its images' data left out). */
 export type CallExtras = { readonly images?: readonly ToolImage[]; readonly structured?: JsonValue };

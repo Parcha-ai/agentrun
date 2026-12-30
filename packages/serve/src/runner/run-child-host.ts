@@ -178,6 +178,7 @@ import { sourceAuxiliaryAdmitter } from "../source-sync/auxiliary.js";
 import { beginSourceIO, type SourceIOReceipt } from "../source-sync/io.js";
 import type { ProjectCheckpoint, ProjectUncertain } from "../source-sync/checkpoints.js";
 import type { ClaimComputer } from "../workspace/computer-for-claim.js";
+import { runnerCloseOf } from "../workspace/open-commands.js";
 import { agentsShut, attachedIn, type RunComputer, runTools, type RunTools } from "../workspace/run-tools.js";
 import { ProjectHostGate } from "./project-host.js";
 import { runProjectCheckpoint } from "./project-checkpoint.js";
@@ -1064,6 +1065,8 @@ interface ClaimReads {
   readonly revision: { readonly kind: string; readonly body: Record<string, unknown> };
   readonly claimed: NodeJS.ProcessEnv;
   readonly signal?: AbortSignal;
+  /** LoopDeps.claimGone. */
+  readonly claimGone?: AbortSignal;
   /** `signal`, aborted by a person's stop of the run too: what the claim's first writes wait on while its disk is out. */
   readonly stopped?: AbortSignal;
   /** Ends mailbox writes when the run's process stops, even before the claim is released. */
@@ -1916,6 +1919,8 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
           ...(reads.passOn ? { passOn: reads.passOn } : {}),
           ...(typeof ask.turnedOff === "string" ? { turnedOff: ask.turnedOff } : {}),
           ...(ask.signal instanceof AbortSignal ? { signal: ask.signal } : {}),
+          // The runner's own read of its close: the signal above is the run's process's, its reason words by now.
+          close: runnerCloseOf(reads.signal, reads.claimGone),
           ...(made ? { revokeMount: () => made.revoke(), inheritMount: () => made.inherit(), ...archilMount(made) } : {}),
           ...(typeof ask.onImageWait === "function" ? { onImageWait: ask.onImageWait } : {}),
           ...(typeof ask.onStarting === "function" ? { onStarting: ask.onStarting } : {}),
@@ -2542,8 +2547,8 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
   /** The run this loop's start claimed. */
   let claimed: string | undefined;
   let keeps = false;
-  /** Whether a client is attached to the front of the run's process (a TUI's session), as that process last said. */
-  let attached = false;
+  /** Whether the run is at rest with a client attached (Loop.heldForClients), as its process last said. */
+  let heldByClients = false;
   let latest: HeldState | undefined;
   let started: Promise<LoopEnd> | undefined;
   /** Resolved once the run's process has its channel (or its start failed first): a command or a stop handed over
@@ -2891,7 +2896,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         // run on a sandbox), the same way (fd 6): the one address its hand-over names.
         const front = runAttachCliOf(launch.harness ?? harnessOfBody(revision.body as { harness?: string }), revision.body, launch.place) ? await openRunViewer(deps, claim.runId, log, "attach front") : undefined;
         mark("runner.viewer", at);
-        const heldSide = isolatedHeldFor({ ...deps, env: claimEnv, resultCheck, claimedPlane: capped.plane }, { claim, run: runRow, launch, revision, claimed: gatewayKey ? withGatewayKey(claimed, gatewayKey) : claimed, signal: loopDeps.signal, stopped: AbortSignal.any([loopDeps.signal, personStop.signal]), mailStop, login, ...(onepasswordRead ? { onepassword: onepasswordRead } : {}), ...(loopDeps.incarnation ? { incarnation: loopDeps.incarnation } : {}), ...(loopDeps.handBack ? { handBack: loopDeps.handBack } : {}), ...(loopDeps.passOn ? { passOn: loopDeps.passOn } : {}), ...(viewer ? { viewer: viewer.at } : {}), ...(front ? { front: front.at } : {}), ...(isolation.kind === "uid" && slot !== undefined ? { slotUid: slotId(slot) } : {}), archil: archilBegun, ...claimFlushBounds(loopDeps) }, cut, log, bigs);
+        const heldSide = isolatedHeldFor({ ...deps, env: claimEnv, resultCheck, claimedPlane: capped.plane }, { claim, run: runRow, launch, revision, claimed: gatewayKey ? withGatewayKey(claimed, gatewayKey) : claimed, signal: loopDeps.signal, ...(loopDeps.claimGone ? { claimGone: loopDeps.claimGone } : {}), stopped: AbortSignal.any([loopDeps.signal, personStop.signal]), mailStop, login, ...(onepasswordRead ? { onepassword: onepasswordRead } : {}), ...(loopDeps.incarnation ? { incarnation: loopDeps.incarnation } : {}), ...(loopDeps.handBack ? { handBack: loopDeps.handBack } : {}), ...(loopDeps.passOn ? { passOn: loopDeps.passOn } : {}), ...(viewer ? { viewer: viewer.at } : {}), ...(front ? { front: front.at } : {}), ...(isolation.kind === "uid" && slot !== undefined ? { slotUid: slotId(slot) } : {}), archil: archilBegun, ...claimFlushBounds(loopDeps) }, cut, log, bigs);
         // A run's end asks for this claim's ledger writes before it reads its late stop (LoopDeps.ledgerSettled), and its
         // end commit asks again (journalTarget): the two waits share one release margin (endLedgerWaits), so a write that
         // outlasted the first gets no second whole margin, and the end's reads between them take none of it.
@@ -3068,7 +3073,8 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
                 // it a second margin.
                 return void (await endWaits.settled());
               case "clients":
-                return void (attached = args[0] === true);
+                heldByClients = args[0] === true;
+                return void loopDeps.heldForClients?.(heldByClients);
               case "releaseHeld": {
                 // Its release still gets further (LoopDeps.releaseHeld): a stop's grace moves by it, never past the most a
                 // last copy waits, however often its process asks.
@@ -3316,7 +3322,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
       return reason.kind === "command" && reason.cancel !== true && keeps;
     },
     heldForClients(): boolean {
-      return attached;
+      return heldByClients;
     },
     // The run's processes are the ones its kill ends: the tree under its process (process isolation), or every process of
     // its slot's uid while it holds the slot, its hold not settled (uid isolation). None before its process starts or once

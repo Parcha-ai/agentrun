@@ -347,7 +347,7 @@ Route: `POST /agents/{agent_id}/runs, GET /runs/{run_id}/attach/codex`.
 - `--run RUN_ID` (string, this CLI's own): attach to a run on Codex's harness at its conversation; one that ended goes on with your next message, asked for here
 - `--continue` (boolean, this CLI's own): attach to the run last open in this folder, as --run does
 - `--task TEXT` (string, this CLI's own): the run's first message, its first turn (default: none: the run waits for the TUI's first message); with --run or --continue, its next one
-- `--max-cost-usd USD` (string, this CLI's own): the run's cap
+- `--max-cost-usd USD` (string, this CLI's own): the run's cap; the server has a least cap
 - `--effort LEVEL` (string, this CLI's own): low, medium or high (default: model_reasoning_effort in your Codex config, else the agent's)
 - `--codex PATH` (string, this CLI's own): the Codex CLI to run (default: CODEX_BIN, else codex on PATH when it is the session's version, 0.180.0, else that version's npm package, fetched once into ~/.cache/agentrun/codex/ and checked against its pinned integrity)
 - `-- ARGS` (string, this CLI's own): passed to codex after --remote (default -C /workspace unless given). None: the run's conversation (`resume --last`)

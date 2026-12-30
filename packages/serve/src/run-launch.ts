@@ -31,6 +31,7 @@ import { goalOnLaunch, type GoalOnLaunch } from "./goal-says.js";
 import { ID, isObject, type Json } from "./validate.js";
 import { type BrowserSendLimits, browserSendsBody, readBrowserSends } from "./browser-sends.js";
 import { readBrowserOnly } from "./browser-only.js";
+import type { ExistingMachine } from "./workspace/existing-for-claim.js";
 import type { Place } from "./workspace/place.js";
 import { relativeSegments } from "./workspace/paths.js";
 import { egressUnread, RUN_EGRESS_OPEN, type RunEgress, runEgressOf } from "./run-egress.js";
@@ -163,6 +164,9 @@ export interface RunLaunch {
    *  so a run made from this one (an audit's shadow, a replay) keeps it, and its claim refuses it as this one's does,
    *  never widening a value narrower than the list to the list. */
   readonly unreadEgress?: Json | null;
+  /** The machine somebody else made that the run works on, in place of any computer of its agent's
+   *  (workspace/existing-for-claim.ts): every claim of the run opens it. A launch whose field can't be read is none. */
+  readonly existingComputer?: ExistingMachine;
   /** The effective network of this held attempt at launch. Older launches have no snapshot. */
   readonly heldNetwork?: HeldNetwork;
   /** The uploaded file ids the run was started with, in order (the create body's file_ids, already checked ready): the
@@ -418,6 +422,7 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.heldNetwork ? { held_network: launch.heldNetwork } : {}),
     ...(launch.boxAllowSet ? { box_allow_set: true } : {}),
     ...(launch.egress ? { egress: launch.egress } : launch.unreadEgress !== undefined ? { egress: launch.unreadEgress } : {}),
+    ...(launch.existingComputer ? { existing_computer: { ...launch.existingComputer } } : {}),
     ...(launch.files?.length ? { files: launch.files } : {}),
     ...(launch.filesPlaced ? { files_placed: true } : {}),
     ...(launch.sourceProject ? { source_project: launch.sourceProject } : {}),
@@ -483,6 +488,9 @@ function panePin(value: unknown): value is McpPin {
       isObject(tool) && typeof tool.name === "string" && MCP_TOOL_NAME.test(tool.name) && isObject(tool.inputSchema)));
 }
 
+const existingComputerOf = (value: unknown): ExistingMachine | undefined =>
+  isObject(value) && typeof value.provider === "string" && value.provider && typeof value.id === "string" && value.id && typeof value.folder === "string" && value.folder ? { provider: value.provider, id: value.id, folder: value.folder } : undefined;
+
 /** A launch body read back into a `RunLaunch`, with the input-origin fail-safe applied through the body's own trigger, or
  *  undefined when the body is not one (not an object, or it names no place: a damaged or hand-edited body). */
 export function readLaunchBody(stored: unknown): RunLaunch | undefined {
@@ -503,6 +511,9 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
   const trigger = readTrigger(stored.trigger);
   const inputOrigin = keepInputOrigin(stored.input_origin, trigger);
   const model = readModel(stored.model);
+  // Unread, the run would go on in its agent's own computer, or in none.
+  const existingComputer = existingComputerOf(stored.existing_computer);
+  if (stored.existing_computer !== undefined && !existingComputer) return undefined;
   const boxAllow = readBoxAllow(stored.box_allow);
   const network = stored.held_network;
   const archilDisk = readDisk(stored.archil_disk);
@@ -572,6 +583,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(network === "allow" || network === "open" || network === "none" || network === "vendor" ? { heldNetwork: network } : {}),
     ...(stored.box_allow_set === true ? { boxAllowSet: true as const } : {}),
     ...(runEgressOf(stored.egress) ? { egress: RUN_EGRESS_OPEN } : egressUnread(stored) ? { unreadEgress: stored.egress as Json | null } : {}),
+    ...(existingComputer ? { existingComputer } : {}),
     ...(Array.isArray(stored.files) && stored.files.every((id) => typeof id === "string") ? { files: stored.files as string[] } : {}),
     ...(stored.files_placed === true ? { filesPlaced: true as const } : {}),
     ...(sourceProject ? { sourceProject } : {}),
