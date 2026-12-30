@@ -461,6 +461,25 @@ test("a folder saved while it was filled, more than half of every directory of i
 	assert.deepEqual(await left(m), []);
 });
 
+test("the last of a folder saved while it was filled, one file in thirteen of every directory, comes by one tar too", async (t) => {
+	const all = evenly(0, 1570, 12_700);
+	const { connection, m, slow } = await world(t, all, { tree: { pieceBytes: 8 * 1024 * 1024 } });
+	const { sync, asked, reads, puts, list } = await folder(connection, evenly(0, 1449, 12_700));
+	assert.equal((await sync.sync()).ok, true);
+	// What was saved has had its second look (a file as new as its listing), so only what is new is read.
+	await new Promise((done) => setTimeout(done, 1_100));
+	assert.equal((await sync.sync()).ok, true);
+	asked.length = 0;
+	reads.length = 0;
+	list(all);
+	const before = puts().length;
+	assert.equal((await sync.sync()).ok, true);
+	assert.deepEqual([asked, reads], [["/work/tree"], []]);
+	assert.deepEqual(puts().slice(before).sort(), names(evenly(1449, 1570)));
+	assert.equal(slow(), 0);
+	assert.deepEqual(await left(m), []);
+});
+
 test("where no copy of such a folder can be made, its new files alone are read, and the daemon's own tar of it is not", async (t) => {
 	for (const how of ["fail", { failsAt: 2 }]) {
 		const all = evenly(0, 1500);
@@ -547,7 +566,7 @@ test("where the new files are all in one of two folders, that one is the tar, an
 });
 
 test("a hundred small files changed in a large saved folder are read on their own", async (t) => {
-	const saved = { ...evenly(0, 1500), "/work/tree/saved.bin": Buffer.alloc(16_000_000, 7) };
+	const saved = { ...evenly(0, 1500), "/work/tree/saved.bin": Buffer.alloc(80_000_000, 7) };
 	const { connection, m } = await world(t, saved);
 	const { sync, asked, reads, puts, list } = await folder(connection, saved);
 	assert.equal((await sync.sync()).ok, true);
