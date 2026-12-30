@@ -7898,7 +7898,9 @@ answer sends or ends it (behind a backend, with the same `AgentRun-Caller`): to 
 holds the newest point alone, until the end. No timeline row, run read, list, notification or log line has one, and a
 worker of a team is never offered this. Nor is a run whose harness calls its tools from scripts of its own (Codex on a model
 it runs in its code mode), that has [sub-agents of its harness's own](#codex-and-claude-code-sub-agents), or whose model
-requests go past the server (Cursor): there a question can ask for one place alone. The place in the answer itself stays in the run, as one given once does, and the
+requests go past the server (Cursor): there a question can ask for one place alone. On a server whose
+`AGENTRUN_SUBAGENTS_HARNESSES` names its harness, an agent that is to follow a person needs
+`subagents: {"enabled": false}`. The place in the answer itself stays in the run, as one given once does, and the
 model keeps what it read in its own context: such a run is not exported and not learned from. The harness's own session
 files in the run's folder may hold what the tool answered.
 
