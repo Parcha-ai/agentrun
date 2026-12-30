@@ -10,6 +10,7 @@ import { namesPaired } from "./workspace/attached-computers.js";
 import { OWNED_TRIGGER_WORDS } from "./workspace/owned-computers.js";
 import { type HostDriven, hostDrivenOf, message, type MessageMode, modeNotExpected, type NewKey, modeOf, type RunMoment, takesAs, type RunsStore, startRun, type StartDeps, type StartOptions, type SteerCommand, stop, WAITS_ON_A_PERSON } from "./runs-over-store.js";
 import { runOfOrigin } from "./store-reads/runs.js";
+import { readLaunchBody } from "./run-launch.js";
 import { WITHHELD_MESSAGE } from "./handed-values.js";
 import { RunKeyNeeded, type FiringHooked, type LaunchSealed, type MessageFiring, RunFinal, type Store } from "./store/index.js";
 import { isFinalRunState } from "./store/run-states.js";
@@ -23,7 +24,7 @@ import { isObject, type Json } from "./validate.js";
 import type { RevisionMove } from "./run-revision-move.js";
 import { idlePaused } from "./idle-pause.js";
 import { offReason, RUN_STOPPED, WAKE_BEHIND_TURN, wakeOf } from "./run-wakes.js";
-import { startRowId, TEAM_STOPPED, teamOf, WORKER_LABEL, WORKER_STOPPED } from "./team.js";
+import { knownWorkerLimits, startRowId, TEAM_STOPPED, teamOf, WorkerLimitsRefused, WORKER_LABEL, WORKER_STOPPED } from "./team.js";
 import { moneyNow } from "./team-workers.js";
 import { STARTED_BY } from "./wake-run.js";
 import type { RunTrigger, Target } from "./triggers.js";
@@ -196,7 +197,33 @@ function carriedEntryBytes(entry: unknown): number {
  *  max_cost_usd: handedCap), the cap the hook told it for the firing (`told`: HandedStart's), and the launch secrets it
  *  carries (`sealed`: its model_key, keys and mcp_auth, sealed for the run; `keys`: the keys' names). Its effort is
  *  taken only when the target sets none. */
-export type HostStart = { readonly body: Json; readonly admittedAt: number; readonly told?: FiringHooked; readonly sealed?: StartOptions["sealed"]; readonly keys?: StartOptions["keys"]; readonly ownModelKey?: StartOptions["ownModelKey"]; readonly fetchGroup?: StartOptions["fetchGroup"]; readonly browserSends?: StartOptions["browserSends"] };
+export type HostStart = { readonly body: Json; readonly admittedAt: number; readonly told?: FiringHooked; readonly sealed?: StartOptions["sealed"]; readonly keys?: StartOptions["keys"]; readonly ownModelKey?: StartOptions["ownModelKey"]; readonly fetchGroup?: StartOptions["fetchGroup"]; readonly browserSends?: StartOptions["browserSends"] | "none" };
+
+/** A saved agent's runs count under its workspace first, then the start's fetch group, as Runs.fetchScope
+ *  will read it once the worker exists. Both sources share a daily count under the same name. */
+async function browserSendsForStart(store: Store, lead: string | undefined, agentId: string, host: HostStart | undefined): Promise<StartOptions["browserSends"]> {
+  const offered = host?.browserSends === "none" ? undefined : host?.browserSends;
+  if (lead === undefined) return offered;
+  const stored = (await store.runs.launch(lead)).body;
+  const launch = readLaunchBody(stored);
+  if (!launch) throw new ApiError("not_continuable", "The lead's launch could not be read to check its limits.");
+  if (launch.toolQuotas?.length || !knownWorkerLimits(stored)) throw new WorkerLimitsRefused();
+  const limits = launch.browserSends;
+  if (!limits) return offered;
+  if (host?.browserSends === undefined) throw new WorkerLimitsRefused();
+  const account = await store.runs.fetchScope(lead);
+  if (!account || account.name !== ((await store.agents.workspace(agentId)) ?? host.fetchGroup)) throw new WorkerLimitsRefused();
+  if (!offered) return undefined; // Explicit "none" for this account.
+
+  // The host may have raised or dropped either limit since the immediate lead started. Keep the tighter
+  // bound on each, along with the host's current refusal note, in the worker's own launch.
+  const worker = { ...offered };
+  for (const key of ["per_run", "per_day"] as const) {
+    const bound = limits[key];
+    if (bound !== undefined) worker[key] = Math.min(bound, offered[key] ?? bound);
+  }
+  return worker;
+}
 
 /** A handed run's cap: its bound (the target's cap, else the agent's default on the revision the run starts on), which a
  *  host's own may lower and never raise; with no bound, the host's. A host's value that is no number is passed on, for
@@ -425,6 +452,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
       // A team's start runs the revision whose rights were compared with its lead's, whatever its agent is by now.
       const team = teamOf(target);
       if (team && team.revision_id === undefined) throw new ApiError("not_continuable", "Not started: this start names no compared revision, so its rights are not known to be within its lead's.");
+      const browserSends = await browserSendsForStart(store, team?.lead, target.agent_id, host);
       const body = { ...overlay, ...(input !== undefined ? { input } : {}), ...(team ? { revision: team.revision_id! } : {}), ...(team?.raises ? { raises: team.raises } : {}), ...(team?.subagents === "off" ? { subagents: { enabled: false } } : {}) };
       const told = host?.told;
       // A lead names its worker's cap in the dollars its own is told in (host_cap, limits.rates), and a run is held in this
@@ -447,7 +475,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
         // A host's start (`host`) starts the firing it was handed in the run's own write: refused, with nothing written,
         // once that firing has moved (its host released it meanwhile).
         // A worker carries who started it, written here alone (server.ts refuses the label from a caller).
-        { trigger, origin: { key: trigger.firing_key }, from, ...(team ? { ownRepo: true } : {}), ...(teamOf(target) ? { labels: { [STARTED_BY]: target.team!.lead, [WORKER_LABEL]: target.team!.name } } : {}), ...(title ? { title } : {}), ...(host?.sealed ? { sealed: host.sealed } : {}), ...(host?.keys ? { keys: host.keys } : {}), ...(host?.ownModelKey ? { ownModelKey: true } : {}), ...(host?.fetchGroup !== undefined ? { fetchGroup: host.fetchGroup } : {}), ...(host?.browserSends ? { browserSends: host.browserSends } : {}), ...(host ? { firing: { triggerId: trigger.id, key: trigger.firing_key, admittedAt: host.admittedAt } } : {}) },
+        { trigger, origin: { key: trigger.firing_key }, from, ...(team ? { ownRepo: true } : {}), ...(teamOf(target) ? { labels: { [STARTED_BY]: target.team!.lead, [WORKER_LABEL]: target.team!.name } } : {}), ...(title ? { title } : {}), ...(host?.sealed ? { sealed: host.sealed } : {}), ...(host?.keys ? { keys: host.keys } : {}), ...(host?.ownModelKey ? { ownModelKey: true } : {}), ...(host?.fetchGroup !== undefined ? { fetchGroup: host.fetchGroup } : {}), ...(browserSends ? { browserSends } : {}), ...(host ? { firing: { triggerId: trigger.id, key: trigger.firing_key, admittedAt: host.admittedAt } } : {}) },
       );
       return { run_id: run.id };
     },
