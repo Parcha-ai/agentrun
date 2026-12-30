@@ -126,6 +126,6 @@ test("the image's build downloads through the script alone, copied by itself int
     assert.ok(stage.indexOf(copy) >= 0 && stage.indexOf(copy) < stage.indexOf("sh /usr/local/sbin/fetch-pinned.sh "), "the one file, before it runs");
     assert.match(stage, /apt-get install [^\n]*? ca-certificates curl\b/, "with curl to run");
   }
-  assert.equal(code.match(/sh \/usr\/local\/sbin\/fetch-pinned\.sh /g).length, 9, "npm, two Android zips, platform-tools, Docker's client, FFmpeg, x264 and zlib, one call each but the client's, which takes its architecture's");
+  assert.equal(code.match(/sh \/usr\/local\/sbin\/fetch-pinned\.sh /g).length, 8, "npm, two Android zips, platform-tools, Docker's client (its architecture's), FFmpeg, x264 and zlib, one call each");
   assert.match(code, /^COPY packages\/serve\/docker packages\/serve\/docker\nRUN rm packages\/serve\/docker\/fetch-pinned\.sh$/m, "the layout takes the docker folder without it");
 });
