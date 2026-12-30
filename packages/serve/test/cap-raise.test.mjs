@@ -154,6 +154,15 @@ test("a server started again raises a paused run's cap the same: the run goes on
   assert.deepEqual([run.status, run.cost.cap_usd, run.result.final_answer], ["completed", 2, "On The cap was raised to $2; continue the task.: done."], JSON.stringify(run));
 });
 
+test("a paused run whose raise is the first to say its host's dollars goes on with no sum of the server's in its words", async (t) => {
+  const { api } = await serve(t, { faux: OUTPUT_PRICED });
+  const runId = await paused(api, "in-its-hosts-dollars");
+  const raised = await raise(api, runId, { max_cost_usd: 2, host_cap: { usd: 3.21, rate: 1.605 } });
+  assert.deepEqual([raised.status, raised.body.resumed], [200, true], JSON.stringify(raised.body));
+  await follow(api, runId, ["completed", "failed", "cancelled"], { deadlineMs: 60_000 });
+  assert.equal((await view(api, runId)).result.final_answer, "On The cap was raised; continue the task.: done.");
+});
+
 const FAUX_HARNESS = new URL("./fixtures/faux-harness.mjs", import.meta.url).pathname;
 const CONTINUE = (cap) => `The cap was raised to ${cap}; continue the task.`;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));

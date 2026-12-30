@@ -14,8 +14,8 @@
 //
 // An end with no census (none within its wait, or one that failed) writes a recoverable marker when it can (CensusMarker,
 // markerOver): the marker "unscanned" with a keyed MAC of each value it erased (`held`, never a value) and the last
-// census made before it (`prior`). A count later (the runner's one retry, the next end of a continued run, the operator's
-// `agentrun-serve recensus`) given values whose MACs hold every one of `held` counts the files anew over `prior`
+// census made before it (`prior`). A count later (the runner's one retry, the operator's `agentrun-serve recensus`; never
+// the next end of a continued run) given values whose MACs hold every one of `held` counts the files anew over `prior`
 // (countBase), and is written in the marker's place only while the launch still holds that exact marker and no sealed
 // secrets (Runs.recensus), so a stale count never replaces a newer census or marker.
 import { createHash, createHmac } from "node:crypto";
@@ -322,13 +322,14 @@ export function markerOver(prior: string | null, values: readonly string[], seal
 
 /** Why a count over a launch's census can't be made: `unscanned`, its census is the bare marker, so what an earlier end
  *  erased is not known; `uncovered`, its marker holds a value the values given don't; `locked`, its marker is locked and
- *  the count is not an operator's (CensusMarker.locked). */
-export type CountRefusal = "unscanned" | "uncovered" | "locked";
+ *  the count is not an operator's (CensusMarker.locked); `uncounted`, an earlier end left a marker these values cover, and
+ *  the count is not an operator's: only the runner's one retry counts what that end didn't. */
+export type CountRefusal = "unscanned" | "uncovered" | "locked" | "uncounted";
 
 /** What a count for `values` over `prior` (a launch's census) merges with (censusAfter): nothing (null) for none, the
- *  census for a census, and for a marker its prior census, but only when the MACs of `values` hold every one of its
- *  `held`: a count without one of them would leave where it sat uncut. A locked marker is counted only for an operator
- *  (`operator`): a run's own end over it is refused before its values are compared, so its outcome says nothing of them. */
+ *  census for a census, and for a marker its prior census, but only for an operator (`operator`) and when the MACs of
+ *  `values` hold every one of its `held`: a count without one of them would leave where it sat uncut. A run's own end over a
+ *  locked marker is refused before its values are compared, so its outcome says nothing of them. */
 export function countBase(prior: string | null, values: readonly string[], sealKey: Buffer, { operator = false }: { readonly operator?: boolean } = {}): { readonly base: string | null } | { readonly refused: CountRefusal } {
   const was = priorOf(prior);
   if (was.kind === "none") return { base: null };
@@ -337,6 +338,7 @@ export function countBase(prior: string | null, values: readonly string[], sealK
   if (was.marker.locked === 1 && !operator) return { refused: "locked" };
   const given = new Set(values.map((value) => heldMac(sealKey, value)));
   if (!was.marker.held.every((mac) => given.has(mac))) return { refused: "uncovered" };
+  if (!operator) return { refused: "uncounted" };
   return { base: was.marker.prior === null ? null : JSON.stringify(was.marker.prior) };
 }
 
@@ -354,8 +356,7 @@ export type CensusWatch = CensusTally & {
  *  `options.sealKey` (handed-values.ts launchValuesOf), and the run's files counted for it (censusOf) through the
  *  Workspace the cut read reads them through (serverRunWorkspace), with the sealed bytes it was made under. Undefined for
  *  a run whose launch holds none or whose sealed part doesn't open here; over an earlier end's census, what both counted
- *  (censusAfter); over a marker whose held values these hold, a count anew over its prior (countBase). Over a marker
- *  these don't cover, or the bare marker, `watch.refused` and the marker this end writes instead. A run with no folder
+ *  (censusAfter); over a marker, `watch.refused` (countBase) and the marker this end writes instead. A run with no folder
  *  yet has none to count. */
 export function runCensus(store: Pick<Store, "runs" | "settings" | "sealedKeys">, options: ServerRunWorkspaceOptions): (runId: string, watch?: CensusWatch) => Promise<RunPatch["census"] | undefined> {
   return async (runId, watch = newTally()) => {
@@ -448,7 +449,7 @@ export async function recensusRun(store: Pick<Store, "runs" | "settings" | "seal
   const sealKey = options.sealKey;
   if (!sealKey) return refused("unreadable");
   const based = countBase(row.census, values, sealKey, { operator: true });
-  if ("refused" in based) return refused(based.refused === "locked" ? "uncovered" : based.refused);
+  if ("refused" in based) return refused(based.refused === "unscanned" ? "unscanned" : "uncovered");
   const over = row.census!;
   const tally = newTally();
   const began = performance.now();

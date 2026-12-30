@@ -1989,14 +1989,14 @@ function copyNoted() {
 	return { notes, onNote: (note) => (/not a downloaded copy/.test(note.note) ? notes.push(note) : undefined) };
 }
 
-test("a copy whose download the vendor refuses (Daytona's 403 on a copy its toolbox's user can't open) is said once per connection on onNote, in the step's and the vendor's words, and every read and pull is still answered through the daemon", async () => {
+test("a copy whose download the vendor refuses (Daytona's 403 on a copy its toolbox's user can't open) is said on onNote with the vendor's status and no path, a reason once a minute per connection, and every read and pull is still answered through the daemon", async () => {
 	const { notes, onNote } = copyNoted();
 	const fake = fakeHost({ download: true });
-	const refusal = (path) => `403 {"message":"open ${path}: permission denied","source":"DAYTONA_DAEMON","code":"FILE_ACCESS_DENIED"}`;
+	const refusal = (path) => `{"message":"open ${path}: 500 permission denied","source":"DAYTONA_DAEMON","code":"FILE_ACCESS_DENIED"}`;
 	const host = {
 		...fake.host,
 		download: async (id, path, ctx, maxBytes) => {
-			if (path.startsWith("/run/agentrun-read/")) throw new HostError("vendor", refusal(path));
+			if (path.startsWith("/run/agentrun-read/")) throw new HostError("vendor", refusal(path), 403);
 			return fake.host.download(id, path, ctx, maxBytes);
 		},
 	};
@@ -2016,26 +2016,25 @@ test("a copy whose download the vendor refuses (Daytona's 403 on a copy its tool
 	assert.equal(Buffer.compare(Buffer.from(tar), tarOfPath(m, "/work/tree")), 0, "the daemon's tar, whole");
 	assert.equal(fake.stages.length, 2, "each read tried its copy");
 	assert.equal(fake.treeStages.length, 1, "the pull tried its copy");
-	assert.equal(notes.length, 1, `said once for the connection: ${JSON.stringify(notes)}`);
-	const [{ computer, note }] = notes;
-	assert.equal(computer, ref.name);
-	assert.match(note, /downloading the copy of \/work\/big\.bin failed/, "the step");
-	assert.match(note, /permission denied.*FILE_ACCESS_DENIED/, "the vendor's words");
+	assert.deepEqual(notes, [
+		{ computer: ref.name, note: "a file is read through the daemon, not a downloaded copy: the download failed: vendor 403" },
+		{ computer: ref.name, note: "a pull is read through the daemon, not a downloaded copy: the download failed: vendor 403" },
+	], "each reason once, no file's name in it");
 	assert.deepEqual(await copiesLeft(m), [], "no copy left");
 	await connection.close();
-	// Another connection says it again, once.
+	// Another connection says it again.
 	const next = made(await provider.connect(ref));
 	made(await readFile(next.client, "/work/big.bin"));
 	made(await readFile(next.client, "/work/big.bin"));
-	assert.equal(notes.length, 2, "once per connection");
+	assert.equal(notes.length, 3, "once a minute per connection");
 	await next.close();
 });
 
-test("a copy the stage refuses, or whose download is not the size the daemon read, is said on onNote in the script's words or the sizes; a copy that comes whole says nothing", async () => {
+test("a copy the stage refuses, or whose download is not the size the daemon read, is said on onNote with its reason and no path; a copy that comes whole says nothing", async () => {
 	for (const [what, fakeOptions, words] of [
-		["the copy fails", { stage: "fail" }, /copying \/work\/big\.bin as the daemon's user exited 1: cat: \/work\/big\.bin: Permission denied/],
-		["the copy is short", { stage: "short" }, new RegExp(`the copy of /work/big\\.bin came ${BIG.length - 1} bytes long, where the daemon read ${BIG.length}`)],
-		["the tar fails", { treeStage: "fail" }, /making the tar of \/work\/tree as the daemon's user exited 1: find: '\/work\/tree': Permission denied/],
+		["the copy fails", { stage: "fail" }, "a file is read through the daemon, not a downloaded copy: a part of it may not be read or copied"],
+		["the copy is short", { stage: "short" }, "a file is read through the daemon, not a downloaded copy: its copy came short"],
+		["the tar fails", { treeStage: "fail" }, `a pull is read through the daemon, not a downloaded copy: a part of it may not be read or copied (room for ${TREE_COPY_BYTES} bytes)`],
 		["it works", {}, undefined],
 	]) {
 		const { notes, onNote } = copyNoted();
@@ -2050,10 +2049,41 @@ test("a copy the stage refuses, or whose download is not the size the daemon rea
 		if (words === undefined) assert.deepEqual(notes, [], `${what}: nothing said`);
 		else {
 			assert.equal(notes.length, 1, `${what}: said once: ${JSON.stringify(notes)}`);
-			assert.match(notes[0].note, words, what);
+			assert.equal(notes[0].note, words, what);
 		}
 		await connection.close();
 	}
+});
+
+for (const [how, oneShot] of [["", false], [", on a host that joins a command's two outputs", "joined"]])
+test(`a pull whose files change while they are copied says so, again a minute later with how many more did; one the held copies leave no room says that${how}`, async (t) => {
+	const { notes, onNote } = copyNoted();
+	let stage = "changed";
+	const { provider, fake } = setup({ onNote }, { download: true, oneShot, treeStage: () => stage });
+	const ref = made(await create(provider));
+	const m = only(fake);
+	treeIn(m);
+	const connection = made(await provider.connect(ref));
+	const pull = async () => assert.equal(Buffer.compare(Buffer.from(made(await pullTar(connection.client, "/work/tree"))), tarOfPath(m, "/work/tree")), 0);
+	let now = Date.now();
+	t.mock.method(Date, "now", () => now);
+	const changed = `a pull is read through the daemon, not a downloaded copy: it changed while it was copied (room for ${TREE_COPY_BYTES} bytes)`;
+	await pull();
+	await pull();
+	await pull();
+	assert.deepEqual(notes.map(({ note }) => note), [changed]);
+	now += 60_000;
+	await pull();
+	assert.deepEqual(notes.map(({ note }) => note), [changed, `${changed}; 2 more since this was last said`]);
+	notes.length = 0;
+	// One pull read once and paused holds the whole room, so the next gets none.
+	stage = "ok";
+	m.files.set("/work/full.bin", Buffer.alloc(TREE_COPY_BYTES - 3 * 512, 1));
+	const paused = made(await connection.client.call("tar.pull.begin", { path: "/work/full.bin" }));
+	made(await connection.client.call("tar.pull.read", { id: paused.id }));
+	await pull();
+	assert.deepEqual(notes.map(({ note }) => note), ["a pull is read through the daemon, not a downloaded copy: the copies still held leave it no room"]);
+	await connection.close();
 });
 
 test("a tar.pull the daemon refuses, or of a path under /proc, is never copied", async () => {
@@ -2924,6 +2954,91 @@ test("Archil: a higher epoch fences the create: nothing mounted, init never star
 	const newest = [...fake.machines.values()].at(-1);
 	assert.equal(newest.init, undefined, "init never started");
 	assert.equal(newest.deleted, true);
+});
+
+test("a run's second computer of an earlier claim, its delete failing, does not stop the run's own from mounting the folder; it is still listed and let go when asked again", async () => {
+	const { provider, fake } = setup({}, { box: { reached: [] } });
+	const role = { "agentrun.run.role": "offload" };
+	const second = made(await create(provider, { ...SPEC, labels: { "agentrun.run": "r1", "agentrun.epoch": "2", ...role } }));
+	const del = fake.host.delete;
+	let down = true;
+	fake.host.delete = (id, ctx) => (down && id === second.id ? Promise.reject(new Error("down")) : del.call(fake.host, id, ctx));
+	const own = made(await create(provider, ARCHIL_SPEC));
+	assert.ok(runsOf(fake, own.id).includes("run mount"), "the folder is mounted");
+	assert.deepEqual(fake.live().map((m) => m.id).sort(), [second.id, own.id].sort());
+	assert.deepEqual(made(await provider.list({ "agentrun.run": "r1", ...role })).map((one) => one.ref.id), [second.id]);
+	assert.equal((await provider.release(second, "delete")).ok, false);
+	down = false;
+	made(await provider.release(second, "delete"));
+	assert.deepEqual(fake.live().map((m) => m.id), [own.id]);
+});
+
+const second = { "agentrun.run": "r1", "agentrun.run.role": "offload", "agentrun.run.server": "0123456789ab" };
+
+test("releaseById deletes the computer whose own labels are the expected ones, and no other: not the run's own, not another run's or server's", async () => {
+	const { provider, fake } = setup();
+	const of = async (labels) => made(await create(provider, { ...SPEC, labels: { "agentrun.epoch": "1", ...labels } }));
+	const { "agentrun.run.role": _role, ...bare } = second;
+	const own = await of(bare);
+	const others = await of({ ...second, "agentrun.run": "r2" });
+	const elsewhere = await of({ ...second, "agentrun.run.server": "ba9876543210" });
+	const right = await of(second);
+	for (const { id } of [own, others, elsewhere]) assert.equal((await provider.releaseById(id, second)).error.code, "refused");
+	assert.equal(fake.live().length, 4, "each left alone");
+	for (const labels of [{}, { "agentrun.run.role": "offload" }]) assert.equal((await provider.releaseById(right.id, labels)).error.code, "invalid", "a caller that names no run");
+	made(await provider.releaseById(right.id, second));
+	assert.deepEqual(fake.live().map((m) => m.id).sort(), [own.id, others.id, elsewhere.id].sort());
+	assert.equal((await provider.release({ id: own.id, name: own.id }, "delete")).error.code, "invalid", "release takes no id for a name");
+	assert.equal((await provider.release({ id: own.id, name: right.name }, "delete")).error.code, "not_found");
+	assert.equal(fake.live().length, 3);
+});
+
+test("releaseById: none found twice running is gone; none once and then found, or none once behind the delete's first look, is no proof", async () => {
+	const { provider, fake } = setup();
+	const { id } = made(await create(provider, { ...SPEC, labels: { "agentrun.epoch": "1", ...second } }));
+	const get = fake.host.get;
+	let reads = 0;
+	const wrong = new Set([1]);
+	fake.host.get = (...args) => (wrong.has((reads += 1)) ? Promise.resolve(undefined) : get.apply(fake.host, args));
+	assert.equal((await provider.releaseById(id, second)).error.code, "not_ready");
+	assert.deepEqual([reads, fake.live().length], [2, 1]);
+	// Found, then none once at the normal delete's own look: that delete says ok and sent nothing.
+	reads = 0;
+	wrong.clear();
+	wrong.add(2);
+	assert.equal((await provider.releaseById(id, second)).ok, false, "it is still there");
+	assert.equal(fake.live().length, 1);
+	wrong.clear();
+	made(await provider.releaseById(id, second));
+	assert.deepEqual(fake.live(), []);
+	reads = 0;
+	made(await provider.releaseById(id, second));
+	assert.equal(reads, 2);
+});
+
+test("where a machine's id is its name, a delete and a delete by id each end, the second after one reading of its own", { timeout: 20_000 }, async () => {
+	const { provider, fake } = setup();
+	const make = async () => {
+		const ref = made(await create(provider, { ...SPEC, labels: { "agentrun.epoch": "1", ...second } }));
+		const machine = fake.machines.get(ref.id);
+		fake.machines.delete(ref.id);
+		machine.id = ref.name;
+		fake.machines.set(ref.name, machine);
+		return { id: ref.name, name: ref.name };
+	};
+	const calls = [];
+	const { get, delete: del } = fake.host;
+	fake.host.get = (...args) => (calls.push("get"), get.apply(fake.host, args));
+	fake.host.delete = (...args) => (calls.push("delete"), del.apply(fake.host, args));
+	const one = await make();
+	calls.length = 0;
+	made(await provider.release(one, "delete"));
+	const alone = calls.indexOf("delete");
+	const two = await make();
+	calls.length = 0;
+	made(await provider.releaseById(two.id, second));
+	assert.equal(calls.indexOf("delete"), alone + 1);
+	assert.deepEqual(fake.live(), []);
 });
 
 test("Archil: a failed root step refuses in words that never hold the token, init never starts, and the machine is deleted", async () => {

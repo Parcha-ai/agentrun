@@ -32,6 +32,9 @@ import * as hosts from "../dist/host-tools.js";
 import { hostToolNames } from "../dist/tool-list.js";
 import { CLIP, monidText } from "../dist/monid.js";
 import { monidForClaim } from "../dist/runner/monid-run.js";
+import { liveWords } from "../dist/live-place.js";
+import { liveRegistration } from "../dist/live-place-tool.js";
+import { liveKey } from "../dist/store/live-place-keys.js";
 import { asked, askPerson } from "../dist/tools.js";
 import { HOST_TOOL_OUTPUT } from "../dist/runner/adapters/pi.js";
 import { localWorkspace } from "../dist/workspace/index.js";
@@ -44,6 +47,8 @@ import { emailError, emailText } from "../dist/email/answer.js";
 import { emailRegistrations } from "../dist/email/tools.js";
 import { WAKE_REASON_MAX, WAKES_MAX, wakeTarget } from "../dist/run-wakes.js";
 import { wakeCall } from "../dist/runner/wake-rows.js";
+import { offloadRegistration } from "../dist/offload-tool.js";
+import { Behind, offloadText } from "../dist/workspace/offload-run.js";
 import { wakeRegistration } from "../dist/wake-tool.js";
 import { pullSource } from "../dist/wake-pull-request.js";
 import { connectionSource } from "../dist/wake-connection.js";
@@ -140,6 +145,10 @@ test("every host tool's largest result is within the host's result bound, which 
     return (await wakeCall({ triggers: { list: async () => rows, pending: async () => [], wakesAtHost: async () => [] }, runs: { workspace: async () => "org:one" } }, { runId: "run-1", agentId: "a" }, { action: "list" }, "call-1", 0)).output[0].text;
   })));
   keep("wake", ...wakes);
+  // offload: names past their cut for each reason a file stays behind and each note, and an output at its tail's most.
+  const behind = new Behind();
+  for (const why of ["one", "two", "three", "four", "five", "six", "seven", "eight"]) for (let i = 0; i < 100; i++) behind.add(`Left behind, ${why}`, `${i}${wide.repeat(4_000)}`);
+  for (const tail of [Buffer.alloc(24 * 1024, 0xff), Buffer.alloc(24 * 1024, "\n"), Buffer.alloc(24 * 1024, wide)]) keep("offload", offloadText("Exit code 1 after 3600 s.", behind, Array(4).fill(wide.repeat(20 * 200)), { bytes: tail, from: 1 }));
   // team: as many workers, agents, letters and files as there may be, each with the longest name, words and reasons past
   // every cut; a file's part; and the answer of a file that was saved.
   const long = "n".repeat(64);
@@ -255,6 +264,11 @@ test("every host tool's largest result is within the host's result bound, which 
   // ask_person: a question far past the 500 characters its answer keeps, in quotes and in three-byte text.
   keep("ask_person", asked('"'.repeat(20_000)), asked(wide.repeat(20_000)));
 
+  // person_location: its longest words, a last known place, every number at its longest.
+  const now = Date.parse("2026-12-30T12:00:00.000Z");
+  const last = { point: { latitude: -52.51234567890123, longitude: -113.37123456789012, accuracy_m: 39_999.99999999999, at: "2026-12-29T00:00:00.000Z", live: true }, received: now - 1, since: now - 1, by: "ada" };
+  keep("person_location", await liveWords({ settings: { get: async (key) => (key === liveKey("run-1") ? last : undefined) } }, "run-1", now));
+
   // learned_workflow: a workflow's output far past LEARNED_CLIP, as JSON (quotes escaped), and in three-byte text.
   keep("learned_workflow", learnedText(JSON.stringify({ out: '"'.repeat(3 * LEARNED_CLIP) })), learnedText(JSON.stringify({ out: wide.repeat(3 * LEARNED_CLIP) })));
 
@@ -301,7 +315,7 @@ test("every host tool's largest result is within the host's result bound, which 
   // client), carries the bound as its result size; the CLI takes one up to 500,000.
   // learned_workflow is the run's own tool, given beside the table's when its pin names a learned workflow.
   const learned = learnedWorkflowTool({ workflows: [{ name: "answer", description: "Answers a question", workflow: "{}" }], granted: [], env: {}, work, models: { getModel: () => undefined, getModels: () => [], completeSimple: async () => ({}) }, policy: () => "allow", denyFrom: () => "default" });
-  const registrations = [...fileTools(), bashTool(), web.webFetchTool(process.env), search.webSearchTool(process.env), save.webSaveTool(() => saveWork, () => ({})), fal.falTool(() => ({ base: undefined, key: undefined, models: undefined, work: saveWork }), undefined), learned, askPerson, ...emailRegistrations({}), ...calendarRegistrations({}), wakeRegistration(), teamRegistration(() => ws)];
+  const registrations = [...fileTools(), bashTool(), web.webFetchTool(process.env), search.webSearchTool(process.env), save.webSaveTool(() => saveWork, () => ({})), fal.falTool(() => ({ base: undefined, key: undefined, models: undefined, work: saveWork }), undefined), learned, askPerson, liveRegistration(), ...emailRegistrations({}), ...calendarRegistrations({}), wakeRegistration(), offloadRegistration(), teamRegistration(() => ws)];
   const endpoints = monidForClaim({ [MONID_ENDPOINT]: { description: "Enrich a person.", input: { type: "object", properties: {} }, usd: 0.003 } }, {}, () => ws).tools;
   const all = [...hostToolsOf(run, HOSTED, ctx, new Map(), registrations), ...endpoints];
   assert.deepEqual(all.map((tool) => tool.name).sort(), [...HOSTED, "monid__faux__person__enrich"].sort(), "every host tool, and a monid endpoint, under its wire name");

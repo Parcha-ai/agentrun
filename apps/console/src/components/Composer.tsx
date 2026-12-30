@@ -15,15 +15,26 @@ const MODE: Record<MessageMode, { label: string; placeholder: string; does: stri
 /** The follow-up box, posting to the same run (`POST /v2/runs/{id}/messages`). Sent is not done: it says "Sent"
  *  until the timeline shows the message. */
 /** `purpose`: the box's words where the mode's own don't say what a send does (a message that declines a tool call
- *  waiting on its approval). */
-export function Composer({ mode, onSend, sending: sendingProp, sent, purpose }: { mode: MessageMode; onSend?: (text: string) => void | boolean | Promise<void | boolean>; sending?: boolean; sent?: boolean; purpose?: { label: string; placeholder: string; does: string } }) {
+ *  waiting on its approval).
+ *  `asks`: what the run waits on, by name. Words are for what it waited on when they were begun: once that changed, a
+ *  first send says so and sends nothing. */
+export function Composer({ mode, onSend, sending: sendingProp, sent, purpose, asks = "" }: { asks?: string; mode: MessageMode; onSend?: (text: string) => void | boolean | Promise<void | boolean>; sending?: boolean; sent?: boolean; purpose?: { label: string; placeholder: string; does: string } }) {
   const words = purpose ?? MODE[mode];
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
   const sending = sendingProp || busy;
+  const [begunFor, setBegunFor] = useState(asks);
+  const [held, setHeld] = useState(false);
+  const write = (next: string) => {
+    if (!text.trim()) setBegunFor(asks);
+    setHeld(false);
+    setText(next);
+  };
   // The draft stays until the server takes the message: a send that fails (it resolves false) keeps it to send again.
   const send = async () => {
     if (!text.trim() || !onSend || sending) return;
+    setHeld(begunFor !== asks);
+    if (begunFor !== asks) return setBegunFor(asks);
     setBusy(true);
     const ok = await onSend(text.trim());
     setBusy(false);
@@ -31,9 +42,10 @@ export function Composer({ mode, onSend, sending: sendingProp, sent, purpose }: 
   };
   return (
     <form className="border bg-card focus-within:border-foreground" onSubmit={(e) => { e.preventDefault(); void send(); }}>
-      <Textarea bare id="composer" rows={2} value={text} readOnly={sending} aria-busy={sending} onChange={(e) => setText(e.target.value)} placeholder={words.placeholder}
-        onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); void send(); } }}
+      <Textarea bare id="composer" rows={2} value={text} readOnly={sending} aria-busy={sending} onChange={(e) => write(e.target.value)} placeholder={words.placeholder}
+        onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); if (!e.repeat) void send(); } }}
         className="block w-full resize-none px-4 pt-3" />
+      {held && <p role="alert" className="px-4 pb-2 text-small text-destructive-text">Not sent: what the run waits on changed while you wrote. Send again if your words still fit.</p>}
       <div className="flex items-center justify-between gap-3 px-3 pb-3">
         <span className="min-w-0 text-label text-muted-foreground">
           <label htmlFor="composer" className="font-semibold text-foreground">{words.label}</label> · {sent ? "Sent. It appears on the timeline when the run takes it." : words.does}

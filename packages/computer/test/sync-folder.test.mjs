@@ -1347,3 +1347,139 @@ test("sums that never answer hold a sync 3 seconds, then every file due is read:
 	assert.equal(sink.puts.get(path), 2);
 	sameFiles(sink, files);
 });
+
+test("a file that grows after its folder was listed is put as the copy holds it, and the next sync brings it whole, though it rests by then", async () => {
+	const files = new Map([["new/a.log", Buffer.from("one\n")], ["new/b.txt", Buffer.from("b\n")]]);
+	const { client, seen } = pulling(files);
+	const listed = seen.entries.splice(0);
+	const sink = keeping();
+	const sync = new FolderSync(client, sink);
+	assert.deepEqual(await sync.baseline(), { ok: true, value: undefined });
+	// Listed at its first size; its copy begins one write later, and one more comes while the copy is made.
+	seen.entries.push(...listed);
+	files.set("new/a.log", Buffer.from("one\ntwo\n"));
+	assert.equal((await sync.sync()).ok, true);
+	assert.equal(sink.kept.get("new/a.log").toString(), "one\ntwo\n");
+	files.set("new/a.log", Buffer.from("one\ntwo\nthree\n"));
+	const at = seen.entries.findIndex((entry) => entry.path.endsWith("a.log"));
+	seen.entries[at] = { ...seen.entries[at], size: 14, mtimeMs: 2 };
+	assert.equal((await sync.sync()).ok, true);
+	sameFiles(sink, files);
+	assert.deepEqual([...sink.puts], [["new/a.log", 2], ["new/b.txt", 1]]);
+});
+
+/** `client`, whose `growing` files (a set of paths) are another size at each look after the listing; `looked`: the paths looked at. */
+const writing = (client, files, growing) => {
+	const looked = [];
+	return {
+		looked,
+		async call(method, params, options) {
+			if (method !== "files.stat") return client.call(method, params, options);
+			const path = params.path.slice("/workspace/".length);
+			looked.push(path);
+			return { ok: true, value: { type: "file", size: files.get(path).length + (growing.has(path) ? looked.length : 0), mode: 0o644, mtimeMs: 1 } };
+		},
+		close() {},
+	};
+};
+
+test("a sync that may leave what is being written: a large file that grew since the listing keeps its saved version, its folder's others are saved, and no delete lands until a sync brings it whole", async () => {
+	const mib = 1024 * 1024;
+	const old = Buffer.alloc(100, "o");
+	const files = new Map([["new/growing.bin", Buffer.alloc(3 * mib, "g")], ["new/still.bin", Buffer.alloc(2 * mib, "s")], ["new/note", Buffer.from("n")], ["kept.bin", Buffer.alloc(2 * mib, "k")]]);
+	const growing = new Set(["new/growing.bin", "kept.bin"]);
+	const { client, seen } = pulling(files);
+	const at = writing(client, files, growing);
+	const sink = keeping();
+	const removed = [];
+	const metas = [];
+	sink.kept.set("kept.bin", old);
+	sink.remove = async (path) => (removed.push(path), { ok: true, value: undefined });
+	sink.meta = async (meta) => (metas.push(meta), { ok: true, value: undefined });
+	const sync = new FolderSync(at, sink);
+	sync.adopt([["kept.bin", "file"], ["gone", "file"]], { modes: { "kept.bin": 0o600 }, links: {} });
+	const told = [];
+	const may = { moving: (count, bytes) => told.push([count, bytes]) };
+	assert.equal((await sync.sync(may)).ok, true);
+	assert.deepEqual(told, [[2, 5 * mib]]);
+	assert.deepEqual(at.looked.toSorted(), ["kept.bin", "new/growing.bin", "new/still.bin"], "a small file is not looked at");
+	assert.deepEqual([...sink.kept.keys()].toSorted(), ["kept.bin", "new/note", "new/still.bin"]);
+	assert.ok(sink.kept.get("kept.bin").equals(old), "never a part under its name");
+	assert.ok(sink.kept.get("new/still.bin").equals(files.get("new/still.bin")));
+	assert.deepEqual([removed, metas], [[], []]);
+	assert.ok(!seen.pulled.some((path) => ["new", "new/growing.bin", "kept.bin"].includes(path)), `read: ${seen.pulled}`);
+	// Written to its end: the same sync brings it.
+	growing.clear();
+	assert.equal((await sync.sync(may)).ok, true);
+	assert.equal(told.length, 1, "none left, none told");
+	sameFiles(sink, files);
+	assert.deepEqual([removed, metas], [["gone"], [{ modes: {}, links: {} }]]);
+});
+
+test("a sync that may leave nothing looks at no file and reads one still being written; one that can't be looked at is read too", async () => {
+	const files = new Map([["log.bin", Buffer.alloc(2 * 1024 * 1024, "l")]]);
+	const { client } = pulling(files);
+	const at = writing(client, files, new Set(["log.bin"]));
+	const sink = keeping();
+	assert.equal((await new FolderSync(at, sink).sync()).ok, true);
+	assert.deepEqual(at.looked, []);
+	sameFiles(sink, files);
+	const other = keeping();
+	const told = [];
+	assert.equal((await new FolderSync(client, other).sync({ moving: (count) => told.push(count) })).ok, true);
+	assert.deepEqual(told, []);
+	sameFiles(other, files);
+});
+
+test("many files beside one being written are left with it, never read one by one; what is in directories beside it is saved, and the next sync brings them", async () => {
+	const files = new Map([["new/growing.bin", Buffer.alloc(3 * 1024 * 1024, "g")]]);
+	for (let i = 0; i < 200; i++) files.set(`new/f${i}`, Buffer.alloc(50, `${i};`)).set(`new/sub/s${i}`, Buffer.alloc(50, `s${i};`));
+	const { client, seen } = pulling(files);
+	const sink = keeping();
+	const sync = new FolderSync(writing(client, files, new Set(["new/growing.bin"])), sink);
+	// One of them stands where the saved folder has a directory, which goes before it: it is saved at once.
+	sync.adopt([["new", "dir"], ["new/f7", "dir"], ["new/f7/x", "file"]]);
+	const told = [];
+	assert.equal((await sync.sync({ moving: (count, bytes) => told.push([count, bytes]) })).ok, true);
+	assert.deepEqual(told, [[200, 3 * 1024 * 1024 + 199 * 50]]);
+	assert.ok(sink.kept.get("new/f7").equals(files.get("new/f7")));
+	assert.deepEqual([seen.pulled.filter((path) => path !== "new/f7"), seen.alone.filter((path) => path !== "new/f7")], [["new/sub"], []]);
+	assert.equal(sink.kept.size, 201);
+	assert.equal((await sync.sync()).ok, true);
+	sameFiles(sink, files);
+	assert.ok([...sink.puts.values()].every((n) => n === 1));
+});
+
+test("a large file being written where the saved folder has a directory, or under what it has as a file: what is saved stays until a sync brings the file", async () => {
+	const files = new Map([["was-dir", Buffer.alloc(3 * 1024 * 1024, "d")], ["was-file/big", Buffer.alloc(3 * 1024 * 1024, "f")]]);
+	const { client } = pulling(files);
+	const sink = keeping();
+	for (const path of ["was-dir/x", "was-file"]) sink.kept.set(path, Buffer.from("saved"));
+	const did = [];
+	sink.remove = async (path) => (did.push(path), sink.kept.delete(path), { ok: true, value: undefined });
+	const sync = new FolderSync(writing(client, files, new Set(files.keys())), sink);
+	sync.adopt([["was-dir", "dir"], ["was-dir/x", "file"], ["was-file", "file"]]);
+	const told = [];
+	assert.equal((await sync.sync({ moving: (count) => told.push(count) })).ok, true);
+	assert.deepEqual([told, did, [...sink.kept.keys()].toSorted()], [[2], [], ["was-dir/x", "was-file"]]);
+	assert.equal((await sync.sync()).ok, true);
+	assert.deepEqual(did.toSorted(), ["was-dir", "was-dir/x", "was-file"]);
+	sameFiles(sink, files);
+});
+
+test("a runner that goes after a sync left a large file being written: the saved version is whole, and the next runner's first sync of the computer brings the new one", async () => {
+	const files = new Map([["log.bin", Buffer.alloc(3 * 1024 * 1024, "n")]]);
+	const { client } = pulling(files);
+	const sink = keeping();
+	const old = Buffer.alloc(2 * 1024 * 1024, "o");
+	sink.kept.set("log.bin", old);
+	const at = writing(client, files, new Set(["log.bin"]));
+	const first = new FolderSync(at, sink);
+	first.adopt([["log.bin", "file", old.length]]);
+	assert.equal((await first.sync({ moving: () => {} })).ok, true);
+	assert.ok(sink.kept.get("log.bin").equals(old));
+	const next = new FolderSync(at, sink);
+	next.adopt([["log.bin", "file", old.length]]);
+	assert.equal((await next.sync()).ok, true);
+	sameFiles(sink, files);
+});

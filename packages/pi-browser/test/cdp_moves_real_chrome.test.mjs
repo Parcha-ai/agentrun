@@ -30,6 +30,10 @@ const PAGES = {
   "/feed": doc("Feed", `<div id="feed" style="height:3000px"></div><script>let busy=false;addEventListener("scroll",()=>{if(busy||innerHeight+scrollY<document.documentElement.scrollHeight-10)return;busy=true;setTimeout(async()=>{await fetch("/more");feed.style.height=feed.offsetHeight+1000+"px";busy=false},150)})</script>`),
   // The same page with slow frames: it hears of a scroll at its next one.
   "/slow-feed": doc("Slow feed", `<div id="feed" style="height:3000px"></div><script>const slow=()=>{for(const end=performance.now()+400;performance.now()<end;);requestAnimationFrame(slow)};requestAnimationFrame(slow);let busy=false;addEventListener("scroll",()=>{if(busy||innerHeight+scrollY<document.documentElement.scrollHeight-10)return;busy=true;setTimeout(async()=>{await fetch("/more");feed.style.height=feed.offsetHeight+1000+"px";busy=false},150)})</script>`),
+  // A page whose end asks for more half a second after it is scrolled to: later than the quiet after a scroll.
+  "/late-ask": doc("Late ask", `<div id="feed" style="height:3000px"></div><script>addEventListener("scroll",()=>setTimeout(async()=>{await fetch("/more");feed.style.height="4000px"},500),{once:true})</script>`),
+  // The same, but it asks at once and draws what it got half a second after the answer.
+  "/late-draw": doc("Late draw", `<div id="feed" style="height:3000px"></div><script>addEventListener("scroll",async()=>{await fetch("/more");setTimeout(()=>{feed.style.height="4000px"},500)},{once:true})</script>`),
   // A page that opens a dialog as it is scrolled, and tells its server once it has loaded.
   "/asks": doc("Asks", `<div style="height:3000px"></div><script>addEventListener("scroll",()=>alert("Seen"),{once:true});addEventListener("load",()=>fetch("/shown",{method:"POST"}))</script>`),
   // An app's shell: the document does not scroll; a list beside a larger main panel.
@@ -114,6 +118,24 @@ test("a real Chrome: bottom goes to a growing page's bottom once and says the pa
     await goto(page);
     assert.match(await run({ op: "scroll", to: "bottom" }), /the page is now \d+ px down, 1000 px more below; the page grew by 1000 px$/, page);
   }
+});
+
+for (const [page, how] of [["/late-ask", "asks for more"], ["/late-draw", "draws what it got"]]) {
+  test(`a real Chrome: bottom says a page grew that ${how} later than the quiet after the scroll`, OPTIONS, async (t) => {
+    const { run, goto } = await open(t);
+    await goto(page);
+    assert.match(await run({ op: "scroll", to: "bottom" }), /the page is now \d+ px down, 1000 px more below; the page grew by 1000 px$/);
+  });
+}
+
+test("a real Chrome: bottom says soon that a page which does not grow did not", OPTIONS, async (t) => {
+  const { run, goto } = await open(t);
+  await goto("/long");
+  const from = Date.now();
+  assert.match(await run({ op: "scroll", to: "bottom" }), /the page is now at the bottom, \d{4} px down; the page did not grow$/);
+  const took = Date.now() - from;
+  t.diagnostic(`a page that does not grow: ${took} ms`);
+  assert.ok(took < 2_500, `${took} ms`);
 });
 
 test("a real Chrome: a page the driver has just come to may open a dialog as it is scrolled", OPTIONS, async (t) => {

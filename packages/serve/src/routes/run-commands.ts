@@ -1,3 +1,6 @@
+import { callerNow } from "../run-caller.js";
+import { readLaunchBody } from "../run-launch.js";
+import { liveRows, takesLive } from "../live-place.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { givesWhatStays } from "../device-kinds/index.js";
 import { decodeRouteParam } from "../http-request.js";
@@ -386,6 +389,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
       const before = key && !snapshot ? await runStatusState(run.id) : undefined;
       const acknowledge = (mode: MessageMode, messageId: string, view: { status: Status; state: State }) =>
         ({ status: 202, body: { ...messageBody(run.id, messageId, mode, view.status, view.state), ...(lowerTo !== undefined ? { max_cost_usd: lowerTo } : {}), ...(version ? { agent_version: version.version } : {}) } });
+      const liveBy = callerNow();
       const write = (attempt: number): ReturnType<typeof message> => runWrite(run.agentId, run.id, async () => {
         // Capture the view version before reading the question. A second replica can
         // enter its own runWrite while this one is preparing the command.
@@ -411,6 +415,9 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
           validateAnswers(now, asked, kept);
           const own = answerWords(kept);
           if (cutHanded(own, values) !== own || (hostText !== undefined && !furtherCut(own, hostText))) throw messageRefusal(UNCHECKED_TEXT)!;
+          const shares = kept.some((one) => one.given?.live);
+          const wrong = shares && (liveBy === undefined || !(await takesLive(store, run.id))) ? kept.findIndex((one) => one.given?.live) : -1;
+          if (wrong >= 0) throw invalid([{ field: `answers[${wrong}].given.live`, reason: "not_allowed", message: "This run reads no place as it changes: give the place once, without live." }]);
           if (!own || [...own].length > SAID_MAX || givesWhatStays(kept)) forget = true;
           if (!forget) said = own;
           content = cutHanded(answerText(questions, kept), values);
@@ -426,13 +433,19 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
           const row = (await store.runs.get(run.id))!;
           lower = await lowerCapOf(store, row, await readView(req, run.id) as Record<string, any>, lowerTo as number);
         }
+        // The place shared from now on (live-place.ts), in the message's own write. Such an answer always has its question's
+        // mark: readAnswers and validateAnswers refuse one that names no open question.
+        const shared = kept?.find((one) => one.given?.live)?.given;
+        const settings = shared && liveBy !== undefined ? await liveRows(store, run.id, liveBy, shared, Date.now()) : undefined;
+        const alone = kept?.map((one) => (one.given?.live ? { ...one, given: Object.fromEntries(Object.entries(one.given).filter(([name]) => name !== "live")) } : one));
+        const unshared = settings && { content: cutHanded(answerText(questions!, alone!), [...cutFor, ...(await heldNow())]), answers: alone! };
         const sent = () => message(store, now, content, {
-          env,
+          env, by: liveBy,
           ...(lower ? { lower, beside } : {}),
           ...(files ? { files, beside } : {}),
           ...(secrets.model !== undefined ? { newKey: { beside } } : {}),
           ...(after !== undefined ? { afterMessageId: after as string | null } : {}),
-          ...(mark !== undefined && now.questionAskedAt ? { questionMark: mark, beside } : {}),
+          ...(mark !== undefined && now.questionAskedAt ? { questionMark: mark, beside, ...(settings ? { settings, unshared } : {}) } : {}),
           ...(target ? { completed: { epoch: target[0]!, endedAt: target[1]!, expectedTurnId: turn } } : {}),
           ...(move ? { relaunch: move.relaunch } : {}), ...(version ? { revision: version.revision } : {}),
           ...(key && snapshot ? { receipt: (mode: MessageMode, messageId: string) => ({ ...key, answer: acknowledge(mode, messageId, snapshot) }) } : {}),
@@ -477,7 +490,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     // cannot be read just now to say is a retryable 503 (hostDrivenOf), nothing written. An answer with no note reads none.
     const driven = note === undefined ? undefined : await hostDrivenOf(store.runs, run.id, `Run ${run.id}'s launch could not be read just now, so whether its agent may read a note is unknown. Nothing was answered: send it again.`);
     if (driven && !(driven === "existing_computer" && byServerToken(req))) throw new ApiError("not_continuable", NOTE_REFUSED[driven], { details: { reason: driven } });
-    await runWrite(run.agentId, run.id, async () => approve(store, run, decodeRouteParam(second!, "answerApproval"), body.decision as "allow" | "deny", note === undefined ? undefined : await cutHeld(run.id, note), body.confirm_destructive === true));
+    await runWrite(run.agentId, run.id, async () => approve(store, run, decodeRouteParam(second!, "answerApproval"), body.decision as "allow" | "deny", note === undefined ? undefined : await cutHeld(run.id, note), body.confirm_destructive === true, callerNow()));
     return empty(res);
   }
 

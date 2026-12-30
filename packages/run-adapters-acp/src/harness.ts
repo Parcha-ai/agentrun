@@ -227,7 +227,7 @@ export interface AcpHarnessOptions {
   resultBudget?: ResultBudget;
   /** Proxy billing: what each agent process gets to reach the host's model proxy (its variables, and `files` written
    *  into its HOME once the proxy is up), closed with it. `halt` ends the drive the process serves. */
-  proxy?: (drive: { halt(reason: unknown): void; step: StepTold; server: string; runId?: string }) => Promise<{ env: Record<string, string>; files?: Readonly<Record<string, string>>; close(): Promise<void>; failed?(): string | undefined; begin?(kept?: StepTries): void; nothing?(): string | undefined; admit?(pid: number): void }>;
+  proxy?: (drive: { halt(reason: unknown): void; step: StepTold; server: string; said(): readonly string[]; runId?: string }) => Promise<{ env: Record<string, string>; files?: Readonly<Record<string, string>>; close(): Promise<void>; failed?(): string | undefined; begin?(kept?: StepTries): void; nothing?(): string | undefined; admit?(pid: number): void }>;
   /** Run before every start of the agent's process, a restart included: the host's check of the binary it runs. A throw
    *  refuses that start, so a binary replaced after the adapter was made is checked before it ever runs. `start` is its
    *  HOME, the session's kept files already back in it, its work folder, and the signal that ends it: once that aborts,
@@ -471,6 +471,27 @@ function unheardNotes(state: SessionState): string[] {
   const entries = transcriptOf(state).map((record) => record.data);
   const since = entries.findLastIndex((entry) => entry?.type === "turn" && entry.status === "completed");
   return entries.slice(since + 1).flatMap((entry) => (entry?.type === "message" && entry.role === "user" && entry.synthetic === HOST_NOTE ? [entry.text] : []));
+}
+
+/** The most bytes (UTF-8) of one prompt our notes fill together: Grok shows its model only the ends of one of 100,000. */
+const PROMPT_BYTES = 95_000;
+/** Of those, what the note of a fresh session takes while a turn is still open, whose recovery note goes beside it. */
+const NOTE_BESIDE_BYTES = 50_000;
+/** What is left of PROMPT_BYTES beside `before`, never less than a note needs to say what happened: beside more than that
+ *  leaves, the prompt passes PROMPT_BYTES. */
+const roomBeside = (before: readonly string[]): number => Math.max(10_000, PROMPT_BYTES - before.reduce((sum, block) => sum + Buffer.byteLength(block), 0));
+
+/** The messages placed so far, oldest first, whole: the first, whoever started the session with it, and each later one the
+ *  person wrote. One the host or somebody else wrote (its `origin`, but for the person's own trigger, `owner`) is never
+ *  among them, nor one taken back before its agent had it, whose words the next one carries (`unsent`). */
+function saidSoFar(state: SessionState): string[] {
+  const back = new Set(state.submissions.flatMap((each) => (each.kind === "withdraw" && each.unsent && each.target ? [each.target] : [])));
+  const placed = new Set(state.effectOrder.flatMap((effect) => (effect.name.startsWith("tool.") || effect.name === "chaos" ? [] : effect.placed)));
+  const given = [...placed].flatMap((id) => {
+    const each = state.submissions.find((submission) => submission.id === id);
+    return each?.text && each.kind !== "withdraw" && !back.has(id) ? [{ text: each.text, theirs: each.origin === undefined || each.origin.owner === true }] : [];
+  });
+  return given.filter((each, at) => at === 0 || each.theirs).map((each) => each.text);
 }
 
 /** The ACP harness. `control` is told of each drive call's stop hook while it runs. */
@@ -1155,7 +1176,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
             void now.journal.flush().catch(() => {});
           },
         };
-        proxy = await options.proxy({ halt, step, server: serverName, runId: ctx.runId });
+        proxy = await options.proxy({ halt, step, server: serverName, said: () => saidSoFar(ctx.state()), runId: ctx.runId });
         rt.unanswered = proxy.failed;
         rt.begin = proxy.begin;
         rt.nothing = proxy.nothing;
@@ -1445,7 +1466,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
         const opened = await ask("session/new", () => live.connection.agent.request("session/new", { cwd: root, mcpServers: [server], ...(systemPrompt ? { systemPrompt } : {}) }));
         rt.sessionId = opened.sessionId;
         // `prompted`: its instructions go in its first prompt, so a load checks they reached its history.
-        const context = contextNote(ctx.state(), options.crosses);
+        const context = contextNote(ctx.state(), options.crosses, openTurn(ctx.state()) ? NOTE_BESIDE_BYTES : undefined);
         journal.append(SESSION_STREAM, { sessionId: opened.sessionId, ...(context ? { note: "owed" } : {}), ...(instructions && !systemPrompt ? { prompted: true } : {}), ...(options.withdrawable ? { withdrawable: [...options.withdrawable] } : {}) });
         mirrorInto(rt, journal);
         await journal.flush();
@@ -1716,7 +1737,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
     try {
       // A turn a crash cut off: the kernel's note (quoting the turn's prompts, which a new agent session never saw), as a
       // user message, with the pending messages it carries.
-      const note = reaskLimit ? undefined : recoveryNote(ctx.state(), { prompts: true, ownTools: recipe.ownTools !== "refused", ...(options.crosses ? { crosses: options.crosses } : {}) });
+      const note = reaskLimit ? undefined : recoveryNote(ctx.state(), { prompts: true, maxBytes: roomBeside([...rt.firstBlocks, ...refusedLines, ...permissionLines]), ownTools: recipe.ownTools !== "refused", ...(options.crosses ? { crosses: options.crosses } : {}) });
       if (note) {
         const text = [
           note.text,

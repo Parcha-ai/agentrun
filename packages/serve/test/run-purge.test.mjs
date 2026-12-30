@@ -583,6 +583,8 @@ test("a console session that is no owner's (accounts off on a server bound off l
   const refused = await at("DELETE", `/v2/runs/${run}`, { cookie: cookieOf(link), origin: `http://${host}:${server.port}`, "content-type": "application/json" });
   assert.deepEqual([refused.status, refused.json?.error?.code], [403, "forbidden"], refused.text);
   assert.equal((await server.store.runs.get(run)).purgedAt, null, "nothing purged");
+  const disk = await at("DELETE", "/v2/workspace/disk", { cookie: cookieOf(link), origin: `http://${host}:${server.port}`, "content-type": "application/json" });
+  assert.deepEqual([disk.status, disk.json?.error?.code], [403, "forbidden"], `nor the workspace's disk: ${disk.text}`);
 });
 
 for (const pinned of [false, true]) {
