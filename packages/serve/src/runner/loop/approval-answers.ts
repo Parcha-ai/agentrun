@@ -144,5 +144,17 @@ export function createApprovalAnswers(live: {
     return data;
   }
 
-  return { askedCalls, answerOf, allowedBySetting, deniedBySetting };
+  /** The answer to an ask that stands for a call whose turn a stop ended: withdrawn, as the stop's own end withdraws one.
+   *  An answer of the person's already in the inbox is taken with it, an allow kept as the one the stop overrode. */
+  async function withdrawnByStop(call: Pick<PreIntentCall, "callId">): Promise<AnswerData | "park"> {
+    await live.delivery;
+    if (live.reason) return "park";
+    const row = inboxAnswer(call.callId);
+    const conversation = await live.harness!.root(live.context);
+    const answeredAt = isoNow();
+    const data: AnswerData = { callId: call.callId, approved: false, decision: "withdrawn", answeredAt, ...(row?.kind === "approve" ? { superseded: { decision: "allow" as const, answeredAt } } : {}) };
+    return (await landSetting(conversation, data, row)) ? data : "park";
+  }
+
+  return { askedCalls, answerOf, allowedBySetting, deniedBySetting, withdrawnByStop };
 }

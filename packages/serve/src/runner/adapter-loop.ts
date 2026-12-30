@@ -1098,7 +1098,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   /** The claim's first delivery is done (deps.delivered), or a stop was told: a stop never waits behind a row the loop
    *  still has. */
   const deliveredOrStopped = (): Promise<void> => Promise.race([deps.delivered ?? Promise.resolve(), stopping]);
-  const { approvedOf, askStands, standingAsk, waitsFor, inboxAnswer } = createApprovalReads({
+  const { approvedOf, askStands, standingAsk, stoppedCall, waitsFor, inboxAnswer } = createApprovalReads({
     inbox, readyOrOver,
     get gate() { return gate; },
     get harness() { return harness; },
@@ -1369,7 +1369,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   let phaseNow: AdapterRun["phase"];
   const sandbox = sandboxReporter((summary, event) => phaseNow?.(summary, event), now);
   let leftForNextTurn = false;
-  const { askedCalls, answerOf, allowedBySetting, deniedBySetting } = createApprovalAnswers({
+  const { askedCalls, answerOf, allowedBySetting, deniedBySetting, withdrawnByStop } = createApprovalAnswers({
     inbox, inboxAnswer, isoNow, closeParkAdmission, claimPhase,
     get harness() { return harness; },
     get gate() { return gate; },
@@ -3631,9 +3631,17 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           if (!gate?.sealed) throw error;
         };
         const nestedAsking = preIntentGate(spec, hooks, wrapUpRefusal, async (call) => (await nestedRecord()).park(call.callId, call.tool, call.args ?? {}, replaySafe(call.tool)).catch(unlessSealed));
+        // A call whose turn a stop of the run ended is answered as not run, whether a person was asked about it or not. Pi asks
+        // here before a call's intent alone: a call that had begun keeps its own end. No stop comes between this answer and
+        // the intent: a stop's end seals the journal, and a sealed journal takes no intent.
+        const ofStoppedTurn = async (call: PreIntentCall): Promise<Exclude<PreIntentAnswer, "allow"> | undefined> => {
+          if (!(await stoppedCall(call))) return undefined;
+          if ((await askStands(call.callId)) && (await withdrawnByStop(call)) === "park") return { park: true };
+          return { deny: STOPPED_WHILE_WAITING };
+        };
         const nestedGate: typeof gateOf = async (call, hookContext) => {
-          if (call.nested !== true) return gateOf(call, hookContext);
-          const answer = await nestedAsking(call, hookContext);
+          if (call.nested !== true) return (await ofStoppedTurn(call)) ?? gateOf(call, hookContext);
+          const answer = (await ofStoppedTurn(call)) ?? (await nestedAsking(call, hookContext));
           const nests = await nestedRecord();
           if (answer === "allow") await nests.start(call.callId, call.tool, call.args ?? {}, replaySafe(call.tool)).catch(unlessSealed);
           else if ("deny" in answer) await nests.refused(call.callId, call.tool, call.args ?? {}, replaySafe(call.tool), answer.deny).catch(unlessSealed);
