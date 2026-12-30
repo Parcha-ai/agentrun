@@ -1805,6 +1805,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
     codexAttachMessage: (text, id, caller, again, ownKey) => attachMessage(store, sealKey, claim.runId, text, id, (harness) => refuseHarnessOff(deps, harness), caller, deps.data, deps.env, again === true, ownKey === true),
     // A `!command`'s person too, as the process hands it on: taken only where the server's proof holds (attachCheck).
     codexAttachCheck: (text, caller) => attachCheck(store, sealKey, claim.runId, text, (harness) => refuseHarnessOff(deps, harness), caller, deps.data),
+    codexAttachStop: (id) => store.stopWaiting(claim, id),
     codexAttachWrote: (caller) => attachWrote(store, sealKey, claim.runId, caller),
     // The claim's own run, whatever the process names: its view on this runner hears the change.
     computerHold: async (change) => heardComputerHold(claim.runId, change, cut),
@@ -1937,7 +1938,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
         { runId: claim.runId, epoch: claim.epoch, claim, agentId: run.agentId, revisionId: run.revisionId, ...(launch.toolSettings ? { toolSettings: launch.toolSettings } : {}), place: launch.place, ...(reads.incarnation ? { holder: { runner: claim.runner, incarnation: reads.incarnation } } : {}) } as never,
         store,
         {
-          ...deps.computerDeps, mode, noExec, settings: withArchilRegion(deps.computerDeps?.settings, made ?? (agentless ? await archilSettingsOf() : undefined), claimArchilEnv(deps.env)), workspace, sealKey,
+          ...deps.computerDeps, mode, noExec, settings: withArchilRegion(deps.computerDeps?.settings, made ?? (agentless ? await archilSettingsOf() : undefined), claimArchilEnv(deps.env)), workspace, sealKey, redact: cut,
           recordings: { folder: recordingsFolder(deps.data, run.agentId, claim.runId), say: (words: string) => say?.(cut(words)), ...(made ? { keep: diskRecordings(() => made.disk, run.agentId, claim.runId) } : {}) },
           hadComputer: async () => (await ask.hadComputer()) === true,
           // The claim's computers' time metered by this runner's settings: on the runner's own ledger of the claim, and
@@ -1987,6 +1988,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
         return { ...exposed, ...(exposed.computer ? { computer: projectGate.capability(exposed.computer) } : {}),
           release: (...args: Parameters<ClaimComputer["release"]>) => cleanProject(() => exposed.release(...args)),
           ...(exposed.park ? { park: (...args: Parameters<NonNullable<ClaimComputer["park"]>>) => cleanProject(() => exposed.park!(...args)) } : {}),
+          ...(exposed.parkUnsaved ? { parkUnsaved: () => cleanProject(() => exposed.parkUnsaved!()) } : {}),
           // The park's keep written ahead of it lands the folder's delta first, so it waits for the project's work as the
           // park does.
           ...(exposed.keepRow ? { keepRow: (deadline?: number) => cleanProject(() => exposed.keepRow!(deadline)) } : {}) };

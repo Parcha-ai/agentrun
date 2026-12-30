@@ -846,7 +846,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         // The session's one model route, for the host's own request beside Codex's: the session's host port, which never
         // restarts once closed.
         port: (label: string) => (session.phase === "closed" || hostClosed ? undefined : { url: hostPort.url, key: hostPort.sideKey(label), model: modelFor(spec), api: "openai-responses" as const }),
-        ...(hub ? { attach: (client: AttachClient, door: AttachDoor) => hub.join(client, door), record: (text: string) => hub.record(text), cutAtQuestion: () => hub.cutAtQuestion(), questionHeld: () => hub.questionHeld() } : {}),
+        ...(hub ? { attach: (client: AttachClient, door: AttachDoor) => hub.join(client, door), record: (text: string) => hub.record(text), folders: () => hub.folders(), cutAtQuestion: () => hub.cutAtQuestion(), questionHeld: () => hub.questionHeld() } : {}),
       };
     },
   };

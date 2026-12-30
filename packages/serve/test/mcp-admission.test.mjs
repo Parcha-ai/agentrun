@@ -358,6 +358,8 @@ for (const [mode, actual] of [["positive", 10000], ["zero", 0], ["unpriceable", 
     assert.equal(saved.state, pending ? "uncertain" : "closed");
     assert.deepEqual(receipts.map(e => [e.outcome, e.actual_provider_micros]), [[pending ? "uncertain" : "metered", actual]]);
     const { run_id: runId, turn_id: turnId } = key;
+    // A settle closes its step in memory; the stored row follows in a write of its own.
+    assert.equal(await bridge.runner.flush(10_000), true);
     const row = await store.settings.get("runner-ledger." + runId);
     assert.equal(Object.keys(row.open).length, pending ? 1 : 0);
     assert.equal(row.settled, mode === "positive" ? 20000 : 0);

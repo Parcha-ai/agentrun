@@ -180,7 +180,7 @@ test("free times answer their question, the agent reads whose calendars they are
   const { api, ask, store } = await setup(t, CALENDAR);
   const run = await ask(free, { ...free, hours: { from: "9", to: "18:00" } });
   // Hours that are no hours are left out, and the usual ones hold.
-  assert.deepEqual(run.pending.questions, [{ ...free, multiSelect: false }, { ...free, multiSelect: false }]);
+  assert.deepEqual(run.pending.questions, [{ ...free, not_all: true, multiSelect: false }, { ...free, not_all: true, multiSelect: false }]);
   for (const given of [
     { free: [{ ...span, title: "Dentist" }] }, { free: [{ ...span, from: "2027-01-04T07:00:00+01:00" }] }, { free: [{ ...span, to: "2027-01-05T10:00:00+01:00" }] },
     { free: [{ from: "2027-01-06T09:00:00+01:00", to: "2027-01-06T10:00:00+01:00" }] }, { free: [{ ...span, to: "2027-01-04T20:00:59+01:00" }] }, { free: Array(201).fill(span) },
@@ -200,6 +200,29 @@ test("free times answer their question, the agent reads whose calendars they are
   await assert.rejects(traceOf(store, run.id, []));
 });
 
+test("a phone can say that not every calendar was looked at, and no more than that", { timeout: 120_000 }, async t => {
+  const { api, ask, store } = await setup(t, CALENDAR);
+  const run = await ask(free, free, free);
+  for (const [not_all, reason] of [[false, "wrong_type"], ["Team", "wrong_type"], [2, "wrong_type"]]) refused(await run.post([{ question: 0, given: { free: [span], not_all } }]), "answers[0].given.not_all", reason);
+  assert.equal((await store.commands(run.id, 0)).length, 0);
+  assert.equal((await run.post([{ question: 0, given: { free: [span], not_all: true } }, { question: 1, given: { free: [span] } }, { question: 2, given: { free: [], not_all: true } }])).status, 202);
+  const row = (await follow(api, run.id, ["completed"])).rows.findLast(one => one.kind === "user_message");
+  const said = "Not every calendar on the phone was looked at, so the person may be busy at these times.";
+  assert.equal(row.text.split(`${span.from} to ${span.to}. ${said}`).length, 2, row.text);
+  // With no times there are none to be busy at.
+  assert.match(row.text, /: at no time\. Not every calendar on the phone was looked at\.(?!,)/);
+  // The other answer says nothing of it, and that is not that all were looked at.
+  assert.equal(row.text.split("(others may not have been looked at)").length, 2, row.text);
+  assert.deepEqual(row.answers.map(one => one.given), [{ free: [span], not_all: true }, { free: [span] }, { free: [], not_all: true }]);
+  // The person's device reads that the server takes it. The agent's call never said so, and is not shown as if it had.
+  const call = (await api("GET", `/runs/${run.id}/timeline?calls=whole`)).body.rows.find(one => one.kind === "tool_use" && one.tool_name === "ask_person");
+  assert.deepEqual(call.questions.map(one => one.not_all), [true, true, true]);
+  assert.deepEqual(call.tool_input.questions, [free, free, free].map(one => ({ ...one, multiSelect: false })));
+  const kept = await api("GET", `/runs/${run.id}/export`);
+  assert.deepEqual([kept.status, kept.body.error.details.reason], [409, "free_times"]);
+  assert.match(kept.body.error.message, /was given when a person is free/);
+});
+
 test("an entry that was added is said as that, and its run is exported as every other", { timeout: 120_000 }, async t => {
   const { api, ask } = await setup(t, CALENDAR);
   const run = await ask(entry);
@@ -208,7 +231,7 @@ test("an entry that was added is said as that, and its run is exported as every 
   refused(await run.post([{ question: 0, given: { added: true, title: "Other" } }]), "answers[0].given", "not_allowed");
   assert.equal((await run.post([{ question: 0, given: { added: true } }])).status, 202);
   const row = (await follow(api, run.id, ["completed"])).rows.findLast(one => one.kind === "user_message");
-  assert.ok(row.text.includes('Given: they say they added "Lunch" to their calendar; they may have changed it first'), row.text);
+  assert.ok(row.text.includes('Given: you proposed "Lunch" and they say they added it to their calendar. They may have changed its day, hour or place first, and what stands there now isn\'t known: say that they added it, not when or where it stands'), row.text);
   assert.ok(!("not_exportable" in (await api("GET", `/runs/${run.id}`)).body));
   assert.equal((await api("GET", `/runs/${run.id}/export`)).status, 200);
 });
@@ -228,6 +251,8 @@ test("a question nobody could answer goes back to the agent, and no person sees 
   const wrong = [
     noDay, { ...free, to: "2027-01-03" }, { ...free, from: "2027-02-31" }, { ...free, to: "2027-02-04" }, { ...free, to: "2036-12-31" },
     { ...free, from: "2027-01-04T09:00:00Z", to: "2027-02-04T09:00:01Z" }, { ...entry, title: "Lunch\nand more" }, { ...entry, end: "2027-01-04T11:00:00+01:00" }, { ...entry, start: "noon" },
+    // One by the person's own clock and one not: which moment the entry ends at would be a guess.
+    { ...entry, start: "2027-01-04T12:00:00" }, { ...entry, start: "2027-01-04T12:00:00", end: "2027-01-04T11:59:59" }, { ...entry, start: "2027-02-30T12:00:00", end: "2027-03-01T12:00:00" }, { ...entry, start: "2027-01-04T12:00:00.5", end: "2027-01-04T13:00:00" },
   ];
   const tool = askPersonWith(["free_times", "calendar_entry"]);
   const said = async (...questions) => { const input = tool.prepareArguments({ questions }); return JSON.stringify(await tool.execute(input)); };
@@ -248,8 +273,21 @@ test("a question nobody could answer goes back to the agent, and no person sees 
   assert.ok(JSON.stringify(openapiDocument(() => undefined, undefined, ["free_times"])).includes('"maxItems":200'));
 });
 
+test("an entry's hour without an offset is served as it was written, for the person's own clock, and the tool asks for that", () => {
+  const read = (start, end) => { const { wants, start: from, end: to } = questionsOf({ questions: [{ ...entry, start, end }] }, undefined, ["calendar_entry"])[0]; return [wants, from, to]; };
+  assert.deepEqual(read("2027-01-04T12:30:00", "2027-01-04T13:30:00"), ["calendar_entry", "2027-01-04T12:30:00", "2027-01-04T13:30:00"]);
+  // Without seconds it is the same hour; over midnight, and on the day the clocks change, it stays what was written.
+  assert.deepEqual(read("2027-01-04T23:30", "2027-01-05T00:30"), ["calendar_entry", "2027-01-04T23:30:00", "2027-01-05T00:30:00"]);
+  assert.deepEqual(read("2027-03-28T02:30", "2027-03-28T03:30"), ["calendar_entry", "2027-03-28T02:30:00", "2027-03-28T03:30:00"]);
+  assert.deepEqual(read(entry.start, entry.end), ["calendar_entry", entry.start, entry.end]);
+  const { wants, start } = askPersonWith(["calendar_entry"]).parameters.properties.questions.items.properties;
+  assert.match(wants.description, /as the person's own clock shows them, without an offset: 12:30 is T12:30:00, also when you have the time from their free times\./);
+  assert.match(start.description, /only for a time you know in another zone/);
+});
+
 test("the tool tells the agent never to say more than the calendars do", () => {
   assert.match(askPersonWith(["free_times"]).parameters.properties.questions.items.properties.wants.description, /others may not have been looked at\. So say "by your calendar you're free", never "you're free"\./);
+  assert.match(askPersonWith(["calendar_entry"]).parameters.properties.questions.items.properties.wants.description, /named the day without its date, like tomorrow or Friday, put the weekday and the date into your question/);
 });
 
 test("the served document names every kind a run can hold, whichever is on now", () => {

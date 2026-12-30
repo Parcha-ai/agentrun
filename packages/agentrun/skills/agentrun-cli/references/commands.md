@@ -1471,6 +1471,8 @@ One run.
 
 Route: `GET /runs/{run_id}`.
 
+- `--claims whole` (string, one of these): `whole`: a run that ended or was stopped says each claim that held it (`claim_history`). Absent, the answer names none.
+
 ### `agentrun runs grade-run RUN_ID`
 
 Grade an ended run's answer: right or wrong, and the fields a right answer holds.

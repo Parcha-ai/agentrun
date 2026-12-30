@@ -18,14 +18,22 @@ stand-in session with the CLI's own recorded output:
 - It shows that the session works, and sends Esc on, once an answer has begun or the person sent a message at rest. So the
   hub says when a turn begins (see `live` below), and the shim gives the TUI the start of an answer: a turn somebody else
   or a wake started, or one of a message sent as the last turn ended, can be stopped from its first moment.
+- After an Esc it sends no other on until it has seen that turn end, and the run says so only once the turn is over. So when
+  a message typed there waits behind the turn, the shim tells the TUI at once that the turn ended and gives it the start of
+  an answer again: the next Esc is that message's. The TUI draws the waiting message at that end, so an answer that is being
+  written is drawn as stopped before it; of one that ends whole all the same the rest follows. A message that has no turn
+  2 seconds after the stopped one ended is shown at work no longer.
+- It shows nothing of an Esc the run refused, and sends no other on. So the shim gives the TUI the refusal's words, an end
+  and the start of an answer: the next Esc is of the same thing, the turn or the waiting message. Where the line is lost
+  before the run has answered an Esc, the terminal says so once it is back, if a turn runs then or a message waited.
 - It draws a call that a page of the session leaves with no result as lost, shows no work, and sends no Esc on. So while a
   turn runs, the shim ends the page before the first call still running, and before one that ran beside it and is done.
   They, and what came after them, go over the stream, where the TUI draws them as they are.
 - It takes that sign away when one of its own dialogs (`/help`, `/diff`) closes, and says nothing of it. So while a turn
   works, the shim gives it the start of an answer again every 2 seconds, with nothing in it and nothing sent to the run.
   A turn works from a `live` frame (its start, or a piece of its answer) until its result or the connection's loss: none
-  is given between turns, while the run waits on a question or an approval, or once it is paused or has ended. None is
-  given after Esc either, until the turn ends or the stop is refused, nor while an answer is being written. A call that
+  is given between turns, while the run waits on a question or an approval, or once it is paused or has ended. None of
+  these is given after Esc either, until the turn ends or the stop is refused, nor while an answer is being written. A call that
   waits for the person while it runs (the browser's hand-over) is part of its turn.
 - It draws a tool call only under a name it knows (`Bash(npm test)`); a call to `mcp__hands__bash` draws nothing. The
   shim renames the run's tools for display only. For Write, WebFetch and WebSearch it also builds the native

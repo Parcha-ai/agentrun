@@ -145,6 +145,16 @@ export interface RunAttemptRow {
   readonly claimedAt: number;
 }
 
+/** A claim of an ended or stopped run, as the run read says who held it (RunAttempts.held). */
+export interface HeldClaim {
+  readonly runner: string;
+  readonly epoch: number;
+  readonly claimedAt: number;
+  /** When the claim's own commit ended or stopped the run (runs.left_running_at, which a later cancel of a stopped run
+   *  leaves as it is); null for every other claim, whose end this read does not give. */
+  readonly leftAt: number | null;
+}
+
 /** Each claim of a run, its turn and attempt (RunAttemptRow): written in the claim's own transaction, its `cut` in its
  *  release's. The source-project recovery read also uses the actual claim identity and journal boundary to report a
  *  terminal attempt with no checkpoint; it never infers a completed capture or retries work from these rows. */
@@ -155,6 +165,8 @@ export interface RunAttempts {
   lapsed(runId: string, epoch: number): Promise<void>;
   /** The run's claims, by epoch. */
   forRun(runId: string): Promise<RunAttemptRow[]>;
+  /** An ended or stopped run's claims, by epoch; [] for any other run, and for claims that kept no row. */
+  held(runId: string): Promise<HeldClaim[]>;
   /** Several runs' claims, each run's by epoch, in one read (a runner's batch of claims, runner.ts lostRunnersOf): every
    *  run asked for is in the map, one with no claims as []. */
   forRuns(runIds: readonly string[]): Promise<Map<string, RunAttemptRow[]>>;
@@ -1675,6 +1687,10 @@ export interface Runs {
    *  `learning.seededAt`): a reset's watermark (learn/compile.ts sinceReset). Reads that one number of the runs started
    *  after `at` alone. */
   seededBefore(agentId: string, at: number): Promise<string[]>;
+  /** The ids of agent `agentId`'s ended runs (no built-in learning run's) that a message opened again after an end: a
+   *  person's, a trigger's or one of the run's own wakes, never a grade's words. One read for all of them, from their claims
+   *  and commands, never a journal. A run whose claims were made before each kept its row (RunAttemptRow) is not among them. */
+  openedAgain(agentId: string): Promise<string[]>;
   /** Newest first, at most `limit` (no limit: all). `archived` filters on the run's own archive time (true: archived,
    *  false: not); its agent's archive is read apart. A built-in learning run (one a kept learning names) is never listed. `labels`: only runs holding every one of these labels, key and value.
    *  `disk`: only the runs on that disk (RunRow.disk), null for the default disk's; not given, every disk's.
@@ -3017,6 +3033,10 @@ export interface Store {
   /** Counts a failed resume on the untaken command that woke the run, under the claim, and answers its tries; the command
    *  stays untaken. Fenced on a stale claim; StoreConstraint when the command is taken or not the run's. */
   retry(claim: Claim, commandId: number): Promise<number>;
+  /** Marks the run's untaken message of `messageId` as stopped by its client before its turn began (its body's `stopped`),
+   *  under the claim: the runner that places it, this one or a later, withdraws it. Of two under one id, the
+   *  older. False when none waits. */
+  stopWaiting(claim: Claim, messageId: string): Promise<boolean>;
   /** Waits for every write asked for before it, then closes (and lets the owner lock go). A call after it is refused
    *  (StoreClosed). */
   close(): Promise<void>;

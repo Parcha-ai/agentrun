@@ -54,6 +54,8 @@ export interface Attached {
 export interface AttachLink {
   readonly init: unknown;
   readonly threadId: string;
+  /** The session's folders where app-server runs, each with the name a client is shown for it (CodexAttachHub.folders). */
+  readonly folders?: ReadonlyMap<string, string>;
   /** The threads of the run's sub-agents, each with whether its turn runs now. */
   children?(): ReadonlyMap<string, boolean>;
   /** While sub-agents work, a client's Esc stops the main thread's turn alone, as Codex's own does. False: the host stops
@@ -404,8 +406,16 @@ export class CodexAttachHub implements AttachPoint {
     return () => this.listeners.delete(listener);
   }
 
+  /** The newest drive's folders and the names a client is shown for them. The hub renames nothing: the front does, in what
+   *  its redactor already cut, so no held value is changed before the redactor sees it. */
+  folders(): ReadonlyMap<string, string> {
+    return this.named;
+  }
+  private named: ReadonlyMap<string, string> = new Map();
+
   link(link: AttachLink): void {
     this.live = link;
+    this.named = link.folders ?? new Map();
     this.linked.resolve(link);
     this.changed();
   }

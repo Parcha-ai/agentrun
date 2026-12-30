@@ -17,9 +17,10 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
+import { serverStoreOnTarget } from "./store-target.mjs";
 import { client, FAUX, startServe, withEnv } from "./support.mjs";
 
-const { openSqliteStore } = await import("../dist/store/index.js");
+const { openStore } = await import("../dist/store/index.js");
 const { endCostOf, runCostOf } = await import("../dist/runner/metrics.js");
 const { runEntries, runTimeline } = await import("../dist/store-reads/journal.js");
 const { viewOverStore } = await import("../dist/store-view.js");
@@ -73,12 +74,15 @@ function journalOf(steps) {
  *  left it, the usage row its settled timeline ends with, the server's client, and the lines it logged. `stored`: the
  *  figure the end stores in place of its booking's. `store`: no server; the store open, with the row and usage row.
  *  `job`: the run learns, and its end keeps one round whose job cost (reflect-hook.ts `job_cost_usd`) is this (null: its
- *  end could not split it from the compile turn's). */
-async function endedRun(t, steps, { endRead = "read", stored, read: reads = true, store: keep = false, job } = {}) {
+ *  end could not split it from the compile turn's). `pending`: what that round's look-back cost was not known at the end.
+ *  `followUp`: a message opened the run again and these steps answered it, its end keeping no round of its own. */
+async function endedRun(t, steps, { endRead = "read", stored, read: reads = true, store: keep = false, job, pending = false, followUp } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "run-cost-ended-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const data = join(dir, "agents");
-  const store = await openSqliteStore({ dataDir: data, role: "server" });
+  // The store the server opens too: on Postgres, a schema of the test's own.
+  await serverStoreOnTarget();
+  const store = await openStore({ dataDir: data, role: "server" });
   await store.agents.create({ id: "agent-1", name: "Classifier" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", harness: "pi" } });
   await store.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "Classify this merchant." }, title: "t", place: { mode: "runner" }, maxCostUsd: 5, ...(job !== undefined ? { learning: { given: [], seed: "a".repeat(40), section: "", seedNotes: 0 } } : {}) } });
   const claim = await store.claim("run-1", "runner-a", { leaseMs: 60_000 });
@@ -97,8 +101,22 @@ async function endedRun(t, steps, { endRead = "read", stored, read: reads = true
   const { costUsd, costUpperBound } = stored !== undefined ? { costUsd: stored, costUpperBound: false } : endRead === "failed" ? { costUsd: null, costUpperBound: false } : endCostOf(runCostOf(await runEntries(store, "run-1", ctx)));
   await commitWrites(journal, [{ type: "entry", value: { id: await journal.mintId(), conversationId: ROOT, kind: "agentrun.end", data: { state: "ended", costUsd, ...(costUpperBound ? { costUpperBound } : {}) } } }], ctx);
   assert.equal((await viewOverStore(store, "run-1", { origin: "", serverSecrets: () => [] })).status, "working", "no completed read before the store's end");
-  const round = job === undefined ? [] : [{ table: "learning_proposals", row: { round: 1, turn: {}, proposal: { state: "dropped", reason: "empty", detail: "d", answered_at: new Date().toISOString(), job_cost_usd: job, look_back_usd: job === null ? null : 0 } } }];
+  const round = job === undefined ? [] : [{ table: "learning_proposals", row: { round: 1, turn: {}, proposal: { state: "dropped", reason: "empty", detail: "d", answered_at: new Date().toISOString(), job_cost_usd: job, look_back_usd: job === null || pending ? null : 0, ...(pending ? { look_back_pending: true } : {}) } } }];
   await store.runs.update(claim, { state: "ended", outcome: "completed", summary: "done", costUsd, costUpperBound, metrics: { path: "agent", workflow: null }, endedAt: Date.now() }, { also: round });
+  if (followUp) {
+    const both = journalOf([...steps, ...followUp]);
+    const steer = await store.runs.reopen("run-1", { kind: "steer", body: { text: "And in short?" } });
+    const again = await store.claim("run-1", "runner-a", { leaseMs: 60_000 });
+    await store.take(again, steer.id);
+    const next = store.journal(again);
+    const more = [];
+    for (const [kind, d, model] of [["pi.user", undefined, [{ role: "user", content: "And in short?" }]], ...both.root.slice(root.length)]) more.push({ type: "entry", value: { id: await next.mintId(), conversationId: ROOT, kind, ...(d === undefined ? {} : { data: d }), ...(model === undefined ? {} : { model }) } });
+    for (const [kind, d] of both.records.slice(records.length)) more.push({ type: "entry", value: { id: await next.mintId(), conversationId: HARNESS, kind, data: d } });
+    await commitWrites(next, more, ctx);
+    const whole = endCostOf(runCostOf(await runEntries(store, "run-1", ctx))).costUsd;
+    await commitWrites(next, [{ type: "entry", value: { id: await next.mintId(), conversationId: ROOT, kind: "agentrun.end", data: { state: "ended", costUsd: whole } } }], ctx);
+    await store.runs.update(again, { state: "ended", outcome: "completed", summary: "done", costUsd: whole, metrics: { path: "agent", workflow: null }, endedAt: Date.now() });
+  }
   const row = await store.runs.get("run-1");
   const usageRow = (await runTimeline(store, "run-1", ctx, { settled: true })).findLast((one) => one.kind === "usage")?.usage;
   if (keep) {
@@ -192,6 +210,13 @@ test("a run that learns whose end could not split its job's cost from its compil
   assert.ok(near(row.costUsd, 0.23), "the whole is stored");
   billable(cost);
   assert.deepEqual([cost.usd, cost.all_in_usd, cost.learning_usd, cost.unknown, cost.unpriced], [null, null, null, "job_unsplit", undefined], JSON.stringify(cost));
+});
+
+test("a run opened again while its look-back's cost was pending, its follow-up keeping no round, reads no cost and no bill and says why, never its first answer's", { timeout: 60_000 }, async (t) => {
+  const { cost, row } = await endedRun(t, [["answered", 0.05], ["answered", 0.07], ["answered", 0.11]], { stored: null, job: 0.12, pending: true, followUp: [["answered", 0.5]] });
+  assert.ok(near(row.costUsd, 0.73), "the whole is stored");
+  billable(cost);
+  assert.deepEqual([cost.usd, cost.billable_usd, cost.learning_spend.bill_usd, cost.unknown], [null, null, null, "job_unsplit"], JSON.stringify(cost));
 });
 
 test("a run that learns whose end split its job's cost reads the job's figure with no unknown", { timeout: 60_000 }, async (t) => {

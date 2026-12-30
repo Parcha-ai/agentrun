@@ -52,10 +52,15 @@ for (const model of [CODE, 'gpt-6.3-astra']) {
     const session = await w.open_();
     await session.send('go');
     await until(() => w.bodies.some(({ who, body }) => who === `${ROOT}/child_a` && outputs(body).length === 4));
-    const said = outputs(w.bodies.find(({ who, body }) => who === `${ROOT}/child_a` && outputs(body).length === 4).body);
-    const refused = said.filter((text) => /limit|slot|maximum/i.test(text));
-    assert.equal(refused.length, 2, `it and two of its four are the three at once: ${said}`);
+    const { input } = w.bodies.find(({ who, body }) => who === `${ROOT}/child_a` && outputs(body).length === 4).body;
+    // Each of the four with its own answer: which two find a place is Codex's order, not the limit's.
+    const answers = new Map(input.filter(({ type }) => type === 'function_call').map(({ call_id, arguments: args }) => [JSON.parse(args).task_name, JSON.stringify(input.find((item) => /_output$/.test(item.type) && item.call_id === call_id)?.output)]));
+    assert.deepEqual([...answers.keys()].sort(), ['four', 'one', 'three', 'two']);
+    const admitted = [...answers].filter(([, text]) => !/limit|slot|maximum/i.test(text)).map(([name]) => `${ROOT}/child_a/${name}`);
+    assert.equal(admitted.length, 2, `it and two of its four are the three at once: ${[...answers.values()]}`);
+    const ran = () => [...new Set(w.bodies.map(({ who }) => who))].sort();
+    await until(() => admitted.every((who) => ran().includes(who)));
     assert.equal((await session.turnEnd()).status, 'completed');
-    assert.deepEqual([...new Set(w.bodies.map(({ who }) => who))].sort(), [ROOT, `${ROOT}/child_a`, `${ROOT}/child_a/one`, `${ROOT}/child_a/two`], 'the refused two never ran');
+    assert.deepEqual(ran(), [ROOT, `${ROOT}/child_a`, ...admitted].sort(), 'the refused two never ran');
   });
 }

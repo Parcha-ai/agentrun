@@ -544,6 +544,9 @@ interface Fence {
   state: ClaimState;
 }
 
+/** The commands that answer what a parked run waits on: a person's message, an approval's answer, a raise. */
+const ANSWERS_A_PAUSE: ReadonlySet<string> = new Set(["steer", "approve", "deny", "raise"]);
+
 /** Install the next snapshot before any caller effects. An ignored loss leaves the old one in place. */
 function advance(fence: Fence, event: ClaimEvent): boolean {
   const next = move(fence.state, event);
@@ -589,6 +592,8 @@ interface Held {
   gone: AbortController;
   /** Rows above this id have not been read for this claim. */
   cursor: number;
+  /** The rows handed to its loop that answer a pause (ANSWERS_A_PAUSE), by id (resumeFailed). */
+  answers: Set<number>;
   /** A hand-back under way (LoopDeps.handBack): its read of the run's untaken stop rows, then its stop. */
   handingBack?: Promise<void>;
   /** Its hand-back is for a runner of another daemon (LoopDeps.passOn): its release says so. */
@@ -1479,6 +1484,7 @@ export function startRunner(options: RunnerOptions): Runner {
   const handed = async (held: Held, row: Command): Promise<Awaited<ReturnType<Held["loop"]["command"]>>> => {
     const opened = openedCall(held.claim.runId, row, options.sealKey);
     if ("refused" in opened && !("id" in opened)) return { refused: opened.refused };
+    if (ANSWERS_A_PAUSE.has(row.kind)) held.answers.add(row.id);
     const command = opened as Command;
     if (options.livePlaces?.() !== false || !store.settings) return held.loop.command(command);
     return held.loop.command(await (await import("../live-place.js")).asOnePlace({ settings: store.settings }, held.claim.runId, command));
@@ -1991,7 +1997,8 @@ export function startRunner(options: RunnerOptions): Runner {
    *  resume from its journal (an intent with no outcome is never run again), RUN_STORE_FAULT_RESUMES times a turn across
    *  every runner (Claim.storeFaults); the next ends the run failed in words that name the store and the count. A fault
    *  no retry mends ends the run at once, in the store's words. A parked run brought back whose loop threw on a fault a
-   *  retry can mend stays parked, as any failed resume does (resumeFailed: its waking row's tries bound it). */
+   *  retry can mend is a failed resume's (resumeFailed: parked again, its waking row's tries bounding it, or running once the
+   *  loop took what answers the pause). */
   const storeFaulted = (held: Held, end: LoopEnd, threw: boolean): { end: LoopEnd; threw: boolean } => {
     const { claim } = held;
     const seen = held.faults.seen;
@@ -2229,21 +2236,34 @@ export function startRunner(options: RunnerOptions): Runner {
   const parkedWake = (held: Held, wakeAt: number | undefined): number | undefined =>
     held.learningDeadline === undefined ? wakeAt : wakeAt === undefined ? held.learningDeadline : Math.min(wakeAt, held.learningDeadline);
 
-  /** A parked run's resume that threw: one more try on the row that woke it, released parked with a backoff; after
+  /** A parked run's resume that threw. Once its loop took a row that answers the pause (ANSWERS_A_PAUSE), the run is no
+   *  longer waiting on anyone, and nothing untaken is left to wake it: it is released running, cut retry with a backoff, for
+   *  the next claim to go on from its journal as after any claim that was lost. That claim's own fault is a running run's
+   *  (storeFaulted, finish), so the tries end. Before a take: one more try on the row that woke it, released parked with a backoff; after
    *  `resumeTries`, that row refused with why and the run released parked with nothing to wake it but a learning child's
    *  deadline (parkedWake). */
   const resumeFailed = async (held: Held, why: string) => {
     const { claim } = held;
     const wake = parkedWake(held, undefined);
     const wakeAt = wake === undefined ? {} : { wakeAt: wake };
-    const untaken = (await store.commands(claim.runId, 0)).filter((row) => row.takenAt === null);
+    const rows = await store.commands(claim.runId, 0);
+    const untaken = rows.filter((row) => row.takenAt === null);
     const stop = endingRow(untaken);
     const woke = untaken[0];
+    const taken = rows.some((row) => held.answers.has(row.id) && row.takenAt !== null && row.refused === null);
     if (stop) {
       // A stop never waits on a loop that cannot start: the run ends stopped here, its stop row taken, and every other
       // untaken row refused as a stopped run's.
       // One write: the run ends stopped with its stop row taken, or neither (a final run never keeps its stop untaken).
       if (await endStopped(claim, stop, () => advance(held.fence, { type: "land" }), await readEndCost(claim, "failure"))) await releaseStopped(claim, stop);
+      return;
+    }
+    if (taken) {
+      emit({ type: "error", runId: claim.runId, step: "resume", message: `handed back to go on from its journal: ${why}` });
+      await store.flush();
+      await release(claim, { state: "running", backoffUntil: now() + resumeBackoffMs, cut: "retry", ...(held.faults.seen ? { fault: "store" as const } : {}) });
+      emit({ type: "released", runId: claim.runId, epoch: claim.epoch, end: "interrupted" });
+      emit({ type: "handed-back", runId: claim.runId, epoch: claim.epoch, cause: "interrupted" });
       return;
     }
     if (woke) {
@@ -2379,7 +2399,7 @@ export function startRunner(options: RunnerOptions): Runner {
     const held: Held = {
       passed: new Set(),
       get claim() { return fence.state.claim; },
-      loop, fence, faults, abort, gone, cursor: 0, opened: false, delivering: false, deliverAgain: false,
+      loop, fence, faults, abort, gone, cursor: 0, answers: new Set(), opened: false, delivering: false, deliverAgain: false,
       mib, asked: () => asked,
       ...(learningDeadline !== undefined && pastDeadline ? { learningDeadline, pastDeadline } : {}),
     };
@@ -2702,7 +2722,7 @@ export function startRunner(options: RunnerOptions): Runner {
       //   the run's end marks the row ending (run-end-computers.ts endingKept) before it deletes what its provider lists,
       //   so no follow-up claim takes that machine back; that runner's own timer at its time, or its janitor, ends the row.
       // - a run parked at its cap stopped by a person: a loop would take its kept computer back and let it go at its end.
-      //   Ended here, the computer stays for the raise (run-end-computers.ts, computer-kept.ts keptForRaise).
+      //   Ended here, the computer stays for the raise (run-end-computers.ts, computer-kept.ts keptPastEnd).
       // One read of those claims' rows, made only when the batch has a queued or a released run.
       const reread = claims.filter((claim) => claim.from === "queued" || claim.from === "running" || claim.from === "parked");
       const rows = reread.length ? await store.commandsOf(reread.map((claim) => ({ runId: claim.runId, after: 0 }))) : new Map<string, Command[]>();

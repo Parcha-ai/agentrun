@@ -4,11 +4,18 @@
 // an assistant message that makes the call, and its end is the call's result. The rest of the record (phases, asks, the
 // end-of-run turn, the session's keys) is the host's own, and no client is sent it.
 import type { EntryRecord } from "@earendil-works/pi-durable";
+import { originOf } from "../../timeline/index.js";
 import { type CallEndData, type CallStartData, KINDS, type MessageData, type TurnRecordData } from "../journal-kinds.js";
 
 type Frame = Record<string, unknown>;
 
 const text = (value: string): Frame => ({ type: "text", text: value });
+
+/** For pi and loop records, expose only the origin kind from the host's input entry. A user message cannot supply it. */
+export function withInputOrigin(entry: EntryRecord, { origin: _ignored, ...message }: Frame): Frame {
+  const origin = entry.kind === KINDS.input ? originOf((entry.data as { origin?: unknown } | undefined)?.origin)?.kind : undefined;
+  return origin ? { ...message, origin } : message;
+}
 
 /** The messages of a record's entry, none for an entry no client is shown. A result names no tool: only its call does. */
 export function recordMessagesOf(entry: EntryRecord): Frame[] {
@@ -18,8 +25,9 @@ export function recordMessagesOf(entry: EntryRecord): Frame[] {
       return [role === "model" ? { role: "assistant", content: [text(said)] } : { role: "user", content: said }];
     }
     case KINDS.input:
-      // A trigger's message, its user message as the model read it: its data names who sent it, and is not shown.
-      return ((entry.model ?? []) as readonly unknown[]).filter((one): one is Frame => (one as Frame | undefined)?.role === "user").map(({ content }) => ({ role: "user", content }));
+      return ((entry.model ?? []) as readonly unknown[])
+        .filter((one): one is Frame => (one as Frame | undefined)?.role === "user")
+        .map(({ content }) => withInputOrigin(entry, { role: "user", content }));
     case KINDS.callStart: {
       const { callId, tool, input } = entry.data as unknown as CallStartData;
       return [{ role: "assistant", content: [{ type: "toolCall", id: callId, name: tool, arguments: input ?? {} }] }];
