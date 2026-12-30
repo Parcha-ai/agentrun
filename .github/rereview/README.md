@@ -1,0 +1,39 @@
+# Re-review
+
+**Only a person resolves a thread to settle a finding. An agent answers in the thread and leaves it open.**
+
+- A thread resolved by a person with write access counts as settled. The review says how many there were and which.
+- An answer in the thread goes to the reviewer at the next re-review, as a claim to check in the code. The reviewer may take
+  the finding back, with its reason in the review. It never takes back a P0: that needs a mend or a person.
+- A thread resolved by an App settles nothing. An agent must not resolve one under a person's account.
+
+Ask for a re-review with a comment that begins with `@agentrun-reviewer`. The check is green only when nothing is open. "Not
+reviewed" is red and means that nobody has looked at this commit; ask again. The check is never an approval.
+
+## How it runs
+
+`rereview.yml` runs `rereview.py` as it is on the default branch. It packs the pull request's code as plain text files, starts
+one run of the agent in `agent.json` on AgentRun, and writes the review and the check. The code is never run, and the files
+are deleted when the review ends. The agent has a shell that only reads. If the workspace holds no agent that is word for
+word the one in `agent.json`, nothing starts. At most two reviews run at once and the rest wait; at the day's limit of runs
+or dollars the review says so on the pull request.
+
+`rereview-cleanup.yml` deletes the runs after a day. Runs that failed, and those named in `REREVIEW_KEEP`, stay seven days.
+`rereview-setup.yml` makes the agent, by hand, once.
+
+## Setting it up
+
+1. A GitHub App: contents read, pull requests write, checks write, nothing else, installed on this repository.
+2. An AgentRun workspace of its own, with money paid in and no automatic top-up. Its balance is the last limit.
+3. Three environments, each for the default branch alone:
+
+| Environment | Secrets | The key's rights |
+|---|---|---|
+| `rereview` | `REREVIEW_APP_KEY`, `REREVIEW_AGENTRUN_KEY` | the App's key; `runs:read`, `runs:write`, `agents:read` |
+| `rereview-cleanup` | `REREVIEW_CLEANUP_KEY` | may delete runs |
+| `rereview-setup`, a person approves each use | `REREVIEW_SETUP_KEY` | may make agents; deleted after its one use |
+
+4. Repository variables: `REREVIEW_APP_ID`, `REREVIEW_ON` = `on`, `REREVIEW_CLEANUP` = `on`.
+5. Run "Re-review set-up" once.
+
+To switch it off, set `REREVIEW_ON` to anything else.

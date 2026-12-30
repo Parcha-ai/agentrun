@@ -1,0 +1,16 @@
+# The re-review's own tests: a made-up repository and made-up services, no key and no network.
+name: Re-review tests
+on:
+  pull_request:
+    paths: ['.github/rereview/**', '.github/workflows/rereview*.yml']
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: python3 -W ignore .github/rereview/test_rereview.py & python3 .github/rereview/test_jobs.py; a=$?; wait $!; b=$?; exit $((a | b))
