@@ -63,7 +63,7 @@ export function paidCallsRefusedOf(entries: readonly { readonly kind?: string; r
 }
 
 /** A final copy of the run's folder that did not land (FOLDER_SYNC_FAILED), as the run's view serves it. */
-export type FolderSyncFailed = { readonly reason: "timeout" | "computer_gone" | "failed"; readonly message: string; readonly at: string | null };
+export type FolderSyncFailed = { readonly reason: "timeout" | "computer_gone" | "failed"; readonly message: string; readonly at: string | null; readonly left_out?: number };
 
 /** The newest final copy of the run's folder that did not land (FOLDER_SYNC_FAILED root entries), why and in the words
  *  its root says; undefined when every one landed. A later copy that lands takes none back, since the computer that held
@@ -71,11 +71,11 @@ export type FolderSyncFailed = { readonly reason: "timeout" | "computer_gone" | 
  *  An entry in the end-of-run turn's range counts too: that range runs to the run's end, where the last copy is made, and
  *  the folder is the run's. A copy is made before that turn too, so a run read as ended while it looks back names one that
  *  failed (final-sync.ts registerComputerRelease). `at`: when, so a host whose follow-up reopened the run can tell this turn's from an earlier one's; null on a note written before
- *  notes said it. The view's `folder_sync_failed`; the run's own outcome is unchanged by it. */
+ *  notes said it. `left_out`: how many entries that copy left out, where it saved every other one. The view's `folder_sync_failed`; the run's own outcome is unchanged by it. */
 export function folderSyncFailedOf(entries: readonly { readonly kind?: string; readonly data?: unknown }[]): FolderSyncFailed | undefined {
-  const data = unlandedOf(entries).at(-1) as { code?: unknown; timed_out?: unknown; words?: unknown; at?: unknown } | undefined;
+  const data = unlandedOf(entries).at(-1) as { code?: unknown; timed_out?: unknown; words?: unknown; at?: unknown; left_out?: unknown } | undefined;
   if (typeof data?.words !== "string") return undefined;
-  return { reason: data.code === "timeout" && data.timed_out !== false ? "timeout" : data.code === "gone" ? "computer_gone" : "failed", message: data.words, at: typeof data.at === "number" ? new Date(data.at).toISOString() : null };
+  return { reason: data.code === "timeout" && data.timed_out !== false ? "timeout" : data.code === "gone" ? "computer_gone" : "failed", message: data.words, at: typeof data.at === "number" ? new Date(data.at).toISOString() : null, ...(typeof data.left_out === "number" ? { left_out: data.left_out } : {}) };
 }
 
 /** The run's newest usage row, which carries its cost. */
