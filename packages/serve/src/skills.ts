@@ -27,8 +27,9 @@ export type SkillTexts = Readonly<Record<string, string | Uint8Array>>;
 /** A harness's check of the skills it would load: why it refuses them, or none. */
 export type SkillCheck = (skills: readonly SkillFiles[]) => string[];
 
-/** `path` under the run's skills directory, as the workspace reads it. */
-const skillPath = (path: string) => [".agents", "skills", path].join("/");
+/** `path` under the run's skills directory, as the workspace reads it; under `at`, the absolute folder of the run's own
+ *  files, where that is not the one a relative path is in. */
+const skillPath = (path: string, at?: string) => [...(at === undefined ? [] : [at]), ".agents", "skills", path].join("/");
 
 /** Each of `paths` as its text in `texts` (bytes as UTF-8), in order. A path `texts` does not hold is no skill file of
  *  the run's. */
@@ -64,8 +65,8 @@ function describedBy(name: string, text: string): string {
 
 /** The instructions, then each skill as a line: its name, what it is for and its SKILL.md's path under the run's
  *  work/, which the run reads when the skill fits (on demand). */
-function listingWith(instructions: string, skills: readonly { name: string; files: Readonly<Record<string, string>> }[]): string {
-  const lines = skills.map(({ name, files }) => `- ${name}: ${describedBy(name, files["SKILL.md"] ?? "")} (${skillPath(`${name}/SKILL.md`)})`);
+function listingWith(instructions: string, skills: readonly { name: string; files: Readonly<Record<string, string>> }[], at?: string): string {
+  const lines = skills.map(({ name, files }) => `- ${name}: ${describedBy(name, files["SKILL.md"] ?? "")} (${skillPath(`${name}/SKILL.md`, at)})`);
   return [instructions.trim(), ...(lines.length ? [ON_DEMAND, lines.join("\n")] : [])].join("\n\n");
 }
 
@@ -76,12 +77,12 @@ function promptWith(instructions: string, skills: readonly { name: string; files
 }
 
 /** The revision's instructions, then each skill's `<name>/SKILL.md` from `texts`, by name: whole, or, with `onDemand`
- *  (the run has read: readsSkills), as a line naming it, what it is for and its path. */
-export function promptOf(instructions: string, skillFiles: Iterable<string>, texts: SkillTexts, { onDemand = false }: { onDemand?: boolean } = {}): string {
+ *  (the run has read: readsSkills), as a line naming it, what it is for and its path (under `at`: skillPath). */
+export function promptOf(instructions: string, skillFiles: Iterable<string>, texts: SkillTexts, { onDemand = false, at }: { onDemand?: boolean; at?: string } = {}): string {
   const names = skillNames(skillFiles);
   const read = textsOf(texts, names.map((name) => `${name}/SKILL.md`));
   const skills = names.map((name, i) => ({ name, files: { "SKILL.md": read[i]! } }));
-  return onDemand ? listingWith(instructions, skills) : promptWith(instructions, skills);
+  return onDemand ? listingWith(instructions, skills, at) : promptWith(instructions, skills);
 }
 
 /**

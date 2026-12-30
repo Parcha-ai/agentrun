@@ -11,7 +11,7 @@ import { spawn } from "node:child_process";
 import { Readable, Writable } from "node:stream";
 import { client, ndJsonStream, type ClientConnection, type RequestPermissionRequest, type RequestPermissionResponse, type SessionNotification } from "@agentclientprotocol/sdk";
 import { parentWatched, watchedEnv, type ParentWatch } from "@parcha/agentrun-kernel/host";
-import { childEnv, confined, type ConfineChild } from "./child.js";
+import { childEnv, confined, stopsHeld, type ConfineChild } from "./child.js";
 import { cutKeys, keysToCut } from "./key-cut.js";
 
 const STDERR_TAIL = 8 * 1024;
@@ -30,6 +30,8 @@ export interface AgentProcessOptions {
   keys?: readonly string[];
   /** `tail` (default): its stderr's tail is kept for a failure's words. `none`: its stderr goes nowhere, never read. */
   stderr?: "tail" | "none";
+  /** A machine's stop signals never end it (stopsHeld): kill() alone does. */
+  holdStops?: boolean;
   signal: AbortSignal;
   /** Called as its group is about to be killed (kill(), or an abort of `signal`), while it still runs: the caller's last
    *  look below it, which a kill would leave to no walk once what it started is orphaned. True: that look could not
@@ -57,7 +59,8 @@ export interface AgentProcess {
 
 /** Start the agent and open the client connection over its stdio. */
 export function startAgent(options: AgentProcessOptions): AgentProcess {
-  const watched = parentWatched({ command: options.command, args: [...options.args] }, options.parentWatch);
+  const own = { command: options.command, args: [...options.args] };
+  const watched = parentWatched(options.holdStops ? stopsHeld(own) : own, options.parentWatch);
   const run = confined(watched, options.confine);
   // Each layer of the launch by its exact arguments: the command spawned (the confinement's, or the parent watch's
   // where there is none) and the parent watch's inside it.

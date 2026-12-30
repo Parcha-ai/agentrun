@@ -1212,7 +1212,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   const messageFiles = runnerMessageFiles(deps, claim.runId, log);
   /** The CLI whose TUI the claim's run takes as a client (attach-clis.ts runAttachCliOf: by its harness, and a pi run's by
    *  its computer), or undefined. */
-  const frontCli = runAttachCliOf(launch.harness ?? harnessOfBody(revision.body as { harness?: string }), revision.body, launch.place);
+  const frontCli = runAttachCliOf(launch.harness ?? harnessOfBody(revision.body as { harness?: string }), revision.body, launch.place, launch.existingComputer !== undefined);
   // The runner's own ledger of the paid steps it makes for the claim (runner-ledger.ts): every booking the run's process
   // hands (with a channel call, with its computer's ask) is used only behind it.
   const binding = hostedJev(claimed);
@@ -1683,7 +1683,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
     githubToken: async () => {
       // None once the claim is let go: a process its runner could not reap asks for nothing more.
       if (!commandGrants || grantsReleased || launch.github !== GITHUB_OPERATOR) return undefined;
-      operatorTokens ??= runOperatorGithub({ store, sealKey, data: deps.data, githubApi: deps.githubApi }, { runId: claim.runId, agentId: run.agentId, labels: run.labels ?? {} }, (token) => cut.carry(claim.runId, [token]));
+      operatorTokens ??= runOperatorGithub({ store, sealKey, data: deps.data, githubApi: deps.githubApi }, { runId: claim.runId, epoch: claim.epoch, agentId: run.agentId, labels: run.labels ?? {} }, (token) => cut.carry(claim.runId, [token]));
       return operatorTokens.current();
     },
     githubAppAccess: async () => {
@@ -1936,8 +1936,9 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       stepMarks(claim.runId, log)("computer.claim", at);
       // A Mode 2 computer that mounts the run's folder holds the disk's write delegation: what the claim's MCP files then
       // goes through it, attached here as the run's process attaches it. A failed attach leaves the MCP on the disk's file
-      // API, which says in its answer that the file could not be saved.
-      if (mode === 2) mountedFolder = await attachedIn(workspace,(got as { computer?: RunComputer } | undefined)?.computer, ask.signal instanceof AbortSignal ? ask.signal : undefined).catch((error: unknown) => {
+      // API, which says in its answer that the file could not be saved. On a machine's own disk the run's own files are
+      // there, in either mode.
+      if (mode === 2 || launch.existingComputer) mountedFolder = await attachedIn(workspace,(got as { computer?: RunComputer } | undefined)?.computer, ask.signal instanceof AbortSignal ? ask.signal : undefined).catch((error: unknown) => {
         log(`the run's folder could not be attached for the MCP's files: ${(error as Error)?.message ?? String(error)}`);
         return undefined;
       });
@@ -2890,7 +2891,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         const viewer = await openRunViewer(deps, claim.runId, log);
         // The front's of a run whose session takes a TUI (attach-clis.ts runAttachCliOf: a codex or claude-agent run, a pi
         // run on a sandbox), the same way (fd 6): the one address its hand-over names.
-        const front = runAttachCliOf(launch.harness ?? harnessOfBody(revision.body as { harness?: string }), revision.body, launch.place) ? await openRunViewer(deps, claim.runId, log, "attach front") : undefined;
+        const front = runAttachCliOf(launch.harness ?? harnessOfBody(revision.body as { harness?: string }), revision.body, launch.place, launch.existingComputer !== undefined) ? await openRunViewer(deps, claim.runId, log, "attach front") : undefined;
         mark("runner.viewer", at);
         const heldSide = isolatedHeldFor({ ...deps, env: claimEnv, resultCheck, claimedPlane: capped.plane }, { claim, run: runRow, launch, revision, claimed: gatewayKey ? withGatewayKey(claimed, gatewayKey) : claimed, signal: loopDeps.signal, ...(loopDeps.claimGone ? { claimGone: loopDeps.claimGone } : {}), stopped: AbortSignal.any([loopDeps.signal, personStop.signal]), mailStop, login, ...(onepasswordRead ? { onepassword: onepasswordRead } : {}), ...(loopDeps.incarnation ? { incarnation: loopDeps.incarnation } : {}), ...(loopDeps.handBack ? { handBack: loopDeps.handBack } : {}), ...(loopDeps.passOn ? { passOn: loopDeps.passOn } : {}), ...(viewer ? { viewer: viewer.at } : {}), ...(front ? { front: front.at } : {}), ...(isolation.kind === "uid" && slot !== undefined ? { slotUid: slotId(slot) } : {}), archil: archilBegun, ...claimFlushBounds(loopDeps) }, cut, log, bigs);
         // A run's end asks for this claim's ledger writes before it reads its late stop (LoopDeps.ledgerSettled), and its

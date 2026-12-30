@@ -133,6 +133,9 @@ export interface RunLaunch {
   /** The server's sub-agents default when the run started (subagents-setting.ts serverSubagents): what a claim resolves the
    *  run's and its revision's setting over, so a runner configured apart from the server follows the server's word. */
   readonly subagentsDefault?: SubagentsSetting;
+  /** The server let the run's harness start sub-agents of its own when the run started (subagents-setting.ts
+   *  harnessSubagents). Absent: it did not, and the run has none for its life, whatever the server is set to since. */
+  readonly subagentsOffered?: true;
   /** How far its host may raise the run's cap without asking anyone (RunCreate `ceiling_usd`), at or above `maxCostUsd`:
    *  the wrap-up counts what is left against it (kernel cap capReachOf). A raise's is on its command row (ceilingNowOf).
    *  On a pane this bounds raises of the cap. A raise can tighten the ceiling and omission keeps it. */
@@ -407,6 +410,7 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.revisionMoves ? { revision_moves: revisionMovesBody(launch.revisionMoves) } : {}),
     ...(launch.subagents ? { subagents: launch.subagents } : {}),
     ...(launch.subagentsDefault ? { subagentsDefault: launch.subagentsDefault } : {}),
+    ...(launch.subagentsOffered ? { subagents_offered: true } : {}),
     ...(launch.ceilingUsd !== undefined ? { ceiling_usd: launch.ceilingUsd } : {}),
     ...(launch.plane ? { plane: launch.plane } : {}),
     ...(launch.defaultTools?.length ? { default_tools: [...launch.defaultTools] } : {}),
@@ -483,7 +487,7 @@ function panePin(value: unknown): value is McpPin {
 }
 
 const existingComputerOf = (value: unknown): ExistingMachine | undefined =>
-  isObject(value) && typeof value.provider === "string" && value.provider && typeof value.id === "string" && value.id && typeof value.folder === "string" && value.folder ? { provider: value.provider, id: value.id, folder: value.folder } : undefined;
+  isObject(value) && typeof value.provider === "string" && value.provider && typeof value.id === "string" && value.id && typeof value.region === "string" && value.region && typeof value.folder === "string" && value.folder ? { provider: value.provider, id: value.id, region: value.region, folder: value.folder } : undefined;
 
 /** A launch body read back into a `RunLaunch`, with the input-origin fail-safe applied through the body's own trigger, or
  *  undefined when the body is not one (not an object, or it names no place: a damaged or hand-edited body). */
@@ -564,6 +568,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(revisionMoves ? { revisionMoves } : {}),
     ...(subagentsSettingOf(stored.subagents) ? { subagents: subagentsSettingOf(stored.subagents)! } : {}),
     ...(subagentsSettingOf(stored.subagentsDefault) ? { subagentsDefault: subagentsSettingOf(stored.subagentsDefault)! } : {}),
+    ...(stored.subagents_offered === true ? { subagentsOffered: true as const } : {}),
     ...(typeof stored.ceiling_usd === "number" && Number.isFinite(stored.ceiling_usd) && stored.ceiling_usd > 0 ? { ceilingUsd: stored.ceiling_usd } : {}),
     // Jev off for a run on its host's login, whatever plane an earlier start kept (tool-plane.ts planeFor hostLogin).
     ...(isObject(stored.plane) ? { plane: (modelAccess ? { ...stored.plane, jev: "off" } : stored.plane) as Plane } : {}),

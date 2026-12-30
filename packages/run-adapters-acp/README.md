@@ -32,6 +32,9 @@ entries.
   note, and the conversation so far as a context note.
 - ACP has no paid-request hook: the agent's own session store (the recipe's `state` paths) is mirrored into the
   session's records at turn end and after each finished tool call, credential files left out.
+- A recipe's `holdStops: true` starts the agent with SIGTERM, SIGINT and SIGHUP blocked (GNU `env` on Linux), so its turn
+  goes on when a platform that stops a container signals every process in it; the host still ends it with SIGKILL. Muse
+  sets it. It is for an agent that keeps the block and starts no helper that clears it: Grok and Antigravity do not.
 - Under `ownTools: "refused"` the agent's own permission requests are answered `reject_once` at once, and on Linux a
   watch reads the processes it starts every 100 ms: any but the stdio bridge ends the run with `ACP_OWN_TOOL_RAN`. A
   recipe's `helpers` name the programs the agent starts to do its own work (a daemon, the shell that supervises it), each

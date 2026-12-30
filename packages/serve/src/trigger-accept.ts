@@ -55,8 +55,10 @@ function same(a: unknown, b: unknown): boolean {
 /** A string's first line, trimmed: blank space and lines before it are skipped. */
 const firstLine = (text: string) => text.trim().split(/\r\n|\r|\n/, 1)[0]!.trim();
 
-function holds(condition: Condition, doc: unknown): boolean {
-  const value = valueAt(doc, tokensOf(condition.pointer)!);
+function holds(condition: Condition, doc: unknown, unknown: readonly string[]): boolean {
+  const tokens = tokensOf(condition.pointer)!;
+  if (tokens[0] !== undefined && unknown.includes(tokens[0])) return false;
+  const value = valueAt(doc, tokens);
   if ("exists" in condition) return (value !== ABSENT) === condition.exists;
   if (value === ABSENT) return false;
   if ("in" in condition) return condition.in.some((option) => same(option, value));
@@ -64,11 +66,12 @@ function holds(condition: Condition, doc: unknown): boolean {
 }
 
 /** Why `rules` do not take a delivery of `event` whose body is `doc` (its JSON, or undefined when it is not JSON), or
- *  undefined when one does. */
-export function acceptRefusal(rules: readonly Rule[], event: string | undefined, doc: unknown): string | undefined {
+ *  undefined when one does. `unknown` names the top-level fields whose value isn't known: a condition on one never holds,
+ *  `exists: false` included. */
+export function acceptRefusal(rules: readonly Rule[], event: string | undefined, doc: unknown, unknown: readonly string[] = []): string | undefined {
   if (doc === undefined) return "not_json";
   const action = isObject(doc) && typeof doc.action === "string" ? doc.action : undefined;
-  const taken = rules.some((rule) => rule.event === event && (!rule.actions || (action !== undefined && rule.actions.includes(action))) && (rule.where ?? []).every((c) => holds(c, doc)));
+  const taken = rules.some((rule) => rule.event === event && (!rule.actions || (action !== undefined && rule.actions.includes(action))) && (rule.where ?? []).every((c) => holds(c, doc, unknown)));
   return taken ? undefined : "no_rule_matched";
 }
 

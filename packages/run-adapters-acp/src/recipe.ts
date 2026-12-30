@@ -167,6 +167,13 @@ export interface AcpRecipe {
    *  runs on (Antigravity 1.5.14: its shell, file, workflow and subagent tools), whose settings cannot turn them off
    *  over ACP (its permissions.deny is not held there). Absent: the host's gate answers each request. */
   readonly ownTools?: "refused";
+  /** The agent is started with a machine's stop signals (TERM, INT, HUP) blocked, so its turn,
+   *  and a call of ours that runs on another machine, goes on while its host drains; a command its host runs beside it
+   *  gets the signals itself. The host ends it with SIGKILL as ever. A field of the adapter's own recipes: a server's
+   *  recipe file has none. For an agent measured to keep the
+   *  block in its one process (Muse 1.5.1). Not for one that clears it (Antigravity 1.5.14), nor one whose helper does
+   *  (Grok 2.0.25's agent host, a Node): it would run on beside a dead helper. */
+  readonly holdStops?: boolean;
   /** Under ownTools "refused": the programs the agent itself starts to do its own work (a daemon, the shell that
    *  supervises it), each by what starts it, the real file it runs and its exact arguments (own-helpers.ts). The process
    *  watch takes a process that matches one as the agent's; anything else below it, a helper's child no entry names
@@ -273,6 +280,9 @@ export function recipeProblems(recipe: AcpRecipe): string[] {
   const { ownTools, work } = recipe as { ownTools?: unknown; work?: unknown };
   if (quirks?.workMarker !== undefined && (quirks.workMarker !== ".git" || work !== "fresh")) problems.push(`the quirk workMarker is ".git", for a recipe whose work is "fresh" alone`);
   if (ownTools !== undefined && ownTools !== "refused") problems.push(`ownTools ${JSON.stringify(ownTools)} is not "refused"`);
+  const { holdStops } = recipe as { holdStops?: unknown };
+  if (holdStops !== undefined && typeof holdStops !== "boolean") problems.push(`holdStops ${JSON.stringify(holdStops)} is not true or false`);
+  if (holdStops === true && String(recipe.command).includes("=")) problems.push("a command with \"=\" in its path cannot have holdStops: env would read it as a variable");
   if (work !== undefined && work !== "fresh") problems.push(`work ${JSON.stringify(work)} is not "fresh"`);
   problems.push(...helperProblems((recipe as { helpers?: unknown }).helpers, ownTools));
   const reserved = Object.keys(recipe.env ?? {}).filter((name) => RESERVED_ENV.has(name));

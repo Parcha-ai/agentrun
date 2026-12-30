@@ -2,7 +2,7 @@
 // reading of a sleeping run and the engine all ask here.
 import { createHash } from "node:crypto";
 import { momentOverStore } from "./store-view.js";
-import { offReason, WAKE_RESTS, wakeOf, wakeTarget } from "./run-wakes.js";
+import { OFF_BY_PERSON, offReason, WAKE_RESTS, wakeOf, wakeTarget } from "./run-wakes.js";
 import { sleeps } from "./runner/wake-rows.js";
 import { isFinalRunState } from "./store/run-states.js";
 import type { RunRow, Store, TriggerRow } from "./store/index.js";
@@ -56,7 +56,7 @@ export async function standing(store: Workers, { row, run, incoming }: Worker, n
     // A name tried again: its last try's end is not this one's.
     if (row && yetToFire(row)) return { state: "starting", open: true };
     const [firing] = row ? await store.triggers.firings(row.id) : [];
-    if (!firing && row?.disabled) return { state: "ended: removed before it started", open: false };
+    if (!firing && row?.disabled) return { state: `ended: ${offReason(row.disabled) === OFF_BY_PERSON ? "a person turned it off" : "removed"} before it started`, open: false };
     if (firing && (firing.status === "failed" || firing.status === "skipped" || firing.status === "missed")) return { state: `ended: did not start: ${firing.error?.message ?? firing.reason ?? ""}`, open: false };
     // Its host took it and may no longer start it.
     if (firing?.state.kind === "awaiting_host_start" && firing.state.startBy < now) return { state: "ended: did not start: its host took it and started no run in time", open: false };
@@ -70,11 +70,27 @@ export async function standing(store: Workers, { row, run, incoming }: Worker, n
     }
     // A message on its way opens it again: it counts as open until it is there.
     if (await onItsWay(store, incoming ?? [], now)) return { state: "working", open: true };
+    // Its turn is over, and it waits for a sign-in or a key: only its person opens it.
+    if (run.state === "stopped" && (await waitsForPerson(store, run.id))) return { state: "waits", open: false };
     return { state: `ended: ${run.outcome ?? (run.state === "ended" ? "completed" : run.state)}`, open: false };
   }
   if (run.state === "queued") return { state: "working", open: true };
   if ((await momentOverStore(store as Store, run.id))?.awaitingAnswer) return { state: "asks", open: true };
   return { state: run.state === "running" && run.runner !== null ? "working" : "waits", open: true };
+}
+
+/** Whether run `id` waits for its person now: one its model login stopped, or whose key is spent, too, whose turn is over. One
+ *  that can't be read now is not said to. */
+async function waitsForPerson(store: Workers, id: string): Promise<boolean> {
+  const moment = await momentOverStore(store as Store, id).catch(() => undefined);
+  return !!(moment?.waitsOnPerson || moment?.loginStopped || moment?.keySpent);
+}
+
+/** The runs of lead `lead`'s workers that wait for their person now. */
+export async function waitingWorkers(store: Workers, lead: string): Promise<string[]> {
+  const runs = [...(await workersOf(store, lead)).values()].flatMap(({ run }) => (run && (!isFinalRunState(run.state) || run.state === "stopped") ? [run.id] : []));
+  const waits = await Promise.all(runs.map((id) => waitsForPerson(store, id)));
+  return runs.filter((_, n) => waits[n]);
 }
 
 /** Whether a worker of run `lead` is still open. `ended`: the run whose end is being told, which counts only for what is

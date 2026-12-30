@@ -45,7 +45,7 @@ test("Screen base eligibility by stored run state", { timeout: 25_000 }, async (
   for (const [name, patch, status, keep] of [
     ["completed", { state: "ended", outcome: "completed" }, "completed", false],
     ["failed", { state: "failed" }, "failed", false],
-    ["plain stopped", { state: "stopped", outcome: "stopped" }, "queued", true],
+    ["plain stopped", { state: "stopped", outcome: "stopped" }, "input_required", true],
     ["durable cancel", { state: "stopped", outcome: "cancelled" }, "cancelled", false],
     ["finishing-only cancel", undefined, "cancelled", false],
     ["parked", { state: "parked" }, "queued", true],

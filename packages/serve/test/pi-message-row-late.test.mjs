@@ -19,11 +19,14 @@ const { viewOverStore } = await import("../dist/store-view.js");
 const { runTimeline } = await import("../dist/store-reads/journal.js");
 const { journalRecords } = await import("../dist/runner/journal-reader.js");
 const { BACKGROUND_CONTEXT: ctx } = await import("@earendil-works/chord/context");
+const { ROOT_CONVERSATION_ID } = await import("@earendil-works/pi-durable");
 after(closeOpenSessions);
+
+const LEASE_MS = 10_000;
 
 /** A run whose first answer makes the calls of `round`, its write never ending on the first runner. The messages of `had`
  *  are sent while it runs, those of `later` once that runner is lost and the next one goes on: that one's first read of
- *  the run's rows is done only once the run's end is written, or once `sent` requests are. Request n + 2 gets `then[n]`.
+ *  the run's rows is done only once the run's end is written, or once `sent` requests are and the run has parked. Request n + 2 gets `then[n]`.
  *  `clients`: the run's session is one that clients attach to, none there now. `stopped`: the first runner's turn is stopped
  *  with the messages of `had` unread, so the first of them opens the next turn, which `then[0]` gives its call that never
  *  ends, and the others join that one. */
@@ -74,32 +77,42 @@ async function lateRow(t, { round, had = [], later = [], then = [], sent, client
         if (stopped && hung.length === 1) signal.addEventListener("abort", hung[0]);
       }) } : tool)) } };
     }) : undefined) });
-    runners.push(startRunner({ store, name: `runner-${n}`, leaseMs: 10_000, renewEveryMs: 1_000, stopMarginMs: 2_000, createLoop }));
+    runners.push(startRunner({ store, name: `runner-${n}`, leaseMs: LEASE_MS, renewEveryMs: 1_000, stopMarginMs: 2_000, createLoop }));
   };
   const send = async (messages) => {
-    for (const [id, text] of messages) await sendCommand(server, RUN, { kind: "steer", body: { text, message_id: id } });
+    const rows = [];
+    for (const [id, text] of messages) rows.push((await sendCommand(server, RUN, { kind: "steer", body: { text, message_id: id } })).id);
     await server.flush?.();
+    return rows;
+  };
+  // In pi's queue behind the call in flight, on the record: what its runner is lost with. `again`: a stop took the message
+  // back once, so pi has it under a new id.
+  const queued = async (rows, again = "") => {
+    const { epoch, state } = await server.runs.get(RUN);
+    const journal = server.journal({ runId: RUN, runner: "test-reader", epoch, until: 0, from: state });
+    for (const row of rows) await until(async () => (await journal.submissionByRequest(ROOT_CONVERSATION_ID, `agentrun:command:${row}${again}`, ctx))?.status === "queued", `command ${row}${again} queued in pi`);
   };
   startOne(0);
   await until(() => llm.seen.length >= 1, "the first request");
   llm.go();
   await until(async () => hung.length > 0 && (!round.includes("ask-1") || (await runTimeline(server, RUN, ctx)).some((one) => one.kind === "tool_result" && one.tool_name === "ask_person")), "the call running");
-  await send(had);
-  await new Promise((resolve) => setTimeout(resolve, 1_500));
+  const sentRows = await send(had);
+  await queued(sentRows);
   if (stopped) {
     await sendCommand(server, RUN, { kind: "stop" });
     await until(() => hung.length === 2, "the first message's own turn, its call running");
-    await new Promise((resolve) => setTimeout(resolve, 1_500));
+    await queued(sentRows.slice(1), ":again");
   }
   const count = async (kind) => (await recordOf()).filter((one) => one.kind === kind).length;
   const [resumed, ended] = [await count("agentrun.run_resumed"), await count("agentrun.end")];
   runners[0].kill();
+  // The lost claim runs out on the store's clock, as time would have it, with nothing written.
+  opened.clock.skewMs += LEASE_MS;
   const goesOn = () => until(async () => (await count("agentrun.run_resumed")) > resumed, "the next runner goes on");
   startOne(1, had.length > 0 && (async () => {
     await goesOn();
     await send(later);
-    await until(async () => (sent ? llm.seen.length === sent : (await count("agentrun.end")) > ended), "the turn over");
-    await new Promise((resolve) => setTimeout(resolve, 1_500));
+    await until(async () => (sent ? llm.seen.length === sent && (await server.runs.get(RUN)).state === "parked" : (await count("agentrun.end")) > ended), "the turn over");
   }));
   if (!had.length) {
     await goesOn();

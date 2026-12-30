@@ -91,6 +91,7 @@ export type Agent = {
           resets_at?: string;
         };
         by_team?: true;
+        broke_off?: true;
       } | {
         kind: "model_key_spent";
         said: string;
@@ -556,6 +557,9 @@ export type RunSummary = {
     kind: "sandbox" | "desktop" | "phone" | "browser" | "embedded";
     provider: string;
     state: "starting" | "ready" | "taken_over" | "released" | "ended" | "failed";
+    existing?: true;
+    in_use?: boolean;
+    answered_at?: string;
     image?: string | {
       from: string;
       build?: Array<string>;
@@ -778,6 +782,7 @@ export type RunSummary = {
       resets_at?: string;
     };
     by_team?: true;
+    broke_off?: true;
   } | {
     kind: "model_key_spent";
     said: string;
@@ -1115,6 +1120,7 @@ export type Run = {
   on_model_key_spent?: "wait";
   raises?: "never";
   idle_paused?: true;
+  takes_wakes?: true;
   wake?: {
     trigger_id: string;
     why: string;
@@ -1182,6 +1188,9 @@ export type Run = {
     kind: "sandbox" | "desktop" | "phone" | "browser" | "embedded";
     provider: string;
     state: "starting" | "ready" | "taken_over" | "released" | "ended" | "failed";
+    existing?: true;
+    in_use?: boolean;
+    answered_at?: string;
     image?: string | {
       from: string;
       build?: Array<string>;
@@ -1290,6 +1299,7 @@ export type Run = {
       resets_at?: string;
     };
     by_team?: true;
+    broke_off?: true;
   } | {
     kind: "model_key_spent";
     said: string;
@@ -1500,6 +1510,12 @@ export type RunCreateInline = {
   };
   github?: "operator";
   egress?: "open";
+  computer?: {
+    kind: "sandbox";
+    provider: "archil";
+    existing: string;
+    folder: string;
+  };
   model_access?: {
     kind: "host_login";
     provider: "claude" | "chatgpt" | "opencode";
@@ -1701,6 +1717,12 @@ export type RunCreate = {
   };
   github?: "operator";
   egress?: "open";
+  computer?: {
+    kind: "sandbox";
+    provider: "archil";
+    existing: string;
+    folder: string;
+  };
   model_access?: {
     kind: "host_login";
     provider: "claude" | "chatgpt" | "opencode";
@@ -2269,6 +2291,7 @@ export type Features = {
   model_login_store?: boolean;
   operator_system?: boolean;
   egress_open?: boolean;
+  existing_computer?: boolean;
   run_mcp_grants?: boolean;
   media_program?: boolean;
   inline_media_program?: boolean;
@@ -9177,6 +9200,15 @@ export type CreateTriggerResponse = {
     at: string;
     reason: "sign_in_refused";
     detail: string;
+  } | {
+    at: string;
+    reason: "team_stopped";
+    detail: string;
+    before?: {
+      at: string;
+      reason: string;
+      detail?: string;
+    };
   } | null;
   next_at: string | null;
   last_run_id: string | null;
@@ -9461,6 +9493,15 @@ export type GetTriggerResponse = {
     at: string;
     reason: "sign_in_refused";
     detail: string;
+  } | {
+    at: string;
+    reason: "team_stopped";
+    detail: string;
+    before?: {
+      at: string;
+      reason: string;
+      detail?: string;
+    };
   } | null;
   next_at: string | null;
   last_run_id: string | null;
@@ -9688,6 +9729,15 @@ export type ListTriggersResponse = {
       at: string;
       reason: "sign_in_refused";
       detail: string;
+    } | {
+      at: string;
+      reason: "team_stopped";
+      detail: string;
+      before?: {
+        at: string;
+        reason: string;
+        detail?: string;
+      };
     } | null;
     next_at: string | null;
     last_run_id: string | null;
@@ -10103,6 +10153,15 @@ export type UpdateTriggerResponse = {
     at: string;
     reason: "sign_in_refused";
     detail: string;
+  } | {
+    at: string;
+    reason: "team_stopped";
+    detail: string;
+    before?: {
+      at: string;
+      reason: string;
+      detail?: string;
+    };
   } | null;
   next_at: string | null;
   last_run_id: string | null;

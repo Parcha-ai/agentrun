@@ -284,13 +284,27 @@ export class Children<T> {
    */
   async goesOn(): Promise<boolean> {
     const until = Date.now() + WAKE_MS;
-    const owed = [...this.known.values()].filter(({ state, record }) => state === 'idle' && record.unread && !record.told && !this.unheard.includes(record.id) && !this.deps.store.notified(record.run));
+    const owed = this.owed();
     for (;;) {
-      if ([...this.known.values()].some((child) => child.state === 'running')) return true;
+      if (this.working) return true;
       if (owed.length === 0 || this.deps.ctx.signal.aborted || Date.now() >= until) return false;
       if (owed.some(({ record }) => this.deps.store.notified(record.run))) return true;
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
+  }
+
+  /** Whether `goesOn` may still answer true: known at once, where that waits for the CLI. */
+  get mayGoOn(): boolean {
+    return this.working || this.owed().length > 0;
+  }
+
+  private get working(): boolean {
+    return [...this.known.values()].some((child) => child.state === 'running');
+  }
+
+  /** The sub-agents that ended and whose answer the CLI has still to hand on. */
+  private owed(): Child<T>[] {
+    return [...this.known.values()].filter(({ state, record }) => state === 'idle' && record.unread && !record.told && !this.unheard.includes(record.id) && !this.deps.store.notified(record.run));
   }
 
   /** What the main conversation is told, in the harness's own words, of the sub-agents a restart cut and those whose answer

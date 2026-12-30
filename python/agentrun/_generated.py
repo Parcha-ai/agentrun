@@ -223,6 +223,8 @@ __all__ = [
     "CreateTriggerResponseDisabled5",
     "CreateTriggerResponseDisabled6",
     "CreateTriggerResponseDisabled7",
+    "CreateTriggerResponseDisabled8",
+    "CreateTriggerResponseDisabled8Before",
     "CreateTriggerResponseLastCheck",
     "CreateTriggerResponseLastFiring",
     "CreateTriggerResponseLastFiringError",
@@ -744,6 +746,8 @@ __all__ = [
     "GetTriggerResponseDisabled5",
     "GetTriggerResponseDisabled6",
     "GetTriggerResponseDisabled7",
+    "GetTriggerResponseDisabled8",
+    "GetTriggerResponseDisabled8Before",
     "GetTriggerResponseLastCheck",
     "GetTriggerResponseLastFiring",
     "GetTriggerResponseLastFiringError",
@@ -1105,6 +1109,8 @@ __all__ = [
     "ListTriggersResponseTriggersItemDisabled5",
     "ListTriggersResponseTriggersItemDisabled6",
     "ListTriggersResponseTriggersItemDisabled7",
+    "ListTriggersResponseTriggersItemDisabled8",
+    "ListTriggersResponseTriggersItemDisabled8Before",
     "ListTriggersResponseTriggersItemLastCheck",
     "ListTriggersResponseTriggersItemLastFiring",
     "ListTriggersResponseTriggersItemLastFiringError",
@@ -1346,10 +1352,12 @@ __all__ = [
     "RunComputerImage",
     "RunCreate",
     "RunCreateArchilDisk",
+    "RunCreateComputer",
     "RunCreateGoal",
     "RunCreateHostScope",
     "RunCreateInline",
     "RunCreateInlineArchilDisk",
+    "RunCreateInlineComputer",
     "RunCreateInlineGoal",
     "RunCreateInlineHostScope",
     "RunCreateInlineLimits",
@@ -1784,6 +1792,8 @@ __all__ = [
     "UpdateTriggerResponseDisabled5",
     "UpdateTriggerResponseDisabled6",
     "UpdateTriggerResponseDisabled7",
+    "UpdateTriggerResponseDisabled8",
+    "UpdateTriggerResponseDisabled8Before",
     "UpdateTriggerResponseLastCheck",
     "UpdateTriggerResponseLastFiring",
     "UpdateTriggerResponseLastFiringError",
@@ -2469,6 +2479,7 @@ class AgentRunsTopPending6(_AgentRunsTopPending6Required, total=False):
     message: str
     plan_limit: AgentRunsTopPending6PlanLimit
     by_team: Literal[True]
+    broke_off: Literal[True]
 
 
 class _AgentRunsTopPending6PlanLimitRequired(TypedDict):
@@ -3295,6 +3306,7 @@ class GetAgentResponseRunsTopPending6(_GetAgentResponseRunsTopPending6Required, 
     message: str
     plan_limit: GetAgentResponseRunsTopPending6PlanLimit
     by_team: Literal[True]
+    broke_off: Literal[True]
 
 
 class _GetAgentResponseRunsTopPending6PlanLimitRequired(TypedDict):
@@ -4505,6 +4517,9 @@ class _RunSummaryComputerRequired(TypedDict):
 
 
 class RunSummaryComputer(_RunSummaryComputerRequired, total=False):
+    existing: Literal[True]
+    in_use: bool
+    answered_at: str
     image: str | RunSummaryComputerImage
     gpu: RunSummaryComputerGpu
     cpus: float
@@ -4850,6 +4865,7 @@ class RunSummaryPending6(_RunSummaryPending6Required, total=False):
     message: str
     plan_limit: RunSummaryPending6PlanLimit
     by_team: Literal[True]
+    broke_off: Literal[True]
 
 
 class _RunSummaryPending6PlanLimitRequired(TypedDict):
@@ -8408,6 +8424,7 @@ class Run(_RunRequired, total=False):
     on_model_key_spent: Literal["wait"]
     raises: Literal["never"]
     idle_paused: Literal[True]
+    takes_wakes: Literal[True]
     wake: RunWake
     goes_on: Literal[True]
     wake_missed: RunWakeMissed
@@ -8750,6 +8767,9 @@ class _RunComputerRequired(TypedDict):
 
 
 class RunComputer(_RunComputerRequired, total=False):
+    existing: Literal[True]
+    in_use: bool
+    answered_at: str
     image: str | RunComputerImage
     gpu: RunComputerGpu
     cpus: float
@@ -8909,6 +8929,7 @@ class RunPending6(_RunPending6Required, total=False):
     message: str
     plan_limit: RunPending6PlanLimit
     by_team: Literal[True]
+    broke_off: Literal[True]
 
 
 class _RunPending6PlanLimitRequired(TypedDict):
@@ -10884,6 +10905,7 @@ class RunCreateInline(_RunCreateInlineRequired, total=False):
     subagents: RunCreateInlineSubagents
     github: Literal["operator"]
     egress: Literal["open"]
+    computer: RunCreateInlineComputer
     model_access: RunCreateInlineModelAccess
     goal: RunCreateInlineGoal
     cap_pricing: Literal["expected"]
@@ -10947,6 +10969,13 @@ class RunCreateInlineSubagents(TypedDict, total=False):
     enabled: bool
     max_depth: int
     max_threads: int
+
+
+class RunCreateInlineComputer(TypedDict):
+    kind: Literal["sandbox"]
+    provider: Literal["archil"]
+    existing: str
+    folder: str
 
 
 class RunCreateInlineModelAccess(TypedDict):
@@ -11691,6 +11720,7 @@ class RunCreate(_RunCreateRequired, total=False):
     subagents: RunCreateSubagents
     github: Literal["operator"]
     egress: Literal["open"]
+    computer: RunCreateComputer
     model_access: RunCreateModelAccess
     goal: RunCreateGoal
     cap_pricing: Literal["expected"]
@@ -11749,6 +11779,13 @@ class RunCreateSubagents(TypedDict, total=False):
     enabled: bool
     max_depth: int
     max_threads: int
+
+
+class RunCreateComputer(TypedDict):
+    kind: Literal["sandbox"]
+    provider: Literal["archil"]
+    existing: str
+    folder: str
 
 
 class RunCreateModelAccess(TypedDict):
@@ -12551,6 +12588,7 @@ class Features(_FeaturesRequired, total=False):
     model_login_store: bool
     operator_system: bool
     egress_open: bool
+    existing_computer: bool
     run_mcp_grants: bool
     media_program: bool
     inline_media_program: bool
@@ -14574,7 +14612,7 @@ class _CreateTriggerResponseRequired(TypedDict):
     catchup_window_s: int
     max_active_runs: int | None
     failures_in_a_row: int
-    disabled: CreateTriggerResponseDisabled1 | CreateTriggerResponseDisabled2 | CreateTriggerResponseDisabled3 | CreateTriggerResponseDisabled4 | CreateTriggerResponseDisabled5 | CreateTriggerResponseDisabled6 | CreateTriggerResponseDisabled7 | None
+    disabled: CreateTriggerResponseDisabled1 | CreateTriggerResponseDisabled2 | CreateTriggerResponseDisabled3 | CreateTriggerResponseDisabled4 | CreateTriggerResponseDisabled5 | CreateTriggerResponseDisabled6 | CreateTriggerResponseDisabled7 | CreateTriggerResponseDisabled8 | None
     next_at: str | None
     last_run_id: str | None
     created_at: str
@@ -14897,6 +14935,25 @@ class CreateTriggerResponseDisabled7(TypedDict):
     detail: str
 
 
+class _CreateTriggerResponseDisabled8Required(TypedDict):
+    at: str
+    reason: Literal["team_stopped"]
+    detail: str
+
+
+class CreateTriggerResponseDisabled8(_CreateTriggerResponseDisabled8Required, total=False):
+    before: CreateTriggerResponseDisabled8Before
+
+
+class _CreateTriggerResponseDisabled8BeforeRequired(TypedDict):
+    at: str
+    reason: str
+
+
+class CreateTriggerResponseDisabled8Before(_CreateTriggerResponseDisabled8BeforeRequired, total=False):
+    detail: str
+
+
 class _CreateTriggerResponseLastFiringRequired(TypedDict):
     key: str
     by: Literal["schedule", "email", "feed", "manual", "webhook", "github", "composio", "device", "connection", "run"]
@@ -15001,7 +15058,7 @@ class _GetTriggerResponseRequired(TypedDict):
     catchup_window_s: int
     max_active_runs: int | None
     failures_in_a_row: int
-    disabled: GetTriggerResponseDisabled1 | GetTriggerResponseDisabled2 | GetTriggerResponseDisabled3 | GetTriggerResponseDisabled4 | GetTriggerResponseDisabled5 | GetTriggerResponseDisabled6 | GetTriggerResponseDisabled7 | None
+    disabled: GetTriggerResponseDisabled1 | GetTriggerResponseDisabled2 | GetTriggerResponseDisabled3 | GetTriggerResponseDisabled4 | GetTriggerResponseDisabled5 | GetTriggerResponseDisabled6 | GetTriggerResponseDisabled7 | GetTriggerResponseDisabled8 | None
     next_at: str | None
     last_run_id: str | None
     created_at: str
@@ -15322,6 +15379,25 @@ class GetTriggerResponseDisabled7(TypedDict):
     detail: str
 
 
+class _GetTriggerResponseDisabled8Required(TypedDict):
+    at: str
+    reason: Literal["team_stopped"]
+    detail: str
+
+
+class GetTriggerResponseDisabled8(_GetTriggerResponseDisabled8Required, total=False):
+    before: GetTriggerResponseDisabled8Before
+
+
+class _GetTriggerResponseDisabled8BeforeRequired(TypedDict):
+    at: str
+    reason: str
+
+
+class GetTriggerResponseDisabled8Before(_GetTriggerResponseDisabled8BeforeRequired, total=False):
+    detail: str
+
+
 class _GetTriggerResponseLastFiringRequired(TypedDict):
     key: str
     by: Literal["schedule", "email", "feed", "manual", "webhook", "github", "composio", "device", "connection", "run"]
@@ -15366,7 +15442,7 @@ class _ListTriggersResponseTriggersItemRequired(TypedDict):
     catchup_window_s: int
     max_active_runs: int | None
     failures_in_a_row: int
-    disabled: ListTriggersResponseTriggersItemDisabled1 | ListTriggersResponseTriggersItemDisabled2 | ListTriggersResponseTriggersItemDisabled3 | ListTriggersResponseTriggersItemDisabled4 | ListTriggersResponseTriggersItemDisabled5 | ListTriggersResponseTriggersItemDisabled6 | ListTriggersResponseTriggersItemDisabled7 | None
+    disabled: ListTriggersResponseTriggersItemDisabled1 | ListTriggersResponseTriggersItemDisabled2 | ListTriggersResponseTriggersItemDisabled3 | ListTriggersResponseTriggersItemDisabled4 | ListTriggersResponseTriggersItemDisabled5 | ListTriggersResponseTriggersItemDisabled6 | ListTriggersResponseTriggersItemDisabled7 | ListTriggersResponseTriggersItemDisabled8 | None
     next_at: str | None
     last_run_id: str | None
     created_at: str
@@ -15684,6 +15760,25 @@ class ListTriggersResponseTriggersItemDisabled6(TypedDict):
 class ListTriggersResponseTriggersItemDisabled7(TypedDict):
     at: str
     reason: Literal["sign_in_refused"]
+    detail: str
+
+
+class _ListTriggersResponseTriggersItemDisabled8Required(TypedDict):
+    at: str
+    reason: Literal["team_stopped"]
+    detail: str
+
+
+class ListTriggersResponseTriggersItemDisabled8(_ListTriggersResponseTriggersItemDisabled8Required, total=False):
+    before: ListTriggersResponseTriggersItemDisabled8Before
+
+
+class _ListTriggersResponseTriggersItemDisabled8BeforeRequired(TypedDict):
+    at: str
+    reason: str
+
+
+class ListTriggersResponseTriggersItemDisabled8Before(_ListTriggersResponseTriggersItemDisabled8BeforeRequired, total=False):
     detail: str
 
 
@@ -16025,7 +16120,7 @@ class _UpdateTriggerResponseRequired(TypedDict):
     catchup_window_s: int
     max_active_runs: int | None
     failures_in_a_row: int
-    disabled: UpdateTriggerResponseDisabled1 | UpdateTriggerResponseDisabled2 | UpdateTriggerResponseDisabled3 | UpdateTriggerResponseDisabled4 | UpdateTriggerResponseDisabled5 | UpdateTriggerResponseDisabled6 | UpdateTriggerResponseDisabled7 | None
+    disabled: UpdateTriggerResponseDisabled1 | UpdateTriggerResponseDisabled2 | UpdateTriggerResponseDisabled3 | UpdateTriggerResponseDisabled4 | UpdateTriggerResponseDisabled5 | UpdateTriggerResponseDisabled6 | UpdateTriggerResponseDisabled7 | UpdateTriggerResponseDisabled8 | None
     next_at: str | None
     last_run_id: str | None
     created_at: str
@@ -16344,6 +16439,25 @@ class UpdateTriggerResponseDisabled6(TypedDict):
 class UpdateTriggerResponseDisabled7(TypedDict):
     at: str
     reason: Literal["sign_in_refused"]
+    detail: str
+
+
+class _UpdateTriggerResponseDisabled8Required(TypedDict):
+    at: str
+    reason: Literal["team_stopped"]
+    detail: str
+
+
+class UpdateTriggerResponseDisabled8(_UpdateTriggerResponseDisabled8Required, total=False):
+    before: UpdateTriggerResponseDisabled8Before
+
+
+class _UpdateTriggerResponseDisabled8BeforeRequired(TypedDict):
+    at: str
+    reason: str
+
+
+class UpdateTriggerResponseDisabled8Before(_UpdateTriggerResponseDisabled8BeforeRequired, total=False):
     detail: str
 
 

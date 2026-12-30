@@ -2144,7 +2144,8 @@ dedicated project where applicable, and its templates and snapshots must match t
 
 For a region-specific account without disk mode, set `AGENTRUN_COMPUTER_ARCHIL_REGION` on the server and runner to
 the account key's region, for example `aws-us-east-1`. A configured disk region takes precedence. A region without
-serverless exec offers no sandbox.
+serverless exec offers no sandbox. For [a sandbox you made](#a-run-on-a-computer-that-exists-already) the setting counts
+in disk mode too, and before the disk region.
 
 The stored run owns the computer. Each workspace's requests see only its own holds, calls, port opens and named
 volumes. The runner attaches the workspace's opaque tag as `agentrun.workspace` alongside the run, server, start
@@ -2776,8 +2777,10 @@ Custody, as for a per_run MCP server's `mcp_auth`:
 **Waiting on a spent key.** A run started with `on_model_key_spent: "wait"` does not fail when the model gateway
 refuses its own key because the budget is spent, or the key or its team is blocked, before any provider was called. Its
 turn ends and it reads `input_required`, `idle`, with `pending.kind` `model_key_spent` (`said`, the gateway's words,
-and `at`). The refused request costs nothing and is not asked again, but for one case: refused as spent while other model
-requests of the run are open, it waits for them to end and is asked once more, and that answer stands. A message with a new `model_key` starts the next
+and `at`). The refused request costs nothing and is not asked again, but for two cases. Refused as spent while other model
+requests of the run are open, it waits for them to end and is asked once more. Refused at a cost equal to the key's
+budget while the run itself has spent less than that budget, it is asked again after growing gaps, for about 65 seconds.
+The last answer stands. A message with a new `model_key` starts the next
 turn of the same run, its conversation, the run folder's files and finished steps kept; a tool call or sub-agent still
 in flight is cut as a stop cuts it. The run's computer is let go while it waits, once the run folder is saved: anything
 on it outside the run folder (installed packages, other files, running processes) is lost, and so are the latest writes
@@ -3708,8 +3711,9 @@ over the definition, and the definition over the server's default, whose `enable
 `AGENTRUN_SUBAGENTS_DEFAULT=off`. How deep Codex's sub-agents nest in a headless run is Codex's to say.
 
 A headless run also needs its harness named in the server's `AGENTRUN_SUBAGENTS_HARNESSES` (such as
-`codex,claude-agent`). Left out, no headless run has sub-agents, whatever `subagents` says. The Codex and Claude Code
-terminals follow `subagents` without it. A run on its host's model login has none.
+`codex,claude-agent`). Left out, no headless run has sub-agents, whatever `subagents` says. A run keeps what
+the server said when it started: one started before its harness was named has none. The Codex and Claude Code terminals
+follow `subagents` without it. A run on its host's model login has none.
 
 In a headless run with them on:
 
@@ -5901,6 +5905,10 @@ saved and any account saved before kept as it was. `DELETE` forgets the account.
 
 **The trigger.** `{kind: "email", mailbox?: "INBOX", every_s?: 60, accept?}` reads the mailbox every `every_s` seconds
 and starts a run for each new message its `accept` takes (a rule's `where` reads `/from`, `/to`, `/subject`, `/text`).
+An email's sender counts only where its From line names exactly one plain address: the address alone, or a display name
+and the address in angle brackets. For any other From (none, several, a group, a comment, a quoted local part) `from` is
+empty, `from_uncertain` holds what it said, as text, and no condition on `/from` or `/from_name` holds, `exists: false`
+included. A trigger that asks nothing of the sender takes such a message.
 It watches from when it is made or turned on: the messages already there, and any that came while it was off, start no
 runs, and its note says so ("Watching INBOX from now: the 3 messages already there won't start runs."). A create or a
 turn-on waits for its first check (10 seconds at most), so the answer carries `last_check`. When the first checks fail, the first that signs in says
@@ -5937,11 +5945,11 @@ can't file its own evidence there. Once it has made a folder, `email_file` files
 by exactly the name given, so a name the server takes as another's (`Sent/` read as Sent) files nothing. Mail sent from a "send as" alias is filed from that alias, so a send to its
 recipients asks. The new-address check never asks about the account's own address or an address the run already sent
 to (unasked or approved). On a thread-scoped email run it doesn't ask about the thread's starter (the From of the
-message that started the run) either, but only when the receiving mail server vouched for that From: the message's
+message that started the run, where it names exactly one plain address) either, but only when the receiving mail server vouched for that From: the message's
 topmost Authentication-Results header carries the account provider's authserv-id and says `dmarc=pass` with a
 `header.from` equal to the From's domain (case-blind, ASCII letters only). A header lower down may be the sender's own
 and is never read; `dkim=pass` or `spf=pass` alone doesn't count. The provider's authserv-id is known for Gmail
-(`mx.google.com`, by the Gmail preset or an IMAP host under gmail.com) and for no other provider yet, so there the
+(`mx.google.com`, where the account's IMAP server is imap.gmail.com) and for no other provider yet, so there the
 starter asks like any new address. A starter with no DMARC pass asks too, since their From may be forged. Anyone else
 that message names, such as a stranger it Cc'd, asks on a reply-all. The 5-send cap still counts
 every send. A Sent folder that can't be read (or none, or no account saved when the send is checked) asks, saying so.
@@ -6092,7 +6100,7 @@ failed, 2 when nothing ran. The runner, the graders and the report are in
 | `GET /runs` | Every agent's runs, newest first, a page of at most 100; `agent`, `revision` and `status` narrow it, `label=<key>:<value>` (`runlabels/1`, split at the first `:`, once per request) keeps the runs holding that label, `source=<name>` (`runsource/1`, once per request) keeps the runs imported from that source (its name as `imported_from.source` holds it: `claude-code`, `codex`, ...) and `source=live` the runs made here, not imported, `from` and `to` (`runwindow/1`, RFC 3339 date-times with their zone, each once) keep the runs started in [from, to), `model=<provider/model>` (`runmodel/1`, once) the runs that sent at least one request to that model (its exact name as their metrics hold it; a run counts from its first finished turn, as its metrics are written each time a turn ends), and `archived=true` lists only archived ones. `view=light` (`runslight/1`) with `status=working`, and no other filter but `limit` and `cursor`, is for a host that polls which runs still work: `working` holds each run last listed working (`run_id`, `agent_id`, `status`, `state`, `cost.usd`, `cost.cap_usd`, `behind`, and `held` while a runner holds it) and `runs` is empty. It reads the runs' rows and builds no run's view. A run that ended is never in it; one a runner holds may read as it was last listed (`behind: true`), so read the run itself before acting on it, and read a run it leaves out. A failed run's summary carries its `error`, and a waiting run's its `pending`. Without `scope`, here and on an agent's runs, `cursor` and `next_cursor` are the base64url, unpadded, of a decimal offset into the newest-first list (`MjA` reads from row 20); a host that merges this list with runs of its own may compute one from its offset. A page can hold fewer runs than `limit`, or none, while more follow: after a server secret changed, each run's listing is built again (by the server in the background, newest first, or by the first list that meets it), and a page stops starting builds after 5 seconds. So read on from `next_cursor`, never from `limit`, until it is null. |
 | `GET /runs/{id}` | The run: its revision, kind, status, state, result, error, `pending` (this server's own, `pending/1`: what a waiting run waits on, by `kind`: `{kind: "question", question, asked_at}` for a question it asked a person (a backend that sets the question a deadline adds `expires_at`; this server sets none); `approval` for a tool call held for a person's approval, with the tool, its arguments and its price; `budget` for a run paused at its cap ([a run paused at its cap](#a-run-paused-at-its-cap)); `{kind: "browser", instruction, completion_condition, asked_at, expires_at}` for its agent's ask for the owner in its browser; or `{kind: "computer", computer: "desktop" \| "phone", instruction, completion_condition, asked_at, expires_at}` for its agent's ask for the owner on its desktop or phone; else null, a stopped turn's included) and cost (`basis` `reported`, `estimate` or `unpriced`, with its model requests' `tokens`: [A run's cost](#a-runs-cost-its-tokens-and-its-basis); $0 before its first model request, a cancelled run's included). |
 | `GET /runs/{id}/timeline` | JSON pages with the change-number cursor (`after`, `next_after`, `reset`, `drop`, `has_more`, `final`, `wait_ms` long poll, and this server's own `limit`, 1 to 500 rows a page, default 500), or server-sent events with `Accept: text/event-stream` (`id` is the cursor, `Last-Event-ID` resumes). Rows sort by `seq`; the usage row (`Cost so far`), the run's running total, is always the last row, and moves to the end when a row comes after it. Beside the rows, `in_flight`: what a live run waits on now, each model request sent and not answered (from its booking's `runner.request`, stamped `at` when it left) and each tool call not returned, from when it was sent; empty once the run is final. A request sent or answered is a change of the page, as a row is. |
-| `POST /runs/{id}/messages` | To an agentic run: `steer` while the agent works, `answer` when it asked the person, `follow_up` after a stop or after it completed: a completed run opens again, the same run on its own session and store, takes a place under `--max-runs` (it waits for one when none is free), and completes again. A failed or cancelled run, an archived run and a run of an archived agent are `409 not_continuable` (a run of an agent [being deleted](#deleting-an-agent-another-system-owns), `409 agent_not_runnable`); a workflow run takes none (`501`). The model gets `content`; a host that wraps the person's words in its own text (an earlier report, turn instructions) sends their words alone as `said` (`messagesaid/1`), which the run's [learning](#learning) keeps in place of `content` (at most 4,000 characters, not empty after trimming, else `422 input_invalid` at `said`; `features.messages.said` says a server takes it: true only while every live runner runs a release of 0.1.0-beta.64 or later or a canary of the server's own build, or while none is there, since the runner that ends the run reads it and an earlier one keeps the whole `content`; while such a runner is there, a message with `said` is `503 unavailable`, retryable, nothing written: send it again once every runner has rolled). A host that cannot send `said` (the person's words past 4,000 characters, or not told apart from its own) sends `learn: false` (`messagelearn/1`) instead: the model still gets `content`, and the run's learning keeps nothing of the message, no correction line and no trace; `learn: false` with `said` is `422 input_invalid` `not_allowed` at `learn`; while a runner that does not know `learn` is there (a deploy that rolls the server before its runners: any runner but a release of 0.1.0-beta.70 or later or a canary of the server's own build; a server built from main between releases refuses it until 0.1.0-beta.70), `learn: false` is `503 unavailable`, retryable, nothing written, as that runner would keep the message's content: send it again once every runner has rolled; `features.messages.learn` says a server takes it, by the same rule: false while such a runner is there. A client that answers one question (a form it showed for it) sends that question's `pending.asked_at` as `question_asked_at` (`messagequestion/1`): the message is then that answer or nothing, `412 precondition_failed` with `details.reason` `question_not_pending` once the run waits on another question or none (answered meanwhile, here or in the console), never a steer or a follow-up; it is checked in the message's write turn, so two answers to one question sent to this server at once write one. |
+| `POST /runs/{id}/messages` | To an agentic run: `steer` while the agent works, `answer` when it asked the person, `follow_up` after a stop or after it completed: a completed run opens again, the same run on its own session and store, takes a place under `--max-runs` (it waits for one when none is free), and completes again. A failed or cancelled run (but one that failed because it could not have [the computer its start named](#a-run-on-a-computer-that-exists-already)), an archived run and a run of an archived agent are `409 not_continuable` (a run of an agent [being deleted](#deleting-an-agent-another-system-owns), `409 agent_not_runnable`); a workflow run takes none (`501`). The model gets `content`; a host that wraps the person's words in its own text (an earlier report, turn instructions) sends their words alone as `said` (`messagesaid/1`), which the run's [learning](#learning) keeps in place of `content` (at most 4,000 characters, not empty after trimming, else `422 input_invalid` at `said`; `features.messages.said` says a server takes it: true only while every live runner runs a release of 0.1.0-beta.64 or later or a canary of the server's own build, or while none is there, since the runner that ends the run reads it and an earlier one keeps the whole `content`; while such a runner is there, a message with `said` is `503 unavailable`, retryable, nothing written: send it again once every runner has rolled). A host that cannot send `said` (the person's words past 4,000 characters, or not told apart from its own) sends `learn: false` (`messagelearn/1`) instead: the model still gets `content`, and the run's learning keeps nothing of the message, no correction line and no trace; `learn: false` with `said` is `422 input_invalid` `not_allowed` at `learn`; while a runner that does not know `learn` is there (a deploy that rolls the server before its runners: any runner but a release of 0.1.0-beta.70 or later or a canary of the server's own build; a server built from main between releases refuses it until 0.1.0-beta.70), `learn: false` is `503 unavailable`, retryable, nothing written, as that runner would keep the message's content: send it again once every runner has rolled; `features.messages.learn` says a server takes it, by the same rule: false while such a runner is there. A client that answers one question (a form it showed for it) sends that question's `pending.asked_at` as `question_asked_at` (`messagequestion/1`): the message is then that answer or nothing, `412 precondition_failed` with `details.reason` `question_not_pending` once the run waits on another question or none (answered meanwhile, here or in the console), never a steer or a follow-up; it is checked in the message's write turn, so two answers to one question sent to this server at once write one. |
 | `POST /runs/{id}/stop`, `POST /runs/{id}/cancel` | Stop ends an agentic run's turn and leaves the run `input_required` and idle. Cancel ends a run `cancelled` once its process has exited. |
 | `POST /runs/{id}/archive`, `POST /runs/{id}/unarchive` | [Archiving](#archiving) one run. Answers the run, with `archived_at`. |
 | `GET /runs/{id}/files`, `GET /runs/{id}/files/{path}` | The files under the run's `work/`, raw, one byte range at a time on asking (`Range`, `206`); and its screen recordings under `recordings/` ([A video of each run](#computers)). |
@@ -6791,6 +6799,46 @@ Known limits:
   (they choose a run's model differently from what this server admits): drain and stop them before this build's server
   starts, then start this build's runners. One still running stops at its next lease renewal, naming the floor.
 
+#### A person's own computers
+
+`AGENTRUN_OWNED_COMPUTERS=1` lets a backend that serves many people pair a computer that belongs to one of them in one
+workspace. It is off by default. Turn it on only once every server and runner of the store runs a version that has it,
+and set it on each of them. Only a token listed in `AGENTRUN_WORKSPACE_TOKENS` may ask, with `AgentRun-Workspace` and
+`AgentRun-Caller: user:<name>`; both name the owner. A caller of any other form is no person here, and gets `403`.
+
+1. The backend calls `POST /v2/owned-computers/pairings` with `{"account":"ada@example.com","place":"Team One"}`, what the
+   person and the workspace are called at the computer (1 to 128 characters each, on one line). It answers with a code,
+   good once, for ten minutes. A person has one code at a time in a workspace.
+2. The computer sends the code to `POST /v2/owned-computers/pairings/owner`, which answers `account`, `place` and `owner`
+   (a mark of the two names) and leaves the code good. The driver shows the account and the place, and asks its person.
+3. After their yes it calls `POST /v2/owned-computers/pair` with `code`, `name`, `hello` and that `owner`, and gets its
+   `computer` id and `token`. It dials the attach address with the token as any paired computer does.
+
+The code is the credential of steps 2 and 3. Without a live one both answer the `401` of any request that is not signed in,
+the same with the switch on or off: for a wrong, used or expired code, and after ten tries in a minute from one address.
+
+`GET` and `DELETE /v2/owned-computers/{id}` read and remove one of the person's computers. `GET /v2/owned-computers` lists
+them, 16 at most, and `DELETE /v2/owned-computers` removes them all with any unused code: call it when the person leaves
+the workspace or their account ends. A removal ends the token for good and closes the live connection, on every server and
+runner of the store. Another person, or the same person in another workspace, gets the answer for an unknown id.
+
+A run has the computer only when it, its agent and the computer are in one workspace, and the computer's owner started it.
+This is read again at every claim. A trigger, a key, another run or a request that names nobody has no such computer, and
+no trigger messages a run on one, a wake the run set for itself included. Such a run stays on the version of its agent it
+started on.
+
+Only the owner, in the computer's workspace, sends such a run on: a message or an answer, a raise of its cap, a resume, a
+grade with words, and an attached terminal. Anyone else is refused with `403`, also after the computer is removed. A
+backend that sends a message, a raise or a resume on as itself, with no `AgentRun-Caller`, names the owner whose it is in
+`AgentRun-Owner: user:<name>`. The server compares that name with the computer's owner and uses it for nothing else: it
+makes nobody the caller, and nothing keeps it. Send it only after the backend has checked who asked. On any other route,
+beside `AgentRun-Caller`, or from any other token, the request is refused with `400`. A call
+to the computer, a take-over, a hand-back and a viewer link are refused to everybody: those routes take no request in a
+workspace, so none of them names the owner, who has the computer at hand. Whoever may stop, cancel,
+pause or delete the run still can, and may release its computer. **What the run shows is not held to the owner:** its
+page, its files and its answers are read by whoever the backend lets reach the run, so a backend keeps such an agent and
+its runs the owner's alone.
+
 ### Share host
 
 `agentrun-serve --share-host` (or `AGENTRUN_SHARE_HOST=1`) is the server behind a public share link such as
@@ -7258,6 +7306,155 @@ once read; a background process's log) is not cut, and holds a token that stops 
 - With default grants, a Codex pane's command that names a 1Password key `GH_TOKEN` with `agentrun-secret` gets
   the operator's token in that variable instead, as a pi or Claude Code pane's does.
 
+#### A run on a computer that exists already
+
+A run can work on a sandbox that you made, in place of one this server makes. You keep the sandbox and pay for it, and
+you alone start, pause and delete it. The agent works on the sandbox's own disk, in a folder you name. This server never
+starts, wakes, pauses or deletes it.
+
+Today that is an [Archil](#computers) sandbox, in the account this server has a key for.
+
+**Turn it on.** Set both of these where the server starts:
+
+1. A launch hook: `AGENTRUN_LAUNCH_HOOK_URL` and `AGENTRUN_LAUNCH_HOOK_SECRET`. Its host is asked for a sandbox that
+   does not run.
+2. `AGENTRUN_EXISTING_COMPUTER_TOKENS`: the ids of the server tokens (the ids in `AGENTRUN_TOKENS`) that may name a
+   sandbox, separated by commas. Unset or empty, none may. This server opens the sandbox with its own key at the
+   provider, so list only a token whose holder may work on every sandbox of that account. The server does not start on an
+   id that no token has.
+
+**Say which region the sandboxes are in.** A server opens the sandboxes of one Archil region:
+
+| The runs' folders | Region | Account key |
+|---|---|---|
+| On this server's own disk | `AGENTRUN_COMPUTER_ARCHIL_REGION` | `ARCHIL_API_KEY` |
+| On Archil disks | `AGENTRUN_COMPUTER_ARCHIL_REGION` if it is set, else the region of the server's disks (`AGENTRUN_ARCHIL_REGION`) | `ARCHIL_API_KEY` if that is the region of the server's disks, else `ARCHIL_API_KEY_<REGION>`, for example `ARCHIL_API_KEY_AWS_US_EAST_1` |
+
+- Set the region and the key on the server and on every runner.
+- It need not be the region of the run's own folder.
+- A run keeps the region its start found. A change of the setting counts for the runs started after it.
+- The server does not start on a region that Archil does not have, or one with no sandboxes.
+
+`GET /v2/capabilities` then answers `features.existing_computer: true`. It also needs every runner on a release that knows
+the field. While a setting or a key is missing it answers `false`, a start is refused, and the server's log names what is
+missing (`event=existing_computer_unopened`).
+
+**Prepare the sandbox.** A run is refused one that is not ready for it, in words that say what to change:
+
+- Its outbound network rule is "deny everything".
+- The folder is there, and the user the agent's commands run as (2510) may write in it.
+- It has no name or labels of this server's own making.
+
+[A sandbox somebody else made](../computer/README.md#a-sandbox-somebody-else-made) has each check in full.
+
+**Start the run** with a token you listed:
+
+```json
+POST /v2/agents/builder/runs
+{ "input": { "content": "Fix the failing test." },
+  "computer": { "kind": "sandbox", "provider": "archil", "existing": "<the sandbox's id>", "folder": "/work/repo" },
+  "labels": { "job": "job_123" } }
+```
+
+| Answer | When |
+|---|---|
+| 403 `forbidden`, `details.reason` `listed_token_only` | The credential is not a server token you listed. |
+| 409 `agent_not_runnable`, on `computer` | This server can't open such a sandbox now. Its log says what is missing. |
+| 422 `input_invalid` | This server has no launch hook, or the run asks for something it can't have there. `error.fields` names each. |
+| 503 `unavailable` | A runner of an earlier release is still up. Nothing was written: send it again. |
+
+The start does not open the sandbox. The run's first turn does.
+
+**The agent.** It runs on the `pi` harness, and has a sandbox for its own `computer`, or none. That sandbox is not
+started. These it can't have, and a start says so:
+
+- The tools `browser`, `web_save`, `pdf_pages`, `fal`, `calendar_events`, `team`, `wake`, `learned_workflow` and those
+  that begin with `email_`. One that the server gives every agent, such as `browser`, is left out instead, and the run's
+  record says why. `codemode` and `grep` are not offered: the agent searches in its shell.
+- `repo`, `github`, `egress`, `hold`, `pane`, `media_program`, and a 1Password token of its own.
+- [Learning](#learning). Such a run neither reads what its agent learned nor adds to it.
+
+`web_search`, `web_fetch` and MCP tools run on this server, not in the sandbox, so its closed network does not hold them.
+To keep them out of one run, deny each at its start:
+`"tool_settings": {"web_search": {"permission": "deny"}, "web_fetch": {"permission": "deny"}}`.
+
+**Where things are on the sandbox.**
+
+| Folder | What is in it |
+|---|---|
+| The one you named | The agent's work. Its shell starts there. This server puts nothing of its own in it. |
+| `/tmp/agentrun-<run id>` | The run's own files: `inputs/`, `outputs/`, its skills, its commands' logs and `TMPDIR`. |
+
+- After each turn, what is in `outputs/` is copied into the run's files, the smallest first: at most 200 files, 64 MB each
+  and 256 MB for the whole run, in 45 seconds. `folder_sync_failed` on the run names what was left out, and why. The end
+  of the turn waits for this copy. The runner's log has a line for each: `step=computer.copy_out`, with `ms`, `files`,
+  `bytes` and `left`, the number of files left out.
+- The run's own folder stays on the sandbox when the run ends. Delete it when you no longer need it.
+- Commands get `PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`, a UTF-8 locale and none of this
+  server's variables.
+
+**When the sandbox does not run.** At the start of a turn, and whenever the connection breaks, the server reads the
+sandbox's state first. If it does not run, the server POSTs to the launch hook, signed as every hook ask is
+(`user-agent: agentrun-serve-computer-needed/1`), and waits at most 10 s:
+
+```json
+{ "kind": "computer_needed", "event_id": "2d0f6c1e-...", "agent_id": "builder", "run_id": "run_...",
+  "labels": { "job": "job_123" }, "provider": "archil", "computer_id": "<the sandbox's id>", "state": "paused" }
+```
+
+`state` is `paused`, `stopped`, `starting`, `failed` or `gone`. Nothing else is in the body: no prompt, no tool answer, no key.
+
+| Your answer | What the run does |
+|---|---|
+| `200 {"verdict": "ready"}` | Reads the state again and opens the sandbox. |
+| `200 {"verdict": "waiting"}`, any other answer, or none | Asks again 15 s later. |
+| `200 {"verdict": "gone"}` | Fails. |
+| `422 {"code": "unknown_kind"}` | Fails: this host takes no such request. |
+
+It asks for 10 minutes. A run that did not get its sandbox by then fails with `computer_unavailable`, in words that name
+the state. Cancel the run to stop the wait at once.
+
+**When you may pause it.** The sandbox is the run's until the run ends, but the run works on it only while a turn goes on.
+When a turn ends, or the run waits for a person, the runner closes its connection and sends nothing more. The next turn
+opens the sandbox again, and asks you for it if you paused it. Do not pause it during a turn.
+
+1. **Hear that a turn is over.** Set the [webhook](#webhooks). `run.ended` says that the run ended, and
+   `run.needs_input` that it waits for a person. No webhook says that a turn began.
+2. **Read the run before you pause.** `GET /v2/runs/{id}` says it in `status` and in `computer`:
+
+   | The read | What to do |
+   |---|---|
+   | `status` is `queued`, or it is `running` and `computer.in_use` is `false` | A turn is about to start, or has just ended. Leave it, and read again. |
+   | `computer.in_use` is `true`, and `computer.answered_at` is less than 90 seconds old | A turn is at work. Leave it. |
+   | `computer.in_use` is `true`, and `answered_at` is older or absent | The turn waits for the sandbox, or lost it. Your own check decides. Older than 5 minutes: nobody is on it. |
+   | `computer.in_use` is `false`, and `status` is `input_required`, `completed`, `failed` or `cancelled` | Nobody is on it. You may pause it. |
+
+   `answered_at` is when the sandbox last answered the runner, written every 30 s or so. A runner that died reads `false`
+   once its claim has run out.
+3. **A turn can start between your read and your pause.** Its next call then fails, and it asks you for the sandbox. The
+   call that was cut is not sent twice: the agent is told that it was cut.
+
+Archil wakes a paused sandbox for any new command. The server reads the state before it sends one, but a pause in that
+instant can be undone.
+
+**Background commands** run on after a turn, also after a run that failed or was cancelled. They end when the run's next
+turn, or another run, takes the sandbox; the agent of the next turn is told which of its own ended. A pause freezes them.
+
+**One run at a time.** Another run that names the sandbox while this one has not ended fails with `computer_unavailable`.
+Start it, or continue it, once this one has ended. A run whose `status` is `input_required` has not ended, one that you
+stopped included: cancel it to free the sandbox.
+
+**Continue the run** with a message, as any run. It goes on in the same sandbox and folder, also on another version of its
+agent. A run that failed with `computer_unavailable` because it could not have its sandbox takes a message too, unlike
+any other failed run.
+
+**Who may drive it.** Any server token may message the run, raise its cap or resume it, listed or not. Every other
+credential, a person's included, may read the run, stop it, cancel it and answer an approval without a note, and is
+refused the rest with `409`. A trigger's firing starts no such run, and messages one only where the launch hook's host
+delivers it, with a server token. Nobody can call the sandbox, take it over or watch it through this server
+(`POST /v2/runs/{id}/computer/call` is `409 computer_not_live`). This server puts the sandbox's id in no read, event,
+export or webhook.
+
 #### A run's model login from its host
 
 A host that supplies a model login (a person's own Claude, ChatGPT or OpenCode Go plan) starts a run with `model_access` (a server
@@ -7671,6 +7868,24 @@ alone still answer such a question. The agent repeats a place in its searches an
 is not exported (`409 not_exportable`), nor is any run of its team: each says `not_exportable: "location"`, for a client
 that shares a run in another way, and nothing is learned from them. An agent that keeps files between its runs can write
 the place there: that is not checked. Unset, the tool, the routes and the served document are as they were.
+
+With `contact` in the same setting (`AGENTRUN_DEVICE_ANSWERS=location,contact`) a question can ask for one contact
+(experimental): `wants: "contact"`, and in `fields` the `phone` or `email` it needs beside the name. A client answers with
+the one the person chose: `"given": {"name": "Ada Example", "phones": ["+49 30 5550 100"]}`. The server refuses what the
+question did not ask for. The name was written by others, so the agent reads it in quotes, on one line. A run that was given
+a contact is kept like one that was given a place, with `not_exportable: "contact"`.
+
+With `free_times` in it a question can ask when the person is free (experimental): `wants: "free_times"`, the days in `from`
+and `to`, 31 at most, and in `hours` the part of each day, 08:00 to 20:00 without it. A client answers with the free times,
+200 at most, each within one day, by the calendars the person counts as their own on that device:
+`"given": {"free": [{"from": "2027-01-04T09:00:00+01:00", "to": "2027-01-04T10:30:00+01:00"}]}`. Nothing of what is in the
+calendar can be sent, and a time outside the days and hours asked about is refused. The agent reads that other calendars may
+not have been looked at. Such a run is kept like one that was given a place, with `not_exportable: "free_times"`. With
+`calendar_entry` a question can propose one entry (`title`, `start`, `end`, `place`, `all_day`), and
+`"given": {"added": true}` says that the person added it, perhaps changed. A question of either kind that lacks its days, or
+its title and times, reaches no person: the agent's call fails and says what is missing. A proposed entry's
+title and place are covered as a question's words are: with a covered title the question is one to answer in words, and a
+covered place is left out.
 
 A run names up to `limits.max_files_per_run`, 20, ready files in `file_ids`: an unknown, pending or repeated one is
 `422` at `file_ids` before anything starts. Each is copied, never linked, into the run's `work/inputs/` at its `path`,

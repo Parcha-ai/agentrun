@@ -475,7 +475,7 @@ const exported = async (reads, restore = []) => {
 
 test("a place given to the run while its export is read refuses the export, as one given before does", async () => {
   const order = [];
-  const reads = (after) => ({ ...readsOf({ rows: [] }), stays: async () => (order.push("stays"), order.length > after), rows: async () => (order.push("rows"), []) });
+  const reads = (after) => ({ ...readsOf({ rows: [] }), stays: async () => (order.push("stays"), order.length > after ? "location" : undefined), rows: async () => (order.push("rows"), []) });
   const refused = { code: "not_exportable" };
   await assert.rejects(exported(reads(0)), refused);
   assert.deepEqual(order.splice(0), ["stays"], "nothing of it is read");

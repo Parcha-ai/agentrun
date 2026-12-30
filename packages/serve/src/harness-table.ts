@@ -75,6 +75,9 @@ export interface HarnessEntry {
   /** A run on it goes on with another version of its agent (run-revision-move.ts): it takes the new instructions and
    *  tools at its next turn. Absent: its run stays on the version it was started on. */
   readonly movesRevision?: true;
+  /** A run on it can work on a computer that exists already (existing-computer-rules.ts): its shell and file tools are this
+   *  server's own, which go to that computer. Absent: a start that asks for one is refused. */
+  readonly worksOnExisting?: true;
   /** A managed run's own admitted requests reach the runner's first-model-request hook. */
   readonly observesFirstModelRequest?: true;
   /** What one of its runs reserves in memory while its process lives, in MiB (host.ts). */
@@ -241,6 +244,7 @@ const PI: HarnessEntry = Object.freeze({
   label: "Pi",
   steer: true,
   movesRevision: true,
+  worksOnExisting: true,
   runMib: 128,
   oneAlwaysFits: true,
   runs: () => true,

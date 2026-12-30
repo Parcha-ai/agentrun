@@ -10,17 +10,22 @@ export interface DeviceKindSpec<Asks extends object = object> {
   /** What the agent's tool says of it. */
   readonly tool: string;
   /** The fields a question of this kind may carry beside `wants`, for the agent's tool and in the served document, and
-   *  how they are read from the agent's call: what is no such field is left out. */
-  readonly asks?: { readonly tool: Json; readonly served: Json; read(item: Json): Asks };
+   *  how they are read from the agent's call: what is no such field is left out. Undefined: nothing could be given to
+   *  a question like that. The tool then asks nobody and tells the agent what the kind `needs`.
+   *  `redact` covers what a question must not show: words of the agent that it changes are not carried. */
+  readonly asks?: { readonly needs?: string; readonly tool: Json; readonly served: Json; read(item: Json, redact: (words: string) => string): Asks | undefined };
   /** What the answer gives, as the served document says it. */
   readonly given: Json;
+  /** The most characters a `given` has as JSON, where the kind needs more than GIVEN_MAX. */
+  readonly size?: number;
   /** The field that says a `given` is of this kind. */
   readonly mark: string;
   check(given: Json, asks: Asks): GivenIssue | undefined;
   /** What the agent reads. */
   line(given: Json, asks: Asks): string;
-  /** A run it was given to is its people's alone from then on: it is not exported and nothing is learned from it. */
-  readonly stays?: true;
+  /** A run it was given to is its people's alone from then on: it is not exported and nothing is learned from it. In words,
+   *  what such a run was given. */
+  readonly stays?: string;
 }
 
 /** A field that is there and not one of `known`. */

@@ -95,7 +95,7 @@ test("Mode 2: the run's folder on its agent's Archil disk, its key opened from t
   assert.deepEqual(made.map((one) => [one.disk, one.region, one.s3BaseUrl, one.key()]), [[DISK, SETTINGS.region, SETTINGS.s3Url, "fake-archil-account-key"]], "the agent's disk, with the sealed key");
   // Archil's file API can't tell a link from a file (archil.ts's named limit): it lists as a file, and its read fails.
   assert.equal((await workspace.stat("out")).kind, "file");
-  await assert.rejects(workspace.read("out"), (error) => error.code === "UNAVAILABLE" && !error.message.includes("not the run's"), "a link is not followed");
+  await assert.rejects(workspace.read("out"), (error) => error.code === "ESCAPE" && !error.message.includes("not the run's"), "a link is not followed");
   const writes = disk.calls.length;
   await everyWriteRefused(workspace);
   assert.deepEqual(disk.calls.slice(writes).filter((call) => !["getRange", "listPage", "grep", "head", "stat"].includes(call.op)).map((call) => call.op), [], "no call that changes the disk was made");

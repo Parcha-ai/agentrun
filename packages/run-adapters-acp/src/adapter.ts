@@ -180,7 +180,7 @@ export function acpAdapter(options: AcpAdapterOptions): AgentAdapter {
       // Every drive of this session writes through one serialized writer, so a drive opened after an interrupt reads only
       // once the halted drive's last writes are in.
       const writer = serialWriter(io.writer);
-      const open = () => openDrive({ writer, signal: io.signal, live });
+      const open = () => openDrive({ writer, signal: io.signal, live, ...(io.cutWords ? { cutWords: io.cutWords } : {}) });
       let drive = await open();
       const initial = drive.state();
       // A turn is open while the session holds input no turn placed, or a turn with no end (its recovery note).

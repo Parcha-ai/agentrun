@@ -17,7 +17,8 @@ const { RUN_SELF_CLOSE_RESUMES } = await import("../dist/runner/run-death.js");
 const { Harness } = await import("@earendil-works/pi-durable");
 const { KINDS } = await import("../dist/runner/journal-kinds.js");
 
-after(async () => { for (const close of [closeOpenSessions, closeClaude, closeCodex, closeOpenCode]) await close(); });
+// Side by side: a harness waits out its grace for a call this file left running, and one after the other took two minutes.
+after(() => Promise.all([closeOpenSessions, closeClaude, closeCodex, closeOpenCode].map((close) => close())));
 const PRICED = { id: "claude-sonnet-5-5", api: "anthropic-messages", price: { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 }, outputCeiling: 8_192 };
 const STEADY = { ...STEADY_LEASE, pollMs: 20, commandPollMs: 30, interruptBackoffMs: 20 };
 

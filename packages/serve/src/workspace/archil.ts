@@ -28,7 +28,7 @@
 //
 // Links, as a live run on a dev disk showed. The file API cannot make a symbolic link, but an exec can, and the API
 // never follows one: it lists a link as a file (it cannot tell them apart, so this backend lists it as one, and the
-// port says so), a read of it answers 501 (UNAVAILABLE here), a read through a linked folder 404, a write through one
+// port says so), a read of it answers 501 (ESCAPE here), a read through a linked folder 404, a write through one
 // 409 "an existing object blocks the path" (EXISTS here), and nothing is listed under one. A remove takes the link
 // itself, never what it points at, and a recursive remove never walks into one. exec refuses a link on the way to its
 // cwd (ESCAPE).
@@ -175,6 +175,8 @@ const sortedAs = new WeakMap<WorkspaceError, ProviderErrorClass>();
 
 /** What a write or an append to a link an exec made fails with, naming no path. */
 const LINK_IN_THE_WAY = "a symbolic link an exec made is in the way: Archil's file API neither writes one nor writes through it";
+/** What a read of a link says. */
+const LINK_NOT_READ = "it is a symbolic link, and a read follows none: read the file it points to";
 
 /** A call Archil refused 409 for the whole of the workspace's wait (queueMs): another client held the folder, a
  *  computer's mount of it (Archil's write delegation) or an exec (its checkout). `words` name no path: Archil's own
@@ -443,7 +445,7 @@ class ArchilWorkspace implements Workspace {
         : undefined;
       if (kind === "dir") throw new WorkspaceError("REFUSED", `${show(rel)} is a directory`, { path: rel, cause: error });
       if (statusOf(error) === 501) {
-        throw new WorkspaceError("UNAVAILABLE", `${show(rel)} is a symbolic link (an exec made it): Archil's file API does not read one`, { path: rel, cause: error });
+        throw new WorkspaceError("ESCAPE", `${show(rel)} is a symbolic link (an exec made it): Archil's file API does not read one`, { path: rel, cause: error, words: LINK_NOT_READ });
       }
       throw this.#failed(error, rel, "read");
     }
@@ -1146,7 +1148,7 @@ class ArchilWorkspace implements Workspace {
     } catch (error) {
       throw this.#failed(error, path, "read");
     }
-    const chunks = this.#disk.getRangeStream(key, `bytes=0-${size - 1}`, signal)[Symbol.asyncIterator]();
+    const chunks = this.#disk.getRangeStream(key, `bytes=0-${size - 1}`, signal, this.#tell.log)[Symbol.asyncIterator]();
     try {
       for (;;) {
         let step: IteratorResult<Uint8Array>;

@@ -461,8 +461,12 @@ export type RunViewMeta = {
   limits?: RunLimits;
   approvals?: Record<string, ApprovalAnswer>;
   stopped_after?: number;
+  /** The stop's end is written: no runner has it left to take. */
+  stop_ended?: true;
   /** What stopped it is its team alone (team.ts stoppedByTeam). */
   stopped_by_team?: true;
+  /** Its turn broke off by itself (EndData.byItself), and nobody has stopped the run since. */
+  broke_off?: true;
 };
 
 /** The run fields the status, pending and moment views read, built from the run's row and journal. */
@@ -475,6 +479,8 @@ export interface RunView {
   harness: string;
   /** The provider of the model login its host supplies (its launch's `model_access`); absent for a run on a key. */
   modelLogin?: HostLoginProvider;
+  /** It works on a computer that exists already, which its launch names (RunCreate `computer`). */
+  existingComputer?: true;
   /** Imported history (`agentrun-serve import`): the source it ran in; absent for a run started here. */
   imported?: { source: string; session: string };
   kind: RevisionKind;
@@ -502,6 +508,8 @@ export interface RunView {
   pane?: "live" | "parked" | "waiting";
   /** Parked with nothing to do (idle-pause.ts): a message wakes it. */
   idlePaused?: boolean;
+  /** Paused so, and the run's own wakes may open it. */
+  takesWakes?: boolean;
   /** A live pane whose session works now: a turn its loop told begun (runner/journal-kinds.ts PANE_TURN) and not yet ended. */
   paneBusy?: boolean;
   meta: RunViewMeta;
@@ -627,7 +635,7 @@ export const pausedAt = (run: RunView, { inFlight = true }: { inFlight?: boolean
 /** What a run waits on, as `pending` says it (one field for every kind; a tool call waiting on approval is another):
  *  the question a waiting run asked, read from its last meaningful row (withAsks' waiting row), the same row its
  *  status reads, never from a scan of its timeline. */
-export type Pending = { kind: "question"; question: string; asked_at: string; questions?: Question[]; question_count?: number } | PendingApproval | { kind: "budget"; limit?: "guard" | "user"; cap_usd: number; spent_usd?: number; held_usd?: number; needs_usd?: number; fresh_needs_usd?: number; least_cap_usd?: number; suggested_cap_usd?: number; allowance?: BudgetAllowance; said: string; at: string; node?: string | null } | { kind: "browser"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "computer"; computer: "desktop" | "phone"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "stopped"; reason?: string; message?: string; plan_limit?: object; by_team?: true } | { kind: "model_key_spent"; said: string; at: string } | null;
+export type Pending = { kind: "question"; question: string; asked_at: string; questions?: Question[]; question_count?: number } | PendingApproval | { kind: "budget"; limit?: "guard" | "user"; cap_usd: number; spent_usd?: number; held_usd?: number; needs_usd?: number; fresh_needs_usd?: number; least_cap_usd?: number; suggested_cap_usd?: number; allowance?: BudgetAllowance; said: string; at: string; node?: string | null } | { kind: "browser"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "computer"; computer: "desktop" | "phone"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "stopped"; reason?: string; message?: string; plan_limit?: object; by_team?: true; broke_off?: true } | { kind: "model_key_spent"; said: string; at: string } | null;
 export const pendingOf = (rows: readonly TimelineEvent[], ofChild?: RunView["ofChild"]): Pending => {
   const last = meaningful(rows, ofChild);
   if (last?.kind !== "waiting") return null;
@@ -688,9 +696,9 @@ export function statusOf(run: RunView, facts: RunFacts): { status: Status; state
   if (run.idlePaused && run.submitted === 0) return stopped(run) ? { status: "input_required", state: "idle" } : { status: "working", state: "idle" };
   const users = usersOf(run.rows);
   if (run.submitted > 0) return { status: users ? "working" : "queued", state: "working" };
-  // No rows is a run not shown yet (adopted, before its first snapshot), whatever an old stop says. Rows with no
+  // No rows is a run not shown yet (adopted, before its first snapshot), or one stopped before its first turn. Rows with no
   // message of the person's are a compaction's (it shows its summary), which can summarize every message of a stop.
-  if (!run.rows.length) return { status: "queued", state: "working" };
+  if (!run.rows.length && !run.meta.stop_ended) return { status: "queued", state: "working" };
   if (stopped(run)) return { status: "input_required", state: "idle" };
   if (!users) return { status: "queued", state: "working" };
   // A tool call parked for approval (tool-gate.ts) waits for the person; once answered, its process acts on it.
@@ -734,8 +742,10 @@ export interface RunMoment {
    *  (trigger-targets.ts). Absent only where a caller builds a moment by hand. */
   readonly harness?: string;
   /** The provider of the model login its host supplies (run.modelLogin): what brings the run back to a claim waits while a
-   *  runner that can't read its launch is there (runner/presence.ts refuseLoginTurnWhileEarlierRunner). */
+   *  runner that can't read its launch is there (runner/presence.ts refuseTurnWhileEarlierRunner). */
   readonly modelLogin?: HostLoginProvider;
+  /** It works on a computer that exists already (run.existingComputer): waits for the same. */
+  readonly existingComputer?: true;
   /** Where an imported run came from (run.imported?.source); absent for a run started here. An imported run takes no act. */
   readonly importedSource?: string;
   /** A cancel is in flight (run.cancel), whether or not its end is written yet. */
@@ -746,6 +756,8 @@ export interface RunMoment {
   readonly terminalKind?: TerminalStatus;
   /** The run stands at a turn its model login stopped (end-evidence.ts loginStopOf), which a follow-up may name. */
   readonly loginStopped?: true;
+  /** The run waits since its own model key's budget was spent (`pending` kind model_key_spent). */
+  readonly keySpent?: true;
   /** The message "working" predicate: the run's turn is in flight (queued, working-working, or its agent waits on the
    *  person in its browser), so a message steers it or follows it, never answers. */
   readonly working: boolean;
@@ -831,6 +843,7 @@ export function momentOf(run: RunView, facts: RunFacts, live: boolean, canReadQu
     kind: run.kind,
     harness: run.harness,
     ...(run.modelLogin ? { modelLogin: run.modelLogin } : {}),
+    ...(run.existingComputer ? { existingComputer: true as const } : {}),
     ...(run.imported ? { importedSource: run.imported.source } : {}),
     cancelled: run.cancel,
     terminal,
@@ -963,10 +976,15 @@ export function noteShown(note: string | undefined, redact: (text: string) => st
   const line = scrubUrls(redact(note)).split(/\r?\n/).map((part) => part.trim()).find(Boolean);
   return line ? clipPoints(line, NOTE_CHARS) : undefined;
 }
+/** How an allowed call ended: whether it failed by itself, or "interrupted", cut off before it ended (its result row's
+ *  `interrupted` mark), which is neither a failure nor a result that went to the agent. */
+type CallEnd = boolean | "interrupted";
+const endedAs = (end: CallEnd): string => (end === "interrupted" ? ", and was interrupted" : end ? ", and failed" : "");
 /** What came of an approval, as its outcome row's summary says it. A deny: "You declined <tool>: <note>" (one colon), or
  *  "You declined <tool>." with none; a declining message adds nothing (it shows as the person's own row). An allow: that it
- *  ran and where its result went, or that it failed; a note sent with an allow is shown nowhere, as on main. */
-export function outcomeSays(tool: string, answer: { decision: string; by?: string; note?: string; superseded?: { decision: string } }, failed: boolean, redact: (text: string) => string): string {
+ *  ran and where its result went, or that it failed or was interrupted (`failed`, CallEnd); a note sent with an allow is
+ *  shown nowhere, as on main. */
+export function outcomeSays(tool: string, answer: { decision: string; by?: string; note?: string; superseded?: { decision: string } }, failed: CallEnd, redact: (text: string) => string): string {
   if (answer.decision === "deny") {
     if (answer.by === "setting") return `AgentRun: ${deniedSince(tool, answer)}`;
     if (answer.by === "message") return `AgentRun: Your message declined ${tool}.`;
@@ -974,14 +992,16 @@ export function outcomeSays(tool: string, answer: { decision: string; by?: strin
     return note ? `AgentRun: You declined ${tool}: ${note}` : `AgentRun: You declined ${tool}.`;
   }
   const ran = answer.by === "setting" ? "ran, as its setting allows it" : "ran once you allowed it";
-  return `AgentRun: ${tool} ${ran}${failed ? ", and failed" : "; its result went to the agent"}`;
+  return `AgentRun: ${tool} ${ran}${endedAs(failed) || "; its result went to the agent"}`;
 }
 /** What a person reads when they open the outcome row: the outcome, then the call's result (`rest`), or the refusal's words.
- *  An empty result says so: "Its result: (no output)", never "Its result:" and nothing. */
-export function outcomeShows(tool: string, answer: { decision: string; by?: string; superseded?: { decision: string } }, rest: string, failed: boolean): string {
+ *  An empty result says so: "Its result: (no output)", never "Its result:" and nothing; an interrupted call's with none
+ *  ends at "was interrupted.". */
+export function outcomeShows(tool: string, answer: { decision: string; by?: string; superseded?: { decision: string } }, rest: string, failed: CallEnd): string {
   if (answer.decision === "deny") return `${answer.by === "setting" ? `${deniedSince(tool, answer)}.` : answer.by === "message" ? `Your message declined ${tool}.` : `You declined ${tool}.`}${rest.trim() ? `\n${rest.trim()}` : ""}`;
-  const head = `${tool} ${answer.by === "setting" ? "ran, as its setting allows it" : "ran once you allowed it"}${failed ? ", and failed" : ""}.`;
-  return rest.trim() ? `${head} Its result:\n${rest}` : `${head} Its result: (no output)`;
+  const head = `${tool} ${answer.by === "setting" ? "ran, as its setting allows it" : "ran once you allowed it"}${endedAs(failed)}.`;
+  if (rest.trim()) return `${head} Its result:\n${rest}`;
+  return failed === "interrupted" ? head : `${head} Its result: (no output)`;
 }
 
 /** A call refused by a deny its tool's setting gained while it waited (runner/loop/approval-answers.ts deniedBySetting), as its outcome
@@ -1006,11 +1026,11 @@ const unrefused = (row: TimelineEvent): TimelineEvent => {
   const { refused: _refused, ...rest } = row;
   return rest;
 };
-/** A row made from a call's own row for its approval or for what came of it: without the `refused` mark (unrefused), and
- *  without the computer calls the call made, which are its own result row's alone, as a call that never waited has
- *  them (a sum over rows counts each once). */
+/** A row made from a call's own row for its approval or for what came of it: without the `refused` mark (unrefused) or
+ *  the `interrupted` one, and without the computer calls the call made, which are its own result row's alone, as a call
+ *  that never waited has them (a sum over rows counts each once). */
 const madeFrom = (row: TimelineEvent): TimelineEvent => {
-  const { computer_calls: _calls, computer_calls_dropped: _dropped, tool_result_cut: _cut, wake: _wake, ...rest } = unrefused(row);
+  const { computer_calls: _calls, computer_calls_dropped: _dropped, tool_result_cut: _cut, wake: _wake, interrupted: _interrupted, ...rest } = unrefused(row);
   return rest;
 };
 /** A synthesized row's id: the approval's own, so a pass over rows this function gave drops and remakes it. */
@@ -1048,10 +1068,15 @@ export function withApprovalRows(rows: readonly TimelineEvent[], asks: ReadonlyM
     const ran = answer?.decision === "allow" && result !== undefined;
     const outcome = answer?.decision === "deny" || ran;
     // An allowed call that ran reads as any call (its summary, its status), its result row saying too how it came to run;
-    // one a deny set since refused says so; any other only that it was held, or what came of its approval so far.
+    // one a deny set since refused says so, one a stop cut reads as cut; any other only that it was held, or what came of
+    // its approval so far.
     // Said once: a pass over its own output keeps the words it added.
     const said = ran ? `(${ranAs(answer!)})` : "";
+    // A person's stop or cancel withdraws the allow of a call it cuts: that call had begun, so it reads as any cut call. One
+    // the stop came before has a refusal for its result, and reads as not run.
+    const cut = withdrawn(answer) && answer!.superseded?.decision === "allow" && result?.interrupted === true;
     const own: TimelineEvent = ran ? (row.kind === "tool_result" && !row.summary?.endsWith(said) ? { ...row, summary: row.summary ? `${row.summary} ${said}` : said } : row)
+      : cut ? row
       : answer?.decision === "deny" && answer.by === "setting" ? { ...row, summary: DENIED_SINCE }
       : { ...row, summary: outcome ? HELD : callSays(answer), tool_status: null };
     // The approval row sits right below the call's own row, as the ask came at the call: above what came while it waited
@@ -1076,7 +1101,8 @@ export function withApprovalRows(rows: readonly TimelineEvent[], asks: ReadonlyM
     const asked: TimelineEvent = { ...madeFrom(row), ...when, id: approvalRowId(approval.call_id), kind: APPROVAL_ROW as TimelineEvent["kind"], summary: `${head}: ${approval.tool} ${clip(words, 400)}`, text: words, tool_name: approval.tool, tool_status: null, tool_input_preview: clip(args, 500), tool_result_preview: null, tool_result_size_bytes: null };
     const placed = !askHere ? [own] : row.id === call ? [own, asked] : [asked, own];
     if (!last || !outcome) return placed;
-    const failed = answer!.decision === "allow" && result?.tool_status === "failed";
+    // An interrupted call is told by its result row's mark, whatever its status (null on one the run's end closed).
+    const failed: CallEnd = answer!.decision === "allow" && (result?.interrupted ? "interrupted" : result?.tool_status === "failed");
     // The result's words: a tool_result row keeps them as its preview (the renderer's, redacted and cut), its text empty.
     const told: TimelineEvent = { ...madeFrom(result ?? row), id: `${at}:outcome`, kind: "phase", origin: "server", summary: outcomeSays(approval.tool, answer!, failed, redact), text: outcomeShows(approval.tool, answer!, redact(result?.text || result?.tool_result_preview || ""), failed), tool_name: null, tool_use_id: null, tool_status: null, tool_input_preview: null, tool_result_preview: null, tool_result_size_bytes: null } as TimelineEvent;
     // A person's message that declined the call (runs-over-store.ts message: a deny carrying their words) is theirs as any

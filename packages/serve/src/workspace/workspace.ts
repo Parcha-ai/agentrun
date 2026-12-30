@@ -77,7 +77,7 @@ export const workspaceErrorWords = (error: unknown): string | undefined =>
 
 /** One entry of a directory. Only files and directories are listed: a pipe or a socket is left out. A symbolic link is
  *  left out by a backend that can tell (Local); a backend that can't tell a link from a file (Archil's file API) lists
- *  it as a file, and reading it fails UNAVAILABLE. `mtimeMs`: when it last changed, in milliseconds since the epoch, as
+ *  it as a file, and reading it fails ESCAPE. `mtimeMs`: when it last changed, in milliseconds since the epoch, as
  *  Stat's. `unreadable`: a file this backend sees but cannot read (another user on this machine made it private), so a
  *  read of it is REFUSED; a backend with no such files (Archil's) never sets it. */
 export type Entry = {
@@ -238,4 +238,10 @@ export interface Workspace {
   /** Where the runner keeps this Workspace's folder for a computer that holds it as a synced folder (Mode 2's disk:
    *  synced-folder.ts). Absent: its folder is never synced into a computer. */
   syncStore?(): FolderStore;
+  /** The absolute path the run's model reaches this folder by, where a relative path of its is another folder's (the
+   *  run's own files on a machine's own disk: machine-disk.ts). Absent: a relative path is this folder's. */
+  readonly at?: string;
 }
+
+/** `path` of `work`, as the run's model is told it so that its own file tools find it there. */
+export const toldPath = (work: Pick<Workspace, "at">, path: string): string => (work.at === undefined ? path : `${work.at}/${path}`);

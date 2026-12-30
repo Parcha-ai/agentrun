@@ -459,6 +459,8 @@ interface ActiveTurn {
    *  that finished may still wake it (then `id` is unset): it is the turn's once nothing of theirs is left. */
   ends: number;
   resting?: { status?: string; error?: { message?: string } | null };
+  /** Told as the main thread comes to rest: a steer Codex refused at that end is sent now. */
+  rests?: () => void;
   /** A client's Esc interrupted the main thread alone (AttachLink.interrupt). */
   escaped?: true;
   restTimer?: ReturnType<typeof setTimeout>;
@@ -1514,6 +1516,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       const over = (t: ActiveTurn, end: NonNullable<ActiveTurn['resting']>) => {
         t.resting = undefined;
         t.over = true;
+        options.attach?.turnOver();
         t.done(end);
       };
       /** The steers sent to Codex that no turn of it has taken yet. */
@@ -1602,6 +1605,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
           // What it said is a message of its own, shown while its sub-agents work.
           if (children.running) afterSearches(() => ctx.live({ type: 'text_end' }));
           rested();
+          if (t.resting) t.rests?.();
         }
       };
 
@@ -1816,7 +1820,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
           heardNote(n);
           onNotification(n);
           children?.started(n);
-          options.attach?.notify(n);
+          options.attach?.notify(n, false, active?.resting !== undefined);
         },
         // A request of Codex's to the harness is work out (a tool call, an approval) until it is answered.
         onRequest: async (r) => {
@@ -2088,6 +2092,26 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
           throw err;
         }
       };
+      /** The rest at which Codex refused a carried steer again: none is tried before the next one. */
+      let refusedAt: ActiveTurn['resting'];
+      /** The first steer Codex refused because its turn had just ended, once the main thread rests: the session's turn may
+       *  go on for as long as a sub-agent works, and the steer is not to wait for that. False: Codex refused it at this rest,
+       *  so it waits for the next one or the turn's end, and any steer after it waits behind it. */
+      const carried = async (t: ActiveTurn): Promise<boolean> => {
+        const end = t.resting;
+        if (end === refusedAt) return false;
+        const s = carry.shift()!;
+        untaken.add(s.id);
+        try {
+          await wake(t, s);
+          return true;
+        } catch {
+          refusedAt = end;
+          untaken.delete(s.id);
+          carry.unshift(s);
+          return false;
+        }
+      };
       // Steers that arrive while a turn runs go into it (`turn/steer`).
       const steer = (t: ActiveTurn) => {
         /** Tool results held back until the steers are in (steerNow). */
@@ -2108,8 +2132,14 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
             try {
               await ctx.refresh();
               // Read again after each: a request may have begun meanwhile, or ended.
-              for (let s = ready()[0]; s; s = ready()[0]) {
+              for (;;) {
                 if (stopped) return;
+                if (t.resting && carry.length > 0) {
+                  if (!(await carried(t))) return;
+                  continue;
+                }
+                const s = ready()[0];
+                if (!s) return;
                 queued = true;
                 const placed = await invocation.fg.run(async () => {
                   queued = false;
@@ -2145,6 +2175,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
           if (ctx.pending().some((s) => s.kind === 'steer')) check();
         };
         answerEnds.add(onAnswered);
+        t.rests = () => void (carry.length > 0 && check());
         const timer = setInterval(check, options.inboxPollMs ?? (off ? 5000 : 500));
         steerNow = async () => {
           results += 1;

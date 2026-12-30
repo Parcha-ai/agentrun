@@ -53,6 +53,16 @@ describe("a run's team", () => {
     const t = madeTeam(), states = new Map([t.failed, t.working].map((r) => [r.run_id, teamState(r)]));
     expect(withStarts([...states.keys()], states, startsOf(rows.slice(0, 2), "lead"))).toEqual(["run-tax-rounding", "start-refused", "run-cart-totals", "start-soon"]);
   });
+  it.each([
+    [{ reason: "agent_archived", detail: "The agent is archived." }, "Its agent was archived before it could start."],
+    [{ reason: "turned_off_by_person" }, "A person stopped it before it started."],
+  ] as const)("keeps the earlier reason $reason when the team stops", (before, why) => {
+    const disabled = { at: "2026-11-18T10:01:00Z", reason: "team_stopped", detail: "Its lead stopped it.", before: { at: "2026-11-18T10:00:00Z", ...before } };
+    // The stop skips a firing that is still due, in its own words.
+    const skipped = { status: "skipped", reason: "Its lead stopped it, or was stopped.", error: null };
+    const rows = [madeStart("stock", null, { disabled }), madeStart("due", null, { disabled, last_firing: skipped }), madeStart("sales", "No computer was free.", { disabled })];
+    expect(startsOf(rows, "lead").map((s) => s.why)).toEqual([why, why, "No computer was free."]);
+  });
   it("says a worker's task in the words its lead gave it, not the title its start gave the run", () => {
     const run = madeRun("r", { title: "Schedule worker 9b74", team: { lead: "lead", name: "slug" } } as Partial<Run>);
     const row = madeStart("slug", null, { target: { kind: "start_run", input: { content: " Mend the slugs. " }, team: { lead: "lead", name: "slug" } } });
