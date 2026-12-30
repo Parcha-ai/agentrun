@@ -132,6 +132,30 @@ test("agent disk watches the request after lookup, workspace disk before listing
   disk.answered();
 });
 
+test("deleting the workspace's disk counts its agents in one read, archived ones too: one unarchived meanwhile is not missed", async () => {
+  const { req, res } = exchange();
+  const reads = [];
+  let archived = true, counted;
+  const routes = workspaceRoutes({
+    archil: {
+      async deleteWorkspaceDisk(_name, agents) {
+        counted = await agents(true);
+        return { ok: true };
+      },
+    },
+    store: { agents: { workspace: async () => null } },
+    // The agent changes sides after each read.
+    listAgents: async (options) => {
+      reads.push(options.archived);
+      const seen = options.archived === "any" || options.archived === archived;
+      archived = !archived;
+      return seen ? [{ agent: { id: "agent-a" } }] : [];
+    },
+  });
+  await routes.workspaceDisk(req, res, "deleteWorkspaceDisk");
+  assert.deepEqual([reads, counted], [["any"], ["agent-a"]]);
+});
+
 test("both Composio listings watch the response before parsing and also stop at shutdown", async () => {
   for (const name of ["listComposioTools", "listComposioToolkits"]) {
     const { req, res, listening, close } = exchange();

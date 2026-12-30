@@ -149,6 +149,7 @@ __all__ = [
     "ConnectNativeResponseNativeSelector",
     "ConnectorsResource",
     "Cost",
+    "CostAllowancesUsedItem",
     "CostLearningSpend",
     "CostLearningSpendLinesItem",
     "CostLimits",
@@ -373,6 +374,8 @@ __all__ = [
     "DeleteTriggerResponseComposio",
     "DeleteWorkspaceArchilResponse",
     "DeleteWorkspaceArchilResponseSecret",
+    "DeleteWorkspaceDiskResponse",
+    "DeleteWorkspaceDiskResponseRemoved",
     "DiscardSuggestionResponse",
     "DiscardSuggestionResponseAgent",
     "DiscardSuggestionResponseAgentInputsItem",
@@ -2445,6 +2448,7 @@ class AgentRunsTopPending3(_AgentRunsTopPending3Required, total=False):
     held_usd: float
     needs_usd: float
     fresh_needs_usd: float
+    work_needs_usd: float
     least_cap_usd: float
     suggested_cap_usd: float
     allowance: AgentRunsTopPending3Allowance
@@ -3277,6 +3281,7 @@ class GetAgentResponseRunsTopPending3(_GetAgentResponseRunsTopPending3Required, 
     held_usd: float
     needs_usd: float
     fresh_needs_usd: float
+    work_needs_usd: float
     least_cap_usd: float
     suggested_cap_usd: float
     allowance: GetAgentResponseRunsTopPending3Allowance
@@ -4427,6 +4432,7 @@ class Cost(_CostRequired, total=False):
     credits_charged: int
     credits_held: int
     limits: CostLimits
+    allowances_used: list[CostAllowancesUsedItem]
     unknown: Literal["booking_unread", "job_unsplit"]
     repair: Literal["pending", "gave_up"]
     cut_at_end: int
@@ -4457,6 +4463,11 @@ class CostLimits(_CostLimitsRequired, total=False):
 class CostLimitsAllowancesItem(TypedDict):
     provider: str
     usd: float
+
+
+class CostAllowancesUsedItem(TypedDict):
+    provider: str
+    usd: float | None
 
 
 class _CostTokensRequired(TypedDict):
@@ -4835,6 +4846,7 @@ class RunSummaryPending3(_RunSummaryPending3Required, total=False):
     held_usd: float
     needs_usd: float
     fresh_needs_usd: float
+    work_needs_usd: float
     least_cap_usd: float
     suggested_cap_usd: float
     allowance: RunSummaryPending3Allowance
@@ -6894,6 +6906,16 @@ class ListFilesResponse(TypedDict):
 UploadFileResponse: TypeAlias = "File"
 
 
+class DeleteWorkspaceDiskResponse(TypedDict):
+    on: bool
+    workspace_disk: None
+    removed: DeleteWorkspaceDiskResponseRemoved | None
+
+
+class DeleteWorkspaceDiskResponseRemoved(TypedDict):
+    disk_id: str
+
+
 class GetWorkspaceDiskResponse(TypedDict):
     on: bool
     workspace_disk: GetWorkspaceDiskResponseWorkspaceDisk | None
@@ -8898,6 +8920,7 @@ class RunPending3(_RunPending3Required, total=False):
     held_usd: float
     needs_usd: float
     fresh_needs_usd: float
+    work_needs_usd: float
     least_cap_usd: float
     suggested_cap_usd: float
     allowance: RunPending3Allowance
@@ -11945,6 +11968,7 @@ class TimelineRow(_TimelineRowRequired, total=False):
     media_job: TimelineRowMediaJob
     computer_calls_dropped: int
     tool_input: dict[str, Any]
+    tool_input_described: Literal[True]
     tool_result_cut: TimelineRowToolResultCut
     tool_result_text: str | None
     learning: TimelineRowLearning
@@ -12863,6 +12887,7 @@ class _CapabilitiesBudgetsRequired(TypedDict):
 class CapabilitiesBudgets(_CapabilitiesBudgetsRequired, total=False):
     ceiling: bool
     pane_ceiling: bool
+    allowances_used: bool
     rates: bool
     cap_pricing: bool
     raises: bool
@@ -16834,6 +16859,7 @@ OPERATIONS: dict[str, Operation] = {
     "listFiles": Operation(method="GET", path="/files", path_params=(), multi_segment=(), query=("limit", "cursor"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "uploadFile": Operation(method="PUT", path="/files/{file_id}", path_params=("file_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/octet-stream",)), answer="json", secret=False, public_fields=(), tagged=False),
     "readWorkspaceDiskFile": Operation(method="GET", path="/workspace/disk/files/{path}", path_params=("path",), multi_segment=("path",), query=("download",), headers=(), body=None, answer="bytes", secret=False, public_fields=(), tagged=False),
+    "deleteWorkspaceDisk": Operation(method="DELETE", path="/workspace/disk", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getWorkspaceDisk": Operation(method="GET", path="/workspace/disk", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listWorkspaceDiskFiles": Operation(method="GET", path="/workspace/disk/files", path_params=(), multi_segment=(), query=("under",), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "deleteWorkspaceDiskFile": Operation(method="DELETE", path="/workspace/disk/files/{path}", path_params=("path",), multi_segment=("path",), query=(), headers=(), body=None, answer="none", secret=False, public_fields=(), tagged=False),
@@ -17326,6 +17352,10 @@ class FsResource(Group):
     def cat(self, path: str, *, download: Literal[0, 1] | None = None, stream: bool = False, timeout: float | None = None) -> bytes | StreamedResponse:
         """EXPERIMENTAL: one file of the workspace's own disk, raw (GET /workspace/disk/files/{path})."""
         return self._call("readWorkspaceDiskFile", (path,), None, {"download": download}, timeout=timeout, stream=stream)
+
+    def delete_disk(self, *, timeout: float | None = None) -> DeleteWorkspaceDiskResponse:
+        """EXPERIMENTAL: delete the workspace's own Archil disk, and everything on it (DELETE /workspace/disk)."""
+        return self._call("deleteWorkspaceDisk", (), None, None, timeout=timeout)
 
     def disk(self, *, timeout: float | None = None) -> GetWorkspaceDiskResponse:
         """EXPERIMENTAL: the workspace's own Archil disk, once it is made (GET /workspace/disk)."""

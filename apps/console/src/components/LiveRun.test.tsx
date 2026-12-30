@@ -204,11 +204,11 @@ describe("LiveRun's Archive", () => {
     const settle = async () => { for (let i = 0; i < 10; i++) await act(async () => { await new Promise((r) => setTimeout(r, 0)); }); };
     const button = (label: RegExp) => [...host.querySelectorAll("button")].find((b) => label.test((b.textContent ?? "").trim()));
     await settle();
-    expect(host.textContent).toContain("Completed");
+    expect(host.textContent).toContain("Resting");
     await act(async () => { button(/^Archive$/)!.click(); });
     await settle();
     expect(button(/^Unarchive$/)).toBeTruthy();
-    expect(host.textContent).toContain("Completed");
+    expect(host.textContent).toContain("Resting");
     expect(host.textContent).not.toContain("Working");
     expect(reads).toBeGreaterThan(2);
   });
@@ -416,7 +416,7 @@ describe("LiveRun, a working run's cost", () => {
     // The run ends: its own read (at its end) has the final figure, which the header shows, not the last page's.
     ended = true;
     await hand(page(0.09, "completed"));
-    expect(header()).toContain("Completed");
+    expect(header()).toContain("Resting");
     expect(header()).toContain(cost(at$(0.08) as Run["cost"], { ended: true }));
     expect(header()).not.toContain(cost(at$(0.09) as Run["cost"]));
   });

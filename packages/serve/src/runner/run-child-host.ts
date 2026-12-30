@@ -1076,6 +1076,8 @@ interface ClaimReads {
   readonly handBack?: () => Promise<void>;
   /** LoopDeps.passOn: told when the run's computer is served another daemon than this runner's. */
   readonly passOn?: () => Promise<boolean>;
+  /** ComputerForClaimDeps.onPauseWait, for the run's own computer. */
+  readonly onPauseWait?: (waiting: boolean) => void;
   /** The Claude login the claim read for this run (staysInRunner), handed down as it was read: none, and a turn-on after
    *  its claim never moves it onto a login its claim did not check; one, and the runner reads the setting again at the
    *  run's start (claudeLogin), handing it only when both reads name the same folder. */
@@ -1792,7 +1794,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
     // The claim's own run: the message's checks and row are the console's (attachMessage).
     // The person the process hands on is taken only with the server's proof for this claim's run (attachMessage,
     // run-caller.ts provenCaller): the process never names one of its own.
-    codexAttachMessage: (text, id, caller, again) => attachMessage(store, sealKey, claim.runId, text, id, (harness) => refuseHarnessOff(deps, harness), caller, deps.data, deps.env, again === true),
+    codexAttachMessage: (text, id, caller, again, ownKey) => attachMessage(store, sealKey, claim.runId, text, id, (harness) => refuseHarnessOff(deps, harness), caller, deps.data, deps.env, again === true, ownKey === true),
     // A `!command`'s person too, as the process hands it on: taken only where the server's proof holds (attachCheck).
     codexAttachCheck: (text, caller) => attachCheck(store, sealKey, claim.runId, text, (harness) => refuseHarnessOff(deps, harness), caller, deps.data),
     // The claim's own run, whatever the process names: its view on this runner hears the change.
@@ -1930,6 +1932,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
           ...(computeLedgers ? { compute: { ...computeLedgers, env: deps.env ?? {} } } : {}),
           ...(typeof ask.stopRun === "function" ? { stopRun: async (words: string) => void (await ask.stopRun!(String(words))) } : {}),
           ...(reads.passOn ? { passOn: reads.passOn } : {}),
+          ...(reads.onPauseWait ? { onPauseWait: reads.onPauseWait } : {}),
           ...(typeof ask.turnedOff === "string" ? { turnedOff: ask.turnedOff } : {}),
           ...(ask.signal instanceof AbortSignal ? { signal: ask.signal } : {}),
           // The runner's own read of its close: the signal above is the run's process's, its reason words by now.
@@ -2566,6 +2569,9 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
   let keeps = false;
   /** Whether the run is at rest with a client attached (Loop.heldForClients), as its process last said. */
   let heldByClients = false;
+  /** Whether its claim waits for the pause of the run's kept computer to end (ComputerForClaimDeps.onPauseWait). */
+  let waitsForPause = false;
+  const handable = (): boolean => heldByClients || waitsForPause;
   let latest: HeldState | undefined;
   let started: Promise<LoopEnd> | undefined;
   /** Resolved once the run's process has its channel (or its start failed first): a command or a stop handed over
@@ -2913,7 +2919,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         // run on a sandbox), the same way (fd 6): the one address its hand-over names.
         const front = runAttachCliOf(launch.harness ?? harnessOfBody(revision.body as { harness?: string }), revision.body, launch.place, launch.existingComputer !== undefined) ? await openRunViewer(deps, claim.runId, log, "attach front") : undefined;
         mark("runner.viewer", at);
-        const heldSide = isolatedHeldFor({ ...deps, env: claimEnv, resultCheck, claimedPlane: capped.plane }, { claim, run: runRow, launch, revision, claimed: gatewayKey ? withGatewayKey(claimed, gatewayKey) : claimed, signal: loopDeps.signal, ...(loopDeps.claimGone ? { claimGone: loopDeps.claimGone } : {}), stopped: AbortSignal.any([loopDeps.signal, personStop.signal]), mailStop, login, ...(onepasswordRead ? { onepassword: onepasswordRead } : {}), ...(loopDeps.incarnation ? { incarnation: loopDeps.incarnation } : {}), ...(loopDeps.handBack ? { handBack: loopDeps.handBack } : {}), ...(loopDeps.passOn ? { passOn: loopDeps.passOn } : {}), ...(viewer ? { viewer: viewer.at } : {}), ...(front ? { front: front.at } : {}), ...(isolation.kind === "uid" && slot !== undefined ? { slotUid: slotId(slot) } : {}), archil: archilBegun, ...claimFlushBounds(loopDeps) }, cut, log, bigs);
+        const heldSide = isolatedHeldFor({ ...deps, env: claimEnv, resultCheck, claimedPlane: capped.plane }, { claim, run: runRow, launch, revision, claimed: gatewayKey ? withGatewayKey(claimed, gatewayKey) : claimed, signal: loopDeps.signal, ...(loopDeps.claimGone ? { claimGone: loopDeps.claimGone } : {}), stopped: AbortSignal.any([loopDeps.signal, personStop.signal]), mailStop, login, ...(onepasswordRead ? { onepassword: onepasswordRead } : {}), ...(loopDeps.incarnation ? { incarnation: loopDeps.incarnation } : {}), ...(loopDeps.handBack ? { handBack: loopDeps.handBack } : {}), ...(loopDeps.passOn ? { passOn: loopDeps.passOn } : {}), onPauseWait: (waiting) => { waitsForPause = waiting; loopDeps.heldForClients?.(handable()); }, ...(viewer ? { viewer: viewer.at } : {}), ...(front ? { front: front.at } : {}), ...(isolation.kind === "uid" && slot !== undefined ? { slotUid: slotId(slot) } : {}), archil: archilBegun, ...claimFlushBounds(loopDeps) }, cut, log, bigs);
         // A run's end asks for this claim's ledger writes before it reads its late stop (LoopDeps.ledgerSettled), and its
         // end commit asks again (journalTarget): the two waits share one release margin (endLedgerWaits), so a write that
         // outlasted the first gets no second whole margin, and the end's reads between them take none of it.
@@ -3090,7 +3096,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
                 return void (await endWaits.settled());
               case "clients":
                 heldByClients = args[0] === true;
-                return void loopDeps.heldForClients?.(heldByClients);
+                return void loopDeps.heldForClients?.(handable());
               case "releaseHeld": {
                 // Its release still gets further (LoopDeps.releaseHeld): a stop's grace moves by it, never past the most a
                 // last copy waits, however often its process asks.
@@ -3338,7 +3344,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
       return reason.kind === "command" && reason.cancel !== true && keeps;
     },
     heldForClients(): boolean {
-      return heldByClients;
+      return handable();
     },
     // The run's processes are the ones its kill ends: the tree under its process (process isolation), or every process of
     // its slot's uid while it holds the slot, its hold not settled (uid isolation). None before its process starts or once

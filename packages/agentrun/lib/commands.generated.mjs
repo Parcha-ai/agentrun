@@ -2249,6 +2249,26 @@ export const COMMANDS = [
   {
     "command": [
       "fs",
+      "delete-disk"
+    ],
+    "operationId": "deleteWorkspaceDisk",
+    "method": "DELETE",
+    "path": "/workspace/disk",
+    "pathParams": [],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "EXPERIMENTAL: delete the workspace's own Archil disk, and everything on it"
+  },
+  {
+    "command": [
+      "fs",
       "disk"
     ],
     "operationId": "getWorkspaceDisk",

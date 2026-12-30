@@ -109,6 +109,7 @@ export function questionsOf(args: Fields, redact: (s: string) => string = s => s
     if (questions.length === 4) {
       const last = questions[3]!;
       last.question = clip(last.question + "\n" + question, 2000);
+      if (last.wants && kindSpec(last.wants).whole) delete last.wants;
       continue;
     }
     const multiSelect = item.multiSelect === true;
@@ -119,7 +120,7 @@ export function questionsOf(args: Fields, redact: (s: string) => string = s => s
       ? choices(item.options, multiSelect, redact, again) : undefined;
     if (options) q.options = options;
     else if (kinds.includes(item.wants as DeviceKind)) {
-      const kind = item.wants as DeviceKind, { asks } = kindSpec(kind), read = asks ? asks.read(item, redact) : {};
+      const kind = item.wants as DeviceKind, { asks, whole } = kindSpec(kind), read = whole && q.question !== text ? undefined : asks ? asks.read(item, redact) : {};
       if (read) Object.assign(q, { wants: kind }, read);
     }
     questions.push(q);

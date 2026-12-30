@@ -50,7 +50,7 @@ async function waits(api, run) {
   assert.deepEqual([now.status, now.state, now.pending?.kind, now.pending?.question], ["input_required", "waiting", "question", QUESTION], JSON.stringify(now.pending));
   const asked = rows.findLast((row) => row.kind === "tool_result" && row.tool_name === "ask_person");
   assert.equal(asked.tool_status, "success");
-  assert.ok(JSON.stringify(asked).includes(`Asked the person: ${QUESTION}. Waiting for their answer.`), JSON.stringify(asked));
+  assert.ok(JSON.stringify(asked).includes(`Asked the person: ${QUESTION} Waiting for their answer.`), JSON.stringify(asked));
 }
 
 for (const harness of HARNESSES) {
@@ -146,7 +146,7 @@ test("where the runner can't say whether a wake stands, the question is asked; a
     const { output, isError, control } = await askPerson.execute({ question: QUESTION });
     return { text: output.map((one) => one.text).join(""), isError: isError === true, ends: control?.terminate === true };
   };
-  const asked = { text: `Asked the person: ${QUESTION}. Waiting for their answer.`, isError: false, ends: true };
+  const asked = { text: `Asked the person: ${QUESTION} Waiting for their answer.`, isError: false, ends: true };
   assert.deepEqual(await answer(undefined), asked);
   assert.deepEqual(await answer(async () => false), asked);
   assert.deepEqual(await answer(async () => { throw new Error("The store can't be read."); }), asked);

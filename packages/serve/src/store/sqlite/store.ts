@@ -25,7 +25,7 @@ import { randomUUID } from "node:crypto";
 import { advanceUsageControl, consumeUsageEndCut, readUsageCut, readUsageHead } from "../usage-snapshots.js";
 import { JournalPositionChanged, RevisionMovedOn, TurnConflict } from "../store.js";
 import { AGENT_CREATES, claimCreate, commitReceipt, messageScope, turnScope, type MutationKey, readReceipt, reserveReceipt } from "../mutation-receipt.js";
-import { CLOSING, isClosing, messageWaits, neverReopens } from "../closing.js";
+import { CLOSING, isClosing, messageWaits, neverReopens, stopWaits } from "../closing.js";
 import { claimFence, storeNow, type StoreNow } from "../fence.js";
 import { endMarks, opensAt, pauseOpens, wakeNeedsKey } from "../own-wake.js";
 import { JOURNAL_FIRST_ID, type JournalLanding, newLanding, RunStorage, writeCopyLostAfterEnd } from "../journal/storage.js";
@@ -1534,7 +1534,7 @@ class SqliteStore implements Store, LeaseStore {
         return row && revisionOf(row);
       },
       list: async ({ archived = false, purged = false, workspace } = {}) =>
-        (await db.all<AgentRecord>(`SELECT ${AGENT_COLUMNS} FROM agents WHERE archived_at IS ${archived ? "NOT NULL" : "NULL"}${purged ? "" : " AND purged_at IS NULL"}${workspace === undefined ? "" : " AND workspace = ?"} ORDER BY created_at, id`, ...(workspace === undefined ? [] : [workspace]))).map(agentOf),
+        (await db.all<AgentRecord>(`SELECT ${AGENT_COLUMNS} FROM agents WHERE ${archived === "any" ? "1 = 1" : `archived_at IS ${archived ? "NOT NULL" : "NULL"}`}${purged ? "" : " AND purged_at IS NULL"}${workspace === undefined ? "" : " AND workspace = ?"} ORDER BY created_at, id`, ...(workspace === undefined ? [] : [workspace]))).map(agentOf),
       workspace: async (id) => {
         const row = await db.get<{ workspace: string | null }>("SELECT workspace FROM agents WHERE id = ?", id);
         return row && row.workspace;
@@ -1972,6 +1972,7 @@ class SqliteStore implements Store, LeaseStore {
           triggerId, key,
         ))?.key,
       soonest: async () => (await db.get<{ at: number | null }>("SELECT MIN(next_at) AS at FROM triggers WHERE enabled = 1 AND next_at IS NOT NULL"))?.at ?? null,
+      awaited: async () => (await db.get(`SELECT 1 AS found FROM triggers WHERE enabled = 1 AND next_at IS NULL AND ${d.jsonText("source", ["kind"])} = 'run' LIMIT 1`)) !== undefined,
       roomTaken: (triggerId, clockNow) => roomTakenOf(db, triggerId, clockNow),
       held: async (triggerId, clockNow, except) =>
         (await db.get<{ key: string }>(
@@ -4734,7 +4735,7 @@ class SqliteStore implements Store, LeaseStore {
     const result = await this.#db.transaction(async (tx) => {
       await lockCommandsOf(tx, runId);
       if (slot) await reserveReceipt(tx, slot, this.#now);
-      if (neverReopens(kind, body) && (await isClosing(tx, runId))) throw new RunFinal(runId);
+      if (neverReopens(kind, body) && ((await isClosing(tx, runId)) || (await stopWaits(tx, runId)))) throw new RunFinal(runId);
       if (questionMark !== undefined) {
         // Journal commits, claims, cancellation and every command move list_mark in their
         // own transaction. Lock the version through insert, including across API processes.

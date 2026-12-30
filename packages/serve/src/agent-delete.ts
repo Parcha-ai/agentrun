@@ -69,8 +69,9 @@ export interface AgentDeleteHost {
   forgetSignIns(agentId: string): Promise<void>;
   /** The agent's own computer deleted at its provider, and its record with it; an ApiError while it cannot be yet. */
   removeOwnComputer(agentId: string): Promise<void>;
-  /** The agent's Archil disk deleted, when one is stored on it, whatever the server's Archil settings are now
-   *  (archil-routes.ts removeAgentDisk); an ApiError (503 unavailable) while it is not, Archil off included. */
+  /** The agent's folder on its workspace's Archil disk deleted (archil-routes.ts removeAgentFolder; never one a computer
+   *  still holds), then the agent's own Archil disk, when one is stored on it, whatever the server's Archil settings are
+   *  now (removeAgentDisk); an ApiError (503 unavailable) while either is not, Archil off included. */
   removeDisk(agentId: string): Promise<void>;
   /** A final run's things outside its rows: its folders (its own folder on an Archil disk its launch named, read from its
    *  launch record, which goes with its rows after; an ApiError (503 unavailable) while that folder is not deleted

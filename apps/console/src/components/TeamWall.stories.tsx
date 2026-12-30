@@ -35,7 +35,7 @@ export const Worker: Story = { render: () => {
 /** A worker that never had a run says why. */
 export const OneDidNotStart: Story = { render: () => {
   const t = team();
-  return <div className="h-dvh"><LiveRun v2={madeClient(t.lead, [t.working, t.done], undefined, { listTriggers: async () => ({ triggers: [madeStart("stock-count", "No computer was free.")] }) })} runId="lead" caps={CAPS} agentName={(id) => NAMES[id] ?? id} /></div>;
+  return <div className="h-dvh"><LiveRun v2={madeClient(t.lead, [t.working, t.asleep, t.done], undefined, { listTriggers: async () => ({ triggers: [madeStart("stock-count", "No computer was free.")] }) })} runId="lead" caps={CAPS} agentName={(id) => NAMES[id] ?? id} /></div>;
 } };
 /** The lead itself asks: it is answered in its strip. */
 export const LeadAsks: Story = { render: () => {

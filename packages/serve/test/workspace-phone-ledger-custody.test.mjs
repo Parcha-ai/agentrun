@@ -256,6 +256,18 @@ for (const [kind, title, error, row] of [
   });
 }
 
+test("a retry with a shorter timeout finds the phone created with the old timeout", async (t) => {
+  const { reader, writer, fake, clock } = await setup(t);
+  fake.sessions.clear();
+  const first = await reader.create({ ...spec, lifetimeMs: 1_800_000 }, { requestId });
+  assert.equal(first.ok, true);
+  await clock.sleep(10_000);
+  const retry = await writer.create({ ...spec, lifetimeMs: 240_000 }, { requestId });
+  assert.deepEqual(retry, first);
+  assert.equal(fake.sessions.size, 1);
+  assert.deepEqual(fake.requests().filter(one => one.method === "POST").map(one => one.body.timeout_seconds), [1800]);
+});
+
 test("ordinary phone create and release keep the compute ledger and interval totals", async (t) => {
   const { store, clock, fake, reader } = await setup(t);
   fake.sessions.clear();
