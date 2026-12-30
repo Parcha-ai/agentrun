@@ -25,17 +25,30 @@ or dollars the review says so on the pull request.
 
 ## Setting it up
 
-1. A GitHub App: contents read, pull requests write, checks write, nothing else, installed on this repository.
-2. An AgentRun workspace of its own, with money paid in and no automatic top-up. Its balance is the last limit.
-3. `bash setup.sh <App ID> <the App's .pem file>`, as an admin of the repository. It asks for the keys, shows none of them,
+1. An AgentRun workspace of its own, with money paid in and no automatic top-up. Its balance is the last limit.
+2. `bash setup.sh`, as an admin of the repository. It asks for the keys, shows none of them,
    makes the three environments for the default branch alone, makes the agent and asks whether to switch the reviewer on:
 
 | Environment | Secrets | The key's rights |
 |---|---|---|
-| `rereview` | `REREVIEW_APP_KEY`, `REREVIEW_AGENTRUN_KEY` | the App's key; `runs:read`, `runs:write`, `agents:read` |
+| `rereview` | `REREVIEW_AGENTRUN_KEY` | `runs:read`, `runs:write`, `agents:read` |
 | `rereview-cleanup` | `REREVIEW_CLEANUP_KEY` | `agents:write`, `runs:read`; its owner is an admin |
 | `rereview-setup`, a person approves each use | `REREVIEW_SETUP_KEY` | `agentrun:deploy`; deleted after its one use |
 
-It sets the variables `REREVIEW_APP_ID`, `REREVIEW_ON` and `REREVIEW_CLEANUP`.
+It sets the variables `REREVIEW_ON` and `REREVIEW_CLEANUP`.
+
+The review and the check are written with the job's own GitHub token (contents read, pull requests write, checks write), so
+they come from `github-actions`. Another workflow of this repository can write under that name too. What the reviewer
+believes of its own earlier work is therefore signed with the key in `rereview`, which only the default branch may use: each
+finding as it wrote it, with its place; and in a review's last line the commit it read, when, what is settled and which
+findings are open. Nothing is read out of the words above that line. What the other reviewer has read is taken from the last
+line of its one summary, in its own form and its own versions, and only when that commit is one of this pull request.
+Without a run the check is green only when the reviewer itself has read the pull request before and nothing of it has
+changed since. Every review says from which commit on the reviewer has read the pull request; a 5/5 speaks for that part
+alone. A thread or a review under this name without a good signature counts for nothing, and the review says how many there
+are. A finding that was open and is now deleted or rewritten is said to be missing, and the review is never 5/5 then. With a
+new key the reviewer no longer knows its earlier findings. The signature does not stop another workflow from writing a
+review or a check that looks like one of these to a person, so the check is no approval; before it is ever required, the
+reviewer needs an App of its own.
 
 To switch it off, set `REREVIEW_ON` to anything else.

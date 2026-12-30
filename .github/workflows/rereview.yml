@@ -7,7 +7,8 @@ on:
 permissions: {}
 env:
   BOT_TAG: '@agentrun-reviewer' # the same word as in the first job's condition
-  BOT_APP_ID: ${{ vars.REREVIEW_APP_ID }} # our App, which writes the review and the check
+  BOT_APP_ID: '15368' # GitHub's own App for jobs, which writes the review and the check with the job's token
+  BOT_USER_ID: '41898282' # its account, github-actions[bot]
   BOT_APPS: '220465196 362896464' # the Apps that may ask, by account number; a person needs write access
   REVIEWER_IDS: '165735046' # whose findings are looked at again, beside our own
   AGENTRUN_BASE_URL: https://api.agentrun.ai/v2
@@ -45,7 +46,9 @@ jobs:
       group: rereview-${{ github.event.issue.number }}
       cancel-in-progress: false
     permissions:
-      contents: read # what is written is written by the App
+      contents: read
+      pull-requests: write
+      checks: write
     outputs:
       check: ${{ steps.review.outputs.check }}
     steps:
@@ -53,42 +56,27 @@ jobs:
         with:
           ref: ${{ github.event.repository.default_branch }}
           fetch-depth: 0
-      - id: app
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
-        with:
-          app-id: ${{ vars.REREVIEW_APP_ID }}
-          private-key: ${{ secrets.REREVIEW_APP_KEY }}
-          permission-contents: read
-          permission-pull-requests: write
-          permission-checks: write
       - id: review
         run: python3 -I .github/rereview/rereview.py run
         env:
-          BOT_TOKEN: ${{ steps.app.outputs.token }}
-          BOT_SLUG: ${{ steps.app.outputs.app-slug }}
+          BOT_TOKEN: ${{ github.token }}
           CODE_DIR: ${{ github.workspace }}
           AGENTRUN_API_KEY: ${{ secrets.REREVIEW_AGENTRUN_KEY }}
   close:
     needs: review
     if: always() && needs.review.outputs.check != ''
     runs-on: ubuntu-latest
-    environment: rereview # its secrets are given to the default branch alone
     timeout-minutes: 3
     permissions:
       contents: read
+      checks: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.event.repository.default_branch }}
           sparse-checkout: .github/rereview
           persist-credentials: false
-      - id: app
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
-        with:
-          app-id: ${{ vars.REREVIEW_APP_ID }}
-          private-key: ${{ secrets.REREVIEW_APP_KEY }}
-          permission-checks: write
       - run: python3 -I .github/rereview/rereview.py close
         env:
-          BOT_TOKEN: ${{ steps.app.outputs.token }}
+          BOT_TOKEN: ${{ github.token }}
           CHECK_ID: ${{ needs.review.outputs.check }}

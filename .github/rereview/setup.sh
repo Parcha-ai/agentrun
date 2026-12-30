@@ -1,10 +1,9 @@
 #!/bin/bash
 # Puts the reviewer's keys into GitHub, with your own GitHub sign-in. Asks for each value; shows and stores none.
 # Then makes the reviewer's agent with your approval and asks whether to switch it on.
-# Usage: bash setup.sh <the App's number> <the App's .pem file>
+# Usage: bash setup.sh
 set -euo pipefail
-R=Parcha-ai/agentrun; APP=${1:?the number of the App}; PEM=${2:?the .pem file of the App}
-[[ $APP =~ ^[0-9]+$ ]] && grep -q 'PRIVATE KEY' "$PEM" || { echo "STOP: that is not a number and a .pem file. Nothing changed."; exit 1; }
+R=Parcha-ai/agentrun
 gh api "repos/$R/contents/.github/workflows/rereview-setup.yml" --jq .name >/dev/null || { echo "STOP: the reviewer's files are not on main yet. Nothing changed."; exit 1; }
 [ "$(gh api "repos/$R" --jq .permissions.admin)" = true ] || { echo "STOP: this GitHub sign-in is not an admin of $R. Nothing changed."; exit 1; }
 ME=$(gh api user --jq .id)
@@ -17,7 +16,6 @@ place() { # an environment that only the main branch may use, and with "$2" a pe
   [ "$(gh api "repos/$R/environments/$1/deployment-branch-policies" --jq '[.branch_policies[].name]|join(",")')" = main ] || { echo "STOP: $1 is open to more than main"; exit 1; }
 }
 place rereview null; place rereview-cleanup null; place rereview-setup "[{\"type\":\"User\",\"id\":$ME}]"
-gh secret set REREVIEW_APP_KEY -R $R --env rereview < "$PEM"
 printf %s "$RUNS" | gh secret set REREVIEW_AGENTRUN_KEY -R $R --env rereview
 printf %s "$CLEAN" | gh secret set REREVIEW_CLEANUP_KEY -R $R --env rereview-cleanup
 unset_setup() { # whatever way this ends, the key that may change agents does not stay on GitHub
@@ -27,7 +25,6 @@ unset_setup() { # whatever way this ends, the key that may change agents does no
 }
 trap unset_setup EXIT; trap 'exit 1' INT TERM HUP
 printf %s "$SETUP" | gh secret set REREVIEW_SETUP_KEY -R $R --env rereview-setup
-gh variable set REREVIEW_APP_ID -R $R --body "$APP"
 gh variable set REREVIEW_ON -R $R --body off
 echo "The keys are in. The reviewer is still off."
 W=rereview-setup.yml; api() { gh api "repos/$R/actions/$1" "${@:2}"; }
@@ -42,7 +39,7 @@ api "runs/$RUN/pending_deployments" -X POST -F "environment_ids[]=$E" -f state=a
 for _ in $(seq 90); do C=$(api "runs/$RUN" --jq '.conclusion // empty'); [ -n "$C" ] && break; sleep 2; done
 unset_setup
 [ "$C" = success ] || { echo "STOP: the set-up job ended with '$C': https://github.com/$R/actions/runs/$RUN . The reviewer is off."; exit 1; }
-echo "The agent is made. You can delete the .pem file now."
+echo "The agent is made."
 read -rp "Type on to switch the reviewer on, at most 20 reviews and 10 dollars a day (anything else leaves it off): " Y
 if [ "$Y" = on ]; then gh variable set REREVIEW_CLEANUP -R $R --body on; gh variable set REREVIEW_ON -R $R --body on; echo "DONE. It is ON. Off again: gh variable set REREVIEW_ON -R $R --body off"
 else echo "DONE. It is OFF. On: gh variable set REREVIEW_CLEANUP -R $R --body on; gh variable set REREVIEW_ON -R $R --body on"; fi
