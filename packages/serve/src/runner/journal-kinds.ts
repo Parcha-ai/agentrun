@@ -614,6 +614,9 @@ export interface EndData {
   readonly outcome?: "completed" | "escalated" | "stopped" | "cancelled";
   /** On a stop that is the host's own and no person's (goal-says.ts by_host): the run's goal stays (going-on.ts). */
   readonly byHost?: true;
+  /** On a stopped end: the turn broke off by itself, or reached its model login's plan limit, seen by the claim that ran it,
+   *  and nobody stopped it: a wake the run set on itself may open it (store/goal-row.ts opensAt). Absent: not known, so none. */
+  readonly brokeOff?: true;
   /** What the run cost, as its end knows it: null when unknown, which clears a cost an earlier end of the run stored (a
    *  follow-up's end). Absent: the stored cost is left as it is. */
   readonly costUsd?: number | null;
