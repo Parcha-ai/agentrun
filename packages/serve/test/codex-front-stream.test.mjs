@@ -377,3 +377,42 @@ test("a sub-agent's item under the id of the main thread's own ends alone: the h
   out.push(...[child(delta("child")), child(completed()), delta(`${S1.slice(12)} after`), completed()].flatMap((message) => screen(message)));
   assert.deepEqual(out.filter(({ params }) => params.delta).map(({ params }) => [params.threadId, params.delta]), [["child", "child"], ["th", "Before [redacted] after"]]);
 });
+
+/** What `screen` sends a client of one message of `threadId`, in pieces of `size`: its pieces joined, and its end's text. */
+function saidIn(screen, redact, threadId, itemId, text, size) {
+  const got = [];
+  const item = (words) => ({ id: itemId, type: "agentMessage", text: words });
+  const send = (message) => {
+    for (const one of screen(message)) got.push(JSON.parse(redact(JSON.stringify(one)))), screen.sent(one);
+  };
+  send({ method: "item/started", params: { threadId, turnId: "tu", item: item("") } });
+  for (const piece of text.match(new RegExp(`[^]{1,${size}}`, "g"))) send(delta(piece, itemId, undefined, { threadId }));
+  send({ method: "item/completed", params: { threadId, turnId: "tu", item: item(text) } });
+  return [got.filter((one) => one.method === "item/agentMessage/delta").map((one) => one.params.delta).join(""), got.at(-1).params.item.text];
+}
+
+test("a value over several messages of a thread reads the same in its pieces and whole, and each thread is read by itself", { timeout: 60_000 }, () => {
+  const key = `${S1}Lm5Kd8Wq`;
+  const { redact, held } = redactorOf([key]);
+  const [first, middle, last] = [key.slice(0, 10), key.slice(10, 19), key.slice(19)];
+  const long = `${last} as said.${" more plain words".repeat(80)}`;
+  for (const size of [1, 7, 700, 5000]) {
+    const screen = clientStreams(redact, held);
+    const both = (words) => [words, words];
+    assert.deepEqual(saidIn(screen, redact, "th", "i1", `It is ${first}`, size), both(`It is ${first}`));
+    assert.deepEqual(saidIn(screen, redact, "th", "i2", middle, size), both("[redacted]"));
+    assert.deepEqual(saidIn(screen, redact, "sub", "i2", `${last}, a sub-agent's`, size), both(`${last}, a sub-agent's`));
+    assert.deepEqual(saidIn(screen, redact, "th", "i3", long, size), both(long.replace(last, "[redacted]")), `pieces of ${size}`);
+  }
+});
+
+test("a thread's answer and what comes live after it are read as one conversation", () => {
+  const { redact, held } = redactorOf([S1]);
+  const turn = (text) => ({ id: text, items: [{ id: "u", type: "userMessage", content: [] }, { id: "a", type: "agentMessage", text }] });
+  const screen = clientStreams(redact, held);
+  const [shown] = screen({ id: 1, result: { thread: { id: "th", turns: [turn(`It is ${S1.slice(0, 8)}`), turn(S1.slice(8, 16))] } } });
+  assert.deepEqual(shown.result.thread.turns.map(({ items }) => items[1].text), ["It is [redacted]", "[redacted]"]);
+  assert.deepEqual(saidIn(screen, redact, "th", "i3", `${S1.slice(16)} end`, 3), ["[redacted] end", "[redacted] end"]);
+  const plain = { id: 2, result: { thread: { id: "th", turns: [turn("one"), turn("two")] } } };
+  assert.equal(clientStreams(redact, held)(plain)[0], plain);
+});

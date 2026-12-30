@@ -1427,7 +1427,7 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
     : undefined;
   let capAnswer = capRow?.text ?? null;
   if (capRow?.kind === "text_block" && capAnswer !== null && (capAnswer.length >= CAPS.text || capAnswer.endsWith("...") || capAnswer === "[redacted]")) {
-    const whole = (await runTimeline(store, runId, BACKGROUND_CONTEXT, { settled: true, caps: { text: Number.POSITIVE_INFINITY } })).find((r) => r.id === capRow.id)?.text;
+    const whole = (await runTimeline(store, runId, BACKGROUND_CONTEXT, { settled: true, caps: { text: Number.POSITIVE_INFINITY } }, undefined, values)).find((r) => r.id === capRow.id)?.text;
     if (typeof whole === "string") capAnswer = wholeAnswerFor(values).serve(whole);
   }
   // Why a completed agentic run with an output schema has no output (its answer still missed the schema after the runner's

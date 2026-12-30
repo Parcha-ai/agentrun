@@ -36,6 +36,8 @@ import { CLAUDE_SCREEN, type ScreenRules, screenClient } from "./claude-run-scre
 import { PI_SCREEN } from "./pi-run-screen.js";
 import { codexCapWords } from "./cap-terminal.js";
 import { type CutAhead, frameQueue } from "./run-front-queue.js";
+import { MIN_SECRET } from "../redact/secrets.js";
+import { coveredEdges } from "./redact.js";
 import { ATTACH_BACKGROUND_HOLD_MS } from "./loop/background-ended.js";
 import { unbegunMessages } from "./unbegun-messages.js";
 import type { FileSuggestions } from "./file-names.js";
@@ -864,8 +866,8 @@ const STREAMED: readonly [RegExp, string][] = [[/^item\/.+[dD]elta$/, "delta"], 
  *  cut two tails back, at a blank only, and only where redacting the two sides apart gives what redacting them together
  *  does, so no held value ever spans the cut. A stream with no such cut runs to STREAM_MAX, then sends no more pieces. What is held back goes, redacted whole, before the
  *  item's end (`item/completed`) or its own thread's turn's (`turn/completed`): a sub-agent's turn runs beside the main one's. */
-export function streamScreen(redact: (text: string) => string, held: () => readonly string[]): (message: RpcMessage) => RpcMessage[] {
-  type Stream = { message: RpcMessage; field: string; itemId: unknown; raw: string; sent: number; over: boolean; fresh: number };
+export function streamScreen(redact: (text: string) => string, held: () => readonly string[], before: (threadId: unknown) => string = () => ""): (message: RpcMessage) => RpcMessage[] {
+  type Stream = { message: RpcMessage; field: string; itemId: unknown; raw: string; sent: number; over: boolean; fresh: number; before: string };
   const streams = new Map<string, Stream>();
   const shown = (raw: string, out: string, hold: number): number => {
     const visible = raw.length - hold;
@@ -873,20 +875,24 @@ export function streamScreen(redact: (text: string) => string, held: () => reado
     const shift = raw.length - out.length + 2 * (out.split("[redacted]").length - 1);
     return Math.max(0, visible - shift);
   };
+  /** `raw`, what `stream` keeps or its beginning, redacted, a held value that goes on into it from what its thread said
+   *  before (`before`) covered in it. */
+  const cutOf = (stream: Stream, raw = stream.raw): string => redact(stream.before ? wentOn(stream.before, raw, held()) : raw);
   /** Drops what `stream` sent before a cut two tails back, where its redaction splits whole. */
   const slide = (stream: Stream, hold: number): void => {
     if (stream.raw.length <= STREAM_WINDOW + 2 * hold) return;
     const limit = stream.raw.length - 2 * hold;
     let blank = limit - 1;
     while (blank > 0 && !/\s/.test(stream.raw[blank]!)) blank--;
-    const whole = redact(stream.raw);
+    const whole = cutOf(stream);
     // At a blank only: a cut elsewhere can split a shape the redactor finds whole alone (a JWT in compact JSON).
     for (const cut of blank > 0 ? [blank + 1] : []) {
-      const before = redact(stream.raw.slice(0, cut));
-      if (before.length > stream.sent) continue;
-      if (before + redact(stream.raw.slice(cut)) !== whole) continue;
+      const gone = cutOf(stream, stream.raw.slice(0, cut));
+      if (gone.length > stream.sent) continue;
+      if (gone + redact(stream.raw.slice(cut)) !== whole) continue;
       stream.raw = stream.raw.slice(cut);
-      stream.sent -= before.length;
+      stream.sent -= gone.length;
+      stream.before = "";
       return;
     }
     // No cut keeps its redaction whole: past STREAM_MAX the stream sends no more pieces (its item's end has the text).
@@ -896,7 +902,7 @@ export function streamScreen(redact: (text: string) => string, held: () => reado
   const next = (stream: Stream, whole: boolean): RpcMessage[] => {
     if (stream.over) return [];
     stream.fresh = 0;
-    const out = redact(stream.raw);
+    const out = cutOf(stream);
     const hold = widestForm(held());
     const keep = whole ? out.length : shown(stream.raw, out, hold);
     const sending = keep > stream.sent ? out.slice(stream.sent, keep) : "";
@@ -921,7 +927,7 @@ export function streamScreen(redact: (text: string) => string, held: () => reado
     if (field !== undefined && typeof params[field] === "string") {
       const key = JSON.stringify([method, params.threadId, params.itemId, params.contentIndex, params.summaryIndex]);
       let stream = streams.get(key);
-      if (!stream) streams.set(key, (stream = { message, field, itemId: params.itemId, raw: "", sent: 0, over: false, fresh: 0 }));
+      if (!stream) streams.set(key, (stream = { message, field, itemId: params.itemId, raw: "", sent: 0, over: false, fresh: 0, before: method === "item/agentMessage/delta" ? before(params.threadId) : "" }));
       stream.message = message;
       if (stream.over) return [];
       stream.raw += params[field] as string;
@@ -935,12 +941,56 @@ export function streamScreen(redact: (text: string) => string, held: () => reado
   };
 }
 
+/** `text` with a held value of `values` that goes on into it from `before`, or that it goes on with and may end later,
+ *  covered in it (redact.ts coveredEdges). */
+const wentOn = (before: string, text: string, values: readonly string[]): string => coveredEdges([before, text], values.filter((one) => one.length >= MIN_SECRET), true)?.[1] ?? text;
+
+/** One client's view of what each thread said, its messages read as one text: in a thread's answer, and as they come live.
+ *  `end`: the end of what a thread said, shorter than the longest value, in memory alone. Each thread is read by itself. */
+function threadSeams(held: () => readonly string[]): { covered(message: RpcMessage): RpcMessage; end(threadId: unknown): string } {
+  const ends = new Map<unknown, string>();
+  const end = (threadId: unknown): string => ends.get(threadId) ?? "";
+  const keep = (threadId: unknown, said: string): void => {
+    const longest = held().reduce((most, one) => Math.max(most, one.length), 0);
+    ends.delete(threadId);
+    if (longest > 1) ends.set(threadId, said.slice(1 - longest));
+    if (ends.size > THREADS_KEPT) ends.delete(ends.keys().next().value);
+  };
+  type Item = { type?: unknown; text?: unknown };
+  const says = (item: unknown): item is Item & { text: string } => (item as Item | null)?.type === "agentMessage" && typeof (item as Item).text === "string";
+  const covered = (message: RpcMessage): RpcMessage => {
+    const params = message.params as { item?: unknown; threadId?: unknown } | undefined;
+    if (message.method === "item/completed" && says(params?.item)) {
+      const { item, threadId } = params;
+      const before = end(threadId);
+      const text = before ? wentOn(before, item.text, held()) : item.text;
+      keep(threadId, before + item.text);
+      return text === item.text ? message : { ...message, params: { ...params, item: { ...item, text } } };
+    }
+    const result = message.result as { thread?: { id?: unknown; turns?: unknown } } | undefined;
+    const turns = message.method === undefined && Array.isArray(result?.thread?.turns) ? (result.thread.turns as ({ items?: unknown } | null)[]) : undefined;
+    if (!turns) return message;
+    const texts = turns.flatMap((turn) => (Array.isArray(turn?.items) ? turn.items.filter(says).map((item) => item.text) : []));
+    if (!texts.length) return message;
+    keep(result!.thread!.id, texts.join(""));
+    const shown = coveredEdges(texts, held().filter((one) => one.length >= MIN_SECRET), true);
+    if (!shown) return message;
+    let at = 0;
+    const thread = { ...result!.thread, turns: turns.map((turn) => (Array.isArray(turn?.items) ? { ...turn, items: turn.items.map((item) => (says(item) ? { ...item, text: shown[at++]! } : item)) } : turn)) };
+    return { ...message, result: { ...result, thread } };
+  };
+  return { covered, end };
+}
+/** How many threads' ends one client's view keeps: the run's own and its sub-agents'. */
+const THREADS_KEPT = 32;
+
 /** A client's streamed items: only those whose start (`item/started`) it was sent (`sent`, called once the frame went to
  *  it, its withheld shape included) stream to it, through streamScreen; one it joined in the middle of (a TUI that
  *  reconnects), or whose start was dropped, streams nothing, its end (`item/completed`, the whole text, redacted whole) its
  *  first word of it, so no piece of a held value split before then reaches it. */
 export function clientStreams(redact: (text: string) => string, held: () => readonly string[]): ((message: RpcMessage) => RpcMessage[]) & { sent(message: RpcMessage): void } {
-  const screen = streamScreen(redact, held);
+  const seams = threadSeams(held);
+  const screen = streamScreen(redact, held, seams.end);
   /** Each item's thread, by thread and item id: two threads' items may have one id. */
   const started = new Map<string, unknown>();
   const keyOf = (threadId: unknown, itemId: unknown): string => JSON.stringify([threadId, itemId]);
@@ -953,7 +1003,7 @@ export function clientStreams(redact: (text: string) => string, held: () => read
     const params = (message.params ?? {}) as Record<string, unknown>;
     const streamed = typeof method === "string" && STREAMED.some(([pattern, field]) => pattern.test(method) && typeof params[field] === "string");
     if (streamed && !started.has(keyOf(params.threadId, params.itemId))) return [];
-    const out = screen(message);
+    const out = screen(seams.covered(message));
     if (method === "item/completed") started.delete(keyOf(params.threadId, (params.item as { id?: unknown } | undefined)?.id));
     if (method === "turn/completed") for (const [key, thread] of started) if (thread === params.threadId) started.delete(key);
     return out;

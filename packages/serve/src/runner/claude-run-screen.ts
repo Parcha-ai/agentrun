@@ -233,7 +233,7 @@ export const claudeFrameIn = (data: unknown, binary: boolean): FrameIn => frameI
 /** The pieces of the answer being written, as one client is sent them: each of its blocks of text as it may be shown
  *  by now (liveBlocks); what is held back of the last one is dropped, as the whole message follows. A clear drops the
  *  answer's held-back text and goes through only when a piece of that answer was already sent. */
-function pieces(redact: (text: string) => string, held: () => readonly string[]): { sent(piece: unknown): string[]; whole(message: unknown): void } {
+function pieces(redact: (text: string) => string, held: () => readonly string[]): { sent(piece: unknown, before?: string): string[]; whole(message: unknown): void } {
   let id = "";
   let sent = false;
   let shown = liveBlocks(redact, held);
@@ -241,7 +241,7 @@ function pieces(redact: (text: string) => string, held: () => readonly string[])
   const whole = (message: unknown): void => {
     if (id && isObject(message) && isObject(message.message) && message.message.id === id) shown.whole();
   };
-  const pieceOut = (piece: unknown): string[] => {
+  const pieceOut = (piece: unknown, before = ""): string[] => {
     if (!isObject(piece) || typeof piece.id !== "string" || !ACK.test(piece.id)) return [];
     if (piece.clear === true) {
       if (id !== piece.id) return [];
@@ -252,7 +252,7 @@ function pieces(redact: (text: string) => string, held: () => readonly string[])
       return had ? [JSON.stringify({ live: { id: piece.id, clear: true } })] : [];
     }
     if (typeof piece.at !== "number" || !Number.isSafeInteger(piece.at) || typeof piece.text !== "string") return [];
-    if (id !== piece.id) (id = piece.id), (sent = false), (shown = liveBlocks(redact, held));
+    if (id !== piece.id) (id = piece.id), (sent = false), (shown = liveBlocks(redact, held, before));
     const out = shown.more(piece.at, piece.text);
     if (out.length) sent = true;
     return out.map(({ at, text }) => JSON.stringify({ live: { id, at, text } }));
@@ -300,7 +300,7 @@ export function screenClient(opts: ClaudeClientOptions & { readonly rules: Scree
   const piece = opts.held ? pieces(opts.redact, opts.held) : undefined;
   // A message in several records (Claude Code's) is read as one, in the order the hub sends them: in the history all of
   // it, then from what went before.
-  const records = opts.held ? messageRecords(opts.held) : undefined;
+  const records = opts.held ? messageRecords(opts.held, ["text", "thinking"]) : undefined;
   const joined = (frame: Frame): Frame => {
     if (!records) return frame;
     if (Array.isArray(frame.history)) return { ...frame, history: records(frame.history) };
@@ -311,7 +311,9 @@ export function screenClient(opts: ClaudeClientOptions & { readonly rules: Scree
       const frame = joined(given);
       const chars = JSON.stringify(frame).length;
       if ("live" in frame) {
-        const live = () => { for (const text of piece?.sent(frame.live) ?? []) opts.send(text); };
+        // Read now, not when its turn comes: what was said by then may be more.
+        const before = records?.end();
+        const live = () => { for (const text of piece?.sent(frame.live, before) ?? []) opts.send(text); };
         return queue.waits(chars) ? queue.add(chars, async () => live()) : live();
       }
       const out = (redact: ClaudeClientOptions["redact"]) => frameOut(frame, rules, redact, opts.withheld, opts.held);
