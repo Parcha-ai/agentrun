@@ -3711,8 +3711,9 @@ over the definition, and the definition over the server's default, whose `enable
 `AGENTRUN_SUBAGENTS_DEFAULT=off`. How deep Codex's sub-agents nest in a headless run is Codex's to say.
 
 A headless run also needs its harness named in the server's `AGENTRUN_SUBAGENTS_HARNESSES` (such as
-`codex,claude-agent`). Left out, no headless run has sub-agents, whatever `subagents` says. The Codex and Claude Code
-terminals follow `subagents` without it. A run on its host's model login has none.
+`codex,claude-agent`). Left out, no headless run has sub-agents, whatever `subagents` says. A run keeps what
+the server said when it started: one started before its harness was named has none. The Codex and Claude Code terminals
+follow `subagents` without it. A run on its host's model login has none.
 
 In a headless run with them on:
 
@@ -7868,6 +7869,18 @@ With `contact` in the same setting (`AGENTRUN_DEVICE_ANSWERS=location,contact`) 
 the one the person chose: `"given": {"name": "Ada Example", "phones": ["+49 30 5550 100"]}`. The server refuses what the
 question did not ask for. The name was written by others, so the agent reads it in quotes, on one line. A run that was given
 a contact is kept like one that was given a place, with `not_exportable: "contact"`.
+
+With `free_times` in it a question can ask when the person is free (experimental): `wants: "free_times"`, the days in `from`
+and `to`, 31 at most, and in `hours` the part of each day, 08:00 to 20:00 without it. A client answers with the free times,
+200 at most, each within one day, by the calendars the person counts as their own on that device:
+`"given": {"free": [{"from": "2027-01-04T09:00:00+01:00", "to": "2027-01-04T10:30:00+01:00"}]}`. Nothing of what is in the
+calendar can be sent, and a time outside the days and hours asked about is refused. The agent reads that other calendars may
+not have been looked at. Such a run is kept like one that was given a place, with `not_exportable: "free_times"`. With
+`calendar_entry` a question can propose one entry (`title`, `start`, `end`, `place`, `all_day`), and
+`"given": {"added": true}` says that the person added it, perhaps changed. A question of either kind that lacks its days, or
+its title and times, reaches no person: the agent's call fails and says what is missing. A proposed entry's
+title and place are covered as a question's words are: with a covered title the question is one to answer in words, and a
+covered place is left out.
 
 A run names up to `limits.max_files_per_run`, 20, ready files in `file_ids`: an unknown, pending or repeated one is
 `422` at `file_ids` before anything starts. Each is copied, never linked, into the run's `work/inputs/` at its `path`,

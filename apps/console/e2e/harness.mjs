@@ -356,6 +356,20 @@ export async function signedIn(page) {
   await page.waitForFunction(() => !document.querySelector('input[type="password"]'));
 }
 
+/** Waits until `card` (a locator) has stood in one place for longer than the half second the console asks of an answer
+ *  before it takes a press (src/lib/still.ts): a person reads a card first, a flow would press it as it appears. */
+export async function stood(card) {
+  await card.evaluate((el) => new Promise((done) => {
+    let place = "", since = 0;
+    const look = () => {
+      const { left, top } = el.getBoundingClientRect(), now = performance.now();
+      if (place !== `${left} ${top}`) { place = `${left} ${top}`; since = now; }
+      if (now - since > 600) done(); else setTimeout(look, 50);
+    };
+    look();
+  }));
+}
+
 /** Throws with `what` unless `ok`. */
 export function check(ok, what) {
   if (!ok) throw new Error(what);

@@ -16,6 +16,7 @@ import { attachOf, CLAUDE_INTEGRITY, CLAUDE_SDK_VERSION, CLAUDE_VERSION, claudeT
 import { CLI_USER_AGENT } from "../lib/own.mjs";
 import { PinError, cacheOf } from "../lib/pin.mjs";
 import { stranger } from "../../serve/test/fixtures/stranger.mjs";
+import { terminalEnds } from "./pane-support.mjs";
 import { cli, refusedPort, scratch } from "./support.mjs";
 
 const TOKEN = "cli-test-token-0123456789";
@@ -956,6 +957,17 @@ test("a call a stop cut is drawn as interrupted once the run reads idle or stopp
     await closed;
   };
   await Promise.all([attached("idle"), attached("working"), attached("waiting", "input_required"), attached("working", "working", { status: "completed", state: "idle" }), attached("working", "stopped", { status: "input_required", state: "idle", pending: { kind: "stopped" } })]);
+});
+
+terminalEnds("claude", "Claude Code", async (t, run, watch) => {
+  const { dir, claude, env } = setUp("claude-last");
+  // A normal close without the end marker lets a completed or stopped run close instead of waiting for input.
+  const reason = run?.status === "failed" || !run ? "the run ended" : "";
+  const { base } = await standIn(t, watch ? { first: run } : {
+    closeWith: { code: 1000, reason, afterMs: 300 }, endsWith: run, runAnswers: run ? [] : Array(100).fill(403),
+  });
+  const out = await cli({ ...env, FAKE_STAY_MS: "30000" }, ["claude", "--agent", "coder", "--base-url", base, "--claude", claude], { cwd: dir });
+  return { ...out, base };
 });
 
 test("the run's end closes the TUI and says so; a message too large for the run's socket (1009) is said in plain words, exit 1", { timeout: 60_000 }, async (t) => {

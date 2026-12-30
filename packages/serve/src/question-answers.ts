@@ -1,5 +1,5 @@
 import { ApiError, invalid } from "./errors.js";
-import { kindSpec } from "./device-kinds/index.js";
+import { ANY_GIVEN_MAX, givenMax, kindSpec } from "./device-kinds/index.js";
 import type { Answer, Question } from "./questions.js";
 import type { RunMoment } from "./run-view.js";
 import { visibleQuestionPlaces } from "./timeline/question-places.js";
@@ -7,9 +7,6 @@ import { visibleQuestionPlaces } from "./timeline/question-places.js";
 function refuse(field: string, reason: string): never {
   throw invalid([{ field, reason, message: "Send a valid answer to the pending questions." }]);
 }
-
-/** The most a `given` holds, as JSON. */
-const GIVEN_MAX = 4_000;
 
 const picks = (a: Answer) => a.picked ?? [];
 const words = (a: Answer) => [a.text, a.note].filter((s): s is string => !!s?.trim());
@@ -46,7 +43,7 @@ export function readAnswers(body: Record<string, unknown>, max: number, device =
       const { given } = item;
       if (!given || typeof given !== "object" || Array.isArray(given)) refuse(path + ".given", "wrong_type");
       // What it must hold is its question's to say (validateAnswers): here only what every kind keeps to.
-      if (JSON.stringify(given).length > GIVEN_MAX) refuse(path + ".given", "too_long");
+      if (JSON.stringify(given).length > ANY_GIVEN_MAX) refuse(path + ".given", "too_long");
       if (item.picked !== undefined) refuse(path + ".given", "not_allowed");
     }
   }
@@ -83,6 +80,7 @@ export function validateAnswers(run: RunMoment, asked: unknown, answers: Answer[
     if (labels.length && !q.multiSelect && a.text?.trim()) refuse(path + "text", "not_allowed");
     if (!a.given) continue;
     if (!q.wants) refuse(path + "given", "not_allowed");
+    if (JSON.stringify(a.given).length > givenMax(q.wants)) refuse(path + "given", "too_long");
     const wrong = kindSpec(q.wants).check(a.given, q);
     if (wrong) refuse(path + "given" + (wrong.field && `.${wrong.field}`), wrong.reason);
   }

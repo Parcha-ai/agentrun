@@ -15,8 +15,10 @@ import { capRun, quiet, specCap } from "./adapter-pi-cap-support.mjs";
 import { closeOpenSessions, hostTools } from "./conformance-pi-adapter.mjs";
 import { hostToolsOf } from "./host-tools-of.mjs";
 import { until } from "./runner-support.mjs";
+import { storeOn } from "./store-helpers.mjs";
 
 const { openSqliteStore } = await import("../dist/store/index.js");
+const { runTimeline } = await import("../dist/store-reads/journal.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { piAdapter } = await import("../dist/runner/adapters/pi.js");
@@ -71,9 +73,9 @@ function waitOrAbort(promise, signal) {
  *  in output; one asked for with less is cut at what it was given. `summaryBeside`: the turn pi sends a summary beside, by
  *  its number: `tools` gets a wait that holds that turn's call until the summary is answered. `onSummary`: called before a
  *  summary answers (returning `"fail"` answers HTTP 400). `onTurn`: called when a non-summary turn reaches fetch
- *  (returning `"too long"` refuses it so). Returns
- *  the run, what each request was billed, and what the run booked. */
-async function run(t, { input, tools, calls, summaryTokens = 200, summaryBeside, onSummary, onTurn, capUsd, during, readBooked = true, note, journalOf }) {
+ *  (returning `"too long"` refuses it so). `onRequest` sees even a request cut by a stop and can return a callback for
+ *  when its answer is ready. Returns the run, what each request was billed, and what the run booked. */
+async function run(t, { input, tools, calls, summaryTokens = 200, summaryBeside, onSummary, onTurn, onRequest, capUsd, during, readBooked = true, note, journalOf, storesOf }) {
   const bills = [];
   let made = 0;
   let turns = 0;
@@ -81,6 +83,7 @@ async function run(t, { input, tools, calls, summaryTokens = 200, summaryBeside,
   const fetch = async (_url, init) => {
     const body = JSON.parse(init.body);
     const summary = isSummary(body);
+    const answered = onRequest?.(summary, body.input);
     if (!summary) {
       turns += 1;
       if ((await onTurn?.(turns, init.signal)) === "too long") {
@@ -105,7 +108,9 @@ async function run(t, { input, tools, calls, summaryTokens = 200, summaryBeside,
       : summary ? say("THE-SUMMARY")
         : call ? { type: "function_call", id: `fc_${id}`, call_id: `call_${id}`, name: call.name, arguments: JSON.stringify(call.args), status: "completed" }
           : say("all done");
-    return answer(id, item, { input_tokens: sent, input_tokens_details: { cached_tokens: 0 }, output_tokens: output, output_tokens_details: { reasoning_tokens: 0 }, total_tokens: sent + output }, cut);
+    const response = answer(id, item, { input_tokens: sent, input_tokens_details: { cached_tokens: 0 }, output_tokens: output, output_tokens_details: { reasoning_tokens: 0 }, total_tokens: sent + output }, cut);
+    answered?.();
+    return response;
   };
   const summarised = async () => {
     if (turns === summaryBeside) await until(() => bills.some((bill) => bill.summary), "the summary beside the turn to be answered", 30_000);
@@ -124,6 +129,7 @@ async function run(t, { input, tools, calls, summaryTokens = 200, summaryBeside,
     runCap: { capUsd: () => capUsd, modelOf: () => ({ id: MODEL, api: "openai-responses", price: RATE, outputCeiling: 32_000 }) },
     ...(during ? { during } : {}),
     ...(journalOf ? { journalOf } : {}),
+    storesOf,
     ms: 60_000,
   });
   const booked = [];
@@ -137,7 +143,7 @@ async function run(t, { input, tools, calls, summaryTokens = 200, summaryBeside,
       await harness.close(ctx);
     }
   }
-  return { row: ran.row, bills, booked, refused: ran.asked.map((ask) => ask.answer?.refuse).filter(Boolean), summariesAsked, requestCount: () => turns + summariesAsked, server: ran.server, store: ran.store };
+  return { row: ran.row, bills, booked, refused: ran.asked.map((ask) => ask.answer?.refuse).filter(Boolean), summariesAsked, server: ran.server, store: ran.store };
 }
 const sum = (figures) => figures.reduce((total, usd) => total + usd, 0);
 const near = (actual, expected, what) => assert.ok(Math.abs(actual - expected) < 1e-9, `${what}: ${actual}, not ${expected}`);
@@ -336,36 +342,68 @@ test("until reports what it saw once on timeout and keeps the original error if 
   await assert.rejects(wait(() => "x".repeat(1_000)), { message: `${message} "${"x".repeat(999)}` });
 });
 
-test("a person's stop while the round waits for the summary ends the turn at once, and the next message is answered", { timeout: 90_000 }, async (t) => {
+async function stopAtSummary(t, { duringRead }) {
   let reads = 0;
-  let roundThreeDone;
-  const reachedWait = new Promise((resolve) => (roundThreeDone = resolve));
-  let summaryAsked;
-  const summaryOut = new Promise((resolve) => (summaryAsked = resolve));
+  const message = "What now?";
+  const requests = [];
+  const report = () => ({ requests });
+  const laterSummary = Promise.withResolvers();
+  const turnAnswered = Promise.withResolvers();
   const tools = () => hostTools({
     read: {
       name: "read",
       replaySafe: true,
-      run: async () => {
-        if ((reads += 1) === 3) roundThreeDone();
+      run: async (_args, signal) => {
+        if ((reads += 1) === 3 && duringRead) await waitOrAbort(new Promise(() => {}), signal);
         return tokens(20_000);
       },
     },
   });
-  const { row, bills, server, requestCount } = await run(t, {
+  const { row, server } = await run(t, {
     ...LONG,
     summaryBeside: undefined,
     readBooked: false,
     tools,
-    onSummary: async (nth, signal) => { if (nth === 1) { summaryAsked(); await waitOrAbort(new Promise(() => {}), signal); } },
+    storesOf: async () => {
+      const clock = { get now() { return Date.now(); } };
+      const { store: server, file } = await storeOn(t, { clock });
+      const { store } = await storeOn(t, { clock, file, role: "runner" });
+      return { server, store };
+    },
+    onRequest: (summary, input) => {
+      const request = { kind: summary ? "summary" : "turn", hasMessage: JSON.stringify(input).includes(message), answered: false };
+      requests.push(request);
+      return () => {
+        request.answered = true;
+        if (!summary && request.hasMessage) turnAnswered.resolve();
+      };
+    },
+    onSummary: async (nth, signal) => {
+      if (nth === 1) {
+        await waitOrAbort(new Promise(() => {}), signal);
+      } else if (duringRead) {
+        laterSummary.resolve();
+        await waitOrAbort(turnAnswered.promise, signal);
+      }
+    },
+    onTurn: async (nth, signal) => {
+      // Keep both requests in flight together even if the turn is asked for first.
+      if (duringRead && nth === 4) await waitOrAbort(laterSummary.promise, signal);
+    },
     during: async (srv) => {
-      await reachedWait;
-      await summaryOut;
+      await until(() => reads === 3 && requests.some((request) => request.kind === "summary"), "the third read and the summary to start", 30_000, report);
+      if (!duringRead) {
+        // Returning from the tool still leaves its result to be committed. A stop in that gap cuts the read.
+        await until(async () => {
+          const timeline = await runTimeline(srv, "run-1", ctx);
+          return timeline.filter((event) => event.kind === "tool_result" && event.tool_name === "read" && event.tool_status === "success").length === 3;
+        }, "the third read's result to be recorded", 30_000, report);
+      }
       await srv.command("run-1", { kind: "stop", body: {} });
     },
   });
-  assert.equal(row.state, "stopped", JSON.stringify(row));
-  await server.runs.reopen("run-1", { kind: "steer", body: { text: "What now?" } });
+  assert.equal(row.state, "stopped", JSON.stringify({ row, requests }));
+  await server.runs.reopen("run-1", { kind: "steer", body: { text: message } });
   let current;
   const afterReopen = await until(async () => {
     current = await server.runs.get("run-1");
@@ -373,10 +411,24 @@ test("a person's stop while the round waits for the summary ends the turn at onc
   }, "the follow-up message to be answered", 30_000, () => ({
     state: current.state,
     runner: current.runner,
-    requests: requestCount(),
+    requests,
   }));
-  assert.equal(afterReopen.state, "ended", JSON.stringify(afterReopen));
-  assert.ok(JSON.stringify(bills.at(-1).input).includes("What now?"), "the next message reached the model");
+  assert.equal(afterReopen.state, "ended", JSON.stringify({ afterReopen, requests }));
+  const trace = JSON.stringify(requests);
+  const turns = requests.filter((request) => request.kind === "turn" && request.hasMessage);
+  assert.equal(turns.length, 1, `exactly one turn carries "${message}": ${trace}`);
+  assert.ok(turns[0].answered, `the turn received an answer: ${trace}`);
+  if (duringRead) {
+    assert.ok(requests.some((request) => request.kind === "summary" && request.answered), `the later summary answered: ${trace}`);
+  }
+}
+
+test("a person's stop while the round waits for the summary ends the turn at once, and the next message is answered", { timeout: 90_000 }, async (t) => {
+  await stopAtSummary(t, { duringRead: false });
+});
+
+test("a person's stop during the third read: the next message is answered before the summary beside it", { timeout: 90_000 }, async (t) => {
+  await stopAtSummary(t, { duringRead: true });
 });
 
 /** A run whose first runner is lost, taken up by a second: while the third round waits for the summary, or (`waiting`) while
