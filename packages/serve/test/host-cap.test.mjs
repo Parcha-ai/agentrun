@@ -1,6 +1,6 @@
 // A run's cap in its host's own dollars (host_cap, hostcap/1): who may send it, what it must be, that no read answers it,
 // that the run's own cap and cost are the same with and without it, and the cap and rate that stand after raises.
-import "./store-helpers.mjs";
+import {} from "./store-helpers.mjs";
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
