@@ -64,7 +64,7 @@ import { deleteDisk } from "./archil-disks.js";
 import { archilAccount, archilKeyEnv, regionalArchilKey, withArchilKey } from "./archil-key.js";
 import { archilHasExec, removeRunMountTokens } from "./archil-mount-credential.js";
 import type { ComputerDeps } from "./computer-deps.js";
-import { endingKeptMachine, finishedKept, type Kept, KEPT_DELETE_MS, keptForRaise, keptKeyOf, type KeptHolder, type KeptMountRevoke, keptOf, type KeptSweep, sweepKept } from "./computer-kept.js";
+import { endingKeptMachine, finishedKept, type Kept, KEPT_DELETE_MS, keptPastEnd, keptKeyOf, type KeptHolder, type KeptMountRevoke, keptOf, type KeptSweep, sweepKept } from "./computer-kept.js";
 import { MOUNT_TTL_MS } from "./archil-claim.js";
 import { sweepOffload } from "./offload-computer.js";
 import { storeLedger } from "./computer-ledger.js";
@@ -364,7 +364,7 @@ function thisServers(provider: ComputerProvider, store: JanitorDeps["store"], ou
   const forRaise = async (info: ComputerInfo, run: RunRow): Promise<boolean> => {
     if (!settings) return false;
     const row = keptOf(await settings.get(keptKeyOf(run.id)).catch(() => undefined));
-    if (!row || row.ending || row.ended || row.id !== info.ref.id || !(await keptForRaise(settings, run, run.id, row))) return false;
+    if (!row || row.ending || row.ended || row.id !== info.ref.id || !(await keptPastEnd(settings, run, run.id, row))) return false;
     return (await store.sealedKeys.clock()) < row.until;
   };
   const recoverTerminal = terminalRecovery ? async (info: ComputerInfo): Promise<boolean> => {
@@ -669,7 +669,7 @@ export async function sweepKeptComputers(deps: Pick<JanitorDeps, "computers" | "
     return options.ok ? make(options.options, { ledger: storeLedger(store.computerLedger, id) }) : undefined;
   };
   const bound = deps.deleteMs === undefined ? {} : { deleteMs: deps.deleteMs };
-  const kept = await sweepKept({ settings, runs: store.runs, now, providerOf, deleted: (provider, id) => writes.ended(provider, id), revokeMount, ...bound, ...(store.runners ? { runners: store.runners } : {}), ...(deps.self ? { self: deps.self } : {}), ...(deps.only === undefined ? {} : { only: deps.only }) });
+  const kept = await sweepKept({ settings, runs: store.runs, now, providerOf, log: deps.log, deleted: (provider, id) => writes.ended(provider, id), revokeMount, ...bound, ...(store.runners ? { runners: store.runners } : {}), ...(deps.self ? { self: deps.self } : {}), ...(deps.only === undefined ? {} : { only: deps.only }) });
   if (deps.only !== undefined) return kept;
   // The removes a claim that kept nothing left at its end (mount-revoke-left.ts), by the same remove, its give-up and its
   // bound, so one Archil does not answer never holds the pass from its provider sweep and its next wake.

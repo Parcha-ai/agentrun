@@ -22,7 +22,7 @@ after(closeOpenSessions);
 
 /** A runner playing one answer, its claim's computer a synced folder whose final sync answers `sync()`; the run's ended
  *  row, what the root says of the sync, at which epoch, and how long the end took from the sync's start. */
-async function ended(t, sync, deadlineMs) {
+async function ended(t, sync, deadlineMs, keep) {
   const opened = await stores({ runners: 1 });
   await queue(opened.server, "run-1");
   const suite = suiteTools();
@@ -32,7 +32,8 @@ async function ended(t, sync, deadlineMs) {
   const loop = createAdapterLoop(async (claim, run) => {
     const life = hostLifecycle();
     const computer = {
-      finalSync: { provider: "daytona", sync: async () => { syncAt = Date.now(); order.push(["sync", (await opened.server.runs.get("run-1")).state]); return sync(); } },
+      finalSync: { provider: "daytona", sync: async () => { syncAt = Date.now(); order.push(["sync", (await opened.server.runs.get("run-1")).state]); return sync(); },
+        keepUnsaved: async () => { order.push(["keep", (await opened.server.runs.get("run-1")).state]); return keep ? keep() : true; } },
       settle: async () => void order.push(["settle"]),
     };
     registerComputerRelease(life.register, computer, { runId: claim.runId, log: () => {}, ...(deadlineMs ? { deadlineMs } : {}) });
@@ -59,7 +60,7 @@ test("a final sync that fails is said once on the run's root, before the end, an
   const failed = await ended(t, () => ({ ok: false, error: { code: "unavailable", message: "the disk is away" } }));
   assert.equal(failed.said.length, 1, "said once");
   assert.equal(failed.said[0].data.code, "unavailable");
-  assert.deepEqual(failed.order, [["sync", "running"], ["settle"]]);
+  assert.deepEqual(failed.order, [["sync", "running"], ["keep", "running"], ["settle"]], "its computer is asked to be kept before the end is written");
   assert.deepEqual(outcomeOf(failed.row), outcomeOf(clean.row), "the run's outcome is its own");
 });
 
@@ -69,6 +70,7 @@ test("a final sync of a folder over a cap, what fits saved: the run says how man
   const over = await ended(t, () => ({ ok: false, error: { code: "limit", message: words, unsaved: { paths: [], left: () => false, leftEntries: 30001 } } }));
   assert.deepEqual(over.said.map((entry) => [entry.data.code, entry.data.timed_out, entry.data.words]), [["limit", false, "The run's folder holds more than can be saved, so 30001 files and folders of it were not saved. The rest is saved."]]);
   assert.deepEqual(outcomeOf(over.row), outcomeOf(clean.row));
+  assert.deepEqual(over.order, [["sync", "running"], ["settle"]], "no computer is kept for what no later save takes either");
 });
 
 test("a final sync that hangs is cut at its deadline: said as timed out, and the run ends at once after, with its own outcome", async (t) => {
@@ -433,4 +435,11 @@ test("a copy that does not land after such a save is said again", async (t) => {
   const run = await handedOver(t, "c1", () => ({ ok: false, error: { code: "unavailable", message: "the disk is away" } }));
   assert.deepEqual(run.kinds, [FOLDER_SYNC_FAILED, FOLDER_SYNC_LANDED, FOLDER_SYNC_FAILED]);
   assert.equal(run.after.folder_sync_failed?.reason, "failed");
+});
+
+test("a computer that can't be kept for the files its last save left changes nothing of the run's end", async (t) => {
+  const clean = await ended(t, () => ({ ok: true, value: undefined }));
+  const failed = await ended(t, () => ({ ok: false, error: { code: "unavailable", message: "the disk is away" } }), undefined, () => { throw new Error("the store is away"); });
+  assert.equal(failed.said.length, 1);
+  assert.deepEqual(outcomeOf(failed.row), outcomeOf(clean.row));
 });

@@ -2582,7 +2582,7 @@ export function startRunner(options: RunnerOptions): Runner {
       //   the run's end marks the row ending (run-end-computers.ts endingKept) before it deletes what its provider lists,
       //   so no follow-up claim takes that machine back; that runner's own timer at its time, or its janitor, ends the row.
       // - a run parked at its cap stopped by a person: a loop would take its kept computer back and let it go at its end.
-      //   Ended here, the computer stays for the raise (run-end-computers.ts, computer-kept.ts keptForRaise).
+      //   Ended here, the computer stays for the raise (run-end-computers.ts, computer-kept.ts keptPastEnd).
       // One read of those claims' rows, made only when the batch has a queued or a released run.
       const reread = claims.filter((claim) => claim.from === "queued" || claim.from === "running" || claim.from === "parked");
       const rows = reread.length ? await store.commandsOf(reread.map((claim) => ({ runId: claim.runId, after: 0 }))) : new Map<string, Command[]>();

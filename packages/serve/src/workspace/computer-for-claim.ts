@@ -89,7 +89,7 @@ import { byProvider, noteStart, type StartNote } from "./provider-last-start.js"
 import { bookOwed, type ComputeLedger, type ComputeMeter, computeMeter, type ComputeMeterOptions, teeMeter, unsized } from "../compute-cost.js";
 import { type OwnedComputerRow, StoreLaunchMissing } from "../store/index.js";
 import { readLaunchBody } from "../run-launch.js";
-import { bounded, capKeepKeyOf, capKeepOf, deleteKept, endedOrRevoked, endKept, finishedKept, HANDOVER_KEEP_MS, heldElsewhere, keepKept, KEEP_MS, keepWithdrawn, KEPT_DELETE_MS, type Kept, keptBy, type KeptHolder, keptTaken, KEPT_METHODS, type ParkCause, type ParkedEnd, ownUntil, pinnedOf, readKept, restampKept, restoreKept, returningWords, SAVE_KEPT_MS, SAVE_STAMP_MS, savingKept, stillKept, takeHandedOver, TAKE_PAUSED_MS, takeKept, takenOver, untakeKept, type Untold, waitingKept, wakingKept } from "./computer-kept.js";
+import { bounded, capKeepKeyOf, capKeepOf, deleteKept, endedOrRevoked, endKept, finishedKept, HANDOVER_KEEP_MS, heldElsewhere, KEEP_MS, keepKept, keepWithdrawn, type Kept, KEPT_DELETE_MS, KEPT_METHODS, keptBy, type KeptHolder, keptTaken, keptUnsaved, noteUnsaved, ownUntil, type ParkCause, type ParkedEnd, pinnedOf, readKept, restampKept, restoreKept, returningWords, SAVE_KEPT_MS, SAVE_STAMP_MS, savingKept, stillKept, TAKE_PAUSED_MS, takeHandedOver, takeKept, takenOver, unsavedKeepKeyOf, unsavedKeepOver, untakeKept, type Untold, waitingKept, wakingKept } from "./computer-kept.js";
 import { expiryResult, keeperResult, type KeptResult, noKeptReason, provesReplacement, replacementOf, restoredResult } from "./kept-result.js";
 import { type ProviderLedger, storeLedger } from "./computer-ledger.js";
 import { type Left, leaveComputer, takeLeft } from "./computer-left.js";
@@ -451,8 +451,11 @@ export interface ClaimComputer {
    *  further so far, so a copy still working is told from one that stands still. `lostAtKeep`: why the copy
    *  `keepRow` made for the park did not land, when that is why it answered false; undefined when it landed, or when
    *  something else kept nothing (the final sync's own failure among them, said already). `computer`: the id of the
-   *  computer that holds the folder, so the claim that takes it back can take back a note that it did not land. */
-  readonly finalSync?: { readonly provider: string; sync(how?: SyncHow): Promise<Result<void> | undefined>; copy(): Promise<Result<void> | undefined>; copyLeft?(): void; open?(): Promise<void>; moves?(): number | Promise<number>; lostAtKeep(): Promise<LostCopy | undefined>; computer?(): Promise<string | undefined> };
+   *  computer that holds the folder, so the claim that takes it back can take back a note that it did not land.
+   *  `keepUnsaved`: asked at the run's end where that final sync failed, before the end is written: every program in the
+   *  computer is ended, and the computer kept KEEP_MS for the run's next message, which takes it back and saves the
+   *  folder (`parkUnsaved`). True when it is; false, said on the log with why, and it goes with the run's end. */
+  readonly finalSync?: { readonly provider: string; sync(how?: SyncHow): Promise<Result<void> | undefined>; copy(): Promise<Result<void> | undefined>; copyLeft?(): void; open?(): Promise<void>; moves?(): number | Promise<number>; lostAtKeep(): Promise<LostCopy | undefined>; computer?(): Promise<string | undefined>; keepUnsaved?(): Promise<boolean> };
   /** The id of the kept computer this claim took back, its synced folder pulled whole at the claim's start: a note that a
    *  copy out of that computer did not land holds no longer (runner/final-sync.ts landedNote). */
   readonly savedWhole?: string;
@@ -471,6 +474,9 @@ export interface ClaimComputer {
    *  released as `release` does, and one whose last sync failed or has not answered is kept: that claim pulls its folder whole.
    *  Idempotent with `release`. */
   park?(cause: ParkCause): Promise<boolean>;
+  /** The claim's release at the run's end where `finalSync.keepUnsaved` kept its computer: true, and nothing goes but the
+   *  claim's hold on it. False where it kept none: nothing is done, and `release` is still to come. */
+  parkUnsaved?(): Promise<boolean>;
   /** The claim's release at a claim its runner lost while it goes on claiming (LoopDeps.claimLost): a computer it `keeps`
    *  is left running for LEFT_MS for the same runner's next claim of the run (computer-left.ts), its live view and hold
    *  ended, its connection closed and its meter stopped, but the machine and its mount credential left as they are, and
@@ -2728,6 +2734,8 @@ export async function computerForClaim(
   let keptResult: KeptResult = noKeptReason;
   /** The kept computer this claim took back, by its id. */
   let takenBack: string | undefined;
+  /** Its row, where an earlier end of the run kept it for files its last save left. */
+  let takenUnsaved: Kept | undefined;
   /** Starts its meter. */
   let meterTakenBack: (() => Promise<void>) | undefined;
   /** What a park of this claim keeps (ClaimComputer.park): a desktop, a phone or a sandbox it made through its provider, or took
@@ -3328,6 +3336,7 @@ export async function computerForClaim(
         const row = meter ? (await store.computerIntervals?.forRun(launch.runId).catch(() => undefined))?.find((one) => one.provider === entry.id && one.providerId === record.id) : undefined;
         if (row) meterTakenBack = async () => void (await meter?.start(entry.id, record.id, row));
         takenBack = record.id;
+        takenUnsaved = launch.agentId !== undefined && (await keptUnsaved(settings, { agentId: launch.agentId, runId: launch.runId }, record)) ? record : undefined;
         deps.inheritMount?.();
         // A sandbox taken back is started again when it is lost as one this claim made (lostAware): the new one is this
         // claim's, made from this claim's spec, its folder mounted.
@@ -3721,6 +3730,7 @@ export async function computerForClaim(
       await Promise.all(recordings.map((one) => one.stop(typeof why === "object" ? "parked" : why)));
       await Promise.resolve(view?.close(why)).catch(() => undefined);
       endHold();
+      if (unsavedKeep && settings) await settings.remove(unsavedKeepKeyOf(launch.agentId!, launch.runId)).catch(() => undefined);
       if (made === undefined) startCut.abort(new Error("the claim let its computer go"));
       try {
         await started.release();
@@ -3744,13 +3754,15 @@ export async function computerForClaim(
   /** Whether the folder a park for `cause` would keep is on its disk, its last copy made here where none was before, once.
    *  Always true at a runner's shutdown, which keeps the computer whatever that copy answered. */
   let landing: Promise<boolean> | undefined;
-  const landed = (cause?: ParkCause): Promise<boolean> =>
+  const landed = (cause?: ParkCause | "unsaved"): Promise<boolean> =>
     (landing ??= (async () => {
       // A final sync made before this park (finalSync, the spec's beforeRelease) that failed, or that has not answered
       // (its hook gave up at its deadline): the folder it would keep did not land, and a sync now would queue behind the
       // hung one (syncOf), so the park keeps nothing and lets the computer go, never waiting on it. A runner's shutdown
       // keeps it, whether that sync failed or has not answered: the computer holds what did not land, and the claim that
       // takes it back pulls the folder whole (pullFolder).
+      // One kept for what that sync left (keepUnsaved) is kept as it is.
+      if (cause === "unsaved") return true;
       const cut = cause === "shutdown" && finalTaken !== undefined && finalTaken.answered !== "ok";
       if (finalTaken && finalTaken.answered !== "ok" && !cut) return false;
       // A synced folder's own sync at the keep (what was written since its final sync landed) has the final sync's bound
@@ -3787,7 +3799,7 @@ export async function computerForClaim(
    *  Every write is under this claim (keepKept's claim, the store's fence): one that lost the run by now (its lease ran
    *  out, another claim may have parked and kept since) writes and marks nothing. No clock read, no row, a row this park
    *  may not write over, or a claim fenced: undefined, and the park keeps nothing. */
-  const keepRow = (deadline?: number, handover?: DialHandover, cause?: ParkCause): Promise<Reservation | undefined> =>
+  const keepRow = (deadline?: number, handover?: DialHandover, cause?: ParkCause | "unsaved"): Promise<Reservation | undefined> =>
     closing.reserve(async () => {
       if (!closing.available(keepsNow()) || !settings) return undefined;
       // A shutdown's row waits for no copy: the computer is kept whatever that answers, and a runner ended before it
@@ -3833,6 +3845,70 @@ export async function computerForClaim(
     }
   };
   let stampedAfter = false;
+  const liveUsage = async (): Promise<boolean> =>
+    (await store.runs?.launch(launch.runId).then((found) => readLaunchBody(found.body)?.features?.live_usage_v1 === true, (error: unknown) => !(error instanceof StoreLaunchMissing))) ?? false;
+  /** Why the computer is not kept for the files its folder's final sync left, or undefined where it is: its programs
+   *  ended, its row written, and the note beside it that has the run's end leave it (computer-kept.ts keptPastEnd), all
+   *  under this claim and before the end is. */
+  const keptForUnsaved = async (): Promise<string | undefined> => {
+    const keeps = closing.available(keepsNow());
+    if (!settings || !keeps || launch.agentId === undefined) return "nothing_to_keep";
+    if (keeps.kind !== "sandbox" || resolved.folder === undefined || resolved.folder === "bind") return "not_a_sandbox";
+    // Its usage is final only once its computers have ended, and its next message waits for that.
+    if (await liveUsage()) return "live_usage";
+    if (!(await started.quiet?.())) return "programs_not_ended";
+    const kept = await keepRow(undefined, undefined, "unsaved");
+    if (!kept) return "no_row";
+    if (await noteUnsaved(settings, { agentId: launch.agentId, runId: launch.runId }, kept.row, await storeClock(), fence)) return undefined;
+    return "too_many";
+  };
+  let unsavedKeep: Promise<boolean> | undefined;
+  const keepUnsaved = (): Promise<boolean> =>
+    (unsavedKeep ??= keptForUnsaved().catch(() => "store_failed").then((why) => {
+      (deps.log ?? stderrLog)(logLine("unsaved_files_keep", { level: "warn", run: launch.runId, provider: resolved.provider ?? "none", outcome: why ?? "kept" }));
+      return why === undefined;
+    }));
+  type Keeps = NonNullable<ReturnType<typeof keepsNow>>;
+  /** Lets the computer `keeps` go into its row `kept`, its live view closed with `ends`: the machine and its mount
+   *  stay, and this process ends it at the row's time (`over`, told then). */
+  const intoRow = async (keeps: Keeps, kept: Reservation, ends: ViewEnd, handover?: DialHandover, over?: () => Promise<void>): Promise<void> => {
+    const ref = keeps.computer.ref;
+    await writes.kept(keeps.entry, ref.id);
+    // The live view ends (its frames and any take-over), saying what the run waits for and until when the computer is
+    // kept, never that it ended; the hold with it; the machine and its mount stay. A provider that parks by pause
+    // (capabilities.parks) pauses it then (release stop): its memory, processes and mount kept, no compute while the
+    // run waits, and the resume's attach runs it again. A pause that fails leaves it running, kept as any other is.
+    const close = closing.publish((async () => {
+      // The recording pauses: the claim that resumes the run goes on in a new file.
+      await Promise.all(recordings.map((one) => one.stop(typeof ends === "object" ? "parked" : ends)));
+      await Promise.resolve(view?.close(ends)).catch(() => undefined);
+      endHold();
+      await keeps.computer.close();
+      handover?.letGo(ref.name);
+      // Its recordings' files on the run's disk before the claim lets its disk go: a resumed run may be another runner's.
+      await Promise.all(recordings.map((one) => one.kept()));
+      if (keeps.provider.capabilities().parks === "pause") {
+        const paused = await keeps.provider.release(ref, "stop").catch((error: unknown) => ({ ok: false as const, error: { message: error instanceof Error ? error.message : String(error) } }));
+        if (!paused.ok) (deps.log ?? stderrLog)(`the ${keeps.kind} kept for run ${launch.runId} was left running, as its pause failed: ${paused.error.message}`);
+      }
+    })());
+    await close;
+    // Its end at its time, by this process (KEEP_MS after the stamp, counted on its own clock, so the store's clock
+    // being off from it changes nothing); the janitor's (computer-kept.ts sweepKept) whatever becomes of it. Either
+    // deletes it, a synced folder with no read-back. A delete or a mount revoke that fails leaves the row ending, said
+    // here: the janitor's next pass ends it again, the credential's remove with it.
+    const timer = setTimeout(() => {
+      void endKept(settings!, launch.runId, kept.row, () => endedOrRevoked(async () => {
+        if (await deleteKept(keeps.provider, ref)) await writes.ended(keeps.entry, ref.id);
+      }, revoke)).then((ended) => (ended ? over?.() : undefined)).catch((error: unknown) => (deps.log ?? stderrLog)(`the ${keeps.kind} kept for run ${launch.runId} was left for the janitor's next pass: ${error instanceof Error ? error.message : String(error)}`));
+    }, Math.max(0, kept.stamped + kept.keepMs - now()));
+    timer.unref?.();
+  };
+  if (takenUnsaved && settings) {
+    // Taken back, its folder saved whole where it is synced: the note has said what it had to.
+    (deps.log ?? stderrLog)(unsavedKeepOver(launch.runId, takenUnsaved, "taken_back", await storeClock().catch(() => now())));
+    await settings.remove(unsavedKeepKeyOf(launch.agentId!, launch.runId)).catch(() => undefined);
+  }
   // The run's journal told of the computer this claim made or took back (a lazy sandbox's, once made).
   if (outcome.ownKind) await deps.onMade?.(outcome.ownKind);
   const keepsKind = keepsNow()?.kind ?? (lazy && computer && store.settings ? "sandbox" : undefined);
@@ -3864,7 +3940,7 @@ export async function computerForClaim(
       return started.endCommands!();
     } } : {}),
     ...(started.lookAtLeft ? { lookAtLeft: started.lookAtLeft } : {}),
-    ...(started.final && resolved.provider ? { finalSync: finalSyncOf({ final: started.final, copy: started.copy, copyLeft: started.copyLeft, open: started.open, moves: started.moves, lostAtKeep: () => lostAtKeep, computer: () => keepable?.computer.ref.id }, resolved.provider, closing, (taken) => void (finalTaken = taken)) } : {}),
+    ...(started.final && resolved.provider ? { finalSync: finalSyncOf({ final: started.final, copy: started.copy, copyLeft: started.copyLeft, open: started.open, moves: started.moves, lostAtKeep: () => lostAtKeep, computer: () => keepable?.computer.ref.id }, resolved.provider, closing, (taken) => void (finalTaken = taken), keepUnsaved) } : {}),
     async syncProject(signal) {
       const cancellation = signal && deps.signal ? AbortSignal.any([signal, deps.signal]) : signal ?? deps.signal;
       cancellation?.throwIfAborted();
@@ -3951,47 +4027,23 @@ export async function computerForClaim(
       // Another runner saves the folder from here on, once this claim is let go: what this one still has out is cut first.
       if (cause === "shutdown") folderHeld.cut?.abort(new Error("the run's computer was handed to its next runner"));
       keeps.computer.keep?.();
-      const ref = keeps.computer.ref;
-      const row: Kept = kept.row;
-      /** The keep's end on this process's clock: its length from the stamp, its own timer and its live view count from it. */
-      const localUntil = kept.stamped + kept.keepMs;
-      const liveUsage = async (): Promise<boolean> =>
-        (await store.runs?.launch(launch.runId).then((found) => readLaunchBody(found.body)?.features?.live_usage_v1 === true, (error: unknown) => !(error instanceof StoreLaunchMissing))) ?? false;
-      // A stop of a run parked at its cap leaves the keep for the raise (keptForRaise). One not written ends it then, as
+      // A stop of a run parked at its cap leaves the keep for the raise (keptPastEnd). One not written ends it then, as
       // does a run with live usage: its delete and its follow-up wait on final usage, which needs the computer ended.
       // A failed read of the launch counts as live usage.
-      if ((cause === "cap" || cause === "refusal") && !(await liveUsage())) await settings.put(capKeepKeyOf(launch.runId), capKeepOf(row)).catch(() => undefined);
-      await writes.kept(keeps.entry, ref.id);
-      // The live view ends (its frames and any take-over), saying what the run waits for and until when the computer is
-      // kept, never that it ended; the hold with it; the machine and its mount stay. A provider that parks by pause
-      // (capabilities.parks) pauses it then (release stop): its memory, processes and mount kept, no compute while the
-      // run waits, and the resume's attach runs it again. A pause that fails leaves it running, kept as any other is.
-      const close = closing.publish((async () => {
-        // The recording pauses: the claim that resumes the run goes on in a new file.
-        await Promise.all(recordings.map((one) => one.stop("parked")));
-        // The viewer counts down on this process's clock, so it is told the end on it.
-        await Promise.resolve(view?.close({ parked: cause, until: localUntil })).catch(() => undefined);
-        endHold();
-        await keeps.computer.close();
-        handover?.letGo(ref.name);
-        // Its recordings' files on the run's disk before the claim lets its disk go: a resumed run may be another runner's.
-        await Promise.all(recordings.map((one) => one.kept()));
-        if (keeps.provider.capabilities().parks === "pause") {
-          const paused = await keeps.provider.release(ref, "stop").catch((error: unknown) => ({ ok: false as const, error: { message: error instanceof Error ? error.message : String(error) } }));
-          if (!paused.ok) (deps.log ?? stderrLog)(`the ${keeps.kind} kept for run ${launch.runId} was left running, as its pause failed: ${paused.error.message}`);
-        }
-      })());
-      await close;
-      // Its end at its time, by this process (KEEP_MS after the stamp, counted on its own clock, so the store's clock
-      // being off from it changes nothing); the janitor's (computer-kept.ts sweepKept) whatever becomes of it. Either
-      // deletes it, a synced folder with no read-back. A delete or a mount revoke that fails leaves the row ending, said
-      // here: the janitor's next pass ends it again, the credential's remove with it.
-      const timer = setTimeout(() => {
-        void endKept(settings, launch.runId, row, () => endedOrRevoked(async () => {
-          if (await deleteKept(keeps.provider, ref)) await writes.ended(keeps.entry, ref.id);
-        }, revoke)).catch((error: unknown) => (deps.log ?? stderrLog)(`the ${keeps.kind} kept for run ${launch.runId} was left for the janitor's next pass: ${error instanceof Error ? error.message : String(error)}`));
-      }, Math.max(0, localUntil - now()));
-      timer.unref?.();
+      if ((cause === "cap" || cause === "refusal") && !(await liveUsage())) await settings.put(capKeepKeyOf(launch.runId), capKeepOf(kept.row)).catch(() => undefined);
+      // The viewer counts down on this process's clock, so it is told the end on it.
+      await intoRow(keeps, kept, { parked: cause, until: kept.stamped + kept.keepMs }, handover);
+      return true;
+    },
+    async parkUnsaved(): Promise<boolean> {
+      const kept = (await unsavedKeep) ? await closing.reserved() : undefined;
+      const keeps = closing.available(keepsNow());
+      if (!kept || !keeps || !settings) return false;
+      keeps.computer.keep?.();
+      await intoRow(keeps, kept, "ended", undefined, async () => {
+        (deps.log ?? stderrLog)(unsavedKeepOver(launch.runId, kept.row, "gone", kept.row.until));
+        await settings.remove(unsavedKeepKeyOf(launch.agentId!, launch.runId));
+      });
       return true;
     },
   };
@@ -4002,7 +4054,7 @@ type FinalTaken = { answered: "pending" | "ok" | "failed" };
 
 /** A claim's final sync of its synced folder (ClaimComputer.finalSync): made unless its release began already (its
  *  computer let go, or going: nothing to sync). `taken`: told once it is made, its answer filled in when it comes. */
-function finalSyncOf({ final, copy, copyLeft, open, moves, lostAtKeep, computer }: { final(how?: SyncHow): Promise<Result<void>>; copy: (() => Promise<Result<void>>) | undefined; copyLeft: (() => void) | undefined; open: (() => Promise<void>) | undefined; moves: (() => number) | undefined; lostAtKeep(): LostCopy | undefined; computer(): string | undefined }, provider: string, closing: ClaimRelease, taken: (made: FinalTaken) => void): NonNullable<ClaimComputer["finalSync"]> {
+function finalSyncOf({ final, copy, copyLeft, open, moves, lostAtKeep, computer }: { final(how?: SyncHow): Promise<Result<void>>; copy: (() => Promise<Result<void>>) | undefined; copyLeft: (() => void) | undefined; open: (() => Promise<void>) | undefined; moves: (() => number) | undefined; lostAtKeep(): LostCopy | undefined; computer(): string | undefined }, provider: string, closing: ClaimRelease, taken: (made: FinalTaken) => void, keepUnsaved: () => Promise<boolean>): NonNullable<ClaimComputer["finalSync"]> {
   let made: FinalTaken | undefined;
   return {
     provider,
@@ -4021,5 +4073,6 @@ function finalSyncOf({ final, copy, copyLeft, open, moves, lostAtKeep, computer 
     ...(moves ? { moves } : {}),
     lostAtKeep: async () => lostAtKeep(),
     computer: async () => computer(),
+    keepUnsaved: async () => (made ? keepUnsaved() : false),
   };
 }

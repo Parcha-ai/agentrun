@@ -13,6 +13,7 @@ import type { ClaimComputer } from "../workspace/computer-for-claim.js";
 import { type StepMarks, stepNow } from "../step-marks.js";
 import { keepCutCommands } from "./loop/cut-commands.js";
 import type { ReleaseRoom, SettleHook } from "./loop/release.js";
+import { COMMANDS_END_MS } from "../workspace/open-commands.js";
 import { FINAL_SYNC_MAX_MS, FINAL_SYNC_MS, finalSyncFailedLine, LATE, type LostCopy, lostOf, MOVED_EVERY_MS } from "../workspace/synced-folder.js";
 import { leftOutLine, type outputsOf } from "./machine-files.js";
 
@@ -27,6 +28,9 @@ type Told = { readonly runId: string; readonly log: (line: string) => void; read
 type ReleaseHook = (harness: Pick<Harness, "commit">, room?: ReleaseRoom) => Promise<void>;
 /** What a claim's last copies may still wait past their own deadline while they move, in all: one a claim, both copies'. */
 type Spare = { ms: number };
+/** The most a run's end waits for its computer to be kept for the files its last copy left (ClaimComputer.finalSync.keepUnsaved):
+ *  its programs' end (open-commands.ts OpenCommands.quiet) and its row. */
+const KEEP_UNSAVED_MS = 2 * COMMANDS_END_MS + 2_000;
 
 /** What the run's root says of a final sync that did not land: never the provider's words. */
 const finalSyncFailedWords = (timedOutAfterMs: number | undefined): string =>
@@ -152,13 +156,21 @@ export const finalSyncRelease = (final: Pick<FinalSync, "provider" | "sync" | "m
  *  cut says it, as a copy given up at the time it had: once, under the claim, before the journal seals. What the copy
  *  answers after that is not said, and its wait ends. One that landed, or was said, before the cut is not said again; a
  *  note being written at the cut is waited for, within the cut's margin. */
-function finalSyncHooks(final: Pick<FinalSync, "provider" | "sync" | "moves" | "copyLeft" | "computer">, told: Told, spare: Spare): { release: ReleaseHook; cut(harness: Pick<Harness, "commit">): Promise<void> } {
+function finalSyncHooks(final: Pick<FinalSync, "provider" | "sync" | "moves" | "copyLeft" | "computer" | "keepUnsaved">, told: Told, spare: Spare): { release: ReleaseHook; cut(harness: Pick<Harness, "commit">): Promise<void> } {
   let waiting: { readonly began: number; cut: boolean; saying?: Promise<void> } | undefined;
   return {
     async release(harness, room) {
       const how = room?.ending ? { last: true as const } : undefined;
       const mine: NonNullable<typeof waiting> = (waiting = { began: performance.now(), cut: false });
-      const say = (lost: LostCopy, deadlineMs: number): Promise<void> => (mine.cut ? Promise.resolve() : (mine.saying = tellLost(lost, final, deadlineMs, told, harness)));
+      const say = async (lost: LostCopy, deadlineMs: number): Promise<void> => {
+        if (mine.cut) return;
+        await (mine.saying = tellLost(lost, final, deadlineMs, told, harness));
+        // At the run's end the computer holds the only copy of those files, so it is kept for the run's next message. Not
+        // for what the folder's cap left out: no later copy takes it either.
+        if (!how || lost.left !== undefined || !final.keepUnsaved) return;
+        room?.extend(KEEP_UNSAVED_MS);
+        await final.keepUnsaved().catch(() => false);
+      };
       const under = room && { extend: (ms: number) => room.extend(ms), leaving: () => mine.cut || room.leaving?.() === true };
       try {
         await copyHook(() => final.sync(how), final, told, spare, leftOf(final), say)(harness, under);
