@@ -78,7 +78,7 @@ async function sayLost(lost: LostCopy, final: Pick<FinalSync, "provider" | "comp
 
 /** `lost` said where both its readers look: one alertable line on the runner's log, then the run's root. */
 async function tellLost(lost: LostCopy, final: Pick<FinalSync, "provider" | "computer">, deadlineMs: number, told: Told, harness: Pick<Harness, "commit">): Promise<void> {
-  told.log(finalSyncFailedLine({ run: told.runId, provider: final.provider, code: lost.code, deadlineMs, ...(lost.leftOut === undefined ? {} : { leftOut: lost.leftOut }) , ...(lost.changing ? { changing: true } : {}) }));
+  told.log(finalSyncFailedLine({ run: told.runId, provider: final.provider, code: lost.code, deadlineMs, ...(lost.leftOut === undefined ? {} : { leftOut: lost.leftOut }), ...(lost.changing ? { changing: true } : {}) }));
   await sayLost(lost, final, deadlineMs, told.redact, harness);
 }
 
@@ -180,8 +180,9 @@ function finalSyncHooks(final: Pick<FinalSync, "provider" | "sync" | "moves" | "
         if (mine.cut) return;
         await (mine.saying = tellLost(lost, final, deadlineMs, told, harness));
         // At the run's end the computer holds the only copy of those files, so it is kept for the run's next message. Not
-        // for what the folder's cap left out: no later copy takes it either.
-        if (!how || lost.left !== undefined || !final.keepUnsaved) return;
+        // for what the folder's cap left out (`left`), nor where every entry but those no save can keep is saved
+        // (`leftOut`): no later copy takes them either.
+        if (!how || lost.left !== undefined || lost.leftOut !== undefined || !final.keepUnsaved) return;
         room?.extend(KEEP_UNSAVED_MS);
         await final.keepUnsaved().catch(() => false);
       };

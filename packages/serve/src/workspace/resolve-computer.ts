@@ -1028,7 +1028,7 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
           // run's end may be written before this release, so the run reads as ended while writes since its last sync may be
           // lost. Ids and a code alone. Said on the run too, where the caller can (copyLost); the delete never waits on it.
           const lost = synced.ok ? undefined : lostOf(synced.error);
-          if (lost) told.log(finalSyncFailedLine({ run: told.runId, provider: entry.id, code: lost.code, ...(lateMs === undefined ? {} : { deadlineMs: lateMs }), ...(lost.leftOut === undefined ? {} : { leftOut: lost.leftOut }) , ...(lost.changing ? { changing: true } : {}) }));
+          if (lost) told.log(finalSyncFailedLine({ run: told.runId, provider: entry.id, code: lost.code, ...(lateMs === undefined ? {} : { deadlineMs: lateMs }), ...(lost.leftOut === undefined ? {} : { leftOut: lost.leftOut }), ...(lost.changing ? { changing: true } : {}) }));
           const said = !lost || !copyLost ? undefined : Promise.resolve().then(() => copyLost({ ...lost, ...(lateMs === undefined ? {} : { late: true as const }) }, entry.id, lateMs ?? FINAL_SYNC_MS)).catch(() => told.log(logLine("final_sync_note_failed", { run: told.runId, level: "warn" })));
           try {
             await launched.release();

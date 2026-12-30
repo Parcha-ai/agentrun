@@ -131,9 +131,35 @@ test("the last copy of a folder whose user can't enter the folder itself: nothin
   const words = "The run's final sync failed, so files written in its computer since the last sync may be missing from the run's folder.";
   assert.deepEqual(shut.said.map(({ data }) => [data.code, data.words, "left_out" in data]), [["denied", words, false]]);
   assert.deepEqual([shut.view.folder_sync_failed.reason, "left_out" in shut.view.folder_sync_failed], ["failed", false]);
+  assert.deepEqual(shut.order, [["sync", "running"], ["keep", "running"], ["settle"]], "its computer is asked to be kept, as after any last save that failed");
   const emptied = await lastCopy(["d/", "d/a", "old"], []);
   assert.deepEqual((await ended(t, emptied.final)).said, []);
   assert.deepEqual([...emptied.files], [], "really emptied");
+});
+
+test("no computer is kept for a last save that only left out entries no save can keep: all the rest is saved, and the run names them", async (t) => {
+  const named = await ended(t, (await lastCopy(["old"], ["n", "a\\b"])).final);
+  assert.deepEqual(named.order, [["sync", "running"], ["settle"]]);
+  assert.deepEqual(named.said.map(({ data }) => [data.words, data.left_out]), [["Not saved in the run's folder: \"a\\\\b\" (its name holds a backslash: rename or remove it). The rest is saved.", 1]]);
+  const shut = await ended(t, (await lastCopy(["d/", "d/a"], ["d/", "n"], "d")).final);
+  assert.deepEqual(shut.order, [["sync", "running"], ["settle"]]);
+  assert.equal(shut.said[0].data.left_out, 1);
+});
+
+test("a last save that left out such an entry and a file it could not read has its computer kept, and says no number; over a cap none is kept", async (t) => {
+  const unkept = { named: [{ path: "a\\b", dir: false, reason: "name" }], count: 1, entries: 1 };
+  for (const [code, more, keep] of [["refused", {}, [["keep", "running"]]], ["limit", { leftEntries: 3 }, []]]) {
+    const both = await ended(t, () => ({ ok: false, error: { code, message: "one file changed while it was read", unsaved: { paths: ["slow.bin"], left: () => false, unkept, ...more } } }));
+    assert.deepEqual(both.order, [["sync", "running"], ...keep, ["settle"]], code);
+    assert.equal(both.said.length, 1);
+    assert.ok(!("left_out" in both.said[0].data), code);
+  }
+});
+
+test("a last save with a folder that was still changing has its computer kept, and the run says that files may be missing", async (t) => {
+  const run = await ended(t, () => ({ ok: false, error: { code: "refused", message: "a folder was still changing at the last save, so files in it may be missing", changing: true } }));
+  assert.deepEqual(run.order, [["sync", "running"], ["keep", "running"], ["settle"]]);
+  assert.deepEqual(run.said.map(({ data }) => [data.code, data.words, "left_out" in data]), [["refused", "The run's final sync failed, so files written in its computer since the last sync may be missing from the run's folder.", false]]);
 });
 
 test("a final sync that hangs is cut at its deadline: said as timed out, and the run ends at once after, with its own outcome", async (t) => {
