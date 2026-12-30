@@ -82,8 +82,8 @@ final class Onboarding: NSObject, NSWindowDelegate {
 	let about = NSTextField(wrappingLabelWithString: "")
 	let rights = Part(1, "Allow it in System Settings", button: "Open System Settings")
 	let alert = Part(2, "Let macOS ask once", button: "Ask now")
-	let start = Part(3, "Start when you sign in", button: "Turn on")
-	let mac = Part(4, "Add this Mac", button: "Allow Agents Again")
+	let start = Part(Permissions.hasCaptureAlert ? 3 : 2, "Start when you sign in", button: "Turn on")
+	let mac = Part(Permissions.hasCaptureAlert ? 4 : 3, "Add this Mac", button: "Allow Agents Again")
 	let addressField = NSTextField(string: "https://\(Attach.ownHost)")
 	let codeField = NSTextField(string: "")
 	let pairButton = NSButton(title: "Continue", target: nil, action: nil)
@@ -167,6 +167,7 @@ final class Onboarding: NSObject, NSWindowDelegate {
 		heading.alignment = .leading
 		heading.spacing = 4
 		let stack = NSStackView(views: [heading, rights.row, alert.row, start.row, mac.row])
+		alert.row.isHidden = !Permissions.hasCaptureAlert
 		stack.orientation = .vertical
 		stack.alignment = .leading
 		stack.spacing = 18
@@ -217,7 +218,7 @@ final class Onboarding: NSObject, NSWindowDelegate {
 		let holds = app?.serving == true
 		show(Now(
 			missing: Permissions.missingPanes,
-			answered: Permissions.captureAlertRaised,
+			answered: !Permissions.hasCaptureAlert || Permissions.captureAlertRaised,
 			mayAsk: Permissions.Grant.screenRecording.granted,
 			starts: Agent.starts,
 			settings: holds ? app?.stop.settings : AttachSettings.load(),

@@ -67,6 +67,12 @@ public enum Permissions {
 
 	static let alertKey = "captureAlertRaised"
 
+	/// Whether this macOS asks at all: it does since macOS 15.
+	public static var hasCaptureAlert: Bool {
+		if #available(macOS 15, *) { return true }
+		return false
+	}
+
 	/// Whether the capture alert was raised from the onboarding window already.
 	public static var captureAlertRaised: Bool { UserDefaults.standard.bool(forKey: alertKey) }
 
