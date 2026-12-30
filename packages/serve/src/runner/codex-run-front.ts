@@ -29,7 +29,7 @@ import { ATTACH_HEARTBEAT_MS, ATTACH_IDLE_MS } from "@parcha/agentrun-computer";
 import { widestForm } from "../held-form.js";
 import { WebSocket, WebSocketServer } from "ws";
 import type { Store } from "../store/store.js";
-import { endClients, quoted, recordOutput, SESSION_GONE, SHELL_MS, type SessionEnd, userShellRecord } from "./codex-front.js";
+import { END_GRACE_MS, endClients, quoted, recordOutput, SESSION_GONE, SHELL_MS, type SessionEnd, userShellRecord } from "./codex-front.js";
 import { WAKE_HEADER } from "../idle-pause.js";
 import { type AttachCaller, CALLER_PROOF_HEADER, provenCaller, SESSION_CALLER } from "../run-caller.js";
 import { CLAUDE_SCREEN, type ScreenRules, screenClient } from "./claude-run-screen.js";
@@ -294,7 +294,14 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
     await stopTold(() => given.interrupt());
     return turning === true;
   };
-  opts = { ...opts, door: { submit: (text, id, caller, again) => (again ? unsure(given.submit(text, id, caller, again)) : unbegun.took(id, () => unsure(given.submit(text, id, caller)))), interrupt, ...(given.stopTask ? { stopTask: (id) => given.stopTask!(id) } : {}), ...(given.files ? { files: (query) => given.files!(query) } : {}), ...(given.diff ? { diff: () => given.diff!() } : {}), ...(given.check ? { check: (text, caller) => given.check!(text, caller) } : {}), ...(given.wrote ? { wrote: (caller) => given.wrote!(caller) } : {}) } };
+  /** The clients' messages the door has and has not answered. */
+  const atDoor = new Set<Promise<void>>();
+  const answering = (sent: Promise<void>): Promise<void> => {
+    atDoor.add(sent);
+    void sent.catch(() => undefined).then(() => atDoor.delete(sent));
+    return sent;
+  };
+  opts = { ...opts, door: { submit: (text, id, caller, again) => answering(again ? unsure(given.submit(text, id, caller, again)) : unbegun.took(id, () => unsure(given.submit(text, id, caller)))), interrupt, ...(given.stopTask ? { stopTask: (id) => given.stopTask!(id) } : {}), ...(given.files ? { files: (query) => given.files!(query) } : {}), ...(given.diff ? { diff: () => given.diff!() } : {}), ...(given.check ? { check: (text, caller) => given.check!(text, caller) } : {}), ...(given.wrote ? { wrote: (caller) => given.wrote!(caller) } : {}) } };
   const graceMs = opts.graceMs ?? ATTACH_HOLD_GRACE_MS;
   const idleMs = opts.idleMs ?? Infinity;
   const { heartbeatMs, silentMs, sendMax = ATTACH_SEND_MAX } = opts.liveness ?? { heartbeatMs: ATTACH_HEARTBEAT_MS, silentMs: ATTACH_IDLE_MS };
@@ -700,6 +707,13 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
     close: async (end = SESSION_GONE) => {
       clearInterval(beat);
       for (const stop of shells.values()) stop.abort();
+      // A message the door still has is answered before its client's line closes, for END_GRACE_MS at most: a client that
+      // loses the answer cannot tell whether the run took it.
+      if (atDoor.size > 0) {
+        let timer: NodeJS.Timeout | undefined;
+        await Promise.race([Promise.allSettled(atDoor).then(() => new Promise((resolve) => setImmediate(resolve))), new Promise((resolve) => (timer = setTimeout(resolve, END_GRACE_MS)))]);
+        clearTimeout(timer);
+      }
       await endClients(clients, end);
       for (const ws of clients) ws.terminate();
       wss.close();
@@ -1147,10 +1161,12 @@ const CLIENT_ID = /^[A-Za-z0-9_-]{1,64}$/;
  *  under the client's id. A message the run takes as something else (the decline of an approval it waits on) is no turn
  *  of the client's: refused to it, in words. `said`: the person the server named at the client's attach, with its proof
  *  (run-caller.ts provenCaller), as the session hands it on: a turn whose proof does not hold for this run is refused,
- *  so a run's own process never names a person of its own. */
-export async function attachMessage(store: Store, sealKey: Buffer, runId: string, text: unknown, id: unknown, refuseHarness: (harness: string) => Promise<void>, said?: unknown, data?: string, env?: NodeJS.ProcessEnv, again?: boolean): Promise<void> {
+ *  so a run's own process never names a person of its own. `ownKey`: the run spends on a model key its caller handed it
+ *  (claim-secrets.ts everHeld), which its end erases. Only that caller hands the next one, so a client's turn never opens
+ *  such a run again: once it has ended, or a stop of it is asked, the turn is refused (RUN_OVER), nothing written. */
+export async function attachMessage(store: Store, sealKey: Buffer, runId: string, text: unknown, id: unknown, refuseHarness: (harness: string) => Promise<void>, said?: unknown, data?: string, env?: NodeJS.ProcessEnv, again?: boolean, ownKey?: boolean): Promise<void> {
   try {
-    await turnOf(store, sealKey, runId, text, id, refuseHarness, said, data, env, again);
+    await turnOf(store, sealKey, runId, text, id, refuseHarness, said, data, env, again, ownKey);
   } catch (error) {
     throw await toldClient(error, DOOR_FAILED);
   }
@@ -1163,6 +1179,9 @@ export async function attachMessage(store: Store, sealKey: Buffer, runId: string
 // a client told to send it again would send a second turn.
 export const DOOR_FAILED = "agentrun: the server failed on the message, which may still have reached the run: check the conversation before you send it again";
 export const CHECK_FAILED = "agentrun: the server failed on its check: send it again";
+/** What a client is told of a turn that came as its run ended, on a run whose caller hands the next model key (attachMessage
+ *  `ownKey`): nothing was written, and the same words sent to the run as a message (POST /runs/{id}/messages) go on with it. */
+export const RUN_OVER = "agentrun: the run ended before it took this message, so it was not sent. Send it again";
 /** A Claude client's turn as its hub takes it: a failure told as DOOR_FAILED, after which the turn may still have reached
  *  the run, is marked `mayHaveReached`, so a stop sent while the door held it still goes to it (the hub's join). Marked by
  *  its words, which are all that crosses a run's channel (heldDoor). */
@@ -1223,9 +1242,15 @@ const ATTACH_RECEIPT_DAYS = 7;
 const DECLINED = "agentrun: the message declined the call the run waits on; no turn of its own starts. Read the thread for what ran.";
 const ANOTHER = "agentrun: another message was sent under this id, or by another person: this one is not sent";
 
-async function turnOf(store: Store, sealKey: Buffer, runId: string, text: unknown, id: unknown, refuseHarness: (harness: string) => Promise<void>, said?: unknown, data?: string, env?: NodeJS.ProcessEnv, again?: boolean): Promise<void> {
+/** Whether run `runId` has ended, or a stop of it is asked and its end follows. */
+async function endsNow(store: Store, runId: string): Promise<boolean> {
+  const [{ FINAL_STATES }, run, commands] = await Promise.all([import("../store/store.js"), store.runs.get(runId), store.commands(runId, 0)]);
+  return (run !== undefined && FINAL_STATES.includes(run.state)) || commands.some((one) => one.kind === "stop" && one.takenAt === null && one.refused === null);
+}
+
+async function turnOf(store: Store, sealKey: Buffer, runId: string, text: unknown, id: unknown, refuseHarness: (harness: string) => Promise<void>, said?: unknown, data?: string, env?: NodeJS.ProcessEnv, again?: boolean, ownKey = false): Promise<void> {
   // The server's own modules, loaded where this runs (the runner), never in a run's own process.
-  const [{ MAX_MESSAGE }, { message }, { momentOverStore }, { runnerMessageGuards }, { DEFAULT_HARNESS }, { furtherCut, messageCheckOf, messageRefusal, refuseUnlessAllowed, UNCHECKED_TEXT }, { ApiError }, { cutHanded }, { messageScope, AlreadyCommitted }, { IDEMPOTENCY_TTL_S }] = await Promise.all([import("../routes/run-commands.js"), import("../runs-over-store.js"), import("../store-view.js"), import("../message-guards.js"), import("../harness.js"), import("../message-check.js"), import("../errors.js"), import("../handed-values.js"), import("../store/mutation-receipt.js"), import("../validate.js")]);
+  const [{ MAX_MESSAGE }, { message, modeNotExpected }, { momentOverStore }, { runnerMessageGuards }, { DEFAULT_HARNESS }, { furtherCut, messageCheckOf, messageRefusal, refuseUnlessAllowed, UNCHECKED_TEXT }, { ApiError }, { cutHanded }, { messageScope, AlreadyCommitted }, { IDEMPOTENCY_TTL_S }] = await Promise.all([import("../routes/run-commands.js"), import("../runs-over-store.js"), import("../store-view.js"), import("../message-guards.js"), import("../harness.js"), import("../message-check.js"), import("../errors.js"), import("../handed-values.js"), import("../store/mutation-receipt.js"), import("../validate.js")]);
   if (typeof text !== "string" || !/\S/.test(text)) throw new Error("agentrun: a turn needs some text");
   if (text.length > MAX_MESSAGE) throw new Error(`agentrun: a message is at most ${MAX_MESSAGE} characters`);
   if (typeof id !== "string" || !CLIENT_ID.test(id)) throw new Error("agentrun: a turn's id is not a client's");
@@ -1257,6 +1282,11 @@ async function turnOf(store: Store, sealKey: Buffer, runId: string, text: unknow
   const enveloped = (error: unknown): never => {
     throw error instanceof ApiError ? Object.assign(new Error(error.message), { envelope: error.body(String(id)) }) : error;
   };
+  // Asked before the message check's host is, and again by the write (`steerOnly`): the run may end while the host answers.
+  const over = (refused: { body(requestId: string): unknown }): never => {
+    throw Object.assign(new Error(RUN_OVER), { envelope: refused.body(String(id)) });
+  };
+  if (ownKey && !again && (await endsNow(store, runId))) over(modeNotExpected("follow_up"));
   // The values the write is cut of, beside what the run holds then: those read before the check, and those the host's text
   // was cut of (`cutFor`, read again as it is made: another message may have handed the run one between the two).
   let cutFor = await guards.heldValues(runId).catch(enveloped);
@@ -1275,16 +1305,17 @@ async function turnOf(store: Store, sealKey: Buffer, runId: string, text: unknow
     const written = await guards.cutHeld(runId, text, cutFor).catch(enveloped);
     // It shows nothing the host's text did not (message-check.ts furtherCut), or it is not written.
     if (hostSent !== undefined && !furtherCut(written, hostSent)) enveloped(messageRefusal(UNCHECKED_TEXT));
-    // `anyMode`: the client names no mode. `steerOnly`, a second sending's: its write never opens a run that has ended. A
-    // first sending under an id that has a receipt is written as any is, with none of its own.
-    const write = (keyed: boolean) => message(store, now, written, { by: caller, requestId: id, env, anyMode: true, steerOnly: again, ...(keyed ? { receipt: (_mode, messageId) => ({ ...slot, answer: { status: 202, body: { messageId, ...(again ? { again } : {}) } } }) } : {}) });
+    // `anyMode`: the client names no mode. `steerOnly`, a second sending's, and any on a run whose caller hands its key
+    // (`ownKey`): its write never opens a run that has ended. `endsHere`: the claim is this runner's, whose build knows
+    // it. A first sending under an id that has a receipt is written as any is, with none of its own.
+    const write = (keyed: boolean) => message(store, now, written, { by: caller, requestId: id, env, anyMode: true, steerOnly: again || ownKey, endsHere: !again, ...(keyed ? { receipt: (_mode, messageId) => ({ ...slot, answer: { status: 202, body: { messageId, ...(again ? { again } : {}) } } }) } : {}) });
     // Two first sendings under one id at once are two messages: the one the receipt refuses is written with none.
     return write(!first).catch((error: unknown) => {
       if (!again && error instanceof AlreadyCommitted) return overtaken(error.result) ? answered(error.result) : write(false);
       throw error;
     });
   }).catch(async (error: unknown) => {
-    if (!again) throw error;
+    if (!again) throw ownKey && error instanceof ApiError && error.extra.details?.reason === "mode_not_expected" ? over(error) : error;
     // The first sending may have been written meanwhile. A refusal keeps its code, so "not yet" is told from "no".
     const late = await store.mutationReceipt(slot);
     if (!late) return enveloped(error);

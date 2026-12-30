@@ -108,6 +108,7 @@ import { ATTACH_FD_ENV, attachCheck, attachMessage, attachWrote } from "./codex-
 import { type LearnedWorkflow, secretsShown } from "../learning.js";
 import { learningStartOf, seedFailed } from "../run-launch.js";
 import { messageText } from "../run-manifest.js";
+import { takeEarlierFolder } from "./earlier-folder.js";
 import { filesToCopy, placeRunInputs } from "../uploads.js";
 import { withAudit } from "./audit.js";
 import { compareEndOfRun } from "./compare-end.js";
@@ -1794,7 +1795,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
     // The claim's own run: the message's checks and row are the console's (attachMessage).
     // The person the process hands on is taken only with the server's proof for this claim's run (attachMessage,
     // run-caller.ts provenCaller): the process never names one of its own.
-    codexAttachMessage: (text, id, caller, again) => attachMessage(store, sealKey, claim.runId, text, id, (harness) => refuseHarnessOff(deps, harness), caller, deps.data, deps.env, again === true),
+    codexAttachMessage: (text, id, caller, again, ownKey) => attachMessage(store, sealKey, claim.runId, text, id, (harness) => refuseHarnessOff(deps, harness), caller, deps.data, deps.env, again === true, ownKey === true),
     // A `!command`'s person too, as the process hands it on: taken only where the server's proof holds (attachCheck).
     codexAttachCheck: (text, caller) => attachCheck(store, sealKey, claim.runId, text, (harness) => refuseHarnessOff(deps, harness), caller, deps.data),
     codexAttachWrote: (caller) => attachWrote(store, sealKey, claim.runId, caller),
@@ -2093,6 +2094,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       const workspace = await runWorkspace();
       // A computer held with no agent has none: nothing is written in its Workspace. A claim of a run whose computer was
       // kept writes none either: they are placed (kept-folder.ts), and the computer's mount would refuse the write.
+      if (!agentless) await takeEarlierFolder(deps, claim, run.agentId, launch, await archilOf(), letGo ? { signal: letGo } : {});
       const copied = agentless || await keptBefore(deps.store.settings, claim, run.startedAt) ? 0 : await placeRunInputs(deps.data, claim.runId, workspace, filesToCopy(launch), messageText(launch.input), rootMade, firstWrite);
       return inputsPlaced(launch.input, copied);
     }),

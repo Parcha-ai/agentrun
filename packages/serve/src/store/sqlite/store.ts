@@ -26,7 +26,7 @@ import { randomUUID } from "node:crypto";
 import { advanceUsageControl, consumeUsageEndCut, readUsageCut, readUsageHead } from "../usage-snapshots.js";
 import { JournalPositionChanged, RevisionMovedOn, TurnConflict } from "../store.js";
 import { AGENT_CREATES, claimCreate, commitReceipt, messageScope, turnScope, type MutationKey, readReceipt, reserveReceipt } from "../mutation-receipt.js";
-import { CLOSING, isClosing, messageWaits, neverReopens } from "../closing.js";
+import { CLOSING, isClosing, messageWaits, neverReopens, stopWaits } from "../closing.js";
 import { claimFence, storeNow, type StoreNow } from "../fence.js";
 import { endMarks, opensAt, pauseOpens, wakeNeedsKey } from "../own-wake.js";
 import { JOURNAL_FIRST_ID, type JournalLanding, newLanding, RunStorage, writeCopyLostAfterEnd } from "../journal/storage.js";
@@ -1995,6 +1995,7 @@ class SqliteStore implements Store, LeaseStore {
           triggerId, key,
         ))?.key,
       soonest: async () => (await db.get<{ at: number | null }>("SELECT MIN(next_at) AS at FROM triggers WHERE enabled = 1 AND next_at IS NOT NULL"))?.at ?? null,
+      awaited: async () => (await db.get(`SELECT 1 AS found FROM triggers WHERE enabled = 1 AND next_at IS NULL AND ${d.jsonText("source", ["kind"])} = 'run' LIMIT 1`)) !== undefined,
       roomTaken: (triggerId, clockNow) => roomTakenOf(db, triggerId, clockNow),
       held: async (triggerId, clockNow, except) =>
         (await db.get<{ key: string }>(
@@ -4767,7 +4768,7 @@ class SqliteStore implements Store, LeaseStore {
     const result = await this.#db.transaction(async (tx) => {
       await lockCommandsOf(tx, runId);
       if (slot) await reserveReceipt(tx, slot, this.#now);
-      if (neverReopens(kind, body) && (await isClosing(tx, runId))) throw new RunFinal(runId);
+      if (neverReopens(kind, body) && ((await isClosing(tx, runId)) || (await stopWaits(tx, runId)))) throw new RunFinal(runId);
       // A person who stops the run no longer shares their place with it (live-place.ts), however long its runner takes to end it.
       // After the run's row (live-place-keys.ts), which the command itself writes only at the commit (commands_list_moved).
       if (kind === "stop" || kind === "cancel") {

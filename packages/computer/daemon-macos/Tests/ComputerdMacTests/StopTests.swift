@@ -262,6 +262,22 @@ final class StopTests: XCTestCase {
 		XCTAssertFalse(server.said.joined().contains("text"), "nothing is answered: \(server.said)")
 	}
 
+	/// Whoever quits while an agent is at work takes it to be over: so it is, and nothing dials again.
+	func testQuitEndsACommandAndWhatItLeftBehind() async throws {
+		let mark = "65\(Int.random(in: 10_000...99_999))"
+		let server = FakeServer()
+		try server.start(first: #"{"jsonrpc":"2.0","id":1,"method":"exec.run","params":{"argv":["/bin/sh","-c","nohup sleep \#(mark) >/dev/null 2>&1 & (sleep \#(mark) &) ; sleep \#(mark)"],"timeoutMs":60000}}"#)
+		defer { server.stop() }
+		let one = AttachClient(settings: AttachSettings(server: "http://127.0.0.1:\(server.port)", computer: "c1"), token: "t", makeDriver: { MacPlatform.driver(.local) }) { _ in }
+		one.start()
+		await until("the three commands") { self.running(mark) == 3 }
+		await one.quit()
+		XCTAssertEqual(running(mark), 0, "all of it has ended when quit answers")
+		try await Task.sleep(nanoseconds: 1_500_000_000)
+		XCTAssertEqual(server.said.count, 1, "it dials no more")
+		XCTAssertFalse(server.said.joined().contains("text"), "the ended command is not answered: \(server.said)")
+	}
+
 	/// The computer was removed at the server: what an agent runs here ends with it, and nothing dials again.
 	func testRemovedAtTheServerEndsACommandAndWhatItLeftBehind() async throws {
 		let mark = "64\(Int.random(in: 10_000...99_999))"
