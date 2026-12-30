@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { parse } from 'yaml';
-import { ROWS, issuePlan, summarize } from './ways-in-report.mjs';
+import { LIST_ISSUES, ROWS, issuePlan, summarize } from './ways-in-report.mjs';
 
 const workflow = parse(readFileSync(new URL('../.github/workflows/ways-in-daily.yml', import.meta.url), 'utf8'));
 const green = Object.fromEntries([['image', 'success'], ...ROWS.map(({ job }) => [job, 'success'])].map(([job, result]) => [job, { result }]));
@@ -66,6 +66,34 @@ test('a red run opens one issue or updates the open one; the next green closes i
     ['issue', 'close', '7', '--comment', `Every way in walked green: ${run}`],
   ]);
   assert.deepEqual(issuePlan({ broken: [], open: [other], body, run }), []);
+});
+
+test('the daily watch lists only open issues by the Actions bot', () => {
+  assert.deepEqual(LIST_ISSUES, ['issue', 'list', '--state', 'open', '--author', 'github-actions[bot]', '--limit', '100', '--json', 'number,title']);
+});
+
+const openIssues = [
+  { number: 7, title: 'ways in: Docker broke' },
+  { number: 15, title: 'ways in: the docs' },
+  { number: 12, title: 'ways in: Helm broke' },
+  { number: 16, title: 'walks at v1.0.0: Ways in not green' },
+  { number: 9, title: 'ways in: Railway broke' },
+  { number: 17, title: 'the docs broke' },
+];
+
+test('red updates the newest ways in issue and directs both duplicates to it', () => {
+  const title = 'ways in: npx broke';
+  assert.deepEqual(issuePlan({ broken: ['npx'], title, open: openIssues, body: 'table', run }), [
+    ['issue', 'edit', '12', '--title', title, '--body', 'table'],
+    ['issue', 'comment', '12', '--body', `Still red: npx. ${run}`],
+    ['issue', 'close', '9', '--comment', 'Tracking continues in #12.'],
+    ['issue', 'close', '7', '--comment', 'Tracking continues in #12.'],
+  ]);
+});
+
+test('green closes all three ways in issues and leaves other titles alone', () => {
+  assert.deepEqual(issuePlan({ broken: [], open: openIssues, run }),
+    ['12', '9', '7'].map((number) => ['issue', 'close', number, '--comment', `Every way in walked green: ${run}`]));
 });
 
 // The rows that deploy on the platforms themselves, each with the repository's secrets and variables it reads.
