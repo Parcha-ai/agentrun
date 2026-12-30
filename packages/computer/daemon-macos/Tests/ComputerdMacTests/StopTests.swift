@@ -117,6 +117,11 @@ private final class FakeServer: @unchecked Sendable {
 	}
 }
 
+private final class Press: @unchecked Sendable {
+	weak var on: AttachClient?
+	func now() { on?.stopByPerson() }
+}
+
 /// The person's Stop, as a server gets it.
 final class StopTests: XCTestCase {
 	private let hello = #"{"jsonrpc":"2.0","id":1,"method":"hello","params":{}}"#
@@ -233,6 +238,23 @@ final class StopTests: XCTestCase {
 		XCTAssertEqual(running(mark), 0)
 		XCTAssertEqual(kill(app, 0), 0, "the app itself goes on")
 		XCTAssertEqual(Leftovers.of(getpid()), [], "an app that another one is responsible for ends nothing of that one's")
+	}
+
+	/// Pressed in the moment a line is dialed, before there is anything on it to end: it goes all the same.
+	func testAStopPressedWhileItDialsLeavesNoLineUp() async throws {
+		let server = FakeServer()
+		try server.start(first: hello)
+		defer { server.stop() }
+		let press = Press()
+		let one = AttachClient(settings: AttachSettings(server: "http://127.0.0.1:\(server.port)", computer: "c1"), token: "t", makeDriver: {
+			press.now()
+			return MacPlatform.driver(.attached)
+		}) { _ in }
+		press.on = one
+		one.start()
+		await until("the stop", on: server) { server.said.contains(["close 4410"]) }
+		await until("the end of every line", on: server) { server.seen.allSatisfy { $0.contains("end") } }
+		XCTAssertFalse(server.said.joined().contains("text"), "nothing is answered: \(server.said)")
 	}
 
 	/// The computer was removed at the server: what an agent runs here ends with it, and nothing dials again.

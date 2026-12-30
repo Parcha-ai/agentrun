@@ -166,7 +166,11 @@ public final class AttachClient: NSObject, URLSessionWebSocketDelegate, @uncheck
 		let connection = Connection(router: driver.router(), output: WebSocketOutput(task: task, silent: { [weak self] in self?.silent ?? true }))
 		let heard = Heard()
 		let (lines, input) = AsyncStream<Line>.makeStream()
-		lock.withLock { work = input }
+		lock.withLock {
+			work = input
+			// Pressed since this dial began: there was nothing to finish then.
+			if hurry { input.finish() }
+		}
 		let reader = Task {
 			reading: while true {
 				let message: URLSessionWebSocketTask.Message
@@ -201,7 +205,8 @@ public final class AttachClient: NSObject, URLSessionWebSocketDelegate, @uncheck
 				task.sendPing { error in if error == nil { heard.now() } }
 			}
 		}
-		await connection.serve(lines)
+		// A line that came before a Stop and waits still is not begun after it.
+		await connection.serve(lines.filter { [weak self] _ in self?.silent == false })
 		pinger.cancel()
 		reader.cancel()
 		await driver.close()
