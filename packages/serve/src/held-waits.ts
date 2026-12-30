@@ -181,7 +181,10 @@ export class Waits {
     // runner's end commit ends the row (a change the feed brings), under the one marker that end gives it.
     // A wait on a spent key is written by that same end: one seen here on a row read just before it is told the same way.
     const byEnd = card === "stopped" || card === "model_key_spent";
-    if (byEnd && row.endedAt === null) return true;
+    // So is a turn that broke off by itself, read between its end and the run's, which gives it its name. A parked run's
+    // unnamed wait (a terminal nobody is at) stands.
+    const ending = card === undefined && view.state === "idle" && row.state === "running";
+    if ((byEnd || ending) && row.endedAt === null) return true;
     // One marker per ask, so the held read and the let-go read of one ask agree, whatever row shows last. A stop's is when
     // its stop ended the row: rows its stopped turn still streams in (a late result, a charge) never move it.
     const marker = byEnd && row.endedAt !== null ? stopMarkerOf(row.endedAt) : waitMarkerOf(rows, view.pending as Parameters<typeof waitMarkerOf>[1], view.state === "waiting", LEARNING_LABEL);

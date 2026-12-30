@@ -284,34 +284,41 @@ test("attached: output the computer dropped before it was read is counted", asyn
   assert.equal("lost" in await run(), false, "nothing lost, nothing said");
 });
 
-test("attached: a program that ended before its deadline keeps its exit code when the answer comes after it; one the deadline ended is timed out", async (t) => {
-  for (const [what, script, times, expected] of [
+test("attached: a program that ended before its deadline keeps its exit code when the answer comes after it; one the deadline ended is timed out", { concurrency: true }, async (t) => {
+  await Promise.all([
     ["ended with 0", "exit 0", undefined, [0, false]],
     ["ended with 3", "exit 3", undefined, [3, false]],
     ["ended with 137 before the deadline", "exit 137", [1_000, 1_400], [137, false]],
     ["137 once the deadline had passed", "exit 137", [1_000, 2_600], [null, true]],
     ["137, and no word on when", "exit 137", undefined, [null, true]],
-  ]) await t.test(what, async () => {
+  ].map(([what, script, times, expected]) => t.test(what, async () => {
     const { root, computer, workspace } = await attached();
     realProcesses(computer, root);
     // The answer that says the program ended is held back past the deadline, as the folder's sync after it does.
+    let pastDeadline;
+    const deadlinePassed = new Promise((resolve) => { pastDeadline = resolve; });
+    const signal = computer.overrides["process.signal"];
+    computer.overrides["process.signal"] = (params) => {
+      pastDeadline();
+      return signal(params);
+    };
     const real = computer.overrides["process.wait"];
     computer.overrides["process.wait"] = async (params) => {
       const ended = await real(params);
       if (times) computer.overrides["process.list"] = () => ({ processes: [{ id: params.id, startedAt: times[0], endedAt: times[1] }], truncated: false, next: 0 });
-      await new Promise((resolve) => setTimeout(resolve, 1_500));
+      await deadlinePassed;
       return ended;
     };
     const late = await workspace.exec(["bash", "-c", `printf out; ${script}`], { env: { PATH: "/usr/bin:/bin" }, timeoutMs: 1_000 });
     assert.deepEqual([Buffer.from(late.stdout).toString(), late.code, late.signal, late.timedOut], ["out", expected[0], expected[1] ? "SIGKILL" : null, expected[1]]);
     assert.equal(computer.methods().filter((method) => method === "process.start").length, 1, "run once");
-  });
+  })));
 });
 
 /** A copied folder on a computer whose folder is synced after each call that may change it (the computer module's
  *  syncingClient), each call taking `linkMs` to reach it and a read's answer as long to come back: a sync asked once the program was sent KILL, or saw its end,
- *  takes `syncMs`. */
-async function syncedSlowly(t, { linkMs = 0, syncMs, onKill = () => {} }) {
+ *  takes `syncMs` (or only `process.wait`'s sync when `onlyWait` is true, so a command that ended does not pay `syncMs` three times). */
+async function syncedSlowly(t, { linkMs = 0, syncMs, onlyWait = false, onKill = () => {} }) {
   const { root, base, computer } = await attached();
   realProcesses(computer, root);
   for (const method of ["process.read", "process.signal"]) {
@@ -327,7 +334,8 @@ async function syncedSlowly(t, { linkMs = 0, syncMs, onKill = () => {} }) {
   }
   const timers = [];
   t.after(() => timers.forEach(clearTimeout));
-  const sync = ({ why }) => new Promise((resolve) => timers.push(setTimeout(() => resolve({ ok: true, value: undefined }), why === "process.start" ? 0 : syncMs)));
+  const delay = (why) => (onlyWait ? (why === "process.wait" ? syncMs : 0) : (why === "process.start" ? 0 : syncMs));
+  const sync = ({ why }) => new Promise((resolve) => timers.push(setTimeout(() => resolve({ ok: true, value: undefined }), delay(why))));
   return { computer, workspace: copiedTo(base, { ...computer, client: syncingClient(computer.client, sync) }) };
 }
 
@@ -354,7 +362,7 @@ test("attached: a command past its limit answers soon after it, with every byte 
 });
 
 test("attached: a command that ended within its limit still waits for the folder's sync, however long after the limit, and keeps its exit code", { timeout: 60_000 }, async (t) => {
-  const { computer, workspace } = await syncedSlowly(t, { syncMs: 7_000 });
+  const { computer, workspace } = await syncedSlowly(t, { syncMs: 7_000, onlyWait: true });
   computer.overrides["process.list"] = () => ({ processes: [{ id: "p1", startedAt: 1_000, endedAt: 1_100 }], truncated: false, next: 0 });
   const from = Date.now();
   const done = await workspace.exec(["bash", "-c", "printf out; exit 3"], { env: { PATH: "/usr/bin:/bin" }, timeoutMs: 1_000 });
@@ -425,27 +433,38 @@ test("attached: a command past its limit whose page asked at the deadline never 
 });
 
 test("attached: a command that ended within its limit, its folder's sync open past it: its exit code and no note", { timeout: 60_000 }, async (t) => {
-  const { computer, workspace } = await syncedSlowly(t, { syncMs: 7_000 });
+  const { computer, workspace } = await syncedSlowly(t, { syncMs: 7_000, onlyWait: true });
   computer.overrides["process.list"] = listedWith(1_100);
   const done = await workspace.exec(["bash", "-c", "printf out; exit 3"], { env: { PATH: "/usr/bin:/bin" }, timeoutMs: 1_000 });
   assert.deepEqual([done.stdout.toString(), done.code, done.signal, done.timedOut, done.truncated, "note" in done], ["out", 3, null, false, false, false]);
 });
 
-/** The calls a program's late end makes: its KILL answers at once and reaches it only at `killAt` ms after it was asked;
+/** The calls a program's late end makes: its KILL answers at once and reaches it only when `deliver()` is called;
  *  each read waits at most 200 ms, so none is open when it ends. `ended()`: when it did. */
-function killedLate(computer, killAt) {
+function killedLate(computer) {
   const signal = computer.overrides["process.signal"];
   const read = computer.overrides["process.read"];
   const wait = computer.overrides["process.wait"];
   let ended;
+  let pending;
+  let delivered = false;
   computer.overrides["process.signal"] = (params) => {
-    setTimeout(() => signal(params), killAt);
+    if (delivered) void signal(params);
+    else pending = () => signal(params);
     void wait({ id: params.id, timeoutMs: 60_000 }).then(() => { ended = Date.now(); });
     return {};
   };
   computer.overrides["process.read"] = (params) => read({ ...params, waitMs: Math.min(params.waitMs, 200) });
   computer.overrides["process.list"] = listedWith(null);
-  return { ended: () => ended };
+  return {
+    ended: () => ended,
+    deliver: () => {
+      delivered = true;
+      const run = pending;
+      pending = undefined;
+      return run?.();
+    },
+  };
 }
 /** What was rejected with nobody to take it, while the row runs. */
 function unhandled(t) {
@@ -459,7 +478,8 @@ const NOT_SYNCED = / event=command_end_sync_failed run=run-1 code=(\S+) level=wa
 
 test("attached, a copied folder: a KILL that lands after the answer: a sync is still asked after the command's end, and neither the answer nor onOutput changes", { timeout: 60_000 }, async (t) => {
   const { base, computer } = await copied();
-  const late = killedLate(computer, 7_500);
+  const late = killedLate(computer);
+  t.after(() => late.deliver());
   const rejected = unhandled(t);
   const lines = [];
   const syncs = [];
@@ -474,8 +494,9 @@ test("attached, a copied folder: a KILL that lands after the answer: a sync is s
   const answer = structuredClone(done);
   const given = seen.length;
   assert.deepEqual([done.signal, done.timedOut, done.note], [null, true, END_NOT_CONFIRMED]);
-  for (const end = Date.now() + 10_000; late.ended() === undefined && Date.now() < end;) await pause(50);
-  await pause(500);
+  late.deliver();
+  for (const end = Date.now() + 10_000; (late.ended() === undefined || !syncs.some(({ at }) => at >= late.ended())) && Date.now() < end;) await pause(50);
+  await pause(200);
   assert.ok(late.ended() !== undefined, "the KILL ended it");
   assert.ok(syncs.some(({ at }) => at >= late.ended()), `a sync was asked after the end at ${late.ended()}: ${JSON.stringify(syncs)}`);
   assert.deepEqual(structuredClone(done), answer);
@@ -490,18 +511,21 @@ test("attached, a copied folder: the sync behind the answer fails: one log line 
   computer.overrides["process.list"] = listedWith(2_100);
   const rejected = unhandled(t);
   const lines = [];
+  let releaseSync;
+  const holdSync = new Promise((resolve) => { releaseSync = resolve; });
   let failed = 0;
   const client = syncingClient(computer.client, async ({ why }) => {
     if (why === "process.start") return { ok: true, value: undefined };
-    await pause(failed === 0 ? 7_000 : 100);
+    if (failed === 0) await holdSync;
     failed += 1;
     return { ok: false, error: { code: "unavailable", message: "put \"secret-name.txt\" failed" } };
   });
   const late = await answeredSoon(copiedTo(base, { ...computer, client }, lines), ["bash", "-c", "printf out; exec sleep 14"]);
   assert.deepEqual([late.signal, late.timedOut, late.note], ["SIGKILL", true, SAVE_NOT_CONFIRMED]);
   assert.deepEqual(lines, [], "the sync is still open at the answer");
+  releaseSync();
   for (const end = Date.now() + 10_000; lines.length === 0 && Date.now() < end;) await pause(50);
-  await pause(500);
+  await pause(200);
   assert.equal(lines.length, 1, `one line: ${JSON.stringify(lines)}`);
   assert.equal(NOT_SYNCED.exec(lines[0])?.[1], "unavailable", lines[0]);
   assert.doesNotMatch(lines[0], /secret-name|sleep|printf|workspace|out/, "no path, no command, no output");
@@ -514,7 +538,7 @@ test("attached, a folder that is not a copy: a command past its limit answers on
   computer.overrides["process.list"] = listedWith(2_100);
   let synced = 0;
   const client = syncingClient(computer.client, async ({ why }) => {
-    if (why !== "process.start") await pause(8_000), synced = Date.now();
+    if (why === "process.wait") await pause(8_000), synced = Date.now();
     return { ok: true, value: undefined };
   });
   // As archil.ts attaches a mounted folder: no option but `synced`.
@@ -529,8 +553,8 @@ test("attached, a folder that is not a copy: the sync after a command past its l
   realProcesses(computer, root);
   computer.overrides["process.list"] = listedWith(2_100);
   const client = syncingClient(computer.client, async ({ why }) => {
-    if (why === "process.start") return { ok: true, value: undefined };
-    await pause(8_000);
+    if (why === "process.start" || why === "process.signal") return { ok: true, value: undefined };
+    await pause(6_500);
     return { ok: false, error: { code: "unavailable", message: "the folder's service did not answer" } };
   });
   await refused(attachedWorkspace(base, { ...computer, client }, { synced: async () => true }).exec(["bash", "-c", "printf out; exec sleep 14"], { env: { PATH: "/usr/bin:/bin" }, timeoutMs: 1_000 }), "UNAVAILABLE", /could not be made durable: the folder's service did not answer/);
@@ -653,19 +677,27 @@ test("attached, a copied folder: with the wait behind the answer still open, the
   };
   const rejected = unhandled(t);
   const lines = [];
+  const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((resolve) => setImmediate(resolve)); };
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const one = chain();
-  const done = await answeredSoon(copiedTo(localWorkspace(scratch()), { id: "computer-1", client: one.cut.client }, lines), ["sleep", "300"]);
+  const running = answeredSoon(copiedTo(localWorkspace(scratch()), { id: "computer-1", client: one.cut.client }, lines), ["sleep", "300"]);
+  await settle();
+  t.mock.timers.tick(1_000);
+  await settle();
+  t.mock.timers.tick(5_000);
+  const done = await running;
   assert.equal(done.note, END_NOT_CONFIRMED);
-  for (const until = Date.now() + 2_000; !one.asked.includes("process.wait") && Date.now() < until;) await pause(10);
+  for (let i = 0; i < 100 && !one.asked.includes("process.wait"); i++) await new Promise((resolve) => setImmediate(resolve));
   assert.equal(one.asked.filter((method) => method === "process.wait").length, 1, "the wait is open");
   assert.deepEqual(lines, []);
   const without = end(chain());
   const took = end(one);
   assert.ok(took < without + 100, `the end took ${took} ms with a wait open, ${without} ms without`);
-  await pause(200);
+  await settle();
   assert.equal(lines.length, 1, "the wait stopped with the connection");
   assert.equal(NOT_SYNCED.exec(lines[0])?.[1], "gone", lines[0]);
-  await pause(1_000);
+  t.mock.timers.tick(1_000);
+  await settle();
   assert.deepEqual([lines.length, rejected], [1, []]);
 });
 
@@ -781,17 +813,23 @@ test("attached, a copied folder: after an early answer a command that ended with
 });
 
 test("attached, a copied folder: an abort while a start waits for the sync stops the program once its id is told", { timeout: 60_000 }, async () => {
-  const { computer, workspace, early } = await syncedByHand();
+  const { computer, workspace, syncs, early } = await syncedByHand();
   const abort = new AbortController();
   const exec = workspace.exec(["sleep", "14"], { env: { PATH: "/usr/bin:/bin" }, timeoutMs: 20_000, signal: abort.signal });
-  const failed = assert.rejects(exec, { name: "AbortError" });
-  await pause(100);
+  let settled = false;
+  const failed = assert.rejects(exec, { name: "AbortError" }).finally(() => { settled = true; });
+  for (const end = Date.now() + 2_000; syncs.length === 0 && Date.now() < end;) await pause(10);
   abort.abort();
   await pause(100);
   assert.equal(killed(computer), false, "nothing is stopped by a guessed id");
   early();
-  await failed;
+  for (const end = Date.now() + 2_000; !killed(computer) && Date.now() < end;) await pause(10);
   assert.equal(killed(computer), true);
+  for (const end = Date.now() + 2_000; !settled && Date.now() < end;) {
+    while (syncs.length > 0) syncs.shift().saved();
+    await pause(10);
+  }
+  await failed;
 });
 
 test("attached, a copied folder: after an early answer, a start the computer refuses fails the command, and one it never answers stops nothing", { timeout: 60_000 }, async () => {

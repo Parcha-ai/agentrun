@@ -33,6 +33,7 @@ import {
 	type ArchilEgress,
 	type ArchilMount,
 	type ArchilRoot,
+	type ArchilForce,
 	type ArchilTakeOver,
 	FOLDER_GONE_WAIT_MS,
 	type FolderHolder,
@@ -999,12 +1000,14 @@ export class HostedProvider implements ComputerProvider {
 			make: async (name) => {
 				// A pane folder's takeover, the request's, read by the mount step by the computer's name (#mountArchil).
 				if (context.archilTakeOver !== undefined) this.#takeOvers.set(name, context.archilTakeOver);
+				if (context.archilForce !== undefined) this.#forces.set(name, context.archilForce);
 				if (context.attachAhead === true) this.#asksAhead.add(name);
 				if (context.startWithinMs !== undefined) this.#startsWithin.set(name, context.startWithinMs);
 				try {
 					return await (dialed === undefined ? this.#createOnce(spec, name, context.signal, undefined, context.mark, context.choice, context.onProgress) : this.#inTurn(dialed.dial.hub, name, context.signal, () => this.#createOnce(spec, name, context.signal, undefined, context.mark)));
 				} finally {
 					this.#takeOvers.delete(name);
+					this.#forces.delete(name);
 					this.#asksAhead.delete(name);
 					this.#startsWithin.delete(name);
 				}
@@ -1014,6 +1017,8 @@ export class HostedProvider implements ComputerProvider {
 
 	/** The takeover each create in flight was given (CreateContext.archilTakeOver), by its computer's name. */
 	readonly #takeOvers = new Map<string, ArchilTakeOver>();
+	/** What hears of a forced mount of each create in flight (CreateContext.archilForce), by its computer's name. */
+	readonly #forces = new Map<string, ArchilForce>();
 
 	/** The names of the computers whose create in flight was asked to begin attach's read (CreateContext.attachAhead). */
 	readonly #asksAhead = new Set<string>();
@@ -2299,6 +2304,7 @@ export class HostedProvider implements ComputerProvider {
 			releaseOlder: () => releaseOlder(this, run, epoch, { serverId, leaveStarting: true, leaveParking: mount.view !== true, ...(startedAt === undefined ? {} : { labels: { [RUN_START_LABEL]: startedAt } }), ...(signal ? { signal } : {}) }),
 			timeoutMs: this.#timeouts.mountMs,
 			...(this.#takeOvers.has(computer.name) ? { takeOver: this.#takeOvers.get(computer.name)! } : {}),
+			...(this.#forces.has(computer.name) ? { forced: this.#forces.get(computer.name)! } : {}),
 			holders: () => this.#boxesOf(mount, computer.id, signal),
 			deleteHolder: (ref, bound) => this.release(ref, "delete", { signal: bound }),
 			goneWaitMs: Math.min(this.#timeouts.goneMs, FOLDER_GONE_WAIT_MS),
@@ -3192,12 +3198,13 @@ export class HostedProvider implements ComputerProvider {
 
 	/** ComputerProvider.openExisting, on a vendor whose machines outlive a run (MachineHost.lasting). */
 	async openExisting(id: string, { holder, folder, signal }: ExistingContext): Promise<Result<ExistingComputer>> {
-		const problem = this.#lastingProblem(id);
+		// The machine's id is its owner's to tell, here and in every refusal below: whoever reads why a run failed may not
+		// know it.
+		const problem = this.#lastingProblem(id, "the id given");
 		if (problem) return problem;
 		if (!Number.isSafeInteger(holder) || holder < 1) return this.#fail("invalid", `a holder's number is a whole number from 1, not ${show(holder)}`);
 		if (typeof folder !== "string" || !folder.startsWith("/") || folder.includes("\0")) return this.#fail("invalid", `the folder to work in is an absolute path, not ${show(folder)}`);
 		const opened = await this.#openedExisting({ id, name: "the machine" }, { holder, folder, ...(signal ? { signal } : {}) });
-		// The machine's id is its owner's to tell: whoever reads why a run failed may not know it.
 		return opened.ok ? opened : { ok: false, error: { ...opened.error, message: opened.error.message.replaceAll(id, "the machine's id") } };
 	}
 
@@ -3248,9 +3255,9 @@ export class HostedProvider implements ComputerProvider {
 		return this.#fail("invalid", exitCode === FOLDER_MISSING ? `${ref.name} has no folder ${show(folder)} that its programs' user, ${user}, can reach` : `the folder ${show(folder)} in ${ref.name} can't be written in by its programs' user, ${user}`);
 	}
 
-	/** Why the machine id of a lasting machine is not taken here; undefined where it is. */
-	#lastingProblem(id: unknown): Result<never> | undefined {
-		if (typeof id !== "string" || !MACHINE_ID.test(id)) return this.#fail("invalid", `${String(id)} is not ${a(this.#label)} machine id`);
+	/** Why the machine id of a lasting machine is not taken here, naming it as `shown`; undefined where it is. */
+	#lastingProblem(id: unknown, shown = String(id)): Result<never> | undefined {
+		if (typeof id !== "string" || !MACHINE_ID.test(id)) return this.#fail("invalid", `${shown} is not ${a(this.#label)} machine id`);
 		if (this.host.lasting === undefined || this.#dialing || this.host.facts.daemon !== "child") return this.#fail("unsupported", `${a(this.#label)} computer does not outlive its run`);
 		return undefined;
 	}

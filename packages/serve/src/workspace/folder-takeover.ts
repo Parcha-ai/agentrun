@@ -82,6 +82,12 @@ export async function listDelegations(options: ArchilControlOptions, diskId: str
   });
 }
 
+/** Whether any client holds folder `folder` of disk `diskId`, or a folder in it. Nothing is revoked. */
+export async function folderHeld(options: ArchilControlOptions, diskId: string, folder: string, context: Context = {}): Promise<boolean> {
+  const at = trimmed(folder);
+  return (await listDelegations(options, diskId, context)).some((one) => one.path === at || one.path.startsWith(`${at}/`));
+}
+
 /** Revokes one delegation. */
 export async function revokeDelegation(options: ArchilControlOptions, diskId: string, delegation: Pick<ArchilDelegation, "clientId" | "inodeId">, context: Context = {}): Promise<void> {
   const response = await call(options, "POST", `/api/disks/${encodeURIComponent(diskId)}/revoke-delegation`, `revoke a delegation on the disk ${diskId}`, context, { clientId: delegation.clientId, inodeId: delegation.inodeId });

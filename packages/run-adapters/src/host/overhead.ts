@@ -577,8 +577,9 @@ const readOf = (name: string | undefined, value: unknown): string => {
 };
 
 /** What a request's record keeps of its body, so a later process can tell a request that carries it whole: how many items
- *  its input held (`items`), and a hash of them and of every field that bills input (`hash`). Never text. */
-export type InputMark = { readonly items: number; readonly hash: string };
+ *  its input held (`items`), and a hash of them and of every field that bills input (`hash`). Admission records
+ *  whether a host note went with it (`noted`), outside the hash. Older records lack that field. */
+export type InputMark = { readonly items: number; readonly hash: string; readonly noted?: boolean };
 
 /** An answered request as the session's records say it: its mark, and the input its provider billed for it. */
 export interface RecordedRequest { readonly mark: InputMark; readonly inputTokens: number }
@@ -601,12 +602,28 @@ export function messagesInputMark(body: Record<string, unknown>, count = list(bo
   return markOf(fields, list(body.messages), count, (message) => readOf(undefined, message));
 }
 
+/** A note may have excluded reasoning from the earlier bill. Only an explicit false rules it out on a record.
+ *  Count whole blocks from the matched prefix of the new request, including signatures and encrypted data. */
+function sharedReasoningBytes(api: "messages" | "responses", items: unknown[], shared: number, noted: boolean | undefined): number {
+  if (noted === false) return 0;
+  const prefix = items.slice(0, shared);
+  const blocks = api === "messages" ? messagesBlocks(prefix) : prefix.filter(plain);
+  let bytes = 0;
+  for (const block of blocks) {
+    if (api === "messages" ? block.type === "thinking" || block.type === "redacted_thinking" : block.type === "reasoning") {
+      bytes += Buffer.byteLength(JSON.stringify(block));
+    }
+  }
+  return bytes;
+}
+
 /** `messagesInputAfter` for a request an earlier process sent, known by its record: undefined unless `body` carries every
  *  message of it, unchanged and first, under the same fields. */
 export function messagesInputAfterMark({ mark, inputTokens }: RecordedRequest, body: Record<string, unknown>): number | undefined {
   if (!tokens(inputTokens) || messagesInputMark(body, mark.items)?.hash !== mark.hash) return undefined;
-  const added = messagesAdded(list(body.messages).slice(mark.items), body.model);
-  return added === undefined ? undefined : inputTokens + added;
+  const messages = list(body.messages);
+  const added = messagesAdded(messages.slice(mark.items), body.model);
+  return added === undefined ? undefined : inputTokens + sharedReasoningBytes("messages", messages, mark.items, mark.noted) + added;
 }
 
 /** The most input the messages `added` can be billed for: their bytes, each image at the most it is billed as in place of
@@ -625,25 +642,28 @@ function messagesAdded(added: readonly unknown[], model: unknown): number | unde
  * (`max_tokens`, `stream`, `metadata`), when the earlier request's figure is not a count, or when the messages it adds
  * hold a document (billed by its pages, with no stated bound).
  *
- * Why it never undercounts: the provider renders a request as its system prompt and tools, then each message in turn,
- * each between its own role markers, and bills each message's tokens whatever follows it. So the two requests' system
- * prompt, tools (the tool-use prompt with them) and shared messages bill alike, and the earlier request was billed for all
- * of them, and for any message of its own the later one dropped, which only adds to the figure. What the later request
- * adds is bounded as the byte bound bounds any body (`inputTokensMaxOf`): a byte-level BPE token covers at least one
- * byte, and the JSON keys each message spends cover its role markers. Two bodies are compared as the model reads them:
- * a cache marker, where the API reads one (`readOf`), bills nothing, and a message's string content is the one text block the API reads it as (the Claude
- * CLI sends its environment message as a block in one request and a string in the next). A thinking block the API leaves
- * out of a later request's context (an earlier turn's) only makes the later request cheaper.
+ * The earlier bill covers the system prompt, tools and shared messages except for thinking the provider left out.
+ * A host note can change the last user message or sit before trailing system messages. Use the longer shared prefix
+ * of the sent and client bodies. On models that keep only the current turn's thinking, user text in the note can end
+ * the tool loop. The next request with only tool results can bring that thinking back. After any note, count all
+ * shared thinking blocks at their full bytes, even when both prefixes match equally far. With that allowance, omitting
+ * the note from the comparison can only overcount: the bill still includes the note.
+ *
+ * Added messages use the byte bound (`inputTokensMaxOf`): a byte-level BPE token covers at least one byte and the
+ * JSON keys cover role markers. Compare messages as the model reads them: cache markers (`readOf`) bill nothing,
+ * and string content reads as a single text block.
  *
  * It needs no tokenizer, so it bounds a Claude model through a gateway (OpenRouter), which counts nothing and whose
  * tokenizer is not o200k_base: the CLI's second request, read at its bytes, is four times what it bills.
  */
 export function messagesInputAfter(earlier: BilledRequest, body: Record<string, unknown>): number | undefined {
   if (!plain(earlier?.body) || !plain(body) || !Number.isSafeInteger(earlier.inputTokens) || earlier.inputTokens <= 0) return undefined;
-  const shared = messagesShared(earlier.body, body);
+  let shared = messagesShared(earlier.body, body);
   if (shared === undefined) return undefined;
-  const added = messagesAdded(list(body.messages).slice(shared), body.model);
-  return added === undefined ? undefined : earlier.inputTokens + added;
+  const messages = list(body.messages);
+  if (plain(earlier.clientBody)) shared = Math.max(shared, messagesShared(earlier.clientBody, body) ?? 0);
+  const added = messagesAdded(messages.slice(shared), body.model);
+  return added === undefined ? undefined : earlier.inputTokens + sharedReasoningBytes("messages", messages, shared, plain(earlier.clientBody)) + added;
 }
 
 /** How many of `before`'s messages `after` carries unchanged from its first, as the model reads them (`readOf`): undefined
@@ -766,21 +786,20 @@ function responsesAppended(before: Record<string, unknown>, after: Record<string
  * a list of items; when the earlier request's figure is not a count; or when the items it appends hold a file (billed by
  * its pages, with no stated bound).
  *
- * Why it never undercounts: the provider renders a request as its instructions and tools, then each input item in turn,
- * and bills each item's tokens whatever follows it, as `messagesInputAfter` argues for a Messages body. The later request
- * is the earlier one with items after its last, so all the earlier request was billed for, it is billed for again, and
- * no more. What it appends is bounded as the byte bound bounds any body (`inputTokensMaxOf`): a byte-level BPE token
- * covers at least one byte, the JSON keys each item spends cover its framing, and the margin adds 16 tokens an item and
- * 256 beside. Nothing is read through a tokenizer, so the figure rests on no count's accuracy, and a reasoning item's
- * encrypted content is counted at its bytes, as the byte bound counts it. The Responses API's own context rule (a
- * reasoning model's reasoning items from turns before the latest user message are dropped) only takes from a later
- * request what the earlier one may still have been billed for: it adds to the figure's slack, never to the bill.
+ * The earlier bill covers the shared instructions, tools and input, except for reasoning left out of context.
+ * The Responses reasoning guide discusses earlier turns and, on newer models, `reasoning.context`. It does not say
+ * whether a developer message ends a turn. After a host note, allow for every shared reasoning item to return at
+ * its full bytes, including encrypted content and summaries, even if the later request carries the note too.
+ * Appended items use the byte bound (`inputTokensMaxOf`) plus the margins above.
  */
 export function responsesInputAfter(earlier: BilledRequest, body: Record<string, unknown>): number | undefined {
   if (!plain(earlier?.body) || !plain(body) || !Number.isSafeInteger(earlier.inputTokens) || earlier.inputTokens <= 0) return undefined;
-  const added = responsesAppended(earlier.body, body);
-  const most = added === undefined ? undefined : responsesAdded(added, body.model);
-  return most === undefined ? undefined : earlier.inputTokens + most;
+  const added = responsesAppended(earlier.body, body) ?? (plain(earlier.clientBody) ? responsesAppended(earlier.clientBody, body) : undefined);
+  if (added === undefined) return undefined;
+  const most = responsesAdded(added, body.model);
+  if (most === undefined) return undefined;
+  const input = list(body.input);
+  return earlier.inputTokens + sharedReasoningBytes("responses", input, input.length - added.length, plain(earlier.clientBody)) + most;
 }
 
 /** The most input the items `added` can be billed for: their bytes, each image at the most it is billed as in place of its
@@ -803,8 +822,9 @@ export function responsesInputMark(body: Record<string, unknown>, count = list(b
  *  input item of it, unchanged and first, under the same fields. */
 export function responsesInputAfterMark({ mark, inputTokens }: RecordedRequest, body: Record<string, unknown>): number | undefined {
   if (!tokens(inputTokens) || responsesInputMark(body, mark.items)?.hash !== mark.hash) return undefined;
-  const added = responsesAdded(list(body.input).slice(mark.items), body.model);
-  return added === undefined ? undefined : inputTokens + added;
+  const input = list(body.input);
+  const added = responsesAdded(input.slice(mark.items), body.model);
+  return added === undefined ? undefined : inputTokens + sharedReasoningBytes("responses", input, mark.items, mark.noted) + added;
 }
 
 /** The conversation a Gemini `generateContent` `body` is a request of (ProviderPolicy.conversationOf): a hash of every

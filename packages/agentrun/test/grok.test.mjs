@@ -254,6 +254,8 @@ if (args[0] === "agent") writeFileSync(at("agent"), "again"), process.exit(0);
 const mode = readFileSync(at("mode"), "utf8");
 const saw = (more) => writeFileSync(at("saw.json"), JSON.stringify({ pid: process.pid, guard: process.ppid, self, args, env: process.env, cwd: process.cwd(), repository: spawnSync("git", ["rev-parse", "--show-toplevel"], { encoding: "utf8" }).stdout?.trim(), ...more }));
 setInterval(() => {}, 1000);
+if (mode === "quits") process.exit(3);
+if (mode === "interrupted") process.exit(130);
 if (mode === "late") saw();
 else {
   const send = (value) => { const body = Buffer.from(JSON.stringify(value)); const size = Buffer.alloc(4); size.writeUInt32BE(body.length); socket.write(Buffer.concat([size, body])); };
@@ -417,6 +419,31 @@ test("a close that refuses the terminal (4403) is said by its reason alone, neve
   assert.equal(out.code, 1, out.err);
   assert.ok(out.err.endsWith("agentrun grok: this terminal may not attach\n"), out.err);
   assert.doesNotMatch(out.err, /To attach again/);
+});
+
+test("a terminal that has no folder to write to starts no run, and a run whose Grok ends before it opened it is cancelled", { timeout: 60_000 }, async (t) => {
+  const { dir, env, clean } = setUp("quits");
+  const { seen, base } = await standIn(t, "grok");
+  const start = (more = {}, which = ["--agent", "grok"]) => cli({ ...env, ...more }, ["grok", ...which, "--base-url", base], { cwd: dir });
+  const nowhere = await start({ XDG_CACHE_HOME: join(dir, "mode", "cache") });
+  assert.deepEqual([nowhere.code, seen.creates], [1, []], nowhere.err);
+  assert.match(nowhere.err, /^agentrun grok: the terminal needs a folder it can write to, and \S+agentrun is none \(ENOTDIR\): make room there, or name another with XDG_CACHE_HOME\n$/);
+  const own = await start();
+  assert.deepEqual([own.code, seen.cancels], [1, 1], own.err);
+  assert.match(own.err, /Grok Build ended before it opened the run \(exit code 3\): it draws on a terminal, so run this command in one\n.*run run-7: cancellation requested, as its terminal never started/);
+  const joined = await start({}, ["--run", "run-7"]);
+  assert.deepEqual([joined.code, seen.cancels], [1, 1], "a run named with --run is left as it is");
+  assert.match(joined.err, /exit code 3.*\n {2}To attach again: agentrun grok --run run-7/);
+  clean();
+});
+
+test("a Grok that leaves with 130 before it opened the run took a Ctrl-C itself: the run is not cancelled", { timeout: 60_000 }, async (t) => {
+  const { dir, env, clean } = setUp("interrupted");
+  const { seen, base } = await standIn(t, "grok");
+  const out = await cli(env, ["grok", "--agent", "grok", "--base-url", base], { cwd: dir });
+  assert.deepEqual([out.code, seen.creates.length, seen.cancels], [1, 1, 0], out.err);
+  assert.doesNotMatch(out.err, /ended before it opened the run|cancellation requested/);
+  clean();
 });
 
 test("stopped while its run is made (SIGINT, SIGTERM): the late run is cancelled once, it exits as signalled, and no TUI starts", { timeout: 60_000 }, async (t) => {

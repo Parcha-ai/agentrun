@@ -1098,7 +1098,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // its front, once the session is open, and the hold it gives the loop between turns. One front a session; a session
   // closed takes its front and hand-over with it.
   let front: RunFront | undefined;
-  const attachCli = runAttachCliOf(name, revisionRow.body, launch.place);
+  const attachCli = runAttachCliOf(name, revisionRow.body, launch.place, launch.existingComputer !== undefined);
   let frontSession: AttachableSession | undefined;
   const { pauses, woken, pausedOnce, options: pauseBounds } = await idlePauseOf(deps, claim, { checkout: body.checkout, summary: runRow.summary }, attachCli !== undefined);
   let pausedIdle = false;
