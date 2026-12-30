@@ -502,6 +502,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         // Halted before it runs (a stop as it was being recovered): still stopped.
         stopped &&= drive.signal.aborted;
         return session.start(async (finish) => {
+          hub?.turnStarts();
           planLimit = undefined;
           let next: "idle" | "open_turn" = "idle";
           let outcome: { status: TurnStatus; error?: string } | undefined;
@@ -709,7 +710,8 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
       let admitting: Promise<void> = Promise.resolve();
       return {
         get state() { return session.state; },
-        get turning() { return session.phase === 'turning'; },
+        get turning() { return session.phase === 'turning' && hub?.ended !== true; },
+        get ending() { return (session.phase === 'turning' || session.phase === 'idle') && hub?.ended === true; },
         send(text, sent) {
           // The next message is on its way: a client's request waits for its turn's drive.
           stopped = false;
