@@ -48,10 +48,8 @@ export const CENSUS_JSON_MAX = 512 * 1024;
  *  the byte ranges [start, end) of its UTF-8 bytes cut in place, in order, or "whole" (the text is cut whole). */
 export type CensusFile = { readonly mac: string; readonly cut: readonly (readonly [number, number])[] | "whole" };
 /** A census: every file counted, by the MAC of its path under the run's folder (pathMac), never the path; `partial` when files went uncounted (past a cap, a
- *  folder deeper than the list goes, a read that failed). `every`: each file the folder lists has an entry, counted for
- *  the secrets of every turn up to the run's claim of this epoch. A census without it, an earlier build's too, doesn't say
- *  so; nor does one of an earlier claim, for what the run's files hold now. */
-export type Census = { readonly v: 1; readonly files: Readonly<Record<string, CensusFile>>; readonly partial?: true; readonly every?: number };
+ *  folder deeper than the list goes, a read that failed). */
+export type Census = { readonly v: 1; readonly files: Readonly<Record<string, CensusFile>>; readonly partial?: true };
 
 /** The MAC of a file's `bytes` in a census: HMAC-SHA256 under a key derived from the server's seal key `sealKey`, so a file
  *  that is a handed value alone (or with a newline) leaves no plain hash of the value a reader could match. A seal key
@@ -74,7 +72,7 @@ export function pathMac(sealKey: Buffer, path: string): string {
  *  CENSUS_RANGES_MAX made "whole", and past CENSUS_JSON_MAX in all, the rest left out and the census `partial`. */
 function bounded(counted: Iterable<readonly [string, CensusFile]>, partial: boolean): Census {
   const files: Record<string, CensusFile> = {};
-  let size = JSON.stringify({ v: 1, files: {}, partial: true, every: Number.MAX_SAFE_INTEGER }).length;
+  let size = JSON.stringify({ v: 1, files: {}, partial: true }).length;
   for (const [path, file] of counted) {
     const entry: CensusFile = file.cut !== "whole" && file.cut.length > CENSUS_RANGES_MAX ? { mac: file.mac, cut: "whole" } : file;
     const more = JSON.stringify(path).length + JSON.stringify(entry).length + 2;
@@ -87,9 +85,6 @@ function bounded(counted: Iterable<readonly [string, CensusFile]>, partial: bool
   }
   return { v: 1, files, ...(partial ? { partial: true as const } : {}) };
 }
-
-/** `census`, marked `every` with `epoch` where `all` its folder's files are in it. */
-const withEvery = (census: Census, all: boolean, epoch: number | undefined): Census => (all && !census.partial && epoch !== undefined ? { ...census, every: epoch } : census);
 
 /** How many of a run's files one census reads at once: 8. On a run's Archil disk each read is one HTTP request, so a
  *  census that reads one file at a time is bound by the requests' latency, not their bytes. At most this many reads'
@@ -106,7 +101,7 @@ export const CENSUS_READS_AT_ONCE = 8;
  *  census is the one a read of one file at a time makes. Each file is counted by `cut`, off the event loop
  *  (census-cut-pool.ts); one it can't check fails the whole count, so the end writes its marker and the files stay
  *  withheld until a count that checked them all. */
-export async function censusOf(workspace: Workspace, values: readonly string[], sealKey: Buffer, tally: CensusTally = newTally(), { reads = CENSUS_READS_AT_ONCE, cut = censusCutInWorker, epoch }: { reads?: number; cut?: CensusCut; epoch?: number } = {}): Promise<Census> {
+export async function censusOf(workspace: Workspace, values: readonly string[], sealKey: Buffer, tally: CensusTally = newTally(), { reads = CENSUS_READS_AT_ONCE, cut = censusCutInWorker }: { reads?: number; cut?: CensusCut } = {}): Promise<Census> {
   const { files, deep } = await listFiles(workspace, CENSUS_FILES_MAX, { owned: (name) => name === RECORDINGS });
   let partial = deep || files.length > CENSUS_FILES_MAX;
   if (partial) tally.capped = true;
@@ -164,8 +159,7 @@ export async function censusOf(workspace: Workspace, values: readonly string[], 
     }
   };
   await Promise.all(Array.from({ length: Math.max(1, Math.min(reads, toRead.length)) }, reader));
-  const counted = entries.filter((entry): entry is [string, CensusFile] => entry !== undefined);
-  return withEvery(bounded(counted, partial), counted.length === files.length, epoch);
+  return bounded(entries.filter((entry): entry is [string, CensusFile] => entry !== undefined), partial);
 }
 
 /** What a run's census (its launch's census JSON text) says of file `path`, whose bytes are `bytes` and text `text`: the
@@ -250,7 +244,7 @@ export function censusAfter(prior: string | null, next: Census): Census | undefi
     if (!was || was.mac !== file.mac) continue;
     files.push([path, { mac: file.mac, cut: was.cut === "whole" || file.cut === "whole" ? "whole" : unionRanges(was.cut, file.cut) }]);
   }
-  return withEvery(bounded(files, next.partial === true), files.length === Object.keys(next.files).length, next.every);
+  return bounded(files, next.partial === true);
 }
 
 /** What a census read as it went (censusOf): the files it read and their bytes together, and `capped` once a cap cut the
@@ -331,16 +325,6 @@ export function markerOver(prior: string | null, values: readonly string[], seal
  *  the count is not an operator's (CensusMarker.locked). */
 export type CountRefusal = "unscanned" | "uncovered" | "locked";
 
-/** What a run started with another's files takes of that run's census `text` (null: no end counted any): the census as it
- *  is, so each file is cut where that end counted it and any other is withheld, as in a later turn of the same run. None
- *  where the census says it counted every file for every turn up to the run's last claim, `epoch` (Census.every), and cut
- *  nothing in any: no file taken holds what those ends erased. `epoch` undefined: the folder may hold what came after. */
-export function carriedCensus(text: string | null, epoch: number | undefined): string | undefined {
-  if (text === null) return undefined;
-  const census = parsedCensus(text);
-  return census?.every !== undefined && census.every === epoch && !census.partial && Object.values(census.files).every((file) => file.cut !== "whole" && file.cut.length === 0) ? undefined : text;
-}
-
 /** What a count for `values` over `prior` (a launch's census) merges with (censusAfter): nothing (null) for none, the
  *  census for a census, and for a marker its prior census, but only when the MACs of `values` hold every one of its
  *  `held`: a count without one of them would leave where it sat uncut. A locked marker is counted only for an operator
@@ -391,11 +375,9 @@ export function runCensus(store: Pick<Store, "runs" | "settings" | "sealedKeys">
       return markerPatch;
     }
     if (markerPatch) watch.marker = markerPatch;
-    // The ending claim's, also for the retry: a claim that comes after it makes the count one of an earlier turn.
-    const epoch = (await store.runs.get(runId))?.epoch;
     const count = async (tally: CensusTally): Promise<RunPatch["census"] | undefined> => {
       const workspace = await serverRunWorkspace(store, runId, options);
-      const census = censusAfter(based.base, workspace ? await censusOf(workspace, values, sealKey, tally, { epoch }) : { v: 1, files: {} });
+      const census = censusAfter(based.base, workspace ? await censusOf(workspace, values, sealKey, tally) : { v: 1, files: {} });
       return census ? { json: JSON.stringify(census), sealed } : undefined;
     };
     watch.retry = count;
@@ -476,7 +458,7 @@ export async function recensusRun(store: Pick<Store, "runs" | "settings" | "seal
   // its outcome, so a timeout never reports "Nothing was written" while a write is still pending.
   const counted = (async () => {
     const workspace = await serverRunWorkspace(store, runId, options);
-    return censusAfter(based.base, workspace ? await censusOf(workspace, values, sealKey, tally, { epoch: run.epoch }) : { v: 1, files: {} });
+    return censusAfter(based.base, workspace ? await censusOf(workspace, values, sealKey, tally) : { v: 1, files: {} });
   })();
   const census = await Promise.race([counted, new Promise<"late">((resolve) => (timer = setTimeout(() => resolve("late"), ms)))]).finally(() => clearTimeout(timer));
   if (census === "late") {

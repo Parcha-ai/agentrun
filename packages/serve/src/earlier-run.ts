@@ -14,7 +14,6 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { ApiError, type InputIssue, invalid } from "./errors.js";
 import { launchOf, RETIRED_MAX } from "./handed-values.js";
-import { carriedCensus } from "./run-census.js";
 import { runCutValues } from "./run-cut.js";
 import type { FilesFromRun, RunLaunch } from "./run-launch.js";
 import type { SignInReader } from "./run-view.js";
@@ -88,11 +87,12 @@ export function earlierRuns({ store, sealKey, signIns, outOfScope }: { readonly 
     carried: async (runId, from, sealed) => {
       const cut = await runCutValues({ serverSecrets: () => [], ...(signIns ? { signIns } : {}), sealKey }, store, from.run);
       if (cut === "unreadable") return { census: CENSUS_UNSCANNED };
-      // Files of a last copy that did not land in its time may still have come after the count.
-      const census = carriedCensus(await store.runs.launchWithCensus(from.run).then((row) => row.census, (error: unknown) => {
-        if (error instanceof StoreLaunchMissing) return null;
+      // That run's census goes along as it is, whatever it says: each file is cut where that run's end counted it, and any
+      // other is withheld, as in a later turn of the same run. The folder may hold what came after the count.
+      const census = await store.runs.launchWithCensus(from.run).then((row) => row.census ?? undefined, (error: unknown) => {
+        if (error instanceof StoreLaunchMissing) return undefined;
         throw error;
-      }), from.missing ? undefined : from.epoch);
+      });
       const said = [...new Set(cut.values)];
       if (!said.length) return census !== undefined ? { census } : {};
       if (!sealKey) return { census: CENSUS_UNSCANNED };
