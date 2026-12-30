@@ -79,7 +79,7 @@ export function MissionControl({ view, error, onRetry, scope, needsYou, asking, 
     // Running now (Needs you) lists the working ones only: where that differs, the tile says how many are running now.
     ["Active runs", String(view.runs.active), undefined, undefined, [typeof live === "number" && live !== view.runs.active ? `${live} running now` : "", view.runs.statusUnknown ? `${view.runs.statusUnknown} unknown` : ""].filter(Boolean).join(" · ") || undefined],
     // What Needs you lists, counted from the same runs (asksPerson): a stopped run asks nothing, so it is not counted (it
-    // shows in Recent runs as Stopped). Still being read: a dash. With no list beside it: the server's own count.
+    // shows in Recent runs as Resting). Still being read: a dash. With no list beside it: the server's own count.
     ["Needs input", asking === null ? "–" : String(asking ?? view.runs.needsInput), "#/runs?status=input_required", (asking ?? view.runs.needsInput) ? "text-warning-text" : undefined],
     // What Needs you lists, the failures of the last 24 h (imported history left out), under that window's name, with
     // every failed run (the server's count) one click away; still being read: a dash. With no list beside it: the server's

@@ -13,7 +13,7 @@ const bad = async (change) => (await ask({ ...one, ...change }))[0];
 test("1. a plain ask keeps its result", async () => {
   assert.deepEqual(await askPerson.execute({ question: "Where?" }), {
     details: { question: "Where?" }, control: { terminate: true },
-    output: [{ type: "text", text: "Asked the person: Where?. Waiting for their answer." }],
+    output: [{ type: "text", text: "Asked the person: Where? Waiting for their answer." }],
   });
 });
 

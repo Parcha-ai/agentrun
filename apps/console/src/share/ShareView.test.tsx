@@ -31,7 +31,7 @@ describe("ShareView over the golden bundle", () => {
     const text = () => host.textContent ?? "";
     expect(host.querySelector("h1")?.textContent).toBe(bundle.run.title);
     expect(text()).toContain("Golden agent");
-    expect(text()).toContain("Completed");
+    expect(text()).toContain("Resting");
     // The Report: the run's final answer, as the export cut it.
     expect(text()).toContain(`Done. Mail [redacted:email] about ${HOME_ROOT}/<user>/work; key [redacted:sk-key].`);
     tab(host, /timeline/i);

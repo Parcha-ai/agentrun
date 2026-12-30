@@ -27,6 +27,7 @@ import {
   hostNoteText,
   recoveryNote,
   restartEvent,
+  stoppedOpen,
   replayBy,
   type SessionMachine,
   type SessionProcess,
@@ -728,6 +729,8 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
               ...(options.resultBudget ? { budget: id === undefined ? options.resultBudget : bound } : {}),
               ...(options.crosses ? { crosses: options.crosses } : {}),
               ...(id !== undefined && options.childTurns ? { turnNow: () => options.childTurns!.get(id) } : {}),
+              // One stopped (`stop`) takes no other's work, nor the turn, with it.
+              ...(id !== undefined ? { endsAlone: true } : {}),
               // A `never` tool runs only once the assistant entry that asked for it is in the log.
               beforeNever: ({ callId }) => logged(callId),
             }),
@@ -737,13 +740,15 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
              *  from the transcript at the resume): the model's next search with one's input is put to the gate under its id. */
             released: [] as { callId: string; key: string }[],
             before: (callId: string, name: string) => (id === undefined ? transcript.beforeCall(callId, name) : Promise.resolve()),
+            /** Ends the calls of a sub-agent that was stopped. One sent more work later has a new one. */
+            stop: new AbortController(),
           };
         };
         type Talk = ReturnType<typeof talkOf>;
         const main = talkOf();
         const { bridge, gated } = main;
         options.childTurns?.clear();
-        const children = options.subagents ? new Children<Talk>({ ctx, journal, store, open: talkOf, waitMs: barrierMs, resumeNote: options.subagents.takeResumeNote?.(), ended: (id) => options.childTurns?.end(id) }) : undefined;
+        const children = options.subagents ? new Children<Talk>({ attach: options.attach, ctx, journal, store, open: talkOf, waitMs: barrierMs, resumeNote: options.subagents.takeResumeNote?.(), ended: (id) => options.childTurns?.end(id), stopped: (talk) => { talk.stop.abort(new Error('the sub-agent was stopped')); talk.stop = new AbortController(); } }) : undefined;
         childRecorded = children?.recorded.bind(children);
         /** Bash calls whose timeout the invocation clamped: their outcome, if it timed out, says so. */
         const clamped = new Map<string, number>();
@@ -762,7 +767,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
           }
           const t = who.bridge.get(name)!;
           await who.before(callId, t.name);
-          const running = t.call(args, callId);
+          const running = t.call(args, callId, who === main ? undefined : who.stop.signal);
           calls.add(running);
           try {
             // The CLI's turn waits on this answer, so a stop waits here: a call told to stop has HOST_CALL_STOP_MS to
@@ -994,6 +999,8 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
         // theirs: each finds its own in its conversation.
         const theirs = new Set((children?.restored() ?? []).flatMap(({ id }) => store.lines(id).flatMap(toolUseIds)));
         const cutNote = store.hasSession ? children?.note() : undefined;
+        // One a person stopped goes on the same way, with nothing told of it.
+        const goesOn = recoveryNote(ctx.state()) !== undefined;
         const recovered = [recoverySystemNote(ctx.state(), answeredCalls(store.lines()), theirs), cutNote].filter(Boolean).join('\n\n');
         // The day this drive's system prompt names, while the CLI holds no record of the session: its first launch's
         // prompt is fresh, and the first launch with snapshot on records its own (a first launch that recovers records
@@ -1083,7 +1090,11 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
         const messages = q[Symbol.asyncIterator]();
         // `summary` counts from the last answer's usage and local estimates: no request to a model.
         const context = async () => q.getContextUsage({ detail: 'summary' });
-        if (options.attach) options.attach.context = context;
+        const stopAgent = (id: string) => q.stopTask(id);
+        if (options.attach) {
+          options.attach.context = context;
+          options.attach.stopAgent = stopAgent;
+        }
 
         /** The host's notes this drive has sent: due until the transcript holds the message they went with. */
         const noted = new Set<string>();
@@ -1442,7 +1453,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
           // An earlier invocation that ended before its snapshot: the manifest catches up first.
           await driveFiles?.catchUp();
           const open = openTurn(ctx.state());
-          const note = recovered && recoveryNote(ctx.state());
+          const note = (goesOn || recovered) && recoveryNote(ctx.state());
           if (note) {
             // The CLI answers again from the interrupted step: what a reader saw of its reply is replaced by what the log kept.
             ctx.live(restartEvent(note.turn));
@@ -1483,6 +1494,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
           for (const { builtins } of [main, ...(children?.talks() ?? [])]) if (builtins.size) await builtins.interruptAll();
           if (!input.closed) input.end();
           if (options.attach?.context === context) options.attach.context = undefined;
+          if (options.attach?.stopAgent === stopAgent) options.attach.stopAgent = undefined;
           q.close();
           const p = proc as SessionProcess | undefined;
           if (p?.alive()) await atMost(p.exited, 2000);
@@ -1620,10 +1632,12 @@ export function recoveryUserTurn(state: SessionState, store: Pick<JournalSession
  * counted too, as done inside calls whose output is there, never that their own results are: a script returns what it
  * chooses, not each call's result. One that failed there keeps its line, as the script may not have said so.
  * `theirs`: the calls of sub-agents (children.ts), left out.
+ * None for a turn a person stopped (`stoppedOpen`): no process was lost, its calls are answered as stopped in the
+ * conversation, and the agent is not to carry on with it.
  */
 export function recoverySystemNote(state: SessionState, shown: ReadonlySet<string> = new Set(), theirs: ReadonlySet<string> = new Set()): string | undefined {
   const found = recoveryNote(state, { pending: [] });
-  if (!found) return undefined;
+  if (!found || stoppedOpen(state) !== undefined) return undefined;
   const note = { ...found, calls: found.calls.filter((call) => !theirs.has(call.callId.split('/')[0]!)) };
   const done = (c: (typeof note.calls)[number]) => c.status === 'completed' || c.status === 'failed';
   const own = (c: (typeof note.calls)[number]) => done(c) && shown.has(c.callId);

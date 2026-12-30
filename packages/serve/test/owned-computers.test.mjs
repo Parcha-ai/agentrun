@@ -27,6 +27,8 @@ const GRANTS = ["AGENTRUN_EMBEDDED_GRANT", "AGENTRUN_EMBEDDED_GRANTS"];
 const [ONE, TWO] = ["team:one", "team:two"];
 const as = (person, workspace = ONE) => ({ "agentrun-workspace": workspace, ...(person && { "agentrun-caller": person }) });
 const ADA = as("user:ada");
+/** The backend's own request, naming whose words it sends on. */
+const FOR_ADA = { ...as(undefined), "agentrun-owner": "user:ada" };
 /** Everybody a computer of Ada's in team:one is not for. */
 const OTHERS = { "another person": as("user:bo"), "the same person in another workspace": as("user:ada", TWO) };
 const SHOWN = { account: "ada@example.com", place: "Team One" };
@@ -411,6 +413,100 @@ test("only its owner sends a run on a person's computer on, answers it, drives i
   assert.equal((await grade(bo)).status, 200, "a grade alone asks for nothing");
 });
 
+test("a backend sends its owner's words on as itself where it names them, which says whose they are and nothing else", async (t) => {
+  withEnv(t, { AGENT_MODEL_BASE_URL: "http://127.0.0.1:9" });
+  const { server, api, token, plain, paired, dial } = await fixture(t);
+  const pc = await paired();
+  dial(pc.token);
+  assert.ok(await until(() => server.attachHub.online(pc.computer)));
+  const start = async (made) => {
+    const saved = await api("POST", "/agents", { ...made, definition: { ...made.definition, harness: "codex" } }, ADA);
+    assert.equal(saved.status, 201, JSON.stringify(saved.body));
+    const run = await api("POST", `/agents/${made.id ?? made.definition.name}/runs`, { input: { content: "Go." }, max_cost_usd: 1 }, ADA);
+    assert.equal(run.status, 202, JSON.stringify(run.body));
+    return run.body.run_id;
+  };
+  const [run, other] = [await start(definition("hers", pc.computer)), await start(agent("plain"))];
+  const drive = (id, [method, path, body], scope) => api(method, `/runs/${id}${path}`, body, scope);
+  const words = /belongs to a person, and only that person/;
+  const said = [DRIVES["a message"], DRIVES["a raise of its cap"], ["POST", "/resume", {}]];
+
+  // Another name than the computer's owner, and the owner's in another workspace, are refused as no name is.
+  for (const call of said) {
+    for (const scope of [as(undefined), { ...FOR_ADA, "agentrun-owner": "user:bo" }]) {
+      const answer = await drive(run, call, scope);
+      assert.deepEqual([answer.status, answer.body.error?.code], [403, "forbidden"], `${call[1]}: ${JSON.stringify(answer.body)}`);
+      assert.match(answer.body.error.message, words);
+    }
+    assert.equal((await drive(run, call, { ...FOR_ADA, "agentrun-workspace": TWO })).status, 404);
+    assert.doesNotMatch(JSON.stringify((await drive(run, call, FOR_ADA)).body), words, `${call[1]} for the owner`);
+  }
+  // It counts as the backend, which alone says how a run goes on by itself, and no person is written beside the message.
+  const sent = await drive(run, ["POST", "/messages", { content: "And on.", goal: { by_host: true } }], FOR_ADA);
+  assert.ok(sent.status < 300, JSON.stringify(sent.body));
+  const db = await raw(join(server.data, "store.sqlite"), { timeout: 15_000 });
+  const kept = JSON.stringify((await db.all("SELECT * FROM commands WHERE run_id = ?", run)));
+  await db.close();
+  assert.match(kept, /And on\./);
+  assert.doesNotMatch(kept, /user:ada/, "nothing keeps the name");
+
+  // Anywhere it does not belong it is refused, not passed over: beside a caller, twice, in another form, from another
+  // token, on another route, at a socket.
+  const headers = { ...FOR_ADA, authorization: `Bearer ${token}` };
+  const refused = [
+    [run, DRIVES["a message"], { ...ADA, "agentrun-owner": "user:ada" }],
+    [run, DRIVES["a message"], { ...FOR_ADA, authorization: `Bearer ${plain}` }],
+    ...["", "ada", "user:", "key:k1", "trigger:t1", "user:ada, user:bo"].map((name) => [run, DRIVES["a message"], { ...FOR_ADA, "agentrun-owner": name }]),
+    [run, DRIVES["a start of its held turn"], FOR_ADA],
+    [run, ["POST", "/computer/take-over", {}], FOR_ADA],
+    [run, ["PUT", "/grade", { correct: false, label: "Again." }], FOR_ADA],
+    [run, ["POST", "/stop", {}], FOR_ADA],
+    [run, ["GET", ""], FOR_ADA],
+    [other, ["POST", "/pause", {}], FOR_ADA],
+  ];
+  for (const [id, call, scope] of refused) {
+    const answer = await drive(id, call, scope);
+    assert.deepEqual([answer.status, answer.body.error?.code], [400, "bad_request"], `${call[1]} ${JSON.stringify(scope)}: ${JSON.stringify(answer.body)}`);
+  }
+  assert.equal((await api("POST", "/agents/hers/runs", { input: { content: "Go." } }, FOR_ADA)).status, 400, "it starts nothing");
+  assert.equal((await api("GET", "/owned-computers", undefined, FOR_ADA)).status, 400, "and lists no computer");
+  const socket = new WebSocket(`${server.url.replace(/^http/, "ws")}/v2/runs/${run}/attach/codex`, { headers });
+  socket.on("error", () => undefined);
+  const [, denied] = await once(socket, "unexpected-response");
+  assert.equal(denied.statusCode, 400, "a terminal names who types as its caller");
+  denied.destroy();
+
+  // A trigger's message is nobody's words, whatever name comes beside it.
+  const firing = await drive(run, ["POST", "/messages", { content: "Go on.", trigger_firing: { trigger_id: "trg_1", firing_id: "fir_1" } }], FOR_ADA);
+  assert.ok(firing.status >= 400, JSON.stringify(firing.body));
+  // On a run with no person's computer it changes nothing.
+  assert.ok((await drive(other, DRIVES["a message"], FOR_ADA)).status < 300);
+});
+
+test("a backend that moves its owner's run to another version is told that a new run is the way", { timeout: 180_000 }, async (t) => {
+  const { api, hers, over, computer, stopRunner } = await withComputer(t);
+  assert.equal((await hers("POST", "/agents", definition("hers", computer))).status, 201);
+  const run = (await hers("POST", "/agents/hers/runs", { input: { content: "Type." }, max_cost_usd: 1 })).body.run_id;
+  assert.equal((await over(run)).status, "completed");
+  const { version: _version, place: _place, ...was } = (await hers("GET", "/agents/hers")).body.definition;
+  assert.equal((await hers("PUT", "/agents/hers/definition", { definition: { ...was, instructions: "Version two." } })).status, 200);
+  const { revision } = (await hers("GET", "/agents/hers")).body;
+  // A runner of this unreleased build is refused a version before anything else is asked.
+  await stopRunner();
+  const moved = await until(async () => {
+    const answer = await api("POST", `/runs/${run}/messages`, { content: "Type again.", revision }, FOR_ADA);
+    return answer.status === 503 ? undefined : answer;
+  }, 60_000);
+  assert.deepEqual([moved?.status, moved?.body.error?.code, moved?.body.error?.details?.reason], [409, "not_continuable", "revision_computer"], JSON.stringify(moved?.body));
+  assert.equal((await hers("GET", `/runs/${run}`)).body.agent_version, 1);
+});
+
+test("where no person's computers are served, a request that names an owner is refused", async (t) => {
+  const { api } = await fixture(t, { on: false });
+  const answer = await api("POST", "/runs/run_1/messages", { content: "Go on." }, FOR_ADA);
+  assert.deepEqual([answer.status, answer.body.error?.code], [400, "bad_request"]);
+});
+
 test("a run started from another run has a person's computer only where the owner is named on its own start", async (t) => {
   const { server, api, paired, dial } = await fixture(t);
   const pc = await paired();
@@ -437,7 +533,7 @@ test("switched off, no code is made or taken, a paired computer waits outside, n
   const { code } = (await on.issue()).body;
   await on.server.stop();
   const off = await fixture(t, { on: false, data: on.server.data });
-  for (const answer of [await off.issue(), await off.list(), await off.api("DELETE", "/owned-computers", undefined, ADA)]) assert.equal(answer.status, 404);
+  for (const answer of [await off.issue(), await off.list(), await off.api("DELETE", `/owned-computers/${computer}`, undefined, ADA)]) assert.equal(answer.status, 404);
   for (const answer of [await off.whose(code), await off.pair(code, "x")]) assert.equal(answer.status, 401, JSON.stringify(answer.body));
   for (const path of ["/owned-computers/pairings/owner", "/owned-computers/pair"]) assert.equal((await off.api("POST", path, { code }, { authorization: `Bearer ${off.plain}` })).status, 404, path);
   const driver = off.dial(token);
@@ -445,6 +541,36 @@ test("switched off, no code is made or taken, a paired computer waits outside, n
   assert.deepEqual([driver.open, driver.stopped, off.server.attachHub.online(computer)], [false, undefined, false], "not let in, and still dialing");
   assert.equal((await off.api("POST", "/agents/hers/runs", { input: { content: "Go." } }, ADA)).status, 409);
   assert.ok(await off.server.store.ownedComputers.get(computer), "its row is kept for the switch's return");
+});
+
+test("a person's computers are all taken away with the switch off too, and nothing of them comes back with it", async (t) => {
+  const on = await fixture(t);
+  const [earlier, kept, theirs] = [await on.paired(), await on.paired(), await on.paired(OTHERS["another person"])];
+  assert.equal((await on.api("DELETE", `/owned-computers/${earlier.computer}`, undefined, ADA)).status, 204);
+  const { code } = (await on.issue()).body;
+  await on.server.stop();
+
+  const off = await fixture(t, { on: false, data: on.server.data });
+  for (const [who, scope] of Object.entries({ "the backend alone": as(undefined), "a key": as("key:k1"), "no workspace": { "agentrun-caller": "user:ada" }, "another token": { ...ADA, authorization: `Bearer ${off.plain}` } })) {
+    assert.ok([400, 403, 404].includes((await off.api("DELETE", "/owned-computers", undefined, scope)).status), `${who} takes none away`);
+  }
+  const taken = await off.api("DELETE", "/owned-computers", undefined, ADA);
+  assert.deepEqual([taken.status, taken.body], [200, { removed: [kept.computer] }]);
+  assert.deepEqual((await off.api("DELETE", "/owned-computers", undefined, ADA)).body, { removed: [] }, "asked again, there is none");
+  await off.server.stop();
+
+  const again = await fixture(t, { data: on.server.data });
+  assert.deepEqual((await again.list()).body, { computers: [] });
+  assert.equal((await again.whose(code)).status, 401);
+  const driver = again.dial(kept.token);
+  assert.ok(await until(() => driver.stopped), "its token is dead");
+  for (const { computer } of [earlier, kept]) {
+    const { name, hello, labels, owner } = await again.server.store.ownedComputers.get(computer);
+    assert.deepEqual([name, hello, labels, owner], ["", {}, {}, { workspace: ONE, person: "user:ada" }], "whose it was is kept for its runs alone");
+  }
+  const [other] = (await again.list(OTHERS["another person"])).body.computers;
+  assert.equal(other.id, theirs.computer);
+  assert.ok(other.name);
 });
 
 const FAUX = fileURLToPath(new URL("./fixtures/faux-attach.mjs", import.meta.url));

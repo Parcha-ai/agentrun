@@ -11,9 +11,10 @@ import { copyStandIn } from "../../run-adapters-codex/test/stand-in.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { streamingSandbox } from "./fixtures/streaming-sandbox.mjs";
 import { raw } from "./store-target.mjs";
-import { agent, scratch, serve, startInProcessRunner, withEnv } from "./support.mjs";
+import { agent, journalOf, scratch, serve, startInProcessRunner, withEnv } from "./support.mjs";
 import { runFolder } from "../dist/workspace/index.js";
 import { cliStoppedAnswer, computerNoteRow, piStoppedAnswer } from "../dist/runner/loop/computer-notes.js";
+import { COMPUTER_NOTE } from "../dist/timeline/index.js";
 import { KINDS } from "../dist/runner/journal-kinds.js";
 
 const KEY = `not-a-secret-${"gateway"}`;
@@ -83,6 +84,8 @@ test("pi's: the newest answer, only where a stop cut it", () => {
  *  request lasts, a command, or a short answer. */
 const answerTo = (words) =>
   /tell the story/.test(words) ? { open: `${FIRST} ${SECOND}` }
+  // Enough past the two sentences for the front to stream both while it holds back the tail for redaction.
+  : /stream a story/.test(words) ? { open: `${FIRST} ${SECOND} ${"more ".repeat(200)}` }
   : /tell a long one/.test(words) ? { open: LONG }
   : /think first/.test(words) ? { hang: true }
   : /run the command/.test(words) ? { command: "sleep 30" }
@@ -244,7 +247,7 @@ async function talking(t, subject, more = {}) {
   const askedWith = async (words) => (await model.bodies()).filter((body) => itemsOf(body).at(-1)?.type !== "function_call_output" && newest(body).includes(words));
   const state = async () => (await api("GET", `/runs/${id}`)).body;
   const talk = {
-    ...terminal, id, server, rows, askedWith, takeOver,
+    ...terminal, id, server, rows, askedWith, takeOver, state, client,
     requests: async () => (await model.bodies()).length,
     idle: (what) => until(async () => (await state()).state === "idle", `the run between turns after ${what}`, 90_000),
     /** `words` sent from the terminal, or through the API where the terminal is gone, and answered. */
@@ -260,13 +263,13 @@ async function talking(t, subject, more = {}) {
     },
     /** `words` sent, its answer left to stream, and stopped: by the terminal's Esc, or by the run's stop, a person's or
      *  its host's own. */
-    async stopped(words, { run: stopRun = false, byHost = false } = {}) {
+    async stopped(words, { run: stopRun = false } = {}) {
       assert.equal(await talk.say(words), undefined);
       await until(async () => (await askedWith(words)).length > 0, `the model asked ${words}`, 120_000);
       // The words are on their way to the session: what a client is sent of them differs by harness.
       await pause(2_000);
       if (stopRun) {
-        assert.equal((await api("POST", `/runs/${id}/stop${byHost ? "?by_host=true" : ""}`)).status, 200);
+        assert.equal((await api("POST", `/runs/${id}/stop`)).status, 200);
         await until(async () => (await state()).pending?.kind === "stopped", "the run stopped", 90_000);
       } else {
         await talk.stop();
@@ -287,6 +290,8 @@ function toldOnce(next, after, own) {
   for (const [where, body] of [["the next request", next], ["the request after", after]]) {
     const whole = JSON.stringify(body);
     assert.deepEqual([count(whole, FIRST), count(whole, SECOND), count(whole, NOTE)], [1, 1, 1], `${where} holds the stopped answer once: ${whole.slice(-3_000)}`);
+    // The person stopped it: no process was lost, and the agent is not to carry on with what was stopped.
+    assert.equal(count(whole, "[Recovery]"), 0, `${where} tells of no lost process`);
   }
   const [note] = placeOf(next, NOTE);
   assert.deepEqual(placeOf(next, FIRST), [note], "the words are in the note");
@@ -339,12 +344,6 @@ for (const [name, subject] of Object.entries(SUBJECTS)) {
     assert.equal(count(JSON.stringify(await talk.turn("after nothing was written")), NOTE), 0);
   });
 
-  test(`${name}: a stop by the run's host brings no note`, { timeout: 300_000, skip: subject.skip }, async (t) => {
-    const talk = await talking(t, subject);
-    await talk.stopped("tell the story", { run: true, byHost: true });
-    assert.equal(count(JSON.stringify(await talk.turn("shorter, please", { api: true })), NOTE), 0);
-  });
-
   // A stop right after a message takes that message back (unbegun-messages.ts): the model was never asked, so the answer
   // stopped before it is still the last one.
   test(`${name}: a stop right after a message keeps the note of the answer stopped before it`, { timeout: 300_000, skip: subject.skip }, async (t) => {
@@ -363,4 +362,72 @@ test("pi: a stop while a command runs brings no note", { timeout: 300_000, skip:
   const talk = await talking(t, SUBJECTS.pi);
   await talk.stopped("run the command");
   assert.equal(count(JSON.stringify(await talk.turn("and now?")), NOTE), 0);
+});
+
+async function streamingStory(t, more) {
+  const talk = await talking(t, SUBJECTS.pi, more);
+  assert.equal(await talk.say("stream a story"), undefined);
+  await until(() => talk.client.got.map((frame) => frame.live?.text).join("").includes(SECOND), "pi streaming the story");
+  return talk;
+}
+
+const answerNote = (entry) => entry.kind === COMPUTER_NOTE && entry.data?.answer !== undefined;
+const cutAnswer = (entry) => entry.kind === "pi.assistant" && entry.model?.[0]?.stopReason === "aborted";
+const runEnd = (entry) => entry.kind === KINDS.end;
+
+for (const [where, holds] of [
+  ["before the note", answerNote],
+  ["before the cut answer", cutAnswer],
+  ["after the note, before the end", runEnd],
+]) {
+  test(`pi: runner lost ${where}`, { timeout: 300_000, skip: SUBJECTS.pi.skip }, async (t) => {
+    let takeover;
+    let talk;
+    talk = await streamingStory(t, {
+      failJournalCommit: (_n, batches) => {
+        if (!talk || takeover || !batches.flat().some((write) => write.type === "entry" && holds(write.value))) return;
+        // Kill synchronously, before this commit can land. The replacement waits for the claim to expire.
+        takeover = talk.takeOver();
+        return new Error("runner lost at the journal write");
+      },
+    });
+    const { data, api } = talk.server;
+    assert.equal((await api("POST", `/runs/${talk.id}/stop`)).status, 200);
+    await until(() => takeover !== undefined, where);
+    const before = journalOf(data, talk.id);
+    const read = await talk.state();
+    assert.equal(before.some(runEnd), false);
+    assert.equal(before.some(answerNote), holds === runEnd);
+    if (holds === cutAnswer) {
+      assert.equal(read.state, "working");
+      assert.equal(read.pending?.kind, undefined);
+      assert.ok(!JSON.stringify(before).includes(FIRST), "the stream has left no words in the journal");
+    } else {
+      assert.equal(read.pending?.kind, "stopped");
+      assert.ok(textOf(before.find(cutAnswer)?.model[0]).includes(SECOND));
+    }
+    await takeover;
+    await loseClaim(data, talk.id);
+    await until(() => journalOf(data, talk.id).some(runEnd), "the new runner ended the stopped run");
+    const ended = journalOf(data, talk.id);
+    assert.equal(ended.some(cutAnswer), holds !== cutAnswer);
+    const next = await talk.turn("go on from there", { api: true });
+    if (holds === cutAnswer) {
+      assert.equal(ended.some(answerNote), false);
+      assert.equal(count(JSON.stringify(next), NOTE), 0);
+      assert.equal(count(JSON.stringify(next), FIRST), 0);
+    } else {
+      toldOnce(next, await talk.turn("thank you", { api: true }), "go on from there");
+      assert.deepEqual(ended.filter(answerNote).map((entry) => entry.data.answer), [before.find(cutAnswer).id]);
+    }
+  });
+}
+
+test("pi: runner lost mid-answer without a stop retries without a note", { timeout: 300_000, skip: SUBJECTS.pi.skip }, async (t) => {
+  const talk = await streamingStory(t);
+  await talk.takeOver();
+  await loseClaim(talk.server.data, talk.id);
+  const requests = () => talk.askedWith("stream a story");
+  await until(async () => (await requests()).length > 1, "the new runner retried the request");
+  assert.equal(count(JSON.stringify((await requests())[1]), NOTE), 0);
 });

@@ -170,8 +170,8 @@ const START = Date.now();
  *    it is given, as Daytona's does, and fails limit past it; a test may give a machine links (m.links, a Map of a
  *    symlinked directory's path to its target), which a file's open follows (opened): the daemon's, after it cleans the
  *    path as computerd does, and read-stage's cat, which opens the path as given; treeStage: how tree-stage makes a
- *    pull's tar as the daemon's user, "ok" (the daemon's own tar), "fail" (it makes none) or "big" (cut off at its
- *    file-size limit); the daemon's tar.pull and tree-stage both give tarOfPath's archive;
+ *    pull's tar as the daemon's user, "ok" (the daemon's own tar), "fail" (it makes none), "changed" (none, a file
+ *    of it written meanwhile) or "big" (cut off at its file-size limit), or a function that answers one; the daemon's tar.pull and tree-stage both give tarOfPath's archive;
  *  - timer: "ok" (extend moves the end and the deadline label: the vendor's timer, or with lifetime janitor the label
  *    alone, rounded up to a whole second), "limit" (extend throws a HostError limit, nothing moves), or "none" (a host
  *    with no extend);
@@ -210,7 +210,7 @@ const START = Date.now();
  *  - answersMachine: create answers the machine as the vendor's answer reads it ({ id, machine }), as Daytona's POST does.
  *  - facts.uniqueNames: create throws a HostError exists for a name a machine not deleted carries, as Daytona's 409.
  *  - oneShot: the host has run (MachineHost.run), Daytona's process/execute: one call runs a whole command as exec
- *    would, its output whole once it ends. Each is in fake.oneShots ({ machine, kind }), and fake.calls as `once <kind>`.
+ *    would, its output whole once it ends ("joined": both streams in stdout, as Daytona answers them). Each is in fake.oneShots ({ machine, kind }), and fake.calls as `once <kind>`.
  *  - readyBreaks: how many ready-stdio bridges have their streams break before ready says a word, as a vendor's log
  *    stream that dropped: nothing on stderr, stdout failed, whatever ready did in the machine.
  *  - tunnel: the host has port (MachineHost.port): "ok" answers the port's URL on the fake's edge and its token, and
@@ -832,9 +832,11 @@ export function fakeHost({
 			queueMicrotask(() => {
 				fake.treeStages.push({ machine: m.id, uid, gid, path, copy, blocks: Number(blocks) });
 				const tar = tarOfPath(m, path);
-				if (treeStage === "fail" || tar === undefined) return proc.exit(1, `find: '${path}': Permission denied\n`);
+				const how = typeof treeStage === "function" ? treeStage() : treeStage;
+				if (how === "changed") return proc.exit(1, "tar: secret-name.csv: file changed as we read it\n");
+				if (how === "fail" || tar === undefined) return proc.exit(1, `find: '${path}': Permission denied\n`);
 				// Its file-size limit, as ulimit -f holds tar to it: a tar past `blocks` 512-byte blocks fails.
-				if (treeStage === "big" || tar.length > Number(blocks) * 512) return proc.exit(1, "File size limit exceeded\n");
+				if (how === "big" || tar.length > Number(blocks) * 512) return proc.exit(1, "File size limit exceeded\n");
 				m.files.set(copy, tar);
 				proc.exit(0);
 			});
@@ -1156,7 +1158,7 @@ export function fakeHost({
 										return Buffer.concat(parts).toString("utf8");
 									};
 									const [stdout, stderr, exitCode] = await Promise.all([text(proc.stdout), text(proc.stderr), proc.wait()]);
-									return { exitCode, stdout, stderr };
+									return oneShot === "joined" ? { exitCode, stdout: `${stdout}${stderr}`, stderr: "" } : { exitCode, stdout, stderr };
 								},
 							}
 						: {}),

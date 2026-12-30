@@ -30,15 +30,15 @@ function fitting(texts: readonly string[], room: number, each: number): string[]
   return kept;
 }
 
-export type ReadOf = { readonly name: string; readonly runId: string; readonly words: string; readonly question?: string; readonly letters: readonly string[]; readonly files: readonly string[] };
+export type ReadOf = { readonly name: string; readonly runId: string; readonly state: string; readonly words: string; readonly question?: string; readonly letters: readonly string[]; readonly files: readonly string[] };
 /** `read` with no path: of its messages the newest are kept, in the order they were written. */
-export function readAnswer({ name, runId, words, question, letters, files }: ReadOf): string {
+export function readAnswer({ name, runId, state, words, question, letters, files }: ReadOf): string {
   const [last, asked] = [cutJson(words, WORDS_ROOM), question === undefined ? undefined : cutJson(question, QUESTION_ROOM)];
   const newest = fitting([...letters].reverse(), LETTERS_ROOM, LETTER_ROOM).reverse();
   const named = fitting(files, FILES_ROOM, FILES_ROOM);
   const whole = last === words && asked === question && newest.length === letters.length && newest.every((text, i) => text === letters[i]);
   return JSON.stringify({
-    name, run_id: runId, last_words: last, ...(asked === undefined ? {} : { question: asked }), letters: newest, files: named,
+    name, run_id: runId, state: cutJson(state, FIELD_SHOWN), last_words: last, ...(asked === undefined ? {} : { question: asked }), letters: newest, files: named,
     ...(newest.length < letters.length ? { older_letters_left_out: letters.length - newest.length } : {}),
     ...(named.length < files.length ? { files_left_out: files.length - named.length } : {}),
     ...(whole ? {} : { note: "Not all of its words fit here: have it write them to a file, and read that." }),
@@ -58,12 +58,13 @@ export function filePartAnswer({ name, path, from, text }: { readonly name: stri
 
 export type ListedWorker = { readonly name: string; readonly agent?: string; readonly state: string; readonly run?: { readonly id: string; readonly costUsd: number | null; readonly lost: readonly string[]; readonly words: string } };
 /** The lead's `list`: its workers, and the agents it may start. */
-export function listAnswer(workers: readonly ListedWorker[], startable: readonly { readonly id: string; readonly name: string; readonly description?: string | null }[]): string {
+export function listAnswer(workers: readonly ListedWorker[], startable: readonly { readonly id: string; readonly name: string; readonly description?: string | null; readonly refused?: string | undefined }[], cap?: string): string {
   const short = (text: string) => cutJson(text, FIELD_SHOWN);
   return JSON.stringify({
+    ...(cap === undefined ? {} : { your_cap: cap }),
     workers: workers.map(({ name, agent, state, run }) => !run ? { name, agent, state: short(state) } : {
       name, run_id: run.id, agent, state: short(state), cost_usd: run.costUsd, ...(run.lost.length ? { messages_not_delivered: run.lost.slice(0, REASONS_SHOWN).map(short) } : {}), last_words: cutJson(run.words, SAID_SHOWN),
     }),
-    you_may_start: startable.map((one) => ({ agent_id: one.id, name: short(one.name), ...(one.description ? { description: short(one.description) } : {}) })),
+    you_may_start: startable.map((one) => ({ agent_id: one.id, name: short(one.name), ...(one.description ? { description: short(one.description) } : {}), ...(one.refused === undefined ? {} : { last_start_refused: short(one.refused) }) })),
   });
 }

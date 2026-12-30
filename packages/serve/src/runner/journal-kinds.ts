@@ -67,8 +67,7 @@ export const KINDS = {
    *  follow-up's), so the run reads as working from that commit on, as pi's open input does. Data only: the reader passes
    *  over it, and turns.ts reads it. */
   turnStart: "agentrun.turn.start",
-  /** A CLI run's turn is over (`TurnRecordData`): written once its last model text is on the record, before the run's end
-   *  or the next turn. It closes the newest turn still open. Data only, as the start is. */
+  /** How a turn ended (`TurnRecordData`), so a runner taking over can go on or end the run as that turn did. */
   turnEnd: "agentrun.turn.end",
   /** A tool call the gate asked a person about: the run parks on it. */
   ask: "agentrun.ask",
@@ -172,10 +171,6 @@ export const KINDS = {
    *  `inClaim: true` with `at` (ms): the run waits for the answer in its claim instead (adapter-loop waitInClaim), from
    *  `at`, its commit carrying the row's ASK_PERSON_WAITING summary; `answered: true` clears that summary. */
   personAsked: "agentrun.person.asked",
-  /** What the server made of a turn that ended with no wake set, for a run it keeps going (going-on.ts GoingOnData):
-   *  written on the root before the run closes, so a later claim asks no reader again. Neither a call nor a message, and
-   *  never on the Timeline. */
-  goingOn: "agentrun.going_on",
   /** A claim's tool hosts did not finish letting the run go (their beforeRelease) within its bound (loop-contract.ts
    *  releaseBoundMs), on the root: `bound_ms`, `after_ms`, how many hooks there were and how many finished. What they had
    *  booked by then stands; what they had not is left to the next claim (a browser session's reserve stays held, and its
@@ -302,7 +297,7 @@ export function capNowOf(launchCapUsd: number | undefined, entries: readonly { r
  *  still running, the least the refused request needs, the least cap that sends it and the raise offered, in the run's
  *  money units (dollars). */
 export interface BudgetData {
-  readonly pending: { readonly kind: "budget"; readonly cap_usd: number; readonly spent_usd: number; readonly held_usd: number; readonly needs_usd: number; readonly fresh_needs_usd?: number; readonly least_cap_usd: number; readonly suggested_cap_usd: number; readonly allowance?: { readonly provider: string | null; readonly allowance_left_usd: number | null; readonly pool_left_usd: number }; readonly whole_ask?: true };
+  readonly pending: { readonly kind: "budget"; readonly cap_usd: number; readonly spent_usd: number; readonly held_usd: number; readonly needs_usd: number; readonly fresh_needs_usd?: number; readonly work_needs_usd?: number; readonly least_cap_usd: number; readonly suggested_cap_usd: number; readonly allowance?: { readonly provider: string | null; readonly allowance_left_usd: number | null; readonly pool_left_usd: number }; readonly whole_ask?: true };
   /** The cap's words, as the run row's summary says them. */
   readonly words: string;
   /** A workflow run's: the label of the node whose step waits at the cap, null when it is not known. Absent on an agentic
@@ -389,7 +384,7 @@ export interface TurnStop {
   readonly leastCapUsd?: number;
 }
 
-/** What a CLI turn's end (KINDS.turnEnd) says: how the adapter ended it, and its error when it failed with one. A turn the
+/** What a turn's end (KINDS.turnEnd) says: how the adapter ended it, and its error when it failed with one. A turn the
  *  host stopped by refusing its model's request carries `stop` in place of an error: the harness's error is its own words
  *  for that refusal. */
 export interface TurnRecordData {
@@ -619,10 +614,8 @@ export interface EndData {
   /** How the run ended beside its state (the store's RunOutcome): an escalation's 'escalated'; a stopped end's 'stopped'
    *  (a person's stop: the turn is over, not the run) or 'cancelled' (stopEnd). */
   readonly outcome?: "completed" | "escalated" | "stopped" | "cancelled";
-  /** On a stop that is the host's own and no person's (goal-says.ts by_host): the run's goal stays (going-on.ts). */
-  readonly byHost?: true;
   /** On a stopped end: the turn broke off by itself, or reached its model login's plan limit, seen by the claim that ran it,
-   *  and nobody stopped it: a wake the run set on itself may open it (store/goal-row.ts opensAt). Absent: not known, so none. */
+   *  and nobody stopped it: a wake the run set on itself may open it (store/own-wake.ts opensAt). Absent: not known, so none. */
   readonly brokeOff?: true;
   /** On a stopped end: the turn broke off by itself, seen by the claim that ran it, and nobody stopped it, whether or not a wake
    *  may open it (`brokeOff`): what the run's read says (store-view.ts). Absent: not known. */

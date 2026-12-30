@@ -46,7 +46,7 @@ const { saveArchilSettings, storeAgentDisk } = await import("../dist/archil-sett
 const { sealColumn, sealedAt } = await import("../dist/store/seal.js");
 const { bookedIn } = await import("../dist/paid-calls.js");
 const { attachedIn, runHands } = await import("../dist/workspace/run-tools.js");
-const { syncOf } = await import("../dist/workspace/synced-folder.js");
+const { finalGuarded, syncOf } = await import("../dist/workspace/synced-folder.js");
 const { stepMarks } = await import("../dist/step-marks.js");
 const { stepMarksOf } = await import("../scripts/run-steps.mjs");
 
@@ -359,6 +359,141 @@ test("each read of the claim's machine by its provider is said with its ordinal 
   assert.deepEqual(stored[0], { pages: "2", entries: "3" }, "the claim's listing: three files in two pages");
   assert.ok(Number(stored[1].entries) > 3 && Number(stored[1].pages) >= 2, `the remake's listing holds what was written since: ${JSON.stringify(stored[1])}`);
   for (const line of lines.filter((one) => / event=step /.test(one))) for (const word of ["a.txt", "one.txt", "filed.txt", "acme", "/workspace"]) assert.ok(!line.includes(word), `a step line carries ${word}: ${line}`);
+});
+
+test("a large file being written is left by the sync a program's start alone asked, said with its size; any other call's sync, the last one, and one of its own after a while leave none", { timeout: 60_000 }, async () => {
+  const lines = [];
+  const mark = stepMarks(RUN, (line) => void lines.push(line));
+  const made = [];
+  let gate;
+  const folder = {
+    async sync(options = {}) {
+      made.push(options.moving ? "may leave" : "all");
+      options.listed?.(1);
+      if (gate) await gate;
+      options.moving?.(1, 5_000_000);
+      return { ok: true, value: { put: 0, mkdir: 0, removed: 0, meta: false } };
+    },
+  };
+  const held = { folder };
+  const raw = { call: async () => ({ ok: true, value: {} }), close() {} };
+  const start = (client) => client.call("process.start", { argv: ["true"] });
+  const of = (movingMs) => { const sync = syncOf(held, mark, undefined, undefined, movingMs); return { sync, client: syncingClient(raw, sync) }; };
+  const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  // Its own sync comes though no call does, once.
+  const alone = of(50);
+  await start(alone.client);
+  await until(() => made.length === 2, "the sync of its own");
+  await pause(200);
+  assert.deepEqual(made.splice(0), ["may leave", "all"]);
+  assert.deepEqual(stepMarksOf(lines.join("\n")).map(({ fields: { why, moving, moving_bytes } }) => ({ why, moving, moving_bytes })), [
+    { why: "process.start", moving: "1", moving_bytes: "5000000" },
+    { why: "process.start", moving: undefined, moving_bytes: undefined },
+  ]);
+
+  // Shared by another call than a start, in either order, it leaves none; shared by starts alone, it may.
+  const shared = of(60_000);
+  for (const [calls, then] of [[["process.start", "process.wait"], "all"], [["files.write", "process.start"], "all"], [["process.start", "process.start"], "may leave"]]) {
+    let open;
+    gate = new Promise((resolve) => (open = resolve));
+    const first = start(shared.client);
+    await until(() => made.length === 1, "the first sync runs");
+    const rest = calls.map((method) => shared.client.call(method, {}));
+    await pause(20);
+    gate = undefined;
+    open();
+    await Promise.all([first, ...rest]);
+    assert.deepEqual(made.splice(0), ["may leave", then], calls.join(" and "));
+  }
+
+  // The last sync takes it, and none comes after it; nor after the connection was cut for good.
+  const last = of(50);
+  await start(last.client);
+  await last.sync(undefined, { last: true });
+  await pause(200);
+  assert.deepEqual(made.splice(0), ["may leave", "all"]);
+  const cut = new AbortController();
+  held.cut = { signal: cut.signal };
+  await start(of(50).client);
+  cut.abort();
+  await pause(200);
+  assert.deepEqual(made.splice(0), ["may leave"]);
+});
+
+test("a large file left by a start's sync is saved though a sync after it fails, and by none after the run's last sync, nor once the folder went to another runner", { timeout: 60_000 }, async () => {
+  const made = [];
+  let answer = () => ({ ok: true, value: { put: 0, mkdir: 0, removed: 0, meta: false } });
+  const refused = { ok: false, error: { code: "refused", message: "the store is away" } };
+  const folder = { sync: async (options = {}) => (made.push(options.moving ? "may leave" : "all"), options.moving?.(1, 5_000_000), answer()) };
+  const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const well = answer;
+  const starts = { why: "process.start", calls: 1, starts: true };
+
+  // A call's sync that fails, and then its own: each is made twice, and one more comes after a while until one answers.
+  const held = { folder };
+  const sync = syncOf(held, undefined, undefined, undefined, 50);
+  await sync(starts);
+  answer = () => refused;
+  assert.equal((await sync({ why: "files.write", calls: 1 })).ok, false);
+  await until(() => made.length >= 5, "its own sync after the failed one");
+  answer = well;
+  const failed = made.length;
+  await until(() => made.length > failed, "one more after its own failed");
+  await pause(200);
+  assert.equal(made.length, failed + 1, "none after one that answered");
+  assert.ok(made.splice(0).slice(1).every((one) => one === "all"));
+
+  // One over a cap saved what it could: no other comes for it.
+  await sync(starts);
+  answer = () => ({ ok: false, error: { code: "limit", message: "over" } });
+  await sync({ why: "files.write", calls: 1 });
+  await pause(200);
+  assert.deepEqual(made.splice(0), ["may leave", "all"]);
+  answer = well;
+
+  // Due behind a start's sync and a call's that waits its turn: the call's saves the file, and its own sends nothing.
+  let go;
+  await sync(starts);
+  answer = () => new Promise((resolve) => (go = () => resolve(well())));
+  const [first, second] = [sync(starts), sync({ why: "files.write", calls: 1 })];
+  await until(() => go !== undefined, "a start's sync runs");
+  await pause(150);
+  answer = well;
+  go();
+  await Promise.all([first, second]);
+  await pause(150);
+  assert.deepEqual(made.splice(0), ["may leave", "may leave", "all"]);
+
+  // Due while the run's last sync is under way: that one takes the file, and nothing is sent after it.
+  let open;
+  const guarded = finalGuarded(syncOf(held, undefined, undefined, undefined, 50));
+  await guarded.sync(starts);
+  answer = () => new Promise((resolve) => (open = () => resolve(well())));
+  const last = guarded.final({ last: true });
+  await until(() => open !== undefined, "the last sync runs");
+  await pause(150);
+  answer = well;
+  open();
+  assert.equal((await last).ok, true);
+  await pause(150);
+  assert.deepEqual(made.splice(0), ["may leave", "all"]);
+
+  // Due behind a sync still under way as the folder goes to another runner: nothing is sent.
+  open = undefined;
+  const cut = new AbortController();
+  const lost = syncOf({ folder, cut }, undefined, undefined, undefined, 50);
+  await lost(starts);
+  answer = () => new Promise((resolve) => (open = () => resolve(well())));
+  const under = lost(starts);
+  await until(() => open !== undefined, "a sync runs");
+  await pause(150);
+  cut.abort();
+  answer = well;
+  open();
+  await under;
+  await pause(150);
+  assert.deepEqual(made, ["may leave", "may leave"]);
 });
 
 test("each sync of a synced folder is said: the call that asked it, the entries it listed and put, and whether it answers more than one call; a failed one says so; the claim's own says claim", async () => {

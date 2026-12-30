@@ -595,8 +595,9 @@ export function archilSync(client: ComputerClient, failed?: (code: ComputerError
 }
 
 /** What asked a sync of syncingClient's: the first call that asked it (`why`, its computerd method), and how many calls
- *  its answer is shared by (`calls`: more than one where calls during the sync before it were coalesced into it). */
-export type SyncAsked = { readonly why: DaemonMethod; readonly calls: number };
+ *  its answer is shared by (`calls`: more than one where calls during the sync before it were coalesced into it).
+ *  `starts`: every one of them started a program, so a save after each is still to come. */
+export type SyncAsked = { readonly why: DaemonMethod; readonly calls: number; readonly starts?: true };
 
 /** Whether `method` failed to save what it wrote, where the sync after it left the files `unsaved`: a write or a move onto
  *  one of them. Where the path can't be told from theirs (outside the folder, a folder with links, a pushed archive), it is
@@ -616,8 +617,8 @@ function wroteUnsaved(method: DaemonMethod, params: unknown, unsaved: NonNullabl
 /** The computerd calls that may change the folder: each syncs before it answers. */
 const MUTATING = new Set<DaemonMethod>(["files.write", "files.move", "files.remove", "files.mkdir", "tar.push.begin", "tar.push.end", "exec.run", "process.start", "process.write", "process.signal", "process.wait"]);
 
-/** The calls that end a program and see it ended: what a run that is stopping makes of its programs. */
-const ENDING = new Set<DaemonMethod>(["process.signal", "process.wait", "process.read"]);
+/** The calls that see a program ended: what a run that is stopping makes of its programs, after a signal. */
+const ENDING = new Set<DaemonMethod>(["process.wait", "process.read"]);
 
 /**
  * A computerd client whose every call that may change the folder (files.write, move, remove and mkdir; tar.push.begin,
@@ -631,23 +632,27 @@ const ENDING = new Set<DaemonMethod>(["process.signal", "process.wait", "process
  * (or its own error), while the shared sync goes on for every other caller. A tar.push.begin answered with such an error
  * instead of its id first ends the push it began, so no push slot is held by a push its caller cannot name. Each sync is
  * told what asked it (SyncAsked), for its step mark alone. `stopping` fires once the run is stopping: from then a call
- * that ends a program or sees it ended (ENDING), one already waiting included, answers its own answer without waiting for
- * the sync, which still goes on. Its caller makes a last copy of the folder after its programs have ended, and says when
+ * that sees a program end (ENDING), one already waiting included, answers its own answer without waiting for the sync,
+ * which still goes on. Its caller makes a last copy of the folder after its programs have ended, and says when
  * that one did not land. A sync that left only files refused until they change (ComputerError.unsaved) fails no call but
  * the one that wrote such a file (wroteUnsaved): any other answers its own value, with the sync's words as its `note`.
+ * A process.signal never waits for the sync it asks for, so a program is stopped at once: a failed one is told by `sync` alone.
+ * A call asked with `keepAnswer` that the sync fails keeps its own answer on the error (ComputerError.answer). Once a
+ * call's `saveFailed` fires, it answers as the computer did: it asks for no sync, and one already waiting waits no more
+ * (the sync goes on).
  */
 export function syncingClient(client: ComputerClient, once: (asked?: SyncAsked) => Promise<Result<void>>, stopping?: AbortSignal): ComputerClient {
 	// At most one sync in flight, and at most one follower shared by every call that comes during it. The hand-over from a
 	// run to its follower happens in one step, inside the run's own settling, so no call can land between them.
 	let running: Promise<Result<void>> | undefined;
-	let follower: { promise: Promise<Result<void>>; resolve: (run: Promise<Result<void>>) => void; why: DaemonMethod; calls: number } | undefined;
+	let follower: { promise: Promise<Result<void>>; resolve: (run: Promise<Result<void>>) => void; why: DaemonMethod; calls: number; starts: boolean } | undefined;
 	const start = (asked: SyncAsked): Promise<Result<void>> => {
 		const now = once(asked)
 			.catch((error: unknown) => fail("refused", `the run's folder's sync could not be asked: ${error instanceof Error ? error.message : String(error)}`))
 			.then((result) => {
 				const next = follower;
 				follower = undefined;
-				running = next === undefined ? undefined : start({ why: next.why, calls: next.calls });
+				running = next === undefined ? undefined : start({ why: next.why, calls: next.calls, ...(next.starts ? { starts: true } : {}) });
 				if (next !== undefined && running !== undefined) next.resolve(running);
 				return result;
 			});
@@ -655,27 +660,34 @@ export function syncingClient(client: ComputerClient, once: (asked?: SyncAsked) 
 		return now;
 	};
 	const sync = (why: DaemonMethod): Promise<Result<void>> => {
-		if (running === undefined) return start({ why, calls: 1 });
+		if (running === undefined) return start({ why, calls: 1, ...(why === "process.start" ? { starts: true } : {}) });
 		if (follower === undefined) {
 			let resolve: (run: Promise<Result<void>>) => void = () => {};
 			const promise = new Promise<Result<void>>((settle) => {
 				resolve = settle;
 			});
-			follower = { promise, resolve, why, calls: 0 };
+			follower = { promise, resolve, why, calls: 0, starts: true };
 		}
 		follower.calls += 1;
+		if (why !== "process.start") follower.starts = false;
 		return follower.promise;
 	};
 	return {
-		async call<M extends DaemonMethod>(method: M, params: DaemonMethods[M]["params"], options?: { signal?: AbortSignal }) {
+		async call<M extends DaemonMethod>(method: M, params: DaemonMethods[M]["params"], options?: { signal?: AbortSignal; keepAnswer?: true; saveFailed?: AbortSignal }) {
 			const result = await client.call(method, params, options);
 			const ended = method === "process.read" && result.ok && (result.value as DaemonMethods["process.read"]["result"]).exited;
 			// A push write that failed has ended the push (the daemon drops it once its extraction stops): no tar.push.end
 			// will come to sync what it wrote before.
 			const pushEnded = method === "tar.push.write" && !result.ok;
-			if (!MUTATING.has(method) && !ended && !pushEnded) return result;
+			const saveFailed = options?.saveFailed;
+			if (saveFailed?.aborted || (!MUTATING.has(method) && !ended && !pushEnded)) return result;
+			// A read that says the program ended holds the last of its output: told now to a caller that asks (serve's
+			// LandedOptions), whose own answer waits for the sync.
+			if (ended) void (async () => (options as { landed?: (answer: Result<unknown>, sinceMs: number) => void } | undefined)?.landed?.(result, 0))().catch(() => undefined);
 			// The sync is shared and goes on whatever this caller does; a caller whose signal fires stops waiting for it.
 			const shared = sync(method);
+			// A signal waits for no save: a program is stopped at once, and what it wrote is saved when its end is seen, or last.
+			if (method === "process.signal") return result;
 			const signal = options?.signal;
 			// A push begun whose caller gets an error instead of its id could never be ended, and would hold one of the
 			// connection's push slots for good: it is ended here, by its id, on the client beneath (no sync of its own), with
@@ -695,18 +707,20 @@ export function syncingClient(client: ComputerClient, once: (asked?: SyncAsked) 
 			if (!result.ok && unanswered(result.error)) return result;
 			const ending = ENDING.has(method) ? stopping : undefined;
 			if (ending?.aborted) return result;
-			const synced = signal === undefined && ending === undefined ? await shared : await new Promise<Result<void> | "stopped" | "ending">((resolve) => {
+			const synced = signal === undefined && ending === undefined && saveFailed === undefined ? await shared : await new Promise<Result<void> | "stopped" | "unwaited">((resolve) => {
 				const onAbort = () => resolve("stopped");
-				const onEnding = () => resolve("ending");
+				const unwait = () => resolve("unwaited");
 				signal?.addEventListener("abort", onAbort, { once: true });
-				ending?.addEventListener("abort", onEnding, { once: true });
+				ending?.addEventListener("abort", unwait, { once: true });
+				saveFailed?.addEventListener("abort", unwait, { once: true });
 				shared.then((value) => {
 					signal?.removeEventListener("abort", onAbort);
-					ending?.removeEventListener("abort", onEnding);
+					ending?.removeEventListener("abort", unwait);
+					saveFailed?.removeEventListener("abort", unwait);
 					resolve(value);
 				});
 			});
-			if (synced === "ending") return result;
+			if (synced === "unwaited") return result;
 			if (synced === "stopped") return result.ok ? stopped() : result;
 			if (!result.ok || synced.ok) return result;
 			const { unsaved } = synced.error;
@@ -715,7 +729,10 @@ export function syncingClient(client: ComputerClient, once: (asked?: SyncAsked) 
 				return { ok: true, value: { ...result.value, note: own === undefined ? synced.error.message : `${own}; ${synced.error.message}` } };
 			}
 			await endBegun();
-			return fail(synced.error.code, `${method} ran, but the run's folder could not be made durable: ${synced.error.message}${beganPush === undefined ? "" : "; the push it began is ended"}`);
+			const failed = fail(synced.error.code, `${method} ran, but the run's folder could not be made durable: ${synced.error.message}${beganPush === undefined ? "" : "; the push it began is ended"}`);
+			// An accessor, so that a print of the error here does not show the output.
+			const { value: answer } = result;
+			return options?.keepAnswer && !failed.ok ? { ok: false, error: { ...failed.error, get answer() { return answer; } } } : failed;
 		},
 		close: () => client.close(),
 		brought: () => client.brought?.(),

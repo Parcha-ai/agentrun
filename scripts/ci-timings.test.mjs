@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { after, test } from 'node:test';
-import { carriedOver, fileOf, literals, readLog, timingsOf } from './ci-timings.mjs';
+import { carriedOver, fileOf, keptTimes, literals, readLog, timingsOf } from './ci-timings.mjs';
 
 const scratch = mkdtempSync(join(tmpdir(), 'ci-timings-'));
 after(() => rmSync(scratch, { recursive: true, force: true }));
@@ -86,6 +86,18 @@ test("the timings are each file's median over the logs, each suite's file total 
   // Totals 6/2, 10/4 and 16/3: the 90th percentile of 3, 2.5 and 5.33, what the suite keeps up with its slots full.
   assert.deepEqual(timings.parallelism['@x/a'], 5.3);
   assert.deepEqual(timings.walls, { 'test:viewer': 6 });
+});
+
+test('kept results weigh each file by what no other test holds, whatever the names: a suite by its own time, a test with its subtests, the median over the runs', () => {
+  const root = join(scratch, 'kept');
+  for (const file of ['one', 'two']) write(join(root, `packages/a/test/${file}.test.mjs`), '');
+  const line = (file, ms, more = {}) => JSON.stringify({ type: 'pass', name: 'the same name', of: `/work/repo/repo/packages/a/test/${file}.test.mjs`, nesting: 0, ms, ...more });
+  // One: a suite of two side by side, then a test. Two: a test that holds one.
+  const run = (one, two) => [line('one', one, { nesting: 1 }), line('one', one, { nesting: 1, type: 'fail' }), line('one', one, { suite: true }), line('one', 1_000),
+    line('two', two, { nesting: 1 }), line('two', two), line('gone', 9_000), JSON.stringify({ type: 'end', counts: {} })].join('\n') + '\n';
+  assert.deepEqual(keptTimes(root, [run(20_000, 1_000), run(40_000, 3_000), run(60_000, 2_000)]), { 'packages/a/test/one.test.mjs': 41, 'packages/a/test/two.test.mjs': 2 });
+  assert.deepEqual(keptTimes(root, []), {});
+  assert.throws(() => keptTimes(root, [line('one', 1, { nesting: undefined })]), /do not say which test holds which/);
 });
 
 test('a refresh keeps the weight of a file the logs did not measure while the file exists, and drops a file that is gone', () => {

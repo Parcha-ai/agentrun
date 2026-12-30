@@ -19,6 +19,18 @@ test("a closed run refuses a message that never opens it again, and takes every 
   assert.deepEqual((await store.commands("run-1", 0)).map((one) => [one.kind, one.takenAt !== null]), [["steer", false], ["approve", false], ["raise", false], ["stop", false], ["cancel", false]]);
 });
 
+test("a run whose stop is asked refuses a message that never opens it again until the stop is taken, and takes every other command", async (t) => {
+  const { store } = await storeOn(t);
+  await queued(store);
+  const claim = await store.claim("run-1", "runner-a", LEASE);
+  const stop = await store.command("run-1", { kind: "stop" });
+  await assert.rejects(store.command("run-1", once("late")), RunFinal);
+  await store.command("run-1", { kind: "steer", body: { text: "next" } });
+  await store.take(claim, stop.id);
+  await store.command("run-1", once("in the turn after it"));
+  assert.deepEqual((await store.commands("run-1", 0)).map((one) => [one.kind, one.body?.text]), [["stop", undefined], ["steer", "next"], ["steer", "in the turn after it"]]);
+});
+
 test("a message that waits keeps the run open until it is taken, unless the end is being written", async (t) => {
   const { store } = await storeOn(t);
   await queued(store);

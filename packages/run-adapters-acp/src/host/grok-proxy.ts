@@ -27,6 +27,8 @@
 import { createHash, randomBytes } from "node:crypto";
 import { mkdir, rm } from "node:fs/promises";
 import { messagesBrokenRow, messagesCachedAfter, outputBeganIn, peerModeOf, ProxyRefusal, startModelProxy, type ModelProxyOptions, type ProviderPolicy, type ProxyUsage, wordsErrorOf } from "@parcha/agentrun-kernel/host";
+import { wholeMessages } from "@parcha/agentrun-kernel/process";
+import type { CutSpan } from "@parcha/agentrun-kernel";
 import { MCP_SERVER } from "../calls.js";
 import type { AcpProxy } from "../adapter.js";
 import { deltaBytesOf, deltaTokensOf, goosePolicy, gooseRoutes, gooseUsage, type GooseProvider } from "./goose-proxy.js";
@@ -324,8 +326,9 @@ const NO_EVENT = "acp: a model answer sent bytes but no event the check could re
  *  piece's place) until the provider says why it ended: at `end_turn`, with a text, they go on, before that event, the
  *  small pieces of a text joined; at any other end they never do, and `unfinished` is told. Grok takes a summary with no
  *  text as failed, asks three times, and goes on from its own transcript of the conversation, the middle of long messages
- *  left out. Any such end is handed on as the output limit's: at a refusal with no text Grok would ask nine times. */
-export function grokToolCheck(calls: GrokCalls, refused: (call: GrokRefusedCall) => void, unfinished?: (stop: string) => void, called?: (whole: boolean) => void): TransformStream<Uint8Array, Uint8Array> {
+ *  left out. Any such end is handed on as the output limit's: at a refusal with no text Grok would ask nine times.
+ *  `besides` gives the text a whole one gets at its end, in its last text block (grokSpoken). */
+export function grokToolCheck(calls: GrokCalls, refused: (call: GrokRefusedCall) => void, unfinished?: (stop: string) => void, called?: (whole: boolean) => void, besides?: () => string): TransformStream<Uint8Array, Uint8Array> {
   const decoder = new TextDecoder();
   const encoder = new TextEncoder();
   const held = new Map<number, Held>();
@@ -490,6 +493,11 @@ export function grokToolCheck(calls: GrokCalls, refused: (call: GrokRefusedCall)
     const texted = whole.some(({ delta, content_block: block }) => [delta, block].some((each) => isPlain(each) && typeof each.text === "string" && each.text.trim() !== ""));
     if (stop === "end_turn" && texted) {
       told = true;
+      const more = besides?.();
+      if (more) {
+        const last = whole.findLastIndex(({ delta, content_block: block }) => (isPlain(delta) && delta.type === "text_delta") || (isPlain(block) && block.type === "text"));
+        whole.splice(last + 1, 0, { type: "content_block_delta", index: whole[last]!.index, delta: { type: "text_delta", text: more } });
+      }
       // Their bytes were counted as they streamed (each piece's mark): here they count nothing again.
       return [...whole.map((each) => marked(0, 0, 0, written(each))), out];
     }
@@ -612,6 +620,36 @@ export function grokToolCheck(calls: GrokCalls, refused: (call: GrokRefusedCall)
   });
 }
 
+/** The most bytes (UTF-8) of the messages a summary carries (grokSpoken), the first and the newest kept before the others:
+ *  past about 100,000 in one message, Grok shows its model only the ends (NOTE_BYTES). */
+export const GROK_SPOKEN_BYTES = 60_000;
+/** The most bytes a message takes there beside its text: its tags, and a line after it that says how many are left out. */
+const SPOKEN_FRAME_BYTES = 90;
+const SPOKEN_HEAD = "## The messages you were given in this conversation, word for word, oldest first";
+const SPOKEN_FILES = "They are given here because the files this conversation names under the agent's own home (its transcript, a prompt moved to a file) are not on the computer your tools work on: don't look for them there.";
+
+/** What Grok's summary gets at its end: the messages it was given (`said`, oldest first), whole. Grok keeps its summary in
+ *  place of the conversation, and points at a transcript of its own, which no tool of the session reads: a word of them
+ *  its model left out would be gone. Past GROK_SPOKEN_BYTES together, wholeMessages says which
+ *  are kept, and what is left out is said. */
+export function grokSpoken(said: readonly string[], crosses?: CutSpan): string {
+  const texts = said.filter((each) => each.trim() !== "");
+  if (texts.length === 0) return "";
+  const shown = wholeMessages(texts, GROK_SPOKEN_BYTES, crosses, 0, SPOKEN_FRAME_BYTES);
+  const lines: string[] = [];
+  let left = 0;
+  const gap = () => {
+    if (left) lines.push(`[${left} ${left === 1 ? "message" : "messages"} left out here]`);
+    left = 0;
+  };
+  for (const at of texts.keys()) {
+    const text = shown.get(at);
+    if (text === undefined) left++;
+    else gap(), lines.push(`<message number="${at + 1}">\n${text}\n</message>`);
+  }
+  return ["", "", SPOKEN_HEAD, SPOKEN_FILES, ...lines, ""].join("\n");
+}
+
 /** What the log is told of a summary that did not end by itself. */
 export const GROK_SUMMARY_UNFINISHED = "model proxy (grok-anthropic): Grok's summary did not finish; none of its text is handed on, so Grok goes on from its own transcript of the conversation";
 
@@ -623,15 +661,15 @@ const summarizes = (body: unknown): boolean => typeof body === "string" && (JSON
 
 /** `base` with each answer's tool calls checked (grokToolCheck), and a summary's text held to its end: what the proxy
  *  forwards with. `unfinished` is told of each summary that did not end by itself, `called` of each other
- *  answer's calls: whether its input came whole. */
-export function checkGrokCalls(calls: GrokCalls, refused: (call: GrokRefusedCall) => void, base: typeof fetch = fetch, unfinished: (stop: string) => void = () => {}, called?: (whole: boolean) => void): typeof fetch {
+ *  answer's calls: whether its input came whole. `besides`: what a whole summary gets at its end. */
+export function checkGrokCalls(calls: GrokCalls, refused: (call: GrokRefusedCall) => void, base: typeof fetch = fetch, unfinished: (stop: string) => void = () => {}, called?: (whole: boolean) => void, besides?: () => string): typeof fetch {
   return async (input, init) => {
     const response = await base(input, init);
     if (!response.ok || !response.body) return response;
     const headers = new Headers(response.headers);
     headers.delete("content-length");
     headers.delete("content-encoding");
-    return new Response(response.body.pipeThrough(summarizes(init?.body) ? grokToolCheck(calls, refused, unfinished) : grokToolCheck(calls, refused, undefined, called)), { status: response.status, statusText: response.statusText, headers });
+    return new Response(response.body.pipeThrough(summarizes(init?.body) ? grokToolCheck(calls, refused, unfinished, undefined, besides) : grokToolCheck(calls, refused, undefined, called)), { status: response.status, statusText: response.statusText, headers });
   };
 }
 
@@ -790,7 +828,7 @@ export function grokProxy(options: GrokProxyOptions): AcpProxy {
       ...(options.provider.headers ? { headers: options.provider.headers } : {}),
       ...(options.provider.gateway ? { gateway: options.provider.gateway } : {}),
       ...(options.log ? { log: options.log } : {}),
-      fetch: steps.fetch(checkGrokCalls({ server, tools: new Set(session.tools) }, refused, options.fetch, unfinished, steps.call)),
+      fetch: steps.fetch(checkGrokCalls({ server, tools: new Set(session.tools) }, refused, options.fetch, unfinished, steps.call, () => grokSpoken(session.said?.() ?? [], session.crosses))),
       onFiltered: (message) => session.halt(new Error(message)),
       onFinal: (message) => session.halt(new Error(message)),
       // The key is in Grok's environment, which every process of its user can read: the proxy checks that it comes from
