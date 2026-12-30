@@ -57,7 +57,7 @@ export interface TreeBounds {
 const TREE_BOUNDS: TreeBounds = { pieceBytes: TREE_PIECE_BYTES, placeMs: 60_000, pieceMs: 5 * 60_000 };
 
 /** How long a tar's pieces stay in the machine with no one asking for the next, in seconds: a runner that is gone. */
-const TREE_IDLE_S = 600;
+const TREE_IDLE_S = 1800;
 
 /**
  * The most bytes one download may bring into memory: the largest copy this adapter ever asks for (a piece of a
