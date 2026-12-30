@@ -241,30 +241,33 @@ func start(ctx context.Context, p Program, stdin, stdout, stderr *os.File, repor
 	}
 	started := make(chan struct{})
 	go g.follow(statusReader, started)
-	// A guard that reads nothing can fill the pipe before we even wait for its reply.
-	var silent <-chan time.Time
+	var silent *rpc.Error
 	if reportWait > 0 {
-		deadline := time.Now().Add(reportWait)
-		if err := specWriter.SetWriteDeadline(deadline); err != nil {
-			_ = killGuard(g)
-			g.Close()
-			return nil, fmt.Errorf("cannot set the guard's start deadline: %w", err)
-		}
-		defer specWriter.SetWriteDeadline(time.Time{})
-		silent = time.After(time.Until(deadline))
+		silent = rpc.Errorf(rpc.KindTimeout, "the guard did not report the program's start within %v", reportWait)
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeoutCause(ctx, reportWait, silent)
+		defer cancel()
 	}
-	timedOut := func() (*Guarded, error) {
+	interrupted := func() (*Guarded, error) {
 		err := killGuard(g)
 		g.Close()
 		if err != nil {
 			return nil, err
 		}
-		return nil, rpc.Errorf(rpc.KindTimeout, "the guard did not report the program's start within %v", reportWait)
-	}
-	if err := json.NewEncoder(specWriter).Encode(guardSpec{Path: path, Argv: p.Argv, Env: env, Dir: dir, Credential: cred, Terminal: p.Terminal, WaitGroup: p.WaitGroup, KeepOrphans: p.KeepOrphans}); err != nil {
-		if errors.Is(err, os.ErrDeadlineExceeded) {
-			return timedOut()
+		if silent != nil && context.Cause(ctx) == silent {
+			return nil, silent
 		}
+		code, signal := exitStatus(cmd.ProcessState)
+		return nil, cutShort(ctx, p.Argv[0], code, signal)
+	}
+	// A large spec can fill the pipe before the guard reads it. Interrupt that write too,
+	// then disarm the deadline before the pipe becomes the running program's control pipe.
+	stop := context.AfterFunc(ctx, func() { _ = specWriter.SetWriteDeadline(time.Now()) })
+	err = json.NewEncoder(specWriter).Encode(guardSpec{Path: path, Argv: p.Argv, Env: env, Dir: dir, Credential: cred, Terminal: p.Terminal, WaitGroup: p.WaitGroup, KeepOrphans: p.KeepOrphans})
+	if !stop() {
+		return interrupted()
+	}
+	if err != nil {
 		_ = syscall.Kill(cmd.Process.Pid, syscall.SIGKILL)
 		<-g.done
 		g.Close()
@@ -277,16 +280,8 @@ func start(ctx context.Context, p Program, stdin, stdout, stderr *os.File, repor
 		}
 		return g, nil
 	case <-g.done:
-	case <-silent:
-		return timedOut()
 	case <-ctx.Done():
-		err := killGuard(g)
-		g.Close()
-		if err != nil {
-			return nil, err
-		}
-		code, signal := exitStatus(cmd.ProcessState)
-		return nil, cutShort(ctx, p.Argv[0], code, signal)
+		return interrupted()
 	}
 	g.Close()
 	if g.Pid != 0 {
