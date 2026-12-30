@@ -35,6 +35,17 @@ describe("factory session projection", () => {
     expect(cards[5].reason).toContain("Source offline");
   });
 
+  it("keeps a run whose model login or model key is used up where somebody sees it, with what it needs", () => {
+    const cards = factoryCards([
+      run("login", { status: "input_required", state: "idle", pending: { kind: "stopped", reason: "plan_limit_reached", message: "The plan's limit is reached." } }),
+      run("key", { status: "input_required", state: "idle", pending: { kind: "model_key_spent", said: "The key's budget is spent.", at: "2026-11-21T10:00:00Z" } }),
+    ], name);
+    expect(cards.map((c) => [c.lane, c.stateLabel, c.reason])).toEqual([
+      ["attention", "Needs you", "The plan's limit is reached."],
+      ["attention", "Needs you", "The key's budget is spent. The next message goes on, with a new model key."],
+    ]);
+  });
+
   it("says nothing of connection freshness for a run no runner holds: a queued run, and one that waits for its person", () => {
     // The server reads such a run as runner-observed and unreported: there is no connection to report on, so the card
     // keeps the agent's own words whole.

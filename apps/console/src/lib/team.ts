@@ -35,7 +35,7 @@ export const mayLead = (run: Run, rows: readonly TimelineRow[]): boolean =>
 
 export function teamState(run: Run): TeamState {
   if (asksPerson(run) || (run.status === "completed" && run.review)) return "needs_you";
-  if (run.status === "input_required") return run.state === "waiting" ? "needs_you" : run.pending?.kind === "stopped" && run.pending.broke_off ? "failed" : "stopped";
+  if (run.status === "input_required") return run.state === "waiting" ? "needs_you" : run.pending?.kind === "stopped" && (run.pending.broke_off || run.pending.reason) ? "failed" : "stopped";
   if (run.status === "failed") return "failed";
   if (run.status === "cancelled") return "cancelled";
   if (run.status === "paused") return "paused";

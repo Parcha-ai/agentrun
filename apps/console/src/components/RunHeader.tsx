@@ -16,7 +16,7 @@ import { cn } from "@/lib/utils";
 import { goBack } from "@/lib/back";
 import { ManageUsage } from "@/components/ChatGPTSignIn";
 import { basisNote, costOfCap, planNoDollars, planOf, runEnded, runLabel, soFar, soFarNote, tokensWords, when, runTitle } from "@/lib/format";
-import { NO_MESSAGES, runState } from "@/lib/runState";
+import { NO_MESSAGES, runState, stateWords } from "@/lib/runState";
 import type { RaiseAnswer, Run, RunUsage } from "@/lib/v2";
 import { modelLabel, runModel } from "@/lib/models";
 import { runPlaceWords } from "@/lib/place";
@@ -65,6 +65,8 @@ export function RunHeader({ run, agentName, embedded = false, actions = {}, cost
   const view = sdk || cli ? { ...state, canStop: false, canCancel: false } : state;
   const [confirming, setConfirming] = useState(false);
   const wake = wakeOf(run), missed = missedWakeOf(run);
+  // Why it needs somebody, whatever tab is open. What it asks stands in its card.
+  const why = view.label === "Needs you" ? stateWords(run) : null;
   // The wake the question is about: one that woke the run meanwhile, or gave way to the next, takes the question with it.
   const [toRemove, setToRemove] = useState<string | null>(null);
   const archived = !!run.archived_at;
@@ -135,7 +137,7 @@ export function RunHeader({ run, agentName, embedded = false, actions = {}, cost
             <ScheduleChip run={run} />
           </div>
           {team?.said && <p className={cn("mt-2 line-clamp-2 max-w-prose break-words text-lead max-sm:mt-0 max-sm:basis-full", team.asks && "max-sm:hidden")} title={team.said}>{team.said}</p>}
-          {run.review && <p className="mt-2 text-body text-warning-text max-sm:mt-0 max-sm:basis-full">{run.review.reason}</p>}
+          {why && <p data-why className={cn("mt-2 line-clamp-3 break-words text-body max-sm:mt-0 max-sm:basis-full", view.tone === "error" ? "text-destructive-text" : "text-warning-text")} title={why}>{why}</p>}
           {wake && (
             <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-2 text-body text-muted-foreground max-sm:mt-0 max-sm:basis-full">
               <p className="min-w-0 break-words">{sleepParts(wake).map((part, i) => (typeof part === "string" ? part

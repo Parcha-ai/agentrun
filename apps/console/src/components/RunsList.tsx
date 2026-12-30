@@ -24,8 +24,8 @@ import { cn } from "@/lib/utils";
 
 /** The statuses GET /v2/runs filters by, in the order a run moves through them. */
 export const RUN_STATUSES: readonly RunStatus[] = STATUSES;
-/** The filter picks by the server's status, which tells apart what one word on a row does not. */
-const STATUS_LABEL: Record<RunStatus, string> = { queued: "Queued", working: "Working", paused: "Paused", input_required: "Asks, or was stopped", completed: "Resting", failed: "Needs you: it failed", cancelled: "Cancelled" };
+/** The filter picks by the server's status, which tells apart what one word on a row does not: none of these is that word. */
+const STATUS_LABEL: Record<RunStatus, string> = { queued: "Queued", working: "Working", paused: "Paused", input_required: "Asks, or was stopped", completed: "Turn ended", failed: "Failed", cancelled: "Cancelled" };
 
 /** The window's button: its ends in this browser's time, to the minute. */
 const runsWindowLabel = ({ from, to }: RunsFilter): string => {

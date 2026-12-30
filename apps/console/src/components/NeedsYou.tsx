@@ -3,6 +3,8 @@ import { type FormEvent, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/field";
 import { ClientError } from "@/lib/client";
+import type { RunView } from "@/lib/runState";
+import { cn } from "@/lib/utils";
 import type { BudgetPending, RaiseAnswer, TimelineRow } from "@/lib/v2";
 
 /** A cap in dollars as the server words it: two decimals, or as many as it takes (up to eight) to show it whole. */
@@ -105,9 +107,9 @@ export function RaiseCap({ cap, suggested, least = null, paused, onRaise }: { ca
   );
 }
 
-/** What a run shows above the composer while no turn is under way: the agent's question, why its turn broke off (`broke`),
- *  or that it rests because somebody stopped it (`by`). */
-export function NeedsYou({ waiting, broke = null, by = "a person" }: { waiting: TimelineRow | null; broke?: string | null; by?: string }) {
+/** What a run shows above the composer while no turn is under way: the agent's question, or why it needs somebody or
+ *  rests (`why`: lib/runState stateWords). */
+export function NeedsYou({ waiting, state, why }: { waiting: Pick<TimelineRow, "text" | "summary"> | null; state: Pick<RunView, "label" | "tone" | "cause">; why: string | null }) {
   if (waiting) {
     const question = (waiting.text ?? waiting.summary ?? "").replace(/^Waiting for you:\s*/, "");
     return (
@@ -117,18 +119,11 @@ export function NeedsYou({ waiting, broke = null, by = "a person" }: { waiting: 
       </section>
     );
   }
-  if (broke) {
-    return (
-      <section className="border border-destructive/50 p-4" aria-label="Its turn broke off">
-        <p className="caps flex items-center gap-2 text-label text-destructive-text"><CircleAlert className="size-3.5" aria-hidden /> Needs you</p>
-        <p className="mt-2 break-words text-lead">{broke} <span className="text-muted-foreground">Send a message to go on.</span></p>
-      </section>
-    );
-  }
+  const needs = state.label === "Needs you", red = state.tone === "error", Icon = needs ? CircleAlert : Moon;
   return (
-    <section className="border border-border-strong/60 p-4" aria-label="Resting">
-      <p className="caps flex items-center gap-2 text-label text-muted-foreground"><Moon className="size-3.5" aria-hidden /> Resting</p>
-      <p className="mt-2 text-lead text-muted-foreground">Stopped by {by}. A message goes on.</p>
+    <section className={cn("border p-4", red ? "border-destructive/50" : needs ? "border-warning/50 bg-warning/5" : "border-border-strong/60")} aria-label={state.label}>
+      <p className={cn("caps flex items-center gap-2 text-label", red ? "text-destructive-text" : needs ? "text-warning-text" : "text-muted-foreground")}><Icon className="size-3.5" aria-hidden /> {state.label}</p>
+      <p className={cn("mt-2 break-words text-lead", !needs && "text-muted-foreground")}>{why ?? "It waits for you."}{state.cause === "broke_off" && <span className="text-muted-foreground"> Send a message to go on.</span>}</p>
     </section>
   );
 }

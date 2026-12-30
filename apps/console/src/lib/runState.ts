@@ -19,11 +19,11 @@ export function harnessSteers(harness: string | undefined, harnesses: { id: stri
 export const NO_MESSAGES: MessageFeatures = { steer: false, answer: false, follow_up: false, steer_workflow_runs: false };
 
 /** What a run came to, for the icon beside its word. */
-export type RunCause = "asks" | "failed" | "broke_off" | "escalated" | "review" | "ended" | "between" | "stopped" | "queued" | "starting" | "working" | "cancelled" | "paused";
+export type RunCause = "asks" | "failed" | "broke_off" | "login" | "escalated" | "review" | "ended" | "between" | "stopped" | "queued" | "starting" | "working" | "cancelled" | "paused";
 /** The word a person reads for it: an agent works, rests, or needs somebody. A turn that ended is a rest, whatever ended
  *  it, for a message or a wake goes on from there. Only what is none of the three keeps a word of its own. */
 export const CAUSE_WORDS: Record<RunCause, string> = {
-  asks: "Needs you", failed: "Needs you", broke_off: "Needs you", escalated: "Needs you", review: "Needs you",
+  asks: "Needs you", failed: "Needs you", broke_off: "Needs you", login: "Needs you", escalated: "Needs you", review: "Needs you",
   ended: "Resting", between: "Resting", stopped: "Resting",
   working: "Working", queued: "Queued", starting: "Starting", cancelled: "Cancelled", paused: "Paused",
 };
@@ -81,7 +81,7 @@ export function runState(status: RunStatus, state: RunState, kind: Run["kind"], 
     escalated ? "escalated"
     : reviewing ? "review"
     : starting ? "starting"
-    : status === "input_required" ? (state === "waiting" ? "asks" : pending?.kind === "stopped" ? (pending.broke_off ? "broke_off" : "stopped") : pending ? "asks" : "stopped")
+    : status === "input_required" ? (state === "waiting" ? "asks" : pending?.kind === "stopped" ? (pending.broke_off ? "broke_off" : pending.reason ? "login" : "stopped") : pending ? "asks" : "stopped")
     // An agentic run working with no live turn: a pane between its person's turns, or a run its server relaunched that
     // starts its next. A workflow run takes no turns: its nodes are its work.
     : agentic && status === "working" && state === "idle" ? "between"
@@ -111,7 +111,10 @@ export function stateWords(run: Pick<Run, "status" | "state" | "kind" | "pending
   if (cause === "review") return run.review!.reason;
   if (cause === "failed" || cause === "escalated") return run.error?.message?.trim() || "It failed, and gave no reason.";
   if (cause === "broke_off") return stop?.message?.trim() || "Its turn broke off, and gave no reason.";
-  if (cause === "stopped") return stop ? `Stopped by ${stop.by_team ? "its lead" : "a person"}. A message goes on.` : null;
+  if (cause === "login") return stop?.message?.trim() || "Its model login could not go on.";
+  // The server names a lead's stop and no person's: a stop it says no more of may be a turn another runner took up.
+  if (cause === "stopped") return `${stop?.by_team ? "Stopped by its lead" : "It was stopped"}. A message goes on.`;
+  if (run.pending?.kind === "model_key_spent") return `${run.pending.said} The next message goes on, with a new model key.`;
   if (cause === "between" && run.idle_paused) return "A message wakes it.";
   return wake && sleepWords(wake);
 }

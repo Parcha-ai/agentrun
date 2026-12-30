@@ -14,7 +14,10 @@ const at = (over: object) => ({ status: "input_required", state: "waiting", pend
 const ROWS: [string, object, string, string | null][] = [
   ["its turn ended", { status: "completed", state: "idle" }, "Resting", null],
   ["its turn ended, a wake is set", { status: "completed", state: "idle", wake: WAKE }, "Resting", "look again"],
-  ["a person stopped it", { status: "input_required", state: "idle", pending: { kind: "stopped" } }, "Resting", "Stopped by a person. A message goes on."],
+  ["it was stopped", { status: "input_required", state: "idle", pending: { kind: "stopped" } }, "Resting", "It was stopped. A message goes on."],
+  ["its model login stopped it", { status: "input_required", state: "idle", pending: { kind: "stopped", reason: "plan_limit_reached", message: "The plan's limit is reached." } }, "Needs you", "The plan's limit is reached."],
+  ["its model login stopped it, in no words", { status: "input_required", state: "idle", pending: { kind: "stopped", reason: "plan_limit_reached" } }, "Needs you", "Its model login could not go on."],
+  ["its model key is spent", { status: "input_required", state: "idle", pending: { kind: "model_key_spent", said: "The key's budget is spent.", at: "2026-11-18T10:39:00Z" } }, "Needs you", "The key's budget is spent. The next message goes on, with a new model key."],
   ["its lead stopped it", { status: "input_required", state: "idle", pending: { kind: "stopped", by_team: true } }, "Resting", "Stopped by its lead. A message goes on."],
   ["between its turns", { status: "working", state: "idle" }, "Resting", null],
   ["at work", { status: "working", state: "working" }, "Working", null],
