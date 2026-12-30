@@ -90,15 +90,11 @@ test("folderPathProblem: a relative path of named segments alone", () => {
 		assert.equal(folderPathProblem(path), why, JSON.stringify(path));
 });
 
-test("a listing over the caps fails the sync, kind limit, in words; a path no sink can keep fails it, naming the path", async () => {
+test("a listing over the caps fails the sync, kind limit, in words", async () => {
 	const over = new FolderSync(listing(() => ({ entries: Array.from({ length: SYNC_MAX_ENTRIES + 1 }, (_, i) => file(`f${i}`)), truncated: false })), fakeSink());
 	assert.deepEqual(await over.baseline(), { ok: false, error: { code: "limit", message: `the run's folder holds more than ${SYNC_MAX_ENTRIES} entries, the most a synced folder holds` } });
 	const big = new FolderSync(listing(() => ({ entries: [file("a", SYNC_MAX_BYTES), file("b", 1)], truncated: false })), fakeSink());
 	assert.deepEqual(await big.baseline(), { ok: false, error: { code: "limit", message: `the run's folder holds ${SYNC_MAX_BYTES + 1} bytes, more than ${SYNC_MAX_BYTES}, the most a synced folder holds` } });
-	const odd = new FolderSync(listing(() => ({ entries: [file("a\\b")], truncated: false })), fakeSink());
-	const refused = await odd.baseline();
-	assert.equal(refused.ok, false);
-	assert.equal(refused.error.message, `the run's folder holds "a\\\\b", which holds a backslash, so no sink can keep it: rename or remove it`);
 });
 
 /** `all` as a daemon pages it, `size` entries a page: after an entry, or by a count, as asked; `old`, one from before
@@ -283,21 +279,22 @@ const refusingSink = (refusing) => {
 	return sink;
 };
 
-test("a directory the computer's user can't read hides what the sink holds under it: the sync writes nothing and says so; readable again, it goes on, and an emptied one empties", async () => {
+test("a directory the computer's user can't read hides what the sink holds under it: that stays, the rest is saved and the sync says so; readable again, it goes on, and an emptied one empties", async () => {
 	const state = { entries: [dir("d"), file("d/a"), link("d/l", "a"), dir("e"), file("e/b")] };
 	const sink = fakeSink();
 	const sync = new FolderSync(scripted(state), sink);
 	assert.deepEqual(await sync.baseline(), { ok: true, value: undefined });
 	// chmod 000 d: files.list keeps d, without what it holds, and a files.list of d alone is refused. rm e/b: e is empty.
-	// A new file beside them waits too: nothing past an unknown is written.
+	// A new file beside them is saved; e's delete waits.
 	state.entries = [dir("d", 0), dir("e"), file("n")];
 	state.unreadable = ["/workspace/d"];
-	assert.deepEqual(await sync.sync(), { ok: false, error: { code: "refused", message: "the run's folder holds d/, which the computer's user can't read, so nothing is synced until it can (chmod u+rx)" } });
-	assert.deepEqual(sink.calls, []);
+	const shut = await sync.sync();
+	assert.deepEqual([shut.ok, shut.error.code, shut.error.message], [false, "refused", keptOut(`d/ (${SHUT})`)]);
+	assert.deepEqual(sink.calls, [["put", "n", "A"]]);
 	// Readable again, as it was: e empties, n lands, d is as the sink holds it.
 	state.entries = [dir("d"), file("d/a"), link("d/l", "a"), dir("e"), file("n")];
 	state.unreadable = [];
-	assert.deepEqual(await sync.sync(), { ok: true, value: { put: 1, mkdir: 1, removed: 1, meta: false } });
+	assert.deepEqual(await sync.sync(), { ok: true, value: { put: 0, mkdir: 1, removed: 1, meta: false } });
 	assert.deepEqual(sink.calls, [
 		["put", "n", "A"],
 		["mkdir", "e"],
@@ -1031,7 +1028,7 @@ function overCap(entries) {
 		close() {},
 	};
 	const sink = fakeSink();
-	return { state, sink, sync: new FolderSync(client, sink) };
+	return { state, sink, client, sync: new FolderSync(client, sink) };
 }
 const many = (at, n, size = 1) => [dir(at), ...Array.from({ length: n }, (_, i) => file(`${at}/f${String(i).padStart(6, "0")}`, size))];
 const sorted = (entries) => entries.sort((a, b) => (a.path < b.path ? -1 : 1));
@@ -1095,6 +1092,119 @@ test("over the entry cap: a new folder whose whole content is left out is still 
 	const { unsaved } = (await sync.sync()).error;
 	assert.deepEqual([written(sink), written(sink, "mkdir")], [["site/main.js"], ["app"]]);
 	assert.deepEqual(["app", "site", "site/deps", "site/main.js", "other"].map((path) => unsaved.left(path)), [true, true, true, false, false]);
+});
+
+/** What a sync that left entries out by their name, or a folder its user can't read, answers: every other word of it. */
+const keptOut = (names) => `not saved: ${names}. The rest is saved; until then files deleted since are kept in the saved copy`;
+const BACKSLASH = "its name holds a backslash: rename or remove it";
+const SHUT = "the computer's user can't read it, so what was saved of it is kept as it is: chmod u+rx it";
+
+test("a file whose name no sink can keep is left out alone: a hundred new files beside it are saved, it is named with why and what to do, nothing is deleted; renamed, the next sync is whole", async () => {
+	const { state, sink, sync } = overCap([file("old"), file("stays")]);
+	assert.equal((await sync.baseline()).ok, true);
+	const fresh = Array.from({ length: 100 }, (_, i) => file(`n${String(i).padStart(3, "0")}`));
+	state.entries = sorted([...fresh, file("a\\b"), file("stays")]);
+	const synced = await sync.sync();
+	assert.equal(written(sink).length, 100);
+	assert.deepEqual([written(sink, "remove"), written(sink).includes("a\\b")], [[], false]);
+	assert.deepEqual([synced.ok, synced.error.code, synced.error.message], [false, "refused", keptOut(`a\\b (${BACKSLASH})`)]);
+	const { unsaved } = synced.error;
+	assert.deepEqual([unsaved.paths, unsaved.found, unsaved.unkept], [[], true, `a\\b (${BACKSLASH})`]);
+	assert.deepEqual(["a\\b", "n001", "stays"].map((path) => unsaved.left(path)), [true, false, false]);
+	assert.equal((await sync.sync()).error.unsaved.found, undefined, "left out before: not this sync's");
+	state.entries = sorted([...fresh, file("ab"), file("stays")]);
+	assert.deepEqual(await sync.sync(), { ok: true, value: { put: 1, mkdir: 0, removed: 1, meta: false } });
+	assert.deepEqual([written(sink).at(-1), written(sink, "remove")], ["ab", ["old"]]);
+});
+
+test("a folder with such a name is left out with all it holds and never listed deeper or read; no archive takes a folder whole above it", async () => {
+	const { state, sink, client, sync } = overCap([file("old")]);
+	assert.equal((await sync.baseline()).ok, true);
+	const deep = `app/x\\y${"/d".repeat(14)}`;
+	const listed = [];
+	const { call } = client;
+	client.call = (method, params) => (method === "files.list" && listed.push(params.path), call(method, params));
+	state.entries = sorted([dir("app"), ...many("app/src", 100), dir("app/x\\y"), file("app/x\\y/one"), dir(deep), file("app/main")]);
+	const synced = await sync.sync();
+	assert.equal(written(sink).length, 101);
+	assert.deepEqual([written(sink, "remove"), written(sink, "mkdir")], [[], []]);
+	assert.equal(synced.error.message, keptOut(`app/x\\y/ (${BACKSLASH})`), "named once, by the folder");
+	assert.deepEqual(["app", "app/x\\y", "app/x\\y/one", "app/main", "app/src"].map((path) => synced.error.unsaved.left(path)), [true, true, true, false, false]);
+	assert.deepEqual(new Set(listed), new Set(["/workspace"]));
+	assert.ok(!state.tars.includes("/workspace/app") && !state.reads.some((path) => path.includes("\\")), `${state.tars}`);
+	state.entries = sorted([dir("app"), ...many("app/src", 100), dir("app/xy"), file("app/xy/one"), file("app/main")]);
+	assert.equal((await sync.sync()).ok, true);
+	assert.deepEqual([written(sink).at(-1), written(sink, "remove")], ["app/xy/one", ["old"]]);
+});
+
+test("more than three entries that can't be kept: three are named, the rest counted; a name with a line break is quoted", async () => {
+	const { state, sync } = overCap([]);
+	assert.equal((await sync.baseline()).ok, true);
+	state.entries = ["a\\\n", "b\\", "c\\", "d\\", "e\\"].map((name) => file(name));
+	assert.equal((await sync.sync()).error.message, keptOut(`"a\\\\\\n" (${BACKSLASH}), b\\ (${BACKSLASH}), c\\ (${BACKSLASH}) and 2 more`));
+});
+
+test("the baseline of a folder that holds such a name is taken without it: the next sync names it and saves the rest", async () => {
+	const { state, sink, sync } = overCap([file("a\\b"), file("p")]);
+	assert.deepEqual(await sync.baseline(), { ok: true, value: undefined });
+	state.entries = [file("a\\b"), file("n"), file("p")];
+	assert.equal((await sync.sync()).error.message, keptOut(`a\\b (${BACKSLASH})`));
+	assert.deepEqual(written(sink), ["n"]);
+});
+
+test("a path outside the synced folder still refuses the whole sync, a backslash in it or not", async () => {
+	for (const path of ["/etc/passwd", "/workspace/../etc/passwd", "/workspace/../a\\b", "/workspace//a", "/workspace/a\\b/../../../x"]) {
+		const { state, sink, sync } = overCap([]);
+		assert.equal((await sync.baseline()).ok, true);
+		state.entries = [{ ...file("x"), path }, file("n")];
+		const synced = await sync.sync();
+		assert.deepEqual([synced.ok, synced.error.code, synced.error.unsaved], [false, "refused", undefined], path);
+		assert.deepEqual(sink.calls, [], path);
+	}
+});
+
+test("such a name in a folder over the entry cap: what fits is saved, both are said, and nothing is deleted", async () => {
+	const { state, sink, sync } = overCap([file("old")]);
+	assert.equal((await sync.baseline()).ok, true);
+	state.entries = sorted([...many("deps", SYNC_MAX_ENTRIES + 1), file("report.md"), file("a\\b")]);
+	const { code, message, unsaved } = (await sync.sync()).error;
+	assert.deepEqual([written(sink), written(sink, "remove")], [["report.md"], []]);
+	assert.equal(code, "limit");
+	assert.match(message, /more than 20000, .* not saved: deps\/ \(20002 entries, /);
+	assert.ok(message.endsWith(`; not saved: a\\b (${BACKSLASH})`), message);
+	assert.deepEqual([unsaved.leftEntries, unsaved.unkept], [SYNC_MAX_ENTRIES + 2, `a\\b (${BACKSLASH})`]);
+	assert.deepEqual(["a\\b", "deps/f000001", "report.md"].map((path) => unsaved.left(path)), [true, true, false]);
+});
+
+test("while a name holds deletes back, what the sink holds stays under the entry cap: a large folder moved beside it waits, and lands once the name is mended", async () => {
+	const { state, sink, sync } = overCap(many("a", 12_000));
+	assert.equal((await sync.baseline()).ok, true);
+	state.entries = sorted([...many("b", 12_000), file("n"), file("x\\y")]);
+	const { code, message } = (await sync.sync()).error;
+	assert.deepEqual([written(sink), written(sink, "remove")], [["n"], []]);
+	assert.equal(code, "limit");
+	assert.match(message, /^with the files deleted since, which the saved copy keeps for now, the run's folder holds more than 20000 entries or \d+ bytes, .* not saved: b\/ \(12001 entries, /);
+	state.entries = sorted([...many("b", 12_000), file("n")]);
+	assert.equal((await sync.sync()).ok, true);
+	assert.deepEqual([written(sink).length, written(sink, "remove").length], [12_001, 12_001]);
+});
+
+test("a folder its user can't read is left out alone, its saved files and its mode kept, whatever else changed; a call that fails another way fails the sync", async () => {
+	const { state, sink, client, sync } = overCap([dir("d"), file("d/a"), file("old")]);
+	assert.equal((await sync.baseline()).ok, true);
+	const { call } = client;
+	let answer = { code: "denied", message: "permission denied" };
+	client.call = (method, params) => (method === "files.list" && params.path === "/workspace/d" ? { ok: false, error: answer } : call(method, params));
+	state.entries = [dir("d", 0), { ...file("n"), mode: 0o755 }];
+	const synced = await sync.sync();
+	assert.equal(synced.error.message, keptOut(`d/ (${SHUT})`));
+	assert.deepEqual(sink.calls, [["put", "n", "x"], ["meta", { modes: { n: 0o755 }, links: {} }]]);
+	assert.deepEqual(["d", "d/new", "n"].map((path) => synced.error.unsaved.left(path)), [true, true, false]);
+	answer = { code: "unreachable", message: "the computer is away" };
+	state.entries.push(file("o"));
+	const away = await sync.sync();
+	assert.deepEqual([away.error.code, away.error.unsaved], ["unreachable", undefined], "no word on the folder's mode");
+	assert.equal(sink.calls.length, 2);
 });
 
 test("over the byte cap: the same, by size; a saved file grown past what is left keeps its saved version", async () => {
