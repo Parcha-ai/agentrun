@@ -71,6 +71,8 @@ export interface AttachableSession {
 export interface AttachDoor {
   submit(text: string, id: string, caller?: AttachCaller, again?: boolean): Promise<void>;
   interrupt(named?: boolean): Promise<boolean | void>;
+  /** Writes a client's stop on its waiting message's row (Store.stopWaiting). */
+  stopWaiting?(id: string): Promise<boolean>;
   stopTask?(id: string): Promise<void>;
   files?(query: string): Promise<FileSuggestions>;
   diff?(): Promise<Record<string, unknown> | undefined>;
@@ -294,10 +296,27 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
   let stopping = 0;
   /** A client's stop: of the turn running, or, before its message's turn has begun, of that message. Each stops one thing:
    *  one that comes while the turn is still stopping is of the message that comes next. One that names its turn is that
-   *  turn's alone. A session that cannot tell whether a turn runs is told to stop, as ever. */
+   *  turn's alone. A session that cannot tell whether a turn runs is told to stop, as ever. A stop of a message is
+   *  answered once it is on the message's row, or once its turn was stopped or the message refused: else it was not
+   *  stopped, and the client is told so. */
   const interrupt = async (named = false): Promise<boolean> => {
     const { turning } = opts.session;
-    if (!named && (turning === false || stopping > 0) && unbegun.stopNext()) return true;
+    const kept = !named && (turning === false || stopping > 0) ? unbegun.stopNext() : undefined;
+    if (kept) {
+      await stopTold(async () => {
+        if (!(await kept.sent) || kept.used()) return;
+        try {
+          if ((await given.stopWaiting?.(kept.id)) !== false || kept.used()) return;
+        } catch (error) {
+          if (kept.used()) return;
+          kept.drop();
+          throw error;
+        }
+        kept.drop();
+        throw new Error("the message no longer waits");
+      });
+      return true;
+    }
     stopping += 1;
     try {
       await opts.pressed?.();

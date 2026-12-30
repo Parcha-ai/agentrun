@@ -3009,6 +3009,9 @@ export interface Store {
   /** Counts a failed resume on the untaken command that woke the run, under the claim, and answers its tries; the command
    *  stays untaken. Fenced on a stale claim; StoreConstraint when the command is taken or not the run's. */
   retry(claim: Claim, commandId: number): Promise<number>;
+  /** Marks the run's untaken message of `messageId` as stopped by its client before its turn began (its body's `stopped`),
+   *  under the claim: the runner that places it, this one or a later, withdraws it. False when no such message waits. */
+  stopWaiting(claim: Claim, messageId: string): Promise<boolean>;
   /** Waits for every write asked for before it, then closes (and lets the owner lock go). A call after it is refused
    *  (StoreClosed). */
   close(): Promise<void>;
