@@ -39,7 +39,8 @@ import { RENEW_KEEPER_ENV, type RenewKeeper, startRenewKeeper } from "./renew-ke
 import { captureCrash } from "../sentry.js";
 import { durationMs, logLine, runLine } from "../print.js";
 import { bootSealKey } from "../seal-key.js";
-import { copyEnv, handedSecret, secret, withSecrets } from "../secrets.js";
+import { copyEnv, handedSecret, secret, SECRET_NAMES, withSecrets } from "../secrets.js";
+import { holdOpenRouterData } from "../openrouter-data.js";
 import { AppliedMigrationChanged, migrationsIn, openStore, RunnerBelowFloor, SchemaVersionUnknown, type Store, StoreAwaitsServer, storePlace, storeTarget } from "../store/index.js";
 import { SCHEMA_VERSION } from "../store/schema.js";
 import { warnSchemaUnread } from "../store-schema-warning.js";
@@ -779,6 +780,7 @@ export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessE
   // would refuse to start on stops this start too, never leaving the runner's check off.
   try {
     messageCheckSwitch(given[MESSAGE_CHECK_ENV]);
+    holdOpenRouterData(given, SECRET_NAMES.map((name) => given[name] || handedSecret(name)));
   } catch (error) {
     console.error(`agentrun-serve runner: ${(error as Error).message}`);
     return 2;
