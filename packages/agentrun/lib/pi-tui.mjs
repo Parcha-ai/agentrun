@@ -319,6 +319,10 @@ export class PiScreen {
     /** The messages sent here whose turn has not been seen to begin, in order; `stopped` once an Esc
      *  was sent for one, `drawn` once the run sent one back. */
     this.unbegun = [];
+    /** An abort waiting for an ack or a new history, and whether this working turn was already stopped. */
+    this.stopRequest = undefined;
+    this.stopped = false;
+    this.lastUser = undefined;
     /** The tool calls drawn that have no result yet, by call id. */
     this.tools = new Map();
     /** The errors said since the last history was drawn, said again under the next. */
@@ -432,6 +436,10 @@ export class PiScreen {
     return `tui-${this.tag}-${++this.n}`;
   }
 
+  refusal(error, type) {
+    this.say(typeof error.message === "string" && error.message ? error.message : `agentrun: the run refused ${type}`, "error");
+  }
+
   keepStop() {
     this.stopRequest.kept = true;
     this.stopNotice.clear();
@@ -450,12 +458,12 @@ export class PiScreen {
       if (answer.error) {
         this.stopped = false;
         if (request.next) request.next.stopped = false;
-        this.say(answer.error.message || "agentrun: the run refused abort", "error");
+        this.refusal(answer.error, "abort");
       }
     });
   }
 
-  finishStop(line) {
+  retireStop(line) {
     this.stopNotice.clear();
     this.stopRequest = undefined;
     this.say(line);
@@ -466,12 +474,12 @@ export class PiScreen {
   replayStop(frame) {
     const request = this.stopRequest;
     if (!request?.kept) return;
-    this.stopNotice.clear();
-    if (!frame.error && !this.working) return this.finishStop("The turn had already ended.");
-    if (frame.error || request.ambiguous || !request.text || this.mine.get(request.text) !== 1) {
-      return this.finishStop("The run may have gone on to another turn. Press Esc again to stop it.");
+    if (typeof frame.error !== "string" && !this.working) return this.retireStop("The turn had already ended.");
+    if (typeof frame.error === "string" || request.ambiguous || !request.text || this.mine.get(request.text) !== 1) {
+      return this.retireStop("The run may have gone on to another turn. Press Esc again to stop it.");
     }
-    if (this.lastUser !== request.text) return this.finishStop("The turn had already ended.");
+    if (this.lastUser !== request.text) return this.retireStop("The turn had already ended.");
+    this.stopNotice.clear();
     this.sendStop();
   }
 
@@ -569,7 +577,7 @@ export class PiScreen {
 
   /** The run paused, completed, or asks a question: the chat stays, and a queued message goes back or goes on. */
   pause(mode = "paused", { id = mode, at, notice, answer } = {}) {
-    if (this.stopRequest) this.finishStop("The turn had already ended.");
+    if (this.stopRequest) this.retireStop("The turn had already ended.");
     const reply = answer?.trim();
     if (reply && reply !== this.lastAnswer) this.addMessage({ role: "assistant", content: [{ type: "text", text: reply }] });
     else this.clearStreaming(false);
@@ -633,7 +641,7 @@ export class PiScreen {
       this.editor.setText(text);
       return this.say("Not attached: the text stays in the editor until the run is back.", "warning");
     }
-    // Not drawn here: the run sends it back once its door took it (message_end), or its refusal comes in the ack.
+    // Only the preview goes here. The chat waits for message_end, and a refusal comes in the ack.
     if (this.lost?.text === asked.send.message) return void this.again(text);
     this.lost = undefined;
     const preview = new DimLine(`Sending: ${inertPlain(asked.send.message).replace(/\s+/g, " ")}`);
@@ -649,7 +657,7 @@ export class PiScreen {
         this.unbegun = this.unbegun.filter((one) => one !== sent);
         if (this.stopRequest?.next === sent) this.stopRequest = undefined;
       }
-      this.say(answer.error.message || `agentrun: the run refused ${asked.send.type}`, "error");
+      this.refusal(answer.error, asked.send.type);
     });
   }
 
@@ -776,8 +784,13 @@ export class PiScreen {
     const text = userText(message).trim();
     const out = this.unbegun.filter((one) => !one.drawn);
     const own = out.find((one) => one.text === text) ?? (/\[redacted\]|^\[too large to show\]$/.test(text) ? out[0] : undefined);
-    if (own) this.previews.removeChild(own.preview);
-    if (own) this.working ? (this.unbegun = this.unbegun.filter((one) => one !== own)) : (own.drawn = true);
+    if (!own) return;
+    this.previews.removeChild(own.preview);
+    if (!this.working) own.drawn = true;
+    else {
+      if (own.stopped) this.stopped = true;
+      this.unbegun = this.unbegun.filter((one) => one !== own);
+    }
   }
 
   /** The turn of what the run sent back has begun, or is over: an Esc is no longer its message's. */
@@ -831,6 +844,8 @@ export class PiScreen {
     switch (event.type) {
       case "agent_start":
         this.working = true;
+        // The echo can arrive before agent_start or after it (placed).
+        if (this.unbegun.some((one) => one.drawn && one.stopped)) this.stopped = true;
         this.turned();
         return this.drawStatus();
       case "agent_settled":
