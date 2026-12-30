@@ -1,5 +1,5 @@
 // A wake that a run set on itself, once the run's last turn broke off with nobody stopping it (at its model login's plan
-// limit: host-model-login.test.mjs): it opens the run, on servers that keep no run going, with the scripted command line harnesses.
+// limit: host-model-login.test.mjs): it opens the run, with the scripted command line harnesses.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -17,7 +17,7 @@ const SETS = `Calls ${JSON.stringify([["wake", { action: "set", reason: "Look ag
 /** A run whose every turn sets a wake an hour off and ends as `more` says. `up`: told the server before the run starts. */
 async function broken(t, harness, more, { up, ...options } = {}) {
   await serverStoreOnTarget();
-  const at = await server(t, { answer: "done", reason: "x" }, { goes: false, ...options });
+  const at = await server(t, options);
   up?.(at);
   const run = await at.start("keeper", { harness, more: `\n${SETS}\nEvery turn so.\n${more}` });
   const { api, store, lines } = at;
@@ -44,7 +44,7 @@ for (const [harness, what, more, summary] of [
   test(`${harness}: a turn that ${what} is opened by the run's own wake, three times in a row at most; a Stop after the third is kept and takes broke_off away, and it opens again after the person's message`, { timeout: 280_000 }, async (t) => {
     const { api, run, over, wake, view, ends } = await broken(t, harness, more);
     const first = await view();
-    assert.deepEqual([(await ends())[0].state, typeof first.wake?.at, first.goes_on], ["stopped", "string", undefined], `it reads when its wake comes: ${JSON.stringify([await ends(), first.status, first.error])}`);
+    assert.deepEqual([(await ends())[0].state, typeof first.wake?.at], ["stopped", "string"], `it reads when its wake comes: ${JSON.stringify([await ends(), first.status, first.error])}`);
     for (let n = 1; n <= 3; n++) {
       assert.deepEqual(await wake(), ["sent", null], `opening ${n}`);
       await over(n);

@@ -25,25 +25,34 @@ const named = (seconds) => Object.fromEntries(Object.entries(seconds).map(([name
 /** A stopgap: each of these has many stores open at once (most of them over 30 connections, by the line "most connections at once"),
  *  and a share's four files at a time then take the database over its limit of 100. scripts/test-pg.mjs runs them one at a time.
  *  Their seconds on Postgres, each measured by itself in the merge queue. */
-export const ALONE = named({ "answer-at-question": 67, "message-at-stop": 104, "message-at-approval": 188, "question-beside-a-tool": 214, "run-child-pinned-key": 8 });
+export const ALONE = named({ "answer-at-question": 66, "message-at-stop": 110, "message-at-approval": 191, "question-beside-a-tool": 205, "run-child-pinned-key": 8 });
 
-/** The other slow files, those of 100 s and more: the seconds their tests took together on Postgres in the merge queue, four
+/** The other slow files, those of 60 s and more: the seconds their tests took together on Postgres in the merge queue, four
  *  files at a time (the tests' own times in the job's log, by name). */
 const SLOW = named({
-  "model-key-spent": 624, "codex-run-attach": 539, "goes-on-ends": 400, "own-key-wakes": 381, "pi-run-attach": 353, "claude-run-attach": 290,
-  "run-team": 238, "fal-meter": 233, "run-end-inflight": 188, "run-team-who": 171, "run-wake-hosted": 163, "phone-calls-pg": 154,
-  "workspace-computer-reconnect": 151, "runner-hand-back-pg": 148, "host-model-login": 147, "run-wake-restart": 115, "sign-ins": 114,
-  "server-postgres": 111, "background-end-tells-agent": 105, "run-goal-ends": 101,
+  "final-sync-early-answer": 595, "message-at-cancel": 485, "stop-past-message": 464, "own-key-wakes": 416, "codex-run-attach": 407,
+  "run-team": 319, "claude-run-attach": 311, "usage-pause-wake": 292, "fal-meter": 265, "model-key-spent": 201,
+  "run-end-inflight": 183, "view-build-outside-snapshot": 176, "run-team-who": 169, "run-wake-hosted": 165,
+  "workspace-computer-reconnect": 161, "phone-calls-pg": 159, "host-model-login": 150, "pi-run-attach": 146, "runner-hand-back-pg": 144,
+  "stopped-answer-told": 135, "stop-ends-while-copying": 129, "run-wake-restart": 121, "sign-ins": 113, "server-postgres": 108,
+  "decisions-operator-child": 104, "background-end-tells-agent": 101, "runner-close-releases": 100,
+  "taken-over-cli-run": 100, "run-wake-connection-gather": 97, "message-lower-cap": 96, "workflow-cap": 92, "store-postgres": 86,
+  "stop-right-after-a-message": 81, "server-shared-pg": 76, "webhooks-outbox": 76, "run-news": 74, "pi-message-row-late": 73,
+  "stop-before-recovery": 73, "workflow-read-restart": 67, "runner-ask-browser-wait": 65, "media-chain": 63, "run-stop-wake-store": 63,
+  "direct-tools": 62, "runner-computer-note-kept": 62, "chatgpt-plan": 61, "trigger-servers": 61, "harness-recipe-runs": 60,
 });
 
 /** Every file the seconds are listed for, by `test/<name>`. */
 export const TIMED = { ...ALONE, ...SLOW };
 
 /** What a file with no listed time counts as, in seconds: about the mean of the others in the same run. */
-const OTHER_SECONDS = 10;
+const OTHER_SECONDS = 7;
 
-/** The time `file` is expected to add to its share: all of it for a file that runs alone, a fourth for one of the four at a time. */
-export const expectedSeconds = (file) => (file in ALONE ? ALONE[file] : (SLOW[file] ?? OTHER_SECONDS) / 4);
+/** How many seconds of tests a share gets through in one second, its files run four at a time (measured in the merge queue). */
+const AT_ONCE = 3.5;
+
+/** The time `file` is expected to add to its share: all of it for a file that runs alone, a part of it for one of the four at a time. */
+export const expectedSeconds = (file) => (file in ALONE ? ALONE[file] : (SLOW[file] ?? OTHER_SECONDS) / AT_ONCE);
 
 /**
  * The files of the k-th of n shares, in the order given. The files are dealt largest expected time first (then by name),

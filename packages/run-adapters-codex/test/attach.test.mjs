@@ -1520,3 +1520,59 @@ test('a cut turn a later app-server reads back as still in progress reads comple
   const later = await questionHub([{ turn: 't1' }], 'inProgress').join();
   assert.equal((await later.ask('thread/read')).thread.turns[0].status, 'completed');
 });
+
+const bashStart = {
+  type: 'dynamicToolCall', id: 'cmd', namespace: null, tool: 'bash', arguments: { command: 'printf hello' },
+  status: 'inProgress', contentItems: null, success: null, durationMs: null, startedAtMs: 20, completedAtMs: null,
+};
+const bashDone = {
+  ...bashStart, status: 'completed', contentItems: [{ type: 'inputText', text: 'hello' }],
+  success: true, durationMs: 30, completedAtMs: 50,
+};
+const commandStart = {
+  type: 'commandExecution', id: 'cmd', command: 'printf hello', source: 'agent', cwd: '/workspace',
+  pluginId: null, scriptPath: null, processId: null, commandActions: [{ type: 'unknown', command: 'printf hello' }],
+  status: 'inProgress', aggregatedOutput: null, exitCode: null, durationMs: null, startedAtMs: 20, completedAtMs: null,
+};
+const commandDone = { ...commandStart, status: 'completed', aggregatedOutput: 'hello', durationMs: 30, completedAtMs: 50 };
+
+test('a joined terminal sees the command before bash answers and its output when it ends', async () => {
+  const { hub, tui } = await askedHub([]);
+  for (const [method, item, expected] of [['item/started', bashStart, commandStart], ['item/completed', bashDone, commandDone]]) {
+    const params = { threadId: 'th', turnId: 'tu', item };
+    hub.notify({ method, params });
+    assert.deepEqual(tui.got.at(-1), { method, params: { ...params, item: expected } });
+    assert.equal(item.type, 'dynamicToolCall');
+  }
+});
+
+test('a failed bash reports the exit code from its final diagnostic and keeps the output', async () => {
+  const { hub, tui } = await askedHub([]);
+  const text = 'hello\n\nCommand exited with code 7';
+  const item = { ...bashDone, status: 'failed', success: false, contentItems: [{ type: 'inputText', text }] };
+  hub.notify({ method: 'item/completed', params: { threadId: 'th', turnId: 'tu', item } });
+  assert.deepEqual(tui.got.at(-1).params.item, { ...commandDone, status: 'failed', exitCode: 7, aggregatedOutput: text });
+});
+
+test('a later terminal reads the same command on every page and long bash output stays bounded', async () => {
+  const long = 'x'.repeat(THREAD_OUTPUT_MAX);
+  const items = [bashDone, { ...bashDone, id: 'long', contentItems: [{ type: 'inputText', text: long }] }];
+  const { tui } = await askedHub([{ id: 'tu', status: 'completed', items }]);
+  for (const method of ['thread/resume', 'thread/read', 'thread/turns/list', 'thread/items/list']) {
+    const { result } = await tui.ask(method, { includeTurns: true, itemsView: 'full' });
+    const page = method === 'thread/items/list' ? result.data.map((entry) => entry.item) : (result.thread?.turns ?? result.data)[0].items;
+    assert.deepEqual(page[0], commandDone);
+    assert.equal(page[1].aggregatedOutput, `[${long.length + 2} characters, not shown again here: read them in the console]`);
+  }
+});
+
+test('other tools and unreadable bash calls stay dynamic live and on readback', async () => {
+  const items = [{ tool: 'read' }, { namespace: 'other' }, { arguments: {} }, { arguments: { command: 3 } },
+    { contentItems: [{ type: 'inputImage', imageUrl: 'image' }] }].map((fields, n) => ({ ...bashDone, id: String(n), ...fields }));
+  const { hub, tui } = await askedHub([{ id: 'tu', status: 'completed', items }]);
+  for (const item of items) {
+    hub.notify({ method: 'item/completed', params: { threadId: 'th', turnId: 'tu', item } });
+    assert.deepEqual(tui.got.at(-1).params.item, item);
+  }
+  assert.deepEqual((await tui.ask('thread/read', { includeTurns: true })).result.thread.turns[0].items, items);
+});

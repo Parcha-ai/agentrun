@@ -6,13 +6,13 @@ import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { test } from "node:test";
 import { teamCall } from "../dist/runner/team-rows.js";
+import { readLaunchBody } from "../dist/run-launch.js";
 import { startRowId, TEAM_STOPPED } from "../dist/team.js";
 import { teamWakeId } from "../dist/team-workers.js";
 import { LAUNCH_HOOK_LATE_START_MS } from "../dist/trigger-launch-hook.js";
 import { isMessageRow } from "../dist/timeline/index.js";
 import { mintSecret } from "../dist/standard-webhooks.js";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
-import { teamGoals } from "./goes-on-support.mjs";
 import { serverStoreOnTarget } from "./store-target.mjs";
 import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
 import { armed, fakeClock, hookServer, until } from "./trigger-support.mjs";
@@ -121,6 +121,26 @@ test("a team's only worker whose key is spent wakes no lead, though its run is o
   for (let n = 0; n < 3; n++) (await sleep(1_000), await at.tick());
   assert.equal(told().length, 1, "once");
   assert.ok(told()[0].input.content.includes(`Run ${worker} ended: completed.`) && !told()[0].input.content.includes("waits for its person"), told()[0].input.content);
+});
+
+test("a worker of a lead whose own start turned sub-agents off is started with none, whatever its agent and its host say", { timeout: 200_000 }, async (t) => {
+  const at = await hosted(t, { starts: { subagents: { enabled: true } } });
+  assert.equal((await at.api("POST", "/agents", agent("w2", { tools: ["ask_person"], subagents: { enabled: true } }))).status, 201);
+  assert.equal((await at.api("POST", "/agents", agent("lead2", { tools: ["team", "wake", "ask_person"], tool_settings: { team: { agents: ["w1", "w2"] } } }))).status, 201);
+  const lead = (await at.api("POST", "/agents/lead2/runs", { input: { content: "Calls []" }, subagents: { enabled: false } })).body.run_id;
+  await follow(at.api, lead, ["completed"], { deadlineMs: 60_000 });
+  const off = async (run) => readLaunchBody((await at.store.runs.launch(run)).body).subagents;
+  for (const [name, agent_id] of [["silent", "w1"], ["asks", "w2"]]) {
+    assert.equal((await at.call({ action: "start", agent_id, name, content: "Hello." }, lead)).name, name);
+    const run = await until(async () => (await at.tick(), (await at.store.runs.list({ labels: { started_by: lead } })).find((one) => one.labels.worker === name)?.id), 60_000, `worker ${name}`);
+    assert.deepEqual(await off(run), { enabled: false }, name);
+    await follow(at.api, run, ["completed"], { deadlineMs: 60_000 });
+    await at.call({ action: "message", name, content: "One more thing." }, lead);
+    await until(async () => (await at.tick(), (await at.told(run)).some((text) => text.startsWith("HOST SAYS"))), 60_000, `${name} went on`);
+    assert.deepEqual(await off(run), { enabled: false }, `${name}, once it went on`);
+  }
+  // A lead whose start turned them on leaves its worker's start to its host.
+  assert.deepEqual(await off(await at.worker("free")), { enabled: true });
 });
 
 test("a host's final no is told to the lead with its words, tried once, and a busy one is tried again", { timeout: 200_000 }, async (t) => {
@@ -267,16 +287,4 @@ test("a start the host took is no run once its team was stopped", { timeout: 200
   const late = await at.take(at.sent(undefined)[0]);
   assert.match(late.body.error?.message ?? "", /its team was stopped|whose team was stopped/, JSON.stringify(late.body));
   assert.equal((await at.store.runs.list({ labels: { started_by: at.lead } })).length, 0);
-});
-
-test("a worker its host starts and hands its lead's message to has no goal by them; a person's word to it is one", { timeout: 200_000 }, async (t) => {
-  const goals = await teamGoals(t);
-  const at = await hosted(t, { env: goals.env, faux: goals.faux, tools: ["wake", "ask_person"] });
-  const run = await at.worker("a", "Count the jars.");
-  const turns = (n) => until(async () => (await at.tick(), (await goals.ends(at.store, run)) === n), 60_000, `turn ${n} is over`);
-  await turns(1);
-  await at.call({ action: "message", name: "a", content: "Count the lids." });
-  await turns(2);
-  const say = async (content, to) => assert.equal((await at.api("POST", `/runs/${to}/messages`, { content })).status, 202);
-  await goals.check({ store: at.store, run, wrote: ["Count the jars.", "Count the lids."], say });
 });

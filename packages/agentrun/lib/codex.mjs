@@ -30,7 +30,7 @@ import { CODEX_VERSION, codexToRun } from "./codex-pin.mjs";
 import { printable } from "./follow.mjs";
 import { CLI_USER_AGENT } from "./own.mjs";
 import { PinError, cacheOf, roomIn, socketIn } from "./pin.mjs";
-import { AGENT_ID, againCommand, atCap, attachPath, attachRefusal, backgroundLine, call, ctrlC, dial, endOf, END_READ_MS, endRead, goOn, ID, joinRun, leastCapOf, notYet, paneUp, PAUSED_WORDS, pausedWait, probe, QUIET, recordPace, REFUSED, refusedMessages, RUN_PAUSED, signalled, silentMsOf, spoken, startingSignals, startPaneRun, targetFlags, terminalSafe, unopened, waitingOn, WATCH_MS } from "./pane.mjs";
+import { AGENT_ID, againCommand, atCap, attachPath, attachRefusal, backgroundLine, call, ctrlC, dial, endOf, endReason, END_READ_MS, endRead, goOn, ID, joinRun, leastCapOf, notYet, paneUp, PAUSED_WORDS, pausedWait, probe, QUIET, recordPace, REFUSED, refusedMessages, RUN_PAUSED, signalled, silentMsOf, spoken, startingSignals, startPaneRun, targetFlags, terminalSafe, unopened, waitingOn, WATCH_MS } from "./pane.mjs";
 export { QUIET, signalled, startingSignals };
 
 /** Run `runId`, started with a task, ended (`status`) before its session came up (a fast first turn): its answer on
@@ -694,7 +694,7 @@ export const CODEX = {
         const over = endOf(read?.answer);
         // At its end the TUI goes with the run: said after.
         if (!over) unsaid = unsaid.filter((line) => !gaps.say(line));
-        if (over && !(over === "completed" && gaps.holds())) end(over);
+        if (over && !(over === "completed" && gaps.holds())) end(over, read.answer);
         // Paused while this terminal was not connected to hear it (a laptop asleep): as at the server's close for it.
         else if (first !== true && read?.answer?.idle_paused === true) pause();
       };
@@ -724,7 +724,7 @@ export const CODEX = {
       // Off once the wait's own are in place: a signal that met no handler between would leave the folder behind.
       signals.off();
       const next = await waiting;
-      if (next.over) ended = { status: next.over };
+      if (next.over) ended = { status: next.over, run: next.run };
       if (next.left) left = next.left;
       if (!next.wake) break;
       // Stopped while it wakes: the relay and the folder go, and the run is left as it is.
@@ -732,7 +732,7 @@ export const CODEX = {
       starting.also(() => server.close());
       starting.also(remove);
       try {
-        await paneUp({ cli, target, io, runId, path, pace, name: "codex", label: "Codex session", patient: true, ended: (status) => void (ended = { status }) });
+        await paneUp({ cli, target, io, runId, path, pace, name: "codex", label: "Codex session", patient: true, ended: (status, run) => void (ended = { status, run }) });
       } catch (error) {
         // Not attached again (access lost, the run gone, no answer): the relay closed, or it holds the shell after the error.
         starting.off();
@@ -784,7 +784,7 @@ export const CODEX = {
         io.stderr.write(`agentrun codex: run ${runId} ${waits}\n  To attach again: ${againCommand("agentrun codex", values, runId, agent)}\n`);
         return 1;
       }
-      io.stderr.write(`agentrun codex: run ${runId} ended${status ? ` (${status})` : ""}: its Codex session with it${goOn(status, againCommand("agentrun codex", values, runId, agent))}\n`);
+      io.stderr.write(`agentrun codex: run ${runId} ended${status ? ` (${status})` : ""}: its Codex session with it${endReason(ended.run ?? read)}${goOn(status, againCommand("agentrun codex", values, runId, agent))}\n`);
       return 0;
     }
     // A plain exit: the summary Codex printed under the cursor names this machine's socket and a command that dies with

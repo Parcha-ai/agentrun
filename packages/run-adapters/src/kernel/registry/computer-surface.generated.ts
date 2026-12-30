@@ -452,14 +452,14 @@ const TYPES: readonly { name: string; uses: readonly string[]; text: string }[] 
       "StepResult",
       "State"
     ],
-    "text": "interface ActResult { steps: StepResult[]; expect?: \"met\" | \"unmet\"; changed?: boolean; state?: string; after?: State; }"
+    "text": "interface ActResult { steps: StepResult[]; expect?: \"met\" | \"unmet\"; changed?: boolean; state?: string; after?: State; note?: string; }"
   },
   {
     "name": "InputResult",
     "uses": [
       "StepResult"
     ],
-    "text": "interface InputResult { steps: StepResult[]; }"
+    "text": "interface InputResult { steps: StepResult[]; note?: string; }"
   },
   {
     "name": "ObserveOptions",

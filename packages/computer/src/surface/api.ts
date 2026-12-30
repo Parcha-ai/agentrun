@@ -69,11 +69,15 @@ export interface ActResult {
 	state?: string;
 	/** The new observation, when asked with `observe`. */
 	after?: State;
+	/** What to check after raw input, in words: typed text a slow program may show wrong. */
+	note?: string;
 }
 
 /** What raw input did: one result per action tried, in order; a refused one is the last. */
 export interface InputResult {
 	steps: StepResult[];
+	/** What to check after it, in words: typed text a slow program may show wrong. */
+	note?: string;
 }
 
 /** What `observe` takes. */

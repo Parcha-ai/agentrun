@@ -79,7 +79,11 @@ export async function standIn(t, harness, { onCreate } = {}) {
       if (onCreate) return onCreate(entry, { req, res, json, seen });
       return json(201, { run_id: "run-7", status: "queued" });
     }
-    if (req.method === "GET" && req.url === "/v2/runs/run-7") return (seen.reads += 1), json(200, seen.old > 0 ? (seen.old--, { run_id: "run-7", status: "running" }) : { run_id: "run-7", status: seen.status, refused_messages: seen.refused });
+    if (req.method === "GET" && req.url === "/v2/runs/run-7") {
+      seen.reads += 1;
+      if (seen.last === null) return json(503, { error: { message: "read refused" } });
+      return json(200, seen.old > 0 ? (seen.old--, { run_id: "run-7", status: "running" }) : { run_id: "run-7", status: seen.status, refused_messages: seen.refused, ...seen.last });
+    }
     if (req.method === "GET" && req.url.startsWith("/v2/runs/run-7/timeline?")) return json(200, { rows: [], has_more: false, next_after: 0 });
     if (req.method === "POST" && req.url === "/v2/runs/run-7/cancel") return (seen.cancels += 1), json(202, { already_terminal: false });
     res.writeHead(404).end();

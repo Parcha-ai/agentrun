@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { parse } from 'yaml';
-import { KNOWN, WALKS, allPages, best, findTag, issuePlan, latestTag, report, runsAtTag } from './walks-at-tag.mjs';
+import { KNOWN, LIST_ISSUES, WALKS, allPages, best, findTag, issuePlan, latestTag, report, runsAtTag } from './walks-at-tag.mjs';
 
 const workflowAt = (file) => parse(readFileSync(new URL(`../.github/workflows/${file}`, import.meta.url), 'utf8'));
 const TAG = 'v0.1.0-beta.68';
@@ -134,6 +134,41 @@ test('the issue: nothing while a walk still runs; a red tag opens the one issue,
     ['issue', 'comment', '9', '--body', `${TAG}: Helm walk not green. ${RUN}`],
   ]);
   assert.deepEqual(issuePlan({ ...green, tag: TAG, latest: TAG, open: [ours], run: RUN }), [['issue', 'close', '9', '--comment', `Every walk green at ${TAG}: ${RUN}`]]);
+});
+
+test('the tag watch lists only open issues by the Actions bot', () => {
+  assert.deepEqual(LIST_ISSUES, ['issue', 'list', '--state', 'open', '--author', 'github-actions[bot]', '--limit', '100', '--json', 'number,title']);
+});
+
+const openIssues = [
+  { number: 7, title: 'walks at v0.1.0-beta.65: Ways in not green' },
+  { number: 15, title: 'walks at the park' },
+  { number: 12, title: 'walks at v0.1.0-beta.67: Install walk not green' },
+  { number: 16, title: 'ways in: Helm broke' },
+  { number: 9, title: 'walks at v0.1.0-beta.66: Helm walk not green' },
+  { number: 17, title: 'the docs are not green' },
+];
+
+test('red moves the newest walks issue to the latest tag and directs both duplicates to it', () => {
+  const plan = { tag: TAG, latest: TAG, red: true, broken: ['Ways in'], table: 'table', open: openIssues, run: 'https://x/run' };
+  assert.deepEqual(issuePlan(plan), [
+    ['issue', 'edit', '12', '--title', `walks at ${TAG}: Ways in not green`, '--body', 'table'],
+    ['issue', 'comment', '12', '--body', `${TAG}: Ways in not green. ${plan.run}`],
+    ['issue', 'close', '9', '--comment', 'Tracking continues in #12.'],
+    ['issue', 'close', '7', '--comment', 'Tracking continues in #12.'],
+  ]);
+});
+
+test('green closes all three walks issues and leaves other titles alone', () => {
+  const plan = { tag: TAG, latest: TAG, red: false, open: openIssues, run: 'https://x/run' };
+  assert.deepEqual(issuePlan(plan),
+    ['12', '9', '7'].map((number) => ['issue', 'close', number, '--comment', `Every walk green at ${TAG}: ${plan.run}`]));
+});
+
+test('pending walks and older tags leave even duplicate issues alone', () => {
+  const plan = { tag: TAG, latest: TAG, red: true, broken: ['Ways in'], open: openIssues };
+  assert.deepEqual(issuePlan({ ...plan, pending: true }), []);
+  assert.deepEqual(issuePlan({ ...plan, latest: 'v1.0.0' }), []);
 });
 
 test('only the newest release drives the issue: an older tag finishing late or rerun, red or green, never closes or rewrites it', () => {
