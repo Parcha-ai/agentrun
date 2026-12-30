@@ -174,6 +174,7 @@ test('a steer that comes while the turn\'s last request is out is in one more re
   answer();
   assert.equal((await a.turnEnd()).status, 'completed');
   assert.deepEqual(s.requests.map((body) => JSON.stringify(body.input).split('check the totals').length - 1), [0, 1]);
+  assert.equal(s.sent().filter((m) => m === 'turn/start').length, 1, 'one Codex turn');
   assert.equal(turnsOf(await s.folded()).length, 1, 'one session turn');
   await a.close();
 });
