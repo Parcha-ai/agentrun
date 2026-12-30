@@ -145,6 +145,8 @@ async function unsavedRun(t, { programs, keepsUnsaved = true } = {}) {
   disk.putObject = async (...args) => {
     if (disk.away) throw new Error("the disk is away");
     await disk.held;
+    // One asked before the disk went away, too.
+    if (disk.away) throw new Error("the disk is away");
     return put.apply(disk, args);
   };
   const server = await serverIdOf(store);
@@ -282,6 +284,30 @@ test("a turn in a computer kept for its files begins at once: its first command 
   assert.deepEqual(one.account.calls, [["create", "c1"], ["delete", "c1"]]);
 });
 
+test("a file that comes with the message that takes the computer back is there during the turn and after it, whether the save beside it lands or is made again", async (t) => {
+  for (const fails of [false, true]) {
+    const { one, next, land } = await besideRun(t);
+    const at = `${runKey("acme", "run-1")}/attached.txt`;
+    const text = () => one.disk.files.has(at) && Buffer.from(one.disk.files.get(at)).toString();
+    // As the run's own files are laid once a computer holds its folder: through the computer.
+    const { client } = next.got.computer.computer;
+    assert.equal((await client.call("files.write", { path: "/workspace/attached.txt", data: Buffer.from("made up, attached\n").toString("base64") })).ok, true);
+    one.disk.away = fails;
+    land();
+    await next.got.finalSync.open();
+    if (fails) {
+      assert.equal(text(), false);
+      one.disk.away = false;
+      await client.call("files.mkdir", { path: "/workspace/later" });
+      await next.got.finalSync.open();
+    }
+    assert.equal(text(), "made up, attached\n", "during the turn");
+    assert.equal(await one.end(next), false);
+    assert.equal(text(), "made up, attached\n", "after it");
+    assert.equal(Buffer.from(one.disk.files.get(LAST)).toString(), "made up, last\n");
+  }
+});
+
 test("a last save asked while the files of the turn before are still being saved waits for them: never two saves at once", async (t) => {
   const { one, next, land } = await besideRun(t);
   let [now, most] = [0, 0];
@@ -308,7 +334,7 @@ test("a last save asked while the files of the turn before are still being saved
 
 test("a save beside the turn that fails is made again at the turn's end, and where that fails too the computer is kept once more", async (t) => {
   const { one, next, land } = await besideRun(t);
-  one.disk.putObject = async () => { throw new Error("the disk is away"); };
+  one.disk.away = true;
   land();
   await next.got.finalSync.open();
   assert.equal(one.disk.files.has(LAST), false);
