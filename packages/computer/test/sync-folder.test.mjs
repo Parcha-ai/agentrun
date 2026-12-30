@@ -1474,6 +1474,46 @@ test("a folder listed with nothing in it that holds files by the time it is look
 	}
 });
 
+test("a folder that holds only a link is read as one that holds something: the file the link replaced is deleted, links are saved, there and elsewhere after, at a sync and at the last", async () => {
+	for (const last of [false, true])
+		for (const mode of [0o755, 0o700]) {
+			const { state, sink, client, sync } = overCap([dir("d", mode), file("d/a"), file("k")]);
+			const links = () => sink.calls.findLast(([call]) => call === "meta")?.[1].links;
+			assert.equal((await sync.baseline()).ok, true);
+			state.entries = [dir("d", mode), link("d/a", "../k"), file("k")];
+			assert.deepEqual([(await sync.sync({ last })).ok, written(sink, "mkdir"), written(sink, "remove"), links()], [true, ["d"], ["d/a"], { "d/a": "../k" }]);
+			// The save after it asks nothing more of the folder: the file it held is known to be gone.
+			const { call } = client;
+			const asked = [];
+			client.call = (method, params) => (asked.push(`${method} ${params.path}`), call(method, params));
+			state.entries = [...state.entries, link("l", "k")];
+			assert.deepEqual([(await sync.sync({ last })).ok, written(sink, "mkdir"), written(sink, "remove"), links()], [true, ["d"], ["d/a"], { "d/a": "../k", l: "k" }]);
+			assert.deepEqual(asked, ["files.list /workspace"]);
+		}
+});
+
+test("a folder that is shut once its link was listed has nothing of it deleted; opened again, what went is", async () => {
+	const { state, sink, client, sync } = overCap([dir("d"), file("d/a"), file("d/b"), link("d/l", "a")]);
+	assert.equal((await sync.baseline()).ok, true);
+	const { call } = client;
+	client.call = (method, params) => (method === "files.stat" && params.path.startsWith("/workspace/d/") ? DENIED : call(method, params));
+	state.entries = [dir("d"), link("d/l", "a")];
+	assert.deepEqual([(await sync.sync({ last: true })).error.changing, written(sink, "remove")], [true, []]);
+	client.call = call;
+	state.entries = [dir("d"), file("d/a"), link("d/l", "a")];
+	assert.deepEqual([(await sync.sync()).ok, written(sink, "remove")], [true, ["d/b"]]);
+});
+
+test("a folder left with a name no sink takes alone was read: the save names it, at a sync and at the last, and is not still changing", async () => {
+	for (const last of [false, true]) {
+		const { state, sink, sync } = overCap([dir("d", 0o700), file("d/a")]);
+		assert.equal((await sync.baseline()).ok, true);
+		state.entries = [dir("d", 0o700), file("d/a\\b"), file("n")];
+		const { error } = await sync.sync({ last });
+		assert.deepEqual([error.changing, error.unsaved.unkept, written(sink), written(sink, "remove")], [undefined, unkeptOf("name", ["d/a\\b"]), ["n"], []]);
+	}
+});
+
 test("at the last sync a folder filled between its two listings is synced once more: its new files are saved; one still being filled then is said, and nothing is deleted", async () => {
 	for (const settles of [true, false]) {
 		const { state, sink, client, sync } = overCap([dir("d"), file("d/a"), file("d/b"), file("old")]);

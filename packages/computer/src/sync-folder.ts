@@ -827,12 +827,14 @@ export class FolderSync {
 		// holds something under it, or its mode shuts someone out: anybody can read any other.
 		const parents = (entries: Iterable<[string, { type: string }]>) => new Set([...entries].filter(([, entry]) => entry.type !== "symlink").map(([path]) => parentOf(path)));
 		const [holdsNow, heldBefore] = [parents(listed), parents(manifest)];
+		// Listed with something in it, a link or a name no sink takes included: the listing read it, so it is not looked at.
+		const wasRead = new Set([...listed.keys(), ...got.value.unkept.map(({ path }) => path)].map(parentOf));
 		const { closed } = got.value;
 		// The listing reads a directory's mode before what it holds, so where something was saved its word is not taken (#look).
 		const emptied = new Map<string, string>();
 		const asked: [string, number | undefined][] = [];
 		for (const [path, entry] of listed) {
-			if (entry.type !== "dir" || holdsNow.has(path) || closed.has(path) || (!heldBefore.has(path) && !shutsOut(entry.mode))) continue;
+			if (entry.type !== "dir" || wasRead.has(path) || closed.has(path) || (!heldBefore.has(path) && !shutsOut(entry.mode))) continue;
 			const now = `${entry.mode} ${entry.mtimeMs}`;
 			if (heldBefore.has(path) || this.#empty.get(path) !== now) asked.push([path, heldBefore.has(path) ? undefined : entry.mode]);
 			emptied.set(path, now);

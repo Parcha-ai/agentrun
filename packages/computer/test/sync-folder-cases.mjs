@@ -232,6 +232,17 @@ export const CASES = [
 		},
 	},
 	{
+		name: "a folder left with a link alone: the file that went is deleted, at a sync and at the last, and the folder stays",
+		setup: "mkdir -p d e && chmod 700 e && printf a > d/a && printf b > e/b && ln -s x d/l && ln -s x e/l",
+		async run(folder) {
+			await folder.sh("rm d/a");
+			assert.equal((await folder.asked(10_000)).ok, true);
+			await folder.sh("rm e/b");
+			assert.equal((await folder.asked(20_000, { last: true })).ok, true);
+			assert.deepEqual(folder.sink.calls.filter(([call]) => call === "remove" || call === "mkdir"), [["mkdir", "d"], ["remove", "d/a", "file"], ["mkdir", "e"], ["remove", "e/b", "file"]]);
+		},
+	},
+	{
 		name: "a symlink: its target, as written, in the folder's links once, never followed; removed, gone from them",
 		setup: "printf a > a.txt",
 		async run(folder) {
@@ -387,9 +398,9 @@ export async function folderOf(client, base, name, setup, { pieces = false } = {
 			assert.equal(pushed.ok, true, JSON.stringify(pushed));
 		},
 		/** What a sync at `now` answered, a refusal among them. */
-		async asked(now) {
+		async asked(now, options) {
 			clock = now;
-			return engine.sync();
+			return engine.sync(options);
 		},
 		async sync(now) {
 			const synced = await this.asked(now);
