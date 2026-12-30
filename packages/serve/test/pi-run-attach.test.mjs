@@ -15,7 +15,7 @@ import { text } from "node:stream/consumers";
 import { test } from "node:test";
 import { WebSocket, WebSocketServer } from "ws";
 import { MODEL, scriptedOrigin } from "./conformance-pi-adapter.mjs";
-import { queue, STEADY_LEASE, stores } from "./runner-support.mjs";
+import { queue, release, runsOfLoops, STEADY_LEASE, stores } from "./runner-support.mjs";
 import { streamingSandbox } from "./fixtures/streaming-sandbox.mjs";
 import { loseClaim, raw, releasedRunners } from "./store-target.mjs";
 import { wakeAtPause } from "./goes-on-support.mjs";
@@ -160,6 +160,7 @@ const TIMING = { ...STEADY_LEASE, pollMs: 20, commandPollMs: 30 };
 
 async function piFront(t, { input = "List the files.", inputOrigin, script = [{ say: "the key is hold-me" }], submit = async () => {}, interrupt = async () => {}, redactor = redact } = {}) {
   const { server, runners: [store] } = await stores({ runners: 1 });
+  const runs = runsOfLoops();
   await queue(server, "run-1");
   let holding = true;
   let opened;
@@ -180,8 +181,17 @@ async function piFront(t, { input = "List the files.", inputOrigin, script = [{ 
       attached: { held: () => holding, used: () => {} },
     };
   });
-  const runner = startRunner({ store, createLoop, name: "runner-a", ...TIMING });
-  t.after(async () => ((holding = false), await runner.close()));
+  const runner = startRunner({ store, createLoop: runs.of(createLoop), name: "runner-a", ...TIMING });
+  t.after(async () => {
+    holding = false;
+    go();
+    await runner.close();
+    try {
+      await runs.ended();
+    } finally {
+      await release({ server });
+    }
+  });
   const turns = [];
   const order = [];
   let stops = 0;
@@ -1037,6 +1047,7 @@ test("pi front streams live assistant text ahead of message_end for present clie
   };
 
   const { server, runners: [store] } = await stores({ runners: 1 });
+  const runs = runsOfLoops();
   await queue(server, "run-1");
   let holding = true;
   let opened;
@@ -1056,8 +1067,17 @@ test("pi front streams live assistant text ahead of message_end for present clie
       attached: { held: () => holding, used: () => {} },
     };
   });
-  const runner = startRunner({ store, createLoop, name: "runner-a", ...TIMING });
-  t.after(async () => ((holding = false), await runner.close()));
+  const runner = startRunner({ store, createLoop: runs.of(createLoop), name: "runner-a", ...TIMING });
+  t.after(async () => {
+    holding = false;
+    go();
+    await runner.close();
+    try {
+      await runs.ended();
+    } finally {
+      await release({ server });
+    }
+  });
   const front = await startRunFront({
     session: await session,
     door: { submit: async () => {}, interrupt: async () => {} },
@@ -1127,6 +1147,7 @@ test("pi front: abort mid-stream drops held-back tail and sends no live pieces a
     });
   };
   const { server, runners: [store] } = await stores({ runners: 1 });
+  const runs = runsOfLoops();
   await queue(server, "run-1");
   let holding = true;
   let opened;
@@ -1146,8 +1167,17 @@ test("pi front: abort mid-stream drops held-back tail and sends no live pieces a
       attached: { held: () => holding, used: () => {} },
     };
   });
-  const runner = startRunner({ store, createLoop, name: "runner-a", ...TIMING });
-  t.after(async () => ((holding = false), await runner.close()));
+  const runner = startRunner({ store, createLoop: runs.of(createLoop), name: "runner-a", ...TIMING });
+  t.after(async () => {
+    holding = false;
+    go();
+    await runner.close();
+    try {
+      await runs.ended();
+    } finally {
+      await release({ server });
+    }
+  });
   const front = await startRunFront({
     session: await session,
     door: { submit: async () => {}, interrupt: async () => { await interruptRun?.(); return true; } },

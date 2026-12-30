@@ -12,6 +12,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { closeOpenSessions, piAdapterSpec } from "./conformance-pi-adapter.mjs";
 import { KINDS, storeOf } from "./fixtures/paid-no-figure.mjs";
+import { runsOfLoops } from "./runner-support.mjs";
 
 const { runUsageOverStore } = await import("../dist/run-usage.js");
 const { paidPartsOverStore } = await import("../dist/store-view.js");
@@ -123,11 +124,16 @@ async function loopRun(t, { endpoint, capped = false, during }) {
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
   let runner;
+  const runs = runsOfLoops();
   t.after(async () => {
     await runner?.close();
-    await store.close().catch(() => {});
-    await server.close().catch(() => {});
-    rmSync(dir, { recursive: true, force: true });
+    try {
+      await runs.ended();
+    } finally {
+      await store.close().catch(() => {});
+      await server.close().catch(() => {});
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
   await server.agents.create({ id: "agent-1", name: "Paid" }, { id: "rev-1", kind: "agentic", body: {} });
   await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" });
@@ -138,7 +144,7 @@ async function loopRun(t, { endpoint, capped = false, during }) {
   const cap = capped ? { capUsd: () => 1, modelOf: () => ({ id: "faux", api: "anthropic-messages", price: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, outputCeiling: 1_000 }) } : { capUsd: () => undefined, modelOf: () => undefined };
   const loop = createAdapterLoop(async (claim, run) => ({ ...(await spec(claim, run)), runCap: cap }), { restartLimit: MAX_RESTARTS });
   const from = monidCalls.length;
-  runner = startRunner({ store, createLoop: loop, name: "runner-a", leaseMs: 60_000, renewEveryMs: 1_000, stopMarginMs: 5_000, pollMs: 20, commandPollMs: 30 });
+  runner = startRunner({ store, createLoop: runs.of(loop), name: "runner-a", leaseMs: 60_000, renewEveryMs: 1_000, stopMarginMs: 5_000, pollMs: 20, commandPollMs: 30 });
   const deadline = Date.now() + 20_000;
   let ran = false;
   for (;;) {
@@ -184,7 +190,7 @@ test("a person's stop of a run with a monid call out: the run's end waits for th
  *  process gone). Runner B claims the run once the store's clock is past A's lease and ends it. `capped`: on a cap of $1,
  *  else none. Its usage at its end, and its paid-tools session's records. */
 async function lostClaimRun(t, { capped }) {
-  const { stores, STEADY_LEASE, until } = await import("./runner-support.mjs");
+  const { release, stores, STEADY_LEASE, until } = await import("./runner-support.mjs");
   const TIMING = { ...STEADY_LEASE, renewEveryMs: 100, pollMs: 20, commandPollMs: 20 };
   const opened = await stores({ runners: 2 });
   await opened.server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" });
@@ -193,6 +199,10 @@ async function lostClaimRun(t, { capped }) {
   let died = false;
   // The dead process's call is cut at the test's end, so its timers keep nothing open.
   const gone = new AbortController();
+  // What it asked of its store waits for good, and fails at the test's end: its run ends then.
+  let ended = false;
+  const hung = [];
+  const silence = () => (ended ? Promise.reject(new Error("the runner died")) : new Promise((_, reject) => hung.push(() => reject(new Error("the runner died")))));
   const lookup = { name: "lookup", replaySafe: false, run: async (_args, signal) => (died ? "not sent again" : (await monid.call({ body: { name: "Ada" } }, { signal: AbortSignal.any([signal, gone.signal]), attempt: 0 })).text) };
   const spec = piAdapterSpec({ script: [{ call: "lookup" }, { say: "done" }], tools: { lookup }, hooks: { beforeIntent: async () => {}, beforeResult: async () => {} } });
   const cap = capped ? { capUsd: () => 1, modelOf: () => ({ id: "faux", api: "anthropic-messages", price: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, outputCeiling: 1_000 }) } : { capUsd: () => undefined, modelOf: () => undefined };
@@ -200,21 +210,29 @@ async function lostClaimRun(t, { capped }) {
   const silent = (store) => new Proxy(store, { get(target, key) {
     const value = Reflect.get(target, key, target);
     if (typeof value !== "function") return value;
-    return (...args) => (died ? new Promise(() => {}) : value.apply(target, args));
+    return (...args) => (died ? silence() : value.apply(target, args));
   } });
   const from = monidCalls.length;
-  const a = startRunner({ store: silent(opened.runners[0]), createLoop, name: "runner-a", ...TIMING });
+  const runs = runsOfLoops();
+  const a = startRunner({ store: silent(opened.runners[0]), createLoop: runs.of(createLoop), name: "runner-a", ...TIMING });
   let b;
   t.after(async () => {
     gone.abort();
+    ended = true;
+    for (const letGo of hung.splice(0)) letGo();
     await b?.close();
-    rmSync(work, { recursive: true, force: true });
+    try {
+      await runs.ended();
+    } finally {
+      await release(opened);
+      rmSync(work, { recursive: true, force: true });
+    }
   });
   await until(() => monidCalls.slice(from).some((call) => call.path === "/v1/run"), "the monid call is out", 10_000);
   died = true;
   a.kill();
   opened.clock.skewMs = TIMING.leaseMs * 2;
-  b = startRunner({ store: opened.runners[1], createLoop, name: "runner-b", ...TIMING });
+  b = startRunner({ store: opened.runners[1], createLoop: runs.of(createLoop), name: "runner-b", ...TIMING });
   const row = await until(async () => {
     const now = await opened.server.runs.get("run-1");
     return now.state === "ended" && now.runner === null && now;

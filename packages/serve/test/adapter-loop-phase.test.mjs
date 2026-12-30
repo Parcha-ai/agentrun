@@ -17,6 +17,7 @@ import { Fenced, openSqliteStore } from "../dist/store/index.js";
 import { runTimeline } from "../dist/store-reads/journal.js";
 import { startRunner } from "../dist/runner/runner.js";
 import { closeOpenSessions, piAdapterSpec } from "./conformance-pi-adapter.mjs";
+import { runsOfLoops } from "./runner-support.mjs";
 
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 
@@ -71,17 +72,23 @@ async function until(what, check, ms = 30_000) {
   }
 }
 
-/** A server and runner stores over one temp dir, run-1 queued; the runner (started by the case) closed after. */
+/** A server and runner stores over one temp dir, run-1 queued; after the case `held` is let go, its `runners` (each on
+ *  `runs.of(loop)`) are closed, and once their runs have ended the stores and the dir go. */
 async function world(t) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-loop-phase-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
-  const w = { server, store, dir, runner: undefined };
+  const w = { server, store, stores: [store, server], dir, runs: runsOfLoops(), runners: [], held: [] };
   t.after(async () => {
-    await w.runner?.close().catch(() => {});
-    await store.close().catch(() => {});
-    await server.close().catch(() => {});
-    rmSync(dir, { recursive: true, force: true });
+    // A killed runner's run ends once the build it waits on is over.
+    for (const letGo of w.held) letGo();
+    for (const runner of w.runners) await runner.close().catch(() => {});
+    try {
+      await w.runs.ended();
+    } finally {
+      for (const each of w.stores) await each.close().catch(() => {});
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
   await server.agents.create({ id: "agent-1", name: "Phases" }, { id: "rev-1", kind: "agentic", body: {} });
   await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" });
@@ -119,7 +126,7 @@ test("a phase the spec says while it is built (before the root) is one phase row
     const tools = base.session.tools.map((tool) => (tool.name === "said" ? { ...tool, call: async () => (run.phase?.(AFTER), { text: "said" }) } : tool));
     return { ...base, agentId: "agent-1", session: { ...base.session, tools } };
   });
-  w.runner = startRunner({ store: w.store, createLoop: loop, name: "runner-a", ...TIMING });
+  w.runners.push(startRunner({ store: w.store, createLoop: w.runs.of(loop), name: "runner-a", ...TIMING }));
   assert.equal((await finished(w.server)).state, "ended");
   assert.deepEqual(before, ["function"], "the loop hands the spec a phase");
   const rows = await phaseRows(w.server);
@@ -134,8 +141,8 @@ test("a long step after its phase (an image build): the row is on the person's t
   // The build, held by the case: the spec waits on it, as computerForClaim waits on Docker's image build.
   let finishBuild;
   const build = new Promise((resolve) => (finishBuild = resolve));
-  // A case that fails while the build is held lets it go, so the runner closes at once (t.after runs last-in, first-out).
-  t.after(() => finishBuild());
+  // A case that fails while the build is held lets it go, so the runner closes at once.
+  w.held.push(() => finishBuild());
   let building = false;
   const loop = createAdapterLoop(async (claim, run) => {
     run.phase?.(BEFORE);
@@ -144,7 +151,7 @@ test("a long step after its phase (an image build): the row is on the person's t
     building = false;
     return marked({ ...(await spec(claim, run)), agentId: "agent-1" });
   });
-  w.runner = startRunner({ store: w.store, createLoop: loop, name: "runner-a", ...TIMING });
+  w.runners.push(startRunner({ store: w.store, createLoop: w.runs.of(loop), name: "runner-a", ...TIMING }));
   const shown = await until("the phase row on the timeline while the build runs", async () => {
     const rows = (await liveRows(w.server)).filter((row) => row.kind === "phase" && row.summary === BEFORE);
     return rows.length > 0 && rows;
@@ -161,28 +168,24 @@ test("a long step after its phase (an image build): the row is on the person's t
 test("a runner lost after a phase made the root, before its spec was built: the next claim makes the spec's root write, once", async (t) => {
   const w = await world(t);
   const second = await openSqliteStore({ dataDir: w.dir, role: "runner" });
-  let other;
-  t.after(async () => {
-    await other?.close().catch(() => {});
-    await second.close().catch(() => {});
-  });
+  w.stores.unshift(second);
   const spec = piAdapterSpec({ script: [{ say: "done" }], tools: {}, hooks: quiet });
   // The first claim's build never finishes: its runner is killed while the spec waits on it, the root made by its phase.
   let failBuild;
   const build = new Promise((_, reject) => (failBuild = reject));
   build.catch(() => undefined);
-  t.after(() => failBuild(new Error("the test ended")));
+  w.held.push(() => failBuild(new Error("the test ended")));
   const first = createAdapterLoop(async (_claim, run) => {
     run.phase?.(BEFORE);
     await build;
     throw new Error("never built");
   });
-  w.runner = startRunner({ store: w.store, createLoop: first, name: "runner-a", ...SHORT });
+  w.runners.push(startRunner({ store: w.store, createLoop: w.runs.of(first), name: "runner-a", ...SHORT }));
   await until("the phase row on the timeline while the build runs", async () => (await liveRows(w.server)).some((row) => row.kind === "phase" && row.summary === BEFORE));
-  w.runner.kill();
+  w.runners[0].kill();
   // The next claim finds the image built (no phase of its own) and goes on onto the root the first claim's phase made.
   const next = createAdapterLoop(async (claim, run) => marked({ ...(await spec(claim, run)), agentId: "agent-1" }));
-  other = startRunner({ store: second, createLoop: next, name: "runner-b", ...TIMING });
+  w.runners.push(startRunner({ store: second, createLoop: w.runs.of(next), name: "runner-b", ...TIMING }));
   assert.equal((await finished(w.server)).state, "ended");
   assert.deepEqual((await phaseRows(w.server)).map((one) => one.summary), [BEFORE], "the first claim's row");
   const marks = await rootEntries(w.server, [MARK]);
@@ -225,7 +228,7 @@ test("a claim lost while the spec's owed root writes commit still lets the spec'
           },
         }),
     });
-  w.runner = startRunner({ store: w.store, createLoop: losing, name: "runner-a", ...TIMING });
+  w.runners.push(startRunner({ store: w.store, createLoop: w.runs.of(losing), name: "runner-a", ...TIMING }));
   await until("the owed root write is refused", () => refused);
   await until("the spec's release is called", () => released > 0, 10_000);
   assert.equal(released, 1, "released once");
@@ -240,7 +243,7 @@ test("a step that fails after its phase (a failed image build) keeps its row, an
     await until("the phase row is on the timeline", async () => (await liveRows(w.server)).some((one) => one.kind === "phase" && one.summary === BEFORE), 10_000);
     throw new Error(FAILED);
   });
-  w.runner = startRunner({ store: w.store, createLoop: loop, name: "runner-a", ...TIMING });
+  w.runners.push(startRunner({ store: w.store, createLoop: w.runs.of(loop), name: "runner-a", ...TIMING }));
   const row = await finished(w.server);
   assert.equal(row.state, "failed");
   assert.match(row.summary ?? "", /the image build failed/, `the row says why: ${JSON.stringify(row)}`);
