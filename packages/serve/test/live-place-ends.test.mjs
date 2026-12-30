@@ -7,7 +7,10 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { liveFromKey, liveKey, liveOverKey } from "../dist/store/live-place-keys.js";
 import { endLive, liveRows, putLive } from "../dist/live-place.js";
+import { IDLE_PAUSED_WORDS } from "../dist/idle-pause.js";
 import { HOLD_TURN, KINDS } from "../dist/runner/journal-kinds.js";
+import { wakeTarget } from "../dist/run-wakes.js";
+import { HOST_PHASE } from "../dist/timeline/index.js";
 import { CommandRaced, RunFinal } from "../dist/store/index.js";
 import { queued, storeOn, T0 } from "./store-helpers.mjs";
 import { client, onPostgres, schemaOf } from "./store-target.mjs";
@@ -25,7 +28,7 @@ async function sides(t) {
     await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }], BACKGROUND_CONTEXT);
     if (shares) for (const [key, value] of Object.entries(await liveRows(server, id, "ada", given, T0))) if (value) await server.settings.put(key, value);
     const over = await journal.mintId();
-    const entry = (kind) => commitWrites(journal, [{ type: "entry", value: { id: over, conversationId: 1, kind, data: {} } }], BACKGROUND_CONTEXT);
+    const entry = (kind, data = {}) => commitWrites(journal, [{ type: "entry", value: { id: over, conversationId: 1, kind, data } }], BACKGROUND_CONTEXT);
     const questionMark = await server.runs.listMark(id);
     const settings = await liveRows(server, id, "ada", given, T0);
     return {
@@ -43,6 +46,11 @@ async function sides(t) {
         return entry(KINDS.budget);
       },
       hold: () => entry(HOLD_TURN),
+      // A pause with nothing to do, which the run's own wakes may open.
+      idle: () => {
+        journal.stage({ run: { state: "parked", summary: IDLE_PAUSED_WORDS }, effect: over });
+        return entry(HOST_PHASE, { summary: IDLE_PAUSED_WORDS, at: T0, takesWakes: true });
+      },
       why: () => server.settings.get(liveOverKey(id)),
       left: () => server.settings.get(liveKey(id)),
     };
@@ -139,6 +147,23 @@ test("an event that brings the run a message ends the shared place in the same w
   assert.equal(await send("k-none"), undefined);
   assert.ok(await run.left(), "one that is not delivered ends nothing");
   assert.equal((await send("k-1"))?.sent, true);
+  assert.deepEqual([await run.left(), await run.why()], [undefined, "other"]);
+});
+
+test("a pause with nothing to do ends the shared place, and a wake the run set itself, which opens it then, any that is there, each in its own write", { timeout: 60_000 }, async (t) => {
+  const { begin, server } = await sides(t);
+  const run = await begin("run-wake", true);
+  const { agentId } = await server.runs.get("run-wake");
+  await server.triggers.create({ id: "own", agentId, name: "own", enabled: true, source: { kind: "schedule", at: new Date(T0).toISOString() }, target: wakeTarget("run-wake", { by: "run", reason: "Look again." }), nextAt: T0, catchupWindowS: 3600 });
+  await server.triggers.record("own", [{ key: "k-1", by: "schedule", nominalAt: T0, status: "due", attrs: {} }]);
+  const send = () => server.triggers.message({ triggerId: "own", key: "k-1", atPause: true }, "run-wake", { kind: "steer", body: { text: "Go on.", answers: false } }, { max: 5, reason: "full" });
+  assert.ok((await send()).skipped);
+  const shared = await run.left();
+  assert.ok(shared, "one that waits behind the turn ends nothing");
+  await run.idle();
+  assert.deepEqual([await run.left(), await run.why()], [undefined, "done"]);
+  await server.settings.put(liveKey("run-wake"), shared);
+  assert.equal((await send()).sent, true);
   assert.deepEqual([await run.left(), await run.why()], [undefined, "other"]);
 });
 

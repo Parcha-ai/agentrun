@@ -3,6 +3,7 @@
 // runs.update and for the journal's commit (store/journal), which stages the patch and calls this inside its own
 // transaction: the run's end and its outbox rows commit with the journal's last entry, or none of them do. The fence is
 // the first statement: `WHERE id = ? AND epoch = ?` changing no row throws Fenced, and the caller's transaction rolls back.
+import { IDLE_PAUSED_WORDS } from "../../idle-pause.js";
 import { endsLive, forgetsRead } from "../live-place-keys.js";
 import { CapFenced, CENSUS_UNSCANNED, endedReason, Fenced, lastMessageId, NEVER_DELIVERED, RUNNER_STALE_MS, STOPPED_WHILE_SENDING, UNANSWERED_AT_CANCEL, WAKE_OPENS, WITHDRAWN_BY_STOP, type AlsoRow, type Claim, type ImportedFrom, type RunOutcome, type RunLabels, type RunPatch, type RunRow, type RunState } from "../store.js";
 import { machineFailed, NOT_A_LEARNING_RUN, reopenableRun } from "../run-life-sql.js";
@@ -101,8 +102,9 @@ export async function applyRunPatch(tx: Pick<SqliteExecutor, "run" | "get" | "al
   // Released, the run holds nothing a runner showed: its run_live row goes in the same transaction, so a run read ended
   // never shows a running tool or a partial answer beside it.
   if (ending) await tx.run("DELETE FROM run_live WHERE run_id = ?", claim.runId);
-  // And the place its person shared while it worked (live-place.ts).
-  if (ending) await tx.run(...endsLive(claim.runId, "done"));
+  // And the place its person shared while it worked (live-place.ts), which a pause with nothing to do ends too: the mark
+  // of the hold before it (HOLD_TURN) may not have been written.
+  if (ending || (patch.state === "parked" && patch.summary === IDLE_PAUSED_WORDS)) await tx.run(...endsLive(claim.runId, "done"));
   // And its computer sessions' viewer hand-overs, every kind: a run read ended never names a viewer.
   if (ending) await tx.run("DELETE FROM computer_viewers WHERE run_id = ?", claim.runId);
   // And its agent sessions' hand-overs (agent-attach.ts): a run read ended takes no attach.
