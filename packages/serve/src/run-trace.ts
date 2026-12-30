@@ -203,7 +203,7 @@ export function traceSpans(given: readonly TimelineEvent[], entries: readonly En
     const aborted = message.stopReason === "aborted";
     const total = finite(obj(obj(message.usage)?.cost)?.total);
     modelEnds.set(keyOf(conv, entry.id), ended === undefined ? undefined : at + took!);
-    const offered = took === undefined ? undefined : offeredWithin(booking, at, at + took);
+    const offered = took === undefined ? undefined : offeredWithin(booking, at, at + took, message.usage);
     spans.push({
       at, id: `m:${keyOf(conv, entry.id)}`, kind: "model", parent_id: startedBy.get(conv) ?? null,
       name: said(typeof message.model === "string" && message.model ? message.model : "model"), agent_label: labels.get(conv) ?? null,
@@ -407,11 +407,19 @@ export function traceSpans(given: readonly TimelineEvent[], entries: readonly En
 }
 
 /** The tools the harness's own request that left between `from` and `to` offered, for an answer of pi's: its entry names
- *  no request of the booking. Undefined where none says; null where two of them (two conversations asking at once) say
- *  different lists. */
-function offeredWithin(booking: readonly BookedRequest[], from: number, to: number): string[] | null | undefined {
-  const lists = booking.filter((request) => request.host === undefined && request.at >= from && request.at <= to).map((request) => request.offered);
-  return lists.every((list) => JSON.stringify(list) === JSON.stringify(lists[0])) ? lists[0] : null;
+ *  no request of the booking. Where several left then and offered different lists (another conversation's, or the
+ *  summary pi writes of its older turns while it answers), the ones booked with the answer's own `usage`. Undefined
+ *  where none says; null where they still differ. */
+function offeredWithin(booking: readonly BookedRequest[], from: number, to: number, usage: unknown): string[] | null | undefined {
+  const within = booking.filter((request) => request.host === undefined && request.at >= from && request.at <= to);
+  const one = (requests: readonly BookedRequest[]) => requests.every((request) => JSON.stringify(request.offered) === JSON.stringify(requests[0]!.offered));
+  if (within.length === 0 || one(within)) return within[0]?.offered;
+  const answered = tokensOf(usage, false);
+  const own = within.filter((request) => {
+    const booked = tokensOf(request.usage, false);
+    return answered !== null && booked !== null && (["input", "cache_read", "cache_write", "output"] as const).every((of) => booked[of] === answered[of]);
+  });
+  return own.length > 0 && one(own) ? own[0]!.offered : null;
 }
 
 /** Leaves on `spans`' model requests only the lists that differ from the last one served before them for the same

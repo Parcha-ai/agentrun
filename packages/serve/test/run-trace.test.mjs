@@ -308,7 +308,7 @@ test("a request's span names the tools it offered where they change: its record'
   assert.ok(spans.every((s) => s.tools_offered !== undefined || !("tools_offered" in s)));
 });
 
-test("a request of pi's names the tools its booking noted for it, and null where two conversations asking at once were offered different ones", () => {
+test("a request of pi's names the tools its booking noted for it, not its summary's of the same time, and null where two conversations asking at once cannot be told apart", () => {
   const answered = (id, conversationId, from, to) => ({ ...answer(id, from, to - from, [{ type: "text", text: "ok" }], usage(9, 1, 0, 0, 0.001)), conversationId });
   const asked = (turn, from, data) => offering(turn, { at: at(from), ...data }, 8);
   const entries = [
@@ -319,9 +319,13 @@ test("a request of pi's names the tools its booking noted for it, and null where
     ...asked(3, 510, { conversation: "main", offered: ["read"] }), ...asked(4, 520, { side: true, host: "grader", offered: [] }), answered(22, 1, 500, 600),
     ...asked(5, 710, { conversation: "main" }), ...asked(6, 720, { conversation: "child", offered: ["write"] }), answered(23, 1, 700, 800),
     ...asked(7, 910, { conversation: "main" }), answered(24, 1, 900, 1000),
+    // The summary pi writes of its older turns while it answers offers none, and is told apart by the tokens booked for it.
+    ...asked(8, 1110, { conversation: "main" }), answered(25, 1, 1100, 1200),
+    ...asked(9, 1120, { conversation: "main", offered: [] }).map((entry) => (entry.kind === "runner.turn" ? { ...entry, data: { ...entry.data, usage: { ...entry.data.usage, input: 700 } } } : entry)),
+    ...asked(10, 1310, { conversation: "main", offered: ["read"] }), answered(26, 1, 1300, 1400),
   ].sort((a, b) => a.id - b.id);
   const { spans } = traceSpans(rowsOf(entries), entries);
-  assert.deepEqual(spans.map((s) => [s.agent_label, s.tools_offered]), [[null, ["web_search"]], [null, undefined], [null, ["read"]], ["grader", []], [null, null], [null, ["read"]]]);
+  assert.deepEqual(spans.map((s) => [s.agent_label, s.tools_offered]), [[null, ["web_search"]], [null, undefined], [null, ["read"]], ["grader", []], [null, null], [null, ["read"]], [null, undefined], [null, undefined]]);
 });
 
 test("a long run's trace says its tools once, and one whose every request offers others stays bounded", () => {
