@@ -500,6 +500,7 @@ export class PiScreen {
       return this.retireStop("The run may have gone on to another turn. Press Esc again to stop it.");
     }
     this.stopNotice.clear();
+    this.ui.requestRender();
     this.sendStop();
   }
 
