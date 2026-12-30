@@ -88,7 +88,7 @@ export function fakeComputer(root, options = {}) {
       });
       return { entries, truncated: offset + page < names.length };
     },
-    "files.mkdir": ({ path, parents }) => { mkdirSync(host(path), { recursive: Boolean(parents) }); return {}; },
+    "files.mkdir": ({ path, parents, mode = 0o755 }) => { mkdirSync(host(path), { recursive: Boolean(parents), mode }); return {}; },
     // As computerd: what is at `to` is replaced only with overwrite; without it the move never replaces (a link, then
     // the source unlinked: EEXIST, "exists", when anything is there).
     "files.move": (params) => {

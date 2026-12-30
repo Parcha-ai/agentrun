@@ -10,7 +10,7 @@ import { test } from "node:test";
 import { givePlace } from "../dist/given-place.js";
 import { saidIn, teamCall } from "../dist/runner/team-rows.js";
 import { sendCommand } from "../dist/runner/commands.js";
-import { WAKE_RESTS, wakeTarget } from "../dist/run-wakes.js";
+import { WAKE_KEPT_PAST_MS, WAKE_KEPT_TOO_LONG, WAKE_RESTS, wakeTarget } from "../dist/run-wakes.js";
 import { sealRunLaunch } from "../dist/store/seal.js";
 import { startRowId, TEAM_STOPPED, stoppedByTeam } from "../dist/team.js";
 import { teamWakeId } from "../dist/team-workers.js";
@@ -244,7 +244,7 @@ test("a worker with a model key of its own whose turn broke off is not opened by
   await until(async () => (await one.tick(), (await told()).length > 0), 60_000, "the lead hears of it");
   for (let n = 0; n < 3; n++) await one.tick();
   assert.equal((await told()).length, 1);
-  assert.ok((await told())[0].includes(`Run ${run} waits: stopped.`));
+  assert.match((await told())[0], new RegExp(`Run ${run} waits: stopped\\.`));
   const wakes = (await one.store().triggers.list("w2")).filter(({ target }) => target.run_id === run && target.wake);
   const firings = (await Promise.all(wakes.map(({ id }) => one.store().triggers.firings(id)))).flat();
   assert.ok(firings.length > 0 && firings.every(({ status, reason }) => status === "skipped" && /has a model key of its own/.test(reason)), JSON.stringify(firings));
@@ -305,6 +305,31 @@ test("a worker whose wake came and is not told yet is asleep, not ended", { time
   await triggers.record(wake.id, [{ key: "fir_due", by: "schedule", nominalAt: Math.floor(Date.now() / 1000) * 1000, status: "due" }]);
   await triggers.update(wake.id, { enabled: false });
   assert.match(await one.state("a"), /^sleeps/);
+});
+
+test("a worker's last wake comes due while its turn goes on for longer than a wake is kept: its lead hears once that it ended", { timeout: 240_000 }, async (t) => {
+  const one = await teamed(t);
+  const go = join(one.dir, "go");
+  // Its last day is over before a second time of it: one for a single time is kept for as long as it takes.
+  const lastDay = new Date(one.clock.now() + 1_100_000).toISOString();
+  const run = await one.worker("a", calls([["wake", { action: "set", reason: "Look again.", every_s: 600, until: lastDay }]], `Hold until ${go}.`));
+  const heard = async () => (await one.store().triggers.firings(teamWakeId(one.lead))).length;
+  const wake = await until(async () => (await one.store().triggers.list("w1")).find(({ target }) => target.wake && target.run_id === run), 60_000, "its wake");
+  const firing = async () => (await one.store().triggers.firings(wake.id))[0];
+  await until(async () => {
+    const at = Math.max(one.clock.now() + 31_000, wake.nextAt + 1_000);
+    await armed(one.clock, at, 30_000);
+    one.clock.to(new Date(at).toISOString());
+    await sleep(300);
+    return (await firing())?.status === "due";
+  }, 60_000, "its time has come");
+  one.clock.to(new Date(Date.parse(lastDay) + WAKE_KEPT_PAST_MS + 120_000).toISOString());
+  writeFileSync(go, "");
+  await one.is(run);
+  await until(async () => (await one.tick(), (await firing()).status === "skipped"), 60_000, "it was kept too long");
+  await until(async () => (await heard()) > 0, 30_000, "the lead hears of it");
+  for (let n = 0; n < 2; n++) await one.tick();
+  assert.deepEqual([(await firing()).reason, await heard()], [WAKE_KEPT_TOO_LONG, 1]);
 });
 
 test("a run with a budget for each turn, which no wake opens, starts no worker", { timeout: 240_000 }, async (t) => {
@@ -659,7 +684,7 @@ test("a person's message that waits as a stop ends the turn is a turn of its own
   // Each of the two turns waits for its file. The one its team had stopped now ends by itself; the one its person had stopped is stopped by its team.
   await writeFile(file("w3"), "");
   await one.call({ action: "stop", name: "w4" });
-  for (const [id, says] of [["w3", { kind: "stopped" }], ["w4", { kind: "stopped", by_team: true }]]) {
+  for (const [id, says] of [["w3", { kind: "stopped", broke_off: true }], ["w4", { kind: "stopped", by_team: true }]]) {
     await stoppedOf(one, run[id]);
     assert.deepEqual(await pendingOf(one, run[id]), says, id);
   }

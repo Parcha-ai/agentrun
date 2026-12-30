@@ -571,6 +571,8 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 				const now = record(rec.id);
 				if (now.status === "pausing") throw otherIntent();
 				endProcesses(now);
+				// holdDeletes: the delete is taken, and the sandbox reads as it did for as long as the test looks.
+				if (held.deletes) return;
 				now.status = "deleted";
 				const m = fake.machines.get(now.machine);
 				if (m) m.deleted = true;
@@ -657,6 +659,9 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 		/** A promise each resume waits for before it takes, as one Archil is slow over does. */
 		set slowResume(until) {
 			held.resuming = until;
+		},
+		set holdDeletes(hold) {
+			held.deletes = hold;
 		},
 		set holdPauses(hold) {
 			held.pauses = hold;

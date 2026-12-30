@@ -218,7 +218,7 @@ class Mail {
     for (const path of await session.searchable()) {
       await session.open(path);
       for (const head of await session.heads(path, await session.uids(session.threadQuery([...ids])))) {
-        if (inThread(head, ids) && (await this.allows(session, head))) for (const one of [head.from, ...head.to, ...head.cc]) people.add(addressKey(one));
+        if (inThread(head, ids) && (await this.allows(session, head))) for (const one of [head.from, ...head.to, ...head.cc]) if (one) people.add(addressKey(one));
       }
     }
     return people;
