@@ -10,8 +10,8 @@
 //   the host keeps for itself (a phase, but for the one that marks a stopped message; a session key, a request's start), the latest HISTORY_MAX bytes of them whole.
 // - Then each commit to the conversation, as its watch sees it, goes to every client as pi's events: a run's start and
 //   end, each new message once its entry is committed, each tool call's start and result, and the messages waiting for
-//   the turn; while a pi assistant answer is being written (`pi.live`), its text blocks stream ahead as `{ live }` frames
-//   to the clients present when the answer began. A message the console, the API or a trigger sent looks the same as a
+//   the turn; while a pi assistant answer is being written (`pi.live`), its text blocks stream ahead as `{ live }` frames,
+//   and a client that joins meanwhile is sent each block's text so far after its history, then the same pieces. A message the console, the API or a trigger sent looks the same as a
 //   client's.
 // - A client's `prompt`, `steer` and `follow_up` are the run's next message through the door, its text alone; its `abort`
 //   is the door's stop of the run's turn. Every other command is refused in words, to that client alone.
@@ -156,13 +156,15 @@ function refusalOf(error: unknown): Frame {
   return { message: text.startsWith("agentrun:") ? text : `agentrun: ${text}`, ...(isObject(envelope) ? { data: envelope } : {}) };
 }
 
-/** A client of the hub: its frames are kept (`kept`, with their size) until its history is sent; `gone` once it left. */
+/** A client of the hub: its frames are kept (`kept`, with their size) until its history is sent; `gone` once it left.
+ *  `midway`: the id of the answer it joined while that answer was written. */
 interface Member {
   readonly client: PiAttachClient;
   kept: Frame[] | undefined;
   keptBytes: number;
   overflowed: boolean;
   gone: boolean;
+  midway?: string;
 }
 
 /**
@@ -190,8 +192,8 @@ export async function piAttachHub(root: Conversation, context: Context, window?:
   const calls = new Map<string, { name: unknown; args: unknown }>();
   const started = new Set<string>();
   const sizes = new WeakMap<Frame, number>();
-  /** The live assistant answer currently streaming to the clients that were present when it started. */
-  type Streaming = { readonly id: string; readonly key: string; readonly to: readonly Member[]; readonly sent: Map<number, string>; emitted: boolean };
+  /** The live assistant answer currently streaming, to the clients present when it started and those that joined since. */
+  type Streaming = { readonly id: string; readonly key: string; readonly to: Member[]; readonly sent: Map<number, string>; emitted: boolean };
   let streaming: Streaming | undefined;
   let liveSeq = 0;
   /** A generation key already in flight when the hub started or already committed as `pi.assistant`: never streamed. */
@@ -300,8 +302,8 @@ export async function piAttachHub(root: Conversation, context: Context, window?:
     return { history: messages, ...(truncated ? { truncated: true as const } : {}) };
   };
 
-  /** A client joins where the hub stands: its history up to there, the messages waiting for the turn then, and the frames
-   *  kept for it meanwhile. */
+  /** A client joins where the hub stands: its history up to there, the text so far of an answer being written, the
+   *  messages waiting for the turn then, and the frames kept for it meanwhile. */
   const join = (member: Member) => {
     if (member.gone || closed) return;
     members.add(member);
@@ -311,20 +313,39 @@ export async function piAttachHub(root: Conversation, context: Context, window?:
     const waiting = queue;
     // A record's history shows a call the same whether it runs or waits on an approval: those that run are said after it.
     const runs = record ? [...calls].filter(([callId]) => started.has(callId)).map(([callId, call]) => startOf(callId, call)) : [];
+    // The text so far of an answer being written, one piece for each block from its beginning, so the client's own screen
+    // reads it whole. Taken here, on the line, so the pieces kept after these begin where they end.
+    const soFar = new Set<Frame>();
+    if (streaming) {
+      const { id, sent, to } = streaming;
+      to.push(member);
+      member.midway = id;
+      for (const [at, text] of [...sent].sort((a, b) => a[0] - b[0])) {
+        const frame: Frame = { live: { id, at, text } };
+        soFar.add(frame);
+        toMember(member, frame);
+      }
+    }
     void history(through).then(({ history, truncated, error }) => {
       if (member.gone) return;
       const kept = member.kept ?? [];
       member.kept = undefined;
       // A client whose kept frames outgrew their bound is told the conversation could not be read, and is sent what comes
       // from now on.
-      if (member.overflowed) deliver(member, { history: [], open: running, error: UNREAD });
-      else {
+      if (member.overflowed) {
+        deliver(member, { history: [], open: running, error: UNREAD });
+        // Pieces of the answer being written were dropped: no more of it is sent, since the client's screen would read
+        // it from the middle of a block.
+        const at = streaming?.to.indexOf(member) ?? -1;
+        if (at >= 0) streaming!.to.splice(at, 1);
+      } else {
         deliver(member, { history, open, ...(said === undefined ? {} : { model: said }), ...(truncated ? { truncated } : {}), ...(error === undefined ? {} : { error }) });
+        for (const one of kept) if (soFar.has(one)) deliver(member, one);
         for (const message of runs) deliver(member, { message });
         // The queue goes out only when it changes: a client that joins while messages wait is sent them here.
         if (waiting !== NO_QUEUE) deliver(member, { message: { type: "queue_update", ...JSON.parse(waiting) } });
       }
-      for (const one of kept) deliver(member, one);
+      for (const one of kept) if (!soFar.has(one)) deliver(member, one);
       if (tasks.length) deliver(member, tasksFrame());
     });
   };
@@ -409,6 +430,8 @@ export async function piAttachHub(root: Conversation, context: Context, window?:
     }
     if (!record) {
       if (committedAssistant) {
+        // A client that joined this answer and still reads its history is sent it once, whole: none of its pieces.
+        for (const member of streaming?.to ?? []) if (member.midway === streaming!.id && member.kept) member.kept = member.kept.filter((one) => (one.live as Frame | undefined)?.id !== streaming!.id);
         streaming = undefined;
         ignoredGen = generationKey(live);
       }
@@ -424,7 +447,7 @@ export async function piAttachHub(root: Conversation, context: Context, window?:
       const frame = { message: event };
       for (const member of members) toMember(member, frame);
     }
-    // Stream text blocks of the active pi generation to clients present when the generation began.
+    // Stream text blocks of the active pi generation to the clients present when it began, and to those that join it.
     if (!record && !committedAssistant && live.run !== undefined) {
       const genKey = generationKey(live);
       if (genKey !== ignoredGen) ignoredGen = undefined;
