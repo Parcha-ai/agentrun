@@ -577,29 +577,38 @@ const readOf = (name: string | undefined, value: unknown): string => {
 };
 
 /** What a request's record keeps of its body, so a later process can tell a request that carries it whole: how many items
- *  its input held (`items`), and a hash of them and of every field that bills input (`hash`). Admission records
- *  whether a host note went with it (`noted`), outside the hash. Older records lack that field. */
-export type InputMark = { readonly items: number; readonly hash: string; readonly noted?: boolean };
+ *  its input held (`items`), a hash of them and of every field that bills input (`hash`), and the same hash without the
+ *  system prompt (`withoutPrompt`: `system`, or a Responses body's `instructions`), for a later request whose prompt
+ *  changed. Admission records whether a host note went with it (`noted`), outside the hashes. Older records lack
+ *  `withoutPrompt` and `noted`. */
+export type InputMark = { readonly items: number; readonly hash: string; readonly withoutPrompt?: string; readonly noted?: boolean };
 
 /** An answered request as the session's records say it: its mark, and the input its provider billed for it. */
 export interface RecordedRequest { readonly mark: InputMark; readonly inputTokens: number }
 
-/** The mark of a body's `fields` that bill input (name and value as the model reads them; one with no value is none) and
- *  the first `count` of its `items`, each a JSON text: JSON holds no line break of its own, so a line is one part. */
-function markOf(fields: readonly (readonly [string, string | undefined])[], items: readonly unknown[], count: number, read: (item: unknown) => string): InputMark | undefined {
+/** A recorded answer's bound on a request that carries its input whole under another system prompt: at most `atMost`
+ *  input tokens, none of them to be taken as cached (the prompt is at the very start of what a provider caches). */
+export interface PromptChangedBound { readonly atMost: number; readonly promptChanged: true }
+
+/** The mark of a body's `fields` that bill input (name and value as the model reads them; one with no value is none), the
+ *  field `prompt` among them, and the first `count` of its `items`, each a JSON text: JSON holds no line break of its own,
+ *  so a line is one part. */
+function markOf(prompt: string, fields: readonly (readonly [string, string | undefined])[], items: readonly unknown[], count: number, read: (item: unknown) => string): InputMark | undefined {
   if (!(Number.isSafeInteger(count) && count > 0) || items.length < count) return undefined;
-  const hash = createHash("sha256");
-  for (const [name, value] of [...fields].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) if (value !== undefined) hash.update(`${JSON.stringify(name)}:${value}\n`);
-  hash.update("\n");
-  for (let i = 0; i < count; i++) hash.update(`${read(items[i])}\n`);
-  return { items: count, hash: hash.digest("base64") };
+  const whole = createHash("sha256");
+  const rest = createHash("sha256");
+  const add = (line: string, inRest = true) => { whole.update(line); if (inRest) rest.update(line); };
+  for (const [name, value] of [...fields].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) if (value !== undefined) add(`${JSON.stringify(name)}:${value}\n`, name !== prompt);
+  add("\n");
+  for (let i = 0; i < count; i++) add(`${read(items[i])}\n`);
+  return { items: count, hash: whole.digest("base64"), withoutPrompt: rest.digest("base64") };
 }
 
 /** The mark of a Messages `body` up to its first `count` messages (all of them by default), read as `messagesInputAfter`
  *  compares two bodies. */
 export function messagesInputMark(body: Record<string, unknown>, count = list(body.messages).length): InputMark | undefined {
   const fields = Object.keys(body).filter((name) => !UNBILLED_FIELDS.has(name)).map((name) => [name, readOf(name, body[name])] as const);
-  return markOf(fields, list(body.messages), count, (message) => readOf(undefined, message));
+  return markOf("system", fields, list(body.messages), count, (message) => readOf(undefined, message));
 }
 
 /** A note may have excluded reasoning from the earlier bill. Only an explicit false rules it out on a record.
@@ -617,13 +626,28 @@ function sharedReasoningBytes(api: "messages" | "responses", items: unknown[], s
   return bytes;
 }
 
+/** The bound an earlier request's record gives on one that carries its first `mark.items` items: `inputTokens`, what the
+ *  items it adds can be billed (`added`), and its shared thinking. Under the same fields, a number. Under another system
+ *  prompt (`prompt`) and the same fields otherwise, all of the new prompt's bytes as well: the old one is in the bill, so
+ *  the figure is never too few. The shared thinking is then counted at full bytes, as after a note. */
+function afterMark(
+  api: "messages" | "responses", { mark, inputTokens }: RecordedRequest, now: InputMark | undefined, prompt: unknown, items: unknown[],
+  added: (added: readonly unknown[]) => number | undefined,
+): number | PromptChangedBound | undefined {
+  if (!tokens(inputTokens) || !now) return undefined;
+  const same = now.hash === mark.hash;
+  if (!same && (mark.withoutPrompt === undefined || now.withoutPrompt !== mark.withoutPrompt)) return undefined;
+  const more = added(items.slice(mark.items));
+  if (more === undefined) return undefined;
+  const bound = inputTokens + sharedReasoningBytes(api, items, mark.items, same ? mark.noted : true) + more;
+  if (same) return bound;
+  return { atMost: bound + (prompt === undefined ? 0 : Buffer.byteLength(JSON.stringify(prompt), "utf8")), promptChanged: true };
+}
+
 /** `messagesInputAfter` for a request an earlier process sent, known by its record: undefined unless `body` carries every
- *  message of it, unchanged and first, under the same fields. */
-export function messagesInputAfterMark({ mark, inputTokens }: RecordedRequest, body: Record<string, unknown>): number | undefined {
-  if (!tokens(inputTokens) || messagesInputMark(body, mark.items)?.hash !== mark.hash) return undefined;
-  const messages = list(body.messages);
-  const added = messagesAdded(messages.slice(mark.items), body.model);
-  return added === undefined ? undefined : inputTokens + sharedReasoningBytes("messages", messages, mark.items, mark.noted) + added;
+ *  message of it, unchanged and first, under the same fields, its system prompt aside (afterMark). */
+export function messagesInputAfterMark(recorded: RecordedRequest, body: Record<string, unknown>): number | PromptChangedBound | undefined {
+  return afterMark("messages", recorded, messagesInputMark(body, recorded.mark.items), body.system, list(body.messages), (added) => messagesAdded(added, body.model));
 }
 
 /** The most input the messages `added` can be billed for: their bytes, each image at the most it is billed as in place of
@@ -815,16 +839,13 @@ function responsesAdded(added: readonly unknown[], model: unknown): number | und
  *  `responsesInputAfter` compares two bodies. */
 export function responsesInputMark(body: Record<string, unknown>, count = list(body.input).length): InputMark | undefined {
   const fields = Object.keys(body).filter((name) => !RESPONSES_UNBILLED_FIELDS.has(name)).map((name) => [name, JSON.stringify(body[name])] as const);
-  return markOf(fields, list(body.input), count, (item) => JSON.stringify(item));
+  return markOf("instructions", fields, list(body.input), count, (item) => JSON.stringify(item));
 }
 
 /** `responsesInputAfter` for a request an earlier process sent, known by its record: undefined unless `body` carries every
- *  input item of it, unchanged and first, under the same fields. */
-export function responsesInputAfterMark({ mark, inputTokens }: RecordedRequest, body: Record<string, unknown>): number | undefined {
-  if (!tokens(inputTokens) || responsesInputMark(body, mark.items)?.hash !== mark.hash) return undefined;
-  const input = list(body.input);
-  const added = responsesAdded(input.slice(mark.items), body.model);
-  return added === undefined ? undefined : inputTokens + sharedReasoningBytes("responses", input, mark.items, mark.noted) + added;
+ *  input item of it, unchanged and first, under the same fields, its instructions aside (afterMark). */
+export function responsesInputAfterMark(recorded: RecordedRequest, body: Record<string, unknown>): number | PromptChangedBound | undefined {
+  return afterMark("responses", recorded, responsesInputMark(body, recorded.mark.items), body.instructions, list(body.input), (added) => responsesAdded(added, body.model));
 }
 
 /** The conversation a Gemini `generateContent` `body` is a request of (ProviderPolicy.conversationOf): a hash of every
