@@ -35,7 +35,7 @@
 // key_set_by_server: they are changed where the server is started, as a tool key its launcher sets is, never saved here
 // to no effect.
 // archilRoute holds the routes' rules, so serve's dispatch only calls it and sends the answer, or the ApiError's status.
-import { ARCHIL_DISK_ID, launchDiskKey, type AgentDisk, agentDiskOf, agentDiskRow, agentsOnDisk, ARCHIL_API_KEY_ROW, ARCHIL_S3_URLS, ARCHIL_SETTINGS_ENV, type ArchilSettings, archilPlacementEnabled, placedDiskRegion, archilRegionsEnabled, archilSettingsFromEnv, archilSettingsIssues, archilSettingsOf, clearArchilSettings, forgetAgentDisk, launchDiskHolder, loadArchilSettings, s3UrlFromOf, saveArchilSettings, serverIdOf, sharedLaunchDiskWords, storeAgentDisk, storedDiskRow, workspaceDiskKey, workspaceOfDisk } from "./archil-settings.js";
+import { ARCHIL_DISK_ID, launchDiskKey, type AgentDisk, agentDiskOf, agentDiskRow, agentsOnDisk, ARCHIL_API_KEY_ROW, ARCHIL_S3_URLS, ARCHIL_SETTINGS_ENV, type ArchilSettings, archilPlacementEnabled, placedDiskRegion, archilRegionsEnabled, deletesAgentFolders, archilSettingsFromEnv, archilSettingsIssues, archilSettingsOf, clearArchilSettings, forgetAgentDisk, launchDiskHolder, loadArchilSettings, s3UrlFromOf, saveArchilSettings, serverIdOf, sharedLaunchDiskWords, storeAgentDisk, storedDiskRow, workspaceDiskKey, workspaceOfDisk } from "./archil-settings.js";
 import { ApiError, type InputIssue, invalid } from "./errors.js";
 import { envValue, type KeyEnv, type KeyMeta, keyMetaOf } from "./key-meta.js";
 import { errLine } from "./line-out.js";
@@ -415,13 +415,21 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
 
   /** Delete agents/<agent> and everything under it on a workspace's disk: `named` (a run's launch recorded it), else the
    *  disk of the agent's workspace, when it has one. A computer that still holds a folder in it is never forced off: the
-   *  delete is refused, as an unreachable disk's is, and the next DELETE finishes it. */
-  async function removeAgentFolder(agentId: string, named?: Pick<LaunchDisk, "diskId" | "region">): Promise<void> {
+   *  delete is refused, as an unreachable disk's is, and the next DELETE finishes it. Only on a server set to
+   *  (deletesAgentFolders): else nothing asks the disk, the folder stays and the log names it. Answers whether the server
+   *  is set to. */
+  async function removeAgentFolder(agentId: string, named?: Pick<LaunchDisk, "diskId" | "region">): Promise<boolean> {
+    const deletes = deletesAgentFolders(env);
     const settings = await loadArchilSettings(store, env);
     const disk = named ?? await workspaceDiskOf(store, (await store.agents.workspace(agentId)) ?? null, settings?.region, archilRegionsEnabled(env));
-    if (disk === undefined) return;
+    if (disk === undefined) return deletes;
+    if (!deletes) {
+      errLine(logLine("workspace_disk_agent_folder_kept", { agent: agentId, disk: disk.diskId }));
+      return false;
+    }
     await removeOnDisk(`The agent ${agentId}'s folder on its workspace's Archil disk ${disk.diskId}`, disk.diskId, async (defaultRegion) => disk.region ?? defaultRegion,
       (on) => on("agents").remove(agentDirName(agentId), { recursive: true, force: true }));
+    return true;
   }
 
   /** Runs `action` over disk `diskId`'s file API, `what` naming what it deletes there. A disk Archil confirms is gone needs

@@ -2281,6 +2281,10 @@ original format, the janitor skips unused disk cleanup, and deleting a run that 
 its agent's legacy learning files there. With a rule or a regional key, deleting a run on a workspace disk
 removes only that run's folder. Use the same configuration on all servers and runners sharing a store.
 
+Deleting an agent leaves its folder, `agents/<agent>`, on its workspace's disk, and the log names both
+(`workspace_disk_agent_folder_kept`). Set `AGENTRUN_WORKSPACE_DISK_DELETE_AGENT_FOLDERS=1` on the server to delete the folder
+with the agent; while a computer still holds it, or the disk can't be reached, the delete then answers 503 and is sent again.
+
 Removing a rule changes where new disks are created. Serve still uses the recorded region of each existing
 disk. Keep its regional key available for access and for the janitor to finish outstanding disk deletions.
 

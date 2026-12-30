@@ -3619,7 +3619,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     removeDisk: async (agentId) => {
       // The disk stored on the agent, read whatever the Archil settings are now: with Archil off the route below removes
       // nothing, and the agent's row going would leave its disk at Archil with nothing here to reach it.
-      // Its folder on its workspace's disk goes first, and the disk itself stays.
+      // Its folder on its workspace's disk goes first where the server is set to delete it, and the disk itself stays.
       await notYetWith(() => archil.removeAgentFolder(agentId), ["unavailable", "upstream_failed"]);
       const stored = await store.settings.get(agentDiskKey(agentId));
       if (!isObject(stored) || typeof stored.diskId !== "string" || !ARCHIL_DISK_ID.test(stored.diskId)) return;
@@ -3641,8 +3641,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         : launch?.archilDisk ?? (alone ? await runDiskKept(store, runId) : undefined);
       if (disk && (alone || disk.kind !== "agent")) {
         // With its agent, everything of the agent goes from a workspace's disk one of its runs used, which may be another
-        // than the disk of the agent's workspace now.
-        await notYetWith(() => (!alone && disk.kind === "workspace" ? archil.removeAgentFolder(agentId, disk) : archil.removeRunFolder(agentId, runId, disk, disk.kind)), ["unavailable", "upstream_failed"], again);
+        // than the disk of the agent's workspace now. A server not set to delete agents' folders deletes the run's own alone.
+        await notYetWith(async () => {
+          if (alone || disk.kind !== "workspace" || !(await archil.removeAgentFolder(agentId, disk))) await archil.removeRunFolder(agentId, runId, disk, disk.kind);
+        }, ["unavailable", "upstream_failed"], again);
       }
       // The run's folder (its work and what sits beside it), its scratch and its native context, on this machine, each
       // removed through a held folder (removeFolderHeld): a computer kept for the run may still share work/ and swap a
