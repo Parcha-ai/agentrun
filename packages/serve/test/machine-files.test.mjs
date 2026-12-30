@@ -28,6 +28,9 @@ const lay = (root, files) => {
 /** Every regular file under `root`, by path, and what it holds. */
 const held = (root) => Object.fromEntries(readdirSync(root, { recursive: true }).sort().filter((path) => lstatSync(join(root, path)).isFile()).map((path) => [path, readFileSync(join(root, path), "utf8")]));
 
+/** Keeps this process up until its answer is called: a copy's own clock (AbortSignal.timeout) does not. */
+const stayAlive = () => { const timer = setInterval(() => {}, 1_000); return () => clearInterval(timer); };
+
 /** A machine with the owner's folder and the run's own files, and the run's folder on this server. `machine` and `server`:
  *  where the last two are on this host. */
 function setUp({ given = {}, made = {}, options = {} } = {}) {
@@ -197,8 +200,9 @@ test("a listing that never ends does", async () => {
   assert.equal(asked("files.list").length, 6);
 });
 
-test("a machine that stops answering holds the turn no longer than the bound, and is asked nothing after it", async () => {
+test("a machine that stops answering holds the turn no longer than the bound, and is asked nothing after it", async (t) => {
   const { computer, outputs, server } = setUp({ made: { "outputs/a": "a", "outputs/b": "b", "outputs/c": "c" } });
+  t.after(stayAlive());
   const real = computer.client.call;
   const reads = [];
   computer.client.call = (method, params) => {
@@ -210,9 +214,28 @@ test("a machine that stops answering holds the turn no longer than the bound, an
   assert.ok(Date.now() - started < 5_000);
   assert.deepEqual(copied, ["outputs/a"]);
   assert.deepEqual(left.map(({ path }) => path), ["outputs/b", "outputs/c"]);
-  assert.match(left[0].why, /did not answer/);
+  assert.equal(left[0].why, "was not copied in time");
   assert.deepEqual(reads.map((path) => path.at(-1)), ["a", "b"]);
   assert.deepEqual(held(server), { "outputs/a": "a" });
+});
+
+test("a save that hangs holds the turn no longer than the bound, nor a claim that is let go; the next copy begins once it has landed", async (t) => {
+  const { machine, server, run, outputs } = setUp({ made: { "outputs/a": "a", "outputs/b": "old", "outputs/c": "c" } });
+  t.after(stayAlive());
+  const [real, begun] = [run.write.bind(run), []];
+  let land;
+  run.write = (path, bytes) => (begun.push(path), path === "outputs/b" && !land ? new Promise((resolve) => (land = () => resolve(real(path, bytes)))) : real(path, bytes));
+  const copy = outputs({ ms: 300 });
+  assert.deepEqual(await copy(), { copied: ["outputs/a"], left: ["outputs/b", "outputs/c"].map((path) => ({ path, why: "was not copied in time" })) });
+  writeFileSync(join(machine, "outputs/b"), "newer");
+  assert.deepEqual(await copy(), { copied: [], left: [{ path: "outputs", why: "was not copied in time" }] });
+  const claim = new AbortController();
+  setTimeout(() => claim.abort(new Error("another runner has the run")), 20);
+  await assert.rejects(copy(claim.signal), /another runner has the run/);
+  assert.deepEqual(begun, ["outputs/a", "outputs/b"]);
+  land();
+  assert.deepEqual(await copy(), { copied: ["outputs/b", "outputs/c"], left: [] });
+  assert.deepEqual(held(server), { "outputs/a": "a", "outputs/b": "newer", "outputs/c": "c" });
 });
 
 test("a machine that answers in another shape is one that can't be read; the run goes on", async () => {

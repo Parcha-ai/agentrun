@@ -100,8 +100,9 @@ const megabytes = (bytes: number): string => `${Math.floor(bytes / (1024 * 1024)
  * The outputs/ of one claim of a run, copied from `machine` (its client, and `files`, the folder of the run's own files on
  * it) into the run's folder `run`: call it after each turn, one call at a time. It copies what is new or changed since this
  * claim's last copy. A file once copied stays in the run's folder, whatever becomes of it on the machine, and counts to the
- * run's bounds. An abort of `signal`, the claim's, ends the copy with its reason, and nothing is written after it. Else it
- * throws only where the run's own folder can't be listed.
+ * run's bounds. An abort of `signal`, the claim's, ends the copy with its reason. Else it throws only where the run's own
+ * folder can't be listed. It answers by its bound, a save that hangs included: no file is begun after it or after an
+ * abort, and one being saved then may still land.
  */
 export function outputsOf(machine: { readonly client: Pick<ComputerClient, "call">; readonly files: string }, run: Workspace, bounds: OutputBounds = OUTPUT_BOUNDS): (signal?: AbortSignal) => Promise<OutputsCopied> {
   const root = `${machine.files}/${OUTPUTS_DIR}`;
@@ -109,13 +110,22 @@ export function outputsOf(machine: { readonly client: Pick<ComputerClient, "call
   let kept: Map<string, number> | undefined;
   /** Each file's size and time on the machine as this claim last copied it. */
   const copiedAs = new Map<string, string>();
+  /** The last save. One that was not done in time may land yet, so nothing is read or saved before it has. */
+  let saving: Promise<boolean> | undefined;
   const stampOf = ({ size, mtimeMs }: { size: number; mtimeMs: number }): string => `${size}:${mtimeMs}`;
 
   return async (signal) => {
     signal?.throwIfAborted();
     const timeUp = AbortSignal.timeout(bounds.ms);
-    kept ??= new Map((await filesUnder(run, OUTPUTS_DIR)).map(({ path, size }) => [path, size]));
-    const held = kept;
+    const inTime = async <T>(work: Promise<T>): Promise<T | undefined> => {
+      const done = await within(work, [signal, timeUp]);
+      signal?.throwIfAborted();
+      return done;
+    };
+    if (saving && (await inTime(saving)) === undefined) return { copied: [], left: [{ path: OUTPUTS_DIR, why: LATE }] };
+    const has = kept ?? (await inTime(filesUnder(run, OUTPUTS_DIR).then((files) => new Map(files.map(({ path, size }) => [path, size])))));
+    if (has === undefined) return { copied: [], left: [{ path: OUTPUTS_DIR, why: LATE }] };
+    const held = (kept = has);
     let total = [...held.values()].reduce((sum, size) => sum + size, 0);
     const copied: string[] = [];
     const left: LeftOut[] = [];
@@ -126,9 +136,7 @@ export function outputsOf(machine: { readonly client: Pick<ComputerClient, "call
     const ask = async <M extends DaemonMethod>(method: M, params: DaemonMethods[M]["params"]): Promise<Result<DaemonMethods[M]["result"]> | undefined> => {
       signal?.throwIfAborted();
       if (timeUp.aborted) return undefined;
-      const answer = await within(machine.client.call(method, params).catch(() => undefined), [signal, timeUp]);
-      signal?.throwIfAborted();
-      return answer;
+      return await inTime(machine.client.call(method, params).catch(() => undefined));
     };
 
     /** Regular file `abs`'s bytes, `most` of them at most, as one version of it: `seen` is what its listing said. */
@@ -139,7 +147,7 @@ export function outputsOf(machine: { readonly client: Pick<ComputerClient, "call
         let got = 0;
         for (let eof = false; !eof;) {
           const chunk = await ask("files.read", { path: abs, offset: got, length: Math.min(COMPUTER_CHUNK, most + 1 - got) });
-          if (chunk === undefined) return { why: NO_ANSWER };
+          if (chunk === undefined) return { why: LATE };
           if (!chunk.ok) return { why: "could not be read" };
           const data = Buffer.from(chunk.value.data, "base64");
           got += data.length;
@@ -150,7 +158,7 @@ export function outputsOf(machine: { readonly client: Pick<ComputerClient, "call
         // One read is one version of a file. One of several is, where nothing changed the file on the way.
         if (parts.length === 1) return { bytes: parts[0]!, stamp: stampOf(before) };
         const after = await ask("files.stat", { path: abs, follow: false });
-        if (after === undefined) return { why: NO_ANSWER };
+        if (after === undefined) return { why: LATE };
         if (!after.ok || after.value.type !== "file") return { why: "could not be read" };
         if (stampOf(after.value) === stampOf(before) && got === after.value.size) return { bytes: Buffer.concat(parts), stamp: stampOf(before) };
         if (tries === READ_TRIES) return { why: "kept changing while it was read" };
@@ -163,7 +171,7 @@ export function outputsOf(machine: { readonly client: Pick<ComputerClient, "call
       const files: { path: string; entry: FileEntry }[] = [];
       const there = await ask("files.stat", { path: root, follow: false });
       if (there?.ok === false && (there.error.code === "not_found" || there.error.code === "not_dir")) return files;
-      if (!there?.ok) leave(OUTPUTS_DIR, there === undefined ? NO_ANSWER : "could not be read");
+      if (!there?.ok) leave(OUTPUTS_DIR, there === undefined ? LATE : "could not be read");
       else if (there.value.type !== "dir") leave(OUTPUTS_DIR, "is not a folder");
       else await walk(files);
       return files;
@@ -173,7 +181,7 @@ export function outputsOf(machine: { readonly client: Pick<ComputerClient, "call
       for (let after: string | undefined, more = true; more;) {
         const page = await ask("files.list", { path: root, depth: WALK_DEPTH, ...(after === undefined ? {} : { after }) });
         if (!page?.ok) {
-          leave(OUTPUTS_DIR, page === undefined ? NO_ANSWER : "could not be listed to its end");
+          leave(OUTPUTS_DIR, page === undefined ? LATE : "could not be listed to its end");
           break;
         }
         for (const entry of page.value.entries) {
@@ -223,24 +231,27 @@ export function outputsOf(machine: { readonly client: Pick<ComputerClient, "call
         leave(path, got.why);
         continue;
       }
-      try {
-        await run.write(path, got.bytes);
-      } catch {
-        signal?.throwIfAborted();
+      saving = run.write(path, got.bytes).then(() => true, () => false);
+      const saved = await inTime(saving);
+      if (saved === false) {
         leave(path, "could not be saved");
         continue;
       }
+      // One not done in time counts too: it may be there yet.
       total += got.bytes.length - (mine ?? 0);
       held.set(path, got.bytes.length);
+      if (saved === undefined) {
+        leave(path, LATE);
+        continue;
+      }
       copiedAs.set(path, got.stamp);
       copied.push(path);
-      signal?.throwIfAborted();
     }
     return { copied, left };
   };
 }
 
-const NO_ANSWER = "was not copied in time: the machine did not answer";
+const LATE = "was not copied in time";
 
 /** The most paths leftOutLine names; the rest are counted. */
 const NAMED = 10;
