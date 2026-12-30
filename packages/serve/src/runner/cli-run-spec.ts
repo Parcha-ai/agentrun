@@ -36,7 +36,7 @@ import { CLAUDE_CLI, followsRecord, runAttachCliOf } from "../attach-clis.js";
 import { type PiAttachHub, piAttachHub } from "./adapters/pi-attach.js";
 import { ATTACH_FIRST_MS, type AttachableSession, attachable, keptOutput, onceNotice, type RunFront, type RunShell } from "./codex-run-front.js";
 import { idlePauseOf, openRunFront } from "./run-front-open.js";
-import { fileNames } from "./file-names.js";
+import { fileViews } from "./file-names.js";
 import { type BakedFound, bakedCheck, bakeRefusal, claimSettled, claudeCliOf, installDirOf, installForClaim, installingWords } from "../harness-install.js";
 import { heldHarnessLook, heldOwnedLook } from "./harness-look.js";
 import { hostsWorkspaces } from "../onepassword/lease.js";
@@ -930,7 +930,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // A computer that replaced an earlier claim's holds its acts to what it showed, as the pi spec's does. Its read answers a
   // path under .agents/skills/ from the claim's skills, as the pi spec's does.
   // Hold the claim's credentials independently of whether a command may receive them.
-  const github = launch.github === GITHUB_OPERATOR && !agentless ? runOperatorGithub(deps, { runId: claim.runId, agentId: runRow.agentId, labels: runRow.labels }, (token) => { cut.hold([token]); run.redact.carry(claim.runId, [token]); }) : undefined;
+  const github = launch.github === GITHUB_OPERATOR && !agentless ? runOperatorGithub(deps, { runId: claim.runId, epoch: claim.epoch, agentId: runRow.agentId, labels: runRow.labels }, (token) => { cut.hold([token]); run.redact.carry(claim.runId, [token]); }) : undefined;
   holds.hold({ github });
   const onepassword = await onepasswordAtClaim;
   const commandEnv = commandGrants ? withRunToken(github?.commandEnv, onepassword) : undefined;
@@ -1102,10 +1102,10 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   let frontSession: AttachableSession | undefined;
   const { pauses, woken, pausedOnce, options: pauseBounds } = await idlePauseOf(deps, claim, { checkout: body.checkout, summary: runRow.summary }, attachCli !== undefined);
   let pausedIdle = false;
-  // A Claude Code terminal's `@` (file-names.ts): one list for the claim, however many terminals are joined. Only where
+  // A Claude Code terminal's `@` and `/diff` (file-names.ts): one reader for the claim, however many terminals are joined. Only where
   // the run's folder is in a computer, and never one a listing would be the first to start.
   const lazy = computer.computer?.kind === "sandbox" ? computer.computer.lazy : undefined;
-  const files = attachCli === CLAUDE_CLI ? fileNames({ hands: tools.hands, cwd: tools.cwd, there: () => tools.shell === "computer" && (lazy?.made() ?? true), redact: (text) => run.redact(cut(text)) }) : undefined;
+  const views = attachCli === CLAUDE_CLI ? fileViews({ hands: tools.hands, cwd: tools.cwd, there: () => tools.shell === "computer" && (lazy?.made() ?? true), redact: (text) => run.redact(cut(text)), held: () => [...(run.redact.heldValues?.() ?? []), ...(cut.heldValues?.() ?? [])] }) : undefined;
   const attached = attachCli
     ? { held: (now?: number) => front?.held(now) ?? false, used: () => front?.used(), promised: () => front?.promised(), idle: () => front?.idle() ?? false, pauses, busy: () => front?.busy() ?? false, stopped: (id: string) => front?.stopped(id) ?? false, begun: (id: string) => front?.begun(id) ?? false, pausing: () => void (pausedIdle = true), woken, tasks: (tasks: readonly { task_id: string; description: string }[]) => (frontSession?.background ? (frontSession.background(tasks), true) : false) }
     : undefined;
@@ -1118,7 +1118,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
       cli: attachCli!,
       ownKey: () => runKey?.everHeld() ?? false,
       ...(attachCli === CLAUDE_CLI ? { stopTask: (id: string) => stopBackground(tools.hands, id) } : {}),
-      ...(files ? { files } : {}),
+      ...views,
       claim,
       deps,
       redact,

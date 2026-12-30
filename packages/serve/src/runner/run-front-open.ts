@@ -50,6 +50,7 @@ export interface RunFrontOpen {
   readonly stopTask?: (id: string) => Promise<void>;
   /** The names a client is offered after `@` (the door's `files`); absent: it is told the run does not offer them. */
   readonly files?: AttachDoor["files"];
+  readonly diff?: AttachDoor["diff"];
 }
 
 /** The front opened on `session`, a client's stop its `interrupt`: the front (none when its runner handed this process
@@ -81,6 +82,7 @@ export async function openRunFront(session: AttachableSession, interrupt: () => 
       interrupt,
       ...(open.stopTask ? { stopTask: open.stopTask } : {}),
       ...(open.files ? { files: open.files } : {}),
+      ...(open.diff ? { diff: open.diff } : {}),
     },
     ...open.options,
     pressed: open.pressed,

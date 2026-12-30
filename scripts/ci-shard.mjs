@@ -18,9 +18,11 @@
 //   more says so with its own `timeout`, which holds (serve's key-refusal and redact work parts: up to 161 s, 10 min). The kill below names no test: on SIGTERM node --test 24 names the file still running, and
 //   22 nothing.
 // - A shard's suites get 24 min in all (CI_SHARD_TIMEOUT_MS): the suite still running then is killed with every process it
-//   started, those after it are not run, and an ::error:: line names each. This catches a suite whose tests all end but
-//   whose process stays alive. The slowest shard takes 5 min; the steps before this one, up to 3, and two tries at setting
+//   started, those after it are not run, and an ::error:: line names each. The slowest shard takes 5 min; the steps before this one, up to 3, and two tries at setting
 //   Node up, up to 6 more.
+// - With AGENTRUN_TEST_RESULTS, a test file whose tests and clean-up all ended and whose process stays alive is ended 2 min
+//   later (CI_SHARD_LEFT_OPEN_MS), 6 min after its last test when its clean-up is not over, and fails by its name (packages/serve/scripts/test-run-left-open.mjs). It used to hold the shard
+//   to the limit above.
 // AGENTRUN_TEST_RESULTS names a folder for the results of each `node --test` suite, `<shard>.<suite>.ndjson`: every test's
 // name, result and time, no other text (packages/serve/scripts/test-run-reporter.mjs). A suite that passes then has the end
 // of each of its files there too: node's runner counts a file that exits with 0 before its last test as passed. A suite that
@@ -40,6 +42,7 @@ const limit = (name, fallback) => {
 };
 const TEST_TIMEOUT_MS = limit('CI_SHARD_TEST_TIMEOUT_MS', 3 * 60_000);
 const SHARD_TIMEOUT_MS = limit('CI_SHARD_TIMEOUT_MS', 24 * 60_000);
+const LEFT_OPEN_MS = limit('CI_SHARD_LEFT_OPEN_MS', 2 * 60_000);
 
 const root = process.cwd();
 const [wanted] = process.argv.slice(2);
@@ -129,16 +132,16 @@ const { AGENTRUN_TEST_RESULTS: folder, ...env } = process.env;
 let work = commands(shard).map((command) => ({ command, name: shown(command) }));
 let results;
 if (folder) {
-  const [{ reporterFlags }, reader] = await Promise.all(['test-run.mjs', 'test-run-results.mjs'].map((name) => import(`../packages/serve/scripts/${name}`)));
+  const [{ leftOpenFlag, reporterFlags }, reader] = await Promise.all(['test-run.mjs', 'test-run-results.mjs'].map((name) => import(`../packages/serve/scripts/${name}`)));
   results = reader;
   mkdirSync(resolve(root, folder), { recursive: true });
   const folderOf = (suite) => resolve(root, folder, `${wanted}.${suite.replace(/[^\w.-]+/g, '-').replace(/^-/, '')}`);
   const fileOf = (suite) => `${folderOf(suite)}.ndjson`;
   const whole = new Set(shard.suites.filter((suite) => suite.whole).map((suite) => suite.name));
-  const reporters = (suite) => reporterFlags('stdout', fileOf(suite)).map((flag) => `'${flag}'`);
+  const reporters = (suite) => [...reporterFlags('stdout', fileOf(suite)), leftOpenFlag(LEFT_OPEN_MS)].map((flag) => `'${flag}'`);
   work = commandsOf(shard.suites, shard.units, { timeoutMs: TEST_TIMEOUT_MS, reporters })
     .map(({ suite, command, files }, at) => ({ ...work[at], command, ...(files && { kept: fileOf(suite), files: files.map((file) => join(root, file)) }),
-      ...(whole.has(suite) && { own: { AGENTRUN_TEST_RESULTS: folderOf(suite) } }) }));
+      ...(whole.has(suite) && { own: { AGENTRUN_TEST_RESULTS: folderOf(suite), CI_SHARD_LEFT_OPEN_MS: String(LEFT_OPEN_MS) } }) }));
   for (const { kept } of work) if (kept) writeFileSync(kept, '');
 }
 

@@ -225,9 +225,10 @@ export type Kept = {
    *  No claim takes it, no park writes over it, and at its time it is ended as any row (endKept, sweepKept), so a
    *  take-back that never wrote its end (its process died, the store failed it) leaves the machine a row to end it. */
   readonly taking?: number;
-  /** Beside `taking`, where the claim may have to wait for the computer (takeKept's `until`): the runner that claim runs
-   *  in, the row's own end (`until` is later while it is taken), and whether the claim still waits for a pause to end, so
-   *  it has sent the computer nothing. A later claim takes the row over while it reads waiting, or once that runner is
+  /** Beside `taking`, where the claim may have to wait for the computer (takeKept's `until`), or saves the run's folder
+   *  out of it (savingKept): the runner that claim runs in, the row's own end (`until` is later while it is taken), whether
+   *  the claim still waits for a pause to end, so it has sent the computer nothing, and whether it holds the computer and
+   *  is still saving the folder. A later claim takes the row over while it reads waiting or saving, or once that runner is
    *  gone (takenOver). An earlier build reads the row without it: taking, so it goes on on a new computer. */
   readonly taker?: KeptTaker;
   readonly ending?: true;
@@ -235,7 +236,7 @@ export type Kept = {
 };
 
 /** The claim taking a kept computer back (Kept.taker). */
-export type KeptTaker = { readonly by?: KeptHolder; readonly until: number; readonly waiting?: true };
+export type KeptTaker = { readonly by?: KeptHolder; readonly until: number; readonly waiting?: true; readonly saving?: true };
 
 /** The runner a claim runs in: its name (the claim's runner) and its process's presence incarnation. */
 export type KeptHolder = { readonly runner: string; readonly incarnation: string };
@@ -318,11 +319,11 @@ export function keptOf(value: unknown): Kept | undefined {
 }
 
 const takerOk = (value: unknown): boolean => {
-  const { by, until, waiting } = (value ?? {}) as { by?: { runner?: unknown; incarnation?: unknown } | null; until?: unknown; waiting?: unknown };
-  return typeof until === "number" && Number.isFinite(until) && (waiting === undefined || waiting === true) && (by === undefined || (typeof by?.runner === "string" && typeof by.incarnation === "string"));
+  const { by, until, waiting, saving } = (value ?? {}) as { by?: { runner?: unknown; incarnation?: unknown } | null; until?: unknown; waiting?: unknown; saving?: unknown };
+  return typeof until === "number" && Number.isFinite(until) && (waiting === undefined || waiting === true) && (saving === undefined || saving === true) && (by === undefined || (typeof by?.runner === "string" && typeof by.incarnation === "string"));
 };
 
-const takerOf = ({ by, until, waiting }: KeptTaker): KeptTaker => ({ ...(by === undefined ? {} : { by: { runner: by.runner, incarnation: by.incarnation } }), until, ...(waiting ? { waiting } : {}) });
+const takerOf = ({ by, until, waiting, saving }: KeptTaker): KeptTaker => ({ ...(by === undefined ? {} : { by: { runner: by.runner, incarnation: by.incarnation } }), until, ...(waiting ? { waiting } : {}), ...(saving ? { saving } : {}) });
 
 const untoldOf = (untold: readonly Untold[]): readonly Untold[] => untold.map(({ conversation, words }) => ({ ...(conversation === undefined ? {} : { conversation }), words }));
 
@@ -489,12 +490,13 @@ export async function takeKept(settings: Pick<KeptSettings, "replaceIf">, runId:
 export const ownUntil = (kept: Kept): number => kept.taker?.until ?? kept.until;
 
 /** Whether a later claim may take `kept` from the claim that marked it taking: that claim still waits for the pause, so
- *  it has sent the computer nothing and asks the row before it does (wakingKept); or its runner is gone. One whose runner
+ *  it has sent the computer nothing and asks the row before it does (wakingKept); it only reads the folder out of it
+ *  (savingKept), and is over, since a later claim has the run; or its runner is gone. One whose runner
  *  is there, is this very process, or can't be read may be at the computer: left to it. */
 export async function takenOver(kept: Kept, { runners, self }: KeptHolders): Promise<boolean> {
   if (kept.taking === undefined || kept.taker === undefined) return false;
-  const { by, waiting } = kept.taker;
-  if (waiting) return true;
+  const { by, waiting, saving } = kept.taker;
+  if (waiting || saving) return true;
   if (by === undefined || !runners || keptBy(by, self)) return false;
   return runners.live(RUNNER_STALE_MS).then((live) => !live.some((one) => keptBy(one, by)), () => false);
 }
@@ -540,6 +542,40 @@ export async function takeHandedOver(handover: Pick<DialHandover, "holder" | "ta
  *  one then ends at its time. `until`: the row's own end, put back where takeKept moved it. */
 export async function untakeKept(settings: Pick<KeptSettings, "replaceIf">, runId: string, taking: Kept, claim: Claim, until: number = taking.until): Promise<boolean> {
   return tried(() => settings.replaceIf(keptKeyOf(runId), taking, rowOf({ ...taking, until, taking: undefined } as unknown as Kept), claim));
+}
+
+/** How long a claim may take to save a kept computer's folder whole before the row's end: far more than a large folder
+ *  needs, since the computer may hold the only copy. Counted again every SAVE_STAMP_MS while the copy gets further, so no
+ *  folder is too large for it, and a claim whose runner is gone leaves no more than this. */
+export const SAVE_KEPT_MS = 60 * 60_000;
+export const SAVE_STAMP_MS = 5 * 60_000;
+
+/** The claim that marked `taking` (takeKept) reached its machine, and saves the run's folder out of it before it uses it:
+ *  the row stays, saying so, until that is done (keptTaken). So a claim cut meanwhile, or its runner gone, leaves the
+ *  machine to the run's next claim. The row as marked, under `claim`; undefined when it changed since, as keptTaken's false. */
+export async function savingKept(settings: Pick<KeptSettings, "replaceIf">, runId: string, taking: Kept, until: number, claim?: Claim, by?: KeptHolder): Promise<Kept | undefined> {
+  const saving = rowOf({ ...taking, until: Math.max(taking.until, until), taker: { ...(by === undefined ? {} : { by }), until: ownUntil(taking), saving: true } });
+  return tried(async () => ((await settings.replaceIf(keptKeyOf(runId), taking, saving, claim)) || (await settings.replaceIf(keptKeyOf(runId), saving, saving, claim)) ? saving : undefined));
+}
+
+/** Whether the computer of `row`, a keep this claim wrote, is still this claim's to let go: the row taken off, or its end
+ *  begun already. False where a later claim has it (taking it back, or its row taken off by it), and where the row can't
+ *  be read: its machine is not deleted then, and ends with that claim or at the row's time. */
+export async function keepWithdrawn(settings: Pick<KeptSettings, "get" | "removeIf">, runId: string, row: Kept): Promise<boolean> {
+  try {
+    if (await tried(() => dropKept(settings, runId, row))) return true;
+    const now = keptOf(await settings.get(keptKeyOf(runId)));
+    return now?.provider === row.provider && now.id === row.id && (now.ending === true || now.ended === true);
+  } catch {
+    return false;
+  }
+}
+
+/** `row`, a keep this claim wrote, with another end: as written, or `row` itself where it changed since. */
+export async function restampKept(settings: Pick<KeptSettings, "replaceIf">, runId: string, row: Kept, until: number, claim?: Claim): Promise<Kept> {
+  const next = rowOf({ ...row, until });
+  // Either text is this claim's: the new end may have landed though its answer was lost.
+  return tried(async () => ((await settings.replaceIf(keptKeyOf(runId), row, next, claim)) || (await settings.replaceIf(keptKeyOf(runId), next, next, claim)) ? next : row));
 }
 
 /** The claim that marked `taking` (takeKept) reached its machine: the row taken off, only while it still reads so. True

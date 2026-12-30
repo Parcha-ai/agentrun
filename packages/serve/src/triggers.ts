@@ -61,7 +61,7 @@ import { fromAgent, LEAD, startRowId, type Team, TEAM_STOPPED, teamOf, WORKER_ST
 import { workerOf } from "./team-proof.js";
 import { anyOpen, teamWake, waitingWorkers } from "./team-workers.js";
 import { WAITS_ON_A_PERSON } from "./runs-over-store.js";
-import { goalTarget, lastOf, OFF_BY_PERSON, offReason, REMOVED_BY_PERSON, removedWake, RUN_STOPPED, type Wake, WAKE_ARCHIVED, WAKE_BEHIND_TURN, WAKE_CANCELLED, WAKE_GATHERS, WAKE_KEPT_PAST_MS, WAKE_KEPT_TOO_LONG, WAKE_MOVED, WAKE_REMOVED, WAKE_RESTS, WAKE_SETTLE_MS, WAKE_TURNED_OFF, defused, wakeInput, wakeOf, type WakeTold, wakeToldWith } from "./run-wakes.js";
+import { goalTarget, lastOf, OFF_BY_PERSON, offReason, REMOVED_BY_PERSON, removedWake, RUN_STOPPED, START_TURNED_OFF, type Wake, WAKE_ARCHIVED, WAKE_BEHIND_TURN, WAKE_CANCELLED, WAKE_GATHERS, WAKE_KEPT_PAST_MS, WAKE_KEPT_TOO_LONG, WAKE_MOVED, WAKE_REMOVED, WAKE_RESTS, WAKE_SETTLE_MS, WAKE_TURNED_OFF, defused, wakeInput, wakeOf, type WakeTold, wakeToldWith } from "./run-wakes.js";
 import type { GoalTold } from "./goal-told.js";
 import { goalRowId } from "./store/goal-row.js";
 import { isFinalRunState } from "./store/run-states.js";
@@ -1140,7 +1140,7 @@ export class Triggers {
     const next = !enabled ? null : restarts ? nextFor(this.adapter(source ?? trigger.source), source ?? trigger.source, trigger.target, now) : trigger.nextAt;
     if (enabled && next === null && adapter.delivery === "clock") throw invalid([{ field: "enabled", reason: "invalid", message: `This ${adapter.label} has no time left to fire at: give it a new source.` }]);
     // On again, a trigger starts a new streak: a failure streak that turned it off is behind it.
-    const again: TriggerPatch = enabled && !trigger.enabled ? { failuresInARow: 0, disabled: null } : wake && body.enabled === false && trigger.enabled ? { disabled: { at: iso(now), reason: OFF_BY_PERSON } } : {};
+    const again: TriggerPatch = enabled && !trigger.enabled ? { failuresInARow: 0, disabled: null } : (wake || teamOf(trigger.target)) && body.enabled === false && trigger.enabled ? { disabled: { at: iso(now), reason: OFF_BY_PERSON } } : {};
     const scopeSource = source ?? trigger.source;
     // A trigger belongs to its target's agent: aimed at another agent (or another agent's run), it moves to that agent,
     // whose one name per trigger and list of triggers it joins.
@@ -1175,8 +1175,8 @@ export class Triggers {
       throw new ApiError("precondition_failed", "the trigger kept changing while this edit was checked: read it again, then send the edit again");
     }
     if (!row) throw new ApiError("not_found", `no trigger ${id}`);
-    // A wake turned off wakes nobody: not with a time that came before and still waits.
-    if (wake && body.enabled === false) await this.dropDue(id, WAKE_TURNED_OFF);
+    // A wake turned off wakes nobody, and a worker's start starts none: not with a time that came before and still waits.
+    if ((wake || teamOf(was.target)) && body.enabled === false) await this.dropDue(id, wake ? WAKE_TURNED_OFF : START_TURNED_OFF);
     // Moved to another agent, its conversations were forgotten in the store's same write (Triggers.update): its next
     // event that opens starts a run of the agent it moved to.
     // Turned on again, a polled source forgets its cursor and last check, so its first poll watches from now, and is
@@ -2291,8 +2291,8 @@ export class Triggers {
         await this.handedRan(triggerId, key, prior.run_id);
         return { run_id: prior.run_id, replayed: true };
       }
-      // A stop of its lead turned the start off, with the host or not (team-stop.ts endWorker).
-      if (teamOf(trigger.target) && trigger.disabled !== null) throw notDue("trigger_firing.firing_id", `Firing ${key} starts a worker whose team was stopped: no run starts for it.`);
+      // A stop of its lead (team-stop.ts endWorker) or a person turned the start off, with the host or not.
+      if (teamOf(trigger.target) && trigger.disabled !== null) throw notDue("trigger_firing.firing_id", `Firing ${key} starts a worker ${offReason(trigger.disabled) === OFF_BY_PERSON ? "a person turned off" : "whose team was stopped"}: no run starts for it.`);
       // A newly requested start can be much later than the hook. Never let a prior handoff
       // survive removal of its pairing or assignment. An already-started run above stays replayable.
       if (deviceSource(trigger.source) && !(await this.deviceCurrent(trigger, firing))) {
