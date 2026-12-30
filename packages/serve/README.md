@@ -3717,7 +3717,8 @@ follow `subagents` without it. A run on its host's model login has none.
 
 In a headless run with them on:
 
-- **Tools and model.** A sub-agent has the run's tools, but can't ask the person, and works on the run's model. The tool
+- **Tools and model.** A sub-agent has the run's tools, but can't ask the person, and works on the run's model. What the
+  main agent has read, a person's answer too, its sub-agents can know. The tool
   settings, not the definition's `tools` alone, decide on `web_search`, `web_fetch` and `browser`: they are
   [on by default](#tools), named or not, until a setting turns one off.
 - **The cap and approval.** Its requests count under the run's cap, and its calls go through the same approval as the

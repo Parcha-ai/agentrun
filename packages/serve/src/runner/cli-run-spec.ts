@@ -1441,7 +1441,8 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // and no question asks for it: one place is all a person can give.
   const ownScripts = facts.ownCodemode === true && (built.ownCodemode?.({ key: `run:${claim.runId}`, label: runRow.agentId, system: [], tools: [], context: "fresh" }) ?? true);
   const follows = !ownScripts && !children?.enabled && facts.wire !== "plan";
-  const askTool = granted.includes(ASK_TOOL) ? hostToolOf(ASK_TOOL, askPersonWith((launch.deviceAnswers ?? []).filter((offer) => follows || offer !== LIVE)) as never, ctx) : undefined;
+  const offers = launch.deviceAnswers ?? [];
+  const askTool = granted.includes(ASK_TOOL) ? hostToolOf(ASK_TOOL, askPersonWith(follows ? offers : offers.filter((offer) => offer !== LIVE), !follows && offers.includes(LIVE)) as never, ctx) : undefined;
   const liveTool = follows && readsLive(launch, granted) ? hostToolOf(LIVE_TOOL, liveRegistration(), ctx) : undefined;
   /** What this claim gives the run's thread of what its agent learned, by digest (servedDigests): its corrections, and each
    *  workflow its learned_workflow tool runs, which the tool's description names and describes. For every claim of a run
