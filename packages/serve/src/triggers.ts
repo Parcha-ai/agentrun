@@ -59,7 +59,7 @@ import { sleeps, wakeStands } from "./runner/wake-rows.js";
 import { type RunNotice, stopMarkerOf } from "./webhooks.js";
 import { fromAgent, LEAD, startRowId, type Team, TEAM_STOPPED, teamOf, WORKER_STOPPED } from "./team.js";
 import { workerOf } from "./team-proof.js";
-import { anyOpen, teamWake } from "./team-workers.js";
+import { anyOpen, teamWake, teamWakeGoesOn, teamWakeId } from "./team-workers.js";
 import { WAITS_ON_A_PERSON } from "./runs-over-store.js";
 import { goalTarget, lastOf, OFF_BY_PERSON, offReason, REMOVED_BY_PERSON, removedWake, RUN_STOPPED, type Wake, WAKE_ARCHIVED, WAKE_BEHIND_TURN, WAKE_CANCELLED, WAKE_GATHERS, WAKE_KEPT_PAST_MS, WAKE_KEPT_TOO_LONG, WAKE_MOVED, WAKE_REMOVED, WAKE_RESTS, WAKE_SETTLE_MS, WAKE_TURNED_OFF, defused, wakeInput, wakeOf, type WakeTold, wakeToldWith } from "./run-wakes.js";
 import type { GoalTold } from "./goal-told.js";
@@ -1236,16 +1236,29 @@ export class Triggers {
   }
 
   /** The wakes of run `runId` put to rest, in words: a person stopped, cancelled or archived it. The run sets new ones once
-   *  it goes on with a person's message. `setBy`: only those set by then. */
+   *  it goes on with a person's message. `setBy`: only those set by then. A team's wake that rests already rests anew, so a
+   *  message written just before does not turn it on over this (teamWakeGoesOn). */
   async restWakes(agentId: string, runId: string, detail: string, setBy = Infinity): Promise<void> {
     let rested = false;
-    for (const row of await this.store.triggers.list(agentId)) {
-      if (!wakeOf(row.target) || (row.target as { run_id: string }).run_id !== runId || row.disabled !== null || row.createdAt > setBy) continue;
-      await this.store.triggers.update(row.id, { enabled: false, nextAt: null, disabled: { at: iso(this.clock.now()), reason: WAKE_RESTS, detail } });
-      await this.dropDue(row.id, detail);
-      rested = true;
+    const ends = (row: TriggerRow) => row.disabled === null || (row.id === teamWakeId(runId) && offReason(row.disabled) === WAKE_RESTS);
+    for (const read of await this.store.triggers.list(agentId)) {
+      if (!wakeOf(read.target) || (read.target as { run_id: string }).run_id !== runId || read.createdAt > setBy) continue;
+      // Over the row as it was read: one a person turned off or removed meanwhile keeps that word.
+      for (let row: TriggerRow | undefined = read; row && ends(row); row = await this.store.triggers.get(read.id)) {
+        if (!(await this.store.triggers.update(row.id, { enabled: false, nextAt: null, disabled: { at: iso(this.clock.now()), reason: WAKE_RESTS, detail } }, undefined, { ifDisabled: row.disabled }))) continue;
+        await this.dropDue(row.id, detail);
+        rested ||= row.disabled === null;
+        break;
+      }
     }
     if (rested) await this.sleptOut(agentId, runId);
+  }
+
+  /** A person wrote to run `runId`: a lead whose team's wake rests hears of its workers again (teamWakeGoesOn). The message
+   *  stands whether or not that could be written. */
+  async leadGoesOn(runId: string): Promise<void> {
+    await teamWakeGoesOn(this.store, runId, () => this.clock.now())
+      .catch((error: Error) => this.deps.say({ condition: "triggers_unwritable", run: runId, error: error.message, level: "warn" }));
   }
 
   /** A wake of run `runId` was taken away with no turn: a run that had ended but for it has ended now, and the run that

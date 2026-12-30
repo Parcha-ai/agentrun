@@ -28,7 +28,7 @@ import type { Triggers } from "../triggers.js";
 import { endTeam } from "../team-stop.js";
 import { goalHostOnly, goalIssues, goalRow } from "../goal-says.js";
 import { GOAL_OPENS, RUN_STOPPED, WAKE_ARCHIVED, WAKE_CANCELLED, WAKE_WORDS, wakeOf } from "../run-wakes.js";
-import { runGoesOn, runWakes } from "../env-switch.js";
+import { runGoesOn, runTeams, runWakes } from "../env-switch.js";
 import { givePlace } from "../given-place.js";
 import { ID, isObject, type Json, unknownFields } from "../validate.js";
 import { workspaceNow } from "../workspace-scope.js";
@@ -49,7 +49,7 @@ interface RunCommandDeps<Handed> extends MessageGuards {
   serverSecrets(): readonly string[];
   readonly keyedMessage: ReturnType<typeof createIdempotency>["keyedMessage"];
   apiOnly(): boolean | undefined;
-  readonly triggers: Pick<Triggers, "handedMessage" | "restWakes" | "stoppedAsleep">;
+  readonly triggers: Pick<Triggers, "handedMessage" | "restWakes" | "stoppedAsleep" | "leadGoesOn">;
   readonly targets: Pick<TriggerTargets, "message">;
   bodyOf(req: IncomingMessage): Promise<Json>;
   byHost(req: IncomingMessage): boolean;
@@ -459,6 +459,8 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
         throw new ApiError("precondition_failed", "The question is no longer pending.", { details: { reason: "question_not_pending", question_asked_at: current.questionAskedAt ?? null } });
       });
       const { mode, messageId, acknowledgement } = await write(1);
+      // Written, and by a person: a trigger's or a wake's went its own way above.
+      if (runTeams(env)) await triggers.leadGoesOn(run.id);
       return acknowledgement ?? acknowledge(mode, messageId, snapshot ?? await runStatusState(run.id));
     }, turn === undefined ? undefined : "message").catch((error: unknown) => { throw versioned ? reasoned(error) : error; });
     return send(res, answer.status, answer.body, answer.headers);

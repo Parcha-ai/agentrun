@@ -110,7 +110,26 @@ export async function ensureTeamWake(store: Store, run: { readonly runId: string
       if (!row) throw error;
     }
   }
+  return turnedOn(store, row);
+}
+
+/** The lead's wake `row`, as it was read, turned on where nobody took it away: whether it is on now. Written over that read
+ *  alone: a person's off, or a stop (Triggers.restWakes), that lands in between stands. */
+async function turnedOn(store: Pick<Store, "triggers">, row: TriggerRow): Promise<boolean> {
   if (row.disabled !== null && offReason(row.disabled) !== WAKE_RESTS) return false;
-  if (!row.enabled) await store.triggers.update(id, { enabled: true, disabled: null });
-  return true;
+  if (row.enabled || (await store.triggers.update(row.id, { enabled: true, disabled: null }, undefined, { ifDisabled: row.disabled }))) return true;
+  const now = await store.triggers.get(row.id);
+  return now?.disabled === null && turnedOn(store, now);
+}
+
+/** The wake of run `lead` that rests (a stop, a refusal that lasts), taken up again: its person wrote to it, and what its
+ *  workers do from now on is news. What was skipped meanwhile is not told; its list says it. With no worker open it takes
+ *  news and stays off, as after the last one's (teamWake). One a person turned off stays away. */
+export async function teamWakeGoesOn(store: Workers, lead: string, now: () => number): Promise<void> {
+  const row = await store.triggers.get(teamWakeId(lead));
+  if (!row || offReason(row.disabled) !== WAKE_RESTS) return;
+  // On before the workers are read, and read once more after it went off: one that ends or starts meanwhile is not missed.
+  if (!(await turnedOn(store, row)) || (await anyOpen(store, lead, now()))) return;
+  const off = await store.triggers.update(row.id, { enabled: false }, undefined, { ifDisabled: null });
+  if (off && (await anyOpen(store, lead, now()))) await turnedOn(store, off);
 }

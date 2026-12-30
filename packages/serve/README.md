@@ -5611,7 +5611,9 @@ message's `revision` is refused for a worker's run, and a launch hook is told th
 
 **How it hears of them.** The lead's first start writes its wake, one for all its workers. It wakes the lead when one
 ends, asks, stops at its cap or did not start, in ids and fixed words; the lead reads the rest with `team`. It stands while
-a worker is open and is off once the last one ended. A person who removes it keeps it off. A worker's file is copied into
+a worker is open and is off once the last one ended. A person who removes it keeps it off. Where a stop or a host's
+lasting refusal put it to rest, a person's message to the lead (`POST /runs/{run_id}/messages`) takes it up again; what is
+typed in the lead's open terminal doesn't. A worker's file is copied into
 the lead's folder under `team/<worker>/`, at a place the server chooses, over nothing and through no link.
 
 At most 5 workers are open at once, 20 are started in all, and a team sends 200 messages. A lead with a spend cap gives
