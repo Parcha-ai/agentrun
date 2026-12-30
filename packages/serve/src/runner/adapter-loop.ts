@@ -130,7 +130,7 @@ import { createReleaseWindow, type ReleaseRoom, type SettleHook } from "./loop/r
 import { createStopControl } from "./loop/stop.js";
 import { type AskOptions, jobEndEntry, jobEndKept, keepJobEnd, lookBackAtOpen, lookBackSteps, reflectionOpen } from "./loop/look-back.js";
 import { carriedRecordCut, heldCrossing, type HeldRedact, messageRecords, mustHold, requestCut } from "./redact.js";
-import { CHILD_ASKS_NOBODY, CALLS_CUT_BY_STOP, deniedText as setToDenyText, CUT_BY_STOP, ENDED_WHILE_WAITING, refusedText, STOPPED_WHILE_WAITING } from "../refusal-words.js";
+import { CHILD_ASKS_NOBODY, CHILD_NEVER, CALLS_CUT_BY_STOP, deniedText as setToDenyText, CUT_BY_STOP, ENDED_WHILE_WAITING, refusedText, STOPPED_WHILE_WAITING } from "../refusal-words.js";
 import { ADAPTER_API } from "../turn-end.js";
 import { providerStatus } from "../key-refusal.js";
 import { endedOnModelLogin, MODEL_LOGIN_FAILURES, modelLoginStop } from "../model-access.js";
@@ -3699,10 +3699,12 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             record.inChild(call.callId, call.conversation);
             // A sub-agent's call that comes once the run is stopped is held, never asked about: its card could not be answered.
             if (loopStop.snapshot.reason) return { park: true };
-            // The person is asked by the run's own conversation alone, as pi's sub-agents are never given the tool.
-            if (endsTurn(call.tool)) {
-              await record.refused(call.callId, call.tool, call.args ?? {}, false, CHILD_ASKS_NOBODY).catch(unlessSealed);
-              return { deny: CHILD_ASKS_NOBODY };
+            // The person is asked, and the run woken or led, by its own conversation alone, as pi's sub-agents are never
+            // given the tools.
+            const never = endsTurn(call.tool) ? CHILD_ASKS_NOBODY : Object.hasOwn(CHILD_NEVER, call.tool) ? CHILD_NEVER[call.tool] : undefined;
+            if (never !== undefined) {
+              await record.refused(call.callId, call.tool, call.args ?? {}, false, never).catch(unlessSealed);
+              return { deny: never };
             }
           }
           const answer = await bridgeGate(call, hookContext);
