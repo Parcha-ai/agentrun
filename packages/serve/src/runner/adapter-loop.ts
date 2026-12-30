@@ -129,7 +129,7 @@ import { withModelError } from "./loop-trace.js";
 import { createReleaseWindow, type ReleaseRoom, type SettleHook } from "./loop/release.js";
 import { createStopControl } from "./loop/stop.js";
 import { type AskOptions, jobEndEntry, jobEndKept, keepJobEnd, lookBackAtOpen, lookBackSteps, reflectionOpen } from "./loop/look-back.js";
-import { carriedRecordCut, type HeldRedact, mustHold, requestCut } from "./redact.js";
+import { carriedRecordCut, heldCrossing, type HeldRedact, mustHold, requestCut } from "./redact.js";
 import { CHILD_ASKS_NOBODY, CALLS_CUT_BY_STOP, deniedText as setToDenyText, CUT_BY_STOP, ENDED_WHILE_WAITING, refusedText, STOPPED_WHILE_WAITING } from "../refusal-words.js";
 import { ADAPTER_API } from "../turn-end.js";
 import { providerStatus } from "../key-refusal.js";
@@ -1239,7 +1239,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   /** The `reopen` of a CLI run parked on its question (its turn cut there: no steer reaches its idle session), while it is
    *  set: the person's answer is the claim's turn, and a trigger's message is no answer. */
   let askReopen: Placement | undefined;
-  const { steeredIn, steeredPi, placeableId, takeBackQueued, isPlaced, turnHad, takeWithdrawn, tookNow, steerCli, cliSteerAnswered, steerAfterStop, answerHeld, unreadSteers, steersTaken, idleTurnOf, turnOfRequest, afterTurn, sendAfterTurn } = createTurnMessages({
+  const { steeredIn, steeredPi, placeableId, takeBackQueued, isPlaced, turnHad, takeWithdrawn, tookNow, steerCli, cliSteerAnswered, steerAfterStop, answerHeld, unreadSteers, sayUnread, steersTaken, idleTurnOf, turnOfRequest, afterTurn, sendAfterTurn } = createTurnMessages({
     get gate() { return gate; },
     get context() { return context; },
     get cliRecord() { return cliRecord; },
@@ -3733,7 +3733,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             }, context).catch(unlessSealed);
           },
         };
-        const io: PiSessionIO = { writer, models: counted, signal: deps.signal, onEvent, answerLost: (callId) => record?.answerLost(callId), gate: sessionGate, ...(permission ? { permission } : {}), hostTool: hosted, ...(ownCalls ? { ownCalls } : {}), bookedCost, keepCalls, ...(record ? { hostNotes } : { nestedEnded }), ...(observation.content ? { content: true as const } : {}), ...(spec.attached ? { attached: true as const } : {}) };
+        const io: PiSessionIO = { writer, models: counted, crosses: heldCrossing(deps.redact), signal: deps.signal, onEvent, answerLost: (callId) => record?.answerLost(callId), gate: sessionGate, ...(permission ? { permission } : {}), hostTool: hosted, ...(ownCalls ? { ownCalls } : {}), bookedCost, keepCalls, ...(record ? { hostNotes } : { nestedEnded }), ...(observation.content ? { content: true as const } : {}), ...(spec.attached ? { attached: true as const } : {}) };
         // The end-of-run turn an earlier claim asked and never saw end (its runner lost mid look-back or mid compile): the
         // root's newest input still in flight is that turn's (end-of-run.ts REFLECT_PREFIX), which pi picks up again as its
         // session opens. The job's turn ended before it, answered: this pass runs no job turn (no recovery as the job's, no
@@ -4606,11 +4606,18 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             const { race, clear } = deliveryRace(deps.deliverNow());
             await race;
             clear();
+            if (record && placing.size > 0) await settlePlacing();
             // A stop or cancel among the delivered rows: the run ends stopped in its words, never failed. Read past the
             // narrowing TypeScript did before the delivery.
             const cutBy = loopStop.snapshot.reason as StopReason | undefined;
             if (cutBy?.kind === "command") return await writeEnd(harness, root, gate, stopEnd(cutBy.cancel), [cutBy.commandId], await cutRows(claim, spec, "stopped"));
             if (cutBy || deps.signal.aborted) return await interrupted(cutBy?.kind ?? "its claim's signal aborted");
+          }
+          // A CLI turn that failed by itself, the run going on for what waits: a message handed to it and not read is one of
+          // those. One still being placed is waited for, as at a stop; one the model has after all is recorded here.
+          if (!cutOff && !over && !stoppedBy && !refused && !keyRefused && !staleReads && outcome.status === "failed" && record && !loopStop.snapshot.reason && !deps.signal.aborted) {
+            if (placing.size > 0) await settlePlacing();
+            if (session!.steer && !loopStop.snapshot.reason && !deps.signal.aborted) await sayUnread(session!);
           }
           if (cutOff) data = { state: "failed", summary: `a tool call faulted on every restart: ${cutOff}`, cause: "internal" };
           else if (over) data = { state: "failed", summary: over, cause: "limit" };
@@ -4645,18 +4652,19 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             if (park?.outcome === "parked" && pausedAtRefusal) return await parkClaim(harness, gate, "refusal");
             if (park?.outcome === "parked") return await parkAtCap(harness, root, gate, { pending: park.pending, words: park.words }, "refusal");
             data = { state: "failed", summary: park?.outcome === "failed" ? park.error : refused.refuse, cause: park?.outcome === "failed" ? "limit" : "refused" };
-          } else if (outcome.status === "failed" && spec.record === "loop" && afterTurn.length > 0 && !loopStop.snapshot.reason && !deps.signal.aborted) {
-            // A CLI turn that failed with a message queued behind it: the run's status is its last turn's end, so the
-            // queued message's turn runs, and the failure stays in the timeline as the error row a chat keeps before a good
-            // answer (the same row the run's end would have written).
+          } else if (outcome.status === "failed" && spec.record === "loop" && (afterTurn.length > 0 || unreadSteers().length > 0) && !loopStop.snapshot.reason && !deps.signal.aborted) {
+            // A CLI turn that failed with a message queued behind it, or one of the person's handed to it that its model
+            // does not have: the run's status is its last turn's end, so that message's turn runs, and the failure stays in the
+            // timeline as the error row a chat keeps before a good answer (the same row the run's end would have written).
             const said = outcome.error?.trim() ?? "";
-            turnFailedLine(spec.adapter.id, said, "its queued message runs next");
+            turnFailedLine(spec.adapter.id, said, "its waiting message runs next");
             const rootId = root.id;
             await harness.commit((tx) => tx.appendEntry(rootId, { kind: PI_ASSISTANT, model: [cliErrorAnswer(specNow?.adapter.id ?? "cli", said ? cutWhole(deps.redact(said), TURN_ERROR_MAX) : "the turn gave no answer (failed)", now())] as never }), context);
             // Its end may be on the run's record with the session still reading it open (a turn its adapter halted, its runner
             // lost then): settled, so the message starts a turn of its own with no word of a turn cut off.
             if (session!.state === "open_turn") await session!.settleOpenTurn();
-            turn = sendAfterTurn(gate, afterTurn.shift()!);
+            const queued = afterTurn.shift();
+            turn = queued ? sendAfterTurn(gate, queued) : cliSteerAnswered(session!, steeredIn.splice(steeredIn.indexOf(unreadSteers()[0]!), 1)[0]!);
             continue;
           } else if (heldMarked && record && !loopStop.snapshot.reason && !deps.signal.aborted && (stoppedSteer = steerAfterStop()) !== undefined) {
             await sayCut();

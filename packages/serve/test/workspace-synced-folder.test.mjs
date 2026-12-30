@@ -169,9 +169,36 @@ test("a sync the disk fails once is made again before the call answers: the call
   await run.release();
 });
 
+test("each save that fails is one log line in the middle of a run too: the run, the provider and a code, never a path or the disk's words; one that lands on its second try is none", async () => {
+  const disk = new FakeArchilDisk();
+  // Longer each time: a file rewritten at the same size in the same millisecond is read again only a second later.
+  let writes = 0;
+  const computer = loopback(scratch(), { exec: () => (computer.plant.file("/workspace/out.txt", "x".repeat(++writes)), undefined) });
+  const lines = [];
+  const run = await (await resolveComputer(DAYTONA, 2, KINDS, claim(() => computer))).start({ ...startOf(archilWorkspace(disk, ROOT)), tell: { runId: "run-saves", log: (line) => lines.push(line) } });
+  const said = () => lines.filter((line) => line.includes("event=folder_save_failed"));
+  const put = disk.putObject.bind(disk);
+  const call = async () => (await run.computer.computer.client.call("exec.run", { argv: ["true"], timeoutMs: 10_000 })).ok;
+  let refusals = 1;
+  disk.putObject = async (key, body) => {
+    if (key === `${ROOT}/out.txt` && refusals-- > 0) throw new FakeDiskError(503, "ServiceUnavailable", "the disk is away");
+    return put(key, body);
+  };
+  assert.equal(await call(), true);
+  assert.deepEqual(said(), [], "saved on its second try");
+  refusals = 2;
+  assert.equal(await call(), false);
+  assert.equal(said().length, 1, lines.join("\n"));
+  assert.match(said()[0], / event=folder_save_failed run=run-saves provider=daytona level=warn code=[a-z_]+$/);
+  assert.equal(await call(), true);
+  assert.equal(said().length, 1, "the next save landed");
+  await run.release();
+  assert.equal(said().length, 1);
+});
+
 test("a mounted folder's last save: asked at the run's end and once more where it failed, its failure answered; given up, it is not asked again; a park asks none", async () => {
   const mount = { kind: "archil", disk: "dsk-1", region: "aws-us-east-1", folder: ROOT, token: "fake-mount-token" };
-  for (const [exits, ok, givenUp] of [[[0], true], [[1, 0], true], [[1, 124], false], [[1], false, true]]) {
+  for (const [exits, ok, givenUp, logThrows] of [[[0], true], [[1, 0], true], [[1, 124], false], [[1, 124], false, false, true], [[1], false, true]]) {
     const computer = fakeComputer(scratch(), { readBack: readBackOf(mount, EPOCH) });
     const left = [...exits];
     let asked = 0;
@@ -179,7 +206,11 @@ test("a mounted folder's last save: asked at the run's end and once more where i
     const groups = DAYTONA_SANDBOX.groups;
     const side = { keysOf: async () => ({ MODAL_TOKEN_ID: "fake-test-id", MODAL_TOKEN_SECRET: "fake-test-secret" }), launch: async () => ({ id: computer.id, client, readBack: computer.readBack, groups, hello: { protocol: "0.2", version: "0", os: "linux", kind: "linux", arch: "amd64", groups }, release: async () => {} }) };
     const workspace = archilWorkspace(new FakeArchilDisk(), ROOT);
-    const run = await (await resolveComputer({ kind: "sandbox", provider: "modal" }, 2, KINDS, side)).start(startOf({ syncStore: () => workspace.syncStore(), mountSpec: async () => mount }));
+    const lines = [];
+    const run = await (await resolveComputer({ kind: "sandbox", provider: "modal" }, 2, KINDS, side)).start({ ...startOf({ syncStore: () => workspace.syncStore(), mountSpec: async () => mount }), tell: { runId: "run-mounted", log: (line) => {
+      lines.push(line);
+      if (logThrows && line.includes("folder_save_failed")) throw new Error("the log is closed");
+    } } });
     assert.equal((await run.final()).ok, true);
     assert.equal(asked, 0, "a park keeps the computer, which holds the folder");
     const last = run.final({ last: true });
@@ -187,6 +218,7 @@ test("a mounted folder's last save: asked at the run's end and once more where i
     assert.equal((await last).ok, ok, `exits ${exits}`);
     assert.equal(asked, exits.length);
     assert.equal((await run.final()).ok, ok, "the same answer to every caller");
+    assert.equal(lines.filter((line) => line.endsWith(" event=folder_save_failed run=run-mounted provider=modal level=warn code=refused")).length, ok ? 0 : 1, lines.join("\n"));
     assert.equal(asked, exits.length);
     await run.release();
   }

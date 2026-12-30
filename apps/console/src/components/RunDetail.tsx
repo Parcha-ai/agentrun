@@ -1,11 +1,11 @@
 import { type DecisionAt, InFlight, type InFlightItem } from "@/components/InFlight";
 import { CliLearningRun } from "@/components/CliLearningRun";
 import { cliRunOf, cliRunLabel } from "@/lib/cliLearning";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { ApprovalCard } from "@/components/ApprovalCard";
 import { Composer } from "@/components/Composer";
 import { BudgetPaused, capWords, leastCap, NeedsYou, RaiseCap, suggestedCap } from "@/components/NeedsYou";
-import { type RunActions, RunHeader } from "@/components/RunHeader";
+import { type LeadsTeam, type LedBy, type RunActions, RunHeader } from "@/components/RunHeader";
 import { RunError } from "@/components/RunError";
 import { ArtifactViewer, listedFiles, RunFiles, unshownFile } from "@/components/RunFiles";
 import { RunResult, rootAnswer } from "@/components/RunResult";
@@ -24,6 +24,7 @@ import { tabPanelProps, Tabs } from "@/components/ui/tabs";
 import { APPROVAL_ROW, approvalOf } from "@/lib/approval";
 import { askedAt, askOf, computerRefusal } from "@/lib/computerAsk";
 import { capDollars, chargeWords, runEnded } from "@/lib/format";
+import { asksPerson } from "@/lib/needs";
 import { wakeOf } from "@/lib/wake";
 import { stepCall, videoSteps } from "@/lib/runVideo";
 import { callSpanIds } from "@/lib/trace";
@@ -103,8 +104,13 @@ export type RunDetailProps = {
   traceAt?: { now?: number; open?: string; view?: "calls" | "breakdown" };
   /** The server's free-model request limit a run (capabilities' `limits.free_model_requests`), said on a free run's receipt. */
   freeRequests?: number;
+  /** A run that leads workers: its team's view, the first tab, with how many they are. While a worker is open beside it
+   *  (`open`), the message box is the worker's alone. */
+  team?: LeadsTeam & { workers: number; view: React.ReactNode; opened: boolean };
+  /** The run that started this one. */
+  ledBy?: LedBy;
 };
-type Tab = "graph" | "report" | "timeline" | "trace" | "files" | "screen" | "learning";
+type Tab = "team" | "graph" | "report" | "timeline" | "trace" | "files" | "screen" | "learning";
 
 /** The message box's words while a tool call waits on an approval: a message declines the call, and the agent reads it. */
 const DECLINES = { label: "Decline and say what to do instead", placeholder: "Tell the agent what to do instead...", does: "Sending it declines the waiting call; the agent reads your message." };
@@ -114,6 +120,14 @@ const DECLINES = { label: "Decline and say what to do instead", placeholder: "Te
 const NOT_THE_ASK = {
   steer: { label: "Steer the run", placeholder: "Steer the run...", does: "A message steers the run; it doesn't answer the ask. Do it on the screen, then Done or Cancel above." },
   follow_up: { label: "Message the run", placeholder: "Message the run...", does: "A message goes to the run after its turn; it doesn't answer the ask. Do it on the screen, then Done or Cancel above." },
+};
+
+/** The message box's words under the team: it writes to the lead, never to a worker. */
+const toTheLead = (does: string) => ({ label: "Write to the lead", placeholder: "Write to the lead...", does });
+const TO_THE_LEAD = {
+  steer: toTheLead("It reads it when its current step ends."),
+  answer: toTheLead("Answers what it asked; it goes back to work."),
+  follow_up: toTheLead("It goes on with your message; the same spend cap applies."),
 };
 
 /** Each CLI a pane runs as a person says it, and the command that attaches to its pane (serve's attach-clis.ts
@@ -176,7 +190,7 @@ function endedAtCap(cost: Run["cost"] | undefined, earlier: boolean): string {
 }
 
 /** The run page: Report / Timeline / Files tabs over AgentRun Server's run, timeline and files. */
-export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages, harnessSteers, rows, files, outputSchema, readFile, fileUrl, openFile = null, actions, embedded, onMessage, onApprove, tab: initial, graphView, costText, readLearningDiff, readLearning, readLearningResult, readComputer, computerEvery, onTakeOver, onHandBack, readComputers, readPaneFolder, onGrade, readTrace, readUsage, traceAt, freeRequests }: RunDetailProps) {
+export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages, harnessSteers, rows, files, outputSchema, readFile, fileUrl, openFile = null, actions, embedded, onMessage, onApprove, tab: initial, graphView, costText, readLearningDiff, readLearning, readLearningResult, readComputer, computerEvery, onTakeOver, onHandBack, readComputers, readPaneFolder, onGrade, readTrace, readUsage, traceAt, freeRequests, team, ledBy }: RunDetailProps) {
   // A run paused at its spend cap takes no message until its cap is raised (409 budget_reached): no composer for it.
   const native = run.native;
   const sdk = backendSdkOf(run);
@@ -189,10 +203,17 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
   // A pane takes its messages in its CLI, never here (the server answers 409 not_continuable): no composer for it.
   const pane = paneCli(run.pane);
   const view = sdk || cli || native || budget || run.pane ? { ...state, canMessage: false, messageMode: null } : ask ? { ...state, canMessage: askMode !== null, messageMode: askMode } : state;
-  const defaultTab: Tab = graphView ? "graph" : view.final && run.status === "completed" ? "report" : "timeline";
-  const [picked, setTab] = useState<Tab>(initial ?? defaultTab);
+  const defaultTab: Tab = team ? "team" : graphView ? "graph" : view.final && run.status === "completed" ? "report" : "timeline";
+  const [picked, setPicked] = useState<Tab>(initial ?? defaultTab);
+  // The team is known once the run's steps are read: its tab opens then, unless somebody chose another one by now.
+  const chosen = useRef(initial !== undefined);
+  const setTab = (next: Tab) => { chosen.current = true; setPicked(next); };
+  const leads = !!team;
+  // Its tabs' ids are its own: a worker's page stands beside its lead's.
+  const views = useId();
+  useEffect(() => { if (leads && !chosen.current) setPicked("team"); }, [leads]);
   // A Graph tab that went away (the graph's read was refused) leaves the run's default tab open, never a blank view.
-  const tab = picked === "graph" && !graphView ? defaultTab : picked;
+  const tab = (picked === "graph" && !graphView) || (picked === "team" && !team) ? defaultTab : picked;
   // Files in hidden folders (.git, __pycache__…) show on asking; the Files tab and its count in the tab bar share this.
   const [showHidden, setShowHidden] = useState(false);
   const [open, setOpen] = useState<{ file: RunFile; text: string | null; notice?: string } | null>(openFile ? { file: openFile, text: null } : null);
@@ -345,7 +366,7 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
   // The Graph and Dev tools tabs fill the page and show no banner, so from them the button opens the Timeline first. The
   // form is then the one the run has, whatever tab the person was on: no second form whose draft a tab change would drop.
   const bannerRaise = !!(view.needsYou && budget && typeof budget.cap_usd === "number" && actions?.onRaiseCap);
-  const bannerShown = tab !== "graph" && !(tab === "trace" && readTrace);
+  const bannerShown = tab !== "graph" && tab !== "team" && !(tab === "trace" && readTrace);
   const bannerRaiseRef = useRef<HTMLDivElement>(null);
   const [raiseAsked, setRaiseAsked] = useState(0);
   const toBannerRaise = () => { if (!bannerShown) setTab("timeline"); setRaiseAsked((n) => n + 1); };
@@ -356,19 +377,20 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
     box?.scrollIntoView({ block: "center" });
     box?.querySelector("input")?.focus();
   }, [raiseAsked]);
-  const tabs: [Tab, string][] = [...(graphView ? [["graph", "Graph"] as [Tab, string]] : []), ["report", "Report"], ["timeline", "Timeline"], ...(readTrace ? [["trace", "Dev tools"] as [Tab, string]] : []), ...(run.learning ? [["learning", "Learning"] as [Tab, string]] : []), ["files", `Files ${listedFiles(files, showHidden).length}`], ...(hasScreen ? [["screen", "Screen"] as [Tab, string]] : [])];
+  const tabs: [Tab, string][] = [...(team ? [["team", `Team ${team.workers}`] as [Tab, string]] : []), ...(graphView ? [["graph", "Graph"] as [Tab, string]] : []), ["report", "Report"], ["timeline", "Timeline"], ...(readTrace ? [["trace", "Dev tools"] as [Tab, string]] : []), ...(run.learning ? [["learning", "Learning"] as [Tab, string]] : []), ["files", `Files ${listedFiles(files, showHidden).length}`], ...(hasScreen ? [["screen", "Screen"] as [Tab, string]] : [])];
   return (
     // On a short screen (a phone on its side) the page scrolls as a whole, in <main>: the header, the tabs and the composer
     // keep their own heights and the tab body takes what it needs, instead of what is left of 390 px (nothing).
-    <div className="flex h-full min-h-0 flex-col short:h-auto">
-      <RunHeader run={run} agentName={agentName} embedded={embedded} actions={actions} costText={costText} raiseBelow={bannerRaise ? toBannerRaise : undefined} readUsage={readUsage} />
+    <div className="relative flex h-full min-h-0 flex-col short:h-auto">
+      <RunHeader team={team && { open: team.open, ...(tab === "team" ? { said: team.said } : {}) }} ledBy={ledBy} run={run} agentName={agentName} embedded={embedded} actions={actions} costText={costText} raiseBelow={bannerRaise ? toBannerRaise : undefined} readUsage={readUsage} />
       {/* What it waits on now, each with how long: under the header, whatever tab is open. */}
       <InFlight items={inFlight} decisionAt={decisionAt} />
-      <Tabs id="run-views" label="Run views" value={tab} onChange={(value) => setTab(value as Tab)} tabs={tabs.map(([id, label]) => ({ id, label }))} />
-      {tab === "graph" ? <div {...tabPanelProps("run-views", tab)} className="min-h-0 flex-1 short:min-h-96">{graphView}</div>
+      <Tabs id={views} label="Run views" value={tab} onChange={(value) => setTab(value as Tab)} tabs={tabs.map(([id, label]) => ({ id, label }))} />
+      {tab === "team" && team ? <div {...tabPanelProps(views, tab)} className="min-h-0 flex-1 short:min-h-96">{team.view}</div>
+        : tab === "graph" ? <div {...tabPanelProps(views, tab)} className="min-h-0 flex-1 short:min-h-96">{graphView}</div>
         // The Dev tools tab is a page of data: it fills the width and scrolls in its own panes.
-        : tab === "trace" && readTrace ? <RunTrace run={run} read={readTrace} readUsage={readUsage} version={`${moved.current.times}:${run.status}:${run.ended_at ?? ""}`} live={view.live} panel={tabPanelProps("run-views", tab)} openCall={openCall} recorded={recorded} {...traceAt} />
-        : <div {...tabPanelProps("run-views", tab)} data-scroll-pane className="min-h-0 flex-1 overflow-auto short:flex-none short:overflow-visible">
+        : tab === "trace" && readTrace ? <RunTrace run={run} read={readTrace} readUsage={readUsage} version={`${moved.current.times}:${run.status}:${run.ended_at ?? ""}`} live={view.live} panel={tabPanelProps(views, tab)} openCall={openCall} recorded={recorded} {...traceAt} />
+        : <div {...tabPanelProps(views, tab)} data-scroll-pane className="min-h-0 flex-1 overflow-auto short:flex-none short:overflow-visible">
         {/* The reading column, then the Screen tab's panel in a box of its own: it is wider than the column when the
             run's steps sit beside its screen. A column with nothing in it takes no room above the panel. */}
         <div className="flex flex-col gap-6 py-8">
@@ -427,8 +449,8 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
       {pane && !view.final && <p className="border-t px-5 py-4 text-small text-muted-foreground md:px-8">This run is a session in {pane.name}. Send it messages there: attach with <code className="font-mono">{pane.command} --run {run.run_id}</code>.</p>}
       {sdk && <p className="border-t px-5 py-4 text-small text-muted-foreground md:px-8">{backendSdkLabel(sdk)} runs in your backend. Start, stop and follow up through that application's controls. AgentRun records the result and checked learning.</p>}
       {/* While a call waits on an approval, a message declines it, as its reason: the box says so. */}
-      {view.canMessage && (
-        <div className="border-t px-5 py-4 md:px-8"><div className="mx-auto max-w-4xl"><Composer mode={view.messageMode!} onSend={onMessage} purpose={approval ? DECLINES : ask && askMode ? NOT_THE_ASK[askMode] : undefined} /></div></div>
+      {view.canMessage && !(tab === "team" && team && (team.opened || asksPerson(run))) && (
+        <div className="border-t px-5 py-4 md:px-8"><div className="mx-auto max-w-4xl"><Composer mode={view.messageMode!} onSend={onMessage} purpose={tab === "team" && team ? TO_THE_LEAD[view.messageMode!] : approval ? DECLINES : ask && askMode ? NOT_THE_ASK[askMode] : undefined} /></div></div>
       )}
       {open && <ArtifactViewer file={open.file} text={open.text} notice={open.notice} onClose={close} files={files} onOpen={show} src={fileUrl?.(open.file.path)} reads={frameReads} />}
     </div>

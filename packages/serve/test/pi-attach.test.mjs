@@ -725,3 +725,187 @@ test("a cap-shaped upstream error marked as an answer reaches a client unchanged
   await root.emit({ entries: [failed(3, upstream, { kind: "answer" }), failed(4, refused, { kind: "refused", category: "cap" })], docs: {} });
   assert.deepEqual(one.events().filter((event) => event.type === "message_end").map((event) => event.message.errorMessage), [upstream, CAP_PAUSED]);
 });
+
+test("live answer pieces from pi.live stream in order before message_end; thinking and tool input never appear; stale generation with commit is not re-sent", async (t) => {
+  const root = fakeRoot({ first: { entries: [], docs: {} } });
+  const hub = await piAttachHub(root, ctx);
+  t.after(() => hub.close());
+  const one = client();
+  const two = client();
+  hub.attach(one, door());
+  hub.attach(two, door());
+  await until(() => one.frames.length === 1 && two.frames.length === 1, "both histories");
+
+  const run = { taskId: "task-1", turns: 0 };
+  // Thinking alone sends no piece.
+  await root.emit({ entries: [], docs: { "pi.live": { run, generation: { attempt: 1, message: { role: "assistant", content: [{ type: "thinking", thinking: "secret thought" }] } } } } });
+  assert.deepEqual(one.frames.filter((f) => f.live), [], "thinking produces no live piece");
+
+  // Text block at index 1 grows across updates; toolCall at index 2 produces no piece.
+  await root.emit({ entries: [], docs: { "pi.live": { run, generation: { attempt: 1, message: { role: "assistant", content: [{ type: "thinking", thinking: "secret thought" }, { type: "text", text: "First part. " }] } } } } });
+  await root.emit({ entries: [], docs: { "pi.live": { run, generation: { attempt: 1, message: { role: "assistant", content: [{ type: "thinking", thinking: "secret thought" }, { type: "text", text: "First part. Second part." }, { type: "toolCall", id: "tc1", name: "bash", arguments: { command: "echo tool-secret" } }] } } } } });
+
+  const pieces = one.frames.filter((f) => f.live).map((f) => f.live);
+  assert.equal(pieces.length, 2, `two text deltas: ${JSON.stringify(pieces)}`);
+  assert.equal(pieces[0].id, pieces[1].id);
+  assert.deepEqual(pieces.map((p) => [p.at, p.text]), [[1, "First part. "], [1, "Second part."]]);
+  assert.deepEqual(two.frames.filter((f) => f.live), one.frames.filter((f) => f.live), "both clients receive the same pieces");
+  assert.equal(JSON.stringify(pieces).includes("secret thought"), false);
+  assert.equal(JSON.stringify(pieces).includes("tool-secret"), false);
+  assert.equal(JSON.stringify(pieces).includes("bash"), false);
+
+  // Assistant entry commits (even if pi.live still holds the same generation on that view): message_end follows and no extra live piece or clear is sent.
+  const finalMsg = { id: 1, kind: "pi.assistant", model: [{ role: "assistant", content: [{ type: "thinking", thinking: "secret thought" }, { type: "text", text: "First part. Second part." }, { type: "toolCall", id: "tc1", name: "bash", arguments: { command: "echo tool-secret" } }], stopReason: "toolUse" }] };
+  root.store.push(finalMsg);
+  await root.emit({ entries: [finalMsg], docs: { "pi.live": { run, generation: { attempt: 1, message: finalMsg.model[0] } } } });
+  const liveAfter = one.frames.filter((f) => f.live);
+  assert.equal(liveAfter.length, 2, "no duplicate live piece or clear on commit");
+  const liveIdx = one.frames.findIndex((f) => f.live);
+  const endIdx = one.frames.findIndex((f) => f.message?.type === "message_end");
+  assert.ok(liveIdx >= 0 && liveIdx < endIdx, "live pieces precede message_end");
+});
+
+test("live answer clears on retry/new attempt, shrink, divergence, and settle without final message; late joiner receives no pieces for in-flight answer", async (t) => {
+  const root = fakeRoot({ first: { entries: [], docs: {} } });
+  const hub = await piAttachHub(root, ctx);
+  t.after(() => hub.close());
+  const first = client();
+  hub.attach(first, door());
+  await until(() => first.frames.length === 1, "first history");
+
+  const run = { taskId: "task-1", turns: 0 };
+  await root.emit({ entries: [], docs: { "pi.live": { run, generation: { attempt: 1, message: { role: "assistant", content: [{ type: "text", text: "Attempt one" }] } } } } });
+  const firstId = first.frames.find((f) => f.live)?.live.id;
+  assert.ok(firstId, "first client got attempt 1 piece");
+
+  // Client joining mid-answer gets NO pieces for this answer.
+  const late = client();
+  hub.attach(late, door());
+  await until(() => late.frames.length === 1, "late history");
+  await root.emit({ entries: [], docs: { "pi.live": { run, generation: { attempt: 1, message: { role: "assistant", content: [{ type: "text", text: "Attempt one more" }] } } } } });
+  assert.deepEqual(late.frames.filter((f) => f.live), [], "late joiner receives no pieces for in-flight answer");
+
+  // Retry (attempt 2): clears attempt 1 for first client and starts a new id for both present clients.
+  await root.emit({ entries: [], docs: { "pi.live": { run, generation: { attempt: 2, message: { role: "assistant", content: [{ type: "text", text: "Attempt two" }] } } } } });
+  const firstLive = first.frames.filter((f) => f.live).map((f) => f.live);
+  assert.deepEqual(firstLive[2], { id: firstId, clear: true }, "attempt 1 cleared");
+  const secondId = firstLive[3]?.id;
+  assert.ok(secondId && secondId !== firstId, "attempt 2 uses fresh id");
+  assert.equal(firstLive[3].text, "Attempt two");
+  assert.deepEqual(late.frames.filter((f) => f.live).map((f) => f.live), [{ id: secondId, at: 0, text: "Attempt two" }], "late joiner gets pieces for new attempt");
+
+  // Shrink resets to a fresh id.
+  await root.emit({ entries: [], docs: { "pi.live": { run, generation: { attempt: 2, message: { role: "assistant", content: [{ type: "text", text: "Att" }] } } } } });
+  const afterShrink = first.frames.filter((f) => f.live).map((f) => f.live);
+  assert.deepEqual(afterShrink[4], { id: secondId, clear: true }, "shrink clears previous id");
+  const thirdId = afterShrink[5]?.id;
+  assert.ok(thirdId && thirdId !== secondId);
+  assert.equal(afterShrink[5].text, "Att");
+
+  // Divergence resets to a fresh id.
+  await root.emit({ entries: [], docs: { "pi.live": { run, generation: { attempt: 2, message: { role: "assistant", content: [{ type: "text", text: "Different words" }] } } } } });
+  const afterDiverge = first.frames.filter((f) => f.live).map((f) => f.live);
+  assert.deepEqual(afterDiverge[6], { id: thirdId, clear: true }, "divergence clears previous id");
+  const fourthId = afterDiverge[7]?.id;
+  assert.ok(fourthId && fourthId !== thirdId);
+  assert.equal(afterDiverge[7].text, "Different words");
+
+  // Settle/abort without final pi.assistant message: clears before agent_settled, and no piece after.
+  await root.emit({ entries: [], docs: { "pi.live": { runFailure: { reason: "aborted" } } } });
+  const clearIdx = first.frames.findIndex((f) => f.live?.id === fourthId && f.live?.clear === true);
+  const settledIdx = first.frames.findIndex((f) => f.message?.type === "agent_settled");
+  assert.ok(clearIdx >= 0 && clearIdx < settledIdx, "clear arrives before agent_settled");
+  assert.equal(first.frames.slice(settledIdx + 1).some((f) => f.live), false, "no piece after agent_settled");
+});
+
+test("late joiner excluded when attaching during thinking-only update, when text shrinks or diverges under the same generation key, and when a generation key was already active in the initial snapshot", async (t) => {
+  // Part 1: generation key already active (thinking-only) in the hub's initial snapshot is never streamed.
+  const initRun = { taskId: "task-0", turns: 0 };
+  const initRoot = fakeRoot({
+    first: {
+      entries: [],
+      docs: {
+        "pi.live": {
+          run: initRun,
+          generation: { attempt: 1, message: { role: "assistant", content: [{ type: "thinking", thinking: "already thinking" }] } },
+        },
+      },
+    },
+  });
+  const initHub = await piAttachHub(initRoot, ctx);
+  t.after(() => initHub.close());
+  const initialClient = client();
+  initHub.attach(initialClient, door());
+  await until(() => initialClient.frames.length === 1, "initial hub history");
+  await initRoot.emit({
+    entries: [],
+    docs: {
+      "pi.live": {
+        run: initRun,
+        generation: { attempt: 1, message: { role: "assistant", content: [{ type: "thinking", thinking: "already thinking" }, { type: "text", text: "from initial generation" }] } },
+      },
+    },
+  });
+  assert.deepEqual(initialClient.frames.filter((f) => f.live), [], "attempt already active in initial snapshot never streams");
+  // Next attempt on that same hub streams normally.
+  await initRoot.emit({
+    entries: [],
+    docs: {
+      "pi.live": {
+        run: initRun,
+        generation: { attempt: 2, message: { role: "assistant", content: [{ type: "text", text: "next attempt streams" }] } },
+      },
+    },
+  });
+  assert.deepEqual(initialClient.frames.filter((f) => f.live).map((f) => f.live.text), ["next attempt streams"]);
+
+  // Part 2 & 3: client attaching during thinking-only update gets no text for that attempt, even after shrink/divergence under the same key.
+  const root = fakeRoot({ first: { entries: [], docs: {} } });
+  const hub = await piAttachHub(root, ctx);
+  t.after(() => hub.close());
+  const early = client();
+  hub.attach(early, door());
+  await until(() => early.frames.length === 1, "early history");
+
+  const run = { taskId: "task-1", turns: 0 };
+  // Generation starts thinking-only.
+  await root.emit({ entries: [], docs: { "pi.live": { run, generation: { attempt: 1, message: { role: "assistant", content: [{ type: "thinking", thinking: "plan..." }] } } } } });
+  assert.deepEqual(early.frames.filter((f) => f.live), [], "no live frame for thinking");
+
+  // Late terminal attaches during the thinking-only phase.
+  const lateDuringThinking = client();
+  hub.attach(lateDuringThinking, door());
+  await until(() => lateDuringThinking.frames.length === 1, "lateDuringThinking history");
+
+  // Text arrives under the same generation key: only early receives it.
+  await root.emit({ entries: [], docs: { "pi.live": { run, generation: { attempt: 1, message: { role: "assistant", content: [{ type: "thinking", thinking: "plan..." }, { type: "text", text: "First answer" }] } } } } });
+  assert.deepEqual(early.frames.filter((f) => f.live).map((f) => f.live.text), ["First answer"]);
+  assert.deepEqual(lateDuringThinking.frames.filter((f) => f.live), [], "terminal attached during thinking-only update gets no text for that attempt");
+
+  // Another late terminal attaches mid-text, then text shrinks and diverges under the SAME generation key.
+  const lateMidText = client();
+  hub.attach(lateMidText, door());
+  await until(() => lateMidText.frames.length === 1, "lateMidText history");
+
+  await root.emit({ entries: [], docs: { "pi.live": { run, generation: { attempt: 1, message: { role: "assistant", content: [{ type: "thinking", thinking: "plan..." }, { type: "text", text: "Fir" }] } } } } });
+  await root.emit({ entries: [], docs: { "pi.live": { run, generation: { attempt: 1, message: { role: "assistant", content: [{ type: "thinking", thinking: "plan..." }, { type: "text", text: "Diverged" }] } } } } });
+  // Also empty text block then text again under the SAME generation key.
+  await root.emit({ entries: [], docs: { "pi.live": { run, generation: { attempt: 1, message: { role: "assistant", content: [{ type: "thinking", thinking: "plan..." }] } } } } });
+  await root.emit({ entries: [], docs: { "pi.live": { run, generation: { attempt: 1, message: { role: "assistant", content: [{ type: "thinking", thinking: "plan..." }, { type: "text", text: "After empty" }] } } } } });
+
+  assert.deepEqual(lateDuringThinking.frames.filter((f) => f.live), [], "still excluded after shrink/divergence/empty under same key");
+  assert.deepEqual(lateMidText.frames.filter((f) => f.live), [], "mid-text late joiner excluded after shrink/divergence/empty under same key");
+  const earlyTexts = early.frames.filter((f) => f.live && !f.live.clear).map((f) => f.live.text);
+  assert.deepEqual(earlyTexts, ["First answer", "Fir", "Diverged", "After empty"]);
+});
+
+test("record-mode hub (Grok/Muse) never sends live pieces", async (t) => {
+  const root = fakeRoot({ first: { entries: [], docs: {} } });
+  const hub = await piAttachHub(root, ctx, undefined, { model: "grok-4.7" });
+  t.after(() => hub.close());
+  const one = client();
+  hub.attach(one, door());
+  await until(() => one.frames.length === 1, "history");
+  await root.emit({ entries: [], docs: { "pi.live": { run: { taskId: "t1", turns: 0 }, generation: { attempt: 1, message: { role: "assistant", content: [{ type: "text", text: "should not stream" }] } } } } });
+  assert.deepEqual(one.frames.filter((f) => f.live), [], "record mode sends no live pieces");
+});

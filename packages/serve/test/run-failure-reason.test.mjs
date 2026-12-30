@@ -51,3 +51,16 @@ test("a class the run's end kept is served before the runner's end words: with o
   // No class kept: the words decide, as before.
   assert.equal(keptFailureCause(false, undefined, {}), undefined);
 });
+
+test("only the end a lost runner got says runner_lost, on an agent's run and on a workflow's, whatever its words", async () => {
+  const { keptFailureCause, withFailureReason } = await import("../dist/end-evidence.js");
+  const words = lostTooOftenWords(3);
+  const served = (workflow, run, said = words) => withFailureReason(errorOfRow(said, undefined, keptFailureCause(workflow, undefined, run)), workflow, undefined, run, said).details;
+  for (const workflow of [false, true]) {
+    assert.deepEqual(served(workflow, { failureCause: "platform", runnerLost: true }), { reason: "platform", runner_lost: true });
+    assert.deepEqual(served(workflow, { failureCause: "platform" }), { reason: "platform" });
+    assert.deepEqual(served(workflow, { failureCause: "platform" }, storeRefused("x")), { reason: "platform" });
+  }
+  // An end of another class never carries it.
+  assert.equal(served(false, { failureCause: "harness_error", runnerLost: true }).runner_lost, undefined);
+});

@@ -354,7 +354,10 @@ test("pi: a silent turn whose cap leaves no room to ask again says so in one tim
   const { api } = await serve(t, { faux: WRAPUP_SILENT });
   assert.equal((await api("POST", "/agents", agent("pages", PAGES))).status, 201);
   const { run, item, rows } = await cappedOn(api, "pages", "go", 0.5);
-  const before = silentAtCap({ id: "pages", content: "go", answer: "", usd: 0, basis: "estimate", cap: 0.5, room: 0.5, tokens: { input: 2427, output: 0, requests: 1 } });
+  // The prompt names today, and the estimate counts its letters: a few tokens more or less by the day.
+  const { input } = run.cost.tokens;
+  assert.ok(Math.abs(input - 2427) <= 5, `${input} input tokens`);
+  const before = silentAtCap({ id: "pages", content: "go", answer: "", usd: 0, basis: "estimate", cap: 0.5, room: 0.5, tokens: { input, output: 0, requests: 1 } });
   assert.deepEqual(steady(run), before.run);
   assert.deepEqual(steady(item), before.item);
   saidOnce(rows);

@@ -400,6 +400,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         })),
         // The host's gate, asked about each host-tool call before its intent is written.
         ...(io.gate ? { gate: (call: GateCall) => io.gate!({ ...call, tool: hostName(call.tool) }) } : {}),
+        ...(io.crosses ? { crosses: io.crosses } : {}),
         // The host's record of a code-mode `exec`: its row, and its script's calls under it.
         ...(io.ownCalls ? { ownCalls: io.ownCalls } : {}),
         ...(io.hostNotes ? { hostNotes: io.hostNotes } : {}),
@@ -711,11 +712,12 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           const admitted = admitting.then(async () => {
             await ready();
             // A session with clients keeps the host's id: a client's turn/start waits on its own, and the runner's says the text
-            // is no person's (attach.ts). One placed before is new, the runner's still told as its.
-            const runners = sent?.id !== undefined && RUNNER_ID.test(sent.id);
-            const kept = hub && sent?.id && (runners || CLIENT_ID.test(sent.id)) ? sent.id : undefined;
+            // is no person's (attach.ts). One placed before is new, its first id still in it: the runner's is told as its, a
+            // client's as the message that client sent (unless that would read as the runner's: "agentrun", say).
+            const kept = hub && sent?.id && (RUNNER_ID.test(sent.id) || CLIENT_ID.test(sent.id)) ? sent.id : undefined;
             const placed = kept !== undefined && drive.state().submissions.some((s) => s.id === kept);
-            const id = kept === undefined || (placed && !runners) ? randomUUID() : placed ? `${kept}:${randomUUID()}` : kept;
+            const misread = kept !== undefined && !RUNNER_ID.test(kept) && RUNNER_ID.test(`${kept}:`);
+            const id = kept === undefined || (placed && misread) ? randomUUID() : placed ? `${kept}:${randomUUID()}` : kept;
             await drive.submit({ id, kind: "prompt", text });
             void run();
           });
@@ -759,6 +761,12 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           void turn.then(own, own);
         },
         holds: (id) => holdsSubmission(drive.state(), id),
+        async lost(id) {
+          if (!between() || session.state !== "idle") return false;
+          const folded = drive.state();
+          if (!folded.placed.has(id)) return false;
+          return owedSubmissions(folded, [id], summarizeRollout(await resumedRollout(new NativeJournal(drive), spec))).length > 0;
+        },
         async recover() {
           if (session.state !== "open_turn") throw new Error("agentrun-harness-codex: there is no turn to recover");
           // Another stop, while the drive opens again, stops this turn too.

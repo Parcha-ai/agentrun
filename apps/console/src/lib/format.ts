@@ -167,14 +167,15 @@ export const chargeWords = (u: { usd: number | null; so_far_usd?: number; unpric
  *  whole cost; a run that has ended (`ended`) says what is known without "so far" ("$0.0123 known · 1 not priced"), as its
  *  usage row says its cost. Never a billed amount, never an invented zero. A run on the server's ChatGPT plan alone says
  *  its tokens ("41.2K tokens · Using ChatGPT plan"), never "$0.00"; one that also spent dollars says them, then "+ ChatGPT
- *  plan". A run on Claude Code's login says "on your Claude plan" in the same places. A run whose every model request went
- *  to a free model (`free`: its known price is $0 for every token) says why its cost is $0 (FREE_COST). */
+ *  plan". A run on Claude Code's login says "on your Claude plan" in the same places, and one on an OpenCode Go plan "on
+ *  an OpenCode Go plan". A run whose every model request went to a free model (`free`: its known price is $0 for every
+ *  token) says why its cost is $0 (FREE_COST). */
 export function cost(c: Cost | null | undefined, { ended = false }: { ended?: boolean } = {}): string {
   const plan = planOf(c);
-  const claude = plan?.on === "claude_code";
-  if (plan && c?.usd === 0) return `${compact(plan.tokens)} tokens · ${claude ? "On your Claude plan" : "Using ChatGPT plan"}`;
+  const [alone, beside] = plan?.on === "claude_code" ? ["On your Claude plan", "your Claude plan"] : plan?.on === "opencode_go" ? ["On an OpenCode Go plan", "OpenCode Go plan"] : ["Using ChatGPT plan", "ChatGPT plan"];
+  if (plan && c?.usd === 0) return `${compact(plan.tokens)} tokens · ${alone}`;
   const words = dollarWords(c, ended);
-  return plan ? `${words} + ${claude ? "your Claude plan" : "ChatGPT plan"}` : words;
+  return plan ? `${words} + ${beside}` : words;
 }
 function dollarWords(c: Cost | null | undefined, ended: boolean): string {
   const known = soFar(c);
@@ -186,12 +187,13 @@ function dollarWords(c: Cost | null | undefined, ended: boolean): string {
 }
 
 /** What a run used on a person's plan (chatgpt/1 `cost.plan`): its requests there, their tokens, and which plan (`on`:
- *  the ChatGPT sign-in, or Claude Code's login), which cost no dollars here; undefined for a run that made none. A run on
- *  the plan alone says its tokens, never "$0.00" (cost). */
-export const planOf = (c: Cost | null | undefined): { requests: number; tokens: number; on?: "chatgpt" | "claude_code" } | undefined =>
+ *  the ChatGPT sign-in, Claude Code's login, or an OpenCode Go plan), which cost no dollars here; undefined for a run that
+ *  made none. A run on the plan alone says its tokens, never "$0.00" (cost). */
+export const planOf = (c: Cost | null | undefined): { requests: number; tokens: number; on?: "chatgpt" | "claude_code" | "opencode_go" } | undefined =>
   c?.plan && c.plan.requests > 0 ? c.plan : undefined;
 /** The hover words for a run's plan requests: no dollars here, the plan's own limits. */
-export const planNoDollars = (plan: { on?: string }): string => (plan.on === "claude_code" ? LOGIN_NO_DOLLARS : PLAN_NO_DOLLARS);
+export const planNoDollars = (plan: { on?: string }): string => (plan.on === "claude_code" ? LOGIN_NO_DOLLARS : plan.on === "opencode_go" ? GO_NO_DOLLARS : PLAN_NO_DOLLARS);
+const GO_NO_DOLLARS = "Requests on an OpenCode Go plan cost no dollars here; the plan's own limits apply.";
 
 /** 1,284 / 12.9K / 4.2M. */
 export function compact(n: number): string {

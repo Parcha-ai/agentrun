@@ -9,8 +9,10 @@
 //   assistant and tool result messages, never a system entry (it names the session's tools and instructions) or a row
 //   the host keeps for itself (a phase, but for the one that marks a stopped message; a session key, a request's start), the latest HISTORY_MAX bytes of them whole.
 // - Then each commit to the conversation, as its watch sees it, goes to every client as pi's events: a run's start and
-//   end, each new message once its entry is committed (no streamed text), each tool call's start and result, and the
-//   messages waiting for the turn. A message the console, the API or a trigger sent looks the same as a client's.
+//   end, each new message once its entry is committed, each tool call's start and result, and the messages waiting for
+//   the turn; while a pi assistant answer is being written (`pi.live`), its text blocks stream ahead as `{ live }` frames
+//   to the clients present when the answer began. A message the console, the API or a trigger sent looks the same as a
+//   client's.
 // - A client's `prompt`, `steer` and `follow_up` are the run's next message through the door, its text alone; its `abort`
 //   is the door's stop of the run's turn. Every other command is refused in words, to that client alone.
 // - The run's background commands alive now (`background`) go to every client when the list changes, and to a new client
@@ -81,6 +83,34 @@ const COST = new Set(["cost"]);
 
 const isObject = (value: unknown): value is Frame => typeof value === "object" && value !== null && !Array.isArray(value);
 const omit = (value: Frame, keys: ReadonlySet<string>): Frame => Object.fromEntries(Object.entries(value).filter(([key]) => !keys.has(key)));
+
+/** The non-empty text blocks of `pi.live.generation.message`, by index in `content`. Thinking and tool calls are left out. */
+function liveTextBlocks(live: LiveState): Map<number, string> {
+  const blocks = new Map<number, string>();
+  const message = live.generation?.message;
+  if (!isObject(message) || message.role !== "assistant" || !Array.isArray(message.content)) return blocks;
+  for (let at = 0; at < message.content.length; at += 1) {
+    const part = message.content[at];
+    if (isObject(part) && part.type === "text" && typeof part.text === "string" && part.text.length > 0) blocks.set(at, part.text);
+  }
+  return blocks;
+}
+
+/** Whether `next` extends every text block already sent in `prev` without shrinking or diverging. */
+function extendsBlocks(prev: ReadonlyMap<number, string>, next: ReadonlyMap<number, string>): boolean {
+  for (const [at, text] of prev) {
+    const now = next.get(at);
+    if (now === undefined || !now.startsWith(text)) return false;
+  }
+  return true;
+}
+
+/** Identity of the active generation attempt in `pi.live`, or undefined when no generation is active. */
+function generationKey(live: LiveState): string | undefined {
+  const attempt = live.generation?.attempt;
+  if (typeof attempt !== "number") return undefined;
+  return `${live.run?.taskId ?? ""}:${live.run?.turns ?? ""}:${attempt}`;
+}
 
 /** Whether the run's cap refused `message`'s request: its own mark says so, or, on an older entry that has none, its error
  *  is the cap's words alone or the model proxy's answer with the cap's code. */
@@ -160,6 +190,13 @@ export async function piAttachHub(root: Conversation, context: Context, window?:
   const calls = new Map<string, { name: unknown; args: unknown }>();
   const started = new Set<string>();
   const sizes = new WeakMap<Frame, number>();
+  /** The live assistant answer currently streaming to the clients that were present when it started. */
+  type Streaming = { readonly id: string; readonly key: string; readonly to: readonly Member[]; readonly sent: Map<number, string>; emitted: boolean };
+  let streaming: Streaming | undefined;
+  let liveSeq = 0;
+  /** A generation key already in flight when the hub started or already committed as `pi.assistant`: never streamed. */
+  const firstLive = (first.docs["pi.live"] ?? {}) as LiveState;
+  let ignoredGen: string | undefined = !record ? generationKey(firstLive) : undefined;
   // Joins and the watch's calls take turns on one line, so a client's history ends exactly where the frames it is sent
   // begin. A failure on it never stops the next.
   let line: Promise<void> = Promise.resolve();
@@ -301,10 +338,31 @@ export async function piAttachHub(root: Conversation, context: Context, window?:
     const missed: EntryRecord[] = [];
     let hole = false;
     if (view.before !== undefined && view.before > last) await read({ minEntryId: (last + 1) as EntryId, maxEntryId: view.before, order: "ascending" }, (entry) => void missed.push(entry)).catch(() => void (hole = true));
-    if (hole) for (const member of members) toMember(member, { history: [], open: running, error: UNREAD });
-    const fresh = [...missed, ...view.entries.filter((entry) => entry.id > last)];
     const live = (view.docs["pi.live"] ?? {}) as LiveState;
+    if (hole) {
+      streaming = undefined;
+      ignoredGen = generationKey(live);
+      for (const member of members) toMember(member, { history: [], open: running, error: UNREAD });
+    }
+    const fresh = [...missed, ...view.entries.filter((entry) => entry.id > last)];
     const events: Frame[] = [];
+    const clearStreaming = () => {
+      if (!streaming) return;
+      const current = streaming;
+      streaming = undefined;
+      if (!current.emitted) return;
+      const frame: Frame = { live: { id: current.id, clear: true } };
+      for (const member of current.to) toMember(member, frame);
+    };
+    const resetStreaming = () => {
+      if (!streaming) return;
+      const current = streaming;
+      if (current.emitted) {
+        const frame: Frame = { live: { id: current.id, clear: true } };
+        for (const member of current.to) toMember(member, frame);
+      }
+      streaming = { id: `p${++liveSeq}`, key: current.key, to: current.to.filter((member) => !member.gone), sent: new Map(), emitted: false };
+    };
     const start = (callId: string) => {
       const call = calls.get(callId);
       if (!call || started.has(callId)) return;
@@ -317,12 +375,14 @@ export async function piAttachHub(root: Conversation, context: Context, window?:
       started.clear();
     };
     if (!running && live.run) events.push({ type: "agent_start" });
+    let committedAssistant = false;
     for (const entry of fresh) {
       last = Math.max(last, entry.id);
       const turn = record && recordTurnOf(entry);
       if (turn === "open" && !running) events.push({ type: "agent_start" });
       for (const message of messagesOf(entry)) {
         if (message.role !== "toolResult") {
+          if (message.role === "assistant") committedAssistant = true;
           remember(message);
           events.push({ type: "message_end", message });
           continue;
@@ -348,13 +408,47 @@ export async function piAttachHub(root: Conversation, context: Context, window?:
       events.push({ type: "queue_update", ...waiting });
     }
     if (!record) {
-      if (running && !live.run) settled(live.runFailure?.reason === "aborted");
+      if (committedAssistant) {
+        streaming = undefined;
+        ignoredGen = generationKey(live);
+      }
+      if (running && !live.run) {
+        clearStreaming();
+        ignoredGen = undefined;
+        settled(live.runFailure?.reason === "aborted");
+      }
       running = live.run !== undefined;
     }
     modelOf(view);
     for (const event of events) {
       const frame = { message: event };
       for (const member of members) toMember(member, frame);
+    }
+    // Stream text blocks of the active pi generation to clients present when the generation began.
+    if (!record && !committedAssistant && live.run !== undefined) {
+      const genKey = generationKey(live);
+      if (genKey !== ignoredGen) ignoredGen = undefined;
+      if (genKey === undefined) {
+        clearStreaming();
+      } else if (genKey !== ignoredGen) {
+        if (streaming && streaming.key !== genKey) clearStreaming();
+        if (!streaming) streaming = { id: `p${++liveSeq}`, key: genKey, to: [...members].filter((member) => !member.gone), sent: new Map(), emitted: false };
+        const blocks = liveTextBlocks(live);
+        if (blocks.size === 0) {
+          if (streaming.sent.size > 0) resetStreaming();
+        } else {
+          if (!extendsBlocks(streaming.sent, blocks)) resetStreaming();
+          for (const [at, text] of [...blocks.entries()].sort((a, b) => a[0] - b[0])) {
+            const prev = streaming.sent.get(at) ?? "";
+            if (text.length <= prev.length) continue;
+            const delta = text.slice(prev.length);
+            streaming.sent.set(at, text);
+            streaming.emitted = true;
+            const frame: Frame = { live: { id: streaming.id, at, text: delta } };
+            for (const member of streaming.to) toMember(member, frame);
+          }
+        }
+      }
     }
   };
 
