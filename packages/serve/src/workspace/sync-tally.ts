@@ -2,7 +2,6 @@
 // numbers, codes and kinds from the fixed list below, never an error's words, a path, an address or a key.
 import { AsyncLocalStorage } from "node:async_hooks";
 import { type ComputerClient, readFromCopy } from "@parcha/agentrun-computer";
-import { outsideCall } from "../paid-calls.js";
 import { type StepFields, stepNow } from "../step-marks.js";
 
 /** How a try broke off, by the first of these its error's words match, at most five causes deep; else `other`. */
@@ -139,8 +138,9 @@ export class SyncTally {
   }
   /** Asks the sync's computer one ping, beside the sync and never waited for: past PING_MS, or once the sync is over
    *  (end), it is given up. Nothing it answers changes the sync, and it is no part of the tool call the sync is made in:
-   *  nobody reads its answer, so a computer it finds lost is told to the call that finds it next. */
-  ping(): void {
+   *  nobody reads its answer, so a computer it finds lost is told to the call that finds it next. `outside`: what runs it
+   *  so (paid-calls.ts outsideCall), handed in, since this module loads before the server's address is up. */
+  ping(outside: <T>(work: () => T) => T): void {
     const client = this.#client;
     if (client === undefined || this.#pingMs !== undefined || this.#over.signal.aborted) return;
     this.#pingMs = "none";
@@ -149,7 +149,7 @@ export class SyncTally {
     const heard = (ok: boolean): void => {
       if (!signal.aborted) this.#pingMs = ok ? Math.round(stepNow() - at) : "refused";
     };
-    void outsideCall(async () => client.call("ping", {}, { signal })).then(
+    void outside(async () => client.call("ping", {}, { signal })).then(
       (answer) => heard(answer.ok),
       () => heard(false),
     );

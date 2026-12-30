@@ -27,6 +27,7 @@
 import { logLine } from "../print.js";
 import { ByteBudget, type ComputerClient, fail, type FolderMeta, folderPathProblem, FolderSync, ok, type Release, type Result, SYNC_MAX_BYTES, SYNC_MAX_ENTRIES, SYNC_WINDOW_BYTES, type SyncAsked, syncBudget, type SyncSink, type TarEntry, type Unkept, WORKSPACE } from "@parcha/agentrun-computer";
 import { WRITE_TRIES_MS } from "./archil-disk.js";
+import { outsideCall } from "../paid-calls.js";
 import { fetchTallied, PING_AFTER_MS, SyncTally, syncTally } from "./sync-tally.js";
 import { within } from "./computer-reconnect.js";
 import { asOwnWords, ownWords, saidAlready } from "./provider-error-words.js";
@@ -554,7 +555,7 @@ export function syncOf(held: HeldFolder, mark?: StepMarks, runId?: string, faile
         }
         const tally = new SyncTally(held.cut?.signal);
         const open = runId === undefined ? undefined : openStep(runId, "computer.sync");
-        const ping = mark ? setTimeout(() => tally.ping(), PING_AFTER_MS).unref() : undefined;
+        const ping = mark ? setTimeout(() => tally.ping(outsideCall), PING_AFTER_MS).unref() : undefined;
         try {
           const once = () => (left.files = 0, syncTally.run(tally, () => held.folder!.sync({ ...(redact ? { unkept: (unkept) => unkeptWords(unkept, redact) } : {}), ...(how?.last ? { last: true } : {}), ...(how?.quiet ? { quiet: true } : {}), ...(mark ? { listed: (entries) => { listed = entries; tally.listed(); }, fetched: () => void (tally.files += 1) } : {}), ...(open ? { taken: (bytes) => void (open.bytes = bytes) } : {}), ...(mayLeave ? { moving: (files, bytes) => { left.files = files; left.bytes = bytes; } } : {}), moved: () => { held.moves = (held.moves ?? 0) + 1; held.moved?.(); } })));
           // One that failed is made again, once, while its computer is there: what landed is not sent again. After a
