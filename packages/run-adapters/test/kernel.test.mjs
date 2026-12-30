@@ -43,6 +43,25 @@ test("a process that died inside a never effect leaves it interrupted: the next 
   assert.equal(ran, false);
 });
 
+test("what the host knows of an interrupted call's end stands in its error and in the recovery note; a call it knows nothing of, and one that is safe to repeat, read as before", async () => {
+  const store = memorySessionStore();
+  const first = await open(store);
+  await diesInside(first, 'tool:c1', { name: 'tool.bash', replay: 'never', input: { command: 'make' } });
+  await diesInside(first, 'tool:c2', { name: 'tool.pay', replay: 'never', input: { amount: 5 } });
+  await diesInside(first, 'tool:c3', { name: 'tool.look', replay: 'safe', input: {} });
+  const asked = [];
+  const known = 'interrupted: the command was ended after 4 seconds.';
+  const next = await openDrive({ writer: await store.open('run-1'), signal: new AbortController().signal, cutWords: (callId) => (asked.push(callId), callId === 'c2' ? undefined : known) });
+  const { effects } = next.state();
+  assert.deepEqual(effects.get('tool:c1').error, { message: known, interrupted: true, known: true });
+  assert.deepEqual(effects.get('tool:c2').error, { message: INTERRUPTED_TEXT, interrupted: true });
+  assert.notEqual(effects.get('tool:c3').status, 'failed');
+  assert.deepEqual(asked, ['c1', 'c2']);
+  await assert.rejects(next.effect('tool:c1', { name: 'tool.bash', replay: 'never', input: { command: 'make' } }, async () => 'never runs'), (error) => error.error.message === known);
+  // Written once: a later drive reads it from the records, whatever its host still knows.
+  assert.deepEqual((await open(store)).state().effects.get('tool:c1').error, { message: known, interrupted: true, known: true });
+});
+
 test('a process that died inside a safe effect leaves it to run again, as its next attempt', async () => {
   const store = memorySessionStore();
   await diesInside(await open(store), 'tool:r1', { name: 'tool.read', replay: 'safe', input: {} });

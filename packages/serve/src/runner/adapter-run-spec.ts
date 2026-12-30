@@ -182,6 +182,8 @@ export interface ClaimComputer {
   readonly replaced?: Replaced;
   /** The kept computer it took back and saved whole (computer-for-claim.ts ClaimComputer.savedWhole). */
   readonly savedWhole?: string;
+  /** What became of the commands an earlier claim's runner did not see end (computer-for-claim.ts ClaimComputer.lookAtLeft). */
+  readonly lookAtLeft?: AdapterRunSpec["lookAtLeft"];
   /** The kind of computer a park of the run keeps (computer-for-claim.ts ClaimComputer.keeps). */
   readonly keeps?: KeptKind;
   /** A port of the computer through its provider's tunnel (computer-for-claim.ts ClaimComputer.port). */
@@ -1715,6 +1717,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
     // A computer that replaced an earlier claim's: the model is told once, on its next request (the loop's computer note).
     ...(computer.replaced ? { computerNote: computerReplacedNote(computer.replaced) } : {}),
     ...(computer.savedWhole === undefined ? {} : { savedWhole: computer.savedWhole }),
+    ...(computer.lookAtLeft ? { lookAtLeft: computer.lookAtLeft } : {}),
     // A computer that reaches less than the internet: the model is told once in the run, on its first request, where it
     // reaches (nowhere, or the hosts of its list).
     ...(computer.reach && computer.computer && computer.computer.kind !== "browser" && computer.computer.kind !== "embedded" ? { computerReachNote: computerReachNote({ kind: computer.computer.kind, reach: computer.reach }) } : {}),
