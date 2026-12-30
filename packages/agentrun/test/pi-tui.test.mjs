@@ -142,7 +142,7 @@ test("the TUI's pi packages are the launcher's own dependencies: pi-coding-agent
   assert.equal(own["@earendil-works/pi-tui"], pi.dependencies["@earendil-works/pi-tui"], "the pi-tui that pi draws with");
 });
 
-test("a line typed is a command for the run (a prompt; while it works a steer; with Alt+Enter a follow-up), this TUI's own, or refused here in the hub's words: !command and every pi built-in command but /quit", async () => {
+test("a line typed is a command for the run (a prompt; while it works a steer; with Alt+Enter a follow-up), this TUI's own, or refused here in the hub's words", () => {
   assert.deepEqual(commandFor("fix it"), { send: { type: "prompt", message: "fix it" } });
   assert.deepEqual(commandFor("and this", { working: true }), { send: { type: "steer", message: "and this" } });
   assert.deepEqual(commandFor("later", { working: true, followUp: true }), { send: { type: "follow_up", message: "later" } });
@@ -151,14 +151,133 @@ test("a line typed is a command for the run (a prompt; while it works a steer; w
   assert.deepEqual(commandFor("/usr/bin is where"), { send: { type: "prompt", message: "/usr/bin is where" } }, "a path is text");
   assert.deepEqual(commandFor("/review the diff"), { send: { type: "prompt", message: "/review the diff" } }, "a name of no one's here goes as typed");
   assert.equal(commandFor("   "), undefined);
-  for (const line of ["!ls -la", "!! env", "/model gpt-x", "/thinking high", "/compact keep the plan", "/raise-cap 5", "/login"]) assert.deepEqual(commandFor(line), { refused: NOT_OFFERED }, line);
-  for (const line of ["/new", "/resume", "/tree", "/fork", "/clone", "/name the plan", "/export"]) assert.deepEqual(commandFor(line), { refused: NEW_RUN }, line);
+  for (const line of ["!ls -la", "!! env", "/model gpt-x", "/thinking high", "/compact keep the plan", "/raise-cap 5", "/login", "/logout", "/settings", "/scoped-models", "/reload", "/trust", "/bug"]) assert.deepEqual(commandFor(line), { refused: NOT_OFFERED }, line);
+  for (const line of ["/new", "/resume", "/tree", "/fork", "/clone", "/import", "/name the plan", "/export", "/share"]) assert.deepEqual(commandFor(line), { refused: NEW_RUN }, line);
   assert.equal(NOT_OFFERED, "agentrun: the run decides this itself. From this terminal you can send it messages, and stop it with Esc");
   assert.equal(NEW_RUN, "agentrun: a new conversation is a new run: start one with agentrun pi");
+});
+
+test("every pi built-in has an explicit local action or a refusal", async () => {
   // pi's own list, from the pinned pi: a command a later pi adds is sent as text only once someone decided it should be.
   const { BUILTIN_SLASH_COMMANDS } = await import(new URL("./core/slash-commands.js", import.meta.resolve("@earendil-works/pi-coding-agent")).href);
   assert.ok(BUILTIN_SLASH_COMMANDS.length > 20);
-  for (const { name } of BUILTIN_SLASH_COMMANDS) if (name !== "quit") assert.ok(commandFor(`/${name}`).refused, `/${name}`);
+  for (const { name } of BUILTIN_SLASH_COMMANDS) {
+    const action = commandFor(`/${name}`);
+    if (["quit", "hotkeys", "copy", "session"].includes(name)) assert.deepEqual(action, { local: name });
+    else assert.ok(action.refused, `/${name}`);
+  }
+});
+
+// Let pi update its suggestions between keystrokes, just as on a terminal.
+async function typeIn(editor, keys) {
+  for (const key of keys) {
+    editor.handleInput(key);
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}
+
+test("/ opens pi's list of just the five local commands, and Tab completes /co", async () => {
+  const { editor } = new PiScreen({ terminal: terminal(), runId: "run-1" });
+  await typeIn(editor, "/");
+  assert.ok(editor.isShowingAutocomplete());
+  const rows = editor.render(110).slice(3).map((line) => stripVTControlCharacters(line).match(/[a-z]+/)?.[0]);
+  assert.deepEqual(rows.sort(), ["copy", "help", "hotkeys", "quit", "session"]);
+  await typeIn(editor, "co\t");
+  assert.equal(editor.getText().trim(), "/copy");
+  assert.equal(editor.isShowingAutocomplete(), false);
+});
+
+test("Enter completes /he and runs /help, which explains the list", async () => {
+  const screen = new PiScreen({ terminal: terminal(), runId: "run-1" });
+  await typeIn(screen.editor, "/he\r");
+  assert.match(chatText(screen), /Type \/ .*commands/);
+  assert.match(chatText(screen), /Tab.*Enter.*Esc/);
+  assert.equal(screen.editor.getText(), "");
+});
+
+test("Esc closes the command list while working, then another Esc stops the turn", async (t) => {
+  const hub = await hubOf(t, { history: [], open: true });
+  const { term } = await tuiOf(t, hub);
+  await until(async () => (await term.screen()).includes("Working."), "the turn");
+  await term.type("/");
+  assert.match(await term.screen(), /hotkeys/);
+  await term.type("\x1b");
+  assert.doesNotMatch(await term.screen(), /hotkeys/);
+  assert.deepEqual(hub.got, []);
+  await term.type("\x1b");
+  await until(() => hub.got.length, "the stop");
+  assert.deepEqual(hub.got.map(({ event }) => event), [{ type: "abort" }]);
+});
+
+test("paths and prompt names are sent as typed, with no local file suggestions", async () => {
+  const sent = [];
+  const screen = new PiScreen({ terminal: terminal(), runId: "run-1", send: async (event) => (sent.push(event), {}) });
+  screen.frame({ history: [] });
+  for (const message of ["/tmp/x is broken", "/review the diff", "/hi", "see /tmp/"]) {
+    await typeIn(screen.editor, message);
+    assert.equal(screen.editor.isShowingAutocomplete(), false, message);
+    await typeIn(screen.editor, "\r");
+    assert.deepEqual(sent.at(-1), { type: "prompt", message });
+  }
+  await typeIn(screen.editor, "/tmp/\t");
+  assert.equal(screen.editor.isShowingAutocomplete(), false);
+  assert.equal(screen.editor.getText(), "/tmp/");
+});
+
+test("/hotkeys lists the application bindings and their actions", () => {
+  const screen = new PiScreen({ terminal: terminal(), runId: "run-1" });
+  screen.submit("/hotkeys");
+  const keys = chatText(screen);
+  for (const row of [/Esc .*Stop the turn/i, /Ctrl\+C .*Clear the editor/i, /Ctrl\+D .*Leave/i, /Ctrl\+O .*Show tools/i, /Alt\+Enter .*Queue a message/i]) assert.match(keys, row);
+});
+
+test("/session gives the run, model and return command from the history alone", () => {
+  const screen = new PiScreen({ terminal: terminal(), runId: "run-1" });
+  screen.frame({ history: [], model: "example-model" });
+  screen.submit("/session");
+  assert.match(chatText(screen), /Run run-1\nModel example-model\nagentrun pi --run run-1/);
+});
+
+test("/changelog explains the terminal's limitation in one sentence", () => {
+  const screen = new PiScreen({ terminal: terminal(), runId: "run-1" });
+  screen.submit("/changelog");
+  assert.equal(chatText(screen), "agentrun pi does not show Pi’s changelog.");
+});
+
+test("/copy with no answer leaves the clipboard alone", async () => {
+  const copied = [];
+  const screen = new PiScreen({ terminal: terminal(), runId: "run-1", copyToClipboard: async (text) => copied.push(text) });
+  screen.frame({ history: [user("Hello")] });
+  await screen.submit("/copy");
+  assert.deepEqual(copied, []);
+  assert.match(chatText(screen), /No answer to copy yet/);
+});
+
+test("/copy sends the latest answer's text to the local clipboard and reports success or failure", async () => {
+  const copied = [];
+  const screen = new PiScreen({ terminal: terminal(), runId: "run-1", copyToClipboard: async (text) => {
+    if (copied.length === 2) throw new Error("unavailable");
+    copied.push(text);
+  } });
+  screen.frame({ history: HISTORY });
+  await screen.submit("/copy");
+  assert.match(chatText(screen), /Copied the last answer to the local clipboard/);
+  screen.frame({ message: { type: "message_end", message: assistant([{ type: "text", text: "New " }, { type: "text", text: "**answer**" }]) } });
+  await screen.submit("/copy");
+  assert.deepEqual(copied, ["Fixed `add` and all **12** tests pass.", "New **answer**"]);
+  await screen.submit("/copy");
+  assert.match(chatText(screen), /Could not copy/);
+  assert.equal(count(chatText(screen), "Copied the last answer"), 2);
+  screen.frame({ history: [] });
+  await screen.submit("/copy");
+  assert.match(chatText(screen), /No answer to copy yet/);
+});
+
+test("/quit leaves locally", () => {
+  const left = [];
+  const screen = new PiScreen({ terminal: terminal(), runId: "run-1", quit: (why) => left.push(why) });
+  screen.submit("/quit");
+  assert.deepEqual(left, ["quit"]);
 });
 
 test("the footer stays one line at any width: the folder goes first, the model and the link state stay", () => {
