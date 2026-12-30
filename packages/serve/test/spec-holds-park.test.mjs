@@ -55,6 +55,44 @@ for (const [what, how, lost] of [["park", { parked: "shutdown" }, undefined], ["
   });
 }
 
+// The step is waited for 5 s at most. What the tools' end answers past that changes nothing.
+for (const [what, how, lost] of [["park", { parked: "shutdown" }, undefined], ["leave", undefined, () => true]]) {
+  test(`a ${what}'s step is given up after 5 s: a later failure of the tools' end says nothing and sweeps nothing, and the checkout's removal comes once, after the computer`, async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const turn = () => new Promise((resolve) => setImmediate(resolve));
+    const asked = [], lines = [];
+    let sweep, fail, stepFailed;
+    const holds = new SpecHolds();
+    holds.logTo((line) => void lines.push(line));
+    const keepsNothing = async (beforeLetGo) => {
+      await beforeLetGo().catch((error) => void (stepFailed = error.message));
+      asked.push("let go");
+      return false;
+    };
+    holds.hold({
+      tools: { end: (options) => (asked.push("tools"), (sweep = options.sweep), new Promise((_, reject) => void (fail = reject))) },
+      stillHolds: () => true,
+      checkout: { end: async () => void asked.push("checkout") },
+      computer: { keeps: "sandbox", park: async (_cause, beforeLetGo) => keepsNothing(beforeLetGo), leave: keepsNothing, release: async () => void asked.push("release") },
+      ...(lost ? { lost } : {}),
+    });
+    let outcome;
+    void holds.release(how).then((answer) => void (outcome = answer));
+    await turn();
+    t.mock.timers.tick(4_999);
+    await turn();
+    assert.deepEqual(asked, ["tools"]);
+    t.mock.timers.tick(1);
+    await turn();
+    assert.deepEqual([outcome, asked], [{ kind: "released" }, ["tools", "let go", "checkout", "release"]]);
+    assert.match(stepFailed, /did not end within 5 s/);
+    assert.equal(await sweep(), false);
+    fail(new Error("the connection was cut"));
+    await turn();
+    assert.deepEqual([asked.length, lines], [4, []]);
+  });
+}
+
 test("a fulfilled computer release reports success even when it returns a value", async () => {
   const holds = new SpecHolds();
   const lines = [];

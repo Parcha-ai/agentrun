@@ -13,6 +13,7 @@
 // on is kept at a park, or left at a lost claim for the runner's next claim of the run.
 import type { ParkCause } from "../workspace/computer-kept.js";
 import { logLine } from "../print.js";
+import { BEFORE_LET_GO_MS } from "./loop-contract.js";
 
 /** One part a spec holds, by how it is let go. */
 type Held = {
@@ -67,6 +68,9 @@ export class SpecHolds {
   #releaseReported = false;
   #checkoutEnded: Promise<void> | undefined;
   #toolsEnded: Promise<void> | undefined;
+  /** The step before a computer is let go passed its limit (#endBeforeLetGo): what the tools' end does after is not
+   *  acted on. */
+  #toolsGivenUp = false;
   /** The claim has a pull request's checkout: the release removes it and only a claim on a new computer can make it
    *  again (the spec holds the checkout's answer after, unmarked). */
   #checkoutNeedsNewComputer = false;
@@ -89,8 +93,9 @@ export class SpecHolds {
    *  to another runner's claim, loop/release.ts), a computer that keeps (a desktop, a
    *  phone or a sandbox) is kept for the resume first: the tools' end is left out (the processes they started and their
    *  output live on it) and so is the revoke (its mount writes on); a keep that fails lets it go as above, the tools'
-   *  end and the checkout's removal before the computer (ClaimComputer.park's `beforeLetGo`), as does a park of a
-   *  computer this claim's gate turned off (computerOff). A claim the runner lost while it goes on claiming (`lost`)
+   *  end and the checkout's removal before the computer (ClaimComputer.park's `beforeLetGo`, waited for
+   *  BEFORE_LET_GO_MS at most), as does a park of a computer this claim's gate turned off (computerOff). A claim the
+   *  runner lost while it goes on claiming (`lost`)
    *  leaves such a computer running for the runner's next claim of the run instead, the same way (ClaimComputer.leave):
    *  that claim may take it back with what runs on it. */
   release(how?: { readonly parked?: ParkCause }): Promise<ClaimReleaseOutcome> {
@@ -109,8 +114,10 @@ export class SpecHolds {
   #endTools(): Promise<void> {
     return (this.#toolsEnded ??= (async () => {
       const tools = this.#held.tools;
-      if (tools) await tools.end({ sweep: () => this.stillHolds() });
-    })().catch((error: unknown) => this.#log(`the run's tools' end failed: ${words(error)}`)));
+      if (tools) await tools.end({ sweep: async () => (await this.stillHolds()) && !this.#toolsGivenUp });
+    })().catch((error: unknown) => {
+      if (!this.#toolsGivenUp) this.#log(`the run's tools' end failed: ${words(error)}`);
+    }));
   }
 
   /** Whether the claim still holds, by the runner's fence: false where none was given or it throws (logged). What the
@@ -141,13 +148,36 @@ export class SpecHolds {
    *  logged and not kept as done: the release tries it again. */
   endCheckout(): Promise<void> {
     if (this.#checkoutEnded) return this.#checkoutEnded;
-    const ending = this.#endTools()
-      .then(() => this.#held.checkout?.end())
+    // One given up (#endBeforeLetGo) is no longer the run's: it removes nothing and says nothing from then on.
+    const ending: Promise<void> = this.#endTools()
+      .then(() => (this.#checkoutEnded === ending ? this.#held.checkout?.end() : undefined))
       .catch((error: unknown) => {
+        if (this.#checkoutEnded !== ending) return;
         this.#log(words(error));
-        if (this.#checkoutEnded === ending) this.#checkoutEnded = undefined;
+        this.#checkoutEnded = undefined;
       });
     return (this.#checkoutEnded = ending);
+  }
+
+  /** The step a park or a leave that keeps nothing runs before it lets the computer go: endCheckout, waited for
+   *  BEFORE_LET_GO_MS at most. Past that it rejects, and the tools' end is given up as a failed one is: what it did not
+   *  reach goes with the computer, its late answer logs and sweeps nothing, and the endCheckout after the release
+   *  removes the checkout without waiting for it. */
+  async #endBeforeLetGo(): Promise<void> {
+    let timer: NodeJS.Timeout | undefined;
+    const late = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        this.#toolsGivenUp = true;
+        this.#toolsEnded = Promise.resolve();
+        this.#checkoutEnded = undefined;
+        reject(new Error(`the run's tools and checkout did not end within ${BEFORE_LET_GO_MS / 1000} s`));
+      }, BEFORE_LET_GO_MS);
+    });
+    try {
+      await Promise.race([this.endCheckout(), late]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   async #releaseAll(parked: ParkCause | undefined): Promise<ClaimReleaseOutcome> {
@@ -163,7 +193,7 @@ export class SpecHolds {
     // beside a kept one it may not be made again (a kept computer is given no token, and its mount holds the folder).
     const keepable = computer?.keeps !== undefined && this.#held.computerOff?.() !== true && !(parked === "shutdown" && this.#checkoutNeedsNewComputer);
     // For a park or a leave that finds it keeps nothing: it lets the computer go itself, which the tools' end asks.
-    const beforeLetGo = (): Promise<void> => this.endCheckout();
+    const beforeLetGo = (): Promise<void> => this.#endBeforeLetGo();
     const parkedHere = parked !== undefined && keepable && computer?.park
       ? await computer.park(parked, beforeLetGo).catch((error: unknown) => {
           log(`the run's computer could not be kept: ${words(error)}`);

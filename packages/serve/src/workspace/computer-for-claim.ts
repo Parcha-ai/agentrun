@@ -495,8 +495,9 @@ export interface ClaimComputer {
 }
 
 /** What a park or a leave that keeps nothing runs while the computer still answers, before it is let go: the run's
- *  tools' end (spec-holds.ts SpecHolds.endCheckout). Not run where another release is letting the computer go already,
- *  nor where the run's next claim has it. */
+ *  tools' end and checkout removal (spec-holds.ts), which reject past BEFORE_LET_GO_MS (loop-contract.ts) so the folder's
+ *  last save, the delete and the booking still have their time. Not run where another release is letting the computer go
+ *  already, nor where the run's next claim has it. */
 export type BeforeLetGo = () => Promise<void>;
 
 /** Where a computer reaches, where that is less than the internet: "none", nowhere; a list, those hosts alone. */
@@ -3760,8 +3761,8 @@ export async function computerForClaim(
       // One no longer this claim's (the next claim has the machine) lets nothing go.
       const reserved = await closing.reserved();
       if (reserved && store.settings && (await nextHasIt(reserved.row))) return leftToNext(why);
-      // Here, and no sooner: the computer is this release's to let go, and still answers. A step that fails (a run's
-      // process that is gone) never keeps it.
+      // Here, and no sooner: the computer is this release's to let go, and still answers. A step that fails (one past its
+      // limit, a run's process that is gone) never keeps it.
       if (typeof beforeLetGo === "function") await beforeLetGo().catch((error: unknown) => (deps.log ?? stderrLog)(`run ${launch.runId}'s step before its computer was let go failed: ${error instanceof Error ? error.message : String(error)}`));
       await Promise.all(recordings.map((one) => one.stop(typeof why === "object" ? "parked" : why)));
       await Promise.resolve(view?.close(why)).catch(() => undefined);
