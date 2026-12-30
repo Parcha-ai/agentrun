@@ -1399,7 +1399,8 @@ for (const mode of ["answered", "cut", "writer", "admission", "early end"]) {
     assert.equal(inherited.turns[0].bookedUsd, inherited.request.heldUsd, "retry recovery still books the old request at its hold");
     assert.equal(got.row.costUsd, null, "the inherited cut leaves the stored cost unknown");
     if (oldAdmission) {
-      assert.deepEqual(order, [], "the new end did not wait for the abandoned admission");
+      // The end may wait for a booking of the retry's own ("end waited"), never for an admission.
+      assert.deepEqual(order.filter((what) => what !== "end waited"), [], "the new end did not wait for the abandoned admission");
       assert.equal(await held.result, "refused");
       return;
     }

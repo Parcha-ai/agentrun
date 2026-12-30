@@ -91,9 +91,11 @@ const lost = (events) => events.filter((event) => event.type === "claim-lost");
 
 test("without a keeper, a hold longer than the lease loses the run: another runner claims it during the hold", PG, async (t) => {
   const { opened, events } = await held(t, { keeper: false });
-  const other = otherRunner(opened.schema, "run-1", HOLD_MS + 2_000);
+  const other = otherRunner(opened.schema, "run-1", CLAIM_BOUND_MS + 2_000);
   await other.started;
-  holdLoop(HOLD_MS);
+  // Runner A may be held inside a transaction, whose lock on the run stands until the database ends it.
+  const hold = Atomics.wait(other.claimed, 0, 0, CLAIM_BOUND_MS);
+  assert.notEqual(hold, "timed-out", `runner B never got the run: runner A's loop was held ${CLAIM_BOUND_MS} ms for it`);
   assert.equal(await other.answer, 2, "runner B claimed the run at the next epoch while runner A's loop was held");
   await until(() => lost(events).length > 0, "runner A loses its claim once its loop is back", WAIT_MS);
 });
