@@ -1,5 +1,0 @@
----
-packages: @parcha/agentrun-computer
-kind: fix
----
-On E2B, Modal, Agent37 and Groundbox, a hosted create's two reads of its request's name now run beside the daemon's start, as Daytona's already did: the first from the vendor's answer, the last from the bridge's hello, so neither adds to the time to a ready computer; a read that finds another instance's older machine of the request cuts the start short, deletes this one and answers the older. Render, hosts that look a name up whole and Archil computers keep the reads before and after the start. A racing machine first listed in the short window between hello and the end of the inside reads is settled by the listing's check after the answer, which now runs on its own stop rather than the caller's signal: the younger machine can be answered and then deleted, with a note on `onNote`. The daemon binary is now known by its ctime as well as its device, inode, size and mtime, so a daemon rewritten in place with its size and mtime put back (npm, `rsync -t`, `cp -p`) is read again; a read is kept only once the file's ctime is 3 s old.
