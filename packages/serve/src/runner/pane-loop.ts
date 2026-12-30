@@ -315,7 +315,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
           // writes the run's end before that release ends, and the end lets the claim go, so the note then goes in at that
           // end (copyLostAfterEnd: this entry alone, and never once the run was claimed again).
           const sayCopyLost = async (lost: LostCopy, provider: string, deadlineMs: number): Promise<void> => {
-            const note = lostNote(lost, provider, deadlineMs);
+            const note = lostNote(lost, provider, deadlineMs, redact);
             try {
               await append(FOLDER_SYNC_FAILED, note);
             } catch (error) {

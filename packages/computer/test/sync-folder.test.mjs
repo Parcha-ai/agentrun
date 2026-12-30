@@ -1003,6 +1003,24 @@ test("deletes go many at once: a folder's files, then its directories, the deepe
 	assert.equal(sink.ended.at(-1), "remove a/b/f7");
 });
 
+test("a file due its second read in a folder shut meanwhile is still read again once the folder opens", async () => {
+	const { state, sink, client, now, sync } = overCap([]);
+	assert.equal((await sync.baseline()).ok, true);
+	state.entries = [dir("d"), file("d/a")];
+	assert.equal((await sync.sync()).ok, true);
+	const { call } = client;
+	client.call = (method, params) => (method === "files.list" && params.path === "/workspace/d" ? { ok: false, error: { code: "denied", message: "permission denied" } } : call(method, params));
+	state.entries = [dir("d", 0)];
+	assert.equal((await sync.sync()).ok, false);
+	client.call = call;
+	// Rewritten in the tick it was listed in: the same size and time.
+	state.entries = [dir("d"), file("d/a")];
+	state.body = () => "y";
+	now.ms += 2_000;
+	assert.equal((await sync.sync()).ok, true);
+	assert.deepEqual(sink.calls, [["put", "d/a", "x"], ["put", "d/a", "y"]]);
+});
+
 /** A computer whose folder is `state.entries` (paged by a thousand) and whose files read as `state.body`, and a sink that
  *  keeps what it was given. A tar finds its files gone, so they are read one by one. */
 function overCap(entries) {
@@ -1028,7 +1046,8 @@ function overCap(entries) {
 		close() {},
 	};
 	const sink = fakeSink();
-	return { state, sink, client, sync: new FolderSync(client, sink) };
+	const now = { ms: 10_000 };
+	return { state, sink, client, now, sync: new FolderSync(client, sink, { now: () => now.ms }) };
 }
 const many = (at, n, size = 1) => [dir(at), ...Array.from({ length: n }, (_, i) => file(`${at}/f${String(i).padStart(6, "0")}`, size))];
 const sorted = (entries) => entries.sort((a, b) => (a.path < b.path ? -1 : 1));

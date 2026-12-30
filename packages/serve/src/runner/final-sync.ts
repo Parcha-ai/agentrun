@@ -23,7 +23,8 @@ export { FINAL_SYNC_MAX_MS, FINAL_SYNC_MS };
 /** What a claim's last copies have past their own deadlines while they move, in all. */
 const SPARE_MS = FINAL_SYNC_MAX_MS - FINAL_SYNC_MS;
 type FinalSync = NonNullable<ClaimComputer["finalSync"]>;
-type Told = { readonly runId: string; readonly log: (line: string) => void; readonly deadlineMs?: number };
+/** `redact`: the run's redactor, for the names a note says (lostNote). */
+type Told = { readonly runId: string; readonly log: (line: string) => void; readonly redact: (text: string) => string; readonly deadlineMs?: number };
 type ReleaseHook = (harness: Pick<Harness, "commit">, room?: ReleaseRoom) => Promise<void>;
 /** What a claim's last copies may still wait past their own deadline while they move, in all: one a claim, both copies'. */
 type Spare = { ms: number };
@@ -39,10 +40,13 @@ const finalSyncFailedWords = (timedOutAfterMs: number | undefined): string =>
 const leftOutWords = (entries: number): string =>
   `The run's folder holds more than can be saved, so ${entries} ${entries === 1 ? "file or folder of it was" : "files and folders of it were"} not saved. The rest is saved.`;
 
-/** What `lost` says on the run's root (FOLDER_SYNC_FAILED). */
-export function lostNote(lost: LostCopy, provider: string, deadlineMs: number, computer?: string): CopyLostNote {
+/** What `lost` says on the run's root (FOLDER_SYNC_FAILED). Entries that can't be kept are named, with why and what to do,
+ *  through the run's `redact`: a name is the agent's own text. */
+export function lostNote(lost: LostCopy, provider: string, deadlineMs: number, redact: (text: string) => string, computer?: string): CopyLostNote {
   const timedOut = lost.late === true;
-  return { words: lost.left === undefined ? finalSyncFailedWords(timedOut ? deadlineMs : undefined) : leftOutWords(lost.left), code: lost.code, timed_out: timedOut, deadline_ms: deadlineMs, provider, at: Date.now(), ...(computer === undefined ? {} : { computer }) };
+  const over = lost.left === undefined ? undefined : leftOutWords(lost.left);
+  const words = lost.unkept === undefined ? (over ?? finalSyncFailedWords(timedOut ? deadlineMs : undefined)) : `${over === undefined ? "" : `${over} `}Not saved in the run's folder: ${redact(lost.unkept)}.${over === undefined ? " The rest is saved." : ""}`;
+  return { words, code: lost.code, timed_out: timedOut, deadline_ms: deadlineMs, provider, at: Date.now(), ...(computer === undefined ? {} : { computer }) };
 }
 
 /** The entry that takes back what the run's root says of a copy that did not land, where the claim took the same computer
@@ -53,16 +57,16 @@ export function landedNote(entries: Parameters<typeof unlandedOf>[0], savedWhole
 }
 
 /** `lost` said on the run's root, in one commit under the claim (FOLDER_SYNC_FAILED). */
-async function sayLost(lost: LostCopy, final: Pick<FinalSync, "provider" | "computer">, deadlineMs: number, harness: Pick<Harness, "commit">): Promise<void> {
+async function sayLost(lost: LostCopy, final: Pick<FinalSync, "provider" | "computer">, deadlineMs: number, redact: Told["redact"], harness: Pick<Harness, "commit">): Promise<void> {
   const computer = await Promise.resolve().then(() => final.computer?.()).catch(() => undefined);
-  const data = lostNote(lost, final.provider, deadlineMs, computer);
+  const data = lostNote(lost, final.provider, deadlineMs, redact, computer);
   await harness.commit(async (tx) => void (await tx.appendEntry(ROOT_CONVERSATION_ID, { kind: FOLDER_SYNC_FAILED, data })), BACKGROUND_CONTEXT);
 }
 
 /** `lost` said where both its readers look: one alertable line on the runner's log, then the run's root. */
 async function tellLost(lost: LostCopy, final: Pick<FinalSync, "provider" | "computer">, deadlineMs: number, told: Told, harness: Pick<Harness, "commit">): Promise<void> {
   told.log(finalSyncFailedLine({ run: told.runId, provider: final.provider, code: lost.code, deadlineMs }));
-  await sayLost(lost, final, deadlineMs, harness);
+  await sayLost(lost, final, deadlineMs, told.redact, harness);
 }
 
 /** `copy`, waited for while it works: `deadlineMs` whether it moves or not, and past it for as long as it moved (`moves`
@@ -180,13 +184,13 @@ function finalSyncHooks(final: Pick<FinalSync, "provider" | "sync" | "moves" | "
 /** The park's keep as a spec hands it to the loop (AdapterRunSpec.keep): the computer's own (ClaimComputer.keepRow), and
  *  when the copy it makes of a synced folder did not land, that said on the run's root under the claim, before the park's
  *  seal: the computer goes, and with it what was written there since the final sync. Its log line is the keep's own. A
- *  keep refused for any other reason says nothing. Undefined where the computer keeps nothing. */
-export function keepOf(computer: Pick<ClaimComputer, "keeps" | "keepRow" | "finalSync">): ((deadline: number | undefined, harness: Pick<Harness, "commit">) => Promise<boolean>) | undefined {
+ *  keep refused for any other reason says nothing. Undefined where the computer keeps nothing. `redact` as Told's. */
+export function keepOf(computer: Pick<ClaimComputer, "keeps" | "keepRow" | "finalSync">, redact: Told["redact"]): ((deadline: number | undefined, harness: Pick<Harness, "commit">) => Promise<boolean>) | undefined {
   if (!computer.keeps || !computer.keepRow) return undefined;
   return async (deadline, harness) => {
     if (await computer.keepRow!(deadline)) return true;
     const lost = await computer.finalSync?.lostAtKeep();
-    if (lost) await sayLost(lost, computer.finalSync!, FINAL_SYNC_MS, harness);
+    if (lost) await sayLost(lost, computer.finalSync!, FINAL_SYNC_MS, redact, harness);
     return false;
   };
 }

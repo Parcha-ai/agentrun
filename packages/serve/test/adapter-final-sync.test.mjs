@@ -35,7 +35,7 @@ async function ended(t, sync, deadlineMs) {
       finalSync: { provider: "daytona", sync: async () => { syncAt = Date.now(); order.push(["sync", (await opened.server.runs.get("run-1")).state]); return sync(); } },
       settle: async () => void order.push(["settle"]),
     };
-    registerComputerRelease(life.register, computer, { runId: claim.runId, log: () => {}, ...(deadlineMs ? { deadlineMs } : {}) });
+    registerComputerRelease(life.register, computer, { runId: claim.runId, log: () => {}, redact: (text) => text.replaceAll("made-up-secret", "[redacted]"), ...(deadlineMs ? { deadlineMs } : {}) });
     return { ...(await spec(claim, run)), lifecycle: life };
   }, { restartLimit: MAX_RESTARTS });
   const runner = startRunner({ store: opened.runners[0], createLoop: loop, name: "runner-a", ...TIMING });
@@ -47,7 +47,8 @@ async function ended(t, sync, deadlineMs) {
   const tookMs = row.endedAt - syncAt;
   const { entries } = await journalRecords(opened.server.journal({ runId: "run-1", runner: "reader", epoch: row.epoch, until: 0, from: row.state }), BACKGROUND_CONTEXT);
   const said = entries.filter((entry) => entry.kind === FOLDER_SYNC_FAILED);
-  return { row, said, order, tookMs };
+  const view = await viewOverStore(opened.server, "run-1", { origin: "http://127.0.0.1:7100", serverSecrets: () => [] });
+  return { row, said, order, tookMs, view };
 }
 
 const outcomeOf = (row) => ({ state: row.state, outcome: row.outcome, summary: row.summary });
@@ -69,6 +70,50 @@ test("a final sync of a folder over a cap, what fits saved: the run says how man
   const over = await ended(t, () => ({ ok: false, error: { code: "limit", message: words, unsaved: { paths: [], left: () => false, leftEntries: 30001 } } }));
   assert.deepEqual(over.said.map((entry) => [entry.data.code, entry.data.timed_out, entry.data.words]), [["limit", false, "The run's folder holds more than can be saved, so 30001 files and folders of it were not saved. The rest is saved."]]);
   assert.deepEqual(outcomeOf(over.row), outcomeOf(clean.row));
+});
+
+/** A run's last copy as its claim makes it (synced-folder.ts), of a folder saved as `before` whose computer now lists `now`,
+ *  the directory `shut` unreadable at the client's answer: the guarded final sync, and the saved copy's paths. */
+async function lastCopy(before, now, shut) {
+  const { FolderSync } = await import("@parcha/agentrun-computer");
+  const { syncOf, finalGuarded } = await import("../dist/workspace/synced-folder.js");
+  const at = (path) => `/workspace/${path}`;
+  const entry = (path) => ({ path: at(path.replace(/\/$/, "")), type: path.endsWith("/") ? "dir" : "file", size: 1, mode: path.endsWith("/") ? 0o755 : 0o644, mtimeMs: 1 });
+  const state = { entries: before.map(entry) };
+  const client = {
+    async call(method, { path }) {
+      if (method === "files.list" && shut !== undefined && path === at(shut)) return { ok: false, error: { code: "denied", message: "permission denied" } };
+      if (method === "files.list") return { ok: true, value: { entries: state.entries, truncated: false } };
+      if (method === "files.read") return { ok: true, value: { data: "eA==", size: 1, eof: true } };
+      return { ok: false, error: { code: "unsupported", message: method } };
+    },
+    close() {},
+  };
+  const files = new Set(before.filter((path) => !path.endsWith("/")));
+  const done = { ok: true, value: undefined };
+  const folder = new FolderSync(client, { put: async (path) => (files.add(path), done), mkdir: async () => done, remove: async (path) => (files.delete(path), done), meta: async () => done });
+  assert.equal((await folder.baseline()).ok, true);
+  state.entries = now.map(entry);
+  const guarded = finalGuarded(syncOf({ folder }));
+  return { files, final: () => guarded.final({ last: true }) };
+}
+
+test("the last copy of a folder with a name that can't be stored, or a folder its user can't read: every other file is there, nothing saved is gone, and the run says which entry is missing, why and what to do, cut of the run's secrets", async (t) => {
+  const clean = await ended(t, () => ({ ok: true, value: undefined }));
+  const fresh = Array.from({ length: 100 }, (_, i) => `n${i}`);
+  const named = await lastCopy(["old"], [...fresh, "made-up-secret\\b"]);
+  const one = await ended(t, named.final);
+  assert.deepEqual([...named.files].sort(), ["old", ...fresh].sort());
+  const words = "Not saved in the run's folder: [redacted]\\b (its name holds a backslash: rename or remove it). The rest is saved.";
+  assert.deepEqual(one.said.map((entry) => [entry.data.code, entry.data.timed_out, entry.data.words]), [["refused", false, words]]);
+  assert.deepEqual([one.view.folder_sync_failed.reason, one.view.folder_sync_failed.message], ["failed", words]);
+  assert.deepEqual(outcomeOf(one.row), outcomeOf(clean.row));
+
+  const shut = await lastCopy(["d/", "d/a", "d/b", "old"], ["d/", ...fresh], "d");
+  const two = await ended(t, shut.final);
+  assert.deepEqual([...shut.files].sort(), ["d/a", "d/b", "old", ...fresh].sort());
+  assert.deepEqual(two.said.map((entry) => entry.data.words), ["Not saved in the run's folder: d/ (the computer's user can't read it, so what was saved of it is kept as it is: chmod u+rx it). The rest is saved."]);
+  assert.deepEqual(outcomeOf(two.row), outcomeOf(clean.row));
 });
 
 test("a final sync that hangs is cut at its deadline: said as timed out, and the run ends at once after, with its own outcome", async (t) => {
@@ -97,7 +142,7 @@ async function lookedBack(t, copy, endOfRun = true, deadlineMs = 10_000) {
       copy: async () => { order.push(["copy", await state()]); return copy(); },
       sync: async () => { order.push(["sync", await state()]); return { ok: true, value: undefined }; },
     };
-    registerComputerRelease(life.register, { finalSync }, { runId: claim.runId, log: () => {}, deadlineMs });
+    registerComputerRelease(life.register, { finalSync }, { runId: claim.runId, log: () => {}, redact: (text) => text, deadlineMs });
     const step = async () => {
       during = await viewOverStore(opened.server, "run-1", { origin: "http://127.0.0.1:7100", serverSecrets: () => [] });
       return undefined;
@@ -151,7 +196,7 @@ async function copiedUnder(t, copy, fails = () => false, lands = false) {
   const loop = createAdapterLoop(async (claim, run) => {
     const life = hostLifecycle();
     const finalSync = { provider: "daytona", copy: () => copy(++copies, opened.server), sync: async () => ({ ok: true, value: undefined }) };
-    registerComputerRelease(life.register, { finalSync }, { runId: claim.runId, log: () => {}, deadlineMs: 5_000 });
+    registerComputerRelease(life.register, { finalSync }, { runId: claim.runId, log: () => {}, redact: (text) => text, deadlineMs: 5_000 });
     return { ...(await spec(claim, run)), agentId: "agent-1", endOfRun: async ({ cut }) => void steps.push(cut ?? "look-back"), lifecycle: life };
   }, { restartLimit: MAX_RESTARTS });
   const journalOf = (journal) => new Proxy(journal, {
@@ -347,7 +392,7 @@ async function capturedEnd(t, final) {
       settle: async () => void asked.push("settle"),
     };
     // As every run registers it now, a run that captures a moved project too.
-    registerComputerRelease(life.register, computer, { runId: claim.runId, log: () => {}, deadlineMs: 100 });
+    registerComputerRelease(life.register, computer, { runId: claim.runId, log: () => {}, redact: (text) => text, deadlineMs: 100 });
     const projectCheckpoint = {
       capture: async () => {
         asked.push("capture");
@@ -398,7 +443,7 @@ async function handedOver(t, savedWhole, again = () => ({ ok: true, value: undef
   const spec = piAdapterSpec({ script: [{ call: "slow" }, { say: "done" }], tools: suite.tools, hooks: quiet });
   const loopOf = (sync, extra) => createAdapterLoop(async (claim, run) => {
     const life = hostLifecycle();
-    registerComputerRelease(life.register, { finalSync: { provider: "daytona", computer: async () => "c1", sync } }, { runId: claim.runId, log: () => {}, deadlineMs: 200 });
+    registerComputerRelease(life.register, { finalSync: { provider: "daytona", computer: async () => "c1", sync } }, { runId: claim.runId, log: () => {}, redact: (text) => text, deadlineMs: 200 });
     return { ...(await spec(claim, run)), ...extra, lifecycle: life };
   }, { restartLimit: MAX_RESTARTS });
   const a = startRunner({ store: opened.runners[0], createLoop: loopOf(() => new Promise(() => {}), {}), name: "runner-a", ...TIMING });

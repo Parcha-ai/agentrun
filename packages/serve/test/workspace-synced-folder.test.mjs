@@ -10,7 +10,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -24,7 +24,7 @@ import { FOLDER_SYNC_FAILED } from "../dist/timeline/index.js";
 import { heldRedactorOf } from "../dist/runner/redact.js";
 import { heldCutsPooled, heldFilesWorkspace } from "../dist/workspace/held-files.js";
 import { apartWith } from "../dist/workspace/checks-apart.js";
-import { holdSynced, recordMeta, recordWords, storedFolder } from "../dist/workspace/synced-folder.js";
+import { holdSynced, recordMeta, recordMetaOnDisk, recordWords, storedFolder } from "../dist/workspace/synced-folder.js";
 import { computerdListening } from "../../computer/test/computerd-listening.mjs";
 import { FakeArchilDisk, FakeDiskError } from "./fixtures/archil-fake.mjs";
 import { holdChecks } from "./fixtures/checks-held.mjs";
@@ -129,6 +129,44 @@ test("an exec's file is on the run's disk before the exec answers; one held at t
   assert.equal(result.ok, true, JSON.stringify(result));
   assert.equal(text(disk.files.get(`${ROOT}/out.txt`)), "made by the exec\n");
   await run.release();
+});
+
+test("a file whose name the disk can't take keeps nothing else from it: the command answers its own output with a note naming it, a write of it fails, and once renamed the note goes and the waiting delete lands", async () => {
+  const root = scratch();
+  const disk = new FakeArchilDisk();
+  disk.files.set(`${ROOT}/old`, Buffer.from("old"));
+  let work = () => undefined;
+  const { client, run } = await started(disk, loopback(root, { exec: () => (work(), undefined) }));
+  const command = (now) => ((work = now), client.call("exec.run", { argv: ["true"], timeoutMs: 10_000 }));
+  const NOTE = "not saved: a\\b (its name holds a backslash: rename or remove it). The rest is saved; until then files deleted since are kept in the saved copy";
+  const first = await command(() => { writeFileSync(join(root, "a\\b"), "odd"); writeFileSync(join(root, "new"), "new"); rmSync(join(root, "old")); });
+  assert.deepEqual([first.ok, first.value?.exitCode, first.value?.note], [true, 0, NOTE], JSON.stringify(first));
+  assert.deepEqual([text(disk.files.get(`${ROOT}/new`)), text(disk.files.get(`${ROOT}/old`))], ["new", "old"]);
+  const wrote = await client.call("files.write", { path: "/workspace/c\\d", data: "" });
+  assert.equal(wrote.ok, false, "it did not save what it wrote");
+  assert.match(wrote.error.message, /not saved: a\\b \(.*c\\d \(/);
+  assert.equal((await client.call("files.write", { path: "/workspace/other", data: "" })).ok, true);
+  const mended = await command(() => { renameSync(join(root, "a\\b"), join(root, "ab")); rmSync(join(root, "c\\d")); });
+  assert.deepEqual([mended.ok, mended.value?.note], [true, undefined]);
+  assert.deepEqual([text(disk.files.get(`${ROOT}/ab`)), disk.files.has(`${ROOT}/old`)], ["odd", false]);
+  await run.release();
+});
+
+test("the modes and links of a folder a mount keeps are recorded without an entry whose name no synced folder takes, through the computer and on the disk alike", async () => {
+  const root = scratch();
+  for (const name of ["run.sh", "a\\b"]) {
+    writeFileSync(join(root, name), "#!/bin/sh\n");
+    chmodSync(join(root, name), 0o755);
+  }
+  const exec = async ([program, ...args], { env, maxOutput }) => {
+    const ran = spawnSync(program, args, { cwd: root, env, maxBuffer: maxOutput });
+    return { code: ran.status, signal: ran.signal, stdout: ran.stdout, stderr: ran.stderr.toString(), timedOut: false, truncated: false };
+  };
+  for (const record of [(store) => recordMeta(store, fakeComputer(root).client), (store) => recordMetaOnDisk(store, { exec })]) {
+    const disk = new FakeArchilDisk();
+    assert.deepEqual(await record(archilWorkspace(disk, ROOT).syncStore()), { ok: true, value: undefined });
+    assert.deepEqual(JSON.parse(text(disk.files.get(META))), { modes: { "run.sh": 0o755 }, links: {} });
+  }
 });
 
 test("a put the disk refuses fails the call in words: it ran, but the run's folder could not be made durable", async () => {
@@ -269,7 +307,7 @@ async function answeredPastItsLimit(exits) {
 for (const [how, exits] of [["fails for good", [1, 124]], ["never answers", [undefined]]]) {
   test(`a mounted folder, a command answered before its end was seen: the run's end makes the folder's last save itself, and one that ${how} is said on the run: its files may be missing`, { timeout: 60_000 }, async () => {
     const { run, seen, lines, said, root, log } = await answeredPastItsLimit(exits);
-    await finalSyncRelease({ provider: "modal", sync: () => run.final({ last: true }) }, { runId: "run-mounted", log, deadlineMs: 1_000 })(root);
+    await finalSyncRelease({ provider: "modal", sync: () => run.final({ last: true }) }, { runId: "run-mounted", log, redact: (text) => text, deadlineMs: 1_000 })(root);
     assert.equal(said.length, 1, "said once on the run");
     assert.equal(said[0].kind, FOLDER_SYNC_FAILED);
     assert.match(said[0].data.words, /may be missing/);
@@ -285,7 +323,7 @@ test("a mounted folder, a command answered before its end was seen: the run's ow
   const { run, seen, said, root, log } = await answeredPastItsLimit([0]);
   assert.equal((await run.final()).ok, true);
   assert.deepEqual(seen, [], "at a rest the computer, the program in it too, still holds the folder");
-  await finalSyncRelease({ provider: "modal", sync: () => run.final({ last: true }) }, { runId: "run-mounted", log, deadlineMs: 5_000 })(root);
+  await finalSyncRelease({ provider: "modal", sync: () => run.final({ last: true }) }, { runId: "run-mounted", log, redact: (text) => text, deadlineMs: 5_000 })(root);
   assert.deepEqual(said, []);
   await run.release();
   assert.deepEqual(seen, ["save", "release"], "the computer goes only once that save landed");

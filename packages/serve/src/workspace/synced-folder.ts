@@ -398,8 +398,8 @@ const RECORD_MS = 60_000;
  * sync.json as recordMeta writes them. Only once no computer holds the folder (after its release), since the exec takes
  * the folder's hold. Over the network a computer's listing paid a round trip per entry: a repository of 8,027 entries
  * did not list within RECORD_MS, and the release recorded nothing; the same walk on the disk took under 2 s. The caps
- * and the path rule are the listing's: a folder over a cap records nothing and is no failure, and a path no sink keeps
- * fails in the listing's words.
+ * and the path rule are the listing's: a folder over a cap records nothing and is no failure, and an entry whose name no
+ * sink takes has nothing recorded, the rest all the same.
  */
 export async function recordMetaOnDisk(store: FolderStore, folder: Pick<Workspace, "exec">, signal?: AbortSignal): Promise<Result<void>> {
   try {
@@ -423,8 +423,7 @@ export async function recordMetaOnDisk(store: FolderStore, folder: Pick<Workspac
       const head = /^([fdl]) ([0-7]+) (\d+) (.*)$/s.exec(fields[at]!);
       if (head === null) return fail("refused", `the folder's listing on the disk gave ${JSON.stringify(fields[at])}, which is no entry`);
       const [, type, octal, size, path] = head;
-      const problem = folderPathProblem(path!);
-      if (problem !== undefined) return fail("refused", `the run's folder holds ${JSON.stringify(path)}, which ${problem}, so no sink can keep it: rename or remove it`);
+      if (folderPathProblem(path!) !== undefined) continue;
       const mode = Number.parseInt(octal!, 8) & 0o777;
       if (type === "l") links.push([path!, fields[at + 1]!]);
       else if (mode !== (type === "d" ? DIR_MODE : FILE_MODE)) modes.push([path!, mode]);
@@ -777,12 +776,14 @@ export const finalSyncFailedLine = (lost: { readonly run: string; readonly provi
 
 /** A copy of the run's folder that did not land: the code of why, and `late` where it had not answered in time. A copy
  *  that answered with a `timeout` of its own (one call in it ran out of time) failed: it is not `late`. `left`: a folder over
- *  a cap, all of it that fits saved: how many of its entries are not. */
-export type LostCopy = { readonly code: string; readonly late?: true; readonly left?: number };
+ *  a cap, all of it that fits saved: how many of its entries are not. `unkept`: the rest saved without entries that can't
+ *  be kept by their name or their mode, named with why and what to do (ComputerError.unsaved): a run's own names, so only
+ *  through its redactor to anyone (final-sync.ts lostNote), and never on a log line. */
+export type LostCopy = { readonly code: string; readonly late?: true; readonly left?: number; readonly unkept?: string };
 
 /** Why `failed`, a copy's answer, did not land (LostCopy). */
-export const lostOf = (failed: { readonly code: string; readonly unsaved?: { readonly leftEntries?: number } }): LostCopy =>
-  ({ code: String(failed.code), ...(failed.code === "limit" && failed.unsaved?.leftEntries !== undefined ? { left: failed.unsaved.leftEntries } : {}) });
+export const lostOf = (failed: { readonly code: string; readonly unsaved?: { readonly leftEntries?: number; readonly unkept?: string } }): LostCopy =>
+  ({ code: String(failed.code), ...(failed.code === "limit" && failed.unsaved?.leftEntries !== undefined ? { left: failed.unsaved.leftEntries } : {}), ...(failed.unsaved?.unkept === undefined ? {} : { unkept: failed.unsaved.unkept }) });
 
 /** Told of a last copy a release made itself that did not land, with its computer's provider and how long it had: a caller
  *  that makes no last copy of its own and still holds the claim says it on the run. */

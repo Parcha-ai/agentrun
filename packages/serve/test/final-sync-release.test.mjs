@@ -35,7 +35,7 @@ const computer = (answer) => {
   return { calls, finalSync: { provider: "daytona", sync: async () => (calls.push("sync"), answer()) } };
 };
 const PROVIDER_WORDS = "put \"late.log\": Archil answered with an error (HTTP 503)";
-const told = (lines) => ({ runId: "run-final", log: (line) => void lines.push(line) });
+const told = (lines) => ({ runId: "run-final", log: (line) => void lines.push(line), redact: (text) => text });
 
 test("a final sync that lands says nothing: no entry on the run's root and no log line", async (t) => {
   const root = await runRoot(t);
@@ -345,6 +345,28 @@ test("a copy read over the run's channel that still moves at its deadline is let
   await finalSyncRelease(await overChannel(t, moving(t, { everyMs: 20, forMs: 1_500 })), { ...told(lines), deadlineMs: 500 }, { ms: 20_000 })(root.harness, room);
   assert.deepEqual([await root.said(), lines], [[], []]);
   assert.ok(room.ms > 0);
+});
+
+test("a copy that left out an entry it can't keep names it on the run's root, across the run's channel and at a park's keep too, cut of the run's secrets and never on the log; over a cap as well, both are said", async (t) => {
+  const unkept = "made-up-secret\\b (its name holds a backslash: rename or remove it)";
+  const cut = (text) => text.replaceAll("made-up-secret", "[redacted]");
+  const shown = cut(unkept);
+  const answer = (code, more) => ({ ok: false, error: { code, message: `not saved: ${unkept}`, unsaved: { paths: [], left: () => true, unkept, ...more } } });
+  for (const [final, words] of [
+    [answer("refused", {}), `Not saved in the run's folder: ${shown}. The rest is saved.`],
+    [answer("limit", { leftEntries: 7 }), `The run's folder holds more than can be saved, so 7 files and folders of it were not saved. The rest is saved. Not saved in the run's folder: ${shown}.`],
+  ]) {
+    const root = await runRoot(t);
+    const lines = [];
+    await finalSyncRelease(await overChannel(t, { provider: "daytona", sync: async () => final, copy: async () => undefined, moves: () => 1 }), { ...told(lines), redact: cut })(root.harness, roomOf());
+    assert.deepEqual((await root.said()).map(({ data }) => data.words), [words]);
+    assert.equal(lines.length, 1);
+    assert.doesNotMatch(lines[0], /backslash|made-up/);
+  }
+  const root = await runRoot(t);
+  const keep = keepOf({ keeps: "sandbox", keepRow: async () => false, finalSync: { provider: "daytona", lostAtKeep: async () => ({ code: "refused", unkept }) } }, cut);
+  assert.equal(await keep(undefined, root.harness), false);
+  assert.deepEqual((await root.said()).map(({ data }) => data.words), [`Not saved in the run's folder: ${shown}. The rest is saved.`]);
 });
 
 test("a wait on a copy holds no process open once its release has left it", async () => {
