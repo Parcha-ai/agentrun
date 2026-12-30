@@ -30,13 +30,13 @@ const ADDRESS = new RegExp(`^(${ATOM}(?:\\.${ATOM})*)@(${LABEL}(?:\\.${LABEL})*)
 /** ASCII letters lowercased and nothing else. */
 const folded = (text: string) => text.replace(/[A-Z]+/g, (letters) => letters.toLowerCase());
 
-/** The values of a message's From lines, unfolded, from `source`: its bytes, from the header's start. None when the header
- *  doesn't end within them, since another From line may follow. */
-function fromLines(source: Buffer): string[] {
+/** The values of a message's From lines, unfolded, from `source`: its bytes, from the header's start; and whether the header
+ *  ends within them (when it doesn't, another From line may follow). */
+function fromLines(source: Buffer): { lines: string[]; whole: boolean } {
   const text = source.toString("utf8");
   const end = /^\r?\n|\r?\n\r?\n/.exec(text);
-  if (!end) return [];
-  return text.slice(0, end.index).replace(/\r?\n(?=[ \t])/g, "").split(/\r?\n/).flatMap((line) => /^from[ \t]*:(.*)$/is.exec(line)?.[1] ?? []);
+  const lines = text.slice(0, end?.index).replace(/\r?\n(?=[ \t])/g, "").split(/\r?\n/).flatMap((line) => /^from[ \t]*:(.*)$/is.exec(line)?.[1] ?? []);
+  return { lines, whole: end !== null };
 }
 
 /** The plain address a From line's value names, its local part and its domain as written; undefined when it names none, or
@@ -54,9 +54,9 @@ function plainAddress(value: string): { local: string; domain: string } | undefi
 /** The sender of the message whose bytes, from the header's start, are `source`; `parsed`, every address the mail parser
  *  read in its From. An `xn--` domain counts only when it decodes and encodes back to itself, and is given decoded. */
 export function senderOf(source: Buffer, parsed: readonly string[]): Sender {
-  const lines = fromLines(source);
+  const { lines, whole } = fromLines(source);
   const uncertain = (): Sender => ({ address: "", uncertain: [...lines.join(" | ").replace(/\s+/g, " ").replace(UNSEEN, "").trim()].slice(0, ADDRESS_CHARS).join("") || NO_FROM });
-  const plain = lines.length === 1 && parsed.length === 1 ? plainAddress(lines[0]!) : undefined;
+  const plain = whole && lines.length === 1 && parsed.length === 1 ? plainAddress(lines[0]!) : undefined;
   if (!plain) return uncertain();
   const ascii = folded(plain.domain);
   const encoded = ascii.split(".").some((label) => label.startsWith("xn--"));

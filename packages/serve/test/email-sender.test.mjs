@@ -177,7 +177,8 @@ test("what an uncertain From said is one line of at most 320 characters, whateve
 });
 
 test("a header that doesn't end within the bytes read has no sender, since another From line may follow", async () => {
-  assert.equal((await messageFrom(`${F}${ANA}\r\nX-Long: ${"a".repeat(100)}`)).from, "");
+  const m = await messageFrom(`${F}${ANA}\r\nX-Long: ${"a".repeat(100)}`);
+  assert.deepEqual([m.from, m.from_uncertain], ["", ANA], "what the line says is still shown");
 });
 
 test("a long From is read in little time, whatever it holds", async () => {
