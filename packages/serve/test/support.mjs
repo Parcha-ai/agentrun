@@ -317,7 +317,7 @@ export async function harnessData(t) {
 }
 
 /** The servers started on each data directory serve() made (a restart's, `serve(t, { data: first.data })`), by that
- *  directory: its owner's after-hook closes them before it removes the directory. */
+ *  directory: its owner's after-hook closes them. */
 const sharing = new Map();
 
 /** Each data directory's trigger store (createServer's `store`), shared by every server serve() starts on it (a restart
@@ -604,7 +604,8 @@ export async function startInProcessRunner(data, { faux, githubApi, githubWeb, g
 
 export async function serve(t, { harnesses: asked, runner: wantRunner = true, computerForClaim, evalFakes, childRuns, census, ...options } = {}) {
   const harnesses = asked ?? (Object.hasOwn(options, "faux") && options.faux === undefined);
-  const dir = options.data ? undefined : await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), "agentrun-serve-"));
+  // It goes at the file's end: a runner or a second server a test starts on it is stopped after this one, and still writes.
+  const dir = options.data ? undefined : await scratch(t);
   const data = options.data ?? join(dir, "agents");
   if (harnesses) await linkHarnesses(data, harnesses === true ? {} : harnesses);
   // mcpLoopback: a test's server is a local install, as its operator would say (its fake MCP servers are on loopback);
@@ -657,20 +658,17 @@ export async function serve(t, { harnesses: asked, runner: wantRunner = true, co
     await server.close();
     if (failed.length > 0) throw new Error(failed.join("; "));
   })());
-  // A fixture on another's data shares its lifetime with the owner, which stops it before removing the directory.
+  // A fixture on another's data shares its lifetime with the owner, which stops it.
   if (dir) sharing.set(data, new Set());
   else sharing.get(data)?.add(stop);
   t.after(async () => {
-    // The runner releases its claims and closes its store handle before the server's directory goes.
     await stop();
-    // The owner's after-hook runs before the sharing fixtures' hooks. Stop their runners and stores here, while the
-    // directory is still available, so they cannot write into it during removal.
+    // The owner's after-hook runs before the sharing fixtures' hooks. Their runners and stores stop here, with it.
     if (dir) {
       for (const stopShared of sharing.get(data) ?? []) await stopShared();
       sharing.delete(data);
     }
     const sudo = dockerState ? (await import("./fixtures/sudo-stand-in.mjs")).sudoStandIn(dockerState).calls() : [];
-    if (dir) await writableTree(dir).then(() => rm(dir, { recursive: true, force: true }));
     if (sudo.length) throw new Error(`a box command ran sudo on this machine (the stand-in refused it): ${sudo.join("; ")}`);
   });
   // The runner beside the server dies where it stands (its process's crash: runner.ts kill, nothing released, no write of

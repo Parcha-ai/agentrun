@@ -47,8 +47,6 @@ export type WaitsDeps = {
   timeline: (runId: string) => Promise<readonly { id: string; kind: string; agent_label?: string | null }[] | undefined>;
   /** The agent's name for a notice: its id when it has none. */
   agentName: (agentId: string) => Promise<string>;
-  /** Whether the server's own wake of an ended run is to come (run-wake-view.ts goesOn). Absent: this server wakes no run. */
-  goesOn?: (run: { readonly run_id: string; readonly agent_id: string; readonly status: string }) => Promise<boolean>;
   /** Who hears of a wait (the outbound webhook, Slack), each with whether it would hear one now (`hears`: set and on, and
    *  for Slack its run.needs_input event on). Read at each wait, so one set while the server runs is heard from the next
    *  pass; a wait is told only to those that hear it then. */
@@ -195,7 +193,7 @@ export class Waits {
     // A turn the run's model login stopped says why, as the read does (end-evidence.ts loginStopOf).
     const reason = kind === "stopped" ? (view.pending as { reason?: string }).reason : undefined;
     const wait = kind === undefined ? undefined : ({ kind, ...(reason === undefined ? {} : { reason }) } as NonNullable<RunNotice["pending"]>);
-    const notice: RunNotice = { run_id: row.id, agent_id: row.agentId, agent_name: await this.deps.agentName(row.agentId), status: "input_required", title: typeof view.title === "string" ? view.title : "", ...(row.endedAt !== null && (await this.deps.goesOn?.({ run_id: row.id, agent_id: row.agentId, status: "input_required" })) ? { goes_on: true as const } : {}), ...(wait ? { pending: wait } : {}) };
+    const notice: RunNotice = { run_id: row.id, agent_id: row.agentId, agent_name: await this.deps.agentName(row.agentId), status: "input_required", title: typeof view.title === "string" ? view.title : "", ...(wait ? { pending: wait } : {}) };
     if (!(await this.deps.toldAll(row.id, this.hearing().map((subscriber) => () => subscriber.tell(notice, wait, marker))))) return false;
     this.read.set(row.id, seen);
     return true;

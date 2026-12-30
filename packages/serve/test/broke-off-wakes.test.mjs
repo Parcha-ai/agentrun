@@ -1,14 +1,12 @@
 // A wake that a run set on itself, once the run's last turn broke off with nobody stopping it (at its model login's plan
-// limit: host-model-login.test.mjs): it opens the run, on servers that keep no run going, with the scripted command line harnesses.
+// limit: host-model-login.test.mjs): it opens the run, with the scripted command line harnesses.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
-import { goalOf } from "../dist/going-on.js";
-import { goalAside } from "../dist/runner/wake-rows.js";
-import { RUN_STOPPED, wakeTarget } from "../dist/run-wakes.js";
+import { WAKE_NOT_ITS_OWN, RUN_STOPPED, WAKE_RESTS, wakeTarget } from "../dist/run-wakes.js";
 import { openStore } from "../dist/store/index.js";
-import { GOAL, runEntries, server } from "./goes-on-support.mjs";
+import { runEntries, server } from "./goes-on-support.mjs";
 import { serverStoreOnTarget } from "./store-target.mjs";
 import { until } from "./trigger-support.mjs";
 
@@ -17,7 +15,7 @@ const SETS = `Calls ${JSON.stringify([["wake", { action: "set", reason: "Look ag
 /** A run whose every turn sets a wake an hour off and ends as `more` says. `up`: told the server before the run starts. */
 async function broken(t, harness, more, { up, ...options } = {}) {
   await serverStoreOnTarget();
-  const at = await server(t, { answer: "done", reason: "x" }, { goes: false, ...options });
+  const at = await server(t, options);
   up?.(at);
   const run = await at.start("keeper", { harness, more: `\n${SETS}\nEvery turn so.\n${more}` });
   const { api, store, lines } = at;
@@ -44,7 +42,7 @@ for (const [harness, what, more, summary] of [
   test(`${harness}: a turn that ${what} is opened by the run's own wake, three times in a row at most; a Stop after the third is kept and takes broke_off away, and it opens again after the person's message`, { timeout: 280_000 }, async (t) => {
     const { api, run, over, wake, view, ends } = await broken(t, harness, more);
     const first = await view();
-    assert.deepEqual([(await ends())[0].state, typeof first.wake?.at, first.goes_on], ["stopped", "string", undefined], `it reads when its wake comes: ${JSON.stringify([await ends(), first.status, first.error])}`);
+    assert.deepEqual([(await ends())[0].state, typeof first.wake?.at], ["stopped", "string"], `it reads when its wake comes: ${JSON.stringify([await ends(), first.status, first.error])}`);
     for (let n = 1; n <= 3; n++) {
       assert.deepEqual(await wake(), ["sent", null], `opening ${n}`);
       await over(n);
@@ -100,14 +98,25 @@ for (const [what, more, act] of [
   });
 }
 
-for (const [by, query, stays] of [["host", "?by_host=true", true], ["person", "", false]]) {
-  test(`a stop at rest by the run's ${by} ${stays ? "leaves" : "ends"} its goal: the next message goes on ${stays ? "with it" : "without it"}`, { timeout: 150_000 }, async (t) => {
-    const { api, store, run, over } = await broken(t, "claude-agent", "End interrupted.");
-    assert.equal((await api("POST", `/runs/${run}/stop${query}`)).body.stopped, true);
+for (const [what, more, state] of [["is over", "", "ended"], ["broke off", "End interrupted.", "stopped"], ["failed", "Fail with The model is away.", "failed"]]) {
+  test(`a wake that an earlier version's server set at a turn that ${what} comes to rest once: it opens nothing and is not tried again`, { timeout: 150_000 }, async (t) => {
+    const { api, store, run, over, view } = await broken(t, "claude-agent", more);
+    const { epoch } = await store.runs.get(run), id = "an-earlier-server's", nextAt = Date.now() + 1_500, own = (await view()).wake;
+    const target = wakeTarget(run, { by: "run", goal: true, reason: "The report is not written yet." });
+    await store.triggers.create({ id, agentId: "keeper", name: "goal", enabled: true, source: { kind: "schedule", at: new Date(nextAt).toISOString() }, target: { ...target, wake: { ...target.wake, opens: epoch } }, nextAt, catchupWindowS: 3_600 });
+    assert.deepEqual((await view()).wake, own, "the run's read names no such wake");
+    await until(async () => { const [fired] = await store.triggers.firings(id); return fired !== undefined && fired.status !== "due"; }, 60_000, "the wake's firing");
+    const stands = async () => {
+      const [fired, row, now] = [await store.triggers.firings(id), await store.triggers.get(id), await store.runs.get(run)];
+      return [fired.map(({ status, reason, retryAt }) => [status, reason, retryAt]), row.enabled, row.nextAt, row.disabled?.reason, now.state, now.epoch, (await store.commands(run, 0)).filter(({ kind }) => kind === "steer").length];
+    };
+    const rested = [[["skipped", WAKE_NOT_ITS_OWN, null]], false, null, WAKE_RESTS, state, epoch, 0];
+    assert.deepEqual(await stands(), rested);
+    await new Promise((resolve) => setTimeout(resolve, 2_000));
+    assert.deepEqual(await stands(), rested, "no second try");
+    if (state === "failed") return;
     assert.ok((await api("POST", `/runs/${run}/messages`, { content: "Go on." })).status < 300);
     await over(1);
-    const { stopped } = await goalAside(store, run, false);
-    assert.deepEqual(goalOf(await runEntries(store, run), { stopped, host: new Set() }).goal.map(({ text }) => text.split("\n")[0]), [...(stays ? [GOAL] : []), "Go on."]);
   });
 }
 

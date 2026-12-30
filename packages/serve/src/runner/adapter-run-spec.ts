@@ -82,17 +82,14 @@ import { atRunEnd } from "../learning-work.js";
 import { compareEndOfRun, GRADER, withGrader } from "./compare-end.js";
 import { agreeOnOf } from "../learning-setting.js";
 import { childLearningOf } from "./child-learning.js";
-import { hostKeyNow } from "../goal-says.js";
-import { goalReaders, resultGuardFrom, runGoesOn } from "../env-switch.js";
-import { WAKE_TOOL } from "../wake-names.js";
-import { GOAL_READER } from "./goal-reader.js";
+import { resultGuardFrom } from "../env-switch.js";
 import { catalogSessionNames, claimMetering, type ClaimMcp, mcpWhereHeld, resultGuardForClaim } from "./mcp-run.js";
 import { claimPlaneBrowsers } from "./plane-browser.js";
 import { runRevision } from "../default-tools.js";
 import { saysWorker, teamGrant } from "../team.js";
 import { held as runnerSeam, heldOrThrow, heldSignInReads } from "./held.js";
 import { scratchHold } from "../store/scratch-hold.js";
-import { type AdapterLoopOptions, type AdapterRun, type AdapterRunSpec, type GoesOn, hostLifecycle, type RunCapConfig } from "./adapter-loop.js";
+import { type AdapterLoopOptions, type AdapterRun, type AdapterRunSpec, hostLifecycle, type RunCapConfig } from "./adapter-loop.js";
 import { RUNNER_HARNESSES, type RunnerHarness } from "./adapters/index.js";
 import { DEFAULT_HARNESS, harnessOfBody } from "../harness.js";
 import { codexStandIn } from "../adapters.js";
@@ -488,44 +485,6 @@ export async function graderRouteOf(
   }
 }
 
-/** What the loop needs to keep the run going (going-on.ts), where the server's switch is on for it: an agent's run that
- *  may set wakes, no learning, replay or audit run. The reader of its ends runs on the run's own model when the server
- *  names it (goalReaders), else on the first of those over a route of its own beside the session's (`route`, reached as the
- *  tier GOAL_READER). None for a run on the person's own sign-in or key, or on a key whose kind its start does not say:
- *  nothing of it goes to a model they did not choose. A key its host made for it (`goal.hostKey`) takes the request
- *  while the claim holds it, and no other key does (claimModelEnv). Its ends are left unread where no route can be made. */
-export async function goesOnOf(
-  { launch, granted, kind, ownModel, claimed, runKey, ownLogin, claim, cut, log }: { readonly launch: RunLaunch; readonly granted: readonly string[]; readonly kind: string; readonly ownModel: string; readonly claimed: NodeJS.ProcessEnv; readonly runKey: ClaimModelKey | undefined; readonly ownLogin: boolean; readonly claim: Pick<Claim, "runId" | "turn" | "attempt">; readonly cut: HeldRedact; readonly log: (line: string) => void },
-  deps: Pick<AdapterSpecDeps, "env" | "routeOf">, ledger: AdapterRun["ledger"],
-): Promise<{ readonly spec: GoesOn; readonly route?: ModelRoute } | undefined> {
-  const mode = runGoesOn(deps.env ?? {});
-  if (!mode || kind !== "agentic" || !granted.includes(WAKE_TOOL) || launch.toolsLeftOut?.some(({ tool }) => tool === WAKE_TOOL) || launch.replay || launch.audit || launch.harness === "learning") return undefined;
-  // No wake opens a run on a budget for each turn: only its host's guarded message does (the store's reopen).
-  if (launch.features?.turn_budget_v1) return undefined;
-  const hostKey = (await runnerSeam()?.hostKey()) ?? hostKeyNow(launch.goal, []);
-  const spec = { all: mode === "granted", ownWake: async () => (await runnerSeam()?.wakeStands()) ?? false, aside: async () => (await runnerSeam()?.goalAside()) ?? { stopped: 0, host: [], input: false } };
-  // A person's own sign-in is for their harness's own requests alone: nothing of the server's goes out on it, on any model.
-  if (ownLogin) return { spec };
-  const readers = goalReaders(deps.env ?? {});
-  // One model is claude-opus-5-6 at one provider and claude-opus-5.6 at another.
-  const idOf = (model: string): string => model.slice(model.lastIndexOf("/") + 1).replaceAll(".", "-");
-  if (readers.some((reader) => idOf(reader) === idOf(ownModel))) return { spec: { ...spec, reader: () => ledger.models(GOAL_READER) } };
-  if ((runKey?.everHeld() && !(hostKey && runKey.key() !== undefined)) || readers.length === 0) return { spec };
-  const env = claimModelEnv(deps.env, [claimed], runKey, claim);
-  try {
-    const route = await deps.routeOf(readers[0], env, "default", PI_WIRES, undefined, cut);
-    // A message may hand the run another key while the claim lives: whose that is this claim does not know.
-    const key = runKey?.key();
-    const reader = async () => {
-      if (runKey?.key() !== key) throw new Error("the run was handed another model key since its claim");
-      return ledger.models(GOAL_READER, GOAL_READER);
-    };
-    return { spec: { ...spec, reader }, route };
-  } catch (error) {
-    log(`going on: no reader route (${error instanceof Error ? error.message : String(error)}): the run's ends are left unread`);
-    return { spec };
-  }
-}
 
 /** A subagent run's tier routes (runner/subagent.ts): each tier routedSubagentTiers names, on its model (the revision's
  *  modelTiers, else the host's tier variable), under its own key (subagentRoute), on a route of its own. A tier's model may
@@ -1130,7 +1089,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // as `tools.<name>`, each a nested call, gated and recorded as the model's own call is. A computer that replaced an
   // earlier claim's holds its acts to what it showed. Its read answers a path under .agents/skills/ from the claim's skills.
   // Hold the claim's credentials independently of whether a command may receive them.
-  const github = launch.github === GITHUB_OPERATOR && !agentless ? runOperatorGithub(deps, { runId: claim.runId, agentId: runRow.agentId, labels: runRow.labels }, (token) => cut.carry(claim.runId, [token])) : undefined;
+  const github = launch.github === GITHUB_OPERATOR && !agentless ? runOperatorGithub(deps, { runId: claim.runId, epoch: claim.epoch, agentId: runRow.agentId, labels: runRow.labels }, (token) => cut.carry(claim.runId, [token])) : undefined;
   holds.hold({ github });
   const onepassword = await onepasswordAtClaim;
   // None on a machine somebody else made, whose owner reads every command's environment.
@@ -1486,8 +1445,6 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // its model kept from running, whose model runs nowhere.
   const graderRoute = (launch.replay || launch.audit) && heldRefusal === undefined ? await graderRouteOf({ ...(body as RevisionBody), learning: childLearningOf(launch, body) }, keyed, runKey, toolEnv, cut, log, { ...deps, handBack: run.handBack, signal: run.signal }, [cut], claim, modelAskOf(launch.model, body.model)) : undefined;
   if (graderRoute) tierRoutes.set(GRADER, graderRoute.route);
-  const goesOn = heldRefusal === undefined ? await goesOnOf({ launch, granted, kind: revision.kind, ownModel: route.model, claimed: toolEnv, runKey, ownLogin: launch.modelAccess !== undefined, claim, cut, log }, deps, run.ledger) : undefined;
-  if (goesOn?.route) tierRoutes.set(GOAL_READER, goesOn.route);
 
   // The tool host's install lifecycle: what a binding registers to run in each conversation's creating commit, once the
   // Harness is open before the session, and at the run's end (the browser tool's reconcile and release hang off these). The
@@ -1526,7 +1483,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   const handTools = tools.hostTools(withKindTools(granted, tools), { results, writes: gate.writes(), opsRefused: gate.opsRefused() });
   // The non-hand tools run on the claim's keys (host.env), so a vendor's error may echo one: each answer, and a throw's
   // words, pass the run's one redactor before the harness, the model or the record has them.
-  const tiers = new Map<string, LearnedTier>([...[...tierRoutes].filter(([tier]) => !isSubagentRoute(tier) && tier !== GRADER && tier !== GOAL_READER).map(([tier, { model }]): [string, LearnedTier] => [tier, { model }]), ...[...tierUnreachable].map(([tier, why]): [string, LearnedTier] => [tier, { why }])]);
+  const tiers = new Map<string, LearnedTier>([...[...tierRoutes].filter(([tier]) => !isSubagentRoute(tier) && tier !== GRADER).map(([tier, { model }]): [string, LearnedTier] => [tier, { model }]), ...[...tierUnreachable].map(([tier, why]): [string, LearnedTier] => [tier, { why }])]);
   // The gate asks a learned_workflow call about its workflow's MCP nodes (adapterRunGate).
   gate.learn(workflows);
   // The run's monid endpoints (monid-run.ts), one host tool each from its revision's pin, on the claim's keys and beside
@@ -1663,7 +1620,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
     ...(attached ? { attached } : {}),
     ...(attached || tools.machine ? { hands: tools.hands } : {}),
     // The reader of its ends is no part of the run's turns: its route changes nothing of how they are asked again.
-    ...modelRetryOf([route, ...[...tierRoutes].filter(([tier]) => tier !== GOAL_READER).map(([, at]) => at)]),
+    ...modelRetryOf([route, ...tierRoutes.values()]),
     // A trigger's first input is its origin's, the launch's own owner flag kept (run-launch.ts keepInputOrigin).
     ...(launch.inputOrigin ? { inputOrigin: launch.inputOrigin } : {}),
     // The gate's answer with its words (adapterRunGate, RunGate.decide): a deny names where it was set and that nothing was
@@ -1690,7 +1647,6 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
     ...(launch.onModelKeySpent === "wait" ? { waitsOnSpentKey: true as const } : {}),
     // The run's end-of-run step, when it learns (the spec's, which the loop prefers over its deps': adapter-loop.ts stepOf).
     ...(endOfRun ? { endOfRun } : {}),
-    ...(goesOn ? { goesOn: goesOn.spec } : {}),
     ...(start ? { learningLaid: laidOf(seedLaid, served?.withheld) } : {}),
     ...(workflowFirst ? { workflowFirst } : {}),
     ...(workflowRevise ? { workflowRevise } : {}),

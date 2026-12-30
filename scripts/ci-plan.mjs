@@ -183,7 +183,7 @@ const groupSeconds = (group) => {
  */
 export function timingDrift(name, modelled, seconds, { untimedRunner = false } = {}) {
   if (untimedRunner || seconds - modelled <= 60 || seconds <= modelled * 1.25) return undefined;
-  return `::warning title=ci-timings.json is stale::${name} ran ${seconds} s, modelled ${modelled} s: refresh scripts/ci-timings.json from CI's job logs (node scripts/ci-timings.mjs <job log>...), and split a test file that alone is near a shard's time`;
+  return `::warning title=ci-timings.json is stale::${name} ran ${seconds} s, modelled ${modelled} s: refresh scripts/ci-timings.json from CI's job logs and kept results (node scripts/ci-timings.mjs <job log>... <results>.ndjson...), and split a test file that alone is near a shard's time`;
 }
 
 /** The modelled seconds of a set of units, summed over their suites: a node --test suite's files as it schedules them, or
@@ -297,7 +297,7 @@ export function testMatrix(shards, consumers = ['packages', 'source']) {
 }
 
 /** The Postgres job's jobs when it runs every file, and the most it is given: one for each multi-process test (*-pg.test.mjs). */
-export const PG_SHARDS = 7;
+export const PG_SHARDS = 10;
 
 /** Every serve test file that opens the store (packages/serve/scripts/test-pg-files.mjs), from the root; none without serve. */
 export async function pgTests(root) {
