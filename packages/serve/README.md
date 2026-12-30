@@ -5609,8 +5609,15 @@ revision saved it, another computer than the lead's (none at all is fine) or one
 provider, another harness than the lead's or pi, a `checkout` or `repo` beyond the lead's (a shell with no `repo` is beyond
 a lead held to one), sub-agents where the lead's agent or its start turned them off, a saved sign-in, a connected source, or a weaker gate: a permission, pin, policy, scope, provider or `jev` setting that holds
 back less than the lead's, or `approvals: "never"` where the lead asks. A workflow agent is no worker. `team` and `wake`
-don't count. A run whose start gave it tool quotas, send limits or a budget for each turn starts no workers, nor does one
+don't count. A run whose start gave it tool quotas or a budget for each turn starts no workers, nor does one
 that is denied the tool `wake`: no wake would tell it of their end.
+
+A lead with browser send limits can start workers only through a launch hook, and starts none if its start named
+no account. The host must send `AgentRun-Browser-Sends` for the same account (workspace or fetch group).
+For each of `run` and `day`, the worker keeps the lower limit when both the lead and host name one, or the only
+limit named. If the account no longer has limits, a server token can send `none` alone, without a note, on servers
+advertising `features.browser_sends.none`. The worker then runs without limits on sends. If the header is missing
+or the account differs, the worker does not start and the lead sees why in the team list.
 
 A limit that hangs on how the lead was started holds for its workers. A lead an email started reads that email's thread
 alone, so a worker with an email tool is refused unless the lead's agent says `scope: "mailbox"`. A worker's repository

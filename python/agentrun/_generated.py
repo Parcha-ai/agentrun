@@ -12799,9 +12799,13 @@ class FeaturesFetchBudget(TypedDict):
     groups: Literal[True]
 
 
-class FeaturesBrowserSends(TypedDict):
+class _FeaturesBrowserSendsRequired(TypedDict):
     header: Literal["AgentRun-Browser-Sends"]
     note_header: Literal["AgentRun-Browser-Sends-Note"]
+
+
+class FeaturesBrowserSends(_FeaturesBrowserSendsRequired, total=False):
+    none: Literal[True]
 
 
 class FeaturesApiKeys(TypedDict):

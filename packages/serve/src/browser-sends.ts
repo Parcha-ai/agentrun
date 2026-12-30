@@ -67,9 +67,10 @@ const LIMIT = /^(run|day)=([1-9][0-9]{0,5})$/;
 /** Printable ASCII, as a header carries it. */
 const NOTE = /^[\x20-\x7e]+$/;
 
-/** `value` read as the header's limits (`run=<n>; day=<n>`, either or both, each once), or the words that refuse it. */
-export function parseBrowserSends(value: string): BrowserSendLimits | string {
-  const said = `The ${BROWSER_SENDS_NAME} header is "run=<n>", "day=<n>" or both ("run=10; day=50"), each a whole number from 1 to ${MAX_BROWSER_SENDS.toLocaleString("en-US")}, sent once.`;
+/** The limits, null for an explicit `none`, or the words that refuse the header. */
+export function parseBrowserSends(value: string): BrowserSendLimits | null | string {
+  if (value === "none") return null;
+  const said = `The ${BROWSER_SENDS_NAME} header is "run=<n>", "day=<n>" or both ("run=10; day=50"), each a whole number from 1 to ${MAX_BROWSER_SENDS.toLocaleString("en-US")}, or "none" alone, sent once.`;
   const limits: { per_run?: number; per_day?: number } = {};
   for (const part of value.split(";").map((one) => one.trim())) {
     const found = LIMIT.exec(part);
@@ -96,6 +97,7 @@ export function browserSendsRefusal(req: IncomingMessage, operation: string | un
   if (typeof limits !== "string") return `The ${BROWSER_SENDS_NAME} header is sent once.`;
   const parsed = parseBrowserSends(limits);
   if (typeof parsed === "string") return parsed;
+  if (parsed === null) return note === undefined ? undefined : `Send ${BROWSER_SENDS_NAME} "none" without ${BROWSER_SENDS_NOTE_NAME}.`;
   if (note !== undefined && (typeof note !== "string" || !NOTE.test(note) || note.length > MAX_BROWSER_SENDS_NOTE)) return `The ${BROWSER_SENDS_NOTE_NAME} header is 1 to ${MAX_BROWSER_SENDS_NOTE} printable ASCII characters, sent once.`;
   if (parsed.per_day !== undefined && req.headers[WORKSPACE_HEADER] === undefined && req.headers[FETCH_GROUP_HEADER] === undefined) return `A ${BROWSER_SENDS_NAME} day limit counts an account's runs together: name the account on the same start (AgentRun-Workspace or AgentRun-Fetch-Group), or send only a run limit.`;
   return undefined;
@@ -106,7 +108,7 @@ export function browserSendsOf(req: IncomingMessage): BrowserSendLimits | undefi
   const limits = req.headers[BROWSER_SENDS_HEADER];
   if (typeof limits !== "string") return undefined;
   const parsed = parseBrowserSends(limits);
-  if (typeof parsed === "string") return undefined;
+  if (parsed === null || typeof parsed === "string") return undefined;
   const note = req.headers[BROWSER_SENDS_NOTE_HEADER];
   return { ...parsed, ...(typeof note === "string" ? { note } : {}) };
 }

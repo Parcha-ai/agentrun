@@ -956,6 +956,7 @@ export interface components {
     };
     browser_sends?: {
       header: "AgentRun-Browser-Sends";
+      none?: true;
       note_header: "AgentRun-Browser-Sends-Note";
     };
     api_keys?: {
