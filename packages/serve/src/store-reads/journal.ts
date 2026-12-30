@@ -1219,9 +1219,11 @@ export function wholeOfRecords(store: Store, runId: string, context: Context, re
   const made = new Map<string, Promise<Whole>>();
   return (options) => {
     const read = { settled: options.settled, caps: { ...options.caps, text: Number.POSITIVE_INFINITY } };
-    const key = JSON.stringify([options.settled ?? "unset", read.caps, (options.redact && cutOfRedactor.get(options.redact)?.set) ?? ""]);
+    // By the held values its texts are covered for (coveredSeams): with none, every reader's is the same one.
+    const held = valuesOf(options);
+    const key = JSON.stringify([options.settled ?? "unset", read.caps, held.length ? cutOfRedactor.get(options.redact!)!.set : ""]);
     let whole = made.get(key);
-    if (!whole) made.set(key, (whole = runTimeline(store, runId, context, read, records, valuesOf(options)).then((rows) => new Whole(rows))));
+    if (!whole) made.set(key, (whole = runTimeline(store, runId, context, read, records, held).then((rows) => new Whole(rows))));
     return whole;
   };
 }
