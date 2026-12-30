@@ -773,7 +773,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     }
     if (isObject(frame.message)) {
       // Before the result: a stream's event after it would set the spinner going again.
-      if (frame.message.type === "result") written(), (works = joined = false), (stopping = undefined), clearTimeout(nextLate);
+      if (frame.message.type === "result") written(), (works = joined = false), escs.delete(stopping), (stopping = undefined), clearTimeout(nextLate);
       serve(frame.message, true);
       const { response } = frame.message;
       if (frame.message.type === "control_response" && escs.delete(response?.request_id)) {
@@ -801,6 +801,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
 
   // The run paused: said once, and nothing dials until a person or a message wakes it. Whether a person asked.
   const pausedHere = () => {
+    escLost = undefined;
     paused = true;
     // A lost connection not yet said: nothing is lost in a pause, and nothing says so after the paused words.
     clearTimeout(lost);
@@ -842,6 +843,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
   // No session, and the run goes on or can: said once, and what is typed meanwhile goes in through `post` where that is an
   // answer or goes on with an ended run. Dialed again in a moment; an ended run only once it goes on.
   const awayHere = async (now) => {
+    escLost = undefined; // the turn it was of is over
     clearTimeout(lost);
     if (lost !== true) lost = undefined;
     const asks = now.asks !== undefined && now.id !== answered;
@@ -1003,12 +1005,14 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
   // same uuid.
   const take = async (payload) => {
     if (payload.type === "control_request") {
+      let cutBefore;
       if (payload.request?.subtype === "interrupt") {
         typings += 1;
         // Each is of one thing: the turn, then the messages behind it one by one.
-        const of = works && !stopping ? undefined : nextUp();
+        const of = (works || joined) && !stopping ? undefined : nextUp();
         if (of !== undefined) unbegun.set(of, payload.request_id);
-        if (works) stopping ??= payload.request_id;
+        if (works || joined) stopping ??= payload.request_id;
+        cutBefore = writing?.cut;
         if (writing) writing.cut = true;
         // A server that never says when a turn begins says nothing of what waits behind one either.
         stopped ||= works;
@@ -1023,7 +1027,10 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       if (!sendFrame({ event: payload })) {
         escs.delete(payload.request_id);
         const waits = away?.words ?? (paused ? `the run is ${PAUSED_WORDS}` : undefined);
-        if (payload.request?.subtype === "interrupt" && !waits) escLost ??= { waits: false };
+        if (payload.request?.subtype === "interrupt" && !waits) {
+          escLost ??= { waits: false };
+          if (writing) writing.cut = cutBefore; // it went nowhere, so it cut nothing
+        }
         push({ type: "control_response", response: { subtype: "error", request_id: payload.request_id, error: `agentrun: ${waits ? `this works once the run goes on: ${waits}` : "not connected to the run"}` } });
       }
       return undefined;

@@ -25,7 +25,7 @@ stand-in session with the CLI's own recorded output:
   2 seconds after the stopped one ended is shown at work no longer.
 - It shows nothing of an Esc the run refused, and sends no other on. So the shim gives the TUI the refusal's words, an end
   and the start of an answer: the next Esc is of the same thing, the turn or the waiting message. Where the line is lost
-  before the run has answered an Esc, the terminal says so once it is back, while there is something left to stop.
+  before the run has answered an Esc, the terminal says so once it is back, if a turn runs then or a message waited.
 - It draws a call that a page of the session leaves with no result as lost, shows no work, and sends no Esc on. So while a
   turn runs, the shim ends the page before the first call still running, and before one that ran beside it and is done.
   They, and what came after them, go over the stream, where the TUI draws them as they are.

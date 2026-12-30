@@ -3265,13 +3265,16 @@ test("the line is lost before the run has answered an Esc: that is said once it 
     hub.history = undefined;
     hub.drop(1006);
     await until(() => hub.sockets.length === 2);
+    const back = { history: [typedOf("u-back", "who asked")], open };
     if (late) {
       hub.sockets.at(-1).readyState = 0;
       await pressEsc(w, "esc-1");
       hub.sockets.at(-1).readyState = 1;
+      hub.send(back);
+    } else {
+      hub.history = back;
+      hub.drop(1006);
     }
-    hub.history = { history: [typedOf("u-back", "who asked")], open };
-    hub.drop(1006);
     await until(() => JSON.stringify(all()).includes("who asked"));
     await passes(0);
     assert.deepEqual(turns().slice(had), wanted);
@@ -3356,6 +3359,14 @@ test("no message waits behind the turn Esc stops: the terminal hears of its end 
     "the run refused the one typed": async (w) => {
       w.hub.send({ live: { starts: true } });
       await typeOne(w, "two", "agentrun: refused here");
+    },
+    "the line is back in that turn, and no start of it was told": async (w) => {
+      w.hub.history = { history: [], open: true };
+      w.hub.drop(1006);
+      await until(() => w.hub.sockets.length === 2);
+      await sleep(30);
+      await typeOne(w, "two");
+      w.hub.send({ message: callOf("t-1") });
     },
     "an Esc before stopped the one typed": async (w) => {
       w.hub.send({ live: { starts: true } });
