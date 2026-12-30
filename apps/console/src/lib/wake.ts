@@ -41,9 +41,9 @@ export function sleepParts({ at, why, pull_requests: pulls = [] }: Wake): SleepP
   const late = at === null ? -1 : Date.now() - Date.parse(at);
   if (at !== null && late >= 0) return [`${late <= OVERDUE_MS ? "Waking now" : `Was due ${when(at)}, not woken yet`}: ${why}`];
   if (at === null && pulls.length === 0) return [why === TEAM_NEWS ? "Wakes when a worker has news." : `Wakes when something happens: ${why}`];
-  if (pulls.length === 0) return [`Wakes at ${when(at!)}: ${why}`];
+  if (pulls.length === 0) return [`Wakes ${when(at!)}: ${why}`];
   const named = pulls.flatMap(({ repository, number }, i): SleepPart[] => [...(i > 0 ? [" or "] : []), { label: `PR #${number} of ${repository}`, href: `${repoHref(repository)}/pull/${number}` }]);
-  return [at === null ? "Wakes when " : `Wakes at ${when(at)}, or when `, ...named, ` changes: ${why}`];
+  return [at === null ? "Wakes when " : `Wakes ${when(at)}, or when `, ...named, ` changes: ${why}`];
 }
 
 /** `sleepParts` as plain text. */

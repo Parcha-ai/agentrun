@@ -33,7 +33,7 @@ describe.each([["the run page", header], ["the runs list", list]])("where %s say
   it("a completed run that will wake rests, until when and why", () => {
     const text = shown(run({ wake: WAKE }));
     expect(text).toContain("Resting");
-    expect(text).toContain(`Wakes at ${when(AT)}: Check that the old link is refused`);
+    expect(text).toContain(`Wakes ${when(AT)}: Check that the old link is refused`);
   });
   it("one that waits for its pull request names no time", () => {
     expect(shown(run({ wake: { ...WAKE, at: null } }))).toContain("Wakes when something happens: Check that the old link is refused");
@@ -42,7 +42,7 @@ describe.each([["the run page", header], ["the runs list", list]])("where %s say
     expect(shown(run({ wake: { ...WAKE, at: null, pull_requests: [{ repository: "acme/shop", number: 12 }] } }))).toContain("Wakes when PR #12 of acme/shop changes: Check that the old link is refused");
   });
   it("one that waits for a pull request and a time says both", () => {
-    expect(shown(run({ wake: { ...WAKE, pull_requests: [{ repository: "acme/shop", number: 12 }] } }))).toContain(`Wakes at ${when(AT)}, or when PR #12 of acme/shop changes: Check that the old link is refused`);
+    expect(shown(run({ wake: { ...WAKE, pull_requests: [{ repository: "acme/shop", number: 12 }] } }))).toContain(`Wakes ${when(AT)}, or when PR #12 of acme/shop changes: Check that the old link is refused`);
   });
   it("one that waits for two pull requests names both", () => {
     expect(shown(run({ wake: { ...WAKE, at: null, pull_requests: [{ repository: "acme/shop", number: 12 }, { repository: "acme/docs", number: 7 }] } }))).toContain("Wakes when PR #12 of acme/shop or PR #7 of acme/docs changes: Check");
@@ -95,7 +95,7 @@ describe.each([["the run page", header], ["the runs list", list]])("where %s say
   it("one that missed a wake and has another to come says both", () => {
     const text = shown(run({ wake: WAKE, wake_missed: { at: MISSED, reason: "wakes_off" } }));
     expect(text).toContain("Resting");
-    expect(text).toContain(`Wakes at ${when(AT)}`);
+    expect(text).toContain(`Wakes ${when(AT)}`);
     expect(text).toContain(`Its wake at ${when(MISSED)} didn't run.`);
   });
   it("a run at work again says nothing of a wake it missed", () => {
@@ -154,7 +154,7 @@ describe("a sleeping run's page", () => {
 
   it("shows the wake's turn by itself, with nobody at the page", async () => {
     const t = await open(run({ wake: WAKE }));
-    expect(t.host.textContent).toContain(`Wakes at ${when(AT)}: ${WAKE.why}`);
+    expect(t.host.textContent).toContain(`Wakes ${when(AT)}: ${WAKE.why}`);
     t.held.run = run({ status: "working", state: "working", ended_at: null });
     await t.pass(10_000);
     expect(t.host.textContent).toContain("Working");
@@ -195,7 +195,7 @@ describe("a sleeping run's page", () => {
     answer = new ClientError(403, "forbidden", "Only an editor may remove it.");
     await t.press("Remove wake"); await t.press("Remove");
     expect(t.host.textContent).toContain("Only an editor may remove it.");
-    expect(t.host.textContent).toContain(`Wakes at ${when(AT)}: ${WAKE.why}`);
+    expect(t.host.textContent).toContain(`Wakes ${when(AT)}: ${WAKE.why}`);
     answer = new ClientError(404, "not_found", "No such trigger.");
     await t.press("Remove wake"); await t.press("Remove");
     expect(t.host.textContent).toContain("Resting");
