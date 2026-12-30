@@ -15,7 +15,7 @@ const { intervalWrites } = await import("../dist/workspace/computer-intervals.js
 const { runEndComputers } = await import("../dist/workspace/run-end-computers.js");
 const { computeLinesOf, runUsageOverStore, usageLinesOf } = await import("../dist/run-usage.js");
 const { archilWorkspace, serverIdOf } = await import("../dist/workspace/index.js");
-const { releaseOlder, runLabels } = await import("@parcha/agentrun-computer");
+const { boxDevImageRef, releaseOlder, runLabels } = await import("@parcha/agentrun-computer");
 
 const { toolsView } = await import("../dist/tools.js");
 
@@ -258,6 +258,24 @@ test("a refused create leaves no row, no hold and no computer; one whose answer 
   assert.deepEqual([await one.rows(), one.run.held()], [[], 0]);
   assert.equal((await claim.offload.take(4)).ok, false);
   assert.deepEqual([(await one.rows()).length, one.run.held()], [1, 0]);
+});
+
+test("it starts from the dev box image of this version", async (t) => {
+  const one = await setUp(t);
+  const claim = await one.claim();
+  await taken(claim, 4);
+  assert.equal(one.account.specs()[0].image, boxDevImageRef());
+  await claim.release();
+});
+
+test("its image can't be had: refused in words of its own, with no row, no hold and nothing in the way of the next try", async (t) => {
+  const answers = [{ ok: false, error: { code: "vendor", message: "the image could not be made", noImage: true } }];
+  const one = await setUp(t, { on: { create: async (make) => answers.shift() ?? make() } });
+  const claim = await one.claim();
+  assert.deepEqual(await claim.offload.take(4), { ok: false, words: "The provider could not get the image a second computer starts from, so none was made." });
+  assert.deepEqual([await one.rows(), one.run.held()], [[], 0]);
+  assert.equal((await claim.offload.take(4)).ok, true, "the next try goes through at once");
+  await claim.release();
 });
 
 /** A claim whose runner is gone in the middle of its create: the machine lands, its answer never comes. */

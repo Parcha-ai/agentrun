@@ -8,7 +8,7 @@
 // BEFORE the create under a name of its own, so the run's next claim, its end or the janitor asks the provider for the
 // run's computers with the label (letGoLeft), whichever provider the run's own computer is on. The provider ends it by
 // itself at OFFLOAD_LIFE_MS whatever happens here.
-import { type ComputerClient, type ComputerConnection, type ComputerProvider, epochOf, fail, ok, type ProviderEntry, type Result, RUN_LABEL, RUN_ROLE_LABEL, RUN_SERVER_LABEL, RUN_START_LABEL, runLabels } from "@parcha/agentrun-computer";
+import { boxDevImageRef, type ComputerClient, type ComputerConnection, type ComputerProvider, epochOf, fail, ok, type ProviderEntry, type Result, RUN_LABEL, RUN_ROLE_LABEL, RUN_SERVER_LABEL, RUN_START_LABEL, runLabels } from "@parcha/agentrun-computer";
 import { type ComputeLedger, computeMeter, ComputeRefused, pricedOf, teeMeter } from "../compute-cost.js";
 import { OFFLOAD_YES_MS, type OffloadCheck } from "../offload-check.js";
 import { heldMsOf, OFFLOAD, OFFLOAD_LIFE_MS, OFFLOAD_MAKING } from "../offload-names.js";
@@ -320,8 +320,8 @@ export function offloadComputers(launch: ClaimLaunch, store: ClaimStore, deps: C
       lifetimeMs: OFFLOAD_LIFE_MS,
       labels: { ...runLabels(runId, epoch, launch.server, startedAt), [RUN_ROLE_LABEL]: OFFLOAD },
     };
-    const image = spec.image ?? (await provider.prepareImage?.().then((made) => (made?.ok ? made.value : undefined)));
-    if (image === undefined) return "No image is ready for a second computer here.";
+    // The box image a coding agent builds and tests with: compilers, pnpm, Go, PostgreSQL and tmux on top of the plain one.
+    const image = spec.image ?? boxDevImageRef();
 
     const written = intervalWrites(store, log, now, (launch.claim ?? { runId, epoch }) as Claim);
     // Its own meter on the run's ledger: a next stretch the cap has no room for lets it go, and the run goes on.
@@ -360,6 +360,7 @@ export function offloadComputers(launch: ClaimLaunch, store: ClaimStore, deps: C
     const created = await provider.create({ ...spec, image }, { requestId: request, signal: AbortSignal.any([signal, AbortSignal.timeout(OFFLOAD_CREATE_MS)]) }).catch((error: unknown) => fail("unreachable", error instanceof Error ? error.message : String(error)));
     if (!created.ok) {
       log(`run ${runId}'s second computer was not made: ${redactedProviderText(created.error, secrets)}`);
+      if (created.error.noImage) return none("The provider could not get the image a second computer starts from, so none was made.");
       // Only an answer that made nothing closes the row: a create cut or lost may still land.
       return none("The provider could not start a second computer.", created.error.left !== true && ["refused", "invalid", "unsupported", "denied", "limit", "unauthorized", "no_daemon"].includes(created.error.code));
     }
