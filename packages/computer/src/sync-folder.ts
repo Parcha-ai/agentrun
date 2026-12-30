@@ -794,8 +794,8 @@ export class FolderSync {
 		// window's bytes, which an archive above them would bring for nothing.
 		const shut = new Set(unreadable.value.flatMap((path) => [path, ...ancestorsOf(path)]));
 		const heavy = got.value.unkept.reduce((sum, { bytes }) => sum + bytes, 0) > SYNC_WINDOW_BYTES ? got.value.unkept.flatMap(({ path }) => ancestorsOf(path)) : [];
-		/** The directories no archive takes whole. */
-		let cut: ReadonlySet<string> = shut.size > 0 || heavy.length > 0 ? new Set([...(over?.cut ?? NO_PATHS), ...shut, ...heavy]) : (over?.cut ?? NO_PATHS);
+		/** The directories no archive takes whole, downloaded or not; `cut` below has those over a file being written too. */
+		const never = new Set([...(over?.cut ?? NO_PATHS), ...shut, ...heavy]);
 
 		// What changed: a type that differs is removed first, with what the manifest holds under it.
 		// Each test below walks a path's ancestors against a set, never a list of directories against every path: a sync runs
@@ -807,7 +807,6 @@ export class FolderSync {
 		const moving = options.moving === undefined ? new Set<string>() : await this.#beingWritten(listing, signal);
 		const above = new Set<string>();
 		for (const path of moving) for (let dir = parentOf(path); dir !== "" && !above.has(dir); dir = parentOf(dir)) above.add(dir);
-		if (above.size > 0) cut = new Set([...cut, ...above]);
 		const retypedSet = new Set(retyped.filter((path) => !moving.has(path) && !above.has(path)));
 		const early = new Set(retypedSet.size === 0 ? [] : [...manifest.keys()].filter((path) => atOrUnder(path, retypedSet)));
 		const removed = [...manifest.keys()].filter((path) => !listing.has(path) && !early.has(path));
@@ -847,8 +846,9 @@ export class FolderSync {
 		if (hidden.length > 0) {
 			const found = await this.#unreadable(hidden, closed, signal);
 			// Not told, an archive above one stops at it, and what it did not reach is read file by file.
-			if (found.ok) cut = new Set([...cut, ...found.value.flatMap((path) => [path, ...ancestorsOf(path)])]);
+			if (found.ok) for (const path of found.value) for (const dir of [path, ...ancestorsOf(path)]) never.add(dir);
 		}
+		const cut: ReadonlySet<string> = above.size > 0 ? new Set([...never, ...above]) : never;
 		// A new directory whose parent is no new one is pulled whole, as one tar, where it holds a file: each file is filed
 		// under every such directory above it, in the files' order.
 		// One something was left out of is never read whole: what of it is saved is read apart.
@@ -858,7 +858,7 @@ export class FolderSync {
 		// Where each tar comes as a downloaded copy, few large ones are read (mostlyRead), new directories among them. One a
 		// file is being written in is among them too: the file comes along and is passed over, as it is no wanted one.
 		const copied = this.#copied;
-		const apart = copied ? (over?.cut ?? NO_PATHS) : cut;
+		const apart = copied ? never : cut;
 		if (roots.size > 0 && !copied) {
 			for (const [path, entry] of files) {
 				for (let dir = parentOf(path); dir !== ""; dir = parentOf(dir)) {
@@ -872,7 +872,7 @@ export class FolderSync {
 		}
 		// So is a directory the sink holds where most of what is under it is read anyway (a racy re-read of many files, a
 		// folder written anew): one request for each file would cost a round trip each.
-		for (const [dir, wanted] of mostlyRead(listed.value, files, treed, apart, copied)) {
+		for (const [dir, wanted] of mostlyRead(listed, files, treed, apart, copied)) {
 			wantedIn.set(dir, wanted);
 			for (const path of wanted.keys()) treed.add(path);
 		}
@@ -1002,7 +1002,7 @@ export class FolderSync {
 		const ended = new Set(apart);
 		const rest = (dir: string, left: [string, FileEntry][]): Promise<unknown> => {
 			for (let at = dir; at !== ""; at = parentOf(at)) ended.add(at);
-			const under = copied ? mostlyRead(listed.value, left, NO_PATHS, ended, true) : new Map<string, Map<string, FileEntry>>();
+			const under = copied ? mostlyRead(listed, left, NO_PATHS, ended, true) : new Map<string, Map<string, FileEntry>>();
 			const inTree = new Set([...under.values()].flatMap((files) => [...files.keys()]));
 			return Promise.all([...[...under].map(([part, files]) => tree(part, files)), ...left.filter(([path]) => !inTree.has(path)).map(([path, entry]) => alone(path, entry))]);
 		};
@@ -1024,7 +1024,7 @@ export class FolderSync {
 				return false;
 			});
 			const read: Promise<unknown>[] = [];
-			const together = mostlyRead(listed.value, differ, treed, apart, copied);
+			const together = mostlyRead(listed, differ, treed, apart, copied);
 			const inTree = new Set<string>();
 			for (const [dir, wanted] of together) {
 				const parts = copied ? undefined : treesOf(dir, wanted);
