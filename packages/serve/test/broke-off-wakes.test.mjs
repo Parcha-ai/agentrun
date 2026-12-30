@@ -6,7 +6,8 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { goalOf } from "../dist/going-on.js";
 import { goalAside } from "../dist/runner/wake-rows.js";
-import { RUN_STOPPED, wakeTarget } from "../dist/run-wakes.js";
+import { RUN_STOPPED, WAKE_RESTS, wakeTarget } from "../dist/run-wakes.js";
+import { goalRowId } from "../dist/store/goal-row.js";
 import { openStore } from "../dist/store/index.js";
 import { GOAL, runEntries, server } from "./goes-on-support.mjs";
 import { serverStoreOnTarget } from "./store-target.mjs";
@@ -97,6 +98,27 @@ for (const [what, more, act] of [
     assert.deepEqual([atRest, (await view()).pending], [{ kind: "stopped", broke_off: true }, act === "stop" ? { kind: "stopped" } : null], "it broke off, until somebody stops it");
     assert.equal((await wake())[0], "skipped");
     assert.equal((await store.commands(run, 0)).filter(({ kind }) => kind === "steer").length, before);
+  });
+}
+
+for (const [what, more, state, why] of [
+  ["broke off", "End interrupted.", "stopped", RUN_STOPPED],
+  ["failed", "Fail with The model is away.", "failed", "The run failed: no wake goes on with it."],
+]) {
+  test(`a wake that an earlier version's server set at a turn that ${what} comes to rest once: it opens nothing and is not tried again`, { timeout: 150_000 }, async (t) => {
+    const { store, run } = await broken(t, "claude-agent", more);
+    const { epoch } = await store.runs.get(run), id = goalRowId(run), nextAt = Date.now() + 300;
+    const target = wakeTarget(run, { by: "run", goal: true, reason: "The report is not written yet." });
+    await store.triggers.create({ id, agentId: "keeper", name: "goal", enabled: true, source: { kind: "schedule", at: new Date(nextAt).toISOString() }, target: { ...target, wake: { ...target.wake, opens: epoch } }, nextAt, catchupWindowS: 3_600 });
+    await until(async () => { const [fired] = await store.triggers.firings(id); return fired !== undefined && fired.status !== "due"; }, 60_000, "the wake's firing");
+    const stands = async () => {
+      const [fired, row, now] = [await store.triggers.firings(id), await store.triggers.get(id), await store.runs.get(run)];
+      return [fired.map(({ status, reason, retryAt }) => [status, reason, retryAt]), row.enabled, row.nextAt, row.disabled?.reason, now.state, now.epoch, (await store.commands(run, 0)).filter(({ kind }) => kind === "steer").length];
+    };
+    const rested = [[["skipped", why, null]], false, null, WAKE_RESTS, state, epoch, 0];
+    assert.deepEqual(await stands(), rested);
+    await new Promise((resolve) => setTimeout(resolve, 2_000));
+    assert.deepEqual(await stands(), rested, "no second try");
   });
 }
 

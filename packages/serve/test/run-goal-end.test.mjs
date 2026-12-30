@@ -123,7 +123,7 @@ test("a person's stop of a run at rest is kept where its turn broke off by itsel
   await plain.end(BROKE_OFF);
   assert.equal(await plain.store.runs.stopKeyWait(RUN, {}, 0), false);
   const itself = await turnOver(t);
-  await itself.end({ ...BROKE_OFF, byItself: true }, { carries: null });
+  await itself.end({ ...BROKE_OFF, byItself: true });
   assert.equal(await itself.store.runs.stopKeyWait(RUN, {}, 0), true, "kept though no wake may open it");
 });
 

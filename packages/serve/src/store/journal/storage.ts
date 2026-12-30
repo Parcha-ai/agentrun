@@ -655,7 +655,6 @@ export class RunStorage implements Journal {
             }
           }
         }
-        // Last: the run as this commit leaves it says whether there is an end to open.
         // A take staged while this commit was on its way, and taken by it: the commit is durable after all.
         if (lazy && (patching || taking.length > 0) && this.#dialect.name === "postgres") await tx.run("SET LOCAL synchronous_commit = on");
       }

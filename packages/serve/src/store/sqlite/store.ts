@@ -2849,7 +2849,7 @@ class SqliteStore implements Store, LeaseStore {
           if (receipt) await reserveReceipt(tx, receipt, now);
           await d.lockRow(tx, "runs", "id", runId, "update");
           // Read under the run's lock: a person's stop that landed since the caller read the run stands.
-          // But a goal's wake opens the one failed or broken-off end it names.
+          // But a wake of the run's own opens a turn that broke off.
           const failedAt = firing?.completedOnly ? await opensAt(tx, firing.triggerId, runId) : undefined;
           if (firing?.completedOnly && failedAt === undefined && !await tx.get("SELECT 1 FROM runs WHERE id = ? AND state = 'ended'", runId)) throw new RunFinal(runId);
           if (revision) {

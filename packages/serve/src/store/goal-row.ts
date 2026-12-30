@@ -70,7 +70,7 @@ const askedToStop = async (tx: Pick<Tx, "all">, runId: string): Promise<boolean>
   (await tx.all<{ body: string | null }>(`SELECT body FROM commands WHERE run_id = ? AND kind IN ('stop', 'cancel') AND ((taken_at IS NULL AND refused IS NULL)
     OR id > COALESCE((SELECT MAX(id) FROM commands WHERE run_id = ? AND kind IN ('steer', 'raise') AND refused IS NULL), 0))`, runId, runId)).some(({ body }) => (JSON.parse(body ?? "null") as { went_on?: unknown } | null)?.went_on !== true);
 
-/** The epoch of run `runId`'s failed or broken-off turn, where trigger `id` is a wake that the run set itself and that
+/** The epoch of run `runId`'s broken-off turn, where trigger `id` is a wake that the run set itself and that
  *  stands: it opens a turn that its own claim saw break off (EndData.brokeOff), unless the run was asked to stop.
  *  So does it a run paused idle after a turn that completed (pauseOpens), with nothing waiting for it. */
 export async function opensAt(tx: Pick<Tx, "get" | "all"> & { readonly dialect: Dialect }, id: string, runId: string): Promise<number | undefined> {

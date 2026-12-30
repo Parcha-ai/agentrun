@@ -308,7 +308,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
       if (state === undefined || isFinalRunState(state)) return state === "stopped";
       return (await store.commands(run.id, 0)).some((row) => row.kind === "stop" && row.takenAt === null && row.refused === null);
     };
-    // But a wake may open a turn that failed or broke off, and a run paused idle (store.triggers.opensEnd); the write asks again.
+    // But a wake of the run's own may open a turn that broke off, and a run paused idle (store.triggers.opensEnd); the write asks again.
     const opens = wake !== undefined && (await store.triggers.opensEnd(triggerId, run.id));
     if (!opens && (await stopped())) return { skipped: RUN_STOPPED };
     // Its version is moved between two turns alone. It works on, or ended since it was read: brought again after that turn.

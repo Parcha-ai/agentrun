@@ -1961,7 +1961,7 @@ export class Triggers {
     if (!isFinalRunState(run.state) && opening.size === 0) return behind();
     if (run.outcome === "cancelled") return rest(WAKE_CANCELLED);
     if (run.state !== "ended" && isFinalRunState(run.state)) {
-      // A goal's wake opens the failed or broken-off turn it was set at, one of the run's own a turn that broke off.
+      // A wake of the run's own opens a turn that broke off; the server's opens neither.
       const why = run.state === "stopped" ? RUN_STOPPED : "The run failed: no wake goes on with it.";
       const opener = due.find((f) => opening.has(f.triggerId));
       const resting = due.filter((f) => !opening.has(f.triggerId));
