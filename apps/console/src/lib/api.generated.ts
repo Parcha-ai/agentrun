@@ -1400,9 +1400,11 @@ export interface components {
     wake_missed?: {
       at: string;
       reason: string;
+      workers?: string[];
     };
     team?: {
       workers?: number;
+      waiting?: number;
       lead?: string;
       name?: string;
     };
@@ -2054,9 +2056,11 @@ export interface components {
     wake_missed?: {
       at: string;
       reason: string;
+      workers?: string[];
     };
     team?: {
       workers?: number;
+      waiting?: number;
       lead?: string;
       name?: string;
     };
