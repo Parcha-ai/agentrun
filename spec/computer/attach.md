@@ -276,7 +276,7 @@ A person's installed app updates on its own schedule, so it can lag the server. 
 | Code | Why | The driver |
 | --- | --- | --- |
 | `1000` | Closed on purpose. | Dials again. |
-| `1001` | The server is restarting, or the driver is quitting. | Dials again. |
+| `1001` | The server is restarting or moves a board's connection, or the driver is quitting. | Dials again. |
 | `1003`, `1009` | A binary frame; a frame over the limit. | Dials again. |
 | `1008` | The server's relay to a runner held more than 16 MiB for one side that was not reading; or the computer sent more than 1,000 frames, or 4 MiB of them, that answer no request ([`wire.md`](wire.md#requests-replies-and-order)). | Dials again. |
 | `4400` | Its `hello` is not what it paired as: another kind, os or arch; or its connections brought too many frames that answer no request: two were closed for them, or all together brought more than 2,000, or 8 MiB. | Stops: the person pairs it again. |
@@ -284,7 +284,7 @@ A person's installed app updates on its own schedule, so it can lag the server. 
 | `4408` | Nothing heard for 60 s. | Dials again. |
 | `4409` | The same computer dialed again. | Dials again (the newer socket is already up). |
 | `4410` | Sent by the driver: the person at the computer pressed Stop. The server stops the run that holds it, as a Stop on the run's page does. | Stops: only the person at the computer lets it dial again. |
-| `4411` | Sent by the server: it moves the connection between itself and the runner of a run, and takes the next dial at once. | Dials again after the first wait, its count unchanged (below). |
+| `4411` | Sent by the server: it moves the connection between itself and the runner of a run, and takes the next dial at once. A board (`embedded`) gets `1001` for it. | Dials again after the first wait, its count unchanged (below). |
 | `4426` | It speaks a protocol the server does not take ([Versions](#versions)), or its `hello` lacks a group its kind needs. | Stops: the person updates the driver. |
 
 A Stop pressed while the line is down is told at the next contact: the driver dials once more and closes that socket

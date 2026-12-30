@@ -1221,18 +1221,20 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
 
   /** Closes a paired computer's socket with ATTACH_CLOSE.moved for a move, naming no run and no computer, and notes it as moving: its driver redials, and
    *  the upgrade sends it where its route says. The other servers are told first, as they would call it missing: while
-   *  they can't be, the socket stays, and the next tick moves it. */
+   *  they can't be, the socket stays, and the next tick moves it. A board's is closed with ATTACH_CLOSE.going, which its
+   *  firmware knows, and so is one whose kind can't be read. */
   const move = async (id: string, ws: WebSocket): Promise<void> => {
+    const kind = await paired.get(id).then((row) => row?.hello.kind, () => "embedded");
     if (!(await told(id, presence?.moving(id, PAIRED_BRING_MS)))) return;
     moving.set(id, now());
-    closeAttach(ws, ATTACH_CLOSE.moved, "the server moved this connection: dial again");
+    closeAttach(ws, kind === "embedded" ? ATTACH_CLOSE.going : ATTACH_CLOSE.moved, "the server moved this connection: dial again");
   };
 
   /** The server's route tick (every PAIRED_ROUTE_MS, server.ts, its runner apart or beside it): one read of every route
    *  row, compared with where each box's socket is now (this hub, or the runner it is relayed to, in this process's
    *  memory). A route of the runner beside this server (besideRoute) says this hub. A socket in the wrong place (here
    *  with a runner apart's route, relayed to a runner its route no longer names, relayed with no route or with the
-   *  runner beside's) is closed with ATTACH_CLOSE.moved, its redial routed; a box routed and attached nowhere, neither moving nor
+   *  runner beside's) is closed (move), its redial routed; a box routed and attached nowhere, neither moving nor
    *  mid-dial, gets its route noted "not attached now", which ends its claim's wait at once. An empty row, and a row of a
    *  computer that is no longer paired, goes. Nothing while no computer is paired; with this server's runner beside it
    *  (not runnerApart), nothing past that one read while no route row is there and no box is relayed. It judges no
