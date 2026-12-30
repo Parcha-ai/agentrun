@@ -36,9 +36,9 @@ type Row = { readonly kind: string; readonly data?: unknown; readonly model?: un
 export type StoppedData = { readonly key: string; readonly ranMs: number };
 /** The run's number for the process a key names. */
 export const idOfKey = (key: string): string => key.split("@")[0]!;
-const stoppedNoteOf = (entry: Row): readonly string[] => {
-  const key = (entry.data as { stopped?: unknown } | undefined)?.stopped;
-  return typeof key === "string" ? [key] : [];
+const notedOf = (entry: Row): readonly string[] => {
+  const { stopped, lost } = (entry.data ?? {}) as { stopped?: unknown; lost?: unknown };
+  return [stopped, lost].filter((key) => typeof key === "string");
 };
 
 /** The keys of the ends a tool's answer gave the model. pi's result entry is what the model's context holds, so it counts
@@ -66,7 +66,7 @@ export function backgroundIn(entries: readonly Row[], replaced = false) {
     }
     const data = entry.kind === KINDS.input ? (entry.data as { origin?: unknown; requestId?: unknown } | undefined) : undefined;
     // A replacement may reuse an id, so only an end after the start settles it.
-    const keys = originOf(data?.origin)?.kind === "server" ? backgroundKeys(data?.requestId) : entry.kind === COMPUTER_NOTE ? stoppedNoteOf(entry) : endsReadIn(entry);
+    const keys = originOf(data?.origin)?.kind === "server" ? backgroundKeys(data?.requestId) : entry.kind === COMPUTER_NOTE ? notedOf(entry) : endsReadIn(entry);
     for (const key of keys) {
       told.add(key);
       pending.delete(idOfKey(key));

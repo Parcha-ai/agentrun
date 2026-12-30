@@ -77,7 +77,7 @@ export const workspaceErrorWords = (error: unknown): string | undefined =>
 
 /** One entry of a directory. Only files and directories are listed: a pipe or a socket is left out. A symbolic link is
  *  left out by a backend that can tell (Local); a backend that can't tell a link from a file (Archil's file API) lists
- *  it as a file, and reading it fails UNAVAILABLE. `mtimeMs`: when it last changed, in milliseconds since the epoch, as
+ *  it as a file, and reading it fails ESCAPE. `mtimeMs`: when it last changed, in milliseconds since the epoch, as
  *  Stat's. `unreadable`: a file this backend sees but cannot read (another user on this machine made it private), so a
  *  read of it is REFUSED; a backend with no such files (Archil's) never sets it. */
 export type Entry = {

@@ -5323,7 +5323,7 @@ export const COMMANDS = [
         "name": "by_host",
         "type": "boolean",
         "required": false,
-        "description": "`true`: the run's host stops it by its own decision, no person. The run stops as it does for a person, and its goal stays, for a server that keeps runs going. Absent or `false`: a person's stop, which ends the goal. Taken from a server token without AgentRun-Caller alone (403 `forbidden` otherwise). Check `capabilities.features.run_goes_on` first."
+        "description": "`true`: the run's host stops it by its own decision, no person. The run stops as it does for a person. Absent or `false`: a person's stop. Taken from a server token without AgentRun-Caller alone (403 `forbidden` otherwise). Check `capabilities.features.run_goes_on` first."
       }
     ],
     "headers": [
