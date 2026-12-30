@@ -200,16 +200,18 @@ test("free times answer their question, the agent reads whose calendars they are
 
 test("a phone can say that not every calendar was looked at, and no more than that", { timeout: 120_000 }, async t => {
   const { api, ask, store } = await setup(t, CALENDAR);
-  const run = await ask(free, free);
+  const run = await ask(free, free, free);
   for (const [not_all, reason] of [[false, "wrong_type"], ["Team", "wrong_type"], [2, "wrong_type"]]) refused(await run.post([{ question: 0, given: { free: [span], not_all } }]), "answers[0].given.not_all", reason);
   assert.equal((await store.commands(run.id, 0)).length, 0);
-  assert.equal((await run.post([{ question: 0, given: { free: [span], not_all: true } }, { question: 1, given: { free: [span] } }])).status, 202);
+  assert.equal((await run.post([{ question: 0, given: { free: [span], not_all: true } }, { question: 1, given: { free: [span] } }, { question: 2, given: { free: [], not_all: true } }])).status, 202);
   const row = (await follow(api, run.id, ["completed"])).rows.findLast(one => one.kind === "user_message");
   const said = "Not every calendar on the phone was looked at, so the person may be busy at these times.";
   assert.equal(row.text.split(`${span.from} to ${span.to}. ${said}`).length, 2, row.text);
+  // With no times there are none to be busy at.
+  assert.match(row.text, /: at no time\. Not every calendar on the phone was looked at\.(?!,)/);
   // The other answer says nothing of it, and that is not that all were looked at.
   assert.equal(row.text.split("(others may not have been looked at)").length, 2, row.text);
-  assert.deepEqual(row.answers.map(one => one.given), [{ free: [span], not_all: true }, { free: [span] }]);
+  assert.deepEqual(row.answers.map(one => one.given), [{ free: [span], not_all: true }, { free: [span] }, { free: [], not_all: true }]);
   const kept = await api("GET", `/runs/${run.id}/export`);
   assert.deepEqual([kept.status, kept.body.error.details.reason], [409, "free_times"]);
   assert.match(kept.body.error.message, /was given when a person is free/);

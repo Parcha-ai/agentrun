@@ -69,7 +69,7 @@ export const free_times: DeviceKindSpec<FreeAsks> = {
     const all = `from ${from} to ${to}, looked at between ${hours.from} and ${hours.to}: ${spans.join("; ") || "at no time"}`;
     // Not said is not "all were": there it stays "may".
     return not_all === true
-      ? `when they are free by the calendars they count as their own, ${all}. Not every calendar on the phone was looked at, so the person may be busy at these times.`
+      ? `when they are free by the calendars they count as their own, ${all}. Not every calendar on the phone was looked at${spans.length ? ", so the person may be busy at these times" : ""}.`
       : `when they are free by the calendars they count as their own (others may not have been looked at), ${all}`;
   },
   // When somebody is busy or away is as private as where they are.
