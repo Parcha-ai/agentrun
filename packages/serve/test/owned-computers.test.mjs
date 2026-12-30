@@ -7,6 +7,7 @@ import { test } from "node:test";
 import { WebSocket } from "ws";
 import { once } from "node:events";
 import { spawn } from "node:child_process";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -48,8 +49,8 @@ async function fixture(t, { on = true, env = {}, ...options } = {}) {
     assert.equal(made.status, 201, JSON.stringify(made.body));
     return made.body;
   }
-  function dial(credential) {
-    const driver = attachDriver({ address: server.url, token: credential, scale: 0.02 });
+  function dial(credential, more = {}) {
+    const driver = attachDriver({ address: server.url, token: credential, scale: 0.02, ...more });
     t.after(() => driver.stop());
     driver.start();
     return driver;
@@ -449,9 +450,9 @@ test("switched off, no code is made or taken, a paired computer waits outside, n
 const FAUX = fileURLToPath(new URL("./fixtures/faux-attach.mjs", import.meta.url));
 
 /** An API-only server with its runner in a process of its own, and Ada's computer paired and online. */
-async function withComputer(t, options = {}) {
-  const at = await fixture(t, { runnerApart: true, faux: FAUX, ...options });
-  const runner = spawn(process.execPath, [fileURLToPath(new URL("../dist/cli.js", import.meta.url)), "runner", "--data", at.server.data, "--faux", FAUX], {
+async function withComputer(t, { faux = FAUX, onActions, ...options } = {}) {
+  const at = await fixture(t, { runnerApart: true, faux, ...options });
+  const runner = spawn(process.execPath, [fileURLToPath(new URL("../dist/cli.js", import.meta.url)), "runner", "--data", at.server.data, "--faux", faux], {
     env: { ...process.env, AGENTRUN_SCRIPT_JAIL_PATH: await scriptJailPath(t), AGENTRUN_TELEMETRY: "0", AGENTRUN_PUBLIC_URL: at.server.url, [SWITCH]: "1" }, stdio: ["ignore", "pipe", "pipe"],
   });
   let stopped;
@@ -459,7 +460,7 @@ async function withComputer(t, options = {}) {
   t.after(stopRunner);
   await printed(runner, /^Runner .* ready: /m);
   const { computer, token } = await at.paired();
-  const driver = at.dial(token);
+  const driver = at.dial(token, onActions && { onActions });
   const hers = (method, path, body) => at.api(method, path, body, ADA);
   const online = async () => (await hers("GET", `/owned-computers/${computer}`)).body.online;
   assert.ok(await until(online, 10_000));
@@ -478,6 +479,34 @@ test("a person's run works on their own computer through a separate runner, on a
   const methods = driver.calls.map(({ method }) => method);
   assert.ok(methods.includes("screen.shot") && methods.includes("input.actions"), String(methods));
   assert.ok(await until(online, 30_000), "it comes back to the server");
+});
+
+test("a computer its person removes while a run types on it hears nothing more, dials no more, and the run ends without it", { timeout: 180_000 }, async (t) => {
+  const asked = join(await scratch(t), "asked");
+  writeFileSync(asked, "");
+  withEnv(t, { AGENTRUN_TEST_ASKED: asked });
+  let began;
+  const typing = new Promise((resolve) => (began = resolve));
+  // The typing is under way and never answered, so the removal comes in the middle of a step.
+  const { hers, over, computer, driver, list } = await withComputer(t, {
+    faux: fileURLToPath(new URL("./fixtures/faux-attach-stop.mjs", import.meta.url)), onActions: () => (began(), new Promise(() => undefined)),
+  });
+  assert.equal((await hers("POST", "/agents", definition("hers", computer))).status, 201);
+  const run = await hers("POST", "/agents/hers/runs", { input: { content: "Type." } });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  await Promise.race([typing, sleep(60_000, undefined, { ref: false }).then(() => assert.fail("the run never typed"))]);
+  const heard = driver.calls.length;
+
+  assert.equal((await hers("DELETE", `/owned-computers/${computer}`)).status, 204);
+  assert.ok(await until(() => driver.stopped !== undefined, 5_000), "its line is closed at once");
+  assert.deepEqual([driver.stopped, driver.closes.at(-1)], [{ code: 4401 }, 4401]);
+  assert.deepEqual((await list()).body.computers, []);
+
+  // The run asks for its computer again after the step that broke off, and has none.
+  await over(run.body.run_id);
+  assert.equal(driver.calls.length, heard, "no step reached it after the removal");
+  assert.equal((await hers("GET", `/owned-computers/${computer}`)).status, 404);
+  assert.equal((await hers("POST", "/agents/hers/runs", { input: { content: "Type." } })).status, 409, "nor does a new run have it");
 });
 
 test("a run on a person's computer is moved to no other version of its agent, no version brings a run onto one, and each turn asks again whose it is", { timeout: 300_000 }, async (t) => {
