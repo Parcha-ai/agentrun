@@ -69,9 +69,9 @@ const ANSWERS = {
  *  (`during` "command") or its request is at the model ("request"); undefined: never. The model does the next step not
  *  done yet, and answers at once when it is told to finish, as real models do. `resultBytes`, `output`: the size of a
  *  step's result, and the output tokens its answer is billed. `laterMs`: how much later the second runner's clock is.
- *  `cacheLost`: the provider reads nothing of the cache for the second runner's first request. `ignores`: the model goes on
+ *  `cacheLost`: the provider reads nothing of the cache for the second runner's first request. `missesAt`: the request that finds nothing in the cache, and leaves itself there. `ignores`: the model goes on
  *  with its steps though told to finish. */
-async function sixSteps(t, program, { capUsd, capPricing, laterMs, cacheLost, ignores, lostAt, during, resultBytes = SIZES, output = () => 150 }) {
+async function sixSteps(t, program, { capUsd, capPricing, laterMs, cacheLost, missesAt, ignores, lostAt, during, resultBytes = SIZES, output = () => 150 }) {
   const { model, tool, adapter: adapterOf } = PROGRAMS[program];
   const price = priceOf(model);
   const dir = mkdtempSync(join(tmpdir(), "agentrun-cap-counted-"));
@@ -95,7 +95,7 @@ async function sixSteps(t, program, { capUsd, capPricing, laterMs, cacheLost, ig
     if (told) seen.noted += 1;
     // What the provider bills: its own count, a part of the bytes, what an earlier request had read from the cache.
     const whole = Math.ceil(Buffer.byteLength(text) / (model === MESSAGES ? 3.2 : 4.6));
-    const read = lost && cacheLost && !missed ? 0 : Math.min(cached, whole);
+    const read = (lost && cacheLost && !missed) || n === missesAt ? 0 : Math.min(cached, whole);
     missed ||= lost;
     cached = whole;
     const billed = { read, fresh: whole - read, output: output(next) };
@@ -258,6 +258,8 @@ rows("a run a second runner takes up with its conversation still cached does all
   assert.equal(request.inputTokensCached, undefined, "its admission is told of no cache");
   assert.ok(answer.holdUsd >= (request.inputTokensMax * 5 + 1_024 * PROGRAMS[program].model.price.output) / 1e6, `held at $${answer.holdUsd}`);
 }, ["Codex", "Pi"]);
+// A Responses answer reports no write: what its request left in the cache is its whole input, though it read none itself.
+rows("a run a second runner takes up right after a request that missed the cache does all its steps", { ...TIGHT, capUsd: 0.8, lostAt: 6, during: "command", missesAt: 6 }, wholeTask, ["Codex"]);
 rows("a run far from its cap that a second runner takes up is held at its first request's whole price uncached", { ...TIGHT, capUsd: 3, lostAt: 6, during: "command" }, (got, program) => {
   wholeTask(got);
   const { request, answer } = second(got);

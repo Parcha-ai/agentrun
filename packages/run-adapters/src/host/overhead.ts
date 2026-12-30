@@ -766,6 +766,13 @@ export function responsesCachedAfter(earlier: BilledRequest, body: Record<string
   return Math.floor(prefix / OPENAI_CACHE_STEP_TOKENS) * OPENAI_CACHE_STEP_TOKENS;
 }
 
+/** `responsesCachedAfter` for a process that knows the earlier request by its record alone: its whole input, in OpenAI's
+ *  steps. Where it carried the host's note, whose size its record has not, what it read. */
+export function responsesCachedAfterRecord({ mark, inputTokens, cached }: RecordedRequest): number | undefined {
+  if (mark.noted) return cached;
+  return inputTokens < OPENAI_CACHE_LEAST_TOKENS ? undefined : Math.floor(inputTokens / OPENAI_CACHE_STEP_TOKENS) * OPENAI_CACHE_STEP_TOKENS;
+}
+
 /**
  * Of a Responses `body`'s input, the tokens its provider is expected to read from its cache after `earlier`, the session's
  * last request on the same model that the provider billed: what `earlier`'s answer reported read from and written to the

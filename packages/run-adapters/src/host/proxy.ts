@@ -248,6 +248,9 @@ export interface ProviderPolicy {
    *  body does not carry all of `earlier`, or the provider cached none of it). Absent: never used. The proxy asks it only
    *  within CACHE_WARM_MS of `earlier`'s answer, and hands its figure to the host (ProxyRequest.inputTokensCached). */
   cachedAfter?(earlier: BilledRequest, body: Record<string, unknown>): number | undefined;
+  /** The same after the last request an earlier process recorded, which the body carries whole under the same prompt.
+   *  Absent: what that request's answer reported read from and written to the cache. */
+  cachedAfterRecord?(recorded: RecordedRequest): number | undefined;
   /** The share of a follow-up's input its provider reads from its cache, above 0 and at most 1: what a stopped request's
    *  own cost counts as cached when its conversation's last bill is recent (runner.ts). No hold reads it. Absent: none. */
   cachedAcrossTurns?: number;
@@ -2300,7 +2303,8 @@ function recordedInputAfter(hooks: ModelProxyHooks, policy: ProviderPolicy, body
     if (!Number.isSafeInteger(count) || count < 0) throw new Error(`not a token count: ${String(count).slice(0, 40)}`);
     if (typeof after === "object") return { tokens: count, by: "recorded_prompt_changed" };
     // The conversation goes on whole under the same prompt, so what that answer left in the cache is read again while warm.
-    const { cached, at } = recorded!;
+    const cached = policy.cachedAfterRecord ? policy.cachedAfterRecord(recorded!) : recorded!.cached;
+    const { at } = recorded!;
     const until = (at ?? Number.NaN) + CACHE_WARM_MS;
     return { tokens: count, by: "recorded", ...(cached !== undefined && Number.isSafeInteger(cached) && cached > 0 && until > Date.now() ? { cache: { tokens: cached, until } } : {}) };
   } catch (error) {
