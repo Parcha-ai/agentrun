@@ -796,7 +796,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
   // A turn typed while a message is kept goes in after it, or not at all.
   const behind = async (payload, mine, by) => {
     held.set(payload, firstWords(payload.message?.content));
-    await keeping;
+    while (keeping) await keeping;
     if (shut) return "agentrun: closed";
     held.delete(payload);
     return mine <= givenBack ? BEHIND_WORDS : turn(payload, mine, by);
@@ -846,8 +846,10 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
         });
         while (!shut && !paused && away && !away.words);
       }
-      if (keeping) await keeping;
+      while (keeping) await keeping;
       if (shut) return "agentrun: closed";
+      // One typed before it is on its way to the ended run: what comes of that decides where this one goes.
+      if (away && !away.words && !away.ended) continue;
       held.delete(payload);
       if (again && (paused || away || !takesAgain || typings !== mine)) return LOST_WORDS;
       if (mine <= givenBack) return BEHIND_WORDS;
@@ -862,14 +864,22 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     }
   };
   // A turn a run that is ending refused, its line still up `endingMs` later: sent to the run as its next message, once, and
-  // what came of it is said. The run may take it and go on with it only after its end.
+  // what came of it is said. The run may take it and go on with it only after its end. One at a time, in the order they
+  // were typed: those behind one that does not go in do not go either.
   const sayEnding = async (payload) => {
     const text = textOf(payload.message?.content);
     const again = unsure?.text === text && unsure.to === undefined;
     const key = again ? unsure.key : payload.uuid;
     held.set(payload, again ? undefined : firstWords(payload.message?.content));
+    let settle;
+    keeping = new Promise((resolve) => (settle = () => ((keeping = undefined), resolve())));
     const { id, moved, refused, unsure: lostAnswer } = await post(text, key, {});
     held.delete(payload);
+    if (moved || refused) givenBack = typings;
+    // Its line closed meanwhile and the end was read: the run goes on with this message, and what was typed after it waits
+    // for that session.
+    else if (away?.ended) (away = { end: away.end }), wake?.(false);
+    setImmediate(settle); // once this one's words are said
     if (!moved) unsure = lostAnswer ? { text, key, to: undefined } : undefined;
     if (moved || refused) return `agentrun: ${refused ?? "your message was not sent: the run has gone on meanwhile. See where it is now, then send it again"}`;
     if (id) typed.set(id, firstWords(payload.message?.content));

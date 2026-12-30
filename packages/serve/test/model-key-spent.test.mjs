@@ -224,8 +224,8 @@ async function terminalOn(t, at, runId) {
     await until(() => got.some((frame) => Array.isArray(frame.history)), 30_000, "its history");
     const say = async (id, content) => {
       ws.send(JSON.stringify({ event: { type: "user", uuid: id, message: { role: "user", content } }, ack: id }));
-      await until(() => got.some((frame) => frame.ack === id), 30_000, `an answer to ${content}`);
-      return got.find((frame) => frame.ack === id);
+      await until(() => got.some((frame) => frame.ack === id) || ws.readyState === WebSocket.CLOSED, 30_000, `an answer to ${content}`);
+      return got.find((frame) => frame.ack === id); // none: the line closed before the words reached the door
     };
     return { ws, got, say, results: () => got.filter((frame) => frame.message?.type === "result").length };
   }
@@ -265,7 +265,9 @@ for (const [where, more] of [["in the runner", {}], ["in a run's own process", {
     const asked = at.posts().length;
     const stopped = await at.api("POST", `/runs/${runId}/stop`);
     assert.ok(stopped.status < 300, JSON.stringify(stopped.body));
-    assert.deepEqual((await tui.say("0a0a0a0a-1111-4222-8333-444444444444", "Go on.")).error?.data?.error?.details, { reason: "mode_not_expected", mode: "follow_up" });
+    // The run may have closed its line already: then nothing answers, and as after a refusal nothing of it is written.
+    const refused = await tui.say("0a0a0a0a-1111-4222-8333-444444444444", "Go on.");
+    if (refused) assert.deepEqual(refused.error?.data?.error?.details, { reason: "mode_not_expected", mode: "follow_up" });
     await until(async () => (await at.store.runs.get(runId)).state === "stopped");
     await new Promise((resolve) => setTimeout(resolve, 1_500));
     assert.equal((await at.store.runs.get(runId)).state, "stopped", "it opened no turn");

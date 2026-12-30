@@ -118,7 +118,8 @@ error's `data` is the one a message sent with `expect_mode` `steer` gets (`detai
 shim keeps the words and sends them as the run's next message once the connection has closed (see "An open terminal and a
 run with no session"). Where it still stands 8 seconds later (a long last save, or a computer its owner holds), the shim
 sends them then, once, and says what came of it: that the message is in and goes on once the run has stopped, or the
-server's reason why it is not. A message the run took and its stop left unread is in `refused_messages`, and the shim
+server's reason why it is not. Several go one at a time, in the order they were typed, and none behind one that did not
+go in. A message the run took and its stop left unread is in `refused_messages`, and the shim
 says so once.
 
 ## Step 2: the host (`packages/serve`)

@@ -1354,12 +1354,12 @@ test("a turn typed while the line is cut waits for it: said once it takes longer
     await until(() => back);
     back();
     back = undefined;
-    const { post, events } = await made;
+    const { shim, post, events } = await made;
     hub.drop(1006);
     await until(() => back);
     const type = (uuid) => post({ type: "user", uuid, message: { role: "user", content: uuid } });
     const answered = async (typed) => assert.deepEqual((await Promise.all(typed)).map((answer) => answer.status), typed.map(() => 200));
-    const waits = (typed) => (said ? answered(typed) : new Promise((resolve) => setTimeout(resolve, 50)));
+    const waits = (typed) => (said ? answered(typed) : until(() => shim.unsent.length === typed.length));
     const typed = [type("typed-1"), type("typed-2")];
     await waits(typed);
     // The line is up before the run's history is there: a turn typed in between goes in behind those that wait.
@@ -1732,6 +1732,64 @@ test("messages typed while a run is ending, its line up, go to it in the order t
   assert.deepEqual((await Promise.all(both)).map((one) => one.status), [200, 200, 200]);
   assert.deepEqual(run.posts.map((post) => post.content), ["one", "two", "three"]);
   assert.equal(hub.got.length, 3);
+});
+
+/** Messages typed one after another on a run that is ending: its door refuses each it is asked while `over()`, else takes it. */
+const typedWhileEnding = async (t, hub, type, texts, over = () => true) => {
+  const asked = new Set();
+  const door = setInterval(() => {
+    for (const frame of hub.got) if (!asked.has(frame.ack)) asked.add(frame.ack), hub.send({ ack: frame.ack, ...(over() ? { error: RUN_OVER } : {}) });
+  }, 5);
+  t.after(() => clearInterval(door));
+  const typed = [];
+  for (const [n, text] of texts.entries()) typed.push(type(`0a0a0a0a-1111-4222-8333-44444444445${n}`, text)), await sleep(20);
+  return typed;
+};
+
+test("messages that wait for a run that is ending are sent to it one at a time: the next goes once the one before is answered, and none behind one that was refused", async (t) => {
+  for (const [refused, posts, says] of [[undefined, ["one", "two", "three", "four"], []], ["No budget is left.", ["one", "two"], ["agentrun: No budget is left.", ...Array(2).fill("agentrun: your message was not sent: the one before it did not go in")]]]) {
+    const sent = [];
+    let under = 0;
+    const post = async (content) => {
+      sent.push((under += 1) === 1 ? content : `${content} beside another`);
+      await sleep(content === "one" ? 60 : 20);
+      under -= 1;
+      return content === "two" && refused ? { refused } : { id: `message-${content}` };
+    };
+    const { hub, type, notices } = await sessionLost(t, {}, { holdMs: 50, endingMs: 150, post });
+    const typed = await typedWhileEnding(t, hub, type, ["one", "two", "three"]);
+    // Typed while the first is on its way.
+    await until(() => sent.length === 1);
+    typed.push(type("0a0a0a0a-1111-4222-8333-444444444459", "four"));
+    await Promise.all(typed);
+    await until(() => sent.length >= posts.length);
+    await sleep(150);
+    assert.deepEqual(sent, posts);
+    assert.deepEqual((await notices()).filter((line) => /not sent|budget/.test(line)), says);
+  }
+});
+
+test("messages the run refused because it had ended, its line then closed: the first goes to it as its next one, the others in the session it goes on in, in order", async (t) => {
+  const ended = { ended: "stopped", end: "2026-01-01T00:00:01.000Z" };
+  // Closed before anything was sent to the run, and closed while the first was on its way.
+  for (const during of [false, true]) {
+    const sent = [];
+    let made;
+    const post = async (content) => {
+      sent.push(content);
+      if (during && sent.length === 1) (made.run.now = ended), made.run.leave(1000, "the run ended"), await sleep(80);
+      made.run.now = {};
+      setTimeout(() => made.run.back(), 30);
+      return { id: `message-${sent.length}` };
+    };
+    made = await sessionLost(t, during ? {} : ended, { holdMs: 5_000, endingMs: during ? 100 : 60_000, post });
+    const { run, hub, type, notices } = made;
+    const typed = await typedWhileEnding(t, hub, type, ["one", "two", "three"], () => !sent.length);
+    if (!during) run.leave(1000, "the run ended");
+    assert.deepEqual((await Promise.all(typed)).map((one) => [one.status, one.json?.error?.message]), Array(3).fill([200, undefined]));
+    assert.deepEqual([sent, hub.got.map((frame) => frame.event.message.content)], [["one"], ["one", "two", "three"]], `closed during: ${during}`);
+    assert.ok(!(await notices()).some((line) => /undefined|not sent/.test(line)), JSON.stringify(await notices()));
+  }
 });
 
 test("a message the run refused because it had ended is told once when the run does not take it as its next one either", async (t) => {
