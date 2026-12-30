@@ -182,7 +182,8 @@ async function sixSteps(t, program, { capUsd, capPricing, laterMs, cacheLost, mi
     if (Date.now() > ends) break;
   }
   const entries = await rootEntries(store);
-  return { ...seen, row, entries, told: entries.filter((e) => e.kind === "agentrun.cap_wrapup").map((e) => e.data), refused: entries.filter((e) => e.kind === "agentrun.cap_refused").map((e) => e.data), all: JSON.stringify(entries) };
+  const said = JSON.stringify(await rootEntries(store, undefined, "root"));
+  return { ...seen, row, entries, told: entries.filter((e) => e.kind === "agentrun.cap_wrapup").map((e) => e.data), refused: entries.filter((e) => e.kind === "agentrun.cap_refused").map((e) => e.data), all: JSON.stringify(entries), said };
 }
 
 /** What a row's figures were, for whoever reads a red. */
@@ -261,13 +262,25 @@ rows("a run that gave one long answer before a second runner took it up may be t
 const LONG = (n) => (n <= 5 ? 30_000 : 1_500);
 const TIGHT = { capUsd: 0.66, capPricing: "expected", resultBytes: LONG };
 const second = (got) => got.asked.find(({ claim }) => claim === 2);
-// Claude Code tells of the interruption in its system prompt, ahead of the whole conversation: none of it is cached then.
 rows("a run a second runner takes up with its conversation still cached does all its steps, its first request held as if nothing were cached", { ...TIGHT, lostAt: 6, during: "command" }, (got, program) => {
   wholeTask(got);
   const { request, answer } = second(got);
   assert.equal(request.inputTokensCached, undefined, "its admission is told of no cache");
   assert.ok(answer.holdUsd >= (request.inputTokensMax * 5 + 1_024 * PROGRAMS[program].model.price.output) / 1e6, `held at $${answer.holdUsd}`);
-}, ["Codex", "Pi"]);
+});
+// Its conversation is still short: a longer one, held as if nothing were cached, has no room for the request that would tell it.
+rows("a run near its cap that a second runner takes up is told to finish in the message that tells of the interruption, and has its last words", { capPricing: "expected", output: DEAR, lostAt: 3, during: "command" }, (got) => {
+  assert.equal(got.row.state, "ended", JSON.stringify(got.row));
+  assert.equal(got.noted, 1, "one request told the model to finish");
+  const { body } = got.bodies.find(({ claim }) => claim === 2);
+  const lastSent = JSON.stringify(body.messages.findLast(({ role }) => role === "user"));
+  assert.match(lastSent, /\[Recovery\]/);
+  assert.match(lastSent, NOTE);
+  assert.equal(got.told.length, 1, "and the run's record has it");
+  assert.deepEqual(got.ran, [1, 2], "no step was begun after it");
+  assert.ok(got.said.includes("STOPPED EARLY"), "its last words are kept");
+  assert.ok(got.bills.reduce((sum, usd) => sum + usd, 0) <= PROGRAMS["Claude Code"].capUsd, "within the cap");
+}, ["Claude Code"]);
 // A Responses answer reports no write: what its request left in the cache is its whole input, though it read none itself.
 rows("a run a second runner takes up right after a request that missed the cache does all its steps", { ...TIGHT, capUsd: 0.8, lostAt: 6, during: "command", missesAt: 6 }, wholeTask, ["Codex"]);
 rows("a run far from its cap that a second runner takes up is held at its first request's whole price uncached", { ...TIGHT, capUsd: 3, lostAt: 6, during: "command" }, (got, program) => {

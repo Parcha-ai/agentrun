@@ -216,5 +216,40 @@
     "done": true,
     "next": null,
     "closed": true
+  },
+  "absent": {
+    "agent_id": "import-target",
+    "disk_id": "dsk-aaaaaaaaaaaaaaa1",
+    "counts": {
+      "folder": {
+        "count": 0,
+        "bytes": 0
+      },
+      "link": {
+        "count": 0,
+        "bytes": 0
+      },
+      "file": {
+        "count": 0,
+        "bytes": 0
+      }
+    },
+    "programs": 0,
+    "left_out": {},
+    "same": true,
+    "different": [],
+    "extra": 0,
+    "overlap": {
+      "count": 0,
+      "same": true
+    },
+    "refused": {
+      "count": 0,
+      "paths": []
+    },
+    "written": 0,
+    "done": true,
+    "next": null,
+    "source_absent": true
   }
 }

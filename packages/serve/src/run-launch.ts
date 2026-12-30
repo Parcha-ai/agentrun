@@ -149,7 +149,7 @@ export interface RunLaunch {
    *  the wrap-up counts what is left against it (kernel cap capReachOf). A raise's is on its command row (ceilingNowOf).
    *  On a pane this bounds raises of the cap. A raise can tighten the ceiling and omission keeps it. */
   readonly ceilingUsd?: number;
-  /** The cap in its host's dollars (RunCreate `host_cap`), for the team tool's words and sums alone (host-cap.ts moneyOf).
+  /** The cap in its host's dollars (RunCreate `host_cap`), for the team tool and cap refusals (host-cap.ts moneyOf).
    *  A raise's is on its command row. */
   readonly hostCap?: HostCap;
   /** The tool plane as the server resolved it at start (tool-plane.ts). */

@@ -538,6 +538,7 @@
         "TimelineRow.tool_result_text",
         "TimelineRow.learning",
         "ErrorBody.problems",
+        "RunFileList.folder_sync_failed",
         "RunFile.unreadable",
         "RunFile.name",
         "DefinitionInput.repo",
@@ -816,6 +817,7 @@
         "DefinitionInput.output_schema",
         "Run.result",
         "RunResult.output",
+        "RunFileList.complete",
         "DefinitionInput.instructions",
         "DefinitionInput.workflow",
         "DefinitionInput.version",
@@ -21135,7 +21137,7 @@
           "agents"
         ],
         "summary": "EXPERIMENTAL: copy an agent's folder from another disk onto the workspace's own",
-        "description": "Import one part of an agent folder between disks in the same region. Copy home, workspace or one listed run's work folder with modes, times, links and empty folders. The source mount is read-only. Use the same move_id for every part and retry. Send the last path returned in next as cursor until done, then close the move separately for each source. A missing destination is empty in a preview. A write creates its folder and gives it to the run user. Counts and comparisons cover the current page. Omissions and extra target entries are counted by page. An agent with a live wake has left_out.wake_set. An unavailable run returns same false and run_reason. A file that cannot be copied appears in refused and the page continues. Only an open move can replace its own earlier writes. A preview reserves no agent id. A copy uses the workspace agent named by external or reserves its id for the first run. Only this server's own token, sent in a workspace (`AgentRun-Workspace`) and for no person: anything else is 403. Also 403 when `from_disk` is a workspace's own disk, another workspace's agent's own disk or a launch disk another workspace holds, when `from_agent_id` is no agent or another workspace's, when no run of `from_agent_id` ever named `from_disk`, when a run in `runs` is not a run of `from_agent_id`, is another workspace's, or never named `from_disk`, or when any run of `from_agent_id` is another workspace's. A missing disk returns 404. Unsupported imports return 412. Retry an unknown result with the same move and cursor.",
+        "description": "Import one part of an agent folder between disks in the same region. Copy home, workspace or one listed run's work folder with modes, times, links and empty folders. The source mount is read-only. Use the same move_id for every part and retry. Send the last path returned in next as cursor until done, then close the move separately for each source. A missing source agent folder returns a completed empty page with source_absent true in previews and writes. An existing empty folder omits this field. A missing destination is empty in a preview. A write creates a missing destination and gives a root-owned target folder to the run user. Counts and comparisons cover the current page. Omissions and extra target entries are counted by page. An agent with a live wake has left_out.wake_set. An unavailable run returns same false and run_reason. A file that cannot be copied appears in refused and the page continues. Only an open move can replace its own earlier writes. A preview reserves no agent id. A copy uses the workspace agent named by external or reserves its id for the first run. Only this server's own token, sent in a workspace (`AgentRun-Workspace`) and for no person: anything else is 403. Also 403 when `from_disk` is a workspace's own disk, another workspace's agent's own disk or a launch disk another workspace holds, when `from_agent_id` is no agent or another workspace's, when no run of `from_agent_id` ever named `from_disk`, when a run in `runs` is not a run of `from_agent_id`, is another workspace's, or never named `from_disk`, or when any run of `from_agent_id` is another workspace's. A missing disk returns 404. Unsupported imports return 412. Retry an unknown result with the same move and cursor.",
         "requestBody": {
           "required": true,
           "content": {
@@ -21388,6 +21390,10 @@
                         "string",
                         "null"
                       ]
+                    },
+                    "source_absent": {
+                      "const": true,
+                      "description": "The source agent folder does not exist on the disk."
                     },
                     "closed": {
                       "const": true,
@@ -71305,7 +71311,7 @@
                               "least_cap_usd": {
                                 "type": "number",
                                 "exclusiveMinimum": 0,
-                                "description": "The least cap that sends the refused request: the figure `said` names (\"Raise the cap to at least $X\"), carried from the refusal that wrote those words, so the two never differ. Whole cents, always above `cap_usd`. Absent with `spent_usd`."
+                                "description": "The least cap that sends the refused request, in the same dollars as `max_cost_usd`. Use this figure for a raise. With `host_cap`, `said` can name a different amount or omit it. Whole cents, always above `cap_usd`. Absent with `spent_usd`."
                               },
                               "suggested_cap_usd": {
                                 "type": "number",
@@ -72522,7 +72528,7 @@
                 "description": "The host's own dollars for one of this server's."
               }
             },
-            "description": "For a host that keeps its budgets in dollars of its own: the run's cap in them, beside `max_cost_usd`. Only the `team` tool reads it, for the sums it checks and says; the run is held to `max_cost_usd` as without it. Only a server token may send it (403 otherwise), and no read answers it. Not beside `limits.rates` (422 `not_allowed`). Check `capabilities.budgets.host_cap` first, and `budgets.host_cap_with_caller` before sending it with AgentRun-Caller.",
+            "description": "For a host that keeps its budgets in dollars of its own: the run's cap in them, beside `max_cost_usd`. The `team` tool and cap refusals use the host's dollars. A refusal names no sum for `usd: \"none\"` or when the converted minimum would not raise the displayed cap. Admission and numeric pause fields use the dollars of `max_cost_usd`. Only a server token may send it (403 otherwise), and no read answers it. Not beside `limits.rates` (422 `not_allowed`). Check `capabilities.budgets.host_cap` first, and `budgets.host_cap_with_caller` before sending it with AgentRun-Caller.",
             "x-agentrun-serve": "hostcap/1"
           },
           "operator_system": {
@@ -75659,7 +75665,7 @@
                   "until": {
                     "type": "string",
                     "format": "date-time",
-                    "description": "When the hold lets the computer go if no call comes first. Absent once released."
+                    "description": "When the hold lets the computer go if no call comes first. On a computer held with no agent (POST /computers/held), its `limits.max_seconds`' time where that is sooner. Absent once released."
                   },
                   "why": {
                     "enum": [
@@ -76034,7 +76040,7 @@
                   "least_cap_usd": {
                     "type": "number",
                     "exclusiveMinimum": 0,
-                    "description": "The least cap that sends the refused request: the figure `said` names (\"Raise the cap to at least $X\"), carried from the refusal that wrote those words, so the two never differ. Whole cents, always above `cap_usd`. Absent with `spent_usd`."
+                    "description": "The least cap that sends the refused request, in the same dollars as `max_cost_usd`. Use this figure for a raise. With `host_cap`, `said` can name a different amount or omit it. Whole cents, always above `cap_usd`. Absent with `spent_usd`."
                   },
                   "suggested_cap_usd": {
                     "type": "number",
@@ -77762,7 +77768,7 @@
                   "until": {
                     "type": "string",
                     "format": "date-time",
-                    "description": "When the hold lets the computer go if no call comes first. Absent once released."
+                    "description": "When the hold lets the computer go if no call comes first. On a computer held with no agent (POST /computers/held), its `limits.max_seconds`' time where that is sooner. Absent once released."
                   },
                   "why": {
                     "enum": [
@@ -78871,7 +78877,7 @@
                   "least_cap_usd": {
                     "type": "number",
                     "exclusiveMinimum": 0,
-                    "description": "The least cap that sends the refused request: the figure `said` names (\"Raise the cap to at least $X\"), carried from the refusal that wrote those words, so the two never differ. Whole cents, always above `cap_usd`. Absent with `spent_usd`."
+                    "description": "The least cap that sends the refused request, in the same dollars as `max_cost_usd`. Use this figure for a raise. With `host_cap`, `said` can name a different amount or omit it. Whole cents, always above `cap_usd`. Absent with `spent_usd`."
                   },
                   "suggested_cap_usd": {
                     "type": "number",
@@ -80907,11 +80913,49 @@
           },
           "complete": {
             "type": "boolean",
-            "description": "False while the backend still syncs the run's files."
+            "description": "False while the backend still syncs the run's files.",
+            "x-agentrun-serve-note": "Here false where the last save of the run's folder did not land (`folder_sync_failed`): the list is what reached storage, and nothing more is on its way unless the run's next runner takes the same computer back. With `folder_sync_failed`, don't wait."
           },
           "truncated": {
             "type": "boolean",
             "description": "The list stopped at the server's cap."
+          },
+          "folder_sync_failed": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "reason",
+              "at"
+            ],
+            "properties": {
+              "reason": {
+                "enum": [
+                  "timeout",
+                  "computer_gone",
+                  "failed"
+                ],
+                "description": "Why it did not land: `timeout`, it did not finish in its time; `computer_gone`, the computer was no longer there; `failed`, any other reason."
+              },
+              "message": {
+                "type": "string",
+                "description": "The same in words, to print."
+              },
+              "at": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "date-time",
+                "description": "When it failed. A run reopened by a follow-up keeps naming an earlier turn's until a later one fails, so compare it with when the turn began. Null for one that failed on a server that did not record it."
+              },
+              "left_out": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "How many files and folders the copy left out, where it saved every other one: those that did not fit under the folder's limits, and those it can't keep by their name or because the computer's user can't read them. A folder that can't be read counts as one. Absent when the copy failed in any other way, so what is missing is not known."
+              }
+            },
+            "description": "The run view's `folder_sync_failed`, with the list: files written last in the run's computer may be missing from it. Absent where the last save landed. With `cut`, its `message` is cut as the names are, and absent where the list has no `name`.",
+            "x-agentrun-serve": "foldersync/2"
           }
         }
       },
@@ -81827,7 +81871,7 @@
                 "description": "The host's own dollars for one of this server's."
               }
             },
-            "description": "For a host that keeps its budgets in dollars of its own: the run's cap in them, beside `max_cost_usd`. Only the `team` tool reads it, for the sums it checks and says; the run is held to `max_cost_usd` as without it. Only a server token may send it (403 otherwise), and no read answers it. Not beside `limits.rates` (422 `not_allowed`). Check `capabilities.budgets.host_cap` first, and `budgets.host_cap_with_caller` before sending it with AgentRun-Caller.",
+            "description": "For a host that keeps its budgets in dollars of its own: the run's cap in them, beside `max_cost_usd`. The `team` tool and cap refusals use the host's dollars. A refusal names no sum for `usd: \"none\"` or when the converted minimum would not raise the displayed cap. Admission and numeric pause fields use the dollars of `max_cost_usd`. Only a server token may send it (403 otherwise), and no read answers it. Not beside `limits.rates` (422 `not_allowed`). Check `capabilities.budgets.host_cap` first, and `budgets.host_cap_with_caller` before sending it with AgentRun-Caller.",
             "x-agentrun-serve": "hostcap/1"
           },
           "operator_system": {

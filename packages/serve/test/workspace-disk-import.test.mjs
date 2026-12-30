@@ -692,7 +692,10 @@ def limited(argv, **kwargs):
     return run(argv, **kwargs)
 subprocess.run = limited
 import base64,`);
-  const page = await send({});
+  const first = await send({});
+  assert.equal(first.body.next, "home", first.text);
+  assert.equal(first.body.refused.count, 0);
+  const page = await send({ cursor: first.body.next });
   assert.equal(page.status, 200, page.text);
   assert.equal(page.body.done, true);
   assert.equal(page.body.same, false);
@@ -775,6 +778,8 @@ test("record and verify the caller's workspace import answers", async (t) => {
     assert.equal(reply.status, 200, reply.text);
     return reply.body;
   };
+  const absent = await request({ dry: true });
+  assert.equal(absent.source_absent, true);
   put(src, "home/file", "one");
   const dry = await request({ dry: true });
   assert.equal(dry.written, 0);
@@ -797,7 +802,7 @@ test("record and verify the caller's workspace import answers", async (t) => {
   assert.equal(page.written + last.written, 250);
   const close = await request({ close: true, part: undefined });
   assert.equal(close.closed, true);
-  const record = { dry, page, refused, unavailable, last, close };
+  const record = { dry, page, refused, unavailable, last, close, absent };
   const fixture = new URL("./imr-answers.json", import.meta.url);
   if (process.env.WRITE_IMPORT_ANSWERS === "1") writeFileSync(fixture, JSON.stringify(record, null, 2) + "\n");
   assert.deepEqual(record, JSON.parse(readFileSync(fixture, "utf8")));
@@ -834,6 +839,7 @@ test("a missing source folder is a completed empty page for previews and writes"
     assert.equal(reply.body.done, true);
     assert.equal(reply.body.next, null);
     assert.equal(reply.body.closed, undefined);
+    assert.equal(reply.body.source_absent, true);
     assert.equal(reply.body.same, true);
     assert.equal(reply.body.written, 0);
     assert.equal(reply.body.refused.count, 0);
@@ -923,3 +929,99 @@ test("finished pages keep only short hashes and the journal for 20000 files fits
   } while (cursor);
   assert.equal(written, 20_000);
 });
+
+test("an existing empty source has no absence flag in previews or writes", async (t) => {
+  const { src, send, reserve } = await folders(t);
+  await reserve();
+  mkdirSync(src, { recursive: true });
+  for (const dry of [true, false]) {
+    const reply = await send({ dry });
+    assert.equal(reply.status, 200, reply.text);
+    assert.equal(reply.body.done, true);
+    assert.equal(reply.body.same, true);
+    assert.equal(reply.body.counts.file.count, 0);
+    assert.ok(!Object.hasOwn(reply.body, "source_absent"));
+  }
+});
+
+test("restarting at the first page retains both possible contents of an interrupted later page", async (t) => {
+  const { src, dest, put, send, reserve, to, store } = await folders(t);
+  await reserve();
+  const files = ["home/z-installed", "home/z-staged"];
+  for (const file of files) put(src, file, "original");
+  assert.equal((await send({})).body.written, 2);
+  for (let i = 0; i < 220; i++) mkdirSync(join(src, "home", "folder-" + i));
+  for (const file of files) put(src, file, "replacement");
+  const first = await send({});
+  assert.match(first.body.next, /^home\/folder-/);
+
+  // Stop after the first rename and before the server receives the write report.
+  to.beforeRun = (command) => command.replace("import base64,", `import os
+rename = os.replace
+def interrupted(src, dst):
+    rename(src, dst)
+    if dst.endswith("/z-installed"):
+        os._exit(1)
+os.replace = interrupted
+import base64,`);
+  const cut = await send({ cursor: first.body.next });
+  assert.equal(cut.status, 424, cut.text);
+  assert.equal(readFileSync(join(dest, files[0]), "utf8"), "replacement");
+  assert.equal(readFileSync(join(dest, files[1]), "utf8"), "original");
+  to.beforeRun = undefined;
+  for (const file of files) put(src, file, "latest");
+  const restart = await send({});
+  assert.equal(restart.body.done, false);
+  const [journal] = await store.settings.all({ prefix: "archil.import-move." });
+  assert.ok(!JSON.stringify(journal.value).includes("home/"));
+  const resumed = await send({ cursor: restart.body.next });
+  assert.equal(resumed.body.same, true, resumed.text);
+  assert.equal(resumed.body.done, true);
+  assert.equal(resumed.body.refused.count, 0);
+  assert.equal(resumed.body.written, 2);
+  for (const file of files) assert.equal(readFileSync(join(dest, file), "utf8"), "latest");
+
+  // A confirmed write supersedes both possibilities.
+  put(dest, files[0], "replacement");
+  put(dest, files[1], "original");
+  const edited = await send({ cursor: restart.body.next });
+  assert.equal(edited.body.refused.count, 2);
+});
+
+for (const pass of ["planning", "writing"]) {
+  test(`folders consume the page before the first file times out during ${pass}`, async (t) => {
+    const { src, dest, put, send, reserve, to } = await folders(t);
+    await reserve();
+    put(src, "home/z", "payload");
+    mkdirSync(join(src, "home/a/b"), { recursive: true });
+    to.beforeRun = (command) => command.replace("import base64,", `import os, time
+list_dir = os.listdir
+open_file = os.open
+def slow_folders(path):
+    if not cursor and apply == ("${pass}" == "writing") and path.endswith("/a/b"):
+        time.monotonic = lambda: deadline - 5
+    return list_dir(path)
+def timed_read(path, *a, **kw):
+    if path.endswith("/z") and remaining() < 10:
+        raise TimeoutError()
+    return open_file(path, *a, **kw)
+os.listdir = slow_folders
+os.open = timed_read
+import base64,`);
+    const first = await send({});
+    assert.equal(first.status, 200, first.text);
+    assert.equal(first.body.next, "home/a/b", first.text);
+    assert.equal(first.body.done, false);
+    assert.equal(first.body.counts.folder.count, 3);
+    assert.equal(first.body.counts.file.count, 0);
+    assert.equal(first.body.refused.count, 0);
+    assert.equal(first.body.same, true);
+    assert.equal(existsSync(join(dest, "home/z")), false);
+    const last = await send({ cursor: first.body.next });
+    assert.equal(last.body.done, true, last.text);
+    assert.equal(last.body.same, true);
+    assert.equal(last.body.written, 1);
+    assert.equal(last.body.refused.count, 0);
+    assert.equal(readFileSync(join(dest, "home/z"), "utf8"), "payload");
+  });
+}

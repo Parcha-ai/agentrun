@@ -52,7 +52,7 @@ type Import = {
 
 type Plan = [path: string, wanted: string, existing: string | null][];
 type Permit = [wanted: string, existing: string | null, temporary: string];
-type Journal = { held: Record<string, string>; pending?: Record<string, Permit>; cleanup?: string[] };
+type Journal = { held: Record<string, string | [string, string]>; pending?: Record<string, Permit>; cleanup?: string[] };
 type Report = {
   counts: Record<string, { count: number; bytes: number }>;
   programs: number;
@@ -165,8 +165,16 @@ export async function copyAgentFolder(job: Import) {
   const reason = await job.runReason();
   if (reason) return empty(reason);
 
+  // A restart can visit earlier pages before it reaches the interrupted writes.
+  // The destination can still hold either side of each pending rename.
+  const held = { ...previous?.held };
   const cleanup = new Set(previous?.cleanup);
-  for (const [path, [, , temp]] of Object.entries(previous?.pending ?? {})) {
+  for (const [path, [wanted, , temp]] of Object.entries(previous?.pending ?? {})) {
+    const pathHash = shortHash(path);
+    const known = held[pathHash];
+    const earlier = Array.isArray(known) ? known[1] : known;
+    const candidate = shortHash(wanted);
+    held[pathHash] = earlier && earlier !== candidate ? [earlier, candidate] : candidate;
     cleanup.add(path.slice(0, path.lastIndexOf("/") + 1) + temp);
   }
 
@@ -182,19 +190,23 @@ export async function copyAgentFolder(job: Import) {
     try {
       inventory = await execute(job, deadline, read, true);
     } catch (sourceError) {
-      if (sourceError instanceof MissingMount) return empty();
+      if (sourceError instanceof MissingMount) return { ...empty(), source_absent: true };
       throw sourceError;
     }
   }
   const { plan, last, more, failed, omitted } = inventory;
   if (!Array.isArray(plan)) throw unknown();
-  const held = { ...previous?.held };
   const allow: Record<string, Permit> = {};
   for (const [path, wanted, old] of plan) {
     const prior = previous?.pending?.[path];
     const pathHash = shortHash(path);
-    if (prior && old === prior[0]) held[pathHash] = shortHash(old);
-    if (wanted === old || (old !== null && shortHash(old) !== held[pathHash])) continue;
+    if (old !== null) {
+      const known = held[pathHash];
+      const observed = shortHash(old);
+      if (Array.isArray(known) ? !known.includes(observed) : known !== observed) continue;
+      held[pathHash] = observed;
+    }
+    if (wanted === old) continue;
     allow[path] = [wanted, old, prior?.[2] ?? ".import-" + randomUUID()];
   }
 

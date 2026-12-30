@@ -90,7 +90,7 @@ def names(path):
 logins = {"home/.codex/auth.json", "home/.claude/.credentials.json",
           "home/.claude.json", "home/.config/cursor/auth.json"}
 
-def walk(root, path, select):
+def walk(root, path, source_side):
     parts = path.split("/")
     ancestor = parts == after[:len(parts)]
     if not ancestor and parts < after:
@@ -99,7 +99,7 @@ def walk(root, path, select):
         if parts > after:
             yield path, "invalid"
         return
-    if select and (path in logins or path == "home/.model-logins"):
+    if source_side and (path in logins or path == "home/.model-logins"):
         if parts > after:
             yield path, "sign_in" if path in logins else ".model-logins"
         return
@@ -114,13 +114,13 @@ def walk(root, path, select):
             yield path, "invalid"
         return
     if parts > after:
-        yield path, kind(s) if select and kind(s) not in counts else s
+        yield path, kind(s) if source_side and kind(s) not in counts else s
     # Only the ancestors of the cursor need a lookup among earlier names.
     first = bisect.bisect_left(children, after[len(parts)]) if ancestor and len(parts) < len(after) else 0
     for name in children[first:]:
         child = path + "/" + name
-        if select or child not in cleanup:
-            yield from walk(root, child, select)
+        if source_side or child not in cleanup:
+            yield from walk(root, child, source_side)
 
 # Merge in component order. A path occupies one position whether missing or installed.
 def inventory():
@@ -215,11 +215,11 @@ if not apply and not cursor:
 # Budget the uncompressed JSON of the write command, including prior temporary
 # names, cursor, each path, both identities and its staging name.
 if not apply:
-    plan, failed, last, more = [], {}, None, False
+    plan, failed, last, more = [], {}, cursor, False
     used = len(json.dumps([part, cursor, args["cleanup"]]))
     for path, s, both in inventory():
         cost = len(json.dumps(path)) + 208
-        if last is not None and (used + cost > 42000 or time.monotonic() >= deadline - 1):
+        if last != cursor and (used + cost > 42000 or time.monotonic() >= deadline - 1):
             more = True
             break
         used += cost
@@ -231,7 +231,7 @@ if not apply:
             wanted = fingerprint(src + "/" + path, s, True)
             plan.append([path, identity(wanted), identity(target(path))])
         except TimeoutError:
-            if plan or failed:
+            if last != cursor:
                 more = True
                 break
             failed[path] = "timeout"
@@ -314,7 +314,7 @@ for path, s, both in inventory():
             copy(path, s)
         except (TimeoutError, subprocess.TimeoutExpired):
             # A later file gets the full budget at the start of the next page.
-            if counts["file"]["count"] or counts["link"]["count"]:
+            if previous != cursor:
                 last, more, overlap = previous, True, before
                 break
             refuse(path, True)

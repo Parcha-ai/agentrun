@@ -9,6 +9,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { Fenced } from "../dist/store/store.js";
 import { folderSyncFailedOf } from "../dist/run-view.js";
+import { folderUnsavedKey } from "../dist/store/folder-unsaved-mark.js";
 import { journalEntries } from "../dist/runner/journal-reader.js";
 import { queued, storeOn } from "./store-helpers.mjs";
 import { raw, sqliteOnly } from "./store-target.mjs";
@@ -152,7 +153,9 @@ test("the one entry a run takes after its end is its folder's lost last copy, by
   const journal = await endUnder(store, claim, { state: "ended", outcome: "completed", costUsd: 1.25, metrics: { path: "agent" } });
   const ended = await store.runs.get("run-1");
   const [seq] = await store.runs.timelineActivity("run-1");
+  assert.equal(await store.settings.get(folderUnsavedKey("run-1")), undefined);
   assert.equal(await store.runs.copyLostAfterEnd(claim, { ...NOTE, extra: "x" }), true);
+  assert.equal(await store.settings.get(folderUnsavedKey("run-1")), true, "its mark is written with it");
   assert.deepEqual(await store.runs.get("run-1"), ended, "its state, end, cost, metrics and epoch are as its end wrote them");
   assert.equal((await store.runs.timelineActivity("run-1"))[0], seq + 1, "a reader waiting on the journal sees one more commit");
   const [end, note, ...more] = await entriesOf(store);
@@ -169,6 +172,16 @@ test("the one entry a run takes after its end is its folder's lost last copy, by
   const after = await entriesOf(store);
   assert.deepEqual(after.map((one) => one.kind), ["agentrun.end", "agentrun.folder_sync_failed", "agentrun.end"], "nothing but the one note went in");
   assert.deepEqual([folderSyncFailedOf(after)?.message, folderSyncFailedOf(after)?.left_out], [NOTE.words, 3], "the run still says it after its follow-up");
+});
+
+test("a run's purge deletes the mark that its folder's last copy was lost", async (t) => {
+  const { store } = await storeOn(t);
+  await queued(store);
+  const claim = await store.claim("run-1", "runner-a", { leaseMs: 30_000 });
+  await endUnder(store, claim, { state: "ended", outcome: "completed", costUsd: 0 });
+  assert.equal(await store.runs.copyLostAfterEnd(claim, NOTE), true);
+  await store.runs.purge("run-1", { meters: null, spend: null });
+  assert.equal(await store.settings.get(folderUnsavedKey("run-1")), undefined);
 });
 
 for (const [how, leave] of [

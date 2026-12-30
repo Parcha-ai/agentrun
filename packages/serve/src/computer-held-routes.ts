@@ -12,6 +12,7 @@
 import { browserHeld } from "./browser-hold.js";
 import { callComputer, callIssues, type ChannelOptions, type ChannelStore, sendRow, TAKE_MS } from "./computer-channel.js";
 import { type ComputerCallOptions, type ComputerCallStore, computerHoldOf, entriesOf, runOver } from "./computer-commands.js";
+import { untilOf } from "./computers-held.js";
 import { COMPUTER_RELEASE, COMPUTER_START, heldIn, heldRefused, type HeldState, holdIssues } from "./computer-held.js";
 import { type Definition, settingOfDefinition } from "./computer-setting.js";
 import { ApiError, invalid } from "./errors.js";
@@ -75,7 +76,8 @@ async function releasedAtPark(store: Pick<Store, "settings" | "sealedKeys">, run
  *  the one its place says; released once a stop let it go, or while the run is parked with it let go (releasedAtPark); taken_over while the owner holds its desktop or phone (computerHoldOf, read from the run's
  *  journal only while that computer is up) or its browser (browserHeld, one settings read while it is up); with `held` for a run that holds its computer for its owner. The journal is
  *  read at most once, and not at all for a run that neither can be taken over nor holds. A run on a computer that exists
- *  already: existingRead. `view` is the run read so far; `existing`: false where the caller knows that its start named none. */
+ *  already: existingRead. A computer held with no agent has the `until` its held read names (computers-held.ts untilOf):
+ *  its limits.max_seconds' time where that is before its minutes' end. `view` is the run read so far; `existing`: false where the caller knows that its start named none. */
 export async function runComputerRead(store: HeldStore & Pick<Store, "agents" | "settings" | "sealedKeys">, runId: string, view: Record<string, unknown>, { existing: named = true, ...options }: HeldOptions & { readonly existing?: boolean } = {}): Promise<{ computer?: Record<string, unknown> }> {
   const run = await store.runs.get(runId);
   const existing = run && named ? await existingOf(store, runId) : undefined;
@@ -99,7 +101,9 @@ export async function runComputerRead(store: HeldStore & Pick<Store, "agents" | 
   const field = runComputerField(setting, read, (_, state) => (hold === "person" ? "taken_over" : state));
   if (!field) return {};
   const held = await heldField(store, runId, once);
-  return { computer: { ...field, ...(held ? { held } : {}) } };
+  // An agent's held run keeps its hold's `until`: its labels are its caller's own, and its runner holds it to none.
+  const until = held?.agent === false && held.until !== undefined ? untilOf({ run_id: runId, status: read.status, labels: run!.labels, computer: { held } }) : undefined;
+  return { computer: { ...field, ...(held ? { held: { ...held, ...(until ? { until } : {}) } } : {}) } };
 }
 
 /** The computer that exists already which run `runId`'s launch names (RunCreate `computer`), or undefined. */

@@ -1984,6 +1984,12 @@ export interface components {
     files: components["RunFile"][];
     complete: boolean;
     truncated: boolean;
+    folder_sync_failed?: {
+      reason: "timeout" | "computer_gone" | "failed";
+      message?: string;
+      at: string | null;
+      left_out?: number;
+    };
   };
   RunList: {
     runs: components["RunSummary"][];
@@ -6581,6 +6587,7 @@ export interface operations {
       };
       done: boolean;
       next: string | null;
+      source_absent?: true;
       closed?: true;
       run_reason?: {
         kind: "for_now" | "for_good";
