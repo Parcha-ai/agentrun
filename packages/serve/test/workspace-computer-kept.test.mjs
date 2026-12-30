@@ -785,6 +785,94 @@ test("a claim of a run whose kept box is still being paused says it is getting i
   assert.equal(await readKept(deps.store.settings, "run-1"), undefined);
 });
 
+/** Both clocks moved on by `ms`: the provider's (this process's) and the store's. */
+function clocks(t, one) {
+  const real = Date.now;
+  let on = 0;
+  t.after(() => void (Date.now = real));
+  Date.now = () => real() + on;
+  return (ms) => { on += ms; one.clock.now += ms; };
+}
+const MINUTE = 60_000;
+const waitsOf = (lines) => lines.filter((line) => line.includes("event=paused_computer_wait")).map((line) => [/event=(\w+)/.exec(line)[1], / then=(\w+)/.exec(line)?.[1]].filter(Boolean).join(" "));
+
+for (const minutes of [6, 12, 29]) test(`a pause that ends ${minutes} minutes into the claim's wait gives the same box back, and the janitor ends nothing before`, async t => {
+  const { account, one, deps, claim, kept, janitor } = await pausingBox(t);
+  const on = clocks(t, one);
+  const lines = [];
+  const next = claim(5, { log: (line) => void lines.push(line) });
+  await soon();
+  const row = await deps.store.settings.get(keptKeyOf("run-1"));
+  assert.deepEqual(row, { ...kept, taking: 5, until: T0 + 31 * MINUTE }, "held while the claim waits");
+  on(minutes * MINUTE);
+  await soon();
+  const during = await janitor();
+  assert.deepEqual([during.ended, during.failed], [[], []]);
+  assert.deepEqual(await deps.store.settings.get(keptKeyOf("run-1")), row, "the row is as it was");
+  account.endPause(kept.id);
+  assert.equal((await next).replaced, undefined);
+  assert.equal(account.named("create").length, 1, "the same box: none made");
+  assert.equal(account.records.get(kept.id).status, "running");
+  assert.equal(account.fake.rootRuns.filter(({ verb }) => verb === "revoke").length, 0, "its hold on the folder never forced off");
+  assert.deepEqual(waitsOf(lines), ["paused_computer_wait", "paused_computer_waited same"]);
+  const seconds = Number(/ seconds=(\d+)/.exec(lines.find((line) => line.includes("paused_computer_waited")))[1]);
+  assert.ok(seconds >= minutes * 60 && seconds < minutes * 60 + 30, `${seconds} s said`);
+});
+
+test("a pause that never ends: after 30 minutes the claim goes on on a new box, said on the log, and the janitor ends the old one once it can", async t => {
+  const { account, one, claim, kept, janitor } = await pausingBox(t);
+  const on = clocks(t, one);
+  const lines = [];
+  const next = claim(5, { log: (line) => void lines.push(line) });
+  await soon();
+  on(30 * MINUTE + 1_000);
+  assert.deepEqual((await next).replaced, { kind: "sandbox", folder: "archil" }, "the agent is told its sandbox is new");
+  assert.equal(account.named("create").length, 2);
+  assert.deepEqual(waitsOf(lines), ["paused_computer_wait", "paused_computer_waited new"]);
+  assert.match(lines.find((line) => line.includes("paused_computer_waited")), / level=warn/);
+  account.endPause(kept.id);
+  assert.deepEqual((await janitor()).ended, [kept.name]);
+});
+
+test("a stop during the wait for a pause ends it at once and puts the row's own end back", async t => {
+  const { account, deps, claim, kept } = await pausingBox(t);
+  const cut = new AbortController();
+  const lines = [];
+  const next = assert.rejects(claim(5, { signal: cut.signal, log: (line) => void lines.push(line) }));
+  await soon();
+  assert.equal((await deps.store.settings.get(keptKeyOf("run-1"))).until, T0 + 31 * MINUTE);
+  const at = Date.now();
+  cut.abort(new Error("the run was stopped"));
+  await next;
+  assert.ok(Date.now() - at < 5_000);
+  assert.deepEqual(await deps.store.settings.get(keptKeyOf("run-1")), kept);
+  assert.equal(account.named("create").length, 1);
+  assert.deepEqual(waitsOf(lines), ["paused_computer_wait", "paused_computer_waited stopped"]);
+});
+
+test("a row whose claiming runner died while it waited is the janitor's again after 31 minutes: the box is not left standing", async t => {
+  const { account, one, deps, kept, janitor } = await pausingBox(t);
+  const { takeKept } = await import("../dist/workspace/computer-kept.js");
+  assert.ok(await takeKept(deps.store.settings, "run-1", kept, 5, undefined, T0 + 31 * MINUTE));
+  account.endPause(kept.id);
+  one.clock.now += 30 * MINUTE;
+  assert.deepEqual((await janitor()).ended, []);
+  one.clock.now += MINUTE + 1;
+  assert.deepEqual((await janitor()).ended, [kept.name]);
+  assert.equal(account.records.get(kept.id).status, "deleted");
+});
+
+test("a kept box that is gone is replaced at once, with no wait", async t => {
+  const { account, claim, kept } = await pausingBox(t);
+  account.endPause(kept.id);
+  account.records.get(kept.id).status = "deleted";
+  const lines = [];
+  const next = await claim(5, { log: (line) => void lines.push(line) });
+  assert.deepEqual(next.replaced, { kind: "sandbox", folder: "archil" });
+  assert.equal(account.named("create").length, 2);
+  assert.deepEqual(waitsOf(lines), []);
+});
+
 test("a claim of a box still being paused past the wait spends none of the turn's tries: it goes on on a new box, and the janitor deletes the old one once it can", async t => {
   const { account, one, claim, kept, janitor } = await pausingBox(t, { parkedMs: 200 });
   const next = await claim(5);
@@ -2037,7 +2125,7 @@ for (const moved of [true, false]) {
   });
 }
 
-test("a sandbox whose folder did not reach the disk at the stop is not handed over: it goes as before", async () => {
+test("a sandbox whose folder did not reach the disk at the stop is handed over as any other: the next runner has the same one and saves its folder whole", async () => {
   const disk = new FakeArchilDisk();
   const one = await dialingServer({ workspace: archilWorkspace(disk, RUN_ROOT) });
   const first = await one.claimOn(3, RUNNER_A);
@@ -2046,9 +2134,12 @@ test("a sandbox whose folder did not reach the disk at the stop is not handed ov
   disk.putObject = async () => { throw new FakeDiskError(503, "ServiceUnavailable", "the disk is away"); };
   assert.equal((await first.finalSync.sync()).ok, false);
   disk.putObject = put;
-  assert.equal(await first.park("shutdown"), false);
-  assert.deepEqual([deletes(one.account), one.line.letGo], [["c1"], []]);
-  assert.equal((await readKept(one.store.settings, "run-1"))?.from, undefined);
+  assert.equal(await first.park("shutdown"), true);
+  assert.deepEqual(deletes(one.account), []);
+  const next = await one.claimOn(5, RUNNER_B, { hadComputer: async () => true });
+  assert.deepEqual([creates(one.account), next.savedWhole], [["c1"], "c1"]);
+  assert.equal(disk.files.has(`${RUN_ROOT}/late.log`), true);
+  await next.release();
 });
 
 test("a next runner without the switch never drives a handed-over sandbox: it lets it go and makes its own", async () => {
@@ -3462,8 +3553,8 @@ test("the time a computer is kept with its last sync cut, and the save its next 
   assert.deepEqual(await records(), [["c1", T0, T0 + 170_000, 50_000]], "30 s before the stop and 20 s after the save");
 });
 
-test("a runner's shutdown whose keep makes the folder's last copy itself, still running at its time, keeps the computer too and says it on the runner's log; one that failed keeps nothing", async (t) => {
-  for (const [how, kept] of [["late", true], ["failed", false]]) {
+test("a runner's shutdown whose keep makes the folder's last copy itself, still running at its time or failed, keeps the computer too and says it on the runner's log", async (t) => {
+  for (const how of ["late", "failed"]) {
     const one = await syncedServer();
     const lines = [];
     const a = await one.claim(3, { log: (line) => void lines.push(line) }, { holder: RUNNER_A });
@@ -3484,12 +3575,29 @@ test("a runner's shutdown whose keep makes the folder's last copy itself, still 
     } finally {
       t.mock.timers.reset();
     }
-    assert.equal(parked, kept, how);
+    assert.equal(parked, true, how);
     assert.equal(lines.filter((line) => line.includes("event=final_sync_failed")).length > 0, true, how);
     one.disk.putObject = put;
     const b = await one.claim(5, { hadComputer: async () => true }, { holder: RUNNER_B });
-    assert.deepEqual([b.savedWhole, creates(one.account)], kept ? ["c1", ["c1"]] : [undefined, ["c1", "c2"]], how);
-    if (kept) assert.equal(text(one.disk.files.get(`${RUN_ROOT}/late.txt`)), "whole\n");
+    assert.deepEqual([b.savedWhole, creates(one.account)], ["c1", ["c1"]], how);
+    assert.equal(text(one.disk.files.get(`${RUN_ROOT}/late.txt`)), "whole\n");
+    await b.release();
+  }
+});
+
+test("a runner's shutdown after its last sync failed keeps the computer: the next claim takes the same one back and saves every file; a park for another reason keeps nothing", async () => {
+  for (const [cause, kept] of [["shutdown", true], ["approval", false]]) {
+    const one = await syncedServer();
+    const a = await one.claim(3, {}, { holder: RUNNER_A });
+    one.account.computer.plant.file("/workspace/late.txt", "whole\n");
+    const put = one.disk.putObject;
+    one.disk.putObject = async () => { throw new FakeDiskError(503, "ServiceUnavailable", "the disk is away"); };
+    assert.equal((await a.finalSync.sync()).ok, false, cause);
+    assert.equal(await a.park(cause), kept, cause);
+    one.disk.putObject = put;
+    const b = await one.claim(5, { hadComputer: async () => true }, { holder: RUNNER_B });
+    assert.deepEqual([b.savedWhole, creates(one.account)], kept ? ["c1", ["c1"]] : [undefined, ["c1", "c2"]], cause);
+    assert.equal(one.disk.files.has(`${RUN_ROOT}/late.txt`), kept, cause);
     await b.release();
   }
 });

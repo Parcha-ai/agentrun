@@ -30,6 +30,16 @@ const {
 const archilSyncing = (client) => syncingClient(client, archilSync(client));
 
 const TOKEN = "tok-archil-shared-0123456789abcdef";
+
+test("a save that failed is told by its code, once each; one that landed is not", async () => {
+	const answers = [{ ok: true, value: { exitCode: 0 } }, { ok: true, value: { exitCode: 90 } }, { ok: false, error: { code: "gone", message: "the connection ended" } }];
+	const told = [];
+	const sync = archilSync({ call: async () => answers.shift() }, (code) => told.push(code));
+	assert.deepEqual([(await sync()).ok, (await sync()).ok, (await sync()).ok], [true, false, false]);
+	assert.deepEqual(told, ["refused", "gone"]);
+	const throwing = archilSync({ call: async () => ({ ok: true, value: { exitCode: 90 } }) }, () => { throw new Error("no log"); });
+	assert.equal((await throwing()).error.code, "refused", "a teller that throws changes nothing of the answer");
+});
 const RUN = "r1";
 const MOUNT = { kind: "archil", disk: "dsk-00000000000baf76", region: "aws-us-east-1", folder: `agents/a1/runs/${RUN}/work`, token: TOKEN };
 const LABELS = { [RUN_LABEL]: RUN, [EPOCH_LABEL]: "3" };

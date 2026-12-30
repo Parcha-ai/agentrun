@@ -1111,6 +1111,9 @@ export interface ComputerClient {
 	/** What the computer has sent on this connection that answers no request, where the client counts it; undefined for none.
 	 *  A caller that leaves a connection still up reads it here: no error says it. */
 	brought?(): UnaskedSent | undefined;
+	/** Takes the computer for its caller's number (DaemonClient.takeHolder), where the client's connection is its caller's
+	 *  alone: never on one that several share. */
+	takeHolder?(holder: number, options?: { signal?: AbortSignal }): Promise<Result<HolderTakeResult>>;
 	/** Ends the connection: pending and later calls fail with `gone`. */
 	close(): void;
 }

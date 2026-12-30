@@ -96,6 +96,18 @@ test("the last look-back answer is submitted once and stays out of job messages"
   assert.deepEqual(submissions, [{ type: "input", conversationId: 1, requestId: "r", status: "done", entry: 1, answer: 2 }]);
 });
 
+test("a look-back answer that broke off and was asked for again is the new answer alone", async () => {
+  const { open, entries } = fixture();
+  const record = await open();
+  await record.answering("r", "reflect");
+  record.onEvent({ type: "text", delta: "Let me" });
+  record.onEvent({ type: "text_end" });
+  record.onEvent({ type: "notice", text: "The answer above broke off before its end. The model was asked again." });
+  record.onEvent({ type: "text", delta: "Let me see." });
+  await record.answered("r", "reflect", "completed");
+  assert.deepEqual(entries.filter(({ kind }) => kind === KINDS.endOfRunTurn).map(({ data }) => data.text), ["reflect", "Let me see."]);
+});
+
 test("a park keeps what a sub-agent says while its earlier words are written, and does not wait on one that never stops", { timeout: 10_000 }, async () => {
   const { open, entries } = fixture();
   const record = await open();
