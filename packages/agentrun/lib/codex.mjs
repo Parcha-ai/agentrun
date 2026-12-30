@@ -398,6 +398,10 @@ export function waitsFor(answer, stays) {
   return words && { words: `The run ${words}.` };
 }
 
+/** A message meant for a run that had ended, which asks or waits for something by now. */
+export const NO_ANSWER = "Not sent: the run waits for something else by now, and this message would be taken as the answer.";
+/** One a run still ending takes in no way yet. */
+export const STILL_ENDING = "Not sent: the run is still ending. Send it again once it has ended.";
 const UNSURE = "Not confirmed: no answer came, and the run may have it. Look before you send it again.";
 
 /** Whether a refusal says as little as no answer does of whether the message is written: a fault of the server's, or the
@@ -406,21 +410,40 @@ const unsaid = (refused) => refused.status >= 500 || refused.status === 408 || r
 
 /** Hands a message typed in the TUI to a run with no session (codex-gap.mjs `post`; `takes`, waitsFor's). While no answer
  *  says whether the run has it, it is sent again under the same key, so the run has it once. Once Codex is left (`left`),
- *  the send under way has POST_LEFT_MS more, and there is no other. */
+ *  the send under way has POST_LEFT_MS more, and there is no other.
+ *
+ *  `takes.next`, a message meant for a run that had ended, says how it may be taken (`expect_mode`), so the server never
+ *  writes it as an answer: `follow_up` first; `steer` where the run is at work by then (with the message before it, say).
+ *  A run still ending reads as at work while a message waits in it, and takes no steer: why is then `ending`, nothing
+ *  written. A refused follow_up leaves its key free for the steer. A refused steer's is settled as never written, so the
+ *  caller sends the message again under another. */
 export function messagePost({ cli, target, io, runId, againMs = POST_AGAIN_MS }) {
-  const unconfirmed = new Set(); // the keys of messages left not confirmed
-  return async (content, { at }, key, left) => {
+  const unconfirmed = new Map(); // the keys of messages left not confirmed, each with the mode it was sent with last
+  return async (content, { at, next }, key, left) => {
+    // Sent again under its key, it is the same request: another body under one key is refused.
+    let as = unconfirmed.has(key) ? unconfirmed.get(key) : next ? "follow_up" : undefined;
     const late = new AbortController();
     let timer;
     const onLeave = () => {
       timer = setTimeout(() => late.abort(), POST_LEFT_MS).unref();
     };
-    const send = () => call(cli, target, io, "POST", `/runs/${encodeURIComponent(runId)}/messages`, { content, ...(at ? { question_asked_at: at } : {}) }, { headers: { "idempotency-key": key }, signal: AbortSignal.any([late.signal, AbortSignal.timeout(POST_MS)]) }).catch(() => ({}));
+    const send = () => call(cli, target, io, "POST", `/runs/${encodeURIComponent(runId)}/messages`, { content, ...(at ? { question_asked_at: at } : {}), ...(as ? { expect_mode: as } : {}) }, { headers: { "idempotency-key": key }, signal: AbortSignal.any([late.signal, AbortSignal.timeout(POST_MS)]) }).catch(() => ({}));
     left?.addEventListener("abort", onLeave, { once: true });
     try {
       for (let n = 1; ; n++) {
         const { answer, refused } = await send();
         if (answer) return undefined;
+        if (as && refused?.details?.reason === "mode_not_expected") {
+          const { mode } = refused.details;
+          unconfirmed.delete(key);
+          if (mode === "answer") return { words: NO_ANSWER, moved: true };
+          if (as === "steer" || left?.aborted) return { words: STILL_ENDING, ending: true };
+          if (mode === "steer") {
+            as = mode;
+            n = 0;
+            continue;
+          }
+        }
         // A temporary refusal cannot settle an earlier send. Give the terminal back at once for a named wait.
         const again = unconfirmed.has(key);
         const later = (n === 1 || again) && refused?.code !== "idempotency_in_progress" ? notYet(refused) : undefined;
@@ -428,7 +451,7 @@ export function messagePost({ cli, target, io, runId, againMs = POST_AGAIN_MS })
         if (later) return { words: `Not sent: ${printable(refused.message).slice(0, 300)} Send it again in about ${later.about}.` };
         if (refused && !unsaid(refused) && !(refused.status === 429 && (n > 1 || again))) return { words: `Not sent: ${printable(refused.message).slice(0, 300)}` };
         if (n < POSTS) await sleep(againMs, undefined, { signal: left }).catch(() => {});
-        if (n === POSTS || left?.aborted) return unconfirmed.add(key), { words: UNSURE, unsure: true };
+        if (n === POSTS || left?.aborted) return unconfirmed.set(key, as), { words: UNSURE, unsure: true };
       }
     } finally {
       left?.removeEventListener("abort", onLeave);

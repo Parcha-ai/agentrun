@@ -9,8 +9,8 @@ import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { describe, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
-import { codexGaps, NOT_SENT, redialMs, SAY_AWAY, SAY_BACK, UNCONFIRMED, wholeFrames } from "../lib/codex-gap.mjs";
-import { messagePost, serversClose } from "../lib/codex.mjs";
+import { codexGaps, NOT_SENT, redialMs, roundMs, SAY_AWAY, SAY_BACK, UNCONFIRMED, wholeFrames } from "../lib/codex-gap.mjs";
+import { messagePost, NO_ANSWER, serversClose, STILL_ENDING } from "../lib/codex.mjs";
 import { cli, onTerminal, scratch as scratchOf } from "./support.mjs";
 
 const TOKEN = "cli-test-token-0123456789";
@@ -136,8 +136,8 @@ const closeFrame = (code, reason) => serverFrame(8, Buffer.concat([Buffer.from([
  *  `awayMs`, then is up again. `then`: what an upgrade gets while it is away, in place of the 404 ({ status, message }).
  *  `readAway`: the run's read while it is away, or that of the nth such read. `silent`: methods it never answers. `ask`: a question it asks the TUI.
  *  `paused`: from the drop the run is paused idle, its read saying so and its attach not up, until an attach that asks to
- *  wake it. `take(n)`: the answer to the nth message posted ({ status, body, afterMs }; undefined: the connection drops), a 202
- *  bringing the session back. `sends`: the error each turn/start is refused with while the session is up for the first time,
+ *  wake it. `take(n, post)`: the answer to the nth message posted ({ status, body, afterMs }; undefined: the connection drops), a 202
+ *  bringing the session back, but for one marked `away`. `sends`: the error each turn/start is refused with while the session is up for the first time,
  *  a warning in its words before it, as a session refuses one; it goes away `dropAfterMs` after the first, or, `held`, once
  *  a message is posted, the run reading stopped all the while, as one that holds its computer does (`tookAtFirst`: the first does, answered or not). `refused(n, over)`: the `refused_messages` of its nth read, `over` once the session went. */
 async function standIn(t, { dropAfterMs = 300, awayMs = 4_000, drop = "close", then, readAway, silent = [], ask = false, dropBeforeResume = false, paused = false, pings, flood, refused, take, tookAtFirst = false, sends, held = false, tells = [] } = {}) {
@@ -160,8 +160,8 @@ async function standIn(t, { dropAfterMs = 300, awayMs = 4_000, drop = "close", t
       return void req.on("end", () => {
         seen.posts.push({ key: req.headers["idempotency-key"], ...JSON.parse(body) });
         seen.postedAt.push(Date.now());
-        const answer = take(seen.posts.length);
-        took = tookAtFirst || answer?.status === 202;
+        const answer = take(seen.posts.length, seen.posts.at(-1));
+        took = tookAtFirst || (answer?.status === 202 && !answer.away);
         if (held && took) setTimeout(() => seen.go(), 1_500);
         if (!answer) return req.socket.destroy();
         setTimeout(() => res.writeHead(answer.status, { "content-type": "application/json" }).end(JSON.stringify(answer.body ?? { run_id: "run-7", message_id: "m-1" })), answer.afterMs ?? 0).unref();
@@ -542,7 +542,7 @@ for (const [name, readAway] of [["stopped", STOPPED], ["completed", DONE]]) {
   test(`a message refused because the run was ${name}: sent to the run once its connection has closed, once, under the id Codex gave it, and never told to Codex as refused`, { timeout: 60_000 }, async (t) => {
     const { out, seen, got, answer } = await attach(t, `over-${name}`, { sends: RUN_OVER, dropAfterMs: 1_000, drop: ENDS, awayMs: 60_000, readAway, take: () => TOOK }, { SAY: "1", INPUTS: JSON.stringify([words("go on")]) });
     assert.equal(out.code, 0, out.err);
-    assert.deepEqual(seen.posts, [{ key: "mine-0", content: "go on" }]);
+    assert.deepEqual(seen.posts, [{ key: "mine-0", content: "go on", expect_mode: "follow_up" }]);
     assert.ok(seen.postedAt[0] >= seen.droppedAt, "nothing before the connection closed");
     assert.ok(answer("words0")?.result?.turn.id, JSON.stringify(answer("words0")));
     assert.equal(got.find((message) => message.method === "item/completed")?.params.item.clientId, "mine-0", "said back, so Codex keeps none to send");
@@ -580,7 +580,7 @@ test("a message refused for any other reason is told to Codex as it came, and no
 
 test("several messages refused for the run's end go to the run each once, in the order typed", { timeout: 60_000 }, async (t) => {
   const { seen, got, answer } = await attach(t, "over-queue", { sends: RUN_OVER, dropAfterMs: 500, drop: ENDS, awayMs: 60_000, readAway: STOPPED, take: () => TOOK }, { SAY: "1", INPUTS: JSON.stringify([words("one"), words("two"), words("three")]) });
-  assert.deepEqual(seen.posts, [{ key: "mine-0", content: "one" }, { key: "mine-1", content: "two" }, { key: "mine-2", content: "three" }]);
+  assert.deepEqual(seen.posts, ["one", "two", "three"].map((content, n) => ({ key: `mine-${n}`, content, expect_mode: "follow_up" })));
   assert.ok(seen.postedAt[0] >= seen.droppedAt, "nothing before the connection closed");
   for (const id of ["words0", "words1", "words2"]) assert.ok(answer(id)?.result?.turn.id, id);
   assert.deepEqual(got.filter((message) => message.method === "item/completed").map((message) => message.params.item.clientId), ["mine-0", "mine-1", "mine-2"]);
@@ -594,6 +594,194 @@ test("several messages refused for the run's end, the first not taken after it: 
   assert.deepEqual([answer("words0").error.message, answer("words1").error.message], ["Not sent: The workspace has no credit left.", BEHIND]);
 });
 
+/** What a run answers its messages with, by the server's rules: `reads()` is what it takes a message as now (`answer` while it
+ *  waits for one), `closing()` whether it takes no steer. `written`: each message it has, as what. A key names one request:
+ *  a refused steer's is settled as never written (its refusal, said again, names no
+ *  mode), a refused follow_up's is free. */
+function ruled(reads, { closing = () => false } = {}) {
+  const written = [];
+  const keys = new Map();
+  const refuses = (mode) => ({ status: 412, body: { error: { code: "precondition_failed", message: "Not sent.", details: { reason: "mode_not_expected", mode } } } });
+  const take = ({ key, ...body }) => {
+    const said = JSON.stringify(body);
+    const first = keys.get(key);
+    if (first && first.said !== said) return { status: 409, body: { error: { code: "idempotency_mismatch", message: "Another request had this key." } } };
+    if (first) return first.answer;
+    const mode = reads(written);
+    const expected = body.expect_mode;
+    const no = expected && expected !== mode ? refuses(mode) : expected === "steer" && closing() ? refuses("follow_up") : undefined;
+    if (!no) written.push([body.content, mode]);
+    if (!no || expected === "steer") keys.set(key, { said, answer: no ? refuses() : TOOK });
+    return no ?? TOOK;
+  };
+  return { written, take };
+}
+
+for (const [name, pending, says] of [
+  ["asks a question", ASKS.body.pending, SAY_ASKS],
+  ["waits for an approval", { kind: "approval", tool: "bash" }, "The run waits for your approval of bash in the console."],
+]) test(`three messages refused for the run's end, and the run, back with the first, ${name}: the others go back into the box, never sent as the answer`, { timeout: 60_000 }, async (t) => {
+  const run = ruled((written) => (written.length ? "answer" : "follow_up"));
+  const { answer, notices } = await attach(t, `over-then-${pending.kind}`, { sends: RUN_OVER, dropAfterMs: 300, drop: ENDS, awayMs: 60_000, readAway: () => (run.written.length ? { status: 200, body: { ...ASKS.body, pending } } : STOPPED), take: (_n, post) => ({ ...run.take(post), away: true }) }, { SAY: "1", INPUTS: JSON.stringify([words("one"), words("two"), words("three")]), GO_TYPED: "5000" });
+  assert.deepEqual(run.written, [["one", "follow_up"]]);
+  assert.ok(answer("words0")?.result?.turn.id);
+  assert.deepEqual([answer("words1").error, answer("words2").error], [NO_ANSWER, BEHIND].map((message) => ({ code: -32600, message })));
+  assert.deepEqual(notices, [says], "what it waits for is said, never that it was stopped");
+});
+
+/** `messagePost` on a run that answers by `run.take`; `lost(n)`: whether the nth answer never comes. Also `posts`, all it was sent. */
+function posting(run, lost = () => false) {
+  const posts = [];
+  const request = async (client, { headers, body }) => {
+    posts.push({ key: headers["idempotency-key"], ...JSON.parse(body) });
+    const answer = run.take(posts.at(-1));
+    if (lost(posts.length)) throw new Error("lost");
+    return answer.status === 202 ? { bytes: Buffer.from("{}") } : { code: client.refused({ status: answer.status, headers: { get: () => null } }, Buffer.from(JSON.stringify(answer.body))) };
+  };
+  const target = { base: "http://127.0.0.1:1/v2", token: TOKEN };
+  return { posts, post: messagePost({ cli: { clientOf: () => ({}), request }, target, io: {}, runId: "run-7", againMs: 1 }) };
+}
+const atWork = (written) => (written.length ? "steer" : "follow_up");
+const sentAs = (posts) => posts.map(({ key, expect_mode }) => [key, expect_mode]);
+
+test("messages meant for a run that had ended: the first goes on with it, and the next, the run at work by then, into that turn under its own key", async () => {
+  const run = ruled(atWork);
+  const { posts, post } = posting(run);
+  for (const key of ["a", "b"]) assert.equal(await post(key, { next: true }, key), undefined);
+  assert.deepEqual(run.written, [["a", "follow_up"], ["b", "steer"]]);
+  assert.deepEqual(sentAs(posts), [["a", "follow_up"], ["b", "follow_up"], ["b", "steer"]]);
+});
+
+test("a message a run still ending takes in no way yet: said so, nothing written, and never sent without a mode", async () => {
+  const run = ruled(atWork, { closing: () => true });
+  const { posts, post } = posting(run);
+  assert.equal(await post("a", { next: true }, "a"), undefined);
+  assert.deepEqual(await post("b", { next: true }, "b"), { words: STILL_ENDING, ending: true });
+  assert.deepEqual(run.written, [["a", "follow_up"]]);
+  assert.deepEqual(sentAs(posts), [["a", "follow_up"], ["b", "follow_up"], ["b", "steer"]]);
+});
+
+test("whichever answer is lost, a message meant for a run that had ended is written once", async () => {
+  for (let gone = 1; gone <= 5; gone++) {
+    const run = ruled(atWork);
+    const { post } = posting(run, (n) => n === gone);
+    for (const key of ["a", "b"]) assert.equal(await post(key, { next: true }, key), undefined, `answer ${gone}`);
+    assert.deepEqual(run.written, [["a", "follow_up"], ["b", "steer"]], `answer ${gone}`);
+  }
+  // Not confirmed, then typed again as the next message of a finished run: the same request, under its key.
+  const run = ruled(atWork);
+  let away = true;
+  const { posts, post } = posting(run, () => away && run.written.length === 2);
+  await post("a", { next: true }, "a");
+  assert.equal((await post("b", { next: true }, "b")).unsure, true);
+  away = false;
+  assert.equal(await post("b", { ended: "completed" }, "b"), undefined);
+  assert.deepEqual([run.written.length, posts.at(-1)], [2, posts.at(-2)]);
+});
+
+/** Messages `a`, `b` and `c` refused on a run whose end waits, the connection up: `state.closing` until it has ended, `state.reads`
+ *  what it reads as from then on, `state.up` whether its session is. `lost`: posting's. */
+function stillEnding({ lost, roundWait = () => 60 } = {}) {
+  const state = { closing: true, up: false };
+  const run = ruled((written) => (written.length ? (state.reads ?? "steer") : "follow_up"), { closing: () => state.closing });
+  const { posts, post } = posting(run, lost);
+  const one = terminal({ keptMs: 20, roundWait, dialSession: async () => (state.up ? "up" : { words: SAY_DONE, takes: { ended: "stopped" } }), atEnd: async () => true, post });
+  for (const id of ["a", "b", "c"]) one.type(id, id), one.refuse(id);
+  return { ...one, state, run, posts, of: (id) => posts.filter(({ content }) => content === id) };
+}
+
+test("a run still ending: the message behind the one it has waits, sent again in rounds, each under a key of its own, and goes once when the run takes it, those behind it in order", async () => {
+  const { state, run, of, posts, answer, link } = stillEnding();
+  await settled(() => of("b").length >= 5);
+  assert.deepEqual([run.written, answer("b"), answer("c"), of("c")], [[["a", "follow_up"]], undefined, undefined, []]);
+  assert.deepEqual(sentAs(of("b")).slice(0, 4), [["mine-b", "follow_up"], ["mine-b", "steer"], ["mine-b-2", "follow_up"], ["mine-b-2", "steer"]]);
+  state.closing = false;
+  await settled(() => answer("c"));
+  assert.deepEqual(run.written.map(([content]) => content), ["a", "b", "c"]);
+  assert.ok(answer("b").result && answer("c").result);
+  assert.ok(posts.every(({ expect_mode }) => expect_mode));
+  const { length } = posts;
+  await sleep(200);
+  assert.equal(posts.length, length, "no round after it is in");
+  link.gone();
+});
+
+test("a run still ending whose connection closes: the message that waits goes then, without its round's wait", async () => {
+  const { state, run, of, answer, local, link } = stillEnding({ roundWait: () => 60_000 });
+  await settled(() => of("b").length === 2);
+  Object.assign(state, { closing: false, up: true });
+  link.fromServer(closeFrame(1000, "the run ended"));
+  await settled(() => local.destroyed);
+  assert.deepEqual(run.written, [["a", "follow_up"], ["b", "steer"], ["c", "steer"]]);
+  assert.ok(answer("b").result && answer("c").result, "told before Codex reconnects");
+  link.gone();
+});
+
+test("a run still ending by the last round, once its connection closed: the message goes back into its box, those behind it too", async () => {
+  const { of, answer, link, run } = stillEnding({ roundWait: () => 60_000 });
+  await settled(() => of("b").length === 2);
+  link.fromServer(closeFrame(1000, "the run ended"));
+  await settled(() => answer("c"));
+  assert.deepEqual(["b", "c"].map((id) => answer(id).error.message), [STILL_ENDING, BEHIND]);
+  assert.deepEqual([run.written.length, of("b").length], [1, 4]);
+  link.gone();
+});
+
+for (const closed of [false, true]) test(`a run still ending that comes back with a question${closed ? ", its connection closed" : ""}: the message that waited goes back into its box, and the question still stands`, async () => {
+  const { state, run, of, answer, link, posts } = stillEnding();
+  await settled(() => of("b").length >= 2);
+  Object.assign(state, { closing: false, reads: "answer", up: closed });
+  if (closed) link.fromServer(closeFrame(1000, "the run ended"));
+  await settled(() => answer("c"));
+  assert.deepEqual(["b", "c"].map((id) => answer(id).error.message), [NO_ANSWER, BEHIND]);
+  assert.deepEqual(run.written, [["a", "follow_up"]]);
+  const { length } = posts;
+  await sleep(200);
+  assert.equal(posts.length, length, "not tried again");
+  link.gone();
+});
+
+test("a steer whose answer is lost in the second round goes again under that round's key, the same request, and is written once", async () => {
+  let state;
+  const one = stillEnding({ lost: (n) => {
+    // The 4th and 5th are the second round's (a, then b twice): its steer is taken, its answer lost.
+    if (n === 4) state.closing = false;
+    return n === 5;
+  } });
+  state = one.state;
+  await settled(() => one.answer("b"));
+  assert.ok(one.answer("b").result);
+  assert.deepEqual(one.run.written.filter(([content]) => content === "b"), [["b", "steer"]]);
+  const sent = one.of("b");
+  assert.deepEqual(sentAs(sent), [["mine-b", "follow_up"], ["mine-b", "steer"], ["mine-b-2", "follow_up"], ["mine-b-2", "steer"], ["mine-b-2", "steer"]]);
+  assert.deepEqual(sent.at(-1), sent.at(-2));
+  one.link.gone();
+});
+
+test("Codex left while a message waits for a run still ending: it is not sent again, and said with its words", async () => {
+  const { of, link, gaps, posts } = stillEnding();
+  await settled(() => of("b").length === 2);
+  link.gone();
+  assert.equal(await gaps.left(), ["b", "c"].map((id) => `Not sent: the run had ended before it. It read: ${id}`).join(" "));
+  const { length } = posts;
+  await sleep(200);
+  assert.equal(posts.length, length);
+});
+
+test("the rounds for a run still ending are a handful of requests a minute, however long it takes", () => {
+  const at = [0];
+  for (let n = 1; at.at(-1) < 120 * 60_000; n++) at.push(at.at(-1) + roundMs(n));
+  for (const from of at) assert.ok(2 * at.filter((time) => time >= from && time < from + 60_000).length <= 6, `from ${from} ms`);
+  assert.ok(2 * at.length <= 260, `${2 * at.length} requests in two hours`);
+});
+
+test("a message meant for a run that had ended is never written as an answer, and is not tried again", async () => {
+  const run = ruled(() => "answer");
+  const { posts, post } = posting(run);
+  assert.deepEqual(await post("a", { next: true }, "a"), { words: NO_ANSWER, moved: true });
+  assert.deepEqual([run.written, posts.length], [[], 1]);
+});
+
 test("Codex left with a message refused for the run's end not yet sent on: it is not sent, and said with its words after Codex", { timeout: 60_000 }, async (t) => {
   const { out, seen } = await attach(t, "over-left", { sends: RUN_OVER, dropAfterMs: 60_000, drop: ENDS, take: () => TOOK }, { SAY: "1", INPUTS: JSON.stringify([words("go on")]), GO_TYPED: "1000" });
   assert.equal(out.code, 0, out.err);
@@ -604,7 +792,7 @@ test("Codex left with a message refused for the run's end not yet sent on: it is
 test("a stopped run whose end waits (its computer held): the message goes with the connection still up, once, within 30 s, and Codex is told when it goes on", { timeout: 90_000 }, async (t) => {
   const { out, seen, got, answer, notices } = await attach(t, "over-held", { sends: RUN_OVER, held: true, drop: ENDS, awayMs: 60_000, take: () => TOOK }, { SAY: "1", INPUTS: JSON.stringify([words("go on")]), STAY_MS: "60000" });
   assert.equal(out.code, 0, out.err);
-  assert.deepEqual(seen.posts, [{ key: "mine-0", content: "go on" }]);
+  assert.deepEqual(seen.posts, [{ key: "mine-0", content: "go on", expect_mode: "follow_up" }]);
   assert.ok(seen.postedAt[0] < seen.droppedAt, "the connection was up");
   assert.ok(answer("words0")?.result?.turn.id);
   assert.equal(notices[0], ENDING);
@@ -700,6 +888,32 @@ test("with the connection still up: messages refused go on their own after a mom
   go({ words: "Not confirmed" });
   assert.equal(await one.gaps.left(), "Not confirmed Not sent: the run had ended before it. It read: fourth");
   assert.equal(posts.length, 3);
+});
+
+test("with the connection still up: a run that asks something by the time a message goes gets none as the answer", async () => {
+  const run = ruled((written) => (written.length ? "answer" : "follow_up"));
+  const { link, type, refuse, answer } = terminal({ keptMs: 50, dialSession: async () => "away", post: posting(run).post });
+  for (const id of ["a", "b", "c"]) type(id, id), refuse(id);
+  await settled(() => answer("c"));
+  assert.deepEqual(run.written, [["a", "follow_up"]]);
+  assert.deepEqual(["b", "c"].map((id) => answer(id).error.message), [NO_ANSWER, BEHIND]);
+  link.gone();
+});
+
+for (const [name, reads, back, written] of [
+  ["held at a question", "answer", NO_ANSWER, []],
+  ["at work", "steer", undefined, [["go on", "steer"]]],
+]) test(`a run somebody else let go on, its session up and ${name}, before a refused message went: ${back ? "the message goes back into its box, never sent as the answer" : "the message goes into its turn"}`, async () => {
+  const run = ruled(() => reads);
+  const { link, local, type, refuse, answer } = terminal({ dialSession: async () => "up", post: posting(run).post });
+  type("a", "go on");
+  refuse("a");
+  link.fromServer(closeFrame(1001, "the session stopped"));
+  await settled(() => local.destroyed);
+  assert.deepEqual(run.written, written);
+  assert.equal(answer("a").error?.message, back, "told before Codex reconnects");
+  assert.equal(local.destroyed, true);
+  link.gone();
 });
 
 test("with the connection still up: a message the run does not take goes back into its box; once one is in, the next is not kept waiting", async () => {
