@@ -52,7 +52,7 @@ public struct Pairer: Sendable {
 
 	private static func code(_ typed: String) throws -> String {
 		guard let code = Attach.pairingCode(typed) else {
-			throw RPCError.invalid("\(typed) is not a pairing code: it is eight letters and digits, as K7PD-W3QX")
+			throw RPCError.invalid("\(typed.isEmpty ? "This" : typed) isn't a code. One has eight letters and digits, like K7PD-W3QX.")
 		}
 		return code
 	}
@@ -66,11 +66,11 @@ public struct Pairer: Sendable {
 		if status == 200 {
 			struct Answer: Decodable { var owner: String, account: String, place: String }
 			guard let said = try? JSONDecoder().decode(Answer.self, from: data) else {
-				throw RPCError.invalid("\(base.absoluteString)'s answer does not say whose the code is")
+				throw RPCError.invalid("\(base.absoluteString) doesn't say whose the code is.")
 			}
 			return PairOwner(server: base.absoluteString, owner: said.owner, account: PairOwner.line(said.account), place: PairOwner.line(said.place))
 		}
-		guard status == 401 || status == 404 else { throw RPCError.denied("\(base.absoluteString) did not say whose the code is (\(status)): \(Self.words(data))") }
+		guard status == 401 || status == 404 else { throw RPCError.denied("\(base.absoluteString) didn't say whose the code is (\(status)): \(Self.words(data))") }
 		guard !AttachSettings.isOwn(base.absoluteString) else { throw RPCError.denied("This code is wrong, used, or has run out. Make a new one.") }
 		return PairOwner(server: base.absoluteString)
 	}
@@ -80,7 +80,7 @@ public struct Pairer: Sendable {
 	public func pair(_ p: PairParams, name defaultName: String, hello: HelloResult) async throws -> AttachSettings {
 		let code = try Self.code(p.code)
 		let base = try AttachSettings.base(p.server)
-		guard p.owner != nil || !AttachSettings.isOwn(base.absoluteString) else { throw RPCError.denied("nobody was asked whose computer this becomes") }
+		guard p.owner != nil || !AttachSettings.isOwn(base.absoluteString) else { throw RPCError.denied("Nobody was asked whose computer this becomes.") }
 		let name = p.name ?? defaultName
 		let path = p.owner == nil ? Attach.pairPath : Attach.ownedPairPath
 		let (status, data) = try await post(try AttachSettings.pairURL(p.server, path), try Coders.encode(PairRequest(code: code, name: name, hello: hello, owner: p.owner)))
@@ -91,7 +91,7 @@ public struct Pairer: Sendable {
 		do {
 			result = try JSONDecoder().decode(PairResult.self, from: data)
 		} catch {
-			throw RPCError.invalid("\(base.absoluteString)'s answer is not a pairing: \(error)")
+			throw RPCError.invalid("\(base.absoluteString) gave an answer this program can't read: \(error)")
 		}
 		let settings = AttachSettings(server: base.absoluteString, computer: result.computer, account: result.account.map(PairOwner.line), place: result.place.map(PairOwner.line))
 		do {
@@ -99,7 +99,7 @@ public struct Pairer: Sendable {
 			try settings.save(settingsPath)
 		} catch {
 			let why = (error as? RPCError)?.message ?? "\(error)"
-			throw RPCError.denied("\(base.absoluteString) paired this Mac as \(name), but its token could not be kept (\(why)): remove \(name) in the console's Computers page and pair again")
+			throw RPCError.denied("\(base.absoluteString) added this Mac as \(name), but its key couldn't be kept here (\(why)). In the console open Settings, then Computers, remove \(name), and add it again.")
 		}
 		return settings
 	}

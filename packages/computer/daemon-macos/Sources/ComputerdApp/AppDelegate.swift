@@ -15,7 +15,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 	var statusItem: NSStatusItem?
 	var grants: GrantsWindow?
 	var onboarding: Onboarding?
-	var attachStatus = "Not paired"
+	var attachStatus = "Not added yet"
 	var stop = PersonStop()
 	let environment = ProcessInfo.processInfo.environment
 	var headless: Bool { environment["COMPUTERD_HEADLESS"] == "1" }
@@ -63,7 +63,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 		attach?.stop()
 		attach = nil
 		guard let settings = stop.settings else {
-			setStatus("Not paired")
+			setStatus("Not added yet")
 			return
 		}
 		let token: String
@@ -71,7 +71,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 			token = try Keychain.token(computer: settings.computer)
 		} catch {
 			log("attach: \(error)")
-			setStatus("Not paired: the token is missing from the keychain")
+			setStatus("This Mac's key is gone. \(Attach.addAgain)")
 			return
 		}
 		let client = AttachClient(settings: settings, token: token, paused: stop.stopped, untold: stop.untold, makeDriver: { MacPlatform.driver(.attached) }, onTold: { [weak self] in
@@ -83,7 +83,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 			Task { @MainActor in self?.setStatus(words) }
 		}
 		attach = client
-		setStatus("Dialing \(settings.server)")
+		setStatus("Connecting…")
 		client.start()
 	}
 
@@ -126,12 +126,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 		button.tag = 2
 		button.target = self
 		menu.addItem(button)
-		menu.addItem(NSMenuItem(title: "Grants and Pairing…", action: #selector(openOnboarding), keyEquivalent: ""))
-		menu.addItem(NSMenuItem(title: "Quit Computerd", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
-		for entry in menu.items where entry.action == #selector(openOnboarding) { entry.target = self }
+		menu.addItem(NSMenuItem(title: "Settings…", action: #selector(openOnboarding), keyEquivalent: ""))
+		menu.addItem(NSMenuItem(title: "Quit Computerd", action: #selector(quit), keyEquivalent: "q"))
+		for entry in menu.items where entry.action == #selector(openOnboarding) || entry.action == #selector(quit) { entry.target = self }
 		item.menu = menu
 		statusItem = item
 		setStatus(attachStatus)
+	}
+
+	/// launchd starts the program again whenever it ends. To stay away its job goes too: until the next sign-in, or until
+	/// somebody opens the program. An agent's work here ends first, as whoever quits takes it to be over.
+	@objc func quit() {
+		statusItem.map(NSStatusBar.system.removeStatusItem)
+		statusItem = nil
+		Task {
+			await attach?.quit()
+			Agent.unload()
+			NSApp.terminate(nil)
+		}
 	}
 
 	@objc func openOnboarding() {
@@ -161,259 +173,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 	func showSettings() {
 		if onboarding == nil { onboarding = Onboarding(app: self) }
 		onboarding?.show()
-	}
-}
-
-/// The window after the grants: their state with a way back to the grants window, the capture alert, the agent, and
-/// pairing. It closes itself once every grant is on and it is paired or pairing is put off, so it never sits over the
-/// windows an agent works in.
-@MainActor
-final class Onboarding: NSObject, NSWindowDelegate {
-	weak var app: AppDelegate?
-	let window: NSWindow
-	let grantsState = NSTextField(labelWithString: "")
-	let grantsButton = NSButton(title: "Show…", target: nil, action: nil)
-	let alertState = NSTextField(labelWithString: "")
-	let alertButton = NSButton(title: "Raise it now", target: nil, action: nil)
-	let agentState = NSTextField(labelWithString: "")
-	let agentButton = NSButton(title: "Remove", target: nil, action: nil)
-	let pairState = NSTextField(labelWithString: "")
-	let serverField = NSTextField(string: "")
-	let codeField = NSTextField(string: "")
-	let pairButton = NSButton(title: "Continue", target: nil, action: nil)
-	let laterButton = NSButton(title: "Not now", target: nil, action: nil)
-	/// Whose this computer becomes: asked between the code and the pairing, in place of the two fields.
-	let askWarning = NSTextField(wrappingLabelWithString: "")
-	let askQuestion = NSTextField(wrappingLabelWithString: "")
-	let addButton = NSButton(title: "Add this Mac", target: nil, action: nil)
-	let noButton = NSButton(title: "No", target: nil, action: nil)
-	lazy var entryTitle = label("Add this Mac: make a code on the server's Computers page, and enter the server's address and the code here (or run computerd pair SERVER CODE).", bold: true)
-	let entry = NSStackView()
-	let ask = NSStackView()
-	var asked: PairParams?
-	var added = false
-	/// Said in place of the state: what is under way, or why this Mac was not added.
-	var waiting: String?
-	var timer: Timer?
-	/// The person chose to pair later (Not now).
-	var pairingPutOff = false
-	/// The window closes itself once its job is done. Set when it opens with something left to do, so a window opened
-	/// to look at a finished setup stays until it is closed.
-	var closeWhenDone = false
-
-	/// Every grant on, and paired or pairing put off: nothing is left for this window.
-	var done: Bool { Permissions.missing.isEmpty && (pairingPutOff || AttachSettings.load() != nil) }
-
-	init(app: AppDelegate) {
-		self.app = app
-		window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 560, height: 420), styleMask: [.titled, .closable], backing: .buffered, defer: false)
-		super.init()
-		window.title = "Computerd"
-		window.isReleasedWhenClosed = false
-		window.delegate = self
-		build()
-	}
-
-	func label(_ text: String, bold: Bool = false) -> NSTextField {
-		let field = NSTextField(wrappingLabelWithString: text)
-		if bold { field.font = .boldSystemFont(ofSize: NSFont.systemFontSize) }
-		return field
-	}
-
-	func build() {
-		let stack = NSStackView()
-		stack.orientation = .vertical
-		stack.alignment = .leading
-		stack.spacing = 10
-		stack.edgeInsets = NSEdgeInsets(top: 20, left: 20, bottom: 20, right: 20)
-		stack.addArrangedSubview(label("Computerd lets an agent use this Mac's apps, as the computer protocol asks.", bold: true))
-		grantsButton.target = self
-		grantsButton.action = #selector(showGrants)
-		let grantsRow = NSStackView(views: [label("Grants: \(Permissions.Grant.allCases.map(\.rawValue).joined(separator: ", ")), which only you can give."), grantsState, grantsButton])
-		grantsRow.orientation = .horizontal
-		stack.addArrangedSubview(grantsRow)
-		alertButton.target = self
-		alertButton.action = #selector(raiseAlert)
-		let alertRow = NSStackView(views: [label("The screen capture alert: macOS asks once whether Computerd may read the screen directly. Answer it now, not mid-task."), alertState, alertButton])
-		alertRow.orientation = .horizontal
-		stack.addArrangedSubview(alertRow)
-		agentButton.target = self
-		agentButton.action = #selector(toggleAgent)
-		let agentRow = NSStackView(views: [label("Background agent: runs Computerd at login."), agentState, agentButton])
-		agentRow.orientation = .horizontal
-		stack.addArrangedSubview(agentRow)
-		stack.addArrangedSubview(entryTitle)
-		serverField.placeholderString = "https://agentrun.example"
-		codeField.placeholderString = "K7PD-W3QX"
-		pairButton.target = self
-		pairButton.action = #selector(pair)
-		laterButton.target = self
-		laterButton.action = #selector(later)
-		for view in [serverField, codeField, pairButton, laterButton] { entry.addArrangedSubview(view) }
-		entry.orientation = .horizontal
-		codeField.widthAnchor.constraint(equalToConstant: 110).isActive = true
-		stack.addArrangedSubview(entry)
-		askWarning.textColor = .systemRed
-		askWarning.font = .boldSystemFont(ofSize: NSFont.systemFontSize)
-		askQuestion.font = .boldSystemFont(ofSize: NSFont.systemFontSize)
-		addButton.target = self
-		addButton.action = #selector(add)
-		noButton.target = self
-		noButton.action = #selector(dontAdd)
-		// Return says No, as nothing should be added by a key pressed too often.
-		noButton.keyEquivalent = "\r"
-		let answers = NSStackView(views: [addButton, noButton])
-		answers.orientation = .horizontal
-		for view in [askWarning, askQuestion, label(PairOwner.hint), answers] { ask.addArrangedSubview(view) }
-		ask.orientation = .vertical
-		ask.alignment = .leading
-		ask.isHidden = true
-		stack.addArrangedSubview(ask)
-		stack.addArrangedSubview(pairState)
-		// As wide as the window, its edges left free, and what room is left over stays under the last row.
-		for row in stack.arrangedSubviews { row.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -40).isActive = true }
-		for view in [grantsState, grantsButton, alertState, alertButton, agentState, agentButton, codeField, pairButton, laterButton] as [NSView] {
-			view.setContentCompressionResistancePriority(.required, for: .horizontal)
-			view.setContentHuggingPriority(.required, for: .horizontal)
-		}
-		let rest = NSView()
-		rest.setContentHuggingPriority(.init(1), for: .vertical)
-		stack.addArrangedSubview(rest)
-		stack.distribution = .fill
-		window.contentView = stack
-	}
-
-	func show() {
-		closeWhenDone = !done
-		refresh()
-		window.center()
-		window.makeKeyAndOrderFront(nil)
-		NSApp.activate()
-		// Grants change in System Settings, not here: look again each second while the window is open.
-		timer?.invalidate()
-		timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-			MainActor.assumeIsolated { self?.refresh() }
-		}
-	}
-
-	func windowWillClose(_ notification: Notification) {
-		timer?.invalidate()
-		timer = nil
-	}
-
-	func refresh() {
-		let missing = Permissions.missing.map(\.rawValue)
-		grantsState.stringValue = missing.isEmpty ? "All on" : "Missing: \(missing.joined(separator: ", "))"
-		let raised = Permissions.captureAlertRaised
-		alertState.stringValue = raised ? "Answered" : "Not yet"
-		alertButton.isEnabled = !raised && Permissions.Grant.screenRecording.granted
-		agentState.stringValue = Agent.state
-		agentButton.title = FileManager.default.fileExists(atPath: Agent.plistPath) ? "Remove" : "Install"
-		if app?.serving == true {
-			let status = app?.attachStatus ?? "", settings = app?.stop.settings
-			added = settings != nil && !status.hasPrefix(AttachClient.over) && !status.hasPrefix("Not paired")
-			pairState.stringValue = settings.map { "This Mac works for \($0.worksFor)\n\(status)" } ?? ""
-		} else {
-			added = AttachSettings.load() != nil
-			pairState.stringValue = AttachSettings.load().map { "This Mac works for \($0.worksFor)" } ?? (pairingPutOff ? "Not paired: pair later from the menu bar item's Grants and Pairing…" : "")
-		}
-		if let waiting { pairState.stringValue = waiting }
-		draw()
-		laterButton.isEnabled = !pairingPutOff && AttachSettings.load() == nil
-		if closeWhenDone && done && window.isVisible {
-			// A moment with every row ticked, then the window goes: on a desktop an agent uses, it would cover the
-			// windows it works in.
-			closeWhenDone = false
-			DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.window.close() }
-		}
-	}
-
-	/// The fields, or the question alone, or, once this Mac is added and nothing asks for it anew, only whom it works for.
-	func draw() {
-		ask.isHidden = asked == nil
-		entry.isHidden = asked != nil || added
-		entryTitle.isHidden = asked == nil && added
-		pairState.isHidden = asked != nil || pairState.stringValue.isEmpty
-	}
-
-	@objc func later() {
-		pairingPutOff = true
-		refresh()
-	}
-
-	/// Remove boots the agent out and deletes its plist; Install puts it back.
-	@objc func toggleAgent() {
-		if FileManager.default.fileExists(atPath: Agent.plistPath) {
-			Agent.remove()
-		} else if let why = Agent.install() {
-			agentState.stringValue = "Not installed: \(why)"
-			return
-		}
-		refresh()
-	}
-
-	@objc func showGrants() {
-		app?.showGrants()
-	}
-
-	@objc func raiseAlert() {
-		Task {
-			let why = await Permissions.raiseCaptureAlert()
-			await MainActor.run {
-				if let why { self.alertState.stringValue = "Not raised: \(why)" } else { self.refresh() }
-			}
-		}
-	}
-
-	/// The code's owner first. The agent asks and pairs, as for the command line: it owns the keychain, and dials once paired.
-	@objc func pair() {
-		let typed = PairParams(server: serverField.stringValue.trimmingCharacters(in: .whitespaces), code: codeField.stringValue)
-		call(Control.owner, typed, "Asking whose code this is…") { (whose: PairOwner) in
-			var next = typed
-			next.owner = whose.owner
-			self.show(whose, next)
-		}
-	}
-
-	func show(_ whose: PairOwner, _ params: PairParams) {
-		asked = params
-		askWarning.stringValue = whose.warning ?? ""
-		askWarning.isHidden = whose.warning == nil
-		askQuestion.stringValue = whose.question
-		draw()
-	}
-
-	@objc func dontAdd() {
-		asked = nil
-		draw()
-	}
-
-	@objc func add() {
-		guard let params = asked else { return }
-		dontAdd()
-		call(Control.pair, params, "Adding this Mac…") { (settings: AttachSettings) in
-			self.codeField.stringValue = ""
-			self.pairState.stringValue = "This Mac works for \(settings.worksFor)"
-		}
-	}
-
-	func call<Answer: Decodable & Sendable>(_ method: String, _ params: PairParams, _ meanwhile: String, then: @escaping @MainActor (Answer) -> Void) {
-		pairButton.isEnabled = false
-		waiting = meanwhile
-		refresh()
-		Task.detached {
-			let got = Result { try Coders.decoder().decode(Answer.self, from: Coders.encode(LocalCall.call(method, Coders.json(params)))) }
-			await MainActor.run {
-				self.pairButton.isEnabled = true
-				switch got {
-				case .success(let answer):
-					self.waiting = nil
-					then(answer)
-				case .failure(let error): self.waiting = "Not added: \((error as? RPCError)?.message ?? error.localizedDescription)"
-				}
-				self.refresh()
-			}
-		}
 	}
 }
 #endif
