@@ -92,6 +92,11 @@ const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve,
 const DRAIN_POLL_MS = 25;
 const STANDBY_POLL_MS = 250;
 
+/** Answers once this process has read what its sockets had received by now. A connection counts as idle until its next
+ *  request is read, so closing the idle ones sooner would drop, unanswered, a request that is already here. Two turns of
+ *  the event loop: the first may be past its reads. */
+const unread = () => new Promise<void>((resolve) => setImmediate(() => setImmediate(resolve)));
+
 /** What a drain needs of the store: Store.handoff. */
 export type DrainStore = { markDraining(): Promise<void>; standbyWaiting(): Promise<boolean> };
 
@@ -155,6 +160,7 @@ export class HttpDrain {
       standby = (await store?.standbyWaiting()) ?? false;
     }
     say(standby ? (shared ? "draining: another server serves the store; stopping" : "draining: a standby waits; handing over") : `draining: no ${shared ? "other server" : "standby"} waited within ${Math.round(settings.standbyWaitMs / 1000)} s; stopping`);
+    await unread();
     this.#phase = "closing";
     server.close();
     server.closeIdleConnections();

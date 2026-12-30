@@ -230,8 +230,12 @@ export type ClaimSide = {
    *  or undefined to launch one. Asked first: a computer attached again mounts what it mounted, so no mount is made for
    *  it, and its mount reads back under `epoch`, the claim epoch its labels carry. `folder`: the kind of the run's folder
    *  in it, where it holds one: only a computer kept holding the folder so is taken back (computer-kept.ts Kept.folder),
-   *  and a new one in place of it, once its provider loses it, holds the same. Never throws. Absent: always a launch. */
-  reattach?(entry: ProviderEntry, spec: { readonly kind: ComputerSettingKind; readonly keys: Readonly<Record<string, string>>; readonly configuration: KindCapabilities; readonly image?: CallerImage; readonly folder?: MountKind; readonly gpu?: GpuSpec; readonly volumes?: Readonly<Record<string, string>>; readonly size?: ComputerSize; readonly persistent?: true; readonly signal?: AbortSignal }): Promise<(LaunchedComputer & { readonly epoch: number }) | undefined>;
+   *  and a new one in place of it, once its provider loses it, holds the same. `saving`: told each time the copy of the run's
+   *  folder out of it got further, so it is kept for as long as that goes on; `saved`: told once the run's
+   *  folder is saved whole out of it, and false where a later claim has it by then; `putBack`: for a claim that could not
+   *  save it, the computer left to the run's next claim, or to the run's end where there is none. All absent where the
+   *  folder is not copied out of it. Never throws. Absent: always a launch. */
+  reattach?(entry: ProviderEntry, spec: { readonly kind: ComputerSettingKind; readonly keys: Readonly<Record<string, string>>; readonly configuration: KindCapabilities; readonly image?: CallerImage; readonly folder?: MountKind; readonly gpu?: GpuSpec; readonly volumes?: Readonly<Record<string, string>>; readonly size?: ComputerSize; readonly persistent?: true; readonly signal?: AbortSignal }): Promise<(LaunchedComputer & { readonly epoch: number; saving?(): void; saved?(): Promise<boolean>; putBack?(): Promise<void> }) | undefined>;
 };
 
 /** A narrow port of the kernel's hands a computer fills: files, exec and processes where the folder is mounted; a
@@ -456,7 +460,7 @@ export type ResolvedComputer = {
    *  `copyBounds`: how long the release waits for a last copy it makes itself (default releaseCopy's), and how long
    *  the syncs behind an early answer may stand still (`openStillMs`, default earlyAnswers'). `copyLost`: told of
    *  one that did not land. `close`: the runner's close, as the claim's commands are ended by it. */
-  start(run: { readonly workspace: Workspace; readonly check: MountCheck; readonly store?: FolderStore; readonly held: HeldFolder; readonly tell?: ProviderTell; readonly lazy?: true; readonly metaOnDisk?: true; readonly signal?: AbortSignal; readonly copyBounds?: ReleaseCopyBounds; readonly copyLost?: CopyLost; readonly close?: RunnerClose }): Promise<StartedComputer>;
+  start(run: { readonly workspace: Workspace; readonly check: MountCheck; readonly store?: FolderStore; readonly held: HeldFolder; readonly tell?: ProviderTell; readonly lazy?: true; readonly metaOnDisk?: true; readonly signal?: AbortSignal; readonly copyBounds?: ReleaseCopyBounds; readonly copyLost?: CopyLost; readonly close?: RunnerClose; /** Told once a new computer has the run's folder mounted (an Archil mount). */ readonly mounted?: () => void }): Promise<StartedComputer>;
 };
 
 const SETTINGS = "Settings → Computers";
@@ -725,7 +729,7 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
     provider: entry.id,
     ...(folder ? { folder } : {}),
     ports,
-    async start({ workspace, check, store: disk, held, tell, lazy, metaOnDisk, signal, copyBounds, copyLost, close }) {
+    async start({ workspace, check, store: disk, held, tell, lazy, metaOnDisk, signal, copyBounds, copyLost, close, mounted: folderMounted }) {
       // A failure at the start, after `lead`: serve's own words as they are; a provider's (the computer's, or the run's
       // disk's, Archil) in serve's sentence for its class, the provider's own words on one log line with the run's id and
       // `site`, the provider's keys cut from it.
@@ -817,6 +821,7 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
       };
       // A synced folder, before any tool runs there: pushed into a new computer, or pulled whole from a kept one (whose
       // copy may be newer than the disk's), through the machine's own client. Its failure thrown in the start's words.
+      let computerGone = false;
       const holds = async (store: FolderStore, own: ComputerClient): Promise<void> => {
         // A failure on the disk's side (a write, a read, the listing a kept computer's pull starts with) is said already,
         // in serve's words (notingStore); the computer's is sorted here.
@@ -827,10 +832,11 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
         try {
           const at = stepNow();
           let pushed: PushFigures | undefined;
-          if (again) Object.assign(held, await pullFolder(noted, own, signal));
+          if (again) Object.assign(held, await pullFolder(noted, own, signal, again.saving));
           else held.folder = await holdSynced(noted, own, stored!, signal, (figures) => (pushed = figures));
           mark("computer.folder", at, { vendor: entry.id, ...(pushed ? { files: pushed.files, bytes: pushed.bytes, largest: pushed.largest, disk_ms: pushed.diskMs, computer_ms: pushed.computerMs } : {}) });
         } catch (error) {
+          computerGone = (error as { code?: unknown } | null)?.code === "gone";
           const lead = `${entry.label} could not start a ${kind} computer`;
           if (diskSaid !== undefined) throw unavailable(`${lead}: the run's folder could not be kept on its disk: ${diskSaid}`);
           const thrown = failure(error, lead, "claim-sync");
@@ -843,7 +849,7 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
       // A sandbox the claim asks to start at the run's first call of it: its folder's steps run then (LazyStart), none now.
       // One that holds no run's folder is made now: nothing of a folder waits for its first call.
       const later: LazyStart | undefined = lazy && !again && kind === "sandbox" && folder !== undefined
-        ? { ...(folder ? { folder } : {}), mount: readied, failure: launchFailure, hold: async (own) => { if (store) await holds(store, own); } }
+        ? { ...(folder ? { folder } : {}), mount: readied, failure: launchFailure, hold: async (own) => { if (folder === "archil") folderMounted?.(); if (store) await holds(store, own); } }
         : undefined;
       let launched: LaunchedComputer;
       if (again) {
@@ -861,6 +867,7 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
         } catch (error) {
           throw await launchFailure(error);
         }
+        if (mount?.kind === "archil") folderMounted?.();
       }
       // Not made yet (a lazy sandbox): its folder is neither recorded nor synced, and nothing of it is let go.
       const unmade = async (): Promise<boolean> => launched.lazy !== undefined && !(await launched.lazy.made());
@@ -871,8 +878,15 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
         if (!launched.lazy) {
           try {
             await holds(store, own);
+            if (again?.saved && !(await again.saved())) throw unavailable(`${entry.label} could not start a ${kind} computer: the run's computer is in use by a later claim of it`);
           } catch (error) {
-            await launched.release().catch(() => undefined);
+            // A kept computer may hold the only copy of the run's files until they are saved whole: whatever cut or failed
+            // that but the computer itself, it is left to the run's next claim, never let go here.
+            if (again?.putBack && (signal?.aborted || !computerGone)) await again.putBack();
+            else {
+              await launched.release().catch(() => undefined);
+              await again?.saved?.().catch(() => false);
+            }
             throw error;
           }
         }

@@ -6,7 +6,7 @@
 //           comes: the run's lifetime bound, as a duration ("86400s").
 // - remove: DELETE {control}/api/disks/{disk}/users/token?identifier=<identifier>, idempotent: a 404 is already gone.
 // - list:   GET    {control}/api/disks/{disk}, its authorized users: a reclaim removes the run's token users of an earlier
-//           claim epoch (nickname "agentrun:<run>:<epoch>") before it mints, as the janitor's releaseOlder does computers.
+//           claim epoch (nickname "agentrun:<run>:<epoch>") once its own is mounted, as the janitor's releaseOlder does computers.
 // The control plane is the region's (the SDK's own table), or a loopback one given for a test. Neither the token nor the
 // key is ever in the environment, an argument, a file, a log line or an error: an error carries the status and Archil's
 // own words, scrubbed of both.
@@ -176,6 +176,11 @@ export async function listTokenUsers(options: ArchilMountCredentialOptions, cont
  *  the janitor's releaseOlder does for computers, and answers their identifiers. Others' users are left alone. */
 export function removeOlderMountTokens(options: ArchilMountCredentialOptions, run: string, epoch: number, context: { readonly signal?: AbortSignal } = {}): Promise<string[]> {
   return removeRunTokens(options, run, (claimed) => claimed < epoch, context);
+}
+
+/** Removes run `run`'s token users of claim epoch `epoch` alone, by their names, an earlier claim's left. */
+export function removeClaimMountTokens(options: ArchilMountCredentialOptions, run: string, epoch: number, context: { readonly signal?: AbortSignal } = {}): Promise<string[]> {
+  return removeRunTokens(options, run, (claimed) => claimed === epoch, context);
 }
 
 /** Removes run `run`'s token users of claim epoch `epoch` and below, by their names: at a claim's revoke, a mint whose

@@ -1,7 +1,7 @@
 // A machine that stops may signal every process in it: the agent's program ends beside its runner, which only drains. Over
 // the real loop, runner and store, on the real Grok Build and Muse Code (AGENTRUN_TEST_GROK names an install,
 // AGENTRUN_TEST_MUSE a binary; unset, their rows skip): the run is handed back with its turn open, another runner takes it
-// up once, and it ends. No real model.
+// up once, and it ends. Muse holds the stop signals: its turn goes on while its runner drains. No real model.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
@@ -32,7 +32,8 @@ const AGENTS = {
     adapter: (more) => grokAdapter({ binary: join(GROK, "grok"), runtime: join(GROK, "runtime"), model: "grok-4.7", ...more }),
   },
   Muse: {
-    installed: MUSE, facts: museFacts, origin: fakeResponses, api: "openai-responses", isStep: (body) => body.stream === true,
+    // It is started with the stop signals held (its recipe's holdStops), so its turn goes on while its runner drains.
+    holds: true, installed: MUSE, facts: museFacts, origin: fakeResponses, api: "openai-responses", isStep: (body) => body.stream === true,
     call: (body) => ({ call: ours(body), args: {} }),
     adapter: (more) => museAdapter({ binary: MUSE, model: "muse-spark-1.3", ...more }),
   },
@@ -50,7 +51,7 @@ const signalAll = (signal) => { for (const pid of below()) try { process.kill(pi
 
 for (const [name, agent] of Object.entries(AGENTS)) {
   /** A run whose first turn made a call of ours and now waits on its model, on runner-1; `take()` starts runner-2. */
-  const working = async (t) => {
+  const working = async (t, drainMs = 60_000) => {
     const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-stop-signal-"));
     const seen = { steps: [], calls: 0, held: 0, broken: "", answers: false, dies: false };
     const origin = await agent.origin({ step: (body) => {
@@ -59,7 +60,7 @@ for (const [name, agent] of Object.entries(AGENTS)) {
       if (seen.steps.length === 1) return agent.call(body);
       if (seen.answers) return { text: "ALL_OF_IT" };
       seen.held++;
-      return new Promise(() => {});
+      return new Promise((resolve) => (seen.answer = () => resolve({ text: "ALL_OF_IT" })));
     } });
     const store = await openSqliteStore({ dataDir: dir, role: "server" });
     const stores = [];
@@ -75,7 +76,7 @@ for (const [name, agent] of Object.entries(AGENTS)) {
     const take = async (as) => {
       const held = await openSqliteStore({ dataDir: dir, role: "runner" });
       stores.push(held);
-      const runner = startRunner({ store: held, createLoop, name: as, ...STEADY_LEASE, drainMs: 60_000, pollMs: 20, commandPollMs: 30, onEvent: (event) => { if (event.type === "error") seen.broken += `${event.message}\n`; } });
+      const runner = startRunner({ store: held, createLoop, name: as, ...STEADY_LEASE, drainMs, pollMs: 20, commandPollMs: 30, onEvent: (event) => { if (event.type === "error") seen.broken += `${event.message}\n`; } });
       runners.push(runner);
       return runner;
     };
@@ -101,7 +102,7 @@ for (const [name, agent] of Object.entries(AGENTS)) {
   const options = { skip: !agent.installed && `${name} is not installed here`, timeout: 170_000 };
 
   for (const [when, order] of [["as its runner closes", ["close", "signal"]], ["a moment before its runner's own signal is handled", ["signal", "close"]]]) test(`${name}: every process signalled ${when}, the model being asked: handed back, taken up once by another runner, ended; our call made once, each request booked`, options, async (t) => {
-    const { store, seen, first, take, over, attempts, booked } = await working(t);
+    const { store, seen, first, take, over, attempts, booked } = await working(t, agent.holds ? 3_000 : undefined);
     let closing;
     for (const what of order) {
       if (what === "signal") signalAll("SIGTERM");
@@ -122,7 +123,19 @@ for (const [name, agent] of Object.entries(AGENTS)) {
     assert.deepEqual([seen.calls, seen.steps.length, holds], [1, 3, 0], "our call made once, the cut request asked once more, nothing left held");
   });
 
-  test(`${name}: (control) the same end of its program while its runner goes on fails the run, as it did`, options, async (t) => {
+  if (agent.holds) test(`${name}: every process signalled as its runner closes, the model answering while the runner drains: that runner ends the run itself`, options, async (t) => {
+    const { store, seen, first, attempts } = await working(t);
+    const closing = first.close();
+    signalAll("SIGTERM");
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    seen.answer();
+    await closing;
+    const row = await store.runs.get("run-1");
+    assert.equal(row.state, "ended", `${row.summary}\n${seen.broken}`);
+    assert.deepEqual([(await attempts()).length, seen.calls, seen.steps.length], [1, 1, 2], "one runner, our call made once, nothing asked again");
+    assert.deepEqual(below(), [], "nothing of it left on the machine that stops");
+  });
+  else test(`${name}: (control) the same end of its program while its runner goes on fails the run, as it did`, options, async (t) => {
     const { seen, over, attempts } = await working(t);
     signalAll("SIGTERM");
     const ended = await over();
@@ -130,7 +143,7 @@ for (const [name, agent] of Object.entries(AGENTS)) {
   });
 
   test(`${name}: a person's stop sent as every process is signalled and its runner closes ends the run stopped, never handed on`, options, async (t) => {
-    const { store, seen, first } = await working(t);
+    const { store, seen, first } = await working(t, agent.holds ? 3_000 : undefined);
     await sendCommand(store, "run-1", { kind: "stop" });
     signalAll("SIGTERM");
     await first.close();

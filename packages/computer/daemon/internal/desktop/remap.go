@@ -13,7 +13,15 @@ import (
 // keysym. A client reads the keyboard map when it handles the MappingNotify a change sends, not when the key event was
 // made: moving a keycode before every client has read the key events still bound to it would make them read the new
 // keysym. xdotool sleeps between its binding and its unbinding for the same reason.
-const settle = 250 * time.Millisecond
+// Only a text that needs such a keycode back waits, and mostly once: those an earlier text took settle together.
+const settle = time.Second
+
+// recent is how long after its last key a keycode moved to another keysym is told in the answer (reusedNote). No wait
+// fits every program: one that hangs longer than settle still reads the new keysym, and only who sees the field can tell.
+const recent = 10 * time.Second
+
+// reusedNote is the answer's note on a batch that moved a keycode pressed within recent.
+const reusedNote = "the keyboard has too few free keys for the characters typed, so keys pressed a moment ago were given to new ones: a program slow to read its keys can show other characters than were typed. Check the text typed, this one's and the one's before it"
 
 // remap is the keysym remap xdotool does: a character no keycode gives (é on a US map, any CJK character) is bound to
 // a keycode with no keysym at all, with ChangeKeyboardMapping, and typed with that keycode. Unlike xdotool, the binding
@@ -24,9 +32,12 @@ const settle = 250 * time.Millisecond
 // Another program may rebind a keycode the remap took: from then on it is that program's. Every read of the keyboard
 // map drops such keycodes (forget), and a keycode is read again just before it is moved, so the remap never writes
 // over another program's binding.
+//
+// moved says that a keycode pressed within recent was moved; the batch reads it.
 type remap struct {
 	// bound is every keycode this connection took that still gives what the remap bound it to.
 	bound []binding
+	moved bool
 }
 
 type binding struct {
@@ -105,6 +116,7 @@ func (r *remap) bind(ctx context.Context, c *x11.Conn, km *x11.Keymap, sym uint3
 		}
 		if checked {
 			code = r.bound[oldest].code
+			r.moved = r.moved || time.Since(r.bound[oldest].used) < recent
 			r.bound = slices.Delete(r.bound, oldest, oldest+1)
 			break
 		}

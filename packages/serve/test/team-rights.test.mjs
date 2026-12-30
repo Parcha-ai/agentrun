@@ -114,7 +114,11 @@ const STARTED = [
   ["an address in the task and a person's connection, a worker held to another", { ...operator, input: { content: "In https://github.com/o/one." } }, { computer: box }, { repo: "o/two", computer: box }],
   ["a person's connection in the lead's shell covers any one repository", operator, { computer: box }, { repo: "o/one", computer: box }],
   ["a shell with no person's connection covers none", {}, { computer: box }, { repo: "o/one", computer: box }, /GitHub access you lack \(repo\)/],
-  ["the start turned sub-agents off", { subagents: { enabled: false } }, {}, {}, /sub-agents of its own/],
+  // The worker's start says it too (team-rows.ts), over what its agent says.
+  ["the start alone turned sub-agents off, the worker's agent says nothing", { subagents: { enabled: false } }, {}, {}],
+  ["the start turned off the sub-agents both agents turn on", { subagents: { enabled: false } }, { subagents: { enabled: true } }, { subagents: { enabled: true } }],
+  ["the lead's agent has none, and its start says so too", { subagents: { enabled: false } }, { subagents: { enabled: false } }, {}, /sub-agents of its own/],
+  ["the lead's agent has none", {}, { subagents: { enabled: false } }, {}, /sub-agents of its own/],
   ["the start turned sub-agents off, and the worker has none", { subagents: { enabled: false } }, {}, { subagents: { enabled: false } }],
   ["the start turned sub-agents on", { subagents: { enabled: true } }, {}, { subagents: { enabled: true } }],
   ["the connection with no shell covers none", operator, { computer: none }, { computer: none, repo: "o/one" }, /GitHub access you lack \(repo\)/],

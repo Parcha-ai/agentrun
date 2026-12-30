@@ -3711,8 +3711,9 @@ over the definition, and the definition over the server's default, whose `enable
 `AGENTRUN_SUBAGENTS_DEFAULT=off`. How deep Codex's sub-agents nest in a headless run is Codex's to say.
 
 A headless run also needs its harness named in the server's `AGENTRUN_SUBAGENTS_HARNESSES` (such as
-`codex,claude-agent`). Left out, no headless run has sub-agents, whatever `subagents` says. The Codex and Claude Code
-terminals follow `subagents` without it. A run on its host's model login has none.
+`codex,claude-agent`). Left out, no headless run has sub-agents, whatever `subagents` says. A run keeps what
+the server said when it started: one started before its harness was named has none. The Codex and Claude Code terminals
+follow `subagents` without it. A run on its host's model login has none.
 
 In a headless run with them on:
 
@@ -5916,7 +5917,7 @@ message that started the run, where it names exactly one plain address) either, 
 topmost Authentication-Results header carries the account provider's authserv-id and says `dmarc=pass` with a
 `header.from` equal to the From's domain (case-blind, ASCII letters only). A header lower down may be the sender's own
 and is never read; `dkim=pass` or `spf=pass` alone doesn't count. The provider's authserv-id is known for Gmail
-(`mx.google.com`, by the Gmail preset or an IMAP host under gmail.com) and for no other provider yet, so there the
+(`mx.google.com`, where the account's IMAP server is imap.gmail.com) and for no other provider yet, so there the
 starter asks like any new address. A starter with no DMARC pass asks too, since their From may be forged. Anyone else
 that message names, such as a stranger it Cc'd, asks on a reply-all. The 5-send cap still counts
 every send. A Sent folder that can't be read (or none, or no account saved when the send is checked) asks, saying so.
@@ -6791,9 +6792,15 @@ runner of the store. Another person, or the same person in another workspace, ge
 
 A run has the computer only when it, its agent and the computer are in one workspace, and the computer's owner started it.
 This is read again at every claim. A trigger, a key, another run or a request that names nobody has no such computer, and
-no trigger messages a run on one. **The server does not hold the run's messages, its page or its live screen to the owner:**
-whoever the backend lets reach the run reaches the computer through it, so a backend keeps such an agent and its runs
-the owner's alone.
+no trigger messages a run on one.
+
+Only the owner, in the computer's workspace, sends such a run on: a message or an answer, a raise of its cap, a resume, a
+grade with words, and an attached terminal. Anyone else is refused with `403`, also after the computer is removed. A call
+to the computer, a take-over, a hand-back and a viewer link are refused to everybody: those routes take no request in a
+workspace, so none of them names the owner, who has the computer at hand. Whoever may stop, cancel,
+pause or delete the run still can, and may release its computer. **What the run shows is not held to the owner:** its
+page, its files and its answers are read by whoever the backend lets reach the run, so a backend keeps such an agent and
+its runs the owner's alone.
 
 ### Share host
 
@@ -7830,6 +7837,18 @@ With `contact` in the same setting (`AGENTRUN_DEVICE_ANSWERS=location,contact`) 
 the one the person chose: `"given": {"name": "Ada Example", "phones": ["+49 30 5550 100"]}`. The server refuses what the
 question did not ask for. The name was written by others, so the agent reads it in quotes, on one line. A run that was given
 a contact is kept like one that was given a place, with `not_exportable: "contact"`.
+
+With `free_times` in it a question can ask when the person is free (experimental): `wants: "free_times"`, the days in `from`
+and `to`, 31 at most, and in `hours` the part of each day, 08:00 to 20:00 without it. A client answers with the free times,
+200 at most, each within one day, by the calendars the person counts as their own on that device:
+`"given": {"free": [{"from": "2027-01-04T09:00:00+01:00", "to": "2027-01-04T10:30:00+01:00"}]}`. Nothing of what is in the
+calendar can be sent, and a time outside the days and hours asked about is refused. The agent reads that other calendars may
+not have been looked at. Such a run is kept like one that was given a place, with `not_exportable: "free_times"`. With
+`calendar_entry` a question can propose one entry (`title`, `start`, `end`, `place`, `all_day`), and
+`"given": {"added": true}` says that the person added it, perhaps changed. A question of either kind that lacks its days, or
+its title and times, reaches no person: the agent's call fails and says what is missing. A proposed entry's
+title and place are covered as a question's words are: with a covered title the question is one to answer in words, and a
+covered place is left out.
 
 A run names up to `limits.max_files_per_run`, 20, ready files in `file_ids`: an unknown, pending or repeated one is
 `422` at `file_ids` before anything starts. Each is copied, never linked, into the run's `work/inputs/` at its `path`,

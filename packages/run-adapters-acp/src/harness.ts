@@ -1189,6 +1189,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
         ...(options.parentWatch ? { parentWatch: options.parentWatch } : {}),
         keys: Object.values(keyEnv),
         ...(hushed ? { stderr: "none" as const } : {}),
+        ...(recipe.holdStops ? { holdStops: true } : {}),
         signal,
         beforeKill: () => rt.ownEnd?.(),
         onUpdate: (notification) => onUpdate(rt, notification),
