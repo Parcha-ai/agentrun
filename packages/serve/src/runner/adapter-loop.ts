@@ -3582,6 +3582,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           ...(port.noteReturned ? { noteReturned: port.noteReturned.bind(port) } : {}),
           ...(port.outputMost ? { outputMost: port.outputMost.bind(port) } : {}),
           ...(port.lastAnswered ? { lastAnswered: port.lastAnswered.bind(port) } : {}),
+          ...(port.sealedKept ? { sealedKept: port.sealedKept.bind(port) } : {}),
+          ...(port.sealedMade ? { sealedMade: port.sealedMade.bind(port) } : {}),
           ...(port.cutRequest ? { cutRequest: port.cutRequest.bind(port) } : {}),
           ...(port.cutRecords ? { cutRecords: port.cutRecords.bind(port) } : {}),
           ...(port.keySpent ? { keySpent: port.keySpent.bind(port) } : {}),

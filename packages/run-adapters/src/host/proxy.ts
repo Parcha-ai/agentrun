@@ -21,7 +21,7 @@ import { CONTENT_FILTERED, type CapCut, type CapCutAgain, type NoteRequest, type
 import { type Ended, type InputRead, type InputSize, inputReadOf, isConnectCode, isGatewayTimeout, rejectionCode } from "../booking.js";
 import { CAP_FINAL, SPEND_CAP_REACHED } from "../kernel/cap/words.js";
 import { BROKEN_CALLS, BROKEN_CALLS_CODE, BROKEN_CALLS_MOST, brokenCallCount } from "./broken-calls.js";
-import { type BilledRequest, CACHE_WARM_MS, type InputMark, type PromptChangedBound, type RecordedRequest, sealedMemory, type SealedTally, type SealedAnswer } from "./overhead.js";
+import { type BilledRequest, CACHE_WARM_MS, type InputMark, type PromptChangedBound, type RecordedRequest, type RecordedSealed, sealedMemory, type SealedTally, type SealedAnswer } from "./overhead.js";
 import { textInputSize } from "./input-size.js";
 import type { FitReport } from "./fit.js";
 import { onOpenRouter, openRouterAttribution } from "./openrouter-attribution.js";
@@ -913,6 +913,12 @@ export interface ModelProxyHooks {
   outputMost?(model: string, of: { conversation?: string; thread?: string }): number | undefined;
   /** The session's last answered request on this model as its records say it (ModelPort.lastAnswered). */
   lastAnswered?(model: string, of: { conversation?: string; thread?: string }): RecordedRequest | undefined;
+  /** The sealed reasoning of the session's recorded answers (ModelPort.sealedKept), read once, before the proxy first
+   *  counts or keeps any (`policy.sealedIn`). */
+  sealedKept?(): readonly RecordedSealed[];
+  /** The hashes of the sealed reasoning this request's answer made, for its record (ModelPort.sealedMade): told before
+   *  its `afterRequest`, only for an answer the proxy remembers. */
+  sealedMade?(hashes: readonly string[], ticket?: unknown): void;
   /** The note `note` gave back (ModelPort.noteReturned): the request that took it left before `beforeRequest`. */
   noteReturned?(note: string): void;
   /** Whether the host judges this session's requests against a spend cap, asked once per paid request. False: the proxy
@@ -2546,6 +2552,19 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
   const billed = new Map<string, BilledRequest>();
   /** The sealed reasoning of the answers this proxy read, for the local count (`policy.sealedIn`). */
   const sealed = sealedMemory();
+  let sealedRead = false;
+  /** `sealed`, the run's recorded answers read into it first. One that cannot be read counts its pieces at their bytes. */
+  const sealedRemembered = () => {
+    if (!sealedRead) {
+      sealedRead = true;
+      try {
+        for (const answer of hooks.sealedKept?.() ?? []) sealed.keep(answer.hashes, answer.outputTokens);
+      } catch (error) {
+        say(`model proxy (${policy.id}): the recorded answers' sealed reasoning could not be read; it counts at its bytes`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
+      }
+    }
+    return sealed;
+  };
   /** The longest event read for its sealed reasoning, which runs past the usage window at a high effort. */
   const SEALED_EVENT_MAX = 2 * 1024 * 1024;
   /** The most conversations kept a billed request for: the oldest is let go past it. */
@@ -2945,7 +2964,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     // A request its provider did not count (no counter, a gateway, a side or host request, a count that failed): its input
     // bound is the policy's local count (countInputLocally, its margin included) when that is below its bytes.
     if (counted === undefined && !route.free && inputTokensMax !== undefined && policy.countInputLocally) {
-      const local = await localInputOf(policy, body, say, policy.sealedIn ? sealed.of : undefined, tally);
+      const local = await localInputOf(policy, body, say, policy.sealedIn ? sealedRemembered().of : undefined, tally);
       if (res.destroyed) return;
       localCount = local;
       const { matchedLess = 0, ...said } = tally;
@@ -3814,7 +3833,14 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       }
       // The sealed reasoning of an answer that ended and said its usage, a side or host request's too: whoever carries it
       // back is billed for the same reasoning.
-      if (finished && !unread && failed === undefined && translated === undefined && refusedIn === undefined) sealed.keep(made, usage.output);
+      if (finished && !unread && failed === undefined && translated === undefined && refusedIn === undefined && made.length > 0) {
+        sealedRemembered().keep(made, usage.output);
+        try {
+          hooks.sealedMade?.(made, ticket);
+        } catch (error) {
+          say(`model proxy (${policy.id}): the sealed reasoning's hashes could not be kept; a later process counts it at its bytes`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
+        }
+      }
       if (measuring && finished && !unread && failed === undefined && translated === undefined && refusedIn === undefined && host === undefined && Number.isSafeInteger(billedInput) && billedInput > 0) {
         billed.delete(billedKey);
         billed.set(billedKey, { body, inputTokens: billedInput, cacheRead: usage.cacheRead, ...(usage.cacheWrite === undefined ? {} : { cacheWrite: usage.cacheWrite }), at: clock(), ...(plainPair?.body ? { clientBody: plainPair.body } : {}) });

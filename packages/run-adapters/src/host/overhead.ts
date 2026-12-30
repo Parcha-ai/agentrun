@@ -380,8 +380,24 @@ export interface SealedAnswer { readonly outputTokens: number }
  *  bytes the count is for it (`matchedLess`). */
 export interface SealedTally { sealed?: number; matched?: number; matchedLess?: number }
 
-/** The most sealed items remembered: past it the oldest is let go, and counts at its bytes again. */
-const SEALED_KEPT = 4_096;
+/** The most sealed items remembered: past it the oldest is let go, and counts at its bytes again. Also the most a new
+ *  process reads from the run's records (`recordedSealed`). */
+export const SEALED_KEPT = 4_096;
+
+/** The most hashes one answer's record keeps: a piece past them counts at its bytes in a later process. */
+export const SEALED_PER_ANSWER = 128;
+
+/** What an answer's record keeps of the sealed reasoning it made: each item's hash (`sealedMemory().hash`, never its
+ *  content) and the answer's output tokens. It stays on the run's own record, beside its answer. */
+export interface RecordedSealed { readonly hashes: readonly string[]; readonly outputTokens: number }
+
+/** A SHA-256 in base64, the shape of `sealedMemory().hash`. */
+const SEALED_HASH = /^[A-Za-z0-9+/]{43}=$/;
+
+/** The hashes a record's `value` holds, those that can be read, at most SEALED_PER_ANSWER. */
+export function sealedHashesOf(value: unknown): string[] {
+  return Array.isArray(value) ? value.slice(0, SEALED_PER_ANSWER).filter((each): each is string => typeof each === "string" && SEALED_HASH.test(each)) : [];
+}
 
 /**
  * What a proxy remembers of the sealed reasoning its answers made: for each item, by a hash of its `encrypted_content`
@@ -392,8 +408,8 @@ const SEALED_KEPT = 4_096;
  * (https://developers.openai.com/api/docs/guides/reasoning), and a reasoning item seals that reasoning. That what is
  * billed for carrying it back is no more than those tokens is taken from this: OpenAI's documentation states no figure
  * for it. Only a `reasoning` item is counted so: a compaction item carries earlier state too, which no one answer's
- * output covers. An item not remembered (another process made it, its answer reported no usage, its content changed)
- * counts at its bytes.
+ * output covers. An item not remembered (its answer reported no usage, its content changed, no record of it says who
+ * made it) counts at its bytes. A new process remembers what its run's records say of earlier answers (RecordedSealed).
  */
 export function sealedMemory() {
   const items = new Map<string, SealedAnswer>();

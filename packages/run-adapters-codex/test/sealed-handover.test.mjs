@@ -214,7 +214,7 @@ test("with its system prompt changed over the replacement, the pieces still coun
 test('admission: replaced at a third of its cap with long input, the next message is admitted and no note comes; near the cap it comes once', async (t) => {
   const model = { id: MODEL, api: 'openai-responses', price: { input: 1, output: 1 }, outputCeiling: 4096 };
   const modelOf = () => model;
-  const run = async (cap, prepared) => {
+  const run = async (cap, prepared, input = 34_000) => {
     const state = { told: false, notes: 0 };
     let booking;
     const options = {
@@ -227,7 +227,8 @@ test('admission: replaced at a third of its cap with long input, the next messag
         return note.words;
       },
     };
-    const next = await processOn(t, prepared.store, options);
+    const answers = [1, 2].map(() => answered([], { input, output: 300 }));
+    const next = await processOn(t, prepared.store, { ...options, answers });
     booking = { spentUsd: () => next.events.reduce((sum, event) => sum + (event.usage?.usd ?? 0), prepared.spent) };
     return { next, state };
   };
@@ -251,7 +252,8 @@ test('admission: replaced at a third of its cap with long input, the next messag
   assert.equal(await far.next.send([...roomy.carried, message('And then?')]), 200, 'and goes on');
 
   const tight = await prepared();
-  const near = await run(tight.spent + 0.06, tight);
+  // Under three typical steps of it left: the wrap-up is due.
+  const near = await run(tight.spent + 0.012, tight, 2_000);
   assert.equal(await near.next.send(tight.carried), 200);
   assert.equal(near.state.notes, 1);
   assert.equal(await near.next.send([...tight.carried, message('And then?')]), 200);

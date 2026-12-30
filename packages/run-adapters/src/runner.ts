@@ -12,7 +12,7 @@ import { HarnessRunError, SessionFenced, TurnParked } from "./errors.js";
 import { amendment, overHold } from "./kernel/cap/ledger.js";
 import { evidenceOf, limitsOf, pricedReceipt, priceParts, reportedTurns, wasAmended, type AmendCharge, type AwaitingCharge } from "./reported-charge.js";
 import { bookRequest, type Ended, type InputRead, inputReadOf, type InputSize, stoppedInputOf } from "./booking.js";
-import { CACHE_WARM_MS, type InputMark, type RecordedRequest } from "./host/overhead.js";
+import { CACHE_WARM_MS, type InputMark, type RecordedRequest, type RecordedSealed, SEALED_KEPT, SEALED_PER_ANSWER, sealedHashesOf } from "./host/overhead.js";
 import type { AdapterEvent, AgentAdapter, CapCut, CapCutAgain, HarnessEvent, HostTool, JsonValue, ModelPort, ModelRequest, ModelTicket, ModelUsage, NodeRequest, NoteRequest, OutputShare, SessionRecord, SessionSpec, SessionStore, SessionWriter } from "./types.js";
 
 /** Exactly the interpreter's `runNode`, plus `stop`: a pause of every node it is running. With `drainMs`, each node
@@ -448,6 +448,8 @@ function stopBases(records: readonly SessionRecord[]) {
   const answers = new Map<number, { billed: number; cached: number; output: number; at: number } | undefined>();
   const numbered = new Map<SessionRecord, number>();
   metersOf(records, numbered);
+  /** By turn, what its answer's record keeps of its sealed reasoning, in booking order. */
+  const sealed = new Map<number, RecordedSealed>();
   const learn = (added: readonly SessionRecord[]) => {
     for (const record of added) {
       const data = (record.data ?? {}) as Record<string, unknown>;
@@ -456,6 +458,8 @@ function stopBases(records: readonly SessionRecord[]) {
         if (data.paid !== true) asked.set(turn, { model: data.model, conversation: data.conversation, thread: data.thread, host: data.host, side: data.side === true, unanswered: data.unanswered === true, size: inputSizeOf(data.inputSize), mark: inputMarkOf(data.inputMark), at: Date.parse(String(data.at)) });
       } else if (record.kind === RUNNER_RECORDS.turn && typeof data.turn === "number" && !answers.has(data.turn)) {
         const usage = data.usage as { input?: number; output?: number; cacheRead?: number; cacheWrite?: number } | undefined;
+        const hashes = sealedHashesOf(data.sealed);
+        if (hashes.length > 0) sealed.set(data.turn, { hashes, outputTokens: usage?.output ?? 0 });
         const cached = (usage?.cacheRead ?? 0) + (usage?.cacheWrite ?? 0);
         const billed = (usage?.input ?? 0) + cached;
         const none = data.rule === STOPPED_RULE || data.stopped === true || data.cut === true || data.free === true || data.givenBack === true || data.unsent === true;
@@ -464,6 +468,19 @@ function stopBases(records: readonly SessionRecord[]) {
     }
   };
   learn(records);
+
+  /** The sealed reasoning the records' answers made (RecordedSealed), oldest first: the newest SEALED_KEPT hashes. */
+  const sealedKept = (): RecordedSealed[] => {
+    const kept: RecordedSealed[] = [];
+    let left = SEALED_KEPT;
+    for (const [, answer] of [...sealed].reverse()) {
+      if (left <= 0) break;
+      const hashes = answer.hashes.slice(-left);
+      left -= hashes.length;
+      kept.push({ hashes, outputTokens: answer.outputTokens });
+    }
+    return kept.reverse();
+  };
   /** The requests earlier processes recorded. */
   const inherited = [...asked.keys()];
 
@@ -547,7 +564,7 @@ function stopBases(records: readonly SessionRecord[]) {
     if (counted && cacheRead === 0) return undefined;
     return inputReadOf({ input: tokens - cacheRead, cacheRead });
   };
-  return { learn, usedInput, countedInput, outputMost, lastAnswered };
+  return { learn, usedInput, countedInput, outputMost, lastAnswered, sealedKept };
 }
 
 /** The runner's booking of paid model requests, for a host that drives an adapter session itself (a chat run): the same
@@ -871,6 +888,8 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
   }
   // What a stop's own cost reads of the session's requests: each one's size and bill (stopBases).
   const bases = stopBases(options.records);
+  /** The hashes of the sealed reasoning each answer of this process made (ModelPort.sealedMade), until it is booked. */
+  const sealedOfTurn = new Map<number, string[]>();
   /** The policy's cached share of each request of this process that has one (ModelRequest.cachedAcrossTurns). */
   const cachedShares = new Map<number, CachedShare>();
   // This process's requests in flight, oldest first: the turn each was admitted as, and its model.
@@ -1084,6 +1103,11 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
   const models: ModelPort = {
     outputMost: (model: string, of: { conversation?: string; thread?: string }) => bases.outputMost({ model, conversation: of.conversation, thread: of.thread }),
     lastAnswered: (model: string, of: { conversation?: string; thread?: string }) => bases.lastAnswered({ model, conversation: of.conversation, thread: of.thread }),
+    sealedKept: () => bases.sealedKept(),
+    sealedMade: (hashes: readonly string[], ticket?: ModelTicket) => {
+      const turn = ticket?.turn ?? open[0]?.turn ?? turns;
+      sealedOfTurn.set(turn, hashes.slice(0, SEALED_PER_ANSWER));
+    },
     // The note is taken before its request is admitted, so what its input is counted at is read here too.
     ...(options.note ? { note: (model: string, request?: NoteRequest) => {
       const counted = request?.inputTokensMax === undefined ? undefined : bases.countedInput({ model, conversation: request.conversation, thread: request.thread, host: undefined, side: false, unanswered: false, size: request.inputSize });
@@ -1172,7 +1196,9 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
       const settle = settles.get(turn);
       // `at`: when it was booked, as the request's record says when it left: a trace's model span for a CLI harness's request
       // runs from one to the other (serve run-trace.ts).
-      const data: SessionRecord["data"] = { turn, usd: usage.usd, ...tokensOf(usage), ...(usage.givenBack ? { givenBack: true } : {}), ...(usage.estimated ? { estimated: true } : {}), ...(usage.tableUsd === undefined ? {} : { tableUsd: usage.tableUsd }), ...(usage.billing ? { billing: usage.billing } : {}), ...(usage.providerIds ? { providerIds: usage.providerIds } : {}), ...(usage.servedHost ? { servedHost: usage.servedHost } : {}), ...(stopped === undefined ? (!booking && usage.usd === null && noUsage !== undefined && unmeteredHold !== undefined ? { heldUsd: unmeteredHold } : {}) : { heldUsd: Math.min(unmeteredHold!, stopped), stopped: true }), ...(booking ? { bookedUsd: booking.usd, rule: booking.rule, ...(booking.atMost ? { atMost: true } : booking.rule === STOPPED_RULE && booking.usd !== null ? { streamed: true } : {}), ...(booking.stoppedCostUsd === undefined ? {} : { stoppedCostUsd: booking.stoppedCostUsd }) } : {}), ...stoppedCachedOf(ended), ...(ended?.end === "nothing" && ended.label === "refused" && ended.reason ? { refusal: ended.reason } : {}), ...(ended?.end === "answered" && ended.label === "error" && ended.reason ? { providerError: ended.reason } : {}), ...(note ? { note } : {}), at: new Date((options.now ?? Date.now)()).toISOString() };
+      // Its sealed reasoning's hashes go in this same write, and in nothing told of the request.
+      const made = sealedOfTurn.get(turn);
+      const data: SessionRecord["data"] = { ...(made === undefined ? {} : { sealed: made }), turn, usd: usage.usd, ...tokensOf(usage), ...(usage.givenBack ? { givenBack: true } : {}), ...(usage.estimated ? { estimated: true } : {}), ...(usage.tableUsd === undefined ? {} : { tableUsd: usage.tableUsd }), ...(usage.billing ? { billing: usage.billing } : {}), ...(usage.providerIds ? { providerIds: usage.providerIds } : {}), ...(usage.servedHost ? { servedHost: usage.servedHost } : {}), ...(stopped === undefined ? (!booking && usage.usd === null && noUsage !== undefined && unmeteredHold !== undefined ? { heldUsd: unmeteredHold } : {}) : { heldUsd: Math.min(unmeteredHold!, stopped), stopped: true }), ...(booking ? { bookedUsd: booking.usd, rule: booking.rule, ...(booking.atMost ? { atMost: true } : booking.rule === STOPPED_RULE && booking.usd !== null ? { streamed: true } : {}), ...(booking.stoppedCostUsd === undefined ? {} : { stoppedCostUsd: booking.stoppedCostUsd }) } : {}), ...stoppedCachedOf(ended), ...(ended?.end === "nothing" && ended.label === "refused" && ended.reason ? { refusal: ended.reason } : {}), ...(ended?.end === "answered" && ended.label === "error" && ended.reason ? { providerError: ended.reason } : {}), ...(note ? { note } : {}), at: new Date((options.now ?? Date.now)()).toISOString() };
       // Marked so, for a reader to say why it cost nothing (a run on free models: "$0 · free model").
       if (free) data.free = true;
       if (unstated) Object.assign(data, { bookedUsd: 0, rule: UNSTATED_RULE });
@@ -1254,6 +1280,7 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
         throw error;
       }
       answered.add(turn);
+      sealedOfTurn.delete(turn);
       const hosted = hosts.get(turn);
       // Awaited: a host that marks the request's end on its record writes it before the booking counts as settled, so a
       // run's end never lands ahead of the mark that says its request was cut.
