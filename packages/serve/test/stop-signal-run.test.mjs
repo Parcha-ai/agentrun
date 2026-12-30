@@ -80,7 +80,7 @@ for (const [name, agent] of Object.entries(AGENTS)) {
       return runner;
     };
     t.after(async () => {
-      for (const runner of runners) await runner.close({ drainMs: 0 }).catch(() => {});
+      for (const runner of runners) await runner.close().catch(() => {});
       signalAll("SIGKILL");
       await origin.close();
       for (const each of stores) await each.close().catch(() => {});

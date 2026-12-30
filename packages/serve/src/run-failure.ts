@@ -2,6 +2,7 @@ import { CONTENT_FILTER_WORDS, contentFiltered, MODERATED } from "./content-filt
 import { CAPACITY_REASON, capacityEndMessage, rateLimitedDetails, rateLimitedEndMessage, startRefusedDetails, startRefusedEndMessage, startRefusedRetryable, UNREACHED_REASON, unreachedEndMessage } from "./computer-capacity.js";
 import { unofferedEndMessage } from "./computer-unoffered.js";
 import { COMPUTER_UNAVAILABLE_CODE, lostEndMessage } from "./computer-lost.js";
+import { machineEndMessage } from "./existing-computer-words.js";
 import type { CapLimit } from "./cap.js";
 import { refusedEndMessage, RUNNER_REFUSED_CODE } from "./runner/presence.js";
 import { HARNESS_NOT_ALLOWED, notAllowedEndMessage } from "./harness-allow.js";
@@ -54,6 +55,10 @@ export const errorOfRow = (summary: string | null, stop?: EndData["stop"], kept?
   if (unoffered !== undefined) return { code: COMPUTER_UNAVAILABLE_CODE, message: unoffered, retryable: false };
   const lost = lostEndMessage(summary);
   if (lost !== undefined) return { code: COMPUTER_UNAVAILABLE_CODE, message: lost, retryable: false };
+  // A machine somebody else made that the run could not work on: retryable, since its owner can change why, and the run
+  // goes on from there (existing-computer-words.ts).
+  const machine = machineEndMessage(summary);
+  if (machine !== undefined) return { code: COMPUTER_UNAVAILABLE_CODE, message: machine, retryable: true };
   // A computer its provider would not start for any other reason (computer-capacity.ts startRefusedEnd): not retryable, but for a phone with no picture.
   const startRefused = startRefusedEndMessage(summary);
   if (startRefused !== undefined) return { code: COMPUTER_UNAVAILABLE_CODE, message: startRefused, retryable: startRefusedRetryable(startRefused), details: startRefusedDetails(startRefused) };

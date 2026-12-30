@@ -32,6 +32,9 @@ const press = (el: Element) => act(async () => (el as HTMLElement).click());
 const tile = (name: string) => until(() => document.querySelector(`[data-worker="run-${name}"]`));
 const says = async (name: string, words: string) => { const at = await tile(name); await until(() => at.textContent?.includes(words)); };
 
+/** Closing a worker takes a step back that lands later: waited for, or it lands in the next test. */
+const wentBack = () => until(() => !(history.state as { worker?: unknown } | null)?.worker);
+
 describe("the page of a run that leads a team", () => {
   it("opens on the team, with a tile for each worker and what the team cost", async () => {
     await page(t.lead, [t.working, t.asleep, t.done]);
@@ -120,10 +123,10 @@ describe("the page of a run that leads a team", () => {
     expect(most).toBe(2);
   });
   /** The page with its clocks in the test's hand: `pass` lets that many seconds go by. */
-  const clocked = async (over: Parameters<typeof madeClient>[3], act1: (pass: (seconds: number) => Promise<void>) => Promise<void>) => {
+  const clocked = async (over: Parameters<typeof madeClient>[3], act1: (pass: (seconds: number) => Promise<void>) => Promise<void>, lead = t.lead) => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     try {
-      await page(t.lead, [t.done], over);
+      await page(lead, [t.done], over);
       const pass = async (seconds: number) => { for (let i = 0; i < seconds; i++) await act(async () => { await vi.advanceTimersByTimeAsync(1_000); }); };
       await pass(1);
       await act1(pass);
@@ -147,6 +150,27 @@ describe("the page of a run that leads a team", () => {
       await pass(20);
       expect(listTriggers.mock.calls.length - read, "not on the clock once nothing starts").toBeLessThanOrEqual(1);
     });
+  });
+  it("says that a start is under way, and that it was refused, while the lead works on", async () => {
+    const began = madeStart("address-form", null, { last_run_id: "run-address-form" });
+    let row = [began];
+    const listTriggers = vi.fn(async () => ({ triggers: row }));
+    const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+    await clocked({ listTriggers }, async (pass) => {
+      expect(listTriggers, "a page opened in a hidden tab reads its tasks").toHaveBeenCalled();
+      const seen = listTriggers.mock.calls.length;
+      await pass(40);
+      expect(listTriggers.mock.calls.length, "and nothing more while it is hidden").toBe(seen);
+      hidden.mockRestore();
+      const state = () => document.querySelector<HTMLElement>('[data-start="start-stock"]')?.dataset.state;
+      row = [began, madeStart("stock", null)];
+      await pass(16);
+      expect(state()).toBe("starting");
+      row = [began, madeStart("stock", null, { disabled: { at: "2026-11-18T10:00:00Z", reason: "agent_archived", detail: "The agent Coder is archived: unarchive it, then turn the trigger on." } })];
+      await pass(6);
+      expect(state()).toBe("not_started");
+      expect(document.body.textContent).toContain("Its agent was archived before it could start.");
+    }, { ...t.lead, status: "working", state: "working", ended_at: null, wake: undefined } as Run);
   });
   it("keeps a worker archived while the page is open, and its cost", async () => {
     let archived = false;
@@ -205,6 +229,73 @@ describe("the page of a run that leads a team", () => {
     const worker = await until(() => document.querySelector('aside[aria-label="Worker"]'));
     await press(button("Team", worker)!);
     expect(document.querySelector('aside[aria-label="Worker"]')).toBeNull();
+    await wentBack();
+  });
+  it("closes the open worker on the browser's Back, and stays on the lead's page", async () => {
+    history.replaceState(null, "", "#/runs/lead");
+    await page(t.lead, [t.working, t.done]);
+    const beside = () => document.querySelector('aside[aria-label="Worker"]');
+    const added = vi.spyOn(history, "pushState");
+    await press((await tile("cart-totals")).querySelector("[data-open-worker]")!);
+    await until(beside);
+    await press((await tile("address-form")).querySelector("[data-open-worker]")!);
+    await until(() => beside()?.textContent?.includes("address-form"));
+    expect(added, "one step, however many workers were looked at").toHaveBeenCalledTimes(1);
+    added.mockRestore();
+    await act(async () => { history.back(); });
+    await until(() => !beside());
+    expect(location.hash).toBe("#/runs/lead");
+    await act(async () => { history.forward(); });
+    await until(beside);
+    // Pressed twice before the browser has gone back, it is still one step: a second one would leave the run.
+    const back = vi.spyOn(history, "back"), team = button("Team", beside()!)!;
+    await act(async () => { team.click(); team.click(); });
+    expect(back).toHaveBeenCalledTimes(1);
+    back.mockRestore();
+    await wentBack();
+    expect(beside()).toBeNull();
+  });
+  it("heads a worker's page with its name, and shows no trigger as what started it", async () => {
+    const real = { ...t.working, title: "Schedule worker 2acc4616fd19", trigger: { id: "trg_2acc4616fd19" } } as Run;
+    await page(t.lead, [real]);
+    await press((await tile("cart-totals")).querySelector("[data-open-worker]")!);
+    const heading = await until(() => document.querySelector('aside[aria-label="Worker"] h2'));
+    expect(heading.textContent).toBe("cart-totals");
+    expect(document.body.textContent).not.toContain("2acc4616fd19");
+  });
+  it("says how long a worker that is done ran, not how long ago it began", async () => {
+    await page(t.lead, [t.done, t.working]);
+    expect((await tile("address-form")).textContent).toContain("ran 47 min");
+    expect((await tile("cart-totals")).textContent).toContain("57 min");
+    expect((await tile("cart-totals")).textContent).not.toContain("ran ");
+  });
+  it("gives no time for a worker its lead stopped: when it stopped isn't known", async () => {
+    const stopped = { ...t.working, status: "input_required", state: "idle", pending: { kind: "stopped", by_team: true } } as unknown as Run;
+    await page(t.lead, [stopped, t.asleep]);
+    const about = (await tile("cart-totals")).lastElementChild!;
+    await says("cart-totals", "Stopped by its lead");
+    expect(about.textContent).toBe("coder · $1.84 reported");
+    expect((await tile("currency-switch")).lastElementChild!.textContent).toContain("48 min");
+  });
+  it("asks for an approval with its buttons before the field for a reason", async () => {
+    const pending = { kind: "approval", id: "ap1", tool: "bash", args_preview: '{"command":"npm test"}', requested_at: new Date().toISOString() };
+    await page(t.lead, [{ ...t.asks, pending } as unknown as Run]);
+    const asks = await tile("refund-copy");
+    const field = asks.querySelector("textarea")!;
+    for (const words of ["Allow once", "Deny"]) expect(button(words, asks)!.compareDocumentPosition(field) & Node.DOCUMENT_POSITION_FOLLOWING, words).toBeTruthy();
+  });
+  it("gives an asking tile no more columns on a phone than the wall has there, whatever the tiles' size", async () => {
+    // Without a width before them, as on a phone: a wider span would add a column of no width, and the next tile would stand in it.
+    const count = (el: Element, name: RegExp) => Number([...el.classList].map((c) => name.exec(c)?.[1]).find(Boolean) ?? 1);
+    const seen: unknown[] = [];
+    for (const n of [3, 5, 13]) {
+      await page(t.lead, [t.asks, ...Array.from({ length: n - 1 }, (_, i) => ({ ...t.working, run_id: `run-w${i}`, team: { lead: "lead", name: `w${i}` } }) as Run)]);
+      const asks = await tile("refund-copy"), wall = asks.parentElement!;
+      const columns = count(wall, /^grid-cols-(\d+)$/);
+      seen.push([wall.dataset.size, columns, asks.classList.contains("col-span-full") ? columns : count(asks, /^col-span-(\d+)$/), asks.classList.contains("md:col-span-2") || asks.classList.contains("col-span-2")]);
+      await act(async () => root!.unmount()); document.body.replaceChildren();
+    }
+    expect(seen).toEqual([["large", 1, 1, true], ["middle", 2, 2, true], ["small", 4, 4, true]]);
   });
   it("asks once before it stops the whole team, also while the lead itself sleeps", async () => {
     const stop = vi.fn(async (_id: string) => ({}));

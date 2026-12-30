@@ -1203,3 +1203,70 @@ test("a run in the runner that sends no model key (held, on a --faux runner, fau
     assert.deepEqual(reads, [], `a run ${what} never reads the login's setting`);
   }
 });
+
+/** A run's process whose loop says (LoopDeps.heldForClients, the channel's "clients") that it is at rest with a client
+ *  attached once the file `rest` names is there: until then a turn of it works. A stop ends it to resume. */
+const RESTS = `
+  import { existsSync, writeFileSync } from "node:fs";
+  import { Socket } from "node:net";
+  import { Channel } from ${JSON.stringify(new URL("../dist/runner/run-channel.js", import.meta.url).href)};
+  const [started, rest] = process.argv.slice(-2);
+  const channel = new Channel(new Socket({ fd: 4, readable: true, writable: true }), { onClose: () => process.exit(0) });
+  let ended;
+  const end = new Promise((resolve) => (ended = resolve));
+  let resting = false;
+  const look = () => {
+    if (!resting && existsSync(rest)) channel.post("runner", "clients", [(resting = true)]);
+  };
+  channel.expose("loop", async (method, [reason]) => {
+    if (method === "stop") {
+      channel.post("runner", "log", ["stopped for " + reason.kind + (resting ? " at rest" : " at work")]);
+      return void ended();
+    }
+    if (method !== "start") return;
+    look();
+    setInterval(look, 20);
+    writeFileSync(started, "");
+    await end;
+    return { state: "interrupted" };
+  });
+`;
+
+for (const [name, atRest] of [["at rest with a client attached is handed on at once", true], ["with a client attached and a turn working is handed on as the turn ends, not before and not at the drain's bound", false]]) {
+  test(`through its process's channel, the dispatch and the live ticker: as its runner closes, a run ${name}`, { timeout: 90_000 }, async (t) => {
+    const { startRunner } = await import("../dist/runner/runner.js");
+    const { launchBody } = await import("../dist/run-launch.js");
+    const { store, dir } = await storeOn(t);
+    const [started, rest] = [join(dir, "started"), join(dir, "rest")];
+    if (atRest) writeFileSync(rest, "");
+    await agentWithRevision(store);
+    await store.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: launchBody({ input: { content: "Work." }, title: "Work", place: { mode: "runner" }, harness: "pi", maxCostUsd: 4 }) });
+    const lines = [];
+    const events = [];
+    const loops = host.childLoops({ deps: { store, data: dir, sealKey: KEY, env: { PATH: process.env.PATH, TMPDIR: dir } }, isolation: { kind: "process", why: "a test's runner" }, log: (line) => lines.push(line), argv: [process.execPath, "--input-type=module", "-e", RESTS, started, rest] });
+    let ticked = false;
+    const runner = startRunner({ store, name: "runner-a", leaseMs: 60_000, stopMarginMs: 5_000, drainMs: 45_000, createLoop: (deps) => ((ticked = typeof deps.live === "function"), loops(deps)), onEvent: (event) => events.push(event) });
+    t.after(() => runner.close().catch(() => {}));
+    const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    for (const by = Date.now() + 30_000; ; await wait(20)) {
+      if (lstatSync(started, { throwIfNoEntry: false })) break;
+      assert.ok(Date.now() < by, `the run's process started: ${lines.join("\n")}`);
+    }
+    // Its process's word crosses the channel apart from the file.
+    await wait(300);
+    assert.equal(ticked, true, "the live ticker wraps the run's loop");
+    const from = Date.now();
+    const closing = runner.close();
+    if (!atRest) {
+      await wait(500);
+      assert.ok(!lines.some((line) => line.includes("stopped for")), "nothing stops it while its turn works");
+      writeFileSync(rest, "");
+    }
+    await closing;
+    assert.ok(Date.now() - from < 30_000, `handed on at rest, not at the drain's bound: ${Date.now() - from} ms`);
+    assert.deepEqual(lines.flatMap((line) => /stopped for .*$/.exec(line)?.[0] ?? []), ["stopped for shutdown at rest"], "stopped for the shutdown, once");
+    assert.deepEqual(events.filter((event) => event.type === "drained").map(({ held, left }) => [held, left]), atRest ? [] : [[1, 0]]);
+    const row = await store.runs.get("run-1");
+    assert.deepEqual([row.state, row.runner], ["running", null], "released still running, for the next claim");
+  });
+}

@@ -108,6 +108,9 @@ export const cli = (env, args, { input = "", timeout = 60_000, cwd, bin = BIN } 
   child.stdin.end(input);
 });
 
+/** NODE_OPTIONS for a CLI that is to take its pipes for a terminal (fake-tty.mjs), after whatever the tests run with. */
+export const onTerminal = (env) => ({ ...env, NODE_OPTIONS: `${env.NODE_OPTIONS ?? ""} --import=${new URL("./fake-tty.mjs", import.meta.url).href}`.trim() });
+
 /** A server in a process of its own, started as the npx command starts it: on `data`, with `env` (accounts off) and the
  *  faux model module `faux` (its source). The server makes `data` itself (only the folder it sits in is made here), so
  *  the data folder's mode is the server's own. Resolves once it has written its record (DATA/.server.json, how the CLI

@@ -14,20 +14,21 @@
 //
 // The values live in this step's memory only: never in the environment, the journal, a command row or a log line. Both
 // go in `secrets`, for the redaction set. release(), or the claim's signal aborting, drops them (an abort removes the
-// credential too, unless the claim's computer may be left for its runner's next claim: leftAtLoss); a call after that is
-// refused. One abort keeps them a while: a runner's own close (RunnerClosing) with a computer it keeps, whose park still
+// credential too, once the claim's computer has let the folder go, unless that computer may be left for its runner's next
+// claim: leftAtLoss); a call after that is refused. An older computer saves the run's folder under its own credential as
+// it is let go, so that one goes only once the new computer has the folder mounted, or after OLDER_CREDENTIAL_MS. One abort keeps them a while: a runner's own close (RunnerClosing) with a computer it keeps, whose park still
 // writes the run's folder; they go at the claim's release, or at claimGone. A row that is missing, or that does not open under the seal key (sealed under another key, or for another
 // row), refuses in words that name the row and never hold a value. Nothing here reads the environment: the settings,
 // the store's sealed keys and the seal key are handed in.
 import { ARCHIL_API_KEY_ROW, ArchilClaimRefused, archilPlacementEnabled, archilRegionsEnabled, type ArchilSettings, DEFAULT_ARCHIL_EXEC_IMAGE, runDiskRegion } from "../archil-settings.js";
 import type { KeyEnv } from "../key-meta.js";
-import type { SealedKeys } from "../store/store.js";
-import { type FolderTakeover, takeOverFolder } from "./folder-takeover.js";
-import { leaveMountRevoke } from "./mount-revoke-left.js";
+import type { SealedKeys, Settings } from "../store/store.js";
+import { folderHeld, type FolderTakeover, takeOverFolder } from "./folder-takeover.js";
+import { leaveMountRevoke, leaveMountRevokeAfter } from "./mount-revoke-left.js";
 import { stderrLog } from "./computer-intervals.js";
 import { archilAccount } from "./archil-key.js";
 import { type ArchilDisk, type ArchilDiskOptions, type ArchilImage, archilDisk, pinnedImage } from "./archil-disk.js";
-import { type ArchilMountCredentialOptions, type MountCredential, mintMountToken, nicknameOf, removeMountToken, removeOlderMountTokens, removeRunMountTokens } from "./archil-mount-credential.js";
+import { type ArchilMountCredentialOptions, type MountCredential, mintMountToken, nicknameOf, removeClaimMountTokens, removeMountToken, removeOlderMountTokens, removeRunMountTokens } from "./archil-mount-credential.js";
 import { COMPUTER_LIFETIME_MS } from "./computer-deps.js";
 import { heldOrThrow } from "../runner/held.js";
 import { piecedWorkspace } from "./pieced.js";
@@ -60,13 +61,15 @@ export interface ArchilClaimOptions {
    *  takes the computer back (inherit), or its release or the left computer's drop (computer-left.ts) removes it. The
    *  values are dropped all the same, but for a RunnerClosing abort (claimGone). Absent: removed at the abort. */
   readonly leftAtLoss?: () => boolean;
+  /** Default OLDER_CREDENTIAL_MS. */
+  readonly olderMs?: number;
   /** Aborted when keys a runner's close left for a park must go: the claim lost since, or the close's window over. None:
    *  the keys go at the signal's abort. */
   readonly claimGone?: AbortSignal;
   /** Makes the disk (default archilDisk): a test's capture. */
   readonly makeDisk?: (options: ArchilDiskOptions) => ArchilDisk;
   /** The run's mount credential, minted when a mount first asks: the run and this claim's epoch (its token user's
-   *  nickname, agentrun:<run>:<epoch>, so a reclaim removes an earlier claim's first) and its ttl (the run's lifetime
+   *  nickname, agentrun:<run>:<epoch>, so a reclaim finds an earlier claim's) and its ttl (the run's lifetime
    *  bound, the safety net if the remove never comes). Absent: a mount is refused in words. */
   readonly mount?: { readonly runId: string; readonly epoch: number; readonly ttlMs: number };
   /** Archil's control plane, where the run's disk is read (and made) and its mount credential minted: a loopback fake
@@ -77,7 +80,7 @@ export interface ArchilClaimOptions {
   /** The run whose disk the claim resolves (run-disk.ts runDiskOf): its agent, the disk its launch record names, and the
    *  store the agent's disk and the server's id are kept in, where a remove left for the janitor is written (leave), with
    *  the runs and agents a launch disk's workspace is read from. */
-  readonly run: Pick<RunDiskOptions, "agentId" | "launch" | "store" | "claim">;
+  readonly run: Pick<RunDiskOptions, "agentId" | "launch" | "claim"> & { readonly store: RunDiskOptions["store"] & { readonly settings: Pick<Settings, "removeIf"> } };
   /** Where a remove the claim's end could not leave for the janitor is said (its release's, a lost claim's). Default: the
    *  runner's stderr. */
   readonly log?: (line: string) => void;
@@ -104,6 +107,15 @@ export interface ArchilClaim {
    *  when its holder is live or its box is not confirmed gone, and nothing is revoked. Optional: a claim of another
    *  making has none. */
   takeOverFolder?(folder: string, boxGone: () => Promise<boolean>, signal?: AbortSignal): Promise<FolderTakeover>;
+  /** Whether a client holds a folder on this disk now, read for the log alone (ForcedMount.held). Optional, as above. */
+  folderHeld?(folder: string, signal?: AbortSignal): Promise<boolean>;
+  /** The run's folder is mounted in a computer under this claim's credential, so the computer it replaces has saved and
+   *  let go (or was let go of): the credentials of the run's earlier claims, and any this claim replaced, are removed.
+   *  Nothing waits for it. A claim that minted none (it took a kept computer back) removes none. */
+  mounted?(): void;
+  /** The computer this claim's credential is mounted in is to be replaced: the next token() mints a new one, and this one
+   *  goes once that is mounted, or after OLDER_CREDENTIAL_MS. */
+  renew?(): void;
   /** Removes the run's mount credential at Archil by its identifier (the computer's release, the run's end). Idempotent:
    *  none minted, or removed already, is nothing to do. */
   revoke(): Promise<void>;
@@ -124,7 +136,7 @@ export interface ArchilClaim {
 /** What the computer composer needs for an Archil mount. The account key stays in the runner,
  *  behind the claim's lifetime check. Only the separately minted mount tokens reach a computer. */
 export function archilMount(claim: ArchilClaim) {
-  return { mountDisk: () => claim.disk.id, ...(claim.providerKey ? { mountRegion: claim.region, archilKey: claim.providerKey } : {}) };
+  return { mountDisk: () => claim.disk.id, folderMounted: () => claim.mounted?.(), renewMount: () => claim.renew?.(), ...(claim.folderHeld ? { mountHeld: claim.folderHeld } : {}), ...(claim.providerKey ? { mountRegion: claim.region, archilKey: claim.providerKey } : {}) };
 }
 
 /** The reason a runner's own close aborts a claim's signal with: the run goes on at a later claim, so a computer it keeps
@@ -136,6 +148,10 @@ export class RunnerClosing extends Error {
 }
 
 const RELEASED = "the run's Archil keys were released (its loop ended or its claim was lost)";
+/** The longest a credential whose computer is being replaced or let go outlives that: a computer's longest start, 240 s of
+ *  tries (LAUNCH_RETRY) and a mount's three steps of 120 s. An older computer saves the folder under its own credential
+ *  while the next one starts; one that never answers loses it here. */
+export const OLDER_CREDENTIAL_MS = 600_000;
 /** How long a revoke waits to read the users list again for a mint it never heard of: past Archil's list lag (mint-4). */
 const LOST_MINT_REREAD_MS = 2_000;
 
@@ -227,6 +243,64 @@ export async function archilClaim(options: ArchilClaimOptions): Promise<ArchilCl
   let inherited = false;
   /** The identifier and token of the credential minted, until it is removed. */
   let live: MountCredential | undefined;
+  /** The credentials of computers this claim replaced (renew), until they are removed. */
+  const replaced = new Set<MountCredential>();
+  /** The claim's folder is mounted in a computer under its own credential. */
+  let mountedOwn = false;
+  /** Earlier claims' credentials, or a replaced one, may still be in use by the computer they were minted for. */
+  let olderStand = false;
+  let olderTimer: NodeJS.Timeout | undefined;
+  const olderMs = options.olderMs ?? OLDER_CREDENTIAL_MS;
+  const after = (ms: number, then: () => void): NodeJS.Timeout => {
+    const timer = setTimeout(then, ms);
+    timer.unref?.();
+    return timer;
+  };
+  const removeReplaced = async (): Promise<void> => {
+    for (const one of [...replaced]) {
+      await removeMountToken(credentialOptions, one.identifier, { token: one.token });
+      replaced.delete(one);
+      held.delete(one.token);
+    }
+  };
+  /** The earlier claims' credentials and the replaced ones removed. The claim's signal does not cut it. */
+  const removeOlder = async (): Promise<void> => {
+    await removeReplaced();
+    if (options.mount) await removeOlderMountTokens(credentialOptions, options.mount.runId, options.mount.epoch);
+  };
+  /** The credentials up to `epoch` left for the janitor to remove once olderMs is over, should this runner be gone by
+   *  then: written now, beside the claim, and taken away by what it answers. */
+  const leaveAfter = (epoch: number): (() => void) => {
+    const mount = options.mount;
+    if (mount === undefined || epoch < 1) return () => undefined;
+    const written = options.keys.clock().then((now) => leaveMountRevokeAfter(options.run.store.settings, mount.runId, { epoch, disk: chosen.diskId, ...(regional ? { region: settings.region } : {}), until: now + olderMs }));
+    written.catch((error: unknown) => (options.log ?? stderrLog)(`run ${mount.runId}'s older Archil mount credentials could not be left for the janitor, so they lapse at their ttl if this runner ends first: ${error instanceof Error ? error.message : String(error)}`));
+    return () => void written.then((take) => take()).catch(() => undefined);
+  };
+  let takeOlder: (() => void) | undefined;
+  let takeOwn: (() => void) | undefined;
+  const olderGone = (): void => {
+    takeOlder?.();
+    takeOlder = undefined;
+  };
+  /** The older credentials' longest wait is over: removed now, whatever the computers they are for have done. One Archil
+   *  refuses is the janitor's, by the row left as the wait began. */
+  const olderOver = (): void => {
+    olderStand = false;
+    olderTimer = undefined;
+    void removeOlder().then(olderGone, () => undefined);
+  };
+  const noOlderWait = (): void => {
+    if (olderStand) return;
+    clearTimeout(olderTimer);
+    olderTimer = undefined;
+    olderGone();
+  };
+  const olderWait = (): void => {
+    olderStand = true;
+    takeOlder ??= leaveAfter((options.mount?.epoch ?? 1) - 1);
+    olderTimer ??= after(olderMs, olderOver);
+  };
   /** The view's read-only credential: its mint, and the credential until it is removed. */
   let mintedView: Promise<MountCredential> | undefined;
   let liveView: MountCredential | undefined;
@@ -267,6 +341,9 @@ export async function archilClaim(options: ArchilClaimOptions): Promise<ArchilCl
     try {
       await removeOwn();
       owed = false;
+      takeOwn?.();
+      takeOwn = undefined;
+      noOlderWait();
     } catch (error) {
       owed = true;
       // After the release (a lost claim's, or a run's process's revoke its runner made last) nothing revokes again.
@@ -275,6 +352,7 @@ export async function archilClaim(options: ArchilClaimOptions): Promise<ArchilCl
     }
   };
   const removeOwn = async (): Promise<void> => {
+    await removeReplaced();
     const view = liveView ?? (await mintedView?.catch(() => undefined));
     const viewUnheard = askedView && view === undefined;
     askedView = false;
@@ -299,7 +377,8 @@ export async function archilClaim(options: ArchilClaimOptions): Promise<ArchilCl
     inherited = false;
     // No signal: a lost claim's is aborted already, and this remove is what its loss asks for.
     const removed = (): Promise<{ readonly error: unknown } | undefined> =>
-      removeRunMountTokens(credentialOptions, mount.runId, mount.epoch).then(() => undefined, (error: unknown) => ({ error }));
+      // While an earlier claim's computer may still save the folder, its credential is left to its wait (olderWait).
+      (olderStand ? removeClaimMountTokens : removeRunMountTokens)(credentialOptions, mount.runId, mount.epoch).then(() => undefined, (error: unknown) => ({ error }));
     let failed = await removed();
     // A mint never heard of: its user may not be in the list yet, whatever this read found (another epoch's user it
     // removed is not this mint's), so the list is read once more past Archil's lag, and every match then removed too.
@@ -314,8 +393,10 @@ export async function archilClaim(options: ArchilClaimOptions): Promise<ArchilCl
       throw failed.error;
     }
   };
-  // A lost claim (or a stopped runner): the values dropped, and the credential removed at once, not left for the ttl; but
-  // where the claim's computer may be left for the runner's next claim (leftAtLoss), its mount keeps it, and whatever
+  // A lost claim (or a stopped runner): the values dropped, and the credential removed at once, not left for the ttl, where
+  // no computer holds the folder under it. One that does saves it at its release, which removes the credential after
+  // that (spec-holds.ts); a release that never comes loses it olderMs later. But where the claim's computer may be left
+  // for the runner's next claim (leftAtLoss), its mount keeps it, and whatever
   // becomes of that computer removes it (its release, its left drop, or the next claim's revoke once it took it on).
   const lost = (): void => {
     const left = options.leftAtLoss?.() === true;
@@ -325,7 +406,11 @@ export async function archilClaim(options: ArchilClaimOptions): Promise<ArchilCl
     // No mint, mount or takeover is made with them (the signal is aborted).
     if (left && options.signal.reason instanceof RunnerClosing && gone && !gone.aborted) gone.addEventListener("abort", release, { once: true });
     else release();
-    if (!left) void revoke().catch(() => undefined);
+    if (left) return;
+    if (!mountedOwn && !inherited) return void revoke().catch(() => undefined);
+    for (const one of [live, liveView]) if (one) held.add(one.token);
+    takeOwn = leaveAfter(options.mount?.epoch ?? 0);
+    after(olderMs, () => void revoke().catch(() => undefined));
   };
   options.signal.addEventListener("abort", lost, { once: true });
   if (options.signal.aborted) lost();
@@ -339,6 +424,10 @@ export async function archilClaim(options: ArchilClaimOptions): Promise<ArchilCl
       if (options.signal.aborted) throw new Error(RELEASED);
       return takeOverFolder({ control: takeOverControl, diskId: chosen.diskId, folder, boxGone, ...(signal ? { signal } : {}) });
     },
+    folderHeld: async (folder: string, signal?: AbortSignal) => {
+      if (options.signal.aborted) throw new Error(RELEASED);
+      return folderHeld(takeOverControl, chosen.diskId, folder, signal ? { signal } : {});
+    },
     disk,
     diskKind: chosen.kind,
     region: settings.region,
@@ -349,11 +438,11 @@ export async function archilClaim(options: ArchilClaimOptions): Promise<ArchilCl
       if (released || options.signal.aborted) throw new Error(RELEASED);
       const mount = options.mount;
       if (mount === undefined) throw new ArchilClaimRefused("This run's Archil claim was made without a mount credential to mint (its run's label and lifetime), so no computer can mount its folder.");
-      // An earlier claim's credential (its runner died before removing it) goes first; then this claim's is minted.
+      // An earlier claim's credential stays until this one's is mounted (mounted): its computer saves the folder under it
+      // as it is let go.
       asked = true;
-      minted ??= removeOlderMountTokens(credentialOptions, mount.runId, mount.epoch, { signal: options.signal })
-        .then(() => mintMountToken(credentialOptions, { nickname: nicknameOf(mount.runId, mount.epoch), ttlMs: mount.ttlMs, signal: options.signal }))
-        .then(
+      if (minted === undefined && !mountedOwn) olderWait();
+      minted ??= mintMountToken(credentialOptions, { nickname: nicknameOf(mount.runId, mount.epoch), ttlMs: mount.ttlMs, signal: options.signal }).then(
         (credential) => {
           held.add(credential.token);
           live = credential;
@@ -393,6 +482,20 @@ export async function archilClaim(options: ArchilClaimOptions): Promise<ArchilCl
     revoke,
     inherit: () => {
       inherited = true;
+    },
+    mounted: () => {
+      if (live === undefined) return;
+      mountedOwn = true;
+      if (!olderStand) return;
+      olderStand = false;
+      // One that fails is asked again by the claim's revoke, or by the wait's end.
+      void removeOlder().then(noOlderWait, () => undefined);
+    },
+    renew: () => {
+      if (live !== undefined) replaced.add(live);
+      live = undefined;
+      minted = undefined;
+      olderWait();
     },
     leave,
     release,

@@ -11,6 +11,7 @@ import { type AddressObject, type ParsedMail, simpleParser } from "mailparser";
 import nodemailer from "nodemailer";
 import MailComposer from "nodemailer/lib/mail-composer";
 import { type Endpoint, type OpenedAccount, securityOf } from "./account.js";
+import { senderOf } from "./sender.js";
 
 /** How long a connection may take to open and greet. */
 export const CONNECT_TIMEOUT_MS = 15_000;
@@ -82,7 +83,9 @@ export type MailMessage = {
   uid: number;
   mailbox: string;
   flags: string[];
+  /** Its sender's address, empty when the sender is uncertain (sender.ts), and then what its From said. */
   from: string;
+  from_uncertain?: string;
   from_name: string | null;
   to: string[];
   cc: string[];
@@ -95,10 +98,9 @@ export type MailMessage = {
   attachments: { name: string; size: number; type: string }[];
   /** The X-AgentRun-Sent header's value, when it has one: this server sent it. */
   sent_here?: string;
-  /** What the receiving server's DMARC verdict is read from (authentication.ts dmarcPassed): the values of its
-   *  Authentication-Results headers, topmost first, unfolded, and every address of its From (none when the message has
-   *  no From header or more than one). Never in a payload or an answer. */
-  authentication: { results: string[]; from: string[] };
+  /** What the receiving server's DMARC verdict is read from beside its sender (authentication.ts dmarcPassed): the values
+   *  of its Authentication-Results headers, topmost first, unfolded. Never in a payload or an answer. */
+  authentication: { results: string[] };
 };
 
 /** The first `<...>` id of a header's value, or null. */
@@ -119,15 +121,21 @@ function addresses(value: AddressObject | AddressObject[] | undefined): { addres
   return out;
 }
 
-/** What a message and a head both read of its headers: who it is between, its date (the Date header's, else
- *  INTERNALDATE) and its ids. */
-function headersOf(parsed: ParsedMail, internalDate: FetchMessageObject["internalDate"]): Pick<MailMessage, "from" | "from_name" | "to" | "cc" | "date" | "message_id" | "in_reply_to" | "references"> {
-  const [from] = addresses(parsed.from);
+/** A parsed message's sender and its display name, `source` the bytes it was parsed from: the one place that reads the
+ *  parser's From. */
+function fromOf(parsed: ParsedMail, source: Buffer): Pick<MailMessage, "from" | "from_uncertain" | "from_name"> {
+  const read = addresses(parsed.from);
+  const { address, uncertain } = senderOf(source, read.map((one) => one.address));
+  return { from: address, ...(uncertain === undefined ? {} : { from_uncertain: uncertain }), from_name: (address && read[0]?.name) || null };
+}
+
+/** What a message and a head both read of its headers (`source`, the bytes parsed): who it is between, its date (the Date
+ *  header's, else INTERNALDATE) and its ids. */
+function headersOf(parsed: ParsedMail, source: Buffer, internalDate: FetchMessageObject["internalDate"]): Pick<MailMessage, "from" | "from_uncertain" | "from_name" | "to" | "cc" | "date" | "message_id" | "in_reply_to" | "references"> {
   const internal = internalDate ? new Date(internalDate) : undefined;
   const date = parsed.date ?? (internal && Number.isFinite(internal.getTime()) ? internal : undefined);
   return {
-    from: from?.address ?? "",
-    from_name: from?.name || null,
+    ...fromOf(parsed, source),
     to: addresses(parsed.to).map((a) => a.address),
     cc: addresses(parsed.cc).map((a) => a.address),
     date: date ? date.toISOString() : null,
@@ -139,19 +147,20 @@ function headersOf(parsed: ParsedMail, internalDate: FetchMessageObject["interna
 
 /** A fetched message, parsed: `source` its bytes (the first `READ_BYTES` or `SEARCH_BYTES` of it). */
 export async function messageOf(row: Pick<FetchMessageObject, "uid" | "flags" | "source" | "internalDate">, mailbox: string): Promise<MailMessage> {
-  const parsed = await simpleParser(row.source ?? Buffer.alloc(0), { skipImageLinks: true, skipTextLinks: true });
+  const source = row.source ?? Buffer.alloc(0);
+  const parsed = await simpleParser(source, { skipImageLinks: true, skipTextLinks: true });
   const sentHere = parsed.headers.get(SENT_HEADER.toLowerCase());
   const lines = (key: string) => parsed.headerLines.filter((line) => line.key === key).map((line) => line.line.slice(line.line.indexOf(":") + 1).replace(/\r?\n[ \t]+/g, " ").trim());
   return {
     uid: row.uid,
     mailbox,
     flags: [...(row.flags ?? [])],
-    ...headersOf(parsed, row.internalDate),
+    ...headersOf(parsed, source, row.internalDate),
     subject: parsed.subject ?? "",
     text: (parsed.text ?? "").replace(/\s+$/, ""),
     attachments: parsed.attachments.map((a) => ({ name: a.filename ?? "attachment", size: a.size, type: a.contentType })),
     ...(typeof sentHere === "string" && sentHere.trim() ? { sent_here: sentHere.trim() } : {}),
-    authentication: { results: lines("authentication-results"), from: lines("from").length === 1 ? addresses(parsed.from).map((a) => a.address) : [] },
+    authentication: { results: lines("authentication-results") },
   };
 }
 
@@ -160,17 +169,20 @@ export type MailHead = Pick<MailMessage, "uid" | "mailbox" | "from" | "to" | "cc
 
 /** A fetched row of `heads`: its few headers parsed as a whole message's are (headersOf). */
 async function headOf(row: Pick<FetchMessageObject, "uid" | "internalDate" | "size" | "headers">, mailbox: string): Promise<MailHead> {
-  const parsed = await simpleParser(Buffer.concat([row.headers ?? Buffer.alloc(0), Buffer.from("\r\n")]), { skipImageLinks: true, skipTextLinks: true });
-  const { from_name: _name, ...head } = headersOf(parsed, row.internalDate);
+  const source = Buffer.concat([row.headers ?? Buffer.alloc(0), Buffer.from("\r\n")]);
+  const parsed = await simpleParser(source, { skipImageLinks: true, skipTextLinks: true });
+  const { from_name: _name, from_uncertain: _uncertain, ...head } = headersOf(parsed, source, row.internalDate);
   return { uid: row.uid, mailbox, size: typeof row.size === "number" ? row.size : 0, ...head };
 }
 
-/** The bare addresses, as compared (addressKey), of the From and of the To, Cc and Bcc of a message's header fields (`headers`, as
- *  fetched), parsed as every address header is: display names, groups and encoded words read. */
-async function addressesOf(headers: Buffer | undefined): Promise<{ from: string[]; recipients: Set<string> }> {
-  const parsed = await simpleParser(Buffer.concat([headers ?? Buffer.alloc(0), Buffer.from("\r\n")]), { skipImageLinks: true, skipTextLinks: true });
+/** The bare addresses, as compared (addressKey), of a message's header fields (`headers`, as fetched): its sender (empty
+ *  when uncertain, sender.ts) and its To, Cc and Bcc, parsed as address headers are: display names, groups and encoded
+ *  words read. */
+async function addressesOf(headers: Buffer | undefined): Promise<{ from: string; recipients: Set<string> }> {
+  const source = Buffer.concat([headers ?? Buffer.alloc(0), Buffer.from("\r\n")]);
+  const parsed = await simpleParser(source, { skipImageLinks: true, skipTextLinks: true });
   const bare = (one: AddressObject | AddressObject[] | undefined) => addresses(one).map((a) => addressKey(a.address));
-  return { from: bare(parsed.from), recipients: new Set([parsed.to, parsed.cc, parsed.bcc].flatMap(bare)) };
+  return { from: addressKey(fromOf(parsed, source).from), recipients: new Set([parsed.to, parsed.cc, parsed.bcc].flatMap(bare)) };
 }
 
 /** Of `addresses` (bare), those the account `own` (its address) has never sent to: no message of its Sent folder (the
@@ -193,12 +205,14 @@ export const involves = (m: Pick<MailMessage, "from" | "to" | "cc">, address: st
   return wanted !== "" && [m.from, ...m.to, ...m.cc].some((one) => addressKey(one) === wanted);
 };
 
+/** What an uncertain sender's From said, for a reader; nothing for a sender that counts. */
+const uncertainOf = (m: MailMessage) => (m.from_uncertain === undefined ? {} : { from_uncertain: m.from_uncertain });
 /** The payload's fields (a trigger's firing, a read's message). */
-export const payloadOf = (m: MailMessage) => ({ from: m.from, from_name: m.from_name, to: m.to, cc: m.cc, subject: m.subject, date: m.date, message_id: m.message_id, in_reply_to: m.in_reply_to, text: m.text, attachments: m.attachments });
+export const payloadOf = (m: MailMessage) => ({ from: m.from, ...uncertainOf(m), from_name: m.from_name, to: m.to, cc: m.cc, subject: m.subject, date: m.date, message_id: m.message_id, in_reply_to: m.in_reply_to, text: m.text, attachments: m.attachments });
 /** A read's message: the payload and its references. */
 export const readOf = (m: MailMessage) => ({ ...payloadOf(m), references: m.references });
 /** A search's message: who, what, when, the start of its text, whether it is unread. */
-export const foundOf = (m: MailMessage) => ({ message_id: m.message_id, from: m.from, to: m.to, subject: m.subject, date: m.date, snippet: clip(m.text.replace(/\s+/g, " ").trim(), SNIPPET_CHARS), unread: !m.flags.includes("\\Seen"), attachments: m.attachments });
+export const foundOf = (m: MailMessage) => ({ message_id: m.message_id, from: m.from, ...uncertainOf(m), to: m.to, subject: m.subject, date: m.date, snippet: clip(m.text.replace(/\s+/g, " ").trim(), SNIPPET_CHARS), unread: !m.flags.includes("\\Seen"), attachments: m.attachments });
 
 /** The IMAP search clause that takes the messages of a thread whose ids are `ids`: a message is in it when its Message-ID,
  *  one of its References or (with `inReplyTo`) its In-Reply-To is one of them. */
@@ -291,7 +305,7 @@ export class ImapSession {
       for (const row of rows) {
         if (row.flags?.has("\\Draft")) continue;
         const { from, recipients } = await addressesOf(row.headers);
-        if (from.length === 1 && from[0] === self && recipients.has(wanted)) return true;
+        if (from !== "" && from === self && recipients.has(wanted)) return true;
       }
     }
     if (hits.length > read.length) throw new MailError("failed", `${path} has ${hits.length} messages whose To, Cc or Bcc holds ${wanted}; the newest ${read.length} were read and none is to that exact address, and no more are read, so a send's check stays short`);

@@ -425,10 +425,11 @@ function inputSizeOf(value: unknown): InputSize | undefined {
   return (size?.by === "text" || size?.by === "local") && Number.isSafeInteger(size.n) && size.n! > 0 ? { by: size.by, n: size.n! } : undefined;
 }
 
-/** A request's mark as its record keeps it: a count above 0 and a hash, nothing else; else none. */
+/** Read the client mark and keep a known note flag. A missing or malformed flag leaves the note possible. */
 function inputMarkOf(value: unknown): InputMark | undefined {
   const mark = value as Partial<InputMark> | null | undefined;
-  return Number.isSafeInteger(mark?.items) && mark!.items! > 0 && typeof mark!.hash === "string" ? { items: mark!.items!, hash: mark!.hash } : undefined;
+  if (!mark || typeof mark.items !== "number" || !Number.isSafeInteger(mark.items) || mark.items <= 0 || typeof mark.hash !== "string") return undefined;
+  return { items: mark.items, hash: mark.hash, ...(typeof mark.withoutPrompt === "string" ? { withoutPrompt: mark.withoutPrompt } : {}), ...(typeof mark.noted === "boolean" ? { noted: mark.noted } : {}) };
 }
 
 type SizedRequest = { model: unknown; conversation: unknown; thread: unknown; host: unknown; side: boolean; unanswered: boolean; size: InputSize | undefined; mark?: InputMark | undefined; at: number };
@@ -996,6 +997,8 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
     // Admitted only without the note: it goes as its client sent it, measured so.
     const withoutNote = noted === true && !!verdict && "withoutNote" in verdict && verdict.withoutNote === true;
     if (withoutNote) inputTokensMax = inputTokensMaxWithoutNote;
+    // Keep the client's hash unchanged and record whether the admitted request carried the note.
+    if (inputMark) inputMark = { ...inputMark, noted: noted === true && !withoutNote };
     const size = paid ? undefined : inputSizeOf(withoutNote ? inputSizeWithoutNote : inputSize);
     // The output limit the host admits it with goes into its body. A limit that is no whole number of tokens above 0 (a
     // fraction, 0, a negative, NaN) can't be sent, so the request is refused before anything is written: dropping it would

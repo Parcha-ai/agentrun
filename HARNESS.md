@@ -69,6 +69,7 @@ your harness's name. The ones that change what an owner sees:
 | `normalizeModel` | How the model id is written for your provider (Anthropic's ids have dashes where OpenRouter's have dots). |
 | `steer` | Whether a message sent mid-turn reaches the turn in flight. ACP has no steer, so an ACP agent says `false`. |
 | `rerunsStarted`, `recoversCutAnswers` | Whether a call cut off by a crash may run again, and how many answers cut at the output limit it recovers. The conformance suite reads these and skips the cases they rule out. |
+| `dropsCutAnswer` | Set it when an answer a stop cuts while it is written is not in your harness's conversation afterwards: serve then tells the model, with the person's next message, what it had written (`SessionIO.hostNotes`, which the adapter must pass on). |
 | `runMib` | One run's memory, measured. A server admits as many runs as fit in its memory. |
 | `hostName`, `nativeTools` | How your harness names the host's tools, and which of its own tools are held to which tool setting (an `acme_shell` held to `bash`, say). |
 | `policy` | What a model request may carry and where it may go on this server's key. |

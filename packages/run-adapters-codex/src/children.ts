@@ -318,7 +318,7 @@ export class Children {
         ...(deps.gate ? { gated: true } : {}),
         waitMs: deps.waitMs,
         declined: deps.declined,
-        ...(deps.budget ? { budget: deps.budget } : {}),
+        budget: { ...deps.budget, ...(deps.crosses ? { crosses: deps.crosses } : {}) },
         deadline: deps.deadline,
         ...(own ? { ownCalls: {
           opened: async (exec, name, input) => (inherited(exec) ? undefined : own.opened(exec, name, input, id)),
@@ -376,7 +376,7 @@ export class Children {
       for (const over of [true, false]) {
         const dangling = open.filter((call) => stopped.has(call.callId) === over);
         if (dangling.length === 0) continue;
-        const items: Record<string, unknown>[] = dangling.map((call) => ({ type: 'function_call_output', call_id: call.callId, output: repairOutput(ctx.state(), call) }));
+        const items: Record<string, unknown>[] = dangling.map((call) => ({ type: 'function_call_output', call_id: call.callId, output: repairOutput(ctx.state(), call, this.deps.crosses) }));
         await child.code.recoverItems(items, dangling, lines, since ?? endedTurnSince(ctx.state()), since !== undefined && !over, stopped);
         for (const item of items) await keep(itemLine(lines, item));
       }

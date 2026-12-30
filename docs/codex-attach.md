@@ -43,6 +43,9 @@ app-server.
    refused, so a late correction never starts work of its own. `hooks/list` and `plugin/installed` are answered with none, since the
    run's hooks and plugins are the session's. A short list of read-only methods (models, config, account, skills)
    passes. Every other method is refused.
+   **A question to the person** (`ask_person`) ends the turn by the harness's own interrupt. A turn that ended at
+   one is told to clients as completed, live and read back, and a read-back gives the call as the agent's message with
+   the question and its choices. Live, `agentrun codex` says the question in its own line.
 4. **Notifications fan out; requests stay with the harness.** Every app-server notification goes to every client
    that has resumed the run's thread or started a turn, as app-server sends a connection only the threads it
    subscribed to, so the TUI streams each turn, whoever sent it. App-server's own requests (dynamic tool calls,
@@ -69,7 +72,9 @@ app-server.
   its computer is kept as for any park, and it still reads `working`/`idle`, with `idle_paused: true` and no
   `claim`. A host that ends a run no runner holds must read `idle_paused` first. Its clients' sockets close (1000, "the run is
   paused"). A message wakes it, and so does an attach that sends `AgentRun-Wake: 1`, which the CLI sends only for a
-  person's own action (starting the command, Enter, a typed turn): a reconnect or a status read wakes nothing. A run
+  person's own action (starting the command, Enter, a typed turn): a reconnect or a status read wakes nothing. A wake
+  the run set on itself wakes it too while its read says `takes_wakes: true`: its last turn completed and nobody
+  stopped it. After a stop that wake waits for the person's next turn. A run
   whose agent uses `checkout: pull_request` does not pause, since that checkout is fetched anew by each claim. Claude
   Code's TUI is held and paused the same way ([claude-attach.md](claude-attach.md)).
 

@@ -327,12 +327,12 @@ test("control: a codex run whose model request runs past the harness's quiet bou
   assert.equal(done.error, null);
 });
 
-test("a codex run with its terminal attached, its model request in flight when its runner closes, is handed to the next runner, which resumes the turn and ends it: never failed, answered once", { timeout: 120_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+test("a codex run with its terminal attached, its model request still out at the closing runner's drain bound, is stopped there and handed to the next runner, which resumes the turn and ends it: never failed, answered once", { timeout: 120_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
   const gw = await gateway(t);
   const { api, data, url, token } = await codexServe(t, gw, "gpt-test", {}, { ownRunners: true });
   const events = [];
   const runner = async () => {
-    const one = await startInProcessRunner(data, { childRuns: { log: () => {} }, runnerTiming: { drainMs: 60_000 }, onEvent: (event) => events.push(event.type) });
+    const one = await startInProcessRunner(data, { childRuns: { log: () => {} }, runnerTiming: { drainMs: 5_000 }, onEvent: (event) => events.push(event) });
     let closed;
     const close = () => (closed ??= one());
     t.after(close);
@@ -353,8 +353,9 @@ test("a codex run with its terminal attached, its model request in flight when i
   await new Promise((resolve) => setTimeout(resolve, 2_000));
   const began = Date.now();
   await a();
-  assert.ok(Date.now() - began < 50_000, "handed on at once, never drained to its bound");
-  assert.equal(events.includes("drained"), false, "no run was drained: it was handed on as a held one");
+  const took = Date.now() - began;
+  assert.ok(took >= 4_900 && took < 50_000, `its turn worked up to the drain's bound and was stopped there: ${took} ms`);
+  assert.deepEqual(events.filter((event) => event.type === "drained").map(({ held, left }) => [held, left]), [[1, 1]]);
   assert.equal((await api("GET", `/runs/${id}`)).body.status, "working", "handed on still going");
   await runner();
   await requested(2);

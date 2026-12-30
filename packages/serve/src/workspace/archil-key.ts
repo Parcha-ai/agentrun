@@ -24,6 +24,12 @@ export function regionalArchilKey(region: string, env: KeyEnv = {}): string {
   return key.trim();
 }
 
+/** A provider's keys, by this server's own reader `read`, for a machine in `region`: one account's key opens one region, so
+ *  a region other than that of the server's disks (`disks`) has a key of its own, as its disks have (archilAccount). A
+ *  server with no Archil disks has one account. */
+export const machineKeys = (read: (name: string) => Promise<string | undefined>, region: string, disks: { readonly region: string } | undefined, env: KeyEnv) =>
+  disks === undefined || disks.region === region ? read : withArchilKey(read, () => regionalArchilKey(region, env));
+
 export interface ArchilKeyOptions {
   /** The server's environment. */
   readonly env?: KeyEnv;

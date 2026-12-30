@@ -17,6 +17,7 @@
 // to `restored`. An id of a cut that is not restorable, or of no cut, refuses the export (400): nothing is restored then.
 import { createHash } from "node:crypto";
 import { packageSha256 } from "./agent-package.js";
+import { type DeviceKind, kindSpec } from "./device-kinds/index.js";
 import { ApiError } from "./errors.js";
 import { GOAL_OPEN, GOAL_WAITS } from "./going-on.js";
 import { GOAL_OPENS } from "./run-wakes.js";
@@ -557,8 +558,8 @@ export interface ExportReads {
   files(): Promise<{ files: readonly ExportFile[]; truncated: boolean }>;
   /** Agent `agentId`'s name. */
   agentName(agentId: string): Promise<string | undefined>;
-  /** Whether a person gave the run what stays with it (device-kinds): where they are. */
-  stays(): Promise<boolean>;
+  /** The kind a person gave the run, or a run of its team, that stays with it (device-kinds), as where they are. */
+  stays(): Promise<DeviceKind | undefined>;
   /** The run's cut set (run-cut.ts runCutValues). */
   cut(): Promise<{ values: string[]; censusDigest?: string } | "unreadable">;
 }
@@ -575,7 +576,8 @@ export async function runExport(runId: string, reads: ExportReads, options: Pick
   // The agent says a place again in its searches and its answer, so no part of such a run is one to share.
   // Asked again at the end: one given while the rest was read may be in it.
   const kept = async () => {
-    if (await reads.stays()) throw new ApiError("not_exportable", `The run ${runId}, or a run of its team, was given where a person is: it can't be exported or shared.`, { details: { reason: "location" } });
+    const kind = await reads.stays();
+    if (kind) throw new ApiError("not_exportable", `The run ${runId}, or a run of its team, was given ${kindSpec(kind).stays}: it can't be exported or shared.`, { details: { reason: kind } });
   };
   await kept();
   const rows = await reads.rows();

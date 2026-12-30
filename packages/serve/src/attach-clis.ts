@@ -72,8 +72,10 @@ export const runAttachHarnessOf = (cli: string): string | undefined => (cli === 
  *  route). A run of `harness`, on its revision's `body`, with its launch's `place`: Codex's on a codex run, Claude Code's
  *  on a claude-agent run, and pi's only on a pi run whose computer is a sandbox, as its claim resolves that computer (the
  *  revision's computer, else its place, else the launch's place: workspace/computer-for-claim.ts settingOf). pi is the
- *  default harness: a pi run on no computer, or on any other kind, takes no terminal and never waits for one. */
-export function runAttachCliOf(harness: string | undefined, body: unknown, place: unknown): AttachCli | undefined {
+ *  default harness: a pi run on no computer, or on any other kind, takes no terminal and never waits for one. Nor does a
+ *  run on a machine somebody else made (`existing`, its launch's existingComputer), whose files are not here. */
+export function runAttachCliOf(harness: string | undefined, body: unknown, place: unknown, existing: boolean): AttachCli | undefined {
+  if (existing) return undefined;
   const cli = RUN_ATTACH_CLIS.find((one) => harness !== undefined && runAttachHarnessOf(one) === harness);
   if (cli !== PI_CLI) return cli;
   const said = typeof body === "object" && body !== null ? settingOfDefinition(body as Definition)?.computer : undefined;

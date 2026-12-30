@@ -139,12 +139,12 @@ function Tile({ v2, run, task, size, agent, open, wide, now, mayAnswer, onOpen, 
   const seen = useSeen(box);
   const rows = useSteps(v2, run, seen && size !== "small" && !needs);
   const files = useHandedIn(v2, run, seen && size === "large" && state === "done");
-  const about = [agent, cost(run.cost, { ended: runEnded(run.status) }), ago(run.created_at, now)].filter(Boolean).join(" · ");
+  const about = [agent, cost(run.cost, { ended: runEnded(run.status) }), took(run, state, now)].filter(Boolean).join(" · ");
   return (
     <li ref={box} data-worker={run.run_id} data-state={state}
       className={cn("relative flex min-w-0 flex-col border", size === "small" ? "gap-2 p-2 md:p-3" : "gap-3 p-4",
         needs ? "border-primary bg-primary text-primary-foreground" : cn("bg-card hover:border-border-strong", state === "failed" && "border-destructive/60"),
-        wide && (size === "small" ? "col-span-full md:col-span-2" : "col-span-2"), open && "border-foreground")}>
+        wide && { small: "col-span-full md:col-span-2", middle: "col-span-2", large: "md:col-span-2" }[size], open && "border-foreground")}>
       <div className="flex items-start justify-between gap-2">
         <Face name={name} className={cn(FACE[size], state === "asleep" && "text-muted-foreground")} />
         <Mark state={state} size={size} className={needs ? undefined : TONE[state]} />
@@ -152,7 +152,8 @@ function Tile({ v2, run, task, size, agent, open, wide, now, mayAnswer, onOpen, 
       <div className="min-w-0">
         {/* The name opens the worker, and its press reaches over the whole tile; what is answered on the tile lies above it. */}
         <button type="button" data-open-worker={run.run_id} aria-expanded={open} onClick={onOpen} className={cn("block max-w-full truncate text-left font-mono font-semibold after:absolute after:inset-0", size === "small" ? "text-label md:text-small" : "text-lead")} title={name}>{name}</button>
-        {size === "large" && <p className={cn("mt-1 line-clamp-3 break-words text-body", !needs && "text-muted-foreground")} title={task}>{plainWords(task)}</p>}
+        {/* On a phone a question stands before its worker's task, which its own page has. */}
+        {size === "large" && <p className={cn("mt-1 line-clamp-3 break-words text-body", needs ? "max-sm:hidden" : "text-muted-foreground")} title={task || undefined}>{plainWords(task)}</p>}
       </div>
       {needs ? <div className="relative min-w-0"><NeedsAnswer v2={v2} run={run} name={name} mayAnswer={mayAnswer} onAnswered={onAnswered} /></div>
         : size === "large" ? <Large run={run} task={task} state={state} rows={rows} files={files} />
@@ -162,6 +163,10 @@ function Tile({ v2, run, task, size, agent, open, wide, now, mayAnswer, onOpen, 
   );
 }
 
+/** How long ago a worker began, or how long one that is through ran: nothing where its end has no time, as when its
+ *  lead stopped it. */
+const took = (run: Run, state: TeamState, now: number): string =>
+  !["done", "failed", "stopped"].includes(state) ? ago(run.created_at, now) : run.ended_at ? `ran ${ago(run.created_at, Date.parse(run.ended_at))}` : "";
 const newest = (rows: readonly TimelineRow[]) => stepsOf(rows).slice(-LAST_STEPS);
 const failure = (run: Run) => run.error?.message?.trim() || "It failed, and gave no reason.";
 const stopped = (run: Run) => (run.pending?.kind === "stopped" && run.pending.by_team ? "Stopped by its lead" : run.status === "cancelled" ? "Cancelled" : "Stopped");

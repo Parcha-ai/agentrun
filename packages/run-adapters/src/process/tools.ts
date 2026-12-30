@@ -1,7 +1,7 @@
 // Copyright 2026 Vercel Inc. Licensed under the Apache License, Version 2.0; see LICENSE in this package.
 // From github.com/vercel-labs/durable-harness, packages/harness-process/src/tools.ts at ea8aa4060c (UPSTREAM.json records its blob and sha256).
 // Changed by Parcha, and AgentRun's own since the port from upstream froze on 2026-11-07.
-import { type DriveContext, EffectFailure, type EffectError, type HostTool, hostToolIO, type ReplayPolicy, type ToolOutput } from '../kernel/index.js';
+import { type DriveContext, EffectFailure, type EffectError, type HostTool, hostToolIO, type ReplayPolicy, type SessionState, type ToolOutput } from '../kernel/index.js';
 import { type CutSpan, type EditHunk, type GateAnswer, type GateCall, HOST_RESULT_MAX_CHARS, type HostTool as AdapterTool, type JsonValue, type NestedCalls, type ToolImage } from '../types.js';
 import { hostToolDefs, keepsEnd } from '../kernel/registry/defs.js';
 import { TurnBudget } from './turn-budget.js';
@@ -142,6 +142,9 @@ export interface CutRule {
   crosses?: CutSpan;
 }
 
+/** A budget with the host's finder of spans no cut may stand inside: what a result told again from the log is cut by. */
+export type CutBudget = ResultBudget & { crosses?: CutSpan };
+
 /** The most spans a cut is moved past before that side's piece is dropped. */
 const CUT_MOVES = 8;
 
@@ -162,7 +165,7 @@ function freeAt(text: string, at: number, crosses: CutSpan | undefined, end?: tr
 }
 
 /** freeAt, then off the middle of a surrogate pair, until the place is both. */
-function cutPlace(text: string, at: number, crosses: CutSpan | undefined, end?: true): number {
+export function cutPlace(text: string, at: number, crosses: CutSpan | undefined, end?: true): number {
   for (;;) {
     const free = freeAt(text, at, crosses, end);
     if (!inPair(text, free)) return free;
@@ -307,7 +310,7 @@ export function toolBridge(ctx: DriveContext, tools: HostTool[], options: ToolBr
         if (err instanceof EffectFailure) {
           let bounded: { text: string; truncated?: true };
           try {
-            bounded = await deliver(callId, failureText(err.error, options.partialChars), nested, true, cutRuleOf(tool.inputSchema, args));
+            bounded = await deliver(callId, failureText(err.error, options.partialChars, options.crosses), nested, true, cutRuleOf(tool.inputSchema, args));
           } catch (error) {
             ctx.halt?.(error);
             throw error;
@@ -388,13 +391,13 @@ export function toolBridge(ctx: DriveContext, tools: HostTool[], options: ToolBr
  * interrupted one, what the kernel recorded ("may or may not have taken
  * effect") plus the last progress it reported.
  */
-export function failureText(error: EffectError, partialChars = 2000): string {
+export function failureText(error: EffectError, partialChars = 2000, crosses?: CutSpan): string {
   const message = error.message || 'the tool failed with no message';
   if (!error.interrupted) return message;
   const last = error.partial?.at(-1);
   if (last === undefined) return message;
   const text = typeof last === 'string' ? last : JSON.stringify(last);
-  return `${message}\nPartial output before the interruption:\n${clip(text, partialChars)}`;
+  return `${message}\nPartial output before the interruption:\n${clip(text, partialChars, crosses)}`;
 }
 
 /** What a harness's model can take of one tool result: its context window, and what every request of the session already
@@ -494,10 +497,13 @@ function refusedNote(total: number, max: number): string {
  * the tool takes an offset). Where the bound leaves less than RESULT_LEAST_KEPT_CHARS beside its note, the result is
  * refused in a short line of words instead (which may itself pass a bound that small; it carries none of the result).
  * A text of at most RESULT_ALWAYS_WHOLE_CHARS is whole under any budget, so bounding a bound changes nothing. The
- * original oversized text is never returned. `truncated` when cut or refused.
+ * original oversized text is never returned. `truncated` when cut or refused. `budget.crosses`: no cut stands inside a span
+ * it names. `known`: the cut recorded of this result (`boundKey`), which it keeps no more than.
  */
-export function boundResult(text: string, budget?: ResultBudget): { text: string; truncated?: true } {
-  const { text: bounded, truncated } = boundTo(text, resultMaxChars(budget));
+export function boundResult(text: string, budget?: CutBudget, known?: Omit<ResultBound, 'max'> & { max?: number }): { text: string; truncated?: true } {
+  const { text: bounded, truncated } = known?.whole === text.length
+    ? boundTo(text, Math.min(resultMaxChars(budget), known.max ?? Infinity), { firstLine: known.firstLine, end: known.end, crosses: budget?.crosses, most: known.kept })
+    : boundTo(text, resultMaxChars(budget), { crosses: budget?.crosses });
   return truncated ? { text: bounded, truncated } : { text: bounded };
 }
 
@@ -585,11 +591,26 @@ export function boundTo(text: string, max: number, how: { script?: boolean; erro
   return { text: `${text.slice(0, kept)}${cutNote(kept, text.length, windowed)}`, truncated: true, bound: { kept, whole: text.length, max } };
 }
 
-/** At most `max` characters, with a marker when cut: before a character written as a surrogate pair, never between its halves. */
-export function clip(text: string, max: number): string {
+/** At most `max` characters, with a marker when cut: before a character written as a surrogate pair, never between its
+ *  halves, and inside no span of `crosses`. */
+export function clip(text: string, max: number, crosses?: CutSpan): string {
   if (text.length <= max) return text;
-  const kept = (text.charCodeAt(max - 1) & 0xfc00) === 0xd800 && (text.charCodeAt(max) & 0xfc00) === 0xdc00 ? max - 1 : max;
+  const kept = cutPlace(text, max, crosses);
   return `${text.slice(0, kept)}… [${text.length - kept} more characters]`;
+}
+
+/** At most `max` characters of what call `callId` answered (`shown`, its record `output` as a note words it), for a note a
+ *  session is told: where the bridge recorded a cut of it (`boundKey`), nothing beside what that cut kept. */
+export function clipAnswer(state: SessionState, callId: string, output: unknown, shown: string, max: number, crosses?: CutSpan): string {
+  const recorded = state.effects.get(boundKey(callId));
+  const bound = recorded?.status === 'completed' && isBound(recorded.output) ? recorded.output : undefined;
+  if (!bound) return clip(shown, max, crosses);
+  // The record measures the text the bridge handed on: an output's own, where the note words more of it.
+  const own = (output as { text?: unknown } | null | undefined)?.text;
+  const whole = [shown, own].find((one): one is string => typeof one === 'string' && one.length === bound.whole);
+  if (whole === undefined || bound.kept === 0) return `[${bound.whole} characters, left out here]`;
+  if (bound.end) return `[${bound.whole - bound.kept} characters before this, left out here]\n${clip(whole.slice(bound.whole - bound.kept), max, crosses)}`;
+  return clip(whole, Math.min(max, bound.kept), crosses);
 }
 
 /** A call's recorded output as a model may be told it: without an edit's hunks (display only), and so the text alone, as

@@ -7,18 +7,18 @@ import { readFile } from "node:fs/promises";
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { connect } from "node:net";
 import { join } from "node:path";
 import { text } from "node:stream/consumers";
 import { test } from "node:test";
-import { raw } from "./store-target.mjs";
+import { loseClaim, raw, releasedRunners } from "./store-target.mjs";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { WebSocket, WebSocketServer } from "ws";
 import { ClaudeAttachHub, CLAUDE_ATTACH_NOT_OFFERED } from "@parcha/agentrun-harness-claude";
 import { fakeAnthropic } from "@parcha/agentrun-harness-claude/testing";
-import { goingOn, wakesStanding } from "./goes-on-support.mjs";
-import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
+import { goingOn, wakeAtPause, wakesStanding } from "./goes-on-support.mjs";
+import { agent, follow, scratch, serve, startInProcessRunner, withEnv } from "./support.mjs";
 import { streamingSandbox } from "./fixtures/streaming-sandbox.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { putAgentAttach, readAgentAttach } from "../dist/agent-attach.js";
@@ -28,7 +28,8 @@ import { mintSecret } from "../dist/standard-webhooks.js";
 import { ATTACH_ASKED_MAX, attachCheck, attachMessage, CHECK_FAILED, DOOR_FAILED, heldDoor, startRunFront, STOP_FAILED, WITHHELD_ANSWER } from "../dist/runner/codex-run-front.js";
 import { ChannelBroken, ChannelClosed, ChannelRefused } from "../dist/runner/run-channel.js";
 import { CLAUDE_FRAME_MAX, claudeClient, claudeFrameIn, claudeFrameOut, HISTORY_WITHHELD, withheldMessage } from "../dist/runner/claude-run-screen.js";
-import { journalEntries } from "../dist/runner/journal-reader.js";
+import { KINDS } from "../dist/runner/journal-kinds.js";
+import { journalEntries, journalRecords } from "../dist/runner/journal-reader.js";
 import { LEARNING_JUDGE_KEY } from "../dist/learning-judge.js";
 import { heldRedactor, runProcessRedactor, secretRedactor } from "../dist/runner/redact.js";
 import { cutAhead, runCuts } from "../dist/runner/run-cut-pool.js";
@@ -192,6 +193,22 @@ test("out: each block of an answer is a text of its own, one's end sent once the
   const plain = screened(redact);
   plain.hub.send({ live: { id: "m-1", at: 0, text: words } });
   assert.deepEqual(plain.sent, []);
+});
+
+test("out: a turn's start goes to the client as that alone, in its place, also with no word of the held values", async () => {
+  let cut;
+  const { sent, hub } = screened(redact, (make) => new Promise((resolve) => (cut = () => resolve(make(redact)))));
+  const frames = () => sent.map((one) => JSON.parse(one));
+  hub.send({ live: { starts: true, id: "m-1", at: 0, text: "hold-me" } });
+  for (const starts of [false, 1, "true"]) hub.send({ live: { starts } });
+  assert.deepEqual(frames(), [{ live: { starts: true } }]);
+  hub.send({ message: line("x ".repeat(20_000)) });
+  hub.send({ live: { starts: true } });
+  await until(() => cut, "the long one's cut");
+  assert.equal(sent.length, 1);
+  cut();
+  await until(() => sent.length === 3, "both");
+  assert.deepEqual(frames().slice(1).map((one) => Object.keys(one)[0]), ["message", "live"]);
 });
 
 test("out: a piece that comes while a long frame before it is cut waits its turn", async () => {
@@ -1071,14 +1088,6 @@ test("a request refused because the run parked is shown to a Claude terminal as 
 // A held run with nothing to do pauses (idle-pause.ts), on Claude Code's TUI as on Codex's. Its bound shortened.
 const IDLE = 4_000;
 
-/** These tests' runner is this checkout's, its version before `expect_mode`'s floor: its row written as a release's. */
-const releasedRunners = async ({ data }) => {
-  const db = await raw(join(data, "store.sqlite"));
-  const set = "BEGIN UPDATE runners SET version = '0.1.0-beta.570' WHERE runner = NEW.runner; END";
-  await db.exec(`CREATE TRIGGER released_put AFTER INSERT ON runners ${set}; CREATE TRIGGER released_beat AFTER UPDATE OF version ON runners ${set}; UPDATE runners SET version = '0.1.0-beta.570';`);
-  await db.close();
-};
-
 /** The reads a host makes of a paused run, over and over: each says it is paused (the light list from the moment it
  *  parks, before any list has built its listing again), and none of them wakes it. */
 async function readPaused({ api, store }, id) {
@@ -1106,6 +1115,7 @@ async function idleClaude(t, launch = {}, { tools = [], ...more } = {}) {
   const fake = await fakeAnthropic({ reply: (request) => {
     // Only the turn that says it is held: the next message may carry its words, marked stopped (kernel drive.ts stoppedLine).
     if (asked(request).includes("hang here") && !asked(request).includes("was stopped before") && !Object.keys(request.results).length) return { hold: hung, then: { text: "Late." } };
+    if (asked(request).includes("set a wake") && !Object.keys(request.results).length) return { tool: { name: "mcp__hands__wake", input: { action: "set", reason: "Look again.", in_s: 36_000 } } };
     const command = Object.keys(commands).find((word) => asked(request).includes(word));
     return Object.keys(request.results).length || !command ? { text: "Claude answered." } : { tool: { name: `mcp__hands__${commands[command][0]}`, input: { command: commands[command][1] } } };
   } });
@@ -1359,6 +1369,95 @@ for (const [where, more] of [["in the runner", {}], ["in a run's own process", {
   });
 }
 
+// A runner that closes hands a run on at rest (Loop.heldForClients), whatever command it left in the background; a turn
+// that works with Claude Code attached ends first.
+for (const [name, words] of [["at rest with a background command running: handed on at once", "start the watcher"], ["its turn in flight: the turn ends first", "hang here"]]) {
+  test(`a runner closing on a claude-agent run in its own process with its TUI attached, ${name}`, { timeout: 180_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+    const events = [];
+    const run = await idleClaude(t, {}, { childRuns: {}, runnerTiming: { drainMs: 60_000 }, onEvent: (event) => void events.push(event) });
+    const tui = await attachClaude(t, run.url, run.token, run.id);
+    run.send(tui, words);
+    const working = words === "hang here";
+    if (working) await until(() => run.askedWith(words) === 1, "the turn in flight", 60_000);
+    else await until(() => results(tui) >= 1, "the turn that started the command", 120_000);
+    // The process's word of its clients crosses its channel apart from the client's own frames.
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    const from = Date.now();
+    const closing = run.closeRunner();
+    if (working) {
+      await new Promise((resolve) => setTimeout(resolve, 2_000));
+      assert.ok((await run.row()).runner !== null, "held while its turn works");
+      run.release();
+    }
+    await closing;
+    assert.ok(Date.now() - from < 45_000, "handed on at rest, not at the drain's bound");
+    const now = await run.row();
+    assert.deepEqual([now.state, now.runner], ["running", null], "released still running");
+    assert.deepEqual(events.filter((event) => event.type === "drained").map(({ held, left }) => [held, left]), working ? [[1, 0]] : []);
+    if (working) assert.ok(said(tui, "assistant", "Late."), "the TUI heard the turn's answer");
+    assert.equal(run.askedWith(words), 1, "its request sent once");
+  });
+}
+
+/** Every process below this one that still runs, as a machine's stop finds them. */
+function processesBelow() {
+  const all = readdirSync("/proc").filter((name) => /^\d+$/.test(name)).flatMap((name) => {
+    try {
+      const status = readFileSync(`/proc/${name}/status`, "utf8");
+      return /^State:\s+[ZX]/m.test(status) ? [] : [[Number(name), Number(/^PPid:\s+(\d+)/m.exec(status)?.[1])]];
+    } catch {
+      return [];
+    }
+  });
+  const found = [process.pid];
+  for (let i = 0; i < found.length; i++) found.push(...all.filter(([, parent]) => parent === found[i]).map(([pid]) => pid));
+  return found.slice(1);
+}
+
+// The runner stops the run at the drain's bound while the machine's stop ends the run's processes: either alone hands it back.
+test("a claude-agent run whose turn works with its TUI attached at the drain's bound, its machine stopped there: handed back once, its turn left open, and the next runner goes on with it, the cut request asked once more", { timeout: 240_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+  const events = [];
+  let signalled = 0;
+  const run = await idleClaude(t, {}, { childRuns: {}, runnerTiming: { drainMs: 2_000 }, onEvent: (event) => {
+    events.push(event);
+    // The drain is over, no loop stopped yet: every process on the machine is told to end.
+    if (event.type === "drained") for (const pid of processesBelow()) try { process.kill(pid, "SIGTERM"); signalled++; } catch { /* gone */ }
+  } });
+  const tui = await attachClaude(t, run.url, run.token, run.id);
+  run.send(tui, "hang here");
+  await until(() => run.askedWith("hang here") === 1, "the turn in flight", 60_000);
+  // The process's word of its clients crosses its channel apart from the client's own frames.
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  const count = async (kind) => (await journalRecords(run.store.readJournal(run.id), BACKGROUND_CONTEXT)).entries.filter((entry) => entry.kind === kind).length;
+  const handBacks = async () => {
+    const db = await raw(join(run.data, "store.sqlite"), { readOnly: true });
+    try {
+      return (await db.all("SELECT epoch FROM hand_backs WHERE run_id = ?", run.id)).length;
+    } finally {
+      await db.close();
+    }
+  };
+  await run.closeRunner();
+  assert.ok(signalled >= 2, `the run's process and Claude Code were both signalled: ${signalled}`);
+  assert.deepEqual(events.filter((event) => event.type === "drained").map(({ held, left }) => [held, left]), [[1, 1]], "still at work at the bound");
+  assert.deepEqual(events.filter((event) => event.type === "handed-back").map(({ cause }) => cause), ["drain"], "handed back once");
+  assert.deepEqual([events.filter((event) => event.type === "released").length, await handBacks()], [1, 1], "released once, and one hand-back in the store");
+  const now = await run.row();
+  assert.deepEqual([now.state, now.runner], ["running", null], `still running: ${now.summary}`);
+  assert.deepEqual([await count(KINDS.turnStart), await count(KINDS.turnEnd)], [1, 0], "its turn left open");
+  const asked = () => run.fake.messages().length;
+  assert.equal(asked(), 1, "one request so far");
+
+  run.release();
+  const close = await startInProcessRunner(run.data, { faux: undefined, mcpOwn: run.own, serverFacts: run.serverFacts, childRuns: {}, computerForClaim: async (launch) => streamingSandbox(runFolder(run.data, launch.agentId, launch.runId)) });
+  t.after(close);
+  await until(async () => (await count(KINDS.turnEnd)) === 1, "the next runner ends the turn", 120_000);
+  await new Promise((resolve) => setTimeout(resolve, 2_000));
+  assert.equal(asked(), 2, "the cut request asked once more, not twice");
+  assert.deepEqual([await count(KINDS.turnStart), await count(KINDS.turnEnd), await handBacks()], [1, 1, 1], "one turn, ended once, and no second hand-back");
+  assert.deepEqual((await run.store.runAttempts.forRun(run.id)).map((one) => one.cut), ["drain", null]);
+});
+
 for (const late of [false, true]) {
   test(`a claude-agent run parked for a raise and stopped takes a message with a new model_key, ${late ? "parks again with nothing spent until the raise" : "then a raise"}, and the kept message reaches the model once`, { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
     const usage = { input: 1000, output: 59_500 }; // the first turn takes all but a few tenths of a cent of the $0.60, at $10 a million out, and leaves the window room
@@ -1417,3 +1516,24 @@ for (const late of [false, true]) {
     assert.ok((await read()).cost.usd < 5);
   });
 }
+
+for (const [stopped, lost] of [[false, false], [true, false], [true, true]]) test(`a claude-agent run paused idle after ${stopped ? `an Esc${lost ? " whose runner was lost" : ""}: its own wake waits for the person's next turn, and comes once after it` : "a turn that completed: its own wake opens it, one turn"}`, { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+  withEnv(t, { AGENTRUN_RUN_WAKES: "1" }, ["AGENTRUN_RUN_GOES_ON"]);
+  const run = await idleClaude(t, {}, { tools: ["wake"], childRuns: {} });
+  const tui = await attachClaude(t, run.url, run.token, run.id);
+  run.send(tui, "set a wake");
+  await until(() => results(tui) >= 1, "the turn that sets it", 60_000);
+  if (stopped) {
+    // Between turns: a message steered into the turn that ends is sent again after an Esc.
+    await until(async () => (await run.api("GET", `/runs/${run.id}`)).body.state === "idle", "between turns", 30_000);
+    run.send(tui, "hang here");
+    await until(() => run.askedWith("hang here") === 1, "the turn's model request", 60_000);
+    tui.send({ event: { type: "control_request", request_id: "esc-1", request: { subtype: "interrupt" } } });
+    if (lost) {
+      await until(() => results(tui) >= 2, "the turn over", 30_000);
+      await loseClaim(run.data, run.id);
+    }
+  }
+  await run.paused();
+  await wakeAtPause(run, { run: run.id, agentId: "claude", asked: () => run.fake.messages().length, paused: run.paused, opens: !stopped, back: [async () => void (await attachClaude(t, run.url, run.token, run.id, WAKE))] });
+});
