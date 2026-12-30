@@ -347,6 +347,8 @@ export function costOf(g: RunGraph): { usd: number; unknown: number } {
   const unknown = g.decisions.filter((d) => d.cost_usd === null).length;
   return { usd: g.totals.cost_usd ?? g.decisions.reduce((a, d) => a + (d.cost_usd ?? 0), 0), unknown: g.totals.cost_usd === null ? unknown : 0 };
 }
+/** Whether a run waits to begin and has spent nothing: the header and the totals bar then say no cost, not $0. */
+export const costsNothingYet = (status: string, cost: ReturnType<typeof costOf>) => status === "queued" && !cost.usd && !cost.unknown;
 
 export const usd = (v: number | null | undefined) => (v == null ? "Unknown" : v > 0 && v < 0.0001 ? "<$0.0001" : v < 1 ? `$${v.toFixed(4)}` : `$${v.toFixed(2)}`);
 export const ms = (v: number | null | undefined) => (v == null ? "—" : v < 1000 ? `${Math.round(v)} ms` : `${(v / 1000).toFixed(v < 10000 ? 2 : 1)} s`);

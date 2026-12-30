@@ -466,6 +466,8 @@ test("every route, called with no credential, enforces its public, owner, API or
       else if (route.name === "withdrawOwnedComputers") assert.equal(res.status, 403, `${route.method} ${path}: ${res.status} ${res.text}`);
       // A host's sealed model login (model-login-store.ts) takes the server's own token alone, never the session.
       else if (route.name.endsWith("SealedModelLogin") && headers.cookie) assert.equal(res.status, 403, `${route.method} ${path} with the session: ${res.status} ${res.text}`);
+      // Which of a run's keys ended is its backend's to say (run-keys-ended.ts): the server's own token alone.
+      else if (route.name === "endRunKeys" && headers.cookie) assert.equal(res.status, 403, `${route.method} ${path} with the session: ${res.status} ${res.text}`);
       // So is a script whose calls its backend answers (remote-script.ts): the server's own token alone.
       else if (SCRIPT_ROUTES.includes(route.name) && headers.cookie) assert.equal(res.status, 403, `${route.method} ${path} with the session: ${res.status} ${res.text}`);
       // An OAuth callback takes neither: only the cookie its own start set in the browser that started it.

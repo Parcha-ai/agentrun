@@ -81,6 +81,7 @@ import { createRunIn } from "../run-create.js";
 import { NEW_RUNNER_PREFIX, newRunnerWait, newRunnerWaitsOver, passedOnKey, passOnToNewRunner, waitForNewRunner } from "../new-runner-wait.js";
 import { activeRun, costAgentic, costPersonStop, followableTurn, idleStoppedTurn, liveRun, NOT_A_LEARNING_RUN, NOT_A_SHADOW_RUN } from "../run-life-sql.js";
 import { applyRunPatch, BY_HAND_BEFORE, EXACT_COST_USD, ledgerPasses, nameUnanswered, recordLedger, refuseLeftovers, refuseMovedOn, RUN_COLUMNS, runOf, SIGN_IN_HANDED_LOCK, type RunRecord, waitAtPark } from "./run-patch.js";
+import { readOpenedAgain } from "./opened-again.js";
 import { readableJson, readLaunch, readLaunchWithCensus, readLaunchWithCensusDigest, readLearningStarts, readSeededBefore, readUsageMetadata, rewriteLaunch, writeLaunch, writeKeptSealed, writeLaunchLearning, writeRecensus, writeLaunchSealed } from "./run-launch.js";
 import { canonical } from "../agent-body.js";
 import { fenced, transitionRunIn } from "../run-transition.js";
@@ -1727,6 +1728,8 @@ class SqliteStore implements Store, LeaseStore {
         return row && triggerOf(row);
       },
       list: async (agentId) => (await db.all<TriggerRecord>(`SELECT ${TRIGGER_COLUMNS} FROM triggers WHERE agent_id = ? ORDER BY name`, agentId)).map(triggerOf),
+      ofAgents: async (agentIds) =>
+        agentIds.length === 0 ? [] : (await db.all<TriggerRecord>(`SELECT ${TRIGGER_COLUMNS} FROM triggers WHERE agent_id IN (${marks(agentIds)}) ORDER BY created_at, id`, ...agentIds)).map(triggerOf),
       all: async (about) =>
         (await db.all<TriggerRecord>(`SELECT ${TRIGGER_COLUMNS} FROM triggers${about === undefined ? "" : " WHERE target LIKE ?"} ORDER BY created_at, id`, ...(about === undefined ? [] : [`%${about}%`]))).map(triggerOf),
       workersOf: async (leads) => {
@@ -2363,6 +2366,7 @@ class SqliteStore implements Store, LeaseStore {
       projectCheckpoints: (filter) => readProjectCheckpoints(db, filter),
       learningStarts: (agentId) => readLearningStarts(db, agentId, NOT_A_LEARNING_RUN),
       seededBefore: (agentId, at) => readSeededBefore(db, agentId, at),
+      openedAgain: (agentId) => readOpenedAgain(db, agentId, NOT_A_LEARNING_RUN),
       list: async ({ agentId, revisionId, state, archived, labels, disk, limit, purged = false, scope, before, workspace, caller }) => {
         // A built-in learning run (a run's grade and merge, queued with its kept learning) is no run of a person's: no list,
         // count, stat or notice names it. A purged run is a tombstone: only the readers that sum or count ask for it.
@@ -3871,6 +3875,11 @@ class SqliteStore implements Store, LeaseStore {
       },
       forRun: async (runId) =>
         (await db.all<RunAttemptRecord>("SELECT run_id, epoch, turn, attempt, cause, cut, runner, from_state, journal_from, claimed_at FROM run_attempts WHERE run_id = ? ORDER BY epoch", runId)).map(attemptOf),
+      // A claim that ended or stopped the run moved its epoch once in that same commit (run-patch.ts applyRunPatch).
+      held: async (runId) =>
+        (await db.all<{ runner: string; epoch: number | string; claimed_at: number | string; left_at: number | string | null }>(
+          "SELECT a.runner, a.epoch, a.claimed_at, CASE WHEN r.epoch = a.epoch + 1 AND r.left_running_at >= a.claimed_at THEN r.left_running_at END AS left_at FROM run_attempts a JOIN runs r ON r.id = a.run_id WHERE a.run_id = ? AND r.state IN ('ended', 'stopped', 'failed') AND r.runner IS NULL ORDER BY a.epoch", runId,
+        )).map((row) => ({ runner: row.runner, epoch: Number(row.epoch), claimedAt: Number(row.claimed_at), leftAt: row.left_at === null ? null : Number(row.left_at) })),
       forRuns: async (runIds) => {
         const out = new Map<string, RunAttemptRow[]>(runIds.map((runId) => [runId, []]));
         if (runIds.length === 0) return out;
@@ -4961,6 +4970,18 @@ class SqliteStore implements Store, LeaseStore {
       await tx.run(...forgetsRead(claim.runId, outcome === "refused" ? [] : [commandId]));
     });
     wakeCommands(this.where, { runId: claim.runId, what: "answered" });
+  }
+
+  async stopWaiting(claim: Claim, messageId: string): Promise<boolean> {
+    return this.#db.transaction(async (tx) => {
+      // The run row first, as every write that takes one of its messages holds it: the stop or the take wins, never both.
+      await this.#db.dialect.lockRow(tx, "runs", "id", claim.runId, "update");
+      await underClaim(tx, claim, this.#now);
+      const waits = await tx.all<{ id: number; body: string }>("SELECT id, body FROM commands WHERE run_id = ? AND kind = 'steer' AND taken_at IS NULL AND refused IS NULL", claim.runId);
+      const one = waits.map(({ id, body }) => ({ id, said: JSON.parse(body) as { message_id?: unknown } | null })).find(({ said }) => said?.message_id === messageId);
+      if (!one) return false;
+      return (await tx.runCounted("UPDATE commands SET body = ? WHERE id = ? AND run_id = ? AND taken_at IS NULL AND refused IS NULL", json({ ...one.said, stopped: true }), one.id, claim.runId)) === 1;
+    });
   }
 
   async retry(claim: Claim, commandId: number): Promise<number> {

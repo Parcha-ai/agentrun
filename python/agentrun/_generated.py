@@ -1349,6 +1349,7 @@ __all__ = [
     "RotateWebhookSecretResponseDisabled",
     "Run",
     "RunClaim",
+    "RunClaimHistoryItem",
     "RunCliLearning",
     "RunCliLearningUsage",
     "RunComputer",
@@ -8479,6 +8480,7 @@ class Run(_RunRequired, total=False):
     not_exportable: str
     warnings: list[InputIssue]
     claim: RunClaim | None
+    claim_history: list[RunClaimHistoryItem]
     computer: RunComputer
     learning: RunLearning | None
     review: RunReview | None
@@ -8763,10 +8765,14 @@ class RunPaidCallsRefusedItem(TypedDict):
     calls: int
 
 
-class RunFolderSyncFailed(TypedDict):
+class _RunFolderSyncFailedRequired(TypedDict):
     reason: Literal["timeout", "computer_gone", "failed"]
     message: str
     at: str | None
+
+
+class RunFolderSyncFailed(_RunFolderSyncFailedRequired, total=False):
+    left_out: int
 
 
 class RunRefusedMessagesItem(TypedDict):
@@ -8787,6 +8793,9 @@ class RunClaim(TypedDict):
     runner: str
     epoch: int
     until: str
+
+
+RunClaimHistoryItem = TypedDict("RunClaimHistoryItem", {"runner": "str", "epoch": "int", "from": "str", "until": "str | None"})
 
 
 class RunPlace1(TypedDict):
@@ -12625,6 +12634,7 @@ class Features(_FeaturesRequired, total=False):
     operator_system: bool
     egress_open: bool
     files_from_run: bool
+    files_from_run_any_folder: bool
     existing_computer: bool
     run_files_incomplete: bool
     run_mcp_grants: bool
@@ -12651,6 +12661,7 @@ class Features(_FeaturesRequired, total=False):
     slack: FeaturesSlack
     triggers: FeaturesTriggers
     launch_hook: bool
+    launch_hook_news: Literal[True]
     email: FeaturesEmail
     sdk_runs: FeaturesSdkRuns
 
@@ -12924,6 +12935,7 @@ class CapabilitiesBudgets(_CapabilitiesBudgetsRequired, total=False):
     cap_spent: bool
     rates: bool
     host_cap: bool
+    host_cap_with_caller: bool
     cap_pricing: bool
     raises: bool
     tool_providers: list[str]
@@ -17016,7 +17028,7 @@ OPERATIONS: dict[str, Operation] = {
     "deleteRun": Operation(method="DELETE", path="/runs/{run_id}", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=None, answer="none", secret=False, public_fields=(), tagged=False),
     "getRunExport": Operation(method="GET", path="/runs/{run_id}/export", path_params=("run_id",), multi_segment=(), query=("restore",), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listRunFiles": Operation(method="GET", path="/runs/{run_id}/files", path_params=("run_id",), multi_segment=(), query=("cut",), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
-    "getRun": Operation(method="GET", path="/runs/{run_id}", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "getRun": Operation(method="GET", path="/runs/{run_id}", path_params=("run_id",), multi_segment=(), query=("claims",), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getRunBrowser": Operation(method="GET", path="/runs/{run_id}/browser", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getRunComputer": Operation(method="GET", path="/runs/{run_id}/computer", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "gradeRun": Operation(method="PUT", path="/runs/{run_id}/grade", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
@@ -17876,9 +17888,9 @@ class RunsResource(Group):
         """The files the run wrote (GET /runs/{run_id}/files)."""
         return self._call("listRunFiles", (run_id,), None, {"cut": cut}, timeout=timeout)
 
-    def get(self, run_id: str, *, timeout: float | None = None) -> GetRunResponse:
+    def get(self, run_id: str, *, claims: Literal["whole"] | None = None, timeout: float | None = None) -> GetRunResponse:
         """One run (GET /runs/{run_id})."""
-        return self._call("getRun", (run_id,), None, None, timeout=timeout)
+        return self._call("getRun", (run_id,), None, {"claims": claims}, timeout=timeout)
 
     def grade_run(self, run_id: str, body: GradeRunBody, *, timeout: float | None = None) -> GradeRunResponse:
         """Grade an ended run's answer: right or wrong, and the fields a right answer holds (PUT /runs/{run_id}/grade)."""

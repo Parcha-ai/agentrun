@@ -43,7 +43,8 @@ import { COMPUTER_UNAVAILABLE_CODE } from "./computer-lost.js";
 import { CAP_LIMITS } from "./cap.js";
 import { FAILURE_CAUSES } from "./runner/failure-cause.js";
 import { MAX_NEEDS, NEED_NAME } from "./computer-needs.js";
-import { CHATGPT_LOGIN_FLOOR, EXISTING_COMPUTER_FLOOR, EXPECT_MODE_FLOOR, FILES_FROM_RUN_FLOOR, LEARN_FLOOR, MESSAGE_FILES_FLOOR, OPENCODE_LOGIN_FLOOR, OPERATOR_SYSTEM_FLOOR, RUN_ONEPASSWORD_FLOOR, RUN_TOOL_DENIES_FLOOR, RUNNER_REFUSED_CODE, SAID_FLOOR } from "./runner/presence.js";
+import { KEYS_ENDED_AT_ONCE } from "./run-keys-ended.js";
+import { CHATGPT_LOGIN_FLOOR, EXISTING_COMPUTER_FLOOR, EXPECT_MODE_FLOOR, FILES_FROM_RUN_ANY_FOLDER_FLOOR, FILES_FROM_RUN_FLOOR, LEARN_FLOOR, MESSAGE_FILES_FLOOR, OPENCODE_LOGIN_FLOOR, OPERATOR_SYSTEM_FLOOR, RUN_ONEPASSWORD_FLOOR, RUN_TOOL_DENIES_FLOOR, RUNNER_REFUSED_CODE, SAID_FLOOR } from "./runner/presence.js";
 import { FINAL_RUN_STATES } from "./store/run-states.js";
 import { RUNNER_STALE_MS } from "./store/store.js";
 import { HARNESS_NOT_ALLOWED } from "./harness-allow.js";
@@ -1469,7 +1470,7 @@ const AGENT_LEARNING = closed({
   counts: LEARNING_COUNTS,
   impact: {
     oneOf: [closed({ before: IMPACT_SIDE("before"), after: IMPACT_SIDE("after") }), { type: "null" }],
-    description: "What learning changed for the agent: its completed agentic runs that started from at least one learned item, a correction or a learned workflow they could run (`after`), against those that started before its first item (`before`: before the earlier of its first merge and the start of its first run that started from one, so a person's first correction counts too). A later run with learning off, or seeded with no item (no correction, every workflow retired), an imported and an archived run are on neither side. A run that kept rounds of learning and that a message opened again after it answered is left out of both sides, as the time between is waiting; a run opened again only by a grade or a correction counts, at the time to its first answer. Null unless both sides count 2 runs or more: say it \"on N runs\", N `after.runs`. Read from the runs' rows and the learning ledger, no run's files opened.",
+    description: "What learning changed for the agent: its completed agentic runs that started from at least one learned item, a correction or a learned workflow they could run (`after`), against those that started before its first item (`before`: before the earlier of its first merge and the start of its first run that started from one, so a person's first correction counts too). A later run with learning off, or seeded with no item (no correction, every workflow retired), an imported and an archived run are on neither side. A run that a message or one of its wakes opened again after it answered is left out of both sides, as the time between is waiting; a run opened again only by a grade or a correction counts, at the time to its first answer. Null unless both sides count 2 runs or more: say it \"on N runs\", N `after.runs`. Read from the runs' rows and the learning ledger, no run's files opened.",
     "x-agentrun-serve": "learning/2",
   },
 });
@@ -3838,6 +3839,18 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
       }) } } },
       responses: { "200": json(closed({ taken: { type: "boolean", description: "True: this run has this wake, and has the event, now or before under this key; past what a wake holds the run is told that there may be more. False: the run has no such wake now." } }), "Read; the same event need not be sent again."), ...errors(401, 403, 404, 422, 429, 500) },
       "x-agentrun-serve": "runwake/3",
+    },
+  },
+  "/runs/{run_id}/keys-ended": {
+    post: {
+      operationId: "endRunKeys", tags: ["runs"], summary: "Say which keys handed to a run open nothing any more",
+      description: "From a server token that names no person: the host that handed a run keys of its own (`model_key`, `keys`, `mcp_auth`) says which of them ended. Say it once a key is refused where it was used. A file a later turn wrote is read once every key the turns before were handed has ended or was handed again. It may come before, while or after the run works another turn, and more than once.",
+      parameters: [ref("parameters/RunId")],
+      requestBody: { required: true, content: { "application/json": { schema: closedWith({
+        sha256: { type: "array", minItems: 1, maxItems: KEYS_ENDED_AT_ONCE, items: { type: "string", pattern: "^[0-9a-f]{64}$" }, description: "The SHA-256 of each key, in lowercase hex: of the token alone, without an authorization header's scheme." },
+      }, {}) } } },
+      responses: { "200": json(closed({ run_id: { type: "string" } }), "Taken."), ...errors(400, 401, 403, 404, 413, 422, 429) },
+      "x-agentrun-serve": "runkeysended/1",
     },
   },
   "/runs/{run_id}/pause": {
@@ -6246,7 +6259,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
         usd: { oneOf: [{ type: "number", exclusiveMinimum: 0 }, { const: "none" }], description: "The run's cap in the host's own dollars; `none` when none was named." },
         rate: { type: "number", minimum: 1, description: "The host's own dollars for one of this server's." },
       },
-      description: "For a host that keeps its budgets in dollars of its own: the run's cap in them, beside `max_cost_usd`. Only the `team` tool reads it, for the sums it checks and says; the run is held to `max_cost_usd` as without it. Only a server token without AgentRun-Caller may send it (403 otherwise), and no read answers it. Not beside `limits.rates` (422 `not_allowed`). Check `capabilities.budgets.host_cap` first.",
+      description: "For a host that keeps its budgets in dollars of its own: the run's cap in them, beside `max_cost_usd`. Only the `team` tool reads it, for the sums it checks and says; the run is held to `max_cost_usd` as without it. Only a server token may send it (403 otherwise), and no read answers it. Not beside `limits.rates` (422 `not_allowed`). Check `capabilities.budgets.host_cap` first, and `budgets.host_cap_with_caller` before sending it with AgentRun-Caller.",
       "x-agentrun-serve": "hostcap/1",
     },
     operator_system: { type: "string", minLength: 1, description: "First system section for this agent run, ahead of the environment and definition. Only a server token may supply it, including when naming a caller. A console key or session receives 403. Check features.operator_system before sending it.", "x-agentrun-serve": "operatorsystem/1" },
@@ -6466,10 +6479,12 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     },
     after_message_id: { type: ["string", "null"], description: "The `message_id` of the newest message that continued or joined the run, null while its start alone has opened its turns. Send it back as `after_message_id` with a message or a raise of the cap, so one written for an earlier turn is refused.", "x-agentrun-serve": "lowercap/1" },
     folder_sync_failed: {
-      ...closed({
+      ...closedWith({
         reason: { enum: ["timeout", "computer_gone", "failed"], description: "Why it did not land: `timeout`, it did not finish in its time; `computer_gone`, the computer was no longer there; `failed`, any other reason." },
         message: { type: "string", description: "The same in words, to print." },
         at: { type: ["string", "null"], format: "date-time", description: "When it failed. A run reopened by a follow-up keeps naming an earlier turn's until a later one fails, so compare it with when the turn began. Null for one that failed on a server that did not record it." },
+      }, {
+        left_out: { type: "integer", minimum: 1, description: "How many files and folders the copy left out, where it saved every other one: those that did not fit under the folder's limits, and those it can't keep by their name or because the computer's user can't read them. A folder that can't be read counts as one. Absent when the copy failed in any other way, so what is missing is not known." },
       }),
       description: "The last copy of the run's files out of its computer, made when the run ends or pauses, did not land, so files written there since the copy before it may be missing from the run's folder. The newest one, when it happened more than once. It changes nothing else: the run's status, result and error are its own, and nothing is run again. Absent when no such copy failed, or when the run's next runner took the same computer back and saved what that copy left. Trust its absence once `ended_at` is set: a copy is made before then. On a run that works on a sandbox that exists already (RunCreate `computer`) it is the copy of `outputs/` after a turn, and `message` names the files that were left out and why. A cancelled run reads `cancelled` before its copy is made, so go by `ended_at`, never by `status` alone. While the run is paused or waits on someone it says nothing yet, as that copy may still be under way (30 seconds at most). A run with learning on makes one more copy after it reads as ended, once its learning is done, so what a background program wrote in between may still be named later; `completed_turn` is there once that is done too.",
       "x-agentrun-serve": "foldersync/1",
@@ -6517,6 +6532,17 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       },
       description: "The runner holding the run now, when one does (a running run): its id, the claim's count, and when the claim runs out. Null when no runner holds the run.",
       "x-agentrun-serve": "claim/1",
+    },
+    claim_history: {
+      type: "array",
+      items: closed({
+        runner: { type: "string", description: "The id of the runner process that held the run, as `claim.runner` said it." },
+        epoch: { type: "integer", description: "The claim's count, as `claim.epoch` said it." },
+        from: { ...DATE_TIME, description: "When the runner claimed the run." },
+        until: { ...DATE_TIME, type: ["string", "null"], description: "When the claim ended or stopped the run; after a look-back this is later than the run's `ended_at`, as the claim goes on until the look-back is done. Null for every other claim, whose end is not given: the run parked, was handed back, or its runner was lost, or a later message opened the run again. Such a claim ended some time before the next claim's `from` if there is one, and the run may have waited unheld between the two." },
+      }),
+      description: "On a run read that asks for it (GET /v2/runs/{run_id}?claims=whole), once the run has ended or was stopped: each claim that held it, oldest first. Absent on every other read and on a list, while a runner still looks back at the ended run, and for a run with no claim on record (never claimed, imported, or claimed before claims were recorded); claims that old are missing from it.",
+      "x-agentrun-serve": "claimhistory/1",
     },
     place: RUN_PLACE,
     computer: RUN_COMPUTER,
@@ -6977,6 +7003,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
         cap_spent: { type: "boolean", description: "Whether a run's read says what its cap counts of its cost (`cost.cap_spent_usd`). A run started on such a server asks its fal gateway what its finished jobs cost for good. Absent on an earlier server, whose read never says it.", "x-agentrun-serve": "capspent/1" },
         rates: { type: "boolean", description: "Whether a run's start (POST /agents/{agent_id}/runs, POST /runs, a trigger's target) takes `limits.rates`: the host's multiplier for each provider's charges, so the run's cap and allowances are the host's dollars and every charge draws them at its provider's rate. Absent on a server that does not; send `limits.rates` only to one whose value is true.", "x-agentrun-serve": "rates/1" },
         host_cap: { type: "boolean", description: "Whether a run's start and PATCH /runs/{run_id} take `host_cap` (RunCreate `host_cap`). Absent on an earlier server, which refuses the field (422).", "x-agentrun-serve": "hostcap/1" },
+        host_cap_with_caller: { type: "boolean", description: "Whether a server token may send `host_cap` on a request that names a caller (AgentRun-Caller). Absent on an earlier server, which refuses it there (403).", "x-agentrun-serve": "hostcapcaller/1" },
         cap_pricing: { type: "boolean", description: "Whether POST /agents/{agent_id}/runs and POST /runs take `cap_pricing: \"expected\"` (RunCreate `cap_pricing`): a run whose model requests are priced at what their cache is expected to make them cost, whose booked spend can pass its cap by what a cache miss cost. Absent on an earlier server, which refuses the field (422)." },
         raises: { type: "boolean", description: "Whether POST /agents/{agent_id}/runs and POST /runs take `raises: \"never\"` (RunCreate `raises`): a run its host never raises while it is paused at its cap, whose paid tool calls refused for room are answered to the agent instead of pausing the run. Absent on an earlier server, which refuses the field (422)." },
         tool_providers: { type: "array", items: { type: "string" }, description: "The paid tools whose provider a run's allowance may name (`limits.allowances[].provider`), beside the computer, browser and model providers: `fal`, whose jobs the built-in `fal` tool makes, each charged by `fal`, and `monid`, whose granted endpoints' calls (`monid:<provider>/<endpoint>` tools) are each charged by `monid`, whatever provider monid lists. A server that leaves one out takes no allowance for it (`422 not_an_option`); one that leaves the field out takes an allowance for none of them." },
@@ -7212,6 +7239,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     operator_system: { type: "boolean", description: `Whether POST /agents/{agent_id}/runs and POST /runs take operator_system from a server token. The runner that claims the run applies the instructions. True when every runner seen in the last ${RUNNER_STALE_MS / 1000} seconds runs release ${OPERATOR_SYSTEM_FLOOR} or later or a canary of this server's own build, or when none is present. While an earlier runner is present, a start with operator_system returns 503 unavailable and writes nothing. Earlier servers omit this feature and refuse the field (422).`, "x-agentrun-serve": "operatorsystem/1" },
     egress_open: { type: "boolean", description: "Whether POST /agents/{agent_id}/runs and POST /runs take `egress: \"open\"` from a server token (RunCreate `egress`) and it opens anything here: true only where this server's list (AGENTRUN_BOX_ALLOW) is not `none` and a computer provider set up here, with no run refused it (`runs_refused`), makes an open network through its egress proxy for a computer the list would not leave open already: a sandbox under any list, a desktop or Local Chrome only under a list the operator set. Where it is false a start that sends it is still taken, and its computer keeps the list or no network. A runner from before it ignores the field and holds the run to the list, which reaches less. Earlier servers omit this feature and refuse the field (422).", "x-agentrun-serve": "runegress/1" },
     files_from_run: { type: "boolean", description: `Whether POST /agents/{agent_id}/runs and POST /runs take \`files_from_run\` (RunCreate \`files_from_run\`: an earlier run's whole folder to start with) from a server token: true while every runner seen in the last ${RUNNER_STALE_MS / 1000} seconds runs release ${FILES_FROM_RUN_FLOOR} or later. Earlier servers omit this feature and refuse the field (422).`, "x-agentrun-serve": "filesfromrun/1" },
+    files_from_run_any_folder: { type: "boolean", description: `Whether \`files_from_run\` takes an earlier run's folder of any kind: true while every runner seen in the last ${RUNNER_STALE_MS / 1000} seconds runs release ${FILES_FROM_RUN_ANY_FOLDER_FLOOR} or later. Earlier servers omit this feature.`, "x-agentrun-serve": "filesfromrun/2" },
     existing_computer: { type: "boolean", description: `Whether POST /agents/{agent_id}/runs and POST /runs take \`computer\` (RunCreate \`computer\`: a sandbox that exists already) from a server token the operator lists: true only where AGENTRUN_EXISTING_COMPUTER_TOKENS lists one, a launch hook is set, this server has a key for the sandboxes' provider, and every runner seen in the last ${RUNNER_STALE_MS / 1000} seconds runs release ${EXISTING_COMPUTER_FLOOR} or later or a canary of this server's own build. While an earlier runner is present, a start with it, and a message to such a run, is 503 \`unavailable\`, nothing written. Earlier servers omit this feature and refuse the field (422).`, "x-agentrun-serve": "existingcomputer/1" },
     run_files_incomplete: { type: "boolean", description: "Whether a run read's `not_exportable` says `files_incomplete` (Run `not_exportable`). Absent on an earlier server, whose run read says nothing of it.", "x-agentrun-serve": "filesfromrun/1" },
     run_mcp_grants: { type: "boolean", description: "Whether a server token can add saved MCP servers to a pane with `mcp_grants` on POST /agents/{agent_id}/runs.", "x-agentrun-serve": "runmcpgrants/1" },
@@ -7330,6 +7358,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       ...TRIGGER_MARK,
     },
     launch_hook: { type: "boolean", description: "Whether this server has its launch hook (`AGENTRUN_LAUNCH_HOOK_URL` and `AGENTRUN_LAUNCH_HOOK_SECRET`): each trigger firing that would start a run is handed to the hook's host, which decides on it and starts its run, and on a server that serves the run API only (`AGENTRUN_API_ONLY=1`) so is a workspace's repository scan. False on a server with no hook: on one that serves the run API only, nothing is handed to a host, and its start says so in one error-level line, `launch_hook_off`, naming each. Absent on an earlier server, which doesn't say.", "x-agentrun-serve": "launchhookstate/1" },
+    launch_hook_news: { const: true, description: "A wake that tells a lead of its workers is handed to the launch hook's host with `news`: each thing that woke the lead, as fields. Absent on an earlier server, which sends the text alone.", "x-agentrun-serve": "launchhooknews/1" },
     email: {
       type: "object", additionalProperties: false, required: ["mode"],
       properties: { mode: { enum: ["account", "host"], description: "`account`: the email tools run on the server's one email account (Settings → Email). `host`: the server has its email hook (`AGENTRUN_EMAIL_HOOK_URL` and `AGENTRUN_EMAIL_HOOK_SECRET`): each email_send call is handed to the hook's host, which sends it from its own sender to the recipients it allows; a send it refuses, or that it can't be reached for, ends the run failed (`run_failed`, `details.reason` `refused` or `platform`), in its words and its fix. The tools that read or change a mailbox (email_search, email_read, email_draft, email_file) are unavailable there, saying why." } },
@@ -7583,7 +7612,7 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   // capspent/1: what a run's cap counts of its cost, on Cost, and the capability that says so.
   fields.push("Capabilities.budgets.cap_spent");
   // rates/1: a run's rates, inside its budgets (RUN_LIMITS, on RunCreate and Cost), and the capability that says so.
-  fields.push("Capabilities.budgets.host_cap");
+  fields.push("Capabilities.budgets.host_cap", "Capabilities.budgets.host_cap_with_caller");
   fields.push("Capabilities.budgets.rates", "Cost.limits.rates", "RunCreate.limits.rates");
   // runwake/2: the pull requests a sleeping run waits for, inside its next wake (RUN_WAKE).
   fields.push("Run.wake.pull_requests", "RunSummary.wake.pull_requests");
@@ -7764,6 +7793,11 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   ];
   timeline["x-agentrun-serve-changed"] = { limit: "timelinelimit/1", calls: "callswhole/1" };
   changed.push("GET /runs/{run_id}/timeline");
+  const getRun = (doc.paths["/runs/{run_id}"] as Json).get as Json;
+  getRun.parameters = [...((getRun.parameters as Json[] | undefined) ?? []), { name: "claims", in: "query", required: false, description: "`whole`: a run that ended or was stopped says each claim that held it (`claim_history`). Absent, the answer names none.", schema: { type: "string", enum: ["whole"] } }];
+  getRun["x-agentrun-options-second"] = "It shipped as (run_id, options) before it took `claims`: a call written that way still passes its options.";
+  getRun["x-agentrun-serve-changed"] = { ...(getRun["x-agentrun-serve-changed"] as Json | undefined), claims: "claimhistory/1" };
+  if (!changed.includes("GET /runs/{run_id}")) changed.push("GET /runs/{run_id}");
   // GET /agents also takes `archived`, as GET /runs already does (http-list-params.ts archivedParam, shared by both routes):
   // true lists only archived agents, false (the default) the others.
   const listAgents = (doc.paths["/agents"] as Json).get as Json & { parameters: Json[] };

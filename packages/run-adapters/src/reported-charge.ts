@@ -14,8 +14,9 @@ export type ChargeEvidence = { readonly listedUsd: number; readonly listedUnit: 
  *  other: a smaller reservation is not a smaller unit bound. For a length its provider picks, its price as it was held:
  *  `secondUsd` a whole second of the length its report states, at least `leastSeconds`, plus `baseUsd`; kept as written,
  *  so a report read on any claim or after a restart is priced the same. `countUpToUsd`, for a call its
- *  gateway limits to its hold: the most its report counts (countedReport). */
-export type ReceiptLimits = { limitUsd?: number; unitLimit?: number; secondUsd?: number; baseUsd?: number; leastSeconds?: number; countUpToUsd?: number };
+ *  gateway limits to its hold: the most its report counts (countedReport). `failedOnly`, for a call charged at a figure
+ *  its finished result never lowers: only the report of its failure does. */
+export type ReceiptLimits = { limitUsd?: number; unitLimit?: number; secondUsd?: number; baseUsd?: number; leastSeconds?: number; countUpToUsd?: number; failedOnly?: true };
 /** A report's price: the figure it counts at, or, where it counts at less than its provider's own figure, both.
  *  `countedUpTo`: no price at all, but the most the call can cost (its `countUpToUsd`), as its result states none. */
 export type ReportedPrice = number | { readonly usd: number; readonly billedUsd?: number; readonly countedUpTo?: true };
@@ -39,10 +40,11 @@ export const evidenceOf = (receipt: { listedUsd?: unknown; listedUnit?: unknown;
     : undefined;
 /** The limits `receipt` names (ReceiptLimits), or undefined for one that names none. */
 export const limitsOf = (receipt: ReceiptLimits | undefined): ReceiptLimits | undefined =>
-  receipt?.limitUsd === undefined && receipt?.unitLimit === undefined && receipt?.countUpToUsd === undefined ? undefined
+  receipt?.limitUsd === undefined && receipt?.unitLimit === undefined && receipt?.countUpToUsd === undefined && receipt?.failedOnly !== true ? undefined
     : {
       ...(receipt.limitUsd === undefined ? {} : { limitUsd: receipt.limitUsd }), ...(receipt.unitLimit === undefined ? {} : { unitLimit: receipt.unitLimit }),
       ...(receipt.countUpToUsd === undefined ? {} : { countUpToUsd: receipt.countUpToUsd }),
+      ...(receipt.failedOnly === true ? { failedOnly: true as const } : {}),
       ...(typeof receipt.secondUsd === "number" ? { secondUsd: receipt.secondUsd, baseUsd: typeof receipt.baseUsd === "number" ? receipt.baseUsd : 0, leastSeconds: typeof receipt.leastSeconds === "number" ? receipt.leastSeconds : 0 } : {}),
     };
 

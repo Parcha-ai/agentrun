@@ -9,6 +9,7 @@ import { CopyButton } from "@/components/ui/copy-button";
 import { Tabs, tabPanelProps } from "@/components/ui/tabs";
 import { bytes, cost, runEnded, when } from "@/lib/format";
 import { Redactions } from "@/lib/redaction";
+import { stateWords } from "@/lib/runState";
 import type { ReadRunFile } from "@/workflow-ui/client";
 import type { RunGraph } from "@/workflow-ui/lib/runGraph";
 import { cn } from "@/lib/utils";
@@ -70,6 +71,7 @@ export function ShareView({ bundle, preview }: { bundle: ShareBundle; preview?: 
             <h1 className="min-w-0 break-words text-2xl font-semibold"><Redactions text={run.title || "Untitled run"} /></h1>
             <StatusBadge run={served} />
           </div>
+          {run.status === "cancelled" && <p className="mt-1 text-body text-muted-foreground">{stateWords(served)}</p>}
           <p className="mt-1 font-mono text-small text-muted-foreground">{facts.map((fact, i) => <span key={i}>{i ? " · " : ""}<Redactions text={fact!} /></span>)}</p>
         </div>
       </header>

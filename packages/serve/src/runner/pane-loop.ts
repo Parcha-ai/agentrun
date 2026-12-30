@@ -315,7 +315,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
           // writes the run's end before that release ends, and the end lets the claim go, so the note then goes in at that
           // end (copyLostAfterEnd: this entry alone, and never once the run was claimed again).
           const sayCopyLost = async (lost: LostCopy, provider: string, deadlineMs: number): Promise<void> => {
-            const note = lostNote(lost, provider, deadlineMs);
+            const note = lostNote(lost, provider, deadlineMs, redact);
             try {
               await append(FOLDER_SYNC_FAILED, note);
             } catch (error) {
@@ -630,7 +630,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               const computer = await host.computerForClaim(
                 { runId: claim.runId, epoch: claim.epoch, claim, agentId: run.agentId, revisionId: run.revisionId, ...(launch.toolSettings ? { toolSettings: launch.toolSettings } : {}), place: launch.place, ...(again ? { again } : {}), ...(deps.incarnation ? { holder: { runner: claim.runner, incarnation: deps.incarnation } } : {}) },
                 host.store,
-                { ...host.computerDeps, mode, noExec, settings: withArchilRegion(host.computerDeps?.settings, archil, claimArchilEnv(host.env)), workspace: ws.workspace, sealKey: host.sealKey, hadComputer: async () => false, startNow: true, ...(deps.passOn ? { passOn: deps.passOn } : {}), signal: held.signal, compute: { ledger: boxPaid.ledger, env: host.env }, ...(archil ? archilMount(archil) : {}), ...(archilTakeOver ? { archilTakeOver } : {}), ...(lost ? { onLost: lost } : {}), releaseCopy: { ...host.computerDeps?.releaseCopy, held: (ms: number) => deps.releaseHeld?.(ms), last: () => !interrupted() }, onCopyLost: sayCopyLost } as never,
+                { ...host.computerDeps, mode, noExec, settings: withArchilRegion(host.computerDeps?.settings, archil, claimArchilEnv(host.env)), workspace: ws.workspace, sealKey: host.sealKey, redact, hadComputer: async () => false, startNow: true, ...(deps.passOn ? { passOn: deps.passOn } : {}), signal: held.signal, compute: { ledger: boxPaid.ledger, env: host.env }, ...(archil ? archilMount(archil) : {}), ...(archilTakeOver ? { archilTakeOver } : {}), ...(lost ? { onLost: lost } : {}), releaseCopy: { ...host.computerDeps?.releaseCopy, held: (ms: number) => deps.releaseHeld?.(ms), last: () => !interrupted() }, onCopyLost: sayCopyLost } as never,
               );
               boxClaims.push(computer);
               const box = computer.computer;

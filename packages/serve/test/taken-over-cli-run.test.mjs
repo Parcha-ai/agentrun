@@ -483,10 +483,12 @@ for (const [program, answered] of [["claude", "Five."], ["codex", "Four."]]) {
     const over = await steeredRun(t, program, [toolCall[program], later(again(toolCall[program])), later(halfFiltered[program]), good2[program]]);
     assert.deepEqual([over.state, over.held, over.message.takenAt != null, over.message.refused ?? null], ["failed", [0, 1, 1], true, null]);
   });
-  // Codex writes a message into its history before it asks the model with it; Claude Code only with the answer.
-  test(`${program}: a message whose first request fails is ${program === "claude" ? "the run's next turn" : "on the thread, not sent again"}`, options, async (t) => {
+  // Codex writes a message into its history before it asks the model with it. Claude Code writes it moments after, and is ended
+  // at once on a filter stop: where it had not written the message, that is the run's next turn; where it had, the run ends as
+  // that turn did. Either way it is asked once more or not at all, never lost beside a run that ends well.
+  test(`${program}: a message whose first request fails is ${program === "claude" ? "the run's next turn, unless Claude Code had written it down" : "on the thread, not sent again"}`, options, async (t) => {
     const over = await steeredRun(t, program, [toolCall[program], halfFiltered[program], good2[program]]);
-    assert.deepEqual([over.state, over.held, over.message.takenAt != null, over.message.refused ?? null], program === "claude" ? ["ended", [0, 1, 1], true, null] : ["failed", [0, 1], true, null]);
+    assert.deepEqual([over.state, over.held, over.message.takenAt != null, over.message.refused ?? null], program === "claude" && over.state === "ended" ? ["ended", [0, 1, 1], true, null] : ["failed", [0, 1], true, null]);
   });
   test(`${program}: no message waits behind a turn a content filter ends: the run ends failed`, options, async (t) => {
     const over = await play(t, [], { spec: program === "claude" ? claude(halfFiltered.claude) : codex(halfFiltered.codex) });

@@ -373,6 +373,27 @@ test("a wake whose turn its host ended unrun is fired again under a new key, eac
   assert.equal((await at.row("w")).failuresInARow, 0);
 });
 
+test("a wake its host took, and says at the next asking that its turn never ran, is fired again under a new key and told once", { timeout: 120_000 }, async (t) => {
+  const at = await hosted(t);
+  await at.wake("w");
+  await at.on(T + MINUTE, 1);
+  await atHost(at);
+  at.host.say = answers(409, { code: "wake_unrun", wake: "unrun", retry_after_s: 60 });
+  await at.on(T + 11 * MINUTE + 1, 2);
+  await waits(at, "w", T + 12 * MINUTE + 1);
+  at.host.say = TAKEN;
+  await at.on(T + 12 * MINUTE + 1, 3);
+  await atHost(at);
+  const [first, asked, again] = at.hands();
+  assert.deepEqual(asked, first, "asked about by the same key and words");
+  assert.notEqual(again.firing_id, first.firing_id);
+  assert.deepEqual(again.earlier_firing_ids, [first.firing_id]);
+  assert.equal(refusal(await at.deliver(first)), "not_due", "a late delivery of the first writes nothing");
+  assert.equal((await at.deliver(again)).status, 202);
+  assert.equal((await at.messages(2)).length, 2, "one turn");
+  assert.equal((await at.row("w")).failuresInARow, 0);
+});
+
 test("a repeating wake its host has no try left for ends that time alone: it stays on, the run says it missed one, and its next time is handed with no earlier firing named and told once", { timeout: 120_000 }, async (t) => {
   const at = await hosted(t);
   await at.wake("w", { every_s: 3_600 });

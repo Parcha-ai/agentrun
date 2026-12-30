@@ -23,7 +23,7 @@ const IMAGE_SCRIPTS = ['scripts/ci-docker-classic-store.sh', 'scripts/ci-server-
  *  any other string one file. */
 export const JOBS = {
   console: ['apps/console/', 'packages/workflow-ui/'],
-  'computer-docker': ['packages/computer/daemon/', 'packages/computer/box/', 'packages/computer/test/docker/', 'scripts/ci-docker-hub-mirror.sh', TEST_RUN],
+  'computer-docker': ['packages/computer/daemon/', 'packages/computer/box/', 'packages/computer/test/docker/', /^packages\/computer\/test\/[a-z-]+-cases\.mjs$/, 'scripts/ci-docker-hub-mirror.sh', TEST_RUN],
   'deploy-compose': ['deploy/', 'compose.yaml', 'render.yaml', '.dockerignore', 'packages/serve/docker/', ...IMAGE_SCRIPTS],
   runas: ['packages/serve/runas/', 'packages/run-adapters-codex/test/trusted-layout-check.mjs',
     'packages/run-adapters-claude-agent/src/host/egress.ts', 'packages/run-adapters-claude-agent/test/login-egress.test.mjs',

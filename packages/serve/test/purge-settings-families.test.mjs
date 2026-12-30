@@ -8,6 +8,7 @@ import { ApiError } from "../dist/errors.js";
 import { openPostgresStore, openSqliteStore } from "../dist/store/index.js";
 import { T0 } from "./store-helpers.mjs";
 import { atTestEnd, dropSchema, freshSchema, PG_URL } from "./store-target.mjs";
+import { agentDirName } from "../dist/workspace/paths.js";
 import { agent, serve, WINDOW, withEnv } from "./support.mjs";
 
 const owner = "calc";
@@ -19,14 +20,17 @@ const going = "run_folder_going:run-4";
 const work = "learning_work:run-4";
 const grades = "learning.grades.calc";
 const promotions = "learning.promotions.calc";
-const runKeys = [sdk, disk, from, work];
+const mark = "run-folder:run-4";
+const count = "run-count:run-4";
+const keysEnded = "run-keys-ended:run-4";
+const runKeys = [sdk, disk, mark, count, keysEnded, from, work];
 const agentKeys = [grades, promotions];
 const hold = "agent_computer_hold:calc";
 const membership = "agent.run_learning.calc.run-4";
 const browser = ["browser_hold:run-4", "browser_wait_ended:run-4"];
 const place = "run_holds_place:run-4";
 const marker = "agent.purging.calc";
-const source = ["source-sync.agent.calc", "source-sync.local.calc"];
+const source = ["source-sync.agent.calc", "source-sync.local.calc", `agent-folder:${agentDirName(owner)}`];
 const receiptKey = "computer_kept:run-4";
 const receipt = {
   provider: "example",
@@ -179,6 +183,10 @@ test("agent DELETE stops at each failed removal and resumes on the correct side 
     [disk, { diskId: "dsk-0123456789abcdef" }],
     [source[0], { agent_id: owner }],
     [source[1], { agent_id: owner }],
+    [source[2], { by: "computer", agent: owner }],
+    [mark, { by: "computer" }],
+    [count, { until: 1 }],
+    [keysEnded, { sums: ["0"] }],
   ]);
   const before = await usage(api);
   const attempt = observe(t, api, store.settings, path);
@@ -223,6 +231,10 @@ test("external agent DELETE removes the run outright and retries legacy cleanup 
     [disk, { diskId: "dsk-0123456789abcdef" }],
     [source[0], { agent_id: owner }],
     [source[1], { agent_id: owner }],
+    [source[2], { by: "computer", agent: owner }],
+    [mark, { by: "computer" }],
+    [count, { until: 1 }],
+    [keysEnded, { sums: ["0"] }],
     // A DELETE of the run alone stopped part way before.
     [going, true],
   ]);

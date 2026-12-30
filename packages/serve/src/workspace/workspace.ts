@@ -149,6 +149,9 @@ export type ExecOptions = {
    *  refuses the exec (REFUSED) rather than stage it so. Local and computer execs feed stdin through a pipe; an Archil
    *  exec carries it in its line up to archil-exec.ts INLINE_STDIN_MAX bytes. */
   readonly secretStdin?: boolean;
+  /** The server's own command (a run's checkout), never one the run asked for: it leaves the run's folder unmarked
+   *  (folder-mounted.ts "exec"). */
+  readonly serverOwn?: true;
   /** EXPERIMENTAL, an Archil exec alone: more folders of the workspace's disk mounted for this exec, at
    *  /mnt/archil/<name> (name: lowercase letters, never "work" or "out"; folder: a key from the disk's root), each held
    *  for the exec as the workspace's own folder is. Any other Workspace refuses an exec that names one. */

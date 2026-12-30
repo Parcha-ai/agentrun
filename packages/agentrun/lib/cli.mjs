@@ -24,7 +24,7 @@ import { guarded, refusalExit } from "./login.mjs";
 import { LOCAL } from "./local.mjs";
 import { CLI_USER_AGENT } from "./own.mjs";
 import { noAgentThere, refusalOf } from "./pane.mjs";
-import { apiBase, checkedBase, consoleOf, entitlementLine } from "./target.mjs";
+import { apiBase, bare404Words, checkedBase, consoleOf, entitlementLine } from "./target.mjs";
 
 /** Names of removed commands, and pi's, removed and built in again. An older CLI installed agentrun-NAME programs for them,
  *  so PATH is never searched for these (`agentrun PI` never finds an old agentrun-pi on a disk that ignores case). They
@@ -412,6 +412,12 @@ function clientOf(target, io) {
       const code = error?.cause?.code ?? error?.name;
       return new Exit(3, target.unreachable ?? target.far?.(code) ?? `Cannot reach the server at ${target.base} (${code}); ${START}.`);
     },
+    // A bare 404 to a request a key may be refused (target.mjs bare404Words), as this CLI's error in its place. Its code is
+    // the one refusalOf gives a bare 404, never `not_found`, which a pane's start takes for a missing agent.
+    bareNotFound(method, path, response, bytes, list) {
+      const message = bare404Words(target.base, method, path, response.status, jsonOf(bytes)?.value, list);
+      return message === undefined ? undefined : Buffer.from(JSON.stringify({ error: { code: "http_404", status: 404, message } }));
+    },
     refused(response, bytes) {
       // A 501 is no refusal: the server does not offer the operation here. Its error's JSON says so, with the capability
       // that is off when it names one; exit 5.
@@ -478,7 +484,8 @@ async function request(client, { method, path, headers, body, type, signal, retr
       if (response.ok) return { response, bytes: answered };
       // A gateway's 5xx in front of the server (a CDN's 520 page) is this CLI's `unavailable`, never its page.
       const edge = edgeError(response, answered);
-      const bytes = edge ?? answered;
+      const bare = client.bareNotFound(method, path, response, answered);
+      const bytes = edge ?? bare ?? answered;
       // A gateway's 5xx is waited out as a restart is only by a request with a key (a start's): it may have been taken.
       if (restartable && (RESTART_REASONS.get(jsonOf(bytes)?.value?.error?.details?.reason) === response.status || (edge && sent.has(IDEMPOTENCY_KEY)))) {
         since ??= Date.now();
@@ -490,7 +497,7 @@ async function request(client, { method, path, headers, body, type, signal, retr
         }
       }
       const again = retryable ? retryAfterOf(response, bytes) : undefined;
-      return again === undefined ? { code: client.refused(response, bytes), status: response.status, resent: since !== undefined } : { retryAfterMs: again, response, bytes };
+      return again === undefined ? { code: client.refused(response, bytes), status: response.status, resent: since !== undefined, bare: bare !== undefined } : { retryAfterMs: again, response, bytes };
     } catch (error) {
       if (signal?.aborted) return { late: true };
       if (retryable) return { dropped: error };
@@ -900,7 +907,7 @@ async function command(entry, argv, env, io) {
   if (values.attach !== undefined) {
     const firingId = body === undefined ? undefined : jsonOf(body)?.value?.trigger_firing?.firing_id;
     const seed = headers[IDEMPOTENCY_KEY] ?? (typeof firingId === "string" && firingId ? `firing ${firingId}` : undefined);
-    const files = await attached(client, body, type, values.attach, seed);
+    const files = await attached(client, body, type, values.attach, seed, path);
     if (files.code !== undefined) return files.code;
     body = files.body;
   }
@@ -1011,14 +1018,15 @@ async function sayNoAgent(client, req, { say, flags }, within = AGENT_READ_MS) {
 
 /** `runs start` without --wait: the start sent as `send` sends it (a gateway's 5xx or a server restarting waited out
  *  under its key, as request does for a keyed request), and a start that fails ends with its key (keyLine) on stderr. A
- *  404 whose agent is not there says that in the key's place (sayNoAgent, `from`). */
+ *  404 whose agent is not there says that in the key's place (sayNoAgent, `from`). A bare 404 to the only try says no key. */
 async function keyedStart(client, req, from) {
   const key = req.headers[IDEMPOTENCY_KEY];
   try {
-    const { response, bytes, code, status, resent } = await request(client, req);
+    const { response, bytes, code, status, resent, bare } = await request(client, req);
     if (code === undefined) return printed(client, req, response, bytes);
     const none = status === 404 && !resent && (await sayNoAgent(client, req, from));
-    if (key !== undefined && !none) client.io.stderr.write(`${keyLine(key)}\n`);
+    // A bare 404 to the only try (bareNotFound) is a refusal: no run to get with the key.
+    if (key !== undefined && !none && !(bare && !resent)) client.io.stderr.write(`${keyLine(key)}\n`);
     return code;
   } catch (error) {
     if (error instanceof Exit && key !== undefined) error.message = `${error.message}\n${keyLine(key)}`;
@@ -1032,8 +1040,8 @@ async function keyedStart(client, req, from) {
  *  firing's id, the firing's start taking no key of its own), the file's place and its bytes' sha256: the same command
  *  sent again with the same key or firing uploads each file once, and the upload's key stays well under the server's
  *  255 characters however long the start's. `{ body }`, or `{ code }` once an upload was refused (its error on
- *  stderr), no run started. */
-async function attached(client, body, type, files, seed) {
+ *  stderr), no run started. An upload's bare 404 is said as one to the start it is for (`start`, its path). */
+async function attached(client, body, type, files, seed, start) {
   if (!JSON_TYPE.test(type)) throw usageError(`--attach adds to the JSON body's file_ids, and this body is ${type}.`);
   const object = body === undefined ? {} : jsonOf(body).value;
   if (object === null || typeof object !== "object" || Array.isArray(object)) throw usageError("--body is not a JSON object, so --attach cannot add to its file_ids.");
@@ -1050,8 +1058,9 @@ async function attached(client, body, type, files, seed) {
     }
   });
   const ids = [...(object.file_ids ?? [])];
+  const uploads = { ...client, bareNotFound: (_method, _path, response, answer) => client.bareNotFound("POST", start, response, answer) };
   for (const [i, { file, name, bytes }] of read.entries()) {
-    const up = await uploaded(client, name, bytes, seed, i);
+    const up = await uploaded(uploads, name, bytes, seed, i);
     if (up.code !== undefined) return client.io.stderr.write(`--attach ${file} was not uploaded; no run was started.\n`), { code: up.code };
     if (up.id === undefined) return client.io.stderr.write(`--attach ${file}: the server's answer names no file_id; no run was started.\n`), { code: 1 };
     ids.push(up.id);
@@ -1198,7 +1207,7 @@ async function startAndWait(client, req, agentId, timeout, waiting, from) {
     }
     if (started.code !== undefined) {
       const none = started.status === 404 && tries === 1 && (await sayNoAgent(client, req, from, timeout === undefined ? undefined : deadline - Date.now()));
-      if (key !== undefined && !none) io.stderr.write(`${keyLine(key)}\n`);
+      if (key !== undefined && !none && !(started.bare && tries === 1 && !started.resent)) io.stderr.write(`${keyLine(key)}\n`);
       return started.code;
     }
     const run = jsonOf(started.bytes)?.value;

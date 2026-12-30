@@ -285,7 +285,7 @@ function Failure({ message, runs: all, agentName, at, onRunAgain }: { message: s
   // The square, the time and the button keep to the first line: opening the list of runs grows the row downwards and
   // moves none of them (centred on the whole row, they slid down as it opened).
   return (
-    <li className="flex flex-wrap items-start gap-x-4 gap-y-1 border-b px-4 py-3 last:border-b-0" data-failed-group data-still={`failed ${runs.map((r) => r.run_id).join(" ")}`}>
+    <li className="flex flex-wrap items-start gap-x-4 gap-y-1 border-b px-4 py-3 last:border-b-0 max-sm:gap-y-3" data-failed-group data-still={`failed ${runs.map((r) => r.run_id).join(" ")}`}>
       {/* A line box of the first line's own text (an empty one: a zero-width space), the square centred in it. */}
       <span className="flex shrink-0 items-center text-lead" aria-hidden data-failed-mark>{"\u200b"}<span className="size-2 bg-destructive" /></span>
       <div className="min-w-0 flex-1">
@@ -301,7 +301,7 @@ function Failure({ message, runs: all, agentName, at, onRunAgain }: { message: s
         )}
         {problem && <p className="mt-1 font-mono text-small text-destructive-text" role="alert">{problem}</p>}
       </div>
-      <span className="flex shrink-0 items-center gap-4" data-failed-actions>
+      <span className="flex shrink-0 items-center gap-4 max-sm:basis-full max-sm:justify-between max-sm:pl-6" data-failed-actions>
         <span className="font-mono text-small text-muted-foreground">{ago(first.ended_at ?? first.created_at, at)} ago</span>
         {startedNote}
         <Button type="button" size="sm" disabled={busy} onClick={() => void again()}>{one ? "Run again" : "Run all again"}</Button>

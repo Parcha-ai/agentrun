@@ -20,6 +20,8 @@ const SILENT_MS = 15 * 60_000;
 const APART_MS = 5_000;
 /** How often each server looks for rows whose time is over, or whose run ended with no commit of a turn. */
 const SWEEP_MS = 60_000;
+/** The longest one point being taken holds back others of its sharer: a read of the run that hangs is waited for no longer. */
+const TAKING_MS = 15_000;
 
 /** `by`: the caller who gave the answer. `since`: when. `heard`: the last point's arrival, `put` the last one sent after
  *  the answer, `received` the kept one's: `since` as long as that is the answer's own. All by this server's clock but the
@@ -47,30 +49,29 @@ export async function liveRows(store: Settings, runId: string, by: string, given
   return { [liveKey(runId)]: live, [liveByKey(runId)]: known.includes(by) ? known : [...known, by], [liveOverKey(runId)]: undefined };
 }
 
+const tooSoon = (wait: number): ApiError => {
+  const seconds = Math.ceil(wait / 1000);
+  return new ApiError("rate_limited", `Points come too fast: send the next in ${seconds} s.`, { retry_after_ms: wait }, { "retry-after": String(seconds) });
+};
+
 /** Refuses a point that is not as fine as it should be, or that came too soon after the last. */
 function checkPoint(was: Live, body: Given, now: number): void {
   const wrong = kindSpec("location").check(body, was.exact ? { exact: true } : {});
   if (wrong) throw invalid([{ field: wrong.field || "body", reason: wrong.reason, message: "Send latitude, longitude, accuracy_m and at, as fine as the person's answer was." } as InputIssue]);
   const wait = (was.put ?? -Infinity) + APART_MS - now;
-  if (wait <= 0) return;
-  const seconds = Math.ceil(wait / 1000);
-  throw new ApiError("rate_limited", `Points come too fast: send the next in ${seconds} s.`, { retry_after_ms: wait }, { "retry-after": String(seconds) });
-}
-
-/** putLive, with run `runId` read whole (`whole`) only for a point that is not refused before. `sees`: whether the caller's
- *  credential reaches the run at all. Only the one who shares a place is refused early: any other gets `whole`'s answer. */
-export async function sendLive(store: Settings, runId: string, { sees, whole }: { sees(): Promise<boolean>; whole(): Promise<RunMoment> }, by: string | undefined, body: Given, now: () => number): Promise<Sharing> {
-  if (by !== undefined && (await sees())) {
-    const was = await read(store, runId);
-    if (was?.by === by && !timeOver(was, now())) checkPoint(was, body, now());
-  }
-  return putLive(store, await whole(), by, body, now());
+  if (wait > 0) throw tooSoon(wait);
 }
 
 /** What anybody gets who shares nothing with the run now and never did: the answer for a run there is none of. */
-async function requireSharer(store: Settings, run: RunMoment, by: string | undefined): Promise<string> {
+async function requireSharer(store: Settings, run: Pick<RunMoment, "id">, by: string | undefined): Promise<string> {
   if (by === undefined || !(await sharers(store, run.id)).includes(by)) throw new ApiError("not_found", `no run ${run.id}`);
   return by;
+}
+
+/** What one who shared before is told once the row (`was`) is gone or another person's: why theirs ended is not told then. */
+async function overFor(store: Settings, runId: string, was: Live | undefined): Promise<Sharing> {
+  if (was) return { sharing: "over", ended_by: "message" };
+  return { sharing: "over", ended_by: (await sharers(store, runId)).length > 1 ? "other" : (((await store.settings.get(liveOverKey(runId))) as Ended | undefined) ?? "other") };
 }
 
 /** The newest point of `by`'s device for `run`, and whether it is still wanted. */
@@ -78,9 +79,7 @@ export async function putLive(store: Settings, run: RunMoment, by: string | unde
   const caller = await requireSharer(store, run, by);
   for (;;) {
     const was = await read(store, run.id);
-    // Another person's answer began one of theirs, or did since: why that ended is not told to this one.
-    if (was && was.by !== caller) return { sharing: "over", ended_by: "message" };
-    if (!was) return { sharing: "over", ended_by: (await sharers(store, run.id)).length > 1 ? "other" : (((await store.settings.get(liveOverKey(run.id))) as Ended | undefined) ?? "other") };
+    if (was?.by !== caller) return overFor(store, run.id, was);
     const why = run.terminal || run.heldIdle ? "done" : run.paused ? "other" : timeOver(was, now);
     if (why) {
       if (await end(store, run.id, was, why)) return { sharing: "over", ended_by: why };
@@ -95,8 +94,50 @@ export async function putLive(store: Settings, run: RunMoment, by: string | unde
   }
 }
 
-/** The person ends it. */
-export async function endLive(store: Settings, run: RunMoment, by: string | undefined): Promise<void> {
+/** The points being taken on this server, by run and sharer: each reads its run whole, so one at a time does. */
+const taking = new WeakMap<Settings, Map<string, object>>();
+
+/** putLive for a request, with run `runId` read whole (`whole`) only for a point that may be taken: whoever does not share,
+ *  a sharing that is over and a point that is refused are answered from the place's own rows. That it is over is told before
+ *  a point is refused, however soon it came: where the run's row, as the request read it, says that its work is done
+ *  (`ended`), it is read once more after the place's. `sees`: whether the caller's credential reaches the run at all. Which
+ *  point is kept is the store's to say (putLive), whichever server takes it. */
+export async function sendLive(store: Settings & Pick<Store, "runs">, runId: string, { sees, whole, ended }: { sees(): Promise<boolean>; whole(): Promise<RunMoment>; ended: boolean }, by: string | undefined, body: Given, now: () => number): Promise<Sharing> {
+  const caller = (await sees()) ? by : undefined;
+  let was = await read(store, runId);
+  for (; ; was = await read(store, runId)) {
+    if (caller === undefined || was?.by !== caller) {
+      await requireSharer(store, { id: runId }, caller);
+      return overFor(store, runId, was);
+    }
+    const time = timeOver(was, now());
+    if (!time && !ended) break;
+    const state = (await store.runs.get(runId))?.state;
+    const why = (FINAL_STATES as readonly string[]).includes(state ?? "") ? "done" : time;
+    if (!why) break;
+    if (await end(store, runId, was, why)) return { sharing: "over", ended_by: why };
+  }
+  checkPoint(was, body, now());
+  let here = taking.get(store);
+  if (!here) taking.set(store, (here = new Map()));
+  const [key, mine] = [`${runId} ${caller}`, {}];
+  if (here.has(key)) throw tooSoon(APART_MS);
+  here.set(key, mine);
+  const done = () => void (here.get(key) === mine && here.delete(key));
+  const timer = setTimeout(done, TAKING_MS).unref();
+  try {
+    // One taken since the row was read is in it now.
+    const latest = await read(store, runId);
+    if (latest?.by === caller) checkPoint(latest, body, now());
+    return await putLive(store, await whole(), caller, body, now());
+  } finally {
+    clearTimeout(timer);
+    done();
+  }
+}
+
+/** The person ends it. Nothing here waits for a point being taken: that one finds the sharing over. */
+export async function endLive(store: Settings, run: Pick<RunMoment, "id">, by: string | undefined): Promise<void> {
   const caller = await requireSharer(store, run, by);
   for (let was = await read(store, run.id); was?.by === caller; was = await read(store, run.id)) if (await end(store, run.id, was, "stop")) return;
 }

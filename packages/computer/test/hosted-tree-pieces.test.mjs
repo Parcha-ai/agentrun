@@ -198,17 +198,20 @@ test("a pull ended or its connection closed part way, between two pieces or whil
 		}
 });
 
-/** The synced folder /work over `connection`, listing what `list` was last given (path: bytes) as the daemon would, first
- *  `files`: nothing saved yet. `copied`: whether its listings are noted as a downloading connection's are. */
-async function folder(connection, files, { copied = true, more = [], stat, ...options } = {}, sinkOptions = {}) {
+/** The synced folder /work over `connection`, listing what `list` was last given (path: bytes, less those `hidden`) as the daemon would, first
+ *  `files`: nothing saved yet. `copied`: whether its listings are noted as a downloading connection's are; `shut`: the
+ *  directories its user can't read, each listed with nothing in it. */
+async function folder(connection, files, { copied = true, more = [], shut = [], stat, ...options } = {}, sinkOptions = {}) {
 	let entries = [];
 	const reads = [];
 	const asked = [];
 	const client = { ...connection.client, close() {}, call: (method, params, rest) => {
 		if (method === "files.list") {
-			const answer = { ok: true, value: { entries, truncated: false } };
+			const answer = shut.includes(params.path) ? { ok: false, error: { code: "denied", message: `${params.path}: permission denied` } } : { ok: true, value: { entries, truncated: false } };
 			return Promise.resolve(copied ? byCopies(answer) : answer);
 		}
+		if (method === "files.stat" && params.path.includes("/.not-there-")) return Promise.resolve({ ok: false, error: { code: "not_found", message: "no such file or directory" } });
+		if (method === "files.stat" && shut.includes(params.path)) return Promise.resolve({ ok: true, value: { type: "dir", size: 0, mode: 0o700, mtimeMs: 1 } });
 		if (method === "files.stat" && stat) return Promise.resolve({ ok: true, value: stat(params.path) });
 		if (method === "files.read" && params.path.startsWith("/work/")) reads.push(params.path);
 		if (method === "tar.pull.begin") asked.push(params.path);
@@ -217,10 +220,10 @@ async function folder(connection, files, { copied = true, more = [], stat, ...op
 	const sink = fakeSink(sinkOptions);
 	const sync = new FolderSync(client, sink, { root: "/work", ...options });
 	assert.equal((await sync.baseline()).ok, true);
-	const list = (now, mtimeOf = () => 1) => {
+	const list = (now, mtimeOf = () => 1, hidden = []) => {
 		const dirs = new Set();
 		for (const path of Object.keys(now)) for (let at = path.slice(0, path.lastIndexOf("/")); at !== "/work"; at = at.slice(0, at.lastIndexOf("/"))) dirs.add(at);
-		entries = [...[...dirs].sort().map((path) => ({ path, type: "dir", size: 0, mode: 0o755, mtimeMs: 1 })), ...Object.entries(now).map(([path, bytes]) => ({ path, type: "file", size: bytes.length, mode: 0o644, mtimeMs: mtimeOf(path) })), ...more];
+		entries = [...[...dirs].sort().map((path) => ({ path, type: "dir", size: 0, mode: 0o755, mtimeMs: 1 })), ...Object.entries(now).map(([path, bytes]) => ({ path, type: "file", size: bytes.length, mode: 0o644, mtimeMs: mtimeOf(path) })), ...more].filter(({ path }) => !hidden.includes(path));
 	};
 	list(files);
 	const puts = () => sink.calls.filter(([call]) => call === "put").map(([, path]) => path);
@@ -461,6 +464,25 @@ test("a folder saved while it was filled, more than half of every directory of i
 	assert.deepEqual(await left(m), []);
 });
 
+test("the last of a folder saved while it was filled, one file in thirteen of every directory, comes by one tar too", async (t) => {
+	const all = evenly(0, 1570, 12_700);
+	const { connection, m, slow } = await world(t, all, { tree: { pieceBytes: 8 * 1024 * 1024 } });
+	const { sync, asked, reads, puts, list } = await folder(connection, evenly(0, 1449, 12_700));
+	assert.equal((await sync.sync()).ok, true);
+	// What was saved has had its second look (a file as new as its listing), so only what is new is read.
+	await new Promise((done) => setTimeout(done, 1_100));
+	assert.equal((await sync.sync()).ok, true);
+	asked.length = 0;
+	reads.length = 0;
+	list(all);
+	const before = puts().length;
+	assert.equal((await sync.sync()).ok, true);
+	assert.deepEqual([asked, reads], [["/work/tree"], []]);
+	assert.deepEqual(puts().slice(before).sort(), names(evenly(1449, 1570)));
+	assert.equal(slow(), 0);
+	assert.deepEqual(await left(m), []);
+});
+
 test("where no copy of such a folder can be made, its new files alone are read, and the daemon's own tar of it is not", async (t) => {
 	for (const how of ["fail", { failsAt: 2 }]) {
 		const all = evenly(0, 1500);
@@ -547,7 +569,7 @@ test("where the new files are all in one of two folders, that one is the tar, an
 });
 
 test("a hundred small files changed in a large saved folder are read on their own", async (t) => {
-	const saved = { ...evenly(0, 1500), "/work/tree/saved.bin": Buffer.alloc(16_000_000, 7) };
+	const saved = { ...evenly(0, 1500), "/work/tree/saved.bin": Buffer.alloc(80_000_000, 7) };
 	const { connection, m } = await world(t, saved);
 	const { sync, asked, reads, puts, list } = await folder(connection, saved);
 	assert.equal((await sync.sync()).ok, true);
@@ -572,6 +594,68 @@ test("a folder over the most entries is never read whole, and what is left out o
 	assert.ok(!asked.includes("/work/tree"));
 	assert.ok(puts().length <= SYNC_MAX_ENTRIES);
 	assert.equal(new Set(puts()).size, puts().length);
+});
+
+test("a folder that can't be read rules out every downloaded tar above it, saved before or not, and one beside it still comes whole", async (t) => {
+	const all = spread(0, 40);
+	const hidden = "/work/tree/p020/private";
+	const { connection } = await world(t, all);
+	const { sync, asked, reads, puts } = await folder(connection, all, { shut: [hidden], more: [{ path: hidden, type: "dir", size: 0, mode: 0o700, mtimeMs: 1 }] });
+	assert.deepEqual((await sync.sync()).error.unsaved.unkept, { named: [{ path: "tree/p020/private", dir: true, reason: "unreadable" }], count: 1, entries: 1 });
+	assert.deepEqual(asked.filter((path) => path === "/work/tree" || path === "/work/tree/p020" || path === hidden), []);
+	assert.ok(asked.length >= 39);
+	assert.deepEqual(puts().sort(), names(all));
+	assert.ok(reads.length <= 6, `${reads.length} files read on their own`);
+});
+
+test("a folder whose saved files can't be read any more rules out every downloaded tar above it, and what was saved of it stays", async (t) => {
+	const first = { ...spread(0, 1), "/work/tree/private/kept.txt": Buffer.from("kept") };
+	const all = { ...spread(0, 40), "/work/tree/private/kept.txt": Buffer.from("kept") };
+	const { connection } = await world(t, all);
+	const shut = [];
+	const { sync, sink, asked, puts, list } = await folder(connection, first, { shut });
+	assert.equal((await sync.sync()).ok, true);
+	const before = puts().length;
+	asked.length = 0;
+	shut.push("/work/tree/private");
+	list({ ...spread(0, 40), "/work/tree/private/x": Buffer.from("") }, () => 1, ["/work/tree/private/x"]);
+	const told = await sync.sync();
+	assert.equal(told.error?.code, "refused");
+	assert.deepEqual(told.error.unsaved.unkept.named, [{ path: "tree/private", dir: true, reason: "unreadable" }]);
+	assert.ok(!asked.includes("/work/tree"));
+	assert.deepEqual(puts().slice(before).sort(), names(spread(1, 40)));
+	assert.deepEqual(sink.calls.filter(([call]) => call === "remove"), []);
+});
+
+test("a folder that can't be read in one saved while it was filled: no tar above it, and all the rest is saved", async (t) => {
+	const all = evenly(0, 1500);
+	const { connection } = await world(t, all);
+	const shut = [];
+	const more = [];
+	const { sync, sink, asked, puts, list } = await folder(connection, evenly(0, 930), { shut, more });
+	assert.equal((await sync.sync()).ok, true);
+	const before = puts().length;
+	asked.length = 0;
+	const hidden = `${Object.keys(all)[0].slice(0, Object.keys(all)[0].lastIndexOf("/"))}/private`;
+	shut.push(hidden);
+	more.push({ path: hidden, type: "dir", size: 0, mode: 0o700, mtimeMs: 1 });
+	list(all);
+	assert.deepEqual((await sync.sync()).error.unsaved.unkept.named, [{ path: hidden.slice("/work/".length), dir: true, reason: "unreadable" }]);
+	assert.deepEqual(asked.filter((path) => `${hidden}/`.startsWith(`${path}/`)), []);
+	assert.deepEqual(puts().slice(before).sort(), names(evenly(930, 1500)));
+	assert.deepEqual(sink.calls.filter(([call]) => call === "remove"), []);
+});
+
+test("a name that can't be stored rules out no downloaded tar above it: the folder comes as one, without that file", async (t) => {
+	const all = spread(0, 40);
+	const { connection, m } = await world(t, all);
+	m.files.set("/work/tree/p020/a\\b", Buffer.from("no"));
+	const { sync, asked, reads, puts } = await folder(connection, all, { more: [{ path: "/work/tree/p020/a\\b", type: "file", size: 2, mode: 0o644, mtimeMs: 1 }] });
+	const told = await sync.sync();
+	assert.equal(told.error?.code, "refused");
+	assert.deepEqual(told.error.unsaved.unkept.named, [{ path: "tree/p020/a\\b", dir: false, reason: "name" }]);
+	assert.deepEqual([asked, reads], [["/work/tree"], []]);
+	assert.deepEqual(puts().sort(), names(all));
 });
 
 test("a log being written beside many new directories does not keep them from coming as one tar, and is not saved out of it", async (t) => {

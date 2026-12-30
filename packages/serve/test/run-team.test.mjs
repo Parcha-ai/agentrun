@@ -7,7 +7,7 @@ import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { test } from "node:test";
-import { givePlace } from "../dist/given-place.js";
+import { givePlace, holdsPlace } from "../dist/given-place.js";
 import { saidIn, teamCall } from "../dist/runner/team-rows.js";
 import { sendCommand } from "../dist/runner/commands.js";
 import { WAKE_KEPT_PAST_MS, WAKE_KEPT_TOO_LONG, WAKE_RESTS, wakeTarget } from "../dist/run-wakes.js";
@@ -17,7 +17,8 @@ import { teamWakeId } from "../dist/team-workers.js";
 import { saved } from "../dist/team-tool.js";
 import { localWorkspace } from "../dist/workspace/index.js";
 import { isMessageRow } from "../dist/timeline/index.js";
-import { raw, serverStoreOnTarget } from "./store-target.mjs";
+import { agentOf, box } from "./revision-move-support.mjs";
+import { onPostgres, raw, serverStoreOnTarget } from "./store-target.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
 import { runEntries } from "./goes-on-support.mjs";
 import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
@@ -25,6 +26,8 @@ import { mintSecret } from "../dist/standard-webhooks.js";
 import { openStore } from "../dist/store/index.js";
 import { moneyOf } from "../dist/host-cap.js";
 import { readLaunchBody } from "../dist/run-launch.js";
+import { revisionMoveOf } from "../dist/run-revision-move.js";
+import { TurnSince } from "../dist/runs-over-store.js";
 import { Triggers } from "../dist/triggers.js";
 import { stopMarkerOf } from "../dist/webhooks.js";
 import { armed, fakeClock, hookServer, until } from "./trigger-support.mjs";
@@ -943,7 +946,7 @@ async function handedWorker(t) {
       await db.close();
     }
   };
-  return { ...one, run, put, hand, row, end: () => writeFileSync(go, ""), ended, read, saved };
+  return { ...one, run, work: work(run), put, hand, row, end: () => writeFileSync(go, ""), ended, read, saved };
 }
 
 test("a worker's file is read and saved cut of a key the worker was handed, while it works and once its end erased the key", { timeout: 240_000 }, async (t) => {
@@ -985,6 +988,31 @@ test("a worker's file its end did not count as it is now is neither read nor sav
   await one.row("UPDATE run_launch SET census = ? WHERE run_id = ?", JSON.stringify("unscanned"), one.run);
   assert.match(await one.read("clean.txt"), FILE_REFUSED, "a run no end counted");
   assert.equal(await one.saved("clean.txt"), undefined);
+});
+
+test("files checked as read, 43", { timeout: 240_000 }, async (t) => {
+  const one = await handedWorker(t);
+  await one.store().settings.put(`run-folder:${one.run}`, { by: "computer" });
+  await one.put("notes.txt", `seen ${HANDED} here\n`);
+  await one.put("picture.png", Buffer.concat([Buffer.from([0, 1, 2]), Buffer.from(HANDED)]));
+  const spill = join(one.work, "..", "exec-out");
+  mkdirSync(spill, { recursive: true });
+  writeFileSync(join(spill, "x.out"), `printed ${HANDED}\n`);
+  await one.hand();
+  one.end();
+  await one.ended();
+  assert.equal(await one.read("notes.txt"), "seen [redacted] here\n");
+  assert.equal(await one.saved("notes.txt"), "seen [redacted] here\n");
+  assert.match(await one.read("picture.png"), /only a text file/);
+  assert.equal(await one.saved("picture.png"), undefined);
+  for (const path of ["../exec-out/x.out", "exec-out/x.out", "a/../../exec-out/x.out"]) {
+    assert.match(await one.read(path), /path is one of its files|no such file/, path);
+    assert.equal(await one.saved(path), undefined, path);
+  }
+  assert.ok(!JSON.stringify((await one.call({ action: "read", name: "a" })).files).includes("x.out"));
+  await one.put("late.txt", `seen ${HANDED} here\n`);
+  assert.match(await one.read("late.txt"), FILE_REFUSED);
+  assert.equal(await one.saved("late.txt"), undefined);
 });
 
 test("a worker whose handed key can't be read back here shows and saves no file, and one handed while a file is read is cut from it", { timeout: 240_000 }, async (t) => {
@@ -1357,6 +1385,50 @@ test("a place given to a worker stays with its team, a worker started later too,
   assert.ok((await one.api("GET", `/runs/${later}/export`)).status >= 400);
 });
 
+/** Writes what lead `run`'s launch says it was offered, `undefined` for one from before launches said so. */
+async function offered(one, run, offers) {
+  const db = await raw(onPostgres ? `pg:${process.env.AGENTRUN_STORE_SCHEMA}` : join(one.dir, "agents", "store.sqlite"));
+  const { device_answers: _, ...body } = JSON.parse((await db.get("SELECT body FROM run_launch WHERE run_id = ?", run)).body);
+  await db.run("UPDATE run_launch SET body = ? WHERE run_id = ?", JSON.stringify({ ...body, ...(offers ? { device_answers: offers } : {}) }), run);
+  await db.close();
+}
+
+test("a worker is offered nothing that stays with a run unless its lead was, and nothing of it where its lead's launch does not say", { timeout: 240_000 }, async (t) => {
+  const one = await teamed(t, { options: { deviceAnswers: "location,contact,confirm" } });
+  const offers = async (run) => (await one.store().runs.launch(run)).body.device_answers;
+  await offered(one, one.lead, ["location", "confirm"]);
+  assert.deepEqual(await offers(await one.worker("some", "Hello.", { agentId: "w2" })), ["location", "confirm"]);
+  await offered(one, one.lead, undefined);
+  assert.deepEqual(await offers(await one.worker("none", "Hello.", { agentId: "w3" })), ["confirm"]);
+});
+
+test("a lead offered nothing that stays with it is not moved to a computer that outlasts it once a worker was given a place; one whose team holds nothing moves", { timeout: 240_000 }, async (t) => {
+  const one = await teamed(t, { options: { deviceAnswers: "location,confirm" } });
+  const free = await one.start("lead");
+  await one.is(free);
+  const asks = await one.worker("asks", `Tag a.\n${calls([["ask_person", { questions: [{ question: "Where are you?", wants: "location" }] }]])}`, { agentId: "w2" });
+  await one.is(asks, "input_required");
+  const { pending } = (await one.api("GET", `/runs/${asks}`)).body;
+  assert.equal((await one.api("POST", `/runs/${asks}/messages`, { answers: [{ question: 0, given: { latitude: 52.52, longitude: 13.38, accuracy_m: 1000, at: "2026-12-28T14:03:00Z" } }], question_asked_at: pending.asked_at })).status, 202);
+  await one.is(asks);
+  // As a lead started while the server offered no place has it: its workers were offered one after the setting changed.
+  for (const run of [one.lead, free]) await offered(one, run, ["confirm"]);
+  const { deps, entry, revision } = agentOf({ computer: box });
+  const next = agentOf({ computer: { ...box, volumes: { "/data": "shared" } } }, "r2").revision;
+  const move = async (id, to = next) => {
+    const [row, { body }] = [await one.store().runs.get(id), await one.store().runs.launch(id)];
+    const moved = await revisionMoveOf(deps, entry, row, readLaunchBody(body), revision, { revision: to, version: 2 }, { asked: "r2", content: "Go on.", keys: [], ownModelKey: false, holds: () => holdsPlace(one.store(), id) });
+    return (afterTurn = `${row.epoch}.${row.endedAt}`) => moved.relaunch(body, { messageId: "m", afterTurn, at: Date.now() }).device_answers;
+  };
+  await assert.rejects(move(one.lead), (error) => error.code === "not_continuable" && /keeps files after a run/.test(error.message));
+  const moved = await move(free);
+  assert.deepEqual(moved(), ["confirm"], "what it may ask for is as it was");
+  // A turn since that was read may have given a worker one.
+  assert.throws(() => moved("9999.1"), TurnSince);
+  // To a computer that ends with the run it moves whatever its team holds.
+  assert.deepEqual((await move(one.lead, agentOf({ computer: box, instructions: "Ask again." }, "r2").revision))("9999.1"), ["confirm"]);
+});
+
 test("a worker is never offered a place shared while it works, and takes none", { timeout: 240_000 }, async (t) => {
   const one = await teamed(t, { options: { deviceAnswers: "location", liveLocation: "1" } });
   const asks = await one.worker("asks", `Tag a.\n${calls([["ask_person", { questions: [{ question: "Where are you?", wants: "location", live: true }] }]])}`, { agentId: "w2" });
@@ -1367,7 +1439,8 @@ test("a worker is never offered a place shared while it works, and takes none", 
   const given = { latitude: 52.52, longitude: 13.38, accuracy_m: 1000, at: "2026-12-28T14:03:00Z" };
   const answer = (more) => one.api("POST", `/runs/${asks}/messages`, { answers: [{ question: 0, given: { ...given, ...more } }], question_asked_at: pending.asked_at });
   const refused = await answer({ live: true });
-  assert.deepEqual([refused.status, refused.body.error?.fields?.[0]?.field], [422, "answers[0].given.live"], JSON.stringify(refused.body));
+  // Its question is one for a single place, for that is all it was offered.
+  assert.deepEqual([refused.status, refused.body.error?.fields?.[0]?.field], [422, "answers[0].given"], JSON.stringify(refused.body));
   assert.equal((await answer({})).status, 202);
   await one.is(asks);
   assert.equal((await one.store().settings.all({ prefix: "run_live_" })).length, 0);

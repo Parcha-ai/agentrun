@@ -29,6 +29,7 @@
 //             its own; for a source file its path under src/, as .ts or .js) picks the tests that are or import that
 //             file; for a code file, only a file outside the package's source counts. A code file no test reaches either way
 //             picks its package's test files that import by a computed path themselves.
+//   reach     REACHES below, a test that a change to certain files always runs: what they do shows only through a whole server.
 //   smoke     SMOKE below, a fast file per package, always (--no-smoke drops it), so a round catches a gross break.
 //   tree      TREE_WIDE below, a test that reads every tracked file of a kind (git ls-files), for any change at all: any
 //             path may break it, and no import or name says so.
@@ -90,12 +91,40 @@ export const TREE_WIDE = {
 /** The tests that hold a list, a count or a hash of what the source declares (the routes, the package layers, a skill's length)
  *  and import none of it by a path a change would show: near runs them for any change. Same shape as TREE_WIDE. */
 export const GUARDS = {
-  'test:release': ['scripts/check-direction.test.mjs'],
+  'test:release': ['scripts/check-direction.test.mjs', 'scripts/ci-affected.test.mjs'],
   '@parcha/agentrun': ['test/skill.test.mjs'],
   '@parcha/agentrun-serve': ['test/server-extraction-contract.test.mjs', 'test/server-reads-contract.test.mjs'],
 };
 
-/** Near leaves a test file that takes longer than this (scripts/ci-timings.json) to the merge queue, unless it changed. */
+// How a run books what its calls cost.
+const BOOKING = [
+  'test/adapter-paid-call-booking.test.mjs', 'test/adapter-pi-cap-run-booking.test.mjs', 'test/adapter-pi-retry-booking.test.mjs', 'test/in-flight-bookings.test.mjs',
+  'test/runner-cli-booking.test.mjs', 'test/runner-paid-call-books.test.mjs', 'test/runner-pi-booking.test.mjs',
+];
+/** The tests of what a call costs and how a run books it, for a change to the files that price, start, book or cap one: a
+ *  media call, then a model's or a computer's. They reach those files through a whole server, which no import shows. Near
+ *  runs each, however long it takes. */
+export const REACHES = [
+  {
+    paths: /^packages\/serve\/src\/(?:.+\/)?(?:fal-[^/]+|media-[^/]+|cap|cap-[^/]+|working-spend)\.ts$/,
+    suite: '@parcha/agentrun-serve',
+    files: ['test/media-chain.test.mjs', 'test/media-http.test.mjs', ...BOOKING],
+  },
+  {
+    paths: /^packages\/serve\/src\/(?:model-prices|prices|turn-rates|run-limits|turn-budget|turn-limits|model-charger|absorbed|decision-cap|compute-cost|browser-cost|browser-cost-state|learning-cost|cost-heal|timeline\/legacy-cap-refusal|store\/turn-limits|runner\/(?:metrics|runner-metrics|book-cut|jev-allowance|turn-limits)|(?:.+\/)?(?:cap|cap-[^/]+|working-spend))\.ts$/,
+    suite: '@parcha/agentrun-serve',
+    files: [...BOOKING, 'test/cap-never-passed.test.mjs', 'test/cap-rates-cli.test.mjs', 'test/cap-key-raise-rated.test.mjs', 'test/cap-wrapup-billed.test.mjs', 'test/end-charge-reports.test.mjs'],
+  },
+  // What a turn may spend also holds a media call back, and a decision's cap a workflow's.
+  { paths: /^packages\/serve\/src\/(?:turn-budget|(?:store\/|runner\/)?turn-limits)\.ts$/, suite: '@parcha/agentrun-serve', files: ['test/media-chain.test.mjs'] },
+  { paths: /^packages\/serve\/src\/decision-cap\.ts$/, suite: '@parcha/agentrun-serve', files: ['test/workflow-cap.test.mjs'] },
+  // What the server says of a run's budgets (GET /capabilities, the OpenAPI document) and the limits it takes.
+  { paths: /^packages\/serve\/src\/(?:run-limits|server|openapi)\.ts$/, suite: '@parcha/agentrun-serve', files: ['test/run-limits-routes.test.mjs'] },
+  // The cap in a host's own dollars, which the team tool says.
+  { paths: /^packages\/serve\/src\/host-cap\.ts$/, suite: '@parcha/agentrun-serve', files: ['test/host-cap.test.mjs', 'test/host-cap-who.test.mjs'] },
+];
+
+/** Near leaves a test file that takes longer than this (scripts/ci-timings.json) to the merge queue, unless it changed or REACHES names it. */
 export const NEAR_SECONDS = 40;
 // Near runs a test that lists source folders for any change, when it is quicker than this: no import says what it reads.
 const SCAN_SECONDS = 10;
@@ -424,7 +453,7 @@ const pathIn = (set, file) => (set.dir === '.' ? file : `${set.dir}/${file}`);
  * quick ones that list source folders, and SMOKE, TREE_WIDE and GUARDS. `seconds` maps a test file, from the root, to its time.
  * A name many files share (README.md, index.ts) counts only written after its own folder.
  */
-export function selectNear(root, changed, { sets = readTestSets(root), packages = readPackages(root), smoke = SMOKE, treeWide = TREE_WIDE, guards = GUARDS, seconds = {} } = {}) {
+export function selectNear(root, changed, { sets = readTestSets(root), packages = readPackages(root), smoke = SMOKE, treeWide = TREE_WIDE, guards = GUARDS, reaches = REACHES, seconds = {} } = {}) {
   const resolve = resolver(root, packages);
   const paths = [...new Set(changed)].sort();
   const wanted = new Set(paths);
@@ -441,7 +470,7 @@ export function selectNear(root, changed, { sets = readTestSets(root), packages 
   const picks = new Map(), counts = new Map(paths.map((path) => [path, {}])), slow = [];
   const add = (set, file, kind, path) => {
     const at = pathIn(set, file);
-    if (kind !== 'test' && !wanted.has(at) && seconds[at] > NEAR_SECONDS) { if (!slow.includes(at)) slow.push(at); return; }
+    if (kind !== 'test' && kind !== 'reach' && !wanted.has(at) && seconds[at] > NEAR_SECONDS) { if (!slow.includes(at)) slow.push(at); return; }
     const mine = picks.get(set) ?? new Map();
     picks.set(set, mine);
     const reasons = mine.get(file) ?? [];
@@ -475,13 +504,18 @@ export function selectNear(root, changed, { sets = readTestSets(root), packages 
   always(smoke, 'SMOKE', 'smoke');
   always(treeWide, 'TREE_WIDE', 'tree');
   always(guards, 'GUARDS', 'guard');
+  for (const { paths: which, suite, files } of reaches) for (const path of paths.filter((one) => which.test(one))) for (const file of files) {
+    const set = sets.find((one) => one.name === suite);
+    if (set?.files.includes(file)) add(set, file, 'reach', path);
+    else warnings.push(`REACHES names ${suite} ${file}, which is not one of its test files here; update REACHES in scripts/test-affected.mjs`);
+  }
   const suites = sets.filter((set) => picks.has(set)).map((set) => {
     const mine = picks.get(set);
     const files = [...mine.keys()].sort();
     return { name: set.name, dir: set.dir, files, why: Object.fromEntries(files.map((file) => [file, mine.get(file)])), command: (options) => set.command(files, options) };
   });
   const notes = (path) => (Object.keys(counts.get(path)).length ? {} : { note: isFile(root, path) ? 'no test imports or names it' : 'deleted; no test names it' });
-  return { suites, paths: paths.map((path) => ({ path, kinds: counts.get(path), ...notes(path) })), warnings, slow: slow.sort() };
+  return { suites, paths: paths.map((path) => ({ path, kinds: counts.get(path), ...notes(path) })), warnings, slow: slow.filter((at) => !sets.some((set) => [...(picks.get(set)?.keys() ?? [])].some((file) => pathIn(set, file) === at))).sort() };
 }
 
 /**

@@ -63,6 +63,7 @@
         "PATCH /runs/{run_id}",
         "POST /runs/{run_id}/pull-request-events",
         "POST /runs/{run_id}/wake-events",
+        "POST /runs/{run_id}/keys-ended",
         "POST /runs/{run_id}/pause",
         "POST /runs/{run_id}/resume",
         "GET /embedded-device",
@@ -299,6 +300,7 @@
       "changed": [
         "PUT /agents/{agent_id}/definition",
         "GET /runs/{run_id}/timeline",
+        "GET /runs/{run_id}",
         "GET /agents",
         "GET /agents/{agent_id}/runs",
         "GET /agents/{agent_id}",
@@ -310,7 +312,6 @@
         "POST /runs/{run_id}/messages",
         "POST /agents/{agent_id}/runs",
         "POST /agents",
-        "GET /runs/{run_id}",
         "GET /usage"
       ],
       "fields": [
@@ -462,6 +463,7 @@
         "Run.not_exportable",
         "Run.warnings",
         "Run.claim",
+        "Run.claim_history",
         "Run.place",
         "Run.computer",
         "Run.learning",
@@ -630,6 +632,7 @@
         "Features.operator_system",
         "Features.egress_open",
         "Features.files_from_run",
+        "Features.files_from_run_any_folder",
         "Features.existing_computer",
         "Features.run_files_incomplete",
         "Features.run_mcp_grants",
@@ -656,6 +659,7 @@
         "Features.slack",
         "Features.triggers",
         "Features.launch_hook",
+        "Features.launch_hook_news",
         "Features.email",
         "Features.sdk_runs",
         "Features.agents.revisions",
@@ -678,6 +682,7 @@
         "Capabilities.budgets.allowances_used",
         "Capabilities.budgets.cap_spent",
         "Capabilities.budgets.host_cap",
+        "Capabilities.budgets.host_cap_with_caller",
         "Capabilities.budgets.rates",
         "Cost.limits.rates",
         "RunCreate.limits.rates",
@@ -1745,7 +1750,23 @@
             "$ref": "#/components/responses/Unavailable"
           }
         },
+        "parameters": [
+          {
+            "name": "claims",
+            "in": "query",
+            "required": false,
+            "description": "`whole`: a run that ended or was stopped says each claim that held it (`claim_history`). Absent, the answer names none.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "whole"
+              ]
+            }
+          }
+        ],
+        "x-agentrun-options-second": "It shipped as (run_id, options) before it took `claims`: a call written that way still passes its options.",
         "x-agentrun-serve-changed": {
+          "claims": "claimhistory/1",
           "responses": "purge/1"
         },
         "x-agentrun-audience": "customer"
@@ -10668,6 +10689,94 @@
           },
           "500": {
             "$ref": "#/components/responses/Internal"
+          }
+        },
+        "x-agentrun-audience": "machine"
+      }
+    },
+    "/runs/{run_id}/keys-ended": {
+      "post": {
+        "x-agentrun-serve": "runkeysended/1",
+        "operationId": "endRunKeys",
+        "tags": [
+          "runs"
+        ],
+        "summary": "Say which keys handed to a run open nothing any more",
+        "description": "From a server token that names no person: the host that handed a run keys of its own (`model_key`, `keys`, `mcp_auth`) says which of them ended. Say it once a key is refused where it was used. A file a later turn wrote is read once every key the turns before were handed has ended or was handed again. It may come before, while or after the run works another turn, and more than once.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/RunId"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "sha256"
+                ],
+                "properties": {
+                  "sha256": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 64,
+                    "items": {
+                      "type": "string",
+                      "pattern": "^[0-9a-f]{64}$"
+                    },
+                    "description": "The SHA-256 of each key, in lowercase hex: of the token alone, without an authorization header's scheme."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Taken.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "run_id"
+                  ],
+                  "properties": {
+                    "run_id": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "410": {
+            "$ref": "#/components/responses/Gone"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
           }
         },
         "x-agentrun-audience": "machine"
@@ -38055,7 +38164,7 @@
                           "type": "null"
                         }
                       ],
-                      "description": "What learning changed for the agent: its completed agentic runs that started from at least one learned item, a correction or a learned workflow they could run (`after`), against those that started before its first item (`before`: before the earlier of its first merge and the start of its first run that started from one, so a person's first correction counts too). A later run with learning off, or seeded with no item (no correction, every workflow retired), an imported and an archived run are on neither side. A run that kept rounds of learning and that a message opened again after it answered is left out of both sides, as the time between is waiting; a run opened again only by a grade or a correction counts, at the time to its first answer. Null unless both sides count 2 runs or more: say it \"on N runs\", N `after.runs`. Read from the runs' rows and the learning ledger, no run's files opened.",
+                      "description": "What learning changed for the agent: its completed agentic runs that started from at least one learned item, a correction or a learned workflow they could run (`after`), against those that started before its first item (`before`: before the earlier of its first merge and the start of its first run that started from one, so a person's first correction counts too). A later run with learning off, or seeded with no item (no correction, every workflow retired), an imported and an archived run are on neither side. A run that a message or one of its wakes opened again after it answered is left out of both sides, as the time between is waiting; a run opened again only by a grade or a correction counts, at the time to its first answer. Null unless both sides count 2 runs or more: say it \"on N runs\", N `after.runs`. Read from the runs' rows and the learning ledger, no run's files opened.",
                       "x-agentrun-serve": "learning/2"
                     }
                   }
@@ -66773,6 +66882,11 @@
                 "description": "Whether a run's start and PATCH /runs/{run_id} take `host_cap` (RunCreate `host_cap`). Absent on an earlier server, which refuses the field (422).",
                 "x-agentrun-serve": "hostcap/1"
               },
+              "host_cap_with_caller": {
+                "type": "boolean",
+                "description": "Whether a server token may send `host_cap` on a request that names a caller (AgentRun-Caller). Absent on an earlier server, which refuses it there (403).",
+                "x-agentrun-serve": "hostcapcaller/1"
+              },
               "cap_pricing": {
                 "type": "boolean",
                 "description": "Whether POST /agents/{agent_id}/runs and POST /runs take `cap_pricing: \"expected\"` (RunCreate `cap_pricing`): a run whose model requests are priced at what their cache is expected to make them cost, whose booked spend can pass its cap by what a cache miss cost. Absent on an earlier server, which refuses the field (422)."
@@ -68426,6 +68540,11 @@
             "description": "Whether POST /agents/{agent_id}/runs and POST /runs take `files_from_run` (RunCreate `files_from_run`: an earlier run's whole folder to start with) from a server token: true while every runner seen in the last 30 seconds runs release 0.1.0-beta.1700 or later. Earlier servers omit this feature and refuse the field (422).",
             "x-agentrun-serve": "filesfromrun/1"
           },
+          "files_from_run_any_folder": {
+            "type": "boolean",
+            "description": "Whether `files_from_run` takes an earlier run's folder of any kind: true while every runner seen in the last 30 seconds runs release 0.1.0-beta.1760 or later. Earlier servers omit this feature.",
+            "x-agentrun-serve": "filesfromrun/2"
+          },
           "existing_computer": {
             "type": "boolean",
             "description": "Whether POST /agents/{agent_id}/runs and POST /runs take `computer` (RunCreate `computer`: a sandbox that exists already) from a server token the operator lists: true only where AGENTRUN_EXISTING_COMPUTER_TOKENS lists one, a launch hook is set, this server has a key for the sandboxes' provider, and every runner seen in the last 30 seconds runs release 0.1.0-beta.1670 or later or a canary of this server's own build. While an earlier runner is present, a start with it, and a message to such a run, is 503 `unavailable`, nothing written. Earlier servers omit this feature and refuse the field (422).",
@@ -68998,6 +69117,11 @@
             "type": "boolean",
             "description": "Whether this server has its launch hook (`AGENTRUN_LAUNCH_HOOK_URL` and `AGENTRUN_LAUNCH_HOOK_SECRET`): each trigger firing that would start a run is handed to the hook's host, which decides on it and starts its run, and on a server that serves the run API only (`AGENTRUN_API_ONLY=1`) so is a workspace's repository scan. False on a server with no hook: on one that serves the run API only, nothing is handed to a host, and its start says so in one error-level line, `launch_hook_off`, naming each. Absent on an earlier server, which doesn't say.",
             "x-agentrun-serve": "launchhookstate/1"
+          },
+          "launch_hook_news": {
+            "const": true,
+            "description": "A wake that tells a lead of its workers is handed to the launch hook's host with `news`: each thing that woke the lead, as fields. Absent on an earlier server, which sends the text alone.",
+            "x-agentrun-serve": "launchhooknews/1"
           },
           "email": {
             "type": "object",
@@ -72340,7 +72464,7 @@
                 "description": "The host's own dollars for one of this server's."
               }
             },
-            "description": "For a host that keeps its budgets in dollars of its own: the run's cap in them, beside `max_cost_usd`. Only the `team` tool reads it, for the sums it checks and says; the run is held to `max_cost_usd` as without it. Only a server token without AgentRun-Caller may send it (403 otherwise), and no read answers it. Not beside `limits.rates` (422 `not_allowed`). Check `capabilities.budgets.host_cap` first.",
+            "description": "For a host that keeps its budgets in dollars of its own: the run's cap in them, beside `max_cost_usd`. Only the `team` tool reads it, for the sums it checks and says; the run is held to `max_cost_usd` as without it. Only a server token may send it (403 otherwise), and no read answers it. Not beside `limits.rates` (422 `not_allowed`). Check `capabilities.budgets.host_cap` first, and `budgets.host_cap_with_caller` before sending it with AgentRun-Caller.",
             "x-agentrun-serve": "hostcap/1"
           },
           "operator_system": {
@@ -75079,6 +75203,11 @@
                 ],
                 "format": "date-time",
                 "description": "When it failed. A run reopened by a follow-up keeps naming an earlier turn's until a later one fails, so compare it with when the turn began. Null for one that failed on a server that did not record it."
+              },
+              "left_out": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "How many files and folders the copy left out, where it saved every other one: those that did not fit under the folder's limits, and those it can't keep by their name or because the computer's user can't read them. A folder that can't be read counts as one. Absent when the copy failed in any other way, so what is missing is not known."
               }
             },
             "description": "The last copy of the run's files out of its computer, made when the run ends or pauses, did not land, so files written there since the copy before it may be missing from the run's folder. The newest one, when it happened more than once. It changes nothing else: the run's status, result and error are its own, and nothing is run again. Absent when no such copy failed, or when the run's next runner took the same computer back and saved what that copy left. Trust its absence once `ended_at` is set: a copy is made before then. On a run that works on a sandbox that exists already (RunCreate `computer`) it is the copy of `outputs/` after a turn, and `message` names the files that were left out and why. A cancelled run reads `cancelled` before its copy is made, so go by `ended_at`, never by `status` alone. While the run is paused or waits on someone it says nothing yet, as that copy may still be under way (30 seconds at most). A run with learning on makes one more copy after it reads as ended, once its learning is done, so what a background program wrote in between may still be named later; `completed_turn` is there once that is done too.",
@@ -75232,6 +75361,44 @@
             },
             "description": "The runner holding the run now, when one does (a running run): its id, the claim's count, and when the claim runs out. Null when no runner holds the run.",
             "x-agentrun-serve": "claim/1"
+          },
+          "claim_history": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "runner",
+                "epoch",
+                "from",
+                "until"
+              ],
+              "properties": {
+                "runner": {
+                  "type": "string",
+                  "description": "The id of the runner process that held the run, as `claim.runner` said it."
+                },
+                "epoch": {
+                  "type": "integer",
+                  "description": "The claim's count, as `claim.epoch` said it."
+                },
+                "from": {
+                  "type": "string",
+                  "format": "date-time",
+                  "description": "When the runner claimed the run."
+                },
+                "until": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "format": "date-time",
+                  "description": "When the claim ended or stopped the run; after a look-back this is later than the run's `ended_at`, as the claim goes on until the look-back is done. Null for every other claim, whose end is not given: the run parked, was handed back, or its runner was lost, or a later message opened the run again. Such a claim ended some time before the next claim's `from` if there is one, and the run may have waited unheld between the two."
+                }
+              }
+            },
+            "description": "On a run read that asks for it (GET /v2/runs/{run_id}?claims=whole), once the run has ended or was stopped: each claim that held it, oldest first. Absent on every other read and on a list, while a runner still looks back at the ended run, and for a run with no claim on record (never claimed, imported, or claimed before claims were recorded); claims that old are missing from it.",
+            "x-agentrun-serve": "claimhistory/1"
           },
           "place": {
             "oneOf": [
@@ -81606,7 +81773,7 @@
                 "description": "The host's own dollars for one of this server's."
               }
             },
-            "description": "For a host that keeps its budgets in dollars of its own: the run's cap in them, beside `max_cost_usd`. Only the `team` tool reads it, for the sums it checks and says; the run is held to `max_cost_usd` as without it. Only a server token without AgentRun-Caller may send it (403 otherwise), and no read answers it. Not beside `limits.rates` (422 `not_allowed`). Check `capabilities.budgets.host_cap` first.",
+            "description": "For a host that keeps its budgets in dollars of its own: the run's cap in them, beside `max_cost_usd`. Only the `team` tool reads it, for the sums it checks and says; the run is held to `max_cost_usd` as without it. Only a server token may send it (403 otherwise), and no read answers it. Not beside `limits.rates` (422 `not_allowed`). Check `capabilities.budgets.host_cap` first, and `budgets.host_cap_with_caller` before sending it with AgentRun-Caller.",
             "x-agentrun-serve": "hostcap/1"
           },
           "operator_system": {
