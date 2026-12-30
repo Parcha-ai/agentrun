@@ -37,6 +37,9 @@ const SKIP = (() => {
 	if (!open(tmpdir())) return `the temp directory ${tmpdir()} is closed to other users`;
 	return false;
 })();
+/** The kill row's own: a sudo that grants some commands without a password may not grant this one, and the stage would then
+ *  sit blocked for good. */
+const KILL_SKIP = SKIP || (!root && !works("sudo", ["-n", "kill", "-0", "1"]) ? "no passwordless sudo for kill" : false);
 
 /** argv run as root: directly where the tests are root, else through sudo -n. */
 const asRoot = (argv, options = {}) => execFileSync(root ? argv[0] : "sudo", root ? argv.slice(1) : ["-n", ...argv], options);
@@ -308,7 +311,7 @@ function descendants(pid) {
 	return found;
 }
 
-test("a tree-stage killed while its copy is still being written leaves nothing past read-unstage of its copy", { skip: SKIP }, async () => {
+test("a tree-stage killed while its copy is still being written leaves nothing past read-unstage of its copy", { skip: KILL_SKIP }, async () => {
 	const tree = treeOf();
 	const dir = copies();
 	const copy = join(dir, "copy");
