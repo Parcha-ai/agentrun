@@ -3,6 +3,7 @@
 // (jobs/run-notices.ts, triggers.ts ranNews), and so again after a restart. What the run is told is ids and fixed words,
 // never the other run's text: it reads that itself, as a tool's answer.
 import { closedSchema, type Source, type TriggerAdapter } from "./trigger-adapter.js";
+import { isObject } from "./validate.js";
 
 export const RUN = "run";
 /** The label that says which run started a run. */
@@ -39,6 +40,19 @@ export const runWaitsLine = (runId: string): string => `Run ${runId} waits for i
 /** The lines of a team's lead for what came to nothing: a start of its, and a message in its team. */
 export const NOT_STARTED = "A worker you started did not start: list of the team tool says why.";
 export const NOT_DELIVERED = "A message in your team was not delivered: list of the team tool says why.";
+
+/** One line of a lead's news as a launch hook's host is given it beside the text (HookMessage `news`): a worker's end, its
+ *  wait, or a start or message in the team that came to nothing. Ids and this server's own words, never a run's. */
+export type RunNews = { readonly run_id: string; readonly ended: string; /** Its spend cap stopped it. */ readonly capped?: true } | { readonly run_id: string; readonly waits: string } | { readonly team: "not_started" | "not_delivered" };
+/** Where a firing keeps it, among its attrs. */
+const NEWS_ATTR = "_news";
+export const newsAttrs = (news: RunNews): Record<string, string> => ({ [NEWS_ATTR]: JSON.stringify(news) });
+/** The news the firings of `attrs` were made with, each once. Undefined when one was written before firings kept it: a list
+ *  that is there names every line. */
+export function newsOf(attrs: readonly unknown[]): RunNews[] | undefined {
+  const kept = attrs.map((one) => (isObject(one) && typeof one[NEWS_ATTR] === "string" ? one[NEWS_ATTR] : undefined));
+  return kept.length === 0 || kept.includes(undefined) ? undefined : [...new Set(kept as string[])].map((one) => JSON.parse(one) as RunNews);
+}
 
 /** The source as the registry holds it. It has no shape a body may give (`schemas`), so no trigger of it is made through
  *  the API. */
