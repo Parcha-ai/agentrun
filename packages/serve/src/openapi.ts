@@ -6691,6 +6691,11 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       description: `On a \`tool_use\` row of a timeline read with \`calls=whole\` alone: the call's arguments as the agent sent them, each string through the run's redaction (a value this server holds, or text shaped like a key, reads \`[redacted]\`). Its names, values and brackets together are cut at ${CALL_RESULT_CHARS} characters, the bound \`tool_result_text\` has, in order, each name and value at least one character and each array or object its two brackets: the name or string that reaches it is cut there, a number, boolean or null that would pass it shows as \`...\`, an array or object then ends with one \`...\` (an item, or a \`...\` name), and a value past it shows as \`...\`. Its URLs keep their query values, as an approval's arguments do. Absent when the call's arguments are withheld whole, as they are when a held value is split across two of their strings, or across a property name and its value (the row's \`tool_input_preview\` then reads \`[redacted]\`), and absent otherwise.`,
       "x-agentrun-serve": "callswhole/1",
     },
+    tool_input_described: {
+      const: true,
+      description: "On a `tool_use` row whose `tool_input_preview` is what the agent says of its call, the `description` it gave beside the command, and not the command: a client that shows it as the command would show words nobody ran. Never on a call of a catalog's tool (an MCP server's), whose `description` is an argument like any other, nor on a script's row once its preview names the tools it called, nor where the arguments are withheld whole. Without it nothing is said of where the preview comes from. The arguments themselves are in a `calls=whole` read.",
+      "x-agentrun-serve": "toolinputdescribed/1",
+    },
     tool_result_cut: {
       ...closed({ kept: { type: "integer", minimum: 0 }, whole: { type: "integer", minimum: 1 } }),
       description: "Only on a tool_result row when AgentRun shortened the result for the model. Counts original characters kept (zero if refused as too long) and the whole length before shortening. Excludes any shortening by external programs.",
