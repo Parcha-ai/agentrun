@@ -58,6 +58,8 @@ const RUN_DECIDES = new Set(["model", "thinking", "compact", "settings", "scoped
 export const REDIAL = new Set([1001, 1005, 1006, 1011, 1012, 1013, 1014]);
 /** The longest wait between dials while the run's attach closes before it sends a history. */
 const REDIAL_MAX_MS = 5_000;
+/** How long a kept stop waits for the run's answer before it is given up. */
+const STOP_CHECK_MS = 5_000;
 /** What a message still waiting on the run's answer gets when the connection goes. */
 const LOST = "agentrun: the connection to the run was lost before it answered; it may still have taken this message, so look for its reply before sending it again";
 /** The footer of a run paused with nothing to do. */
@@ -472,19 +474,29 @@ export class PiScreen {
     this.say(line);
   }
 
-  /** A fresh socket can already be open while its history is still on the way. Only that history can
-   *  identify the turn, and the abort must precede any message waiting for this connection. */
-  replayStop(frame) {
+  /** A kept stop once a history is drawn, before any message waiting for this connection. That history alone does not say
+   *  which turn runs now: what the run sent while it was read follows right behind it, with nothing to mark its end. So
+   *  the run is asked something it does not offer: it refuses every such command by its ack, after all it sent before. */
+  async replayStop(unread) {
     const request = this.stopRequest;
-    if (!request?.kept) return;
+    request.settled = false;
+    const answer = await Promise.race([this.send({ type: "get_state" }), sleep(STOP_CHECK_MS, { late: true }, { ref: false })]);
+    // The connection went: the next history asks anew. Or it was decided meanwhile: a park (pause), a second history's answer.
+    if (answer.disconnected || this.stopRequest !== request || !request.kept) return;
+    this.decideStop(request, unread || answer.late === true);
+    this.sendQueued();
+  }
+
+  /** `unsure`: what the run does now was not read. */
+  decideStop(request, unsure) {
     const copies = this.mine.get(request.text) ?? 0;
-    if (typeof frame.error !== "string" && !this.working) {
+    if (!unsure && !this.working) {
       // An earlier copy of the same words can already have an answer.
       if (request.next && copies < request.copies) return this.retireStop("The stop was not sent. If your message starts, press Esc again.");
       return this.retireStop("The turn had already ended.");
     }
     // A later user message can also be a steer in the still-open turn.
-    if (typeof frame.error === "string" || request.copies !== 1 || !request.text || copies !== 1 || this.lastUser !== request.text) {
+    if (unsure || request.settled || request.copies !== 1 || !request.text || copies !== 1 || this.lastUser !== request.text) {
       return this.retireStop("The run may have gone on to another turn. Press Esc again to stop it.");
     }
     this.stopNotice.clear();
@@ -641,12 +653,13 @@ export class PiScreen {
     if (asked.local === "help") return this.say(HELP);
     if (asked.refused) return this.say(asked.refused, "warning");
     if (this.kept) return this.editor.setText(text), this.say("agentrun: your message before this one goes in first", "warning");
-    // Before the first attach or while reconnecting: one line waits and goes in once the history is drawn.
-    if (!this.synced && !this.queued && !this.blocked && !this.sending) {
+    // Before the first attach or while reconnecting: one line waits and goes in once the history is drawn, and after a kept stop.
+    const ready = this.synced && !this.stopRequest?.kept;
+    if (!ready && !this.queued && !this.blocked && !this.sending) {
       this.queued = { text, followUp };
-      return this.promised(this.link === "reconnecting" ? "Reconnecting: your message is sent once the run is back." : "Attaching: your message is sent once the run is there.");
+      return this.promised(this.synced || this.link === "reconnecting" ? "Reconnecting: your message is sent once the run is back." : "Attaching: your message is sent once the run is there.");
     }
-    if (!this.synced) {
+    if (!ready) {
       this.editor.setText(text);
       return this.say("Not attached: the text stays in the editor until the run is back.", "warning");
     }
@@ -776,7 +789,12 @@ export class PiScreen {
     for (const text of this.held.splice(0)) this.say(text, "error");
     this.setLink("attached");
     this.drawStatus();
-    this.replayStop(frame);
+    if (this.stopRequest?.kept) void this.replayStop(typeof frame.error === "string");
+    else this.sendQueued();
+  }
+
+  /** The message that waited for this connection goes in. */
+  sendQueued() {
     const queued = this.queued;
     this.queued = undefined;
     // A question is about to be shown below: what was typed before it is no answer to it.
@@ -859,7 +877,8 @@ export class PiScreen {
         return this.drawStatus();
       case "agent_settled":
         this.stopped = false;
-        this.stopRequest = undefined;
+        if (this.stopRequest?.kept) this.stopRequest.settled = true;
+        else this.stopRequest = undefined;
         this.working = false;
         this.clearStreaming(false);
         this.turned();
@@ -924,8 +943,8 @@ export class PiScreen {
  *
  * Resolves how it ended: `{ left }` (the person left with Ctrl+D or /quit, "quit", or the process got SIGTERM or SIGHUP,
  * "signal" with `signal`; the run goes on), `{ ended }` (`ended`'s value), `{ closed: { code, reason } }` (a close it does not redial
- * at: the run's end, a refusal), or `{ failed }` (`attach` threw it). A stop awaiting reconnect says `unsentStop` or `unsureStop` if its
- * answer was lost. A `left` of a paused run says `paused`, one with a
+ * at: the run's end, a refusal), or `{ failed }` (`attach` threw it). A stop not sent yet says `unsentStop`, one sent
+ * and not answered `unsureStop`. A `left` of a paused run says `paused`, one with a
  * message still waiting for the run `unsent`, one whose message the server has not answered `unsure`, and one of a run that
  * ended or asks a question `parked` ("completed", "question"). The screen is stopped before it resolves.
  */
@@ -1126,6 +1145,6 @@ export async function runPiTui({ runId, attach, post, terminal = new T.ProcessTe
   socket?.close(1000);
   await screen.stop();
   const stop = screen.stopRequest;
-  const waitingStop = stop?.kept ? (stop.lostAck ? { unsureStop: true } : { unsentStop: true }) : {};
+  const waitingStop = !stop ? {} : stop.kept && !stop.lostAck ? { unsentStop: true } : { unsureStop: true };
   return { ...result, ...waitingStop, ...(result.left && screen.park ? (screen.park.mode === "paused" ? { paused: true } : { parked: screen.park.mode }) : {}), ...(screen.queued || screen.kept === "unsent" ? { unsent: true } : {}), ...(screen.kept === "unsure" || (screen.sending && !screen.kept) ? { unsure: true } : {}) };
 }

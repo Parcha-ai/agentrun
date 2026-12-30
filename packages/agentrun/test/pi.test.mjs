@@ -1426,7 +1426,7 @@ test("leaving with a stop waiting for reconnect names the command to stop the ru
   assert.ok(run.err().includes(`agentrun runs stop run-7 --base-url ${stand.base}\n`), run.err());
 });
 
-for (const exit of ["quit", "ended", "close 1000"]) test(`a stop without an answer on exit: ${exit}`, { timeout: 60_000 }, async (t) => {
+for (const exit of ["quit", "quit at once", "ended", "ended at once", "close 1000"]) test(`a stop without an answer on exit: ${exit}`, { timeout: 60_000 }, async (t) => {
   const stand = await standIn(t, {
     history: () => ({ ...HISTORY, open: true }),
     answers: (n) => (n <= 2 ? undefined : 503),
@@ -1438,14 +1438,16 @@ for (const exit of ["quit", "ended", "close 1000"]) test(`a stop without an answ
   const socket = [...stand.sockets].at(-1);
   if (exit === "close 1000") socket.end(frame(8, Buffer.concat([Buffer.from([0x03, 0xe8]), Buffer.from("the run ended")])));
   else {
-    socket.destroy();
-    await until(async () => (await run.term.screen()).includes("The stop is sent once the run is back."), "waiting to retry");
-    if (exit === "ended") stand.run.status = "cancelled";
+    if (!exit.endsWith("at once")) {
+      socket.destroy();
+      await until(async () => (await run.term.screen()).includes("The stop is sent once the run is back."), "waiting to retry");
+    }
+    if (exit.startsWith("ended")) stand.run.status = "cancelled";
     else run.term.type("\x04");
   }
   assert.equal(await within(run.code), 0, run.err());
   assert.doesNotMatch(run.err(), /the stop was not sent/);
-  if (exit === "quit") {
+  if (exit.startsWith("quit")) {
     assert.match(run.err(), /the run may not have got your stop/);
     assert.ok(run.err().includes(`agentrun runs stop run-7 --base-url ${stand.base}\n`), run.err());
   } else {
