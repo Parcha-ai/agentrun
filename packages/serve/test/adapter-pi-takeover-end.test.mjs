@@ -7,6 +7,7 @@ import { after, test } from "node:test";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { backgroundWatched, createRegistry } from "@parcha/agentrun-kernel/kernel";
 import { closeOpenSessions, MODEL, openSessions, piAdapterSpec, scriptedOrigin } from "./conformance-pi-adapter.mjs";
+import { cap } from "./adapter-pi-cap-support.mjs";
 import { queue, STEADY_LEASE, stores, until, within } from "./runner-support.mjs";
 
 const { startRunner } = await import("../dist/runner/runner.js");
@@ -757,3 +758,78 @@ for (const later of [false, true]) for (const client of ["present", "returning",
     assert.equal(noLoss.computer, 0.0013);
   });
 }
+
+test("taken over after the first turn, the next turn answers", async (t) => {
+  const { noLoss, takenOver } = await runPair(t, "next turn", async (t, lost) => {
+    const opened = await stores({ runners: 2 });
+    const { server, runners: [one, two] } = opened;
+    await queue(server, "run-1");
+    const clock = computerClock();
+    const requests = [];
+    const script = [{ say: "Next answer." }];
+    const answer = scriptedOrigin(script, requests);
+    let models;
+    let said;
+    const fetch = async (url, init) => {
+      clock.advance(10_000);
+      if (requests.length) return answer(url, init);
+      requests.push(JSON.parse(init.body));
+      await assert.rejects(models.beforeRequest({
+        model: MODEL, side: true, inputTokensMax: 100, outputTokensAsked: 16_384, outputTokensLeast: 16_384,
+      }), /spend_cap_reached/);
+      return Response.json({ error: { type: "budget_exceeded", message: "Budget has been exceeded" } }, { status: 400 });
+    };
+    const base = piAdapterSpec({ script, tools: {}, hooks: quiet }, { fetch, price: () => ANSWER_USD });
+    const ending = Promise.withResolvers();
+    const proceed = Promise.withResolvers();
+    const createLoop = createAdapterLoop((claim, run) => {
+      const spec = base(claim, run);
+      const lifecycle = clock.lifecycle(run);
+      if (claim.epoch === 1) lifecycle.register.beforeEnd(async () => {
+        if (!said) return;
+        ending.resolve();
+        await proceed.promise;
+      });
+      return {
+        ...spec,
+        adapter: {
+          ...spec.adapter,
+          open(session, io) {
+            models = io.models;
+            return spec.adapter.open(session, { ...io, models: { ...models, keySpent(words) {
+              said = words;
+              io.models.keySpent(words);
+            } } });
+          },
+        },
+        lifecycle,
+        waitsOnSpentKey: true,
+        modelKey: { everHeld: () => true, fresh: async () => {} },
+        cap: { capUsd: 1, park: cap.parkOf, checkRaise: cap.checkRaise, followUpOf: cap.followUpOf },
+        runCap: { capUsd: () => 1, modelOf: () => PRICED },
+      };
+    });
+    let runner = startRunner({ store: one, createLoop, name: "runner-a", ...TIMING });
+    t.after(async () => {
+      proceed.resolve();
+      await runner.close();
+    });
+    await within(ending.promise, "first turn", 20_000);
+    assert.equal(said, "Budget has been exceeded");
+    const paused = await server.runs.get("run-1");
+    assert.equal(paused.state, "parked");
+    if (lost) runner.kill();
+    clock.advance(120_000);
+    if (lost) opened.clock.skewMs += 120_000;
+    await sendCommand(server, "run-1", { kind: "raise", body: { capUsd: 5 } });
+    if (lost) runner = startRunner({ store: two, createLoop, name: "runner-b", ...TIMING });
+    proceed.resolve();
+    const end = await atRest(server, requests);
+    assert.equal(JSON.stringify(requests[1].messages).split(cap.followUpOf(5).text).length - 1, 1);
+    return { pause: paused.summary, ...end };
+  });
+  assert.deepEqual(takenOver, noLoss);
+  assert.deepEqual([noLoss.state, noLoss.status, noLoss.answer, noLoss.requests, noLoss.ends], ["ended", "completed", "Next answer.", 2, 1]);
+  assert.equal(noLoss.computer, 0.0014);
+  assert.equal(noLoss.cost, eight(ANSWER_USD + noLoss.computer));
+});
