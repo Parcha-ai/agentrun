@@ -35,6 +35,8 @@ const run = (...paths) =>
 		child.stderr.on("data", (data) => (output += data));
 		child.on("close", (status) => resolve({ status, output }));
 	});
+// The script runs in a Linux computer alone: it needs bash 5 (EPOCHREALTIME) and /dev/tcp.
+const LINUX = { skip: process.platform !== "linux" };
 /** A stand-in on loopback at `port`, counting what connects. */
 async function standIn(t, port) {
 	const seen = { connects: 0 };
@@ -48,7 +50,7 @@ async function standIn(t, port) {
 	return seen;
 }
 
-test("three connects to the file server the client is connected to, the answer whole ms and nothing of the address", async (t) => {
+test("three connects to the file server the client is connected to, the answer whole ms and nothing of the address", LINUX, async (t) => {
 	const seen = await standIn(t, 32050);
 	// The mount endpoint's row first, with nothing listening there: the file server's is the one measured.
 	for (const paths of [[table(row(V4, 8100), row(V4, 32050))], [table(), table(row(MAPPED, 32050))]]) {
@@ -60,7 +62,7 @@ test("three connects to the file server the client is connected to, the answer w
 	assert.equal(seen.connects, 6);
 });
 
-test("no connection of root's to Archil's ports is no_connection, and a refused connect is refused, with no address said", async () => {
+test("no connection of root's to Archil's ports is no_connection, and a refused connect is refused, with no address said", LINUX, async () => {
 	for (const rows of [[], [row(V4, 32050, { uid: 2510 })], [row(V4, 32050, { state: "06" })], [row(V4, 443)]]) {
 		assert.deepEqual(await run(table(...rows), join(dir, "absent")), { status: 0, output: "why=no_connection\n" });
 	}
