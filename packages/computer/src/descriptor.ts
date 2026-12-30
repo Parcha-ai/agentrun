@@ -163,9 +163,10 @@ export interface ProviderDescriptor<Module extends ProviderModule = ProviderModu
 	 */
 	readonly capabilities: readonly KindCapabilities[];
 	/**
-	 * Setting kinds its capabilities don't serve though a caller would ask it for one, each with why, in words: serve
-	 * refuses a setting of that kind on it with these words in place of servingRefusals' (Daytona's desktop: the window
-	 * manager can't start in its sandboxes).
+	 * Setting kinds it gives no agent though a caller would ask it for one, each with why, in words: one its capabilities
+	 * don't serve (a desktop whose window manager can't start there), or one they do that no setting can ask for (a browser
+	 * that needs a list of hosts). No kind here is among its entry's kinds (kinds.ts entryOf), so nothing offers it, and a
+	 * setting that names it all the same is refused in these words.
 	 */
 	readonly unserved?: Readonly<Partial<Record<ComputerSettingKind, string>>>;
 	/**

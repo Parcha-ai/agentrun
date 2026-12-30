@@ -30,7 +30,7 @@ describe("the listed browser's image", { skip: IMAGE ? false : "set AGENTRUN_LIS
 		const { status, stdout } = spawnSync("docker", ["exec", "-i", "-e", "VENDOR_VALUE=vendor", browser, "/usr/local/sbin/agentrun-browser", "start"], { input: JSON.stringify(settings), encoding: "utf8", timeout: 90_000 });
 		return { status, line: JSON.parse(stdout) };
 	};
-	const settings = () => ({ only: [{ host: LISTED, addresses: [SITE] }], secret, deadline: new Date(Date.now() + 200_000).toISOString() });
+	const settings = () => ({ only: [{ host: LISTED, addresses: [SITE] }], secret, deadline: new Date(Date.now() + 200_000).toISOString(), window: { width: 1280, height: 720 } });
 	/** The processes of a user in the browser's container, zombies aside, the oldest first, as [pid, arguments]. */
 	const processes = (uid) =>
 		inBrowser("sh", "-c", `for p in /proc/[0-9]*; do [ "$(stat -c %u $p 2>/dev/null)" = ${uid} ] || continue; a=$(tr '\\0' ' ' < $p/cmdline) && [ -n "$a" ] && echo "\${p#/proc/} $a"; done; true`)
@@ -81,6 +81,7 @@ describe("the listed browser's image", { skip: IMAGE ? false : "set AGENTRUN_LIS
 	it("a hostile page reaches the listed host and nothing else: no request, socket, STUN packet or DNS question arrives anywhere", () => {
 		const said = JSON.parse(docker(["exec", "-i", site, "node", "/fixtures/driver.mjs", `ws://${BROWSER}:8722/devtools/browser`, LISTED, "evil.example", ELSEWHERE], secret));
 		assert.equal(said.title, "listed");
+		assert.deepEqual(said.sizes, [[1280, 720], [1280, 720]], "the page it starts with and a new tab's have the size asked for, Chromium's own bars aside");
 		assert.equal(said.own, "reached /own", "its own host works");
 		for (const [way, came] of Object.entries(said.results)) assert.doesNotMatch(came, /^reached/, way);
 		assert.equal(said.results.metadata, "refused by the proxy: not-listed");

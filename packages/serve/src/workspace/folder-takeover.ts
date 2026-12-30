@@ -3,9 +3,10 @@
 // every other client reads the folder and gets EROFS on a write. A client that dies without checking in leaves its
 // delegation standing forever: Archil marks it orphaned within seconds (a live probe: under 5 s after kill -9 of the
 // client), and never releases it on its own. So the server releases it, and only on two facts at once:
-//   1. Archil lists every delegation on the folder as orphaned (its client is gone from Archil's view), and
-//   2. the box's provider confirms the box is gone (deleted, or never there): a box that is only paused, or one Archil
-//      lost touch with for a moment, keeps its hold, since its writes would be lost under a new holder.
+//   1. the box's provider confirms the box is gone (deleted, or never there), asked first and whatever Archil lists: a box
+//      that is only paused, or one Archil lost touch with for a moment, keeps its folder, and
+//   2. Archil lists every delegation on the folder as orphaned (its client is gone from Archil's view), the same ones in
+//      two readings, the second right before the release.
 // Then each orphaned delegation on the folder or under it (a mkdir takes one of its own and keeps it) is revoked (POST /api/disks/{id}/revoke-delegation), and the new pane's box
 // checks the folder out. A folder whose holder is live, or whose box the provider still has, is refused in words, and
 // nothing is revoked. Never a force: a pane never takes a folder from a live box.
@@ -99,8 +100,8 @@ export type FolderTakeover = { readonly outcome: "free" } | { readonly outcome: 
 /** A takeover refused: the folder's holder is live, or its box is not confirmed gone. Nothing was revoked. */
 export class FolderHeld extends Error {
   override name = "FolderHeld";
-  /** Archil lists a delegation on the folder that is not orphaned (its client is live, or died seconds ago); false when
-   *  every one is orphaned and the box is not confirmed gone. */
+  /** Archil lists a delegation on the folder that is not orphaned (its client is live, or died seconds ago), or its list
+   *  changed between two readings; false when the box is not confirmed gone. */
   readonly live: boolean;
   constructor(message: string, live: boolean) {
     super(message);
@@ -113,8 +114,8 @@ export interface FolderTakeoverOptions {
   readonly diskId: string;
   /** The folder, from the disk's root: wt/<pane>. */
   readonly folder: string;
-  /** Whether the provider says the box that held the folder is gone (deleted, or never there). Asked only once Archil
-   *  lists every delegation on the folder as orphaned. */
+  /** Whether the provider says the box that held the folder is gone (deleted, or never there). Asked first, before
+   *  Archil's list is read. */
   readonly boxGone: () => Promise<boolean>;
   readonly signal?: AbortSignal;
 }
@@ -125,12 +126,23 @@ export async function takeOverFolder(options: FolderTakeoverOptions): Promise<Fo
   const { control, diskId, signal } = options;
   const folder = trimmed(options.folder);
   const context = signal ? { signal } : {};
+  // The provider is asked first, whatever Archil lists: every other box that records the folder keeps it.
+  if (!(await options.boxGone())) throw new FolderHeld(`The folder ${folder}'s last box is not confirmed gone: a paused box keeps its folder, so it is not taken.`, false);
   // The checkout of the folder, and any delegation under it (a mkdir takes one and keeps it): all the dead client's.
-  const held = (await listDelegations(control, diskId, context)).filter((one) => one.path === folder || one.path.startsWith(`${folder}/`));
+  const read = async () => (await listDelegations(control, diskId, context)).filter((one) => one.path === folder || one.path.startsWith(`${folder}/`));
+  const orphans = (held: readonly ArchilDelegation[]) => {
+    const live = held.filter((one) => !one.isOrphaned);
+    if (live.length > 0) throw new FolderHeld(`The folder ${folder} is checked out by a live client (${live.length} delegation${live.length === 1 ? "" : "s"} not orphaned): its pane is still running, so it is not taken.`, true);
+  };
+  const first = await read();
+  orphans(first);
+  // Read once more right before anything is let go: what goes is what both readings hold, by client and inode.
+  const held = await read();
+  orphans(held);
+  const name = (one: ArchilDelegation) => `${one.clientId} ${one.inodeId}`;
+  const before = new Set(first.map(name));
+  if (held.length !== first.length || !held.every((one) => before.has(name(one)))) throw new FolderHeld(`The folder ${folder}'s delegations changed between two readings: another client may be taking it, so it is not taken.`, true);
   if (held.length === 0) return { outcome: "free" };
-  const live = held.filter((one) => !one.isOrphaned);
-  if (live.length > 0) throw new FolderHeld(`The folder ${folder} is checked out by a live client (${live.length} delegation${live.length === 1 ? "" : "s"} not orphaned): its pane is still running, so it is not taken.`, true);
-  if (!(await options.boxGone())) throw new FolderHeld(`The folder ${folder}'s holder is orphaned at Archil, and its box is not confirmed gone: a paused box keeps its folder, so it is not taken.`, false);
   for (const one of held) await revokeDelegation(control, diskId, one, context);
   return { outcome: "taken", revoked: held.length };
 }

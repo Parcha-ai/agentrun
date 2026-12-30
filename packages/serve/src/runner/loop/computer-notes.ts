@@ -1,5 +1,6 @@
-// The server's notes about the run's computer, as the conversation holds them: that an earlier claim's computer was
-// replaced, how far this one reaches, where the run's files are, and which background command a person stopped there. Each is said once and stays where it was said, so
+// The server's notes to the model, as the conversation holds them: that an earlier claim's computer was
+// replaced, how far this one reaches, where the run's files are, which background command a person stopped there, and
+// what the model had written of an answer a person stopped. Each is said once and stays where it was said, so
 // every later request holds it at the same place and a summary reads it like any other message. The server writes its row
 // (COMPUTER_NOTE) with it. On pi the row itself is the message; a CLI is handed the words beside its next message
 // (SessionIO.hostNotes) and the row is written then.
@@ -16,15 +17,68 @@ export interface ComputerNotesOf {
 }
 
 /** One note: its words as the model reads them, and which it is (the replaced computer's has no field; a stopped command's
- *  names its key). */
-export interface ComputerNote { readonly words: string; readonly reach?: true; readonly files?: true; readonly stopped?: string }
+ *  names its key; a stopped answer's, the entry that says it was stopped). */
+export interface ComputerNote { readonly words: string; readonly reach?: true; readonly files?: true; readonly stopped?: string; readonly answer?: number }
 
 /** A person's stop of a background command: the person knows of it, so it asks no turn of its own. */
 export const stoppedNote = ({ key, ranMs }: StoppedData): ComputerNote =>
   ({ words: `${SERVER_NOTE_LABEL}background process ${idOfKey(key)} was stopped by the person at the terminal. It ran ${lasted(ranMs)}.`, stopped: key });
 
-interface Row { readonly kind: string; readonly data?: unknown; readonly model?: readonly unknown[] }
-interface NoteData { readonly words?: unknown; readonly reach?: unknown; readonly files?: unknown; readonly placed?: unknown; readonly answered?: unknown }
+interface Row { readonly id?: number; readonly kind: string; readonly data?: unknown; readonly model?: readonly unknown[] }
+interface NoteData { readonly words?: unknown; readonly reach?: unknown; readonly files?: unknown; readonly placed?: unknown; readonly answered?: unknown; readonly answer?: unknown }
+
+/** The most a note quotes of a stopped answer's beginning and of its end: what a person answers to is mostly the end. */
+const ANSWER_HEAD_CHARS = 1_000;
+const ANSWER_TAIL_CHARS = 3_000;
+
+/** `text`, a longer one with its middle left out and how much of it said, never cut through a surrogate pair. */
+function shortened(text: string): string {
+  if (text.length <= ANSWER_HEAD_CHARS + ANSWER_TAIL_CHARS) return text;
+  const inPair = (at: number): boolean => (text.codePointAt(at - 1) ?? 0) > 0xffff;
+  const head = ANSWER_HEAD_CHARS - (inPair(ANSWER_HEAD_CHARS) ? 1 : 0);
+  const from = text.length - ANSWER_TAIL_CHARS;
+  const tail = from + (inPair(from) ? 1 : 0);
+  return `${text.slice(0, head)}\n\n[... ${(tail - head).toLocaleString("en-US")} characters left out here ...]\n\n${text.slice(tail)}`;
+}
+
+/** The marks around the quote, in any spelling, as text: an answer that holds one ends neither the quote nor the note. */
+const MARKS = /<(?=\s*(?:\/\s*)?(?:stopped-answer|system-reminder))/gi;
+
+/** The note of the answer `text` that a person stopped, `answer` the entry that says so: none with nothing written, or
+ *  once the conversation holds it. `redact` cuts the whole text before it is shortened, so no cut parts a held value. */
+function answerNote(entries: readonly Row[], answer: number, text: string, redact: (text: string) => string): ComputerNote | undefined {
+  if (!text.trim() || entries.some((entry) => entry.kind === COMPUTER_NOTE && (entry.data as NoteData | undefined)?.answer === answer)) return undefined;
+  return { words: `${SERVER_NOTE_LABEL}the person stopped your answer while you were writing it, and the conversation above does not hold it. What you had written until then, in your own words:\n\n<stopped-answer>\n${shortened(redact(text)).replace(MARKS, "&lt;")}\n</stopped-answer>`, answer };
+}
+
+/** A CLI's stopped answer the model has not been told, over the record on the root's `entries`: what it had written
+ *  since its last call or message in the newest turn that said or did anything, where a person's stop ended that turn.
+ *  A turn with neither (a message stopped before the model was asked) leaves the one before it the newest. */
+export function cliStoppedAnswer(entries: readonly Row[], redact: (text: string) => string): ComputerNote | undefined {
+  let said = "";
+  let worked = false;
+  let newest: { readonly at: number; readonly text: string } | undefined;
+  for (const { id, kind, data } of entries) {
+    const { role, text, byPerson } = (data ?? {}) as { role?: unknown; text?: unknown; byPerson?: unknown };
+    if (kind === KINDS.message && role === "model") [said, worked] = [said + String(text ?? ""), true];
+    else if (kind === KINDS.callStart || kind === KINDS.callEnd) [said, worked] = ["", true];
+    else if (kind === KINDS.turnStart || kind === KINDS.message || kind === KINDS.input) said = "";
+    else if (kind === KINDS.turnEnd && worked && id !== undefined) {
+      newest = { at: id, text: byPerson === true ? said : "" };
+      [said, worked] = ["", false];
+    }
+  }
+  return newest && answerNote(entries, newest.at, newest.text, redact);
+}
+
+/** pi's: its newest answer, where a stop cut it (pi keeps what was written and leaves it out of its next request). Asked
+ *  as a person's stop ends the turn. */
+export function piStoppedAnswer(entries: readonly Row[], redact: (text: string) => string): ComputerNote | undefined {
+  const last = entries.findLast((entry) => entry.kind === "pi.assistant");
+  const message = last?.model?.[0] as { stopReason?: unknown; content?: readonly { type?: unknown; text?: unknown }[] } | undefined;
+  if (last?.id === undefined || message?.stopReason !== "aborted") return undefined;
+  return answerNote(entries, last.id, (message.content ?? []).map((part) => (part.type === "text" ? String(part.text ?? "") : "")).join(""), redact);
+}
 
 /** A note the model was told (it begins with SERVER_NOTE_LABEL) as the server's row for it says it: the words after the
  *  label, their first letter a capital, since the row is the server's already ("AgentRun: …", timeline.ts CAP_WRAPUP). */
@@ -61,10 +115,11 @@ export function dueComputerNotes(spec: ComputerNotesOf, entries: readonly Row[])
   ];
 }
 
-/** The server's row for `note`, now in the conversation; `answered`: the model had spoken to it before the row was written. */
-export const computerNoteRow = ({ words, reach, files, stopped }: ComputerNote, answered = false) => ({
+/** The server's row for `note`, now in the conversation; `answered`: the model had spoken to it before the row was written.
+ *  A stopped answer's row has no words, so the Timeline shows none: the person has read that answer. */
+export const computerNoteRow = ({ words, reach, files, stopped, answer }: ComputerNote, answered = false) => ({
   kind: COMPUTER_NOTE,
-  data: { words: rowWords(words), placed: true as const, ...(answered ? { answered: true as const } : {}), ...(reach ? { reach } : {}), ...(files ? { files } : {}), ...(stopped ? { stopped } : {}) },
+  data: { ...(answer === undefined ? { words: rowWords(words) } : { answer }), placed: true as const, ...(answered ? { answered: true as const } : {}), ...(reach ? { reach } : {}), ...(files ? { files } : {}), ...(stopped ? { stopped } : {}) },
 });
 
 /** pi's row for `note`: the row and the user message its model reads, in one entry. */

@@ -20,8 +20,9 @@ const pairs = Object.entries(cloud).flatMap(([provider, kinds]) => kinds.map((ki
 const approved = ["sandbox", "desktop", "phone"].map((kind) =>
   kind + ":" + pairs.filter((pair) => pair.kind === kind).map((pair) => pair.provider).join(",")).join(";");
 const standalone = { AGENTRUN_COMPUTER_ARCHIL_REGION: "aws-us-east-1" };
-const env = Object.fromEntries(PROVIDERS.flatMap(({ id, keys }) => keys.map(({ name, required }) =>
-  [name, Object.hasOwn(cloud, id) && required ? "fake-operator-value" : undefined])));
+// Two providers may take one key (Archil's sandbox and its browser do), so a key is set where any of `cloud` needs it.
+const needed = new Set(PROVIDERS.filter(({ id }) => Object.hasOwn(cloud, id)).flatMap(({ keys }) => keys.filter(({ required }) => required).map(({ name }) => name)));
+const env = Object.fromEntries(PROVIDERS.flatMap(({ keys }) => keys.map(({ name }) => [name, needed.has(name) ? "fake-operator-value" : undefined])));
 
 async function scoped(t, vars) {
   // The phone is driven by this machine's adb, so a server with none offers no phone.

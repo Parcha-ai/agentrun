@@ -14,13 +14,24 @@ const mark = (n: number) => { at = n; history.replaceState({ ...(history.state ?
 
 /** Numbers this entry and each one the console moves to after it; answers the listener's removal. */
 export function trackHistory(): () => void {
+  let hash = location.hash;
   const here = numbered();
   if (here === undefined) mark(0); else at = here;
   // A new entry (a link, `location.hash = ...`) has no number yet: one more than the entry it came from. One moved back
   // or forward to has its own.
-  const on = () => { const n = numbered(); if (n === undefined) mark(at + 1); else at = n; };
+  const on = () => { hash = location.hash; const n = numbered(); if (n === undefined) mark(at + 1); else at = n; };
+  // Between two entries of one address (openHere) no hash changes; a move to another address is counted above, after the
+  // router has read it (stepsBack).
+  const pop = () => { if (location.hash === hash) at = numbered() ?? at; };
   window.addEventListener("hashchange", on);
-  return () => window.removeEventListener("hashchange", on);
+  window.addEventListener("popstate", pop);
+  return () => { window.removeEventListener("hashchange", on); window.removeEventListener("popstate", pop); };
+}
+
+/** A new history entry at this same address, with `state` in it: something opened over the page, which Back closes. */
+export function openHere(state: object): void {
+  at += 1;
+  history.pushState({ ...(history.state ?? {}), ...state, console_at: at }, "");
 }
 
 /** The history steps that take back the move the address just made (a link followed, back or forward, an address typed),

@@ -60,10 +60,11 @@ function gpuTypesOf(provider: string, env: NodeJS.ProcessEnv): string[] {
   return Object.keys(env).filter((name) => name.startsWith(prefix) && name.length > prefix.length).map((name) => name.slice(prefix.length));
 }
 
-/** Every computer provider's prices: vCPU, memory and disk, and each GPU type a setting names. */
+/** Every computer provider's prices: vCPU, memory and disk, and each GPU type a setting names. A provider that gives an
+ *  agent no kind (descriptor.ts unserved) runs nothing a run pays for, so it has none, as Settings has no card for it. */
 export function computePrices(env: NodeJS.ProcessEnv): ComputePrice[] {
   const rows: ComputePrice[] = [];
-  for (const provider of [...PROVIDERS.map((entry) => entry.id)].sort()) {
+  for (const provider of PROVIDERS.filter((entry) => entry.kinds.length > 0).map((entry) => entry.id).sort()) {
     for (const resource of ["vcpu", "memory", "disk"] as const) rows.push(computePrice(provider, resource, null, env));
     for (const gpuType of gpuTypesOf(provider, env).sort()) rows.push(computePrice(provider, "gpu", gpuType, env));
   }
