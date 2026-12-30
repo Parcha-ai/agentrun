@@ -224,3 +224,61 @@ func TestAStartCancelledWhileItsGuardStallsIsAborted(t *testing.T) {
 	}
 	stalledAway(t, guard, child)
 }
+
+func TestAStartWhoseProgramStopsItsGuardTimesOutAndSparesOtherPrograms(t *testing.T) {
+	ctx := execrun.WithHolder(context.Background(), 1)
+	others := make(map[int64]pidfd)
+	for _, holder := range []int64{1, 2} {
+		g, err := execrun.Start(execrun.WithHolder(ctx, holder), execrun.Program{Argv: []string{"sleep", "300"}}, nil, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { g.Close(); <-g.Done() })
+		others[holder] = openPidfd(t, g.Pid)
+	}
+
+	execrun.SetGuardArgs(t, func(p execrun.Program) []string { return append([]string{"wait-for-program"}, p.Argv...) })
+	file := filepath.Join(t.TempDir(), "pids")
+	program := execrun.Program{Argv: []string{"/bin/sh", "-c", `kill -STOP $PPID; echo $PPID $$ > "$0"; exec /bin/sleep 300`, file}}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	done := make(chan startOutcome, 1)
+	go func() {
+		g, err := execrun.Start(ctx, program, nil, nil, nil)
+		done <- startOutcome{g, err}
+	}()
+
+	var guard, child pidfd
+	for deadline := time.Now().Add(patience); ; time.Sleep(time.Millisecond) {
+		data, _ := os.ReadFile(file)
+		if pids := strings.Fields(string(data)); len(pids) == 2 {
+			status, _ := os.ReadFile("/proc/" + pids[0] + "/status")
+			if strings.Contains(string(status), "\nState:\tT ") {
+				guard = openPidfd(t, pidOf(t, []byte(pids[0])))
+				child = openPidfd(t, pidOf(t, []byte(pids[1])))
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the program did not stop its guard")
+		}
+	}
+	select {
+	case r := <-done:
+		if r.g != nil || kindOf(t, r.err) != rpc.KindTimeout || !strings.Contains(r.err.Error(), "guard") {
+			t.Fatalf("want a timeout naming the guard, got %v, %v", r.g, r.err)
+		}
+	case <-time.After(40 * time.Second):
+		cancel()
+		<-done
+		t.Fatal("start still waits for a stopped guard")
+	}
+	if !guard.ended(0) || !child.ended(0) || slices.Contains(execrun.Guards(), guard.pid) {
+		t.Error("start answered before its guard and program ended")
+	}
+	for holder, other := range others {
+		if other.ended(0) {
+			t.Errorf("holder %d's other program ended", holder)
+		}
+	}
+}
