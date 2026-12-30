@@ -1369,3 +1369,31 @@ test("Esc with no socket keeps one stop and sends it only after the next history
   assert.equal(count(waiting, keptStop), 1);
   assert.doesNotMatch(await term.screen(), /not connected to the run/);
 });
+
+test("Esc for a just-sent message stays one stop when its turn starts before settling", async (t) => {
+  const hub = await hubOf(t);
+  const { term } = await tuiOf(t, hub);
+  await until(async () => (await term.screen()).includes("Fixed add"), "history");
+  await term.type("short task");
+  await term.type("\r");
+  await term.type("\x1b");
+  await until(() => hub.got.length === 2, "first stop");
+  hub.live({ type: "agent_start" }, { type: "message_end", message: user("short task") });
+  await until(async () => (await term.screen()).includes("Working."), "turn started");
+  await term.type("\x1b");
+  assert.deepEqual(hub.got.map(({ event }) => event.type), ["prompt", "abort"]);
+});
+
+test("a shorter history cannot disambiguate a stop for repeated words", async (t) => {
+  const hub = await hubOf(t, { history: [user("again"), user("again")], open: true });
+  const { term } = await tuiOf(t, hub);
+  await until(async () => (await term.screen()).includes("Working."), "working");
+  await cutBeforeHistory(hub);
+  await term.type("\x1b");
+  hub.send({ history: [user("again")], open: true, truncated: true });
+  await until(async () => (await term.screen()).includes(uncertainTurn), "ambiguous stop");
+  assert.deepEqual(hub.got, []);
+  await term.type("\x1b");
+  await until(() => hub.got.length === 1, "explicit stop");
+  assert.deepEqual(hub.got[0].event, { type: "abort" });
+});
