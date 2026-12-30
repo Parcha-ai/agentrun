@@ -2,7 +2,7 @@
 // any turn, the run sleeps, its wake reaches it and the person's answer is a message. Without a wake it waits, as ever.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ASK_WITH_WAKE } from "../dist/wake-names.js";
+import { ASK_WITH_WAKE, askWithWake } from "../dist/wake-names.js";
 import { bindWake, wakeRegistration } from "../dist/wake-tool.js";
 import { wakeTarget } from "../dist/run-wakes.js";
 import { agent, follow, serve, withEnv } from "./support.mjs";
@@ -148,7 +148,7 @@ test("a wake stands while the run's own is set, or due and not told yet; none of
 });
 
 test("where the runner can't say whether a wake stands, the question is asked; and the words of the other answer", async (t) => {
-  const [{ askPerson }, { setHeld }] = await Promise.all([import("../dist/tools.js"), import("../dist/runner/held.js")]);
+  const [{ askPerson, askPersonWith }, { setHeld }] = await Promise.all([import("../dist/tools.js"), import("../dist/runner/held.js")]);
   t.after(() => setHeld(undefined));
   const answer = async (wakeStands) => {
     setHeld(wakeStands && { wakeStands });
@@ -160,6 +160,12 @@ test("where the runner can't say whether a wake stands, the question is asked; a
   assert.deepEqual(await answer(async () => false), asked);
   assert.deepEqual(await answer(async () => { throw new Error("The store can't be read."); }), asked);
   assert.deepEqual(await answer(async () => true), { text: ASK_WITH_WAKE, isError: true, ends: false });
+  // On a run that sees its whole workspace the note goes into the run's own folder, by its path.
+  const { output } = await askPersonWith([], true, "/w/runs/run-1").execute({ question: QUESTION });
+  const said = output.map((one) => one.text).join("");
+  assert.equal(said, askWithWake("/w/runs/run-1"));
+  assert.equal(said, ASK_WITH_WAKE.replace("Note in your folder what is open", "Note in /w/runs/run-1 what is open"));
+  assert.notEqual(said, ASK_WITH_WAKE);
   // Where the person reads comes before the last words of the turn, which they may never see, and the question goes there once.
   assert.equal(ASK_WITH_WAKE.indexOf("last words"), ASK_WITH_WAKE.lastIndexOf("last words"));
   assert.ok(ASK_WITH_WAKE.indexOf("where your person reads") < ASK_WITH_WAKE.indexOf("last words"));

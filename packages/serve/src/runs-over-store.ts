@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { Mounts } from "./workspace/run-places.js";
 import { LIVE } from "./device-kinds/index.js";
 import { turnRatesOf } from "./turn-rates.js";
 import { subagentsSettingOf, type SubagentsSetting } from "./subagents-setting.js";
@@ -868,8 +869,9 @@ export interface StartDeps {
   /** Whether the server lets a run on this harness start sub-agents of its own (subagents-setting.ts harnessSubagents),
    *  written on each run's launch. */
   readonly subagentsOffered?: (harness: string) => boolean;
-  /** A run started here works on its agent's one folder (env-switch.ts oneFileSystemOn), written on each run's launch. */
-  readonly oneFileSystem?: boolean;
+  /** What a run of agent `agentId` started here is given of the one file system (env-switch.ts oneFileSystemOn), written on
+   *  each run's launch: none where its folder still holds the copies of a project it was synced with. */
+  readonly oneFileSystem?: (agentId: string) => Promise<Mounts | undefined>;
   /** A new run id; defaults to a UUIDv7. */
   readonly newRunId?: () => string;
   /** newRunId names an id the caller chose (a create's `run_id`), which another start may be asking for at once: the start
@@ -1004,8 +1006,9 @@ export interface StartOptions {
   readonly labels?: Readonly<Record<string, string>>;
   /** A trigger's run whose repository is its revision's `repo`, and never one its first message names: a lead's worker. */
   readonly ownRepo?: boolean;
-  /** Whether a lead's worker works on its agent's one folder: as its lead does, whatever the server is set to since. */
-  readonly oneFileSystem?: boolean;
+  /** What a lead's worker is given of the one file system (RunLaunch's): what its lead was, whatever the server is set to
+   *  since. */
+  readonly oneFileSystem?: Mounts | false;
   /** The run's launch secrets, sealed for its id once it has one (the create body's mcp_auth and model_key, server.ts),
    *  given the launch the start prepared and where its model requests go (run-model-key.ts keyTargetOf), which the sealer
    *  may refuse (a model key where the run's model takes none). */
@@ -1986,10 +1989,9 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   const caller = startedFor !== undefined ? { caller: startedFor } : {};
   // On its agent's one folder: an agent's run on a computer this server makes. A host's caller may be a stranger to the
   // agent's workspace, which this server can't tell, so such a run keeps to its own folder. A synced project's run has
-  // copies of its project beside its folder, which no computer is to be given. A trigger's run whose words came from outside
-  // (MessageOrigin's `owner` false) keeps to its own folder too.
-  const wordsFromOutside = from?.kind === "trigger" && !from.owner;
-  const oneFolder = revision.kind === "agentic" && !native && !internal && !agentless && !mediaProgram && !existing && pane === undefined && !hostScope && !sourceSyncOf(revision.body) && (oneFileSystem ?? (deps.oneFileSystem === true && !wordsFromOutside));
+  // copies of its project beside its folder, which no computer is to be given. A run that may be answered with a person's
+  // place, a contact or free times keeps what it was told to its own folder.
+  const oneFolder = revision.kind === "agentic" && !native && !internal && !agentless && !mediaProgram && !existing && pane === undefined && !hostScope && !deps.deviceAnswers?.length && !sourceSyncOf(revision.body) && (oneFileSystem ?? (await deps.oneFileSystem?.(entry.agent.id)));
   const launch: RunLaunch = {
     ...(nativeLaunch ? { native: nativeLaunch } : {}),
     ...(turnRates && { turnRates }),
@@ -2024,7 +2026,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
     ...(subagentsSettingOf(body.subagents) ? { subagents: subagentsSettingOf(body.subagents)! } : {}),
     ...(deps.subagentsDefault ? { subagentsDefault: deps.subagentsDefault } : {}),
     ...(pane === undefined && deps.subagentsOffered?.(harnessOfBody(revision.body)) ? { subagentsOffered: true as const } : {}),
-    ...(oneFolder ? { oneFileSystem: true as const } : {}),
+    ...(oneFolder ? { oneFileSystem: oneFolder } : {}),
     // How far its host may raise its cap (RunCreate `ceiling_usd`, checked with the body's fields: at or above the cap).
     ...(typeof body.ceiling_usd === "number" ? { ceilingUsd: body.ceiling_usd } : {}),
     // The cap in its host's dollars (RunCreate `host_cap`, checked with the body's fields).

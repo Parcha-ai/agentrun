@@ -12,13 +12,14 @@ export type RunPlaces = { readonly root: string; readonly cwd: string; readonly 
 
 /** What a computer mounts for such a run: its agent's folder alone, or the disk with every agent's. */
 export type Mounts = "agent" | "workspace";
+export const isMounts = (value: unknown): value is Mounts => value === "agent" || value === "workspace";
 
 /** The disk key of what is mounted ("" for the whole disk). */
 export const mountedKey = (agentId: string, mounts: Mounts): string => (mounts === "workspace" ? "" : agentKey(agentId));
 
 /** openRunWorkspace's `mounts` for the run launched as `launch`. None on an Archil disk (`archil`), whose box image mounts
  *  one run's folder alone: such a run starts in its own folder, as any run does. */
-export const mountsOf = (launch: { readonly oneFileSystem?: true }, archil: boolean): { readonly mounts?: Mounts } => (launch.oneFileSystem && !archil ? { mounts: "agent" } : {});
+export const mountsOf = (launch: { readonly oneFileSystem?: Mounts }, archil: boolean): { readonly mounts?: Mounts } => (launch.oneFileSystem && !archil ? { mounts: launch.oneFileSystem } : {});
 
 export function placesOf(agentId: string, runId: string, mounts: Mounts): RunPlaces {
   const under = mountedKey(agentId, mounts);

@@ -12,7 +12,7 @@ import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { readBackOf } from "@parcha/agentrun-computer";
 import { environmentLine, subagentFolderNote } from "../dist/environment.js";
 import { launchBody, readLaunchBody } from "../dist/run-launch.js";
-import { agentFolder, runFolder } from "../dist/workspace/paths.js";
+import { agentFolder, runFolder, sourceSnapshotsFolder } from "../dist/workspace/paths.js";
 import { mountedKey, mountsOf, placed, placesEnv, placesOf } from "../dist/workspace/run-places.js";
 import { openRunWorkspace } from "../dist/workspace/run-workspace.js";
 import { answerText } from "../dist/workspace/executors.js";
@@ -162,34 +162,40 @@ test("what an agent is told: one text for a lead and its helpers, with whole pat
   assert.ok(!environmentLine(now, "UTC", own.cwd, undefined, own).includes("whole workspace"));
 });
 
-test("the launch keeps the start's answer, and only a true one reads as on", () => {
+test("the launch keeps what the start gave the run to mount, and another word reads as none", () => {
   const base = { input: { content: "hi" }, title: "t", place: { mode: "runner" } };
-  assert.deepEqual([launchBody({ ...base, oneFileSystem: true }), { ...launchBody(base), one_file_system: "yes" }, launchBody(base)].map((body) => readLaunchBody(body).oneFileSystem), [true, undefined, undefined]);
-  assert.deepEqual([mountsOf({ oneFileSystem: true }, false), mountsOf({}, false), mountsOf({ oneFileSystem: true }, true)], [{ mounts: "agent" }, {}, {}], "an Archil box mounts one run's folder alone");
+  const kept = (oneFileSystem) => readLaunchBody(launchBody({ ...base, oneFileSystem })).oneFileSystem;
+  assert.deepEqual([kept("agent"), kept("workspace"), kept(undefined), readLaunchBody({ ...launchBody(base), one_file_system: true }).oneFileSystem], ["agent", "workspace", undefined, undefined]);
+  assert.deepEqual([mountsOf({ oneFileSystem: "agent" }, false), mountsOf({}, false), mountsOf({ oneFileSystem: "agent" }, true)], [{ mounts: "agent" }, {}, {}], "an Archil box mounts one run's folder alone");
 });
 
 for (const on of [undefined, "1"]) {
   test(`a run started with the switch ${on ? "on works on its agent's one folder" : "off keeps to its own folder"}, whatever the runner is set to`, { timeout: 60_000 }, async (t) => {
     withEnv(t, { AGENTRUN_ONE_FILE_SYSTEM: on, AGENTRUN_TOOL_ADMISSION_V1: "1", AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") });
-    const { api, store } = await serve(t, { runner: false });
+    const { api, data, store } = await serve(t, { runner: false });
     assert.equal((await whenFree(() => api("POST", "/agents", agent("helper")))).status, 201);
     const started = await api("POST", "/agents/helper/runs", { input: { content: "hi" } });
     assert.equal(started.status, 202, JSON.stringify(started.body));
     const body = (await store.runs.launch(started.body.run_id)).body;
-    assert.equal(body.one_file_system, on ? true : undefined);
+    assert.equal(body.one_file_system, on ? "agent" : undefined);
     if (on) {
       // A host's own caller may be no member of the workspace: this server can't tell, so that run mounts its folder alone.
       const hosted = await api("POST", "/agents/helper/runs", { input: { content: "hi" }, host_scope: { source: "example", kind: "session", id: "scope-42", version: "1" } });
       assert.equal(hosted.status, 202, JSON.stringify(hosted.body));
       assert.equal((await store.runs.launch(hosted.body.run_id)).body.one_file_system, undefined);
-      // A trigger's run whose words are its owner's works on the one folder; one whose words come from outside keeps to its own.
-      for (const [source, one] of [[{ kind: "schedule", every_s: 86_400 }, true], [{ kind: "webhook" }, undefined]]) {
+      // An agent that had a synced project: the copies still lie beside its runs, so its runs keep to their own folders.
+      assert.equal((await whenFree(() => api("POST", "/agents", agent("synced")))).status, 201);
+      mkdirSync(sourceSnapshotsFolder(data, "synced"), { recursive: true });
+      const synced = await api("POST", "/agents/synced/runs", { input: { content: "hi" } });
+      assert.equal((await store.runs.launch(synced.body.run_id)).body.one_file_system, undefined);
+      // A trigger's run is a run as any other.
+      for (const source of [{ kind: "schedule", every_s: 86_400 }, { kind: "webhook" }]) {
         const made = await api("POST", "/triggers", { source, target: { kind: "start_run", agent_id: "helper", input: { content: "hi" }, max_cost_usd: 0.5 } });
         assert.equal(made.status, 201, JSON.stringify(made.body));
         await api("POST", `/triggers/${made.body.id}/fire`, undefined, { "idempotency-key": "now" });
         const [fired] = await firings(api, made.body.id, 1);
         assert.equal(fired.status, "started", JSON.stringify(fired));
-        assert.equal((await store.runs.launch(fired.run_id)).body.one_file_system, one, source.kind);
+        assert.equal((await store.runs.launch(fired.run_id)).body.one_file_system, "agent", source.kind);
       }
     }
   });

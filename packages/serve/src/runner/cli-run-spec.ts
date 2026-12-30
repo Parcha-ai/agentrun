@@ -1284,8 +1284,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
       };
 
   // The gate before a call's intent, the same as the pi spec: the revision's tool settings over the store's, read from the
-  // store at each decide — adapterRunGate (RunGate.decide: deny with its words, a pin, allow, ask). The end-of-run turn's
-  // refusal of writes under .learning/ is the adapter loop's own (it knows the turn), never a file's.
+  // store at each decide — adapterRunGate (RunGate.decide: deny with its words, a pin, allow, ask).
   // A pinned MCP tool is held to the arguments its listing in the run's pin declares (mcp.argumentsOf). The harness's
   // native tools are named by its facts on the owner's table (factsOf: a module's harness's too).
   const ownerFacts = factsOf(deps.env, name);
@@ -1449,7 +1448,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // and no question asks for it: one place is all a person can give. So too on a runner not told that its server offers it.
   const ownScripts = facts.ownCodemode === true && (built.ownCodemode?.({ key: `run:${claim.runId}`, label: runRow.agentId, system: [], tools: [], context: "fresh" }) ?? true);
   const follows = !ownScripts && !children?.enabled && facts.wire !== "plan" && deps.serverFacts?.()?.livePlaces === true;
-  const askTool = granted.includes(ASK_TOOL) ? hostToolOf(ASK_TOOL, askPersonWith(launch.deviceAnswers ?? [], follows) as never, ctx) : undefined;
+  const askTool = granted.includes(ASK_TOOL) ? hostToolOf(ASK_TOOL, askPersonWith(launch.deviceAnswers ?? [], follows, tools.places?.run) as never, ctx) : undefined;
   const liveTool = follows && readsLive(launch, granted) ? hostToolOf(LIVE_TOOL, liveRegistration(), ctx) : undefined;
   /** What this claim gives the run's thread of what its agent learned, by digest (servedDigests): its corrections, and each
    *  workflow its learned_workflow tool runs, which the tool's description names and describes. For every claim of a run

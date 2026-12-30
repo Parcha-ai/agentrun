@@ -328,8 +328,7 @@ export interface AdapterRunSpec {
    *  name, and what the launch hook's host withheld of it (runner/learning-served.ts), by item, with why. The loop writes
    *  it on the root (KINDS.learningLaid) as this claim opens. Absent for a run that does not learn. */
   readonly learningLaid?: { readonly workflows: readonly string[]; readonly withheld?: readonly Withheld[] };
-  /** The run's work folder, as its file tools resolve a path: what the end-of-run turn's refusal under work/.learning/
-   *  reads an absolute path against. Absent: a relative path, or the box's, still counts. */
+  /** The run's work folder, as its file tools resolve a path. */
   readonly workRoot?: string;
   /** The harness's working directory (a CLI's, SessionIO.cwd), which the absolute paths its calls name are built from:
    *  kept on each call's start in the record (CallStartData.cwd), so the run's rows name such a path by its name in the

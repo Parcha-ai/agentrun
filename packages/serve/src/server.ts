@@ -35,7 +35,7 @@ import { nativeRoutes } from "./routes/native.js";
 // The /v2 API over the agent store in a data directory: the contract agentrun.v2/0, served on loopback with a bearer
 // token.
 import { createHmac, randomBytes, randomUUID } from "node:crypto";
-import { chmod, mkdir, readFile, realpath, stat, statfs, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, readFile, realpath, stat, statfs, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import proxyaddr from "proxy-addr";
@@ -342,7 +342,7 @@ import { MAX_FILES_PER_RUN, MAX_UPLOAD_BYTES, Uploads, UPLOADS_DIR, type UploadS
 import { archilUploads, UPLOAD_RETENTION_ENV, uploadRetentionMs } from "./uploads-archil.js";
 import { recordingsOf, recordingsWorkspace } from "./run-recordings.js";
 import { keptRecordingsReader, recordingsOnBoth } from "./recordings-disk.js";
-import { recordingsFolder, scratchLeftFolder } from "./workspace/paths.js";
+import { recordingsFolder, scratchLeftFolder, sourceSnapshotsFolder } from "./workspace/paths.js";
 import { holdIssues, runComputerRead } from "./computer-held-routes.js";
 import { EXISTING_PROVIDERS, existingComputerBodyIssues, existingComputerTokensFrom, type NamedMachine, notOpenedHere } from "./existing-computer-start.js";
 import { type ExistingMachine, machineOptions } from "./workspace/existing-for-claim.js";
@@ -2821,7 +2821,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     deviceAnswers: deviceOffers,
     subagentsDefault: serverSubagents(env),
     subagentsOffered: (harness) => harnessSubagents(env, harness, factsOf(env, harness)),
-    oneFileSystem: oneFileSystemOn(env),
+    // Not where each run has a uid of its own and its folder is on this machine: the agent's folder is no slot's to write.
+    ...(oneFileSystemOn(env) ? { oneFileSystem: async (agentId: string) => ((isolation === "uid" && !(await loadArchilSettings(store, env))) || (await lstat(sourceSnapshotsFolder(data, agentId)).then(() => true, () => false)) ? undefined : "agent" as const) } : {}),
     project: { ...sourceProjects, place: async given => {
       try { return await sourceProjects.place(given); }
       catch (error) { if (error instanceof SnapshotError) throw new ApiError("agent_not_runnable", error.message); throw error; }

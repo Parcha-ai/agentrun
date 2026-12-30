@@ -566,7 +566,7 @@ test("a worker works on its agent's one folder as its lead does, whatever the se
     const one = await teamed(t, { env: { AGENTRUN_ONE_FILE_SYSTEM: first } });
     process.env.AGENTRUN_ONE_FILE_SYSTEM = then;
     await one.restart();
-    const on = async (run) => readLaunchBody((await one.store().runs.launch(run)).body).oneFileSystem === true;
+    const on = async (run) => readLaunchBody((await one.store().runs.launch(run)).body).oneFileSystem === "agent";
     assert.deepEqual([await on(one.lead), await on(await one.worker("a")), await on(await one.start("other"))], [first === "1", first === "1", then === "1"]);
   }
 });

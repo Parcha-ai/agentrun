@@ -5696,8 +5696,8 @@ as they do for any run. The agent is told both paths, and its commands have the 
 - **What it covers.** Runs whose Docker computer mounts the folder from the server's own disk. On an Archil disk, and on a
   computer that has a copy of the folder, a run starts in its own folder as before.
 - **What it leaves out.** Workflows, terminals, media programs, runs on a computer that is there already, runs of an agent
-  with a synced project, runs a host starts for a caller of its own (`host_scope`), and runs a trigger starts with words
-  from outside, such as a webhook's or a mail's.
+  with a synced project, runs a host starts for a caller of its own (`host_scope`), and runs that may be answered with a
+  person's place, a contact or free times.
 - **No locks.** Two runs that change one file at once don't wait for each other: the last one to write it wins.
 - **Turning it on and off.** Set it on every server once they and every runner run this version. A run keeps what it was
   started with; a team's worker does as its lead. A run started with it that goes on under an earlier version starts in

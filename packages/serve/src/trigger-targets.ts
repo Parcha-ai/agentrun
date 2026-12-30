@@ -476,7 +476,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
         // A host's start (`host`) starts the firing it was handed in the run's own write: refused, with nothing written,
         // once that firing has moved (its host released it meanwhile).
         // A worker carries who started it, written here alone (server.ts refuses the label from a caller).
-        { trigger, origin: { key: trigger.firing_key }, from, ...(team ? { ownRepo: true, oneFileSystem: leadLaunch?.oneFileSystem === true } : {}), ...(teamOf(target) ? { labels: { [STARTED_BY]: target.team!.lead, [WORKER_LABEL]: target.team!.name } } : {}), ...(title ? { title } : {}), ...(host?.sealed ? { sealed: host.sealed } : {}), ...(host?.keys ? { keys: host.keys } : {}), ...(host?.ownModelKey ? { ownModelKey: true } : {}), ...(host?.fetchGroup !== undefined ? { fetchGroup: host.fetchGroup } : {}), ...(browserSends ? { browserSends } : {}), ...(host ? { firing: { triggerId: trigger.id, key: trigger.firing_key, admittedAt: host.admittedAt } } : {}) },
+        { trigger, origin: { key: trigger.firing_key }, from, ...(team ? { ownRepo: true, oneFileSystem: leadLaunch?.oneFileSystem ?? false } : {}), ...(teamOf(target) ? { labels: { [STARTED_BY]: target.team!.lead, [WORKER_LABEL]: target.team!.name } } : {}), ...(title ? { title } : {}), ...(host?.sealed ? { sealed: host.sealed } : {}), ...(host?.keys ? { keys: host.keys } : {}), ...(host?.ownModelKey ? { ownModelKey: true } : {}), ...(host?.fetchGroup !== undefined ? { fetchGroup: host.fetchGroup } : {}), ...(browserSends ? { browserSends } : {}), ...(host ? { firing: { triggerId: trigger.id, key: trigger.firing_key, admittedAt: host.admittedAt } } : {}) },
       );
       return { run_id: run.id };
     },

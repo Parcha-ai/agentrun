@@ -532,7 +532,7 @@ for (const [harness, more] of [["claude-agent", { model: CLAUDE_MODEL, env: CLAU
       folder = (await workspace.mountSpec()).path;
       return { computer: { kind: "sandbox", computer: realProcesses(fakeComputer(folder), folder), check: { readBackOf } }, release: async () => {} };
     };
-    const { spec: built, cwd, dir } = await specOn(t, harness, { ...more, launch: { oneFileSystem: true }, deps: { computerForClaim }, prepare: (data) => linkHarnesses(data) });
+    const { spec: built, cwd, dir } = await specOn(t, harness, { ...more, launch: { oneFileSystem: "agent" }, body: { tools: ["ask_person"] }, deps: { computerForClaim }, prepare: (data) => linkHarnesses(data) });
     assert.equal(folder, agentFolder(realpathSync(dir), "agent-1"));
     assert.equal(built.cwd, cwd);
     assert.ok(!cwd.startsWith(join(dir, "disk")), "the scratch folder is on no disk an agent reaches");
@@ -540,6 +540,11 @@ for (const [harness, more] of [["claude-agent", { model: CLAUDE_MODEL, env: CLAU
     assert.ok(told.includes("you start in your own folder, /workspace, and file paths are relative to it."), told.slice(0, 800));
     assert.ok(told.includes(`Put files that are only about this run in /workspace/runs/${RUN}/work`), told.slice(0, 800));
     assert.ok(!told.includes(cwd), "never the folder it works in here");
+    // Told to note an open question beside a wake, it is told where: in the run's own folder.
+    t.after(() => setHeld(undefined));
+    setHeld({ wakeStands: async () => true });
+    const ask = built.session.tools.find((tool) => tool.name === "ask_person");
+    assert.match((await ask.call({ question: "Which one?" }, { callId: "ask-1", signal: new AbortController().signal })).text, new RegExp(`Note in /workspace/runs/${RUN}/work what is open`));
   });
 }
 

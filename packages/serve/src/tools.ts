@@ -12,7 +12,7 @@ import { CALENDAR_EVENTS, CALENDAR_SUMMARY } from "./calendar/names.js";
 // calendar_events' timeline line (registerLabel), registered as this module loads.
 import "./calendar/labels.js";
 import { RUN_WAKES_ENV, runTeams, runWakes } from "./env-switch.js";
-import { ASK_WITH_WAKE, WAKE_SUMMARY, WAKE_TOOL } from "./wake-names.js";
+import { askWithWake, WAKE_SUMMARY, WAKE_TOOL } from "./wake-names.js";
 import "./wake-label.js";
 import "./team-label.js";
 import "./offload-label.js";
@@ -97,7 +97,7 @@ const ASK_ONCE = "Nobody was asked: this run can't follow where the person is. A
 
 const asksLive = (input: unknown, kinds: readonly Offer[]): boolean =>
   questionsOf({ questions: (input as { questions?: unknown } | null)?.questions }, undefined, [...kinds, LIVE]).some((q) => q.live);
-const askTool = (kinds: readonly Offer[], once = false) => defineTool({
+const askTool = (kinds: readonly Offer[], once = false, folder?: string) => defineTool({
   name: ASK_TOOL,
   description: "Ask the person who started this run when you need a decision or information you cannot get yourself. Supply question or questions. Use short, distinct labels and explain each choice. Do not list Other, the person can always write their own words. Use previews only for things to compare in a single choice. Call it alone. It ends your turn and the reply comes as the next message.",
   parameters: askParametersWith(kinds) as unknown as TSchema,
@@ -116,7 +116,7 @@ const askTool = (kinds: readonly Offer[], once = false) => defineTool({
     if (wrong) return forModel(wrong, { isError: true });
     // With a wake standing the run sleeps rather than wait: the question is not asked, and as a failed call ends no turn.
     // Where that can't be read just now, it is asked.
-    if (await held()?.wakeStands().catch(() => false)) return forModel(ASK_WITH_WAKE, { isError: true });
+    if (await held()?.wakeStands().catch(() => false)) return forModel(askWithWake(folder), { isError: true });
     // Fits `questions` too, as the details keep them.
     const question = askedWords(input, questions)!;
     if (input.questions !== undefined) {
@@ -129,10 +129,11 @@ export const askPerson = askTool([]);
 /** ask_person, on a run whose questions may want `offers` from the person's device: the one tool where there are none.
  *  `follows` false: its launch may offer to follow the person, and here nobody could read where they are (a harness that
  *  can't be given that, cli-run-spec.ts; a runner not told that its server offers it). Then no question can ask for it, and
- *  one that does all the same is not asked. */
-export const askPersonWith = (offers: readonly Offer[], follows = true) => {
+ *  one that does all the same is not asked. `folder`: the run's own, where it sees its whole workspace
+ *  (ToolHost.places). */
+export const askPersonWith = (offers: readonly Offer[], follows = true, folder?: string) => {
   const kinds = follows ? offers : offers.filter((offer) => offer !== LIVE);
-  return offers.length ? askTool(kinds, kinds.length < offers.length) : askPerson;
+  return offers.length || folder !== undefined ? askTool(kinds, kinds.length < offers.length, folder) : askPerson;
 };
 // ask_person ends its turn (control.terminate), so the run waits on the person after it. Registered here, where the tool
 // is defined, so every reader of it agrees: the view reads a question row by this (run-view withAsks), and the runner's
@@ -147,9 +148,9 @@ const EndAfterQuestion = defineTask<Record<string, never>, { phase: "end" }, { t
   abort: async (_task, runtime, context) => void (await runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context)),
 });
 /** ask_person on pi: the tool, and the turn's end after a round that holds an answered one, beside whatever other calls. */
-const askExtension = (offers: readonly Offer[], follows?: boolean): Extension => defineExtension({
+const askExtension = (offers: readonly Offer[], follows?: boolean, folder?: string): Extension => defineExtension({
   name: "ask_person",
-  tools: [askPersonWith(offers, follows)],
+  tools: [askPersonWith(offers, follows, folder)],
   tasks: [EndAfterQuestion],
   hooks: [hook(GenerationTask, {
     afterTools: async (_assistant, results, api, context) => {
@@ -162,7 +163,7 @@ const askExtension = (offers: readonly Offer[], follows?: boolean): Extension =>
   })],
 });
 export const askPersonExtension = askExtension([]);
-export const askPersonExtensionWith = (offers: readonly Offer[], follows?: boolean): Extension => (offers.length ? askExtension(offers, follows) : askPersonExtension);
+export const askPersonExtensionWith = (offers: readonly Offer[], follows?: boolean, folder?: string): Extension => (offers.length || folder !== undefined ? askExtension(offers, follows, folder) : askPersonExtension);
 
 /** Where a run's tools are bound: the run, by its id, its folder and the folder its tools work in. */
 export type RunWhere = { readonly ref: { readonly id: string }; readonly root: string; readonly work: string };
@@ -1084,7 +1085,7 @@ export const TOOLS: Readonly<Record<string, ToolEntry>> = Object.freeze({
     summary: "Ask the person who started the run; the turn ends until a message answers.",
     needs: [],
     nodes: false,
-    bind: async (host) => installTool(host, "person", askPerson as ToolRegistration),
+    bind: async (host) => installTool(host, "person", askPersonWith([], true, host.places?.run) as ToolRegistration),
   },
   // web_fetch and web_search, like the browser, are on for every agentic run unless its agent denies them (default-tools.ts):
   // each paid call books on the run's ledger as a named grant's does, and a run that never reads the web spends nothing.
