@@ -1943,6 +1943,7 @@ export type TimelineRow = {
   };
   computer_calls_dropped?: number;
   tool_input?: Record<string, unknown>;
+  tool_input_described?: true;
   tool_result_cut?: {
     kept: number;
     whole: number;

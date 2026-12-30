@@ -1029,10 +1029,10 @@ const unrefused = (row: TimelineEvent): TimelineEvent => {
   return rest;
 };
 /** A row made from a call's own row for its approval or for what came of it: without the `refused` mark (unrefused) or
- *  the `interrupted` one, and without the computer calls the call made, which are its own result row's alone, as a call
+ *  the `interrupted` one, without the mark that its preview is a description, for it has a preview of its own, and without the computer calls the call made, which are its own result row's alone, as a call
  *  that never waited has them (a sum over rows counts each once). */
 const madeFrom = (row: TimelineEvent): TimelineEvent => {
-  const { computer_calls: _calls, computer_calls_dropped: _dropped, tool_result_cut: _cut, wake: _wake, interrupted: _interrupted, ...rest } = unrefused(row);
+  const { computer_calls: _calls, computer_calls_dropped: _dropped, tool_result_cut: _cut, wake: _wake, interrupted: _interrupted, tool_input_described: _described, ...rest } = unrefused(row);
   return rest;
 };
 /** A synthesized row's id: the approval's own, so a pass over rows this function gave drops and remakes it. */
