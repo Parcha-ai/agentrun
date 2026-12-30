@@ -184,7 +184,7 @@ test("a raised cap, a real park: the message sent behind the raise is read by th
 const ROOT = 1;
 const DEPS = { origin: "", serverSecrets: () => [], sealKey: undefined };
 /** A run parked on `asks` (calls waiting for approval) or at its cap (`capped`), with no runner on it. */
-async function parked({ asks = [], capped = false, kind = "agentic" } = {}) {
+async function parked({ asks = [], capped = false, refusedTurn = false, kind = "agentic" } = {}) {
   const { server, runners: [runner] } = await stores();
   if (kind === "workflow") await server.agents.create({ id: "agent-2", name: "Flow" }, { id: "rev-2", kind, body: { workflow: { root: { node: "chain", steps: [] } } } });
   await server.runs.create({ id: "run-1", agentId: kind === "workflow" ? "agent-2" : "agent-1", revisionId: kind === "workflow" ? "rev-2" : "rev-1" }, { body: launchBody({ input: { content: "Write it." }, title: "t", place: { mode: "runner" }, harness: "pi", maxCostUsd: 1 }) });
@@ -194,9 +194,14 @@ async function parked({ asks = [], capped = false, kind = "agentic" } = {}) {
   const add = async (kind, more) => writes.push({ type: "entry", value: { id: await journal.mintId(), conversationId: ROOT, kind, ...more } });
   await add("pi.user", { model: [{ role: "user", content: "Write it.", timestamp: 1 }] });
   // The turn is still open, as a park leaves it: a runner that claims the run reads working.
-  writes.push({ type: "submission", value: { type: "input", id: await journal.mintId(), conversationId: ROOT, status: "placed", entry: writes.at(-1).value.id } });
+  if (!refusedTurn) writes.push({ type: "submission", value: { type: "input", id: await journal.mintId(), conversationId: ROOT, status: "placed", entry: writes.at(-1).value.id } });
   if (asks.length) await add("pi.assistant", { model: [{ role: "assistant", stopReason: "tool_use", content: asks.map((id) => ({ type: "toolCall", id, name: "note", arguments: {} })), timestamp: 2 }] });
   for (const callId of asks) await add("agentrun.ask", { data: { callId, tool: "note", args: {}, requestedAt: "2026-11-09T00:00:00.000Z" } });
+  // A CLI harness's turn ends on the refusal before the run parks, where pi's stays open.
+  if (refusedTurn) {
+    await add("agentrun.turn.start", { data: { at: 3 } });
+    await add("agentrun.turn.end", { data: { status: "failed", stop: { kind: "spend_cap_reached", limit: "usd", forGood: false, needsUsd: 0.5 } } });
+  }
   if (capped) await add("agentrun.budget", { data: { pending: { kind: "budget", cap_usd: 1 }, words: "Paused at the run's cap." } });
   await commitWrites(journal, writes, context);
   await runner.runs.update(claim, { state: "parked" });
@@ -264,6 +269,13 @@ test("a raised cap its runner has not taken: the run is at work, a message goes 
   assert.deepEqual(await at.doors(), WORKS);
   assert.equal((await raiseCap(at.server, await at.moment(), 3)).resumed, true, "the same raise again");
   assert.deepEqual(await at.say("go on"), { mode: "steer", row: "steer", approval: null });
+});
+
+test("a raised cap whose turn ended on the refusal: nobody is waited on either", async () => {
+  const at = await parked({ capped: true, refusedTurn: true });
+  assert.deepEqual(await at.doors(), { ...WAITS, waiting: null });
+  await raiseCap(at.server, await at.moment(), 3);
+  assert.deepEqual(await at.doors(), WORKS);
 });
 
 test("a raised workflow run its runner has not taken reads at work, not waiting for a raise", async () => {
