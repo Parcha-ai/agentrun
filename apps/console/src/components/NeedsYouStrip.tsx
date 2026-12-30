@@ -179,7 +179,7 @@ function Stuck({ run, agentName }: { run: Run; agentName: string }) {
   const red = runState(run.status, run.state, run.kind, NO_MESSAGES, true, run.error, run.review, run.computer, run.pending, run).tone === "error";
   return (
     <li data-run={run.run_id} className={cn("min-w-0 border p-4", red ? "border-destructive/50" : "border-warning/50 bg-warning/5")}>
-      <Head run={run} agentName={agentName} />
+      <Head run={run} agentName={agentName} red={red} />
       <p className={cn("mt-2 break-words text-prose leading-snug", red && "text-destructive-text")}>{stateWords(run) ?? "It waits for you."}</p>
       <p className="mt-3 font-mono text-small text-muted-foreground"><a href={runHref(run.run_id)} className="underline-offset-4 hover:underline">open the run</a></p>
     </li>
@@ -202,10 +202,10 @@ function Paused({ run, pending, agentName }: { run: Run; pending: BudgetPending;
 }
 
 /** A waiting run's line: its agent, its title (a link to the run) and when it asked. */
-function Head({ run, agentName, since }: { run: Run; agentName: string; since?: string }) {
+function Head({ run, agentName, since, red }: { run: Run; agentName: string; since?: string; red?: boolean }) {
   return (
     <p className="flex min-w-0 items-center gap-2 text-body">
-      <span className="size-2 shrink-0 bg-warning" aria-hidden />
+      <span className={cn("size-2 shrink-0", red ? "bg-destructive" : "bg-warning")} aria-hidden />
       <span className="shrink-0 font-mono text-small">{agentName}</span>
       <a href={runHref(run.run_id)} className="-my-1 min-w-0 truncate py-1 text-muted-foreground hover:text-foreground">{runTitle(run)}</a>
       {since && <span className="ml-auto shrink-0 font-mono text-small text-muted-foreground">{since}</span>}
