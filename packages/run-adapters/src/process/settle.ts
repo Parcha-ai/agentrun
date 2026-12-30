@@ -55,12 +55,14 @@ export async function settleTurn(drive: Drive, options: SettleOptions = {}): Pro
  * be resumed, so what comes next must not send the message as a turn. Its words are carried into the next prompt, as
  * `settleTurn` carries them. False, and nothing of it settled, for a turn whose message the harness had, or that lost a steer
  * its CLI was handed (`unsent`): that turn stays open, for the next message to go on in, and its log says a person
- * stopped it (`stoppedOpen`).
+ * stopped it (`stoppedOpen`). `sentStays`: so does one whose every message was sent, though another waits: for a harness
+ * whose next conversation may hold nothing of the turn, which is then told of it with the message that waits.
  */
-export async function settleUnread(drive: Drive, unsent: readonly string[]): Promise<boolean> {
+export async function settleUnread(drive: Drive, unsent: readonly string[], options: { readonly sentStays?: boolean } = {}): Promise<boolean> {
   const state = drive.state();
   const steer = (id: string) => state.submissions.find((s) => s.id === id)?.kind === "steer";
-  if (unsent.some(steer) || ![...unsent, ...pendingSubmissions(state).map((s) => s.id)].some((id) => !steer(id))) {
+  const stays = options.sentStays === true && unsent.length === 0 && (openTurn(state)?.placed.length ?? 0) > 0;
+  if (stays || unsent.some(steer) || ![...unsent, ...pendingSubmissions(state).map((s) => s.id)].some((id) => !steer(id))) {
     // With no turn open (a steer alone waits) there is none to mark: the entry would open an empty one.
     if (openTurn(state) && stoppedOpen(state) === undefined) {
       const journal = new NativeJournal(drive);

@@ -117,15 +117,17 @@ function promptLines(given: readonly Submission[], max: number, options: Recover
   return lines;
 }
 
-/** The note for the open turn, or `undefined` if no turn is open. */
+/** The note for the open turn, or `undefined` if no turn is open. Of one a person stopped (`stoppedOpen`) it says so, and leaves
+ *  what comes next to them: no process was lost, and the agent is not to carry on with it. */
 export function recoveryNote(state: SessionState, options: RecoveryOptions = {}): RecoveryNote | undefined {
   const turn = openTurn(state);
   if (!turn) return undefined;
   const max = options.clipChars ?? 1500;
   const calls = turn.calls.map((e) => recoveryCall(state, e, max, options.crosses));
   const pending = options.pending ?? pendingSubmissions(state);
+  const stopped = stoppedOpen(state) !== undefined;
   const lines: string[] = [
-    '[Recovery] Your previous turn was interrupted: the process running it stopped, and this session was resumed from its durable log.',
+    stopped ? '[Stopped] The user stopped your previous turn.' : '[Recovery] Your previous turn was interrupted: the process running it stopped, and this session was resumed from its durable log.',
   ];
   if (options.prompts) {
     const given = turn.placed.flatMap((id) => state.submissions.find((s) => s.id === id && s.text) ?? []);
@@ -147,7 +149,9 @@ export function recoveryNote(state: SessionState, options: RecoveryOptions = {})
     for (const [at, some] of told.entries()) if (at >= from || open(calls[at]!)) lines.push(...some);
   }
   if (options.ownTools) lines.push('', 'The log does not hold the calls of your own tools: one you made in that turn may have taken effect.');
-  lines.push('', 'Check the actual state before repeating anything that may have taken effect, then carry on with the task.');
+  lines.push('', stopped
+    ? 'Do not go on with that turn unless the user asks you to. Check the actual state before repeating anything that may have taken effect.'
+    : 'Check the actual state before repeating anything that may have taken effect, then carry on with the task.');
   if (pending.length) {
     lines.push('', 'New messages since then:');
     const writers = writerLines(pending);
