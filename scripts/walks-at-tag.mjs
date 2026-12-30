@@ -12,6 +12,9 @@
 import { execFileSync } from 'node:child_process';
 import { appendFileSync } from 'node:fs';
 import { isMain } from './is-main.mjs';
+import { LIST_ISSUES, watchIssuePlan } from './watch-issues.mjs';
+
+export { LIST_ISSUES };
 
 export const WALKS = [
   { file: 'install-walk.yml', name: 'Install walk' },
@@ -123,23 +126,22 @@ export function report(tag, sha, byFile) {
   return { red: broken.length > 0, broken, pending: rows.some(({ said }) => said === 'running'), table };
 }
 
-export const LIST_ISSUES = ['issue', 'list', '--state', 'open', '--author', 'app/github-actions', '--limit', '100', '--json', 'number,title'];
 const PREFIX = 'walks at ';
 const SUFFIX = ' not green';
 
-/** The gh commands for the one issue that tracks a release's walks, "walks at <tag>: <walks> not green", among `open`:
- *  none while a walk still runs; a red tag opens it, or moves the open one to this tag; a green tag closes it. Only the
- *  newest release (`latest`) drives it: an older tag's walk finishing late or rerun says nothing about the release out now. */
+/** Only the newest release (`latest`) drives the tracking issue, once every walk has finished.
+ *  An older tag's walk finishing late or rerun says nothing about the release out now. */
 export function issuePlan({ tag, latest, red, broken, pending, table, open, run }) {
   if (pending || tag !== latest) return [];
-  const ours = open.find((issue) => issue.title.startsWith(PREFIX) && issue.title.endsWith(SUFFIX));
-  if (!red) return ours ? [['issue', 'close', String(ours.number), '--comment', `Every walk green at ${tag}: ${run}`]] : [];
-  const title = `${PREFIX}${tag}: ${broken.join(', ')}${SUFFIX}`;
-  if (!ours) return [['issue', 'create', '--title', title, '--body', table]];
-  return [
-    ['issue', 'edit', String(ours.number), '--title', title, '--body', table],
-    ['issue', 'comment', String(ours.number), '--body', `${tag}: ${broken.join(', ')}${SUFFIX}. ${run}`],
-  ];
+  return watchIssuePlan({
+    open, prefix: PREFIX, suffix: SUFFIX,
+    failure: red ? {
+      title: `${PREFIX}${tag}: ${broken.join(', ')}${SUFFIX}`,
+      body: table,
+      comment: `${tag}: ${broken.join(', ')}${SUFFIX}. ${run}`,
+    } : undefined,
+    greenComment: `Every walk green at ${tag}: ${run}`,
+  });
 }
 
 if (isMain(import.meta)) {

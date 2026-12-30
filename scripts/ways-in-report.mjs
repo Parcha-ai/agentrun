@@ -10,6 +10,9 @@ import { execFileSync } from 'node:child_process';
 import { appendFileSync, existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { isMain } from './is-main.mjs';
+import { LIST_ISSUES, watchIssuePlan } from './watch-issues.mjs';
+
+export { LIST_ISSUES };
 
 export const ROWS = [
   { job: 'npx', name: 'npx', walks: "the README's `npx @parcha/agentrun`, from npm as published, to a first run" },
@@ -22,7 +25,6 @@ export const ROWS = [
   { job: 'railway-hosted', name: 'Railway (hosted)', walks: "the README's Deploy on Railway template as published, on Railway: deploy, setup with the token, a first run on a capped key, deleted (deploy/railway/publish-and-walk.sh --walk)" },
   { job: 'render-hosted', name: 'Render (hosted)', walks: "render.yaml's service, made through Render's API, on Render: deploy, setup with the token, a first run on a capped key, deleted (deploy/render/walk.mjs)" },
 ];
-export const LIST_ISSUES = ['issue', 'list', '--state', 'open', '--author', 'app/github-actions', '--limit', '100', '--json', 'number,title'];
 const PREFIX = 'ways in: ';
 const SUFFIX = ' broke';
 
@@ -55,15 +57,13 @@ export function summarize(needs, reports, runUrl) {
   return { broken, title: broken.length ? `${PREFIX}${broken.join(', ')}${SUFFIX}` : undefined, table: `${lines.join('\n')}\n` };
 }
 
-/** The gh commands for the tracking issue: the one open "ways in: ... broke" issue, if any, among `open`. */
+/** The gh commands for the open "ways in: ... broke" issues from the Actions bot. */
 export function issuePlan({ broken, title, open, body, run }) {
-  const ours = open.find((issue) => issue.title.startsWith(PREFIX) && issue.title.endsWith(SUFFIX));
-  if (broken.length === 0) return ours ? [['issue', 'close', String(ours.number), '--comment', `Every way in walked green: ${run}`]] : [];
-  if (!ours) return [['issue', 'create', '--title', title, '--body', body]];
-  return [
-    ['issue', 'edit', String(ours.number), '--title', title, '--body', body],
-    ['issue', 'comment', String(ours.number), '--body', `Still red: ${broken.join(', ')}. ${run}`],
-  ];
+  return watchIssuePlan({
+    open, prefix: PREFIX, suffix: SUFFIX,
+    failure: broken.length ? { title, body, comment: `Still red: ${broken.join(', ')}. ${run}` } : undefined,
+    greenComment: `Every way in walked green: ${run}`,
+  });
 }
 
 /** Each walk's report, from <dir>/walk-report-<job>/ (the first file there). */
