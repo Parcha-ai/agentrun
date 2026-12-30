@@ -17,7 +17,7 @@ type Obj = Record<string, unknown>;
 const isObject = (value: unknown): value is Obj => typeof value === "object" && value !== null && !Array.isArray(value);
 
 /** A user message's text parts, joined as the timeline joins them: an image or a file the message carries is no words. */
-const textOf = (message: unknown): string => {
+export const textOf = (message: unknown): string => {
   const content = isObject(message) ? message.content : undefined;
   const blocks = typeof content === "string" ? [{ type: "text", text: content }] : Array.isArray(content) ? content.filter(isObject) : [];
   return blocks.filter((block) => block.type === "text").map((block) => String(block.text ?? "")).join("\n").trim();

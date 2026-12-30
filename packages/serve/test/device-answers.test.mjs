@@ -13,7 +13,7 @@ import { holdsPlace } from "../dist/given-place.js";
 import { Hearing } from "../dist/heard.js";
 import { openapiDocument } from "../dist/openapi.js";
 import { answerText } from "../dist/question-answers.js";
-import { askParameters, fitQuestions, prepareAsk, questionsOf, unaskable } from "../dist/questions.js";
+import { askParameters, fitQuestions, prepareAsk, questionsOf, unaskable, withoutOtherwise } from "../dist/questions.js";
 import { launchBody, readLaunchBody } from "../dist/run-launch.js";
 import { revisionMoveOf } from "../dist/run-revision-move.js";
 import { prepareLaunch, TurnSince } from "../dist/runs-over-store.js";
@@ -819,6 +819,29 @@ test("a long message in plain words stands in its row as it was written, never w
     else assert.ok(text.length <= 2_000 && !text.includes("Not confirmed") && words.startsWith(text.slice(0, 1_900)), `${length}`);
     assert.equal((await store.commands(run.id, 0))[0].body.text, `${words}\n\n${NOT_CONFIRMED}`);
   }));
+});
+
+test("a long answer in plain words with a file still names the file in its row, and never shows the server's line", { timeout: 120_000 }, async t => {
+  const { api, ask, baseUrl, token, store } = await setup(t, { faux, deviceAnswers: "confirm", messageFiles: true });
+  const sent = await fetch(`${baseUrl}/files?path=plan.md`, { method: "POST", body: "# Plan\n", headers: { authorization: `Bearer ${token}`, "content-type": "application/octet-stream" } });
+  const { file } = await sent.json(), words = "Yes, delete both. ".repeat(200).slice(0, 1_799) + "!";
+  for (const content of ["Yes.", words]) {
+    const run = await ask(pay);
+    const { body } = await answered(api("POST", `/runs/${run.id}/messages`, { content, file_ids: [file.file_id] }), 202);
+    const { rows } = await follow(api, run.id, ["completed"]);
+    const { text } = rows.findLast(one => one.kind === "user_message");
+    assert.ok(text.startsWith(`${content}\n\nFiles `) && text.includes(`inputs/${body.message_id}/plan.md`) && !text.includes("Not confirmed"), text.slice(-300));
+    const heard = (await heardIn(store, run.id)).text;
+    assert.ok(heard.startsWith(`${content}\n\nFiles `) && !heard.includes("Not confirmed"), heard.slice(-300));
+  }
+});
+
+test("words that quote the server's line stay as the person wrote them, but for the one the server added", () => {
+  const same = text => assert.equal(withoutOtherwise(text), text);
+  same(`Why do you say this?\n${NOT_CONFIRMED}`);
+  same(`You wrote:\n\n${NOT_CONFIRMED} I don't follow.`);
+  same(`You wrote:\n\n${NOT_CONFIRMED}\n\nI don't follow.`);
+  assert.equal(withoutOtherwise(`You wrote:\n\n${NOT_CONFIRMED}\n\nWell, yes.\n\n${NOT_CONFIRMED}`), `You wrote:\n\n${NOT_CONFIRMED}\n\nWell, yes.`);
 });
 
 test("the same message sent twice under one key, and one a server takes up again, carry the line once", { timeout: 120_000 }, async t => {

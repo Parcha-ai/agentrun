@@ -10,6 +10,8 @@
 // row's words are; a trigger gone keeps the id the journal wrote.
 import type { Context } from "@earendil-works/chord/context";
 import { sameRound, TRIGGER_LABELS, type TimelineEvent } from "./timeline/index.js";
+import { textOf } from "./heard.js";
+import { withoutPersonDay } from "./person-day.js";
 import { shownMessage } from "./timeline/timeline.js";
 import { isMessageRow, originOf } from "./timeline/origin.js";
 import { ASK_TOOL } from "./tools.js";
@@ -113,12 +115,17 @@ function withQuestionAnswers(rows: TimelineEvent[], commands: readonly Command[]
     const request = requestOf(row);
     if (request !== undefined) ofRequest.set(request, of);
   }
+  // What stands after the server's line (the names of files), out of the whole message: the row's own cut may have taken it.
+  const namesAfter = (row: TimelineEvent, { words, added }: { words: string; added: string }): string => {
+    const entry = records.entries.find(one => `${one.conversationId}:${one.id}` === row.id);
+    const whole = withoutPersonDay(redact(textOf(entry?.model?.[0])));
+    return whole.startsWith(words + added) ? whole.slice(words.length + added.length) : "";
+  };
   return rows.map(served => {
     if (!isMessage(served)) return served;
     const request = requestOf(served);
     const added = request === undefined ? undefined : addedTo.get(request);
-    // What stands after the server's line (the names of files) stays. Where the row's cut fell into that line, the words are taken from the command.
-    const row = !added || served.text === null ? served : { ...served, text: served.text.startsWith(added.words + added.added) ? added.words + served.text.slice(added.words.length + added.added.length) : shownMessage(added.words) };
+    const row = !added || served.text === null ? served : { ...served, text: shownMessage(added.words + namesAfter(served, added)) };
     const sent = request === undefined ? undefined : byRequest.get(request);
     const of = marked.get(served) ?? (request === undefined ? undefined : ofRequest.get(request)) ?? (sent && (asked.get(served) ?? sent.places));
     return of === undefined ? row : { ...row, ...(sent?.shown ? { answers: sent.shown } : {}), of };
