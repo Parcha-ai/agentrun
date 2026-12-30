@@ -476,3 +476,12 @@ test("of runs/, only the folders of the runs listed are copied; home/ and worksp
   ]);
   assert.deepEqual([...to.files.keys()].sort(), answer.files.map((file) => `${agentFolderKey(TO)}/${file.path}`).sort());
 });
+
+test("a listed run's folder a computer mounted is not copied", async () => {
+  const source = `${agentFolderKey(FROM)}/`;
+  const to = keeping();
+  const answer = await copyAgentFolder(listing(["runs/run-1/work/a.txt", "runs/run-1/mounted", "home/mounted", "home/h.txt"].map((key) => [`${source}${key}`, Buffer.from(key)])), FROM, to, TO, RUNS);
+  assert.deepEqual(answer.files.map((file) => file.path), ["home/mounted", "home/h.txt"]);
+  assert.deepEqual(answer.not_copied.map((file) => file.path), ["runs/run-1/work/a.txt", "runs/run-1/mounted"]);
+  assert.match(answer.not_copied[0].reason, /read through the run/);
+});

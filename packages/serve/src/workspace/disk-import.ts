@@ -137,7 +137,11 @@ export async function copyAgentFolder(from: ReadOnlyDisk, fromAgent: string, to:
   const target = `${agentFolderKey(toAgent)}/`;
   const sent: { path: string; size: number; etag: string | null; md5: string }[] = [];
   const notCopied: NotCopied[] = [];
-  for (const object of await listAll(from, source)) {
+  const listed = await listAll(from, source);
+  // A run's folder a computer mounted (folder-values.ts markMounted) is handed on only once checked, by its own run.
+  const marks = new Set(listed.map((object) => object.key));
+  const mounted = (path: string): boolean => path.startsWith("runs/") && marks.has(`${source}runs/${path.split("/")[1]}/mounted`);
+  for (const object of listed) {
     // A key the listing gives outside the agent's folder, or with an empty, "." or ".." segment, is not copied: every
     // write stays under the destination agent's folder.
     const inside = object.key.startsWith(source);
@@ -146,7 +150,7 @@ export async function copyAgentFolder(from: ReadOnlyDisk, fromAgent: string, to:
       notCopied.push({ path, reason: "outside the agent's folder" });
       continue;
     }
-    const why = notTaken(path, runs);
+    const why = notTaken(path, runs) ?? (mounted(path) ? "a computer mounted this run's folder: its files are read through the run" : undefined);
     if (why !== undefined) {
       notCopied.push({ path, reason: why });
       continue;

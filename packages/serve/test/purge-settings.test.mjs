@@ -92,7 +92,7 @@ function runRows(id, agentId) {
 }
 
 const place = `run_holds_place:${run}`;
-const beforeCommit = [sdkRunKey(run), runDiskKey(run), learningWorkKey(run)];
+const beforeCommit = [sdkRunKey(run), runDiskKey(run), `folder_search:${run}`, learningWorkKey(run)];
 const membership = agentRunLearningKey(owner, run);
 
 function recordRemovals(t, settings) {
@@ -212,6 +212,7 @@ test("agent DELETE resumes after the run commit and clears only the exact agent'
   const expected = await seed(store.settings, [
     ...runRows(run, owner),
     [runDiskKey(run), { diskId: "dsk-0123456789abcdef" }],
+    [`folder_search:${run}`, { at }],
     [keptKeyOf(run), receipt],
     ...agentRows(owner),
     ...agentRows(sibling),

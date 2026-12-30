@@ -48,7 +48,7 @@ import { BROWSER_SENDS_NAME, BROWSER_SENDS_NOTE_NAME, type BrowserSendLimits, br
 import { httpListener } from "./http-listener.js";
 import { outOfScope, outsideWorkspace, slotPath, WORKSPACE_HEADER, WORKSPACE_NAME, workspaceNow, workspaceTokensFrom } from "./workspace-scope.js";
 import { mcpView, requestNames } from "./mcp-workspace.js";
-import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, resultGuardFrom, RUN_KEYS_ENV, runWakes, runTeams } from "./env-switch.js";
+import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, folderSearch, resultGuardFrom, RUN_KEYS_ENV, runWakes, runTeams } from "./env-switch.js";
 import { teamListOf } from "./team-list.js";
 import { TEAM_TOOL } from "./team.js";
 import { holdBrowserNoPerson } from "./browser-no-person.js";
@@ -361,6 +361,8 @@ import { WORKSPACE_NO_EMAIL_TRIGGER } from "./email/names.js";
 import { emailRoute } from "./email/routes.js";
 import { calendarRoute } from "./calendar/routes.js";
 import { settingOptions } from "./computer-keys.js";
+import { fileChecks } from "./workspace/checked-files.js";
+import { removeFolderValues } from "./workspace/folder-values.js";
 import { archilAccount, withArchilKey } from "./workspace/archil-key.js";
 import { panePlacementRefusal } from "./workspace/pane-folder.js";
 import { type WorkspaceDisk, workspaceDiskOf } from "./workspace/workspace-disk.js";
@@ -2860,7 +2862,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const recordings = async (agentId: string, runId: string, endedAt: number | null) => recordingsOf(recordingsFolder(data, agentId, runId), endedAt, await keptRecordings(runId));
   // A run read as a whole also looks for its main artifact's file (run-artifact.ts) in its folder, through the server's
   // read-only Workspace of it, as its files route reads it; a run with no folder has none there.
-  const runWorkspaceOf = (runId: string) => serverRunWorkspace(store, runId, { data, sealKey, env: withSecrets(process.env, "own"), ...(options.archilControl?.makeDisk ? { makeDisk: options.archilControl.makeDisk } : {}) });
+  const checks = folderSearch(archilEnv) ? fileChecks() : undefined;
+  const runWorkspaceOf = (runId: string) => serverRunWorkspace(store, runId, { data, sealKey, env: withSecrets(process.env, "own"), ...(checks ? { checks } : {}), ...(options.archilControl?.makeDisk ? { makeDisk: options.archilControl.makeDisk } : {}) });
   const artifactFile = async (runId: string, path: string) => (await runWorkspaceOf(runId))?.stat(path);
   const readSources: ReadSources = { store, serverSecrets, madeAt, signIns, keyEnv, statuses, recordings, artifactFile };
   const { learningValues, learningShown, getLearningLoop, readRunLearning, readRunDiff } = learningViews({
@@ -3576,6 +3579,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // longer there and then the row: removed here, the computer would have nothing left to reach it.
       await forgetSdkInbox(store.settings, runId);
       await forgetRunDisk(store.settings, runId);
+      await removeFolderValues(store.settings, runId);
       await forgetLearningWork(store.settings, runId);
       await forgetKept("run", runId);
     },

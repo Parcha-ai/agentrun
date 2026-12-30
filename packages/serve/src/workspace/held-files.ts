@@ -243,6 +243,56 @@ function pooledCuts(redact: Redact, cuts: ReturnType<typeof heldCuts>, owner: ob
   };
 }
 
+/** The rule above asked of bytes read back (folder-search.ts), nothing cut or written: whether they hold a held value.
+ *  `whole` checks a file held whole as a write of it is checked, `piece` a streamed piece joined to the `tail()` bytes
+ *  before it as a sync's is. "unserved" and "late" are a check not made (pooledCuts). */
+export function heldFinds(redact: Redact) {
+  const cuts = heldCuts(redact);
+  const pooled = pooledCuts(redact, cuts, {});
+  return {
+    path: cuts.path,
+    tail: (): number => tailOf(redact),
+    piece: pooled.holds,
+    whole: async (data: Uint8Array): Promise<boolean | "unserved" | "late"> => {
+      const got = await pooled.data(data);
+      if (!("refused" in got)) return got.data !== data;
+      if (got.refused !== HELD_UNSERVED_WORDS) return true;
+      return got.late ? "late" : "unserved";
+    },
+  };
+}
+
+/** A long file's bytes searched as they come, in pieces of at most APART_BYTES, each joined to the bytes before it.
+ *  `end` answers for all of them: whether a value was found, or why a piece was not checked. */
+export function pieceSearch(finds: Pick<ReturnType<typeof heldFinds>, "piece" | "tail">) {
+  const piece = Buffer.alloc(APART_BYTES);
+  /** Bytes of `piece` filled, and of those the ones searched with the piece before. */
+  let filled = 0;
+  let carried = 0;
+  let holds = false as Awaited<ReturnType<typeof finds.piece>>;
+  const check = async (): Promise<void> => {
+    if (holds === false) holds = await finds.piece(piece.subarray(0, filled));
+    carried = Math.min(filled, finds.tail());
+    piece.copyWithin(0, filled - carried, filled);
+    filled = carried;
+  };
+  return {
+    push: async (chunk: Uint8Array): Promise<void> => {
+      for (let at = 0; at < chunk.length; ) {
+        const take = Math.min(chunk.length - at, piece.length - filled);
+        piece.set(chunk.subarray(at, at + take), filled);
+        filled += take;
+        at += take;
+        if (filled === piece.length) await check();
+      }
+    },
+    end: async (): Promise<typeof holds> => {
+      if (filled > carried) await check();
+      return holds;
+    },
+  };
+}
+
 /** `ws` with what it sends cut of every value `redact` holds: its writes, creates and appends cut, a file that is not
  *  text and holds one refused, a path that holds one refused, and the same of the Workspace its attach hands back and of
  *  the store its syncStore hands. Reads, lists, exec and the rest go to `ws` as they are. */

@@ -19,6 +19,8 @@
 // writes the run's folder; they go at the claim's release, or at claimGone. A row that is missing, or that does not open under the seal key (sealed under another key, or for another
 // row), refuses in words that name the row and never hold a value. Nothing here reads the environment: the settings,
 // the store's sealed keys and the seal key are handed in.
+import { folderSearch } from "../env-switch.js";
+import { folderValues, markMounted } from "./folder-values.js";
 import { ARCHIL_API_KEY_ROW, ArchilClaimRefused, archilPlacementEnabled, archilRegionsEnabled, type ArchilSettings, DEFAULT_ARCHIL_EXEC_IMAGE, runDiskRegion } from "../archil-settings.js";
 import type { KeyEnv } from "../key-meta.js";
 import type { SealedKeys } from "../store/store.js";
@@ -72,6 +74,8 @@ export interface ArchilClaimOptions {
   /** Archil's control plane, where the run's disk is read (and made) and its mount credential minted: a loopback fake
    *  and its fetch in a test. Absent: the region's own. */
   readonly control?: { readonly baseUrl?: string; readonly fetch?: typeof fetch };
+  /** The folder mounted is not the run's own (a pane's, its agent's): nothing is kept of what enters its computer. */
+  readonly sharedFolder?: true;
   /** The server's environment, passed in (never read here): an ARCHIL_API_KEY variable overrides the saved key. */
   readonly env?: KeyEnv;
   /** The run whose disk the claim resolves (run-disk.ts runDiskOf): its agent, the disk its launch record names, and the
@@ -96,6 +100,9 @@ export interface ArchilClaim {
   readonly image: ArchilImage;
   /** The run's mount credential's token, minted the first time a mount asks (once per claim), held in memory only. */
   token(): Promise<string>;
+  /** `values` go into the run's computer: on the record its folder is searched for (folder-values.ts) before the folder is
+   *  mounted, or, once it is, before this resolves. Throws when not written: the caller hands none of them in. */
+  enters(values: readonly string[]): Promise<void>;
   /** EXPERIMENTAL. The workspace view's credential (a pane's /ws; its client mounts the disk read-only where root alone reaches): a read-only token user of
    *  its own (agentrun:<run>:<epoch>:view), minted the first time a view asks (once per claim), with the same ttl as the
    *  run's, held in memory only, and removed with the run's at every revoke. Never the run's own token. */
@@ -109,7 +116,7 @@ export interface ArchilClaim {
   revoke(): Promise<void>;
   /** Takes on the credential an earlier claim of the run minted, the one in the computer that claim kept at the run's
    *  park (computer-kept.ts) and this claim attached again: nothing is minted, and this claim's revoke removes it. */
-  inherit(): void;
+  inherit(): Promise<void>;
   /** The claim's end with its last revoke failed: the remove left for the janitor (mount-revoke-left.ts), written once; a
    *  write that failed is tried again by the next leave. Nothing owed, nothing written. The release does it too, and so
    *  does a revoke that fails after the release (a lost claim's), each saying on the log a write that failed. Never
@@ -162,7 +169,9 @@ export async function archilWhereHeld(options: ArchilClaimOptions): Promise<Arch
     get image(): never { return none("image"); },
     token: async (): Promise<never> => none("mount credential"),
     revoke: () => given.revoke(),
-    inherit: () => void given.inherit().catch(() => undefined),
+    inherit: () => given.inherit(),
+    // Its runner writes them down before it hands them to this process.
+    enters: async () => undefined,
     // Its runner's claim leaves the remove at its release.
     leave: async () => undefined,
     secrets: new Set<string>(),
@@ -232,6 +241,26 @@ export async function archilClaim(options: ArchilClaimOptions): Promise<ArchilCl
   let liveView: MountCredential | undefined;
   /** A view mint was asked for since the last revoke: its user may stand at Archil though no answer said so. */
   let askedView = false;
+  /** What went into the run's computer or will, kept for its folder's search; none written before the folder is mounted. */
+  const entered = new Set<string>();
+  const record = options.sharedFolder || options.mount === undefined || !folderSearch(env ?? {}) ? undefined
+    : { at: { runId: options.mount.runId, agentId: run.agentId, disk: chosen.diskId }, values: folderValues(run.store.settings, sealKey!, () => options.keys.clock()) };
+  // A turn after a folder's search writes files too, with or without a computer: they are searched at its end.
+  if (record && (await record.values.read(record.at)).state !== "none") await record.values.add(record.at, []);
+  /** From the first try to mount on, one that failed too: what enters is written before it is handed in. */
+  let mounts = false;
+  let marked = false;
+  const written = async (): Promise<void> => {
+    if (!record) return;
+    mounts = true;
+    if (!marked) await markMounted(disk, record.at);
+    marked = true;
+    await record.values.add(record.at, [...entered]);
+  };
+  const enters = async (values: readonly string[]): Promise<void> => {
+    for (const value of values) entered.add(value);
+    if (mounts) await written();
+  };
   /** The last revoke failed: a credential of this claim may stand at Archil, its remove owed. */
   let owed = false;
   /** The remove left for the janitor, once written (or being written): at most one per claim. A write that failed is
@@ -353,12 +382,14 @@ export async function archilClaim(options: ArchilClaimOptions): Promise<ArchilCl
       asked = true;
       minted ??= removeOlderMountTokens(credentialOptions, mount.runId, mount.epoch, { signal: options.signal })
         .then(() => mintMountToken(credentialOptions, { nickname: nicknameOf(mount.runId, mount.epoch), ttlMs: mount.ttlMs, signal: options.signal }))
-        .then(
-        (credential) => {
+        .then(async (credential) => {
           held.add(credential.token);
           live = credential;
+          entered.add(credential.token);
+          await written();
           return credential;
-        },
+        })
+        .then((credential) => credential,
         (error: unknown) => {
           throw new ArchilClaimRefused(`This run's folder can't be mounted in its computer: ${(error as Error).message}`, { cause: error });
         },
@@ -390,9 +421,11 @@ export async function archilClaim(options: ArchilClaimOptions): Promise<ArchilCl
       if (released) throw new Error(RELEASED);
       return credential.token;
     },
+    enters,
     revoke,
-    inherit: () => {
+    inherit: async () => {
       inherited = true;
+      await written();
     },
     leave,
     release,

@@ -124,9 +124,11 @@ export interface OperatorGithubTokens {
  *  `revoke`: each token at the release (none: a run's own process, whose runner revokes them).
  *  `identify`: the App a token belongs to, asked before the token is handed on, once more at once when it names none; a
  *  named App is kept, a failure is not (none: a run's own process, whose runner's tokens carry it). */
-export function operatorGithubTokens(options: { readonly ask: OperatorAsk; readonly hold: (token: string) => void; readonly revoke?: (token: string) => Promise<void>; readonly identify?: (token: string) => Promise<OperatorIdentity | undefined>; readonly now?: () => number }): OperatorGithubTokens {
+export function operatorGithubTokens(options: { readonly ask: OperatorAsk; readonly hold: (token: string) => void | Promise<void>; readonly revoke?: (token: string) => Promise<void>; readonly identify?: (token: string) => Promise<OperatorIdentity | undefined>; readonly now?: () => number }): OperatorGithubTokens {
   const now = options.now ?? Date.now;
   const handed = new Set<string>();
+  /** Of those, the ones whose hold was done: no other is handed on. */
+  const kept = new Set<string>();
   let held: OperatorToken | undefined;
   let quietUntil = 0;
   let asking: Promise<OperatorToken | undefined> | undefined;
@@ -146,8 +148,17 @@ export function operatorGithubTokens(options: { readonly ask: OperatorAsk; reado
     const got = await options.ask().catch(() => undefined);
     if (got && tokenShaped(got.token) && Number.isFinite(got.expiresAt)) {
       // Held before anything else sees it, even one too short to hand on: it is revoked at the release like any other.
-      if (!handed.has(got.token)) options.hold(got.token);
       handed.add(got.token);
+      if (!kept.has(got.token)) {
+        try {
+          await options.hold(got.token);
+          kept.add(got.token);
+        } catch {
+          console.warn("[runner] an operator's GitHub token could not be kept for the run's folder check: its commands go without it");
+          quietUntil = now() + UNAVAILABLE_MS;
+          return undefined;
+        }
+      }
       // Landed after the release began: the release, which waits on this ask, revokes it with the rest.
       if (released) return undefined;
       if (lasts(got)) {
@@ -241,7 +252,7 @@ export type OperatorGithubDeps = { readonly store: { readonly settings: Paramete
  *  it for the run, so its journal is cut of it):
  *  in a run's own process (no seal key, a runner to ask: held.ts), its runner's, which asks, holds and revokes them too;
  *  in a runner, asked of the server's launch hook (githubTokenOf), each revoked at the release. */
-export function runOperatorGithub(deps: OperatorGithubDeps, run: { readonly runId: string; readonly agentId: string; readonly labels: Readonly<Record<string, string>> }, hold: (token: string) => void): OperatorGithubTokens {
+export function runOperatorGithub(deps: OperatorGithubDeps, run: { readonly runId: string; readonly agentId: string; readonly labels: Readonly<Record<string, string>> }, hold: (token: string) => void | Promise<void>): OperatorGithubTokens {
   const runner = deps.sealKey === undefined ? held() : undefined;
   if (runner) return operatorGithubTokens({ ask: () => runner.githubToken(), hold });
   const ask = githubTokenOf(deps.store.settings, deps.data, { sealKey: deps.sealKey });

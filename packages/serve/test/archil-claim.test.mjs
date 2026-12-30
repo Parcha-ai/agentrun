@@ -10,6 +10,7 @@ import { after, test } from "node:test";
 import { sealColumn, sealedAt } from "../dist/store/seal.js";
 import * as archilSettings from "../dist/archil-settings.js";
 import { ARCHIL_API_KEY_ROW, ArchilClaimRefused, archilClaim, openRunWorkspace, RunnerClosing } from "../dist/workspace/index.js";
+import { folderValues, wasMounted } from "../dist/workspace/folder-values.js";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 
 const { ARCHIL_API_KEY_ROW: SETTINGS_API_ROW, DEFAULT_ARCHIL_EXEC_IMAGE, loadArchilSettings, saveArchilSettings } = archilSettings;
@@ -382,4 +383,66 @@ test("archil claim: a runner's close keeps the keys for the park of a computer i
     const dropped = await closed(at);
     assert.throws(() => dropped.key(), /keys were released/, JSON.stringify(Object.keys(at)));
   }
+});
+
+test("with folder search on, what goes into a run's computer is on its row before the folder is mounted, and later values before they are handed in", async (t) => {
+  const { fake, mount } = await controlOn(t);
+  const { store } = await storeOn(t);
+  const at = { runId: "run-1", agentId: "agent-1", disk: DISK };
+  const disk = Object.assign(new FakeArchilDisk(), { id: DISK });
+  disk.dirs.add("agents/agent-1/runs/run-1/work");
+  const values = folderValues(store.settings, KEY, () => store.sealedKeys.clock());
+  const held = async () => { const now = await values.read(at); return now.state === "holding" ? [...now.values].sort() : now.state; };
+  await archilSettings.storeAgentDisk(store, "agent-1", { diskId: DISK });
+  let away = false;
+  const settings = new Proxy(store.settings, { get: (target, name) => name === "replaceIf" && away ? async () => { throw new Error("away"); } : typeof target[name] === "function" ? target[name].bind(target) : target[name] });
+  const run = { ...RUN, store: new Proxy(store, { get: (target, name) => name === "settings" ? settings : Reflect.get(target, name, target) }) };
+  const { fake: _, ...named } = mount;
+  const made = (more = {}) => archilClaim({ settings: SETTINGS, keys: { get: async (name) => rowsOf().get(name), clock: () => store.sealedKeys.clock() }, sealKey: KEY, signal: new AbortController().signal, makeDisk: () => disk, run, control: { baseUrl: fake.baseUrl }, mount: named, env: { AGENTRUN_FOLDER_SEARCH: "1" }, ...more });
+
+  const off = await made({ env: {} });
+  await off.enters(["fake-value-off"]);
+  await off.token();
+  assert.equal(await held(), "none");
+  assert.equal(await wasMounted(disk, at), false);
+  const pane = await made({ sharedFolder: true });
+  await pane.token();
+  assert.equal(await held(), "none", "a pane's folder is not the run's");
+
+  const claim = await made();
+  await claim.enters(["fake-value-1"]);
+  assert.equal(await held(), "none");
+  const token = await claim.token();
+  assert.deepEqual(await held(), ["fake-value-1", token].sort());
+  assert.equal(await wasMounted(disk, at), true);
+  await claim.enters(["fake-value-2"]);
+  assert.deepEqual(await held(), ["fake-value-1", "fake-value-2", token].sort());
+
+  assert.ok(await values.through(at, (await values.read(at)).mac));
+  // A kept computer attached again: this claim mints none, and what it hands in is written all the same.
+  const next = await made();
+  assert.deepEqual(await held(), [], "a turn after the search is searched for at its own end");
+  await next.enters(["fake-value-3"]);
+  await next.inherit();
+  assert.ok((await held()).includes("fake-value-3"));
+
+  // What enters while the first write is under way, or after an inherit that failed, is written or refused.
+  const slow = await made();
+  const create = disk.createObject.bind(disk);
+  let mounting, under;
+  await new Promise((resolve) => {
+    disk.createObject = (...a) => (disk.createObject = create, new Promise((go) => resolve(mounting = { go })).then(() => create(...a)));
+    under = slow.token().then(() => mounting.over = true);
+  });
+  await slow.enters(["fake-value-between"]);
+  assert.ok((await held()).includes("fake-value-between") && !mounting.over);
+  mounting.go();
+  await under;
+  const left = await made();
+  const failing = await made();
+  away = true;
+  await assert.rejects(left.inherit(), /away/);
+  await assert.rejects(left.enters(["fake-value-5"]), /away/);
+  await assert.rejects(failing.token(), /can't be mounted/);
+  await assert.rejects(claim.enters(["fake-value-4"]), /away/);
 });

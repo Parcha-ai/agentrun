@@ -1680,7 +1680,10 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
     githubToken: async () => {
       // None once the claim is let go: a process its runner could not reap asks for nothing more.
       if (!commandGrants || grantsReleased || launch.github !== GITHUB_OPERATOR) return undefined;
-      operatorTokens ??= runOperatorGithub({ store, sealKey, data: deps.data, githubApi: deps.githubApi }, { runId: claim.runId, agentId: run.agentId, labels: run.labels ?? {} }, (token) => cut.carry(claim.runId, [token]));
+      operatorTokens ??= runOperatorGithub({ store, sealKey, data: deps.data, githubApi: deps.githubApi }, { runId: claim.runId, agentId: run.agentId, labels: run.labels ?? {} }, async (token) => {
+        cut.carry(claim.runId, [token]);
+        await (await archilOf())?.enters([token]);
+      });
       return operatorTokens.current();
     },
     githubAppAccess: async () => {
@@ -1701,7 +1704,9 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
           log(`run ${claim.runId}: its process asked for a GitHub token of another repository than its pull request's, which a run's process may not`);
           throw new ClaimRefused("a run's process mints a GitHub token only for its own pull request's repository");
         }
-        return access.mint(bound, { contents: "read" });
+        const minted = await access.mint(bound, { contents: "read" });
+        await (await archilOf())?.enters(minted.ok ? [minted.token] : []);
+        return minted;
       };
       return { api: access.api, target: bound, mint, ...(access.revoke ? { revoke: access.revoke } : {}), ...(access.same ? { same: access.same } : {}), ...(access.withheld ? { withheld: access.withheld } : {}) };
     },
@@ -1747,7 +1752,9 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
     runOnePassword: async () => {
       const token = await (reads.onepassword ?? claimRunToken(claim, { runs: store.runs, sealKey }));
       if (token !== undefined) cut.carry(claim.runId, [token]);
-      return commandGrants && !grantsReleased ? token : undefined;
+      if (token === undefined || !commandGrants || grantsReleased) return undefined;
+      await (await archilOf())?.enters([token]);
+      return token;
     },
     // A held run its model kept from running is answered keyless, no saved key read: none of its spend is the server's.
     serverKeyless: async () => modelRefused || serverKeyless(keys),
