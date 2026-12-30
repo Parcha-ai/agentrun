@@ -359,15 +359,17 @@ for (const [name, tells, line] of [
     assert.deepEqual(notices.filter((notice) => notice !== SAY_AWAY && notice !== SAY_BACK), [line]);
   });
 
-const nextQuestion = (question, id) => ({
+const nextQuestion = (question, id, at = "2026-12-24T05:01:00.000Z") => ({
   status: 200,
-  body: { ...ASKS.body, pending: { kind: "question", question, id, asked_at: "2026-12-24T05:01:00.000Z" } },
+  body: { ...ASKS.body, pending: { kind: "question", question, id, asked_at: at } },
 });
 
 for (const [name, tells, readAway, expected] of [
   ["answered elsewhere while disconnected", [QUESTION_TOLD], nextQuestion("Which size? [Small, Large]"), ["The run asks: Which size? [Small, Large] Your next message here is the answer."]],
   ["same words with a different item id", [QUESTION_TOLD], nextQuestion("Which colour?", "call_2"), [SAY_ASKS]],
   ["same words asked again without an item id", [QUESTION_TOLD], (n) => n === 1 ? ASKS : nextQuestion("Which colour?"), ["Your next message here is the answer.", SAY_ASKS]],
+  ["same words asked during the gap before the first read", [QUESTION_TOLD], (n) => n === 1 ? nextQuestion("Which colour?", undefined, new Date().toISOString()) : undefined, [SAY_ASKS]],
+  ["shown in a thread read with the same item id", [{ id: "read", result: { thread: { turns: [{ items: [QUESTION_TOLD.params.item] }] } } }], nextQuestion("Which colour?", "call_1"), ["Your next message here is the answer."]],
   ["never shown", [], ASKS, [SAY_ASKS]],
 ]) {
   test(`question after disconnect: ${name}`, { timeout: 60_000 }, async (t) => {
