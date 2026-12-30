@@ -3711,8 +3711,9 @@ over the definition, and the definition over the server's default, whose `enable
 `AGENTRUN_SUBAGENTS_DEFAULT=off`. How deep Codex's sub-agents nest in a headless run is Codex's to say.
 
 A headless run also needs its harness named in the server's `AGENTRUN_SUBAGENTS_HARNESSES` (such as
-`codex,claude-agent`). Left out, no headless run has sub-agents, whatever `subagents` says. The Codex and Claude Code
-terminals follow `subagents` without it. A run on its host's model login has none.
+`codex,claude-agent`). Left out, no headless run has sub-agents, whatever `subagents` says. A run keeps what
+the server said when it started: one started before its harness was named has none. The Codex and Claude Code terminals
+follow `subagents` without it. A run on its host's model login has none.
 
 In a headless run with them on:
 
