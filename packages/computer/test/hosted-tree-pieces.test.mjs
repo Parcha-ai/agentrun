@@ -10,9 +10,10 @@ import { after, test } from "node:test";
 import { fakeHost, tarOfPath } from "./fake-host.mjs";
 import { fakeSink } from "./sync-folder-cases.mjs";
 
+const { byCopies, tarsAreCopied } = await import("../dist/hosted/copied-read.js");
 const { downloadingConnection } = await import("../dist/hosted/download.js");
 const { HostedProvider } = await import("../dist/hosted/provider.js");
-const { ByteBudget, FolderSync, pullTar, SYNC_MAX_BYTES } = await import("../dist/index.js");
+const { ByteBudget, FolderSync, pullTar, SYNC_MAX_BYTES, SYNC_MAX_ENTRIES } = await import("../dist/index.js");
 const { tarOf } = await import("../dist/tar.js");
 
 const dir = mkdtempSync(join(tmpdir(), "tree-pieces-"));
@@ -197,21 +198,33 @@ test("a pull ended or its connection closed part way, between two pieces or whil
 		}
 });
 
-/** The synced folder /work over `connection`, nothing saved yet, listing `files` as the daemon would. */
-async function folder(connection, files, options = {}, sinkOptions = {}) {
+/** The synced folder /work over `connection`, listing what `list` was last given (path: bytes) as the daemon would, first
+ *  `files`: nothing saved yet. `copied`: whether its listings are noted as a downloading connection's are. */
+async function folder(connection, files, { copied = true, more = [], stat, ...options } = {}, sinkOptions = {}) {
 	let entries = [];
 	const reads = [];
-	const client = { ...connection.client, close() {}, call: (method, params, more) => {
-		if (method === "files.list") return Promise.resolve({ ok: true, value: { entries, truncated: false } });
+	const asked = [];
+	const client = { ...connection.client, close() {}, call: (method, params, rest) => {
+		if (method === "files.list") {
+			const answer = { ok: true, value: { entries, truncated: false } };
+			return Promise.resolve(copied ? byCopies(answer) : answer);
+		}
+		if (method === "files.stat" && stat) return Promise.resolve({ ok: true, value: stat(params.path) });
 		if (method === "files.read" && params.path.startsWith("/work/")) reads.push(params.path);
-		return connection.client.call(method, params, more);
+		if (method === "tar.pull.begin") asked.push(params.path);
+		return connection.client.call(method, params, rest);
 	} };
 	const sink = fakeSink(sinkOptions);
 	const sync = new FolderSync(client, sink, { root: "/work", ...options });
 	assert.equal((await sync.baseline()).ok, true);
-	const dirs = [...new Set(Object.keys(files).map((path) => path.slice(0, path.lastIndexOf("/"))).filter((path) => path !== "/work"))];
-	entries = [...dirs.map((path) => ({ path, type: "dir", size: 0, mode: 0o755, mtimeMs: 1 })), ...Object.entries(files).map(([path, bytes]) => ({ path, type: "file", size: bytes.length, mode: 0o644, mtimeMs: 1 }))];
-	return { sink, sync, reads };
+	const list = (now, mtimeOf = () => 1) => {
+		const dirs = new Set();
+		for (const path of Object.keys(now)) for (let at = path.slice(0, path.lastIndexOf("/")); at !== "/work"; at = at.slice(0, at.lastIndexOf("/"))) dirs.add(at);
+		entries = [...[...dirs].sort().map((path) => ({ path, type: "dir", size: 0, mode: 0o755, mtimeMs: 1 })), ...Object.entries(now).map(([path, bytes]) => ({ path, type: "file", size: bytes.length, mode: 0o644, mtimeMs: mtimeOf(path) })), ...more];
+	};
+	list(files);
+	const puts = () => sink.calls.filter(([call]) => call === "put").map(([, path]) => path);
+	return { sink, sync, reads, asked, list, puts };
 }
 /** Many small files in one directory, some four pieces of tar. */
 const many = () => Object.fromEntries(Array.from({ length: 200 }, (_, i) => [`/work/d/f${String(i).padStart(3, "0")}.txt`, Buffer.alloc(512, 65 + (i % 26))]));
@@ -266,6 +279,153 @@ test("two folders and many larger files that would take the whole memory budget 
 	assert.equal(slow(), 0);
 	assert.deepEqual(notes, []);
 	assert.deepEqual(await left(m), []);
+});
+
+/** Directories `from` to `to` under /work/tree, three below each, two files in each of those. */
+const spread = (from, to) => Object.fromEntries(Array.from({ length: to - from }, (_, n) => n + from).flatMap((n) => Array.from({ length: 6 }, (_, i) => [`/work/tree/p${String(n).padStart(3, "0")}/lib${i % 3}/f${i}.txt`, Buffer.from(`${n} ${i}\n`)])));
+const names = (files) => Object.keys(files).map((path) => path.slice("/work/".length)).sort();
+
+test("a folder of many small directories comes as one tar where tars are downloaded, its parent new or saved already; each file is put once", async (t) => {
+	const first = spread(0, 60);
+	const all = spread(0, 300);
+	const { fake, m, connection, slow } = await world(t, all);
+	// Its parent new, and past the size from which the daemon's own tars are cut at their directories.
+	const big = { ...first, ...Object.fromEntries(Array.from({ length: 40 }, (_, n) => [`/work/tree/b${n}/one.bin`, bytesOf(300_000, n)])) };
+	for (const [path, bytes] of Object.entries(big)) m.files.set(path, bytes);
+	const { sync, puts, list, asked, reads } = await folder(connection, big);
+	assert.equal((await sync.sync()).ok, true);
+	assert.deepEqual(asked, ["/work/tree"]);
+	assert.deepEqual(puts().sort(), names(big));
+	// Then 240 more directories beside those saved.
+	for (const path of Object.keys(big)) if (path.startsWith("/work/tree/b")) m.files.delete(path);
+	list(all);
+	const before = puts().length;
+	assert.equal((await sync.sync()).ok, true);
+	assert.deepEqual(asked, ["/work/tree", "/work/tree"]);
+	assert.deepEqual(puts().slice(before).sort(), names(spread(60, 300)), "the saved ones came along and are put no second time");
+	assert.deepEqual(reads, []);
+	assert.equal(fake.trees.length, 2);
+	assert.equal(slow(), 0);
+	assert.deepEqual(await left(m), []);
+});
+
+test("where tars are not downloaded, new directories beside saved ones are a tar each, and a large folder is cut, as ever", async (t) => {
+	const all = spread(0, 40);
+	const { connection } = await world(t, all);
+	const { sync, list, asked, puts } = await folder(connection, spread(0, 20), { copied: false });
+	assert.equal((await sync.sync()).ok, true);
+	list(all);
+	assert.equal((await sync.sync()).ok, true);
+	assert.equal(asked.length, 1 + 20);
+	assert.deepEqual(puts().sort(), names(all));
+});
+
+test("a file that ends every tar it is in costs its own directory alone: the rest comes by the directories beside it, each file put once", async (t) => {
+	const all = spread(0, 40);
+	const bad = "/work/tree/p020";
+	// Each tar with that directory in it ends at its third piece, or at its first where it is that directory's own.
+	const { connection, m } = await world(t, all, { treePieces: (_, path) => (path === "/work/tree" ? { failsAt: 3 } : path.startsWith(bad) ? { failsAt: 1 } : "ok"), tree: { pieceBytes: 16 * 1024 } });
+	const { sync, asked, reads, puts } = await folder(connection, all);
+	assert.equal((await sync.sync()).ok, true);
+	assert.deepEqual(puts().sort(), names(all));
+	assert.equal(asked.filter((path) => path === "/work/tree").length, 3);
+	assert.ok(asked.length <= 3 + 40, `${asked.length} tars`);
+	assert.ok(reads.length <= 12, `${reads.length} of 240 files read on their own`);
+	assert.deepEqual(await left(m), []);
+});
+
+test("a few changed files in a large saved folder are read on their own, and a new directory beside a large saved file is not read with it", async (t) => {
+	const saved = { ...spread(0, 200), "/work/tree/saved.bin": bytesOf(400_000, 5) };
+	const { connection, m } = await world(t, saved);
+	const { sync, asked, reads, puts, list } = await folder(connection, saved);
+	assert.equal((await sync.sync()).ok, true);
+	asked.length = 0;
+	const changed = Object.keys(spread(7, 8)).slice(0, 3);
+	for (const path of changed) m.files.set(path, Buffer.from("other\n"));
+	list({ ...saved, ...Object.fromEntries(changed.map((path) => [path, Buffer.from("other\n")])) }, (path) => (changed.includes(path) ? 5_000 : 1));
+	let before = puts().length;
+	assert.equal((await sync.sync()).ok, true);
+	assert.deepEqual([asked, [...reads].sort()], [[], changed]);
+	assert.deepEqual(puts().slice(before).sort(), changed.map((path) => path.slice("/work/".length)));
+	// Many files, few bytes: most of its files are new, most of its bytes are saved.
+	const more = spread(200, 500);
+	for (const [path, bytes] of Object.entries(more)) m.files.set(path, bytes);
+	list({ ...saved, ...more }, (path) => (changed.includes(path) ? 5_000 : 1));
+	before = puts().length;
+	assert.equal((await sync.sync()).ok, true);
+	assert.ok(!asked.includes("/work/tree"), "the saved bytes would come along");
+	assert.deepEqual(puts().slice(before).sort(), names(more));
+});
+
+test("a folder over the most entries is never read whole, and what is left out of it is not put", async (t) => {
+	const files = Object.fromEntries(Array.from({ length: SYNC_MAX_ENTRIES + 50 }, (_, n) => [`/work/tree/d${String(n % 100).padStart(2, "0")}/f${String(n).padStart(5, "0")}`, Buffer.from("x")]));
+	const { connection } = await world(t, files, { tree: { pieceBytes: 4 * 1024 * 1024 } });
+	const { sync, asked, puts } = await folder(connection, files);
+	await sync.sync({ moving: () => undefined });
+	assert.ok(!asked.includes("/work/tree"));
+	assert.ok(puts().length <= SYNC_MAX_ENTRIES);
+	assert.equal(new Set(puts()).size, puts().length);
+});
+
+test("a log being written beside many new directories does not keep them from coming as one tar, and is not saved out of it", async (t) => {
+	const first = spread(0, 60);
+	const all = { ...spread(0, 700), "/work/tree/notes.bin": bytesOf(3_000_000, 8), "/work/tree/build.log": bytesOf(1_500_000, 4) };
+	const { m, connection } = await world(t, all);
+	m.files.set("/work/tree/build.log", bytesOf(1_600_000, 4));
+	const stat = (path) => ({ path, type: "file", size: m.files.get(path).length, mode: 0o644, mtimeMs: path.endsWith(".log") ? 9 : 1 });
+	const { sync, asked, reads, puts, list } = await folder(connection, first, { stat });
+	assert.equal((await sync.sync()).ok, true);
+	const before = puts().length;
+	asked.length = 0;
+	list(all);
+	const moving = [];
+	assert.equal((await sync.sync({ moving: (...told) => moving.push(told) })).ok, true);
+	assert.deepEqual([asked, reads], [["/work/tree"], []]);
+	const { "/work/tree/build.log": _, ...rest } = all;
+	assert.deepEqual(puts().slice(before).sort(), names(rest).filter((path) => !names(first).includes(path)));
+	assert.deepEqual(moving, [[1, 1_500_000]]);
+});
+
+test("where all of a folder would pass what a sync reads, every file that fits is saved, and none of it by a tar with the one left out", async (t) => {
+	const all = spread(0, 40);
+	const { connection } = await world(t, all);
+	const huge = { path: "/work/tree/huge.bin", type: "file", size: SYNC_MAX_BYTES, mode: 0o644, mtimeMs: 1 };
+	const { sync, asked, reads, puts } = await folder(connection, all, { more: [huge] });
+	await sync.sync();
+	assert.ok(!asked.includes("/work/tree"));
+	assert.ok(!reads.includes(huge.path));
+	assert.deepEqual(puts().sort(), names(all));
+});
+
+test("a file saved from a tar that broke and deleted before the next one is no matter: every file still there is saved once", async (t) => {
+	const all = spread(0, 200);
+	// One read of a tar is eight of these pieces: the first is through before the twelfth breaks off.
+	let saved = [];
+	let made_;
+	let held;
+	const download = async (own, id, path, ...rest) => {
+		if (saved.length > 0 || !path.endsWith("/12")) return own(id, path, ...rest);
+		while (held.puts().length < 6) await new Promise((done) => setTimeout(done, 2));
+		saved = held.puts();
+		for (const path of saved) made_.m.files.delete(`/work/${path}`);
+		throw new Error("socket hang up");
+	};
+	made_ = await world(t, all, { download, tree: { pieceBytes: 64 * 1024 } });
+	held = await folder(made_.connection, all);
+	assert.equal((await held.sync.sync()).ok, true);
+	assert.ok(saved.length >= 6);
+	assert.deepEqual(held.asked, ["/work/tree", "/work/tree"]);
+	assert.deepEqual(held.puts().sort(), names(all));
+});
+
+test("a provider's connection says of its listings whether its tars are downloaded, and one without download that they are not", async (t) => {
+	for (const download of [true, false]) {
+		const fake = fakeHost({ download });
+		const provider = new HostedProvider(fake.host, { daemonPath: DAEMON_PATH, timeouts: TIMEOUTS });
+		const connection = made(await provider.connect(made(await provider.create(SPEC, { requestId: "req-1" }))));
+		t.after(() => connection.close());
+		assert.equal(tarsAreCopied(await connection.client.call("files.list", { path: "/work", depth: 1 })), download);
+	}
 });
 
 /** A header of `name` that says `size` bytes follow it, and none of them. */
