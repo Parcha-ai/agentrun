@@ -1287,6 +1287,8 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
       /** Whether the launch hook is set (AGENTRUN_LAUNCH_HOOK_URL and _SECRET, launch-hook-off.ts): what the server hands
        *  its host goes there. False here, where no server's options are read; the server's own answer sets it (compose). */
       launch_hook: false as boolean,
+      /** The hook's host is handed a lead's wake with `news` (wake-run.ts RunNews) beside its text. */
+      launch_hook_news: true,
       /** Where the email tools' mail is (emailhook/1, email-hook.ts): `account`, the server's one email account (Settings →
        *  Email); `host`, the email hook's host (AGENTRUN_EMAIL_HOOK_URL and _SECRET), which sends each email_send from its
        *  own sender to the recipients it allows, with no mailbox here to read. `account` here, where no server's options

@@ -991,6 +991,7 @@ export interface components {
       public_url?: boolean;
     };
     launch_hook?: boolean;
+    launch_hook_news?: true;
     email?: {
       mode: "account" | "host";
     };
