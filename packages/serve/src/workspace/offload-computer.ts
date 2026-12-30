@@ -11,6 +11,7 @@
 import { type ComputerClient, type ComputerConnection, type ComputerProvider, epochOf, fail, ok, type ProviderEntry, type Result, RUN_LABEL, RUN_ROLE_LABEL, RUN_SERVER_LABEL, RUN_START_LABEL, runLabels } from "@parcha/agentrun-computer";
 import { type ComputeLedger, computeMeter, ComputeRefused, pricedOf, teeMeter } from "../compute-cost.js";
 import { OFFLOAD_YES_MS, type OffloadCheck } from "../offload-check.js";
+import { OFFLOAD } from "../offload-names.js";
 import type { Claim, ComputerIntervalRow, Store } from "../store/index.js";
 import { serverIdOf } from "./agent-computer.js";
 import { type ClaimComputer, type ClaimLaunch, claimRequestId, type ComputerForClaimDeps } from "./computer-for-claim.js";
@@ -20,8 +21,7 @@ import { storeLedger } from "./computer-ledger.js";
 import { redactedProviderText } from "./provider-error-words.js";
 import { claimHolds } from "./synced-folder.js";
 
-/** Its label's value, and its interval row's kind. */
-export const OFFLOAD = "offload";
+export { OFFLOAD };
 /** The one provider it is made on, whichever the run's own computer is on. */
 export const OFFLOAD_PROVIDER = "modal";
 /** What each size is: its processors, and 4 GiB of memory for each. */
@@ -146,8 +146,24 @@ export async function letGoLeft(deps: LeftDeps, of: LeftOf): Promise<number> {
       await writes.ended(row.provider, one.ref.id);
       open = open.filter((left) => left !== row);
     }
-    // Not in the list: one that had its id is gone at its provider; one being made may still land until OFFLOAD_LAND_MS.
-    for (const row of open) if (over(row) || (!kept.has(row.providerId) && (!waiting(row) || now() - row.startedAt >= OFFLOAD_LAND_MS))) await close(row);
+    for (const row of open) {
+      if (!over(row)) {
+        if (kept.has(row.providerId)) continue;
+        // Not in the list: one being made may still land until OFFLOAD_LAND_MS, and of one with an id one listing is no
+        // proof: it is deleted by its id, and only a delete that worked or found none says it is gone.
+        if (waiting(row)) {
+          if (now() - row.startedAt < OFFLOAD_LAND_MS) continue;
+        } else {
+          if (!(await of.may())) return open.length;
+          const released = await within(OFFLOAD_LET_GO_MS, made.provider.release({ id: row.providerId, name: row.providerId }, "delete"));
+          if (!goneBy(released)) {
+            log(`run ${runId}'s second computer ${row.providerId} is in no list and could not be let go: ${redactedProviderText(released.ok ? "" : released.error, secrets)}`);
+            continue;
+          }
+        }
+      }
+      await close(row);
+    }
   } catch (error) {
     log(`run ${runId}'s second computer could not be let go: ${redactedProviderText(error instanceof Error ? error : String(error), secrets)}`);
   }
@@ -174,8 +190,12 @@ export interface OffloadComputer {
 export interface OffloadComputers {
   /** A second computer of `size`, once `check` allows it; its words where there is none to have. One at a time. */
   take(size: OffloadSize, signal?: AbortSignal, check?: OffloadCheck): Promise<{ readonly ok: true; readonly computer: OffloadComputer } | { readonly ok: false; readonly words: string }>;
-  /** Lets it go, if there is one (`why`: what its command's answer says), within OFFLOAD_LET_GO_MS. Whether there was. */
+  /** Lets it go, if there is one (`why`: what its command's answer says). Every call waits for the same end, at most
+   *  OFFLOAD_LET_GO_MS from the first of them. Whether there was one. */
   letGo(why: string): Promise<boolean>;
+  /** Begins the same, and waits for its time to be booked alone, never for its provider (`landing`: nor for one still
+   *  being made, unless this is set). */
+  pay(why: string, landing?: boolean): Promise<boolean>;
 }
 
 type ClaimStore = Parameters<typeof offloadProvider>[0]["store"] & { readonly runs: Pick<Store["runs"], "get"> & Partial<Pick<Store["runs"], "workspace">>; readonly computerIntervals?: Store["computerIntervals"] };
@@ -202,8 +222,9 @@ export function offloadComputers(launch: ClaimLaunch, store: ClaimStore, deps: C
     void left.then((count) => (count === 0 ? owed?.ended(OFFLOAD_PROVIDER) : later()));
   };
 
-  /** `over`: its making's end, whatever came of it; `end`: lets go of what was made; `lost`: not known to be gone. */
-  type Standing = { readonly stop: AbortController; readonly check: OffloadCheck | undefined; lost?: true; end: (() => Promise<void>) | undefined; over: Promise<unknown>; ending?: Promise<void> };
+  /** `over`: its making's end, whatever came of it; `end`: lets go of what was made; `pay`: books its time up to its
+   *  first call; `bound`: the one wait for its end; `lost`: not known to be gone. */
+  type Standing = { readonly stop: AbortController; readonly check: OffloadCheck | undefined; lost?: true; end: (() => Promise<void>) | undefined; pay?: () => Promise<unknown>; over: Promise<unknown>; ending?: Promise<void>; bound?: Promise<unknown> };
   let standing: Standing | undefined;
   let taken = 0;
   if (epoch > 1) again();
@@ -214,12 +235,25 @@ export function offloadComputers(launch: ClaimLaunch, store: ClaimStore, deps: C
     below = epoch + 1;
     again();
   }));
+  /** Its end begun, its time booked up to that. One still being made is let go as it lands; past the bound that goes on
+   *  by itself. */
+  const begin = (one: Standing, why: string): void => {
+    one.stop.abort(new Error(why));
+    one.bound ??= within(OFFLOAD_LET_GO_MS, finish(one).then(() => ok(undefined)));
+  };
   const letGo = async (why: string): Promise<boolean> => {
     const one = standing;
     if (!one) return false;
-    one.stop.abort(new Error(why));
-    // One still being made is let go as it lands; past the bound that goes on by itself.
-    await within(OFFLOAD_LET_GO_MS, finish(one).then(() => ok(undefined)));
+    begin(one, why);
+    await one.bound;
+    return true;
+  };
+  const pay = async (why: string, landing = false): Promise<boolean> => {
+    const one = standing;
+    if (!one) return false;
+    begin(one, why);
+    if (landing) await within(OFFLOAD_LET_GO_MS, one.over.then(() => ok(undefined)));
+    await one.pay?.();
     return true;
   };
 
@@ -290,11 +324,15 @@ export function offloadComputers(launch: ClaimLaunch, store: ClaimStore, deps: C
     let connection: ComputerConnection | undefined;
     // Its row by its own id before anything else: with none, no one could find what it costs.
     const named = await intervals.made(entry.id, placeholder, ref.id, figures).catch(() => false);
+    // Up to its end's first step, whatever its provider answers after it.
+    let paid: Promise<unknown> | undefined;
+    const pay = (): Promise<unknown> => (paid ??= within(OFFLOAD_LET_GO_MS, meter.stop(entry.id, ref.id).then(() => ok(undefined))));
     one.end = async () => {
+      const booked = pay();
       await within(1_000, Promise.resolve(connection?.close()).then(() => ok(undefined)));
       // A claim the run moved past sends nothing more, not even this: the claim that has it lets it go.
       const released = (await holds()) ? await within(OFFLOAD_LET_GO_MS, provider.release(ref, "delete")) : undefined;
-      await within(OFFLOAD_LET_GO_MS, meter.stop(entry.id, ref.id).then(() => ok(undefined)));
+      await booked;
       if (named && released && goneBy(released)) {
         await written.ended(entry.id, ref.id);
         return one.check?.ended(entry.id);
@@ -303,6 +341,7 @@ export function offloadComputers(launch: ClaimLaunch, store: ClaimStore, deps: C
       log(`run ${runId}'s second computer ${ref.name} is not known to be gone (${released && !released.ok ? redactedProviderText(released.error, secrets) : released ? "its row was not written" : "a later claim holds the run"}): asked for again by the claim that holds the run, its end or the janitor`);
     };
     await meter.start(entry.id, ref.id, figures, ahead);
+    one.pay = pay;
     if (!named || signal.aborted) return "The second computer was let go before its command ran.";
     const connected = await provider.connect(ref).catch((error: unknown) => fail("unreachable", error instanceof Error ? error.message : String(error)));
     if (!connected.ok) {
@@ -316,6 +355,7 @@ export function offloadComputers(launch: ClaimLaunch, store: ClaimStore, deps: C
 
   return {
     letGo,
+    pay,
     async take(size, signal, check) {
       if (standing) return { ok: false, words: "The run has a second computer already: one at a time." };
       const one: Standing = { stop: new AbortController(), check, end: undefined, over: Promise.resolve() };
@@ -349,17 +389,18 @@ const ledgerWith = (ledger: ComputeLedger, more: Partial<ComputeLedger>): Comput
 /** What the claim hands computerForClaim for the run's own computer: providers that never list the second one, and a
  *  ledger that lets the second one go before the run's own next stretch is refused. */
 export function besideOffload(deps: ComputerForClaimDeps, second: () => OffloadComputers | undefined): ComputerForClaimDeps {
-  const makeRoom = async (): Promise<boolean> => (await second()?.letGo("the run's spend cap has room for the run's own computer alone")) ?? false;
+  const makeRoom = async (): Promise<boolean> => (await second()?.pay("the run's spend cap has room for the run's own computer alone", true)) ?? false;
   const providers = Object.fromEntries(Object.entries(deps.providers).map(([id, make]) => [id, make && (async (...args: Parameters<typeof make>) => apartFromOffload(await make(...args)))]));
   const { compute } = deps;
   return { ...deps, providers, ...(compute ? { compute: { ...compute, ledger: ledgerWith(compute.ledger, { makeRoom }), ...(compute.runner ? { runner: ledgerWith(compute.runner, { makeRoom }) } : {}) } } : {}) };
 }
 
 /** The claim's own computer with its second one let go at each of its ends: begun first, beside them, never before them,
- *  so the run's last save waits for nothing. */
+ *  so the run's last save waits for nothing. What comes before that save (settle, keepRow) waits for no provider either:
+ *  the second one's time is booked by then, and its end goes on. */
 export function withOffload(own: ClaimComputer, second: OffloadComputers): ClaimComputer & { readonly offload: OffloadComputers } {
-  const beside = <A extends unknown[], R>(why: string, call: (...args: A) => Promise<R>) => async (...args: A): Promise<R> => {
-    const going = second.letGo(why);
+  const beside = <A extends unknown[], R>(why: string, call: (...args: A) => Promise<R>, end: "letGo" | "pay" = "letGo") => async (...args: A): Promise<R> => {
+    const going = second[end](why);
     try {
       return await call(...args);
     } finally {
@@ -370,10 +411,10 @@ export function withOffload(own: ClaimComputer, second: OffloadComputers): Claim
     ...own,
     offload: second,
     release: beside("the run ended or was stopped", own.release),
-    ...(own.settle ? { settle: beside("the run is ending", own.settle) } : {}),
+    ...(own.settle ? { settle: beside("the run is ending", own.settle, "pay") } : {}),
     ...(own.ending ? { ending: () => (void second.letGo("the run is ending"), own.ending!()) } : {}),
     ...(own.park ? { park: beside("the run rests", own.park) } : {}),
     ...(own.leave ? { leave: beside("this runner lost the run", own.leave) } : {}),
-    ...(own.keepRow ? { keepRow: beside("the run rests", own.keepRow) } : {}),
+    ...(own.keepRow ? { keepRow: beside("the run rests", own.keepRow, "pay") } : {}),
   };
 }

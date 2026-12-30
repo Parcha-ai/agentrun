@@ -13,7 +13,7 @@ const { startJanitor } = await import("../dist/workspace/computer-janitor.js");
 const { computeMeter } = await import("../dist/compute-cost.js");
 const { intervalWrites } = await import("../dist/workspace/computer-intervals.js");
 const { runEndComputers } = await import("../dist/workspace/run-end-computers.js");
-const { computeLinesOf } = await import("../dist/run-usage.js");
+const { computeLinesOf, runUsageOverStore } = await import("../dist/run-usage.js");
 const { archilWorkspace, serverIdOf } = await import("../dist/workspace/index.js");
 const { runLabels } = await import("@parcha/agentrun-computer");
 
@@ -382,6 +382,124 @@ test("a delete that fails once is asked again by the same claim: gone, closed an
   await gone(one);
   assert.deepEqual((await one.rows()).map((row) => row.bookedMs), [MINUTE]);
   assert.ok(Math.abs(one.run.spent() - usd(4, 16, 60)) < 1e-9);
+});
+
+test("one let-go has one wait, counted from its first call, whoever asks", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const one = await setUp(t, { on: { create: () => new Promise(() => {}) } });
+  const claim = await one.claim();
+  void claim.offload.take(4);
+  await turns(() => creates(one) === 1);
+  const over = [];
+  void claim.offload.letGo("first").then(() => over.push("first"));
+  t.mock.timers.tick(10_000);
+  void claim.offload.letGo("second").then(() => over.push("second"));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(over, []);
+  t.mock.timers.tick(5_000);
+  await turns(() => over.length === 2);
+});
+
+test("a runner closes while the provider never answers the second one's delete: the own computer's time is booked, its row kept and its park begun with no wait for it", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const one = await setUp(t, { on: { release: () => new Promise(() => {}) } });
+  const steps = [];
+  const step = (name, answer) => async () => (steps.push([name, one.run.spent() > 0]), answer);
+  const claim = await one.claim();
+  await taken(claim);
+  one.clock.at += MINUTE;
+  const { withOffload } = await import("../dist/workspace/offload-computer.js");
+  const closing = withOffload({ settle: step("settle"), ending() {}, keepRow: step("keepRow", true), park: step("park", true), release: step("release") }, claim.offload);
+  // The timers never move: anything that waited for the delete's bound would never come.
+  const closed = closing.settle().then(() => closing.keepRow()).then((kept) => (assert.equal(kept, true), closing.park("shutdown")));
+  await turns(() => steps.length === 3);
+  assert.deepEqual(steps.map(([name]) => name), ["settle", "keepRow", "park"]);
+  assert.equal(steps[1][1], true, "the second one's time is booked before the row is kept");
+  assert.ok(Math.abs(one.run.spent() - usd(4, 16, 60)) < 1e-9);
+  let over = false;
+  void closed.then(() => (over = true));
+  await turns(() => one.account.names().includes("release"));
+  t.mock.timers.tick(15_000);
+  await turns(() => over);
+});
+
+test("one listing is no proof: a row whose computer is missing from it is deleted by its id, and only that answer closes the row", async (t) => {
+  const answers = [];
+  const one = await setUp(t, { on: { list: async () => ({ ok: true, value: [] }), release: async (ref, machines) => answers.shift() ?? (machines.delete(ref.id) ? { ok: true, value: undefined } : { ok: false, error: { code: "not_found", message: "none" } }) } });
+  const down = { ok: false, error: { code: "unreachable", message: "down" } };
+  // The claim's own delete, then the one it asks for again by itself.
+  answers.push(down, down);
+  const claim = await one.claim();
+  await taken(claim);
+  await claim.release();
+  await until(() => answers.length === 0, "asked again by the claim, the listing without it");
+  one.holds["run-1"] = { epoch: 1, runner: null };
+  answers.push(down);
+  await sweepOffload(one.left());
+  assert.deepEqual([one.account.machines.size, (await one.rows())[0].endedAt], [1, null], "a delete that failed leaves the row");
+  await sweepOffload(one.left());
+  assert.equal(one.account.machines.size, 0, "deleted by the id its row holds");
+  assert.notEqual((await one.rows())[0].endedAt, null);
+
+  const other = await setUp(t, { on: { list: async () => ({ ok: true, value: [] }), release: async () => answers.shift() ?? { ok: false, error: { code: "not_found", message: "none" } } } });
+  answers.push(down);
+  const second = await other.claim();
+  await taken(second);
+  await second.release();
+  other.holds["run-1"] = { epoch: 1, runner: null };
+  await sweepOffload(other.left());
+  assert.notEqual((await other.rows())[0].endedAt, null, "not found is the proof");
+});
+
+/** GET /runs/{id}/usage's compute lines, over the run's rows and what its ledger booked. */
+async function usageOf(one) {
+  let id = 0;
+  const e = (conversationId, kind, data) => ({ id: String(++id), conversationId, kind, data });
+  const entries = [e(1, "agentrun.session.key", { key: "paid-tools", conversation: 9 }), ...one.run.booked.flatMap(({ usd: cost, tag, ref, by }, turn) => [e(9, "runner.request", { turn, model: "paid:compute", paid: true, charged_by: by, tool: "compute", tag, ref, owed: true }), e(9, "runner.turn", { turn, usd: cost, bookedUsd: cost, rule: "answered" })])];
+  const rows = await one.rows();
+  const inside = {
+    runs: { get: async () => ({ id: "run-1", state: "ended", endedAt: one.clock.at, importedFrom: null }), launch: async () => { throw new Error("no launch"); } },
+    learning: { proposal: async () => undefined },
+    readJournal: () => ({ scanConversations: async () => ({ items: [{ id: 1 }, { id: 9 }] }), scanEntries: async ({ conversationId }) => ({ items: entries.filter((entry) => entry.conversationId === conversationId) }), scanTasks: async () => ({ items: [] }), scanSubmissions: async () => ({ items: [] }) }),
+    computerIntervals: { forRun: async () => rows },
+  };
+  const read = await runUsageOverStore({ snapshot: (reading) => reading(inside), origin: {} }, "run-1");
+  return read.lines.filter((line) => line.meter === "compute_time").map((line) => [line.provider, line.resource, line.quantity, line.unheld_quantity, line.basis, line.usd]);
+}
+
+test("the run's usage lines for one that landed after its create timed out: all of its time unheld, at $0, never unpriced", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let land;
+  const one = await setUp(t, { on: { create: async (make) => ((land ??= make), { ok: false, error: { code: "timeout", message: "no answer" } }) } });
+  await (await one.claim()).offload.take(4);
+  land();
+  one.clock.at += MINUTE;
+  t.mock.timers.tick(MINUTE);
+  await gone(one);
+  assert.deepEqual(await usageOf(one), [["modal", "vcpu", 240, 240, "estimate", 0], ["modal", "memory", 960, 960, "estimate", 0]]);
+});
+
+test("the run's usage lines after a delete that failed: its time up to its real end, unheld from the first try on, never unpriced", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let fails = 2;
+  const one = await setUp(t, { on: { release: async (ref, machines) => ((one.clock.at += MINUTE / 2), fails-- > 0 ? { ok: false, error: { code: "unreachable", message: "down" } } : (machines.delete(ref.id), { ok: true, value: undefined })) } });
+  const claim = await one.claim();
+  await taken(claim);
+  one.clock.at += MINUTE;
+  await claim.offload.letGo("done");
+  await turns(() => fails === 0);
+  one.clock.at += MINUTE / 2;
+  t.mock.timers.tick(MINUTE);
+  await gone(one);
+  const lines = await usageOf(one);
+  assert.deepEqual(lines.map((line) => line.slice(0, 5)), [["modal", "vcpu", 720, 480, "estimate"], ["modal", "memory", 2880, 1920, "estimate"]]);
+  assert.ok(Math.abs(lines[0][5] + lines[1][5] - usd(4, 16, 60)) < 1e-9);
+});
+
+test("an own computer nobody booked stays unpriced, alone or on one line with a second one", () => {
+  const row = (kind, more = {}) => ({ runId: "run-1", provider: "modal", providerId: kind, kind, gpuType: null, gpuCount: null, cpus: 4, memoryMb: 4096, diskGb: null, startedAt: T0, endedAt: T0 + MINUTE, kept: false, bookedMs: 0, ...more });
+  const basis = (...rows) => computeLinesOf(rows, T0 + MINUTE, new Map(), (from, to) => [{ at: { attempt: null, billable: true }, ms: to - from }])[0].basis;
+  assert.deepEqual([basis(row("sandbox")), basis(row("sandbox"), row("offload")), basis(row("offload"), row("sandbox")), basis(row("offload", { endedAt: null })), basis(row("offload"))], ["unpriced", "unpriced", "unpriced", "unpriced", "estimate"]);
 });
 
 test("a run at rest with one left: gone at the janitor's next pass; one a claim holds, or takes up meanwhile, keeps its own", async (t) => {

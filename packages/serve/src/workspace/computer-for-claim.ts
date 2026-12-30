@@ -389,6 +389,8 @@ export interface ClaimComputer {
   /** The computer outlives the run: a person's paired computer or the agent's own (a persistent setting), never deleted
    *  when the run ends, so the model is never told it is (computerFilesNote). */
   readonly outlives?: true;
+  /** The computer is a person's own, paired with this server: nothing of it goes to another computer (offload). */
+  readonly paired?: true;
   /** Where the run's sandbox, desktop or phone reaches, where that is less than the internet (its spec's network,
    *  computer-deps.ts networkOf): "none", nowhere; a list, those hosts alone. The model is told so once
    *  (computerReachNote). Absent: an open network, a paired computer (a person's own, whose network is theirs), a
@@ -3496,6 +3498,7 @@ export async function computerForClaim(
     ...(hold ? { hold } : {}),
     ...(held ? { held } : {}),
     ...launchFields(outcome, runComputer),
+    ...(paired.some((row) => row.id === resolved.provider) ? { paired: true as const } : {}),
     ...(keepsKind ? { keeps: keepsKind } : {}),
     ...(takenBack !== undefined && folderHeld.whole ? { savedWhole: takenBack } : {}),
     ...(meter ? { settle: async () => {

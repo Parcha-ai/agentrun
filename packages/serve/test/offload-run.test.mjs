@@ -18,9 +18,11 @@ const { heldFor } = await import("../dist/runner/run-child-host.js");
 const { Channel } = await import("../dist/runner/run-channel.js");
 const { childDeps } = await import("../dist/runner/run-child-deps.js");
 const { withinCarried } = await import("../dist/paid-calls.js");
+const { OFFLOAD_DESCRIPTION } = await import("../dist/offload-names.js");
 const { bindOffload } = await import("../dist/offload-tool.js");
 const { setHeld } = await import("../dist/runner/held.js");
 const { toolsView } = await import("../dist/tools.js");
+const { saveToolSettings } = await import("../dist/tool-plane.js");
 const { heldRoute } = await import("../dist/computer-held-routes.js");
 
 const HELD = "held-value-0123456789abcdef";
@@ -207,11 +209,12 @@ test("the call's arguments: a size of the three, paths inside alone; the names t
 });
 
 /** A runner's held side for a run granted the tool, its process's deps over a channel. */
-async function served(t, one, { env = {}, tools = ["offload"], computer } = {}) {
+async function served(t, one, { env = {}, tools = ["offload", "bash"], computer, body = {}, server, claimed = {} } = {}) {
   const { store } = await storeOn(t);
+  if (server) await saveToolSettings(store, server);
   const own = computer === null ? undefined : computer ?? { kind: "sandbox", computer: { id: "own", client: one.own.client }, machine: { folder: one.root, files: `${one.root}-files` } };
-  const deps = { store, sealKey: Buffer.alloc(32, 1), env, data: one.base, computerForClaim: async () => ({ computer: own, offload: one.computers, release: async () => {} }) };
-  const reads = { claim: { runId: "run-own", epoch: 1 }, run: { agentId: "agent-own", revisionId: "rev-own", signInHanded: null }, launch: { input: { content: "Hello." } }, revision: { kind: "agentic", body: { tools } }, claimed: {} };
+  const deps = { store, sealKey: Buffer.alloc(32, 1), env, data: one.base, computerForClaim: async () => ({ computer: own, ...claimed, offload: one.computers, release: async () => {} }) };
+  const reads = { claim: { runId: "run-own", epoch: 1 }, run: { agentId: "agent-own", revisionId: "rev-own", signInHanded: null }, launch: { input: { content: "Hello." } }, revision: { kind: "agentic", body: { tools, ...body } }, claimed: {} };
   const { held } = heldFor(deps, reads, heldRedactor(secretRedactor([HELD])), () => {});
   const [a, b] = duplexPair();
   const runner = new Channel(a, { within: withinCarried });
@@ -261,6 +264,44 @@ test("switched on: the runner does the whole call, its answer cut of held values
   const none = await served(t, one, { env: ON, computer: null });
   await none.claim();
   assert.match(text(await none.held.offloadCall({ command: "true", size: 4 }, "call-1")), /no computer with a folder/);
+});
+
+const said = (answer) => answer.output.map((block) => block.text).join("");
+for (const [what, more] of [
+  ["a run not given bash", { tools: ["offload"] }],
+  ["bash denied by the agent", { body: { toolSettings: { bash: { permission: "deny" } } } }],
+  ["bash denied by the server", { server: { bash: { permission: "deny" } } }],
+  ["bash that asks", { body: { toolSettings: { bash: { permission: "ask" } } } }],
+  ["bash that asks by the server's settings", { server: { bash: { permission: "ask" } } }],
+  ["bash with a rule on its commands", { body: { toolSettings: { bash: { policy: "read-only" } } } }],
+]) test(`${what}: a second computer is refused in words, nothing read and none made`, async (t) => {
+  const one = world(t);
+  let calls = 0;
+  const call = one.own.client.call;
+  one.own.client.call = (...args) => ((calls += 1), call.apply(one.own.client, args));
+  const { held, claim } = await served(t, one, { env: ON, ...more });
+  await claim();
+  const answer = await held.offloadCall({ command: "true", size: 4 }, "call-1");
+  assert.match(said(answer), /needs bash allowed for this run with no approval and no rule on its commands\. Nothing was copied/);
+  assert.deepEqual([answer.isError, calls, one.state.sizes], [true, 0, []]);
+});
+
+test("a run on a person's own paired computer is refused in words, nothing read and none made; the agent's own computer, kept as that one is, is not", async (t) => {
+  const one = world(t);
+  let calls = 0;
+  const call = one.own.client.call;
+  one.own.client.call = (...args) => ((calls += 1), call.apply(one.own.client, args));
+  const theirs = await served(t, one, { env: ON, claimed: { paired: true, outlives: true } });
+  await theirs.claim();
+  assert.match(said(await theirs.held.offloadCall({ command: "true", size: 4 }, "call-1")), /a person's own computer, and nothing of it is copied/);
+  assert.deepEqual([calls, one.state.sizes], [0, []]);
+  const agents = await served(t, one, { env: ON, claimed: { outlives: true } });
+  await agents.claim();
+  assert.match(said(await agents.held.offloadCall({ command: "true", size: 4 }, "call-1")), /^Exit code 0/);
+});
+
+test("the tool's own words and the README say git's history goes along", () => {
+  for (const text of [OFFLOAD_DESCRIPTION, readFileSync(new URL("../README.md", import.meta.url), "utf8")]) assert.match(text, /git's history goes along, with whatever was ever committed/i);
 });
 
 test("the computer routes reach no second computer: they take no computer's id, and one named in a run's place is no run", async (t) => {

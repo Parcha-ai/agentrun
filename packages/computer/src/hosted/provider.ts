@@ -3476,6 +3476,14 @@ export class HostedProvider implements ComputerProvider {
 	 * computer and detach keeps an agent's own.
 	 */
 	async release(ref: ComputerRef, how: ReleaseHow, { signal, claim }: ReleaseContext = {}): Promise<Result<void>> {
+		// Its id alone is known, given as its name too: the machine says its own. One not made here is no proof of a delete.
+		if (how === "delete" && ref?.name === ref?.id && typeof ref?.id === "string" && MACHINE_ID.test(ref.id)) {
+			const found = await this.#get(ref.id, signal);
+			if (!found.ok) return found;
+			if (found.value === undefined) return ok(undefined);
+			if (!ours(found.value.labels)) return this.#fail("refused", `the ${this.#label} machine ${ref.id} is not this provider's, so it is left as it is`);
+			return this.release({ id: ref.id, name: found.value.labels[NAME_LABEL]! }, how, { ...(signal ? { signal } : {}), ...(claim ? { claim } : {}) });
+		}
 		const problem = this.#refProblem(ref);
 		if (problem) return this.#fail("invalid", problem);
 		if (this.#ledger && (how === "detach" || how === "stop")) {

@@ -5581,21 +5581,23 @@ server says so in the run's `review` and sets no more wakes.
 Off by default. Set it on the server and on each runner, and the runs of an agent that has the tool `offload` may take a
 second computer for one heavy command. The server needs a Modal key and Modal's prices,
 `AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_MODAL` and `AGENTRUN_COMPUTE_USD_PER_GIB_SECOND_MODAL`: with no price the call is
-refused. Which runs may, and how many at once, is for the launch hook's host to say, below. The agent calls it so:
+refused. It is refused too where the run's own computer is a person's own, paired with the server, and where the run may
+not use `bash`, or `bash` asks for approval or has a `policy`. Which other runs may, and how many at once, is for the
+launch hook's host to say, below. The agent calls it so:
 
 ```json
 { "command": "pnpm install && pnpm test", "size": 16, "files": ["reports/junit.xml"] }
 ```
 
 `size` is 4, 8 or 16 processors, with 4 GiB of memory each. The git repository the run's folder is in is copied to the
-computer: the files git tracks and the new ones it does not ignore, at most 300 MB and 50,000 files, and git's history
-where it fits. Git's settings and hooks, files whose names say they hold secrets (`.env*`, `*.pem`, `id_*`, `.npmrc`,
+computer: the files git tracks and the new ones it does not ignore, at most 300 MB and 50,000 files.
+Where it fits, git's history goes along, with whatever was ever committed. Git's settings and hooks, files whose names say they hold secrets (`.env*`, `*.pem`, `id_*`, `.npmrc`,
 `.netrc` and the like), files that hold a value the server keeps secret, and links that lead out of the repository stay
 behind, and the answer names them. The computer has the network the run's launch holds, or none, and none of the run's keys.
 
 The answer is the exit code and the end of the output. The whole log (its first 16 MB) and the `files` asked for, at most
 50 MB, are written into a new folder under `offload/` in the run's folder, as plain files. The computer is let go once the command ends, and at the run's rest,
-end, stop or cap; it lives 60 minutes at most. A run has one at a time, and no next one while the last is not known to be gone. Its time is on the run's cap and in
+end, stop or cap; it lives 60 minutes at most. A run has one at a time, and no next one while the last is not known to be gone. Its time, up to when it is first let go, is on the run's cap and in
 its usage lines beside its own computer's: where the cap has no room for more of both, the second one is let go and the run
 goes on. A command whose computer is lost is said to be lost and never run again.
 

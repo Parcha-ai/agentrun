@@ -37,7 +37,7 @@ import { CALENDAR_EVENTS } from "../calendar/names.js";
 import { hostKeyNow } from "../goal-says.js";
 import { goalWakeOf, needsOwnKey, serverWakeOf } from "../run-wakes.js";
 import { WAKE_TOOL } from "../wake-names.js";
-import { OFFLOAD_NOT_HERE, OFFLOAD_TOOL, offloadOn } from "../offload-names.js";
+import { OFFLOAD_NEEDS_BASH, OFFLOAD_NOT_HERE, OFFLOAD_NOT_PAIRED, OFFLOAD_TOOL, offloadOn } from "../offload-names.js";
 import { offloadCheckOf } from "../offload-check.js";
 import type { OffloadComputers } from "../workspace/offload-computer.js";
 import { guardResult } from "../result-guard.js";
@@ -73,7 +73,7 @@ import { absorbedProviders } from "../absorbed.js";
 import { journalEntries } from "./journal-reader.js";
 import { besideHostSpend } from "./metrics.js";
 import { rateOfLimits } from "../run-limits.js";
-import { type HeldCallCheck, heldMcpGate } from "./held-mcp-gate.js";
+import { type HeldCallCheck, heldMcpGate, plainlyAllowed } from "./held-mcp-gate.js";
 import { decodedArguments, unshapedFields } from "./unshaped-input.js";
 import type { ComputeLedger } from "../compute-cost.js";
 import type { Refusal } from "@parcha/agentrun-kernel";
@@ -1875,6 +1875,9 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
         const no = (words: string) => forModel(`${OFFLOAD_TOOL}: ${words}`, { isError: true });
         const ask = offloadAsk(args);
         if (typeof ask === "string") return no(ask);
+        // A command there is a command of the run's: only where its own shell runs any with no ask and no rule on them.
+        if (!mayUse("bash") || bashPolicyOf(revision.body.toolSettings) !== undefined || !(await plainlyAllowed(store, claim, revision, "bash"))) return no(OFFLOAD_NEEDS_BASH);
+        if (claimedComputer?.paired) return no(OFFLOAD_NOT_PAIRED);
         // The run's own computer, whatever it is, by its protocol client and the run's folder there.
         const own = claimedComputer?.computer;
         if (!claimedComputer?.offload || !own || (own.kind !== "sandbox" && (own.kind !== "desktop" || own.exec === false))) return no("this run has no computer with a folder to copy from.");

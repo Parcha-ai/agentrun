@@ -2926,6 +2926,36 @@ test("Archil: a higher epoch fences the create: nothing mounted, init never star
 	assert.equal(newest.deleted, true);
 });
 
+test("a run's second computer of an earlier claim, its delete failing, does not stop the run's own from mounting the folder; it is still listed and let go when asked again", async () => {
+	const { provider, fake } = setup({}, { box: { reached: [] } });
+	const role = { "agentrun.run.role": "offload" };
+	const second = made(await create(provider, { ...SPEC, labels: { "agentrun.run": "r1", "agentrun.epoch": "2", ...role } }));
+	const del = fake.host.delete;
+	let down = true;
+	fake.host.delete = (id, ctx) => (down && id === second.id ? Promise.reject(new Error("down")) : del.call(fake.host, id, ctx));
+	const own = made(await create(provider, ARCHIL_SPEC));
+	assert.ok(runsOf(fake, own.id).includes("run mount"), "the folder is mounted");
+	assert.deepEqual(fake.live().map((m) => m.id).sort(), [second.id, own.id].sort());
+	assert.deepEqual(made(await provider.list({ "agentrun.run": "r1", ...role })).map((one) => one.ref.id), [second.id]);
+	assert.equal((await provider.release(second, "delete")).ok, false);
+	down = false;
+	made(await provider.release(second, "delete"));
+	assert.deepEqual(fake.live().map((m) => m.id), [own.id]);
+});
+
+test("release delete by a computer's id alone, given as its name too: deleted, a gone one ok, and one not made here refused, never not_found", async () => {
+	const { provider, fake } = setup();
+	const { id } = made(await create(provider));
+	assert.equal((await provider.release({ id, name: "computer-000000000000" }, "delete")).error.code, "not_found", "another name is another computer's");
+	made(await provider.release({ id, name: id }, "delete"));
+	assert.deepEqual(fake.live(), []);
+	made(await provider.release({ id, name: id }, "delete"));
+	const theirs = made(await create(provider));
+	fake.machines.get(theirs.id).labels = {};
+	assert.equal((await provider.release({ id: theirs.id, name: theirs.id }, "delete")).error.code, "refused");
+	assert.equal(fake.live().length, 1);
+});
+
 test("Archil: a failed root step refuses in words that never hold the token, init never starts, and the machine is deleted", async () => {
 	const { provider, fake } = setup({}, { box: { reached: [] }, archil: { mount: { exitCode: 3, output: `mount failed for ${TOKEN.slice(0, 4)}` } } });
 	const failed = await create(provider, ARCHIL_SPEC);
