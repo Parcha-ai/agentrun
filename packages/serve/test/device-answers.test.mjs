@@ -256,8 +256,8 @@ test("the served document names every kind a run can hold, whichever is on now",
   const held = (...kinds) => openapiDocument(() => undefined, undefined, kinds).components.schemas.Run.properties.not_exportable;
   for (const on of [["location"], ["contact"], ["location", "contact"], ["free_times"]]) assert.deepEqual(held(...on).enum, ["location", "contact", "free_times", "files_incomplete"]);
   // An entry that was added holds nothing the agent did not write itself.
-  assert.deepEqual(held("calendar_entry").enum, ["files_incomplete"]);
-  assert.deepEqual(held().enum, ["files_incomplete"]);
+  // With no kind on that stays with a run, one given earlier still reads as it did: any word is allowed, this one is named.
+  for (const none of [held("calendar_entry"), held()]) assert.deepEqual([none.type, none.enum, none.examples], ["string", undefined, ["files_incomplete"]]);
 });
 
 const pay = { question: "Send the letter to Lakeside?", wants: "confirm" }, yes = { yes: true, at: "2026-12-29T20:03:00Z" };

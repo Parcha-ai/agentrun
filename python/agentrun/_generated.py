@@ -8473,7 +8473,7 @@ class Run(_RunRequired, total=False):
     recordings: list[RunRecordingsItem]
     input: dict[str, Any] | None
     file_ids: list[str]
-    not_exportable: Literal["files_incomplete"]
+    not_exportable: str
     warnings: list[InputIssue]
     claim: RunClaim | None
     computer: RunComputer

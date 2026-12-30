@@ -1441,7 +1441,7 @@ export interface components {
     }[];
     input?: Record<string, unknown> | null;
     file_ids?: string[];
-    not_exportable?: "files_incomplete";
+    not_exportable?: string;
     warnings?: components["InputIssue"][];
     claim?: {
       runner: string;

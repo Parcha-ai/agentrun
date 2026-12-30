@@ -75161,10 +75161,10 @@
           },
           "not_exportable": {
             "type": "string",
-            "enum": [
+            "examples": [
               "files_incomplete"
             ],
-            "description": "Why GET /runs/{run_id}/export answers 409 `not_exportable` for this run, as its `details.reason` says it: `files_incomplete`, it was started with `files_from_run` and does not have all those files, or not yet. Absent for any other run. A client that shares a run, or hands its files on, in another way must do neither with this one, whatever word stands here.",
+            "description": "Why GET /runs/{run_id}/export answers 409 `not_exportable` for this run, as its `details.reason` says it: `files_incomplete`, it was started with `files_from_run` and does not have all those files, or not yet; any other word, a reason this server no longer gives a new run. Absent for any other run. A client that shares a run, or hands its files on, in another way must do neither with this one, whatever word stands here.",
             "x-agentrun-serve": "filesfromrun/1"
           },
           "warnings": {
