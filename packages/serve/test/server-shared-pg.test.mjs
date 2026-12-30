@@ -62,6 +62,29 @@ test("two servers serve one store at once: what one takes the other reads, and a
   assert.deepEqual(await listed(b), await listed(a), "both list the same runs");
 });
 
+test("two servers whose timers hold the same triggers of a run: at their time each gives the run one message", { ...postgresOnly("servers sharing a store"), timeout: 180_000 }, async (t) => {
+  const { d, servers: [a] } = await sharing(t, ["a"], { AGENTRUN_RUN_WAKES: "1" });
+  const { runId } = await seedInline(base(a));
+  const at = new Date(Math.ceil(Date.now() / 1_000) * 1_000 + 30_000).toISOString();
+  const words = Array.from({ length: 6 }, (_, n) => `Look again, ${n}.`);
+  const ids = await Promise.all(words.map(async (content, n) => {
+    const made = await call(a, "POST", "/triggers", { name: `later ${n}`, source: { kind: "schedule", at }, target: { kind: "message_run", run_id: runId, input: { content } } });
+    assert.equal(made.status, 201, JSON.stringify(made.body));
+    return made.body.id;
+  }));
+  // Started once they are set, so both have read them all before their time.
+  const b = await d.start("b");
+  await until("server b serving", () => serving(b), { server: b });
+  assert.ok(Date.now() < Date.parse(at), "both serve before the time");
+  const fired = async (server, id) => (await call(server, "GET", `/triggers/${id}/firings`)).body.firings.map((one) => one.status);
+  await until("every trigger fired", async () => (await Promise.all(ids.map((id) => fired(b, id)))).every((all) => all.length > 0 && !all.includes("due")), { server: b });
+  // Long enough for the slower one's timer to have come too.
+  await sleep(3_000);
+  for (const id of ids) assert.deepEqual(await fired(a, id), ["sent"]);
+  const told = await admin(`SELECT body::json->>'text' AS text FROM "${d.schema}".commands WHERE run_id = $1 AND kind = 'steer'`, [runId]);
+  assert.deepEqual(told.map(({ text }) => text).sort(), words);
+});
+
 test("servers that share a store are replaced one at a time under load: no request fails and no key makes two runs", { ...postgresOnly("servers sharing a store"), timeout: 240_000 }, async (t) => {
   const { d, servers } = await sharing(t, ["a1", "b1"]);
   const service = await front({ probeMs: 500, propagationMs: 500 });
