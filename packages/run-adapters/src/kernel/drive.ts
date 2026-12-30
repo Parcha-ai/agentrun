@@ -140,6 +140,9 @@ export interface OpenDriveOptions {
   deadline?: number;
   live?: (event: unknown) => void;
   halt?: (reason: unknown) => void;
+  /** What the host knows of tool call `callId`, which an earlier process of the run left with no outcome: the words its
+   *  error says in place of INTERRUPTED_TEXT. Undefined, or absent: nothing is known. */
+  cutWords?: (callId: string) => string | undefined;
 }
 
 export interface Drive extends DriveContext {
@@ -307,9 +310,13 @@ export async function openDrive(options: OpenDriveOptions): Promise<Drive> {
   // One drive holds the session: an intent with no outcome belongs to a process that is gone.
   const abandoned = state.effectOrder.filter((e) => e.status === "running");
   if (abandoned.length) {
+    const cut = (key: string) => {
+      const known = key.startsWith("tool:") ? options.cutWords?.(key.slice("tool:".length)) : undefined;
+      return { message: known ?? INTERRUPTED_TEXT, interrupted: true, ...(known === undefined ? {} : { known: true }) };
+    };
     await append(abandoned.map((e): SessionRecord => e.replay === "safe"
       ? { kind: KERNEL_RECORDS.retry, data: { stepId: e.stepId } }
-      : { kind: KERNEL_RECORDS.end, data: { stepId: e.stepId, status: "failed", error: { message: INTERRUPTED_TEXT, interrupted: true } } }));
+      : { kind: KERNEL_RECORDS.end, data: { stepId: e.stepId, status: "failed", error: cut(e.key) } }));
   }
   const signal = AbortSignal.any([options.signal, controller.signal]);
   const hints = new Set<(hint: { eventType: "hook_received" | "reconnect" }) => void>();

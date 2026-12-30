@@ -34,6 +34,9 @@ export interface RecoveryCall {
   status: 'completed' | 'failed' | 'interrupted' | 'retryable' | 'running';
   output?: string;
   error?: string;
+  /** What the host knows of an `interrupted` call (OpenDriveOptions.cutWords), in the host's own words: a note says these
+   *  in place of its own for an outcome not known. */
+  known?: string;
 }
 
 export interface RecoveryOptions {
@@ -150,7 +153,7 @@ function ended(c: RecoveryCall): string {
     case 'failed':
       return 'failed.';
     case 'interrupted':
-      return 'interrupted before it reported a result. It is not safe to repeat, and it may have taken effect.';
+      return c.known ?? 'interrupted before it reported a result. It is not safe to repeat, and it may have taken effect.';
     case 'retryable':
       return 'interrupted before it reported a result. It is safe to repeat.';
     case 'running':
@@ -174,7 +177,8 @@ function recoveryCall(state: SessionState, e: EffectRecord, max: number, crosses
   if (e.status === 'completed') return { ...base, status: 'completed', output: clipAnswer(state, base.callId, e.output, text(withoutHunks(e.output)), max, crosses) };
   if (e.status === 'pending') return { ...base, status: 'retryable' };
   if (e.status === 'running') return { ...base, status: 'running' };
-  if (e.error?.interrupted) return { ...base, status: e.replay === 'safe' ? 'retryable' : 'interrupted' };
+  if (e.error?.interrupted && e.replay !== 'safe') return { ...base, status: 'interrupted', ...(e.error.known ? { known: e.error.message } : {}) };
+  if (e.error?.interrupted) return { ...base, status: 'retryable' };
   return { ...base, status: 'failed', error: clipAnswer(state, base.callId, undefined, e.error?.message ?? 'failed', max, crosses) };
 }
 
@@ -186,7 +190,7 @@ function describe(c: RecoveryCall, crosses?: CutSpan): string[] {
     case 'failed':
       return [`${head} failed: ${c.error}`];
     case 'interrupted':
-      return [`${head} interrupted before it reported a result. It is not safe to repeat, and it may have taken effect: check before repeating it.`];
+      return [`${head} ${c.known ?? 'interrupted before it reported a result. It is not safe to repeat, and it may have taken effect: check before repeating it.'}`];
     case 'retryable':
       return [`${head} interrupted before it reported a result. It is safe to repeat.`];
     case 'running':

@@ -308,6 +308,9 @@ export interface NestedFact {
   /** What the harness's recovery note of the same turn calls it (the kernel's one rule, packages/run-adapters/src/process/recovery.ts): `retryable` is a
    *  safe tool's call that a crash cut off, which the note tells the model is safe to repeat. */
   told?: "completed" | "failed" | "interrupted" | "retryable" | "running";
+  /** What the host knows of the end of a call that has no result (SessionIO.cutWords), in the host's own words, as the
+   *  recovery note says them. */
+  known?: string;
   rollout?: RolloutNested;
   /** The host parked the call for a person's approval (`parkedKey`'s record): it did not run, whatever its record says. */
   parked?: true;
@@ -468,6 +471,7 @@ const describeCall = (fact: NestedFact, label: string, budget?: CutBudget): Told
   if (again) return told(`${label} waited for a person's approval, then ran: `, again.text, ". Its effect is done; it was not run again.");
   if (settled.kind === "completed") return told(`${label} completed: `, settled.text, ". Its effect is done; it was not run again.");
   if (settled.kind === "failed") return told(`${label} failed: `, settled.text, ". It was not run again.");
+  if (fact.known !== undefined) return { head: `${label}: ${fact.known} It was not run again.`, tail: "" };
   // Told as the recovery note of the same turn tells it, which reaches the model with this output: a safe tool's call a crash cut off.
   if (fact.told === "retryable") return { head: `${label} was started and did not report a result. It is safe to repeat. It was not run again.`, tail: "" };
   return { head: `${label} was started and did not report a result, so it may have taken effect: check before calling it again. It was not run again.`, tail: "" };

@@ -1049,13 +1049,13 @@ function sessionOf(pid) {
   }
 }
 
-/** The live processes in sessions `sids`: pid to its group. */
-function inSessions(sids) {
+/** The live processes in sessions `sids`: pid to its group. With `ended`, those too that have ended and are not reaped. */
+function inSessions(sids, { ended = false } = {}) {
   const found = new Map();
   for (const d of readdirSync('/proc').filter((d) => /^\d+$/.test(d))) {
     try {
       const fields = readFileSync(`/proc/${d}/stat`, 'utf8').replace(/^.*\) /s, '').split(' ');
-      if (fields[0] !== 'Z' && sids.has(Number(fields[3]))) found.set(Number(d), Number(fields[2]));
+      if ((ended || fields[0] !== 'Z') && sids.has(Number(fields[3]))) found.set(Number(d), Number(fields[2]));
     } catch {}
   }
   return found;
@@ -1082,10 +1082,12 @@ async function endTree(t, script, files, looks = async () => {}) {
   const { start, seen } = launchSeen(root.pid);
   await looks(root.pid, seen);
   const tree = inSessions(sids);
-  const groups = new Set(tree.values());
+  // What may be signalled: one that ended and is not reaped yet is the sessions' still, and a signal does nothing to it.
+  const own = inSessions(sids, { ended: true });
+  const groups = new Set(own.values());
   const kept = [];
   const kill = (target, signal) => {
-    if (target > 0 ? !tree.has(target) : !groups.has(-target)) return void kept.push([target, signal]);
+    if (target > 0 ? !own.has(target) : !groups.has(-target)) return void kept.push([target, signal]);
     process.kill(target, signal);
   };
   endBelow(root.pid, start, seen, { kill });

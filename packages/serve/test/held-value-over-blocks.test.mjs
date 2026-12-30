@@ -193,7 +193,7 @@ test("a message in several records, one to a block: a value over them is covered
   const key = madeKey();
   const [head, middle, tail] = split(key, 12, 25);
   const thinking = { type: "thinking", thinking: "so", signature: "s" };
-  const given = [recordOf("m1", text(`It is ${head}`)), recordOf("m1", thinking), recordOf("m1", text(middle)), recordOf("m1", call), resultLine, recordOf("sub", text("a sub-agent's words")), recordOf("m1", text(`${tail} as said.`))];
+  const given = [recordOf("m1", text(`It is ${head}`)), recordOf("m1", thinking), recordOf("m1", text(middle)), recordOf("m1", call), resultLine, { ...recordOf("sub", text("a sub-agent's words")), agentId: "a1" }, recordOf("m1", text(`${tail} as said.`))];
   const together = messageRecords(() => [key])(given);
   assert.deepEqual(said(together), [`It is ${COVER}`, COVER, "a sub-agent's words", `${COVER} as said.`]);
   for (const at of [1, 3, 4, 5]) assert.equal(together[at], given[at], "the very one given");
@@ -204,15 +204,52 @@ test("a message in several records, one to a block: a value over them is covered
   assert.deepEqual(said(messageRecords(() => [key])([given[6]])), [`${tail} as said.`]);
 });
 
-test("records of two messages, of a person, or with no id are never read as one, and with nothing to cover the records are the very ones given", () => {
+test("a value over two, three or four messages of one conversation is covered, read together or one after another", () => {
+  const key = madeKey();
+  const person = { type: "user", message: { id: "m1", role: "user", content: [text("go on")] } };
+  for (const cuts of [[16], [12, 25], [10, 19, 28]]) {
+    const pieces = split(key, ...cuts);
+    const given = pieces.flatMap((piece, n) => [recordOf(`m${n}`, text(n ? piece : `It is ${piece}`)), n % 2 ? person : resultLine]);
+    const rest = pieces.slice(1).map(() => COVER);
+    assert.deepEqual(said(messageRecords(() => [key])(given)), [`It is ${COVER}`, ...rest], `${pieces.length} pieces together`);
+    const apart = messageRecords(() => [key]);
+    assert.deepEqual(said(given.flatMap((record) => apart([record]))), [`It is ${pieces[0]}`, ...rest], `${pieces.length} pieces apart`);
+    // With no id, as pi's own messages are.
+    const bare = messageRecords(() => [key]);
+    assert.deepEqual(pieces.flatMap((piece) => bare([answer(text(piece))])).flatMap(textsOf), [pieces[0], ...rest]);
+  }
+});
+
+test("two conversations, a person's words, and thinking and spoken words are each read by themselves", () => {
   const key = madeKey();
   const [head, tail] = split(key, 16);
-  const person = (words) => ({ type: "user", message: { id: "m1", role: "user", content: [text(words)] } });
-  const noId = (words) => ({ type: "assistant", message: answer(text(words)) });
-  for (const given of [[recordOf("m1", text(head)), recordOf("m2", text(tail))], [person(head), person(tail)], [noId(head), noId(tail)], [recordOf("m1", text(head)), recordOf("m1", text("no"))], [null, "words", resultLine]]) {
-    assert.equal(messageRecords(() => [key])(given), given);
-    assert.equal(messageRecords(() => undefined)(given), given);
+  const of = (child, words) => ({ ...recordOf("m", text(words)), parent_tool_use_id: child });
+  const person = (words) => ({ type: "user", message: { role: "user", content: [text(words)] } });
+  const thought = (words) => recordOf("m", { type: "thinking", thinking: words, signature: "s" });
+  const both = ["text", "thinking"];
+  for (const given of [[of(null, head), of("t1", tail)], [of("t1", head), of("t2", tail)], [person(head), person(tail)], [thought(head), of(null, tail)], [of(null, head), thought(tail)], [of(null, head), of(null, "no")], [null, "words", resultLine]]) {
+    assert.equal(messageRecords(() => [key], both)(given), given);
+    assert.equal(messageRecords(() => undefined, both)(given), given);
   }
+  // Both at the same time, each with its own end.
+  const live = messageRecords(() => [key]);
+  assert.deepEqual([of(null, head), of("t1", head), of(null, tail), of("t1", `${tail}.`)].flatMap((one) => said(live([one]))), [head, head, COVER, `${COVER}.`]);
+  const thoughts = [thought(`so ${head}`), recordOf("m", call), thought(`${tail} it is`)];
+  assert.deepEqual(messageRecords(() => [key], both)(thoughts).map((one) => one.message.content[0].thinking), [`so ${COVER}`, undefined, `${COVER} it is`]);
+  assert.equal(messageRecords(() => [key])(thoughts), thoughts);
+});
+
+test("a turn's result reads as its last text does", () => {
+  const key = madeKey();
+  const [head, tail] = split(key, 16);
+  const result = (words) => ({ type: "result", subtype: "success", result: words });
+  const live = messageRecords(() => [key]);
+  live([recordOf("m1", text(head))]);
+  live([recordOf("m2", text(`${tail} as said.`))]);
+  assert.equal(live([result(`${tail} as said.`)])[0].result, `${COVER} as said.`);
+  const other = [result("done")];
+  assert.equal(live(other), other);
+  assert.equal(live.end().endsWith(" as said."), true);
 });
 
 test("a value said over a message's records, wherever it is split and however they come: its rest opens the record it ends in covered, and one it runs through is all covered", () => {

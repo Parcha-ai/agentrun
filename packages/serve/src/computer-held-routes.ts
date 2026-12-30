@@ -17,9 +17,12 @@ import { type Definition, settingOfDefinition } from "./computer-setting.js";
 import { ApiError, invalid } from "./errors.js";
 import { runComputerField } from "./run-computer.js";
 import { type RunLaunch, readLaunchBody } from "./run-launch.js";
-import type { Store } from "./store/index.js";
+import type { RunRow, Store } from "./store/index.js";
+import { liveOf } from "./store-view.js";
 import { unknownFields } from "./validate.js";
 import { readKept } from "./workspace/computer-kept.js";
+import { existingUse } from "./workspace/existing-computer.js";
+import type { ExistingMachine } from "./workspace/existing-for-claim.js";
 import { BODY_FIELDS } from "./body-fields.js";
 
 export { holdIssues };
@@ -71,9 +74,12 @@ async function releasedAtPark(store: Pick<Store, "settings" | "sealedKeys">, run
 /** The run read's `computer` field (`{ computer }`, or nothing for a run with none): its revision's computer setting, else
  *  the one its place says; released once a stop let it go, or while the run is parked with it let go (releasedAtPark); taken_over while the owner holds its desktop or phone (computerHoldOf, read from the run's
  *  journal only while that computer is up) or its browser (browserHeld, one settings read while it is up); with `held` for a run that holds its computer for its owner. The journal is
- *  read at most once, and not at all for a run that neither can be taken over nor holds. `view` is the run read so far. */
-export async function runComputerRead(store: HeldStore & Pick<Store, "agents" | "settings" | "sealedKeys">, runId: string, view: Record<string, unknown>, options: HeldOptions = {}): Promise<{ computer?: Record<string, unknown> }> {
+ *  read at most once, and not at all for a run that neither can be taken over nor holds. A run on a computer that exists
+ *  already: existingRead. `view` is the run read so far; `existing`: false where the caller knows that its start named none. */
+export async function runComputerRead(store: HeldStore & Pick<Store, "agents" | "settings" | "sealedKeys">, runId: string, view: Record<string, unknown>, { existing: named = true, ...options }: HeldOptions & { readonly existing?: boolean } = {}): Promise<{ computer?: Record<string, unknown> }> {
   const run = await store.runs.get(runId);
+  const existing = run && named ? await existingOf(store, runId) : undefined;
+  if (run && existing) return { computer: await existingRead(store, run, existing, view) };
   const setting = run ? settingOfDefinition(((await store.agents.revision(run.revisionId))?.body ?? {}) as Definition)?.computer : undefined;
   if (!setting) return {};
   const error = view.error as { code?: unknown; message?: unknown } | null | undefined;
@@ -94,6 +100,22 @@ export async function runComputerRead(store: HeldStore & Pick<Store, "agents" | 
   if (!field) return {};
   const held = await heldField(store, runId, once);
   return { computer: { ...field, ...(held ? { held } : {}) } };
+}
+
+/** The computer that exists already which run `runId`'s launch names (RunCreate `computer`), or undefined. */
+const existingOf = (store: Pick<Store, "runs">, runId: string): Promise<ExistingMachine | undefined> =>
+  store.runs.launch(runId).then((row) => readLaunchBody(row.body)?.existingComputer, () => undefined);
+
+/** The run read's `computer` for a run on `machine`, one that exists already: the provider it is at, never its id. It is
+ *  `starting` until it has answered the run's claim, whether the run is queued or its runner waits for the machine, and
+ *  `released` while the run waits on its person, a stopped turn's included: the runner has let go of it, and the run has it
+ *  still. */
+async function existingRead(store: Pick<Store, "settings">, run: RunRow, machine: ExistingMachine, view: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const error = view.error as { code?: unknown; message?: unknown } | null | undefined;
+  const read = { id: run.id, status: String(view.status), ...(error && typeof error.code === "string" ? { error: { code: error.code, message: String(error.message ?? "") } } : {}), released: run.state === "parked" || run.state === "stopped" };
+  const use = await existingUse(store.settings, machine, run, liveOf(run, Date.now()));
+  const { state, why } = runComputerField({ kind: "sandbox", provider: machine.provider }, read, (_, now) => (use.in_use && use.answered_at !== undefined ? now : "starting"))!;
+  return { kind: "sandbox", provider: machine.provider, existing: true, state, ...use, ...(why === undefined ? {} : { why }) };
 }
 
 /** The body as an object: 422 otherwise. */
@@ -117,6 +139,7 @@ export async function heldRoute(name: string, runId: string, body: unknown, stor
   if (name === "callRunComputer") {
     const issues = callIssues(fields);
     if (issues.length) throw invalid(issues);
+    if (await existingOf(store, runId)) throw new ApiError("computer_not_live", `run ${runId} works on a computer that exists already, and this server sends it the agent's calls alone: call it where it was made`);
     return callComputer(store, runId, { method: fields.method as string, params: (fields.params ?? {}) as Record<string, unknown>, ...(typeof fields.sealed_as === "string" ? { sealed_as: fields.sealed_as } : {}) }, options);
   }
   const issues = unknownFields(fields, name === "startRun" ? BODY_FIELDS.startRun : BODY_FIELDS.releaseRunComputer);

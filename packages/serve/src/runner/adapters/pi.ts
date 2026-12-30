@@ -649,7 +649,7 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
       hook(GenerationTask, {
         // What pi says of a call that was cut off leaves out that its work may go on: said in full in every request, one
         // from before an upgrade and one pi settled with no afterTool hook (at its restart limit) alike.
-        beforeRequest: async ({ messages }) => ({ messages: messages.map(cutOffTold) }) as never,
+        beforeRequest: async ({ messages }) => ({ messages: messages.map((message) => cutOffTold(message, io.cutWords)) }) as never,
         afterResponse: async (message, api, hookContext: Context) => {
           // A call whose arguments nest deeper than a request can carry them back (tool-input-depth.ts): its arguments
           // replaced before the answer is stored, so neither the history every later request replays nor the journal
@@ -938,12 +938,14 @@ export const CUT_OFF_TEXT = "This call was interrupted before it reported an out
 /** pi's own words for that call: one line of the block it ends a result with, after what the call had put out. */
 const PI_CUT_OFF = /^\[error\] Tool \S+ was interrupted(?: by a restart)?(?: and may have partially run| (?:once|\d+ times in a row); it is not run again)$/m;
 
-/** A message as the model is sent it: a cut-off call's result says so in CUT_OFF_TEXT, its output before that kept. */
-export function cutOffTold<M extends { readonly role: string; readonly content?: unknown }>(message: M): M {
+/** A message as the model is sent it: a cut-off call's result says what is `known` of its end (SessionIO.cutWords), else
+ *  CUT_OFF_TEXT, its output before that kept. */
+export function cutOffTold<M extends { readonly role: string; readonly content?: unknown }>(message: M, known?: (callId: string) => string | undefined): M {
   if (message.role !== "toolResult" || !Array.isArray(message.content)) return message;
   const last = message.content.at(-1) as { type?: string; text?: string } | undefined;
   if (last?.type !== "text" || !last.text?.startsWith("<harness>\n") || !PI_CUT_OFF.test(last.text)) return message;
-  return { ...message, content: [...message.content.slice(0, -1), { ...last, text: last.text.replace(PI_CUT_OFF, `[error] ${CUT_OFF_TEXT}`) }] };
+  const { toolCallId: callId } = message as { toolCallId?: unknown };
+  return { ...message, content: [...message.content.slice(0, -1), { ...last, text: last.text.replace(PI_CUT_OFF, () => `[error] ${(typeof callId === "string" ? known?.(callId) : undefined) ?? CUT_OFF_TEXT}`) }] };
 }
 
 /** pi's output limits for a host tool, from the host's result bound: a result within it holds at most that many
@@ -959,7 +961,7 @@ export const HOST_TOOL_OUTPUT = Object.freeze({ maxLines: HOST_RESULT_MAX_CHARS 
  *  whose rerun by the same key gets the recorded call back, finished or still running, never a second one. Fresh: asked
  *  at the gate or run in this session (`touched`). A refused one is the gate's words (CALL_REFUSED, from refusalWords).
  *  Each one's end goes to the host (`ended`: PiSessionIO.nestedEnded), which keeps it on the run's record. */
-function piNested(api: ToolExecutionApi, context: Context, touched: ReadonlySet<string>, refusals: ReadonlyMap<string, string>, ended?: PiSessionIO["nestedEnded"]): NestedCalls {
+function piNested(api: ToolExecutionApi, context: Context, touched: ReadonlySet<string>, refusals: ReadonlyMap<string, string>, ended?: PiSessionIO["nestedEnded"], known?: PiSessionIO["cutWords"]): NestedCalls {
   return {
     async call(name, args, key, signal) {
       const result = await api.executeTool(name, args as JsonObject, signal ? withAbortSignal(signal, context) : context, { key });
@@ -976,9 +978,10 @@ function piNested(api: ToolExecutionApi, context: Context, touched: ReadonlySet<
       const structured = (result.details as { [TOOL_VALUE]?: JsonValue } | undefined)?.[TOOL_VALUE];
       // A refusal in the gate's words (this session's), or, answered from an earlier session's record, said so.
       const words = refused ? (refusals.get(callId) ?? `${name} was refused (the run's tool settings or a person's answer), and it did not run.`) : undefined;
-      // A call a crash cut off reads in the kernel's words for an outcome not known (INTERRUPTED_TEXT), as a CLI's call cut
-      // off does on every other harness, never pi's own "Tool <name> was interrupted and may have partially run".
-      const text = words ?? (interrupted ? INTERRUPTED_TEXT : said || result.diagnostics.map((one) => one.message).join("\n"));
+      // A call a crash cut off says what is `known` of its end (SessionIO.cutWords), else the kernel's words for an outcome
+      // not known (INTERRUPTED_TEXT), as a CLI's call cut off does on every other harness, never pi's own "Tool <name> was
+      // interrupted and may have partially run".
+      const text = words ?? (interrupted ? (known?.(callId) ?? INTERRUPTED_TEXT) : said || result.diagnostics.map((one) => one.message).join("\n"));
       await ended?.(callId, refused ? "refused" : interrupted ? "interrupted" : result.isError ? "failed" : "done", text);
       return {
         text,
@@ -1181,7 +1184,7 @@ export function piTool(tool: HostTool, io: PiSessionIO, attemptOf: (callId: stri
         // limit) is that text: held to the same bound as the answer (boundedProgress).
         output: boundedProgress((chunk) => api.output(chunk), max),
         ...(attempt === undefined ? {} : { attempt }),
-        ...(tool.nests ? { nested: piNested(api, toolContext, touched, nestedRefusals, io.nestedEnded) } : {}),
+        ...(tool.nests ? { nested: piNested(api, toolContext, touched, nestedRefusals, io.nestedEnded, io.cutWords) } : {}),
       }), letGo);
       // The answer's text within the bound for the calling agent's model (its window, when the host knows it), as the
       // tool bridge holds a bridged harness's; the host's record of the call (its tool_end) carries the same text.

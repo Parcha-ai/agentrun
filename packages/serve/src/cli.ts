@@ -21,7 +21,7 @@ import { crashExit, flushFaults, SENTRY_FLUSH_MS, sentryCheck, sentryOn } from "
 import { type ApiToken, parseTokens } from "./api-token.js";
 import type { LearningMode } from "./learning.js";
 import type { Serve, ServeOptions } from "./server.js";
-import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, DIAL_HANDOVER_ENV, NO_COST_WORDS_ENV, PHONE_CALLS_ENV, pageGuardFrom, resultGuardFrom, RUN_KEYS_ENV, RUN_TEAMS_ENV, RUN_WAKES_ENV, runGoesOnFrom, SHARE_HOST_ENV, SHARED_STORE_ENV, switchFrom, WEB_JEV_OFF_ENV, webResultGuardFrom, WORKSPACE_MCP_PUBLIC_HTTPS_ENV } from "./env-switch.js";
+import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, DIAL_HANDOVER_ENV, EXISTING_COMPUTER_TOKENS_ENV, NO_COST_WORDS_ENV, OWNED_COMPUTERS_ENV, PHONE_CALLS_ENV, pageGuardFrom, resultGuardFrom, RUN_KEYS_ENV, RUN_TEAMS_ENV, RUN_WAKES_ENV, runGoesOnFrom, SHARE_HOST_ENV, SHARED_STORE_ENV, switchFrom, WEB_JEV_OFF_ENV, webResultGuardFrom, WORKSPACE_MCP_PUBLIC_HTTPS_ENV } from "./env-switch.js";
 import { WORKSPACE_TOKENS_ENV, workspaceTokenIds } from "./workspace-scope.js";
 import { harnessModulesOf, harnessRecipesOf } from "./harness-table.js";
 import { hookOrigin, LAUNCH_HOOK_SECRET_ENV, LAUNCH_HOOK_URL_ENV, type LaunchHook, launchHookFrom } from "./trigger-launch-hook.js";
@@ -170,6 +170,10 @@ templates and files (README, API only).
 AGENTRUN_LAUNCH_HOOK_URL with AGENTRUN_LAUNCH_HOOK_SECRET (a whsec_ secret): each trigger firing that would start a run
 is POSTed to that URL, signed as Standard Webhooks, and the host starts the run through the API; this server starts
 none for it. A 2xx answer marks the firing sent; any other, or none in 10 s, skipped. Set both, or neither.
+
+AGENTRUN_EXISTING_COMPUTER_TOKENS, with the launch hook: the ids of the AGENTRUN_TOKENS tokens that may start a run on a
+sandbox that exists already (a run create's computer), which this server opens with its own key at the sandbox's provider
+(README, A run on a computer that exists already). Unset: no caller may.
 
 AGENTRUN_MESSAGE_CHECK=1, with the launch hook: each turn a Codex client sends, and each message a console key or session
 sends, is first put to the launch hook's host (kind message_check), and one it refuses or does not answer is not
@@ -741,6 +745,8 @@ if (process.argv[2] === "eval-template") {
   let workspaceMcpPublicHttps: boolean;
   // AGENTRUN_WORKSPACE_TOKENS: the tokens whose every request names its workspace (workspace-scope.ts); the start checks them.
   const workspaceTokens = workspaceTokenIds(process.env[WORKSPACE_TOKENS_ENV]);
+  // AGENTRUN_EXISTING_COMPUTER_TOKENS: the tokens that may start a run on a computer that exists already; the start checks them.
+  const existingComputerTokens = workspaceTokenIds(process.env[EXISTING_COMPUTER_TOKENS_ENV]);
   try {
     handoff = handoffSettingsOf(process.env);
     sharedStore = switchFrom(SHARED_STORE_ENV);
@@ -753,6 +759,7 @@ if (process.argv[2] === "eval-template") {
     runGoesOnFrom();
     switchFrom(RUN_TEAMS_ENV);
     switchFrom(DIAL_HANDOVER_ENV);
+    switchFrom(OWNED_COMPUTERS_ENV);
     pageGuardFrom(process.env);
     resultGuardFrom(process.env);
     webResultGuardFrom(process.env);
@@ -866,7 +873,7 @@ if (process.argv[2] === "eval-template") {
         process.exit(1);
       },
       onUsage: (event) => used?.(event),
-      data, port, ...(values.port === undefined ? { nextFreePort: true } : {}), ...(early ? { listener: early } : {}), ...(handoff ? { handoff } : {}), ...(sharedStore ? { sharedStore } : {}), ...(values.listen ? { host: values.listen } : {}), ...(given ? { token: given } : {}), ...(givenList ? { tokens: givenList } : {}), ...(workspaceTokens.length ? { workspaceTokens } : {}), ...(values.faux ? { faux: values.faux } : {}), ...(values["faux-browser"] ? { fauxBrowser: values["faux-browser"] } : {}), ...(values["faux-jev"] ? { fauxJev: values["faux-jev"] } : {}), ...(values["faux-parallel"] ? { fauxParallel: values["faux-parallel"] } : {}), ...(values["faux-openrouter"] ? { fauxOpenrouter: values["faux-openrouter"] } : {}), ...(values["faux-github"] ? { fauxGitHub: true } : {}), allowHosts: values["allow-host"],
+      data, port, ...(values.port === undefined ? { nextFreePort: true } : {}), ...(early ? { listener: early } : {}), ...(handoff ? { handoff } : {}), ...(sharedStore ? { sharedStore } : {}), ...(values.listen ? { host: values.listen } : {}), ...(given ? { token: given } : {}), ...(givenList ? { tokens: givenList } : {}), ...(workspaceTokens.length ? { workspaceTokens } : {}), ...(existingComputerTokens.length ? { existingComputerTokens } : {}), ...(values.faux ? { faux: values.faux } : {}), ...(values["faux-browser"] ? { fauxBrowser: values["faux-browser"] } : {}), ...(values["faux-jev"] ? { fauxJev: values["faux-jev"] } : {}), ...(values["faux-parallel"] ? { fauxParallel: values["faux-parallel"] } : {}), ...(values["faux-openrouter"] ? { fauxOpenrouter: values["faux-openrouter"] } : {}), ...(values["faux-github"] ? { fauxGitHub: true } : {}), allowHosts: values["allow-host"],
       ...(values["max-runs"] !== undefined ? { maxRuns: Number(values["max-runs"]) } : {}),
       // The owner's harness modules: --harness-module, else AGENTRUN_SERVE_HARNESS_MODULES (harness-table.ts).
       ...(harnessModulesOf(values["harness-module"], process.env).length ? { harnessModules: harnessModulesOf(values["harness-module"], process.env) } : {}),

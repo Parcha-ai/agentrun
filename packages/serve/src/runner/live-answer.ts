@@ -143,8 +143,8 @@ function edgeReader(values: readonly string[]): { edge(): boolean; reads(text: s
  *  both go on, a value that runs over them covered in each as the whole answer's are (redact.ts coveredEdges). Text that
  *  comes for a block another has followed is not shown: the whole answer has it. `whole`: the blocks so far went out
  *  whole (Claude Code says each block in a message of its own), so no more is sent of them, and their text is only read
- *  for a value that goes on in the next. */
-export function liveBlocks(redact: (text: string) => string, held: () => readonly string[]): { more(at: number, more: string): { at: number; text: string }[]; whole(): void } {
+ *  for a value that goes on in the next. `before`: the end of what was said before this answer. */
+export function liveBlocks(redact: (text: string) => string, held: () => readonly string[], before = ""): { more(at: number, more: string): { at: number; text: string }[]; whole(): void } {
   /** The blocks that ended and wait, each with its end; `quiet`: one no more is sent of. */
   let ended: { at: number; text: string; quiet: boolean }[] = [];
   /** The block being written: `raw`, its last LIVE_HELD_MAX characters at least; `waits`, its text while it waits. */
@@ -152,6 +152,14 @@ export function liveBlocks(redact: (text: string) => string, held: () => readonl
   let values: readonly string[] = [];
   let edges: ReturnType<typeof edgeReader> | undefined;
   let waiting = false;
+  if (before) {
+    ended.push({ at: -1, text: before, quiet: true });
+    values = held().filter((value) => value.length >= MIN_SECRET);
+    edges = edgeReader(values);
+    edges.reads(before);
+    waiting = edges.edge();
+    if (!waiting) (ended = []), (edges = undefined);
+  }
   /** The block being written ends: its end waits, read up to the edge after it. */
   const end = ({ at, live, raw, waits, whole }: NonNullable<typeof now>): void => {
     if (waiting) ended.push({ at, text: waits, quiet: whole });

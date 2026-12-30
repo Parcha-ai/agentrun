@@ -12,12 +12,12 @@ import { connect } from "node:net";
 import { join } from "node:path";
 import { text } from "node:stream/consumers";
 import { test } from "node:test";
-import { raw } from "./store-target.mjs";
+import { loseClaim, raw, releasedRunners } from "./store-target.mjs";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { WebSocket, WebSocketServer } from "ws";
 import { ClaudeAttachHub, CLAUDE_ATTACH_NOT_OFFERED } from "@parcha/agentrun-harness-claude";
 import { fakeAnthropic } from "@parcha/agentrun-harness-claude/testing";
-import { goingOn, wakesStanding } from "./goes-on-support.mjs";
+import { goingOn, wakeAtPause, wakesStanding } from "./goes-on-support.mjs";
 import { agent, follow, scratch, serve, startInProcessRunner, withEnv } from "./support.mjs";
 import { streamingSandbox } from "./fixtures/streaming-sandbox.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
@@ -1088,14 +1088,6 @@ test("a request refused because the run parked is shown to a Claude terminal as 
 // A held run with nothing to do pauses (idle-pause.ts), on Claude Code's TUI as on Codex's. Its bound shortened.
 const IDLE = 4_000;
 
-/** These tests' runner is this checkout's, its version before `expect_mode`'s floor: its row written as a release's. */
-const releasedRunners = async ({ data }) => {
-  const db = await raw(join(data, "store.sqlite"));
-  const set = "BEGIN UPDATE runners SET version = '0.1.0-beta.570' WHERE runner = NEW.runner; END";
-  await db.exec(`CREATE TRIGGER released_put AFTER INSERT ON runners ${set}; CREATE TRIGGER released_beat AFTER UPDATE OF version ON runners ${set}; UPDATE runners SET version = '0.1.0-beta.570';`);
-  await db.close();
-};
-
 /** The reads a host makes of a paused run, over and over: each says it is paused (the light list from the moment it
  *  parks, before any list has built its listing again), and none of them wakes it. */
 async function readPaused({ api, store }, id) {
@@ -1123,6 +1115,7 @@ async function idleClaude(t, launch = {}, { tools = [], ...more } = {}) {
   const fake = await fakeAnthropic({ reply: (request) => {
     // Only the turn that says it is held: the next message may carry its words, marked stopped (kernel drive.ts stoppedLine).
     if (asked(request).includes("hang here") && !asked(request).includes("was stopped before") && !Object.keys(request.results).length) return { hold: hung, then: { text: "Late." } };
+    if (asked(request).includes("set a wake") && !Object.keys(request.results).length) return { tool: { name: "mcp__hands__wake", input: { action: "set", reason: "Look again.", in_s: 36_000 } } };
     const command = Object.keys(commands).find((word) => asked(request).includes(word));
     return Object.keys(request.results).length || !command ? { text: "Claude answered." } : { tool: { name: `mcp__hands__${commands[command][0]}`, input: { command: commands[command][1] } } };
   } });
@@ -1523,3 +1516,24 @@ for (const late of [false, true]) {
     assert.ok((await read()).cost.usd < 5);
   });
 }
+
+for (const [stopped, lost] of [[false, false], [true, false], [true, true]]) test(`a claude-agent run paused idle after ${stopped ? `an Esc${lost ? " whose runner was lost" : ""}: its own wake waits for the person's next turn, and comes once after it` : "a turn that completed: its own wake opens it, one turn"}`, { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+  withEnv(t, { AGENTRUN_RUN_WAKES: "1" }, ["AGENTRUN_RUN_GOES_ON"]);
+  const run = await idleClaude(t, {}, { tools: ["wake"], childRuns: {} });
+  const tui = await attachClaude(t, run.url, run.token, run.id);
+  run.send(tui, "set a wake");
+  await until(() => results(tui) >= 1, "the turn that sets it", 60_000);
+  if (stopped) {
+    // Between turns: a message steered into the turn that ends is sent again after an Esc.
+    await until(async () => (await run.api("GET", `/runs/${run.id}`)).body.state === "idle", "between turns", 30_000);
+    run.send(tui, "hang here");
+    await until(() => run.askedWith("hang here") === 1, "the turn's model request", 60_000);
+    tui.send({ event: { type: "control_request", request_id: "esc-1", request: { subtype: "interrupt" } } });
+    if (lost) {
+      await until(() => results(tui) >= 2, "the turn over", 30_000);
+      await loseClaim(run.data, run.id);
+    }
+  }
+  await run.paused();
+  await wakeAtPause(run, { run: run.id, agentId: "claude", asked: () => run.fake.messages().length, paused: run.paused, opens: !stopped, back: [async () => void (await attachClaude(t, run.url, run.token, run.id, WAKE))] });
+});

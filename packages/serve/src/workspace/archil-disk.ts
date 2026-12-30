@@ -63,6 +63,8 @@ import { ARCHIL_TOOL_UID } from "@parcha/agentrun-computer";
 import type { Archil as ArchilClient, Disk as SdkDisk } from "disk";
 import { setTimeout as delay } from "node:timers/promises";
 import { Agent, fetch as undiciFetch } from "undici";
+import { logLine } from "../log-line.js";
+import { stderrLog } from "./computer-intervals.js";
 import { type GrepExec, grepAnswer, grepCommand, GREP_MOUNT } from "./archil-grep.js";
 export { GrepPatternRefused } from "./archil-grep.js";
 import { syncTally } from "./sync-tally.js";
@@ -158,8 +160,9 @@ export interface ArchilDisk {
    *  request, never many ranges (each of which a gateway that ignores Range would answer from the object's start).
    *  One whose connection breaks goes on from there on a new request, while the object's version (ETag, size,
    *  Last-Modified) is the same, up to READ_TRIES requests in all; past that, or where it is another, it throws ReadBroke.
-   *  `signal`: ends it, a pause between two tries included. */
-  getRangeStream(key: string, range: string, signal?: AbortSignal): AsyncIterable<Uint8Array>;
+   *  `signal`: ends it, a pause between two tries included.
+   *  `log` receives one line if the resumed range completes. */
+  getRangeStream(key: string, range: string, signal?: AbortSignal, log?: (line: string) => void): AsyncIterable<Uint8Array>;
   /** Resolves once the disk answered 200: the object is committed. */
   putObject(key: string, body: Uint8Array): Promise<void>;
   /** `key` made with `body` only where nothing is (If-None-Match: *): true once the disk committed it, false when
@@ -582,7 +585,7 @@ class SdkArchilDisk implements ArchilDisk {
     }
   }
 
-  async *getRangeStream(key: string, range: string, signal?: AbortSignal): AsyncGenerator<Uint8Array> {
+  async *getRangeStream(key: string, range: string, signal?: AbortSignal, log = stderrLog): AsyncGenerator<Uint8Array> {
     // The timeout is a pause's, not the read's: it runs while this waits on the endpoint, never while the caller holds a
     // chunk, so a large read the caller takes slowly is not cut off. Each try has its own signal, so a try that timed out
     // leaves the next one whole; the one that answered goes on to govern its body.
@@ -608,6 +611,8 @@ class SdkArchilDisk implements ArchilDisk {
     const [first, last] = rangeOf(range);
     /** The bytes handed on, and the version of the object they are of. */
     let sent = 0;
+    // The request itself can be retried before any body arrives. Count only reads whose body broke.
+    let resumed = false;
     let version: Version = {};
     /** What broke the last try. */
     let broke: unknown;
@@ -671,9 +676,15 @@ class SdkArchilDisk implements ArchilDisk {
         clearTimeout(timer);
         await reader.cancel().catch(() => undefined);
       }
-      if (broke === undefined) return;
+      if (broke === undefined) {
+        if (resumed && sent === last - first + 1 && !signal?.aborted) {
+          log(logLine("archil_read_resumed", { tries: tries.used, bytes: sent, elapsed_ms: Date.now() - at }));
+        }
+        return;
+      }
       if (sent > 0 && version.etag === undefined) throw timed(new ReadBroke("unversioned", tries.used, key, { cause: broke }), at);
       if (!(await tries.again())) throw timed(new ReadBroke("spent", tries.used, key, { cause: broke }), at);
+      resumed = true;
     }
   }
 
