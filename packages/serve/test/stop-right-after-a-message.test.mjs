@@ -536,7 +536,7 @@ test("a message stopped while it waits and sent again under its id is one messag
   assert.equal(await talk.say("drop 2"), undefined);
   await until(async () => (await talk.asked()).at(-1) === "drop 2", "the model asked for drop 2");
   const said = await talk.api("POST", "/messages", { content: "say 3", stopped: true });
-  assert.equal(said.status, 400, JSON.stringify(said.body));
+  assert.deepEqual([said.status, said.body.error.fields[0].field], [422, "stopped"]);
   const id = randomUUID();
   const send = (again) => attachMessage(store, sealKey, talk.id, "drop 3", id, async () => {}, undefined, data, undefined, again);
   await send(false);
