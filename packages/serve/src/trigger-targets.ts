@@ -24,6 +24,7 @@ import type { RevisionMove } from "./run-revision-move.js";
 import { idlePaused } from "./idle-pause.js";
 import { offReason, RUN_STOPPED, WAKE_BEHIND_TURN, wakeOf } from "./run-wakes.js";
 import { startRowId, TEAM_STOPPED, teamOf, WORKER_LABEL, WORKER_STOPPED } from "./team.js";
+import { moneyNow } from "./team-workers.js";
 import { STARTED_BY } from "./wake-run.js";
 import type { RunTrigger, Target } from "./triggers.js";
 import { DEFAULT_HARNESS } from "./harness.js";
@@ -423,7 +424,11 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
       if (team && team.revision_id === undefined) throw new ApiError("not_continuable", "Not started: this start names no compared revision, so its rights are not known to be within its lead's.");
       const body = { ...overlay, ...(input !== undefined ? { input } : {}), ...(team ? { revision: team.revision_id! } : {}), ...(team?.raises ? { raises: team.raises } : {}), ...(team?.subagents === "off" ? { subagents: { enabled: false } } : {}) };
       const told = host?.told;
-      const capped = told === undefined ? target.max_cost_usd : (toldCap(told.max_cost_usd, target.max_cost_usd) ?? undefined);
+      // A lead names its worker's cap in the dollars its own is told in (host_cap, limits.rates), and a run is held in this
+      // server's: started here, the worker is held to that sum in them and keeps the sum itself. A host counts its own.
+      const rate = team && !host && target.max_cost_usd !== undefined ? (await moneyNow(store, team.lead)).rate : 1;
+      const named = rate > 1 ? target.max_cost_usd! / rate : target.max_cost_usd;
+      const capped = told === undefined ? named : (toldCap(told.max_cost_usd, target.max_cost_usd) ?? undefined);
       const ofAgent = capped === undefined ? typeof hostCap === "number" : told !== undefined && (told.max_cost_usd === null || told.under_default === true);
       const agentCap = ofAgent ? ((await deps.start.pinnedOf(entry, body))?.revision.body as { maxCostUsd?: number } | undefined)?.maxCostUsd : undefined;
       const bound = capped === undefined ? agentCap : agentCap === undefined ? capped : Math.min(capped, agentCap);
@@ -434,7 +439,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
         entry,
         // Its budgets, as the target names them: they split the target's cap, so a cap a host lowered no longer adds up
         // to them, and the start refuses it in their words (run-limits.ts limitsIssues), never starting without them.
-        { ...body, ...(cap !== undefined ? { max_cost_usd: cap } : {}), ...(target.limits ? { limits: target.limits } : {}), ...(target.effort ? { effort: target.effort } : {}) },
+        { ...body, ...(cap !== undefined ? { max_cost_usd: cap } : {}), ...(rate > 1 ? { host_cap: { usd: target.max_cost_usd!, rate } } : {}), ...(target.limits ? { limits: target.limits } : {}), ...(target.effort ? { effort: target.effort } : {}) },
         // Titled from the trigger (the engine's titleOf: "<Source> <name>"), never from its input, a sender's markup.
         // A host's start (`host`) starts the firing it was handed in the run's own write: refused, with nothing written,
         // once that firing has moved (its host released it meanwhile).

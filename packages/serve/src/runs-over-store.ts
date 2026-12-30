@@ -32,6 +32,7 @@ import type { McpPin } from "./mcp-gateway.js";
 import type { MessageOrigin } from "./timeline/index.js";
 import { type AgentEntry, type ExternalRef, externalKey, getAgent, ownedElsewhere } from "./agents-store.js";
 import { CAP_TOLERANCE, money } from "./cap.js";
+import { type HostCap, hostCapOf } from "./host-cap.js";
 import { capOfBody, ceilingIssues, type KnownProviders, limitsAfterRaisesOf, limitsBody, paneRaiseIssue, raisedLimits, rateOfLimits, runLimitsOf, type RunLimits } from "./run-limits.js";
 import { toolQuotasOf } from "./tool-quotas.js";
 import { deniesNotHeld, paneDeniesRefusal, runToolSettingsOf } from "./run-tool-settings.js";
@@ -675,7 +676,7 @@ async function raiseState(store: RunsStore, moment: RunMoment) {
  *  paused at its cap and sends its continuation, or (for a run working now) holds the raised cap from the run's next
  *  step. The answer reports whether the run resumed; the runner owns the resume itself. `after`: the id of the newest raise
  *  row `limits` or a pane's ceiling were built on (0: none). Write only while it is still the newest (CommandRaced). */
-export async function raiseCap(store: RunsStore & Pick<Store, "runners">, moment: RunMoment, cap: number, limits?: RunLimits, after?: number, ceilingUsd?: number, afterMessageId?: string | null): Promise<{ resumed: boolean; messageId?: string; note?: string }> {
+export async function raiseCap(store: RunsStore & Pick<Store, "runners">, moment: RunMoment, cap: number, limits?: RunLimits, after?: number, ceilingUsd?: number, afterMessageId?: string | null, hostCap?: HostCap): Promise<{ resumed: boolean; messageId?: string; note?: string }> {
   if (moment.importedSource !== undefined) throw importedRefusal(moment);
   if (moment.cancelled || moment.terminal) throw finished(moment);
   // Before the retry check below, which answers an older raise of the same figure as done. The store checks again in the write.
@@ -712,7 +713,7 @@ export async function raiseCap(store: RunsStore & Pick<Store, "runners">, moment
   await refuseTurnWhileEarlierRunner(store.runners, moment);
   try {
     // A pane with a ceiling carries it on every raise, even when the caller omitted it.
-    await sendCommand(store, moment.id, { kind: "raise", body: { capUsd: cap, ...(limits ? { limits: limitsBody(limits) } : {}), ...(ceilingUsd !== undefined ? { ceilingUsd } : {}), ...(afterMessageId !== undefined ? { after_message_id: afterMessageId } : {}) } }, after === undefined ? undefined : { after: { kind: "raise", id: after } });
+    await sendCommand(store, moment.id, { kind: "raise", body: { capUsd: cap, ...(limits ? { limits: limitsBody(limits) } : {}), ...(ceilingUsd !== undefined ? { ceilingUsd } : {}), ...(hostCap ? { host_cap: hostCap } : {}), ...(afterMessageId !== undefined ? { after_message_id: afterMessageId } : {}) } }, after === undefined ? undefined : { after: { kind: "raise", id: after } });
   } catch (error) {
     if (error instanceof CommandRaced && boundUsd !== undefined) throw new ApiError("precondition_failed", "Another raise changed the pane's budget. Read the run and retry the raise.");
     // A run a person stopped reads waiting on its next message (its moment is not terminal), but its row takes no command
@@ -738,7 +739,7 @@ const RAISE_TRIES = 3;
  *  written, taken or not (limitsAfterRaisesOf), and written only while that raise is still the newest, so a raise its
  *  runner has not taken yet, or one written at the same moment, is never lost. A run started without budgets gains none.
  *  `known`: the providers an allowance may name. `afterMessageId`: as raiseCap takes it. */
-export async function raiseBudgets(store: RunsStore & Pick<Store, "runners">, moment: RunMoment, body: { readonly limits?: unknown; readonly max_cost_usd?: unknown; readonly ceiling_usd?: unknown }, known: KnownProviders, afterMessageId?: string | null): Promise<{ resumed: boolean; messageId?: string; note?: string; capUsd: number; limits: RunLimits }> {
+export async function raiseBudgets(store: RunsStore & Pick<Store, "runners">, moment: RunMoment, body: { readonly limits?: unknown; readonly max_cost_usd?: unknown; readonly ceiling_usd?: unknown; readonly host_cap?: unknown }, known: KnownProviders, afterMessageId?: string | null): Promise<{ resumed: boolean; messageId?: string; note?: string; capUsd: number; limits: RunLimits }> {
   if (moment.importedSource !== undefined) throw importedRefusal(moment);
   if (moment.cancelled || moment.terminal) throw finished(moment);
   if (moment.limits === undefined) throw invalid([{ field: "limits", reason: "not_allowed", message: "This run was started without budgets: a raise names none.", fix: moment.maxCostUsd === undefined ? "Remove limits." : "Send max_cost_usd alone, the cap to raise." }]);
@@ -751,7 +752,7 @@ export async function raiseBudgets(store: RunsStore & Pick<Store, "runners">, mo
     const ceilingIssued = ceilingIssues(body, raised.capUsd);
     if (ceilingIssued.length) throw invalid(ceilingIssued);
     try {
-      return { ...(await raiseCap(store, moment, raised.capUsd, raised.limits, newest, typeof body.ceiling_usd === "number" ? body.ceiling_usd : undefined, afterMessageId)), capUsd: raised.capUsd, limits: raised.limits };
+      return { ...(await raiseCap(store, moment, raised.capUsd, raised.limits, newest, typeof body.ceiling_usd === "number" ? body.ceiling_usd : undefined, afterMessageId, hostCapOf(body.host_cap))), capUsd: raised.capUsd, limits: raised.limits };
     } catch (error) {
       if (!(error instanceof CommandRaced)) throw error;
       if (tries >= RAISE_TRIES) throw new ApiError("precondition_failed", "Other raises of this run kept landing while this one was written, so it was not: read the run's limits and send it again.");
@@ -1996,6 +1997,8 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
     ...(pane === undefined && deps.subagentsOffered?.(harnessOfBody(revision.body)) ? { subagentsOffered: true as const } : {}),
     // How far its host may raise its cap (RunCreate `ceiling_usd`, checked with the body's fields: at or above the cap).
     ...(typeof body.ceiling_usd === "number" ? { ceilingUsd: body.ceiling_usd } : {}),
+    // The cap in its host's dollars (RunCreate `host_cap`, checked with the body's fields).
+    ...(hostCapOf(body.host_cap) ? { hostCap: hostCapOf(body.host_cap)! } : {}),
     ...(Object.keys(plane).length ? { plane } : {}),
     ...(defaults?.granted.length ? { defaultTools: defaults.granted } : {}),
     ...(leftOut.length ? { toolsLeftOut: leftOut } : {}),

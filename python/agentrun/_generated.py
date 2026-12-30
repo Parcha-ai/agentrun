@@ -1262,6 +1262,7 @@ __all__ = [
     "QuestionAnswerCreateModelAccess2",
     "QuestionAnswerCreateTriggerFiring",
     "RaiseRunCapBody",
+    "RaiseRunCapBodyHostCap",
     "RaiseRunCapBodyLimits",
     "RaiseRunCapBodyLimitsAllowancesItem",
     "RaiseRunCapResponse",
@@ -1357,10 +1358,12 @@ __all__ = [
     "RunCreate",
     "RunCreateArchilDisk",
     "RunCreateComputer",
+    "RunCreateHostCap",
     "RunCreateHostScope",
     "RunCreateInline",
     "RunCreateInlineArchilDisk",
     "RunCreateInlineComputer",
+    "RunCreateInlineHostCap",
     "RunCreateInlineHostScope",
     "RunCreateInlineLimits",
     "RunCreateInlineLimitsAllowancesItem",
@@ -10929,6 +10932,7 @@ class RunCreateInline(_RunCreateInlineRequired, total=False):
     quote_id: str
     host_scope: RunCreateInlineHostScope
     turn_rates: dict[str, float]
+    host_cap: RunCreateInlineHostCap
     operator_system: str
     media_program: RunCreateInlineMediaProgram
     limits: RunCreateInlineLimits
@@ -10971,6 +10975,11 @@ class RunCreateInlineHostScope(TypedDict):
     kind: str
     id: str
     version: str
+
+
+class RunCreateInlineHostCap(TypedDict):
+    usd: float | Literal["none"]
+    rate: float
 
 
 class RunCreateInlineMediaProgram(TypedDict):
@@ -11629,8 +11638,14 @@ class PauseRunResponse(TypedDict):
 class RaiseRunCapBody(TypedDict, total=False):
     after_message_id: str | None
     ceiling_usd: float
+    host_cap: RaiseRunCapBodyHostCap
     max_cost_usd: float
     limits: RaiseRunCapBodyLimits
+
+
+class RaiseRunCapBodyHostCap(TypedDict):
+    usd: float | Literal["none"]
+    rate: float
 
 
 class RaiseRunCapBodyLimits(TypedDict, total=False):
@@ -11725,6 +11740,7 @@ class RunCreate(_RunCreateRequired, total=False):
     quote_id: str
     host_scope: RunCreateHostScope
     turn_rates: dict[str, float]
+    host_cap: RunCreateHostCap
     operator_system: str
     media_program: RunCreateMediaProgram
     revision: str
@@ -11763,6 +11779,11 @@ class RunCreateHostScope(TypedDict):
     kind: str
     id: str
     version: str
+
+
+class RunCreateHostCap(TypedDict):
+    usd: float | Literal["none"]
+    rate: float
 
 
 class RunCreateMediaProgram(TypedDict):
@@ -12886,6 +12907,7 @@ class CapabilitiesBudgets(_CapabilitiesBudgetsRequired, total=False):
     pane_ceiling: bool
     allowances_used: bool
     rates: bool
+    host_cap: bool
     cap_pricing: bool
     raises: bool
     tool_providers: list[str]

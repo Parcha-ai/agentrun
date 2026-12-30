@@ -166,6 +166,7 @@ import { heldAccess } from "./runner/login-egress.js";
 import { existingComputerKnown, noteOwnRunner, sandboxCapabilities, harnessBehind, loginEgressUnkept, mediaRunnersReady, messageCheckKnown, messageFieldsKnown, messageFilesKnown, MESSAGE_FILES_ENV, modelLoginKnown, modelLoginProvidersKnown, offersRunnersRun, operatorSystemKnown, refuseHarnessSharingUser, refuseLoginEgressUnkept, refuseLoginMoveWhileEarlierRunner, refuseRevisionMoveWhileEarlierRunner, revisionMoveKnown, refuseModelLoginWhileEarlierRunner, refuseModelLoginWhileShared, refuseRunKeyWaitWhileEarlierRunner, refuseRunOnePasswordWhileEarlierRunner, refuseRunToolDeniesWhileEarlierRunner, runnersIsolation, runnersRefused, runOnePasswordKnown, runToolDeniesKnown } from "./runner/presence.js";
 import { openRoundsOf } from "./learning-rounds.js";
 import { archiveRun, cancel, cancelStart, type HostDriven, hostDrivenOf, prepareLaunch, raiseBudgets, raiseCap, openRunStatus, refuseOpenRun, refuseReplayedOpenRun, runExists, type StartDeps, type StartedRun, type StartOptions, startRun } from "./runs-over-store.js";
+import { hostCapIssues, hostCapOf } from "./host-cap.js";
 import { capOfBody, ceilingIssues, type KnownProviders, limitsBody, limitsIssues } from "./run-limits.js";
 import { warnSchemaUnread } from "./store-schema-warning.js";
 import { factsOverStore, lookingBackEnd, momentOverStore, summaryOverStore, timelineOverStore, type ViewDeps, statusOverStore, viewOverStore, withheldOverStore } from "./store-view.js";
@@ -1282,7 +1283,7 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
      *  a pane can start with a ceiling and enforces it on every raise. `rates`: a run's start
      *  takes `limits.rates` (rates/1, run-limits.ts rateOfLimits), the host's multiplier for each provider's charges, so
      *  its cap and allowances are the host's dollars. */
-    budgets: { limits: false, allowances: true, tool_providers: [...TOOL_PROVIDERS], raises: true, cap_pricing: true, ceiling: true, pane_ceiling: true, rates: true, allowances_used: true },
+    budgets: { limits: false, allowances: true, tool_providers: [...TOOL_PROVIDERS], raises: true, cap_pricing: true, ceiling: true, pane_ceiling: true, rates: true, allowances_used: true, host_cap: true },
     regions: [{ id: "local", jurisdiction: null, state: "live" }],
     /** This server's own: where its OpenAPI document is, beside this one. */
     links: { openapi: "/v2/openapi.json" },
@@ -4235,12 +4236,15 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     return { ...(fetchGroup === undefined ? {} : { fetchGroup }), ...(browserSends ? { browserSends } : {}) };
   };
 
+  const hostCapHostOnly = () => new ApiError("forbidden", "Only a server token without AgentRun-Caller can set host_cap.");
+
   // Check the original caller before a media start dispatches its own inline request.
   async function runStartBody(req: IncomingMessage): Promise<Json> {
     const body = await bodyOf(req);
     if (body.turn_rates !== undefined && !byHost(req)) {
       throw new ApiError("forbidden", "Only a server token without AgentRun-Caller can set turn_rates.");
     }
+    if (body.host_cap !== undefined && !byHost(req)) throw hostCapHostOnly();
     if (body.host_scope !== undefined) {
       if (!byHost(req)) throw new ApiError("forbidden", "Only a server token without AgentRun-Caller can set host_scope.");
       if (!Object.values(runSwitches).some(Boolean)) {
@@ -4320,6 +4324,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     issues.push(...limitsIssues(body, knownProviders));
     // How far its host may raise the run's cap (ceiling/1): beside a cap, at or above it.
     issues.push(...ceilingIssues(body, capOfBody(body), body.pane === undefined ? undefined : 0));
+    issues.push(...hostCapIssues(body.host_cap, capOfBody(body), body.limits));
     if (body.cap_pricing !== undefined && body.cap_pricing !== "expected") issues.push({ field: "cap_pricing", reason: "not_an_option", message: `cap_pricing is "expected": the run's cap prices its model requests at what their cache is expected to make them cost, and its booked spend can pass the cap by what a cache miss cost. Absent: every request is priced at its worst case.` });
     // Its GitHub token from the launch hook's host (githuboperator/1): only where there is a host to ask.
     if (body.github !== undefined && body.github !== GITHUB_OPERATOR) issues.push({ field: "github", reason: "not_an_option", message: `github is "${GITHUB_OPERATOR}": the runner can ask the launch hook's host for a GitHub installation token. Omit github to skip this grant.` });
@@ -5035,6 +5040,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         // while this body was on its way.
         if (!ID.test(id) || !(await store.runs.get(id))) throw new ApiError("not_found", `no run ${id}`);
         const body = await bodyOf(req);
+        if (body.host_cap !== undefined && !byHost(req)) throw hostCapHostOnly();
         if ((await store.usageSnapshots.head(id))?.turnBudgetV1) {
           const extra = unknownFields(body, [...BODY_FIELDS.raiseRunCap, "expected_turn_id", "max_cost_micros"]);
           if (extra.length) throw invalid(extra);
@@ -5053,6 +5059,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         // A run started with budgets is raised by them (run-limits.ts raisedLimits): its cap is their new sum.
         if (body.limits !== undefined) {
           const run = await needRun(id);
+          const hostIssued = hostCapIssues(body.host_cap, run.maxCostUsd, run.limits);
+          if (hostIssued.length) throw invalid(hostIssued);
           const { capUsd, limits, resumed, messageId, note } = await raiseBudgets(store, run, body, knownProviders, after);
           const { status, state } = await runStatusState(run.id);
           return send(res, 200, { run_id: run.id, max_cost_usd: capUsd, limits: limitsBody(limits), resumed, ...(messageId ? { message_id: messageId } : {}), ...(note ? { note } : {}), status, state });
@@ -5064,7 +5072,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         const run = await needRun(id);
         const now = run.maxCostUsd;
         if (now === undefined) throw invalid([{ field: "max_cost_usd", reason: "not_allowed", message: "This run has no cap to raise: a cap is named when a run starts." }]);
-        const { resumed, messageId, note } = await raiseCap(store, run, cap, undefined, undefined, ceiling, after);
+        const hostIssued = hostCapIssues(body.host_cap, cap, run.limits);
+        if (hostIssued.length) throw invalid(hostIssued);
+        const { resumed, messageId, note } = await raiseCap(store, run, cap, undefined, undefined, ceiling, after, hostCapOf(body.host_cap));
         const { status, state } = await runStatusState(run.id);
         return send(res, 200, { run_id: run.id, max_cost_usd: cap, resumed, ...(messageId ? { message_id: messageId } : {}), ...(note ? { note } : {}), status, state });
       }

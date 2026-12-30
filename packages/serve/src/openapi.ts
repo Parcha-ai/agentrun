@@ -3768,6 +3768,15 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
       requestBody: { required: true, content: { "application/json": { schema: { type: "object", additionalProperties: false, properties: {
         after_message_id: { type: ["string", "null"], description: "What the caller last read as the run's `after_message_id`. A run that has taken a message since: 409 `raise_superseded`, nothing written. Once a message lowered the run's cap (MessageCreate `max_cost_usd`), a raise must send it.", "x-agentrun-serve": "lowercap/1" },
         ceiling_usd: { type: "number", exclusiveMinimum: 0, description: "Send with a cap raise only (422 without one). The ceiling must cover the new cap (422 `invalid` otherwise). A pane started with a ceiling keeps it if omitted. The host can lower it on a raise, but neither `max_cost_usd` nor `ceiling_usd` may exceed the existing ceiling (422). If another raise wins a concurrent write, read the pane and retry (412). Other runs use the new ceiling for wrap-up, or just the raised cap if omitted.", "x-agentrun-serve": "ceiling/1" },
+        host_cap: {
+          type: "object", additionalProperties: false, required: ["usd", "rate"],
+          properties: {
+            usd: { oneOf: [{ type: "number", exclusiveMinimum: 0 }, { const: "none" }], description: "The run's cap in the host's own dollars; `none` when none was named." },
+            rate: { type: "number", minimum: 1, description: "The host's own dollars for one of this server's." },
+          },
+          description: "As RunCreate `host_cap`, for the raised cap. Left out, the last one sent stands. `rate` never falls within a run: the highest one sent counts.",
+          "x-agentrun-serve": "hostcap/1",
+        },
         max_cost_usd: { type: "number", exclusiveMinimum: 0, description: "The new cap, above the run's current cap. Required without `limits`; beside them, their new sum (422 `invalid` otherwise). A run started with budgets takes no cap alone (422 `not_allowed`: send `limits`)." },
         limits: { type: "object", additionalProperties: false, properties: { ...RUN_LIMITS_FIGURES, allowances: { type: "array", items: RUN_LIMITS_ALLOWANCE, description: "The allowances to raise or add, each provider at most once: one the run has is raised to this figure, a new one is added, and one left out keeps its own." } }, description: "A run started with budgets (`limits`) raises them: every figure given is at least the run's own (422 `invalid` at it otherwise), a figure left out keeps its own, and the run's cap is raised to their new sum, as a raise of `max_cost_usd` is; a raise that raises none is 422 `invalid` at `limits`. A run started without budgets gains none (422 `not_allowed`).", "x-agentrun-serve": "budgets/1" },
       } } } } },
@@ -6179,6 +6188,15 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       description: "Fixed multipliers required only for a protected turn budget. Only a server token without AgentRun-Caller may supply them. Keys are provider names, provider/meter (tokens, tools, compute or browser), or * for the default.",
       "x-agentrun-serve": "turnrates/1",
     },
+    host_cap: {
+      type: "object", additionalProperties: false, required: ["usd", "rate"],
+      properties: {
+        usd: { oneOf: [{ type: "number", exclusiveMinimum: 0 }, { const: "none" }], description: "The run's cap in the host's own dollars; `none` when none was named." },
+        rate: { type: "number", minimum: 1, description: "The host's own dollars for one of this server's." },
+      },
+      description: "For a host that keeps its budgets in dollars of its own: the run's cap in them, beside `max_cost_usd`. Only the `team` tool reads it, for the sums it checks and says; the run is held to `max_cost_usd` as without it. Only a server token without AgentRun-Caller may send it (403 otherwise), and no read answers it. Not beside `limits.rates` (422 `not_allowed`). Check `capabilities.budgets.host_cap` first.",
+      "x-agentrun-serve": "hostcap/1",
+    },
     operator_system: { type: "string", minLength: 1, description: "First system section for this agent run, ahead of the environment and definition. Only a server token may supply it, including when naming a caller. A console key or session receives 403. Check features.operator_system before sending it.", "x-agentrun-serve": "operatorsystem/1" },
     media_program: {
       type: "object", required: ["version", "language", "code"], additionalProperties: false,
@@ -6901,6 +6919,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
         pane_ceiling: { type: "boolean", description: "Whether a pane can start with `ceiling_usd` beside `max_cost_usd` and take raises up to that ceiling. Earlier servers can advertise `budgets.ceiling` for other runs while refusing the field on panes. The pane experiment must also be enabled.", "x-agentrun-serve": "pane-ceiling/1" },
         allowances_used: { type: "boolean", description: "Whether a run's read says what each of its allowances has paid so far (`cost.allowances_used`). Absent on an earlier server, whose read never says it.", "x-agentrun-serve": "allowancesused/1" },
         rates: { type: "boolean", description: "Whether a run's start (POST /agents/{agent_id}/runs, POST /runs, a trigger's target) takes `limits.rates`: the host's multiplier for each provider's charges, so the run's cap and allowances are the host's dollars and every charge draws them at its provider's rate. Absent on a server that does not; send `limits.rates` only to one whose value is true.", "x-agentrun-serve": "rates/1" },
+        host_cap: { type: "boolean", description: "Whether a run's start and PATCH /runs/{run_id} take `host_cap` (RunCreate `host_cap`). Absent on an earlier server, which refuses the field (422).", "x-agentrun-serve": "hostcap/1" },
         cap_pricing: { type: "boolean", description: "Whether POST /agents/{agent_id}/runs and POST /runs take `cap_pricing: \"expected\"` (RunCreate `cap_pricing`): a run whose model requests are priced at what their cache is expected to make them cost, whose booked spend can pass its cap by what a cache miss cost. Absent on an earlier server, which refuses the field (422)." },
         raises: { type: "boolean", description: "Whether POST /agents/{agent_id}/runs and POST /runs take `raises: \"never\"` (RunCreate `raises`): a run its host never raises while it is paused at its cap, whose paid tool calls refused for room are answered to the agent instead of pausing the run. Absent on an earlier server, which refuses the field (422)." },
         tool_providers: { type: "array", items: { type: "string" }, description: "The paid tools whose provider a run's allowance may name (`limits.allowances[].provider`), beside the computer, browser and model providers: `fal`, whose jobs the built-in `fal` tool makes, each charged by `fal`, and `monid`, whose granted endpoints' calls (`monid:<provider>/<endpoint>` tools) are each charged by `monid`, whatever provider monid lists. A server that leaves one out takes no allowance for it (`422 not_an_option`); one that leaves the field out takes an allowance for none of them." },
@@ -7502,6 +7521,7 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   // allowancesused/1: what each allowance has paid, on Cost, and the capability that says so.
   fields.push("Capabilities.budgets.allowances_used");
   // rates/1: a run's rates, inside its budgets (RUN_LIMITS, on RunCreate and Cost), and the capability that says so.
+  fields.push("Capabilities.budgets.host_cap");
   fields.push("Capabilities.budgets.rates", "Cost.limits.rates", "RunCreate.limits.rates");
   // runwake/2: the pull requests a sleeping run waits for, inside its next wake (RUN_WAKE).
   fields.push("Run.wake.pull_requests", "RunSummary.wake.pull_requests");

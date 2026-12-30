@@ -165,6 +165,7 @@ import { TOOL_PLANE_ENV } from "../tool-plane.js";
 import { TOOL_SETTINGS_SAVED_BY_KEY } from "../tool-settings-saved-by.js";
 import { runnerAdmit, withFetchRun } from "../fetch-budget.js";
 import { runnerSendDay } from "../browser-sends.js";
+import { moneyOf } from "../host-cap.js";
 import { launchOnItsDisk, personStarted, readLaunchBody, type RunLaunch } from "../run-launch.js";
 import { claimRefusal, MODEL_ACCESS_CODES, MODEL_LOGIN_FAILURES } from "../model-access.js";
 import { HostModelLoginRefused, runnerModelLogin } from "./host-model-login.js";
@@ -1861,7 +1862,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       const call = teamLine.then(() => accountCall(TEAM_TOOL, input, callId, async (args) => {
         const id = typeof callId === "string" ? callId : undefined;
         return (await import("./team-rows.js")).teamCall({ store, env: deps.env, data: deps.data, sealKey, moderate: (text, asked) => teamChecked(text, asked, id) },
-          { runId: claim.runId, agentId: run.agentId, labels: run.labels ?? {}, ...(launch.maxCostUsd === undefined ? {} : { maxCostUsd: launch.maxCostUsd }) }, args, id, Date.now());
+          { runId: claim.runId, agentId: run.agentId, labels: run.labels ?? {}, money: moneyOf(launch, await store.commands(claim.runId, 0)) }, args, id, Date.now());
       }));
       teamLine = call.then(() => undefined, () => undefined);
       return call;
