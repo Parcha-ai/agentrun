@@ -1,4 +1,5 @@
 import type { DriverMark } from "./custody.js";
+import { SCREENSHOT_MAX_EDGE_PX, type PictureLimit, type PictureRule } from "./images.js";
 import { MAX_WAIT_S, SCROLL_TO } from "./moves.js";
 
 export type JsonSchema = { readonly [key: string]: unknown };
@@ -152,24 +153,39 @@ const actionsRun = (signIns: boolean): ToolContract => ({
 });
 
 /** save_as's words, as the screenshot tool keeps them (tools.ts savePlanOf). */
-const SAVE_AS = "Save the capture into your files as this file: a path relative to the workspace, folders separated by a forward slash, ending .png, .jpg or .jpeg (shots/home.png). Without save_as nothing is saved to your files. A .png name captures a PNG; a .png name with type jpeg, or a .jpg name with type png, is refused. A full page captured as several tiles is saved as one numbered file per tile, from the top, in the same folder (shots/home-1.png, shots/home-2.png, ...); a single capture is saved under the name itself. A saved file is held to the 2,000 px long edge but not to the size limit of the image you are shown, so a .png name keeps its PNG. Missing folders are made and a file already there is replaced. The answer lists every file saved (saved: <path>), or says why one was not.";
+const saveAs = (most: string) => `Save the capture into your files as this file: a path relative to the workspace, folders separated by a forward slash, ending .png, .jpg or .jpeg (shots/home.png). Without save_as nothing is saved to your files. A .png name captures a PNG; a .png name with type jpeg, or a .jpg name with type png, is refused. A full page captured as several tiles is saved as one numbered file per tile, from the top, in the same folder (shots/home-1.png, shots/home-2.png, ...); a single capture is saved under the name itself. A saved file is held to the ${most} but not to the size limit of the image you are shown, so a .png name keeps its PNG. Missing folders are made and a file already there is replaced. The answer lists every file saved (saved: <path>), or says why one was not.`;
 
-const screenshot: ToolContract = {
+/** The most a picture may be, as the model reads it: "a page over ...", "held to the ...", "within ...". */
+type Most = { readonly over: string; readonly held: string; readonly within: string };
+const EDGE = `${SCREENSHOT_MAX_EDGE_PX.toLocaleString("en-US")} px`;
+const LONG_EDGE: Most = { over: `${EDGE} on its long edge`, held: `${EDGE} long edge`, within: EDGE };
+const mostOf = (limit: PictureLimit): Most => {
+  const box = `${limit.maxWidthPx}x${limit.maxHeightPx} px`;
+  return { over: box, held: box, within: box };
+};
+
+const screenshotFor = (most: Most): ToolContract => ({
   name: "screenshot",
   label: "Browser: screenshot",
-  description: 'Capture a screenshot of the active page. For size-constrained MCP clients, prefer a viewport JPEG: {"type":"jpeg","quality":40,"fullPage":false}. A full page over 2,000 px on its long edge is captured as tiles from the top, each the page\'s full width and within 2,000 px, at most 16 (the answer says where a longer page was cut off); you are shown the first tile, and every tile is filed as evidence. Only with save_as is the capture (every tile) saved as a file in your files.',
+  description: `Capture a screenshot of the active page. For size-constrained MCP clients, prefer a viewport JPEG: {"type":"jpeg","quality":40,"fullPage":false}. A full page over ${most.over} is captured as tiles from the top, each the page's full width and within ${most.within}, at most 16 (the answer says where a longer page was cut off); you are shown the first tile, and every tile is filed as evidence. Only with save_as is the capture (every tile) saved as a file in your files.`,
   parameters: object({
-    fullPage: { type: "boolean", description: "Capture the whole page, not only the viewport. A page over 2,000 px on its long edge is captured as tiles from the top (save_as saves one numbered file per tile)." },
+    fullPage: { type: "boolean", description: `Capture the whole page, not only the viewport. A page over ${most.over} is captured as tiles from the top (save_as saves one numbered file per tile).` },
     type: { type: "string", enum: ["png", "jpeg"] },
     quality: { type: "number", minimum: 0, maximum: 100 },
     ask: { type: "string", description: "What you want to know from this capture. It travels with the image, so a host can answer it from the pixels when your model cannot see them." },
     clip: { ...object({ x: { type: "number" }, y: { type: "number" }, width: { type: "number" }, height: { type: "number" } }, ["x", "y", "width", "height"]), description: "Capture only this region, in CSS pixels from the viewport's top-left corner (what the page shows now). Width and height 0 mean no clip: leave it out, or send zeros, to capture the whole viewport. A region that leaves the viewport is refused. Use one of clip, id or selector; an empty id or selector means none." },
     id: { type: "string", description: "Capture only this element: a bracketed ID from the latest snapshot, as a string. It is scrolled into view first. It must match one element." },
     selector: { type: "string", description: "Capture only the element this CSS selector matches (when there is no snapshot ID for it). It is scrolled into view first. It must match exactly one element." },
-    save_as: { type: "string", description: SAVE_AS },
+    save_as: { type: "string", description: saveAs(most.held) },
   }),
   effect: "read", replay: "safe", executionMode: "sequential", evidence: "image", listedWhen: "always",
-};
+});
+const screenshot = screenshotFor(LONG_EDGE);
+
+/** screenshot's contract under a host's rule on pictures. Refused, it stays listed and takes the same arguments, so a call
+ *  that is made all the same is answered with the host's reason, not with an unknown tool or argument. */
+const screenshotUnder = (pictures: PictureRule): ToolContract =>
+  "refused" in pictures ? { ...screenshot, description: `Not available in this browser: every call is refused. ${pictures.refused} Read the page with browser_read or snapshot.` } : screenshotFor(mostOf(pictures));
 
 const browserRead: ToolContract = {
   name: "browser_read",
@@ -265,18 +281,22 @@ export const BROWSER_TOOLS: readonly ToolContract[] = Object.freeze([snapshot, r
 
 /** The browser's contracts as a plane's model reads them: `run` says the plane keeps its agent's saved sign-ins where it
  *  has them (a host's kept profile, or a session vault), and only cookies where it has none. `driver` is the plane's driver
- *  factory: where it takes actions only (`actionsOnly`), `run` offers no code, and scroll, wait and back beside the rest. */
-export const browserToolsFor = (signIns: boolean, driver: DriverMark = {}): readonly ToolContract[] => {
-  if (!signIns && !driver.actionsOnly) return BROWSER_TOOLS;
-  const own = driver.actionsOnly ? actionsRun(signIns) : { ...run, description: runDescription(signIns) };
-  return Object.freeze(BROWSER_TOOLS.map((contract) => (contract === run ? own : contract)));
+ *  factory: where it takes actions only (`actionsOnly`), `run` offers no code, and scroll, wait and back beside the rest.
+ *  `pictures` is the host's rule on screenshots, which `screenshot`'s description says. */
+export const browserToolsFor = (signIns: boolean, driver: DriverMark = {}, pictures?: PictureRule): readonly ToolContract[] => {
+  if (!signIns && !driver.actionsOnly && !pictures) return BROWSER_TOOLS;
+  const ownRun = driver.actionsOnly ? actionsRun(signIns) : { ...run, description: runDescription(signIns) };
+  const ownScreenshot = pictures ? screenshotUnder(pictures) : screenshot;
+  return Object.freeze(BROWSER_TOOLS.map((contract) => (contract === run ? ownRun : contract === screenshot ? ownScreenshot : contract)));
 };
 
 export const BROWSER_TOOL_NAMES = Object.freeze(BROWSER_TOOLS.map((tool) => tool.name));
 
 /** Depends only on configuration, never live state, so every request renders the same text and keeps the prompt cache.
- *  `driver` is the plane's driver factory, as browserToolsFor takes it. */
-export function browserSection(policy: { readonly idleReleaseS: number }, offered: { readonly downloads?: boolean; readonly upload?: boolean; readonly signedIn?: boolean; readonly driver?: DriverMark } = {}): string {
+ *  `driver` is the plane's driver factory and `pictures` the host's rule on screenshots, as browserToolsFor takes them: where
+ *  screenshots are refused, nothing here sends the model to take one. */
+export function browserSection(policy: { readonly idleReleaseS: number }, offered: { readonly downloads?: boolean; readonly upload?: boolean; readonly signedIn?: boolean; readonly driver?: DriverMark; readonly pictures?: PictureRule } = {}): string {
+  const refused = offered.pictures && "refused" in offered.pictures ? offered.pictures.refused : null;
   const idle = Math.round(policy.idleReleaseS);
   const actionsOnly = offered.driver?.actionsOnly === true;
   const download = offered.downloads
@@ -289,7 +309,9 @@ export function browserSection(policy: { readonly idleReleaseS: number }, offere
     actionsOnly
       ? `- run: a list of actions, run in order. goto opens a "url"; click, hover, fill, type, press and select take an element's "id"; scroll, wait (at most ${MAX_WAIT_S} seconds in all in one call) and back move this tab. Every action uses "op", never "kind" or "ref".`
       : "- run: snapshot actions by ID, or JavaScript against the Playwright-shaped page API. Pass exactly one of code or actions; every action uses \"op\" and \"id\" (a goto action \"op\" and \"url\"), never \"kind\" or \"ref\". An agent's browser computer takes actions only.",
-    "- screenshot: the rendered page as an image, filed as evidence with its URL; with save_as, also saved in the workspace under the name you give.",
+    refused !== null
+      ? `- screenshot: refused in this browser. ${refused}`
+      : "- screenshot: the rendered page as an image, filed as evidence with its URL; with save_as, also saved in the workspace under the name you give.",
     "- browser_read: the current page's content, filed as evidence with its URL.",
     "- browser_relaunch: a fresh session, Verified or egressing from a given place.",
     "- browser_release: drop the session once you are done with it; it is released for you when your work ends.",
@@ -299,18 +321,19 @@ export function browserSection(policy: { readonly idleReleaseS: number }, offere
     "",
     // What a model without this section did: read a page's text with web_fetch, called its design unverified and asked the
     // person for a screenshot. Said for every harness, since the choice and the steps are the same on each.
-    "Which to use: web_fetch, where you have it, reads a page's text. Use the browser when the page's look, layout, images or behavior matter, or when it needs a sign-in or an earlier page. Never ask the user for a screenshot or a description of a page you can open yourself: open it here and look.",
+    refused !== null
+      ? "Which to use: web_fetch, where you have it, reads a page's text. Use the browser when the page's behavior matters, or when it needs a sign-in or an earlier page. You read pages here and never see them: when a task turns on how a page looks, say that you could not see it."
+      : "Which to use: web_fetch, where you have it, reads a page's text. Use the browser when the page's look, layout, images or behavior matter, or when it needs a sign-in or an earlier page. Never ask the user for a screenshot or a description of a page you can open yourself: open it here and look.",
     "",
-    "To look at a page: open it with a run goto action ({\"actions\":[{\"op\":\"goto\",\"url\":\"https://example.com\"}]}), snapshot it before acting on it, read and extract its content with browser_read, and screenshot it to see how it looks. There is no navigate or extract tool: opening a page is a run action, and extracting is browser_read. Call browser_release when you are done.",
+    `To ${refused !== null ? "read" : "look at"} a page: open it with a run goto action ({"actions":[{"op":"goto","url":"https://example.com"}]}), snapshot it before acting on it, ${refused !== null ? "and read and extract its content with browser_read" : "read and extract its content with browser_read, and screenshot it to see how it looks"}. There is no navigate or extract tool: opening a page is a run action, and extracting is browser_read. Call browser_release when you are done.`,
     "",
     // A run asked for a full-page screenshot as a named file ended with the evidence image alone: save_as is what makes one.
-    "To deliver an image as a file, call screenshot with save_as (\"save_as\":\"<name>.png\"); without save_as the image is kept only as evidence. A capture over the size limit (a tall full page, say) comes back smaller or in parts, so read the answer's saved: line and report what it actually saved.",
-    "",
+    ...(refused !== null ? [] : ["To deliver an image as a file, call screenshot with save_as (\"save_as\":\"<name>.png\"); without save_as the image is kept only as evidence. A capture over the size limit (a tall full page, say) comes back smaller or in parts, so read the answer's saved: line and report what it actually saved.", ""]),
     ...(actionsOnly
       ? [
           "Snapshot IDs are valid only for the latest snapshot of the active page; snapshot again after a goto, a back or a stale ID. Put steps that need no new look in one run call. A click that opens a new tab moves you to it. Do not launch another browser.",
           "",
-          "browser_read already reads the whole loaded page, so scroll only for content that loads late or for a screenshot. When the page is still working, wait a few seconds, then look again." + download,
+          `browser_read already reads the whole loaded page, so scroll only for content that loads late${refused !== null ? "" : " or for a screenshot"}. When the page is still working, wait a few seconds, then look again.` + download,
         ]
       : [
           "Snapshot IDs are valid only for the latest snapshot of the active page; snapshot again after navigation or a stale ID. Use snapshot actions for single clicks and fills, and one run code call for a multi-step workflow that returns only the values you need. Do not launch another browser; open more tabs with context.newPage() inside run code.",
@@ -322,11 +345,13 @@ export function browserSection(policy: { readonly idleReleaseS: number }, offere
           "After a click that loads a new page, wait for the next page with a bounded wait before reading it (for example `await page.waitForSelector(\"#result\", { timeout: 1000 })`), and if a read made while the page was changing throws \"Inspected target navigated or closed\" or \"Cannot find context with specified id\", run that read once more: it is a read, so repeating it is safe.",
         ]),
     "",
-    "Readers and actors: snapshot, screenshot and browser_read only read the page, and a read cut by an interruption runs again by itself. run acts on the site, so a run cut by an interruption is never repeated for you: you are told it was interrupted and on which page, and you check the page before acting again.",
+    `Readers and actors: snapshot${refused !== null ? "" : ", screenshot"} and browser_read only read the page, and a read cut by an interruption runs again by itself. run acts on the site, so a run cut by an interruption is never repeated for you: you are told it was interrupted and on which page, and you check the page before acting again.`,
     "",
     `The browser is remote. It is launched on your first browser call and released when you call browser_release, after ${idle} seconds without a browser call, or when your work ends; the call after a release opens a fresh session with no cookies or page state.`,
     "",
-    "Evidence: browser_read and screenshot are citable, filed with the page URL. Each answer's evidence: line names the file it was filed as (a screenshot's image is filed beside it, under the same name with the image's extension), and a screenshot's saved: line names the image save_as saved. Cite that file for what the page showed or how it looks. snapshot and run return values are working views, not evidence.",
+    refused !== null
+      ? "Evidence: browser_read is citable, filed with the page URL. Its answer's evidence: line names the file it was filed as: cite that file for what the page showed. snapshot and run return values are working views, not evidence."
+      : "Evidence: browser_read and screenshot are citable, filed with the page URL. Each answer's evidence: line names the file it was filed as (a screenshot's image is filed beside it, under the same name with the image's extension), and a screenshot's saved: line names the image save_as saved. Cite that file for what the page showed or how it looks. snapshot and run return values are working views, not evidence.",
     "",
     `Never repeat a failing call unchanged: the third identical call that failed the same way is refused. Change the ${actionsOnly ? "actions" : "code"}, the IDs (snapshot again), the URL or the approach.`,
   ].join("\n");
