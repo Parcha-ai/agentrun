@@ -373,6 +373,7 @@ for (const model of [CODE, CLASSIC]) test(`${model}: a message left as the runne
   await a.close();
   // The log without the marks that nothing was to begin, as a crash just before them leaves it.
   const records = await w.store.read('s1');
+  withMark(records, 'spawn_agent', w.children().get('child_a').id);
   withMark(records, 'send_message', w.children().get('child_a').id);
   let given = 0;
   for (const { data } of records) {

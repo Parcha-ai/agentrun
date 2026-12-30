@@ -12,6 +12,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { HELD_WAIT_REREAD_MS, heldWaitRereadMsOf, MAX_HELD_WAIT_REREAD_MS, MIN_HELD_WAIT_REREAD_MS, Waits } from "../dist/held-waits.js";
 import { LateReads, lateReads } from "../dist/late-reads.js";
+import { COMPUTER_LABEL } from "../dist/computers-held.js";
 import { ASK_PERSON_WAITING, HANDOVER_WAITING } from "../dist/runner/journal-kinds.js";
 import { SlackPosts } from "../dist/slack.js";
 import { openSqliteStore } from "../dist/store/index.js";
@@ -656,6 +657,51 @@ test("an end whose read is late holds back no other, and is told once from what 
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(await notices.tellEnd("stuck"), true);
   assert.deepEqual([sent, reads], [["run.ended other", "run.ended stuck"], { stuck: 1, other: 1 }]);
+});
+
+test("a run that goes on between the read of its row and of its view is told as no end, nor its computer as released; its later end is told, once", async () => {
+  const sent = [];
+  const over = (epoch, endedAt) => ({ row: { state: "ended", epoch, endedAt }, status: "completed" });
+  const works = { row: { state: "running", epoch: 2, endedAt: null }, status: "working" };
+  let is = over(1, 1_000);
+  // What happens once the row was read, before the view is.
+  let between = () => { is = works; };
+  const quiet = { emit: async () => undefined, hears: () => false };
+  const notices = createRunNotices({
+    store: { runs: { get: async (id) => ({ id, agentId: "desk", runner: null, labels: { [COMPUTER_LABEL.key]: COMPUTER_LABEL.value }, ...is.row }) }, agents: { get: async () => undefined } },
+    webhooks: { hears: () => true, emitComputer: async (type, body, at) => void sent.push(`${type} ${body.id} ${at}`), emit: async (type, notice, marker) => void sent.push(`${type} ${notice.status} ${marker}`) }, slack: quiet, push: quiet, log: (line) => assert.fail(line),
+    starter: { awaits: async () => true, tell: async (notice, marker) => void sent.push(`starter ${notice.status} ${marker}`) },
+    summary: async (id) => (between(), { run_id: id, agent_id: "desk", status: is.status, title: id }),
+    view: async () => undefined, timeline: async () => undefined, computer: async () => ({}), endComputer: async (run) => ({ processes: [], released: { id: run.run_id } }), rereadMs: 5_000,
+  });
+  assert.equal(await notices.tellEnd("moved"), false, "left for the next round");
+  is = over(1, 1_000);
+  assert.equal(await notices.tellStarter("moved"), false, "and so after a restart");
+  between = () => {};
+  assert.equal(await notices.tellEnd("moved"), true, "it works: nothing to tell");
+  assert.deepEqual(sent, []);
+  is = over(2, 2_000);
+  for (let n = 0; n < 2; n++) assert.equal(await notices.tellEnd("moved"), true);
+  assert.deepEqual([...new Set(sent)], [`computer.released moved ${new Date(2_000).toISOString()}`, `run.ended completed ${new Date(2_000).toISOString()}`, `starter completed ${new Date(2_000).toISOString()}`]);
+  assert.equal(sent.filter((line) => !line.startsWith("computer.")).length, 2, "once");
+});
+
+test("no end is told with a status that is none: it is said once, tried again, and told once its view says the end", async () => {
+  const [sent, said] = [[], []];
+  let status = "queued";
+  const quiet = { emit: async () => undefined, hears: () => false };
+  const notices = createRunNotices({
+    store: { runs: { get: async (id) => ({ id, agentId: "desk", state: "ended", epoch: 1, runner: null, labels: {}, endedAt: 1_000 }) }, agents: { get: async () => undefined } },
+    webhooks: { ...quiet, emit: async (type, notice) => void sent.push(`${type} ${notice.status}`) }, slack: quiet, push: quiet, log: (line) => said.push(line),
+    summary: async (id) => ({ run_id: id, agent_id: "desk", status, title: id }),
+    view: async () => undefined, timeline: async () => undefined, computer: async () => undefined, endComputer: async () => undefined, rereadMs: 5_000,
+  });
+  for (let n = 0; n < 2; n++) assert.equal(await notices.tellEnd("stands"), false);
+  assert.deepEqual([sent, said.length], [[], 1]);
+  assert.match(said[0], /run_notice_unread.*its view that it is queued/);
+  status = "failed";
+  assert.equal(await notices.tellEnd("stands"), true);
+  assert.deepEqual(sent, ["run.ended failed"]);
 });
 
 test("a run whose read always takes longer than the follower stands at it is answered in the end", async (t) => {

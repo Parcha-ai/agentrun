@@ -442,6 +442,9 @@ test("a restart keeps the run's disk: its launch record names it, and the reclai
   const second = await claimOf(env, { agentId: "agent-a", runId: "run-r", epoch: 2, launch: record.archilDisk });
   assert.equal(second.disk, CUSTOMER, "the same disk after the restart");
   const fresh = await second.claim.token();
+  assert.equal(env.control.accepts(CUSTOMER, old), true, "epoch 1's computer can still save the folder until epoch 2's has it mounted");
+  second.claim.mounted();
+  for (const until = Date.now() + 5_000; env.control.accepts(CUSTOMER, old) && Date.now() < until; ) await new Promise((resolve) => setTimeout(resolve, 5));
   assert.equal(env.control.accepts(CUSTOMER, old), false, "the reclaim removed epoch 1's token on that disk");
   assert.equal(env.control.accepts(CUSTOMER, fresh), true);
   await second.claim.revoke();

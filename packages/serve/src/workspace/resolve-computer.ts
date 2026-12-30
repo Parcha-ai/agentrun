@@ -460,7 +460,7 @@ export type ResolvedComputer = {
    *  `copyBounds`: how long the release waits for a last copy it makes itself (default releaseCopy's), and how long
    *  the syncs behind an early answer may stand still (`openStillMs`, default earlyAnswers'). `copyLost`: told of
    *  one that did not land. `close`: the runner's close, as the claim's commands are ended by it. */
-  start(run: { readonly workspace: Workspace; readonly check: MountCheck; readonly store?: FolderStore; readonly held: HeldFolder; readonly tell?: ProviderTell; readonly lazy?: true; readonly metaOnDisk?: true; readonly signal?: AbortSignal; readonly copyBounds?: ReleaseCopyBounds; readonly copyLost?: CopyLost; readonly close?: RunnerClose }): Promise<StartedComputer>;
+  start(run: { readonly workspace: Workspace; readonly check: MountCheck; readonly store?: FolderStore; readonly held: HeldFolder; readonly tell?: ProviderTell; readonly lazy?: true; readonly metaOnDisk?: true; readonly signal?: AbortSignal; readonly copyBounds?: ReleaseCopyBounds; readonly copyLost?: CopyLost; readonly close?: RunnerClose; /** Told once a new computer has the run's folder mounted (an Archil mount). */ readonly mounted?: () => void }): Promise<StartedComputer>;
 };
 
 const SETTINGS = "Settings → Computers";
@@ -729,7 +729,7 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
     provider: entry.id,
     ...(folder ? { folder } : {}),
     ports,
-    async start({ workspace, check, store: disk, held, tell, lazy, metaOnDisk, signal, copyBounds, copyLost, close }) {
+    async start({ workspace, check, store: disk, held, tell, lazy, metaOnDisk, signal, copyBounds, copyLost, close, mounted: folderMounted }) {
       // A failure at the start, after `lead`: serve's own words as they are; a provider's (the computer's, or the run's
       // disk's, Archil) in serve's sentence for its class, the provider's own words on one log line with the run's id and
       // `site`, the provider's keys cut from it.
@@ -849,7 +849,7 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
       // A sandbox the claim asks to start at the run's first call of it: its folder's steps run then (LazyStart), none now.
       // One that holds no run's folder is made now: nothing of a folder waits for its first call.
       const later: LazyStart | undefined = lazy && !again && kind === "sandbox" && folder !== undefined
-        ? { ...(folder ? { folder } : {}), mount: readied, failure: launchFailure, hold: async (own) => { if (store) await holds(store, own); } }
+        ? { ...(folder ? { folder } : {}), mount: readied, failure: launchFailure, hold: async (own) => { if (folder === "archil") folderMounted?.(); if (store) await holds(store, own); } }
         : undefined;
       let launched: LaunchedComputer;
       if (again) {
@@ -867,6 +867,7 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
         } catch (error) {
           throw await launchFailure(error);
         }
+        if (mount?.kind === "archil") folderMounted?.();
       }
       // Not made yet (a lazy sandbox): its folder is neither recorded nor synced, and nothing of it is let go.
       const unmade = async (): Promise<boolean> => launched.lazy !== undefined && !(await launched.lazy.made());

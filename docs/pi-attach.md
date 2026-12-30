@@ -93,6 +93,7 @@ A sandbox pi run with nothing to do for 10 minutes, a terminal open or not yet l
 - `agentrun pi` stays open and says "paused, press Enter to wake it". Enter wakes the run with the same conversation.
   Text typed there is sent once the run is back.
 - A message from the console, the API or a trigger wakes it too.
+- So does a wake the run set on itself, while its read says `takes_wakes: true` (its last turn completed).
 - A terminal that reconnects by itself does not wake it. Only a person's action does.
 - A turn stopped with Esc before the pause does not come back. pi's session reads such a turn as still open on each
   later claim, so the run remembers that it has paused once (`attached.pausedOnce`) and settles that turn.
