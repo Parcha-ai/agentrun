@@ -73026,7 +73026,7 @@
                 }
               }
             },
-            "description": "What each of `limits.allowances` has paid so far, one entry for each, in their order: every charge of the run counts as `cap_usd` counts it, its learning turn's among them, so it can be more than the job's `usd` and the run's usage lines give. While the run works, a request still out counts at the most it may cost, and a computer's or browser's time once it is booked. Sent with `limits`: absent on a run without them, and on an earlier server (`capabilities.budgets.allowances_used`).",
+            "description": "What each of `limits.allowances` has paid so far, one entry for each, in their order: every charge of the run counts as `cap_usd` counts it, its learning turn's among them, so it can be more than the job's `usd` and the run's usage lines give. While the run works, a request still out counts at the most it may cost, and a computer's or browser's time once it is booked; once the run has ended, an allowance such time is still to be booked of is null until it is. Sent with `limits`: absent on a run without them, and on an earlier server (`capabilities.budgets.allowances_used`).",
             "x-agentrun-serve": "allowancesused/1"
           },
           "unknown": {

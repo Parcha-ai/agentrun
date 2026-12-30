@@ -616,6 +616,8 @@ async function viewReadsAhead(store: Store, runId: string, deps: ViewDeps, cut: 
   // The at-work non-billable read (nonBillableOfRecords): its claims' attempts and the operator's decisions.
   if (!FINAL_STATES.includes(stored.state)) await nonBillableOfRecords(store, runId, records);
   const launch = await launchOf(store, runId);
+  // An ended run's computer time still owed, which its allowances' use reads.
+  if (launch?.limits && FINAL_STATES.includes(stored.state)) await store.computerIntervals?.owedForRun?.(runId);
   await store.agents.revision(read.revision);
   await store.agents.revisions(read.agent);
   await runLearningEnd(store, runId);
@@ -789,9 +791,11 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   const capUsd = paneBudget ? paneBudget.capUsd : (loweringOf(commands, records.entries)?.capUsd ?? capNowOf(launch?.maxCostUsd, records.entries));
   // The budgets that cap is split into, as its newest raise its runner took left them (read only for a run that has them).
   const limits = launch?.limits ? limitsNowOf(launch.limits, await commandsNow()) : undefined;
+  // Ended, with a computer's time its ledger refused still to be booked by the run's next claim: who charges it.
+  const rest = limits && FINAL_STATES.includes(stored.state) ? { owed: ((await store.computerIntervals?.owedForRun?.(runId)) ?? []).map((one) => one.provider) } : undefined;
   const meta: RunViewMeta = {
     ...(capUsd !== undefined ? { max_cost_usd: capUsd } : {}),
-    ...(limits ? { limits, allowances_used: allowancesUsedOf(limits, records.entries as readonly EntryLike[], launch!.features?.turn_budget_v1 ? turnRate(launch!.turnRates, runId) : rateOfLimits(launch!.limits)) } : {}),
+    ...(limits ? { limits, allowances_used: allowancesUsedOf(limits, records.entries as readonly EntryLike[], launch!.features?.turn_budget_v1 ? turnRate(launch!.turnRates, runId) : rateOfLimits(launch!.limits), process.env, rest) } : {}),
     ...(Object.keys(answers).length ? { approvals: answers } : {}),
     ...(stoppedByPerson(runRow, row.kind) ? { stop_ended: true as const } : {}),
     ...(stoppedByPerson(runRow, row.kind) || asked ? { stopped_after: usersOf(rows), ...(stoppedByTeam(commands) ? { stopped_by_team: true as const } : {}) } : {}),

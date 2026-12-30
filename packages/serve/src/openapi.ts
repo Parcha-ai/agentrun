@@ -6112,7 +6112,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
           usd: { type: ["number", "null"], minimum: 0, description: "What the allowance has paid so far, in the dollars of `limits` (each charge at its provider's rate where the run has `rates`), never more than the allowance: what its provider charged past it drew the rest of the cap. Null while it is not known, never 0 for that." },
         },
       },
-      description: "What each of `limits.allowances` has paid so far, one entry for each, in their order: every charge of the run counts as `cap_usd` counts it, its learning turn's among them, so it can be more than the job's `usd` and the run's usage lines give. While the run works, a request still out counts at the most it may cost, and a computer's or browser's time once it is booked. Sent with `limits`: absent on a run without them, and on an earlier server (`capabilities.budgets.allowances_used`).",
+      description: "What each of `limits.allowances` has paid so far, one entry for each, in their order: every charge of the run counts as `cap_usd` counts it, its learning turn's among them, so it can be more than the job's `usd` and the run's usage lines give. While the run works, a request still out counts at the most it may cost, and a computer's or browser's time once it is booked; once the run has ended, an allowance such time is still to be booked of is null until it is. Sent with `limits`: absent on a run without them, and on an earlier server (`capabilities.budgets.allowances_used`).",
       "x-agentrun-serve": "allowancesused/1",
     },
     // costunknown/2: why an ended run's cost is unknown when no charge it counts says so (/2: `job_unsplit`).
