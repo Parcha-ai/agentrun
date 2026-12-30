@@ -1452,17 +1452,17 @@ const QUESTION = { type: 'dynamicToolCall', id: 'call_ask', tool: 'ask_person', 
 const LATER = { type: 'dynamicToolCall', id: 'call_run', tool: 'run', arguments: {}, status: 'completed', success: true };
 
 /** A hub with a drive linked, whose thread reads back one interrupted turn `t1` of a question and a later call. */
-function questionHub(kept = [], status = 'interrupted') {
+function questionHub(kept = [], status = 'interrupted', answer = undefined) {
   const hub = new CodexAttachHub({ asked: (args) => args.question, questionTurns: () => kept });
   const turn = { id: 't1', status, itemsView: 'full', items: [QUESTION, LATER] };
-  hub.link({ init: {}, threadId: 'run-thread', keepQuestionTurn: async (record) => void kept.push(record), request: async () => ({ thread: { id: 'run-thread', turns: [turn] } }) });
+  hub.link({ init: {}, threadId: 'run-thread', keepQuestionTurn: async (record) => void kept.push(record), children: () => new Map([['child-thread', false]]), request: async (method, params) => (await answer?.(method, params)) ?? ({ thread: { id: 'run-thread', turns: [turn] } }) });
   const join = async () => {
     const got = [];
     const attached = hub.join({ send: (message) => got.push(message) }, { submit: async () => {}, interrupt: async () => {} });
     let next = 0;
-    const ask = async (method) => {
+    const ask = async (method, params = {}) => {
       const id = ++next;
-      attached.receive({ id, method, params: {} });
+      attached.receive({ id, method, params });
       for (;;) {
         const answer = got.find((message) => message.id === id);
         if (answer) return answer.result;
@@ -1576,3 +1576,57 @@ test('other tools and unreadable bash calls stay dynamic live and on readback', 
   }
   assert.deepEqual((await tui.ask('thread/read', { includeTurns: true })).result.thread.turns[0].items, items);
 });
+
+/** A client that heard the turn end at its question, then `reads` before the session is held on it: what it is told live. */
+async function readThenHeld(answer, reads) {
+  const q = questionHub([], 'interrupted', answer);
+  const tui = await q.join();
+  q.asksAndRuns();
+  await q.hub.cutAtQuestion();
+  q.interrupted();
+  await reads(tui);
+  q.hub.questionHeld();
+  return tui.told().length;
+}
+
+for (const [name, method, params, answered] of [
+  ['resumes with its turns left out', 'thread/resume', { excludeTurns: true }, { thread: { id: 'run-thread', turns: [] } }],
+  ['pages through older items', 'thread/items/list', { cursor: 'older' }, { data: [] }],
+  ["reads a sub-agent's thread", 'thread/read', { threadId: 'child-thread' }, undefined],
+  ['is refused its read', 'thread/turns/list', {}, new Error('no drive')],
+])
+  test(`a client that ${name} still hears the held question live`, async () => {
+    let now = false;
+    const answer = async () => {
+      if (now && answered instanceof Error) throw answered;
+      return now ? answered : undefined;
+    };
+    assert.equal(await readThenHeld(answer, async (tui) => ((now = true), tui.ask(method, params))), 1);
+  });
+
+test('a client that resumes with its turns between the end and the hold has the question from that read alone', async () => {
+  assert.equal(await readThenHeld(undefined, (tui) => tui.ask('thread/resume')), 0);
+});
+
+for (const [name, method, params] of [['read', 'thread/items/list', {}], ['resume of a client not yet on the thread', 'thread/resume', { excludeTurns: true }]])
+  test(`the session is held while a ${name} is still unanswered: its client hears the question`, async () => {
+    let release;
+    let hold = false;
+    const q = questionHub([], 'interrupted', async () => {
+      if (hold) await new Promise((resolve) => (release = resolve));
+      return hold ? { data: [] } : undefined;
+    });
+    const tui = await q.join();
+    q.asksAndRuns();
+    await q.hub.cutAtQuestion();
+    q.interrupted();
+    // A resume is kept for only while its client is off the thread.
+    if (method === 'thread/resume') await tui.ask('thread/unsubscribe');
+    hold = true;
+    const asked = tui.ask(method, params);
+    while (!release) await new Promise((resolve) => setImmediate(resolve));
+    q.hub.questionHeld();
+    release();
+    await asked;
+    assert.equal(tui.told().length, 1);
+  });

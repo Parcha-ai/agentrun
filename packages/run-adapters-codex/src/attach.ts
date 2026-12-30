@@ -245,6 +245,16 @@ async function toldTurn(raw: unknown, link: AttachLink, threadId: string, readin
   return { ...turn, items: items.map((item) => toldItem(item, reading)), ...(cut || (turn.status === 'interrupted' && asks(last) && !reading.stopped(turn.id)) ? { status: 'completed' } : {}) };
 }
 
+/** Whether an answer to a read holds the question of item `id` as the agent's message. */
+function holdsQuestion(answer: unknown, id: unknown): boolean {
+  if (answer === null || typeof answer !== 'object') return false;
+  const one = answer as Fields;
+  return (one.type === 'agentMessage' && one.id === id) || Object.values(one).some((value) => holdsQuestion(value, id));
+}
+
+/** The requests that read a thread back. */
+const READS = new Set(['thread/resume', 'thread/read', 'thread/turns/list', 'thread/items/list']);
+
 /** How far back from its end a cut turn's question is looked for: the calls of one answer of the model's. */
 const QUESTION_BACK = 50;
 
@@ -332,8 +342,8 @@ export class CodexAttachHub implements AttachPoint {
   private stoppedNow: QuestionTurn | undefined;
   /** The running turn's newest question that was asked. */
   private question: { turn: unknown; item: Fields } | undefined;
-  /** The turn that ended at its question, and the clients that heard it end and have not read the thread since: the
-   *  others get the question from their read. */
+  /** The turn that ended at its question, and the clients that heard it end and have had no answer with the question
+   *  since: the others have it from their read. */
   private endedAsking: { threadId: unknown; turn: unknown; item: Fields; clients: Set<AttachClient> } | undefined;
   /** The item of the question the session is held on. */
   private held: unknown;
@@ -524,10 +534,16 @@ export class CodexAttachHub implements AttachPoint {
     const { startedAtMs, completedAtMs } = ended.item;
     // No drive may be linked now: the stop ended the one that ran the turn.
     const on = { threadId: ended.threadId, turnId: ended.turn };
-    for (const client of ended.clients) {
-      if (!this.subscribed.has(client) || this.resuming.has(client)) continue;
-      this.deliver(client, { method: 'item/started', params: { ...on, item, startedAtMs } });
-      this.deliver(client, { method: 'item/completed', params: { ...on, item, completedAtMs } });
+    const messages = [
+      { method: 'item/started', params: { ...on, item, startedAtMs } },
+      { method: 'item/completed', params: { ...on, item, completedAtMs } },
+    ];
+    // A read still under way may bring it too: twice under one id rather than not at all.
+    for (const client of new Set([...ended.clients, ...this.resuming.keys()])) {
+      // One still resuming is sent it after its resume's answer.
+      const kept = this.resuming.get(client)?.kept;
+      if (kept) kept.push(...messages);
+      else if (this.subscribed.has(client)) for (const message of messages) this.deliver(client, message);
     }
   }
 
@@ -548,7 +564,7 @@ export class CodexAttachHub implements AttachPoint {
       const turn = params?.turn?.id;
       const atQuestion = params?.turn?.status === 'interrupted' && (this.cut(turn) || (this.last?.asked === true && this.last.turn === turn && !this.stopped(turn)));
       if (this.question?.turn === turn && this.question && (atQuestion || params?.turn?.status === 'completed')) {
-        this.endedAsking = { threadId: (params as { threadId?: unknown }).threadId, turn, item: this.question.item, clients: new Set([...this.subscribed].filter((client) => !this.resuming.has(client))) };
+        this.endedAsking = { threadId: (params as { threadId?: unknown }).threadId, turn, item: this.question.item, clients: new Set([...this.subscribed, ...this.resuming.keys()]) };
       }
       if (atQuestion) return { method, params: { ...params, turn: { ...params!.turn, status: 'completed' } } };
     }
@@ -630,8 +646,6 @@ export class CodexAttachHub implements AttachPoint {
           this.resuming.delete(client);
           this.unsubscribes.set(client, (this.unsubscribes.get(client) ?? 0) + 1);
         }
-        // A client that reads the thread has the question from that.
-        if (method === 'thread/resume' || method === 'thread/read' || method === 'thread/turns/list' || method === 'thread/items/list') this.endedAsking?.clients.delete(client);
         const asOf = this.unsubscribes.get(client) ?? 0;
         // A resume while another is unanswered shares its buffer: neither answer drops what the other's client waits for.
         let resume: { pending: number; kept: RpcMessage[]; ok: boolean } | undefined;
@@ -663,6 +677,9 @@ export class CodexAttachHub implements AttachPoint {
         void this.answer(method, message.params, door, own, took).then(
           (result) => {
             if (open) this.deliver(client, { id, result });
+            // A client that was sent the question by a read is not told it live too.
+            const ended = this.endedAsking;
+            if (ended && child === undefined && READS.has(method) && holdsQuestion(result, ended.item.id)) ended.clients.delete(client);
             settled(method === 'thread/resume' && (this.unsubscribes.get(client) ?? 0) === asOf);
           },
           (error: unknown) => {

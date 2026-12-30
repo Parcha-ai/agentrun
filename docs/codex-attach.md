@@ -49,7 +49,8 @@ app-server.
    their question, and the run's log keeps that, and keeps a stop, which reads as interrupted.
    **Live**, a run that parks on the question closes its session, and `agentrun codex` says the question in its own
    line. A run that holds its session on it (a browser is open) closes nothing, so the hub tells the question as the
-   agent's message, to the clients that heard the turn end and have not read the thread since. That message is marked
+   agent's message, to the clients that heard the turn end, less those a read's answer has given it since, and to any
+   still resuming. A client whose read is still under way is told too, so it can get it twice under one id. That message is marked
    (`agentrunAsked`): should the session close later, `agentrun codex` asks for the answer without saying the question
    again.
 4. **Notifications fan out; requests stay with the harness.** Every app-server notification goes to every client
