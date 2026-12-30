@@ -13,9 +13,9 @@ import { posix } from "node:path";
 import type { MachineHost } from "../host.js";
 import type { ComputerConnection } from "../provider.js";
 import { type ComputerClient, type DaemonMethod, type DaemonMethods, type FilesReadParams, MAX_CHUNK_BYTES, type TarPullBeginParams, type TarPullBeginResult, type TarPullReadParams } from "../protocol.js";
-import { ok, type Result } from "../result.js";
+import { type ComputerError, ok, type Result } from "../result.js";
 import { MAX_READ_BYTES } from "../surface/core.js";
-import { hostCall, runToExit, untilAborted } from "./process.js";
+import { hostCall, type RunResult, runToExit, untilAborted } from "./process.js";
 import { READ_COPIES, readStage, readUnstage, treeStage } from "./scripts.js";
 
 export interface DownloadBounds {
@@ -57,21 +57,21 @@ export const MAX_DOWNLOAD_BYTES = Math.max(TREE_COPY_BYTES, MAX_READ_BYTES);
 export const SAY_AGAIN_MS = 60_000;
 
 /**
- * Why a stage made no copy, in one of these few words: its own stderr names files of the run, and the words here go to
- * the server's log. tar says a file changed, shrank or went while it read it, and fails for each; so does find.
+ * Why a stage made no copy, in one of these few words: its own output names files of the run, and the words here go to
+ * the server's log. Both streams are looked at: a host whose one-shot run joins them (Daytona's) gives all in stdout. tar says a file changed, shrank or went while it read it, and fails for each; so does find.
  */
-function stageWords({ exitCode, stderr }: { exitCode: number; stderr: string }): string {
-	if (/changed as we read it|removed before we read it|shrank by/i.test(stderr)) return "it changed while it was copied";
-	if (/file too large|file size limit/i.test(stderr)) return "it is past the room left for copies";
-	if (/no space left/i.test(stderr)) return "the computer has no space left for the copy";
-	if (/permission denied|operation not permitted/i.test(stderr)) return "a part of it may not be read or copied";
-	if (/no such file|not found/i.test(stderr)) return "a file or a program of the copy was not there";
+function stageWords({ exitCode, stdout, stderr }: RunResult): string {
+	const said = `${stdout}\n${stderr}`;
+	if (/changed as we read it|removed before we read it|shrank by/i.test(said)) return "it changed while it was copied";
+	if (/file too large|file size limit/i.test(said)) return "it is past the room left for copies";
+	if (/no space left/i.test(said)) return "the computer has no space left for the copy";
+	if (/permission denied|operation not permitted/i.test(said)) return "a part of it may not be read or copied";
+	if (/no such file|not found/i.test(said)) return "a file or a program of the copy was not there";
 	return `the copy exited ${exitCode}`;
 }
 
 /** A failed call's words, without what it was called for: its code, and the vendor's status where it gave one. */
-function callWords(step: string, { code, message }: { code: string; message: string }): string {
-	const status = /(?:^|: )([45]\d\d)\b/.exec(message)?.[1];
+function callWords(step: string, { code, status }: ComputerError): string {
 	return `${step} failed: ${code}${status === undefined ? "" : ` ${status}`}`;
 }
 

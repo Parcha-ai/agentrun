@@ -210,7 +210,7 @@ const START = Date.now();
  *  - answersMachine: create answers the machine as the vendor's answer reads it ({ id, machine }), as Daytona's POST does.
  *  - facts.uniqueNames: create throws a HostError exists for a name a machine not deleted carries, as Daytona's 409.
  *  - oneShot: the host has run (MachineHost.run), Daytona's process/execute: one call runs a whole command as exec
- *    would, its output whole once it ends. Each is in fake.oneShots ({ machine, kind }), and fake.calls as `once <kind>`.
+ *    would, its output whole once it ends ("joined": both streams in stdout, as Daytona answers them). Each is in fake.oneShots ({ machine, kind }), and fake.calls as `once <kind>`.
  *  - readyBreaks: how many ready-stdio bridges have their streams break before ready says a word, as a vendor's log
  *    stream that dropped: nothing on stderr, stdout failed, whatever ready did in the machine.
  *  - tunnel: the host has port (MachineHost.port): "ok" answers the port's URL on the fake's edge and its token, and
@@ -1158,7 +1158,7 @@ export function fakeHost({
 										return Buffer.concat(parts).toString("utf8");
 									};
 									const [stdout, stderr, exitCode] = await Promise.all([text(proc.stdout), text(proc.stderr), proc.wait()]);
-									return { exitCode, stdout, stderr };
+									return oneShot === "joined" ? { exitCode, stdout: `${stdout}${stderr}`, stderr: "" } : { exitCode, stdout, stderr };
 								},
 							}
 						: {}),

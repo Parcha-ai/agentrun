@@ -1992,11 +1992,11 @@ function copyNoted() {
 test("a copy whose download the vendor refuses (Daytona's 403 on a copy its toolbox's user can't open) is said on onNote with the vendor's status and no path, a reason once a minute per connection, and every read and pull is still answered through the daemon", async () => {
 	const { notes, onNote } = copyNoted();
 	const fake = fakeHost({ download: true });
-	const refusal = (path) => `403 {"message":"open ${path}: permission denied","source":"DAYTONA_DAEMON","code":"FILE_ACCESS_DENIED"}`;
+	const refusal = (path) => `{"message":"open ${path}: 500 permission denied","source":"DAYTONA_DAEMON","code":"FILE_ACCESS_DENIED"}`;
 	const host = {
 		...fake.host,
 		download: async (id, path, ctx, maxBytes) => {
-			if (path.startsWith("/run/agentrun-read/")) throw new HostError("vendor", refusal(path));
+			if (path.startsWith("/run/agentrun-read/")) throw new HostError("vendor", refusal(path), 403);
 			return fake.host.download(id, path, ctx, maxBytes);
 		},
 	};
@@ -2055,10 +2055,11 @@ test("a copy the stage refuses, or whose download is not the size the daemon rea
 	}
 });
 
-test("a pull whose files change while they are copied says so, again a minute later with how many more did; one the held copies leave no room says that", async (t) => {
+for (const [how, oneShot] of [["", false], [", on a host that joins a command's two outputs", "joined"]])
+test(`a pull whose files change while they are copied says so, again a minute later with how many more did; one the held copies leave no room says that${how}`, async (t) => {
 	const { notes, onNote } = copyNoted();
 	let stage = "changed";
-	const { provider, fake } = setup({ onNote }, { download: true, treeStage: () => stage });
+	const { provider, fake } = setup({ onNote }, { download: true, oneShot, treeStage: () => stage });
 	const ref = made(await create(provider));
 	const m = only(fake);
 	treeIn(m);
