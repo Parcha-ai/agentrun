@@ -284,6 +284,7 @@ A person's installed app updates on its own schedule, so it can lag the server. 
 | `4408` | Nothing heard for 60 s. | Dials again. |
 | `4409` | The same computer dialed again. | Dials again (the newer socket is already up). |
 | `4410` | Sent by the driver: the person at the computer pressed Stop. The server stops the run that holds it, as a Stop on the run's page does. | Stops: only the person at the computer lets it dial again. |
+| `4411` | Sent by the server: it moves the connection between itself and the runner of a run, and takes the next dial at once. | Dials again after the first wait, its count unchanged (below). |
 | `4426` | It speaks a protocol the server does not take ([Versions](#versions)), or its `hello` lacks a group its kind needs. | Stops: the person updates the driver. |
 
 A Stop pressed while the line is down is told at the next contact: the driver dials once more and closes that socket
@@ -299,6 +300,12 @@ An upgrade the server refuses before the socket opens is taken as its code: `401
 Any other code, or a drop with none (`1006`), is redialed. A driver waits 1 s before its first redial, doubling each
 time to at most 60 s, less up to a fifth at random so a fleet that lost the server together does not return together
 (`redialDelay`). A socket that stayed up for 60 s resets the count.
+
+`4411` alone is not counted: the server announced it, and takes the next dial at once. The driver waits the first delay
+(0.8 to 1 s) and its count stays as it was. A person need not be told the line is down for that second. After ten of
+them within a minute, a `4411` waits like any other close until a socket has stayed up for 60 s. A dial that is refused or
+breaks waits longer each time as always. The code and its words name no run, no agent and no computer. A driver from
+before `4411` takes it as any other code (`RedialWait` is the rule in code).
 
 The server's answer to an upgrade may name a shorter longest wait, in whole seconds: `Agentrun-Redial-Max: 10`. It does
 for every hosted machine ([Hosted machines that dial](#hosted-machines-that-dial)), as a run that has one waits 90 s for it to come
