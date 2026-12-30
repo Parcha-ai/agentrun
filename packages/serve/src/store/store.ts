@@ -877,9 +877,6 @@ export interface Staged {
   readonly also?: readonly AlsoRow[];
   readonly effect?: number;
   readonly take?: readonly StagedTake[];
-  /** With `run`, a final patch: the wake that opens this end again, written once everything else of the commit has settled
-   *  the run, and only where it still stands failed or stopped by itself (goal-row.ts writeEndWake). */
-  readonly wake?: GoalWake;
 }
 
 /** A run's journal: pi-durable's Storage for the one run, every commit fenced by the claim, and stage() for what its next

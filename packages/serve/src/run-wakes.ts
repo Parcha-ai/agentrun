@@ -7,13 +7,12 @@
 // it as a person's. An earlier server sends `target.input`, which holds the server's sentence and no reason.
 import type { Json } from "./validate.js";
 import type { GoalShown, GoalWords } from "./going-on.js";
-import type { GoalWake } from "./store/store.js";
 
 /** validate.ts's, which the store can't import: it reaches the model table, and that the store. */
 const isObject = (value: unknown): value is Json => typeof value === "object" && value !== null && !Array.isArray(value);
 
 /** What the server keeps of a wake, beside what every trigger has. */
-export type Wake = { readonly by: "run"; readonly reason: string; /** Set by the server, because the run's goal is still open (going-on.ts): `reason` is then the server's, never the run's. */ readonly goal?: true; /** With `goal`: it tells the run to ask its person. */ readonly asks?: true; /** With `goal`: when a person last stopped the run as it slept, ms: no journal entry says so (Triggers.stoppedAsleep). */ readonly stopped?: number; /** With `goal`: the epoch of the run at the failed or broken-off end it was written with, the one end it opens (store/goal-row.ts). */ readonly opens?: number; /** The last time it may wake the run, RFC 3339; none when the run named none. */ readonly until?: string };
+export type Wake = { readonly by: "run"; readonly reason: string; /** Set by the server, because the run's goal is still open (going-on.ts): `reason` is then the server's, never the run's. */ readonly goal?: true; /** With `goal`: it tells the run to ask its person. */ readonly asks?: true; /** With `goal`: when a person last stopped the run as it slept, ms: no journal entry says so (Triggers.stoppedAsleep). */ readonly stopped?: number; /** The last time it may wake the run, RFC 3339; none when the run named none. */ readonly until?: string };
 
 /** The most wakes one run has set at once: those due together are one message, and as many notes of
  *  WAKE_REASON_MAX fit in WAKE_MESSAGE_MAX whole, with their wakes' ids. */
@@ -35,23 +34,6 @@ export const WAKE_SETTLE_MS = 30_000;
 export function wakeOf(target: unknown): Wake | undefined {
   const wake = isObject(target) && target.kind === "message_run" ? target.wake : undefined;
   return isObject(wake) && wake.by === "run" && typeof wake.reason === "string" && (wake.goal === undefined || wake.goal === true) && (wake.asks === undefined || wake.asks === true) && (wake.until === undefined || typeof wake.until === "string") ? (wake as Wake) : undefined;
-}
-/** Whether `wake`, a goal's, opens a run at the end `run` has: the failed or broken-off turn it was set at, no other, and
- *  never a cancelled run. */
-export const opensEnd = (wake: Wake | undefined, run: { readonly state: string; readonly outcome: string | null; readonly epoch: number }): boolean =>
-  wake?.goal === true && wake.opens === run.epoch && endOpens(run);
-/** Whether `run` stands at an end that a goal's wake may open: failed, or stopped and not cancelled. */
-export const endOpens = (run: { readonly state: string; readonly outcome: string | null }): boolean =>
-  run.state === "failed" || (run.state === "stopped" && run.outcome === "stopped");
-/** The furthest ahead a run's process may have the server's wake set: past its longest wait (going-on.ts GOAL_GAPS_MS). */
-export const GOAL_WAKE_AHEAD_MS = 3_600_000;
-/** The wake that `set`, sent by the process of run `runId` with its end (Staged.wake), asks for, or undefined: the time
- *  (GOAL_WAKE_AHEAD_MS from now at the latest) and the reason alone are taken from it, and only where it `may`. */
-export function goalWakeOf(set: unknown, runId: string, may: boolean): GoalWake | undefined {
-  const wake = may && isObject(set) ? wakeOf(set.target) : undefined;
-  const at = (set as { nextAt?: unknown } | undefined)?.nextAt;
-  if (!wake?.goal || typeof at !== "number" || !Number.isSafeInteger(at) || at < 0) return undefined;
-  return { target: goalTarget(runId, wake.reason.slice(0, WAKE_REASON_MAX), wake.asks === true), nextAt: Math.min(at, Date.now() + GOAL_WAKE_AHEAD_MS) };
 }
 /** Whether a turn of the run needs a model key brought with it, or it would run on the server's: the run had a key of its own,
  *  from its start (`launch`, its body as stored) or a message's, which each end erases. Not on its host's model login, which no
