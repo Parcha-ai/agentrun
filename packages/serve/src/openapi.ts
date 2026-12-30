@@ -648,7 +648,7 @@ const COMPUTER_INTERVAL = {
   properties: {
     provider: { type: "string", description: "The computer provider, as this server's registry names it (the agent's computer setting's `provider`: `docker`, `e2b`, `daytona`, ...)." },
     provider_id: { type: "string", description: "The provider's own id for the computer, by which its console, its API and its invoice find it." },
-    kind: { type: ["string", "null"], description: "`sandbox`, `desktop` or `phone`. Null when not known." },
+    kind: { type: ["string", "null"], description: "`sandbox`, `desktop` or `phone`; `offload` for a second computer the run took for one heavy command, whose `provider_id` starts with `making:` until its provider named it. Null when not known." },
     gpu: {
       type: ["object", "null"], additionalProperties: false, required: ["type", "count"],
       description: "The computer's GPUs: its provider's own figure where its answer gave one, else what its create asked for. Null when neither says it has any.",

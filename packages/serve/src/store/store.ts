@@ -2230,6 +2230,12 @@ export interface ComputerIntervals {
   /** The computer's row, made: a second call for the same provider and id changes nothing (a retried create answers the
    *  computer it made). */
   opened(row: Omit<ComputerIntervalRow, "kept" | "endedAt" | "bookedMs" | "connectedAt">): Promise<void>;
+  /** The row opened as `placeholder`, before a create whose computer had no id yet, is that of the computer it made:
+   *  `providerId`, with the figures its provider gave. Null: nothing was made, and the row goes. Only an open row with
+   *  nothing booked is changed; false where there is none. */
+  made?(provider: string, placeholder: string, providerId: string | null, figures?: Pick<ComputerIntervalRow, "gpuType" | "gpuCount" | "cpus" | "memoryMb" | "diskGb">): Promise<boolean>;
+  /** Every run's computers of `kind` with no end yet, by when each was made. */
+  openOf?(kind: string): Promise<ComputerIntervalRow[]>;
   /** A claim's connection to the computer stood at `at`: written only while none is, so a later one never moves it. A
    *  computer with no row, or with one of a build that did not keep it, is left as it is. */
   connected?(provider: string, providerId: string, at: number): Promise<void>;

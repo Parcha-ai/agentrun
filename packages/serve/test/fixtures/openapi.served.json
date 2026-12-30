@@ -8668,7 +8668,7 @@
                               "string",
                               "null"
                             ],
-                            "description": "`sandbox`, `desktop` or `phone`. Null when not known."
+                            "description": "`sandbox`, `desktop` or `phone`; `offload` for a second computer the run took for one heavy command, whose `provider_id` starts with `making:` until its provider named it. Null when not known."
                           },
                           "gpu": {
                             "type": [

@@ -1,0 +1,307 @@
+// A run's second computer (workspace/offload-computer.ts): made beside the run's own for one heavy command, under the
+// same run's rows, ledger and cap, and let go whatever ends the command, the claim, the runner or the run. A vendor's
+// account and a ledger are fakes; the store is real.
+import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { test } from "node:test";
+import { claimOf, computersOf, heldBy, ledgerOf, PRICES, ROLE, started, stretches, until, usd, vendor } from "./offload-support.mjs";
+import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
+import { storeOn, T0 } from "./store-helpers.mjs";
+
+const { apartFromOffload, letGoLeft, OFFLOAD_LEFT_MS, OFFLOAD_LIFE_MS, OFFLOAD_PER_WORKSPACE, sweepOffload } = await import("../dist/workspace/offload-computer.js");
+const { computeMeter } = await import("../dist/compute-cost.js");
+const { intervalWrites } = await import("../dist/workspace/computer-intervals.js");
+const { runEndComputers } = await import("../dist/workspace/run-end-computers.js");
+const { computeLinesOf } = await import("../dist/run-usage.js");
+const { archilWorkspace, serverIdOf } = await import("../dist/workspace/index.js");
+const { runLabels } = await import("@parcha/agentrun-computer");
+
+const MINUTE = 60_000;
+/** A store with one run held by a runner at epoch 1 (`holds`: moved by a test), a clock, a vendor and a ledger. */
+async function setUp(t, { cap, on, epoch = 1 } = {}) {
+  const { store: real } = await storeOn(t);
+  await started(real);
+  const holds = { "run-1": { epoch, runner: `runner-${epoch}` } };
+  const clock = { at: T0 };
+  const account = vendor(on);
+  const run = ledgerOf(cap);
+  const lines = [];
+  const time = stretches();
+  const store = heldBy(real, holds);
+  const claim = (options = {}) => claimOf(store, account, { epoch: holds["run-1"].epoch, ledger: run.ledger, clock, lines, ...options, env: { ...PRICES, ...options.env }, more: { ...(options.more ?? {}), compute: { ledger: run.ledger, env: { ...PRICES, ...options.env }, every: time.every } } });
+  const rows = () => store.computerIntervals.forRun("run-1");
+  const left = (more = {}) => ({ store, computers: computersOf(account), env: {}, sealKey: randomBytes(32), now: () => clock.at, log: (line) => lines.push(line), ...more });
+  return { store, real, holds, clock, account, run, lines, time, claim, rows, left };
+}
+const taken = async (claim, size = 4) => {
+  const got = await claim.offload.take(size);
+  assert.equal(got.ok, true, got.words);
+  return got.computer;
+};
+
+test("it is made with its size, the provider's own longest life of 60 minutes and a label of its own, and its row stands before the create", async (t) => {
+  const seen = [];
+  const one = await setUp(t, { on: { create: async (make) => (seen.push(...(await one.rows())), make({ cpus: 16, memoryMb: 65_536 })) } });
+  const claim = await one.claim();
+  await taken(claim, 16);
+  assert.equal(seen.length, 1, "a row says one is being made");
+  assert.match(seen[0].providerId, /^making:.*#1#offload-1$/);
+  const [spec] = one.account.specs();
+  assert.deepEqual([spec.cpus, spec.memoryMb, spec.lifetimeMs, spec.network], [16, 65_536, 60 * MINUTE, "none"]);
+  assert.deepEqual(spec.labels, { ...runLabels("run-1", 1, await serverIdOf(one.store), (await one.store.runs.get("run-1")).startedAt), [ROLE]: "offload" });
+  assert.deepEqual((await one.rows()).map((row) => [row.provider, row.providerId, row.kind, row.cpus, row.endedAt]), [["modal", "sb-1", "offload", 16, null]], "then the row is its computer's");
+  assert.deepEqual(await claim.offload.take(4), { ok: false, words: "The run has a second computer already: one at a time." });
+  one.clock.at += MINUTE;
+  assert.equal(await claim.offload.letGo("done"), true);
+  assert.equal(one.account.machines.size, 0);
+  assert.equal((await one.rows())[0].endedAt, T0 + MINUTE);
+  assert.equal((await claim.offload.take(4)).ok, true, "another may follow it");
+  await claim.release();
+  assert.equal(one.account.machines.size, 0, "the claim's release lets it go");
+});
+
+test("it reaches what the run's launch says, or nothing: never this server's setting of the moment", async (t) => {
+  const one = await setUp(t);
+  const { computerSpecOf } = await import("../dist/workspace/index.js");
+  const spec = computerSpecOf({ AGENTRUN_BOX_ALLOW: "now.example" });
+  const listed = await one.claim({ boxAllow: ["then.example"], more: { spec } });
+  await taken(listed);
+  await listed.release();
+  const unsaid = await one.claim({ boxAllow: undefined, more: { spec } });
+  await taken(unsaid);
+  await unsaid.release();
+  assert.deepEqual(one.account.specs().map((made) => made.network), [{ allow: ["then.example"] }, "none"]);
+});
+
+test("the run's own computer and its second one at once: both billed whole, and the usage lines are the charge", async (t) => {
+  const one = await setUp(t);
+  const written = intervalWrites(one.store, () => {}, () => one.clock.at);
+  const own = computeMeter({ env: PRICES, ledger: one.run.ledger, booked: written.booked, owed: written.owed, now: () => one.clock.at, every: one.time.every, log: () => {} });
+  const small = { cpus: 2, memoryMb: 4096, gpuType: null, gpuCount: null, diskGb: null };
+  await written.opened("daytona", "own-1", "run-1", "sandbox", small);
+  own.start("daytona", "own-1", small);
+  one.clock.at += MINUTE;
+  const claim = await one.claim();
+  await taken(claim, 8);
+  await until(() => one.run.holds.size === 2, "both hold their next stretch");
+  assert.ok(Math.abs(one.run.held() - usd(2, 4, 300) - usd(8, 32, 300)) < 1e-6, "the cap counts both, each at its own size and price");
+  one.clock.at += 2 * MINUTE;
+  await claim.offload.letGo("done");
+  one.clock.at += MINUTE;
+  await own.stop("daytona", "own-1");
+  await written.ended("daytona", "own-1");
+  assert.ok(Math.abs(one.run.spent() - usd(2, 4, 240) - usd(8, 32, 120)) < 1e-9, `both whole: ${one.run.spent()}`);
+  assert.equal(one.run.holds.size, 0, "nothing stays held");
+  const at = { attempt: null, billable: null };
+  const lines = computeLinesOf(await one.rows(), one.clock.at, new Map(), (from, to) => [{ at, ms: to - from }]);
+  const rate = { vcpu: 0.00001, memory: 0.000002 };
+  const priced = lines.reduce((sum, line) => sum + line.quantity * rate[line.resource], 0);
+  assert.ok(Math.abs(priced - one.run.spent()) < 1e-9, "the lines' quantities at their prices are what the ledger booked");
+  assert.deepEqual(lines.map((line) => [line.provider, line.resource, line.quantity, line.unheld_quantity]).sort(), [["daytona", "memory", 960, 0], ["daytona", "vcpu", 480, 0], ["modal", "memory", 3840, 0], ["modal", "vcpu", 960, 0]]);
+});
+
+test("a next stretch the cap has no room for lets the second computer go, and the run is not paused", async (t) => {
+  const one = await setUp(t, { cap: usd(4, 16, 300) + 1e-6 });
+  const claim = await one.claim();
+  const second = await taken(claim);
+  one.clock.at += 5 * MINUTE;
+  one.time.tick();
+  await until(() => one.account.machines.size === 0, "it is let go");
+  assert.equal(second.gone.aborted, true);
+  assert.match(second.gone.reason.message, /spend cap has no room/);
+  assert.deepEqual(one.run.paused, [], "the run goes on");
+  assert.ok(Math.abs(one.run.spent() - usd(4, 16, 300)) < 1e-9);
+});
+
+test("the run's own next stretch goes before the second computer's: with room for one, the second goes and the run stays", async (t) => {
+  const one = await setUp(t, { cap: usd(4, 16, 300) + usd(2, 4, 300) + usd(2, 4, 100) });
+  // The claim's own meter, as computerForClaim gets its ledger.
+  const { besideOffload } = await import("../dist/workspace/offload-computer.js");
+  const claim = await one.claim();
+  const deps = besideOffload({ providers: {}, compute: { ledger: one.run.ledger, env: PRICES } }, () => claim.offload);
+  const ownTime = stretches();
+  const meter = computeMeter({ env: PRICES, ledger: deps.compute.ledger, now: () => one.clock.at, every: ownTime.every, log: () => {} });
+  meter.start("daytona", "own-1", { cpus: 2, memoryMb: 4096, gpuType: null, gpuCount: null, diskGb: null });
+  await until(() => one.run.holds.size === 1, "its own stretch is held");
+  one.clock.at += 4 * MINUTE;
+  await taken(claim);
+  one.clock.at += MINUTE;
+  ownTime.tick();
+  await until(() => one.account.machines.size === 0, "the second computer is let go");
+  await until(() => one.run.holds.size === 1, "the own next stretch is held");
+  assert.deepEqual(one.run.paused, [], "the run was not paused for want of room the second computer held");
+  one.run.state.cap = 0;
+  one.clock.at += 5 * MINUTE;
+  ownTime.tick();
+  await until(() => one.run.paused.length === 1, "with no second computer to let go, a refusal pauses the run as ever");
+  await meter.stopAll();
+});
+
+test("no room under the cap, no price here, or no ledger: refused in words, and nothing is asked of the provider", async (t) => {
+  const one = await setUp(t, { cap: 0.0001 });
+  const poor = await (await one.claim()).offload.take(16);
+  assert.match(poor.words, /No second computer was made: the run's cap has no room/);
+  one.run.state.cap = 100;
+  const unpriced = await (await one.claim({ env: { AGENTRUN_COMPUTE_USD_PER_GIB_SECOND_MODAL: "" } })).offload.take(16);
+  assert.equal(unpriced.words, "This server has no price for a second computer of 16 processors, so none was made.");
+  const unbilled = await (await claimOf(one.store, one.account, { clock: one.clock })).offload.take(4);
+  assert.match(unbilled.words, /could not be billed here/);
+  assert.deepEqual(one.account.names(), []);
+  assert.deepEqual([await one.rows(), one.run.held()], [[], 0]);
+});
+
+test("a refused create leaves no row, no hold and no computer; one whose answer was lost keeps its row until it is known", async (t) => {
+  const answers = [{ ok: false, error: { code: "limit", message: "no more" } }, { ok: false, error: { code: "timeout", message: "no answer" } }];
+  const one = await setUp(t, { on: { create: async () => answers.shift() } });
+  const claim = await one.claim();
+  assert.deepEqual(await claim.offload.take(4), { ok: false, words: "The provider could not start a second computer." });
+  assert.deepEqual([await one.rows(), one.run.held()], [[], 0]);
+  assert.equal((await claim.offload.take(4)).ok, false);
+  assert.deepEqual([(await one.rows()).length, one.run.held()], [1, 0]);
+});
+
+/** A claim whose runner is gone in the middle of its create: the machine lands, its answer never comes. */
+async function cutInCreate(t) {
+  let landed;
+  const lands = new Promise((resolve) => (landed = resolve));
+  const one = await setUp(t, { on: { create: (make) => (make(), landed(), new Promise(() => {})) } });
+  void (await one.claim()).offload.take(4);
+  await lands;
+  assert.match((await one.rows())[0].providerId, /^making:/);
+  assert.equal(one.account.machines.size, 1);
+  return one;
+}
+
+test("runner lost in the middle of the create, the run's own computer on another provider: the next claim, which only answers, finds it by the provider's list and ends it", async (t) => {
+  const one = await cutInCreate(t);
+  one.holds["run-1"] = { epoch: 2, runner: "runner-2" };
+  const workspace = archilWorkspace(new FakeArchilDisk(), "agents/agent-1/runs/run-1/work", { region: "aws-us-east-1", mountToken: async () => "not-a-token" });
+  const claim = await one.claim({ computer: { kind: "sandbox", provider: "archil" }, providers: { archil: async () => vendor().provider }, more: { mode: 2, workspace, settings: { archilRegion: "aws-us-east-1" } } });
+  assert.ok(claim.computer.lazy, "the run's own computer starts at its first call of it, which never comes");
+  await until(() => one.account.machines.size === 0, "it is let go");
+  await until(async () => (await one.rows())[0].endedAt !== null, "its row is ended");
+  assert.equal((await one.rows())[0].providerId, "sb-1", "under its provider's own id");
+  assert.equal(one.account.calls.find(([name]) => name === "list")[1][ROLE], "offload");
+  await claim.release();
+});
+
+test("the run's end lets go of one a lost runner left, on whichever provider the run's own computer is", async (t) => {
+  const one = await cutInCreate(t);
+  const run = await one.real.runs.get("run-1");
+  one.holds["run-1"] = { epoch: 2, runner: null };
+  await runEndComputers({ ...one.left(), timeoutMs: 500, retryMs: 5 })({ runId: "run-1", epoch: 1, startedAt: run.startedAt });
+  assert.equal(one.account.machines.size, 0);
+  assert.notEqual((await one.rows())[0].endedAt, null);
+});
+
+test("a run whose runner and whose next claim never come: the janitor ends it once the run is over", async (t) => {
+  const one = await cutInCreate(t);
+  await sweepOffload(one.left());
+  assert.equal(one.account.machines.size, 1, "a run still going keeps its own");
+  one.holds["run-1"] = { epoch: 1, runner: null, state: "ended" };
+  await sweepOffload(one.left());
+  assert.equal(one.account.machines.size, 0);
+  assert.notEqual((await one.rows())[0].endedAt, null, "so the run's bill waits for it no longer");
+});
+
+test("a row with no end holds the bill at most 70 minutes, whatever the provider says; what no claim booked is nobody's to pay", async (t) => {
+  const one = await setUp(t, { on: { list: async () => ({ ok: false, error: { code: "unreachable", message: "down" } }), release: async () => ({ ok: false, error: { code: "unreachable", message: "down" } }) } });
+  const claim = await one.claim();
+  await taken(claim);
+  one.clock.at += MINUTE;
+  await claim.release();
+  assert.equal((await one.rows())[0].endedAt, null, "a delete with no answer is no end");
+  assert.ok(Math.abs(one.run.spent() - usd(4, 16, 60)) < 1e-9, "billed to the claim's last sign of it");
+  one.holds["run-1"] = { epoch: 2, runner: null, state: "ended" };
+  one.clock.at = T0 + OFFLOAD_LEFT_MS - 1;
+  await sweepOffload(one.left());
+  assert.equal((await one.rows())[0].endedAt, null);
+  one.clock.at = T0 + OFFLOAD_LEFT_MS;
+  await sweepOffload(one.left());
+  assert.equal(OFFLOAD_LEFT_MS, 70 * MINUTE);
+  assert.deepEqual((await one.rows()).map((row) => [row.endedAt, row.bookedMs]), [[T0 + OFFLOAD_LIFE_MS, MINUTE]]);
+  assert.ok(Math.abs(one.run.spent() - usd(4, 16, 60)) < 1e-9, "and nothing more is billed");
+});
+
+test("a claim that lost the run sends nothing more, not even an end; the claim that has it does", async (t) => {
+  const one = await setUp(t);
+  const lost = await one.claim();
+  await taken(lost);
+  one.holds["run-1"] = { epoch: 2, runner: "runner-2" };
+  const before = one.account.calls.length;
+  await lost.release();
+  assert.deepEqual(one.account.calls.slice(before), [], "nothing sent");
+  assert.equal(await letGoLeft(one.left(), { runId: "run-1", below: 2, may: async () => false }), 1);
+  assert.deepEqual(one.account.calls.slice(before), [], "nor by a step that may not");
+  assert.equal(one.account.machines.size, 1);
+  await one.claim();
+  await until(() => one.account.machines.size === 0, "the next claim lets it go");
+});
+
+test("a claim leaves its own epoch's and another run's alone, and asks nothing where the run has no open row", async (t) => {
+  const one = await setUp(t, { epoch: 3 });
+  const claim = await one.claim();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.deepEqual(one.account.names(), [], "no row, no question");
+  await taken(claim);
+  one.account.machines.set("theirs", { id: "theirs", labels: { "agentrun.run": "run-2", [ROLE]: "offload", "agentrun.epoch": "1" } });
+  assert.equal(await letGoLeft(one.left(), { runId: "run-1", below: 3, may: async () => true }), 1);
+  assert.deepEqual([...one.account.machines.keys()], ["sb-1", "theirs"]);
+  await claim.release();
+});
+
+test("stopped while it is being made: what lands is let go, and the run's release waits for neither", async (t) => {
+  let land;
+  const one = await setUp(t, { on: { create: (make) => new Promise((resolve) => (land = () => resolve(make()))) } });
+  const claim = await one.claim();
+  const taking = claim.offload.take(4);
+  await until(() => land !== undefined, "the create is asked");
+  const released = claim.release();
+  land();
+  assert.deepEqual(await taking, { ok: false, words: "The second computer was let go: the run ended or was stopped." });
+  await released;
+  assert.equal(one.account.machines.size, 0);
+  assert.notEqual((await one.rows())[0].endedAt, null);
+});
+
+test("letting it go is begun before the run's own save and never holds it up; the park keeps the run's own computer", async (t) => {
+  let answer;
+  const one = await setUp(t, { on: { release: (ref, machines) => new Promise((resolve) => (answer = () => (machines.delete(ref.id), resolve({ ok: true, value: undefined })))) } });
+  const [held] = await one.real.runs.claimMany("runner-1", 1, { leaseMs: 60_000 });
+  const own = vendor();
+  own.provider.id = "e2b";
+  own.provider.attach = async ({ id }) => ({ ok: true, value: { id, name: id, spec: { image: "i", user: "1000:1000", network: "none" } } });
+  const claim = await one.claim({ computer: { kind: "desktop", provider: "e2b" }, providers: { e2b: async () => own.provider }, launch: { claim: held } });
+  assert.equal(claim.keeps, "desktop");
+  await taken(claim);
+  const parked = claim.park("shutdown");
+  await until(async () => (await one.store.settings.get("computer_kept:run-1")) !== undefined, "the own computer is kept while the second one's end has no answer yet");
+  const kept = await one.store.settings.get("computer_kept:run-1");
+  assert.deepEqual([kept.provider, kept.kind, kept.id], ["e2b", "desktop", "sb-1"]);
+  await until(() => answer !== undefined, "the second one's end is asked");
+  answer();
+  assert.equal(await parked, true);
+  assert.deepEqual([one.account.machines.size, own.machines.size], [0, 1]);
+});
+
+test("the run's own computer on the same provider is never taken for the second one, nor the second one for it", async () => {
+  const account = vendor();
+  const labels = runLabels("run-1", 1);
+  await account.provider.create({ labels });
+  await account.provider.create({ labels: { ...labels, [ROLE]: "offload" } });
+  const ids = async (provider, by) => (await provider.list(by)).value.map((one) => one.ref.id);
+  assert.deepEqual(await ids(apartFromOffload(account.provider), labels), ["sb-1"]);
+  assert.deepEqual(await ids(account.provider, { ...labels, [ROLE]: "offload" }), ["sb-2"]);
+});
+
+test(`a workspace has at most ${OFFLOAD_PER_WORKSPACE} at once`, async (t) => {
+  const one = await setUp(t);
+  for (let n = 2; n <= OFFLOAD_PER_WORKSPACE + 1; n++) {
+    await started(one.real, `run-${n}`);
+    one.holds[`run-${n}`] = { epoch: 1, runner: "runner-1" };
+    await taken(await one.claim({ runId: `run-${n}` }));
+  }
+  const more = await (await one.claim()).offload.take(4);
+  assert.match(more.words, /has 5 second computers already/);
+  assert.deepEqual([await one.rows(), one.account.machines.size], [[], 5]);
+});

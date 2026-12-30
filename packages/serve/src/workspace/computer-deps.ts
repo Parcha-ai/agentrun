@@ -41,6 +41,7 @@ import { computerHeldWords, computerLostWords, computerRefusedWords, KEEP_WORDS,
 import { storeLedger } from "./computer-ledger.js";
 import { PHONE_KEY_PLACEHOLDER, phoneFetchOf, readPhoneCalls } from "../phone-calls.js";
 import { computerProviderFactories, computerProviderMakers, type ProviderLoad, providerSecretsOf } from "./computer-providers.js";
+import { besideOffload, offloadComputers, type OffloadComputers, withOffload } from "./offload-computer.js";
 import { filesKeepWords } from "./own-disk.js";
 import { servesOthers, type ServesOthersFacts } from "../serves-others.js";
 import { claimNetwork, NetworkRefused } from "../computer-network.js";
@@ -430,13 +431,19 @@ export const computerReachNote = ({ kind, reach }: { readonly kind: "sandbox" | 
  *  launch row when the claim does not say, then computerForClaim. A run whose row is gone has no computer. */
 export const claimComputer = async (
   launch: Omit<ClaimLaunch, "server" | "startedAt">,
-  store: Parameters<typeof computerForClaim>[1] & { readonly settings: Store["settings"]; readonly runs: Pick<Store["runs"], "get" | "launch"> },
+  store: Parameters<typeof computerForClaim>[1] & { readonly settings: Store["settings"]; readonly runs: Pick<Store["runs"], "get" | "launch" | "workspace"> },
   deps: ComputerForClaimDeps,
-): Promise<ClaimComputer> => {
+): Promise<ClaimComputer & { readonly offload?: OffloadComputers }> => {
+  // The run's second computer (offload-computer.ts) beside its own: what an earlier claim left of one is let go from here on.
+  let second: OffloadComputers | undefined;
+  const beside = async (own: ClaimLaunch) => {
+    second = offloadComputers(own, store, deps);
+    return withOffload(await computerForClaim(own, store, besideOffload(deps, () => second)), second);
+  };
   const row = await store.runs.get(launch.runId);
   if (!row) throw new Error(`run ${launch.runId}: its row is gone from the store, so no computer is made for it`);
   const identified: ClaimLaunch = { ...launch, server: await serverIdOf(store), startedAt: row.startedAt };
-  if (identified.boxAllow !== undefined) return computerForClaim(identified, store, deps);
+  if (identified.boxAllow !== undefined) return beside(identified);
   const kept = (await store.runs.launch(launch.runId)).body;
   // An egress there that this server does not read (a later server's value, or a damaged field: run-egress.ts
   // egressUnread) makes no computer: readLaunchBody reads it as none, and the list in its place is not what the run asked.
@@ -445,7 +452,7 @@ export const claimComputer = async (
   const boxAllow = body?.boxAllow;
   // Its egress is read from the same launch (run-launch.ts egress): "open" only where a server token's start set it.
   const egress = body?.egress ? { egress: body.egress } : {};
-  return computerForClaim(boxAllow === undefined ? { ...identified, ...egress } : { ...identified, boxAllow, ...(body?.boxAllowSet ? { boxAllowSet: true as const } : {}), ...egress }, store, deps);
+  return beside(boxAllow === undefined ? { ...identified, ...egress } : { ...identified, boxAllow, ...(body?.boxAllowSet ? { boxAllowSet: true as const } : {}), ...egress });
 };
 
 /** The kind registry a claim composed with `options` resolves a setting against: a test's own, else the computer
