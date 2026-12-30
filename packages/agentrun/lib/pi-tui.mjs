@@ -52,6 +52,16 @@ function compactQuestion({ question, options }) {
   return question + (options.length ? ` [${options.map((o) => o.label).join(", ")}]` : "");
 }
 
+const oneLine = (text) => text.replace(/\s+/g, " ").trim();
+
+/** Whether `shown`, a question as the run read says it, is `asked`: the run read cuts a long one ("..." or "…" at its
+ *  end) and can hold it on one line. */
+function sameQuestion(shown, asked) {
+  const [a, b] = [oneLine(shown), oneLine(asked)];
+  const stem = a.length >= 400 && /^(.+?)(?:…|\.\.\.)$/.exec(a)?.[1];
+  return a === b || Boolean(stem && b.length > stem.length && b.startsWith(stem));
+}
+
 function questionNotice(question, questions) {
   const prefix = "agentrun: the run asks you:";
   const hint = "Your next message here is the answer.";
@@ -401,7 +411,7 @@ class QuestionLine extends T.Text {
 
   fold(words) {
     if (this.error) return;
-    this.questions = this.questions.filter((q) => !words.has(q.question) && !words.has(compactQuestion(q)));
+    this.questions = this.questions.filter((q) => !words.has(oneLine(q.question)) && !words.has(oneLine(compactQuestion(q))));
     this.compact();
   }
 
@@ -798,8 +808,22 @@ export class PiScreen {
     this.detached(mode === "paused" ? PAUSED_LINK : mode === "completed" ? "ended, send a message to continue" : "waiting for your answer");
     // A question is the run's own words: its joiners stay, as in a message.
     if (!same && notice && questions) {
-      // The run read and the attach frames arrive independently. Only fold calls covered by this notice.
-      const words = new Set(questions.flatMap((q) => [q.question, ...q.question.split("\n\n"), compactQuestion(q)]));
+      // The run read and the attach frames arrive independently. Only fold calls covered by this notice, and where it cut a
+      // question short, the person reads the call's own words of it.
+      const asked = this.asks.filter((line) => !line.error).flatMap((line) => line.questions.map((q) => q.question));
+      const words = new Set();
+      const whole = (text) => {
+        const one = asked.find((q) => sameQuestion(text, q)) ?? text;
+        words.add(oneLine(one));
+        return one;
+      };
+      const shown = questions.map((q) => {
+        words.add(oneLine(compactQuestion(q)));
+        const one = whole(q.question);
+        return { ...q, question: one === q.question ? q.question.split("\n\n").map(whole).join("\n\n") : one };
+      });
+      if (shown.some((q, i) => q.question !== questions[i].question)) notice = questionNotice(shown.length === 1 ? shown[0].question : "", shown);
+      questions = shown;
       for (const line of this.asks) line.fold(words);
       this.asks = [];
       this.waitingQuestion = new QuestionLine(questions);

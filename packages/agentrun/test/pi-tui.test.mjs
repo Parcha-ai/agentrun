@@ -1473,6 +1473,42 @@ test("a plain notice can already include labels, and covers only the questions i
   assert.equal(chatText(screen), "Which room?\nagentrun: the run asks you: Which color? [Green, Blue] Your next message here is the answer.");
 });
 
+for (const [name, end] of [["dots", "..."], ["an ellipsis", "…"]]) {
+  test(`a long question the run read cut with ${name} stands once, whole, and stays whole above the answer`, () => {
+    const question = `Which color for ${"the long wall and ".repeat(40)}the door?`;
+    const screen = questionScreen([assistant([askCall({ question })], "toolUse")]);
+    showQuestion(screen, { question: question.slice(0, 486) + end });
+    const drawn = chatText(screen).replace(/\s+/g, " ");
+    assert.equal(drawn, `agentrun: the run asks you: ${question} Your next message here is the answer.`);
+    screen.addMessage(user("Green"));
+    assert.equal(chatText(screen).replace(/\s+/g, " "), `${question} Green`);
+  });
+}
+
+test("two long questions of one round stand once each, and one the notice does not name stays", () => {
+  const long = (what) => `${what} ${"and what goes with it ".repeat(30)}?`;
+  const [wall, door] = [long("Which wall"), long("Which door")];
+  const screen = questionScreen([assistant([askCall({ question: wall }, "a"), askCall({ question: door }, "b"), askCall({ question: "Which room?" }, "c")], "toolUse")]);
+  showQuestion(screen, { question: [wall, door].map((q) => `${q.slice(0, 486)}...`).join("\n\n") });
+  const drawn = chatText(screen).replace(/\s+/g, " ");
+  assert.equal(drawn, `Which room? agentrun: the run asks you: ${wall} ${door} Your next message here is the answer.`);
+});
+
+test("a question over several lines stands once, also where the run read has it on one line", () => {
+  const question = "Which color?\n- for the door\n- for the wall";
+  for (const said of [question, question.replaceAll("\n", " ")]) {
+    const screen = questionScreen([assistant([askCall({ question })], "toolUse")]);
+    showQuestion(screen, { question: said });
+    assert.equal(count(chatText(screen), "for the wall"), 1);
+  }
+});
+
+test("a short question that ends in dots is no cut one: another that begins like it stays", () => {
+  const screen = questionScreen([assistant([askCall({ question: "Which color do you want?" })], "toolUse")]);
+  showQuestion(screen, { question: "Which color..." });
+  assert.match(chatText(screen), /^Which color do you want\?\nagentrun: the run asks you: Which color\.\.\. /);
+});
+
 test("a failed or stopped question keeps its error alongside a successful ask", () => {
   const screen = questionScreen([
     assistant([askCall({ question: "Try again?" }, "bad")], "toolUse"),
