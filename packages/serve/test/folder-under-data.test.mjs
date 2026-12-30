@@ -127,16 +127,52 @@ test("a move of the recordings that could not end goes on at the next start", as
   const beside = join(dirname(one.folder), "recordings");
   mkdirSync(beside);
   writeFileSync(join(beside, "c1.mp4"), "video");
-  // Something stands in the way: the place it goes to holds files already.
+  // Something stands in the way: the place it goes to is a file.
   const place = recordingsFolder(one.data, "helper", "r1");
-  mkdirSync(place, { recursive: true });
-  writeFileSync(join(place, "c0.mp4"), "other");
+  mkdirSync(dirname(place), { recursive: true });
+  writeFileSync(place, "other");
   const lines = [];
   await moveRecordings(one.data, (line) => lines.push(line));
   assert.equal(lines.length, 1);
   assert.equal(existsSync(join(beside, "c1.mp4")), true);
-  rmSync(place, { recursive: true });
+  rmSync(place);
   await moveRecordings(one.data, (line) => lines.push(line));
   assert.equal(readFileSync(join(place, "c1.mp4"), "utf8"), "video");
   assert.equal(lines.length, 1);
+});
+
+test("recordings on another file system are copied whole, then removed where they were; a copy cut short starts again", async () => {
+  const one = here();
+  const beside = join(dirname(one.folder), "recordings");
+  mkdirSync(beside);
+  writeFileSync(join(beside, "c1.mp4"), "video");
+  writeFileSync(join(beside, "c1-2.mp4"), "more");
+  const place = recordingsFolder(one.data, "helper", "r1");
+  mkdirSync(place, { recursive: true });
+  writeFileSync(join(place, ".part"), "vi");
+  const lines = [];
+  await moveRecordings(one.data, (line) => lines.push(line), async () => { throw Object.assign(new Error("cross-device link"), { code: "EXDEV" }); });
+  assert.deepEqual(lines, []);
+  assert.deepEqual(readdirSync(place).sort(), ["c1-2.mp4", "c1.mp4"]);
+  assert.deepEqual(["c1.mp4", "c1-2.mp4"].map((name) => readFileSync(join(place, name), "utf8")), ["video", "more"]);
+  assert.equal(existsSync(beside), false);
+});
+
+test("a run that has recordings in both places keeps them all: none is written over, and one that was moved already is there once", async () => {
+  const one = here();
+  const beside = join(dirname(one.folder), "recordings");
+  const place = recordingsFolder(one.data, "helper", "r1");
+  mkdirSync(beside);
+  mkdirSync(place, { recursive: true });
+  for (const [name, words] of [["c1.mp4", "first"], ["c1-2.mp4", "second"], ["c2.mp4", "same"], ["c3.mp4", "alone"]]) writeFileSync(join(beside, name), words);
+  for (const [name, words] of [["c1.mp4", "newer"], ["c2.mp4", "same"]]) writeFileSync(join(place, name), words);
+  const lines = [];
+  await moveRecordings(one.data, (line) => lines.push(line));
+  assert.deepEqual(lines, []);
+  assert.deepEqual(Object.fromEntries(readdirSync(place).sort().map((name) => [name, readFileSync(join(place, name), "utf8")])), { "c1-2.mp4": "first", "c1-3.mp4": "second", "c1.mp4": "newer", "c2.mp4": "same", "c3.mp4": "alone" });
+  assert.equal(existsSync(beside), false);
+  // It came to its end: the next start doesn't look again.
+  mkdirSync(beside);
+  await moveRecordings(one.data, (line) => lines.push(line));
+  assert.equal(existsSync(beside), true);
 });
