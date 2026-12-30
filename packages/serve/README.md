@@ -7875,11 +7875,11 @@ Such a question can also ask to follow the person while the agent works (experim
 `AGENTRUN_DEVICE_ANSWERS=location` turns it on (`features.live_location`); without `location` the server does not start. All
 servers on one store have it on, or all have it off: one that has it off removes every shared place from the store at its
 start and each minute after, also those shared through the others, and shows a question that was asked while it was on as one
-for a single place. A runner started apart (`agentrun-serve runner`) takes both settings
-from its own environment: without them its agents are not offered this, a question that asks for it all the same is not
-asked, and no shared place is read there. Set both on the runners first and on the server last; to turn it off, begin with
-the server. The
-question then carries `live: true`, and only an answer whose `given` has `live: true` too begins it: one without gives the
+for a single place. A runner started apart (`agentrun-serve runner`) takes both settings from its own environment:
+without them its agents are not offered this, a question that asks for it all the same is not asked, no shared place is
+read there, and one that is on ends as such a runner takes the run or the answer. Set both on the runners first and on
+the server last; to turn it off, begin with the server. The question then carries `live: true`, and only an answer whose
+`given` has `live: true` too begins it: one without gives the
 one place. From then on the client that answered sends `PUT /v2/runs/{id}/location` with `latitude`, `longitude`,
 `accuracy_m` and `at`, every 15 seconds at most, and reads what became of it: `{"sharing": "on"}`; `"held"` while the run
 waits for a person's answer (that point is thrown away); or `"over"`. The newest `at` wins. A point is no finer than the
