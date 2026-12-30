@@ -586,6 +586,25 @@ test("delete: marked before the checks; a refusal takes the mark off only while 
   assert.deepEqual(await env.store.settings.get(env.key), other);
 });
 
+test("delete: an agent made after the count puts nothing on the disk being deleted, and gets its folder on the next one", async (t) => {
+  const env = await made(t);
+  const control = { region: REGION, key: () => API, baseUrl: env.control.baseUrl, fetch: env.control.fetch };
+  const old = new FakeArchilDisk();
+  const claimStore = { settings: env.store.settings, runs: { list: async () => [], workspace: async () => "team-a" }, agents: { workspace: async () => "team-a" } };
+  const answer = await archilRoute(env.routes, "deleteWorkspaceDisk", { workspace: { name: "team-a", agents: async () => {
+    // Counted: none. The agent is made now, on another server of the same store, before Archil is asked to delete.
+    for (const placement of [false, true]) {
+      await assert.rejects(ensureWorkspaceDisk({ placement, store: env.store, workspace: "team-a", agents: ["agent-new"], defaultRegion: REGION, control, disk: () => old }), /is being deleted/);
+    }
+    await assert.rejects(runDiskOf({ store: claimStore, agentId: "agent-new", runId: "run-new", launch: { diskId: env.diskId, kind: "workspace" }, control }), (error) => error instanceof ArchilClaimRefused && /is being deleted/.test(error.message));
+    return [];
+  } } });
+  assert.deepEqual(answer.removed, { disk_id: env.diskId });
+  assert.equal(deletes(env), 1);
+  const next = await env.call("ensureWorkspaceDisk", "team-a", ["agent-new"]);
+  assert.notEqual(next.workspace_disk.disk_id, env.diskId, "a disk of its own, never the deleted one");
+});
+
 test("delete: the row goes only once Archil answers the disk is gone; unconfirmed is 424 and stays marked, and the next delete goes on", async (t) => {
   const held = { on: true };
   const env = await made(t, "team-a", { answer: keepsDisk(held) });
