@@ -319,7 +319,7 @@ test("only setpriv's start of the jail is left out of the look for Codex: one th
   assert.notEqual(seen[0].at(-1)[1], "pane", JSON.stringify(seen[0]));
 });
 
-test("a CLI that outlives its parent is read under the parent it was seen with; one first seen after that, under the one it has", { timeout: 60_000 }, async (t) => {
+test("a CLI that outlives its parent is read under the parent it was seen with; one first seen after that, under the one it has", { skip: !existsSync("/proc/self/stat") && "no /proc here", timeout: 60_000 }, async (t) => {
   /** A stand-in with Codex's words, its number told by the parent that started it in the background. */
   const standIn = async () => {
     const folder = mkdtempSync(join(tmpdir(), "outlives-"));
