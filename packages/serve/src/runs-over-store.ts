@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { LIVE } from "./device-kinds/index.js";
+import { LIVE, type Offer, stays } from "./device-kinds/index.js";
 import { turnRatesOf } from "./turn-rates.js";
 import { subagentsSettingOf, type SubagentsSetting } from "./subagents-setting.js";
 import { turnLaunchCap } from "./turn-limits.js";
@@ -42,9 +42,10 @@ import type { BrowserSendLimits } from "./browser-sends.js";
 import type { AgentlessStart } from "./in-process.js";
 import { heldRefused, holdOf, NO_AGENT } from "./computer-held.js";
 import { type AttachCli, paneCliRefusal, paneHarnessOf, paneMessageRefusal, paneOf, runAttachCliOf } from "./attach-clis.js";
-import { computerOfPlace, settingOfDefinition } from "./computer-setting.js";
+import { computerOfPlace, outlastsRun, settingOfDefinition } from "./computer-setting.js";
 import { ApiError, type InputIssue, invalid, unsupported } from "./errors.js";
 import { labelsOf } from "./run-labels.js";
+import { STARTED_BY } from "./wake-run.js";
 import { DEFAULT_HARNESS, harnessOfBody } from "./harness.js";
 import { hostMemory, neverFits } from "./host.js";
 import { NOT_SET_UP } from "./runnable.js";
@@ -1402,7 +1403,7 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
     }
   }
   const { launch: prepared, revision } = await prepareLaunch(deps, entry, body, { ...(trigger ? { trigger } : {}), ...(from ? { from } : {}), ...(title !== undefined ? { title } : {}), ...(keys ? { keys } : {}), ...(ownModelKey ? { ownModelKey } : {}), ...(learningNeedsCap ? { learningNeedsCap } : {}), ...(ownRepo ? { ownRepo } : {}) });
-  const launch: RunLaunch = browserSends ? { ...prepared, browserSends } : prepared;
+  const launch: RunLaunch = { ...prepared, ...(browserSends ? { browserSends } : {}), ...(ownRepo && prepared.deviceAnswers ? { deviceAnswers: await asLeadIs(store, own?.[STARTED_BY], prepared.deviceAnswers) } : {}) };
   const target = keyTargetOf(launch, revision);
   keyedOrRefused(deps, target, sealed);
   const runId = (deps.newRunId ?? uuidv7)();
@@ -1707,6 +1708,13 @@ async function startInlineOnce(store: Pick<Store, "runs" | "runOfOrigin" | "agen
   }
 }
 
+/** Of `offers`, what a worker of run `lead` is offered: its lead reads what it answers, so nothing that stays with a run
+ *  unless the lead was offered it too. A lead that does not read was offered none. */
+async function asLeadIs(store: Store, lead: string | undefined, offers: readonly Offer[]): Promise<readonly Offer[]> {
+  const leads = lead === undefined ? undefined : await store.runs.launch(lead).then((one) => readLaunchBody(one.body)?.deviceAnswers, () => undefined);
+  return offers.filter((offer) => !stays(offer) || leads?.includes(offer));
+}
+
 /** A run's launch from its create body, with every check the old start made before a run started, in the same order and
  *  words: the body's fields, the revision it pins, the input against its schema, the cap rules, the plane this host
  *  resolves, whether the revision can run here; then its title, plane, model and learning start. Nothing is written: the
@@ -1980,6 +1988,10 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   // Who it is started for (run-caller.ts): a trigger's run is its trigger's, whoever fired it; any other the request's.
   const startedFor = trigger ? triggerCaller(trigger.id) : callerNow();
   const caller = startedFor !== undefined ? { caller: startedFor } : {};
+  // Where a person is, a contact, when they are free: nothing that stays with a run is asked for where what the run writes
+  // may outlast it, for others to read.
+  const outlasts = pane !== undefined || existing !== undefined || outlastsRun(rbody as { computer?: unknown });
+  const deviceAnswers = (deps.deviceAnswers ?? []).filter((offer) => !(ownRepo && offer === LIVE) && !(outlasts && stays(offer)));
   const launch: RunLaunch = {
     ...(nativeLaunch ? { native: nativeLaunch } : {}),
     ...(turnRates && { turnRates }),
@@ -1987,7 +1999,8 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
     ...(heldUsage ? { features: { live_usage_v1: true as const }, heldUsageDigest: heldUsage.digest }
       : hostScope && deps.runFeatures && Object.keys(deps.runFeatures).length ? { features: deps.runFeatures } : {}),
     ...(mediaProgram ? { mediaProgram } : {}),
-    ...(deps.deviceAnswers?.length && revision.kind === "agentic" ? { deviceAnswers: ownRepo ? deps.deviceAnswers.filter((offer) => offer !== LIVE) : deps.deviceAnswers } : {}),
+    // Said too where it is nothing, for a run that must not be asked for more once the server offers it.
+    ...((deviceAnswers.length || outlasts || ownRepo) && revision.kind === "agentic" ? { deviceAnswers } : {}),
     input,
     ...(picked.repo !== undefined ? { repo: picked.repo } : {}),
     title: clip(redacted(title.trim().replace(/\s+/g, " "), deps.serverSecrets()), RUN_TITLE_CHARS),

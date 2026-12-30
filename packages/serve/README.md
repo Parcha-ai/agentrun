@@ -7902,8 +7902,16 @@ client that has the person's yes answers with `answers: [{"question": 0, "given"
 two decimals, about a kilometre; it refuses `given` where the question did not ask for it, and a time to come. Words
 alone still answer such a question. The agent repeats a place in its searches and its answer, so a run that was given one
 is not exported (`409 not_exportable`), nor is any run of its team: each says `not_exportable: "location"`, for a client
-that shares a run in another way, and nothing is learned from them. An agent that keeps files between its runs can write
-the place there: that is not checked. Unset, the tool, the routes and the served document are as they were.
+that shares a run in another way, and nothing is learned from them. Unset, the tool, the routes and the served document are as
+they were.
+
+A place, a contact and free times (below) are asked for only where what the run writes ends with the run. A terminal, a
+computer the agent keeps between its runs, a board, a sandbox with named volumes, a computer that was there already
+(`computer` in the start) and a computer setting that does not read are not offered them: there the agent asks in words. A
+worker of a team is offered them only where its lead is, and a run that is offered them does not move to a version whose
+computer keeps files. Two things stay with the operator. What the agent sends to a tool or a connected server is kept there
+by its own rules. And where `GET /v2/capabilities` says `run_isolation: "process"`, a run can read what the server's
+own user can, other runs' folders and the data directory included: offer these there to nobody but the server's owner.
 
 Such a question can also ask to follow the person while the agent works (experimental). `AGENTRUN_LIVE_LOCATION=1` beside
 `AGENTRUN_DEVICE_ANSWERS=location` turns it on (`features.live_location`); without `location` the server does not start. All

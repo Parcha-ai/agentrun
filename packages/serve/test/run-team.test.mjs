@@ -1357,6 +1357,17 @@ test("a place given to a worker stays with its team, a worker started later too,
   assert.ok((await one.api("GET", `/runs/${later}/export`)).status >= 400);
 });
 
+test("a worker is offered nothing that stays with a run unless its lead was, and nothing of it where its lead does not read", { timeout: 240_000 }, async (t) => {
+  const one = await teamed(t, { options: { deviceAnswers: "location,contact,confirm" } });
+  const { runs } = one.store(), real = runs.launch.bind(runs);
+  const offers = async (run) => (await real(run)).body.device_answers;
+  let lead = (row) => ({ ...row, body: { ...row.body, device_answers: ["location", "confirm"] } });
+  t.mock.method(runs, "launch", async (id, ...more) => (id === one.lead ? lead(await real(id, ...more)) : real(id, ...more)));
+  assert.deepEqual(await offers(await one.worker("some", "Hello.", { agentId: "w2" })), ["location", "confirm"]);
+  lead = () => { throw new Error("unreadable"); };
+  assert.deepEqual(await offers(await one.worker("none", "Hello.", { agentId: "w3" })), ["confirm"]);
+});
+
 test("a worker is never offered a place shared while it works, and takes none", { timeout: 240_000 }, async (t) => {
   const one = await teamed(t, { options: { deviceAnswers: "location", liveLocation: "1" } });
   const asks = await one.worker("asks", `Tag a.\n${calls([["ask_person", { questions: [{ question: "Where are you?", wants: "location", live: true }] }]])}`, { agentId: "w2" });
