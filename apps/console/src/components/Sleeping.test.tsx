@@ -94,7 +94,8 @@ describe.each([["the run page", header], ["the runs list", list]])("where %s say
 
   it("a wake that came to nothing is told, with when and why", () => {
     const text = shown(run({ wake_missed: { at: MISSED, reason: "The run failed: no wake goes on with it." } }));
-    expect(text).toContain("Resting");
+    expect(text).toContain("Needs you");
+    expect(text).not.toContain("Resting");
     expect(text).toContain(`Its wake at ${when(MISSED)}: The run failed: no wake goes on with it.`);
   });
   it("one that nobody can speak for is never said not to have run", () => {
@@ -113,6 +114,12 @@ describe.each([["the run page", header], ["the runs list", list]])("where %s say
     expect(text).toContain(`Wakes ${when(AT)}`);
     expect(text).toContain(`Its wake at ${when(MISSED)} didn't run.`);
   });
+  it("one that missed a wake says nothing more of another whose time is past too", () => {
+    const text = shown(run({ wake: { ...WAKE, at: MISSED }, wake_missed: { at: MISSED, reason: "wakes_off" } }));
+    expect(text).toContain("Resting");
+    expect(text.split("Its wake at")).toHaveLength(2);
+    expect(text).not.toContain(WAKE.why);
+  });
   it("a run at work again says nothing of a wake it missed", () => {
     expect(shown(run({ wake_missed: { at: MISSED, reason: "wakes_off" }, status: "working", state: "working", ended_at: null }))).not.toContain("Its wake at");
   });
@@ -125,14 +132,16 @@ it("the run page links the pull request a run waits for, in a new tab; the list,
   expect(links(renderToStaticMarkup(createElement(RunsList, { runs: [waits], agentName: () => "Fixer", onOpen: () => {} })))).toEqual([]);
 });
 
-it("the run page says that a person can still write to a run whose wake didn't run", () => {
-  expect(header(run({ wake_missed: { at: MISSED, reason: "wakes_off" } }))).toContain("It couldn't be woken. You can still write to it.");
+it.each([["the run page", header], ["the runs list", list]])("%s says how a run goes on whose wake didn't run", (_name, shown) => {
+  expect(shown(run({ wake_missed: { at: MISSED, reason: "wakes_off" } }))).toContain("It couldn't be woken. Write to it to go on.");
+  expect(shown(run({ wake: WAKE, wake_missed: { at: MISSED, reason: "wakes_off" } }))).not.toContain("Write to it");
 });
 
 it("a run whose agent was archived says that its wake is off, and offers no message: it takes none", () => {
   const text = header(run({ archived_at: MISSED, wake_missed: { at: AT, reason: "Its agent was archived, so this wake was turned off." } }));
   expect(text).toContain(`Its wake at ${when(AT)}: Its agent was archived, so this wake was turned off.`);
-  expect(text).not.toContain("You can still write to it");
+  expect(text).toContain("Resting");
+  expect(text).not.toContain("Write to it");
 });
 
 describe("a sleeping run's page", () => {

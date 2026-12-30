@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { faceCells } from "@/components/Face";
-import { inOrder, keepPlace, mayLead, readTeam, plainWords, startsOf, stepsOf, handedIn, taskOf, tasksOf, teamCostWords, teamState, tileSize, withStarts, workersCount } from "./team";
+import { inOrder, keepPlace, mayLead, readTeam, plainWords, startsOf, STATE_WORDS, stepsOf, handedIn, taskOf, tasksOf, teamCostWords, teamState, tileSize, withStarts, workersCount } from "./team";
 import { madeRow, madeRun, madeStart, madeTeam } from "./team.fixture";
 import type { Run } from "./v2";
 
@@ -17,6 +17,11 @@ describe("a run's team", () => {
     const { asleep, failed } = madeTeam();
     expect(teamState({ ...failed, wake: asleep.wake })).toBe("asleep");
     expect(teamState({ ...asleep, status: "input_required", pending: { kind: "stopped", broke_off: true } } as typeof asleep)).toBe("asleep");
+  });
+  it("puts a worker that no wake opens any more among those that need somebody", () => {
+    const { asleep } = madeTeam(), wake_missed = { at: "2026-11-18T06:02:03Z", reason: "The run failed: no wake goes on with it." };
+    expect(teamState({ ...asleep, wake_missed })).toBe("asleep");
+    expect(STATE_WORDS[teamState({ ...asleep, wake: undefined, wake_missed })]).toBe("Needs you");
   });
   it("leaves the open worker in its place when the others move", () => {
     expect(keepPlace(["c", "a", "b"], ["a", "b", "c"], ["b"])).toEqual(["c", "b", "a"]);

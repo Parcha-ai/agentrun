@@ -144,7 +144,7 @@ export function factoryCards(runs: readonly FactoryRun[], agentName: (id: string
     const ended = settled(run);
     if (review ? !ended || !needsEndedAttention(run) : ended) continue;
     const factory = run.factory;
-    const state = runState(run.status, run.state, run.kind, NO_MESSAGES, false, run.error, run.review, run.computer, run.pending, run.wake);
+    const state = runState(run.status, run.state, run.kind, NO_MESSAGES, false, run.error, run.review, run.computer, run.pending, run);
     const sourceOffline = factory.observation.status === "offline" || factory.observation.status === "revoked";
     const reason = attention(run);
     const lane: FactoryCard["lane"] = review ? "attention"

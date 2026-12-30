@@ -20,7 +20,7 @@ import { NO_MESSAGES, runState, setbackWords, stateWords } from "@/lib/runState"
 import type { RaiseAnswer, Run, RunUsage } from "@/lib/v2";
 import { modelLabel, runModel } from "@/lib/models";
 import { runPlaceWords } from "@/lib/place";
-import { missedWakeOf, missedWords, sleepParts, wakeOf } from "@/lib/wake";
+import { isPast, missedWakeOf, missedWords, sleepParts, wakeOf } from "@/lib/wake";
 import { backendSdkLabel, backendSdkOf } from "@/lib/backendSdk";
 
 /** `onRaiseCap`: raises the run's spend cap (PATCH /v2/runs/{id}) and reads the run again; offered on a capped agentic
@@ -61,10 +61,12 @@ export function RunHeader({ run, agentName, embedded = false, actions = {}, cost
   const sdk = backendSdkOf(run);
   const cli = cliRunOf(run);
   const ranIn = cli ? "your CLI" : sdk ? "your backend" : runPlaceWords(run.place);
-  const state = runState(run.status, run.state, run.kind, NO_MESSAGES, true, run.error, run.review, run.computer, run.pending, run.wake);
+  const state = runState(run.status, run.state, run.kind, NO_MESSAGES, true, run.error, run.review, run.computer, run.pending, run);
   const view = sdk || cli ? { ...state, canStop: false, canCancel: false } : state;
   const [confirming, setConfirming] = useState(false);
-  const wake = wakeOf(run), missed = missedWakeOf(run);
+  const missed = missedWakeOf(run), next = wakeOf(run);
+  // Beside one that was missed, a wake whose time is past as well says nothing more.
+  const wake = next && !(missed && isPast(next)) ? next : null;
   // Why it needs somebody, whatever tab is open. What it asks stands in its card.
   const why = view.label === "Needs you" ? stateWords(run) : setbackWords(run);
   // The wake the question is about: one that woke the run meanwhile, or gave way to the next, takes the question with it.
@@ -148,7 +150,7 @@ export function RunHeader({ run, agentName, embedded = false, actions = {}, cost
               </ConfirmDialog>
             </div>
           )}
-          {missed && <p className="mt-2 break-words text-body text-warning-text max-sm:mt-0 max-sm:basis-full">{missedWords(missed)}{!archived && " You can still write to it."}</p>}
+          {missed && !why && <p className="mt-2 break-words text-body text-warning-text max-sm:mt-0 max-sm:basis-full">{missedWords(missed)}</p>}
         </div>
         {(view.canStop || stopsTeam || view.canCancel || actions.onArchive || raisable) && (
           <div className="flex flex-wrap items-center gap-2 sm:shrink-0">

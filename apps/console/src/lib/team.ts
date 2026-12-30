@@ -5,7 +5,7 @@ import { asksPerson } from "./needs";
 import { type Step, steps } from "./timeline";
 import type { Run, RunFile, TimelineRow, Trigger } from "./v2";
 import { hiddenFile } from "./viewing";
-import { wakeOf } from "./wake";
+import { stuckWakeOf, wakeOf } from "./wake";
 import { teamOf, workerOf } from "./worker";
 
 // A run that leads others (the tool `team`): who its workers are, how each stands, and what the team cost. Who is whose
@@ -36,6 +36,7 @@ export const mayLead = (run: Run, rows: readonly TimelineRow[]): boolean =>
 export function teamState(run: Run): TeamState {
   if (asksPerson(run) || (run.status === "completed" && run.review)) return "needs_you";
   if (wakeOf(run)) return "asleep";
+  if (stuckWakeOf(run)) return "failed";
   if (run.status === "input_required") return run.state === "waiting" ? "needs_you" : run.pending?.kind === "stopped" && (run.pending.broke_off || run.pending.reason) ? "failed" : "stopped";
   if (run.status === "failed") return "failed";
   if (run.status === "cancelled") return "cancelled";

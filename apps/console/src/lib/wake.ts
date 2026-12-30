@@ -15,7 +15,7 @@ const isCode = (reason: string) => /^[a-z0-9_]*$/.test(reason);
 /** `reason` as a person reads it: a sentence as it is, never a bare code. */
 export const wakeReason = (reason: string) => (isCode(reason) ? "It couldn't be woken." : reason);
 
-/** The wake a completed run missed, if the server names one. */
+/** The wake a completed run missed, if the server names one: it does until somebody writes to the run or it goes on. */
 export const missedWakeOf = (run: Pick<Run, "status" | "wake_missed">): MissedWake | null =>
   run.status === "completed" ? run.wake_missed ?? null : null;
 
@@ -34,6 +34,13 @@ const brokeOff = ({ status, error, pending }: Sleeper) =>
  *  and one that waits for a person's review, which comes first. */
 export const wakeOf = (run: Sleeper): Wake | null => ((run.status === "completed" && !run.review) || brokeOff(run) ? run.wake ?? null : null);
 
+/** What a run's page says of its wakes. */
+export type Wakes = { wake?: Wake | null; wake_missed?: MissedWake | null; archived_at?: string | null };
+
+/** The wake that left a run lying: it came and couldn't start it, and no other is to come, which the server's own wake for
+ *  its workers' news is while one of them is open. Null for an archived run, which nobody can write to. */
+export const stuckWakeOf = (run: Sleeper & Wakes): MissedWake | null => (run.review || run.archived_at || wakeOf(run) ? null : missedWakeOf({ status: run.status, wake_missed: run.wake_missed ?? undefined }));
+
 /** How long past its time a wake still reads as waking now. */
 const OVERDUE_MS = 120_000;
 
@@ -41,6 +48,9 @@ type SleepPart = string | { label: string; href: string };
 
 /** The server's own reason on the wake that brings a lead its workers' news (serve's team-workers.ts). */
 export const TEAM_NEWS = "Your workers' news.";
+
+/** Whether a wake's time has come. */
+export const isPast = ({ at }: Wake) => at !== null && Date.parse(at) <= Date.now();
 
 /** When it wakes next, and why, with each pull request it waits for as a link. A time that has come (an event sets its
  *  own) says that the run wakes now, and once it is overdue, when it was due. */
