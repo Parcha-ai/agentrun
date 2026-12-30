@@ -242,7 +242,7 @@ test("a worker with a model key of its own whose turn broke off is not opened by
   await until(async () => (await one.tick(), (await told()).length > 0), 60_000, "the lead hears of it");
   for (let n = 0; n < 3; n++) await one.tick();
   assert.equal((await told()).length, 1);
-  assert.ok((await told())[0].includes(`Run ${run} waits: stopped.`));
+  assert.match((await told())[0], new RegExp(`Run ${run} waits: stopped\\.`));
   const wakes = (await one.store().triggers.list("w2")).filter(({ target }) => target.run_id === run && target.wake);
   const firings = (await Promise.all(wakes.map(({ id }) => one.store().triggers.firings(id)))).flat();
   assert.ok(firings.length > 0 && firings.every(({ status, reason }) => status === "skipped" && /has a model key of its own/.test(reason)), JSON.stringify(firings));
@@ -321,7 +321,7 @@ test("a worker's last wake comes due while its turn goes on for longer than a wa
     await sleep(300);
     return (await firing())?.status === "due";
   }, 60_000, "its time has come");
-  one.clock.to(new Date(Math.max(one.clock.now(), Date.now()) + WAKE_KEPT_PAST_MS + 120_000).toISOString());
+  one.clock.to(new Date(Date.parse(lastDay) + WAKE_KEPT_PAST_MS + 120_000).toISOString());
   writeFileSync(go, "");
   await one.is(run);
   await until(async () => (await one.tick(), (await firing()).status === "skipped"), 60_000, "it was kept too long");
