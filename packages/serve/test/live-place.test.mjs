@@ -393,7 +393,7 @@ test("each end is for good: the answer done, failed, stopped, cancelled, silence
     assert.equal((await run.stop()).status, 204);
     assert.match(await liveWords(store, run.id, Date.now()), /^The person no longer shares/);
     // Its end opens nothing: export, learning, a check and a comparison ask this of a run.
-    assert.equal(await holdsPlace(store, run.id), true);
+    assert.equal(await holdsPlace(store, run.id), "location");
   };
   const [done, failed, stopped, cancelled, silent, own, gone] = await Promise.all(Array.from({ length: 7 }, begun));
   await done.step("Done.");
