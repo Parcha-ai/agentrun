@@ -358,6 +358,8 @@ export class ClaudeAttachHub implements AttachTap {
   private get tasks(): Frame {
     return { type: 'system', subtype: 'background_tasks_changed', tasks: [...this.commands, ...this.agents.values()] };
   }
+  /** A notice kept for the rest of this session (said with `keep`): sent once to each client that joins later, too. */
+  private heldNotice: Frame | undefined;
 
   constructor(private readonly source: AttachSource) {}
 
@@ -496,8 +498,10 @@ export class ClaudeAttachHub implements AttachTap {
     }
   }
 
-  said(words: string): void {
+  said(words: string, options?: { readonly keep?: boolean }): void {
+    if (options?.keep && this.heldNotice) return;
     const message = notice(randomUUID(), words, this.sessionId, 'notice');
+    if (options?.keep) this.heldNotice = message;
     for (const kept of this.joining.values()) kept.push({ message });
     for (const client of this.live) this.deliver(client, { message });
   }
@@ -547,6 +551,7 @@ export class ClaudeAttachHub implements AttachTap {
       for (const one of kept) if (!(one.message && had.has((one.message as Frame).uuid))) this.deliver(client, one);
       // After the history, always: the terminal fills its list of background commands from it alone.
       this.deliver(client, { message: this.tasks });
+      if (this.heldNotice && !kept.some((one) => one.message === this.heldNotice)) this.deliver(client, { message: this.heldNotice });
       if (this.atWork) this.deliver(client, STARTS);
       this.live.add(client);
     });
