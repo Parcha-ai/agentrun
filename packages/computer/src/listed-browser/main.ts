@@ -25,10 +25,9 @@ import { fileURLToPath } from "node:url";
 import { CHROME_FLAGS, chromeFence, killTree, NO_SANDBOX } from "../chrome.js";
 import { isCommand } from "../entry.js";
 import { configOf, type ListedBrowserConfig } from "./config.js";
+import { RELAY_PORT } from "./devtools-relay.js";
 import type { GateLine } from "./gate.js";
 
-/** The port the relay listens on, for the sandbox's vendor to publish. */
-export const RELAY_PORT = 8722;
 /** The image's two users (browser/install.sh). */
 export const GATE_UID = 2520;
 export const PAGE_UID = 2521;

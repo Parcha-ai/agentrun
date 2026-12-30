@@ -490,8 +490,9 @@ function folderOf(kind: ComputerSettingKind, entry: ProviderEntry, serving: read
   return folderKindOf(callerImage ? { mounts: here.mounts } : here, mode, gpuMounts);
 }
 
-/** The configurations of `entry` that serve `kind`. */
-const servingOf = (registry: Pick<KindRegistry, "servingRefusals">, entry: ProviderEntry, kind: ComputerSettingKind): KindCapabilities[] => entry.capabilities.filter((one) => registry.servingRefusals(one, kind).length === 0);
+/** The configurations of `entry` that serve `kind`: none for a kind its descriptor says it gives no agent (unserved). */
+const servingOf = (registry: Pick<KindRegistry, "servingRefusals">, entry: ProviderEntry, kind: ComputerSettingKind): KindCapabilities[] =>
+  entry.unserved?.[kind] === undefined ? entry.capabilities.filter((one) => registry.servingRefusals(one, kind).length === 0) : [];
 
 /** What computer `setting` selects before anything starts, as the claim picks it (resolveComputer): its kind, its
  *  provider's entry, and the configuration serving the kind that its image selects (imageChoice). Undefined for kind
