@@ -12,7 +12,7 @@ import { HarnessRunError, SessionFenced, TurnParked } from "./errors.js";
 import { amendment, overHold } from "./kernel/cap/ledger.js";
 import { evidenceOf, limitsOf, pricedReceipt, priceParts, reportedTurns, wasAmended, type AmendCharge, type AwaitingCharge } from "./reported-charge.js";
 import { bookRequest, type Ended, type InputRead, inputReadOf, type InputSize, stoppedInputOf } from "./booking.js";
-import { OFFERED_TOTAL_MAX, offeredKey } from "./host/offered.js";
+import { OFFERED_TOTAL_MAX, offeredKey, offeredOf } from "./host/offered.js";
 import { CACHE_WARM_MS, type InputMark, type RecordedRequest } from "./host/overhead.js";
 import type { AdapterEvent, AgentAdapter, CapCut, CapCutAgain, HarnessEvent, HostTool, JsonValue, ModelPort, ModelRequest, ModelTicket, ModelUsage, NodeRequest, NoteRequest, OutputShare, SessionRecord, SessionSpec, SessionStore, SessionWriter } from "./types.js";
 
@@ -963,6 +963,13 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
   const offeredLast = new Map<string, string>();
   /** The names noted so far, at most OFFERED_TOTAL_MAX. */
   let offeredCount = 0;
+  for (const r of options.records) {
+    const data = r.kind === RUNNER_RECORDS.request ? (r.data as { host?: unknown; conversation?: unknown; offered?: unknown } | undefined) : undefined;
+    const noted = offeredOf(data?.offered);
+    if (noted === undefined) continue;
+    offeredLast.set(offeredKey(data!.host, data!.conversation), JSON.stringify(noted));
+    offeredCount += noted?.length ?? 0;
+  }
   const end = (reason: "turn_limit" | "refused" | "model_error", message?: string, code?: string): Error =>
     options.stop ? options.stop(reason, message, code) : new HarnessRunError(reason, turns, 0, { maxTurns: limit, ...(message === undefined ? {} : { message }), ...(code === undefined ? {} : { refusal: code }) });
   const admit = async ({ model, inputTokensMax: measured, inputTokensCached, inputTokensCachedUntil, outputTokensAsked, outputTokensLeast, outputShare, feeUsd, paid, side, unanswered, conversation, noted, inputTokensMaxWithoutNote, inputTokensAgain, alone, inputSize, inputSizeWithoutNote, inputMark, thread, cachedAcrossTurns, cachedAsReported, host, route, offered, signal }: ModelRequest): Promise<ModelTicket> => {

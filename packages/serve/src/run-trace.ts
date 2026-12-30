@@ -189,6 +189,7 @@ export function traceSpans(given: readonly TimelineEvent[], entries: readonly En
 
   type Timed = TraceSpan & { at: number };
   const spans: Timed[] = [];
+  const booking = bookedRequests(entries);
   const modelEnds = new Map<string, number | undefined>();
   for (const entry of requests) {
     const message = obj(entry.model?.[0]);
@@ -202,6 +203,7 @@ export function traceSpans(given: readonly TimelineEvent[], entries: readonly En
     const aborted = message.stopReason === "aborted";
     const total = finite(obj(obj(message.usage)?.cost)?.total);
     modelEnds.set(keyOf(conv, entry.id), ended === undefined ? undefined : at + took!);
+    const offered = took === undefined ? undefined : offeredWithin(booking, at, at + took);
     spans.push({
       at, id: `m:${keyOf(conv, entry.id)}`, kind: "model", parent_id: startedBy.get(conv) ?? null,
       name: said(typeof message.model === "string" && message.model ? message.model : "model"), agent_label: labels.get(conv) ?? null,
@@ -211,6 +213,7 @@ export function traceSpans(given: readonly TimelineEvent[], entries: readonly En
       tokens: aborted ? null : tokensOf(message.usage, failed),
       usd: booked || aborted || total === undefined || total < 0 ? null : noiseOff(total), decision: false,
       charged: false, not_metered: false, tool_use_id: null, input_preview: null, result_preview: null, result_size_bytes: null,
+      ...(offered === undefined ? {} : { tools_offered: offered }),
     });
   }
 
@@ -220,7 +223,6 @@ export function traceSpans(given: readonly TimelineEvent[], entries: readonly En
   // (a title on the harness's smaller model), a decision's and a paid tool's charge are not, and a host's request beside
   // the session's is a span of its own (below); one given back or never sent used nothing. One still out has no span
   // until it is booked.
-  const booking = bookedRequests(entries);
   const cliRequests = cli ? booking.filter((request) => request.host === undefined) : [];
   const childs = childrenOf(entries);
   for (const request of cliRequests) {
@@ -402,6 +404,14 @@ export function traceSpans(given: readonly TimelineEvent[], entries: readonly En
   // the workflow's model nodes', which its booking keeps.
   const recorded = cli ? (cliRequests.length + hostRequests.length > 0 ? "priced" : "not_recorded") : booked ? "tokens_only" : "priced";
   return { model_requests: recorded, spans: kept, dropped: spans.length - kept.length };
+}
+
+/** The tools the harness's own request that left between `from` and `to` offered, for an answer of pi's: its entry names
+ *  no request of the booking. Undefined where none says; null where two of them (two conversations asking at once) say
+ *  different lists. */
+function offeredWithin(booking: readonly BookedRequest[], from: number, to: number): string[] | null | undefined {
+  const lists = booking.filter((request) => request.host === undefined && request.at >= from && request.at <= to).map((request) => request.offered);
+  return lists.every((list) => JSON.stringify(list) === JSON.stringify(lists[0])) ? lists[0] : null;
 }
 
 /** Leaves on `spans`' model requests only the lists that differ from the last one served before them for the same

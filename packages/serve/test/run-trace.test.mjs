@@ -308,6 +308,22 @@ test("a request's span names the tools it offered where they change: its record'
   assert.ok(spans.every((s) => s.tools_offered !== undefined || !("tools_offered" in s)));
 });
 
+test("a request of pi's names the tools its booking noted for it, and null where two conversations asking at once were offered different ones", () => {
+  const answered = (id, conversationId, from, to) => ({ ...answer(id, from, to - from, [{ type: "text", text: "ok" }], usage(9, 1, 0, 0, 0.001)), conversationId });
+  const asked = (turn, from, data) => offering(turn, { at: at(from), ...data }, 8);
+  const entries = [
+    { id: 1, conversationId: 1, kind: "pi.user", model: [{ role: "user", content: "Look it up.", timestamp: T0 }] },
+    ...asked(1, 110, { conversation: "main", offered: ["web_search"] }), answered(20, 1, 100, 200),
+    ...asked(2, 310, { conversation: "main" }), answered(21, 1, 300, 400),
+    // The grader's own request in the same time is a span of its own, never pi's.
+    ...asked(3, 510, { conversation: "main", offered: ["read"] }), ...asked(4, 520, { side: true, host: "grader", offered: [] }), answered(22, 1, 500, 600),
+    ...asked(5, 710, { conversation: "main" }), ...asked(6, 720, { conversation: "child", offered: ["write"] }), answered(23, 1, 700, 800),
+    ...asked(7, 910, { conversation: "main" }), answered(24, 1, 900, 1000),
+  ].sort((a, b) => a.id - b.id);
+  const { spans } = traceSpans(rowsOf(entries), entries);
+  assert.deepEqual(spans.map((s) => [s.agent_label, s.tools_offered]), [[null, ["web_search"]], [null, undefined], [null, ["read"]], ["grader", []], [null, null], [null, ["read"]]]);
+});
+
 test("a long run's trace says its tools once, and one whose every request offers others stays bounded", () => {
   const names = (from) => Array.from({ length: 1_000 }, (_, i) => `tool_${from}_${i}`);
   const said = (offered) => {

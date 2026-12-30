@@ -95,3 +95,16 @@ test('a request\'s record names its tools when they are not its conversation\'s 
   assert.deepEqual(requests.map((row) => row.data.offered), [['web_fetch', 'web_search'], undefined, ['web_fetch'], undefined, [], ['web_fetch', 'web_search'], null, undefined, ['web_fetch', 'web_search']]);
   assert.ok(!JSON.stringify(records).includes(SECRET));
 });
+
+test('a session opened again notes no list its records hold already, and counts the names they hold', async () => {
+  const ask = async (held, ...lists) => {
+    const records = [];
+    const booking = await modelPortFor({ read: async () => held, append: async (rows) => { records.push(...rows); } }, { key: 'chat:again', beforeRequest: () => ({ holdUsd: 1 }) });
+    for (const offered of lists) await booking.models.beforeRequest({ model: 'm', offered });
+    return records.filter((row) => row.kind === RUNNER_RECORDS.request);
+  };
+  const names = (list) => Array.from({ length: 1_000 }, (_, i) => `t${list}_${i}`);
+  const first = await ask([], ...Array.from({ length: 10 }, (_, list) => names(list)));
+  assert.equal(first.filter((row) => row.data.offered?.length === 1_000).length, 10);
+  assert.deepEqual((await ask(first, names(9), ['read'], ['read'])).map((row) => row.data.offered), [undefined, null, undefined]);
+});
