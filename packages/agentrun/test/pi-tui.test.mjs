@@ -1467,6 +1467,12 @@ test("several questions in a call stay readable without a notice or result, one 
   assert.match(chatText(screen), /How many\?\nWhich color\? \[Green, Blue\]\nWhat size\?\n.*Which room\?/);
 });
 
+test("a plain notice can already include labels, and covers only the questions it names", () => {
+  const screen = questionScreen([assistant([askCall({ questions: [choices, { question: "Which room?" }] })], "toolUse")]);
+  showQuestion(screen, { question: "Which color? [Green, Blue]" });
+  assert.equal(chatText(screen), "Which room?\nagentrun: the run asks you: Which color? [Green, Blue] Your next message here is the answer.");
+});
+
 test("a failed or stopped question keeps its error alongside a successful ask", () => {
   const screen = questionScreen([
     assistant([askCall({ question: "Try again?" }, "bad")], "toolUse"),
@@ -1479,7 +1485,7 @@ test("a failed or stopped question keeps its error alongside a successful ask", 
   screen.event({ type: "tool_execution_end", toolCallId: "ask", toolName: "ask_person", result: askedResult(color.question), isError: false });
   showQuestion(screen, color);
   const drawn = chatText(screen);
-  assert.match(drawn, /Question refused/);
+  assert.match(drawn, /Try again\?[\s\S]*Question refused/);
   assert.equal(count(drawn, "Operation aborted"), 2);
   assert.equal(count(drawn, color.question), 1);
 });
