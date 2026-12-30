@@ -37,7 +37,7 @@ class World:
         subprocess.run(["git", "clone", "-q", up, d], check=True, capture_output=True, env={**os.environ, **ENV})
         self.body, self.kind, self.uid, self.perm, self.fork = "@our-bot review", "User", 5, "write", REPO
         self.move = self.dead = False; self.status = "completed"; self.answer = None; self.checks = []; self.log = []; self.sent = {}; self.fail = None; self.reviews = []; self.leave = "secret"
-        self.threads = [self.thread(101, GR, "src/a.py", 10, "**Bug one** is wrong", True)]; self.reads = 0; self.guest = None; self.set_ = {}; self.busy = self.under_way = 0; self.slept = []; self.files = self.refuse = None
+        self.threads = [self.thread(101, GR, "src/a.py", 10, "**Bug one** is wrong", True)]; self.reads = 0; self.guest = None; self.set_ = {}; self.busy = self.under_way = 0; self.slept = []; self.files = self.refuse = self.refuse_file = None
 
     def thread(self, i, by, path, line, body, resolved=False, closer="claudio-michel[bot]", answers=()):
         """As GitHub gives it: whoever resolved it is a "User" there, an App too."""
@@ -60,6 +60,7 @@ class World:
         if "/check-runs/" in q: return {"status": "in_progress"}
         if q.endswith("/issues/3/comments"): return [{"body": f"Last reviewed commit: [x](https://github.com/o/r/commit/{self.last})", "user": {"id": GR}, "updated_at": "2026-01-01T00:00:00Z"}, {"body": f"Last reviewed commit: [x](https://github.com/o/r/commit/{self.base})", "user": {"id": 1}, "updated_at": "2026-01-02T00:00:00Z"}]
         if q.endswith("/reviews") and m == "GET": return self.reviews
+        if q.endswith("/pulls/3/comments") and len(self.at_files) == self.refuse_file: raise RuntimeError(f"{m} {q}: 422")
         if q.endswith("/reviews") and body["comments"] and self.refuse: raise RuntimeError(f"{m} {q}: {self.refuse}")
         if q.endswith("/events"): return self.events
         if q == "/graphql": return {"data": {"repository": {"pullRequest": {"reviewThreads": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": self.threads}}}}}
@@ -99,6 +100,7 @@ class World:
 
     closed = property(lambda s: [b for m, p, b in s.log if m == "PATCH"])
     posted = property(lambda s: [b for m, p, b in s.log if m == "POST" and p.endswith("/reviews")])
+    told = property(lambda s: [b["body"] for m, p, b in s.log if m == "POST" and p.endswith("/issues/3/comments")])
     at_files = property(lambda s: [b for m, p, b in s.log if m == "POST" and p.endswith("/pulls/3/comments")])
     runs = property(lambda s: [b for m, p, b in s.log if m == "POST" and p.endswith("/runs")])
 
@@ -310,7 +312,16 @@ class T(unittest.TestCase):
         """The finished review isn't lost: once more, with every finding on its file. Any other refusal is a failure."""
         w = self.world(); w.answer = A([F(), F(path="nowhere.py", line=1, title="Elsewhere")], [FIXED]); w.refuse = 422; w.go(); self.assertIsNone(w.error); first, second = w.posted
         self.assertEqual((len(first["comments"]), second["comments"], len(w.at_files)), (1, [], 2)); self.assertIn("New bug", second["body"]); self.assertIn("Elsewhere", second["body"]); self.assertEqual((w.closed[0]["conclusion"], w.closed[0]["external_id"]), ("failure", f"whole:{w.head}:main"))
-        with tempfile.TemporaryDirectory() as t: w = World(t); w.answer = A([F()], [FIXED]); w.refuse = 403; w.go(); self.assertEqual(w.at_files, []); self.assertNotIn("external_id", w.closed[0])
+        with tempfile.TemporaryDirectory() as t: w = World(t); w.answer = A([F()], [FIXED]); w.refuse = 403; w.go(); self.assertEqual(w.at_files, []); self.assertNotIn("external_id", w.closed[0]); self.assertIn("New bug", w.told[0])
+
+    def test_refused_altogether(self):
+        """Comments on files refused, the first one or the third: every finding stands in one comment, red, and the next review begins at the old commit."""
+        L = [F(path=f"no{i}.py", title=f"Bug number {i}") for i in (1, 2, 3)]
+        for nth in (1, 3):
+            with self.subTest(nth), tempfile.TemporaryDirectory() as t:
+                w = World(t); w.answer = A(L, [FIXED]); w.refuse_file = nth; w.go(); self.assertIsNone(w.error); self.assertEqual((w.closed[0]["conclusion"], w.posted), ("failure", [])); self.assertNotIn("external_id", w.closed[0])
+                x, short = w.told; [self.assertIn(f"Bug number {i}", x) for i in (1, 2, 3)]; self.assertIn("only in part", short)
+                self.assertNotIn("Last reviewed commit", x); self.assertNotIn("<!--", x); self.assertEqual(R.last_read([("1", f"Last reviewed commit: [x](https://github.com/o/r/commit/{w.last})"), ("2", x), ("3", short)], "h", lambda s: True)[0], w.last)
 
     @staticmethod
     def world_thread(w, how): return w.thread(101, GR, "src/a.py", 10, "**Bug one** is wrong", **how)

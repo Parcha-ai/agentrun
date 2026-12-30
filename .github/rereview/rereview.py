@@ -578,11 +578,14 @@ def main_run():
         send = lambda body, comments: gh("POST", f"/repos/{repo}/pulls/{n}/reviews", {"commit_id": head, "event": "COMMENT", "body": body, "comments": comments})
         def on_files(F):  # one by one, a review can't carry them; first, so that a review never stands without them
             for c in words_of([{**f, "on": False} for f in F])[2]: gh("POST", f"/repos/{repo}/pulls/{n}/comments", c)
-        on_files([f for f in findings if not f["on"]]); body, comments, _ = words_of(findings)
-        try: send(body, comments)
+        try:
+            on_files([f for f in findings if not f["on"]]); body, comments, _ = words_of(findings)
+            try: send(body, comments)
+            except RuntimeError as x:
+                if not comments or not str(x).endswith(" 422"): raise
+                on_files([f for f in findings if f["on"]]); send(words_of([{**f, "on": False} for f in findings])[0], [])  # a line GitHub doesn't know: all of them on files
         except RuntimeError as x:
-            if not comments or not str(x).endswith(" 422"): raise
-            on_files([f for f in findings if f["on"]]); send(words_of([{**f, "on": False} for f in findings])[0], [])  # a line GitHub doesn't know: all of them on files, so that a finished review is not lost
+            print("::warning::the review was refused:", x); tell(gh, repo, n, in_words(findings)); raise Stop("GitHub took the review only in part; its findings are in a comment")
         s = score(findings, left); back = sum("why" in o for o in fixed); close(gh, repo, k, "success" if s == 5 else "failure", f"{s}/5", f"{len(findings)} new, {len(left)} still open, {len(fixed) - back} fixed, {back} taken back, {len(by_person)} settled by a person. This check is not an approval.", mark, voices)
         for o in fixed:
             if not o["mine"] or o["resolved"] or o.get("where"): continue
@@ -590,6 +593,12 @@ def main_run():
             except RuntimeError as x: print("::warning::a settled thread stayed open:", x)  # the review stands as it is
     except Stop as s: print(NOT + ":", s); close(gh, repo, k, "failure", NOT, f"{NOT}: {s}. This commit has not been looked at."); tell(gh, repo, n, f"{NOT}: {s}. Commit {head[:12]} has not been looked at.")
     except Exception as x: print("::error::", type(x).__name__, str(x)[:300]); close(gh, repo, k, "failure", NOT, f"{NOT}: the review failed. This commit has not been looked at."); tell(gh, repo, n, f"{NOT}: the review failed. Commit {head[:12]} has not been looked at."); raise
+
+
+def in_words(findings):
+    """A paid review GitHub refused, as one plain comment. Never the line that names the commit as read, nor a mark: the next
+    review then begins at the old commit again and finds what has no thread."""
+    return "\n\n".join(["This review could not be written beside the code. What it found:"] + [f"**{f['priority']}** {as_path(f['path'])} line {f['line']}: **{in_line(f['title'], 240)}**\n\n{safe(f['failure'], 1600)}" for f in findings] + ([] if findings else ["Nothing new."]))
 
 
 def tell(gh, repo, n, text):
