@@ -108,6 +108,13 @@ export interface JournalSessionStoreOptions {
    */
   cut?: (text: string) => string;
   /**
+   * The host's cut of a value said over several entries of one message
+   * (ModelPort.cutRecords): the CLI writes an entry per block. The entries of
+   * each release go through it together, before `cut`; one that throws fails
+   * as `cut` does.
+   */
+  cutRecords?: <T>(records: readonly T[]) => readonly T[];
+  /**
    * Told once, when `cut` throws: the drive's failure path (`ctx.halt`), so
    * a cut that fails on the coalescing timer, where no caller awaits it,
    * still stops the drive.
@@ -119,6 +126,25 @@ export interface JournalSessionStoreOptions {
    * the log already held is not told again.
    */
   onChildSummary?: (child: string) => void;
+}
+
+type Held = { stream: string; entry: TranscriptLine } | { message: TranscriptEntry; of?: string };
+
+/** `held` through the host's cut of records, in order. An entry of the normalized transcript goes as a record of its text
+ *  under its message's id, marked: the CLI's own lines of that message say the same words, and are read apart. */
+function joinedCut(held: readonly Held[], cutRecords: NonNullable<JournalSessionStoreOptions['cutRecords']>): readonly Held[] {
+  const textOf = (item: Held) => ('message' in item && item.of !== undefined && 'text' in item.message && typeof item.message.text === 'string' ? item.message.text : undefined);
+  const records = cutRecords(held.map((item): unknown => {
+    if (!('message' in item)) return item.entry;
+    const text = textOf(item);
+    return text === undefined ? null : { type: 'assistant', message: { id: `said:${item.of}`, role: 'assistant', content: [{ type: 'text', text }] } };
+  }));
+  return held.map((item, at) => {
+    if (!('message' in item)) return { ...item, entry: records[at] as TranscriptLine };
+    if (textOf(item) === undefined) return item;
+    const { text } = (records[at] as { message: { content: { text: string }[] } }).message.content[0]!;
+    return { ...item, message: { ...item.message, text } as TranscriptEntry };
+  });
 }
 
 /**
@@ -153,12 +179,13 @@ export class JournalSessionStore {
   private readonly callScopes = new Map<string, string>();
   /** The clocks of the waits on each call, by its id: each one restarts its wait. */
   private readonly clocks = new Map<string, Set<() => void>>();
-  private held: ({ stream: string; entry: TranscriptLine } | { message: TranscriptEntry })[] = [];
+  private held: Held[] = [];
   private timer: ReturnType<typeof setTimeout> | undefined;
   private readonly coalesceMs: number;
   private readonly timers: BarrierTimers;
   private readonly openMessageMs: number;
   private readonly cut: ((text: string) => string) | undefined;
+  private readonly cutRecords: JournalSessionStoreOptions['cutRecords'];
   private readonly onFailure: ((error: Error) => void) | undefined;
   /** The cut's failure, once it threw: every later release fails with it, and nothing held is sent. */
   private failure: Error | undefined;
@@ -176,6 +203,7 @@ export class JournalSessionStore {
     this.timers = options.timers ?? SYSTEM_TIMERS;
     this.openMessageMs = Math.max(OPEN_MESSAGE_MS, (options.streamIdleMs ?? 0) + 60_000);
     this.cut = options.cut;
+    this.cutRecords = options.cutRecords;
     this.onFailure = options.onFailure;
     this.onChildSummary = options.onChildSummary;
     for (const r of options.records) {
@@ -251,11 +279,12 @@ export class JournalSessionStore {
     this.onChildSummary?.(child);
   }
 
-  /** An entry of the normalized transcript, held and committed with the lines around it. */
-  message(entry: TranscriptEntry): void {
+  /** An entry of the normalized transcript, held and committed with the lines around it. `of`: the id of the model's
+   *  message its text begins in (TranscriptSink), for the cut of a value said over a message's texts (`cutRecords`). */
+  message(entry: TranscriptEntry, of?: string): void {
     // A cut that threw (release): nothing more is taken.
     if (this.failure) throw this.failure;
-    this.held.push({ message: entry });
+    this.held.push({ message: entry, ...(of === undefined ? {} : { of }) });
     if (this.coalesceMs <= 0) this.release();
     else this.timer ??= setTimeout(() => this.releaseLater(), this.coalesceMs);
   }
@@ -275,7 +304,8 @@ export class JournalSessionStore {
     const cut = this.cut;
     let ready: ({ message: TranscriptEntry } | { stream: string; entry: TranscriptLine; id: string | undefined })[];
     try {
-      ready = this.held.map((item) =>
+      const held = this.cutRecords ? joinedCut(this.held, this.cutRecords) : this.held;
+      ready = held.map((item) =>
         'message' in item
           ? { message: cut ? (cutBody(item.message, cut) as TranscriptEntry) : item.message }
           : { stream: item.stream, entry: cut ? (cutBody(item.entry, cut) as TranscriptLine) : item.entry, id: item.entry.uuid }
