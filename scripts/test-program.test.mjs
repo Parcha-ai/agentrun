@@ -41,3 +41,14 @@ test('a missing program fails the test whenever CI is set', (t) => {
   process.env.CI = '';
   assert.throws(() => skipIfMissing('jq'), { message: 'needs jq on PATH' });
 });
+
+test('only the first missing program reaches the test as a skip reason', (t) => {
+  const bin = isolatedPath(t);
+  writeFileSync(join(bin, 'gs'), '', { mode: 0o755 });
+  const reasons = [];
+  const context = { skip: (reason) => reasons.push(reason) };
+  assert.equal(skipIfMissing(['gs', 'pdfinfo', 'pdftoppm'], context), 'needs pdfinfo on PATH');
+  process.env.CI = '1';
+  assert.throws(() => skipIfMissing('jq', context), { message: 'needs jq on PATH' });
+  assert.deepEqual(reasons, ['needs pdfinfo on PATH']);
+});
