@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
+import { anthropicPolicy } from "@parcha/agentrun-harness-claude";
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { runModels, FAUX_ENV } from "../dist/model.js";
@@ -9,10 +10,11 @@ import { allowancesNowOf, capNowOf, ceilingNowOf, keyNowOf, KINDS } from "../dis
 import { journalEntries } from "../dist/runner/journal-reader.js";
 import { heldRedactor } from "../dist/runner/redact.js";
 import { createWorkflowLoop } from "../dist/runner/workflow-loop.js";
+import { workflowSpecOf } from "../dist/runner/workflow-spec.js";
 import { nodeRunner } from "../dist/workflow/node-runner.js";
 import { taskScope } from "../dist/workflow/node.js";
 import { cap, quiet, SONNET } from "./adapter-pi-cap-support.mjs";
-import { closeOpenSessions, piAdapterSpec } from "./conformance-pi-adapter.mjs";
+import { closeOpenSessions, piAdapterSpec, scriptedOrigin } from "./conformance-pi-adapter.mjs";
 import { within } from "./runner-support.mjs";
 import { storeOn } from "./store-helpers.mjs";
 import { answerFlow, FAUX } from "./support.mjs";
@@ -32,12 +34,12 @@ const p2 = park("p2", 5);
 const retry1 = raised(5, "p1", [11]);
 const r2 = raised(7, "p2", [12]);
 
-async function seededClaim(store, kind, history, waiting) {
+async function seededClaim(store, kind, history, waiting, launch) {
   const agentId = `agent-${kind}`;
   const revisionId = `rev-${kind}`;
   const runId = `run-${kind}`;
   await store.agents.create({ id: agentId, name: agentId }, { id: revisionId, kind, body: kind === "workflow" ? { workflow } : {} });
-  await store.runs.create({ id: runId, agentId, revisionId });
+  await store.runs.create({ id: runId, agentId, revisionId }, ...(launch ? [{ body: launch }] : []));
   const claim = await store.claim(runId, "runner-raise", { leaseMs: 60_000 });
   assert.ok(claim);
   const journal = store.journal(claim);
@@ -223,6 +225,70 @@ test("the root raise fold keeps pause identity and the latest raw raise", async 
     assert.equal(capNowOf(launchCap, after), 7);
     assert.equal(ceilingNowOf(6, after), undefined);
     assert.equal(keyNowOf(after), 8);
-    assert.equal(allowancesNowOf(after), undefined);
+    assert.deepEqual(allowancesNowOf(after), r1.data.allowances);
   });
 });
+
+/** An Anthropic Messages origin whose answer submits the workflow's {answer}. */
+const submits = async (_url, init) => new Response([
+  { type: "message_start", message: { id: "msg_0", type: "message", role: "assistant", model: JSON.parse(init.body).model, content: [], stop_reason: null, usage: { input_tokens: 10, output_tokens: 1 } } },
+  { type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "toolu_0", name: "submit", input: {} } },
+  { type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: JSON.stringify({ answer: 42 }) } },
+  { type: "content_block_stop", index: 0 },
+  { type: "message_delta", delta: { stop_reason: "tool_use", stop_sequence: null }, usage: { output_tokens: 5 } },
+  { type: "message_stop" },
+].map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""), { status: 200, headers: { "content-type": "text/event-stream" } });
+
+for (const kind of ["agentic", "workflow"]) {
+  test(`${kind}: a run whose allowances were raised, then sent the same raise again, is held to the raised ones on the claim after its runner is lost`, { timeout: 60_000 }, async (t) => {
+    const model = { ...SONNET, chargedBy: "anthropic" };
+    // The raise is nearly all openai's. It leaves the run no pool, and the model's provider room for one request: read with
+    // the launch's allowances, the raised cap would leave a pool of $50 that any provider could draw.
+    const launch = { time_usd: 0, other_usd: 0, allowances: [{ provider: "anthropic", usd: 0.0001 }, { provider: "openai", usd: 5 }] };
+    const now = { ...launch, allowances: [{ provider: "anthropic", usd: 0.2 }, { provider: "openai", usd: 54.8 }] };
+    const capUsd = 55;
+    const { store, clock } = await storeOn(t);
+    const { claim: { runId } } = await seededClaim(store, kind, [p1, raised(capUsd, "p1", [10], { allowances: now.allowances })], undefined, { input: { question: "What is six times seven?" }, title: "t", place: { mode: "runner" }, max_cost_usd: 5.0001, limits: launch });
+    /** The next claim of the run, its last one's runner gone, and a loop on it whose model answers by `fetch`. */
+    const claimed = async (runner, fetch) => {
+      clock.now += 61_000;
+      const claim = await store.claim(runId, runner, { leaseMs: 60_000 });
+      assert.ok(claim, `${runner} claims the run`);
+      const signal = new AbortController();
+      t.after(() => signal.abort());
+      const delivered = Promise.withResolvers();
+      const rule = { capUsd: 5.0001, park: (refusal, at = 5.0001) => cap.parkOf(refusal, at), checkRaise: cap.checkRaise, followUpOf: cap.followUpOf };
+      const make = kind === "agentic"
+        ? createAdapterLoop(async (one, run) => ({ ...(await piAdapterSpec({ script: [{ say: "done" }], tools: {}, hooks: quiet }, { fetch })(one, run)), cap: rule, runCap: { capUsd: () => 5.0001, modelOf: () => model, allowances: () => launch.allowances } }))
+        : createWorkflowLoop(workflowSpecOf({ store, providerOf: () => ({ modelId: model.id, api: "anthropic-messages", origin: "https://faux.invalid", credential: () => "not-a-secret-x", policy: anthropicPolicy({ model: model.id, tools: [] }), price: () => 0.012, capModel: model, fetch }) }));
+      const loop = make({ journal: (one) => store.journal(one), flush: () => store.flush(), signal: signal.signal, delivered: delivered.promise, redact: heldRedactor((text) => text) });
+      const worked = loop.start(claim);
+      worked.catch(() => undefined);
+      return { loop, worked, signal, delivered };
+    };
+
+    // The second claim takes the same raise again, and its runner is lost with its request out.
+    const out = Promise.withResolvers();
+    const second = await claimed("runner-second", (_url, init) => new Promise((_, reject) => {
+      out.resolve();
+      init.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+    }));
+    const again = await store.command(runId, { kind: "raise", body: { capUsd, limits: now } });
+    assert.deepEqual(await within(second.loop.command(again), "the raise is checked", 15_000), { taken: true });
+    second.delivered.resolve();
+    await within(out.promise, "its request is out", 15_000);
+
+    const sent = [];
+    const answers = kind === "agentic" ? scriptedOrigin([{ say: "done" }], []) : submits;
+    const third = await claimed("runner-third", (...asked) => { sent.push(asked); return answers(...asked); });
+    second.signal.abort();
+    third.delivered.resolve();
+    const end = await within(third.worked, "the run ends or parks", 15_000);
+    const { summary } = await store.runs.get(runId);
+    assert.deepEqual([end.state, sent.length], ["parked", 0], `the lost request took what anthropic had, and openai's is not its to draw: ${summary}`);
+    assert.match(summary, /anthropic's allowance and the run's remaining budget can't cover this request/);
+    const entries = await journalEntries(store.readJournal(runId), ctx);
+    assert.deepEqual(entries.filter((entry) => entry.kind === KINDS.raise).map(({ data }) => [data.capUsd, data.allowances]), [[capUsd, now.allowances], [capUsd, undefined]], "the raise sent again names no allowances");
+    assert.deepEqual([capNowOf(5.0001, entries), allowancesNowOf(entries)], [capUsd, now.allowances]);
+  });
+}

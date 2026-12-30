@@ -115,7 +115,8 @@ export function questionsOf(args: Fields, redact: (s: string) => string = s => s
     if (questions.length === 4) {
       const last = questions[3]!;
       last.question = clip(last.question + "\n" + question, 2000);
-      // What the person gives answers one question, and here are two.
+      // What the person presses or gives answers one question, and here are two.
+      delete last.options;
       inWords(last);
       continue;
     }

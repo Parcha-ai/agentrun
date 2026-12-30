@@ -273,7 +273,7 @@ test("an output the guard refuses is named, never fetched another way; the other
 /** A binary glTF file's bytes: its 12-byte header (magic "glTF", version 2, length) and some of its body. */
 const GLB = Uint8Array.from([0x67, 0x6c, 0x54, 0x46, 0x02, 0, 0, 0, 0x4c, 0, 0, 0, ...Array.from({ length: 64 }, (_, i) => (i * 29) & 0xff)]);
 
-test("images, audio, video and .glb 3D models are saved: any other output is answered with its URL, never written", async () => {
+test("images and .glb models save while JSON keeps its URL and is never written", async () => {
   const mesh = "https://v3.fal.media/files/zebra/model.glb";
   const data = "https://v3.fal.media/files/zebra/meta.json";
   const gw = gateway(completes({ images: [{ url: CDN, content_type: "image/png" }], model_mesh: { url: mesh, content_type: "model/gltf-binary" }, meta: { url: data, content_type: "application/json" } }));
@@ -283,7 +283,7 @@ test("images, audio, video and .glb 3D models are saved: any other output is ans
   assert.deepEqual(answer.files.map((f) => f.content_type).sort(), ["image/png", "model/gltf-binary"]);
   assert.ok(answer.files.some((f) => f.path.endsWith(".glb") && f.bytes === GLB.length), "the mesh saved whole, as .glb");
   assert.deepEqual(answer.unsaved.map((u) => u.url), [data]);
-  assert.match(answer.unsaved[0].refused, /\.glb 3D models alone/);
+  assert.match(answer.unsaved[0].refused, /\.glb.*\.fbx.*\.obj.*\.stl.*\.ply.*\.usdz.*\.gltf.*\.mtl.*\.bvh/);
   assert.deepEqual(net.dialled.map((d) => d.url).sort(), [CDN, mesh].sort(), "the JSON is never downloaded");
 });
 
@@ -749,4 +749,39 @@ test("a status or result read that fails while the run goes on is an error, neve
     assert.deepEqual([answer.ok, "pending" in answer, answer.request_id], [false, false, REQ], JSON.stringify(answer));
     assert.match(answer.error, /could not be read/);
   }
+});
+
+test("collecting FBX and OBJ twice keeps the same downloads and their types", async () => {
+  const clip = "https://cdn.example/clip.FBX?part=1";
+  const mesh = "https://cdn.example/download";
+  const fbx = Buffer.from("Kaydara FBX Binary  \0\x1a\0\xff", "latin1");
+  const obj = Buffer.from("v 0 0 0\nv 1 1 1\n");
+  const result = { motion: { url: clip, content_type: "application/x-fbx" }, mesh: { url: mesh, file_name: "model.obj", content_type: "text/plain" } };
+  const net = network({ [clip]: () => new Response(fbx), [mesh]: () => new Response(obj, { headers: { "content-type": "text/plain" } }) });
+  const { dir, ws } = work();
+  const collect = () => run(ledger(), { model: MODEL, request_id: REQ }, deps({ fetch: gateway(completes(result)).fetch, work: ws, guard: net.guard }));
+  const expected = [
+    { url: clip, path: `media/fal-${REQ}-1.fbx`, bytes: fbx.length, content_type: "application/octet-stream" },
+    { url: mesh, path: `media/fal-${REQ}-2.obj`, bytes: obj.length, content_type: "application/octet-stream" },
+  ];
+  assert.deepEqual((await collect()).files, expected);
+  assert.deepEqual((await collect()).files, expected.map((file) => ({ ...file, kept: true })));
+  assert.deepEqual(net.dialled.map(({ url }) => url), [clip, mesh]);
+  assert.deepEqual(readFileSync(join(dir, expected[0].path)), fbx);
+  assert.deepEqual(readFileSync(join(dir, expected[1].path)), obj);
+});
+
+test("a page in place of an FBX is refused and a ZIP stays at its URL", async () => {
+  const url = "https://cdn.example/motion.fbx";
+  const zip = "https://cdn.example/archive.zip";
+  const net = network({ [url]: () => new Response("<html>expired</html>", { headers: { "content-type": "application/octet-stream" } }) });
+  const { ws } = work();
+  const gw = gateway(completes({ files: [{ url }, { url: zip, content_type: "application/octet-stream" }] }));
+  const answer = await run(ledger(), { model: MODEL, request_id: REQ }, deps({ fetch: gw.fetch, work: ws, guard: net.guard }));
+  assert.deepEqual(answer.files, []);
+  assert.deepEqual(answer.unsaved.map((f) => f.url), [url, zip]);
+  assert.match(answer.unsaved[0].refused, /HTML/);
+  assert.match(answer.unsaved[1].refused, /\.fbx.*\.obj/);
+  assert.deepEqual(net.dialled.map((d) => d.url), [url]);
+  assert.equal(await ws.stat(`media/fal-${REQ}-1.fbx`), undefined);
 });
