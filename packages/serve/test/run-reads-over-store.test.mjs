@@ -14,6 +14,9 @@ const { launchBody } = await import("../dist/run-launch.js");
 const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
 const { listRunFiles, readRunFile, runBrowserState, runGraphView, runTimelines } = await import("../dist/run-reads-over-store.js");
 
+const { exportReadsOverStore } = await import("../dist/run-export-store.js");
+const { ApiError } = await import("../dist/errors.js");
+
 const dirs = [];
 after(() => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
@@ -55,6 +58,24 @@ test("listRunFiles lists none for a run with no folder", async () => {
   await store.runs.create({ id: "run-1", agentId: "a1", revisionId: "r1" });
   const answer = await listRunFiles(store, "run-1", deps());
   assert.deepEqual(answer, { run_id: "run-1", files: [], complete: true, truncated: false });
+});
+
+test("listRunFiles says how many files its Workspace left out, and an export carries that list as one that is not whole", async () => {
+  const store = await freshStore();
+  await store.runs.create({ id: "run-1", agentId: "a1", revisionId: "r1" });
+  const work = tempDir("agentrun-ws-");
+  writeFileSync(join(work, "a.txt"), "A");
+  const left = (unshown) => deps({ runWorkspace: async () => Object.assign(localWorkspace(work), { unshown: () => unshown }) });
+  const answer = await listRunFiles(store, "run-1", left(2));
+  assert.deepEqual([answer.unshown, answer.files.length, answer.truncated], [2, 1, false]);
+  assert.ok(!("unshown" in (await listRunFiles(store, "run-1", left(0)))));
+  const exported = (runReads) => exportReadsOverStore(store, "run-1", { runReads }).files();
+  const some = await exported(left(2));
+  assert.deepEqual([some.files.map((file) => file.path), some.truncated], [["a.txt"], true]);
+  assert.equal((await exported(left(0))).truncated, false);
+  const refuses = (reason) => deps({ runWorkspace: async () => { throw new ApiError("system_file_forbidden", "no", { details: { reason } }); } });
+  assert.deepEqual(await exported(refuses("unchecked")), { files: [], truncated: true }, "a folder that is not checked");
+  await assert.rejects(exported(refuses("other")), (e) => e.code === "system_file_forbidden");
 });
 
 test("listRunFiles refuses a withheld run (403) before reading any file", async () => {

@@ -50,6 +50,8 @@ export type RunDetailProps = {
   harnessSteers: boolean;
   rows: TimelineRow[];
   files: RunFile[];
+  /** How many of its files the server left out of the list (RunFileList.unshown). */
+  unshown?: number;
   /** The output schema of the revision the run started from: the Report reads an agentic run's result.output with it. */
   outputSchema?: Record<string, unknown>;
   /** Reads a file's text (the authenticated bytes from /v2/runs/{id}/files/{path}). */
@@ -190,7 +192,7 @@ function endedAtCap(cost: Run["cost"] | undefined, earlier: boolean): string {
 }
 
 /** The run page: Report / Timeline / Files tabs over AgentRun Server's run, timeline and files. */
-export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages, harnessSteers, rows, files, outputSchema, readFile, fileUrl, openFile = null, actions, embedded, onMessage, onApprove, tab: initial, graphView, costText, readLearningDiff, readLearning, readLearningResult, readComputer, computerEvery, onTakeOver, onHandBack, readComputers, readPaneFolder, onGrade, readTrace, readUsage, traceAt, freeRequests, team, ledBy }: RunDetailProps) {
+export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages, harnessSteers, rows, files, unshown, outputSchema, readFile, fileUrl, openFile = null, actions, embedded, onMessage, onApprove, tab: initial, graphView, costText, readLearningDiff, readLearning, readLearningResult, readComputer, computerEvery, onTakeOver, onHandBack, readComputers, readPaneFolder, onGrade, readTrace, readUsage, traceAt, freeRequests, team, ledBy }: RunDetailProps) {
   // A run paused at its spend cap takes no message until its cap is raised (409 budget_reached): no composer for it.
   const native = run.native;
   const sdk = backendSdkOf(run);
@@ -437,7 +439,7 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
           {(tab === "report" || tab === "timeline") && <RunUsed used={learning?.used ?? null} agentId={run.agent_id} />}
           {(tab === "report" || tab === "timeline") && changes && <RunChanges got={changes.got} retry={changes.retry} />}
           {tab === "learning" && <RunLearningResult key={run.run_id} run={run} read={readLearningResult} onViewChanges={changes ? () => setTab("report") : undefined} />}
-          {tab === "files" && <RunFiles files={files} onOpen={show} showHidden={showHidden} onShowHidden={setShowHidden} pane={run.pane ? { name: pane?.name ?? run.pane, agent: agentName ?? run.agent_id, ...(paneFolder ? { folder: paneFolder } : {}) } : undefined} />}
+          {tab === "files" && <RunFiles files={files} unshown={unshown} onOpen={show} showHidden={showHidden} onShowHidden={setShowHidden} pane={run.pane ? { name: pane?.name ?? run.pane, agent: agentName ?? run.agent_id, ...(paneFolder ? { folder: paneFolder } : {}) } : undefined} />}
         </div>
           {tab === "screen" && hasScreen && <ScreenPanel runId={run.run_id} screen={screen} machine={machine} opens={screenOpens} followUp={view.canMessage && view.messageMode === "follow_up"} metered={metered} waitsFor={run.status === "input_required" && run.pending?.kind !== "stopped" ? run.pending?.kind : undefined} keptUntil={run.status === "input_required" ? keptUntil : undefined}
             onTake={onTakeOver ? take : undefined} onHand={onHandBack ? () => hand() : undefined} recordings={run.recordings} fileUrl={fileUrl} rows={rows} working={view.live} onOpenCall={openInTrace} seek={seek} />}

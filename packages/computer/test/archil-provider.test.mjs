@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { gunzipSync } from "node:zlib";
+import { gunzipSync, gzipSync } from "node:zlib";
 import { ARCHIL_LABEL_VALUE, DISK, fakeArchil, KEY, REGION } from "./fake-archil-sandbox.mjs";
 import { fakeObjects } from "./fake-archil.mjs";
 
@@ -677,7 +677,7 @@ test("a run's park: release stop pauses an Archil sandbox, its processes and mou
 
 /** The verbs `computer`'s root helper was run with, and what Archil was asked of its sandbox, both in order. */
 const letGoSteps = (vendor, computer) => ({
-	helper: vendor.fake.rootRuns.filter(({ machine }) => machine === vendor.machineOf(computer.id).id).map(({ verb }) => verb).filter((verb) => ["end-programs", "sync", "checkin"].includes(verb)),
+	helper: vendor.fake.rootRuns.filter(({ machine }) => machine === vendor.machineOf(computer.id).id).map(({ verb }) => verb).filter((verb) => ["end-programs", "sync", "read-links", "checkin"].includes(verb)),
 	asked: vendor.calls.filter(([name, id]) => ["resume", "stop", "delete"].includes(name) && id === computer.id).map(([name]) => name),
 });
 
@@ -693,6 +693,22 @@ test("a paused Archil sandbox that is deleted runs again first and lets its fold
 	assert.deepEqual(letGoSteps(vendor, computer), { helper: ["end-programs", "sync", "checkin"], asked: ["resume", "stop", "delete"] }, "its programs ended first");
 	assert.equal(vendor.machineOf(computer.id).box.mounted, undefined, "the folder let go");
 	assert.equal(vendor.records.get(computer.id).status, "deleted");
+});
+
+test("a delete told of links ends a running sandbox's programs first, reads its links and lets its folder go; programs that go on have none read", async () => {
+	const texts = gzipSync(Buffer.from("a\0../up\0end\0")).toString("base64");
+	for (const [end, steps, told] of [[{ exitCode: 0, output: "" }, ["end-programs", "sync", "read-links", "checkin"], ["../up"]], [{ exitCode: 4, output: "still running: 41" }, undefined, undefined]]) {
+		const { vendor, provider } = await setup({}, { host: { ...QUIET.host, archil: { "read-links": { exitCode: 0, output: texts }, "end-programs": end } } });
+		const computer = made(await create(provider, archilSpec()));
+		made(await computer.tripwire);
+		const said = [];
+		made(await provider.release(computer, "delete", { links: (read) => void said.push(read?.map((text) => Buffer.from(text).toString())) }));
+		assert.deepEqual(said, [told]);
+		const { helper } = letGoSteps(vendor, computer);
+		if (steps) assert.deepEqual(helper, steps);
+		else assert.ok(!helper.includes("read-links") && helper.at(-1) === "checkin", helper.join());
+		assert.equal(vendor.records.get(computer.id).status, "deleted");
+	}
 });
 
 test("a paused Archil sandbox whose programs can't all be ended lets nothing go and is deleted at once, and that is said", async () => {

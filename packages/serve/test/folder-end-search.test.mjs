@@ -7,6 +7,7 @@ import { saveArchilSettings, storeAgentDisk } from "../dist/archil-settings.js";
 import { putSealedKey } from "../dist/server-keys.js";
 import { startJanitor } from "../dist/workspace/computer-janitor.js";
 import { fileChecks } from "../dist/workspace/checked-files.js";
+import { linksReadBy } from "../dist/workspace/links-read.js";
 import { searchEndedFolders } from "../dist/workspace/folder-end-search.js";
 import { FOLDER_VALUES_MS, folderValues, readClean } from "../dist/workspace/folder-values.js";
 import { ARCHIL_API_KEY_ROW, runKey, serverRunWorkspace } from "../dist/workspace/index.js";
@@ -43,7 +44,8 @@ async function ended(t, files = { "notes.md": "clean", "bad.md": `see ${CANARY}`
   const claim = await db.claim("run-1", "runner-a");
   const at = { runId: "run-1", agentId: "agent-1", disk: DISK };
   const values = folderValues(db.settings, sealKey, sealedKeys.clock);
-  await values.add(at, [CANARY]);
+  await values.add(at, [CANARY], "m-1");
+  await values.mounted(at, "m-1", "box-1");
   await intervals.opened({ provider: "e2b", providerId: "box-1", runId: "run-1", kind: "sandbox", startedAt: 1 });
   const control = archilControlFetch({ existing: [{ identifier: "u-1", type: "token", nickname: `agentrun:run-1:${claim.epoch}`, token: "fake-token", disk: DISK }, { identifier: "u-2", type: "token", nickname: "agentrun:run-2:1", token: "fake-token-2", disk: DISK }] });
   const log = [];
@@ -151,6 +153,9 @@ test("a search cut short keeps what it found clean, and a later pass goes on fro
   run.disk.getRangeStream = stream;
   run.clock.ahead = 20 * 60_000;
   await run.pass();
+  assert.equal(await run.state(), "holding", "the second pass is waited after twice as long");
+  run.clock.ahead = 30 * 60_000;
+  await run.pass();
   assert.equal(await run.state(), "through");
   assert.equal(await run.shown("b.md"), "clean b");
 });
@@ -207,6 +212,163 @@ test("a link alone doesn't keep the values: it is counted, and never handed on",
   await run.pass();
   assert.deepEqual([await run.state(), (await run.db.settings.get(ROW)).links], ["through", 1]);
   await assert.rejects(run.shown("out"));
+});
+
+/** The run's computer let its folder go: `texts` of its links read, or not. */
+const letGo = async (run, texts) => {
+  const provider = vendorOf(run, () => texts);
+  await provider.attach({ id: "box-1" });
+  await provider.release({ id: "box-1" }, "delete");
+};
+/** What a claim keeps of the run's links (archil-claim.ts). */
+const linksIn = ({ values, at }) => ({
+  mounting: async () => {
+    const mount = `m-${Math.random()}`;
+    await values.add(at, [], mount);
+    return (computer) => values.mounted(at, mount, computer);
+  },
+  linksOf: (computer) => values.linksOf(at, computer),
+});
+/** One provider object of a claim, each of whose deletes reads the links `texts` answers. */
+const vendorOf = (run, texts) => {
+  const provider = {
+    create: async () => ({ ok: true, value: { id: `box-${Math.random()}` } }),
+    attach: async ({ id }) => ({ ok: true, value: { id } }),
+    release: async (_ref, _how, context) => (context?.links?.(texts()?.map((text) => Buffer.from(text))), { ok: true }),
+  };
+  return linksReadBy(provider, linksIn(run));
+};
+
+test("a key only in a link's text, copied into a file by a later turn, is not shown; a folder of clean links shows its new files", async (t) => {
+  for (const [why, texts, shows] of [
+    ["clean", ["../lib/a.js", "../lib/b.js"], true],
+    ["a key", ["../lib/a.js", `x/${CANARY}`], false],
+    ["not read", undefined, false],
+    ["one link more than was read", ["../lib/a.js"], false],
+  ]) {
+    const run = await ended(t, { "a.md": "clean" });
+    run.disk.links.set(`${ROOT}/node_modules/.bin/a`, "../lib/a.js");
+    run.disk.links.set(`${ROOT}/node_modules/.bin/b`, "../lib/b.js");
+    await letGo(run, texts);
+    await run.end();
+    await run.gone();
+    await run.pass();
+    assert.equal(await run.state(), "through", why);
+    assert.ok(!JSON.stringify(await run.db.settings.get(ROW)).includes(CANARY));
+    // The later turn's computer has other values: only what this one left can say that the key is one.
+    await run.values.add(run.at, ["another-fake-canary"]);
+    run.disk.files.set(`${ROOT}/b.md`, Buffer.from(`see ${CANARY}`));
+    run.disk.files.set(`${ROOT}/c.md`, Buffer.from("new"));
+    assert.equal(await run.shown("a.md"), "clean", why);
+    if (shows) assert.equal(await run.shown("c.md"), "new", why);
+    else for (const name of ["b.md", "c.md"]) await assert.rejects(run.shown(name), /no such file|could not be checked/, why);
+  }
+});
+
+test("links read before the folder was mounted once more say nothing of it", async (t) => {
+  const run = await ended(t, { "a.md": "clean" });
+  run.disk.links.set(`${ROOT}/l`, "a.md");
+  await letGo(run, ["a.md"]);
+  assert.deepEqual((await run.values.read(run.at)).read, { links: 1, found: false });
+  await letGo(run, undefined);
+  assert.equal((await run.values.read(run.at)).read, undefined, "a later computer's were not read");
+  // A computer that is slow to go: the run's next claim has mounted the folder before its links are written down.
+  const late = await run.values.linksOf(run.at, "box-1");
+  await linksIn(run).mounting();
+  await late([Buffer.from("a.md")]);
+  assert.equal((await run.values.read(run.at)).read, undefined);
+  assert.equal(await run.values.linksOf(run.at, "box-1"), undefined, "nor does a delete begun after it count");
+  // Two mounts begun, the older one's computer known last: it doesn't take the newer one's place.
+  const older = await linksIn(run).mounting();
+  await (await linksIn(run).mounting())("box-3");
+  await older("box-2");
+  assert.equal(await run.values.linksOf(run.at, "box-2"), undefined);
+  assert.ok(await run.values.linksOf(run.at, "box-3"));
+  await run.end();
+  await run.gone();
+  await run.pass();
+  assert.equal((await run.db.settings.get(ROW)).found, true);
+});
+
+test("only the links of the computer that mounted the folder last count, as it was let go", async (t) => {
+  const NAME = `${ROOT}/l`;
+  const mount = { mount: { kind: "archil" } };
+  const later = async (run) => {
+    await run.end();
+    await run.gone();
+    await run.pass();
+    await run.values.add(run.at, ["another-fake-canary"]);
+    run.disk.files.set(`${ROOT}/b.md`, Buffer.from(`see ${CANARY}`));
+  };
+  const texts = (run) => () => [run.disk.links.get(NAME)];
+  const read = async (run) => (await run.values.read(run.at)).read;
+
+  for (const [why, before] of [
+    // The next claim writes its row, lets the old computer go, and mounts the folder in its own.
+    ["an earlier claim's computer", async (run, provider) => void (await provider.release({ id: "box-1" }, "delete"))],
+    // A claim's own first computer, let go for a second one made from the same spec.
+    ["the same claim's earlier one", async (run, provider) => {
+      const { value } = await provider.create(mount, {});
+      await provider.release(value, "delete");
+      assert.deepEqual(await read(run), { links: 1, found: false });
+    }],
+    // A claim takes the kept computer on, gives it up, and makes its next one with another provider object.
+    ["one attached before", async (run, provider) => {
+      await provider.attach({ id: "box-1" });
+      return () => provider.release({ id: "box-1" }, "delete");
+    }],
+  ]) {
+    const run = await ended(t, { "a.md": "clean" });
+    run.disk.links.set(NAME, "a.md");
+    await run.values.add(run.at, []);
+    const provider = vendorOf(run, texts(run));
+    const slow = await before(run, provider);
+    if (why.startsWith("an earlier")) assert.equal(await read(run), undefined, why);
+    await vendorOf(run, texts(run)).create(mount, {});
+    // The old one's delete begins only now.
+    await slow?.();
+    assert.equal(await read(run), undefined, why);
+    // Its program changes one link's text, and it is killed: nothing of it is read.
+    run.disk.links.set(NAME, `x/${CANARY}`);
+    assert.equal(await read(run), undefined, why);
+    await later(run);
+    await assert.rejects(run.shown("b.md"), /no such file|could not be checked/, why);
+  }
+
+  // One that is slow to go: the next one mounts the folder before its links are written down.
+  const run = await ended(t, { "a.md": "clean" });
+  run.disk.links.set(NAME, "a.md");
+  let began;
+  let go;
+  const slow = { create: async () => ({ ok: true, value: { id: `n-${Math.random()}` } }), release: (_ref, _how, { links }) => (links([Buffer.from("a.md")]), new Promise((done) => { go = () => done({ ok: true }); began?.(); })) };
+  const provider = linksReadBy(slow, linksIn(run));
+  const { value } = await provider.create(mount, {});
+  const begun = new Promise((done) => { began = done; });
+  const going = provider.release(value, "delete");
+  await begun;
+  await provider.create(mount, {});
+  go();
+  await going;
+  assert.equal(await read(run), undefined);
+});
+
+test("each pass that is not through makes the next one wait twice as long", async (t) => {
+  const run = await ended(t, { "a.md": "clean" });
+  await run.end();
+  await run.gone();
+  const stream = run.disk.getRangeStream;
+  run.disk.getRangeStream = (key, ...rest) => {
+    if (key.startsWith(`${ROOT}/`)) throw new Error("no answer");
+    return stream(key, ...rest);
+  };
+  let passes = 0;
+  const list = run.disk.listPage.bind(run.disk);
+  run.disk.listPage = (...a) => (passes++, list(...a));
+  for (let minutes = 0; minutes < 24 * 60 - 10; minutes += 10) {
+    run.clock.ahead = minutes * 60_000;
+    await run.pass();
+  }
+  assert.ok(passes >= 7 && passes <= 9, `${passes} passes in a day`);
 });
 
 test("values not searched by their last day are erased, the folder stays shut, and a purged run's row goes", async (t) => {

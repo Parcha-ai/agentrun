@@ -61,6 +61,7 @@ export function LiveRun({ v2, runId, caps, agentName, embedded, onChanged }: { v
   const [inFlight, setInFlight] = useState<InFlightItem[]>([]);
   const [rows, setRows] = useState<TimelineRow[]>([]);
   const [files, setFiles] = useState<RunFile[]>([]);
+  const [unshown, setUnshown] = useState(0);
   // What a person did here and the server refused: said until they act again, or, when the server was starting, until
   // the run is read well again (actRefusal). Reads of the run are numbered as they begin.
   const readsBegun = useRef(0);
@@ -97,7 +98,7 @@ export function LiveRun({ v2, runId, caps, agentName, embedded, onChanged }: { v
     const n = runReads.begin(), read = ++readsBegun.current;
     try {
       const [r, f] = await Promise.all([v2.getRun(runId), v2.listFiles(runId)]);
-      if (runReads.current(n)) { setRun(r); setFiles(f.files); setRunError(null); setReadWell(read); return r; }
+      if (runReads.current(n)) { setRun(r); setFiles(f.files); setUnshown(f.unshown ?? 0); setRunError(null); setReadWell(read); return r; }
     } catch (e) { if (runReads.current(n) && !quiet) setRunError(failure(e)); }
   };
   const restartFollow = () => setFollowGeneration((n) => n + 1);
@@ -283,7 +284,7 @@ export function LiveRun({ v2, runId, caps, agentName, embedded, onChanged }: { v
         } : undefined}
         costText={run.kind === "workflow" && !final && graph.data ? graphCostText(graph.data) : undefined}
         outputSchema={harness.state === "read" ? harness.outputSchema : undefined}
-        rows={rows} files={files} readFile={(f) => v2.readFile(runId, f.path)} fileUrl={(path) => v2.fileUrl(runId, path)} readTrace={() => v2.runTrace(runId)} readUsage={() => v2.runUsage(runId)} readPaneFolder={() => paneFolderOf(v2, run.agent_id)} freeRequests={caps?.limits?.free_model_requests} readLearningDiff={() => v2.runLearningDiff(runId)} readLearning={() => v2.runLearning(runId)} readLearningResult={() => v2.runLearningResult(runId)} readComputer={() => v2.runComputer(runId)} onTakeOver={() => computerMove(() => v2.takeOverComputer(runId))} onHandBack={(outcome) => computerMove(() => v2.handBackComputer(runId, outcome))} readComputers={() => v2.computers()} onMessage={message} onApprove={approve} onGrade={grade}
+        rows={rows} files={files} unshown={unshown} readFile={(f) => v2.readFile(runId, f.path)} fileUrl={(path) => v2.fileUrl(runId, path)} readTrace={() => v2.runTrace(runId)} readUsage={() => v2.runUsage(runId)} readPaneFolder={() => paneFolderOf(v2, run.agent_id)} freeRequests={caps?.limits?.free_model_requests} readLearningDiff={() => v2.runLearningDiff(runId)} readLearning={() => v2.runLearning(runId)} readLearningResult={() => v2.runLearningResult(runId)} readComputer={() => v2.runComputer(runId)} onTakeOver={() => computerMove(() => v2.takeOverComputer(runId))} onHandBack={(outcome) => computerMove(() => v2.handBackComputer(runId, outcome))} readComputers={() => v2.computers()} onMessage={message} onApprove={approve} onGrade={grade}
         actions={{ onStop: () => void act("stop"), onCancel: () => void act("cancel"), onArchive: () => void archive(), onRaiseCap: raiseCap, onRemoveWake: (id) => void removeWake(id), busy }} />
     </div>
   );

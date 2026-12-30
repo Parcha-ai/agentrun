@@ -521,6 +521,7 @@
         "TimelineRow.tool_result_text",
         "TimelineRow.learning",
         "ErrorBody.problems",
+        "RunFileList.unshown",
         "RunFile.unreadable",
         "RunFile.name",
         "DefinitionInput.repo",
@@ -79316,6 +79317,12 @@
           "truncated": {
             "type": "boolean",
             "description": "The list stopped at the server's cap."
+          },
+          "unshown": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "How many files are not listed, where this server checks a run's files before it hands them on: a file's name holds a key, or the folder held one before the file was made. Absent for none.",
+            "x-agentrun-serve": "unshown/1"
           }
         }
       },

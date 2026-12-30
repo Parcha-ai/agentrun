@@ -11,12 +11,13 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { posix } from "node:path";
+import { gunzipSync } from "node:zlib";
 import { unanswered } from "./client.js";
 import { WORK } from "./drift.js";
 import { EPOCH_LABEL, epochOf, RUN_LABEL, runProblem } from "./labels.js";
 import { type MountReadBack, type MountSpec, readBackOf, WORKSPACE } from "./mount.js";
 import type { ComputerClient, DaemonMethod, DaemonMethods } from "./protocol.js";
-import type { ComputerRef, ComputerSpec, Refusal } from "./provider.js";
+import type { ComputerRef, ComputerSpec, Refusal, ReleaseContext } from "./provider.js";
 import { type ComputerError, type ComputerErrorCode, fail, failAs, noteOf, ok, type Result } from "./result.js";
 
 /** EXPERIMENTAL. Where an Archil mount with `view` (an agent's workspace on its workspace's disk) also has the disk's
@@ -751,17 +752,51 @@ export async function endPrograms(root: ArchilRoot, { timeoutMs, signal }: { tim
 	return ran.value.exitCode === 0 ? ok(undefined) : fail("vendor", `its programs were not all ended (exit ${ran.value.exitCode}): ${ran.value.output.trim().slice(0, 300)}`);
 }
 
+/** The most the links' texts and names may be, and how long reading them may take: past either they count as not read. */
+const LINKS_MAX_BYTES = 8 * 1024 * 1024;
+export const LINKS_MS = 5_000;
+/** Each link under the run's folder, never past its mount and never followed: its name and its text, each ended by a zero
+ * byte, then "end" once all were found. Packed, since a channel hands back OUTPUT_MAX (hosted/process.ts) at the most. */
+export const READ_LINKS = [
+	"# agentrun-computer: read-links",
+	"PATH=/usr/sbin:/usr/bin:/sbin:/bin",
+	`{ timeout "$1" find ${WORKSPACE} -xdev -type l -printf '%P\\0%l\\0' && printf 'end\\0'; } | head -c ${LINKS_MAX_BYTES} | gzip -c | base64 -w 0`,
+].join("\n");
+
+/** READ_LINKS run as root in a computer whose programs were ended: the text of each link, or undefined where not all came
+ * back. What it answers is the run's bytes: split at zero bytes alone, and bounded as it is unpacked. */
+export async function archilLinks(root: ArchilRoot, { timeoutMs, signal }: { timeoutMs: number; signal?: AbortSignal }): Promise<Uint8Array[] | undefined> {
+	const ran = await root.run(["sh", "-c", READ_LINKS, "sh", String(Math.max(1, Math.floor(timeoutMs / 1000)))], { timeoutMs, ...(signal ? { signal } : {}) });
+	if (!ran.ok || ran.value.exitCode !== 0) return undefined;
+	let all: Buffer;
+	try {
+		all = gunzipSync(Buffer.from(ran.value.output.trim(), "base64"), { maxOutputLength: LINKS_MAX_BYTES });
+	} catch {
+		return undefined;
+	}
+	const parts: Buffer[] = [];
+	for (let from = 0; from < all.length; ) {
+		const to = all.indexOf(0, from);
+		if (to < 0) return undefined;
+		parts.push(all.subarray(from, to));
+		from = to + 1;
+	}
+	if (parts.length % 2 !== 1 || parts.pop()!.toString("latin1") !== "end") return undefined;
+	return parts.filter((_, i) => i % 2 === 1);
+}
+
 /** What Archil answers a checkin by a client that holds no delegation there: EROFS (30), measured on 0.10.1. */
 const CHECKED_IN = /'checkin' operation failed .*Unexpected error \(30\)/;
 
 /**
  * The folder let go at release: a final sync through computerd (when the computer still answers; as root where its
- * programs were ended, computerd among them: `programsEnded`), then checkin as root,
+ * programs were ended, computerd among them: `programsEnded`), the folder's links read for `links` (ReleaseContext), only
+ * where its programs were ended, then checkin as root,
  * which takes serve's socket away first. Nothing mounted (the helper's exit 3), or a hold already forced off, is let go
  * already. A failed final sync is said, since writes after the last sync may be lost, and checkin still runs; the caller
  * deletes the computer whatever this answers.
  */
-export async function archilRelease({ root, client, programsEnded, timeoutMs, signal }: { root: ArchilRoot; client: ComputerClient | undefined; programsEnded?: true; timeoutMs: number; signal?: AbortSignal }): Promise<Result<void>> {
+export async function archilRelease({ root, client, programsEnded, links, timeoutMs, signal }: { root: ArchilRoot; client: ComputerClient | undefined; programsEnded?: true; links?: ReleaseContext["links"] | undefined; timeoutMs: number; signal?: AbortSignal }): Promise<Result<void>> {
 	let syncWords: string | undefined;
 	const synced = programsEnded
 		? await root.run([ARCHIL_CLIENT, "sync", WORKSPACE], { timeoutMs, ...(signal ? { signal } : {}) })
@@ -770,6 +805,7 @@ export async function archilRelease({ root, client, programsEnded, timeoutMs, si
 		if (!synced.ok) syncWords = synced.error.message;
 		else if (synced.value.exitCode !== 0) syncWords = `archil sync exited ${synced.value.exitCode}`;
 	}
+	links?.(programsEnded && syncWords === undefined ? await archilLinks(root, { timeoutMs: Math.min(LINKS_MS, timeoutMs), ...(signal ? { signal } : {}) }) : undefined);
 	const checkin = await root.run(helper("checkin"), { timeoutMs, ...(signal ? { signal } : {}) });
 	const checkinWords = !checkin.ok
 		? `checkin could not run: ${checkin.error.message}`

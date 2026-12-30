@@ -19,8 +19,10 @@
 // writes the run's folder; they go at the claim's release, or at claimGone. A row that is missing, or that does not open under the seal key (sealed under another key, or for another
 // row), refuses in words that name the row and never hold a value. Nothing here reads the environment: the settings,
 // the store's sealed keys and the seal key are handed in.
+import { randomUUID } from "node:crypto";
 import { folderSearch } from "../env-switch.js";
 import { folderValues, markMounted } from "./folder-values.js";
+import type { FolderLinks } from "./links-read.js";
 import { ARCHIL_API_KEY_ROW, ArchilClaimRefused, archilPlacementEnabled, archilRegionsEnabled, type ArchilSettings, DEFAULT_ARCHIL_EXEC_IMAGE, runDiskRegion } from "../archil-settings.js";
 import type { KeyEnv } from "../key-meta.js";
 import type { SealedKeys } from "../store/store.js";
@@ -103,6 +105,12 @@ export interface ArchilClaim {
   /** `values` go into the run's computer: on the record its folder is searched for (folder-values.ts) before the folder is
    *  mounted, or, once it is, before this resolves. Throws when not written: the caller hands none of them in. */
   enters(values: readonly string[]): Promise<void>;
+  /** Every value that entered a computer of this folder and is kept still, this claim's mount credential among them: a
+   *  copy made of the folder holds none of them. Throws where they can't be told. */
+  entered?(): Promise<readonly string[]>;
+  /** What is kept of the folder's links, their texts searched for what entered (folder-values.ts linksOf). Absent where
+   *  nothing is kept of what enters. */
+  readonly links?: FolderLinks;
   /** EXPERIMENTAL. The workspace view's credential (a pane's /ws; its client mounts the disk read-only where root alone reaches): a read-only token user of
    *  its own (agentrun:<run>:<epoch>:view), minted the first time a view asks (once per claim), with the same ttl as the
    *  run's, held in memory only, and removed with the run's at every revoke. Never the run's own token. */
@@ -131,7 +139,7 @@ export interface ArchilClaim {
 /** What the computer composer needs for an Archil mount. The account key stays in the runner,
  *  behind the claim's lifetime check. Only the separately minted mount tokens reach a computer. */
 export function archilMount(claim: ArchilClaim) {
-  return { mountDisk: () => claim.disk.id, ...(claim.providerKey ? { mountRegion: claim.region, archilKey: claim.providerKey } : {}) };
+  return { mountDisk: () => claim.disk.id, ...(claim.providerKey ? { mountRegion: claim.region, archilKey: claim.providerKey } : {}), ...(claim.links ? { links: claim.links } : {}) };
 }
 
 /** The reason a runner's own close aborts a claim's signal with: the run goes on at a later claim, so a computer it keeps
@@ -250,12 +258,12 @@ export async function archilClaim(options: ArchilClaimOptions): Promise<ArchilCl
   /** From the first try to mount on, one that failed too: what enters is written before it is handed in. */
   let mounts = false;
   let marked = false;
-  const written = async (): Promise<void> => {
+  const written = async (mount?: string): Promise<void> => {
     if (!record) return;
     mounts = true;
     if (!marked) await markMounted(disk, record.at);
     marked = true;
-    await record.values.add(record.at, [...entered]);
+    await record.values.add(record.at, [...entered], mount);
   };
   const enters = async (values: readonly string[]): Promise<void> => {
     for (const value of values) entered.add(value);
@@ -422,6 +430,21 @@ export async function archilClaim(options: ArchilClaimOptions): Promise<ArchilCl
       return credential.token;
     },
     enters,
+    ...(record ? {
+      entered: async () => {
+        const now = await record.values.read(record.at);
+        if (now.state !== "none" && (now.state !== "holding" || now.lost)) throw new Error("what entered this run's computer can't be read");
+        return [...entered, ...(now.state === "holding" ? now.values : [])];
+      },
+    } : {}),
+    ...(record ? { links: {
+      mounting: async () => {
+        const name = randomUUID();
+        await written(name);
+        return (computer: string) => record.values.mounted(record.at, name, computer);
+      },
+      linksOf: (computer: string) => record.values.linksOf(record.at, computer),
+    } } : {}),
     revoke,
     inherit: async () => {
       inherited = true;

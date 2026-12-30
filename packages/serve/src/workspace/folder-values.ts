@@ -9,15 +9,18 @@
 // as searched, and `lost` stays with the row whatever a later turn adds. No error here holds a value.
 import { createHash, createHmac } from "node:crypto";
 import { posix } from "node:path";
+import { heldRedactorOf } from "../runner/redact.js";
 import { sealColumn, type SealedAt, unsealColumn } from "../store/seal.js";
 import type { Settings } from "../store/store.js";
 import type { ArchilDisk } from "./archil-disk.js";
+import { heldFinds, pieceSearch } from "./held-files.js";
 import { runKey } from "./paths.js";
 
 /** The most a folder's values are kept after its run's end with no search through. */
 export const FOLDER_VALUES_MS = 24 * 60 * 60 * 1000;
 const PREFIX = "folder_search:";
 const TRIES = 8;
+const ZERO = Buffer.alloc(1);
 
 /** A run's folder: the disk it is on and the agent it is under. */
 export type SearchedFolder = { readonly runId: string; readonly agentId: string; readonly disk: string };
@@ -34,16 +37,25 @@ type Row = {
   readonly until?: number;
   /** A search of it is under way until then at the latest. */
   readonly busy?: number;
+  /** The searches begun after this end: each keeps the next off for twice as long. */
+  readonly tries?: number;
+  /** `holding`: the last mount of the folder, by a name of its own, and the computer it was for once that one is made. */
+  readonly by?: { readonly mount: string; readonly computer?: string };
+  /** `holding`: the links the last computer of the folder had as it let go, their texts searched (linksOf). */
+  readonly read?: { readonly links: number; readonly found: boolean };
   /** `through`: how many links, whose targets are not checked. A folder with one is not to be opened to another run. */
   readonly links?: number;
-  /** `through`: a file or a name held a value. */
+  /** `through`: a file, a name or a link's text held a value, or a link's text was not read. */
   readonly found?: true;
   /** The MAC of an earlier turn's list that found some, its values erased: a file not on that list may hold one. */
   readonly earlier?: string;
 };
 
 /** What a folder can be searched for now. `values` only while they are held. */
-export type FolderValues = { readonly state: "none" | "unreadable" | "through" | "lost"; readonly mac?: string } | { readonly state: "holding"; readonly values: readonly string[]; readonly mac: string; readonly lost: boolean; readonly earlier?: string };
+export type FolderValues = { readonly state: "none" | "unreadable" | "through" | "lost"; readonly mac?: string } | { readonly state: "holding"; readonly values: readonly string[]; readonly mac: string; readonly lost: boolean; readonly earlier?: string; readonly read?: Row["read"] };
+
+/** Told the texts of a folder's links, all of them, or undefined for not all read. */
+export type LinksRead = (texts: readonly Uint8Array[] | undefined) => Promise<void>;
 
 type Rows = Pick<Settings, "get" | "putIfAbsent" | "replaceIf" | "all">;
 
@@ -71,7 +83,7 @@ export function folderValues(settings: Rows, sealKey: Buffer, now: () => Promise
     try {
       const values: unknown = JSON.parse(unsealColumn(sealKey, placeOf(at, "values"), Buffer.from(row.sealed!, "base64")).toString("utf8"));
       if (!Array.isArray(values) || !values.every((one) => typeof one === "string") || macOf(sealKey, values) !== row.mac) return { state: "unreadable" };
-      return { state: "holding", values, mac: row.mac, lost: row.lost === true, ...(row.earlier ? { earlier: row.earlier } : {}) };
+      return { state: "holding", values, mac: row.mac, lost: row.lost === true, ...(row.earlier ? { earlier: row.earlier } : {}), ...(row.read ? { read: row.read } : {}) };
     } catch {
       return { state: "unreadable" };
     }
@@ -99,17 +111,62 @@ export function folderValues(settings: Rows, sealKey: Buffer, now: () => Promise
     read: async (at: SearchedFolder): Promise<FolderValues> => opened(at, await settings.get(keyOf(at.runId))),
 
     /** `values` held for `at` beside the ones held already, and its last day taken back: resolves once they are written.
-     *  A run's first add makes the row, one with no value included. */
-    add: async (at: SearchedFolder, values: readonly string[]): Promise<void> => {
+     *  A run's first add makes the row, one with no value included. `mount` names one more mount of the folder, about to
+     *  be made: no computer counts as its last until `mounted` says which. */
+    add: async (at: SearchedFolder, values: readonly string[], mount?: string): Promise<void> => {
       await move(at, (was) => {
         const held = opened(at, was);
         const lost = held.state === "lost" || held.state === "unreadable" || (held.state === "holding" && held.lost);
         const all = [...new Set([...(held.state === "holding" ? held.values : []), ...values.filter(Boolean)])];
         const row = rowOf(was);
         const earlier = row?.found ? row.mac : row?.earlier;
+        const by = mount === undefined ? row?.by : { mount };
         const sealed = Buffer.from(sealColumn(sealKey, placeOf(at, "values"), JSON.stringify(all))).toString("base64");
-        return { v: 1, state: "holding", mac: macOf(sealKey, all), sealed, ...(lost ? { lost: true as const } : {}), ...(earlier ? { earlier } : {}) };
+        return { v: 1, state: "holding", mac: macOf(sealKey, all), sealed, ...(lost ? { lost: true as const } : {}), ...(earlier ? { earlier } : {}), ...(by ? { by } : {}) };
       });
+    },
+
+    /** The mount named `mount` was for `computer`; nothing where another mount was begun since. */
+    mounted: async (at: SearchedFolder, mount: string, computer: string): Promise<void> => {
+      await move(at, (was) => {
+        const row = rowOf(was);
+        return row?.state === "holding" && row.by?.mount === mount ? { ...row, by: { mount, computer } } : undefined;
+      });
+    },
+
+    /** What is told the texts of the folder's links, all of them, as `computer` lets it go, or undefined for not all
+     *  read: they are searched for what is held, and kept with the row as it reads now. A mount or a value since keeps
+     *  them out. Undefined where that computer is not known to be the last that mounted the folder. */
+    linksOf: async (at: SearchedFolder, computer: string): Promise<LinksRead | undefined> => {
+      const now = await settings.get(keyOf(at.runId));
+      const held = opened(at, now);
+      const from = rowOf(now);
+      if (held.state !== "holding" || from?.by?.computer !== computer) return undefined;
+      const same = (was: unknown): Row | undefined => {
+        const row = rowOf(was);
+        // Each seal has its own IV: another add's differs, a mount's and one of no new value too.
+        return row?.state === "holding" && row.sealed === from.sealed ? row : undefined;
+      };
+      return async (texts) => {
+        if (!texts) {
+          await move(at, (was) => {
+            const { read, ...row } = same(was) ?? {};
+            return read ? (row as Row) : undefined;
+          });
+          return;
+        }
+        const pieces = pieceSearch(heldFinds(heldRedactorOf([...held.values], [])));
+        for (const text of texts) {
+          await pieces.push(text);
+          await pieces.push(ZERO);
+        }
+        const found = await pieces.end();
+        if (typeof found !== "boolean") return;
+        await move(at, (was) => {
+          const row = same(was);
+          return row && { ...row, read: { links: texts.length, found } };
+        });
+      };
     },
 
     /** The run ended: its values go at the latest FOLDER_VALUES_MS from now. An end said again moves nothing. The time
@@ -125,12 +182,13 @@ export function folderValues(settings: Rows, sealKey: Buffer, now: () => Promise
       return kept;
     },
 
-    /** The search after the end `until`, this caller's alone for `ms`: false when another has it, or that end is no more. */
+    /** The search after the end `until`, this caller's alone for `ms`, and none again for `ms` doubled at each before it:
+     *  false when another has it, it is too soon, or that end is no more. */
     take: async (at: SearchedFolder, until: number, ms: number): Promise<boolean> => {
       const time = await now();
       return move(at, (was) => {
         const row = rowOf(was);
-        return row?.state === "holding" && row.until === until && !((row.busy ?? 0) > time) ? { ...row, busy: time + ms } : undefined;
+        return row?.state === "holding" && row.until === until && !((row.busy ?? 0) > time) ? { ...row, busy: time + ms * 2 ** (row.tries ?? 0), tries: (row.tries ?? 0) + 1 } : undefined;
       });
     },
 

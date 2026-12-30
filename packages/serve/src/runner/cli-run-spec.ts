@@ -1494,7 +1494,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   }), { ...audits, launch, redact: run.redact, ...roomReadsOf(run.ledger, turnAdmission(launch, deps.store, claim).turnBudget, turnLedgerReads(launch, deps.store, claim)) });
   const projectCheckpoint = movedProject ? projectCheckpointForRun({ store: deps.store, agentId: runRow.agentId, claim, launch, tools, computer,
     workspace: { data: deps.data, sealKey: deps.sealKey, env: deps.env, control: { ...deps.mountControl, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) } },
-    secrets: async () => runnerSecrets(deps.env, await storeSecrets(deps.store, deps.sealKey, deps.data)),
+    secrets: async () => runnerSecrets(deps.env, [...await storeSecrets(deps.store, deps.sealKey, deps.data), ...(await archil?.entered?.() ?? [])]),
     // Its settle sweeps the run's scratch only while the runner's fence (these holds') says the claim holds, asked at the sweep.
     holds,
   }, () => { remoteProjectCapture = true; }) : undefined;

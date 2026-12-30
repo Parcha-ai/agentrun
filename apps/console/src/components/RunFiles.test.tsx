@@ -222,6 +222,13 @@ describe("RunFiles, hidden folders", () => {
     expect(el.textContent).not.toMatch(/hidden/);
   });
 
+  it("says how many files the server left out, and why", () => {
+    const said = (list: RunFile[], unshown?: number) => renderToStaticMarkup(createElement(RunFiles, { files: list, unshown, onOpen: () => {}, showHidden: false, onShowHidden: () => {} })).replace(/<[^>]+>/g, "").replace(/&#x27;/g, "'");
+    expect(said([f("a.md")], 2)).toContain("2 files aren't shown: their names hold a key, or they were made after a key was found in this run's files.");
+    expect(said([], 1)).toMatch(/No file of this run is shown\..*1 file isn't shown: its name holds a key/);
+    expect(said([f("a.md")])).not.toContain("shown");
+  });
+
   it("says so when every file is in a hidden folder", () => {
     const el = open([f("__pycache__/a.pyc")]);
     expect(el.textContent).toContain("Only files in hidden folders");

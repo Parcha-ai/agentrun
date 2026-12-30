@@ -1940,6 +1940,7 @@ export interface components {
     files: components["RunFile"][];
     complete: boolean;
     truncated: boolean;
+    unshown?: number;
   };
   RunList: {
     runs: components["RunSummary"][];

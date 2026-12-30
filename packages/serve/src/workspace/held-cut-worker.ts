@@ -5,7 +5,8 @@
 // One job at a time, each answered by its id: the data as it came (`same`), its cut, a refusal's words, whether bytes
 // hold a value, or the name of what it threw (never its message, which may quote the data).
 import { createHash } from "node:crypto";
-import { parentPort } from "node:worker_threads";
+import { constants, setPriority } from "node:os";
+import { parentPort, workerData } from "node:worker_threads";
 import { OOM_SCORE_MAX, raiseOomScore } from "../runner/oom-score.js";
 import { heldRedactorOf, type Redact } from "../runner/redact.js";
 import { heldCuts } from "./held-files.js";
@@ -53,6 +54,14 @@ export function heldCutAnswer(job: HeldCutJob): HeldCutReply {
 }
 
 // A thread's port, or the channel to the runner that made this process (checks-apart.ts).
+// `last`: the thread gives way to every other for the processor. Linux alone sets that of one thread.
+if (parentPort && (workerData as { last?: boolean } | null)?.last && process.platform === "linux") {
+  try {
+    setPriority(constants.priority.PRIORITY_LOW);
+  } catch {
+    // It runs as the others do.
+  }
+}
 if (parentPort) parentPort.on("message", (job: HeldCutJob) => parentPort!.postMessage(heldCutAnswer(job)));
 else if (process.send) {
   // To be taken first should the container run out of memory. Refused where its user can't read node, as in the image

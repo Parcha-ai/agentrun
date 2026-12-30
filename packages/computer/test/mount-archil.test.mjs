@@ -3,11 +3,17 @@
 // takeover, mount or revoke, serve) through the provider's own root exec, the syncing client, the read-back and
 // the release. The token reaches the helper's stdin alone, and no refusal, error, argv or label holds it.
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import test from "node:test";
+import { gzipSync } from "node:zlib";
 import * as computer from "../dist/index.js";
+import { archilLinks, READ_LINKS } from "../dist/mount-archil.js";
 
 const {
 	ARCHIL_HELPER,
@@ -669,6 +675,61 @@ test("archilRelease: a final sync through computerd, then checkin as root; nothi
 	assert.equal(result.ok, false);
 	assert.match(result.error.message, /final sync/);
 	assert.deepEqual(failing.verbs(), ["checkin"], "checkin ran anyway");
+});
+
+const packed = (...parts) => ({ exitCode: 0, output: gzipSync(Buffer.concat(parts.flatMap((part) => [Buffer.from(part), Buffer.from([0])]))).toString("base64") });
+const linksRoot = (answer) => {
+	const steps = [];
+	return { steps, run: async (argv) => {
+		const step = argv[2] === READ_LINKS ? "links" : argv[1];
+		steps.push(step);
+		return step === "links" ? ok(answer) : ok({ exitCode: 0, output: "" });
+	} };
+};
+
+test("archilRelease reads the folder's links once its programs are ended and its last sync is made, before it is let go", async () => {
+	const told = [];
+	const links = (texts) => void told.push(texts?.map((text) => Buffer.from(text).toString()));
+	const root = linksRoot(packed("a", "../up\nand on", "dir/b", "/etc", "end"));
+	assert.deepEqual(await archilRelease({ root, client: undefined, programsEnded: true, links, timeoutMs: 1000 }), ok(undefined));
+	assert.deepEqual(root.steps, ["sync", "links", "checkin"]);
+	assert.deepEqual(told.pop(), ["../up\nand on", "/etc"]);
+	const going = linksRoot(packed("end"));
+	await archilRelease({ root: going, client: fakeClient(), links, timeoutMs: 1000 });
+	assert.deepEqual([going.steps, told], [["checkin"], [undefined]], "programs that may go on can change a link after it was read");
+});
+
+test("archilLinks: what did not come back whole counts as not read", async () => {
+	const read = (answer) => archilLinks({ run: async () => answer }, { timeoutMs: 1000 });
+	assert.deepEqual(await read(ok(packed("end"))), []);
+	const whole = packed("a", "x", "end");
+	for (const [why, answer] of Object.entries({
+		"no end": ok(packed("a", "x")),
+		"a text without its name": ok(packed("a", "x", "b", "end")),
+		"cut inside a text": ok({ exitCode: 0, output: gzipSync(Buffer.from("a\0x\0en")).toString("base64") }),
+		"an answer cut short": ok({ ...whole, output: whole.output.slice(0, 8) }),
+		"nothing": ok({ exitCode: 0, output: "" }),
+		"an exit that is not 0": ok({ ...whole, exitCode: 1 }),
+		"no answer": { ok: false, error: { code: "timeout", message: "late" } },
+		"more than is read": ok({ exitCode: 0, output: gzipSync(Buffer.alloc(9 * 1024 * 1024)).toString("base64") }),
+	})) assert.equal(await read(answer), undefined, why);
+});
+
+test("READ_LINKS, run by a real sh: every link's name and text, none followed, and no end where the walk is cut", { skip: process.platform !== "linux" }, async (t) => {
+	const dir = await mkdtemp(join(tmpdir(), "links-"));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	await mkdir(join(dir, "in"));
+	await symlink("in", join(dir, "to-in"));
+	await symlink("no/such\nplace", join(dir, "in", "gone"));
+	await writeFile(join(dir, "in", "file"), "x");
+	const sh = (script) => {
+		const ran = spawnSync("sh", ["-c", script, "sh", "5"], { encoding: "utf8" });
+		return ok({ exitCode: ran.status, output: ran.stdout });
+	};
+	const at = (script) => script.replace("/workspace", dir);
+	const texts = await archilLinks({ run: async (argv) => sh(at(argv[2])) }, { timeoutMs: 5000 });
+	assert.deepEqual(texts.map((text) => Buffer.from(text).toString()).sort(), ["in", "no/such\nplace"]);
+	assert.equal(await archilLinks({ run: async (argv) => sh(argv[2].replace("/workspace", join(dir, "none"))) }, { timeoutMs: 5000 }), undefined, "a walk that fails has no end");
 });
 
 test("helperSha256 is the shipped helper's", () => {

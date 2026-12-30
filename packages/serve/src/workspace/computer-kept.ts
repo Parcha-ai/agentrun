@@ -56,6 +56,8 @@ import { createHash } from "node:crypto";
 import { type ComputerProvider, connectOf, DAEMON_METHODS, type MountKind, type ProviderEntry } from "@parcha/agentrun-computer";
 import { type Claim, FINAL_STATES, KEPT_PREFIX, RUNNER_STALE_MS, type Runners, type RunRow, type Settings, type Store } from "../store/index.js";
 import type { DialHandover } from "../dial-handover.js";
+import type { LinksRead } from "./folder-values.js";
+import { releaseReading } from "./links-read.js";
 import { type KeptEndDecision, keptEvents } from "./run-computer-event.js";
 
 /** The daemon methods this server may call, as a kept row records them (Kept.methods). */
@@ -609,6 +611,9 @@ export async function sweepKept(deps: {
   /** Now on the store's clock, the one each row's `until` is stamped on (Kept.until). */
   readonly now: number;
   readonly providerOf: (id: string, region?: string) => Promise<ComputerProvider | undefined>;
+  /** What is told the texts of the links in a kept computer's mounted folder as it is let go (links-read.ts), where they
+   *  are searched; undefined where they are not. Absent: none are. */
+  readonly linksOf?: (run: RunRow, kept: Kept) => Promise<LinksRead | undefined>;
   readonly deleteMs?: number;
   /** The one run whose row is read, as a run's end asks (run-end-computers.ts). Absent: every row. */
   readonly only?: string;
@@ -668,9 +673,10 @@ export async function sweepKept(deps: {
         continue;
       }
       const deleteMs = deps.deleteMs ?? KEPT_DELETE_MS;
+      const said = run && kept.folder === "archil" ? await deps.linksOf?.(run, kept) : undefined;
       const deleted = await endKept(deps.settings, runId, kept, () => endedOrRevoked(
         () => bounded(deleteMs, (async () => {
-          if (await deleteKept(provider, kept)) await deps.deleted?.(kept.provider, kept.id);
+          if (await deleteKept({ release: (ref, _how, context) => releaseReading(provider, ref, context, said) }, kept)) await deps.deleted?.(kept.provider, kept.id);
         })()),
         async () => {
           if (kept.folder !== "archil") return;
