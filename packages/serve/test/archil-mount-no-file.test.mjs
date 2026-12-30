@@ -85,7 +85,7 @@ async function mountedRun(t, { existing = [] } = {}) {
   const answer = await computerForClaim({ runId: "run-1", epoch: 3, server: await serverIdOf(store), startedAt: 1_764_547_200_000, computer: { kind: "sandbox", provider: "e2b" } }, claimStore, {
     mode: 2, kinds: KINDS, sealKey, providers: { e2b: () => provider },
     spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }),
-    workspace, check: { readBackOf, epoch: 3 }, revokeMount: () => claim.revoke(),
+    workspace, check: { readBackOf, epoch: 3 }, revokeMount: () => claim.revoke(), folderMounted: () => claim.mounted(),
   });
   assert.equal(answer.computer?.kind, "sandbox");
   assert.deepEqual(created, [], "the claim made no sandbox: it starts at the run's first tool call that uses it");

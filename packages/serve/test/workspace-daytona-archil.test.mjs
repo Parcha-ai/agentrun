@@ -122,7 +122,7 @@ async function archilSandbox(t, provider = "modal", { existing = [], saved = PRO
     const answer = await computerForClaim({ runId: "run-1", epoch: 3, server, startedAt: 1_764_547_200_000, computer: { kind: "sandbox", provider } }, claimStore, {
       mode: 2, kinds: REAL_KINDS, sealKey, providers, ...(settings ? { settings } : {}),
       spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }),
-      workspace, check: { readBackOf, epoch: 3 }, revokeMount: () => claim.revoke(),
+      workspace, check: { readBackOf, epoch: 3 }, revokeMount: () => claim.revoke(), folderMounted: () => claim.mounted(),
     });
     assert.deepEqual(record.created, [], "the claim made no sandbox");
     await bookedIn({ call: "toolu_0", pause: async () => {} }, () => answer.computer.lazy.make());

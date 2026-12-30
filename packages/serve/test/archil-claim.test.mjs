@@ -153,7 +153,9 @@ test("archil claim: an ARCHIL_API_KEY in the server's environment is the account
   const { claim, asked, made } = await claimOf({ mount, rows: new Map(), env: { ARCHIL_API_KEY: ENV_KEY } });
   assert.equal(await made[0].key(), ENV_KEY, "the disk's key");
   await claim.token();
-  assert.deepEqual(fake.requests.map((one) => one.authorization), [`Bearer ${ENV_KEY}`, `Bearer ${ENV_KEY}`], "the same key lists and mints");
+  claim.mounted();
+  await until(() => fake.requests.length === 2, "the mount asked for no list");
+  assert.deepEqual(fake.requests.map((one) => one.authorization), [`Bearer ${ENV_KEY}`, `Bearer ${ENV_KEY}`], "the same key mints and lists");
   assert.deepEqual(asked, [], "no saved row is read");
   // An empty variable is no key: the saved one is read.
   const saved = await claimOf({ mount, env: { ARCHIL_API_KEY: "  " } });
