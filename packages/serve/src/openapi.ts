@@ -768,6 +768,7 @@ const RUN_TRACE = {
           result_preview: { type: ["string", "null"], description: "A tool call's output's head, as its Timeline row shows it." },
           result_size_bytes: { type: ["integer", "null"], description: "The size of a tool call's whole output." },
           billable_units: { type: ["number", "null"], minimum: 0, description: "On a call of the built-in `fal` tool alone: the units fal billed its job, as fal's answer to the job's result read stated them (`X-Fal-Billable-Units`) and the tool's answer carried them (its `billable_units`, beside its `request_id`). Null where fal stated none (a model that reports no units) or none that reads as a number, and on a call with no answer yet. Absent on every other span. A record of fal's own figure: `usd` is what the run was charged, never worked out from this." },
+          tools_offered: { type: ["array", "null"], items: { type: "string" }, description: "The names of the tools a model request offered its model, sorted: names alone, whether or not one was called, and empty where it offered none. Given only where the list changes: a model span without it offered what the last model span before it with the same `parent_id` and `agent_label` did, or, where none before it has a list, its tools were not recorded. Null: from this request on they are not known. Absent on every other span." },
         },
       },
     },
