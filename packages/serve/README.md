@@ -3235,8 +3235,9 @@ is `ollama/<tag>` in `harnesses[].models` and `harnesses[].free_models` for pi a
 route translates, and the console names it
 `<tag> · local (Ollama)`, on a run's page too (from the run's `tokens` usage line, `provider` `ollama` and `model` the
 tag), so a run on the default says which model it ran on. An embedding model is left out. A model pulled after the server shows in capabilities
-within half a minute (the listing is kept that long, and asked again behind the next answer). A down or stuck Ollama
-slows nothing: the listing has 2 seconds in all and follows no redirect. A listing that fails is never kept as one:
+within half a minute (the listing is kept that long, one with no models 3 seconds, and asked again behind the next
+answer). A down or stuck Ollama slows nothing: the listing has 2 seconds in all and follows no redirect. A listing
+that fails is never kept as one:
 past its deadline or with an answer of the wrong shape, the models listed before it stay; refused (Ollama is not
 running), none do. Either way Ollama is asked again behind the next answer, so an Ollama that comes back or starts
 after the server shows in the answer after that. A run never waits on the listing: one on `ollama/<tag>` asks that model's `/api/show` alone (10
