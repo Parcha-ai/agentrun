@@ -52,9 +52,9 @@ final class PairingTests: XCTestCase {
 		let e = await error { try await p.pair(PairParams(server: "https://agentrun.example", code: "K7PD-W3QX"), name: "vesper-mac", hello: hello) }
 		XCTAssertEqual(e?.kind, .denied)
 		let words = e?.message ?? ""
-		XCTAssertTrue(words.contains("https://agentrun.example paired this Mac as vesper-mac"), words)
-		XCTAssertTrue(words.contains("could not be kept (the keychain refused the token: User interaction is not allowed.)"), words)
-		XCTAssertTrue(words.hasSuffix("remove vesper-mac in the console's Computers page and pair again"), words)
+		XCTAssertTrue(words.contains("https://agentrun.example added this Mac as vesper-mac"), words)
+		XCTAssertTrue(words.contains("couldn't be kept here (the keychain refused the token: User interaction is not allowed.)"), words)
+		XCTAssertTrue(words.hasSuffix("remove vesper-mac, and add it again."), words)
 		XCTAssertFalse(words.contains("tok_1"), "the words never hold the token")
 		XCTAssertNil(AttachSettings.load(dir + "/attach.json"), "no server is kept without its token")
 	}
@@ -62,7 +62,7 @@ final class PairingTests: XCTestCase {
 	func testTheNameGivenIsTheOneToRemove() async throws {
 		let p = pairer(status: 200, keep: { _, _ in throw RPCError.denied("no keychain") })
 		let e = await error { try await p.pair(PairParams(server: "https://agentrun.example", code: "K7PD-W3QX", name: "Studio"), name: "vesper-mac", hello: hello) }
-		XCTAssertTrue(e?.message.hasSuffix("remove Studio in the console's Computers page and pair again") ?? false, e?.message ?? "")
+		XCTAssertTrue(e?.message.hasSuffix("remove Studio, and add it again.") ?? false, e?.message ?? "")
 	}
 
 	func testARefusedCodeKeepsNothing() async throws {

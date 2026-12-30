@@ -14,12 +14,12 @@ public enum Permissions {
 		case screenRecording = "Screen Recording"
 		case postEvent = "Post Event"
 
-		/// What it is for, in the onboarding window's words.
+		/// What it is for, in the grants window's words.
 		public var purpose: String {
 			switch self {
-			case .accessibility: return "read apps' windows and press their buttons"
-			case .screenRecording: return "see windows and the screen"
-			case .postEvent: return "click and type into a window, in the background or the foreground"
+			case .accessibility: return "Read windows and press their buttons"
+			case .screenRecording: return "See the screen"
+			case .postEvent: return "Click and type"
 			}
 		}
 
@@ -36,6 +36,12 @@ public enum Permissions {
 	}
 
 	public static var missing: [Grant] { Grant.allCases.filter { !$0.granted } }
+
+	/// The panes with something missing still, as System Settings calls them.
+	public static var missingPanes: [String] {
+		let now = granted
+		return panes.filter { !now.isSuperset(of: $0.grants) }.map(\.name)
+	}
 
 	/// The grants in now, by name, for the grants window's board.
 	public static var granted: Set<String> { Set(Grant.allCases.filter(\.granted).map(\.rawValue)) }
@@ -67,11 +73,11 @@ public enum Permissions {
 	/// Captures a corner of the screen once, so macOS asks now whether Computerd may read the screen without its
 	/// picker (the alert since macOS 15), and not later, mid-task. Nil when it went through, else why not.
 	public static func raiseCaptureAlert() async -> String? {
-		guard Grant.screenRecording.granted else { return "Screen Recording is not granted yet" }
+		guard Grant.screenRecording.granted else { return "Screen Recording isn't allowed yet." }
 		do {
 			let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
 			guard let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() }) ?? content.displays.first else {
-				return "no display is shareable"
+				return "There is no screen to see."
 			}
 			let config = SCStreamConfiguration()
 			config.sourceRect = CGRect(x: 0, y: 0, width: 8, height: 8)
