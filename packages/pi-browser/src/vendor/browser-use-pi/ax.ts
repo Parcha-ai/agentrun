@@ -12,7 +12,8 @@
 // set the value directly, go through the same hit-test first, so a disabled, hidden or covered control is refused; an
 // action's failure keeps a named error (a dropped connection's) as its cause. The
 // AX-id scheme, the POINT_JS hit-test (point), scroll then centre, press and release click, insertText plus a real last
-// key, the settle wait and the one-line change result are Pi's.
+// key, the settle wait and the one-line change result are Pi's. A caller of that wait can have it wait for the requests
+// begun since a time however long they take, and a wait that reaches its cap says when the page last had network traffic.
 import { setTimeout as delay } from "node:timers/promises";
 import type { CDP } from "./cdp.js";
 import type { Page } from "./page.js";
@@ -173,9 +174,9 @@ export class AxHelpers {
 
   /**
    * Event-based wait, never a fixed sleep: document parsed, no fresh in-flight requests (older than 1.5 s are treated as
-   * long-poll/analytics), and no DOM mutation for quietMs. Bounded by capMs.
+   * long-poll/analytics, unless begun at or after `heldSince`), and no DOM mutation for quietMs. Bounded by capMs.
    */
-  async settle(options: { capMs?: number; quietMs?: number; page?: Page; since?: number } = {}) {
+  async settle(options: { capMs?: number; quietMs?: number; page?: Page; since?: number; heldSince?: number } = {}) {
     const page = options.page ?? this.page();
     const cap = options.capMs ?? 800;
     const quiet = options.quietMs ?? 80;
@@ -184,7 +185,7 @@ export class AxHelpers {
     let limit = cap;
     let pending = 0;
     let probe: Probe | undefined;
-    const inflight = () => (session ? [...(this.inflight.get(session)?.values() ?? [])].filter((t) => Date.now() - t < 1500).length : 0);
+    const inflight = () => (session ? [...(this.inflight.get(session)?.values() ?? [])].filter((t) => Date.now() - t < 1500 || t >= (options.heldSince ?? Infinity)).length : 0);
     const netBusy = () => (pending = inflight()) > 0 || (session ? Date.now() - (this.lastNet.get(session) ?? 0) : quiet) < quiet;
     while (Date.now() - start < limit) {
       try {
@@ -201,7 +202,7 @@ export class AxHelpers {
       await delay(probe && probe.ready !== "loading" ? Math.max(20, quiet - probe.idle) : 40);
       while (probe && probe.idle >= quiet && netBusy() && Date.now() - start < limit) await delay(20);
     }
-    return { why: "cap", pending: inflight(), ms: Date.now() - start };
+    return { why: "cap", pending: inflight(), net: session ? this.lastNet.get(session) : undefined, ms: Date.now() - start };
   }
 
   private flushDialogs() {

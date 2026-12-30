@@ -152,14 +152,17 @@ type desk struct {
 }
 
 // onXvfb starts Xvfb, the fixture on it, and a server of the display's methods.
-func onXvfb(t *testing.T) *desk {
+func onXvfb(t *testing.T) *desk { return onSlowXvfb(t, 0) }
+
+// onSlowXvfb is onXvfb with a fixture that takes perKey over each key event.
+func onSlowXvfb(t *testing.T, perKey time.Duration) *desk {
 	t.Helper()
 	name := xvfbtest.Start(t, 320, 240)
 	t.Setenv("XAUTHORITY", "")
 	logPath := filepath.Join(t.TempDir(), "events.jsonl")
 	ctx, cancel := context.WithCancel(context.Background())
 	ran := make(chan error, 1)
-	go func() { ran <- fixture.Run(ctx, name, logPath) }()
+	go func() { ran <- fixture.RunSlow(ctx, name, logPath, perKey) }()
 	t.Cleanup(func() {
 		cancel()
 		select {
@@ -249,6 +252,7 @@ type result struct {
 		Kind    string `json:"kind"`
 		Message string `json:"message"`
 	} `json:"failed"`
+	Note string `json:"note"`
 }
 
 func (k *desk) act(actions ...map[string]any) result {
@@ -577,14 +581,54 @@ func TestOnXvfbTheKeysymRemapMovesItsKeycodesAndRefusesTooManyAtOnce(t *testing.
 	if r.Done != 1 || r.Failed == nil || r.Failed.Index != 1 || r.Failed.Kind != "limit" || !strings.Contains(r.Failed.Message, "in parts") {
 		t.Fatalf("300 characters with no key at once: done %d, failed %+v", r.Done, r.Failed)
 	}
-	// In parts of ten, each part moves the keycodes the one before took, and every character arrives.
+	// In parts of ten, each part moves the keycodes the one before took, and every character arrives. The next part goes
+	// out once the fixture has read the one before: a program further behind than settle reads a moved keycode's press
+	// with the new map (remap.go), on a real desktop too, which the row below holds.
+	var events []event
 	for at := 0; at < 60; at += 10 {
 		k.allRan(map[string]any{"type": "type", "text": string(many[at : at+10])})
+		events = k.since(before, func(e []event) bool { return len([]rune(text(e))) >= at+10 }, fmt.Sprintf("%d characters", at+10))
 	}
-	events := k.since(before, func(e []event) bool { return len([]rune(text(e))) >= 60 }, "60 characters")
 	if got := text(events); got != string(many[:60]) {
 		t.Fatalf("typed %q, the fixture got %q", string(many[:60]), got)
 	}
+}
+
+// A program that reads its keys late can show another character than was typed, once its keycode was moved: every answer
+// whose text moved a keycode just pressed says so, and one that moved none says nothing.
+func TestOnXvfbTheAnswerSaysThatAKeyJustPressedWasReused(t *testing.T) {
+	k := onSlowXvfb(t, 40*time.Millisecond)
+	before := len(k.events())
+	var typed []rune
+	part := func(from rune, n int) result {
+		var text []rune
+		for r := from; len(text) < n; r++ {
+			text = append(text, r)
+		}
+		r := k.act(map[string]any{"type": "type", "text": string(text)})
+		if r.Done != 1 || r.Failed != nil {
+			t.Fatalf("typing %q: done %d, failed %+v", string(text), r.Done, r.Failed)
+		}
+		typed = append(typed, text...)
+		return r
+	}
+	if r := part(0x4e00, 5); r.Note != "" {
+		t.Fatalf("5 characters on free keys: note %q", r.Note)
+	}
+	if r := part(0x4e00, 5); r.Note != "" {
+		t.Fatalf("the same 5 characters again, on the keys they have: note %q", r.Note)
+	}
+	said := 0
+	for at := rune(0); at < 60; at += 10 {
+		if r := part(0x4f00+at, 10); strings.Contains(r.Note, "Check the text typed") {
+			said++
+		}
+	}
+	if said < 2 {
+		t.Errorf("60 more characters moved keycodes just pressed: %d of 6 answers say so", said)
+	}
+	events := k.since(before, func(e []event) bool { return len([]rune(text(e))) >= len(typed) }, "all the characters")
+	t.Logf("the slow program read the text as typed: %v", text(events) == string(typed))
 }
 
 // Caps Lock on does not change typed text, and is still on after it: type gives exactly the text asked, while a key

@@ -11,6 +11,7 @@
 // agent's own bash policy (read-only) by that same gate. Its model is the agent's own, or a tier the agent declares when
 // the call names one (never a model the call names); it has no subagent tool of its own (depth 1), and at most
 // SUBAGENT_PARALLEL children of a run work at once; a call past that waits for one to end.
+import { LIVE_TOOL } from "../device-kinds/index.js";
 import type { Context } from "@earendil-works/chord/context";
 import { configure, defineTool, type ModelRef, ROOT_CONVERSATION_ID, type ToolRegistration } from "@earendil-works/pi-durable";
 import { HOST_RESULT_MAX_CHARS } from "@parcha/agentrun-kernel";
@@ -47,6 +48,7 @@ export const SUBAGENT_PARALLEL = 4;
 const NEVER_GIVEN: ReadonlyMap<string, string> = new Map([
   [SUBAGENT_TOOL, "subagents go one level deep"],
   [ASK_TOOL, "only the run itself asks its person"],
+  [LIVE_TOOL, "only the run itself reads where its person is"],
   [WAKE_TOOL, "only the run's main agent can set a wake: have it say in its answer what to wait for"],
   [TEAM_TOOL, "only the run's main agent can lead a team: have it say in its answer what another agent should do"],
 ]);

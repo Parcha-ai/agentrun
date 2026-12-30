@@ -134,7 +134,7 @@ const closeFrame = (code, reason) => serverFrame(8, Buffer.concat([Buffer.from([
  *  `paused`: from the drop the run is paused idle, its read saying so and its attach not up, until an attach that asks to
  *  wake it. `take(n)`: the answer to the nth message posted ({ status, body, afterMs }; undefined: the connection drops), a 202
  *  bringing the session back (`tookAtFirst`: the first does, answered or not). `refused(n, over)`: the `refused_messages` of its nth read, `over` once the session went. */
-async function standIn(t, { dropAfterMs = 300, awayMs = 4_000, drop = "close", then, readAway, silent = [], ask = false, dropBeforeResume = false, paused = false, pings, flood, refused, take, tookAtFirst = false } = {}) {
+async function standIn(t, { dropAfterMs = 300, awayMs = 4_000, drop = "close", then, readAway, silent = [], ask = false, dropBeforeResume = false, paused = false, pings, flood, refused, take, tookAtFirst = false, tells = [] } = {}) {
   const seen = { upgrades: [], requests: [], answers: [], whilePaused: [], posts: [], reads: 0, readsAway: 0 };
   let woken = false;
   const parked = () => paused && droppedAt !== undefined && !woken;
@@ -198,6 +198,7 @@ async function standIn(t, { dropAfterMs = 300, awayMs = 4_000, drop = "close", t
         const thread = { "thread/resume": { id: "t1" }, "thread/start": { id: "side", ephemeral: true } }[message.method];
         send({ id: message.id, result: thread ? { thread } : {} });
         if (message.method === "thread/resume" && droppedAt === undefined) {
+          for (const one of tells) send(one);
           if (ask) send({ id: "q1", method: "item/tool/requestUserInput", params: {} });
           // `flood`: binary frames, after the first pings, that the TUI does not read (it is slow), so the link's own reading is held back.
           if (flood) setTimeout(() => { for (let n = 0; n < flood; n++) socket.write(serverFrame(2, Buffer.alloc(60_000))); }, 300);
@@ -347,6 +348,35 @@ test("a message the run did not take goes back into its box with the run's words
   assert.deepEqual(no.answer("words0").error, { code: -32600, message: "Not sent: The run asks something else now." });
   assert.equal(no.answer("words1").error.code, -32600);
 });
+
+const QUESTION_TOLD = { method: "item/completed", params: { threadId: "t1", turnId: "u1", item: { type: "agentMessage", id: "call_1", text: "Which colour?", agentrunAsked: true } } };
+for (const [name, tells, line] of [
+  ["was shown the question as the agent's message: it is not said again", [QUESTION_TOLD], "Your next message here is the answer."],
+  ["was shown an earlier question, a turn since: the run's question is said", [QUESTION_TOLD, { method: "turn/started", params: { threadId: "t1", turn: { id: "u2" } } }], SAY_ASKS],
+])
+  test(`a terminal whose session closes at a question, having ${name.replace(/^was/, "been")}`, { timeout: 60_000 }, async (t) => {
+    const { notices } = await attach(t, `told-${tells.length}`, { tells, awayMs: AWAY_BRIEFLY_MS, readAway: ASKS }, { STAY_MS: "4000" });
+    assert.deepEqual(notices.filter((notice) => notice !== SAY_AWAY && notice !== SAY_BACK), [line]);
+  });
+
+const nextQuestion = (question, id, at = "2026-12-24T05:01:00.000Z") => ({
+  status: 200,
+  body: { ...ASKS.body, pending: { kind: "question", question, id, asked_at: at } },
+});
+
+for (const [name, tells, readAway, expected] of [
+  ["answered elsewhere while disconnected", [QUESTION_TOLD], nextQuestion("Which size? [Small, Large]"), ["The run asks: Which size? [Small, Large] Your next message here is the answer."]],
+  ["same words with a different item id", [QUESTION_TOLD], nextQuestion("Which colour?", "call_2"), [SAY_ASKS]],
+  ["same words asked again without an item id", [QUESTION_TOLD], (n) => n === 1 ? ASKS : nextQuestion("Which colour?"), ["Your next message here is the answer.", SAY_ASKS]],
+  ["same words asked during the gap before the first read", [QUESTION_TOLD], (n) => n === 1 ? nextQuestion("Which colour?", undefined, new Date().toISOString()) : undefined, [SAY_ASKS]],
+  ["shown in a thread read with the same item id", [{ id: "read", result: { thread: { turns: [{ items: [QUESTION_TOLD.params.item] }] } } }], nextQuestion("Which colour?", "call_1"), ["Your next message here is the answer."]],
+  ["never shown", [], ASKS, [SAY_ASKS]],
+]) {
+  test(`question after disconnect: ${name}`, { timeout: 60_000 }, async (t) => {
+    const { notices } = await attach(t, "next-question", { tells, awayMs: AWAY_BRIEFLY_MS, readAway }, { STAY_MS: "4000" });
+    assert.deepEqual(notices.filter((notice) => notice !== SAY_AWAY && notice !== SAY_BACK), expected);
+  });
+}
 
 const busy = (retry_after_ms) => ({ status: 503, body: { error: { code: "unavailable", message: "The server is busy.", retryable: true, retry_after_ms } } });
 

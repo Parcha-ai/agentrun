@@ -47,7 +47,7 @@ const redact = (text) => text.replaceAll(SECRET, "[redacted]");
 /** A front on a session that answers every request it is sent and keeps each record put into its thread, and each row it
  *  writes for the run's timeline (`rows`); `shell` (none: a run with no computer) and the door's `check` as a row gives
  *  them. `submit`: a turn's door, the row's own. */
-async function front(t, { shell, check, submit = async () => {}, shellRow } = {}) {
+async function front(t, { shell, check, wrote, submit = async () => {}, shellRow } = {}) {
   const records = [];
   const rows = [];
   const reached = [];
@@ -57,7 +57,7 @@ async function front(t, { shell, check, submit = async () => {}, shellRow } = {}
       attach: (client) => ({ receive: (m) => (reached.push(m.method), client.send({ id: m.id, result: {} })), close: () => {} }),
       record: async (text) => void records.push(text),
     },
-    door: { submit, interrupt: async () => void interrupts.push(Date.now()), ...(check ? { check } : {}) },
+    door: { submit, interrupt: async () => void interrupts.push(Date.now()), ...(check ? { check } : {}), ...(wrote ? { wrote } : {}) },
     listen: { bind: "127.0.0.1" },
     redact,
     ...(shell ? { shell } : {}),
@@ -106,6 +106,22 @@ test("a person's !command runs in the run's computer, is told the client as Code
   await until(() => records.length === 1, "the record");
   assert.match(records[0], /^<user_shell_command>\n<command>\necho bang-out\n<\/command>\n<result>\nExit code: 0\n[\s\S]*Output:\nbang-out\n/);
   assert.ok(!reached.includes("thread/shellCommand"), "the session never sees it: Codex would run it on the runner's own shell");
+});
+
+test("before a person's !command's record goes into the thread the door is told whose it is, and with that refused the record goes nowhere and its person is told so", async (t) => {
+  const { SHELL_NOT_READ } = await import("../dist/runner/codex-run-front.js");
+  const shell = { cwd: "/workspace", maxMs: 1000, admit: async () => ({ release: () => {} }), run: async () => ({ exitCode: 0, output: "bang-out\n", timedOut: false }) };
+  for (const fails of [false, true]) {
+    let before;
+    const { got, send, records } = await front(t, { shell, check: async (text) => text, wrote: async () => {
+      before = records.length;
+      if (fails) throw new Error("not now");
+    } });
+    send("thread/shellCommand", { threadId: "th-1", command: "echo bang-out" });
+    await until(() => before !== undefined && got.some((m) => m.method === "turn/completed"), "the command's turn ends");
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.deepEqual([before, records.length, got.filter((m) => m.method === "warning" && m.params.message === SHELL_NOT_READ).length], fails ? [0, 0, 1] : [0, 1, 0]);
+  }
 });
 
 test("a !command past its limit whose end is not known has the exit code \"unknown\" in its record, and is not said to be ended by a signal; one a signal is known to have ended keeps that signal's code", async (t) => {

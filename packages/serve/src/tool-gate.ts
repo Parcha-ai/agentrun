@@ -27,6 +27,7 @@
 // a token. A cancel marks pending approvals canceled. Where no one can approve (accounts off), an ask is refused at once
 // in words, never parked.
 
+import { LIVE_TOOL } from "./device-kinds/index.js";
 import { COMPUTER_OP_TOOL, computerToolDefs, defaultPermissionOf, hostToolDefs, savePathOf, SHELL_FAMILY, SHELL_WATCHERS, type ShellPlace, shellPermission, shellToolOf } from "@parcha/agentrun-kernel/kernel";
 import { posix } from "node:path";
 import { type AdapterFacts, READ_SKILL_FILE } from "@parcha/agentrun-kernel";
@@ -234,6 +235,8 @@ export function nameMapOf(harness: string, facts: AdapterFacts | undefined): Nam
   const name = (own: string, key: string): void => void (names.has(own) || names.set(own, key));
   for (const [own, key] of Object.entries(SHELL_FAMILY)) name(own, key);
   for (const own of [...tableTools(), ...SERVE_OWN_TOOLS, ...DECISION_PROVIDER_KEYS]) name(own, own);
+  // It reads what a question of ask_person was answered with, so denying that denies it.
+  name(LIVE_TOOL, "ask_person");
   for (const [own, key] of FILE_KEYS) name(own, key);
   name(READ_SKILL_FILE, "read");
   for (const [own, keys] of KIND_TOOLS) name(own, keys[0]!);

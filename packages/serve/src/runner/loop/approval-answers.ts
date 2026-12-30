@@ -52,7 +52,7 @@ export function createApprovalAnswers(live: {
     const ask: AskData = first ?? { callId: call.callId, tool: asked, ...(call.conversation === undefined ? {} : { conversation: call.conversation }), args: call.args ?? null, ...(call.because !== undefined ? { because: call.because } : {}), requestedAt: isoNow(), price, ...(destructive ? { destructive: true as const } : {}) };
     const parkLands = () => {
       closeParkAdmission(theGate);
-      return landEntry(conversation, KINDS.ask, ask, { run: { state: "parked" } }, on, theGate);
+      return landEntry(conversation, KINDS.ask, ask, { run: { state: "parked", sharesOn: true } }, on, theGate);
     };
     if (first === undefined) {
       // Asked and parked; or held as the parked call is, when another call of the round parked the run first.

@@ -60,7 +60,7 @@ test("the first ask pins its card and parks only after the creating commit lands
     await c.committed;
     assert.deepEqual(c.log, [
       ["effect", "two", "alias"], ["root", "two", "two"], ["scan", "two", "two", "three"], "clock",
-      ["close", "two"], ["expect", "two", { run: { state: "parked" } }, []], ["commit", "two", "three"], ["two", entry],
+      ["close", "two"], ["expect", "two", { run: { state: "parked", sharesOn: true } }, []], ["commit", "two", "three"], ["two", entry],
     ]);
     assert.equal(await result, "park");
     assert.deepEqual(c.log.at(-1), { type: "park-landed", callId: "a" });

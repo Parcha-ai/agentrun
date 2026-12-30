@@ -125,7 +125,9 @@ function paired(mark) {
 test("a paired desktop gives up only this run's hold and never opens a provider interval", async (t) => {
   const { claim, mark, events, intervals } = traceClaim(t, { kind: "desktop", provider: "desk" });
   const answer = await claim(3, { attached: paired(mark) });
-  assert.deepEqual(Object.keys(answer), shared);
+  // Marked as a person's own: nothing of it goes to another computer.
+  assert.deepEqual(Object.keys(answer), [...desktop, "outlives", "paired", ...tail]);
+  assert.equal(answer.paired, true);
   await answer.release();
   const info = { provider: "My desktop (macos)", kind: "desktop" };
   assert.deepEqual(events, [["starting", info], ["claim", "desk"], ["ready", { ...info, hello: { os: "macos", arch: "arm64" } }],

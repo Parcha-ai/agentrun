@@ -293,6 +293,16 @@ test("a firing its launch hook's host took with no run keeps its start_by (never
   assert.deepEqual([skipped.firing.startBy, skipped.firing.retryAt], [null, null]);
 });
 
+test("a run waits for one it started while a trigger of that source is on, whatever others are", async (t) => {
+  const { store } = await withTrigger(t);
+  await store.triggers.create({ id: "trg-hook", agentId: "agent-1", name: "hook", enabled: true, source: { kind: "webhook" }, target, nextAt: null, catchupWindowS: 3600 });
+  assert.equal(await store.triggers.awaited(), false);
+  await store.triggers.create({ id: "trg-team", agentId: "agent-1", name: "team", enabled: true, source: { kind: "run", run: "any" }, target, nextAt: null, catchupWindowS: 3600 });
+  assert.equal(await store.triggers.awaited(), true);
+  await store.triggers.update("trg-team", { enabled: false });
+  assert.equal(await store.triggers.awaited(), false);
+});
+
 test("a recovered start settles only the firing it read: a release or another start that won meanwhile stands", async (t) => {
   const { store } = await withTrigger(t);
   await store.triggers.record("trg-1", [due("fir-sent", "webhook"), due("fir-released", "webhook"), due("fir-ran", "webhook")]);

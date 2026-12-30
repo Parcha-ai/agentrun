@@ -470,6 +470,8 @@ export function armBackground(hands: Hands, stopped: Iterable<string> = []): voi
  *  the log, which is no empty one. `stopped`: a person's stop ended it. */
 export type BackgroundEnd = { readonly lost?: true; readonly stopped?: true; readonly key: string; readonly id: string; readonly command: string; readonly how: string; readonly ranMs: number; readonly before: string; readonly tail: string | undefined; readonly capped?: true; readonly log: string };
 const keyOf = (info: ProcessInfo) => `${idIn(info)}@${info.startedAt}`;
+/** The key of a command that stopped with its computer, from its start as the record or the last look has it. */
+export const lostKey = ({ id, startedAt }: Pick<Running, "id" | "startedAt">): string => `${id}@lost-${startedAt}`;
 /** A confirmed loss ends the last look's commands and any started since. On a replacement claim the
  *  journal supplies the starts instead. Keep the ends until the same look that tells exits sees them told. */
 export function backgroundLost(hands: Hands, recorded?: readonly Running[]): void {
@@ -477,7 +479,7 @@ export function backgroundLost(hands: Hands, recorded?: readonly Running[]): voi
   const watch = watchOf(hands.processes);
   const now = Date.now();
   for (const { id, command, startedAt } of recorded ?? watch.alive) {
-    watch.lost.push({ lost: true, key: `${id}@lost-${startedAt}`, id, command, how: "its computer was lost",
+    watch.lost.push({ lost: true, key: lostKey({ id, startedAt }), id, command, how: "its computer was lost",
       ranMs: Math.max(0, now - startedAt), before: "", tail: undefined, log: logOf(id) });
   }
   watch.revision++; // discard a list still in flight on the old computer

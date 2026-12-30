@@ -19,8 +19,6 @@ import { createHash } from "node:crypto";
 import { packageSha256 } from "./agent-package.js";
 import { type DeviceKind, kindSpec } from "./device-kinds/index.js";
 import { ApiError } from "./errors.js";
-import { GOAL_OPEN, GOAL_WAITS } from "./going-on.js";
-import { GOAL_OPENS } from "./run-wakes.js";
 import { type Cut, type ScrubCount, SCRUB_BUDGET_MS, SCRUB_RULES, scrubFailure, ScrubOverBudget, scrubWith, type ScrubLimits, type ScrubOptions, type ScrubResult } from "./secret-cut.js";
 import { type CommandFacts, commandFacts, isPlaceholder } from "./secret-rules.js";
 import { type CallContext, callContexts, effectContext, rowOutput } from "./share-context.js";
@@ -141,9 +139,9 @@ type CutContext = CallContext & { readonly flattened?: true };
 function runOf(view: Readonly<Record<string, unknown>>): Record<string, unknown> {
   const run: Record<string, unknown> = {};
   for (const field of SHARE_RUN_FIELDS) if (Object.hasOwn(view, field)) run[field] = view[field];
-  // A run that waits for its person says so; what the server's reader made of its goal is no part of a share.
+  // A run of an earlier version may say why its goal was open: no part of a share.
   const review = view.review as { kind?: unknown } | null | undefined;
-  if (review?.kind === GOAL_OPEN) run.review = { ...review, reason: GOAL_WAITS };
+  if (review?.kind === "goal_open") run.review = { ...review, reason: "The goal is still open, and the run waits for you: write to it to go on." };
   const imported = view.imported_from as { source?: unknown } | null | undefined;
   run.imported_from = imported && typeof imported.source === "string" ? { source: imported.source } : null;
   return run;
@@ -244,13 +242,15 @@ const RUNNER_NAMED: readonly (readonly [RegExp, string])[] = [
 ];
 
 const GOES_ON = "The run goes on.";
+/** How the message of a wake that an earlier version's server set opens. */
+const GOAL_OPENS = "The server woke you because the goal you were given is still open. ";
 
 function rowsShared(rows: readonly unknown[]): unknown[] {
   return rows.flatMap((row) => {
     if (row === null || typeof row !== "object" || Array.isArray(row)) return [row];
     const { kind, summary, origin, text } = row as Record<string, unknown>;
     if (kind !== "phase" || typeof summary !== "string") return [row];
-    // The server's own wake: a share says that the run goes on, not why, which is the owner's alone.
+    // Such a wake: a share says that the run goes on, not why, which is the owner's alone.
     if (origin === "trigger" && typeof text === "string" && text.startsWith(GOAL_OPENS)) return [{ ...row, summary: `${summary.split(": ", 1)[0]}: ${GOES_ON}`, text: GOES_ON }];
     const named = RUNNER_NAMED.find(([pattern]) => pattern.test(summary));
     // Sandbox policy is for the owner. Keep the anonymized claim row and omit standalone
@@ -560,6 +560,8 @@ export interface ExportReads {
   agentName(agentId: string): Promise<string | undefined>;
   /** The kind a person gave the run, or a run of its team, that stays with it (device-kinds), as where they are. */
   stays(): Promise<DeviceKind | undefined>;
+  /** Whether it was started with an earlier run's files and never had them all (earlier-run.ts filesUnfinished). */
+  unfinished(): Promise<boolean>;
   /** The run's cut set (run-cut.ts runCutValues). */
   cut(): Promise<{ values: string[]; censusDigest?: string } | "unreadable">;
 }
@@ -578,6 +580,7 @@ export async function runExport(runId: string, reads: ExportReads, options: Pick
   const kept = async () => {
     const kind = await reads.stays();
     if (kind) throw new ApiError("not_exportable", `The run ${runId}, or a run of its team, was given ${kindSpec(kind).stays}: it can't be exported or shared.`, { details: { reason: kind } });
+    if (await reads.unfinished()) throw new ApiError("not_exportable", `The run ${runId} never had all the files it was started with: it can't be exported or shared.`, { details: { reason: "files_incomplete" } });
   };
   await kept();
   const rows = await reads.rows();

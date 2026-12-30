@@ -150,6 +150,7 @@ test("agents.purge refuses while a run of the agent is not a tombstone, or a tri
   assert.deepEqual((await store.agents.revisions("agent-1")).map((revision) => [revision.id, revision.body, revision.skills, revision.note]), [["rev-1", {}, null, null]], "its revisions' content is gone, their ids kept");
   assert.deepEqual((await store.agents.list({ archived: true })).map((one) => one.id), [], "no list shows it");
   assert.deepEqual((await store.agents.list({ archived: true, purged: true })).map((one) => one.id), ["agent-1"], "a list that sums does");
+  assert.ok(!(await store.agents.list({ archived: "any" })).some((one) => one.id === "agent-1"), "nor does one of both sides");
 
   assert.deepEqual(await mentions(file, "agent-2"), other, "the other agent's rows are as they were");
   assert.deepEqual((await store.agents.revisions("agent-2"))[0].body, { instructions: "Answer." });

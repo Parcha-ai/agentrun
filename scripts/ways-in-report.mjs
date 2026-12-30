@@ -10,6 +10,9 @@ import { execFileSync } from 'node:child_process';
 import { appendFileSync, existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { isMain } from './is-main.mjs';
+import { LIST_ISSUES, watchIssuePlan } from './watch-issues.mjs';
+
+export { LIST_ISSUES };
 
 export const ROWS = [
   { job: 'npx', name: 'npx', walks: "the README's `npx @parcha/agentrun`, from npm as published, to a first run" },
@@ -54,15 +57,13 @@ export function summarize(needs, reports, runUrl) {
   return { broken, title: broken.length ? `${PREFIX}${broken.join(', ')}${SUFFIX}` : undefined, table: `${lines.join('\n')}\n` };
 }
 
-/** The gh commands for the tracking issue: the one open "ways in: ... broke" issue, if any, among `open`. */
+/** The gh commands for the open "ways in: ... broke" issues from the Actions bot. */
 export function issuePlan({ broken, title, open, body, run }) {
-  const ours = open.find((issue) => issue.title.startsWith(PREFIX) && issue.title.endsWith(SUFFIX));
-  if (broken.length === 0) return ours ? [['issue', 'close', String(ours.number), '--comment', `Every way in walked green: ${run}`]] : [];
-  if (!ours) return [['issue', 'create', '--title', title, '--body', body]];
-  return [
-    ['issue', 'edit', String(ours.number), '--title', title, '--body', body],
-    ['issue', 'comment', String(ours.number), '--body', `Still red: ${broken.join(', ')}. ${run}`],
-  ];
+  return watchIssuePlan({
+    open, prefix: PREFIX, suffix: SUFFIX,
+    failure: broken.length ? { title, body, comment: `Still red: ${broken.join(', ')}. ${run}` } : undefined,
+    greenComment: `Every way in walked green: ${run}`,
+  });
 }
 
 /** Each walk's report, from <dir>/walk-report-<job>/ (the first file there). */
@@ -82,7 +83,7 @@ if (isMain(import.meta)) {
   const { broken, title, table } = summarize(JSON.parse(process.env.NEEDS), readReports(dir), run);
   if (flag === '--issue') {
     const gh = (args) => execFileSync('gh', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] });
-    const open = JSON.parse(gh(['issue', 'list', '--state', 'open', '--author', 'app/github-actions', '--limit', '100', '--json', 'number,title']));
+    const open = JSON.parse(gh(LIST_ISSUES));
     for (const args of issuePlan({ broken, title, open, body: table, run })) console.log(gh(args).trim() || `gh ${args.slice(0, 3).join(' ')}`);
   } else if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, table);
   else process.stdout.write(table);

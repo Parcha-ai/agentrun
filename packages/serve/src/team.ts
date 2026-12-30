@@ -52,7 +52,7 @@ export function stoppedByTeam(commands: readonly StopRow[]): boolean {
  *  any request (triggers.ts targetOf builds a target without it). `name`: the worker it starts or writes to. `revision_id`:
  *  on a start, the worker's revision whose rights were compared with the lead's (team-rights.ts): its run starts on that
  *  one and stays on it. `from`: on a message, who wrote it, "lead" or the worker's name. */
-export type Team = { readonly lead: string; readonly name: string; readonly revision_id?: string; /** On a start: the lead's run is never raised past its cap (RunCreate `raises`), so neither is this one. */ readonly raises?: "never"; readonly from?: string };
+export type Team = { readonly lead: string; readonly name: string; readonly revision_id?: string; /** On a start: the lead's run is never raised past its cap (RunCreate `raises`), so neither is this one. */ readonly raises?: "never"; /** On a start: the lead's own start gave its run no sub-agents (RunCreate `subagents`), so this one has none either. */ readonly subagents?: "off"; readonly from?: string };
 export function teamOf(target: unknown): Team | undefined {
   const team = isObject(target) ? target.team : undefined;
   return isObject(team) && typeof team.lead === "string" && typeof team.name === "string" ? (team as Team) : undefined;
@@ -83,7 +83,7 @@ export const TEAM_SUMMARY = `Start and lead runs of your own, or, in a run anoth
 export const TEAM_DESCRIPTION = `Lead a team of runs. In a run no run started:
 start { agent_id, name, content, max_cost_usd? } starts a run of an agent your own agent lists (list shows them), with no more rights than yours, on the task in content; name is yours for it, one per worker. At most ${TEAM_OPEN_MAX} open at once and ${TEAM_STARTS_MAX} starts in all. With a spend cap of your own, max_cost_usd is a must and has to fit in what is left of it.
 list: the agents you may start, and each worker's name, run, state, cost and the start of its last words.
-read { name }: its last words, its question, its messages to you and its files' names; with path, one file's text, in parts (from). With path and save: true, the file is copied into your own folder instead, under ${TEAM_DIR}/<worker>/ (at most ${TEAM_FILES_MAX} files), and you get its place, size, sha256 and first lines: use it for anything you would apply or run.
+read { name }: its state (as in list), its last words, its question, its messages to you and its files' names; with path, one file's text, in parts (from). With path and save: true, the file is copied into your own folder instead, under ${TEAM_DIR}/<worker>/ (at most ${TEAM_FILES_MAX} files), and you get its place, size, sha256 and first lines: use it for anything you would apply or run.
 message { name, content }: it reads it at its next step, or when it wakes; one that can ask its person, once its turn ends. It answers none of its questions or approvals.
 stop { name }.
 In a run another started: list, and message { to: "lead" or a worker's name, content }. A message to the lead is read there by the lead; write what it needs to know.

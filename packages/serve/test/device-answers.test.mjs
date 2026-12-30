@@ -7,11 +7,12 @@ import { test } from "node:test";
 import { deviceAnswersFrom } from "../dist/device-answers.js";
 import { kindSpec } from "../dist/device-kinds/index.js";
 import { openapiDocument } from "../dist/openapi.js";
-import { askParameters, questionsOf } from "../dist/questions.js";
+import { askParameters, fitQuestions, prepareAsk, questionsOf, unaskable } from "../dist/questions.js";
 import { launchBody, readLaunchBody } from "../dist/run-launch.js";
 import { traceOf } from "../dist/runner/learning-end.js";
 import { askPerson, askPersonWith } from "../dist/tools.js";
 import { hostToolsOf } from "./host-tools-of.mjs";
+import { serverStoreOnTarget } from "./store-target.mjs";
 import { agent, answered, follow, serve, withEnv } from "./support.mjs";
 
 const faux = new URL("./fixtures/faux-question-choices.mjs", import.meta.url).pathname;
@@ -20,6 +21,7 @@ const where = { question: "Where are you?", wants: "location" };
 const place = { latitude: 52.52, longitude: 13.4, accuracy_m: 40, at: "2026-12-28T14:03:00Z" };
 
 async function setup(t, options) {
+  await serverStoreOnTarget();
   const server = await serve(t, options);
   await answered(server.api("POST", "/agents", agent("forms", { tools: ["ask_person"] })), 201);
   const ask = async (...questions) => {
@@ -52,6 +54,9 @@ test("a place answers its question, and its run is not exported or learned from"
   const [message] = await store.commands(run.id, 0);
   assert.equal(message.body.learn, false);
   await assert.rejects(traceOf(store, run.id, []), /where a person is/);
+  // Nor does another run start with its files.
+  const next = await api("POST", "/agents/forms/runs", { input: { content: "Go on." }, files_from_run: run.id });
+  assert.deepEqual([next.status, next.body.error?.details?.reason], [409, "earlier_run_not_exportable"], JSON.stringify(next.body));
 });
 
 test("a question in words alone leaves its run as every other: exported, and read by learning", { timeout: 120_000 }, async t => {
@@ -255,6 +260,63 @@ test("the served document names every kind a run can hold, whichever is on now",
   assert.equal(held(), undefined);
 });
 
+const pay = { question: "Send the letter to Lakeside?", wants: "confirm" }, yes = { yes: true, at: "2026-12-29T20:03:00Z" };
+
+test("a yes is taken with its time and nothing else, and the agent reads when it was given; a no is an answer in words", { timeout: 120_000 }, async t => {
+  const { api, ask, store } = await setup(t, { faux, deviceAnswers: "confirm" });
+  assert.deepEqual((await api("GET", "/capabilities")).body.features.device_answers, ["confirm"]);
+  const run = await ask(pay, { ...pay, question: "And the invoice?" });
+  assert.deepEqual(run.pending.questions[0], { ...pay, multiSelect: false });
+  for (const [given, field, reason] of [
+    [{ yes: false, at: yes.at }, ".yes", "wrong_type"], [{ yes: "true", at: yes.at }, ".yes", "wrong_type"], [{ yes: true }, ".at", "missing"], [{ at: yes.at }, ".yes", "missing"],
+    [{ yes: true, at: "today" }, ".at", "wrong_type"], [{ ...yes, name: "Ada" }, "", "not_allowed"],
+  ]) refused(await run.post([{ question: 0, given }]), `answers[0].given${field}`, reason);
+  assert.equal((await store.commands(run.id, 0)).length, 0);
+  const sent = await run.post([{ question: 0, given: yes }, { question: 1, text: "No" }]);
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  const { text } = (await store.commands(run.id, 0))[0].body;
+  assert.ok(text.includes("they confirmed in the app at 2026-12-29T20:03:00Z"), text);
+  assert.equal(text.split("they confirmed").length, 2, text);
+  await follow(api, run.id, ["completed"]);
+  // It says nothing about anybody: the run is exported as every other.
+  assert.equal((await api("GET", `/runs/${run.id}`)).body.not_exportable, undefined);
+  assert.equal((await api("GET", `/runs/${run.id}/export`)).status, 200);
+});
+
+test("a question that can't be read whole asks for no yes", { timeout: 120_000 }, async t => {
+  const held = "held-answer-123456789";
+  withEnv(t, { FAUX_HELD_API_KEY: held }, ["FAUX_HELD_API_KEY"]);
+  const { ask } = await setup(t, { faux, deviceAnswers: "confirm" });
+  const covered = await ask({ ...pay, question: "Send HELD_VALUE to Lakeside?" }), [question] = covered.pending.questions;
+  assert.deepEqual(["wants" in question, question.question.includes(held)], [false, false], JSON.stringify(question));
+  assert.equal((await covered.post([{ question: 0, given: yes }])).status, 422);
+  const wants = (...questions) => questionsOf({ questions }, undefined, ["confirm"]).map((one) => one.wants);
+  assert.deepEqual(wants({ ...pay, question: "a".repeat(2_000) }, { ...pay, question: "a".repeat(2_001) }), ["confirm", undefined]);
+  assert.deepEqual(wants({ ...pay, question: "\u{1f33b}".repeat(2_000) }), ["confirm"]);
+  // Signs that turn or hide words are gone before anybody reads them: the person and the agent have the same sentence.
+  const [plain] = questionsOf({ questions: [{ ...pay, question: "Send \u202e10\u2066 \u200bboxes\u200e\ufeff\u0007\u3164?" }] }, undefined, ["confirm"]);
+  assert.deepEqual([plain.question, plain.wants], ["Send 10 boxes?", "confirm"]);
+  // Words on two lines are one sentence, and it is the one that is said yes to.
+  const [lines] = questionsOf(prepareAsk({ questions: [{ ...pay, question: "Pay these?\n10\n20 euros" }] }, ["confirm"]), undefined, ["confirm"]);
+  assert.deepEqual([lines.question, lines.wants], ["Pay these? 10 20 euros", "confirm"]);
+  // More than four are run together into the fourth: one yes would be to two things.
+  assert.deepEqual(wants(pay, pay, pay, pay), Array(4).fill("confirm"));
+  assert.deepEqual(wants(pay, pay, pay, pay, { question: "And the invoice?" }), ["confirm", "confirm", "confirm", undefined]);
+  assert.deepEqual(wants(pay, pay, pay, pay, pay), ["confirm", "confirm", "confirm", undefined]);
+  // Pi reads the questions twice: what the first reading has cut is no whole question to the second.
+  const twice = (question) => questionsOf(prepareAsk({ questions: [{ ...pay, question }] }, ["confirm"]), undefined, ["confirm"])[0].wants;
+  assert.deepEqual([2_000, 2_001].map((many) => twice("a".repeat(many))), ["confirm", undefined]);
+});
+
+test("where a yes is not switched on, no question asks for one and none is taken", { timeout: 120_000 }, async t => {
+  const { ask } = await setup(t, { faux, deviceAnswers: "contact,free_times" });
+  const run = await ask(pay);
+  assert.equal("wants" in run.pending.questions[0], false);
+  assert.equal((await run.post([{ question: 0, given: yes }])).status, 422);
+  assert.ok(!JSON.stringify(askPersonWith(["contact", "free_times"])).includes("confirm:"));
+  assert.match(JSON.stringify(askPersonWith(["confirm"])), /approves no tool call/);
+});
+
 test("a contact is as long as the served document says, which counts characters and not their halves", () => {
   const { check, given } = kindSpec("contact"), long = (field, more = 0) => "\u{1f33b}".repeat((given.properties[field].maxLength ?? given.properties[field].items.maxLength) + more);
   const of = (field, more) => check({ name: "Ada Example", [field]: field === "name" ? long(field, more) : [long(field, more)] }, { fields: ["phone", "email"] });
@@ -299,4 +361,37 @@ test("a proposed entry's title and place are covered as a question's words are",
       assert.ok(!shown.includes(held) && !shown.includes(mark), `${JSON.stringify(words)} in ${read || "the run"}: ${shown.slice(0, 3000)}`);
     }
   }
+});
+
+test("two questions in one ask for nothing from the device, and an entry goes only with a question that is read whole", () => {
+  const kinds = ["location", "contact", "free_times", "calendar_entry", "confirm", "live_location"];
+  const read = (...questions) => questionsOf({ questions }, undefined, kinds);
+  const where = { question: "Where are you?", wants: "location", exact: true }, who = { question: "Who?", wants: "contact", fields: ["phone"] };
+  const moving = { ...where, live: true };
+  for (const one of [where, moving, who, free, entry, pay]) {
+    const alone = read(pay, pay, pay, one)[3];
+    assert.deepEqual([alone.wants, alone.live], [one.wants, one.live]);
+    for (const fifth of [{ question: "And the invoice?" }, one]) {
+      const last = read(pay, pay, pay, one, fifth)[3];
+      assert.deepEqual(Object.keys(last).sort(), ["multiSelect", "question"], JSON.stringify(last));
+      assert.ok(last.question.includes(one.question) && last.question.includes(fifth.question));
+    }
+    // Two calls of one round: the fifth question stands alone, and asks for nothing.
+    const round = [...read(pay, pay, pay, pay), ...read(one)];
+    fitQuestions(round);
+    assert.deepEqual([round[3].wants, Object.keys(round[4]).sort()], ["confirm", ["multiSelect", "question"]]);
+  }
+  // Too long to be read whole: in words, on one reading and on Pi's two, and nobody tells the agent that a title is missing.
+  const long = { ...entry, question: "a".repeat(2_001) };
+  for (const args of [{ questions: [long] }, prepareAsk({ questions: [long] }, kinds)]) {
+    assert.deepEqual(Object.keys(questionsOf(args, undefined, kinds)[0]).sort(), ["multiSelect", "question"]);
+    assert.equal(unaskable(args, kinds), undefined);
+  }
+  const covered = questionsOf({ questions: [{ ...entry, question: "Add the dinner with Ada?" }] }, (words) => words.replaceAll("Ada", "[covered]"), kinds)[0];
+  assert.deepEqual([covered.question, "wants" in covered, "title" in covered], ["Add the dinner with [covered]?", false, false]);
+  // Signs nobody sees are in no title and no place; what they hid is covered.
+  const [hidden] = read({ ...entry, title: "Lu\u200bnch \u202ewith Ada", place: "Lake\u2066side" });
+  assert.deepEqual([hidden.title, hidden.place], ["Lunch with Ada", "Lakeside"]);
+  assert.ok(unaskable({ questions: [{ ...entry, title: "\u200b\u3164" }] }, kinds));
+  assert.equal("wants" in questionsOf({ questions: [{ ...entry, title: "Lunch with A\u200bda" }] }, (words) => words.replaceAll("Ada", "[covered]"), kinds)[0], false);
 });

@@ -13,9 +13,9 @@ import { accessSync, constants, mkdirSync, rmSync, statSync, writeFileSync } fro
 import { dirname, join } from "node:path";
 import { parseDocument } from "yaml";
 import { READ_SKILL_FILE, hostedTool, readSkillFileTool, skillProblems, type AdapterSession, type AgentAdapter, type CapCut, type ChildEvent, type GateCall, type HostSkill, type HostTool, type ModelPort, type PlanLimit, type SessionIO, type SessionSpec, type ToolImage, type TurnStatus } from "@parcha/agentrun-kernel";
-import { abortedOutcome, createSessionController, holdsSubmission, openDrive, pendingSubmissions, Restart, SessionHalt, type Drive, type HostTool as KernelTool } from "@parcha/agentrun-kernel/kernel";
+import { abortedOutcome, createSessionController, holdsSubmission, openDrive, pendingSubmissions, Restart, SessionHalt, stoppedUnread, type Drive, type HostTool as KernelTool } from "@parcha/agentrun-kernel/kernel";
 import { toolSchemaProblems } from "@parcha/agentrun-kernel";
-import { bridgeTool, capCutOf, ChildTurns, eachResultBudget, keptCapCuts, journalRecords, NativeJournal, readJournal, recoveryNote, settleTurn, settleUnread, summarisedTurnShare, transcriptOf, windowBudget } from "@parcha/agentrun-kernel/process";
+import { bridgeTool, capCutOf, ChildTurns, eachResultBudget, keptCapCuts, journalRecords, NativeJournal, readJournal, recoveryNote, settleTurn, settleUnread, summarisedTurnShare, withdrawStopped, transcriptOf, windowBudget } from "@parcha/agentrun-kernel/process";
 import { type BinaryProbe, binaryIdentity, checkedOnce, checkedOnceAsync, hostHeaderProblems, keepPassed, type ModelProxyOptions, serialWriter, startModelProxy } from "@parcha/agentrun-kernel/host";
 import { AGENT_TOOLS, childIds, type SubagentsOption } from "./children.js";
 import { answerStoppedCalls } from "./resume.js";
@@ -23,7 +23,7 @@ import { anthropicPolicy, isoDay, withWebSearches } from "./host/policy.js";
 import { facts } from "./facts.js";
 import { findClaudeExecutable, platformSuffix } from "./binary.js";
 import { CLAUDE_AGENT_PACKAGE, ClaudeAgentNotInstalled, ClaudeAgentPinMismatch, ClaudeAgentThinkingOff } from "./errors.js";
-import { type ClaudeAgentSdk, claudeCodeHarness, claudeToolSearch, DATE_EFFECT, LoginRestart, lostPrompts } from "./harness.js";
+import { type ClaudeAgentSdk, claudeCodeHarness, claudeToolSearch, DATE_EFFECT, LoginRestart, lostPrompts, SUMMARY_NOTE } from "./harness.js";
 import { CLAUDE_STREAM, JournalSessionStore, type BarrierTimers, type TranscriptLine } from "./store.js";
 import { type Attached, type AttachClient, type AttachDoor, CLIENT_ID, ClaudeAttachHub, RUNNER_ID, submissionsByUuid } from "./attach.js";
 import { type ConfineChild, localMachine } from "./host/machine.js";
@@ -537,6 +537,8 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
       };
       // The CLI's own tools offered to the model: Skill only when the session has skills, WebSearch only when it is on.
       const builtins = [...(skills.length ? ["Skill"] : []), ...(webSearch ? ["WebSearch"] : []), ...(options.subagents ? AGENT_TOOLS : [])];
+      // Set by the harness's PreCompact hook, read by the session's model proxy: a summary takes no note of the host's.
+      const summary = { words: SUMMARY_NOTE, asked: false };
       // The cap's cut of the turn's last answer request, which a turn whose final answer is cut says on its end.
       const capCuts = keptCapCuts(io.models);
       const acquire = localMachine({
@@ -562,6 +564,7 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
           ...(provider.auth ? { auth: provider.auth } : {}),
           ...(provider.headers ? { headers: provider.headers } : {}),
           ...(provider.gateway ? { gateway: provider.gateway } : {}),
+          summary,
           // The CLI's own date lines follow the clock (policy.ts `day`).
           ...(options.now ? { day: () => isoDay(options.now!(), options.zone) } : {}),
           ...(options.log ? { log: options.log } : {}),
@@ -601,6 +604,7 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
         ...(hub ? { attach: hub } : {}),
         capCut: capCuts.capCut,
         rests: capCuts.rests,
+        onSummary: () => void (summary.asked = true),
         sandbox: {
           attach: (ctx, request) => acquire({ ctx, ...(request.model ? { model: request.model } : {}), ...(request.deadline === undefined ? {} : { deadline: request.deadline }) }),
           // No command of its own: the CLI reaches nothing but its model proxy (a web search, when on, is the provider's).
@@ -837,7 +841,7 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
         get state() { return session.state; },
         get turning() { return session.phase === 'turning' && hub?.rested !== true; },
         get ending() { return (session.phase === 'turning' || session.phase === 'idle') && hub?.rested === true; },
-        ...(hub ? { attach: (client: AttachClient, door: AttachDoor) => hub.join(client, door), background: (tasks: readonly { task_id: string; description: string }[]) => hub.background(tasks) } : {}),
+        ...(hub ? { attach: (client: AttachClient, door: AttachDoor) => hub.join(client, door), background: (tasks: readonly { task_id: string; description: string }[]) => hub.background(tasks), said: (words: string, options?: { readonly keep?: boolean }) => hub.said(words, options) } : {}),
         async send(text, sent) {
           if (calls.draining) throw new Error("agentrun-harness-claude: the session is pausing; no new turn");
           await ready();
@@ -862,6 +866,7 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
           if (drive.state().submissions.some((s) => s.id === submissionId)) {
             const folded = drive.state();
             const placed = folded.effectOrder.some((e) => e.name === "place" && e.placed.includes(submissionId));
+            if (stoppedUnread(folded, submissionId)) return io.onEvent({ type: "message_taken", ids: [submissionId] });
             if (placed) {
               const transcript = new JournalSessionStore(new NativeJournal(drive), { records: await new NativeJournal(drive).read() });
               if (lostPrompts(folded, [submissionId], transcript).length === 0) io.onEvent({ type: "message_taken", ids: [submissionId] });
@@ -928,6 +933,12 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
           await answerStopped(transcript);
           const folded = drive.state();
           if (await settleUnread(drive, lostPrompts(folded, recoveryNote(folded)?.turn.placed ?? [], transcript))) session.settled();
+        },
+        stoppedUnread: (id) => stoppedUnread(drive.state(), id),
+        async stopUnread(ids) {
+          await ready();
+          const transcript = new JournalSessionStore(new NativeJournal(drive), { records: await new NativeJournal(drive).read() });
+          await withdrawStopped(drive, ids, lostPrompts(drive.state(), [...ids], transcript));
         },
         async turnEnd() {
           if (session.running) return session.running;

@@ -18,7 +18,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { claudeLaunch, startClaudeShim } from "./claude-shim.mjs";
 import { childSignals, endedFirst, keptTerminal, textMessages } from "./codex.mjs";
 import { printable } from "./follow.mjs";
-import { AGENT_ID, againCommand, attachPath, attachRefusal, atCap, backgroundLine, call, CLOSE_MS, ctrlC, endOf, GOES_ON, goOn, ID, joinRun, notYet, paneUp, personMessage, probe, QUIET, recordPace, REFUSED, signalled, silentMsOf, startPaneRun, targetFlags, unopened, waitingOn, WATCH_MS, WATCH_READ_MS, wokenOf } from "./pane.mjs";
+import { AGENT_ID, againCommand, attachPath, attachRefusal, atCap, backgroundLine, call, CLOSE_MS, ctrlC, endOf, endReason, GOES_ON, goOn, ID, joinRun, notYet, paneUp, personMessage, probe, QUIET, recordPace, REFUSED, signalled, silentMsOf, startPaneRun, targetFlags, unopened, waitingOn, WATCH_MS, WATCH_READ_MS, wokenOf } from "./pane.mjs";
 import { PinError, cacheOf, pinnedPackage, programToRun, roomIn } from "./pin.mjs";
 
 /** The Agent SDK release the claude-agent harness pins (its versions.ts CLAUDE_AGENT_SDK_VERSION), whose platform packages
@@ -346,7 +346,7 @@ export const CLAUDE = {
       if (shim.paused && wokenOf(answer) && !(status && shim.ended && movedAt(answer) === shim.movedAt)) shim.woken();
       if (!answer || exited || closed || ended) return;
       // A message typed here that the run refused after it had it is said in the TUI, or once the TUI is gone if the run ended.
-      if (status && !GOES_ON.has(status)) return (ended = { status, refused: answer.refused_messages }), close();
+      if (status && !GOES_ON.has(status)) return (ended = { status, run: answer }), close();
       for (const line of shim.refusedHere(answer.refused_messages)) shim.note(`agentrun: ${line}`);
       // A completed run cut no call: one with no result here ran, and its end never reached this terminal.
       if (answer.state === "idle" && status !== "completed") shim.rested();
@@ -405,13 +405,13 @@ export const CLAUDE = {
     let read = (closed || (!ended && (shim.typedHere || shim.paused))) && (await endRead());
     for (const until = Date.now() + END_WRITTEN_MS; runEnded && !endOf(read) && !atCap(read, runId, "") && Date.now() < until; read = (await endRead()) ?? read) await sleep(250);
     const waits = atCap(read, runId, targetFlags(values));
-    for (const line of shim.refusedHere(ended?.refused ?? read?.refused_messages)) io.stderr.write(`${say}: ${line}\n`);
+    for (const line of shim.refusedHere((ended?.run ?? read)?.refused_messages)) io.stderr.write(`${say}: ${line}\n`);
     if (!waits) {
       const status = endOf(read);
-      if (status || runEnded) ended = { status };
+      if (status || runEnded) ended = { status, run: read };
     }
     if (ended) {
-      io.stderr.write(`${say}: run ${runId} ended${ended.status ? ` (${ended.status})` : ""}: its Claude Code session with it${goOn(ended.status, back)}\n`);
+      io.stderr.write(`${say}: run ${runId} ended${ended.status ? ` (${ended.status})` : ""}: its Claude Code session with it${endReason(ended.run)}${goOn(ended.status, back)}\n`);
       sayKept();
       return 0;
     }

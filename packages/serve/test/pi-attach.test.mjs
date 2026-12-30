@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { CAP_FINAL } from "@parcha/agentrun-kernel/kernel/cap";
 import { MODEL, scriptedOrigin } from "./conformance-pi-adapter.mjs";
 import { queue, queuedInPi, sleep, STEADY_LEASE, stores, until } from "./runner-support.mjs";
 
@@ -11,7 +12,9 @@ const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { piAdapter } = await import("../dist/runner/adapters/pi.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
-const { piAttachHub, EMPTY, NEW_RUN, NOT_OFFERED, TEXT_ONLY, UNREAD } = await import("../dist/runner/adapters/pi-attach.js");
+const { piAttachHub, EMPTY, KEPT_MAX, NEW_RUN, NOT_OFFERED, TEXT_ONLY, UNREAD } = await import("../dist/runner/adapters/pi-attach.js");
+const { screenClient } = await import("../dist/runner/claude-run-screen.js");
+const { PI_SCREEN } = await import("../dist/runner/pi-run-screen.js");
 const { KINDS } = await import("../dist/runner/journal-kinds.js");
 const { stoppedLine } = await import("@parcha/agentrun-kernel/kernel");
 const { HOST_PHASE } = await import("../dist/timeline/index.js");
@@ -445,13 +448,21 @@ test("an abort through the door stops the turn: clients see the call cut and the
 /** A root conversation of the test's, for the hub alone: `entries` answers pages of `store` (the entries committed), and
  *  `watch` hands the hub `first`, then each view `emit(view)` gives it. `fails(query)`: that read throws. */
 function fakeRoot({ store = [], first = { entries: [], docs: {} }, fails = () => false } = {}) {
+  /** Set by `hold()`: every read waits for its release. */
+  let held;
   let on;
   const queries = [];
   return {
     store,
     queries,
+    hold() {
+      let release;
+      held = new Promise((resolve) => (release = resolve));
+      return () => ((held = undefined), release());
+    },
     entries: async (query, size, cursor) => {
       queries.push(query);
+      await held;
       if (fails(query)) throw new Error("the store is away");
       const order = query.order ?? "descending";
       const items = store.filter((entry) => (query.minEntryId === undefined || entry.id >= query.minEntryId) && (query.maxEntryId === undefined || entry.id <= query.maxEntryId)).sort((a, b) => (order === "ascending" ? a.id - b.id : b.id - a.id));
@@ -634,8 +645,8 @@ const CAP_STOPPED = "The run's cap stopped this request.";
 
 test("a request refused at the run's spend cap reaches a client in plain words, in the history and live", async (t) => {
   const failed = (id, errorMessage) => ({ id, kind: "pi.assistant", model: [{ role: "assistant", content: [], stopReason: "error", errorMessage }] });
-  const room = '400 {"error":{"type":"agentrun_proxy","code":"spend_cap_reached","message":"spend_cap_reached (out of budget): Not sent: this run has spent $0.44 of its $1 cap."}}';
-  const bare = '400 {"error":{"type":"agentrun_proxy","code":"spend_cap_reached","message":"spend_cap_reached: Not sent: the next model request has no price here."}}';
+  const room = `400 {"error":{"type":"agentrun_proxy","code":"spend_cap_reached","message":"spend_cap_reached (out of budget): Not sent: this run has spent $0.44 of its $1 cap.${CAP_FINAL}"}}`;
+  const bare = `400 {"error":{"type":"agentrun_proxy","code":"spend_cap_reached","message":"spend_cap_reached: Not sent: the next model request has no price here.${CAP_FINAL}"}}`;
   const root = fakeRoot({ store: [failed(1, room), failed(2, bare)], first: { entries: [], before: 2, docs: {} } });
   const hub = await piAttachHub(root, ctx);
   t.after(() => hub.close());
@@ -645,6 +656,21 @@ test("a request refused at the run's spend cap reaches a client in plain words, 
   assert.deepEqual(one.frames[0].history.map((message) => message.errorMessage), [CAP_PAUSED, CAP_STOPPED]);
   await root.emit({ entries: [failed(3, room), failed(4, bare)], docs: {} });
   assert.deepEqual(one.events().filter((event) => event.type === "message_end").map((event) => event.message.errorMessage), [CAP_PAUSED, CAP_STOPPED]);
+});
+
+test("a run stopped for good for another reason than its cap reaches a client as stopped, never the cap's doing, in the history and live", async (t) => {
+  const stopped = `400 {"error":{"type":"agentrun_proxy","code":"spend_cap_reached","message":"refused before it was sent: computer_unavailable: the run's computer could not be started${CAP_FINAL}"}}`;
+  const failed = (id) => ({ id, kind: "pi.assistant", model: [{ role: "assistant", content: [], stopReason: "error", errorMessage: stopped, agentrunRequestOutcome: { kind: "refused", category: "cap" } }] });
+  const said = "The run stopped before this request was sent.";
+  const root = fakeRoot({ store: [failed(1)], first: { entries: [], before: 1, docs: {} } });
+  const hub = await piAttachHub(root, ctx);
+  t.after(() => hub.close());
+  const one = client();
+  hub.attach(one, door());
+  await until(() => one.frames.length === 1, "the history");
+  assert.deepEqual(one.frames[0].history.map((message) => message.errorMessage), [said]);
+  await root.emit({ entries: [failed(2)], docs: {} });
+  assert.deepEqual(one.events().filter((event) => event.type === "message_end").map((event) => event.message.errorMessage), [said]);
 });
 
 test("a spend-cap refusal as a stream error, where the JSON is the whole text, reaches a client in plain words", async (t) => {
@@ -765,7 +791,7 @@ test("live answer pieces from pi.live stream in order before message_end; thinki
   assert.ok(liveIdx >= 0 && liveIdx < endIdx, "live pieces precede message_end");
 });
 
-test("live answer clears on retry/new attempt, shrink, divergence, and settle without final message; late joiner receives no pieces for in-flight answer", async (t) => {
+test("live answer clears on retry/new attempt, shrink, divergence, and settle without final message; a late joiner is sent the text so far", async (t) => {
   const root = fakeRoot({ first: { entries: [], docs: {} } });
   const hub = await piAttachHub(root, ctx);
   t.after(() => hub.close());
@@ -778,12 +804,12 @@ test("live answer clears on retry/new attempt, shrink, divergence, and settle wi
   const firstId = first.frames.find((f) => f.live)?.live.id;
   assert.ok(firstId, "first client got attempt 1 piece");
 
-  // Client joining mid-answer gets NO pieces for this answer.
+  // Client joining mid-answer is sent the text so far, then what follows.
   const late = client();
   hub.attach(late, door());
-  await until(() => late.frames.length === 1, "late history");
+  await until(() => late.frames.length === 2, "late history and the text so far");
   await root.emit({ entries: [], docs: { "pi.live": { run, generation: { attempt: 1, message: { role: "assistant", content: [{ type: "text", text: "Attempt one more" }] } } } } });
-  assert.deepEqual(late.frames.filter((f) => f.live), [], "late joiner receives no pieces for in-flight answer");
+  assert.deepEqual(late.frames.filter((f) => f.live).map((f) => f.live.text), ["Attempt one", " more"], "late joiner catches up");
 
   // Retry (attempt 2): clears attempt 1 for first client and starts a new id for both present clients.
   await root.emit({ entries: [], docs: { "pi.live": { run, generation: { attempt: 2, message: { role: "assistant", content: [{ type: "text", text: "Attempt two" }] } } } } });
@@ -792,7 +818,7 @@ test("live answer clears on retry/new attempt, shrink, divergence, and settle wi
   const secondId = firstLive[3]?.id;
   assert.ok(secondId && secondId !== firstId, "attempt 2 uses fresh id");
   assert.equal(firstLive[3].text, "Attempt two");
-  assert.deepEqual(late.frames.filter((f) => f.live).map((f) => f.live), [{ id: secondId, at: 0, text: "Attempt two" }], "late joiner gets pieces for new attempt");
+  assert.deepEqual(late.frames.filter((f) => f.live).map((f) => f.live).slice(2), [{ id: firstId, clear: true }, { id: secondId, at: 0, text: "Attempt two" }], "late joiner is cleared and gets the new attempt");
 
   // Shrink resets to a fresh id.
   await root.emit({ entries: [], docs: { "pi.live": { run, generation: { attempt: 2, message: { role: "assistant", content: [{ type: "text", text: "Att" }] } } } } });
@@ -818,7 +844,7 @@ test("live answer clears on retry/new attempt, shrink, divergence, and settle wi
   assert.equal(first.frames.slice(settledIdx + 1).some((f) => f.live), false, "no piece after agent_settled");
 });
 
-test("late joiner excluded when attaching during thinking-only update, when text shrinks or diverges under the same generation key, and when a generation key was already active in the initial snapshot", async (t) => {
+test("an attempt already under way when the hub starts is never streamed; a client that joins in an attempt's thinking or its text is sent what every other is", async (t) => {
   // Part 1: generation key already active (thinking-only) in the hub's initial snapshot is never streamed.
   const initRun = { taskId: "task-0", turns: 0 };
   const initRoot = fakeRoot({
@@ -859,7 +885,7 @@ test("late joiner excluded when attaching during thinking-only update, when text
   });
   assert.deepEqual(initialClient.frames.filter((f) => f.live).map((f) => f.live.text), ["next attempt streams"]);
 
-  // Part 2 & 3: client attaching during thinking-only update gets no text for that attempt, even after shrink/divergence under the same key.
+  // Part 2 & 3: a client attaching during a thinking-only update, or mid-text, is sent the attempt's text.
   const root = fakeRoot({ first: { entries: [], docs: {} } });
   const hub = await piAttachHub(root, ctx);
   t.after(() => hub.close());
@@ -880,12 +906,12 @@ test("late joiner excluded when attaching during thinking-only update, when text
   // Text arrives under the same generation key: only early receives it.
   await root.emit({ entries: [], docs: { "pi.live": { run, generation: { attempt: 1, message: { role: "assistant", content: [{ type: "thinking", thinking: "plan..." }, { type: "text", text: "First answer" }] } } } } });
   assert.deepEqual(early.frames.filter((f) => f.live).map((f) => f.live.text), ["First answer"]);
-  assert.deepEqual(lateDuringThinking.frames.filter((f) => f.live), [], "terminal attached during thinking-only update gets no text for that attempt");
+  assert.deepEqual(lateDuringThinking.frames.filter((f) => f.live), early.frames.filter((f) => f.live), "joined in the thinking: every piece");
 
   // Another late terminal attaches mid-text, then text shrinks and diverges under the SAME generation key.
   const lateMidText = client();
   hub.attach(lateMidText, door());
-  await until(() => lateMidText.frames.length === 1, "lateMidText history");
+  await until(() => lateMidText.frames.length === 2, "lateMidText history and the text so far");
 
   await root.emit({ entries: [], docs: { "pi.live": { run, generation: { attempt: 1, message: { role: "assistant", content: [{ type: "thinking", thinking: "plan..." }, { type: "text", text: "Fir" }] } } } } });
   await root.emit({ entries: [], docs: { "pi.live": { run, generation: { attempt: 1, message: { role: "assistant", content: [{ type: "thinking", thinking: "plan..." }, { type: "text", text: "Diverged" }] } } } } });
@@ -893,8 +919,8 @@ test("late joiner excluded when attaching during thinking-only update, when text
   await root.emit({ entries: [], docs: { "pi.live": { run, generation: { attempt: 1, message: { role: "assistant", content: [{ type: "thinking", thinking: "plan..." }] } } } } });
   await root.emit({ entries: [], docs: { "pi.live": { run, generation: { attempt: 1, message: { role: "assistant", content: [{ type: "thinking", thinking: "plan..." }, { type: "text", text: "After empty" }] } } } } });
 
-  assert.deepEqual(lateDuringThinking.frames.filter((f) => f.live), [], "still excluded after shrink/divergence/empty under same key");
-  assert.deepEqual(lateMidText.frames.filter((f) => f.live), [], "mid-text late joiner excluded after shrink/divergence/empty under same key");
+  assert.deepEqual(lateDuringThinking.frames.filter((f) => f.live), early.frames.filter((f) => f.live), "through shrink, divergence and empty under the same key");
+  assert.deepEqual(lateMidText.frames.filter((f) => f.live), early.frames.filter((f) => f.live), "joined mid-text: the same pieces");
   const earlyTexts = early.frames.filter((f) => f.live && !f.live.clear).map((f) => f.live.text);
   assert.deepEqual(earlyTexts, ["First answer", "Fir", "Diverged", "After empty"]);
 });
@@ -908,4 +934,163 @@ test("record-mode hub (Grok/Muse) never sends live pieces", async (t) => {
   await until(() => one.frames.length === 1, "history");
   await root.emit({ entries: [], docs: { "pi.live": { run: { taskId: "t1", turns: 0 }, generation: { attempt: 1, message: { role: "assistant", content: [{ type: "text", text: "should not stream" }] } } } } });
   assert.deepEqual(one.frames.filter((f) => f.live), [], "record mode sends no live pieces");
+});
+
+/** A view of an answer being written: `texts`, its text blocks so far, each after a thinking block. */
+const writing = (texts, attempt = 1) => ({ entries: [], docs: { "pi.live": { run: { taskId: "task-1", turns: 0 }, generation: { attempt, message: { role: "assistant", content: texts.flatMap((text) => [{ type: "thinking", thinking: "plan" }, { type: "text", text }]) } } } } });
+const piecesOf = (one) => one.frames.filter((frame) => frame.live).map((frame) => frame.live);
+/** What a client's screen holds of the answer: each block's pieces joined, the blocks cleared gone. */
+const drawn = (pieces) => {
+  const answers = new Map();
+  for (const piece of pieces) {
+    if (piece.clear) answers.delete(piece.id);
+    else {
+      const blocks = answers.get(piece.id) ?? new Map();
+      answers.set(piece.id, blocks.set(piece.at, (blocks.get(piece.at) ?? "") + piece.text));
+    }
+  }
+  return [...answers.values()].flatMap((blocks) => [...blocks]);
+};
+
+/** A hub on a fake root, one client there before any answer. */
+async function midway(t) {
+  const root = fakeRoot();
+  const hub = await piAttachHub(root, ctx);
+  t.after(() => hub.close());
+  const early = client();
+  hub.attach(early, door());
+  await until(() => early.frames.length === 1, "the early history");
+  /** A client joining now, its history read at once unless the test holds it. */
+  const join = () => {
+    const one = client();
+    hub.attach(one, door());
+    return one;
+  };
+  return { root, hub, early, join };
+}
+
+test("a client that joins after half an answer has the first half right after its history, then the rest, and the joined pieces are the whole text", async (t) => {
+  const { root, early, join } = await midway(t);
+  await root.emit(writing(["The first "]));
+  await root.emit(writing(["The first half. "]));
+  const late = join();
+  await until(() => late.frames.length === 2, "the history and the text so far");
+  assert.ok(late.frames[0].history, "its history first");
+  const { id } = piecesOf(early)[0];
+  assert.deepEqual(late.frames[1], { live: { id, at: 1, text: "The first half. " } });
+  await root.emit(writing(["The first half. The second half."]));
+  assert.deepEqual(piecesOf(late).map((piece) => piece.text), ["The first half. ", "The second half."]);
+  assert.deepEqual(drawn(piecesOf(late)), [[1, "The first half. The second half."]]);
+  assert.deepEqual(piecesOf(early), ["The first ", "half. ", "The second half."].map((text) => ({ id, at: 1, text })), "the early client sees no change");
+});
+
+test("a client that joins while messages wait is sent the answer so far right after its history, before the queue", async (t) => {
+  const { root, join } = await midway(t);
+  const view = writing(["So far "]);
+  view.docs["pi.inbox"] = { items: [{ mode: "steer", content: "go left" }] };
+  await root.emit(view);
+  const late = join();
+  await until(() => late.frames.length === 3, "every frame");
+  assert.deepEqual(late.frames.map((frame) => (frame.history ? "history" : frame.live ? "live" : frame.message.type)), ["history", "live", "queue_update"]);
+});
+
+test("an answer that grows while a joining client's history is read: nothing twice, nothing missing", async (t) => {
+  const { root, join } = await midway(t);
+  await root.emit(writing(["One. "]));
+  const release = root.hold();
+  const late = join();
+  await root.emit(writing(["One. Two. "]));
+  await root.emit(writing(["One. Two. Three."]));
+  assert.deepEqual(late.frames, [], "nothing before its history");
+  release();
+  await until(() => piecesOf(late).length === 3, "the pieces");
+  assert.ok(late.frames[0].history);
+  assert.deepEqual(piecesOf(late).map((piece) => piece.text), ["One. ", "Two. ", "Three."]);
+});
+
+test("an answer that ends while a joining client's history is read reaches it once, whole, with no piece", async (t) => {
+  const { root, early, join } = await midway(t);
+  await root.emit(writing(["One. "]));
+  const release = root.hold();
+  const late = join();
+  await root.emit(writing(["One. Two."]));
+  const answer = said(1, "One. Two.");
+  root.store.push(answer);
+  await root.emit({ entries: [answer], docs: { "pi.live": { run: { taskId: "task-1", turns: 0 } } } });
+  release();
+  await until(() => late.saw("message_end"), "the answer");
+  assert.deepEqual(piecesOf(late), []);
+  assert.deepEqual(transcript(late), ["assistant: One. Two."]);
+  assert.deepEqual(piecesOf(early).map((piece) => piece.text), ["One. ", "Two."]);
+});
+
+test("an answer retried and then ended while a joining client's history is read reaches it once, whole, with no piece of either attempt", async (t) => {
+  const { root, join } = await midway(t);
+  await root.emit(writing(["First try "]));
+  const release = root.hold();
+  const late = join();
+  await root.emit(writing(["Second try."], 2));
+  const answer = said(1, "Second try.");
+  root.store.push(answer);
+  await root.emit({ entries: [answer], docs: { "pi.live": { run: { taskId: "task-1", turns: 0 } } } });
+  release();
+  await until(() => late.saw("message_end"), "the answer");
+  assert.deepEqual(piecesOf(late), []);
+  assert.deepEqual(transcript(late), ["assistant: Second try."]);
+});
+
+test("a client that joins in an answer's second text block is sent both, each at its own place", async (t) => {
+  const { root, join } = await midway(t);
+  await root.emit(writing(["Block one. "]));
+  await root.emit(writing(["Block one. ", "Block "]));
+  const late = join();
+  await until(() => piecesOf(late).length === 2, "both blocks");
+  await root.emit(writing(["Block one. ", "Block two."]));
+  assert.deepEqual(drawn(piecesOf(late)), [[1, "Block one. "], [3, "Block two."]]);
+});
+
+test("a retry after a join: a clear, then the new pieces", async (t) => {
+  const { root, join } = await midway(t);
+  await root.emit(writing(["First try "]));
+  const late = join();
+  await until(() => piecesOf(late).length === 1, "the text so far");
+  await root.emit(writing(["Second try "], 2));
+  const [before, cleared, after] = piecesOf(late);
+  assert.deepEqual(cleared, { id: before.id, clear: true });
+  assert.notEqual(after.id, before.id);
+  assert.deepEqual(drawn(piecesOf(late)), [[1, "Second try "]]);
+});
+
+test("a held value written before a join is in no piece the joining client's screen sends, also when the join falls in the middle of it", async (t) => {
+  const secret = "hold-me-0123456789-abcdefghij";
+  const redact = (text) => text.replaceAll(secret, "[redacted]");
+  const filler = "and then some more ordinary words follow it here. ".repeat(20);
+  for (const cut of [secret.length, 14]) {
+    const { root, hub } = await midway(t);
+    const before = `${filler}The key is ${secret.slice(0, cut)}`;
+    await root.emit(writing([before]));
+    const sent = [];
+    screenClient({ rules: PI_SCREEN, session: hub, door: door(), redact, held: () => [secret], sendMax: 1 << 24, over: () => {}, askedMax: 1, withheld: "withheld", used: () => {}, send: (text) => (sent.push(JSON.parse(text)), true) });
+    await until(() => sent.some((frame) => frame.live), "the text so far, screened");
+    await root.emit(writing([`${filler}The key is ${secret} ${filler}`]));
+    const text = sent.filter((frame) => frame.live).map((frame) => frame.live.text).join("");
+    assert.ok(text.startsWith(filler), "from the block's beginning");
+    assert.ok(text.includes("The key is [redacted] "), `covered: ${text}`);
+    assert.equal(text.includes("hold-me"), false, "no part of the value");
+  }
+});
+
+test("a joining client whose kept frames outgrow their bound is told so, and sent no more of the answer it joined", async (t) => {
+  const { root, join } = await midway(t);
+  await root.emit(writing(["Start. "]));
+  const release = root.hold();
+  const late = join();
+  const long = "Start. " + "x".repeat(KEPT_MAX);
+  await root.emit(writing([long]));
+  release();
+  await until(() => late.frames.length === 1, "what it is told");
+  await root.emit(writing([`${long} End.`]));
+  assert.deepEqual(late.frames, [{ history: [], open: true, error: UNREAD }], "no piece without the text before it");
+  await root.emit(writing(["Another answer. "], 2));
+  assert.deepEqual(drawn(piecesOf(late)), [[1, "Another answer. "]], "the next answer streams");
 });

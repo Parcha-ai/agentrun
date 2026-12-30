@@ -65,6 +65,11 @@ export const ARCHIL_PLACEMENT_ENV = "AGENTRUN_ARCHIL_PLACEMENT";
 /** Placement opts the server and runner into writing regional disk records. A default account alone doesn't. */
 export const archilPlacementEnabled = (env: KeyEnv = {}): boolean => envValue(env, ARCHIL_PLACEMENT_ENV) !== undefined;
 
+/** Deleting an agent also deletes its folder, agents/<agent>, on its workspace's disk (archil-routes.ts removeAgentFolder).
+ *  Off unless set to 1: the folder stays, and the log names it. */
+export const DELETE_AGENT_FOLDERS_ENV = "AGENTRUN_WORKSPACE_DISK_DELETE_AGENT_FOLDERS";
+export const deletesAgentFolders = (env: KeyEnv = {}): boolean => envValue(env, DELETE_AGENT_FOLDERS_ENV)?.trim() === "1";
+
 /** A disk or box can outlive a placement change. Keep its account while any regional key is configured.
  *  Look up the known names directly because the launcher can supply non-enumerable keys. */
 export function archilRegionsEnabled(env: KeyEnv = {}): boolean {
@@ -284,7 +289,7 @@ export async function storedDiskRow<K extends DiskKind>(
   const region = row.region === undefined || (!placement && !nonEmpty(row.region)) ? defaultRegion ?? (await loadArchilSettings(store))?.region : row.region;
   if (!nonEmpty(region)) throw new ApiError("unavailable", `The Archil disk in settings row ${key} has no usable region.`);
   const disk: ArchilDiskRecord<K> & { readonly removing?: true } = {
-    diskId, region, scope, ...(row.pending === true ? { pending: true } : {}), ...(scope.kind === "agent" && row.removing === true ? { removing: true } : {}),
+    diskId, region, scope, ...(row.pending === true ? { pending: true } : {}), ...(row.removing === true ? { removing: true } : {}),
   };
   return { disk, regional: nonEmpty(row.region), value: read };
 }

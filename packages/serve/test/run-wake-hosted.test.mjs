@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { DUE_KEPT, Triggers } from "../dist/triggers.js";
 import { isMessageRow } from "../dist/timeline/index.js";
-import { WAKE_REASON_MAX, wakeInput, WAKES_MAX } from "../dist/run-wakes.js";
+import { WAKE_NOT_ITS_OWN, WAKE_REASON_MAX, wakeInput, WAKES_MAX } from "../dist/run-wakes.js";
 import { mintSecret } from "../dist/standard-webhooks.js";
 import { serverStoreOnTarget } from "./store-target.mjs";
 import { notedRequests, REQUESTS_ENV } from "./fixtures/faux-requests.mjs";
@@ -49,6 +49,23 @@ test("a host that says keep seven times has the wake asked again under the same 
   assert.deepEqual((await at.fired("w")).map((f) => f.state.kind), ["delivered"]);
   await at.on(now + 11 * MINUTE);
   assert.equal(at.hook.got.length, 8, "nothing is fired again");
+});
+
+test("a wake its host keeps is shown at the time it is asked again, the same wake still, and at its own time once that has come", { timeout: 120_000 }, async (t) => {
+  const at = await hosted(t);
+  // A run's answer reads a wake's time against the real clock.
+  const now = Math.ceil(Date.now() / 1000) * 1000;
+  await at.wake("w", { due: now });
+  const shown = async () => [(await at.api("GET", `/runs/${at.run}`)).body.wake, (await at.api("GET", "/runs")).body.runs.find((row) => row.run_id === at.run).wake].map((wake) => [wake.trigger_id, Date.parse(wake.at)]);
+  at.host.say = keep(900);
+  await at.on(now, 1);
+  await waits(at, "w", now + 900_000);
+  assert.deepEqual(await shown(), [["w", now + 900_000], ["w", now + 900_000]]);
+  at.host.say = TAKEN;
+  await at.on(now + 900_000, 2);
+  await atHost(at);
+  assert.deepEqual(await shown(), [["w", now], ["w", now]]);
+  assert.equal(new Set(at.hands().map((hand) => hand.firing_id)).size, 1, "asked again under the same firing");
 });
 
 test("the seconds a host names are bounded: none, zero, a negative one, a word and a huge one are never a tight loop, nor a wake that never comes back", { timeout: 120_000 }, async (t) => {
@@ -664,6 +681,25 @@ test("a wake its host brings while AGENTRUN_RUN_WAKES is off writes nothing and 
   const again = await at.deliver(hand);
   assert.deepEqual([again.status, again.headers.get("idempotent-replayed")], [202, "true"], JSON.stringify(again.body));
   assert.equal((await at.messages(2)).length, 2);
+});
+
+test("a wake that an earlier version's server set and its host had taken by then opens nothing when the host brings it, and comes to rest once", { timeout: 120_000 }, async (t) => {
+  const at = await hosted(t);
+  await at.wake("w");
+  await at.on(T + MINUTE, 1);
+  await atHost(at);
+  const [hand] = at.hands();
+  const { target } = await at.row("w");
+  await at.store().triggers.update("w", { target: { ...target, wake: { ...target.wake, goal: true } } });
+  for (let n = 0; n < 2; n++) {
+    const brought = await at.deliver(hand);
+    assert.deepEqual([brought.status, refusal(brought)], [422, "not_due"], JSON.stringify(brought.body));
+  }
+  await at.on(T + 12 * MINUTE);
+  // Its firing is settled after the wake is put to rest.
+  assert.deepEqual((await settled(at, "w", 1)).map(({ status, reason }) => [status, reason]), [["skipped", WAKE_NOT_ITS_OWN]]);
+  assert.notEqual((await at.row("w")).disabled, null, "the wake at rest");
+  assert.deepEqual([(await at.messages(1)).length, at.hook.got.length], [1, 1], "no turn, and its host is asked no more");
 });
 
 test("a wake its person's stop ended is over with AGENTRUN_RUN_WAKES off too", { timeout: 120_000 }, async (t) => {

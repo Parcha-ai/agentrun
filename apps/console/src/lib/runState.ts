@@ -1,5 +1,6 @@
 import { isPersonWaitStatus, isQueuedOrWorking, isTerminalStatus } from "./run-status";
 import type { Run, RunMachine, RunState, RunStatus } from "./v2";
+import { isPast, missedWakeOf, missedWords, sleepWords, stuckWakeOf, type Wakes, wakeOf } from "./wake";
 
 export type Tone = "active" | "success" | "warning" | "error" | "muted";
 export type MessageMode = "steer" | "answer" | "follow_up";
@@ -17,7 +18,20 @@ export function harnessSteers(harness: string | undefined, harnesses: { id: stri
 /** For views that show a run's status but send it no message. */
 export const NO_MESSAGES: MessageFeatures = { steer: false, answer: false, follow_up: false, steer_workflow_runs: false };
 
+/** What a run came to, for the icon beside its word. */
+export type RunCause = "asks" | "failed" | "broke_off" | "login" | "goes_on" | "not_woken" | "team_waits" | "escalated" | "review" | "ended" | "between" | "stopped" | "queued" | "starting" | "working" | "cancelled" | "paused";
+/** The word a person reads for it: an agent works, rests, or needs somebody. One whose turn failed or broke off rests too
+ *  while a wake of its own opens it again (`goes_on`): nobody has to act. A turn that ended is a rest, whatever ended
+ *  it, for a message or a wake goes on from there. Only what is none of the three keeps a word of its own. */
+export const CAUSE_WORDS: Record<RunCause, string> = {
+  asks: "Needs you", failed: "Needs you", broke_off: "Needs you", login: "Needs you", not_woken: "Needs you", team_waits: "Needs you", escalated: "Needs you", review: "Needs you",
+  ended: "Resting", between: "Resting", stopped: "Resting", goes_on: "Resting",
+  working: "Working", queued: "Queued", starting: "Starting", cancelled: "Cancelled", paused: "Paused",
+};
+
 export type RunView = {
+  cause: RunCause;
+  /** CAUSE_WORDS of `cause`. */
   label: string;
   tone: Tone;
   /** The server is moving it: queued, working, or working with no live turn (relaunched on its own after a restart). */
@@ -55,35 +69,32 @@ export const isEscalated = (status: RunStatus, error?: { code: string } | null) 
 export const needsReview = (status: RunStatus, review?: unknown) => status === "completed" && !!review;
 
 /** How the console shows a run: serve's status and state, by its contract table and its guards (runs.ts message, stop,
- *  cancel). Stopped (input_required, idle), input required (input_required, waiting) and cancelled stay distinct, and so
- *  does a run that ended escalated (`error`'s code), which reads Escalated, never Failed, and a completed run with a
- *  `review`, which reads Needs review, never Completed. A queued run whose desktop or phone is starting (the run read's
- *  `computer`: the run's claim makes it before the agent starts) reads Starting, never Queued: it isn't waiting in line.
- *  An agentic run working with no live turn (working, idle) reads Between turns, never Working: nothing runs until its
- *  next turn. A completed run that will wake (`asleep`: wake.ts wakeOf) reads Sleeping, never Completed. */
-export function runState(status: RunStatus, state: RunState, kind: Run["kind"], messages: MessageFeatures, steers: boolean, error?: { code: string } | null, review?: unknown, computer?: Pick<RunMachine, "kind" | "state"> | null, asleep = false): RunView {
+ *  cancel), and the word for it (CAUSE_WORDS). A queued run whose desktop or phone is starting (the run read's `computer`:
+ *  the run's claim makes it before the agent starts) reads Starting, never Queued: it isn't waiting in line. An agentic
+ *  run working with no live turn (working, idle) rests: nothing runs until its next turn. */
+export function runState(status: RunStatus, state: RunState, kind: Run["kind"], messages: MessageFeatures, steers: boolean, error?: { code: string } | null, review?: unknown, computer?: Pick<RunMachine, "kind" | "state"> | null, pending?: Run["pending"], wakes: Wakes = {}): RunView {
   const final = isTerminalStatus(status);
   const agentic = kind === "agentic";
   const escalated = isEscalated(status, error);
   const reviewing = needsReview(status, review);
   const starting = status === "queued" && computer?.state === "starting" && (computer.kind === "desktop" || computer.kind === "phone");
-  const label =
-    escalated ? "Escalated"
-    : reviewing ? "Needs review"
-    : starting ? "Starting"
-    : asleep ? "Sleeping"
-    : status === "input_required" ? (state === "waiting" ? "Input required" : "Stopped")
+  const cause: RunCause =
+    escalated ? "escalated"
+    : reviewing ? "review"
+    : status !== "completed" && wakeOf({ status, error, review, pending, wake: wakes.wake }) ? "goes_on"
+    : status === "completed" && !wakes.archived_at && (wakes.team?.waiting ?? 0) > 0 ? "team_waits"
+    : stuckWakeOf({ status, error, review, pending, ...wakes }) ? "not_woken"
+    : starting ? "starting"
+    : status === "input_required" ? (state === "waiting" ? "asks" : pending?.kind === "stopped" ? (pending.broke_off ? "broke_off" : pending.reason ? "login" : "stopped") : pending ? "asks" : "stopped")
     // An agentic run working with no live turn: a pane between its person's turns, or a run its server relaunched that
     // starts its next. A workflow run takes no turns: its nodes are its work.
-    : agentic && status === "working" && state === "idle" ? "Between turns"
-    : { queued: "Queued", working: "Working", completed: "Completed", failed: "Failed", cancelled: "Cancelled", paused: "Paused" }[status];
-  const tone: Tone =
-    escalated || reviewing ? "warning"
-    : asleep ? "muted"
-    : status === "completed" ? "success" : status === "failed" ? "error" : status === "cancelled" ? "muted"
-    : isPersonWaitStatus(status) ? "warning" : "active";
+    : agentic && status === "working" && state === "idle" ? "between"
+    : status === "completed" ? "ended" : status;
+  const label = CAUSE_WORDS[cause];
+  const tone: Tone = cause === "failed" || cause === "broke_off" ? "error" : label === "Needs you" || cause === "paused" ? "warning" : label === "Resting" || cause === "cancelled" ? "muted" : "active";
   const messageMode = modeFor(status, state, kind, messages, steers);
   return {
+    cause,
     label,
     tone,
     live: isQueuedOrWorking(status),
@@ -94,4 +105,37 @@ export function runState(status: RunStatus, state: RunState, kind: Run["kind"], 
     canMessage: messageMode !== null,
     messageMode,
   };
+}
+
+/** What went wrong in the last turn of a run that goes on by itself; null for any other. */
+export function setbackWords(run: Pick<Run, "status" | "state" | "kind" | "pending"> & Wakes & { error?: Run["error"]; review?: Run["review"] }): string | null {
+  if (runState(run.status, run.state, run.kind, NO_MESSAGES, true, run.error, run.review, null, run.pending, run).cause !== "goes_on") return null;
+  const failed = run.status === "failed", said = (failed ? run.error?.message : run.pending?.kind === "stopped" ? run.pending.message : null)?.trim();
+  const words = failed ? "Its last turn failed" : "Its last turn broke off";
+  return said ? `${words}: ${/[.!?]$/.test(said) ? said : `${said}.`}` : `${words}, and gave no reason.`;
+}
+
+/** Why a run stands as it does, in one sentence: until when it rests, who stopped it, or what went wrong. Null where the
+ *  word alone says it, and for what is asked, which stands beside its answer. */
+export function stateWords(run: Pick<Run, "status" | "state" | "kind" | "pending"> & Wakes & { error?: Run["error"]; review?: Run["review"]; idle_paused?: boolean; pane?: string }): string | null {
+  const { cause } = runState(run.status, run.state, run.kind, NO_MESSAGES, true, run.error, run.review, null, run.pending, run);
+  const wake = wakeOf(run), stop = run.pending?.kind === "stopped" ? run.pending : null;
+  if (cause === "review") return run.review!.reason;
+  if (cause === "goes_on") return `${setbackWords(run)} ${sleepWords(wake!)}`;
+  if (cause === "failed" || cause === "escalated") return run.error?.message?.trim() || "It failed, and gave no reason.";
+  if (cause === "broke_off") return stop?.message?.trim() || "Its turn broke off, and gave no reason.";
+  if (cause === "login") return stop?.message?.trim() || "Its model login could not go on.";
+  // A pane takes its messages in its CLI alone; one of a CLI that is no longer supported takes none.
+  if (cause === "stopped" && run.pane) return run.pane === "codex" ? "Its session goes on once somebody attaches to it in Codex." : "Its session rests.";
+  if (cause === "stopped" && run.wake_held) return "This run was interrupted, so it won't wake by itself. Write to it to go on.";
+  // The server names a lead's stop and no person's: a stop it says no more of may be a turn another runner took up.
+  if (cause === "stopped") return `${stop?.by_team ? "Stopped by its lead" : "It was stopped"}. Write to it to go on.`;
+  if (run.pending?.kind === "model_key_spent") return `${run.pending.said} It goes on once a message brings a new model key.`;
+  if (cause === "between" && run.idle_paused) return "A message wakes it.";
+  if (cause === "team_waits") return run.team!.waiting === 1 ? "One of its workers waits for you." : `${run.team!.waiting} of its workers wait for you.`;
+  const missed = missedWakeOf(run);
+  if (cause === "not_woken") return missedWords(missed!, "Write to it to go on.");
+  // Beside one that was missed, a wake whose time is past as well says nothing more.
+  if (missed) return wake && !isPast(wake) ? `${missedWords(missed)} ${sleepWords(wake)}` : missedWords(missed);
+  return wake && sleepWords(wake);
 }

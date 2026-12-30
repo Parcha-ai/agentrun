@@ -18,6 +18,9 @@ import { after, before, describe, it, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { DaemonClient, readBackOf, SYNC_MAX_BYTES, SYNC_MAX_ENTRIES } from "@parcha/agentrun-computer";
 import { archilWorkspace, resolveComputer, runKey } from "../dist/workspace/index.js";
+import { attachedWorkspace } from "../dist/workspace/attach.js";
+import { finalSyncRelease } from "../dist/runner/final-sync.js";
+import { FOLDER_SYNC_FAILED } from "../dist/timeline/index.js";
 import { heldRedactorOf } from "../dist/runner/redact.js";
 import { heldCutsPooled, heldFilesWorkspace } from "../dist/workspace/held-files.js";
 import { apartWith } from "../dist/workspace/checks-apart.js";
@@ -222,6 +225,70 @@ test("a mounted folder's last save: asked at the run's end and once more where i
     assert.equal(asked, exits.length);
     await run.release();
   }
+});
+
+/** A run on a mounted folder whose command ran past its limit: the computer never says that it ended, and the save behind
+ *  its KILL never answers. Its last save answers `exits` in turn (undefined: never). `seen`: the last saves asked and the
+ *  computer's release, in their order. */
+async function answeredPastItsLimit(exits) {
+  const mount = { kind: "archil", disk: "dsk-1", region: "aws-us-east-1", folder: ROOT, token: "fake-mount-token" };
+  const computer = fakeComputer(scratch(), { readBack: readBackOf(mount, EPOCH) });
+  const never = new Promise(() => {});
+  const left = [...exits];
+  const seen = [];
+  const answers = {
+    "process.start": async () => ({ ok: true, value: { id: "p1", pid: 42 } }),
+    "process.read": () => never,
+    "process.signal": () => never,
+    "process.wait": () => never,
+    "process.list": async () => ({ ok: true, value: { processes: [], truncated: false, next: 0 } }),
+    "mount.sync": async () => {
+      seen.push("save");
+      const exitCode = left.shift();
+      return exitCode === undefined ? never : { ok: true, value: { exitCode } };
+    },
+  };
+  const client = { call: (method, ...rest) => (answers[method] ?? ((...given) => computer.client.call(method, ...given)))(...rest), close() {} };
+  const side = { keysOf: async () => ({ MODAL_TOKEN_ID: "fake-test-id", MODAL_TOKEN_SECRET: "fake-test-secret" }), launch: async () => ({ id: computer.id, client, readBack: computer.readBack, groups: DAYTONA_SANDBOX.groups, hello: { protocol: "0.2", version: "0.1.0", epoch: 1, id: "c", os: "linux", arch: "x64", capabilities: ["exec", "files", "proc", "ports"] }, close() {}, release: async () => void seen.push("release") }) };
+  const workspace = archilWorkspace(new FakeArchilDisk(), ROOT);
+  const lines = [];
+  const log = (line) => void lines.push(line);
+  const run = await (await resolveComputer({ kind: "sandbox", provider: "modal" }, 2, KINDS, side)).start({ ...startOf({ syncStore: () => workspace.syncStore(), mountSpec: async () => mount }), tell: { runId: "run-mounted", log } });
+  const folder = attachedWorkspace({}, { id: computer.id, client }, { late: { log, runId: "run-mounted" } });
+  const from = Date.now();
+  const answer = await folder.exec(["sleep", "300"], { env: {}, timeoutMs: 200 });
+  assert.ok(Date.now() - from < 8_000, "the command is answered soon after its limit");
+  assert.deepEqual([answer.code, answer.signal, answer.timedOut], [null, null, true]);
+  assert.match(answer.note, /has not confirmed that it ended/);
+  // The run's root, as the last copy's hook writes on it.
+  const said = [];
+  const root = { commit: async (write) => write({ appendEntry: async (_id, entry) => void said.push(entry) }) };
+  return { run, seen, lines, said, root, log };
+}
+
+for (const [how, exits] of [["fails for good", [1, 124]], ["never answers", [undefined]]]) {
+  test(`a mounted folder, a command answered before its end was seen: the run's end makes the folder's last save itself, and one that ${how} is said on the run: its files may be missing`, { timeout: 60_000 }, async () => {
+    const { run, seen, lines, said, root, log } = await answeredPastItsLimit(exits);
+    await finalSyncRelease({ provider: "modal", sync: () => run.final({ last: true }) }, { runId: "run-mounted", log, deadlineMs: 1_000 })(root);
+    assert.equal(said.length, 1, "said once on the run");
+    assert.equal(said[0].kind, FOLDER_SYNC_FAILED);
+    assert.match(said[0].data.words, /may be missing/);
+    assert.equal(lines.filter((line) => line.includes("event=final_sync_failed run=run-mounted")).length, 1, lines.join("\n"));
+    assert.deepEqual(seen, exits.map(() => "save"), "the computer is there until its last save is over or given up");
+    run.copyLeft();
+    await run.release();
+    assert.deepEqual(seen, [...exits.map(() => "save"), "release"]);
+  });
+}
+
+test("a mounted folder, a command answered before its end was seen: the run's own last save takes its files along, and nothing is said to be missing; a rest saves nothing apart and lets nothing go", { timeout: 60_000 }, async () => {
+  const { run, seen, said, root, log } = await answeredPastItsLimit([0]);
+  assert.equal((await run.final()).ok, true);
+  assert.deepEqual(seen, [], "at a rest the computer, the program in it too, still holds the folder");
+  await finalSyncRelease({ provider: "modal", sync: () => run.final({ last: true }) }, { runId: "run-mounted", log, deadlineMs: 5_000 })(root);
+  assert.deepEqual(said, []);
+  await run.release();
+  assert.deepEqual(seen, ["save", "release"], "the computer goes only once that save landed");
 });
 
 test("a folder over a cap refuses the claim before any byte is read and anything is rented, naming its size and the cap", async () => {
@@ -680,6 +747,29 @@ describe("a synced folder against computerd in a user namespace", { skip }, () =
     assert.equal((await stat(third, "go")).type, "file", "the file the Archil claim wrote, not the link sync.json had");
     assert.equal(await sh(third.client, "cat go"), "new");
     await three.release();
+  });
+
+  it("links and modes the disk could not make itself are made in the first computer that mounts the folder, told once, and sync.json is emptied after; one where they can't be made does not start", async () => {
+    const meta = { modes: { "bin/run": 0o755 }, links: { go: "bin/run", "deep/er/out": "/etc/passwd" } };
+    const started = async (unmade, spoil = (client) => client) => {
+      const disk = new FakeArchilDisk();
+      disk.files.set(`${ROOT}/bin/run`, Buffer.from("#!/bin/sh\necho hi\n"));
+      disk.files.set(META, Buffer.from(JSON.stringify(meta)));
+      const workspace = archilWorkspace(disk, ROOT);
+      const computer = mounted(disk, ROOT);
+      const start = (await resolveComputer(MODAL, 2, KINDS, modalSide(spoil(computer)))).start({ ...startOf({ syncStore: () => workspace.syncStore(), mountSpec: async () => archilMount }), unmade });
+      return { disk, computer, start };
+    };
+    const told = [];
+    const { disk, computer, start } = await started(async () => void told.push(JSON.parse(text(disk.files.get(META)))));
+    const one = await start;
+    assert.deepEqual(told, [{ modes: {}, links: {} }]);
+    assert.deepEqual([(await stat(computer, "go")).target, (await stat(computer, "deep/er/out")).target], ["bin/run", "/etc/passwd"]);
+    await one.release();
+    const bad = await started(async () => void told.push("never"), (own) => ({ ...own, client: { call: async (method, params, options) => method === "exec.run" && params.argv[2]?.includes("ln -sfn") ? { ok: true, value: { exitCode: 1, stdout: "", stderr: "" } } : own.client.call(method, params, options), close() {} } }));
+    await assert.rejects(bad.start, /the links and modes of the files this run was started with could not be made/);
+    assert.equal(told.length, 1);
+    assert.deepEqual(JSON.parse(text(bad.disk.files.get(META))), meta, "kept for the next try");
   });
 
   it("a run made on an Archil mount, claimed next where it syncs: the link an exec made and its 0755 file come back, recorded in sync.json at the Archil release, and the link's object leaves the disk", async () => {

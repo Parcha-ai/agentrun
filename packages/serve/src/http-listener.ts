@@ -10,7 +10,7 @@ import { API_ONLY_ENV } from "./env-switch.js";
 import { ApiError } from "./errors.js";
 import { send } from "./http-reply.js";
 import { rawPathOf } from "./http-request.js";
-import { ROUTES } from "./http-routes.js";
+import type { Route } from "./http-routes.js";
 import { requestIdOf } from "./listen-first.js";
 import { loopDoing } from "./loop-doing.js";
 import { answerLlms } from "./mcp.js";
@@ -22,6 +22,7 @@ import type { requestReporting } from "./request-reporting.js";
 import type { attachUpgradeRoutes } from "./routes/attach.js";
 import type { liveViewRoutes } from "./routes/live-view.js";
 import { asCaller, CALLER_HEADER } from "./run-caller.js";
+import { OWNER_HEADER } from "./workspace/owned-computers.js";
 import { captureFault, routeTag } from "./sentry.js";
 import { SHARE_HOST_ROUTES } from "./share-host.js";
 import { answerSkill } from "./skill-route.js";
@@ -43,9 +44,13 @@ interface ListenerDeps extends ReturnType<typeof requestReporting>, ReturnType<t
   readonly fileContent: PathHandler;
   readonly shareRoute: PathHandler | undefined;
   readonly ownerRoute: PathHandler | undefined;
+  /** The routes this server has. */
+  readonly routes: readonly Route[];
   callerOf(req: IncomingMessage): string | undefined;
   serverTokenOrLog(req: IncomingMessage, raw: string): boolean;
   workspaceRequired(req: IncomingMessage): boolean | 0;
+  /** Whether people's own computers are served here (workspace/owned-computers.ts). */
+  readonly servesOwned: boolean;
   mcp(req: IncomingMessage, res: ServerResponse): Promise<void>;
   page(req: IncomingMessage, res: ServerResponse, raw: string): boolean;
   observation(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void>;
@@ -99,7 +104,7 @@ export function httpListener(deps: ListenerDeps) {
     if (answerHost(req, res, moved, deps.names, fail)) return;
     // Routed on the path as sent: a parsed URL folds `..` and `%2E%2E` segments away, and a file path must see them.
     const raw = rawPathOf(req);
-    const denied = requestHeaderRefusal(req, raw, serverTokenOrLog);
+    const denied = requestHeaderRefusal(req, raw, serverTokenOrLog, (asked) => deps.servesOwned && Boolean(workspaceRequired(asked)));
     if (denied) return fail(denied);
     // A request's workspace (workspace-scope.ts): taken on an API-only server alone, from a request a server token opened,
     // and then served only for WORKSPACE_ROUTES, under the workspace for its every lookup, list and write.
@@ -119,7 +124,7 @@ export function httpListener(deps: ListenerDeps) {
       if (!serverTokenOrLog(req, raw)) {
         return fail(new ApiError("bad_request", `The ${WORKSPACE_NAME} header is taken only on a request a server token (AGENTRUN_TOKENS) opens.`));
       }
-      const served = servedScoped(ROUTES, req.method, raw);
+      const served = servedScoped(deps.routes, req.method, raw);
       if (served === "none") return fail(new ApiError("not_found", apiOnlyRefusal(raw)));
       if (served === "not_scoped") return fail(new ApiError("forbidden", `${raw} is not served to a request in a workspace (${WORKSPACE_NAME}).`, { details: { reason: "not_scoped" } }));
       // Every answer served in the workspace names it (capabilities.features.workspaces.echoed), whatever its status or
@@ -141,7 +146,7 @@ export function httpListener(deps: ListenerDeps) {
     // API-only (api-only.ts): any address but the run routes is refused here, before the page, the owner's routes, the
     // MCP endpoint, the token-less hooks or the token check read anything of the request.
     // The generic MCP save and preview are served with the operator's MCP origins, or a model gateway for a server on it.
-    if (deps.apiOnly && !servedApiOnly(ROUTES, req.method, raw, deps.servesMcp, deps.hasLaunchHook)) return fail(new ApiError("not_found", apiOnlyRefusal(raw)));
+    if (deps.apiOnly && !servedApiOnly(deps.routes, req.method, raw, deps.servesMcp, deps.hasLaunchHook)) return fail(new ApiError("not_found", apiOnlyRefusal(raw)));
     // The addresses answered before the route table, by pre-routes.ts's one list (each documented, or unpublished with why).
     // Before the page: its cookie must not stand in for the token on the owner's own routes, nor on the MCP endpoint.
     const pre = preRouteOf(raw);
@@ -179,6 +184,8 @@ export function httpListener(deps: ListenerDeps) {
     // address sends its own name as Origin too, which the Origin check below would take, so its Host is what gives it
     // away. Its name alone, on any port, as the HTTP routes check it.
     if (refusesHost(req, deps.names)) return deny("403 Forbidden");
+    // No socket takes it: whoever opens one is named as its caller.
+    if (req.headers[OWNER_HEADER] !== undefined) return deny("400 Bad Request");
     // A share host takes no upgrade: it has no live view, computer or paired machine.
     if (deps.shareHost) return deny("404 Not Found");
     // The owner attaches to a live Codex session. The runner hands it over in the store, its token sealed.

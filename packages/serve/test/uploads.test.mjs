@@ -238,6 +238,52 @@ test("placing a run's inputs says how many uploads it copied: all of them at its
   assert.equal(await placeRunInputs(data, "01a1c9c0-0000-7000-8000-0000000000ab", workspaceAt(await scratch(t)), [], "No files."), 0, "a message alone copies no upload");
 });
 
+test("a claim that finds inputs/ there while the run still holds all its uploads places those that are missing: after a runner that ended midway, and beside a folder of that name the run came with", async (t) => {
+  const data = join(await scratch(t), "agents");
+  const server = await serve(t, { data, runner: false });
+  const files = [await upload(server, "notes.txt", Buffer.from("one\n")), await upload(server, "more/data.csv", Buffer.from("a,b\n")), await upload(server, "last.txt", Buffer.from("three\n"))];
+  const ids = files.map(({ file_id }) => file_id);
+  const uploads = new Uploads(join(data, "files"));
+  const placed = async (runId, before) => {
+    const work = await scratch(t);
+    await uploads.hold(runId, ids);
+    for (const [path, body] of Object.entries(before)) await workspaceAt(work).write(path, Buffer.from(body));
+    const count = await placeRunInputs(data, runId, workspaceAt(work), ids, "Read the notes.");
+    assert.deepEqual(await uploads.holders(), [], "the hold goes once all are there");
+    assert.equal(await placeRunInputs(data, runId, workspaceAt(work), ids, "Read the notes."), 0, "and the next claim copies nothing");
+    const at = async (path) => (await readFile(join(work, "inputs", path))).toString();
+    return { count, names: (await readdir(join(work, "inputs"))).sort(), at };
+  };
+  const midway = await placed("01a1c9c0-0000-7000-8000-0000000000ac", { "inputs/notes.txt": "one\n" });
+  assert.deepEqual([midway.count, midway.names], [2, ["last.txt", "message.md", "more", "notes.txt"]], "the one already there is not doubled");
+  assert.deepEqual([await midway.at("notes.txt"), await midway.at("more/data.csv"), await midway.at("last.txt")], ["one\n", "a,b\n", "three\n"]);
+  const own = await placed("01a1c9c0-0000-7000-8000-0000000000ad", { "inputs/notes.txt": "the project's own\n" });
+  assert.deepEqual([own.count, own.names], [3, ["last.txt", "message.md", "more", "notes-2.txt", "notes.txt"]]);
+  assert.deepEqual([await own.at("notes.txt"), await own.at("notes-2.txt")], ["the project's own\n", "one\n"], "nothing written over");
+  const longer = await placed("01a1c9c0-0000-7000-8000-0000000000ae", { "inputs/notes.txt": "one\nand more\n", "inputs/last.txt/in": "a folder\n" });
+  assert.deepEqual([longer.count, longer.names], [3, ["last-2.txt", "last.txt", "message.md", "more", "notes-2.txt", "notes.txt"]], "a longer file and a folder of a file's name are not it");
+  const suffixed = await placed("01a1c9c0-0000-7000-8000-0000000000af", { "inputs/notes.txt": "the project's own\n", "inputs/notes-2.txt": "one\n" });
+  assert.deepEqual([suffixed.count, suffixed.names], [2, ["last.txt", "message.md", "more", "notes-2.txt", "notes.txt"]], "one placed under a suffix before is not doubled");
+});
+
+test("two uploads of one name that a claim placed before it ended are not placed again by the next, nor one named as the run's message is", async (t) => {
+  const data = join(await scratch(t), "agents");
+  const server = await serve(t, { data, runner: false });
+  const files = [await upload(server, "notes.txt", Buffer.from("one\n")), await upload(server, "notes.txt", Buffer.from("two\n")), await upload(server, "notes.txt", Buffer.from("one\n")), await upload(server, "message.md", Buffer.from("mine\n"))];
+  const ids = files.map(({ file_id }) => file_id);
+  const uploads = new Uploads(join(data, "files"));
+  const runId = "01a1c9c0-0000-7000-8000-0000000000b0";
+  const work = await scratch(t);
+  await uploads.hold(runId, ids);
+  const { files: held, bytesOf } = await uploads.heldFiles(runId, ids);
+  await uploads.copyInto(work, held, bytesOf);
+  const names = ["message-2.md", "notes-2.txt", "notes-3.txt", "notes.txt"];
+  assert.deepEqual((await readdir(join(work, "inputs"))).sort(), names);
+  assert.equal(await placeRunInputs(data, runId, workspaceAt(work), ids, ""), 0);
+  assert.deepEqual((await readdir(join(work, "inputs"))).sort(), names);
+  assert.deepEqual(await uploads.holders(), []);
+});
+
 test("a copy that fails ends the run failed with why, its first turn never sent, and the server keeps serving", async (t) => {
   const server = await serve(t);
   const { api } = server;

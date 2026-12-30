@@ -844,13 +844,16 @@ jobs:
     # table per architecture, and Node runs WebAssembly in the jail on each. Then the server's codemode suites with every
     # script jailed (AGENTRUN_SCRIPT_JAIL=required) on the jail built here, on the build job's output, and the Codex
     # adapter's suite with its code-mode host jailed on it. It runs when image-custody does, or the Codex adapter changes
-    # (the changes job, scripts/ci-changes.mjs).
+    # (the changes job, scripts/ci-changes.mjs). Two jobs a runner, each about half of it: `scripts`, the codemode suites and
+    # the Codex adapter's, and `logins`, the Go tests, the runs on a host's login, the install in a user namespace and the
+    # headroom. A step of one half names it in its `if`; a step without one runs in both (scripts/ci-plan.test.mjs).
     needs: [build, changes]
     if: needs.changes.outputs.runas == 'true'
     strategy:
       fail-fast: false
       matrix:
         runner: [ubuntu-latest, ubuntu-24.04-arm]
+        part: [scripts, logins]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
     steps:
@@ -869,6 +872,7 @@ jobs:
       # Verbose, so the log names each test with its PASS, or its SKIP and why. The pane's tier B tests (Landlock's signal
       # scope, ABI 6: a hosted pane's one path) must run on the x64 runner, whose kernel has ABI 8: there a skip fails.
       - name: The run helper's vet and tests (packages/serve/runas, unprivileged)
+        if: matrix.part == 'logins'
         working-directory: packages/serve/runas
         env:
           CGO_ENABLED: '0'
@@ -878,6 +882,7 @@ jobs:
       # reaches neither another slot's folder nor, after its give-back, its own last run's (privileged_test.go). Root
       # starts it with those capabilities, so this step runs under sudo; the step above skips these tests.
       - name: The run helper's privileged tests (packages/serve/runas, as root)
+        if: matrix.part == 'logins'
         working-directory: packages/serve/runas
         run: sudo env "PATH=$PATH" CGO_ENABLED=0 GOCACHE="$RUNNER_TEMP/go-root-cache" GOFLAGS=-buildvcs=false go test -count=1 -v -run Privileged ./...
       - run: npm install --global npm@11.21.0 --ignore-scripts
@@ -899,6 +904,7 @@ jobs:
       # script host's address-space headroom under the jail's own RLIMIT_AS (test/script-host-headroom.test.mjs). As the
       # runner's user, never root.
       - name: The codemode suites with every script jailed (packages/serve, AGENTRUN_SCRIPT_JAIL=required)
+        if: matrix.part == 'scripts'
         working-directory: packages/serve
         env:
           AGENTRUN_SCRIPT_JAIL: required
@@ -913,6 +919,7 @@ jobs:
       # The same from the bundle npm packs (scripts/pack-stage.mjs), the one the image runs: the script host is a file of
       # its own there, importing no chunk, and a script in either language runs jailed on it.
       - name: A codemode script jailed from the packed bundle (packages/serve)
+        if: matrix.part == 'scripts'
         working-directory: packages/serve
         env:
           AGENTRUN_SCRIPT_JAIL_PATH: ${{ runner.temp }}/agentrun-jail
@@ -924,6 +931,7 @@ jobs:
       # The network of a Claude CLI on its host's model login, held by the jail built here to one forwarder: on the pinned
       # CLI, with a stand-in for the provider. No jail that holds a network here is a failure, not a skip.
       - name: A login's Claude CLI in the network-only jail (packages/run-adapters-claude-agent)
+        if: matrix.part == 'logins'
         working-directory: packages/run-adapters-claude-agent
         env:
           AGENTRUN_SCRIPT_JAIL_PATH: ${{ runner.temp }}/agentrun-jail
@@ -932,6 +940,7 @@ jobs:
           AGENTRUN_TEST_RESULTS: ${{ runner.temp }}/test-results/login-egress-claude
         run: node ../serve/scripts/test-run.mjs test/login-egress.test.mjs
       - name: A run on its host's login, its CLI and its scripts jailed (packages/serve)
+        if: matrix.part == 'logins'
         working-directory: packages/serve
         env:
           AGENTRUN_SCRIPT_JAIL_PATH: ${{ runner.temp }}/agentrun-jail
@@ -953,6 +962,7 @@ jobs:
       # / and that it can change none of them (test/trusted-layout-check.mjs); the suite's step checks again, first, as
       # the uid that runs Codex.
       - name: A Codex and a jail the run user can't change (root's, under /agentrun-codex)
+        if: matrix.part == 'scripts'
         run: |
           pkg=$(node --input-type=module -e "import { findCodex } from './packages/run-adapters-codex/dist/binary.js'; import { realpathSync } from 'node:fs'; import { dirname } from 'node:path'; console.log(dirname(dirname(realpathSync(findCodex().path))))")
           sudo mkdir -p /agentrun-codex /agentrun-trust-rows/open /agentrun-trust-rows/sticky
@@ -1001,6 +1011,7 @@ jobs:
             if node packages/run-adapters-codex/test/trusted-layout-check.mjs /agentrun-codex/pkg/bin/codex "$relay"; then echo "the layout check took $relay, a jail through a link of the run user's" >&2; exit 1; fi
           done
       - name: The Codex adapter's tests with its code-mode host jailed (packages/run-adapters-codex, AGENTRUN_SCRIPT_JAIL=required)
+        if: matrix.part == 'scripts'
         working-directory: packages/run-adapters-codex
         env:
           AGENTRUN_SCRIPT_JAIL: required
@@ -1024,6 +1035,7 @@ jobs:
       # namespaces as the runner's user (sudo's SUDO_UID), so they run as root on this throwaway runner, with Ubuntu's
       # AppArmor switch for unprivileged user namespaces off; elsewhere they skip.
       - name: The image's install held in a user namespace that maps no root (packages/serve, as root)
+        if: matrix.part == 'logins'
         working-directory: packages/serve
         run: |
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
@@ -1032,12 +1044,15 @@ jobs:
       # Node may reserve more per isolate than the one the suites run on, and not shrink to fit the jail's RLIMIT_AS. Last
       # in the job, since it changes the job's Node.
       - name: The image's Node, by the Dockerfile
+        if: matrix.part == 'logins'
         id: image-node
         run: echo "version=$(sed -n 's/^ARG NODE_VERSION=//p' packages/serve/docker/Dockerfile)" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-node@v4
+        if: matrix.part == 'logins'
         with:
           node-version: ${{ steps.image-node.outputs.version }}
       - name: The script host's headroom under the jail, on the image's Node (packages/serve)
+        if: matrix.part == 'logins'
         working-directory: packages/serve
         env:
           AGENTRUN_SCRIPT_JAIL_PATH: ${{ runner.temp }}/agentrun-jail
@@ -1050,7 +1065,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: test-results-runas-${{ matrix.runner }}${{ github.run_attempt != '1' && format('-try-{0}', github.run_attempt) || '' }}
+          name: test-results-runas-${{ matrix.runner }}-${{ matrix.part }}${{ github.run_attempt != '1' && format('-try-{0}', github.run_attempt) || '' }}
           path: ${{ runner.temp }}/test-results
           if-no-files-found: ignore
           retention-days: 7

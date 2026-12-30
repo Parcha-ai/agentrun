@@ -149,6 +149,7 @@ __all__ = [
     "ConnectNativeResponseNativeSelector",
     "ConnectorsResource",
     "Cost",
+    "CostAllowancesUsedItem",
     "CostLearningSpend",
     "CostLearningSpendLinesItem",
     "CostLimits",
@@ -223,6 +224,8 @@ __all__ = [
     "CreateTriggerResponseDisabled5",
     "CreateTriggerResponseDisabled6",
     "CreateTriggerResponseDisabled7",
+    "CreateTriggerResponseDisabled8",
+    "CreateTriggerResponseDisabled8Before",
     "CreateTriggerResponseLastCheck",
     "CreateTriggerResponseLastFiring",
     "CreateTriggerResponseLastFiringError",
@@ -303,6 +306,7 @@ __all__ = [
     "DefinitionInputToolSettingsFal",
     "DefinitionInputToolSettingsJev",
     "DefinitionInputToolSettingsLlm",
+    "DefinitionInputToolSettingsOffload",
     "DefinitionInputToolSettingsOpenrouter",
     "DefinitionInputToolSettingsParallel",
     "DefinitionInputToolSettingsPdfPages",
@@ -343,6 +347,7 @@ __all__ = [
     "DefinitionToolSettingsFal",
     "DefinitionToolSettingsJev",
     "DefinitionToolSettingsLlm",
+    "DefinitionToolSettingsOffload",
     "DefinitionToolSettingsOpenrouter",
     "DefinitionToolSettingsParallel",
     "DefinitionToolSettingsPdfPages",
@@ -369,6 +374,8 @@ __all__ = [
     "DeleteTriggerResponseComposio",
     "DeleteWorkspaceArchilResponse",
     "DeleteWorkspaceArchilResponseSecret",
+    "DeleteWorkspaceDiskResponse",
+    "DeleteWorkspaceDiskResponseRemoved",
     "DiscardSuggestionResponse",
     "DiscardSuggestionResponseAgent",
     "DiscardSuggestionResponseAgentInputsItem",
@@ -744,6 +751,8 @@ __all__ = [
     "GetTriggerResponseDisabled5",
     "GetTriggerResponseDisabled6",
     "GetTriggerResponseDisabled7",
+    "GetTriggerResponseDisabled8",
+    "GetTriggerResponseDisabled8Before",
     "GetTriggerResponseLastCheck",
     "GetTriggerResponseLastFiring",
     "GetTriggerResponseLastFiringError",
@@ -1105,6 +1114,8 @@ __all__ = [
     "ListTriggersResponseTriggersItemDisabled5",
     "ListTriggersResponseTriggersItemDisabled6",
     "ListTriggersResponseTriggersItemDisabled7",
+    "ListTriggersResponseTriggersItemDisabled8",
+    "ListTriggersResponseTriggersItemDisabled8Before",
     "ListTriggersResponseTriggersItemLastCheck",
     "ListTriggersResponseTriggersItemLastFiring",
     "ListTriggersResponseTriggersItemLastFiringError",
@@ -1155,7 +1166,6 @@ __all__ = [
     "McpOAuthClientResponse",
     "McpServersResource",
     "MessageCreate",
-    "MessageCreateGoal",
     "MessageCreateMcpAuthValue",
     "MessageCreateModelAccess1",
     "MessageCreateModelAccess2",
@@ -1224,6 +1234,7 @@ __all__ = [
     "PutToolSettingsBodyFal",
     "PutToolSettingsBodyJev",
     "PutToolSettingsBodyLlm",
+    "PutToolSettingsBodyOffload",
     "PutToolSettingsBodyOpenrouter",
     "PutToolSettingsBodyParallel",
     "PutToolSettingsBodyPdfPages",
@@ -1246,12 +1257,12 @@ __all__ = [
     "PutWorkspaceArchilResponseSecret",
     "QuestionAnswerCreate",
     "QuestionAnswerCreateAnswersItem",
-    "QuestionAnswerCreateGoal",
     "QuestionAnswerCreateMcpAuthValue",
     "QuestionAnswerCreateModelAccess1",
     "QuestionAnswerCreateModelAccess2",
     "QuestionAnswerCreateTriggerFiring",
     "RaiseRunCapBody",
+    "RaiseRunCapBodyHostCap",
     "RaiseRunCapBodyLimits",
     "RaiseRunCapBodyLimitsAllowancesItem",
     "RaiseRunCapResponse",
@@ -1347,12 +1358,12 @@ __all__ = [
     "RunCreate",
     "RunCreateArchilDisk",
     "RunCreateComputer",
-    "RunCreateGoal",
+    "RunCreateHostCap",
     "RunCreateHostScope",
     "RunCreateInline",
     "RunCreateInlineArchilDisk",
     "RunCreateInlineComputer",
-    "RunCreateInlineGoal",
+    "RunCreateInlineHostCap",
     "RunCreateInlineHostScope",
     "RunCreateInlineLimits",
     "RunCreateInlineLimitsAllowancesItem",
@@ -1786,6 +1797,8 @@ __all__ = [
     "UpdateTriggerResponseDisabled5",
     "UpdateTriggerResponseDisabled6",
     "UpdateTriggerResponseDisabled7",
+    "UpdateTriggerResponseDisabled8",
+    "UpdateTriggerResponseDisabled8Before",
     "UpdateTriggerResponseLastCheck",
     "UpdateTriggerResponseLastFiring",
     "UpdateTriggerResponseLastFiringError",
@@ -2154,6 +2167,7 @@ class DefinitionToolSettings(TypedDict, total=False):
     calendar_events: DefinitionToolSettingsCalendarEvents
     wake: DefinitionToolSettingsWake
     team: DefinitionToolSettingsTeam
+    offload: DefinitionToolSettingsOffload
     browser: DefinitionToolSettingsBrowser
     subagent: DefinitionToolSettingsSubagent
     pdf_pages: DefinitionToolSettingsPdfPages
@@ -2243,6 +2257,10 @@ class DefinitionToolSettingsWake(TypedDict, total=False):
 class DefinitionToolSettingsTeam(TypedDict, total=False):
     permission: Literal["allow", "ask", "deny"]
     agents: list[str]
+
+
+class DefinitionToolSettingsOffload(TypedDict, total=False):
+    permission: Literal["allow", "ask", "deny"]
 
 
 class DefinitionToolSettingsBrowser(TypedDict, total=False):
@@ -2433,6 +2451,7 @@ class AgentRunsTopPending3(_AgentRunsTopPending3Required, total=False):
     held_usd: float
     needs_usd: float
     fresh_needs_usd: float
+    work_needs_usd: float
     least_cap_usd: float
     suggested_cap_usd: float
     allowance: AgentRunsTopPending3Allowance
@@ -2853,6 +2872,7 @@ class DefinitionInputToolSettings(TypedDict, total=False):
     calendar_events: DefinitionInputToolSettingsCalendarEvents
     wake: DefinitionInputToolSettingsWake
     team: DefinitionInputToolSettingsTeam
+    offload: DefinitionInputToolSettingsOffload
     browser: DefinitionInputToolSettingsBrowser
     subagent: DefinitionInputToolSettingsSubagent
     pdf_pages: DefinitionInputToolSettingsPdfPages
@@ -2942,6 +2962,10 @@ class DefinitionInputToolSettingsWake(TypedDict, total=False):
 class DefinitionInputToolSettingsTeam(TypedDict, total=False):
     permission: Literal["allow", "ask", "deny"]
     agents: list[str]
+
+
+class DefinitionInputToolSettingsOffload(TypedDict, total=False):
+    permission: Literal["allow", "ask", "deny"]
 
 
 class DefinitionInputToolSettingsBrowser(TypedDict, total=False):
@@ -3260,6 +3284,7 @@ class GetAgentResponseRunsTopPending3(_GetAgentResponseRunsTopPending3Required, 
     held_usd: float
     needs_usd: float
     fresh_needs_usd: float
+    work_needs_usd: float
     least_cap_usd: float
     suggested_cap_usd: float
     allowance: GetAgentResponseRunsTopPending3Allowance
@@ -4368,8 +4393,8 @@ class RunSummary(_RunSummaryRequired, total=False):
     agent_name: str
     idle_paused: Literal[True]
     wake: RunSummaryWake
-    goes_on: Literal[True]
     wake_missed: RunSummaryWakeMissed
+    wake_held: Literal[True]
     team: RunSummaryTeam
     computer: RunSummaryComputer
     sdk: RunSummarySdk | RunSummarySdk2
@@ -4411,6 +4436,7 @@ class Cost(_CostRequired, total=False):
     credits_charged: int
     credits_held: int
     limits: CostLimits
+    allowances_used: list[CostAllowancesUsedItem]
     unknown: Literal["booking_unread", "job_unsplit"]
     repair: Literal["pending", "gave_up"]
     cut_at_end: int
@@ -4441,6 +4467,11 @@ class CostLimits(_CostLimitsRequired, total=False):
 class CostLimitsAllowancesItem(TypedDict):
     provider: str
     usd: float
+
+
+class CostAllowancesUsedItem(TypedDict):
+    provider: str
+    usd: float | None
 
 
 class _CostTokensRequired(TypedDict):
@@ -4819,6 +4850,7 @@ class RunSummaryPending3(_RunSummaryPending3Required, total=False):
     held_usd: float
     needs_usd: float
     fresh_needs_usd: float
+    work_needs_usd: float
     least_cap_usd: float
     suggested_cap_usd: float
     allowance: RunSummaryPending3Allowance
@@ -6878,6 +6910,16 @@ class ListFilesResponse(TypedDict):
 UploadFileResponse: TypeAlias = "File"
 
 
+class DeleteWorkspaceDiskResponse(TypedDict):
+    on: bool
+    workspace_disk: None
+    removed: DeleteWorkspaceDiskResponseRemoved | None
+
+
+class DeleteWorkspaceDiskResponseRemoved(TypedDict):
+    disk_id: str
+
+
 class GetWorkspaceDiskResponse(TypedDict):
     on: bool
     workspace_disk: GetWorkspaceDiskResponseWorkspaceDisk | None
@@ -8418,8 +8460,8 @@ class Run(_RunRequired, total=False):
     idle_paused: Literal[True]
     takes_wakes: Literal[True]
     wake: RunWake
-    goes_on: Literal[True]
     wake_missed: RunWakeMissed
+    wake_held: Literal[True]
     team: RunTeam
     waiting: RunWaiting
     paid_calls_refused: list[RunPaidCallsRefusedItem]
@@ -8883,6 +8925,7 @@ class RunPending3(_RunPending3Required, total=False):
     held_usd: float
     needs_usd: float
     fresh_needs_usd: float
+    work_needs_usd: float
     least_cap_usd: float
     suggested_cap_usd: float
     allowance: RunPending3Allowance
@@ -10891,6 +10934,7 @@ class RunCreateInline(_RunCreateInlineRequired, total=False):
     quote_id: str
     host_scope: RunCreateInlineHostScope
     turn_rates: dict[str, float]
+    host_cap: RunCreateInlineHostCap
     operator_system: str
     media_program: RunCreateInlineMediaProgram
     limits: RunCreateInlineLimits
@@ -10898,8 +10942,8 @@ class RunCreateInline(_RunCreateInlineRequired, total=False):
     github: Literal["operator"]
     egress: Literal["open"]
     computer: RunCreateInlineComputer
+    files_from_run: str
     model_access: RunCreateInlineModelAccess
-    goal: RunCreateInlineGoal
     cap_pricing: Literal["expected"]
     ceiling_usd: float
     on_model_key_spent: Literal["wait", "fail"]
@@ -10934,6 +10978,11 @@ class RunCreateInlineHostScope(TypedDict):
     kind: str
     id: str
     version: str
+
+
+class RunCreateInlineHostCap(TypedDict):
+    usd: float | Literal["none"]
+    rate: float
 
 
 class RunCreateInlineMediaProgram(TypedDict):
@@ -10975,11 +11024,6 @@ class RunCreateInlineModelAccess(TypedDict):
     provider: Literal["claude", "chatgpt", "opencode"]
     connection_id: str
     generation: int
-
-
-class RunCreateInlineGoal(TypedDict, total=False):
-    host_key: bool
-    by_host: bool
 
 
 class RunCreateInlineMcpAuthValue(TypedDict):
@@ -11483,7 +11527,6 @@ class MessageCreate(_MessageCreateRequired, total=False):
     max_cost_usd: float
     after_message_id: str | None
     question_asked_at: str
-    goal: MessageCreateGoal
     follow_up_after: str
     resolve_only: Literal[True]
     expect_mode: Literal["steer", "answer", "follow_up"]
@@ -11497,11 +11540,6 @@ class MessageCreate(_MessageCreateRequired, total=False):
     trigger_firing: MessageCreateTriggerFiring
     onepassword_token: str
     keys: dict[str, str]
-
-
-class MessageCreateGoal(TypedDict, total=False):
-    host_key: bool
-    by_host: bool
 
 
 class MessageCreateModelAccess1(TypedDict):
@@ -11533,7 +11571,6 @@ class QuestionAnswerCreate(_QuestionAnswerCreateRequired, total=False):
     file_ids: list[Id]
     max_cost_usd: float
     after_message_id: str | None
-    goal: QuestionAnswerCreateGoal
     follow_up_after: str
     resolve_only: Literal[True]
     expect_mode: Literal["answer"]
@@ -11556,11 +11593,6 @@ class QuestionAnswerCreateAnswersItem(_QuestionAnswerCreateAnswersItemRequired, 
     picked: list[str]
     text: str
     note: str
-
-
-class QuestionAnswerCreateGoal(TypedDict, total=False):
-    host_key: bool
-    by_host: bool
 
 
 class QuestionAnswerCreateModelAccess1(TypedDict):
@@ -11609,8 +11641,14 @@ class PauseRunResponse(TypedDict):
 class RaiseRunCapBody(TypedDict, total=False):
     after_message_id: str | None
     ceiling_usd: float
+    host_cap: RaiseRunCapBodyHostCap
     max_cost_usd: float
     limits: RaiseRunCapBodyLimits
+
+
+class RaiseRunCapBodyHostCap(TypedDict):
+    usd: float | Literal["none"]
+    rate: float
 
 
 class RaiseRunCapBodyLimits(TypedDict, total=False):
@@ -11705,6 +11743,7 @@ class RunCreate(_RunCreateRequired, total=False):
     quote_id: str
     host_scope: RunCreateHostScope
     turn_rates: dict[str, float]
+    host_cap: RunCreateHostCap
     operator_system: str
     media_program: RunCreateMediaProgram
     revision: str
@@ -11713,8 +11752,8 @@ class RunCreate(_RunCreateRequired, total=False):
     github: Literal["operator"]
     egress: Literal["open"]
     computer: RunCreateComputer
+    files_from_run: str
     model_access: RunCreateModelAccess
-    goal: RunCreateGoal
     cap_pricing: Literal["expected"]
     ceiling_usd: float
     on_model_key_spent: Literal["wait", "fail"]
@@ -11744,6 +11783,11 @@ class RunCreateHostScope(TypedDict):
     kind: str
     id: str
     version: str
+
+
+class RunCreateHostCap(TypedDict):
+    usd: float | Literal["none"]
+    rate: float
 
 
 class RunCreateMediaProgram(TypedDict):
@@ -11785,11 +11829,6 @@ class RunCreateModelAccess(TypedDict):
     provider: Literal["claude", "chatgpt", "opencode"]
     connection_id: str
     generation: int
-
-
-class RunCreateGoal(TypedDict, total=False):
-    host_key: bool
-    by_host: bool
 
 
 class RunCreateMcpAuthValue(TypedDict):
@@ -11952,6 +11991,7 @@ class TimelineRow(_TimelineRowRequired, total=False):
     media_job: TimelineRowMediaJob
     computer_calls_dropped: int
     tool_input: dict[str, Any]
+    tool_input_described: Literal[True]
     tool_result_cut: TimelineRowToolResultCut
     tool_result_text: str | None
     learning: TimelineRowLearning
@@ -12170,6 +12210,7 @@ class _GetRunTraceResponseSpansItemRequired(TypedDict):
 class GetRunTraceResponseSpansItem(_GetRunTraceResponseSpansItemRequired, total=False):
     tier: str
     billable_units: float | None
+    tools_offered: list[str] | None
 
 
 class _GetRunTraceResponseSpansItemTokensRequired(TypedDict):
@@ -12563,7 +12604,6 @@ class Features(_FeaturesRequired, total=False):
     learning: Literal["on", "off"]
     caller: bool
     caller_revoke: bool
-    run_goes_on: bool
     model_key_spent_wait: bool
     replay_only: bool
     tool_quotas: bool
@@ -12580,6 +12620,7 @@ class Features(_FeaturesRequired, total=False):
     model_login_store: bool
     operator_system: bool
     egress_open: bool
+    files_from_run: bool
     existing_computer: bool
     run_mcp_grants: bool
     media_program: bool
@@ -12870,7 +12911,9 @@ class _CapabilitiesBudgetsRequired(TypedDict):
 class CapabilitiesBudgets(_CapabilitiesBudgetsRequired, total=False):
     ceiling: bool
     pane_ceiling: bool
+    allowances_used: bool
     rates: bool
+    host_cap: bool
     cap_pricing: bool
     raises: bool
     tool_providers: list[str]
@@ -14190,6 +14233,7 @@ class PutToolSettingsBody(TypedDict, total=False):
     calendar_events: PutToolSettingsBodyCalendarEvents
     wake: PutToolSettingsBodyWake
     team: PutToolSettingsBodyTeam
+    offload: PutToolSettingsBodyOffload
     browser: PutToolSettingsBodyBrowser
     subagent: PutToolSettingsBodySubagent
     pdf_pages: PutToolSettingsBodyPdfPages
@@ -14269,6 +14313,10 @@ class PutToolSettingsBodyWake(TypedDict, total=False):
 
 
 class PutToolSettingsBodyTeam(TypedDict, total=False):
+    permission: Literal["allow", "ask", "deny"]
+
+
+class PutToolSettingsBodyOffload(TypedDict, total=False):
     permission: Literal["allow", "ask", "deny"]
 
 
@@ -14604,7 +14652,7 @@ class _CreateTriggerResponseRequired(TypedDict):
     catchup_window_s: int
     max_active_runs: int | None
     failures_in_a_row: int
-    disabled: CreateTriggerResponseDisabled1 | CreateTriggerResponseDisabled2 | CreateTriggerResponseDisabled3 | CreateTriggerResponseDisabled4 | CreateTriggerResponseDisabled5 | CreateTriggerResponseDisabled6 | CreateTriggerResponseDisabled7 | None
+    disabled: CreateTriggerResponseDisabled1 | CreateTriggerResponseDisabled2 | CreateTriggerResponseDisabled3 | CreateTriggerResponseDisabled4 | CreateTriggerResponseDisabled5 | CreateTriggerResponseDisabled6 | CreateTriggerResponseDisabled7 | CreateTriggerResponseDisabled8 | None
     next_at: str | None
     last_run_id: str | None
     created_at: str
@@ -14613,6 +14661,7 @@ class _CreateTriggerResponseRequired(TypedDict):
 
 
 class CreateTriggerResponse(_CreateTriggerResponseRequired, total=False):
+    wake_held: Literal[True]
     last_check: CreateTriggerResponseLastCheck | None
     hook_url: str
     secret: SecretMeta
@@ -14927,6 +14976,25 @@ class CreateTriggerResponseDisabled7(TypedDict):
     detail: str
 
 
+class _CreateTriggerResponseDisabled8Required(TypedDict):
+    at: str
+    reason: Literal["team_stopped"]
+    detail: str
+
+
+class CreateTriggerResponseDisabled8(_CreateTriggerResponseDisabled8Required, total=False):
+    before: CreateTriggerResponseDisabled8Before
+
+
+class _CreateTriggerResponseDisabled8BeforeRequired(TypedDict):
+    at: str
+    reason: str
+
+
+class CreateTriggerResponseDisabled8Before(_CreateTriggerResponseDisabled8BeforeRequired, total=False):
+    detail: str
+
+
 class _CreateTriggerResponseLastFiringRequired(TypedDict):
     key: str
     by: Literal["schedule", "email", "feed", "manual", "webhook", "github", "composio", "device", "connection", "run"]
@@ -15031,7 +15099,7 @@ class _GetTriggerResponseRequired(TypedDict):
     catchup_window_s: int
     max_active_runs: int | None
     failures_in_a_row: int
-    disabled: GetTriggerResponseDisabled1 | GetTriggerResponseDisabled2 | GetTriggerResponseDisabled3 | GetTriggerResponseDisabled4 | GetTriggerResponseDisabled5 | GetTriggerResponseDisabled6 | GetTriggerResponseDisabled7 | None
+    disabled: GetTriggerResponseDisabled1 | GetTriggerResponseDisabled2 | GetTriggerResponseDisabled3 | GetTriggerResponseDisabled4 | GetTriggerResponseDisabled5 | GetTriggerResponseDisabled6 | GetTriggerResponseDisabled7 | GetTriggerResponseDisabled8 | None
     next_at: str | None
     last_run_id: str | None
     created_at: str
@@ -15040,6 +15108,7 @@ class _GetTriggerResponseRequired(TypedDict):
 
 
 class GetTriggerResponse(_GetTriggerResponseRequired, total=False):
+    wake_held: Literal[True]
     last_check: GetTriggerResponseLastCheck | None
     hook_url: str
     secret: SecretMeta
@@ -15352,6 +15421,25 @@ class GetTriggerResponseDisabled7(TypedDict):
     detail: str
 
 
+class _GetTriggerResponseDisabled8Required(TypedDict):
+    at: str
+    reason: Literal["team_stopped"]
+    detail: str
+
+
+class GetTriggerResponseDisabled8(_GetTriggerResponseDisabled8Required, total=False):
+    before: GetTriggerResponseDisabled8Before
+
+
+class _GetTriggerResponseDisabled8BeforeRequired(TypedDict):
+    at: str
+    reason: str
+
+
+class GetTriggerResponseDisabled8Before(_GetTriggerResponseDisabled8BeforeRequired, total=False):
+    detail: str
+
+
 class _GetTriggerResponseLastFiringRequired(TypedDict):
     key: str
     by: Literal["schedule", "email", "feed", "manual", "webhook", "github", "composio", "device", "connection", "run"]
@@ -15396,7 +15484,7 @@ class _ListTriggersResponseTriggersItemRequired(TypedDict):
     catchup_window_s: int
     max_active_runs: int | None
     failures_in_a_row: int
-    disabled: ListTriggersResponseTriggersItemDisabled1 | ListTriggersResponseTriggersItemDisabled2 | ListTriggersResponseTriggersItemDisabled3 | ListTriggersResponseTriggersItemDisabled4 | ListTriggersResponseTriggersItemDisabled5 | ListTriggersResponseTriggersItemDisabled6 | ListTriggersResponseTriggersItemDisabled7 | None
+    disabled: ListTriggersResponseTriggersItemDisabled1 | ListTriggersResponseTriggersItemDisabled2 | ListTriggersResponseTriggersItemDisabled3 | ListTriggersResponseTriggersItemDisabled4 | ListTriggersResponseTriggersItemDisabled5 | ListTriggersResponseTriggersItemDisabled6 | ListTriggersResponseTriggersItemDisabled7 | ListTriggersResponseTriggersItemDisabled8 | None
     next_at: str | None
     last_run_id: str | None
     created_at: str
@@ -15405,6 +15493,7 @@ class _ListTriggersResponseTriggersItemRequired(TypedDict):
 
 
 class ListTriggersResponseTriggersItem(_ListTriggersResponseTriggersItemRequired, total=False):
+    wake_held: Literal[True]
     last_check: ListTriggersResponseTriggersItemLastCheck | None
     hook_url: str
     secret: SecretMeta
@@ -15714,6 +15803,25 @@ class ListTriggersResponseTriggersItemDisabled6(TypedDict):
 class ListTriggersResponseTriggersItemDisabled7(TypedDict):
     at: str
     reason: Literal["sign_in_refused"]
+    detail: str
+
+
+class _ListTriggersResponseTriggersItemDisabled8Required(TypedDict):
+    at: str
+    reason: Literal["team_stopped"]
+    detail: str
+
+
+class ListTriggersResponseTriggersItemDisabled8(_ListTriggersResponseTriggersItemDisabled8Required, total=False):
+    before: ListTriggersResponseTriggersItemDisabled8Before
+
+
+class _ListTriggersResponseTriggersItemDisabled8BeforeRequired(TypedDict):
+    at: str
+    reason: str
+
+
+class ListTriggersResponseTriggersItemDisabled8Before(_ListTriggersResponseTriggersItemDisabled8BeforeRequired, total=False):
     detail: str
 
 
@@ -16055,7 +16163,7 @@ class _UpdateTriggerResponseRequired(TypedDict):
     catchup_window_s: int
     max_active_runs: int | None
     failures_in_a_row: int
-    disabled: UpdateTriggerResponseDisabled1 | UpdateTriggerResponseDisabled2 | UpdateTriggerResponseDisabled3 | UpdateTriggerResponseDisabled4 | UpdateTriggerResponseDisabled5 | UpdateTriggerResponseDisabled6 | UpdateTriggerResponseDisabled7 | None
+    disabled: UpdateTriggerResponseDisabled1 | UpdateTriggerResponseDisabled2 | UpdateTriggerResponseDisabled3 | UpdateTriggerResponseDisabled4 | UpdateTriggerResponseDisabled5 | UpdateTriggerResponseDisabled6 | UpdateTriggerResponseDisabled7 | UpdateTriggerResponseDisabled8 | None
     next_at: str | None
     last_run_id: str | None
     created_at: str
@@ -16064,6 +16172,7 @@ class _UpdateTriggerResponseRequired(TypedDict):
 
 
 class UpdateTriggerResponse(_UpdateTriggerResponseRequired, total=False):
+    wake_held: Literal[True]
     last_check: UpdateTriggerResponseLastCheck | None
     hook_url: str
     secret: SecretMeta
@@ -16374,6 +16483,25 @@ class UpdateTriggerResponseDisabled6(TypedDict):
 class UpdateTriggerResponseDisabled7(TypedDict):
     at: str
     reason: Literal["sign_in_refused"]
+    detail: str
+
+
+class _UpdateTriggerResponseDisabled8Required(TypedDict):
+    at: str
+    reason: Literal["team_stopped"]
+    detail: str
+
+
+class UpdateTriggerResponseDisabled8(_UpdateTriggerResponseDisabled8Required, total=False):
+    before: UpdateTriggerResponseDisabled8Before
+
+
+class _UpdateTriggerResponseDisabled8BeforeRequired(TypedDict):
+    at: str
+    reason: str
+
+
+class UpdateTriggerResponseDisabled8Before(_UpdateTriggerResponseDisabled8BeforeRequired, total=False):
     detail: str
 
 
@@ -16760,6 +16888,7 @@ OPERATIONS: dict[str, Operation] = {
     "listFiles": Operation(method="GET", path="/files", path_params=(), multi_segment=(), query=("limit", "cursor"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "uploadFile": Operation(method="PUT", path="/files/{file_id}", path_params=("file_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/octet-stream",)), answer="json", secret=False, public_fields=(), tagged=False),
     "readWorkspaceDiskFile": Operation(method="GET", path="/workspace/disk/files/{path}", path_params=("path",), multi_segment=("path",), query=("download",), headers=(), body=None, answer="bytes", secret=False, public_fields=(), tagged=False),
+    "deleteWorkspaceDisk": Operation(method="DELETE", path="/workspace/disk", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getWorkspaceDisk": Operation(method="GET", path="/workspace/disk", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listWorkspaceDiskFiles": Operation(method="GET", path="/workspace/disk/files", path_params=(), multi_segment=(), query=("under",), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "deleteWorkspaceDiskFile": Operation(method="DELETE", path="/workspace/disk/files/{path}", path_params=("path",), multi_segment=("path",), query=(), headers=(), body=None, answer="none", secret=False, public_fields=(), tagged=False),
@@ -16896,7 +17025,7 @@ OPERATIONS: dict[str, Operation] = {
     "listRunRollouts": Operation(method="GET", path="/runs/{run_id}/rollouts", path_params=("run_id",), multi_segment=(), query=("after", "limit"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "createRun": Operation(method="POST", path="/agents/{agent_id}/runs", path_params=("agent_id",), multi_segment=(), query=(), headers=("Idempotency-Key", "AgentRun-Replay-Only", "AgentRun-Fetch-Group", "AgentRun-Browser-Sends", "AgentRun-Browser-Sends-Note"), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "startRun": Operation(method="POST", path="/runs/{run_id}/start", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=False, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
-    "stopRun": Operation(method="POST", path="/runs/{run_id}/stop", path_params=("run_id",), multi_segment=(), query=("last_message_id", "by_host"), headers=("Idempotency-Key",), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "stopRun": Operation(method="POST", path="/runs/{run_id}/stop", path_params=("run_id",), multi_segment=(), query=("last_message_id",), headers=("Idempotency-Key",), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "takeOverRunComputer": Operation(method="POST", path="/runs/{run_id}/computer/take-over", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=False, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "getTimeline": Operation(method="GET", path="/runs/{run_id}/timeline", path_params=("run_id",), multi_segment=(), query=("after", "wait_ms", "limit", "calls"), headers=("Last-Event-ID",), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getRunTrace": Operation(method="GET", path="/runs/{run_id}/trace", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
@@ -17252,6 +17381,10 @@ class FsResource(Group):
     def cat(self, path: str, *, download: Literal[0, 1] | None = None, stream: bool = False, timeout: float | None = None) -> bytes | StreamedResponse:
         """EXPERIMENTAL: one file of the workspace's own disk, raw (GET /workspace/disk/files/{path})."""
         return self._call("readWorkspaceDiskFile", (path,), None, {"download": download}, timeout=timeout, stream=stream)
+
+    def delete_disk(self, *, timeout: float | None = None) -> DeleteWorkspaceDiskResponse:
+        """EXPERIMENTAL: delete the workspace's own Archil disk, and everything on it (DELETE /workspace/disk)."""
+        return self._call("deleteWorkspaceDisk", (), None, None, timeout=timeout)
 
     def disk(self, *, timeout: float | None = None) -> GetWorkspaceDiskResponse:
         """EXPERIMENTAL: the workspace's own Archil disk, once it is made (GET /workspace/disk)."""
@@ -17801,9 +17934,9 @@ class RunsResource(Group):
         """Start a held run's agent (POST /runs/{run_id}/start)."""
         return self._call("startRun", (run_id,), body, None, timeout=timeout)
 
-    def stop(self, run_id: str, *, idempotency_key: str | None = None, last_message_id: str | None = None, by_host: bool | None = None, timeout: float | None = None) -> StopRunResponse:
+    def stop(self, run_id: str, *, idempotency_key: str | None = None, last_message_id: str | None = None, timeout: float | None = None) -> StopRunResponse:
         """End the current turn (POST /runs/{run_id}/stop)."""
-        return self._call("stopRun", (run_id,), None, {"Idempotency-Key": idempotency_key, "last_message_id": last_message_id, "by_host": by_host}, timeout=timeout)
+        return self._call("stopRun", (run_id,), None, {"Idempotency-Key": idempotency_key, "last_message_id": last_message_id}, timeout=timeout)
 
     def take_over_run_computer(self, run_id: str, body: TakeOverRunComputerBody | None = None, *, timeout: float | None = None) -> TakeOverRunComputerResponse:
         """Take over the run's desktop or phone (POST /runs/{run_id}/computer/take-over)."""
