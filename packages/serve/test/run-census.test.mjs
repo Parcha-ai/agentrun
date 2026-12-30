@@ -419,3 +419,16 @@ test("the census walk lets the event loop run between files: a timer set as it s
   assert.equal(reads, 300);
   assert.ok(firedAt !== undefined && firedAt < 300, `the timer ran inside the walk, not after it (fired at read ${firedAt} of 300)`);
 });
+
+test("model downloads count in the census when their bytes are text", async (t) => {
+  const models = {
+    "media/mesh.obj": `# ${KEY}\nv 0 1 2\n`,
+    "media/mesh.gltf": JSON.stringify({ asset: { version: "2.0", generator: KEY } }),
+  };
+  const { workspace } = await folder(t, { ...models, "media/clip.fbx": Buffer.from("Kaydara FBX Binary  \0\x1a\0") });
+  const census = await censusOf(workspace, [KEY], SEAL);
+  assert.deepEqual(Object.keys(census.files).sort(), Object.keys(models).map(keyOf).sort());
+  for (const [path, text] of Object.entries(models)) {
+    assert.equal(readAfter(JSON.stringify(census), path, text), text.replace(KEY, "[redacted]"));
+  }
+});

@@ -213,6 +213,60 @@ const fetchBytes = (json) => {
   return 0;
 };
 
+/** A call of ask_person in words, a line for each question with its choices in brackets, and under it what the agent shows
+ *  of each choice (`preview`), which the TUI's picker does not draw; undefined when it holds none. */
+function askedLine(input) {
+  const line = (one) => {
+    const labels = (Array.isArray(one?.options) ? one.options : []).filter((option) => typeof option?.label === "string").map((option) => printable(option.label));
+    const previews = (Array.isArray(one?.options) ? one.options : []).filter((option) => typeof option?.label === "string" && typeof option.preview === "string" && option.preview.trim()).map(({ label, preview }) => {
+      const fence = "`".repeat(Math.max(3, 1 + Math.max(0, ...(preview.match(/`+/g) ?? []).map((marks) => marks.length))));
+      return `\n\n${printable(label)}:\n${fence}\n${preview.split("\n").map(plainLine).join("\n")}\n${fence}`;
+    });
+    return `${printable(one.question)}${labels.length ? ` [${labels.join(", ")}]` : ""}${previews.join("")}`;
+  };
+  const asked = [{ question: input.question }, ...(Array.isArray(input.questions) ? input.questions : [])].filter((one) => typeof one?.question === "string" && one.question.trim());
+  return asked.length ? asked.map(line).join("\n") : undefined;
+}
+
+/** A run's open questions as the TUI's own picker takes them, or undefined where it can't show them all: it has a place only
+ *  for a question with choices, and gives the answers back by the questions' words. */
+export function pickable(questions) {
+  if (!Array.isArray(questions) || !questions.length) return undefined;
+  const shown = questions.map((one) => ({
+    question: printable(one?.question ?? ""),
+    header: printable(one?.header ?? ""),
+    multiSelect: one?.multiSelect === true,
+    options: (Array.isArray(one?.options) ? one.options : []).map((option) => ({ label: option?.label, description: printable(option?.description ?? "") })),
+  }));
+  const fits = shown.every(({ question, options }) => question && options.length >= 2 && options.every(({ label }) => typeof label === "string" && label && printable(label) === label));
+  return fits && new Set(shown.map((one) => one.question)).size === shown.length ? shown : undefined;
+}
+const plainLine = (line) => line.replace(/[\p{Cc}\p{Cf}]/gu, " ");
+
+/** What the person gave in the picker for `questions` (pickable's), as POST /runs/{run_id}/messages takes `answers`: a
+ *  question left open is left out, and a note goes beside a pick alone. Where several can be picked, the picker joins them, and words of the person's own, with
+ *  ", ", each one that holds a comma or a quotation mark as a JSON string. */
+export function pickedAnswers(questions, { answers, annotations } = {}) {
+  const items = (given) => [...given.matchAll(/("(?:[^"\\]|\\.)*")(?:, |$)|(.+?)(?:, |$)/gs)].map(([, quoted, plain]) => {
+    try {
+      return quoted === undefined ? plain : JSON.parse(quoted);
+    } catch {
+      return quoted;
+    }
+  });
+  return questions.flatMap(({ question, multiSelect, options }, place) => {
+    const given = isObject(answers) && Object.hasOwn(answers, question) ? answers[question] : undefined;
+    if (typeof given !== "string" || !given.trim()) return [];
+    const all = multiSelect ? items(given) : [given];
+    const isLabel = (one) => options.some((option) => option.label === one);
+    const picked = [...new Set(all.filter(isLabel))];
+    const words = all.filter((one) => !isLabel(one));
+    const own = words.join(", ");
+    const note = isObject(annotations) && isObject(annotations[question]) && typeof annotations[question].notes === "string" ? annotations[question].notes.trim() : "";
+    return [{ question: place, ...(picked.length ? { picked } : {}), ...(picked.length ? { ...(own ? { text: own } : {}), ...(note ? { note } : {}) } : { text: [own, note].filter(Boolean).join("\n") }) }];
+  });
+}
+
 /** `message` as the TUI draws it. A host tool call (`mcp__hands__<tool>`) becomes its native call (NATIVE_TOOLS); one
  *  with no native tool becomes a line of text followed by the call under the run's name, so an error result still
  *  matches a call and is drawn under the line. `tools` remembers each host call by id: results of Bash, Edit, Write,
@@ -227,7 +281,7 @@ export function shownAs(message, tools) {
       const native = Object.hasOwn(NATIVE_TOOLS, host[1]) ? NATIVE_TOOLS[host[1]] : undefined;
       if (!native) {
         const args = Object.entries(input).map(([key, value]) => `${key}: ${JSON.stringify(value)}`).join(", ");
-        const line = { type: "text", text: backgroundLine(host[1], input) ?? `${host[1]}(${args.length > 200 ? `${args.slice(0, 200)}…` : args})` };
+        const line = { type: "text", text: backgroundLine(host[1], input) ?? (host[1] === "ask_person" ? askedLine(input) : undefined) ?? `${host[1]}(${args.length > 200 ? `${args.slice(0, 200)}…` : args})` };
         const call = { ...block, name: host[1] };
         tools.set(block.id, call);
         return [line, call];
@@ -328,6 +382,8 @@ const LOST_WORDS = "agentrun: the connection to the run was lost before it answe
 const BEHIND_WORDS = "agentrun: your message was not sent: the one before it did not go in";
 /** The answers to a second sending that are no refusal: it goes again in a moment. */
 const BUSY = new Set(["idempotency_in_progress", "rate_limited"]);
+const ASKS_NOW = "your message was not sent: the run waits on a question. Read it here, then send your answer";
+const ESC_LOST = "agentrun: the connection to the run was lost before it answered your Esc. If the run is still at work, press Esc again";
 /** What the run puts above a new day's first message. */
 const DAY_LINE = /^Today is [^\n]+ \([^()\n]+\)\.\n\n/;
 /** Whether `shown`, a message's text as its timeline row has it (a long one cut, ending in "..."), is that of the message `whole`. */
@@ -358,18 +414,20 @@ const WORK_MS = 2_000;
  * `state()` reads why the run has no session: asked when a dial after the first history finds none (the throw's `status`
  * 404; any other refusal, as access taken away, is final), and at the close that says the run ended. It answers
  * `{ paused: true }` (nothing to do: a turn typed here wakes it), `{ cap }` (what is said of a run at its cap),
- * `{ asks, id, at }` (its question, what tells it from the next one, and when it was asked, which `post` sends along), `{ waits }` (what else it waits for a person for),
+ * `{ asks, id, at, questions }` (its question, what tells it from the next one, when it was asked, which `post` sends along,
+ * and its questions with their choices, which the TUI's own picker shows), `{ unread: true }` (no answer came), `{ waits }` (what else it waits for a person for),
  * `{ ended, end, movedAt, answer, talk }` (an end a message goes on from, "completed" or "stopped", what tells it from the
  * next one, when the run had last moved at that read (`movedAt` here, for whoever wakes it), the run's last answer, and
  * where its timeline was read each message a person sent it and each answer, `{ type, text }`, oldest first), `{ over: true }`
  * (nothing more comes: final) or `{}` (its session is not up yet). The TUI stays through all but `over`, and through `cap`
- * only where the run was paused before it. `post(text, key, was)` sends the run a message without a session, as the answer
+ * only where the run was paused before it. `post(content, key, was)` sends the run a message without a session, its text or
+ * the `{ answers }` picked, as the answer
  * to the question `was` (`state`'s answer) names, or to go on after its end: `{ id }`, `{ moved: true }` when the run
- * no longer waits on that question, or `{ refused }` in words, with `unsure` when no answer came and the run may have the
+ * no longer waits on that question (`asks` with it: a run read as ended waits on one now), or `{ refused }` in words, with `unsure` when no answer came and the run may have the
  * message (`words`: what the server did say), or with pane.mjs notYet's fields when it is refused for now: with `ms`, the
  * message is kept that long and sent once more. The same key twice is one message.
  */
-export async function startClaudeShim({ runId, attach, started: startedOn, log = () => {}, keepaliveMs = 15_000, ackMs = 25_000, redialMs = 1_000, quietMs = 5_000, folderMs = 1_000, firstMs = 60_000, holdMs = 20_000, silentMs = silentMsOf(), awayMs = 2_000, endingMs = 8_000, state = async () => ({}), post }) {
+export async function startClaudeShim({ runId, attach, started: startedOn, log = () => {}, keepaliveMs = 15_000, ackMs = 25_000, redialMs = 1_000, quietMs = 5_000, folderMs = 1_000, firstMs = 60_000, holdMs = 20_000, nextMs = 2_000, silentMs = silentMsOf(), awayMs = 2_000, endingMs = 8_000, state = async () => ({}), post }) {
   const sessionId = sessionIdOf(runId);
   const ca = localCa();
   const secret = randomBytes(24).toString("base64url");
@@ -389,6 +447,10 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
   let turnBegan;
   const turnTook = new Set();
   let lastTurnEnd;
+  // The message a history gave as the open turn's start, and the messages whose turns are over, by their ids: none of
+  // those is the start of a turn a later history finds open.
+  let openedBy;
+  const over = new Set();
   const timestampMs = (value) => {
     if (typeof value !== "string") return undefined;
     const ms = Date.parse(value);
@@ -401,6 +463,15 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
   let takesAgain = false; // this connection's history said the server takes a second sending of a message
   let works = false; // a `live` frame on this connection (a turn's start, an answer's piece), and no result of the run's since
   let stopping; // the request id of an Esc pressed in that turn, until it has ended or the run refused the stop
+  let joined = false; // this connection's history ended in a turn that runs, and no `live` frame of it has come yet
+  let stopped = false; // Esc stopped the last turn that the server said began
+  // The messages the run was sent from here, by id, oldest first, that have no turn yet, each with the request id of an Esc
+  // that was of it, until the run has answered that. The first with none is the next turn's, and the next Esc's.
+  const unbegun = new Map();
+  const nextUp = () => [...unbegun].find(([, esc]) => esc === undefined)?.[0];
+  const escs = new Set(); // the request ids of the Escs sent on this connection that the run has not answered
+  let escLost; // the line was lost before the run had answered one, `{ waits }`: whether a message waited for its turn then
+  let nextLate; // ends the sign of work given for them after a stopped turn
   let typings = 0; // the messages and stops typed here
   let shut = false;
   // The run paused with nothing to do: nothing dials it until a turn typed here (`wake(true)`) or a message has woken it
@@ -420,6 +491,15 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
   // What the run was last read as while it has no session (`state`), with what was said of it; undefined while it has one.
   let away;
   let answered; // the question answered here, by its id: a read from before the answer names it once more
+  // The last question said here, `{ at, typed, words, open }`: when it was asked, `typings` as it was said, and whether the
+  // next message typed is its answer. A session held on it tells it by a frame of its own, on a run that `namesQuestions`
+  // (its history said so): there each turn says which question it answers, as `marks` has it from when it was typed.
+  let question;
+  let namesQuestions = false;
+  const marks = new WeakMap(); // a typed turn, `{ at, mine }`: the question it answers (null for none), and `typings` then
+  const questionWords = (text) => `the run asks you: ${text} Your next message here is the answer.`;
+  let picker; // the TUI's own picker, open on the run's question: its request's id, the question's, and what it shows
+  let inWords; // the question the person answers by typing, by its id: they closed the picker, or its answer did not go in
   let keeping; // while a message is kept for the server's wait: resolves once it went in or was given back
   let doubted; // a kept message's first words, when an earlier send of it got no answer: the run may have it
   let givenBack = 0; // `typings` when a message sent with no session up was last given back: what was typed up to then does not go in
@@ -503,7 +583,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     push({ type: "user", message: { role: "user", content: [{ type: "text", text: STOPPED }] }, parent_tool_use_id: null, uuid: randomUUID() });
   };
   const write = ({ id, at, text }) => {
-    if (typeof id !== "string" || !Number.isSafeInteger(at) || typeof text !== "string") return;
+    if (typeof id !== "string" || !Number.isSafeInteger(at) || typeof text !== "string" || id === stoppedAt?.id) return;
     if (writing?.id !== id || writing.at !== at) {
       written();
       streamed({ type: "message_start", message: begun(id, []) });
@@ -512,6 +592,47 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     }
     writing.text += text;
     streamed({ type: "content_block_delta", index: at, delta: { type: "text_delta", text } });
+  };
+  // The next Esc is of the message that waits behind the turn just stopped. The TUI sends none on until it has seen that
+  // turn end, which the run says only once it is over: it is told so at once, and that work goes on. At that end it draws
+  // the message that waits. So an answer that is being written is drawn as stopped before it, and no more pieces of it are.
+  let stoppedAt; // that answer, its text so far
+  const stopsNext = () => {
+    stoppedAt = writing ?? stoppedAt;
+    written();
+    idle();
+    works ? starts() : awaitsNext();
+  };
+  // An Esc the run refused stopped nothing: the turn goes on, or the message `of` waits as before, and the next Esc is of the
+  // same one. The TUI says nothing of a refusal, and sends no Esc on until it has seen an end: it is given the words, and one.
+  const notStopped = ({ request_id, error }, of) => {
+    if (request_id === stopping) stopping = undefined;
+    note(typeof error === "string" && error ? printable(error) : "agentrun: the run was not stopped: press Esc again");
+    if (of !== undefined) return unbegun.set(of, undefined), stopsNext();
+    if (!works && !joined) return;
+    const had = writing;
+    if (had) had.cut = false;
+    written();
+    idle();
+    starts();
+    if (had) write(had); // it is still being written
+  };
+  /** What is drawn of `shown`: all, but of that answer, where it ended whole all the same, the rest, or nothing. What was
+   *  drawn is left out once. */
+  const restOf = (shown) => {
+    if (shown.type !== "assistant" || shown.message?.id !== stoppedAt?.id || !Array.isArray(shown.message.content)) return shown;
+    const had = stoppedAt.text;
+    const its = shown.message.content.find((block) => block.type === "text" && block.text.startsWith(had));
+    if (its) stoppedAt.text = "";
+    const content = shown.message.content.map((block) => (block === its ? { ...block, text: block.text.slice(had.length) } : block)).filter((block) => block.type !== "text" || block.text.trim());
+    return content.length ? { ...shown, message: { ...shown.message, content } } : undefined;
+  };
+  // The stopped turn has ended, and that message's has not begun: the sign of work stays between the two, for `nextMs`.
+  const awaitsNext = () => {
+    starts();
+    clearTimeout(nextLate);
+    nextLate = setTimeout(idle, nextMs);
+    nextLate.unref();
   };
   // What `message` says, as it is matched: none for a tool's output; DAY_LINE stays in `text`, not in `words`.
   const saidIn = (message) => {
@@ -549,6 +670,8 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       uuids.add(message.uuid);
     }
     const { text, words } = saidIn(message);
+    // The run goes on past the question: the model says more, or a person's message came.
+    if (question && !message.parent_tool_use_id && (message.type === "assistant" || (message.type === "user" && !toolOutput(message)))) question.open = false;
     // One typed here is known since it was sent.
     if (text && !typed.has(message.uuid)) known.push({ type: message.type, text: words });
     const drawn = copyIn(here, message);
@@ -567,7 +690,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       if (named.length > 0) {
         turnBegan ??= typedAt.get([...typedAt.keys()].find((id) => named.includes(id)));
         const last = [...typedAt.keys()].findLastIndex((id) => named.includes(id));
-        for (const id of [...typedAt.keys()].slice(0, last + 1)) typedAt.delete(id);
+        for (const id of [...typedAt.keys()].slice(0, last + 1)) typedAt.delete(id), unbegun.delete(id);
         for (const id of named) turnTook.add(id);
       }
       if (shown.type === "result") {
@@ -575,6 +698,9 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
         const waited = turnBegan === undefined ? 0 : now - Math.max(turnBegan, lastTurnEnd ?? 0);
         if (shown.duration_ms > 0 && waited > shown.duration_ms) shown = { ...shown, duration_ms: waited };
         lastTurnEnd = now;
+        // Where no answer named a message, the turn that ended is the one of the history's last.
+        for (const id of turnTook.size ? turnTook : [openedBy]) if (id) over.add(id);
+        openedBy = undefined;
         turnBegan = undefined;
         turnTook.clear();
       }
@@ -585,7 +711,8 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       for (const block of blocksOf(shown, "tool_use")) waiting.add(block.id);
     }
     if (shown.type === "user") for (const block of blocksOf(shown, "tool_result")) waiting.delete(block.tool_use_id);
-    push(shown, shown.type === "user" && !toolOutput(shown) ? "client" : "worker");
+    const rest = stoppedAt ? restOf(shown) : shown;
+    if (rest) push(rest, shown.type === "user" && !toolOutput(shown) ? "client" : "worker");
   };
 
   const onFrame = (data) => {
@@ -602,6 +729,9 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       lost = undefined;
       if (typeof frame.error === "string") return started ? note(frame.error) : settleFirst.reject(new Error(frame.error));
       takesAgain = frame.again === true;
+      namesQuestions = frame.questions === true;
+      if (frame.open === true && question) question.open = false;
+      closePicker();
       // A later history cut at its start is whole here when it begins within what was served: only a gap is said.
       if (frame.truncated === true && !frame.history.some((message) => uuids.has(message?.uuid))) note(started ? "agentrun: more was said while this terminal was away than it can show: here is the latest part" : "agentrun: only the latest part of this run's conversation is shown");
       // The TUI keeps a person's message back until an answer names it, or its turn ends: one answered while the line was
@@ -642,12 +772,22 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       // Of an answer cut with the line no more pieces come: it is in the history, or comes whole.
       written();
       if (frame.open === false && last !== "result") idle();
+      // With no turn open and none to come there is nothing left to stop.
+      if (escLost && (frame.open === true || escLost.waits)) note(ESC_LOST);
+      // The TUI sends no other on until it has seen the turn end that it pressed the first in.
+      if (escLost && frame.open === true) idle(), starts();
+      escLost = undefined;
       // Still in the turn it was in when the connection was lost: that one began when it did.
       const same = frame.open === true && turnBegan !== undefined && (!lastUser || turnTook.has(lastUser.uuid));
       if (!same) {
-        turnBegan = frame.open === true ? (typedAt.get(lastUser?.uuid) ?? timestampMs(lastUser?.timestamp)) : undefined;
+        // With the last message's turn over, the one now open began with a message that is still to come: the answer that
+        // names it says when.
+        openedBy = frame.open === true && !over.has(lastUser?.uuid) ? lastUser?.uuid : undefined;
+        turnBegan = openedBy ? (typedAt.get(openedBy) ?? timestampMs(lastUser.timestamp)) : undefined;
         turnTook.clear();
       }
+      if (frame.open === false && lastUser?.uuid) over.add(lastUser.uuid);
+      joined = frame.open === true;
       started = true;
       paused = false;
       atCap = away = unsure = undefined;
@@ -656,17 +796,39 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     }
     if (isObject(frame.message)) {
       // Before the result: a stream's event after it would set the spinner going again.
-      if (frame.message.type === "result") written(), (works = false), (stopping = undefined);
-      // A stop the run refused: the turn goes on.
-      const { response } = frame.message;
-      if (frame.message.type === "control_response" && response?.subtype === "error" && response.request_id === stopping) stopping = undefined;
+      if (frame.message.type === "result") written(), (works = joined = false), escs.delete(stopping), (stopping = undefined), clearTimeout(nextLate);
       serve(frame.message, true);
+      const { response } = frame.message;
+      if (frame.message.type === "control_response" && escs.delete(response?.request_id)) {
+        const [of] = [...unbegun].find(([, esc]) => esc === response.request_id) ?? [];
+        if (response.subtype === "error") notStopped(response, of);
+        else unbegun.delete(of);
+      }
       if (writing && frame.message.message?.id === writing.id) written();
+      if (frame.message.type === "result" && stopped && nextUp() !== undefined) awaitsNext();
+      return;
+    }
+    // The session is held on a question: said as at a parked run, once, however often it is told.
+    if (isObject(frame.question)) {
+      const { text, asked_at: at } = frame.question;
+      if (typeof text !== "string" || typeof at !== "string" || at === answered) return;
+      if (question?.at !== at) {
+        question = { at, typed: typings, words: questionWords(printable(text).slice(0, 500)) };
+        note(`agentrun: ${question.words}`), idle();
+      }
+      question.open = true;
       return;
     }
     if (isObject(frame.live)) {
       // Unlike a message, never sent again after a history: the turn works now.
+      if (!works && !joined) {
+        clearTimeout(nextLate);
+        stopped = false;
+        unbegun.delete(nextUp());
+      }
       works = true;
+      if (question) question.open = false;
+      joined = false;
       return frame.live.starts === true ? starts() : write(frame.live);
     }
     if (typeof frame.ack === "string") acks.get(frame.ack)?.(frame);
@@ -674,6 +836,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
 
   // The run paused: said once, and nothing dials until a person or a message wakes it. Whether a person asked.
   const pausedHere = () => {
+    escLost = undefined;
     paused = true;
     // A lost connection not yet said: nothing is lost in a pause, and nothing says so after the paused words.
     clearTimeout(lost);
@@ -683,14 +846,48 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     return live.length ? true : untilWoken();
   };
 
+  // The run is past the question the picker shows, or a session is up: it goes away, and what is still picked in it is dropped.
+  const closePicker = () => {
+    if (!picker) return;
+    push({ type: "control_cancel_request", request_id: picker.request });
+    picker = undefined;
+  };
+  const openPicker = ({ id }, questions) => {
+    picker = { request: `agentrun-question-${randomUUID()}`, id, questions };
+    push({ type: "control_request", request_id: picker.request, request: { subtype: "can_use_tool", tool_name: "AskUserQuestion", tool_use_id: `toolu_${randomUUID().replaceAll("-", "")}`, input: { questions }, requires_user_interaction: true } });
+  };
+  // What came back from it. Closed with Esc, or sent with nothing picked, the question is said in words, as one without
+  // choices is, and the next message typed is its answer. So it is when the answer did not go in.
+  const pickedHere = async (response) => {
+    if (!picker || response?.request_id !== picker.request) return;
+    const { id, questions } = picker;
+    picker = undefined;
+    const given = response.subtype === "success" && response.response?.behavior === "allow" ? response.response.updatedInput : undefined;
+    const answers = pickedAnswers(questions, given ?? {});
+    const words = answers.map(({ picked = [], text }) => [...picked, ...(text ? [text] : [])].join(", ")).join("; ");
+    const refusal = answers.length ? await sayAway({ type: "user", uuid: randomUUID(), message: { role: "user", content: words }, answers }) : undefined;
+    if (shut || (answers.length && !refusal)) return;
+    if (refusal) note(refusal);
+    // No answer came: the picker opens again, and the same pick goes under the same key.
+    if (refusal && unsure?.to === id) return;
+    inWords = id;
+    if (away?.asks && away.id === id) note(`agentrun: ${away.words}`);
+    idle();
+  };
+
   // No session, and the run goes on or can: said once, and what is typed meanwhile goes in through `post` where that is an
   // answer or goes on with an ended run. Dialed again in a moment; an ended run only once it goes on.
   const awayHere = async (now) => {
+    escLost = undefined; // the turn it was of is over
     clearTimeout(lost);
     if (lost !== true) lost = undefined;
     const asks = now.asks !== undefined && now.id !== answered;
     const over = now.ended === "stopped" ? "was stopped from outside this terminal" : "ended while this terminal was away";
-    const words = asks ? `the run asks you: ${now.asks} Your next message here is the answer.` : now.ended ? `the run ${over}. Its conversation is kept, and your next message here goes on with it.` : now.waits && `the run ${now.waits}`;
+    // A read that got no answer says nothing new: the question stands as it was said, its picker open, half filled maybe.
+    if (now.unread && away?.asks && away.at !== undefined) return void (await new Promise((resolve) => setTimeout(resolve, awayMs)));
+    const picks = asks && now.at !== undefined && now.id !== inWords ? pickable(now.questions) : undefined;
+    if (picker && (!asks || picker.id !== now.id)) closePicker();
+    const words = asks ? questionWords(now.asks) : now.ended ? `the run ${over}. Its conversation is kept, and your next message here goes on with it.` : now.waits && `the run ${now.waits}`;
     // A later end than the one said: the run went on and ended again before this terminal joined it. Said as well.
     const again = Boolean(now.end && away?.end && now.end !== away.end);
     const isOne = (one, { type, text }) => one.type === type && isTextOf(one.text, text);
@@ -720,7 +917,14 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     }
     // An answer the talk could not be placed for is drawn alone.
     here.push(...before, ...(placed ? missed : missed.map((one) => ({ ...one, alone: true }))));
-    if (words && (again || words !== away?.words)) note(`agentrun: ${words}`), idle();
+    if (picks) {
+      if (!picker) idle(), openPicker(now, picks);
+    } else if (words && (again || words !== away?.words)) {
+      // One its held session already told here is not said again.
+      if (!(asks && now.at && now.at === question?.at)) note(`agentrun: ${words}`);
+      idle();
+    }
+    if (asks && now.at) question = { ...(question?.at === now.at ? question : { at: now.at, typed: typings, words }), open: true };
     away = { ...now, end: now.end ?? away?.end, asks, words };
     // Paused before, and gone on without this terminal: what was typed for the wake is answered by what the run is now.
     paused = false;
@@ -736,7 +940,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       try {
         ws = await attach({ wake: asked });
       } catch (error) {
-        const now = error.status === 404 && started && !shut ? await state().catch(() => ({})) : { over: true };
+        const now = error.status === 404 && started && !shut ? await state().catch(() => ({ unread: true })) : { over: true };
         if (shut) return;
         const why = now.over || now.asks !== undefined || now.ended || now.waits;
         if (paused && !why) {
@@ -804,6 +1008,12 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       socket = undefined;
       works = false;
       stopping = undefined;
+      joined = stopped = false;
+      const unanswered = escs.size > 0 ? { waits: unbegun.size > 0 } : escLost;
+      escLost = undefined;
+      unbegun.clear();
+      escs.clear();
+      clearTimeout(nextLate);
       for (const settle of acks.values()) settle({ lost: REDIAL.has(code), error: { message: LOST_WORDS } });
       takesAgain = false;
       if (shut) return;
@@ -813,7 +1023,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
         continue;
       }
       // The close can come before the run's record says the end: dialed again then, and read again.
-      const now = started && reason === "the run ended" ? await state().catch(() => ({})) : { over: true };
+      const now = started && reason === "the run ended" ? await state().catch(() => ({ unread: true })) : { over: true };
       if (!now.over) {
         await awayHere(now);
         continue;
@@ -822,6 +1032,8 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
         settleFirst.reject(new Error(reason || `agentrun: the run's attach closed (${code})`));
         return endWith({ code, reason });
       }
+      escLost = unanswered;
+      if (unanswered && writing) writing.cut = false; // nothing says that it was stopped there
       lost ??= setTimeout(() => ((lost = true), note("agentrun: the connection to the run was lost: reconnecting")), quietMs);
       await new Promise((resolve) => setTimeout(resolve, redialMs));
     }
@@ -833,10 +1045,19 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
   // same uuid.
   const take = async (payload) => {
     if (payload.type === "control_request") {
+      let cutBefore;
       if (payload.request?.subtype === "interrupt") {
         typings += 1;
-        if (works) stopping = payload.request_id;
+        // Each is of one thing: the turn, then the messages behind it one by one.
+        const of = (works || joined) && !stopping ? undefined : nextUp();
+        if (of !== undefined) unbegun.set(of, payload.request_id);
+        if (works || joined) stopping ??= payload.request_id;
+        cutBefore = writing?.cut;
         if (writing) writing.cut = true;
+        // A server that never says when a turn begins says nothing of what waits behind one either.
+        stopped ||= works;
+        if (stopped && nextUp() !== undefined) stopsNext();
+        escs.add(payload.request_id);
       }
       if (payload.request?.subtype === "get_session_cost") {
         push({ type: "control_response", response: { subtype: "error", request_id: payload.request_id, error: `agentrun: see the run's cost with \`agentrun runs get ${runId}\`` } });
@@ -844,18 +1065,29 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       }
       if (payload.request?.subtype === "apply_flag_settings" && payload.request.settings?.effortLevel !== undefined) note(EFFORT_KEPT);
       if (!sendFrame({ event: payload })) {
+        escs.delete(payload.request_id);
         const waits = away?.words ?? (paused ? `the run is ${PAUSED_WORDS}` : undefined);
+        if (payload.request?.subtype === "interrupt" && !waits) {
+          escLost ??= { waits: false };
+          if (writing) writing.cut = cutBefore; // it went nowhere, so it cut nothing
+        }
         push({ type: "control_response", response: { subtype: "error", request_id: payload.request_id, error: `agentrun: ${waits ? `this works once the run goes on: ${waits}` : "not connected to the run"}` } });
       }
       return undefined;
     }
-    if (payload.type === "control_response") return void sendFrame({ event: payload });
+    if (payload.type === "control_response") {
+      if (String(payload.response?.request_id).startsWith("agentrun-question-")) return void pickedHere(payload.response);
+      return void sendFrame({ event: payload });
+    }
     if (payload.type !== "user") return undefined;
     if (CLEARS.test(textOf(payload.message?.content).trim())) return CLEAR_REFUSAL;
     // Before anything wakes or reaches the run.
     if (Array.isArray(payload.message?.content) && payload.message.content.some((block) => block?.type !== "text")) return TEXT_ONLY;
     if (Buffer.byteLength(JSON.stringify(payload)) > MAX_EVENT) return "agentrun: too large to send";
     const mine = (typings += 1);
+    // It answers the question on the screen as it was typed, and no message after it does.
+    marks.set(payload, { at: question?.open ? question.at : null, mine });
+    if (question) question.open = false;
     if (typeof payload.uuid === "string") typedAt.set(payload.uuid, Date.now());
     const by = Date.now() + holdMs;
     return keeping ? answeredBy(behind(payload, mine, by), by) : turn(payload, mine, by);
@@ -940,15 +1172,17 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     held.set(payload, again ? undefined : firstWords(payload.message?.content));
     let settle;
     keeping = new Promise((resolve) => (settle = () => ((keeping = undefined), resolve())));
-    const { id, moved, refused, unsure: lostAnswer } = await post(text, key, {});
+    const { id, moved, asks, refused, unsure: lostAnswer } = await post(text, key, {});
     held.delete(payload);
     if (moved || refused) givenBack = typings;
     // Its line closed meanwhile and the end was read: the run goes on with this message, and what was typed after it waits
     // for that session.
     else if (away?.ended) (away = { end: away.end }), wake?.(false);
+    // Refused as past what it was written for, its end read meanwhile: the run is read again.
+    if (moved && away?.ended) wake?.(false);
     setImmediate(settle); // once this one's words are said
     if (!moved) unsure = lostAnswer ? { text, key, to: undefined } : undefined;
-    if (moved || refused) return `agentrun: ${refused ?? "your message was not sent: the run has gone on meanwhile. See where it is now, then send it again"}`;
+    if (moved || refused) return `agentrun: ${refused ?? (asks ? ASKS_NOW : "your message was not sent: the run has gone on meanwhile. See where it is now, then send it again")}`;
     if (id) typed.set(id, firstWords(payload.message?.content));
     known.push({ type: "user", text: text.trim() });
     here.push({ type: "user", text: text.trim(), uuid: payload.uuid });
@@ -956,16 +1190,19 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     return undefined;
   };
   // A turn typed while the run has no session: its answer to the run's question (never one typed `before` it was shown), or
-  // the message an ended run goes on with.
+  // the message an ended run goes on with. One that waited answers only the question it was typed for.
   const sayAway = async (payload, before = false) => {
     const was = away;
-    if (before ? !was.ended : !was.asks && !was.ended) return `agentrun: your message was not sent: ${was.words}`;
-    const text = textOf(payload.message?.content);
+    const typedFor = was.asks && was.at && marks.get(payload)?.at === was.at;
+    if (before ? !was.ended && !typedFor : !was.asks && !was.ended) return `agentrun: your message was not sent: ${was.words}`;
+    const { answers } = payload; // picked in the picker: sent as the choices they are, and drawn from the run's own copy
+    const text = answers ? JSON.stringify(answers) : textOf(payload.message?.content);
     // Meant for the terminal, never an answer or a message. While a session is up the run's own door says so.
-    const [command] = /^\/(?:mcp|agents|compact(?: .+)?)$/.exec(text.trim()) ?? [];
+    const [command] = (!answers && /^\/(?:mcp|agents|compact(?: .+)?)$/.exec(text.trim())) || [];
     if (command) return `agentrun: ${command.split(" ")[0]} does nothing here. Nothing was sent`;
     away = { end: was.end };
     answered = was.id;
+    if (question) question.open = false; // picked in the picker, it did not go through `take`
     // One whose answer was lost goes again under its key, to the same question or end alone.
     const again = unsure?.text === text && unsure.to === was.id;
     const key = again ? unsure.key : payload.uuid;
@@ -973,7 +1210,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     // by now, its next question's answer too. So the run is read once more first.
     const send = async () => {
       const now = was.at ? was : await state().catch(() => ({}));
-      return now.id === was.id && now.ended === was.ended ? post(text, key, was) : { moved: true };
+      return now.id === was.id && now.ended === was.ended ? post(answers ? { answers } : text, key, was) : { moved: true };
     };
     let sent = await send();
     let settle;
@@ -1001,35 +1238,51 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       if (moved) wake?.(false);
       else if (away) away = was;
       answered = undefined;
+      // Not taken, its question stands for the next message, unless the run is past it.
+      if (!moved && was.at && question?.at === was.at) question.open = true;
       for (const resolve of live.splice(0)) resolve();
-      return `agentrun: ${refused ?? `your message was not sent${again ? " a second time: the run has gone on meanwhile, maybe with it" : ": the run has gone on meanwhile, or could not be read"}. See where it is now, then send it again`}`;
+      return `agentrun: ${refused ?? (sent.asks ? ASKS_NOW : `your message was not sent${again ? " a second time: the run has gone on meanwhile, maybe with it" : ": the run has gone on meanwhile, or could not be read"}. See where it is now, then send it again`)}`;
     }
     if (id) typed.set(id, firstWords(payload.message?.content));
-    known.push({ type: "user", text: text.trim() });
-    here.push({ type: "user", text: text.trim(), uuid: payload.uuid });
+    if (!answers) {
+      known.push({ type: "user", text: text.trim() });
+      here.push({ type: "user", text: text.trim(), uuid: payload.uuid });
+    }
     wake?.(false);
     return undefined;
   };
   // A turn handed to the run: undefined once its door took it; `{ lost }` when it may go once more; `{ next }` when the run
   // ended before it; `{ busy }` when this second sending is to wait that long; else why not.
   const hand = async (payload, again = false) => {
+    const mark = marks.get(payload);
+    // Typed before the question now on the screen was shown: never its answer.
+    if (!again && question?.open && mark && mark.mine <= question.typed) return `agentrun: your message was not sent: ${question.words}`;
     const ack = ACK_ID();
     // The server it goes to must know it by its id too: else a second sending could be written twice.
     const takes = takesAgain && UUID.test(payload.uuid);
     // Kept before it is sent: one whose answer is lost may still have reached the run, and be refused there.
-    if (typeof payload.uuid === "string") typed.set(payload.uuid, firstWords(payload.message?.content));
+    if (typeof payload.uuid === "string") {
+      typed.set(payload.uuid, firstWords(payload.message?.content));
+      // One sent again that the run's history has by now waits for no turn: its own is the one under way.
+      if (!(again && uuids.has(payload.uuid))) unbegun.set(payload.uuid, undefined);
+    }
     known.push({ type: "user", text: textOf(payload.message?.content).trim() });
     const answer = await new Promise((resolve) => {
       const timer = setTimeout(() => resolve({ error: { message: "agentrun: the run did not answer in time; it may still take this message" } }), ackMs);
       acks.set(ack, (frame) => (clearTimeout(timer), resolve(frame)));
-      if (!sendFrame({ event: payload, ack, ...(again ? { again } : {}) })) acks.get(ack)({ error: { message: "agentrun: not connected to the run: send it again in a moment" } });
+      if (!sendFrame({ event: payload, ack, ...(again ? { again } : {}), ...(namesQuestions && mark ? { question_asked_at: mark.at } : {}) })) acks.get(ack)({ error: { message: "agentrun: not connected to the run: send it again in a moment" } });
     });
     acks.delete(ack);
+    if (answer.error) unbegun.delete(payload.uuid);
     if (answer.lost && takes) return { lost: true };
+    // Not taken, its question stands for the next message, unless the run says it is past it.
+    const details = answer.error?.data?.error?.details;
+    if (answer.error && mark?.at && question?.at === mark.at && !(details?.reason === "question_not_pending" && details.question_asked_at !== mark.at)) question.open = true;
     // Not written: the run ended first, and only its host starts its next turn. Once the line has closed it goes that way.
     if (!again && answer.error?.data?.error?.details?.reason === "mode_not_expected") return { next: true };
     if (answer.error && again) return BUSY.has(answer.error.data?.error?.code) ? { busy: answer.error.data.error.retry_after_ms ?? 0 } : LOST_WORDS;
-    if (answer.error) return typeof answer.error.message === "string" && answer.error.message ? answer.error.message : "agentrun: the run refused the message";
+    if (answer.error) return typeof answer.error.message === "string" && answer.error.message ? printable(answer.error.message) : "agentrun: the run refused the message";
+    if (mark?.at) answered = mark.at;
     if (typeof payload.uuid === "string") uuids.add(payload.uuid);
     return undefined;
   };
@@ -1055,12 +1308,28 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
   const notFound = (res) => json(res, 404, { type: "error", error: { type: "not_found_error", message: "agentrun: not served here" } });
   const session = () => ({ id: sessionId, title: `AgentRun run ${runId}`, status: "active", worker_status: last === "result" ? "idle" : "running", connection_status: "connected", environment_id: "env_agentrun", environment_kind: "anthropic_cloud", created_at: events[0]?.created_at ?? new Date().toISOString(), last_event_at: events.at(-1)?.created_at ?? new Date().toISOString(), config: { sources: [], outcomes: null, ...(model ? { model } : {}) }, external_metadata: {}, tags: [] });
   const ownSession = sessionIdOf(runId).slice("session_".length);
+  // Where a page of the session ends, as an index in `events`. The TUI draws a call that a page leaves with no result as
+  // lost, and no turn as running, so its Esc stops nothing: while a turn runs, a page ends before the first call still
+  // running, and before each call whose result came after that one. The stream goes on from there.
+  const pageEnd = () => {
+    const callsOf = (event) => (event.event_type === "assistant" ? blocksOf(event.payload, "tool_use").map((block) => block.id) : []);
+    let end = last !== "result" && waiting.size ? events.findIndex((event) => callsOf(event).some((id) => waiting.has(id))) : -1;
+    if (end < 0) return events.length;
+    const resultsIn = (from, to) => events.slice(from, to).flatMap((event) => blocksOf(event.payload, "tool_result").map((block) => block.tool_use_id));
+    const after = new Set(resultsIn(end));
+    for (let at = end - 1; at >= 0; at--) {
+      if (!callsOf(events[at]).some((id) => after.has(id))) continue;
+      for (const id of resultsIn(at, end)) after.add(id);
+      end = at;
+    }
+    return end;
+  };
   const page = (url) => {
     const limit = Math.min(Math.max(Number(url.searchParams.get("limit")) || 100, 1), 1000);
     const cursor = Number(url.searchParams.get("cursor"));
     const desc = url.searchParams.get("sort_order") === "desc";
     // An answer's pieces are for the stream alone: a page has it whole.
-    const kept = events.filter((event) => event.event_type !== "stream_event");
+    const kept = events.slice(0, pageEnd()).filter((event) => event.event_type !== "stream_event");
     const from = desc ? kept.filter((event) => !cursor || event.sequence_num < cursor).reverse() : kept.filter((event) => !cursor || event.sequence_num > cursor);
     const data = from.slice(0, limit);
     const more = from.length > limit;
@@ -1179,6 +1448,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     if (shut) return;
     shut = true;
     clearInterval(working);
+    clearTimeout(nextLate);
     clearTimeout(lost);
     clearTimeout(settling);
     clearTimeout(naming);

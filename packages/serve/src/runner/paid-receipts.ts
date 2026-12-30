@@ -17,10 +17,10 @@ type Data = {
   turn?: number; ledgerId?: string; paid?: boolean; pendingEstimate?: boolean; pending?: boolean;
   charged_by?: string; tool?: string; usd?: number | null; hold?: boolean; givenBack?: boolean;
   reservationId?: string; unpricedReservation?: boolean; heldUsd?: number;
-  awaitingCharge?: { key?: string; ceilingUsd?: number };
+  awaitingCharge?: { key?: string; ceilingUsd?: number; failedOnly?: true };
 };
 const data = (e: Entry) => (e.data ?? {}) as Data;
-type Receipt = { ledgerId?: string; turnId?: string; ceilingUsd?: number; reported?: number; fal?: true };
+type Receipt = { ledgerId?: string; turnId?: string; ceilingUsd?: number; reported?: number; fal?: true; failedOnly?: true };
 type Booking = {
   turn?: { id: string };
   charges?: Record<string, { turnId: string; fal?: true; amendRate?: number }>;
@@ -30,6 +30,8 @@ type Booking = {
 export class FalCostLost extends Error {
   constructor() { super("This run can’t confirm the cost of a fal job. Start a new run to continue."); }
 }
+// A charge that only its job's failure lowers (ReceiptLimits.failedOnly) stands at its highest: nothing waits for it.
+const unknown = (receipt: Receipt) => receipt.fal && !receipt.failedOnly;
 const pendingCost = (runId: string) => Object.assign(new UsageCutUnavailable(runId), { message: "The cost of a fal job is still unknown. Nothing was sent." });
 
 // Fold by conversation first. A pending paid request and its turn can straddle
@@ -47,7 +49,7 @@ export async function receiptBarrier(store: Partial<Pick<Store, "runs" | "readJo
   }
   const awaiting = new Map(Object.entries(row.awaiting ?? {}));
   if (!store.readJournal || !store.runs?.timelineActivity) {
-    if (pending || [...awaiting].some(([, a]) => a.fal)) throw pendingCost(runId);
+    if (pending || [...awaiting].some(([, a]) => unknown(a))) throw pendingCost(runId);
     return;
   }
   const view = await readReceiptJournal(store, runId);
@@ -96,6 +98,8 @@ export async function receiptBarrier(store: Partial<Pick<Store, "runs" | "readJo
     const matching = key && awaiting.get(key);
     if (matching && matching.ledgerId !== id) { pending = true; continue; }
     if (typeof turn.usd === "number" && Number.isFinite(turn.usd) && turn.usd >= 0) {
+      // Known at its highest, above its hold too.
+      if (link?.failedOnly) continue;
       // Kernel reservations close without a runner receipt. A later report
       // can only lower a charge that already covers the entire ceiling.
       const kernel = turn.reservationId !== undefined || charge?.amendRate !== undefined;
@@ -130,7 +134,7 @@ export async function receiptBarrier(store: Partial<Pick<Store, "runs" | "readJo
     pending = true;
   }
   for (const [id, charge] of Object.entries(row.charges ?? {})) if (charge.fal && !falIds.has(id)) throw pendingCost(runId);
-  if (pending || [...awaiting].some(([, a]) => a.fal)) throw pendingCost(runId);
+  if (pending || [...awaiting].some(([, a]) => unknown(a))) throw pendingCost(runId);
   return { position, falTurns };
 }
 

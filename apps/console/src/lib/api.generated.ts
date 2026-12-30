@@ -262,6 +262,8 @@ export interface components {
       pane_ceiling?: boolean;
       allowances_used?: boolean;
       rates?: boolean;
+      host_cap?: boolean;
+      host_cap_with_caller?: boolean;
       cap_pricing?: boolean;
       raises?: boolean;
       tool_providers?: string[];
@@ -821,6 +823,7 @@ export interface components {
       answer: boolean;
       follow_up: boolean;
       steer_workflow_runs: boolean;
+      time_zone?: boolean;
       revision?: boolean;
       files?: boolean;
       durable_after_message?: boolean;
@@ -885,6 +888,7 @@ export interface components {
     egress_open?: boolean;
     files_from_run?: boolean;
     existing_computer?: boolean;
+    run_files_incomplete?: boolean;
     run_mcp_grants?: boolean;
     media_program?: boolean;
     inline_media_program?: boolean;
@@ -955,6 +959,7 @@ export interface components {
     };
     browser_sends?: {
       header: "AgentRun-Browser-Sends";
+      none?: true;
       note_header: "AgentRun-Browser-Sends-Note";
     };
     api_keys?: {
@@ -986,6 +991,7 @@ export interface components {
       public_url?: boolean;
     };
     launch_hook?: boolean;
+    launch_hook_news?: true;
     email?: {
       mode: "account" | "host";
     };
@@ -1109,6 +1115,7 @@ export interface components {
       text?: string;
       note?: string;
     }[];
+    time_zone?: string;
     file_ids?: components["Id"][];
     max_cost_usd?: number;
     after_message_id?: string | null;
@@ -1402,6 +1409,7 @@ export interface components {
       reason: string;
       workers?: string[];
     };
+    wake_held?: true;
     team?: {
       workers?: number;
       waiting?: number;
@@ -1423,6 +1431,7 @@ export interface components {
       reason: "timeout" | "computer_gone" | "failed";
       message: string;
       at: string | null;
+      left_out?: number;
     };
     refused_messages?: {
       message_id: string;
@@ -1440,12 +1449,19 @@ export interface components {
     }[];
     input?: Record<string, unknown> | null;
     file_ids?: string[];
+    not_exportable?: string;
     warnings?: components["InputIssue"][];
     claim?: {
       runner: string;
       epoch: number;
       until: string;
     } | null;
+    claim_history?: {
+      runner: string;
+      epoch: number;
+      from: string;
+      until: string | null;
+    }[];
     place: {
       mode: "runner";
     } | {
@@ -1711,6 +1727,7 @@ export interface components {
     effort?: components["Effort"];
     max_cost_usd?: number;
     quote_id?: string;
+    time_zone?: string;
     host_scope?: {
       source: string;
       kind: string;
@@ -1718,6 +1735,10 @@ export interface components {
       version: string;
     };
     turn_rates?: Record<string, number>;
+    host_cap?: {
+      usd: number | "none";
+      rate: number;
+    };
     operator_system?: string;
     media_program?: {
       version: 1;
@@ -1824,6 +1845,7 @@ export interface components {
     effort?: components["Effort"];
     max_cost_usd?: number;
     quote_id?: string;
+    time_zone?: string;
     host_scope?: {
       source: string;
       kind: string;
@@ -1831,6 +1853,10 @@ export interface components {
       version: string;
     };
     turn_rates?: Record<string, number>;
+    host_cap?: {
+      usd: number | "none";
+      rate: number;
+    };
     operator_system?: string;
     media_program?: {
       version: 1;
@@ -1964,7 +1990,8 @@ export interface components {
   RunList: {
     runs: components["RunSummary"][];
     next_cursor: string | null;
-    scope?: "active" | "review";
+    wake_unreadable?: components["Id"][];
+    scope?: "active" | "review" | "needs_person";
     observed_at?: string;
     working?: {
       run_id: string;
@@ -2058,6 +2085,7 @@ export interface components {
       reason: string;
       workers?: string[];
     };
+    wake_held?: true;
     team?: {
       workers?: number;
       waiting?: number;
@@ -3462,6 +3490,7 @@ export interface operations {
         start_by?: string;
         catch_up?: true;
       } | null;
+      wake_held?: true;
       last_check?: {
         at: string;
         ok: boolean;
@@ -5210,6 +5239,7 @@ export interface operations {
         result_preview: string | null;
         result_size_bytes: number | null;
         billable_units?: number | null;
+        tools_offered?: string[] | null;
       }[];
       dropped: number;
     };
@@ -5997,6 +6027,7 @@ export interface operations {
         start_by?: string;
         catch_up?: true;
       } | null;
+      wake_held?: true;
       last_check?: {
         at: string;
         ok: boolean;
@@ -8289,6 +8320,7 @@ export interface operations {
           start_by?: string;
           catch_up?: true;
         } | null;
+        wake_held?: true;
         last_check?: {
           at: string;
           ok: boolean;
@@ -8839,6 +8871,10 @@ export interface operations {
     body: {
       after_message_id?: string | null;
       ceiling_usd?: number;
+      host_cap?: {
+        usd: number | "none";
+        rate: number;
+      };
       max_cost_usd?: number;
       limits?: {
         time_usd?: number;
@@ -11015,6 +11051,7 @@ export interface operations {
         start_by?: string;
         catch_up?: true;
       } | null;
+      wake_held?: true;
       last_check?: {
         at: string;
         ok: boolean;

@@ -23,7 +23,7 @@ const SCHEMA = { type: 'object', required: ['answer'], properties: { answer: { t
 const request = { kind: 'agent', label: 'task', system: [], user: 'Search, then answer.', schema: SCHEMA, tools: ['search'], step: { sessionId: 'recovery', attempt: 0, earlierSessionIds: [] } };
 
 /** An adapter over the fake SDK, with what each query sent as its system prompt and each user message it consumed. */
-async function claude(t, { script, sessionsDir }) {
+async function claude(t, { script, sessionsDir, around = (sdk) => sdk }) {
   const provider = await fakeAnthropic({ reply: () => ({ text: 'ok' }) });
   t.after(() => provider.close());
   const systems = [];
@@ -34,7 +34,7 @@ async function claude(t, { script, sessionsDir }) {
     price: (_model, usage) => (usage.input + usage.output) / 1e6,
     sessionsDir,
     standIn: { command: process.execPath },
-    sdk: fakeSdk({ remoteModel: true, mirrorLagMs: 10, script, onSystem: (s) => systems.push(s), onMessage: (m) => users.push(m.text) }),
+    sdk: around(fakeSdk({ remoteModel: true, mirrorLagMs: 10, script, onSystem: (s) => systems.push(s), onMessage: (m) => users.push(m.text) })),
   });
   return { adapter, systems, users };
 }
@@ -87,6 +87,70 @@ test('after a crash mid-turn, the recovery note is in the resuming drive\'s syst
   for (const text of [...first.users, ...next.users]) assert.ok(!text.includes('[Recovery]'), `no user message carries the note: ${text.slice(0, 200)}`);
   assert.equal(next.users[0], RECOVERY_NUDGE, 'the resuming user turn is the bare nudge: the user said nothing new');
   assert.ok(!/interrupted|recovery|resumed/i.test(next.users[0]), 'and the nudge says nothing of the recovery');
+});
+
+test('a turn a person stopped, left open for their next message: that message goes out with the recorded system prompt and no recovery note', async (t) => {
+  const store = memorySessionStore();
+  const search = paidSearch(60_000);
+  const { adapter, systems, users } = await claude(t, { script: ['call search {"q":"x"}', 'say ok', 'say ok'], sessionsDir: join(mkdtempSync(join(ROOT, 't-')), 'sessions') });
+  const spec = { key: 'chat:stopped', label: 'chat', system: [], tools: [search.tool], context: 'fresh' };
+  const models = { beforeRequest: async () => {}, afterRequest: async () => {} };
+  const session = await adapter.open(spec, { store, writer: await store.open(spec.key), models, signal: new AbortController().signal, onEvent: () => {} });
+  t.after(() => session.close());
+  await session.send('go');
+  await search.started;
+  // Handed to the CLI, which reads it only once the call is over: the stop leaves it unread.
+  await session.steer('and check the totals', 'steer-1');
+  await session.interrupt();
+  assert.equal((await session.turnEnd()).status, 'interrupted');
+  await session.stopCalls();
+  assert.equal(session.state, 'open_turn');
+  await session.send('what is new');
+  assert.equal((await session.turnEnd()).status, 'completed');
+  assert.deepEqual(systems.map((s) => [s.resumed, s.snapshot, s.sent.includes('[Recovery]')]), [[false, true, false], [true, true, false]]);
+  assert.match(users.at(-1), /and check the totals[^]*what is new$/, 'the unread steer goes out with it');
+});
+
+for (const late of [true, false]) test(`a message a person stops once the CLI read it ${late ? 'and before the CLI wrote it down: the next message carries its words once, told as stopped' : 'and wrote it down: it stands in the conversation, and the next message carries nothing'}`, async (t) => {
+  const store = memorySessionStore();
+  const search = paidSearch(60_000);
+  const words = 'and check the totals';
+  // The CLI writes the message down only once it has read it. `late`: the stop comes in between.
+  const around = (sdk) => ({ ...sdk, query: ({ prompt, options }) => {
+    const append = async (key, entries) => {
+      const its = entries.some((entry) => entry.type === 'user' && JSON.stringify(entry).includes(words) && !JSON.stringify(entry).includes('what is new'));
+      if (its && late) return new Promise((resolve) => options.abortController.signal.addEventListener('abort', () => resolve(), { once: true }));
+      await options.sessionStore.append(key, entries);
+    };
+    return sdk.query({ prompt, options: { ...options, sessionStore: new Proxy(options.sessionStore, { get: (target, name) => (name === 'append' ? append : typeof target[name] === 'function' ? target[name].bind(target) : target[name]) }) } });
+  } });
+  const { adapter, users } = await claude(t, { script: (text) => (text.includes('what is new') ? 'say ok' : 'call search {"q":"x"}'), sessionsDir: join(mkdtempSync(join(ROOT, 't-')), 'sessions'), around });
+  const spec = { key: 'chat:stopped-twice', label: 'chat', system: [], tools: [search.tool], context: 'fresh' };
+  const models = { beforeRequest: async () => {}, afterRequest: async () => {} };
+  const taken = [];
+  const session = await adapter.open(spec, { store, writer: await store.open(spec.key), models, signal: new AbortController().signal, onEvent: (e) => { if (e.type === 'message_taken') taken.push(...e.ids); } });
+  t.after(() => session.close());
+  await session.send('go');
+  await search.started;
+  await session.steer(words, 'typed');
+  await session.interrupt();
+  assert.equal((await session.turnEnd()).status, 'interrupted');
+  await session.stopCalls();
+  // The message's own turn: its CLI has read it.
+  await session.recover();
+  const until = async (check, what) => {
+    for (const end = Date.now() + 30_000; !check(); await new Promise((resolve) => setTimeout(resolve, 5))) assert.ok(Date.now() < end, what);
+  };
+  await until(() => users.some((text) => text.includes(words)), 'its CLI reads the message');
+  if (!late) await until(() => taken.includes('typed'), 'the message written down');
+  await session.interrupt();
+  assert.equal((await session.turnEnd()).status, 'interrupted');
+  await session.stopUnread(['typed']);
+  assert.equal(session.stoppedUnread('typed'), late);
+  await session.stopCalls();
+  await session.send('what is new');
+  assert.equal((await session.turnEnd()).status, 'completed');
+  assert.equal(users.at(-1), late ? `${words}\n\n(The message above was stopped before any work on it began.)\n\nwhat is new` : 'what is new');
 });
 
 test('a tool output that reads as instructions reaches no system prompt and no user message after a crash: only the statuses do', async (t) => {

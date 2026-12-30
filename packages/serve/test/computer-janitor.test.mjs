@@ -132,16 +132,16 @@ function sharedAccount(id, foreignEpoch = 1, options) {
 }
 
 for (const foreignEpoch of [1, 3]) {
-  test(`server-scoped releaseOlder leaves the other server's computer at epoch ${foreignEpoch}`, async () => {
+  test(`server-scoped releaseOlder leaves the other server's computer at epoch ${foreignEpoch}, and one with no server label`, async () => {
     const { account, run } = sharedAccount("daytona", foreignEpoch);
     const result = await releaseOlder(account.made, run, 2, { serverId: HERE });
     assert.equal(result.ok, true, JSON.stringify(result));
-    assert.deepEqual(account.released, [["local", "delete"], ["legacy", "delete"]]);
-    assert.deepEqual(account.computers.map((one) => one.name), ["foreign"]);
+    assert.deepEqual(account.released, [["local", "delete"]]);
+    assert.deepEqual(account.computers.map((one) => one.name), ["foreign", "legacy"]);
   });
 }
 
-test("server-scoped releaseOlder leaves the other server's leftover parts", async () => {
+test("server-scoped releaseOlder leaves the other server's leftover parts, and those with no server label", async () => {
   const { account, run } = sharedAccount("docker");
   const parts = account.computers.map(({ name, labels: held }) => ({ name, held }));
   account.made.sweepLeftovers = async ({ mine }) => {
@@ -150,7 +150,7 @@ test("server-scoped releaseOlder leaves the other server's leftover parts", asyn
     return { ok: true, value: removed };
   };
   const result = await releaseOlder(account.made, run, 2, { serverId: HERE });
-  assert.deepEqual(result.value?.leftovers, ["local", "legacy"]);
+  assert.deepEqual(result.value?.leftovers, ["local"]);
 });
 
 test("server-scoped run end leaves the other store's live computer on a shared account", async () => {
@@ -191,11 +191,11 @@ test("the stand-alone Archil sweep finds an unparked box in the previous region 
   assert.ok(result.every(entry => entry.swept.ok));
 });
 
-test("a sweep of unmarked computers needs no server identity without an agents store", async (t) => {
+test("a sweep leaves a computer with no server label, and makes no server identity for it without an agents store", async (t) => {
   const server = await sweptStore(t);
   const account = provider("orgo", [{ name: "legacy", labels: { "agentrun.run": "run-mine", "agentrun.epoch": "1" }, deadline: SKEWED_PAST }]);
   await sweepServerComputers({ store: over(server, { agents: undefined, runs: store().runs }), computers: computers([account], { ORGO_KEY: "k" }), now: () => NOW });
-  assert.deepEqual(account.released, [["legacy", "delete"]]);
+  assert.deepEqual(account.released, []);
   assert.equal(await server.settings.get(SERVER_ID_KEY), undefined);
 });
 
@@ -299,11 +299,9 @@ test("a provider that keeps only the run's hash (Orgo's names) is swept by it: t
   assert.deepEqual(orgo.released, [["mine-by-hash", "delete"]]);
 });
 
-// Two servers on one vendor account, each with a run of the same id: each server's sweep holds to its own computer, and
-// the one exception is a deadline passed by more than the clocks' skew, which any server's sweep ends (no run uses that
-// computer any more). Within the skew it is left: its deadline was set on its maker's clock, which may be behind this one,
-// so a claim of its own server may hold it still.
-test("another server's computer, or one with no server label, is ended by this server's sweep only once its deadline has passed by more than the clocks' skew: by its run label or its hash", async () => {
+// Two servers on one vendor account, each with a run of the same id: each server's sweep holds to its own computers. Only
+// the other server knows whether a run of its own still holds one, so no deadline ends it here; it is counted instead.
+test("a sweep never ends another server's computer, one with no server label or one whose hash is of no run here, however late, and counts them; one that names this server and a run it no longer has goes past its deadline and the clocks' skew", async () => {
   const docker = provider("docker", [
     { name: "other-late", labels: labels("run-live", 3, ANOTHER_SERVER), deadline: SKEWED_PAST },
     { name: "other-ahead", labels: labels("run-mine", 1, ANOTHER_SERVER), deadline: AHEAD },
@@ -321,13 +319,20 @@ test("another server's computer, or one with no server label, is ended by this s
     { name: "earlier-ahead", labels: labels("run-mine", 1, SERVER, EARLIER), deadline: AHEAD },
     { name: "earlier-just-late", labels: labels("run-live", 3, SERVER, EARLIER), deadline: PAST },
     { name: "no-start-ahead", labels: { "agentrun.run": "run-mine", "agentrun.epoch": "1", "agentrun.run.server": SERVER }, deadline: AHEAD },
+    // A run of this server's that its store no longer has: no other server would end its computer.
+    { name: "gone-late", labels: labels("run-gone", 1), deadline: SKEWED_PAST },
+    { name: "gone-just-late", labels: labels("run-gone", 1), deadline: PAST },
   ]);
-  const swept = await sweepServerComputers({ store: store(), computers: computers([docker], { DOCKER_KEY: "k" }), now: () => NOW });
-  assert.deepEqual(swept, [{ provider: "docker", swept: { ok: true, value: { deleted: ["other-late", "unlabelled-late", "other-hash-late", "earlier-late"], kept: 0 } } }]);
-  assert.deepEqual(docker.computers.map((one) => one.name), ["other-ahead", "other-just-late", "unlabelled-ahead", "unlabelled-just-late", "other-hash-just-late", "no-deadline", "live-held", "earlier-ahead", "earlier-just-late", "no-start-ahead"]);
+  const lines = [];
+  const swept = await sweepServerComputers({ store: store(), computers: computers([docker], { DOCKER_KEY: "k" }), now: () => NOW, log: (line) => lines.push(line) });
+  assert.deepEqual(swept, [{ provider: "docker", swept: { ok: true, value: { deleted: ["earlier-late", "gone-late"], kept: 0 } } }]);
+  assert.deepEqual(docker.computers.map((one) => one.name), ["other-late", "other-ahead", "other-just-late", "unlabelled-late", "unlabelled-ahead", "unlabelled-just-late", "other-hash-late", "other-hash-just-late", "no-deadline", "live-held", "earlier-ahead", "earlier-just-late", "no-start-ahead", "gone-just-late"]);
+  const left = lines.filter((line) => line.includes("computers_left"));
+  assert.equal(left.length, 1, left.join());
+  assert.ok(left[0].endsWith("computers_left provider=docker other_server=1 no_run_known=1"), left[0]);
 });
 
-test("the margin past a deadline before another server's computer is ended is 15 minutes (DEADLINE_SKEW_MS)", async () => {
+test("the margin past a deadline before a computer of a run this server no longer has is ended is 15 minutes (DEADLINE_SKEW_MS)", async () => {
   const { DEADLINE_SKEW_MS } = await import("../dist/workspace/computer-janitor.js");
   assert.equal(DEADLINE_SKEW_MS, SKEW_MS);
 });
@@ -1098,8 +1103,9 @@ test("the runner's own composition sweeps Docker past a labelled container made 
   const said = [];
   const runner = await startRunnerProcess({ dataDir: dir, name: "runner-docker", janitor: true, warn: (line) => said.push(line) });
   t.after(() => runner.close());
-  await until(async () => said.some((line) => line.includes("docker")), "the start's sweep of docker");
-  assert.deepEqual(said.filter((line) => line.includes("docker")), ["the computer janitor ended docker's computers past their deadline: computer-0000000000aa"]);
+  await until(async () => said.some((line) => line.includes("docker's computers")), "the start's sweep of docker");
+  // The one made by hand names a run and no server, so the sweep counts it.
+  assert.deepEqual(said.filter((line) => line.includes("docker")).map((line) => line.replace(/^at=\S+ /, "")), ["event=computers_without_server provider=docker computers=1 past_deadline=0", "the computer janitor ended docker's computers past their deadline: computer-0000000000aa"]);
   assert.deepEqual(fake.names(), ["computer-0000000000dd"]);
 });
 
@@ -1485,6 +1491,38 @@ test("a sweep says a provider's prepaid credit in one line, a failed read in one
     assert.equal(said.length, line === undefined ? 0 : 1, said.join());
     if (line !== undefined) assert.ok(said[0].includes(line), said[0]);
     assert.ok(!said.join().includes("own words"));
+  }
+});
+
+test("a sweep says in one line how many listed computers name a run but no server and how many of them are past their deadline, and nothing when there is none", async () => {
+  const noServer = { "agentrun.run": "run-secret", "agentrun.epoch": "1" };
+  const unlabelled = [
+    { name: "box-ahead", labels: noServer, deadline: AHEAD },
+    { name: "box-late", labels: noServer, deadline: PAST },
+    { name: "box-unread", labels: noServer, deadline: undefined },
+  ];
+  // Each has a server its labels prove, or names no run: none of them is counted.
+  const others = () => [
+    ...theThree(),
+    { name: "by-hash", labels: { "agentrun.run.hash": hashOf("run-live"), "agentrun.epoch": "3" }, deadline: PAST },
+    { name: "owned", labels: { ...noServer, ...ownerLabels({ agent: "agent-1", server: SERVER }) }, deadline: PAST },
+    { name: "no-run", labels: {}, deadline: PAST },
+  ];
+  for (const lifetime of ["janitor", "vendor"]) {
+    for (const [listed, line] of [[[...others(), ...unlabelled], "computers_without_server provider=orgo computers=3 past_deadline=1"], [others(), undefined]]) {
+      const orgo = provider("orgo", listed, { lifetime, listing: lifetime === "vendor" ? "bulk" : undefined });
+      const { list } = orgo.made;
+      let lists = 0;
+      orgo.made.list = async (...asked) => { lists += 1; return list(...asked); };
+      const lines = [];
+      const swept = await sweepServerComputers({ store: store(), computers: computers([orgo], { ORGO_KEY: "k" }), now: () => NOW, log: (said) => lines.push(said) });
+      assert.equal(swept[0].swept.ok, true, JSON.stringify(swept));
+      assert.equal(lists, 1);
+      const said = lines.filter((one) => one.includes("computers_without_server"));
+      assert.equal(said.length, line === undefined ? 0 : 1, said.join());
+      if (line !== undefined) assert.ok(said[0].endsWith(line), said[0]);
+      assert.ok(!said.join().includes("run-secret") && !said.join().includes("box-"));
+    }
   }
 });
 

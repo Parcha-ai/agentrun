@@ -9,10 +9,12 @@
 //   handed it sat, and the values still known (what its person typed, its sign-in's pointers), sealed in the new launch as
 //   values that are only cut (store/seal.ts `retired`). Both are in the new run's launch row from the moment it is made,
 //   and stay there when the earlier run is deleted.
+// - A run that can't be exported (given-place.ts) can't be started from: asked here, and by the copy before and after it.
 // - A run whose last files could not all be saved is taken, and the start's answer says so (`warnings`).
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { ApiError, type InputIssue, invalid } from "./errors.js";
+import { holdsPlace } from "./given-place.js";
 import { launchOf, RETIRED_MAX } from "./handed-values.js";
 import { runCutValues } from "./run-cut.js";
 import type { FilesFromRun, RunLaunch } from "./run-launch.js";
@@ -67,6 +69,16 @@ export type EarlierRuns = {
   readonly carried: (runId: string, from: FilesFromRun, sealed: Uint8Array | null | undefined) => Promise<{ readonly sealed?: Uint8Array | null; readonly census?: string }>;
 };
 
+/** Why a run started with an earlier run's files that does not have them all can't be exported, as its view and its export say it. */
+export const FILES_INCOMPLETE = "files_incomplete";
+
+/** Whether run `runId` was started with an earlier run's files and never had them all: its launch names that run, or its
+ *  copy was begun, and the copy never came to its end (runner/earlier-folder.ts). */
+export async function filesUnfinished(store: Pick<Store, "runs" | "settings">, runId: string, launch?: RunLaunch): Promise<boolean> {
+  const row = await store.settings.get(earlierFolderKey(runId));
+  return !folderFinished(row) && (row !== undefined || (launch ?? (await launchOf(store, runId)))?.filesFromRun !== undefined);
+}
+
 export function earlierRuns({ store, sealKey, signIns, outOfScope }: { readonly store: Store; readonly sealKey: Buffer | undefined; readonly signIns?: SignInReader; readonly outOfScope: (runId: string) => Promise<boolean> }): EarlierRuns {
   return {
     named: async (agentId, id) => {
@@ -79,9 +91,10 @@ export function earlierRuns({ store, sealKey, signIns, outOfScope }: { readonly 
       const launch: RunLaunch | undefined = await launchOf(store, id);
       const none = run.epoch === 0 || (await folderGone(store, run)) || !launch || launch.pane !== undefined || launch.existingComputer !== undefined || launch.hold?.agent === false || launch.native !== undefined;
       if (none) throw refused("earlier_run_no_folder", `Run ${id} has no folder of its own to take files from.`, false);
-      if (launch.filesFromRun && !folderFinished(await store.settings.get(earlierFolderKey(id)))) {
+      if (await filesUnfinished(store, id)) {
         throw refused("earlier_run_no_folder", `Run ${id} never had all the files it was started with, so its folder is not taken.`, false);
       }
+      if (await holdsPlace(store, id)) throw refused("earlier_run_not_exportable", `Run ${id} can't be exported, so no run can be started from it.`, false);
       return { run: id, epoch: run.epoch, ...(launch.filesFromRun?.missing || (await filesMayBeMissing(store, id)) ? { missing: true as const } : {}) };
     },
     carried: async (runId, from, sealed) => {

@@ -163,6 +163,22 @@ for (const [said, steers, refused, requests, end] of [
   await a.close();
 });
 
+test('a steer that comes while the turn\'s last request is out is in one more request of the same turn', { timeout: 60_000 }, async () => {
+  let answer;
+  const s = await session(['', '', ''], [], { FAKE_CODEX_MODEL: 'responses' }, new Promise((resolve) => (answer = resolve)));
+  const a = await s.open();
+  await a.send('go');
+  await until(() => s.requests.length === 1, 'the first request');
+  await a.steer('check the totals', 'steer-1');
+  await until(() => s.events.some((e) => e.type === 'message_taken'), 'the steer said taken');
+  answer();
+  assert.equal((await a.turnEnd()).status, 'completed');
+  assert.deepEqual(s.requests.map((body) => JSON.stringify(body.input).split('check the totals').length - 1), [0, 1]);
+  assert.equal(s.sent().filter((m) => m === 'turn/start').length, 1, 'one Codex turn');
+  assert.equal(turnsOf(await s.folded()).length, 1, 'one session turn');
+  await a.close();
+});
+
 for (const [mode, lost] of [['lost', true], ['late', false]]) test(`after a failed turn, a steer Codex ${lost ? 'took and never recorded' : 'recorded'} is ${lost ? '' : 'not '}said lost`, { timeout: 60_000 }, async () => {
   let answer;
   const s = await session(['', '', ''], [], { FAKE_CODEX_MODEL: 'responses', FAKE_CODEX_STEER: mode }, new Promise((resolve) => (answer = resolve)), [1, 2]);
@@ -495,4 +511,22 @@ for (const [whose, how] of [['a person\'s', undefined], ['the host\'s own', { or
   await a.turnEnd();
   assert.ok(foldSession('cm', await store.read('cm')).placed.has('steer-cm'));
   await a.close();
+});
+
+test('an unidentified user item cannot account for a steer with the same words', async () => {
+  const { NativeJournal } = await import('@parcha/agentrun-kernel/process');
+  const { owedSubmissions } = await import('../dist/harness.js');
+  const { rolloutStream, summarizeRollout } = await import('../dist/rollout.js');
+  const store = memorySessionStore();
+  const drive = await openDrive({ writer: await store.open('k'), signal: new AbortController().signal });
+  await drive.submit({ id: 's1', kind: 'steer', text: 'go on' });
+  await placeSubmissions(drive, drive.pending());
+  const journal = new NativeJournal(drive);
+  const lines = [
+    JSON.stringify({ type: 'session_meta', payload: { id: 'thread' } }),
+    JSON.stringify({ type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'go on' }] } }),
+  ];
+  for (const line of lines) journal.append(rolloutStream('thread'), line);
+  await journal.flush();
+  assert.deepEqual(owedSubmissions(drive.state(), ['s1'], summarizeRollout(lines)).map((s) => s.id), ['s1']);
 });

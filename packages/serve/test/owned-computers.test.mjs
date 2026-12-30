@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { WebSocket } from "ws";
 import { once } from "node:events";
 import { spawn } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -533,7 +533,7 @@ test("switched off, no code is made or taken, a paired computer waits outside, n
   const { code } = (await on.issue()).body;
   await on.server.stop();
   const off = await fixture(t, { on: false, data: on.server.data });
-  for (const answer of [await off.issue(), await off.list(), await off.api("DELETE", "/owned-computers", undefined, ADA)]) assert.equal(answer.status, 404);
+  for (const answer of [await off.issue(), await off.list(), await off.api("DELETE", `/owned-computers/${computer}`, undefined, ADA)]) assert.equal(answer.status, 404);
   for (const answer of [await off.whose(code), await off.pair(code, "x")]) assert.equal(answer.status, 401, JSON.stringify(answer.body));
   for (const path of ["/owned-computers/pairings/owner", "/owned-computers/pair"]) assert.equal((await off.api("POST", path, { code }, { authorization: `Bearer ${off.plain}` })).status, 404, path);
   const driver = off.dial(token);
@@ -541,6 +541,36 @@ test("switched off, no code is made or taken, a paired computer waits outside, n
   assert.deepEqual([driver.open, driver.stopped, off.server.attachHub.online(computer)], [false, undefined, false], "not let in, and still dialing");
   assert.equal((await off.api("POST", "/agents/hers/runs", { input: { content: "Go." } }, ADA)).status, 409);
   assert.ok(await off.server.store.ownedComputers.get(computer), "its row is kept for the switch's return");
+});
+
+test("a person's computers are all taken away with the switch off too, and nothing of them comes back with it", async (t) => {
+  const on = await fixture(t);
+  const [earlier, kept, theirs] = [await on.paired(), await on.paired(), await on.paired(OTHERS["another person"])];
+  assert.equal((await on.api("DELETE", `/owned-computers/${earlier.computer}`, undefined, ADA)).status, 204);
+  const { code } = (await on.issue()).body;
+  await on.server.stop();
+
+  const off = await fixture(t, { on: false, data: on.server.data });
+  for (const [who, scope] of Object.entries({ "the backend alone": as(undefined), "a key": as("key:k1"), "no workspace": { "agentrun-caller": "user:ada" }, "another token": { ...ADA, authorization: `Bearer ${off.plain}` } })) {
+    assert.ok([400, 403, 404].includes((await off.api("DELETE", "/owned-computers", undefined, scope)).status), `${who} takes none away`);
+  }
+  const taken = await off.api("DELETE", "/owned-computers", undefined, ADA);
+  assert.deepEqual([taken.status, taken.body], [200, { removed: [kept.computer] }]);
+  assert.deepEqual((await off.api("DELETE", "/owned-computers", undefined, ADA)).body, { removed: [] }, "asked again, there is none");
+  await off.server.stop();
+
+  const again = await fixture(t, { data: on.server.data });
+  assert.deepEqual((await again.list()).body, { computers: [] });
+  assert.equal((await again.whose(code)).status, 401);
+  const driver = again.dial(kept.token);
+  assert.ok(await until(() => driver.stopped), "its token is dead");
+  for (const { computer } of [earlier, kept]) {
+    const { name, hello, labels, owner } = await again.server.store.ownedComputers.get(computer);
+    assert.deepEqual([name, hello, labels, owner], ["", {}, {}, { workspace: ONE, person: "user:ada" }], "whose it was is kept for its runs alone");
+  }
+  const [other] = (await again.list(OTHERS["another person"])).body.computers;
+  assert.equal(other.id, theirs.computer);
+  assert.ok(other.name);
 });
 
 const FAUX = fileURLToPath(new URL("./fixtures/faux-attach.mjs", import.meta.url));
@@ -577,14 +607,15 @@ test("a person's run works on their own computer through a separate runner, on a
   assert.ok(await until(online, 30_000), "it comes back to the server");
 });
 
-test("a computer its person removes while a run types on it hears nothing more, dials no more, and the run ends without it", { timeout: 180_000 }, async (t) => {
+test("a computer its person removes while a run types on it hears nothing more, dials no more, and the run is stopped", { timeout: 180_000 }, async (t) => {
   const asked = join(await scratch(t), "asked");
   writeFileSync(asked, "");
-  withEnv(t, { AGENTRUN_TEST_ASKED: asked });
+  // A model that never ends by itself: only the stop ends this run.
+  withEnv(t, { AGENTRUN_TEST_ASKED: asked, AGENTRUN_TEST_KEEPS_ON: "1" });
   let began;
   const typing = new Promise((resolve) => (began = resolve));
   // The typing is under way and never answered, so the removal comes in the middle of a step.
-  const { hers, over, computer, driver, list } = await withComputer(t, {
+  const { hers, computer, driver, list } = await withComputer(t, {
     faux: fileURLToPath(new URL("./fixtures/faux-attach-stop.mjs", import.meta.url)), onActions: () => (began(), new Promise(() => undefined)),
   });
   assert.equal((await hers("POST", "/agents", definition("hers", computer))).status, 201);
@@ -598,8 +629,12 @@ test("a computer its person removes while a run types on it hears nothing more, 
   assert.deepEqual([driver.stopped, driver.closes.at(-1)], [{ code: 4401 }, 4401]);
   assert.deepEqual((await list()).body.computers, []);
 
-  // The run asks for its computer again after the step that broke off, and has none.
-  await over(run.body.run_id);
+  // Stopped as a Stop pressed at the computer stops one, and no model is asked from then on.
+  const read = async () => (await hers("GET", `/runs/${run.body.run_id}`)).body;
+  assert.ok(await until(async () => ((one) => one.state === "idle" && one.pending?.kind === "stopped")(await read()), 10_000), JSON.stringify(await read()).slice(0, 600));
+  const spent = readFileSync(asked, "utf8");
+  await sleep(1_500);
+  assert.equal(readFileSync(asked, "utf8"), spent, "no model call once it is stopped");
   assert.equal(driver.calls.length, heard, "no step reached it after the removal");
   assert.equal((await hers("GET", `/owned-computers/${computer}`)).status, 404);
   assert.equal((await hers("POST", "/agents/hers/runs", { input: { content: "Type." } })).status, 409, "nor does a new run have it");

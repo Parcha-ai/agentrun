@@ -31,6 +31,7 @@ import { type Agent, harnessLabel, runsWhere } from "@/lib/agentForm";
 import { type Client, ClientError, problemOf } from "@/lib/client";
 import { cost, runEnded, soFar, when, runTitle } from "@/lib/format";
 import { isPersonWaitStatus, isQueuedOrWorking } from "@/lib/run-status";
+import { listedWords } from "@/lib/runState";
 import { waitingOf } from "@/lib/learning";
 import { appendRuns } from "@/lib/idempotency";
 import { freeRequestsNote, harnessDefault, nativeEffortChoices, type HarnessInfo, modelLabel, NO_MODEL_YET } from "@/lib/models";
@@ -291,7 +292,7 @@ function AgentDetail({ agent, onAgent, onSignInsAgent, reread, onChanged, poll, 
           </section>}
           <section className="border bg-card p-4" aria-label="Live jobs">
             <h2 className="mb-3 text-body font-semibold">Live jobs</h2>
-            {live.length ? <ul className="space-y-3">{live.map((run) => <li key={run.run_id}><a href={`#/runs/${encodeURIComponent(run.run_id)}`} className="flex items-center gap-2 text-small hover:text-primary-text"><StatusBadge run={run} /><span className="min-w-0 flex-1 truncate">{runTitle(run)}</span><ArrowUpRight className="size-3 shrink-0" aria-hidden /></a></li>)}</ul>
+            {live.length ? <ul className="space-y-3">{live.map((run) => <li key={run.run_id}><a href={`#/runs/${encodeURIComponent(run.run_id)}`} className="flex items-center gap-2 text-small hover:text-primary-text"><StatusBadge run={run} /><span className="min-w-0 flex-1"><span className="block truncate">{runTitle(run)}</span>{listedWords(run) && <span className="block truncate text-muted-foreground">{listedWords(run)}</span>}</span><ArrowUpRight className="size-3 shrink-0" aria-hidden /></a></li>)}</ul>
               : <p className="text-small leading-relaxed text-muted-foreground">{!history.runs ? "Loading live jobs…" : agent.runs?.live ? "Live jobs are outside the loaded history. Load more runs to find them." : history.error ? "Live jobs could not be refreshed." : "No live jobs."}</p>}
           </section>
           </div>
@@ -459,10 +460,10 @@ function RunsTab({ agent, history }: TabProps) {
       <thead className="border-b bg-card text-muted-foreground"><tr>{["Status", "Run", "Started", "Duration", "Cost"].map((label) => <th key={label} className="whitespace-nowrap px-4 py-3 font-semibold">{label}</th>)}</tr></thead>
       <tbody>{filtered.map((r) => <tr key={r.run_id} className="border-b last:border-b-0 hover:bg-accent/50">
         <td className="whitespace-nowrap px-4 py-3"><StatusBadge run={r} /></td>
-        <td className="min-w-48 px-4 py-3"><a href={`#/runs/${encodeURIComponent(r.run_id)}`} className="flex items-center gap-2 font-semibold hover:text-primary-text"><span className="line-clamp-2">{runTitle(r)}</span><ArrowUpRight className="size-3 shrink-0 text-muted-foreground" aria-hidden /></a><div className="mt-1 flex flex-wrap items-center gap-2 text-label text-muted-foreground"><LearningChips run={r} />{r.effort && <span>effort {r.effort}</span>}{r.imported_from && <span>Imported history · {r.imported_from.source}</span>}</div></td>
+        <td className="min-w-48 px-4 py-3"><a href={`#/runs/${encodeURIComponent(r.run_id)}`} className="flex items-center gap-2 font-semibold hover:text-primary-text"><span className="line-clamp-2">{runTitle(r)}</span><ArrowUpRight className="size-3 shrink-0 text-muted-foreground" aria-hidden /></a><div className="mt-1 flex flex-wrap items-center gap-2 text-label text-muted-foreground"><LearningChips run={r} />{r.effort && <span>effort {r.effort}</span>}{r.imported_from && <span>Imported history · {r.imported_from.source}</span>}</div>{listedWords(r) && <span className="mt-1 line-clamp-2 break-words text-muted-foreground">{listedWords(r)}</span>}</td>
         <td className="whitespace-nowrap px-4 py-3 text-muted-foreground">{when(r.created_at)}</td>
         <td className="whitespace-nowrap px-4 py-3 text-muted-foreground">{r.ended_at ? <span title="How long it ran">{elapsed(Date.parse(r.ended_at) - Date.parse(r.created_at))}</span> : "—"}</td>
-        <td className="whitespace-nowrap px-4 py-3 text-muted-foreground">{r.cost && (r.cost.usd !== null || soFar(r.cost)) ? cost(r.cost, { ended: runEnded(r.status) }) : "—"}</td>
+        <td className="whitespace-nowrap px-4 py-3 text-muted-foreground">{(r.cost && (r.cost.usd !== null || soFar(r.cost)) && cost(r.cost, { ended: runEnded(r.status), queued: r.status === "queued" })) || "—"}</td>
       </tr>)}</tbody>
     </table>{!filtered.length && <p className="p-10 text-center text-body text-muted-foreground">No loaded runs match your search.</p>}</div>
       : <div className="px-4 py-12 text-center text-body text-muted-foreground"><p>No runs of this agent yet.</p>{!agent.archived_at && <p className="mt-2">{runsHere(agent) ? "Start one from the Run box above." : "Choose Run agent to continue with your coding agent or the API playground."}</p>}</div>}

@@ -217,6 +217,15 @@ test("agentrun pi's own agent for a GitHub checkout runs on a sandbox, on the se
   assert.deepEqual(plain.seen.creates, [], "no run started");
 });
 
+test("/session includes the server flag needed to reattach", async (t) => {
+  const stand = await standIn(t);
+  const run = joined(t, stand);
+  await drawn(run);
+  say(run, "/session");
+  await shows(run, `agentrun pi --run run-7 --base-url ${stand.base}`, 3000);
+  assert.equal(run.over(), false);
+});
+
 test("agentrun pi --run attaches to the run with no start, and its leave cancels nothing", { timeout: 60_000 }, async (t) => {
   const { seen, base } = await standIn(t);
   const run = pi(t, ["--run", "run-7", "--base-url", base]);
@@ -480,7 +489,7 @@ test("a first frame arriving after the first-frame bound on an open connection s
   assert.doesNotMatch(run.err(), /To attach again/);
 });
 
-const ENDED_NOTICE = "agentrun: the run ended while this terminal was away. Its conversation is kept, and your next message here goes on with it.";
+const ENDED_NOTICE = "agentrun: the run has ended. Its conversation is kept; send a message to go on with it.";
 
 test("completed run while away keeps the terminal open with the notice once; next message is one POST with a key, rejoins once, and the same words later are a new message", { timeout: 60_000 }, async (t) => {
   let phase = "open";
@@ -529,6 +538,48 @@ test("completed run while away keeps the terminal open with the notice once; nex
   run.term.type("\r");
   await until(() => run.over() || stand.seen.messages.length === 2, "the second POST");
   assert.notEqual(stand.seen.messages[1].key, stand.seen.messages[0].key, "new Idempotency-Key for a new message");
+});
+
+test("paused run that then reads completed shows the notice once, Enter alone sends nothing, and a typed message goes out once", { timeout: 60_000 }, async (t) => {
+  const stand = await standIn(t, {
+    closeWith: PAUSED,
+    closeOnce: true,
+    onMessage: (_entry, { json, run }) => {
+      run.status = "running";
+      return json(202, { message_id: `m-${stand.seen.messages.length}`, status: "queued" });
+    },
+    history: (_n, seen) => ({
+      history: [...HISTORY.history, ...seen.messages.map((m, i) => ({ role: "user", content: m.body.content, timestamp: i + 2 }))],
+      open: false,
+      model: PI_MODEL,
+    }),
+  });
+  stand.run.idle_paused = true;
+  const run = pi(t, ["--run", "run-7", "--base-url", stand.base]);
+  await saidPaused(run);
+
+  delete stand.run.idle_paused;
+  stand.run.status = "completed";
+  await until(async () => run.over() || (await run.term.screen()).replace(/\s+/g, " ").includes(ENDED_NOTICE), "the ended notice");
+  await sleep(900);
+  assert.equal(run.over(), false, run.err());
+  const screen = (await run.term.screen()).replace(/\s+/g, " ");
+  assert.equal(screen.split(ENDED_NOTICE).length - 1, 1, "notice said once");
+  assert.match(screen, /ended, send a message to continue/);
+
+  run.term.type("\r");
+  await sleep(300);
+  assert.equal(stand.seen.messages.length, 0, "Enter alone sends nothing");
+  assert.equal(stand.seen.upgrades.length, 2, "Enter alone does not wake");
+
+  run.term.type("pick up here");
+  run.term.type("\r");
+  await until(async () => run.over() || (stand.seen.messages.length === 1 && (await run.term.screen()).includes("pick up here")), "the continuation drawn");
+  await sleep(200);
+  assert.equal(stand.seen.messages.length, 1, "message goes out once");
+  assert.deepEqual(stand.seen.messages[0].body, { content: "pick up here" });
+  assert.ok(stand.seen.messages[0].key, "Idempotency-Key present");
+  assert.equal(stand.seen.ws.length, 0, "not sent again over WebSocket");
 });
 
 test("POST refused with 402 and 409 shows the server's words, keeps the text, and gives the next send a new key", { timeout: 60_000 }, async (t) => {
@@ -598,6 +649,25 @@ test("POST whose answer is lost repeats with the same Idempotency-Key", { timeou
   assert.doesNotMatch(after, /send the same words again/, "resend prompt gone once taken");
 });
 
+const WENT_ON = "agentrun: the run went on meanwhile and answered:";
+
+for (const paused of [false, true]) test(`a run that ${paused ? "pauses idle" : "ends"} again between reads shows one notice above its new answer`, { timeout: 30_000 }, async (t) => {
+  const stand = await standIn(t, { answers: (n) => n === 1 ? undefined : 404, status: paused ? "working" : "completed", reads: () => undefined });
+  if (paused) Object.assign(stand.run, { state: "idle", idle_paused: true });
+  stand.run.result = { final_answer: "Earlier answer." };
+  const run = pi(t, ["--run", "run-7", "--base-url", stand.base], { pausedPollMs: 80, watchMs: 80 });
+  await shows(run, paused ? PAUSED_FOOTER : ENDED_NOTICE);
+  assert.ok(!(await onOneLine(run)).includes(WENT_ON));
+  const before = stand.seen.reads;
+  stand.run.result = { final_answer: "Later answer." };
+  await until(() => stand.seen.reads >= before + 3, "repeated reads of the new answer");
+  const screen = await onOneLine(run);
+  assert.equal(screen.split(WENT_ON).length - 1, 1, screen);
+  assert.equal(screen.split("Later answer.").length - 1, 1, screen);
+  assert.ok(screen.includes(WENT_ON + " Later answer."), screen);
+  assert.deepEqual(stand.seen.messages, []);
+});
+
 test("a turn that ends before the terminal rejoins shows its final answer", { timeout: 60_000 }, async (t) => {
   const stand = await standIn(t, {
     answers: (n) => (n === 1 ? undefined : 404),
@@ -614,6 +684,7 @@ test("a turn that ends before the terminal rejoins shows its final answer", { ti
   run.term.type("\r");
   await until(async () => run.over() || (await run.term.screen()).includes("Done before you rejoined."), "the final answer shown");
   assert.equal(run.over(), false, run.err());
+  assert.ok(!(await onOneLine(run)).includes(WENT_ON));
 });
 
 test("pi --run shows the review once above the prompt even when the reply is empty", { timeout: 30_000 }, async (t) => {
@@ -854,7 +925,7 @@ test("a question read while the connection is still open: the foot waits for the
   asked = true;
   Object.assign(stand.run, { status: "input_required", pending: PORT });
   await shows(run, "Which port?", 20_000);
-  await sleep(300);
+  await shows(run, "waiting for your answer", 20_000);
   assert.match(await run.term.screen(), /waiting for your answer/);
   say(run, "8080");
   await until(() => stand.seen.messages.length === 1, "the answer");

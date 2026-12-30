@@ -5,7 +5,9 @@ import {cliPolicyOf} from "./sdk/runs.js";
 // (store-reads/learning.ts), fed through the run view's pure functions (run-view.ts) so the figures and words a person or a
 // model sees do not change. runs.ts still answers the API from files; this is the store-backed path the server cut switches
 // onto. viewOverStore answers the run read, summaryOverStore the run list, momentOverStore the one acceptance each act reads.
-import { type DeviceKind, kindSpec } from "./device-kinds/index.js";
+import { offeredTo } from "./device-answers.js";
+import { LIVE, type Offer, STAYING } from "./device-kinds/index.js";
+import { FILES_INCOMPLETE, filesUnfinished } from "./earlier-run.js";
 import { showsPlace } from "./given-place.js";
 import { ASK_TOOL } from "./tools.js";
 import { pauseTakesWakes } from "./going-on.js";
@@ -51,6 +53,7 @@ import {
   answersOf,
   activePauseOf,
   budgetOf,
+  stoppedAtCapOf,
   browserPending,
   type ComputerAsk,
   computerPending,
@@ -133,7 +136,7 @@ export interface ViewDeps {
   readonly factory?: boolean | "kept";
   readonly origin: string;
   /** TimelineOptions.deviceAnswers. */
-  readonly deviceAnswers?: readonly DeviceKind[];
+  readonly deviceAnswers?: readonly Offer[];
   readonly serverSecrets: () => string[];
   /** Those of serverSecrets that are made while the server runs and soon stop working (ServerSecrets.passingValues). */
   readonly passingSecrets?: () => string[];
@@ -385,6 +388,8 @@ interface StoreRun {
   /** The budget card the run shows while it stands parked at its cap (pending, kind budget), or undefined when it is not
    *  parked there. Also the source of the `budgetWaiting` fact. */
   readonly budget: Pending | undefined;
+  /** The cap a stopped run stood paused at (run-view.ts stoppedAtCapOf). */
+  readonly stoppedAtCap?: { readonly cap_usd: number };
   /** How the run wound down for its cap (run-view.ts windDownOf): its `stopped_for` and `budget_refused_calls`. */
   readonly windDown: ReturnType<typeof windDownOf>;
   /** The paid calls it went on without, on a run no raise will come to (run-view.ts paidCallsRefusedOf). */
@@ -611,7 +616,9 @@ async function viewReadsAhead(store: Store, runId: string, deps: ViewDeps, cut: 
   await paneReadsAhead(store, runId, records.entries);
   // Its command rows: a running run's look back and asks read them, and so do a launch's limits and a hand-over's answers
   // in any state, so they are read for every run (one indexed read).
-  await store.commands(runId, 0);
+  const rows = await store.commands(runId, 0);
+  // With a stop waiting, what its end will open the run for.
+  if (!FINAL_STATES.includes(stored.state) && rows.some((row) => row.kind === "stop" && row.takenAt === null && row.refused === null)) await store.opensAfterStop(runId);
   if (withPauseRequest) await store.pauseRequest(runId);
   if (withRefused) await store.refusedMessages(runId);
   // The at-work non-billable read (nonBillableOfRecords): its claims' attempts and the operator's decisions.
@@ -691,7 +698,7 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   // looking back is still going: its look-back's rows come yet.
   // A call's arguments, or a web call's output, split across two strings are withheld whole (TimelineOptions.holds).
   // Each text cut once per held value set (rowCutsOnce): a polled view cuts only what an earlier read had not.
-  const timelineOptions = { settled: terminal && !lookingBack, ended: terminal && !lookingBack, ...rowCutsOnce(store, runId, cut, since), ...(deps.deviceAnswers?.length ? { deviceAnswers: deps.deviceAnswers } : {}) };
+  const timelineOptions = { settled: terminal && !lookingBack, ended: terminal && !lookingBack, ...rowCutsOnce(store, runId, cut, since), ...(launch?.deviceAnswers?.includes(LIVE) ? { live: true } : {}), deviceAnswers: offeredTo(deps.deviceAnswers, launch?.deviceAnswers) };
   // Rendered from the records read above, so its usage row and the cost's `plan` (bookedSpend over the same entries) are
   // of one read.
   const timeline = withAsks(await wholeAnswers(store, runId, context, await runTimeline(store, runId, context, timelineOptions, records), timelineOptions, wholeAnswerFor(values, unshown), since, wholeOf));
@@ -804,6 +811,7 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   // The budget card the run shows while it stands parked at its cap, from its journal's agentrun.budget park (none once a
   // raise clears it). Read over the same meta cap and rows the card's figures and time come from.
   const budget = budgetOf(records.entries, { meta, rows, updatedAt: iso(updatedAtMs) });
+  const stoppedAtCap = runRow.state === "stopped" && !lookingBack ? stoppedAtCapOf(records.entries, { meta }) : undefined;
   // How it wound down for its cap (run-view.ts windDownOf), under the cap it has now; its end-of-run turns' entries are
   // learning's, never the job's.
   const reflectTurns = reflectRanges(records.submissions ?? [], records.entries);
@@ -834,14 +842,18 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   // A run opened again since a turn of it was stopped or broke off asks nobody, so there a trigger's message counts too: it
   // is the one that opened it. Not once it parked since, for what no message answers. A subagent's entries, which come after
   // the root's, say nothing here.
+  // While a stop is asked for and its end isn't written, that end decides instead of the above: a message counts exactly
+  // when the end will open the run for it (opensAfterStop), one whose turn stands on a person included.
+  const opens = asked ? new Set(await store.opensAfterStop(runId)) : undefined;
   const lastOfRoot = records.entries.findLast(({ kind, conversationId }) => conversationId === ROOT_CONVERSATION_ID && (kind === KINDS.end || startsTurn(kind)));
   const openedAgain = stored.state === "running" && lastOfRoot?.kind === KINDS.end && (lastOfRoot.data as { state?: unknown } | undefined)?.state === "stopped";
-  const pending = (command: { kind: string; takenAt: number | null; refused: string | null; body: unknown }) => {
+  const pending = (command: { id: number; kind: string; takenAt: number | null; refused: string | null; body: unknown }) => {
+    if (opens) return opens.has(command.id);
     const body = command.body as { answers?: unknown; wakes?: unknown } | null;
     return command.takenAt === null && command.refused === null &&
     ((command.kind === "steer" && budget?.kind !== "budget" && (idlePaused(stored) || ((openedAgain || body?.answers !== false) && body?.wakes !== false))) || (command.kind === "raise" && budget?.kind === "budget"));
   };
-  const submitted = terminal || row.kind !== "agentic" || working ? 0 : (await commandsNow()).filter(pending).length;
+  const submitted = terminal || row.kind !== "agentic" || (working && !opens) ? 0 : (await commandsNow()).filter(pending).length;
   const outcome = terminal ? STATUS_OF[row.state as Exclude<RunReadState, "running">] : undefined;
   // A cancel the person asked for reads cancelled from the 202 on, while the runner is still cutting the turn: its command
   // row (not refused) is the request, so a poll never reads working or completed between the request and the end.
@@ -935,7 +947,7 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   // the turn held before that end. A run paused idle keeps it: no runner holds the run then, and nothing came after the turn.
   const turnHeld = (live || idlePaused(stored)) && !lookingBack && !launch?.pane && row.kind === "agentic" && holdStands(records.entries, ({ kind }) => kind === HOLD_TURN, (kind) => startsTurn(kind) || kind === KINDS.end);
   const mediaFailure = launch?.mediaProgram && !lookingBack ? (end?.data as EndData | undefined)?.mediaFailure : undefined;
-  return { ...(factory ? { factory } : {}), ...(cli_learning ? {cli_learning}:{}), ...(sdk ? {sdk}:{}), ...(native ? {native}:{}), row, runRow, launch, paneCeilingUsd: paneBudget?.ceilingUsd, rows, version, harness, learningEnd: shownEnd, shownEnd, view, unshown, ...(refusedMessages ? { refusedMessages } : {}), afterMessageId, values, live, updatedAtMs, lastProgressAt, budget, pause, browserAsk, computerAsk, ...(!asked && !stopRefused && servedEnd?.modelKeySpent ? { keySpent: servedEnd.modelKeySpent } : {}), holdFinishing, approvalsMode, output, ...(review ? { review } : {}), ...(stop ? { stop } : {}), ...(mediaFailure ? { mediaFailure } : {}), ...(failureCause ? { failureCause } : {}), ...(runnerLost ? { runnerLost } : {}), ...(wentOn === undefined ? {} : { wentOnFrom: wentOn }), ...(cutTokens !== undefined ? { cutTokens } : {}), ...(planLimit ? { planLimit } : {}), structured, outputSchema, outputSelects, writesReport, decisions, model, windDown, paidCallsRefused, folderSyncFailed, ...(endCost ? { endCost, endSaidCost } : {}), ...(endUnread ? { endUnread } : {}), ...(endCuts ? { endCuts } : {}),...(checkCost ? { checkCost } : {}), ...(lookingBack ? { lookingBack: true } : {}), ...(turnHeld ? { turnHeld: true as const } : {}), ownLearning, ...(absorbedAtWork === undefined ? {} : { absorbedAtWork }) };
+  return { ...(factory ? { factory } : {}), ...(cli_learning ? {cli_learning}:{}), ...(sdk ? {sdk}:{}), ...(native ? {native}:{}), row, runRow, launch, paneCeilingUsd: paneBudget?.ceilingUsd, rows, version, harness, learningEnd: shownEnd, shownEnd, view, unshown, ...(refusedMessages ? { refusedMessages } : {}), afterMessageId, values, live, updatedAtMs, lastProgressAt, budget, ...(stoppedAtCap ? { stoppedAtCap } : {}), pause, browserAsk, computerAsk, ...(!asked && !stopRefused && servedEnd?.modelKeySpent ? { keySpent: servedEnd.modelKeySpent } : {}), holdFinishing, approvalsMode, output, ...(review ? { review } : {}), ...(stop ? { stop } : {}), ...(mediaFailure ? { mediaFailure } : {}), ...(failureCause ? { failureCause } : {}), ...(runnerLost ? { runnerLost } : {}), ...(wentOn === undefined ? {} : { wentOnFrom: wentOn }), ...(cutTokens !== undefined ? { cutTokens } : {}), ...(planLimit ? { planLimit } : {}), structured, outputSchema, outputSelects, writesReport, decisions, model, windDown, paidCallsRefused, folderSyncFailed, ...(endCost ? { endCost, endSaidCost } : {}), ...(endUnread ? { endUnread } : {}), ...(endCuts ? { endCuts } : {}),...(checkCost ? { checkCost } : {}), ...(lookingBack ? { lookingBack: true } : {}), ...(turnHeld ? { turnHeld: true as const } : {}), ownLearning, ...(absorbedAtWork === undefined ? {} : { absorbedAtWork }) };
 }
 
 /** Run read `read` (a run still going, as the store holds it) as the end `ended` keeps (its state, summary and end time:
@@ -1488,7 +1500,7 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
   // A run looking back reads its job's end, and is settled only once its look-back's end is in.
   const settled = terminal && ended && !run.lookingBack;
 
-  const holds = await showsPlace(store, runId, runRow.labels, launch?.deviceAnswers?.some((kind) => kindSpec(kind).stays) === true);
+  const holds = await showsPlace(store, runId, runRow.labels, STAYING.some((kind) => launch?.deviceAnswers?.includes(kind))) ?? ((await filesUnfinished(store, runId, launch)) ? FILES_INCOMPLETE : undefined);
   return {
     ...(run.cli_learning && !unshown ? {cli_learning:redactedOutput(run.cli_learning,values)}:{}),
     ...(run.factory ? { factory: { ...run.factory, controls: {
@@ -1815,21 +1827,23 @@ export function refusedMessagesOf(commands: readonly Command[], words: (text: st
 }
 
 /** RunMoment.waitsFor: the card `pending` shows (runViewOverStore), by its kind and what stands for this one wait alone. A
- *  pause is marked by the cap it stands at: only a raise moves it. One whose card can't be read (a question withheld, a pause
- *  whose row was lost) has no kind, and is marked by its turn's end and the newest message: only another turn moves those. */
+ *  pause is marked by the cap it stands at: only a raise moves it. One whose card can't be read (a pause whose row was lost)
+ *  has no kind, and is marked by its turn's end and the newest message: only another turn moves those. */
 export function waitsForOf(
-  run: Pick<StoreRun, "budget" | "browserAsk" | "computerAsk" | "keySpent" | "afterMessageId"> & { readonly runRow: Pick<StoreRun["runRow"], "endedAt"> },
-  moment: Pick<RunMoment, "awaitingAnswer" | "waitingApprovalId" | "questionAskedAt" | "waitsOnPerson" | "working">, loginStopped: boolean,
+  run: Pick<StoreRun, "budget" | "stoppedAtCap" | "browserAsk" | "computerAsk" | "keySpent" | "afterMessageId"> & { readonly runRow: Pick<StoreRun["runRow"], "endedAt"> },
+  moment: Pick<RunMoment, "awaitingAnswer" | "waitingApprovalId" | "asksSince" | "waitsOnPerson" | "working">, loginStopped: boolean,
 ): WaitsFor | undefined {
   if (moment.awaitingAnswer) {
     if (moment.waitingApprovalId !== undefined) return { kind: "approval", mark: moment.waitingApprovalId };
     if (run.budget?.kind === "budget") return { kind: "budget", mark: String(run.budget.cap_usd) };
     if (run.browserAsk) return { kind: "browser", mark: run.browserAsk.id };
     if (run.computerAsk) return { kind: "computer", mark: run.computerAsk.asked_at };
-    if (moment.questionAskedAt !== undefined) return { kind: "question", mark: moment.questionAskedAt };
+    if (moment.asksSince !== undefined) return { kind: "question", mark: moment.asksSince };
   }
   if (run.keySpent) return { kind: "model_key_spent", mark: run.keySpent.at };
   if (loginStopped) return { kind: "model_login", mark: String(run.runRow.endedAt) };
+  // Stopped as it stood at its cap, it waits for the raise still: the same wait as before.
+  if (run.stoppedAtCap) return { kind: "budget", mark: String(run.stoppedAtCap.cap_usd) };
   // An approval just answered still reads as parked until its run writes the answer down: that run works.
   return moment.waitsOnPerson && !moment.working ? { mark: `${run.runRow.endedAt ?? ""} ${run.afterMessageId ?? ""}` } : undefined;
 }

@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { ATTACH_CLOSE, ATTACH_SUBPROTOCOL, AttachHub, attachedProvider, conformanceCases, formatReport, kindServed, MACHINE_TOKEN_SOURCE, mintedComputer, newMachineToken, PROTOCOL_VERSION, redialDelay, redials, runConformance, socketStreams, UNASKED_LINES, upgradeRefusal } from "../dist/index.js";
+import { ATTACH_CLOSE, ATTACH_MOVES_A_MINUTE, ATTACH_SUBPROTOCOL, AttachHub, attachedProvider, conformanceCases, formatReport, kindServed, MACHINE_TOKEN_SOURCE, mintedComputer, newMachineToken, PROTOCOL_VERSION, redialDelay, redials, RedialWait, runConformance, socketStreams, UNASKED_LINES, upgradeRefusal } from "../dist/index.js";
 import { FakeUiDriver, serveUiSocket, UI_FIXTURE } from "../dist/fake-ui-driver.js";
 
 const APP = UI_FIXTURE.id;
@@ -1013,4 +1013,26 @@ test("a removed computer leaves no count of its frames behind, not even by a soc
 	}
 	assert.equal(hub.refused(paired.id), false, "1,800 since it was removed, not the 2,700 with the socket that was up then");
 	driver.close();
+});
+
+test("a move the server announced is dialed again at once and leaves the count alone; any other end waits longer each time; past ten in a minute a move waits too, until a socket stood a minute", () => {
+	const { moved, going } = ATTACH_CLOSE;
+	const least = () => 0;
+	const waits = new RedialWait();
+	let now = 0;
+	const after = (code, stood = 0) => waits.after(code, stood, (now += 1_000), least);
+	// Four short runs: each takes the socket to its runner and back.
+	for (let move = 0; move < 8; move++) assert.equal(after(moved, 500), 1_000, `move ${move + 1}`);
+	// A refused dial and a broken socket count as before, and a move between them changes nothing.
+	assert.deepEqual([after(undefined), after(going), after(moved), after(1006)], [1_000, 2_000, 1_000, 4_000]);
+	assert.equal(ATTACH_MOVES_A_MINUTE, 10);
+	assert.equal(after(moved), 1_000, "the tenth in this minute");
+	assert.deepEqual([after(moved), after(moved), after(undefined)], [8_000, 16_000, 32_000], "the next ones wait like any close");
+	now += 120_000;
+	assert.equal(after(moved, 59_999), 60_000, "time alone does not end the bound");
+	assert.equal(after(moved, 60_000), 1_000, "a socket that stood a minute does");
+	assert.equal(after(undefined), 1_000, "and the count starts again");
+	// Never a second exactly: what lost one server together does not return together.
+	assert.equal(new RedialWait().after(moved, 0, 0, () => 1), 800);
+	assert.equal(redials(moved), true);
 });

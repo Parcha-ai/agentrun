@@ -16,17 +16,17 @@ import { problem, refusalTitle } from "@/lib/problem";
 import { isServerRestart } from "@/lib/restart-policy";
 import { isTerminalStatus } from "@/lib/run-status";
 import { type HarnessRead, type MessageCaps, messageOffer, readHarness } from "@/lib/liveRun";
-import { costOf, headerStatus, type RunGraph, usd } from "@/workflow-ui/lib/runGraph";
+import { costOf, costsNothingYet, headerStatus, type RunGraph, usd } from "@/workflow-ui/lib/runGraph";
 import { latest } from "@/lib/viewing";
 import { pollSettled } from "@/lib/needs";
 import { runTitle } from "@/lib/format";
-import { isOpen, lastWords, mayLead, teamState, workerOf } from "@/lib/team";
+import { isOpen, lastWords, mayLead, teamState, teamWaits, workerOf } from "@/lib/team";
 import { useTeam } from "@/lib/useTeam";
 import { wakeOf } from "@/lib/wake";
 import { useLearningSettle } from "@/lib/useLearningSettle";
 import type { ApiError, GradeBody, Run, RunFile, TimelineRow } from "@/lib/v2";
 
-const graphCostText = (g: RunGraph) => { const c = costOf(g); return `${usd(c.usd)}${c.unknown ? ` + ${c.unknown} unknown` : ""}`; };
+const graphCostText = (g: RunGraph, status: string) => { const c = costOf(g); return costsNothingYet(status, c) ? "" : `${usd(c.usd)}${c.unknown ? ` + ${c.unknown} unknown` : ""}`; };
 
 const asApiError = (e: unknown): ApiError => (e instanceof ClientError ? e.toApiError() : { code: "network", message: e instanceof Error ? e.message : String(e), retryable: true });
 
@@ -144,19 +144,20 @@ export function LiveRun({ v2, runId, caps, agentName, embedded, onChanged }: { v
   }, [recording, runId]); // eslint-disable-line react-hooks/exhaustive-deps
   // A sleeping run's timeline is final, so nothing follows it: while it sleeps the run is read again, and once it woke
   // (also for a turn that has ended since) its timeline is followed anew.
-  const asleep = !!run && !!wakeOf(run), sleptAt = run?.ended_at;
+  const asleep = !!run && !!wakeOf(run), sleptAt = run?.ended_at, sleptAs = run?.status;
   useEffect(() => {
     if (!asleep) return;
     return pollSettled(async () => {
       if (document.hidden) return;
       const now = await refresh(true);
-      if (now && (now.status !== "completed" || now.ended_at !== sleptAt)) { restartFollow(); changed.current?.(); }
+      if (now && (now.status !== sleptAs || now.ended_at !== sleptAt)) { restartFollow(); changed.current?.(); }
     }, SLEEPING_REREAD_MS);
-  }, [asleep, sleptAt, runId]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [asleep, sleptAt, sleptAs, runId]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     const ctl = new AbortController();
     setPageCost(null);
     setInFlight([]);
+    let open = false;
     follow(v2, runId, {
       signal: ctl.signal,
       // A tool round can write files, and start a recording of its computer's screen, while the run stays working: re-read
@@ -169,11 +170,15 @@ export function LiveRun({ v2, runId, caps, agentName, embedded, onChanged }: { v
       // card the person answers) is never an earlier wait's.
       // A move of the run's own (it started, waits, or ended; not the first look at it) is told to whoever holds this view
       // too, once the run is read back, as a person's act here is: the board beside it shows the move, not 10 s later.
+      // A cancelled run reads cancelled before its files are copied out and its end is written, a minute later at most: the
+      // page that says it is over reads the run again, though its status and state are the same.
       onPage: (p) => {
+        const over = open && p.final;
+        open = !p.final;
         setTimelineError(null);
         if (p.cost) setPageCost(p.cost); setInFlight(p.final ? [] : [...(p.in_flight ?? [])]);
         const s = `${p.status}/${p.state}`, moved = status.current !== "" && s !== status.current;
-        if (s !== status.current || (p.status === "input_required" && !p.unchanged)) { status.current = s; void refresh().then(() => { if (moved) changed.current?.(); }); }
+        if (s !== status.current || over || (p.status === "input_required" && !p.unchanged)) { status.current = s; void refresh().then(() => { if (moved || over) changed.current?.(); }); }
       },
     }).catch((e) => { if (!ctl.signal.aborted) setTimelineError(failure(e)); });
     return () => ctl.abort();
@@ -284,7 +289,9 @@ export function LiveRun({ v2, runId, caps, agentName, embedded, onChanged }: { v
   // An ended workflow run's record carries its final cost (its graph's totals agree); while it goes, only the graph has it.
   const costed = pageCost && !final ? { ...run, cost: pageCost } : run;
   const headed = run.kind === "workflow" ? headerStatus(run.status, graphData?.run) as Run["status"] : run.status;
-  const shown = headed === run.status ? costed : { ...costed, status: headed };
+  // The lead's word follows from its workers, as this page has read them.
+  const waiting = teamWaits(team.workers, team.starts);
+  const shown = { ...costed, status: headed, ...(waiting > 0 ? { team: { ...run.team, waiting } } : {}) };
   return (
     <div className="flex h-full min-h-0 flex-col short:h-auto">
       {failed && <div className="border-b p-3"><RunError title={failed.title} error={failed.api} /></div>}
@@ -295,7 +302,7 @@ export function LiveRun({ v2, runId, caps, agentName, embedded, onChanged }: { v
           workers: team.workers.length + team.starts.length, open: !!wakeOf(run) || team.workers.some(isOpen), said: lastWords(rows, run), asks: team.workers.some((w) => teamState(w) === "needs_you"), opened: worker !== null,
           view: <TeamWall v2={v2} lead={costed} team={team} caps={caps} agentName={agentName} open={worker} onOpen={setWorker} onChanged={() => { void completeReadback("restart-after-read"); }} />,
         } : undefined}
-        costText={run.kind === "workflow" && !final && graph.data ? graphCostText(graph.data) : undefined}
+        costText={run.kind === "workflow" && !final && graph.data ? graphCostText(graph.data, run.status) : undefined}
         outputSchema={harness.state === "read" ? harness.outputSchema : undefined}
         rows={rows} files={files} readFile={(f) => v2.readFile(runId, f.path)} fileUrl={(path) => v2.fileUrl(runId, path)} readTrace={() => v2.runTrace(runId)} readUsage={() => v2.runUsage(runId)} readPaneFolder={() => paneFolderOf(v2, run.agent_id)} freeRequests={caps?.limits?.free_model_requests} readLearningDiff={() => v2.runLearningDiff(runId)} readLearning={() => v2.runLearning(runId)} readLearningResult={() => v2.runLearningResult(runId)} readComputer={() => v2.runComputer(runId)} onTakeOver={() => computerMove(() => v2.takeOverComputer(runId))} onHandBack={(outcome) => computerMove(() => v2.handBackComputer(runId, outcome))} readComputers={() => v2.computers()} onMessage={message} onApprove={approve} onGrade={grade}
         actions={{ onStop: () => void act("stop"), onCancel: () => void act("cancel"), onArchive: () => void archive(), onRaiseCap: raiseCap, onRemoveWake: (id) => void removeWake(id), busy }} />

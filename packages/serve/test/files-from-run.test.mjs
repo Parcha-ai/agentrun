@@ -25,6 +25,8 @@ const { keepKept } = await import("../dist/workspace/computer-kept.js");
 const input = { content: "Go on." };
 const REGION = "aws-us-east-1";
 const pauseMs = () => 0;
+/** `store` with `by` in place of its own. */
+const over = (store, by) => new Proxy(store, { get: (target, name) => name in by ? by[name] : typeof target[name] === "function" ? target[name].bind(target) : target[name] });
 const refusal = ({ status, body }) => [status, body.error?.code, body.error?.fields?.[0]?.reason ?? body.error?.details?.reason];
 
 /** A server with agents `one` and `two`. `disk`: its runs' folders are on a fake Archil disk. */
@@ -72,7 +74,7 @@ async function world(t, { archil = false, ...options } = {}) {
     const claim = await server.store.claim(id, `by-hand-${randomBytes(2).toString("hex")}`, { leaseMs: 60_000 });
     const launch = readLaunchBody((await server.store.runs.launch(id)).body);
     await mkdir(runFolder(server.data, "one", id), { recursive: true });
-    const take = (more = {}, by = claim) => takeEarlierFolder({ store: server.store, data: server.data, sealKey: undefined, env: {}, log: (line) => lines.push(line), ...more }, by, "one", launch, undefined, { pauseMs });
+    const take = (more = {}, by = claim, options = {}) => takeEarlierFolder({ store: server.store, data: server.data, sealKey: undefined, env: {}, log: (line) => lines.push(line), ...more }, by, "one", launch, undefined, { pauseMs, ...options });
     return { claim, launch, take };
   };
   return { ...server, start, ended, lay, textOf, claimed, disk, lines };
@@ -221,6 +223,91 @@ test("a run that has not ended, one whose computer is still kept and one that ne
   assert.equal((await api("GET", "/runs")).body.runs.length, 3);
 });
 
+test("a run that can't be exported can't be started from, by what it was given or by its mark alone, and nothing starts", async (t) => {
+  const { api, start, ended, store } = await world(t, { runner: false });
+  const given = { location: { latitude: 52.52, longitude: 13.4, accuracy_m: 1000, at: "2026-12-28T14:03:00Z" }, contact: { name: "Ada Example" }, free_times: { free: [] } };
+  const named = (from, by) => earlierRuns({ store: over(store, by), sealKey: undefined, outOfScope: async () => false }).named("one", from);
+  for (const kind of Object.keys(given)) {
+    const first = await ended({ "a.txt": "a" });
+    assert.equal((await named(first, {})).run, first, "as every other before");
+    // By its messages alone, with no mark.
+    await assert.rejects(named(first, { commands: async () => [{ body: { answers: [{ question: 0, given: given[kind] }] } }] }), (error) => error.extra.details.reason === "earlier_run_not_exportable", kind);
+    // Where that can't be read, it is not taken.
+    await assert.rejects(named(first, { commands: async () => { throw new Error("no store"); } }), /no store/);
+    // By its mark alone: a run of its team was given it, or the message is gone.
+    await store.settings.put(`run_holds_place:${first}`, kind);
+    const runs = (await api("GET", "/runs")).body.runs.length;
+    const answer = await start({ files_from_run: first });
+    assert.deepEqual(refusal(answer), [409, "agent_not_runnable", "earlier_run_not_exportable"], kind);
+    assert.notEqual(answer.body.error.retryable, true);
+    assert.equal((await api("GET", "/runs")).body.runs.length, runs);
+  }
+});
+
+test("an earlier run that can't be exported any more once the start is on its way: nothing is copied before, a copy in the middle is not finished, and the new run can't be exported either", async (t) => {
+  const { api, start, ended, store, claimed, data } = await world(t, { runner: false });
+  for (const during of [false, true]) {
+    const first = await ended({ "a.txt": "a" });
+    const id = (await start({ files_from_run: first })).body.run_id;
+    const { take, claim } = await claimed(id);
+    // In the middle it goes on too, so what it writes from then on may be copied before that is seen.
+    const mark = async () => {
+      await store.settings.put(`run_holds_place:${first}`, "location");
+      if (during) assert.ok((await api("POST", `/runs/${first}/messages`, { content: "More." })).status < 300);
+    };
+    if (!during) await mark();
+    const settings = new Proxy(store.settings, { get: (target, name) => name === "putIfAbsent" ? async (...args) => { const held = await target.putIfAbsent(...args); await mark(); return held; } : typeof target[name] === "function" ? target[name].bind(target) : target[name] });
+    await assert.rejects(take(during ? { store: over(store, { settings }) } : {}), /that run can't be exported, so no run can be started from it\. Its agent was not started/);
+    assert.notEqual((await store.settings.get(earlierFolderKey(id)))?.done, true);
+    if (!during) assert.equal(existsSync(join(runFolder(data, "one", id), "a.txt")), false);
+    await store.runs.update(claim, { state: "failed", error: { code: "run_failed", message: "x" } });
+    const shared = await api("GET", `/runs/${id}/export`);
+    assert.deepEqual([shared.status, shared.body.error?.code], [409, "not_exportable"], JSON.stringify(shared.body));
+    assert.deepEqual(refusal(await start({ files_from_run: id })), [409, "agent_not_runnable", "earlier_run_no_folder"]);
+  }
+});
+
+test("a run whose copy never came to its end can't be exported, whatever became of the earlier run; one that has all its files is exported", async (t) => {
+  const { api, start, ended, store, claimed } = await world(t, { runner: false });
+  const exported = async (id) => { const { status, body } = await api("GET", `/runs/${id}/export`); return [status, body.error?.code, body.error?.details?.reason]; };
+  // The run's view says the same word, before its end too.
+  const said = async (id) => (await api("GET", `/runs/${id}`)).body.not_exportable;
+  for (const meanwhile of ["nothing", "marked", "deleted"]) {
+    const first = await ended({ "a.txt": "a", "b.txt": "b" });
+    const id = (await start({ files_from_run: first })).body.run_id;
+    assert.equal(await said(id), "files_incomplete", "not yet");
+    const { take, claim } = await claimed(id);
+    // Stopped once its copy was begun, as a person's stop or a runner that is killed does.
+    const stop = new AbortController();
+    const settings = over(store.settings, { putIfAbsent: async (...args) => { const held = await store.settings.putIfAbsent(...args); stop.abort(new Error("stopped")); return held; } });
+    await assert.rejects(take({ store: over(store, { settings }) }, claim, { signal: stop.signal }), meanwhile);
+    const row = await store.settings.get(earlierFolderKey(id));
+    assert.ok(row !== undefined && !folderFinished(row), meanwhile);
+    if (meanwhile === "marked") await store.settings.put(`run_holds_place:${first}`, "location");
+    if (meanwhile === "deleted") assert.equal((await api("DELETE", `/runs/${first}`)).status, 204);
+    await store.runs.update(claim, { state: "failed", error: { code: "run_failed", message: "x" } });
+    assert.equal(await said(id), "files_incomplete", meanwhile);
+    assert.deepEqual(await exported(id), [409, "not_exportable", "files_incomplete"], meanwhile);
+    assert.deepEqual(refusal(await start({ files_from_run: id })), [409, "agent_not_runnable", "earlier_run_no_folder"], meanwhile);
+  }
+  const whole = await ended({ "a.txt": "a" });
+  const next = (await start({ files_from_run: whole })).body.run_id;
+  const { take, claim } = await claimed(next);
+  await take();
+  assert.equal(await said(next), undefined, "its copy is done, the run is not");
+  await store.runs.update(claim, { state: "ended" });
+  assert.deepEqual([await said(next), ...(await exported(next))], [undefined, 200, undefined, undefined]);
+  // One with files of its own alone, as ever.
+  assert.deepEqual([await said(whole), ...(await exported(whole))], [undefined, 200, undefined, undefined]);
+  // What a person gave comes first, in both.
+  const both = (await start({ files_from_run: whole })).body.run_id;
+  await store.settings.put(`run_holds_place:${both}`, "location");
+  const ends = await claimed(both);
+  await store.runs.update(ends.claim, { state: "failed", error: { code: "run_failed", message: "x" } });
+  assert.deepEqual([await said(both), (await exported(both))[2]], ["location", "location"]);
+  assert.equal((await api("GET", "/capabilities")).body.features.run_files_incomplete, true);
+});
+
 test("a deleted run is not found, and one whose DELETE stopped part way has no folder to take", async (t) => {
   const { api, start, ended, store, data } = await world(t, { runner: false });
   const gone = await ended({ "a.txt": "a" });
@@ -280,7 +367,7 @@ test("a runner that dies in the middle leaves no mark: the next claim copies aga
   const first = await ended({ "a.txt": "a", "b.txt": "b" });
   const id = (await start({ files_from_run: first })).body.run_id;
   const one = await claimed(id);
-  const dying = { ...store, settings: new Proxy(store.settings, { get: (target, name) => name === "replaceIf" ? async () => { throw new Error("died"); } : typeof target[name] === "function" ? target[name].bind(target) : target[name] }) };
+  const dying = over(store, { settings: new Proxy(store.settings, { get: (target, name) => name === "replaceIf" ? async () => { throw new Error("died"); } : typeof target[name] === "function" ? target[name].bind(target) : target[name] }) });
   await assert.rejects(one.take({ store: dying }), /died/);
   assert.equal((await store.settings.get(earlierFolderKey(id))).done, undefined);
   const folder = runFolder(data, "one", id);
@@ -318,7 +405,7 @@ test("an earlier run deleted, or gone on, before or while its folder is copied f
     };
     if (!during) await moves();
     const settings = new Proxy(store.settings, { get: (target, name) => name === "putIfAbsent" ? async (...args) => { const held = await target.putIfAbsent(...args); await moves(); return held; } : typeof target[name] === "function" ? target[name].bind(target) : target[name] });
-    await assert.rejects(take(during ? { store: { ...store, runs: store.runs, sealedKeys: store.sealedKeys, settings } } : {}), deleted ? /that run was deleted\. Its agent was not started/ : /went on after this one was started\. Its agent was not started/);
+    await assert.rejects(take(during ? { store: over(store, { settings }) } : {}), deleted ? /that run was deleted\. Its agent was not started/ : /went on after this one was started\. Its agent was not started/);
     assert.notEqual((await store.settings.get(earlierFolderKey(id)))?.done, true);
     await store.runs.update(claim, { state: "failed", error: { code: "run_failed", message: "x" } });
   }

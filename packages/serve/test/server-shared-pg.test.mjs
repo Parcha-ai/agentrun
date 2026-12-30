@@ -7,12 +7,14 @@ import assert from "node:assert/strict";
 import { chmod, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { client as pgClient, postgresOnly } from "./store-target.mjs";
+import { client as pgClient, PG_URL, postgresOnly } from "./store-target.mjs";
 import { admin, deployment, health, seedInline, sleep, TOKEN, until } from "./fixtures/deployment-pg.mjs";
 import { front, load, summary } from "./fixtures/handoff-harness.mjs";
 import { scratch } from "./support.mjs";
 
 const { sharedStoreProblem } = await import("../dist/shared-store.js");
+const { openPostgresStore } = await import("../dist/store/index.js");
+const { wakeTarget } = await import("../dist/run-wakes.js");
 
 /** Runs' folders on Archil, where nothing answers: these servers have no runner, so no folder is ever opened. */
 const STAND_IN = "stand-in";
@@ -60,6 +62,67 @@ test("two servers serve one store at once: what one takes the other reads, and a
   const listed = async (server) => (await call(server, "GET", "/runs?limit=100")).body.runs.map((run) => [run.run_id, run.status]).sort();
   assert.equal((await listed(a)).length, 21);
   assert.deepEqual(await listed(b), await listed(a), "both list the same runs");
+});
+
+/** A run at rest with a trigger for each of `targets`, all due at one time, held by the timers of servers that have read them
+ *  all before it: `states` reads the firings' statuses, a trigger at a time, and `told` the messages the run was given.
+ *  These servers serve no route for triggers and have no runner, so the store is written as a server and a runner write it. */
+async function held(t, targets) {
+  const { d, servers: [a] } = await sharing(t, ["a"], { AGENTRUN_RUN_WAKES: "1" });
+  const { agentId } = await seedInline(base(a));
+  // A trigger messages no run without a cap.
+  const run = await call(a, "POST", `/agents/${agentId}/runs`, { input: { content: "Read." }, max_cost_usd: 1 });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  const runId = run.body.run_id;
+  const ids = targets.map((_, n) => `trg_held_${n}`);
+  const store = await openPostgresStore({ url: PG_URL, schema: d.schema, role: "runner" });
+  const at = Math.ceil(Date.now() / 1_000) * 1_000 + 90_000;
+  try {
+    const claim = await store.claim(runId, "runner-a", { leaseMs: 60_000 });
+    for (const [n, target] of targets.entries()) {
+      await store.triggers.create({ id: ids[n], agentId, name: `later ${n}`, enabled: true, source: { kind: "schedule", at: new Date(at).toISOString() }, target: target(runId), nextAt: at, catchupWindowS: 3_600 });
+    }
+    await store.runs.update(claim, { state: "ended", outcome: "completed", endedAt: Date.now() });
+  } finally {
+    await store.close();
+  }
+  // Started once they are set, so both have read them all before their time.
+  const servers = [await d.start("b"), await d.start("c")];
+  for (const server of servers) await until(`${server.name} serving`, () => serving(server), { server });
+  assert.ok(Date.now() < at, "both serve before the time");
+  const states = async () => {
+    const rows = await admin(`SELECT trigger_id, status FROM "${d.schema}".trigger_firings`);
+    return ids.map((id) => rows.filter((row) => row.trigger_id === id).map(({ status }) => status));
+  };
+  const told = async () => (await admin(`SELECT body::json->>'text' AS text FROM "${d.schema}".commands WHERE run_id = $1 AND body::json->>'message_id' IS NOT NULL`, [runId])).map(({ text }) => text);
+  return { servers, states, told };
+}
+
+test("two servers whose timers hold the same triggers of a run: at their time each gives the run one message", { ...postgresOnly("servers sharing a store"), timeout: 300_000 }, async (t) => {
+  const words = Array.from({ length: 6 }, (_, n) => `Look again, ${n}.`);
+  const { servers, states, told } = await held(t, words.map((content) => (runId) => ({ kind: "message_run", run_id: runId, input: { content } })));
+  await until("every trigger fired", async () => (await states()).every((all) => all.length > 0 && !all.includes("due")), { ms: 150_000, server: servers });
+  // Long enough for the slower one's timer to have come too.
+  await sleep(5_000);
+  assert.deepEqual(await states(), words.map(() => ["sent"]));
+  // Each message ends with a line that says what sent it.
+  assert.deepEqual((await told()).map((text) => text.split("\n")[0]).sort(), words);
+});
+
+test("two servers whose timers hold the wakes a run set itself: at their time one message opens the run, and it tells of each wake at most once", { ...postgresOnly("servers sharing a store"), timeout: 300_000 }, async (t) => {
+  const reasons = Array.from({ length: 6 }, (_, n) => `Look at build ${n}.`);
+  const { servers, states, told } = await held(t, reasons.map((reason) => (runId) => wakeTarget(runId, { by: "run", reason })));
+  await until("the run woken", async () => (await told()).length > 0, { ms: 150_000, server: servers });
+  await sleep(5_000);
+  const messages = await told();
+  assert.equal(messages.length, 1, messages.join("\n---\n"));
+  const named = reasons.map((reason) => messages[0].split(reason).length - 1);
+  assert.ok(named.every((times) => times <= 1) && named.includes(1), `each wake at most once: ${named}`);
+  // The wake that opened the run is sent and those told with it are settled as told. One the message doesn't name came due
+  // with the run already open: it waits for that turn's end.
+  const all = (await states()).flat();
+  assert.equal(all.length, reasons.length, "each wake once");
+  assert.deepEqual(["sent", "skipped", "due"].map((status) => all.filter((one) => one === status).length), [1, named.filter(Boolean).length - 1, named.filter((times) => times === 0).length]);
 });
 
 test("servers that share a store are replaced one at a time under load: no request fails and no key makes two runs", { ...postgresOnly("servers sharing a store"), timeout: 240_000 }, async (t) => {

@@ -2,7 +2,7 @@
 
 OpenCode as an AgentRun harness: AgentRun Server runs a revision with `harness: "opencode"` on OpenCode, durable in
 AgentRun's own store, with the host's tools as its only tools. The adapter lives in this folder of the server and
-imports only `@parcha/agentrun-kernel`, so it can move into a package of its own unchanged. Its tests are the server's
+uses the kernel and the ACP adapter’s shared failing-step rule. Its tests are the server's
 `test/opencode-*.test.mjs`.
 
 ```ts
@@ -19,7 +19,7 @@ const runNode = createHarnessRunner(
 );
 ```
 
-OpenCode is the host's install, pinned exactly: `npm install --save-exact opencode-ai@1.19.5` (an optional peer of the
+OpenCode is the host's install, pinned exactly: `npm install --save-exact opencode-ai@1.19.6` (an optional peer of the
 server). npm installs the platform's binary as that package's own optional dependency. The adapter checks the
 binary it would run when it is made: the platform package's version, the binary's sha256 for the Linux x64 builds, and
 the version it reports. A mismatch is `OpenCodePinMismatch`, a missing binary `OpenCodeNotInstalled`, each naming the
@@ -56,6 +56,12 @@ install line. `OPENCODE_BIN` names a binary in place of the platform package's.
   request, so the turn cap and the host's budget hold. Each response's usage comes back to the runner. OpenCode's own
   agents are off, its title and summary agents among them, and the session has a title of its own, so it makes no side
   request (`test/opencode-real.test.mjs`).
+- **Unfinished answers.** After five consecutive answers that break off, finish without anything to act on, or
+  contain only unreadable calls, the proxy refuses the next request before admission and the turn fails. A whole
+  answer or a new message resets the count. Summaries stay outside it. A turn that ends on an answer that broke off,
+  has an unknown end reason or ends for tool calls with none in it fails too. An answer that ends cleanly with no words
+  and no call (spaces and newlines are no words) counts with the others, but fails no turn: the turn it ends completes
+  with nothing said, and the server decides what follows.
 - **The session's instructions.** They are the prompt of OpenCode's one agent, in place of OpenCode's own. OpenCode
   still adds its environment lines (the model's name, the working directory, the platform and the date). A host's own
   lines (the server's shared date line among them) come in the session's instructions.

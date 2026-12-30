@@ -414,3 +414,30 @@ test("a handed MCP Basic header whose key is the user (`-u KEY:`) has the key cu
   await run.ended();
   assert.deepEqual(await cutRead(run, "env.txt"), [200, "KEY=[redacted]\nthe rest stays.\n"], "ended: its census counted the key alone");
 });
+
+test("model downloads use the run's cut before and after its end, with binary FBX refused", { timeout: 180_000 }, async (t) => {
+  const run = await liveRun(t, { start: { model_key: KEY } });
+  const models = {
+    "out/mesh.obj": `# ${KEY}\nv 1 2 3\n`,
+    "out/mesh.gltf": JSON.stringify({ asset: { version: "2.0", generator: KEY } }),
+  };
+  for (const [path, text] of Object.entries(models)) await writeFile(join(run.work, path), text);
+  await writeFile(join(run.work, "out/clip.fbx"), Buffer.from("Kaydara FBX Binary  \0\x1a\0"));
+  const read = async () => {
+    assert.deepEqual(await cutRead(run, "out/clip.fbx"), [415, "unsupported_media_type"]);
+    for (const [path, text] of Object.entries(models)) {
+      assert.deepEqual(await cutRead(run, path), [200, text.replace(KEY, "[redacted]")], path);
+      const raw = await get(run.baseUrl, run.token, `/runs/${run.runId}/files/${path}`);
+      assert.equal(raw.headers.get("content-type"), "application/octet-stream");
+      assert.match(raw.headers.get("content-disposition"), /^attachment;/);
+      assert.equal(raw.headers.get("x-content-type-options"), "nosniff");
+      assert.equal(await raw.text(), text);
+    }
+  };
+  try {
+    await read();
+  } finally {
+    await run.ended();
+  }
+  await read();
+});

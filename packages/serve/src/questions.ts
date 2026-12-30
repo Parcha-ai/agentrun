@@ -1,7 +1,8 @@
-import { ASKS, type Asks, DEVICE_KINDS, type DeviceKind, type Given, kindSpec } from "./device-kinds/index.js";
+import { ASKS, type Asks, asksOf, DEVICE_KINDS, type DeviceKind, type Given, kindSpec, LIVE, type Offer } from "./device-kinds/index.js";
+import { invisible } from "./device-kinds/kind.js";
 import { visibleQuestionPlaces } from "./timeline/question-places.js";
 
-export { DEVICE_KINDS, type DeviceKind, type Given } from "./device-kinds/index.js";
+export { DEVICE_KINDS, type DeviceKind, type Given, type Offer } from "./device-kinds/index.js";
 export type Answer = { question: number; picked?: string[]; given?: Given; text?: string; note?: string };
 export type Choice = { label: string; description?: string; preview?: string; left_out?: ("description" | "preview")[] };
 export type Question = { question: string; header?: string; multiSelect: boolean; options?: Choice[]; wants?: DeviceKind } & Asks;
@@ -26,7 +27,7 @@ export const askParameters = {
 };
 
 /** askParameters where a question may ask for something from the person's device. */
-export function askParametersWith(kinds: readonly DeviceKind[]) {
+export function askParametersWith(kinds: readonly Offer[]) {
   if (!kinds.length) return askParameters;
   const parameters = structuredClone(askParameters) as { properties: { questions: { items: { properties: Record<string, unknown> } } } };
   const { properties } = parameters.properties.questions.items;
@@ -37,13 +38,12 @@ export function askParametersWith(kinds: readonly DeviceKind[]) {
     "They may answer in words, or say no.",
   ];
   properties.wants = { type: "string", enum: on, description: says.join(" ") };
-  for (const kind of on) Object.assign(properties, kindSpec(kind).asks?.tool);
+  for (const kind of on) Object.assign(properties, kindSpec(kind).asks?.tool, kinds.includes(LIVE) ? kindSpec(kind).live?.tool : undefined);
   return parameters;
 }
 
 type Fields = Record<string, unknown>;
 const record = (value: unknown): value is Fields => !!value && typeof value === "object" && !Array.isArray(value);
-const invisible = /[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\p{Zl}\p{Zp}]/gu;
 const clean = (value: unknown, lines = false) => typeof value === "string"
   ? value.replace(invisible, c => lines && /[\r\n]/.test(c) ? c : "") : "";
 const line = /[\t\v\f\r\n\u0085\u2028\u2029]/;
@@ -96,9 +96,73 @@ function choices(list: unknown, multi: boolean, redact: (s: string) => string, a
   return options.length >= 2 ? options : undefined;
 }
 
+/** The start of the server's own line under an answered question whose `wants` it dropped (question-answers.ts
+ *  answerText): every other line there that holds a person's or an agent's words has them quoted after another start. */
+const SERVER = "Server: asked in words, without wants: ";
+/** Why it dropped one, in words. Of those that hold for a question, the one listed first is said. */
+const REASONS = {
+  covered: "something in it was covered.",
+  long: "it was too long.",
+  added: "other questions were added to it.",
+  after: "it came after the fourth question.",
+  choices: "it had choices.",
+};
+type Reason = keyof typeof REASONS;
+const ranked = Object.keys(REASONS) as Reason[];
+const SERVER_LINES: ReadonlySet<string> = new Set(ranked.map(reason => SERVER + REASONS[reason]));
+
+/** The first line of the text that hands the agent a person's answers. */
+export const ANSWERED = "The person answered the agent's questions:";
+
+/** A message as a person's row shows it: an answer to questions without the server's lines to the agent. */
+export const withoutServerLines = (text: string) => text.startsWith(ANSWERED) && text.includes("\n" + SERVER)
+  ? text.split("\n").filter(part => !SERVER_LINES.has(part)).join("\n") : text;
+
+/** The questions that lost a `wants`. Kept beside them and never on them, so no document or row says it. `whole`: what
+ *  was wanted is of a kind that is `whole`, so cutting the question short is a reason too. */
+const lost = new WeakMap<Question, { reason: Reason; whole: boolean }>();
+function lose(q: Question, reason: Reason, kind?: DeviceKind) {
+  const before = lost.get(q);
+  lost.set(q, {
+    reason: before && ranked.indexOf(before.reason) < ranked.indexOf(reason) ? before.reason : reason,
+    whole: !!before?.whole || (!!kind && !!kindSpec(kind).whole),
+  });
+}
+
+/** The server's line under `q`; undefined for one that lost nothing. */
+export function serverLine(q: Question): string | undefined {
+  const why = lost.get(q);
+  return why && SERVER + REASONS[why.reason];
+}
+
+/** Copies for a later fit to cut, each still knowing what it lost. */
+export const copyQuestions = (questions: readonly Question[]) => questions.map(q => {
+  const copy = structuredClone(q), why = lost.get(q);
+  if (why) lost.set(copy, why);
+  return copy;
+});
+
+/** From here on it asks for nothing from the device, and is answered in words. `reason`: why, for one that asked for
+ *  something or had lost it already. */
+function inWords(q: Question, reason: Reason) {
+  if (q.wants || lost.has(q)) lose(q, reason, q.wants);
+  delete q.wants;
+  for (const field of ASKS) delete q[field];
+}
+
+/** Why the words of a question can't carry `kind`, whatever else is asked beside them. `text` is what the agent wrote,
+ *  `question` that with what a question must not show covered. */
+function unfit(item: Fields, kind: DeviceKind, text: string, question: string, redact: (s: string) => string): Reason | undefined {
+  const { asks, whole } = kindSpec(kind);
+  if (whole && question !== text) return "covered";
+  if (asks && !asks.read(item, redact) && asks.read(item, words => words)) return "covered";
+  if (whole && length(question) > 2000) return "long";
+  return undefined;
+}
+
 /** Read the original arguments, including on harnesses that keep no result details. `kinds`: what a question may want.
  *  `again`: what comes back is read here once more. */
-export function questionsOf(args: Fields, redact: (s: string) => string = s => s, kinds: readonly DeviceKind[] = [], again = false): Question[] {
+export function questionsOf(args: Fields, redact: (s: string) => string = s => s, kinds: readonly Offer[] = [], again = false): Question[] {
   const questions: Question[] = [];
   const list = Array.isArray(args.questions) ? args.questions : [];
   for (const item of [{ question: args.question }, ...list]) {
@@ -106,10 +170,14 @@ export function questionsOf(args: Fields, redact: (s: string) => string = s => s
     const text = apart(item.question, redact, false, again);
     if (!text.trim()) continue;
     const question = redact(text);
+    const wanted = item.wants !== LIVE && kinds.includes(item.wants as DeviceKind) ? item.wants as DeviceKind : undefined;
     if (questions.length === 4) {
       const last = questions[3]!;
       last.question = clip(last.question + "\n" + question, 2000);
-      if (last.wants && kindSpec(last.wants).whole) delete last.wants;
+      // What the person presses or gives answers one question, and here are two.
+      delete last.options;
+      if (wanted) lose(last, unfit(item, wanted, text, question, redact) ?? "added", wanted);
+      inWords(last, "added");
       continue;
     }
     const multiSelect = item.multiSelect === true;
@@ -119,9 +187,13 @@ export function questionsOf(args: Fields, redact: (s: string) => string = s => s
     const options = length(text) <= 2000 && question === q.question && (item.multiSelect === undefined || typeof item.multiSelect === "boolean")
       ? choices(item.options, multiSelect, redact, again) : undefined;
     if (options) q.options = options;
-    else if (kinds.includes(item.wants as DeviceKind)) {
-      const kind = item.wants as DeviceKind, { asks, whole } = kindSpec(kind), read = whole && q.question !== text ? undefined : asks ? asks.read(item, redact) : {};
-      if (read) Object.assign(q, { wants: kind }, read);
+    if (wanted) {
+      const why = unfit(item, wanted, text, question, redact) ?? (options ? "choices" : undefined);
+      if (why) lose(q, why, wanted);
+      else {
+        const read = asksOf(wanted, item, kinds, redact);
+        if (read) Object.assign(q, { wants: wanted }, read);
+      }
     }
     questions.push(q);
   }
@@ -130,19 +202,19 @@ export function questionsOf(args: Fields, redact: (s: string) => string = s => s
 
 /** Why a question of `args` can't be asked: it wants something from the person's device and lacks what they would need to
  *  give it. The person would stand before a question with nothing to answer, or one whose answer nobody looked up. */
-export function unaskable(args: unknown, kinds: readonly DeviceKind[]): string | undefined {
+export function unaskable(args: unknown, kinds: readonly Offer[]): string | undefined {
   const list = record(args) && Array.isArray(args.questions) ? args.questions : [];
   for (const item of list) {
-    if (!record(item) || !kinds.includes(item.wants as DeviceKind)) continue;
-    const [q] = questionsOf({ questions: [item] }, undefined, kinds), needs = kindSpec(item.wants as DeviceKind).asks?.needs;
-    if (q && !q.wants && !q.options && needs) return `Nobody was asked: ${needs} Ask again with that, or in words without wants.`;
+    if (!record(item) || item.wants === LIVE || !kinds.includes(item.wants as DeviceKind)) continue;
+    const [q] = questionsOf({ questions: [item] }, undefined, kinds), { asks } = kindSpec(item.wants as DeviceKind), needs = asks?.needs;
+    if (q && !q.options && needs && !asks!.read(item, words => words)) return `Nobody was asked: ${needs} Ask again with that, or in words without wants.`;
   }
   return undefined;
 }
 
 /** Pi validates before execute. Repair each entry separately so a malformed choice cannot reject
  *  its question. Leave the grouping of excess questions to execute, just as on the other harnesses. */
-export function prepareAsk(input: unknown, kinds: readonly DeviceKind[] = []) {
+export function prepareAsk(input: unknown, kinds: readonly Offer[] = []) {
   if (!record(input)) return {};
   const plain = typeof input.question === "string" && input.question ? { question: input.question } : {};
   if (input.questions === undefined) return plain;
@@ -157,7 +229,16 @@ export function prepareAsk(input: unknown, kinds: readonly DeviceKind[] = []) {
     for (const key of option.left_out ?? []) option[key] = "";
     delete option.left_out;
   }
-  return { ...plain, questions };
+  return { ...plain, questions: asCalled(questions) };
+}
+
+/** Without what the server adds for the person's device: that is no argument of the agent's. */
+export function asCalled(questions: readonly Question[]): Question[] {
+  return questions.map(question => {
+    const asks = question.wants && kindSpec(question.wants).asks;
+    const added = asks ? Object.keys(asks.served).filter(field => !(field in asks.tool)) : [];
+    return added.length ? Object.fromEntries(Object.entries(question).filter(([field]) => !added.includes(field))) as unknown as Question : question;
+  });
 }
 
 /** Apply once across the calls of a round, before taking any call's slice. */
@@ -167,8 +248,7 @@ export function fitQuestions(questions: Question[]) {
   for (const [i, q] of questions.entries()) {
     if (i >= 4) {
       delete q.options;
-      delete q.wants;
-      for (const field of ASKS) delete q[field];
+      inWords(q, "after");
     }
     size += length(q.question) + length(q.header);
     for (const o of q.options ?? []) size += optionSize(o);
@@ -195,6 +275,7 @@ export function fitQuestions(questions: Question[]) {
   for (const q of back) {
     const n = length(q.question);
     q.question = clip(q.question, Math.max(1, n - (size - max)));
+    if (q.wants ? kindSpec(q.wants).whole : lost.get(q)?.whole) inWords(q, "long");
     size -= n - length(q.question);
     if (size <= max) return;
   }

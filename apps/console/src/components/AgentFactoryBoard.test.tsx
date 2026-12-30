@@ -293,7 +293,7 @@ describe("Agent Factory board", () => {
     const groups = [...table.querySelectorAll("tbody[data-factory-group]")];
     expect(groups.map((group) => group.getAttribute("data-factory-group"))).toEqual(["waiting", "working", "attention", "unknown"]);
     const heading = (group: Element) => group.querySelector('tr:first-child > th[scope="rowgroup"]')!;
-    expect(groups.map((group) => heading(group).querySelector("[data-factory-group-name]")?.textContent)).toEqual(["Waiting", "Working", "Needs you", "Unknown"]);
+    expect(groups.map((group) => heading(group).querySelector("[data-factory-group-name]")?.textContent)).toEqual(["Resting", "Working", "Needs you", "Unknown"]);
     expect(groups.map((group) => heading(group).querySelector("[data-factory-group-count]")?.textContent)).toEqual(["1", "1", "1", "1"]);
     expect(heading(groups[2]!).textContent).toContain("A decision or approval is needed.");
     const rows = [...table.querySelectorAll("tr[data-factory-row]")];

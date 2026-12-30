@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -279,6 +280,50 @@ func TestTheRedialDelayDoublesToAMinuteLessUpToAFifth(t *testing.T) {
 	}
 	if d := RedialDelay(1000); d > time.Minute || d < 48*time.Second {
 		t.Fatalf("attempt 1000 waits %s", d)
+	}
+}
+
+func TestAMoveIsDialedAgainAtOnceAndIsNotCounted(t *testing.T) {
+	now := time.Unix(0, 0)
+	w := redialWait{steady: time.Minute, delay: func(attempt int) time.Duration { return time.Second << min(attempt, 6) }}
+	after := func(code int, up time.Duration, want ...int) {
+		t.Helper()
+		for n, seconds := range want {
+			now = now.Add(time.Second)
+			if got := w.after(code, up, now); got != time.Duration(seconds)*time.Second {
+				t.Fatalf("wait %d after %d is %s, want %d s", n, code, got, seconds)
+			}
+		}
+	}
+	after(CloseMoved, 0, 1, 1, 1, 1)
+	after(0, 0, 1, 2)
+	after(CloseMoved, 0, 1, 1)
+	after(CloseGoingAway, 0, 4)
+	after(CloseMoved, 0, 1, 1, 1, 1)
+	// The eleventh within a minute, and those after it, wait as after any close.
+	after(CloseMoved, 0, 8, 16)
+	after(0, 0, 32)
+	now = now.Add(2 * time.Minute)
+	after(CloseMoved, 0, 64)
+	// Until a socket has stood a minute.
+	after(CloseMoved, time.Minute, 1, 1)
+	after(0, 0, 1)
+}
+
+// The close the server sent is what counts, over a socket: a first wait after each move, and the longer ones after others.
+func TestAMoveOverASocket(t *testing.T) {
+	moved := greetThenClose(t, CloseMoved)
+	s := &server{t: t, sockets: []func(net.Conn, *bufio.Reader) int{moved, moved, greetThenClose(t, CloseGoingAway), moved, refuse(http.StatusBadGateway), refuse(http.StatusUnauthorized)}}
+	srv := s.start()
+	var asked []int
+	cfg := Config{URL: wsURL(srv), Token: testToken, Socket: fakeInit(t), Steady: time.Minute, Delay: func(attempt int) time.Duration {
+		asked = append(asked, attempt)
+		return time.Millisecond
+	}}
+	cfg.Options = testOptions()
+	cfg.MaxMessage = 1 << 20
+	if code := Run(context.Background(), cfg, log.New(&lines{}, "", 0)); code != ExitUnauthorized || !slices.Equal(asked, []int{0, 0, 0, 0, 1}) {
+		t.Fatalf("exit %d, waits of the redials %v", code, asked)
 	}
 }
 

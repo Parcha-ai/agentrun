@@ -5,6 +5,7 @@ export type { Admission, BeforeRequest, Refusal, HarnessRunner, HarnessRunnerOpt
 export { AdmissionClosed, HarnessRunError, SessionFenced, TurnParked } from "./errors.js";
 export { CODEMODE, DEFER_CATALOG_OVER, defersCatalog, isCatalogWire, META_TOOLS, TOOLS_CALL, TOOLS_SEARCH } from "./tool-deferral.js";
 export { toolArgumentCheckProblem, toolArgumentProblems, toolSchemaProblems } from "./schema-check.js";
+export { OFFERED_TOTAL_MAX, offeredKey, offeredOf, offeredTools } from "./host/offered.js";
 export { ENV_NAME, KEY_NAME, LAUNCH_ENV, LAUNCH_ENV_PREFIXES, launchEnv, SHELL_ENV, shellEnv } from "./launch-env.js";
 export { READ_SKILL_FILE, readSkillFileTool, SKILL_BYTES, skillProblems } from "./skill-files.js";
 export type { HostSkill, SkillFileList } from "./skill-files.js";
@@ -13,6 +14,6 @@ export { CONTENT_FILTERED, HOST_CALL_STOP_MS, HOST_RESULT_MAX_CHARS, hostedTool,
 export { bookRequest, inputReadOf, isConnectCode, isGatewayTimeout, rejectionCode } from "./booking.js";
 export type { Booked, Ended, InputRead, Priced } from "./booking.js";
 export type {
-  AdapterEvent, AdapterSession, AgentAdapter, AdapterFacts, GateAnswer, GateCall, SessionPort, HarnessWire, ProxyWire, Wire, HarnessEvent, InConversation, ChildEvent, ChildState, SubagentFacts, HostTool, McpCallResult, McpTool, NestedCalls, NestedResult, ToolImage, EditHunk, JsonValue, ModelPort, ModelTicket, CapCut, CapCutAgain, ModelRequest, ModelUsage, NoteRequest, OutputShare, PlanLimit, PlanRefusal,
+  AdapterEvent, AdapterSession, AgentAdapter, AdapterFacts, GateAnswer, GateCall, SessionPort, HarnessWire, ProxyWire, Wire, HarnessEvent, InConversation, ChildEvent, ChildState, SubagentFacts, HostTool, McpCallResult, McpTool, NestedCalls, NestedResult, ToolImage, EditHunk, JsonValue, ModelPort, ModelTicket, CapCut, CapCutAgain, ModelRequest, ModelUsage, NoteRequest, RecordedCache, OutputShare, PlanLimit, PlanRefusal,
   NodeRequest, OwnCalls, HostNotes, SessionIO, SessionRecord, SessionSpec, SessionState, SessionStore, SessionWriter, ToolPermission, TurnStatus, CutSpan,
 } from "./types.js";

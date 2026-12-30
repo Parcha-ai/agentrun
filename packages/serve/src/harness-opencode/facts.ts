@@ -1,6 +1,7 @@
 // What opencode is, as its adapter states it (AdapterFacts): the server reads these and never branches on its name. They
 // describe the harness; none renames or reshapes what its model sees.
 import { type AdapterFacts, toolSchemaProblems } from "@parcha/agentrun-kernel";
+import { acpFacts } from "../acp-package.js";
 import { OPENCODE_VERSION } from "./binary.js";
 import { openCodePolicy } from "./host/policy.js";
 import { OPENCODE_BASE_INPUT_TOKENS } from "./versions.js";
@@ -16,6 +17,9 @@ export const facts: AdapterFacts = Object.freeze<AdapterFacts>({
   // interrupted, never repeated. So rerunsStarted is not false.
   // An answer cut at the model's output limit ends OpenCode's turn, as pi's does: no later answer in the turn goes on.
   recoversCutAnswers: 0,
+  // The ACP package's own check, read from its facts entry (acpFacts): every run's start reads this file, and none loads
+  // that package's adapters for it.
+  modelNotAnswering: (error) => acpFacts()?.saysNotAnswering?.(error) ?? false,
   // One run's memory, measured with the server's (host.ts): OpenCode's server beside the run's process.
   runMib: 704,
   // OpenAI's reasoning efforts stop at xhigh.

@@ -73,7 +73,8 @@ import type { Claim, Store } from "./store/store.js";
 import { type RunSignIn, runSignIn, verifyRunSignIn } from "./sign-ins-store.js";
 import { held } from "./runner/held.js";
 import { browserNoPerson, NO_PERSON_WORDS } from "./browser-no-person.js";
-import { askedWords, askParametersWith, type DeviceKind, prepareAsk, questionsOf, unaskable } from "./questions.js";
+import { LIVE } from "./device-kinds/index.js";
+import { askedWords, askParametersWith, type Offer, prepareAsk, questionsOf, unaskable } from "./questions.js";
 
 export const ASK_TOOL = "ask_person";
 /** Under `--faux` only: a module whose default export gives the browser's `{ computer, driver }` for the run's
@@ -91,18 +92,27 @@ export const asked = (question: string) => {
   return `Asked the person: ${said}${/[?!.…？！。]$/.test(said) ? "" : "."} Waiting for their answer.`;
 };
 
-const askTool = (kinds: readonly DeviceKind[]) => defineTool({
+/** What a question that asks to follow the person is told on a run whose questions can't. */
+const ASK_ONCE = "Nobody was asked: this run can't follow where the person is. Ask again without live, for one place.";
+
+const asksLive = (input: unknown, kinds: readonly Offer[]): boolean =>
+  questionsOf({ questions: (input as { questions?: unknown } | null)?.questions }, undefined, [...kinds, LIVE]).some((q) => q.live);
+const askTool = (kinds: readonly Offer[], once = false) => defineTool({
   name: ASK_TOOL,
   description: "Ask the person who started this run when you need a decision or information you cannot get yourself. Supply question or questions. Use short, distinct labels and explain each choice. Do not list Other, the person can always write their own words. Use previews only for things to compare in a single choice. Call it alone. It ends your turn and the reply comes as the next message.",
   parameters: askParametersWith(kinds) as unknown as TSchema,
-  prepareArguments: (input: unknown) => prepareAsk(input, kinds),
+  // Pi hands execute the repaired arguments alone. A throw here is the call's failure, in its words.
+  prepareArguments: (input: unknown) => {
+    if (once && asksLive(input, kinds)) throw new Error(ASK_ONCE);
+    return prepareAsk(input, kinds);
+  },
   replay: "safe",
   execute: async (args) => {
     const input = args as Record<string, unknown>;
     const questions = questionsOf(input, undefined, kinds);
     if (!questions.length) throw new Error("question is required");
     // As a failed call this ends no turn: the agent asks again.
-    const wrong = unaskable(input, kinds);
+    const wrong = unaskable(input, kinds) ?? (once && asksLive(input, kinds) ? ASK_ONCE : undefined);
     if (wrong) return forModel(wrong, { isError: true });
     // With a wake standing the run sleeps rather than wait: the question is not asked, and as a failed call ends no turn.
     // Where that can't be read just now, it is asked.
@@ -116,8 +126,14 @@ const askTool = (kinds: readonly DeviceKind[]) => defineTool({
   },
 });
 export const askPerson = askTool([]);
-/** ask_person, on a run whose questions may want `kinds` from the person's device: the one tool where there are none. */
-export const askPersonWith = (kinds: readonly DeviceKind[]) => (kinds.length ? askTool(kinds) : askPerson);
+/** ask_person, on a run whose questions may want `offers` from the person's device: the one tool where there are none.
+ *  `follows` false: its launch may offer to follow the person, and here nobody could read where they are (a harness that
+ *  can't be given that, cli-run-spec.ts; a runner not told that its server offers it). Then no question can ask for it, and
+ *  one that does all the same is not asked. */
+export const askPersonWith = (offers: readonly Offer[], follows = true) => {
+  const kinds = follows ? offers : offers.filter((offer) => offer !== LIVE);
+  return offers.length ? askTool(kinds, kinds.length < offers.length) : askPerson;
+};
 // ask_person ends its turn (control.terminate), so the run waits on the person after it. Registered here, where the tool
 // is defined, so every reader of it agrees: the view reads a question row by this (run-view withAsks), and the runner's
 // loop parks on it or waits on it in its claim (adapter-loop endedOnTurnEndingTool), whichever module loads — the loop
@@ -131,9 +147,9 @@ const EndAfterQuestion = defineTask<Record<string, never>, { phase: "end" }, { t
   abort: async (_task, runtime, context) => void (await runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context)),
 });
 /** ask_person on pi: the tool, and the turn's end after a round that holds an answered one, beside whatever other calls. */
-const askExtension = (kinds: readonly DeviceKind[]): Extension => defineExtension({
+const askExtension = (offers: readonly Offer[], follows?: boolean): Extension => defineExtension({
   name: "ask_person",
-  tools: [askPersonWith(kinds)],
+  tools: [askPersonWith(offers, follows)],
   tasks: [EndAfterQuestion],
   hooks: [hook(GenerationTask, {
     afterTools: async (_assistant, results, api, context) => {
@@ -146,7 +162,7 @@ const askExtension = (kinds: readonly DeviceKind[]): Extension => defineExtensio
   })],
 });
 export const askPersonExtension = askExtension([]);
-export const askPersonExtensionWith = (kinds: readonly DeviceKind[]): Extension => (kinds.length ? askExtension(kinds) : askPersonExtension);
+export const askPersonExtensionWith = (offers: readonly Offer[], follows?: boolean): Extension => (offers.length ? askExtension(offers, follows) : askPersonExtension);
 
 /** Where a run's tools are bound: the run, by its id, its folder and the folder its tools work in. */
 export type RunWhere = { readonly ref: { readonly id: string }; readonly root: string; readonly work: string };

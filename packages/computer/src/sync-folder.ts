@@ -8,8 +8,12 @@
 // file PUSHED_MTIME, a time no clock gives a later write, so any write moves it. A same-size rewrite within the same
 // millisecond as a sync's listing is too, by the racy rule (git's): a file whose mtime is within 1 s of the newest in its
 // listing is pulled again at the first sync at least 1 s later. Bytes read that are the ones last put there (that
-// re-read, a touch) are not put again. While a directory the computer's user can't read hides what the sink holds under
-// it (files.list lists one without what it holds), a sync writes nothing and fails in words.
+// re-read, a touch) are not put again.
+//
+// One entry that can't be kept never stops the others: a name no sink takes (folderPathProblem), with all under it, and a
+// directory the computer's user can't read, which hides what the sink holds under it (files.list lists one without what
+// it holds). Each is left out as what doesn't fit under a cap is (fitOf): the rest is saved, nothing is deleted, and the
+// sync fails with it and why (ComputerError.unsaved): the caller says the name.
 //
 // The folder changes while a sync reads it: another call's write moves its temporary file into place, a program removes
 // what it made. A file or directory listed and gone by the time it is read is no failure: nothing is written for it, and
@@ -26,11 +30,12 @@
 // ByteBudget (syncBudget unless given one), a file up to SYNC_WINDOW_BYTES whole, a larger one in pieces handed to the
 // sink as they come (SyncSink.putStream) under a grant of SYNC_WINDOW_BYTES. A sink that takes no pieces is handed each
 // file whole, under a grant of its size (cut to the budget, so it runs alone).
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { pullTarStream, pushTar } from "./files.js";
+import { readFromCopy, tarsAreCopied } from "./hosted/copied-read.js";
 import { WORKSPACE } from "./mount.js";
 import { type ComputerClient, type FileEntry, MAX_CHUNK_BYTES, MAX_LIST_DEPTH, MAX_OUTPUT_BYTES } from "./protocol.js";
-import { type ComputerError, type ComputerErrorCode, fail, failAs, ok, type Result } from "./result.js";
+import { type ComputerError, type ComputerErrorCode, fail, failAs, ok, type Result, type Unkept } from "./result.js";
 import { type ByteBudget, type Release, SYNC_WINDOW_BYTES, syncBudget } from "./sync-budget.js";
 import { type TarEntry, tarStream, untarPieces } from "./tar.js";
 
@@ -46,6 +51,13 @@ const SMALL_IN_FLIGHT = 32;
 const SMALL_BYTES = 256 * 1024;
 /** The fewest files worth one tar of their directory: a tar takes three requests, a file read on its own takes one. */
 const TREE_FILES = 4;
+/** Where a tar comes as a downloaded copy: what a file read on its own costs, in bytes such a tar brings in that time, beside
+ *  twice its own. Reckoned as 16 files a second on their own against 8 MB a second by a copy, the middle of what hosted
+ *  computers do. Where files come fastest and the copy slowest, a tar just worth it by this takes up to about twice as long
+ *  as its files on their own. */
+const FILE_AS_BYTES = 512 * 1024;
+/** What one such tar costs beside its bytes: it is made in the computer, cut and asked for. */
+const COPY_AS_BYTES = 4 * 1024 * 1024;
 /** A tree of more calls than this is cut into several tars (treesOf), so more than one of its pieces is on its way at once. */
 const TREE_CALLS = 16;
 /** How many parts of a cut tree are pulled at once: computerd reads them on the computer the run's own programs work on. */
@@ -54,6 +66,8 @@ const PARTS_IN_FLIGHT = 4;
 const CUT_CALLS = 3;
 /** What one file of a directory can end its tar with: what the tar did not reach is read file by file. */
 const ENDS_TAR: ReadonlySet<ComputerErrorCode> = new Set(["not_found", "denied", "invalid"]);
+/** How often a directory's tar that stopped as a downloaded copy is pulled anew (#pullTree) before its files are read singly. */
+const COPIES_AGAIN = 2;
 /** A file whose mtime is within this of the newest in its listing may be rewritten unseen in the same millisecond. */
 const RACY_MS = 1000;
 /** From how many bytes in all the files due their second read are first summed in the computer (#summed): fewer are as soon read. */
@@ -149,11 +163,19 @@ export function folderPathProblem(path: string): string | undefined {
 const depthOf = (path: string) => path.split("/").length;
 const parentOf = (path: string) => path.slice(0, Math.max(0, path.lastIndexOf("/")));
 const under = (path: string, dir: string) => path.startsWith(`${dir}/`);
+/** Each directory above `path`, the nearest first, the synced folder itself not among them. */
+const ancestorsOf = (path: string): string[] => {
+	const all: string[] = [];
+	for (let dir = parentOf(path); dir !== ""; dir = parentOf(dir)) all.push(dir);
+	return all;
+};
 /** Whether `path` is one of `dirs` or under one: its ancestors read against the set, so the cost is its depth. */
 const atOrUnder = (path: string, dirs: ReadonlySet<string>): boolean => {
 	for (let at = path; at !== ""; at = parentOf(at)) if (dirs.has(at)) return true;
 	return false;
 };
+/** Whether a directory's mode keeps someone from reading it: everybody can read any other. */
+const shutsOut = (mode: number): boolean => (mode & 0o555) !== 0o555;
 const deepestFirst = (a: string, b: string) => depthOf(b) - depthOf(a) || (a < b ? -1 : 1);
 
 /** At most n at once: acquire() answers once a slot is free, with its release. */
@@ -186,13 +208,63 @@ class Slots {
 }
 
 /** What a sync is asked with (FolderSync.sync). */
-type SyncOptions = { signal?: AbortSignal; listed?: (entries: number) => void; taken?: (bytes: number) => void; moved?: () => void; moving?: (files: number, bytes: number) => void };
+type SyncOptions = { last?: boolean; unkept?: (unkept: Unkept) => string; signal?: AbortSignal; listed?: (entries: number) => void; taken?: (bytes: number) => void; moved?: () => void; moving?: (files: number, bytes: number) => void };
 
 /** Files not saved, in one sentence: each by its name, quoted where it holds what would break the line. */
 function unsavedWords(paths: readonly string[]): string {
 	const names = paths.slice(0, 3).map((path) => (/[\p{Cc}\u2028\u2029"]/u.test(path) || path.length > 200 ? JSON.stringify(path.slice(0, 200)) : path));
 	const one = paths.length === 1;
 	return `${names.join(", ")}${paths.length > names.length ? ` and ${paths.length - names.length} more` : ""} ${one ? "is" : "are"} not saved; files deleted since are kept in the saved copy until ${one ? "it is" : "they are"}`;
+}
+
+/** An entry no sync can keep, whatever its size: by its `name`, which no sink takes; a directory the computer's user can't
+ *  read (`unreadable`); or, while deletes wait for the others, one standing where the sink holds a `file` or a `folder`
+ *  with files, of another kind than it is; `inside`, how many of the listing's entries are under it; `bytes`, what its files hold. */
+interface Lost {
+	readonly path: string;
+	readonly dir: boolean;
+	readonly reason: Unkept["named"][number]["reason"];
+	inside: number;
+	bytes: number;
+}
+
+/** How many of the entries no sync can keep a sync answers one by one: the rest are counted. */
+const UNKEPT_NAMED = 3;
+const unkeptOf = (lost: readonly Lost[]): Unkept => ({
+	named: lost.slice(0, UNKEPT_NAMED).map(({ path, dir, reason }) => ({ path, dir, reason })),
+	count: lost.length,
+	entries: lost.reduce((sum, { inside }) => sum + 1 + inside, 0),
+});
+/** They are only counted here: a name is a program's own text, for the caller to say (SyncOptions.unkept). */
+const unkeptCount = ({ count }: Unkept): string => `${count} ${count === 1 ? "entry" : "entries"} that can't be kept`;
+
+/** A folder's own answer that did not come, so the sync writes nothing: its path is a program's own text too. */
+const lookFailed = (code: ComputerErrorCode) => fail(code, `1 folder that was listed with nothing in it could not be looked at (${code})`);
+
+/** The topmost part of `path`, relative to the folder, whose name no sink takes: "" for a path that is none in the folder
+ *  (absolute, or with an empty, "." or ".." segment), undefined where a sink takes all of it. */
+function unkeptAt(path: string): string | undefined {
+	if (folderPathProblem(path) === undefined) return undefined;
+	const parts = path.split("/");
+	if (parts.some((part) => part === "" || part === "." || part === "..")) return "";
+	return parts.slice(0, parts.findIndex((part) => folderPathProblem(part) !== undefined) + 1).join("/");
+}
+
+/** The topmost entries of `listing` that stand where `manifest` holds a file, or a directory with a file or a link under it,
+ *  of another kind. */
+function replacingSaved(listing: ReadonlyMap<string, FileEntry>, manifest: ReadonlyMap<string, Known>): Lost[] {
+	const retyped = [...listing].filter(([path, entry]) => manifest.has(path) && manifest.get(path)?.type !== entry.type);
+	if (retyped.length === 0) return [];
+	const holding = new Set([...manifest].filter(([, known]) => known.type !== "dir").flatMap(([path, known]) => (known.type === "file" ? [path, ...ancestorsOf(path)] : ancestorsOf(path))));
+	const found = new Map<string, Lost>();
+	for (const [path, entry] of retyped) {
+		if (holding.has(path)) found.set(path, { path, dir: entry.type === "dir", reason: manifest.get(path)?.type === "dir" ? "folder" : "file", inside: 0, bytes: 0 });
+	}
+	for (const path of listing.keys()) for (const dir of ancestorsOf(path)) {
+		const one = found.get(dir);
+		if (one !== undefined) one.inside++;
+	}
+	return [...found.values()];
 }
 
 /** A folder, or files of one (`files`), a sync over a cap left out: by the folder's path ("" the synced folder itself). */
@@ -203,8 +275,9 @@ interface LeftOut {
 	readonly bytes: number;
 }
 
-/** What fits of a listing over a cap: `kept`, the entries this sync saves; `left`, what it leaves out, the largest first;
- *  `without`, each path left out; `cut`, the directories something under them was left out of. */
+/** What a sync saves of a listing it can't save whole: `kept`, the entries it saves; `left`, what it leaves out over a cap,
+ *  the largest first; `without`, each path left out over a cap; `cut`, the directories something under them was then left
+ *  out of. */
 interface Fit {
 	readonly kept: Map<string, FileEntry>;
 	readonly left: readonly LeftOut[];
@@ -213,9 +286,10 @@ interface Fit {
 }
 
 /**
- * What of `listing`, over a cap, a sync saves, so what the sink then holds stays under both: a later claim holds that
- * folder too. What the sink holds already (`manifest`) stays, also what the computer no longer has, and comes first: a file
- * of it grown past the bytes left keeps its saved version. Then what is new, in units, the smallest first, while the caps
+ * What of `listing` a sync saves where it is over a cap, or was listed beside what no sync can keep (Lost, none of it in
+ * `listing`), so what the sink then holds stays under both caps: a later claim holds that folder too. What the sink holds
+ * already (`manifest`) stays, also what the computer no longer has, and comes first: a file of it grown past the bytes
+ * left keeps its saved version. Then what is new, in units, the smallest first, while the caps
  * have room: a directory of the synced folder is a unit, taken whole or left whole, but where one entry of it holds more
  * than half of its weight, it is taken apart, so a dependency tree inside a project leaves the project's own files saved.
  * By count and size alone, never by a name.
@@ -229,6 +303,27 @@ function fitOf(listing: ReadonlyMap<string, FileEntry>, manifest: ReadonlyMap<st
 	const without = new Set<string>();
 	const left: LeftOut[] = [];
 	const sizeOf = (entry: FileEntry) => (entry.type === "file" ? entry.size : 0);
+	const fit = (): Fit => {
+		for (const path of kept.keys()) without.delete(path);
+		const cut = new Set<string>();
+		for (const path of without) for (let dir = path; !cut.has(dir); dir = parentOf(dir)) {
+			cut.add(dir);
+			if (dir === "") break;
+		}
+		return { kept, left: left.sort((a, b) => weight(b) - weight(a)), without, cut };
+	};
+	const weight = (one: { entries: number; bytes: number }) => Math.max(one.entries / SYNC_MAX_ENTRIES, one.bytes / SYNC_MAX_BYTES);
+	// All of it, beside what the sink holds: nothing to choose.
+	let [more, moreBytes] = [0, 0];
+	for (const [path, entry] of listing) {
+		const known = manifest.get(path);
+		if (known === undefined) more++;
+		moreBytes += sizeOf(entry) - (known === undefined ? 0 : holds(known));
+	}
+	if (more <= entries && moreBytes <= bytes) {
+		for (const [path, entry] of listing) kept.set(path, entry);
+		return fit();
+	}
 	const grown: [string, FileEntry, number][] = [];
 	// What is new, by directory: what each holds of its own, and in all.
 	interface Dir {
@@ -274,7 +369,6 @@ function fitOf(listing: ReadonlyMap<string, FileEntry>, manifest: ReadonlyMap<st
 			kept.set(path, entry);
 		}
 	}
-	const weight = (one: { entries: number; bytes: number }) => Math.max(one.entries / SYNC_MAX_ENTRIES, one.bytes / SYNC_MAX_BYTES);
 	type Unit = LeftOut & { readonly whole?: true; readonly own?: readonly [string, FileEntry][] };
 	const units: Unit[] = [];
 	const files = (dir: string, own: readonly [string, FileEntry][]): Unit => {
@@ -322,13 +416,7 @@ function fitOf(listing: ReadonlyMap<string, FileEntry>, manifest: ReadonlyMap<st
 		}
 		bytes -= unit.bytes;
 	}
-	for (const path of kept.keys()) without.delete(path);
-	const cut = new Set<string>();
-	for (const path of without) for (let dir = path; !cut.has(dir); dir = parentOf(dir)) {
-		cut.add(dir);
-		if (dir === "") break;
-	}
-	return { kept, left: left.sort((a, b) => weight(b) - weight(a)), without, cut };
+	return fit();
 }
 
 /** What a sync over a cap left out, in one sentence: folders and numbers, never a file's name, and what to do. */
@@ -347,8 +435,13 @@ function leftWords(listed: number, bytes: number, left: readonly LeftOut[]): str
 		const what = one.files ? `${one.entries} ${one.entries === 1 ? "file" : "files"} ${one.dir === "" ? "at the top of the folder" : `in ${named(one.dir)}`}` : named(one.dir);
 		return `${what} (${one.files ? "" : `${one.entries} entries, `}${size(one.bytes)})`;
 	});
-	const over = listed > SYNC_MAX_ENTRIES ? `${listed} entries, more than ${SYNC_MAX_ENTRIES}` : `${bytes} bytes, more than ${SYNC_MAX_BYTES}`;
-	return `the run's folder holds ${over}, the most a synced folder holds, so this is not saved: ${shown.join(", ")}${all.length > shown.length ? ` and ${all.length - shown.length} more` : ""}. The rest is saved. Make it smaller, or keep it outside ${WORKSPACE}; until then files deleted since are kept in the saved copy`;
+	const over =
+		listed > SYNC_MAX_ENTRIES
+			? `the run's folder holds ${listed} entries, more than ${SYNC_MAX_ENTRIES}`
+			: bytes > SYNC_MAX_BYTES
+				? `the run's folder holds ${bytes} bytes, more than ${SYNC_MAX_BYTES}`
+				: `with the files deleted since, which the saved copy keeps for now, the run's folder holds more than ${SYNC_MAX_ENTRIES} entries or ${SYNC_MAX_BYTES} bytes`;
+	return `${over}, the most a synced folder holds, so this is not saved: ${shown.join(", ")}${all.length > shown.length ? ` and ${all.length - shown.length} more` : ""}. Make it smaller, or keep it outside ${WORKSPACE}; until then files deleted since are kept in the saved copy`;
 }
 
 /** The folder's modes and links, from a listing; built by fromEntries, so a path such as `__proto__` is a key like any. */
@@ -455,9 +548,15 @@ function treesOf(dir: string, wanted: ReadonlyMap<string, FileEntry>): Map<strin
  * Of `files`, those to read by their directory: by each topmost directory at least TREE_FILES of them are under, where
  * they are half or more of its files and of its bytes, so its tar brings no more to pass over than to keep. One with a
  * file larger than SYNC_WINDOW_BYTES under it, which is read in pieces on its own, or one already `treed`, is none, nor is
- * one something was left out of (`cut`).
+ * one something was left out of (`cut`). `copied`: where a tar comes as a downloaded copy, a large file in it is no
+ * matter, only how many tars there are, so new directories are read by the topmost one above them that is mostly read.
+ *
+ * `weighed`, given for copied tars: a directory of which less is read is one too where its tar, with all it brings in vain,
+ * costs less than what is under it does otherwise, by the smaller directories worth a tar and the other files singly. So a
+ * folder saved while it was filled comes by one tar, and one beside it that is saved whole does not come along. Those that
+ * are taken for that alone are noted in it: they are worth a downloaded copy only, never the daemon's own tar.
  */
-function mostlyRead(listing: ReadonlyMap<string, FileEntry>, files: readonly [string, FileEntry][], treed: ReadonlySet<string>, cut: ReadonlySet<string>): Map<string, Map<string, FileEntry>> {
+function mostlyRead(listing: ReadonlyMap<string, FileEntry>, files: readonly [string, FileEntry][], treed: ReadonlySet<string>, cut: ReadonlySet<string>, copied = false, weighed?: Set<string>): Map<string, Map<string, FileEntry>> {
 	const byDir = new Map<string, Map<string, FileEntry>>();
 	const alone = files.filter(([path]) => !treed.has(path));
 	if (alone.length < TREE_FILES) return byDir;
@@ -474,16 +573,29 @@ function mostlyRead(listing: ReadonlyMap<string, FileEntry>, files: readonly [st
 				one.read++;
 				one.readBytes += entry.size;
 			}
-			if (entry.size > SYNC_WINDOW_BYTES || treed.has(path)) one.apart = true;
+			if (!copied && (entry.size > SYNC_WINDOW_BYTES || treed.has(path))) one.apart = true;
+		}
+	}
+	const mostly = new Set<string>();
+	for (const [dir, one] of held) if (!one.apart && !cut.has(dir) && one.read >= TREE_FILES && one.read * 2 >= one.files && one.readBytes * 2 >= one.bytes) mostly.add(dir);
+	const cheaper = new Set<string>();
+	if (weighed !== undefined) {
+		// What the files read under each directory cost, from the deepest up.
+		const cost = new Map<string, number>();
+		const add = (dir: string, more: number) => cost.set(dir, (cost.get(dir) ?? 0) + more);
+		for (const [path, entry] of alone) add(parentOf(path), FILE_AS_BYTES + 2 * entry.size);
+		for (const [dir, one] of [...held].filter(([, { read }]) => read > 0).sort(([a], [b]) => deepestFirst(a, b))) {
+			const apart = cost.get(dir) ?? 0;
+			const whole = COPY_AS_BYTES + one.bytes;
+			if (!mostly.has(dir) && !one.apart && !cut.has(dir) && whole < apart) cheaper.add(dir);
+			add(parentOf(dir), mostly.has(dir) || cheaper.has(dir) ? whole : apart);
 		}
 	}
 	for (const [path, entry] of alone) {
 		let top: string | undefined;
-		for (let dir = parentOf(path); dir !== ""; dir = parentOf(dir)) {
-			const one = held.get(dir);
-			if (one && !one.apart && !cut.has(dir) && one.read >= TREE_FILES && one.read * 2 >= one.files && one.readBytes * 2 >= one.bytes) top = dir;
-		}
+		for (let dir = parentOf(path); dir !== ""; dir = parentOf(dir)) if (mostly.has(dir) || cheaper.has(dir)) top = dir;
 		if (top === undefined) continue;
+		if (cheaper.has(top)) weighed?.add(top);
 		let wanted = byDir.get(top);
 		if (wanted === undefined) byDir.set(top, (wanted = new Map()));
 		wanted.set(path, entry);
@@ -518,12 +630,19 @@ export class FolderSync {
 	#meta: string | undefined;
 	/** Files refused until they change (ComputerError.untilChanged), as they were listed then. */
 	#unsaved = new Map<string, { readonly size: number; readonly mtimeMs: number }>();
-	/** How many entries the last sync left out, over a cap. */
+	/** How many entries the last sync left out, over a cap or as no sync can keep them. */
 	#left = 0;
+	/** The directories the last sync found empty by a listing of their own, by the mode and time each had then: one is asked
+	 *  for again once either moved, as whatever is made in it moves its time. */
+	#empty = new Map<string, string>();
+	/** Whether the last sync's listing left out what a folder holds, by the look at it since (#look, #goneFrom). */
+	#behind = false;
 	/** Told each time the sync under way got further (sync's `moved`); one sync at a time, so one is held. */
 	#moved: (() => void) | undefined;
 	/** Whether the daemon pages a listing by offset alone: one from before `after` refused it. */
 	#byOffset = false;
+	/** Whether the last listing came from a connection that reads each tar from a downloaded copy (tarsAreCopied). */
+	#copied = false;
 	/** Where each page of the last listing of a directory ended: the next one asks for its pages from there, side by side. */
 	readonly #marks = new Map<string, readonly string[]>();
 
@@ -579,15 +698,16 @@ export class FolderSync {
 	/**
 	 * The manifest of a folder just pushed from the sink, each file at PUSHED_MTIME (push() does both), read, never
 	 * guessed: what it lists is what the sink holds, so nothing is pulled, and a later write moves a file's mtime off the
-	 * one it lists. Over a cap, it fails, kind limit.
+	 * one it lists. An entry whose name no sink takes (the machine's own: a push never brings one) is not in it, and the
+	 * next sync names it. Over a cap, it fails, kind limit.
 	 */
 	async baseline(options: { signal?: AbortSignal } = {}): Promise<Result<void>> {
 		const listed = await this.#list(options.signal);
 		if (!listed.ok) return listed;
-		this.#manifest = new Map([...listed.value].map(([path, entry]) => [path, knownOf(entry, true)]));
+		this.#manifest = new Map([...listed.value.listing].map(([path, entry]) => [path, knownOf(entry, true)]));
 		this.#racy.clear();
 		this.#unsaved.clear();
-		this.#meta = JSON.stringify(metaOf(listed.value));
+		this.#meta = JSON.stringify(metaOf(listed.value.listing));
 		return ok(undefined);
 	}
 
@@ -610,13 +730,14 @@ export class FolderSync {
 
 	/**
 	 * The folder's modes and links as the computer lists them now, written to the sink whole, and nothing else: for a
-	 * folder whose mount keeps them itself (an Archil one), so a later claim that holds it as a synced folder has them.
-	 * Over a cap, it fails, kind limit, and writes nothing.
+	 * folder whose mount keeps them itself (an Archil one), so a later claim that holds it as a synced folder has them. An
+	 * entry whose name no sink takes has none recorded: the mount holds it all the same. Over a cap, it
+	 * fails, kind limit, and writes nothing.
 	 */
 	async recordMeta(options: { signal?: AbortSignal } = {}): Promise<Result<void>> {
 		const listed = await this.#list(options.signal);
 		if (!listed.ok) return listed;
-		const meta = metaOf(listed.value);
+		const meta = metaOf(listed.value.listing);
 		const wrote = await this.#sink.meta(meta).catch((error: unknown) => fail("refused", error instanceof Error ? error.message : String(error)));
 		if (!wrote.ok) return fail(wrote.error.code, `the folder's modes and links: ${wrote.error.message}`);
 		this.#meta = JSON.stringify(meta);
@@ -640,12 +761,13 @@ export class FolderSync {
 	 * their directory brings then, and that would be read one by one, are left with it where there are many. Told how many
 	 * were left and their listed bytes, where any were: the caller syncs again without it, since what is left is not saved and
 	 * the answer names none of it.
+	 * `unkept`: how the answer's words tell the entries no sync can keep (ComputerError.unsaved): counted alone where absent.
 	 * `last`: the folder's last sync. Once everything else landed, each file it skipped is tried once more, alone, in a
 	 * sync of its own, the smallest first: a try cut short takes nothing with it but the larger files' tries.
 	 * `quiet`: those tries tell `moved` nothing, so a caller that waits while the sync moves waits for them all as for one
 	 * stand-still.
 	 */
-	async sync(options: SyncOptions & { last?: boolean; quiet?: boolean } = {}): Promise<Result<SyncCounts>> {
+	async sync(options: SyncOptions & { quiet?: boolean } = {}): Promise<Result<SyncCounts>> {
 		const stood = options.last ? [...this.#unsaved].sort(([, a], [, b]) => a.size - b.size) : [];
 		let synced = await this.#sync(options);
 		for (const [path, was] of stood) {
@@ -655,17 +777,33 @@ export class FolderSync {
 			this.#unsaved.delete(path);
 			synced = await this.#sync(options.quiet ? { ...options, moved: undefined } : options);
 		}
+		// What a folder that changed since the listing holds is saved by the next sync. After the last there is none, so it is
+		// made here, once.
+		const missing = () => options.last === true && this.#behind && (synced.ok || synced.error.unsaved !== undefined);
+		if (missing() && !options.signal?.aborted) synced = await this.#sync(options);
+		if (missing()) return { ok: false, error: { code: "refused", message: "a folder was still changing at the last save, so files in it may be missing", changing: true } };
 		return synced;
 	}
 
 	async #sync(options: SyncOptions): Promise<Result<SyncCounts>> {
 		const { signal } = options;
 		this.#moved = options.moved;
+		this.#behind = false;
 		const at = this.#now();
-		const listed = await this.#list(signal, true);
-		if (!listed.ok) return listed;
-		options.listed?.(listed.value.size);
+		const got = await this.#list(signal, true);
+		if (!got.ok) return got;
+		const listed = got.value.listing;
+		options.listed?.(listed.size);
 		const manifest = this.#manifest;
+		// The folder itself is no entry of its listing: one listed with nothing in it that held something is looked at too, and
+		// at the last sync one that held nothing, so that what is in it is never passed over.
+		let rootFilled = false;
+		if (listed.size === 0 && got.value.unkept.length === 0 && (manifest.size > 0 || options.last)) {
+			const root = await this.#look("", undefined, signal);
+			if (!root.ok) return root;
+			if (root.value === "shut") return fail("denied", "the run's folder itself can't be read by the computer's user, so this save wrote nothing: chmod u+rx it");
+			rootFilled = root.value === "filled";
+		}
 		const counts: SyncCounts = { put: 0, mkdir: 0, removed: 0, meta: false };
 		const failures: { code: ComputerErrorCode; words: string }[] = [];
 		const failed = (code: ComputerErrorCode, words: string) => failures.push({ code, words });
@@ -673,43 +811,80 @@ export class FolderSync {
 		// One changed or gone since it was refused is no longer skipped.
 		const unsaved = this.#unsaved;
 		for (const [path, was] of unsaved) {
-			const entry = listed.value.get(path);
+			const entry = listed.get(path);
 			if (entry?.type !== "file" || entry.size !== was.size || entry.mtimeMs !== was.mtimeMs) unsaved.delete(path);
 		}
-		let found = false;
+		let refusedNow = false;
 		/** `path`, not put: skipped from now where its check had its whole time, else a failure sent again. */
 		const missed = (path: string, entry: FileEntry, error: ComputerError): void => {
 			if (error.untilChanged !== true) return void failed(error.code, `${path}: ${error.message}`);
-			found = true;
+			refusedNow = true;
 			unsaved.set(path, { size: entry.size, mtimeMs: entry.mtimeMs });
 		};
 
-		// A directory listed with nothing under it where the manifest holds something may be one its user can't read:
-		// files.list keeps such a directory but not what it holds. Then nothing is written: what is under it is unknown.
+		// A directory listed with nothing under it may be one its user can't read: files.list keeps such a directory but not
+		// what it holds. Then what is under it is unknown, so it is left out, saved before or not. Asked for where the manifest
+		// holds something under it, or its mode shuts someone out: anybody can read any other.
 		const parents = (entries: Iterable<[string, { type: string }]>) => new Set([...entries].filter(([, entry]) => entry.type !== "symlink").map(([path]) => parentOf(path)));
-		const [holdsNow, heldBefore] = [parents(listed.value), parents(manifest)];
-		const unreadable = await this.#unreadable(
-			[...listed.value].filter(([path, entry]) => entry.type === "dir" && heldBefore.has(path) && !holdsNow.has(path)).map(([path]) => path),
-			signal,
-		);
-		if (unreadable.length > 0) {
-			const shown = unreadable.slice(0, 3).map((dir) => `${dir}/`);
-			return fail("refused", `the run's folder holds ${shown.join(", ")}${unreadable.length > shown.length ? ", ..." : ""}, which the computer's user can't read, so nothing is synced until it can (chmod u+rx)`);
+		const [holdsNow, heldBefore] = [parents(listed), parents(manifest)];
+		// Listed with something in it, a link or a name no sink takes included: the listing read it, so it is not looked at.
+		const wasRead = new Set([...listed.keys(), ...got.value.unkept.map(({ path }) => path)].map(parentOf));
+		const { closed } = got.value;
+		// The listing reads a directory's mode before what it holds, so where something was saved its word is not taken (#look).
+		const emptied = new Map<string, string>();
+		const asked: [string, number | undefined][] = [];
+		for (const [path, entry] of listed) {
+			if (entry.type !== "dir" || wasRead.has(path) || closed.has(path) || (!heldBefore.has(path) && !shutsOut(entry.mode))) continue;
+			const now = `${entry.mode} ${entry.mtimeMs}`;
+			if (heldBefore.has(path) || this.#empty.get(path) !== now) asked.push([path, heldBefore.has(path) ? undefined : entry.mode]);
+			emptied.set(path, now);
+		}
+		const found = await this.#looked(asked, signal);
+		if (!found.ok) return found;
+		const unreadable = [...closed, ...found.value.shut];
+		// One that holds something by now was listed before that came or while it was shut, and what it holds is not listed:
+		// this sync deletes nothing, as where a listed file went before it was read.
+		const { filled } = found.value;
+		this.#behind = rootFilled || filled.size > 0;
+		for (const path of [...unreadable, ...filled]) emptied.delete(path);
+		this.#empty = emptied;
+		const lost: Lost[] = [...got.value.unkept, ...unreadable.map((path) => ({ path, dir: true, reason: "unreadable" as const, inside: 0, bytes: 0 }))];
+		// Its own entry too, so the sink keeps the mode it was saved with: one shut would shut it for a later claim.
+		let readable = unreadable.length === 0 ? listed : new Map(listed);
+		for (const path of unreadable) (readable as Map<string, FileEntry>).delete(path);
+		// Nor is what is saved deleted to make room for an entry of another kind: that one waits as the deletes do.
+		const replacing = lost.length === 0 ? [] : replacingSaved(readable, manifest);
+		if (replacing.length > 0) {
+			lost.push(...replacing);
+			const waits = new Set(replacing.map(({ path }) => path));
+			readable = new Map([...readable].filter(([path]) => !atOrUnder(path, waits)));
 		}
 
-		// Over a cap, what fits is saved and nothing is deleted: what an earlier sync saved stays, there or gone, and so does
-		// what is under a directory left out.
+		// Over a cap, or with an entry no sync can keep, what fits is saved and nothing is deleted: what an earlier sync saved
+		// stays, there or gone, and so does what is under a directory left out.
 		let bytes = 0;
-		for (const entry of listed.value.values()) if (entry.type === "file") bytes += entry.size;
+		for (const entry of listed.values()) if (entry.type === "file") bytes += entry.size;
 		// A long listing is gone through in steps, with room between them for whatever else this process does.
-		const breathe = listed.value.size > SYNC_MAX_ENTRIES ? ownTurn : undefined;
+		const breathe = listed.size > SYNC_MAX_ENTRIES ? ownTurn : undefined;
 		await breathe?.();
-		const over = listed.value.size > SYNC_MAX_ENTRIES || bytes > SYNC_MAX_BYTES ? fitOf(listed.value, manifest) : undefined;
+		const over = listed.size > SYNC_MAX_ENTRIES || bytes > SYNC_MAX_BYTES || lost.length > 0 ? fitOf(readable, manifest) : undefined;
 		await breathe?.();
-		const listing = over?.kept ?? listed.value;
+		const listing = over?.kept ?? listed;
 		// A directory all of whose content is left out holds nothing that would make it on the sink.
 		const holdsSaved = over === undefined ? holdsNow : parents(listing);
-		let cut = over?.cut ?? NO_PATHS;
+		// A directory the computer's user can't read ends every archive it lies in: none is made of it, or of a directory above
+		// it. A name no sink takes ends none, and is passed over in one (#pullTree), but where such entries hold more than a
+		// window's bytes, which an archive above them would bring for nothing.
+		const shut = new Set(unreadable.flatMap((path) => [path, ...ancestorsOf(path)]));
+		const heavy = got.value.unkept.reduce((sum, { bytes }) => sum + bytes, 0) > SYNC_WINDOW_BYTES ? got.value.unkept.flatMap(({ path }) => ancestorsOf(path)) : [];
+		/** The directories no archive takes whole, downloaded or not; `cut` below has those over a file being written too. */
+		const never = new Set([...(over?.cut ?? NO_PATHS), ...shut, ...heavy]);
+		/** Whether a file is listed as another than the one saved, and whether one listed as saved is due its second read. */
+		const differs = (path: string, entry: FileEntry) => {
+			const known = manifest.get(path);
+			return known?.type !== "file" || known.size !== entry.size || known.mtimeMs !== entry.mtimeMs;
+		};
+		const due = (path: string) => manifest.get(path)?.settled === false && at - (this.#racy.get(path) ?? Number.POSITIVE_INFINITY) >= RACY_MS;
 
 		// What changed: a type that differs is removed first, with what the manifest holds under it.
 		// Each test below walks a path's ancestors against a set, never a list of directories against every path: a sync runs
@@ -721,7 +896,6 @@ export class FolderSync {
 		const moving = options.moving === undefined ? new Set<string>() : await this.#beingWritten(listing, signal);
 		const above = new Set<string>();
 		for (const path of moving) for (let dir = parentOf(path); dir !== "" && !above.has(dir); dir = parentOf(dir)) above.add(dir);
-		if (above.size > 0) cut = new Set([...cut, ...above]);
 		const retypedSet = new Set(retyped.filter((path) => !moving.has(path) && !above.has(path)));
 		const early = new Set(retypedSet.size === 0 ? [] : [...manifest.keys()].filter((path) => atOrUnder(path, retypedSet)));
 		const removed = [...manifest.keys()].filter((path) => !listing.has(path) && !early.has(path));
@@ -738,14 +912,12 @@ export class FolderSync {
 		const open = (path: string) => stuck.size === 0 || !atOrUnder(path, stuck);
 
 		const newDirs = new Set([...listing].filter(([path, entry]) => entry.type === "dir" && manifest.get(path)?.type !== "dir" && open(path)).map(([path]) => path));
-		const due = (path: string) => manifest.get(path)?.settled === false && at - (this.#racy.get(path) ?? Number.POSITIVE_INFINITY) >= RACY_MS;
 		let files: [string, FileEntry][] = [];
 		// Those the listing shows as they were saved, due their second read alone.
 		let again: [string, FileEntry][] = [];
 		for (const [path, entry] of listing) {
 			if (entry.type !== "file" || !open(path) || unsaved.has(path) || moving.has(path)) continue;
-			const known = manifest.get(path);
-			if (known?.type !== "file" || known.size !== entry.size || known.mtimeMs !== entry.mtimeMs) files.push([path, entry]);
+			if (differs(path, entry)) files.push([path, entry]);
 			else if (due(path)) again.push([path, entry]);
 		}
 		// Few bytes are read with the rest. More are summed in the computer while the rest is read, and only one whose sum is
@@ -754,13 +926,18 @@ export class FolderSync {
 			files.push(...again);
 			again = [];
 		}
+		const cut: ReadonlySet<string> = above.size > 0 ? new Set([...never, ...above]) : never;
 		// A new directory whose parent is no new one is pulled whole, as one tar, where it holds a file: each file is filed
 		// under every such directory above it, in the files' order.
 		// One something was left out of is never read whole: what of it is saved is read apart.
 		const roots = new Set([...newDirs].filter((dir) => !cut.has(dir) && (!newDirs.has(parentOf(dir)) || cut.has(parentOf(dir)))));
 		const wantedIn = new Map<string, Map<string, FileEntry>>();
 		const treed = new Set<string>();
-		if (roots.size > 0) {
+		// Where each tar comes as a downloaded copy, few large ones are read (mostlyRead), new directories among them. One a
+		// file is being written in is among them too: the file comes along and is passed over, as it is no wanted one.
+		const copied = this.#copied;
+		const apart = copied ? never : cut;
+		if (roots.size > 0 && !copied) {
 			for (const [path, entry] of files) {
 				for (let dir = parentOf(path); dir !== ""; dir = parentOf(dir)) {
 					if (!roots.has(dir)) continue;
@@ -773,7 +950,8 @@ export class FolderSync {
 		}
 		// So is a directory the sink holds where most of what is under it is read anyway (a racy re-read of many files, a
 		// folder written anew): one request for each file would cost a round trip each.
-		for (const [dir, wanted] of mostlyRead(listing, files, treed, cut)) {
+		const weighed = copied ? new Set<string>() : undefined;
+		for (const [dir, wanted] of mostlyRead(listed, files, treed, apart, copied, weighed)) {
 			wantedIn.set(dir, wanted);
 			for (const path of wanted.keys()) treed.add(path);
 		}
@@ -790,7 +968,7 @@ export class FolderSync {
 		// One large tree would come a piece at a time: it is cut at its directories, so several come at once.
 		const partTrees = new Set<string>();
 		const partFiles = new Set<string>();
-		for (const [dir, wanted] of [...wantedIn]) {
+		for (const [dir, wanted] of copied ? [] : [...wantedIn]) {
 			const parts = treesOf(dir, wanted);
 			if (parts === undefined) continue;
 			wantedIn.delete(dir);
@@ -898,9 +1076,18 @@ export class FolderSync {
 		const alone = (path: string, entry: FileEntry) => pulls.run(() => this.#pullFile(path, entry, put, pieces, failed, (gone) => void went.push(gone), take, giveBack, signal));
 		const tasks: Promise<unknown>[] = [];
 		// What a tar that stopped did not reach waits for places of its own, once the tar's place is free.
-		const tree = (dir: string, wanted: Map<string, FileEntry>) => {
-			const pull = () => pulls.run(() => this.#pullTree(dir, wanted, puts, put, pieces, failed, (path) => void went.push(path), take, giveBack, signal));
-			return (partTrees.has(dir) ? partPulls.run(pull) : pull()).then((left) => Promise.all(left.map(([path, entry]) => alone(path, entry))));
+		// Of a copied one it is read by the directories under it, and only what is in none of them singly: one file that ends
+		// every tar it is in costs its own directory, not all beside it.
+		const ended = new Set(apart);
+		const rest = (dir: string, left: [string, FileEntry][]): Promise<unknown> => {
+			for (let at = dir; at !== ""; at = parentOf(at)) ended.add(at);
+			const under = copied ? mostlyRead(listed, left, NO_PATHS, ended, true) : new Map<string, Map<string, FileEntry>>();
+			const inTree = new Set([...under.values()].flatMap((files) => [...files.keys()]));
+			return Promise.all([...[...under].map(([part, files]) => tree(part, files)), ...left.filter(([path]) => !inTree.has(path)).map(([path, entry]) => alone(path, entry))]);
+		};
+		const tree = (dir: string, wanted: Map<string, FileEntry>): Promise<unknown> => {
+			const pull = () => pulls.run(() => this.#pullTree(dir, wanted, puts, put, pieces, failed, (path) => void went.push(path), take, giveBack, signal, weighed?.has(dir)));
+			return (partTrees.has(dir) ? partPulls.run(pull) : pull()).then((left) => rest(dir, left));
 		};
 		for (const dir of trees) tasks.push(tree(dir, wantedIn.get(dir) as Map<string, FileEntry>));
 		const single = (path: string, entry: FileEntry) => (partFiles.has(path) ? partPulls.run(() => alone(path, entry)) : alone(path, entry));
@@ -916,10 +1103,10 @@ export class FolderSync {
 				return false;
 			});
 			const read: Promise<unknown>[] = [];
-			const together = mostlyRead(listing, differ, treed, cut);
+			const together = mostlyRead(listed, differ, treed, apart, copied, weighed);
 			const inTree = new Set<string>();
 			for (const [dir, wanted] of together) {
-				const parts = treesOf(dir, wanted);
+				const parts = copied ? undefined : treesOf(dir, wanted);
 				if (parts !== undefined) for (const path of wanted.keys()) partFiles.add(path);
 				for (const [part, files] of parts ?? [[dir, wanted] as const]) {
 					if (parts !== undefined) partTrees.add(part);
@@ -935,18 +1122,13 @@ export class FolderSync {
 		// under it in the manifest and none in the listing). A new one advances once something records it: its own mkdir,
 		// or a file or directory under it that advanced (deepest first, so a directory's are known before it). A file of a
 		// new tree that did not land is read on its own at the next sync, and its directory is new again until then.
-		const ancestors = (path: string) => {
-			const all: string[] = [];
-			for (let dir = parentOf(path); dir !== ""; dir = parentOf(dir)) all.push(dir);
-			return all;
-		};
-		const recorded = new Set([...manifest].filter(([, known]) => known.type !== "symlink").flatMap(([path]) => ancestors(path)));
+		const recorded = new Set([...manifest].filter(([, known]) => known.type !== "symlink").flatMap(([path]) => ancestorsOf(path)));
 		for (const [path, entry] of listing) if (entry.type === "symlink" && open(path)) manifest.set(path, knownOf(entry, true));
 		const dirs = [...listing].filter(([path, entry]) => entry.type === "dir" && open(path)).sort(([a], [b]) => deepestFirst(a, b));
 		for (const [path, entry] of dirs) {
 			const isNew = newDirs.has(path);
 			let made = false;
-			if (!holdsSaved.has(path) && (isNew || (heldBefore.has(path) && unsaved.size === 0 && over === undefined))) {
+			if (!holdsSaved.has(path) && (isNew || (heldBefore.has(path) && !filled.has(path) && unsaved.size === 0 && over === undefined))) {
 				const wrote = await this.#sink.mkdir(path).catch((error: unknown) => fail("refused", error instanceof Error ? error.message : String(error)));
 				if (!wrote.ok) {
 					failed(wrote.error.code, `${path}/: ${wrote.error.message}`);
@@ -958,13 +1140,20 @@ export class FolderSync {
 			}
 			if (isNew && (made || recorded.has(path))) {
 				manifest.set(path, knownOf(entry, true));
-				for (const dir of [path, ...ancestors(path)]) recorded.add(dir);
+				for (const dir of [path, ...ancestorsOf(path)]) recorded.add(dir);
 			}
 		}
 
-		// Deletes, once every put landed, no listed file went before its read and none is skipped: a moved file is never
-		// missing from both places.
-		const settledListing = failures.length === 0 && went.length === 0 && moving.size === 0;
+		// Deletes, once every put landed, no listed file went before its read, no folder listed empty holds something by now,
+		// and no file is skipped: a moved file is never missing from both places.
+		let settledListing = failures.length === 0 && went.length === 0 && moving.size === 0 && filled.size === 0 && !rootFilled;
+		// Nor where the listing passed over what is there still (#goneFrom).
+		if (settledListing && over === undefined && removed.length > 0) {
+			const gone = await this.#goneFrom(removed, listing, signal);
+			if (!gone.ok) failed(gone.error.code, gone.error.message);
+			else if (!gone.value) this.#behind = true;
+			settledListing = gone.ok && gone.value;
+		}
 		if (settledListing && over === undefined) {
 			const gone: [string, "file" | "dir"][] = [];
 			for (const path of removed) {
@@ -1004,31 +1193,46 @@ export class FolderSync {
 			const known = manifest.get(path);
 			if (entry.type === "file" && entry.mtimeMs >= newest - RACY_MS && known?.settled === false && !this.#racy.has(path)) this.#racy.set(path, at);
 		}
-		for (const path of this.#racy.keys()) if (!listing.has(path)) this.#racy.delete(path);
+		// One left out whose saved version stays is still due its second read once it is listed again.
+		for (const path of this.#racy.keys()) if (!listing.has(path) && (over === undefined || !manifest.has(path))) this.#racy.delete(path);
 
 		const paths = [...unsaved.keys()];
 		const leftBefore = this.#left;
-		this.#left = over?.without.size ?? 0;
-		if (failures.length === 0 && over !== undefined && over.left.length > 0) {
-			const words = leftWords(listed.value.size, bytes, over.left);
+		const unkept = lost.length === 0 ? undefined : unkeptOf(lost);
+		this.#left = (over?.without.size ?? 0) + (unkept?.entries ?? 0);
+		if (failures.length === 0 && over !== undefined && (over.left.length > 0 || unkept !== undefined)) {
+			const overCap = over.left.length > 0;
+			const cant = unkept === undefined ? undefined : (options.unkept ?? unkeptCount)(unkept);
+			// Said last, after everything that is not saved. Not where a file is still being written, a listed one went before it
+			// was read, or a folder listed empty holds something by now: the next sync saves those.
+			const end = moving.size === 0 && went.length === 0 && !this.#behind ? ". The rest is saved" : "";
+			const words = overCap ? `${leftWords(listed.size, bytes, over.left)}${cant === undefined ? "" : `; not saved: ${cant}`}` : `not saved: ${cant}; until then files deleted since are kept in the saved copy`;
 			const links = [...listing.values()].some((entry) => entry.type === "symlink");
+			const holding = (path: string) => lost.some((one) => one.path === path || under(path, one.path) || under(one.path, path));
 			return {
 				ok: false,
 				error: {
-					code: "limit",
-					message: paths.length === 0 ? words : `${words}; ${unsavedWords(paths)}`,
-					unsaved: { paths, left: (path) => over.without.has(path) || over.cut.has(path), leftEntries: over.without.size, ...(found || this.#left > leftBefore ? { found: true as const } : {}), ...(links ? { links: true as const } : {}) },
+					code: overCap ? "limit" : "refused",
+					message: `${words}${paths.length === 0 ? "" : `; ${unsavedWords(paths)}`}${end}`,
+					unsaved: {
+						paths,
+						left: (path) => over.without.has(path) || over.cut.has(path) || holding(path),
+						...(overCap ? { leftEntries: over.without.size } : {}),
+						...(unkept === undefined ? {} : { unkept }),
+						...(refusedNow || this.#left > leftBefore ? { found: true as const } : {}),
+						...(links ? { links: true as const } : {}),
+					},
 				},
 			};
 		}
 		if (failures.length === 0) {
 			if (paths.length === 0) return ok(counts);
 			const links = [...listing.values()].some((entry) => entry.type === "symlink");
-			return { ok: false, error: { code: "refused", message: unsavedWords(paths), unsaved: { paths, ...(found ? { found: true as const } : {}), ...(links ? { links: true as const } : {}) } } };
+			return { ok: false, error: { code: "refused", message: unsavedWords(paths), unsaved: { paths, ...(refusedNow ? { found: true as const } : {}), ...(links ? { links: true as const } : {}) } } };
 		}
 		const [first] = failures as [{ code: ComputerErrorCode; words: string }];
 		const shown = failures.slice(0, 3).map(({ words }) => words);
-		return fail(first.code, `${failures.length} of the folder's changes did not land, and are sent again at the next sync: ${shown.join("; ")}${failures.length > shown.length ? "; ..." : ""}${paths.length > 0 ? `; ${unsavedWords(paths)}` : ""}`);
+		return fail(first.code, `${failures.length} of the folder's changes did not land, and are sent again at the next sync: ${shown.join("; ")}${failures.length > shown.length ? "; ..." : ""}${unkept === undefined ? "" : `; not saved: ${unkeptCount(unkept)}`}${paths.length > 0 ? `; ${unsavedWords(paths)}` : ""}`);
 	}
 
 	/** `entries` deleted, SMALL_IN_FLIGHT at once: the files, then the directories a depth at a time, the deepest first. */
@@ -1077,21 +1281,84 @@ export class FolderSync {
 		return new Set(looked.filter((path) => path !== undefined));
 	}
 
-	/** Of `dirs`, the ones a files.list of their own refuses: unreadable, so what the listing left out of them is unknown.
-	 *  One gone since the listing (not_found) holds nothing, and is not one. */
-	async #unreadable(dirs: readonly string[], signal?: AbortSignal): Promise<string[]> {
+	/** Each of `dirs`, listed with nothing under it, looked at on its own (#look): `shut`, the ones the computer's user can't
+	 *  read, so what the listing left out of them is unknown; `filled`, the ones that hold something by now. */
+	async #looked(dirs: readonly (readonly [string, number | undefined])[], signal?: AbortSignal): Promise<Result<{ readonly shut: string[]; readonly filled: ReadonlySet<string> }>> {
 		const slots = new Slots(IN_FLIGHT);
-		const listed = await Promise.all(
-			dirs.map((dir) =>
-				slots.run(() =>
-					this.#client.call("files.list", { path: `${this.#root}/${dir}`, depth: 1, offset: 0 }, signal ? { signal } : {}).then(
-						(page) => page.ok || page.error.code === "not_found",
-						() => false,
-					),
-				),
-			),
-		);
-		return dirs.filter((_, index) => !listed[index]);
+		const looks = await Promise.all(dirs.map(([dir, mode]) => slots.run(() => this.#look(dir, mode, signal))));
+		const shut: string[] = [];
+		const filled = new Set<string>();
+		for (const [index, look] of looks.entries()) {
+			if (!look.ok) return look;
+			const dir = (dirs[index] as readonly [string, number | undefined])[0];
+			if (look.value === "shut") shut.push(dir);
+			if (look.value === "filled") filled.add(dir);
+		}
+		return ok({ shut, filled });
+	}
+
+	/** Whether `removed`, the saved paths `listing` has no more, are gone. A folder shut while it was listed leaves its last
+	 *  names out of a listing that is not empty, so before any is deleted one of them is asked for in each folder that lost
+	 *  some: the last in a listing's order, by the bytes of its name. A directory gone whole is asked for once, by its own path;
+	 *  one the sink names no entry for (adopt) by a path it held. What was saved under one that a link or a file stands for now
+	 *  is gone, whatever the link leads to, and is not asked for. Gone: not_found, or not_dir, or an entry the folder doesn't
+	 *  keep (a socket). One that is there, or that is answered `denied`, is not gone; a call that failed any other way is the
+	 *  answer. */
+	async #goneFrom(removed: readonly string[], listing: ReadonlyMap<string, FileEntry>, signal?: AbortSignal): Promise<Result<boolean>> {
+		const going = new Set(removed);
+		/** Whether the nearest listed entry above `path` is no directory. */
+		const replaced = (path: string) => {
+			for (let dir = parentOf(path); dir !== ""; dir = parentOf(dir)) {
+				const above = listing.get(dir);
+				if (above !== undefined) return above.type !== "dir";
+			}
+			return false;
+		};
+		const last = new Map<string, string>();
+		for (const path of removed) {
+			const dir = parentOf(path);
+			if (going.has(dir) || replaced(path)) continue;
+			const before = last.get(dir);
+			if (before === undefined || Buffer.compare(Buffer.from(before), Buffer.from(path)) < 0) last.set(dir, path);
+		}
+		const slots = new Slots(IN_FLIGHT);
+		const answers = await Promise.all([...last.values()].map((path) => slots.run(() => this.#client.call("files.stat", { path: `${this.#root}/${path}`, follow: false }, signal ? { signal } : {}))));
+		let gone = true;
+		for (const answer of answers) {
+			if (answer.ok ? answer.value.type === "other" : answer.error.code === "not_found" || answer.error.code === "not_dir") continue;
+			if (!answer.ok && answer.error.code !== "denied") return fail(answer.error.code, `1 folder that files went from could not be looked at (${answer.error.code})`);
+			gone = false;
+		}
+		return ok(gone);
+	}
+
+	/** What `dir` ("" the synced folder itself), listed with nothing under it, is by a files.list of its own: `filled`, it
+	 *  holds something a listing keeps; `empty`, nothing, as one gone since the listing (not_found, not_dir); `shut`, the computer's user can't
+	 *  read it. That user is answered `denied`, no other code, or, where they may read its names but not enter it, a list
+	 *  with nothing in it. So where the list is empty and `mode` (absent: unknown) shuts someone out, a name that is not there
+	 *  is asked for in it: `not_found`, it is empty; `denied`, it is shut. A provider that turns the call itself down answers
+	 *  denied too, and says nothing of the folder: so between two such answers the computer is asked for the folder's own
+	 *  entry, and only where that comes, with a mode that shuts someone out, are they the folder's. Else the denial is the
+	 *  answer, as is a call that failed any other way (the computer away, the signal aborted). */
+	async #look(dir: string, mode: number | undefined, signal?: AbortSignal): Promise<Result<"empty" | "filled" | "shut">> {
+		const path = dir === "" ? this.#root : `${this.#root}/${dir}`;
+		const options = signal ? { signal } : {};
+		const wentSince = (code: ComputerErrorCode) => code === "not_found" || code === "not_dir";
+		for (let asked = 1; ; asked++) {
+			const page = await this.#client.call("files.list", { path, depth: 1, offset: 0 }, options);
+			// A socket or a fifo is not the folder's (#list), so one that holds those alone is empty.
+			if (page.ok && page.value.entries.some((entry) => entry.type !== "other" && entry.path.startsWith(`${path}/`))) return ok("filled");
+			if (page.ok && mode !== undefined && !shutsOut(mode)) return ok("empty");
+			const answer = page.ok ? await this.#client.call("files.stat", { path: `${path}/.not-there-${randomUUID()}`, follow: false }, options) : page;
+			if (answer.ok) return ok("filled");
+			const { code } = answer.error;
+			if (wentSince(code)) return ok("empty");
+			if (code !== "denied") return lookFailed(code);
+			if (asked === 2) return ok("shut");
+			const own = await this.#client.call("files.stat", { path, follow: false }, options);
+			if (own.ok ? own.value.type !== "dir" : wentSince(own.error.code)) return ok("empty");
+			if (!own.ok || !shutsOut(own.value.mode)) return lookFailed(code);
+		}
 	}
 
 	/** `chunks` as they come, each one told as the sync getting further. */
@@ -1157,9 +1424,10 @@ export class FolderSync {
 				release();
 			}
 		}
-		let held = Math.min(entry.size, SYNC_WINDOW_BYTES);
-		let release = await this.#grant(held, signal);
-		if (release === undefined) return aborted();
+		// Granted at its first entry, never while the pull waits to begin: a hosted computer's pulls wait for each other
+		// (hosted/download.ts TREE_PULLS), and those under way wait for grants.
+		let held = 0;
+		let release: Release | undefined;
 		const pulled = pullTarStream(this.#client, at, signal ? { signal } : {});
 		let body: Uint8Array | undefined;
 		let streamed = false;
@@ -1178,7 +1446,7 @@ export class FolderSync {
 				// It grew since the listing: what is held of it is granted anew, the grant before let go first.
 				const need = whole ? size : SYNC_WINDOW_BYTES;
 				if (need > held) {
-					release();
+					release?.();
 					held = need;
 					release = await this.#grant(need, signal);
 					if (release === undefined) {
@@ -1227,7 +1495,10 @@ export class FolderSync {
 	 * in pieces (`pieces`, where the sink takes them) under a grant of SYNC_WINDOW_BYTES before the tar reads on. Each
 	 * entry takes its bytes (`take`) at its header, before they are held; one past what is left of the sync's bytes fails
 	 * it, kind limit. A listed file the tar does not hold went since the listing (`went`). Answers the listed files a tar
-	 * that stopped did not reach, for the caller to read each on its own.
+	 * that stopped did not reach, for the caller to read each on its own. One that stopped as a downloaded copy, which a new
+	 * one may bring whole (hosted/copied-read.ts), is pulled again first, COPIES_AGAIN times at most: what was handed to a
+	 * put before (`before`) is passed over in the new one. `copiedOnly`: where no copy of it comes, none of it is read, and all
+	 * of `wanted` is the caller's (mostlyRead, weighed).
 	 */
 	async #pullTree(
 		dir: string,
@@ -1240,11 +1511,15 @@ export class FolderSync {
 		take: (bytes: number) => boolean,
 		giveBack: (bytes: number) => void,
 		signal?: AbortSignal,
+		copiedOnly = false,
+		before: ReadonlyMap<string, number> = new Map(),
+		copiesAgain = COPIES_AGAIN,
 	): Promise<[string, FileEntry][]> {
-		const pulled = pullTarStream(this.#client, `${this.#root}/${dir}`, signal ? { signal } : {});
+		const pulled = pullTarStream(this.#client, `${this.#root}/${dir}`, { ...(signal ? { signal } : {}), copiedOnly });
 		const writing: Promise<void>[] = [];
-		/** The listed files the tar reached, each handed to a put. */
-		const taken = new Set<string>();
+		/** The listed files handed to a put, by the bytes each was, and those of `before` this tar has not reached. */
+		const taken = new Map(before);
+		const unmet = new Map(before);
 		/** The bytes this tar's headers took, and those of the bodies handed to a put. */
 		let charged = 0;
 		let kept = 0;
@@ -1261,9 +1536,19 @@ export class FolderSync {
 				if (one.type !== "file" || name === "") continue;
 				const path = `${dir}/${name}`;
 				const entry = wanted.get(path);
-				// Only a file the listing has, of a confined path: one made since is the next sync's.
-				if (entry === undefined || folderPathProblem(path) !== undefined) continue;
 				const size = one.size ?? 0;
+				// Only a file the listing has, of a confined path: one made since is the next sync's. What is passed over is never
+				// held, and is no part of what the sync reads of the folder.
+				if (entry === undefined || folderPathProblem(path) !== undefined) {
+					charged -= size;
+					giveBack(size);
+					continue;
+				}
+				if (before.has(path)) {
+					unmet.delete(path);
+					kept += size;
+					continue;
+				}
 				const whole = size <= SYNC_WINDOW_BYTES || pieces === undefined;
 				const release = await this.#grant(whole ? size : SYNC_WINDOW_BYTES, signal);
 				if (release === undefined) {
@@ -1276,7 +1561,7 @@ export class FolderSync {
 					} finally {
 						release();
 					}
-					taken.add(path);
+					taken.set(path, size);
 					kept += size;
 					continue;
 				}
@@ -1287,7 +1572,7 @@ export class FolderSync {
 					release();
 					throw error;
 				}
-				taken.add(path);
+				taken.set(path, body.length);
 				kept += body.length;
 				const slot = await puts(body.length).acquire();
 				writing.push(
@@ -1300,15 +1585,23 @@ export class FolderSync {
 		} catch (error) {
 			await Promise.all(writing);
 			const done = await pulled.done;
-			if (refused) return failed("limit", `${dir}/: its files grew since the listing past what is left of the ${SYNC_MAX_BYTES} bytes a sync reads`), [];
+			// One taken only for what it saves (`copiedOnly`) fails nothing where what it brings beside the wanted files is past
+			// what may be read: they are read on their own, and one of them that is too large fails there.
+			if (refused && !copiedOnly) return failed("limit", `${dir}/: its files grew since the listing past what is left of the ${SYNC_MAX_BYTES} bytes a sync reads`), [];
 			// Something under the directory, or the directory itself, went since the listing (computerd's walk stops at a
 			// file that goes while it is walked, as a temporary file moved into place does; tar.pull.begin or a
 			// tar.pull.read answers not_found), or the computer's user can't read a file of it (denied), or one shrank while
 			// it was read (invalid). The tar ended
 			// there: the bytes its headers took for bodies never handed to a put are given back, and each listed file it
 			// did not reach is the caller's to read on its own, where one gone writes nothing and one unreadable fails alone.
-			if (!done.ok && ENDS_TAR.has(done.error.code)) {
+			if (refused || (!done.ok && ENDS_TAR.has(done.error.code))) {
+				if (!refused && copiesAgain > 0 && readFromCopy(done)) {
+					// The new tar takes the bytes of each file anew, those passed over too.
+					giveBack(charged);
+					return this.#pullTree(dir, wanted, puts, put, pieces, failed, went, take, giveBack, signal, copiedOnly, taken, copiesAgain - 1);
+				}
 				giveBack(charged - kept);
+				for (const size of unmet.values()) take(size);
 				return [...wanted].filter(([path]) => !taken.has(path));
 			}
 			failed(done.ok ? "refused" : done.error.code, `${dir}/: ${error instanceof Error ? error.message : String(error)}`);
@@ -1363,32 +1656,54 @@ export class FolderSync {
 
 	/**
 	 * The folder's entries by their path relative to it: files.list from the root, MAX_LIST_DEPTH deep, and
-	 * listed again from each directory at the depth limit. A path the relative-path rule refuses fails the sync in words;
-	 * an entry neither file, directory nor link (a socket, a fifo) is not the folder's. Over a cap, it fails, kind limit.
+	 * listed again from each directory at the depth limit. A path that is none in the folder fails the sync in words; one
+	 * whose name no sink takes is apart in `unkept`, once for all under it, and is listed no deeper; an entry neither file,
+	 * directory nor link (a socket, a fifo) is not the folder's. A directory at the depth limit that the computer's user can't
+	 * read (#look) is there with nothing under it, as files.list gives one above the limit, and is one of `closed`. Over a cap, it fails,
+	 * kind limit.
 	 */
-	async #list(signal?: AbortSignal, past = false): Promise<Result<Map<string, FileEntry>>> {
+	async #list(signal?: AbortSignal, past = false): Promise<Result<{ readonly listing: Map<string, FileEntry>; readonly unkept: readonly Lost[]; readonly closed: ReadonlySet<string> }>> {
 		const listing = new Map<string, FileEntry>();
+		const unkept = new Map<string, Lost>();
+		const closed = new Set<string>();
 		let bytes = 0;
 		const queue = [this.#root];
 		for (let dir = queue.shift(); dir !== undefined; dir = queue.shift()) {
 			const base = dir === this.#root ? 0 : depthOf(dir.slice(this.#root.length + 1));
 			const pages = await this.#pages(dir, (past ? SYNC_LIST_MAX : SYNC_MAX_ENTRIES) - listing.size, signal);
+			if (!pages.ok && dir !== this.#root && pages.error.code === "denied") {
+				const path = dir.slice(this.#root.length + 1);
+				const look = await this.#look(path, undefined, signal);
+				if (!look.ok) return look;
+				if (look.value !== "shut") return lookFailed(pages.error.code);
+				closed.add(path);
+				continue;
+			}
 			if (!pages.ok) return pages;
 			let read = 0;
 			for (const entry of pages.value) {
 				if (past && read++ % TURN_ENTRIES === 0) await ownTurn();
-				if (!entry.path.startsWith(`${this.#root}/`)) return fail("refused", `files.list of ${dir} gave ${JSON.stringify(entry.path)}, which is not in ${this.#root}`);
 				const path = entry.path.slice(this.#root.length + 1);
-				const problem = folderPathProblem(path);
-				if (problem !== undefined) return fail("refused", `the run's folder holds ${JSON.stringify(path)}, which ${problem}, so no sink can keep it: rename or remove it`);
+				const top = entry.path.startsWith(`${this.#root}/`) ? unkeptAt(path) : "";
+				if (top === "") return fail("refused", `files.list of ${dir} gave ${JSON.stringify(entry.path)}, which is not in ${this.#root}`);
 				if (entry.type === "other") continue;
+				if (top !== undefined) {
+					const known = unkept.get(top);
+					const size = entry.type === "file" ? entry.size : 0;
+					if (known === undefined) unkept.set(top, { path: top, dir: top !== path || entry.type === "dir", reason: "name", inside: top === path ? 0 : 1, bytes: size });
+					else {
+						if (top !== path) known.inside++;
+						known.bytes += size;
+					}
+					continue;
+				}
 				listing.set(path, entry);
 				if (entry.type === "file") bytes += entry.size;
 				if (entry.type === "dir" && depthOf(path) - base === MAX_LIST_DEPTH) queue.push(entry.path);
 			}
 		}
 		if (bytes > SYNC_MAX_BYTES && !past) return fail("limit", `the run's folder holds ${bytes} bytes, more than ${SYNC_MAX_BYTES}, the most a synced folder holds`);
-		return ok(listing);
+		return ok({ listing, unkept: [...unkept.values()], closed });
 	}
 
 	/**
@@ -1415,6 +1730,7 @@ export class FolderSync {
 					this.#byOffset = true;
 					page = await ask({ offset: entries.length });
 				}
+				this.#copied = tarsAreCopied(page);
 				if (!page.ok) return fail(page.error.code, `files.list of ${dir} at ${entries.length}: ${page.error.message}`);
 				this.#moved?.();
 				// Up to the last place in it another page was asked for from: that page gives what comes after. One that says

@@ -12,7 +12,7 @@ import type { Context } from "@earendil-works/chord/context";
 import { sameRound, TRIGGER_LABELS, type TimelineEvent } from "./timeline/index.js";
 import { isMessageRow, originOf } from "./timeline/origin.js";
 import { ASK_TOOL } from "./tools.js";
-import type { DeviceKind } from "./questions.js";
+import type { Offer } from "./questions.js";
 import { bookingEntries, type TimelineBookings } from "./in-flight.js";
 import { outsideSnapshot, readAheadSaid } from "./read-ahead.js";
 import { withDecisions } from "./decision-rows.js";
@@ -25,6 +25,8 @@ import { widestForm } from "./held-form.js";
 import { runCutValues, runErrorWordsOf, underCut } from "./run-cut.js";
 import type { MadeAt } from "./token-made.js";
 import { answersOf, asksOf, CANCEL_PHASE_ID, type SignInReader, shownOf, stopAsked, withApprovalRows, withAsks, withBudgetRows, withOverCap } from "./run-view.js";
+import { offeredTo } from "./device-answers.js";
+import { LIVE } from "./device-kinds/index.js";
 import { launchOf } from "./handed-values.js";
 import { capNowOf, type EndData, KINDS } from "./runner/journal-kinds.js";
 import { redactedOutputWhole } from "./key-refusal.js";
@@ -50,7 +52,7 @@ export type ServedTimelineDeps = {
   /** False: no row's words say a cost; its usage alone carries it (TimelineOptions.costWords). */
   readonly costWords?: boolean;
   /** TimelineOptions.deviceAnswers. */
-  readonly deviceAnswers?: readonly DeviceKind[];
+  readonly deviceAnswers?: readonly Offer[];
 };
 
 /** The last read of each run's rows asked of a store's readers and not over yet, by run (inTurn). */
@@ -201,11 +203,12 @@ async function timelineRowsNow(deps: ServedTimelineDeps, store: Store, runId: st
       // A call's arguments, or a web call's output, split across two strings are withheld whole in every read, with calls
       // or without (TimelineOptions.holds).
       const costWords = deps.costWords !== false;
-      const options = { redact, holds, webHolds, held, settled: ended, ended: view ? view.state !== "running" : false, ...(costWords ? {} : { costWords }), ...(deps.deviceAnswers?.length ? { deviceAnswers: deps.deviceAnswers } : {}), ...(calls ? { calls: calls === "inputs" ? { ...wholeCalls, noOutput: true as const } : wholeCalls } : {}) };
+      const launch = await launchOf(snapshot, runId);
+      const options = { ...(launch?.deviceAnswers?.includes(LIVE) ? { live: true } : {}), redact, holds, webHolds, held, settled: ended, ended: view ? view.state !== "running" : false, ...(costWords ? {} : { costWords }), deviceAnswers: offeredTo(deps.deviceAnswers, launch?.deviceAnswers), ...(calls ? { calls: calls === "inputs" ? { ...wholeCalls, noOutput: true as const } : wholeCalls } : {}) };
       const timeline = await wholeAnswers(snapshot, runId, context, await runTimeline(snapshot, runId, context, options), options, wholeAnswerFor(values), since);
       // A run whose booked spend passed its cap says so, by how much, after its usage row (run-view.ts withOverCap, as main's
       // served Timeline did): at the cap as it stands (a raise taken counts, capNowOf).
-      const capNow = capNowOf((await launchOf(snapshot, runId))?.maxCostUsd, records.entries);
+      const capNow = capNowOf(launch?.maxCostUsd, records.entries);
       const overCap = capNow === undefined ? timeline : withOverCap(timeline, capNow, { costWords });
       // Each pause at its cap shown as the server's row, and the one it stands at now as its waiting row (withBudgetRows).
       const capped = withBudgetRows(overCap, records.entries as never, { ended });

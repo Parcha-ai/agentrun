@@ -24,7 +24,7 @@ export const ROOT = '/root';
 export function world(t, model, script, { gate = async () => 'allow', call = async () => 'found', replay = 'never', tools = [], subagents = { maxThreads: 4 }, attach, more, ownCalls, admit = async () => {}, finder, effort } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'agentrun-codex-children-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const w = { asked: [], booked: [], ran: [], gated: [], events: [], bodies: [], open: 0 };
+  const w = { dir, asked: [], booked: [], ran: [], gated: [], events: [], bodies: [], open: 0 };
   let n = 0;
   const adapter = codexAdapter({
     model,

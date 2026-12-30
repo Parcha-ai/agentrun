@@ -5,7 +5,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { dirname } from 'node:path';
 import { type CapCut, type GateAnswer, type GateCall, HOST_CALL_STOP_MS, type HostNotes, type OwnCalls, type CutSpan, startsOver, withdrawnSince } from '@parcha/agentrun-kernel';
-import { type DriveContext, EffectFailure, type EffectRecord, type Harness, type HostTool, type ReplayPolicy, Restart, type SessionState, type Submission, Unavailable, UNAVAILABLE_STEP } from './host/kernel.js';
+import { type DriveContext, EffectFailure, type EffectRecord, type Harness, type HostTool, type ReplayPolicy, Restart, type SessionState, type Submission, Unavailable, UNAVAILABLE_STEP, stoppedUnread } from './host/kernel.js';
 import {
   type AcquireMachine,
   BuiltinCalls,
@@ -28,7 +28,6 @@ import {
   NOTE_HEAD,
   placeSubmissions,
   recoveryNote,
-  recoveryUserTurn,
   restartEvent,
   type ResultBudget,
   type TurnBudget,
@@ -47,7 +46,7 @@ import {
 } from './host/process.js';
 import { acknowledgeInDrive, attachInDrive, cliPath, CODEX_CLI, DriveFiles, SANDBOX_DOC } from './host/sandbox.js';
 import { AppServer, type AppServerOptions, RpcError, type RpcNotification, type RpcServerRequest, within } from './app-server.js';
-import type { AttachLink, AttachPoint } from './attach.js';
+import { type AttachLink, type AttachPoint, QUESTION_STREAM } from './attach.js';
 import { threadInstructions } from './catalog.js';
 import { BARRIER_WAIT_MS, untilLogged } from './barrier.js';
 import { CallLine } from './call-line.js';
@@ -61,6 +60,7 @@ import {
   endsTurn,
   isRolloutPath,
   isSessionMeta,
+  parseLine,
   type RolloutCall,
   type RolloutSummary,
   rolloutPathIn,
@@ -1071,9 +1071,13 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
           return;
         }
         if (fresh.some(Boolean)) heard('rollout line');
-        for (const line of fresh) {
+        for (const [i, line] of fresh.entries()) {
           if (!line) continue;
-          journal.append(stream, line);
+          // The item and its receipt can land in different journal commits even when read together.
+          // Keep the receipt's id on the item's record too. Scope the record id to this line, so the
+          // journal never drops a line when a client reuses an id.
+          const client = userReceipt(line, fresh[i + 1]);
+          journal.append(stream, line, client ? { id: `${stream}:${journal.length(stream)}:${client}` } : {});
           const id = callIdOf(line);
           if (id) logged.add(id);
           callLine.wrote(line);
@@ -1089,6 +1093,9 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         try {
           await bound(tail!.sync());
           mirror(true);
+          // In one batch with those lines, on the same checkpoint: a write of its own beside the stop would be cut off by it.
+          const ended = options.attach?.stoppedTurn?.();
+          if (ended) journal.append(QUESTION_STREAM, ended);
           await bound(children?.syncAll() ?? Promise.resolve());
           await bound(journal.flush());
           // A host call whose line Codex wrote before the stop, never asked of the host (no intent in the log): the person
@@ -1920,7 +1927,13 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         linked = {
           init,
           threadId,
+          // Codex's own files and the session's others, under one name that stays the same over a restart, and the work folder.
+          folders: new Map([...[...homes, ...Object.values(dirs)].map((dir) => [dir, '/workspace/.codex'] as const), [cwd, '/workspace'] as const]),
           children: () => children?.threads() ?? new Map(),
+          keepQuestionTurn: async (record) => {
+            journal.append(QUESTION_STREAM, record);
+            await journal.flush();
+          },
           // One of the main thread's own calls out is stopped by the host's stop alone, and that ends everything.
           interrupt: async () => {
             const t = active;
@@ -2453,36 +2466,40 @@ export function recoveryClientId(n: number, carried: readonly Submission[]): str
   return `${RECOVER_PREFIX}${n}${carried.length ? `:${carried.map((s) => s.id).join(',')}` : ''}`;
 }
 
-/**
- * Placed submissions of the open turn that Codex never recorded: no user
- * message in the rollout has their id as its `client_id`, alone or among
- * the ids a recovery note's turn carried. A crash between placing and
- * sending, or a steer it accepted but had not written yet. One whose line
- * is in the rollout and not the next, which has its id, is not owed: a
- * line logged after the submission was placed, and saying what it says. An
- * earlier line with the same words is an earlier message.
- */
+function userReceipt(line: string, next: string | undefined): string | undefined {
+  if (!next?.includes('client_id')) return;
+  const message = parseLine(line);
+  if (message?.type !== 'response_item' || message.payload?.type !== 'message' || message.payload.role !== 'user') return;
+  const receipt = parseLine(next);
+  if (receipt?.type !== 'event_msg' || receipt.payload?.type !== 'item_completed') return;
+  const item = receipt.payload.item as { type?: unknown; client_id?: unknown } | undefined;
+  if (item?.type === 'UserMessage' && typeof item.client_id === 'string') return item.client_id;
+}
+
+/** Only a receipt for this submission (possibly carried on a recovery turn) proves delivery.
+ *  An unidentified user item could be Codex's own, so carry the submission again. */
 export function owedSubmissions(state: SessionState, placed: string[], { clientIds, unnamed, threadId }: Pick<RolloutSummary, 'clientIds' | 'unnamed' | 'threadId'>): Submission[] {
   const recorded = new Set<string>();
-  for (const id of clientIds) {
+  const remember = (id: string) => {
     recorded.add(id);
-    if (!id.startsWith(RECOVER_PREFIX)) continue;
+    if (!id.startsWith(RECOVER_PREFIX)) return;
     const at = id.indexOf(':', RECOVER_PREFIX.length);
     if (at >= 0) for (const carried of id.slice(at + 1).split(',')) recorded.add(carried);
+  };
+  for (const id of clientIds) remember(id);
+  if (threadId && unnamed.length && placed.some((id) => !recorded.has(id))) {
+    const stream = rolloutStream(threadId);
+    const records = journalRecords(state, stream);
+    for (const { line } of unnamed) {
+      const prefix = `${stream}:${line}:`;
+      const id = records[line]?.id;
+      if (id?.startsWith(prefix)) remember(id.slice(prefix.length));
+    }
   }
-  let owed = placed
-    .filter((id) => !recorded.has(id))
+  return placed
+    .filter((id) => !recorded.has(id) && !stoppedUnread(state, id))
     .map((id) => state.submissions.find((s) => s.id === id))
     .filter((s): s is Submission => !!s && (s.kind === 'prompt' || s.kind === 'steer' || s.kind === 'followUp'));
-  if (!threadId || owed.length === 0 || unnamed.length === 0) return owed;
-  const loggedAt = journalRecords(state, rolloutStream(threadId)).map((r) => r.at);
-  const placedAt = new Map(state.effectOrder.flatMap((e, at) => e.placed.map((id) => [id, at] as const)));
-  for (const { line, text } of unnamed) {
-    // The first of what is left, or the first few in one message, as a recovery's turn carries them.
-    const last = owed.findIndex((s, i) => (loggedAt[line] ?? -1) > placedAt.get(s.id)! && recoveryUserTurn(owed.slice(0, i + 1).map((o) => o.text ?? ''), []) === text);
-    owed = owed.slice(last + 1);
-  }
-  return owed;
 }
 
 /**

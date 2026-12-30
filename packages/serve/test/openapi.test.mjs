@@ -261,19 +261,25 @@ test("the contract's operations are as vendored; this server's own are added and
       continue;
     }
     if (op.operationId === "listRuns") {
-      // factory/1 and runlabels/1: an agent's runs take GET /runs' `scope` and `label` filters too: the contract's
-      // parameters, then this server's two. runorder/1: GET /runs' word on a page's order against `created_at`, which the
+      // factory/1, runfailedsince/1 and runlabels/1: an agent's runs take GET /runs' `scope`, `failed_since` and `label`
+      // filters too: the contract's parameters, then this server's three. runorder/1: GET /runs' word on a page's order against `created_at`, which the
       // contract's operation has no description for. The rest as vendored.
-      assert.deepEqual(changes, { scope: "factory/1", label: "runlabels/1", description: "runorder/1" });
+      assert.deepEqual(changes, { scope: "factory/1", failed_since: "runfailedsince/1", label: "runlabels/1", description: "runorder/1" });
       assert.equal(original.description, undefined);
       assert.equal(op.description, doc.paths["/runs"].get.description);
       assert.match(op.description, /dedupe by `run_id`/);
-      assert.deepEqual(op.parameters.slice(0, -2), original.parameters);
-      assert.deepEqual(op.parameters.slice(-2).map((p) => [p.name, p.in, p.required]), [["scope", "query", false], ["label", "query", false]]);
-      assert.deepEqual(op.parameters.at(-2).schema, { enum: ["active", "review"] });
+      assert.deepEqual(op.parameters.slice(0, -3), original.parameters);
+      assert.deepEqual(op.parameters.slice(-3).map((p) => [p.name, p.in, p.required]), [["scope", "query", false], ["failed_since", "query", false], ["label", "query", false]]);
+      assert.deepEqual(op.parameters.at(-3).schema, { enum: ["active", "review", "needs_person"] });
+      assert.deepEqual(doc.paths["/runs"].get.parameters.find((p) => p.name === "scope").schema, op.parameters.at(-3).schema);
+      assert.deepEqual(doc.components.schemas.RunList.properties.scope.enum, op.parameters.at(-3).schema.enum);
+      const failedSince = op.parameters.at(-2);
+      assert.deepEqual([failedSince.schema, failedSince["x-agentrun-serve"]], [{ type: "string", format: "date-time" }, "runfailedsince/1"]);
+      assert.deepEqual(doc.paths["/runs"].get.parameters.find((p) => p.name === "failed_since"), failedSince);
+      assert.match(op.parameters.at(-3).description, /`failed_since`/);
       const { parameters: _a, description: _c, ...same } = rest;
       const { parameters: _b, ...vendoredSame } = original;
-      assert.ok(isDeepStrictEqual(same, vendoredSame), "listRuns is the contract's but for its scope, label and description");
+      assert.ok(isDeepStrictEqual(same, vendoredSame), "listRuns is the contract's but for its scope, failed_since, label and description");
       continue;
     }
     if (op.operationId === "listRunFiles" || op.operationId === "readRunFile") {
@@ -369,6 +375,14 @@ test("the contract's operations are as vendored; this server's own are added and
       const { description: _a, responses: _r, ...same } = rest;
       const { description: _b, responses: _s, ...vendoredSame } = original;
       assert.ok(isDeepStrictEqual(same, vendoredSame), "sendMessage is the contract's but for its description and its 412");
+      continue;
+    }
+    if (op.operationId === "getRun") {
+      // claimhistory/1: a read that asks for the claims has them; one that does not is the contract's.
+      assert.deepEqual(changes, { claims: "claimhistory/1" });
+      assert.deepEqual(op.parameters.map(({ description, ...p }) => p), [{ name: "claims", in: "query", required: false, schema: { type: "string", enum: ["whole"] } }]);
+      const { parameters: _p, "x-agentrun-options-second": _o, ...same } = rest;
+      assert.ok(isDeepStrictEqual(same, original), "getRun is the contract's but for claims");
       continue;
     }
     if (op.operationId === "cancelRun" || op.operationId === "stopRun") {
