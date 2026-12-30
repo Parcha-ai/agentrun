@@ -548,7 +548,7 @@ export const CODEX = {
     if (newRun && plain > 0 && ["resume", "fork"].includes(args[0])) throw cli.fail(REFUSED, `agentrun codex: ${args[0]} would start a new run whose list holds only that run, so no run was started; to go back to a run use \`agentrun codex --run RUN_ID${flags}\` (\`agentrun runs list${flags}\` lists yours).`);
     if (!(io.stdin?.isTTY && io.stdout?.isTTY)) {
       const without = newRun
-        ? `so no run was started; without one, start a run with \`agentrun runs start ${values.agent ?? "AGENT_ID"} --body '{"input":{"content":"TASK"}}'${flags}\``
+        ? `so no run was started; without one, start a run with \`agentrun runs start ${values.agent ?? "AGENT_ID"}${cap === undefined ? "" : ` --max-cost-usd ${cap}`}${values.effort === undefined ? "" : ` --effort ${values.effort}`} --body '{"input":{"content":"TASK"}}'${flags}\``
         : `so no run was started and nothing was sent; without one, send the run a message with \`agentrun runs message ${values.run ?? "RUN_ID"} --content TEXT${flags}\``;
       throw cli.fail(REFUSED, `agentrun codex: a terminal is needed (stdin and stdout), ${without}.`);
     }

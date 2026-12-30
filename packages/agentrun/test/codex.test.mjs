@@ -2783,6 +2783,13 @@ test("agentrun codex off a terminal (stdin, stdout or both) is refused in one se
   assert.deepEqual([asked, seen.agentReads, seen.creates, seen.messages, seen.upgrades, seen.other], [[], 0, [], [], [], []]);
 });
 
+test("the start offered in place of one off a terminal keeps the --max-cost-usd and --effort given", { timeout: 60_000 }, async (t) => {
+  const { run, base } = await unfetched(t, "codex-no-terminal-cap");
+  const out = await run(["--agent", "coder", "--max-cost-usd", "0.50", "--effort", "low"], { NODE_OPTIONS: "" });
+  assert.equal(out.code, 2, out.err);
+  assert.ok(out.err.includes(`\`agentrun runs start coder --max-cost-usd 0.5 --effort low --body '{"input":{"content":"TASK"}}' --base-url ${base}\``), out.err);
+});
+
 test("resume and fork on a new run are refused, before anything is fetched or asked; after --, or on a run named with --run, they go to Codex", { timeout: 60_000 }, async (t) => {
   const { asked, seen, base, run } = await unfetched(t, "codex-resume-new");
   for (const word of ["resume", "fork"]) {
