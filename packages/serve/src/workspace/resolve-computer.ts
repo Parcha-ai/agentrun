@@ -41,7 +41,7 @@ import type { Recording, RecordWatch } from "../computer-record.js";
 import type { MountCheck, ReadBackOptions } from "./attach.js";
 import type { AgentComputer, LazySandbox, RunComputer } from "./run-tools.js";
 import { within } from "./computer-reconnect.js";
-import { COPY_SAY_MS, type SyncHow, type CopyLost, emptyMeta, FINAL_SYNC_MS, finalSyncWords, folderSaveFailedLine, type FolderStore, earlyAnswers, finalGuarded, type HeldFolder, holdSynced, notingStore, type PushFigures, pullFolder, recordMeta, recordMetaOnDisk, recordWords, releaseCopy, type ReleaseCopyBounds, type StoredFolder, storedFolder, syncOf } from "./synced-folder.js";
+import { COPY_SAY_MS, type SyncHow, type CopyLost, emptyMeta, FINAL_SYNC_MS, finalSyncWords, folderSaveFailedLine, type FolderStore, earlyAnswers, finalGuarded, type HeldFolder, holdSynced, lostOf, notingStore, type PushFigures, pullFolder, recordMeta, recordMetaOnDisk, recordWords, releaseCopy, type ReleaseCopyBounds, type StoredFolder, storedFolder, syncOf } from "./synced-folder.js";
 import { type Workspace, WorkspaceError } from "./workspace.js";
 import { ArchilClaimRefused } from "./archil-claim.js";
 import { stderrLog } from "./computer-intervals.js";
@@ -490,8 +490,9 @@ function folderOf(kind: ComputerSettingKind, entry: ProviderEntry, serving: read
   return folderKindOf(callerImage ? { mounts: here.mounts } : here, mode, gpuMounts);
 }
 
-/** The configurations of `entry` that serve `kind`. */
-const servingOf = (registry: Pick<KindRegistry, "servingRefusals">, entry: ProviderEntry, kind: ComputerSettingKind): KindCapabilities[] => entry.capabilities.filter((one) => registry.servingRefusals(one, kind).length === 0);
+/** The configurations of `entry` that serve `kind`: none for a kind its descriptor says it gives no agent (unserved). */
+const servingOf = (registry: Pick<KindRegistry, "servingRefusals">, entry: ProviderEntry, kind: ComputerSettingKind): KindCapabilities[] =>
+  entry.unserved?.[kind] === undefined ? entry.capabilities.filter((one) => registry.servingRefusals(one, kind).length === 0) : [];
 
 /** What computer `setting` selects before anything starts, as the claim picks it (resolveComputer): its kind, its
  *  provider's entry, and the configuration serving the kind that its image selects (imageChoice). Undefined for kind
@@ -953,7 +954,7 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
           // lost. Ids and a code alone. Said on the run too, where the caller can (copyLost); the delete never waits on it.
           const code = synced.ok ? undefined : String(synced.error.code);
           if (code !== undefined) told.log(logLine("final_sync_failed", { run: told.runId, provider: entry.id, level: "error", code, ...(lateMs === undefined ? {} : { deadline_ms: lateMs }) }));
-          const said = code === undefined || !copyLost ? undefined : Promise.resolve().then(() => copyLost({ code, ...(lateMs === undefined ? {} : { late: true as const }) }, entry.id, lateMs ?? FINAL_SYNC_MS)).catch(() => told.log(logLine("final_sync_note_failed", { run: told.runId, level: "warn" })));
+          const said = code === undefined || !copyLost ? undefined : Promise.resolve().then(() => copyLost({ ...(synced.ok ? { code } : lostOf(synced.error)), ...(lateMs === undefined ? {} : { late: true as const }) }, entry.id, lateMs ?? FINAL_SYNC_MS)).catch(() => told.log(logLine("final_sync_note_failed", { run: told.runId, level: "warn" })));
           try {
             await launched.release();
           } finally {

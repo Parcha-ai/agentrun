@@ -584,7 +584,7 @@ describe("a synced folder against computerd in a user namespace", { skip }, () =
     assert.deepEqual(readdirSync(outside), []);
   });
 
-  it("a folder one entry under the cap is saved whole and held by the next claim's new computer; the call that takes it over the cap fails in the cap's words and lands nothing", async () => {
+  it("a folder one entry under the cap is saved whole and held by the next claim's new computer; past the cap what fits is saved, and the call's answer says what is not", async () => {
     // 198 folders of 100 files in node_modules: 19,999 entries, one under SYNC_MAX_ENTRIES.
     const FOLDERS = 198, FILES = 100;
     assert.equal(FOLDERS * FILES + FOLDERS + 1, SYNC_MAX_ENTRIES - 1);
@@ -598,13 +598,33 @@ describe("a synced folder against computerd in a user namespace", { skip }, () =
     for (let d = 0; d < FOLDERS; d++) for (let f = 0; f < FILES; f++) assert.equal(readFileSync(join(next.root, `node_modules/p${d}/f${f}.js`), "utf8"), `${d}.${f}\n`);
 
     const over = await second.client.call("exec.run", { argv: ["sh", "-c", "cd /workspace && echo a > a.txt && echo b > b.txt"], timeoutMs: 30_000 });
-    assert.equal(over.ok, false);
-    assert.equal(over.error.code, "limit");
-    assert.match(over.error.message, /^exec\.run ran, but the run's folder could not be made durable: the run's folder holds more than 20000 entries, the most a synced folder holds/);
-    assert.deepEqual(["a.txt", "b.txt"].filter((path) => disk.files.has(`${ROOT}/${path}`)), []);
-    // Under the cap again, the next call saves what the one before did not.
-    await sh(second.client, "rm b.txt");
-    assert.equal(text(disk.files.get(`${ROOT}/a.txt`)), "a\n");
+    assert.equal(over.ok, true, JSON.stringify(over.error));
+    assert.equal(over.value.note, "the run's folder holds 20001 entries, more than 20000, the most a synced folder holds, so this is not saved: 1 file at the top of the folder (less than 1 MiB). The rest is saved. Make it smaller, or keep it outside /workspace; until then files deleted since are kept in the saved copy");
+    assert.deepEqual(["a.txt", "b.txt"].filter((path) => disk.files.has(`${ROOT}/${path}`)), ["a.txt"]);
+    // A write of a file that is left out says so itself.
+    const written = await second.client.call("files.write", { path: "/workspace/c.txt", data: Buffer.from("c").toString("base64") });
+    assert.equal(written.ok, false);
+    assert.equal(written.error.code, "limit");
+    // Under the cap again, the next call saves what the one before did not, and deletes what went.
+    await sh(second.client, "rm a.txt c.txt");
+    assert.deepEqual(["a.txt", "b.txt", "c.txt"].filter((path) => disk.files.has(`${ROOT}/${path}`)), ["b.txt"]);
+    await second.run.release();
+  });
+
+  it("20,001 files in one subfolder: a new file beside it and a new version of an older one are there after the run's end, the subfolder is not, and the next claim starts with them", async () => {
+    const disk = new FakeArchilDisk();
+    disk.pageSize = 1000;
+    const { client, run } = await started(disk, computerd());
+    await sh(client, "echo old > older.txt && echo gone > gone.txt");
+    const heavy = await client.call("exec.run", { argv: ["sh", "-c", "cd /workspace && mkdir -p app/deps && cd app/deps && seq 1 20001 | xargs touch && cd ../.. && echo r > report.md && echo m > app/main.js && echo new > older.txt && rm gone.txt"], timeoutMs: 60_000 });
+    assert.equal(heavy.ok, true, JSON.stringify(heavy.error));
+    assert.match(heavy.value.note, /so this is not saved: app\/deps\/ \(20002 entries, less than 1 MiB\)\. The rest is saved\./);
+    await assert.rejects(run.release(), /app\/deps\/ \(20002 entries/);
+    assert.equal([...disk.files.keys()].filter((key) => key.includes("/deps/")).length, 0);
+    assert.equal(text(disk.files.get(`${ROOT}/gone.txt`)), "gone\n", "nothing is deleted while something is left out");
+    const next = computerd();
+    const second = await started(disk, next);
+    assert.deepEqual(["report.md", "app/main.js", "older.txt"].map((path) => readFileSync(join(next.root, path), "utf8")), ["r\n", "m\n", "new\n"]);
     await second.run.release();
   });
 

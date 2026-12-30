@@ -2,6 +2,7 @@
 // From github.com/vercel-labs/durable-harness, packages/harness-process/src/builtins.ts at ea8aa4060c (UPSTREAM.json records its blob and sha256).
 // Changed by Parcha, and AgentRun's own since the port from upstream froze on 2026-11-07.
 import { type DriveContext, EffectFailure, EffectInterrupted, Fatal, type HostToolIO, hostToolIO, type ReplayPolicy } from '../kernel/index.js';
+import type { CutSpan } from '../types.js';
 import { clip, failureText, toolKey, type ToolResult } from './tools.js';
 
 /**
@@ -60,6 +61,8 @@ export interface BuiltinCallsOptions {
   live?: boolean;
   /** How much of a result the step records. Default 8000 characters. */
   outputChars?: number;
+  /** The host's finder of spans no cut may stand inside (SessionIO.crosses). */
+  crosses?: CutSpan;
   /**
    * Run each call's effect body inside this wrapper: `run` lets the call go
    * (`begin` resolves once the wrapper calls it) and resolves with the
@@ -109,6 +112,7 @@ export class BuiltinCalls {
   private readonly replay: (name: string) => ReplayPolicy;
   private readonly live: boolean;
   private readonly outputChars: number;
+  private readonly crosses?: CutSpan;
 
   constructor(
     private readonly ctx: DriveContext,
@@ -117,6 +121,7 @@ export class BuiltinCalls {
     this.replay = options.replay ?? (() => 'never');
     this.live = options.live ?? true;
     this.outputChars = options.outputChars ?? 8000;
+    this.crosses = options.crosses;
   }
 
   /** Calls begun and not ended. */
@@ -156,7 +161,7 @@ export class BuiltinCalls {
     if (this.ctx.signal.aborted) throw this.ctx.signal.reason;
     const known = this.ctx.state().effects.get(toolKey(callId));
     if (known?.status === 'completed') return { run: false, result: { text: String(known.output ?? ''), isError: false } };
-    if (known?.status === 'failed' && known.error) return { run: false, result: { text: failureText(known.error), isError: true, ...(known.error.interrupted ? { interrupted: true } : {}) } };
+    if (known?.status === 'failed' && known.error) return { run: false, result: { text: failureText(known.error, undefined, this.crosses), isError: true, ...(known.error.interrupted ? { interrupted: true } : {}) } };
     throw new Fatal(`agentrun-kernel: built-in call ${callId} has no recorded outcome`);
   }
 
@@ -165,7 +170,7 @@ export class BuiltinCalls {
     const known = this.ctx.state().effects.get(key);
     if (known?.status === 'completed') return { run: false, result: { text: String(known.output ?? ''), isError: false } };
     if (known?.status === 'failed' && known.error)
-      return { run: false, result: { text: failureText(known.error), isError: true, ...(known.error.interrupted ? { interrupted: true } : {}) } };
+      return { run: false, result: { text: failureText(known.error, undefined, this.crosses), isError: true, ...(known.error.interrupted ? { interrupted: true } : {}) } };
     const replay = call.replay ?? this.replay(call.name);
     try {
       if (replay === 'never' && !this.afterTheFact.has(call.callId)) await this.options.beforeNever?.(call);
@@ -227,7 +232,7 @@ export class BuiltinCalls {
     if (!this.open.has(call.callId) && after?.status === 'completed') return { run: false, result: { text: String(after.output ?? ''), isError: false } };
     // The wrapper failed the call before letting it run: answer with that failure.
     if (around && !ran) {
-      const error = after?.status === 'failed' && after.error ? failureText(after.error) : 'the tool failed before it ran';
+      const error = after?.status === 'failed' && after.error ? failureText(after.error, undefined, this.crosses) : 'the tool failed before it ran';
       return { run: false, result: { text: error, isError: true } };
     }
     return { run: true };
@@ -261,7 +266,7 @@ export class BuiltinCalls {
       open = this.open.get(callId);
       if (!open) return;
     }
-    const text = clip(result.text, this.outputChars);
+    const text = clip(result.text, this.outputChars, this.crosses);
     open.settle(result.isError ? { ok: false, error: new Error(text || 'the tool failed') } : { ok: true, text });
     await open.done;
   }

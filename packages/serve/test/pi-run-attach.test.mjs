@@ -20,7 +20,7 @@ import { streamingSandbox } from "./fixtures/streaming-sandbox.mjs";
 import { loseClaim, raw, releasedRunners } from "./store-target.mjs";
 import { goingOn, wakeAtPause, wakesStanding } from "./goes-on-support.mjs";
 import { notedRequests, REQUESTS_ENV } from "./fixtures/faux-requests.mjs";
-import { agent, follow, serve, withEnv } from "./support.mjs";
+import { agent, FAST_BEATS, follow, serve, withEnv } from "./support.mjs";
 import { RUN_ATTACH_CLIS, runAttachCliOf, runAttachHarnessOf } from "../dist/attach-clis.js";
 import { putAgentAttach, readAgentAttach } from "../dist/agent-attach.js";
 import { launchBody } from "../dist/run-launch.js";
@@ -357,7 +357,7 @@ async function sandboxServe(t, more = {}) {
   withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), AGENT_MODEL: "openai/gpt-6.1-sol", OPENAI_API_KEY: CUT_KEY }, NAMES);
   let data;
   // The hold for clients past the last one's leave, shortened as the CLI spec's tests shorten it (adapters.ts codexStandIn).
-  const server = await serve(t, { fauxDocker: true, computerForClaim: async (launch) => streamingSandbox(runFolder(data, launch.agentId, launch.runId)), envWith: { AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify({ attachGraceMs: 1_500 }) }, ...more });
+  const server = await serve(t, { fauxDocker: true, computerForClaim: async (launch) => streamingSandbox(runFolder(data, launch.agentId, launch.runId)), envWith: { AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify({ attachGraceMs: 1_500 }) }, ...more, runnerTiming: { ...FAST_BEATS, commandPollMs: 50, ...more.runnerTiming } });
   data = server.data;
   for (const [id, extra] of [["box", { computer: { kind: "sandbox", provider: "docker" } }], ["plain", { computer: { kind: "none" } }], ["goer", { computer: { kind: "sandbox", provider: "docker" }, tools: ["wake"] }]]) {
     const made = await server.api("POST", "/agents", agent(id, extra));
@@ -368,7 +368,7 @@ async function sandboxServe(t, more = {}) {
 
 /** A client on the attach route of run `runId`, once the run's front is handed over. */
 async function attachPi(t, url, token, runId, more = {}) {
-  for (const end = Date.now() + 60_000; ; await new Promise((r) => setTimeout(r, 250))) {
+  for (const end = Date.now() + 60_000; ; await new Promise((r) => setTimeout(r, 50))) {
     const ws = new WebSocket(`${url.replace(/^http/, "ws")}/v2/runs/${runId}/attach/pi`, { headers: { authorization: `Bearer ${token}`, ...more }, handshakeTimeout: 60_000 });
     t.after(() => ws.terminate());
     const got = [];
@@ -475,10 +475,10 @@ const answers = (rows) => rows.filter((row) => row.kind === "final_answer").map(
 
 for (const [where, more] of MODES) {
   test(`${where}: a background command holds a pi run past its terminal's grace; its end is one turn of the model's, then the run ends`, { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
-    const { api, id } = await watcherLeft(t, { more, bounds: { attachGraceMs: 1_500 }, seconds: 10 });
+    const { api, id } = await watcherLeft(t, { more, bounds: { attachGraceMs: 1_500 }, seconds: 4 });
     const { rows } = await follow(api, id, ["completed"], { deadlineMs: 120_000 });
     assert.equal(answers(rows).at(-1), "Saw it end.", JSON.stringify(rows.map((row) => [row.kind, row.text])));
-    assert.deepEqual(rows.filter((row) => row.kind === "user_message").map((row) => row.text), ["Start a watcher of 10 seconds."], "the word of its end is never the person's");
+    assert.deepEqual(rows.filter((row) => row.kind === "user_message").map((row) => row.text), ["Start a watcher of 4 seconds."], "the word of its end is never the person's");
   });
 }
 
@@ -490,7 +490,7 @@ test("a background command holds a pi run no longer than its bound once the term
 
 // A held run with nothing to do pauses (idle-pause.ts): its claim is released, and a message wakes it, or a terminal that
 // asks to. IDLE: the bound these rows shorten it to.
-const IDLE = 3_000;
+const IDLE = 1_500;
 // A grace shorter than that: a terminal that leaves ends the run, never pauses it.
 const PAUSE_BOUNDS = { attachIdleMs: IDLE, attachGraceMs: 1_000 };
 const WAKE = { "agentrun-wake": "1" };
@@ -549,7 +549,7 @@ for (const [later, asked] of [[false, false], [true, false], [false, true]]) {
     if (later) {
       tui.send({ event: { type: "prompt", message: "first words" }, ack: "a0" });
       await until(() => answered(tui, "On first words: done."), "the first turn", 120_000);
-      await new Promise((resolve) => setTimeout(resolve, 1_000));
+      await until(() => events(tui, "agent_settled").length >= 1, "the first turn settled", 60_000);
     }
     if (!asked) tui.send({ event: { type: "prompt", message: words }, ack: "a1" });
     await until(() => transcript(tui).includes(`user: ${words}`), "the turn going", 60_000);
@@ -590,12 +590,14 @@ test("a woken pi run whose claim is lost mid-turn finishes that turn on the next
   await until(() => answered(tui, "On first words: done."), "the first turn", 120_000);
   await paused(api, id);
   const out = join(data, "asked");
-  const words = `Take your time, and mark ${out} as you start.`;
+  const go = join(data, "go");
+  const words = `Take your time, and mark ${out} as you start, until ${go}.`;
   assert.equal((await api("POST", `/runs/${id}/messages`, { content: words })).status, 202);
   await until(() => existsSync(out), "the woken turn's request", 60_000);
   const { epoch } = await store.runs.get(id);
   await loseClaim(data, id);
   await until(async () => (await store.runs.get(id)).epoch > epoch + 1, "claimed again", 60_000);
+  await writeFile(go, "");
   await paused(api, id);
   assert.equal((await read(api, id)).status, "working");
   const again = await attachPi(t, url, token, id, WAKE);
@@ -608,13 +610,15 @@ test("a pi run started blank whose claim is lost mid-turn finishes that turn on 
   const id = await blankRun(api, store);
   const tui = await attachPi(t, url, token, id);
   const out = join(data, "asked");
-  const words = `Take your time, and mark ${out} as you start.`;
+  const go = join(data, "go");
+  const words = `Take your time, and mark ${out} as you start, until ${go}.`;
   tui.send({ event: { type: "prompt", message: words }, ack: "a1" });
   await until(() => existsSync(out), "the turn's request", 60_000);
   const { epoch } = await store.runs.get(id);
   await loseClaim(data, id);
   await until(async () => (await store.runs.get(id)).epoch > epoch + 1, "claimed again", 60_000);
   const again = await attachPi(t, url, token, id);
+  await writeFile(go, "");
   await until(() => answered(again, "Done slowly."), "the turn finished", 120_000);
   assert.equal(transcript(again).filter((line) => line === `user: ${words}`).length, 1, JSON.stringify(transcript(again)));
 });
@@ -658,13 +662,13 @@ test("a pi run does not pause while a background command runs; once its end is t
   await until(async () => (await store.agentAttaches.of(id)).some((row) => row.cli === "pi"), "the session's front handed over", 120_000);
   const tui = await attachPi(t, url, token, id);
   const lists = (client) => client.got.flatMap((f) => (f.message?.type === "background" ? [f.message.tasks.map((task) => task.description)] : []));
-  tui.send({ event: { type: "prompt", message: "Start a watcher of 15 seconds." }, ack: "a1" });
+  tui.send({ event: { type: "prompt", message: "Start a watcher of 6 seconds." }, ack: "a1" });
   await until(() => answered(tui, "Started."), "the command started", 120_000);
   await until(() => lists(tui).length === 1, "the command in the list", 30_000);
-  assert.deepEqual(lists(tui), [["sleep 15"]], "none at its join, then the one started");
+  assert.deepEqual(lists(tui), [["sleep 6"]], "none at its join, then the one started");
   const late = await attachPi(t, url, token, id);
   await until(() => lists(late).length > 0, "a new terminal's list", 30_000);
-  assert.deepEqual(lists(late), [["sleep 15"]], "sent after its history");
+  assert.deepEqual(lists(late), [["sleep 6"]], "sent after its history");
   assert.ok(late.got.findIndex((f) => f.history) < late.got.findIndex((f) => f.message?.type === "background"));
   await late.close();
   await new Promise((resolve) => setTimeout(resolve, IDLE * 2));

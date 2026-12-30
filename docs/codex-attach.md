@@ -43,6 +43,9 @@ app-server.
    refused, so a late correction never starts work of its own. `hooks/list` and `plugin/installed` are answered with none, since the
    run's hooks and plugins are the session's. A short list of read-only methods (models, config, account, skills)
    passes. Every other method is refused.
+   **A question to the person** (`ask_person`) ends the turn by the harness's own interrupt. A turn that ended at
+   one is told to clients as completed, live and read back, and a read-back gives the call as the agent's message with
+   the question and its choices. Live, `agentrun codex` says the question in its own line.
 4. **Notifications fan out; requests stay with the harness.** Every app-server notification goes to every client
    that has resumed the run's thread or started a turn, as app-server sends a connection only the threads it
    subscribed to, so the TUI streams each turn, whoever sent it. App-server's own requests (dynamic tool calls,
