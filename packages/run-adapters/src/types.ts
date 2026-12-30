@@ -338,6 +338,9 @@ export interface ModelRequest {
    *  kind, for a stop's own cost. */
   inputSize?: import("./booking.js").InputSize;
   inputSizeWithoutNote?: import("./booking.js").InputSize;
+  /** Its provider counted this request's input: that count stands, and none is taken from an earlier answer's bill
+   *  (BeforeRequest.inputTokensCounted). */
+  inputByProvider?: true;
   /** What tells a later request that carries this one's input whole (ProviderPolicy.inputMark): kept on its record. */
   inputMark?: import("./host/overhead.js").InputMark;
   /** The conversation the proxy's policy tells it apart by, where the client names none (ProviderPolicy.conversationOf). */
@@ -477,8 +480,8 @@ export interface ModelPort {
  *  count where the proxy took one, else its bytes) and the output it asks for and needs at least, as the model proxy reads
  *  them: ModelRequest's figures without the note (its `inputTokensMaxWithoutNote`), the same ones the cap admits it by.
  *  `inputSize`, `conversation` and `thread` as its record would keep them; `inputTokensCounted` as BeforeRequest's, which
- *  the booking adds; `cachedByRecord` as ModelRequest's. */
-export type NoteRequest = { inputTokensMax?: number; inputTokensCached?: number; inputTokensCachedUntil?: number; outputTokensAsked?: number; outputTokensLeast?: number; inputSize?: import("./booking.js").InputSize; conversation?: string; thread?: string; inputTokensCounted?: number; cachedByRecord?: RecordedCache };
+ *  the booking adds; `cachedByRecord` and `inputByProvider` as ModelRequest's. */
+export type NoteRequest = { inputByProvider?: true; inputTokensMax?: number; inputTokensCached?: number; inputTokensCachedUntil?: number; outputTokensAsked?: number; outputTokensLeast?: number; inputSize?: import("./booking.js").InputSize; conversation?: string; thread?: string; inputTokensCounted?: number; cachedByRecord?: RecordedCache };
 
 /** What a cut answer says when the run's cap limited its output: the cap, and the least cap that sends its request with
  *  all the output it asked (its whole input uncached and that output, beside what the run had spent and held), in USD. */

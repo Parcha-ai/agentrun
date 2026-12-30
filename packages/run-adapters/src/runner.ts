@@ -433,6 +433,12 @@ function inputMarkOf(value: unknown): InputMark | undefined {
   return { items: mark.items, hash: mark.hash, ...(typeof mark.withoutPrompt === "string" ? { withoutPrompt: mark.withoutPrompt } : {}), ...(typeof mark.noted === "boolean" ? { noted: mark.noted } : {}) };
 }
 
+/** How many tokens each one a recorded size grew by counts as, by what the size is. A text's is a quarter of its bytes, so
+ *  twice is one token for every two bytes, where prose and code have three or more. A run is told to finish at twice what
+ *  its next request costs counted so: no less than that request's hold at every byte, with the same part of it cached, so
+ *  it is told while the cap still has room for it. */
+const SIZE_GROWTH = { text: 2, local: 4 } as const;
+
 type SizedRequest = { model: unknown; conversation: unknown; thread: unknown; host: unknown; side: boolean; unanswered: boolean; size: InputSize | undefined; mark?: InputMark | undefined; at: number };
 
 /** What a stop in a new process counts as cached: the policy's share, and whether the last answer's own report of it
@@ -510,14 +516,14 @@ function stopBases(records: readonly SessionRecord[]) {
     return last;
   };
 
-  /** The input a request about to leave is counted at, from its base's bill: that bill and four times what its recorded
-   *  size grew by, and 4; a size no larger is the bill itself. A size is an estimate in tokens, so four times its growth
-   *  is no less than the bytes added. None with no size or no base. */
+  /** The input a request about to leave is counted at, from its base's bill: that bill, what its recorded size grew by
+   *  times SIZE_GROWTH, and 4; a size no larger is the bill itself. None with no size or no base. Never what a request is
+   *  held at: that stays its bound, which counts every byte added. */
   const countedInput = (request: Omit<SizedRequest, "at" | "size"> & { size: unknown }): number | undefined => {
     const size = inputSizeOf(request.size);
     const last = size && baseOf({ ...request, size });
     if (!last) return undefined;
-    return size.n <= last.n ? last.billed : last.billed + 4 * (size.n - last.n) + 4;
+    return size.n <= last.n ? last.billed : last.billed + SIZE_GROWTH[size.by] * (size.n - last.n) + 4;
   };
 
   /** The input a stopped request's own cost counts, or undefined: what its path said stands. */
@@ -973,13 +979,13 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
   }
   const end = (reason: "turn_limit" | "refused" | "model_error", message?: string, code?: string): Error =>
     options.stop ? options.stop(reason, message, code) : new HarnessRunError(reason, turns, 0, { maxTurns: limit, ...(message === undefined ? {} : { message }), ...(code === undefined ? {} : { refusal: code }) });
-  const admit = async ({ model, inputTokensMax: measured, inputTokensCached, inputTokensCachedUntil, outputTokensAsked, outputTokensLeast, outputShare, feeUsd, paid, side, unanswered, conversation, noted, inputTokensMaxWithoutNote, inputTokensAgain, alone, inputSize, inputSizeWithoutNote, inputMark, thread, cachedAcrossTurns, cachedAsReported, host, route, offered, signal }: ModelRequest): Promise<ModelTicket> => {
+  const admit = async ({ model, inputTokensMax: measured, inputTokensCached, inputTokensCachedUntil, outputTokensAsked, outputTokensLeast, outputShare, feeUsd, paid, side, unanswered, conversation, noted, inputTokensMaxWithoutNote, inputTokensAgain, alone, inputSize, inputSizeWithoutNote, inputByProvider, inputMark, thread, cachedAcrossTurns, cachedAsReported, host, route, offered, signal }: ModelRequest): Promise<ModelTicket> => {
     let inputTokensMax = measured;
     const stopped = options.stopped?.(host === undefined ? {} : { host }) ?? failed;
     if (stopped) throw stopped;
     const pausing = options.draining?.();
     if (pausing) throw pausing;
-    const counted = paid || measured === undefined ? undefined : bases.countedInput({ model, conversation, thread, host, side: side === true, unanswered: unanswered === true, size: inputSize });
+    const counted = paid || inputByProvider || measured === undefined ? undefined : bases.countedInput({ model, conversation, thread, host, side: side === true, unanswered: unanswered === true, size: inputSize });
     if (limit !== null && turns >= limit) throw end("turn_limit");
     // A host that makes the request wait for room (runBooking) lets it go at its client's abort or the booking's own stop.
     const halted = () => options.stopped?.(host === undefined ? {} : { host }) ?? failed ?? options.draining?.();
@@ -1109,7 +1115,7 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
     lastAnswered: (model: string, of: { conversation?: string; thread?: string }) => bases.lastAnswered({ model, conversation: of.conversation, thread: of.thread }),
     // The note is taken before its request is admitted, so what its input is counted at is read here too.
     ...(options.note ? { note: (model: string, request?: NoteRequest) => {
-      const counted = request?.inputTokensMax === undefined ? undefined : bases.countedInput({ model, conversation: request.conversation, thread: request.thread, host: undefined, side: false, unanswered: false, size: request.inputSize });
+      const counted = request?.inputTokensMax === undefined || request.inputByProvider ? undefined : bases.countedInput({ model, conversation: request.conversation, thread: request.thread, host: undefined, side: false, unanswered: false, size: request.inputSize });
       return options.note!(model, counted === undefined ? request : { ...request, inputTokensCounted: Math.min(counted, request!.inputTokensMax!) });
     } } : {}),
     ...(options.noteReturned ? { noteReturned: options.noteReturned } : {}),
