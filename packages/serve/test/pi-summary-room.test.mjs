@@ -73,8 +73,8 @@ function waitOrAbort(promise, signal) {
  *  in output; one asked for with less is cut at what it was given. `summaryBeside`: the turn pi sends a summary beside, by
  *  its number: `tools` gets a wait that holds that turn's call until the summary is answered. `onSummary`: called before a
  *  summary answers (returning `"fail"` answers HTTP 400). `onTurn`: called when a non-summary turn reaches fetch
- *  (returning `"too long"` refuses it so). `onRequest` sees even a request a stop cuts before it is billed. Returns
- *  the run, what each request was billed, and what the run booked. */
+ *  (returning `"too long"` refuses it so). `onRequest` sees even a request cut by a stop and can return a callback for
+ *  when its answer is ready. Returns the run, what each request was billed, and what the run booked. */
 async function run(t, { input, tools, calls, summaryTokens = 200, summaryBeside, onSummary, onTurn, onRequest, capUsd, during, readBooked = true, note, journalOf, storesOf }) {
   const bills = [];
   let made = 0;
@@ -83,7 +83,7 @@ async function run(t, { input, tools, calls, summaryTokens = 200, summaryBeside,
   const fetch = async (_url, init) => {
     const body = JSON.parse(init.body);
     const summary = isSummary(body);
-    onRequest?.(summary, body.input);
+    const answered = onRequest?.(summary, body.input);
     if (!summary) {
       turns += 1;
       if ((await onTurn?.(turns, init.signal)) === "too long") {
@@ -108,7 +108,9 @@ async function run(t, { input, tools, calls, summaryTokens = 200, summaryBeside,
       : summary ? say("THE-SUMMARY")
         : call ? { type: "function_call", id: `fc_${id}`, call_id: `call_${id}`, name: call.name, arguments: JSON.stringify(call.args), status: "completed" }
           : say("all done");
-    return answer(id, item, { input_tokens: sent, input_tokens_details: { cached_tokens: 0 }, output_tokens: output, output_tokens_details: { reasoning_tokens: 0 }, total_tokens: sent + output }, cut);
+    const response = answer(id, item, { input_tokens: sent, input_tokens_details: { cached_tokens: 0 }, output_tokens: output, output_tokens_details: { reasoning_tokens: 0 }, total_tokens: sent + output }, cut);
+    answered?.();
+    return response;
   };
   const summarised = async () => {
     if (turns === summaryBeside) await until(() => bills.some((bill) => bill.summary), "the summary beside the turn to be answered", 30_000);
@@ -357,7 +359,7 @@ async function stopAtSummary(t, { duringRead }) {
       },
     },
   });
-  const { row, bills, server } = await run(t, {
+  const { row, server } = await run(t, {
     ...LONG,
     summaryBeside: undefined,
     readBooked: false,
@@ -369,7 +371,12 @@ async function stopAtSummary(t, { duringRead }) {
       return { server, store };
     },
     onRequest: (summary, input) => {
-      requests.push({ kind: summary ? "summary" : "turn", hasMessage: JSON.stringify(input).includes(message) });
+      const request = { kind: summary ? "summary" : "turn", hasMessage: JSON.stringify(input).includes(message), answered: false };
+      requests.push(request);
+      return () => {
+        request.answered = true;
+        if (!summary && request.hasMessage) turnAnswered.resolve();
+      };
     },
     onSummary: async (nth, signal) => {
       if (nth === 1) {
@@ -380,6 +387,7 @@ async function stopAtSummary(t, { duringRead }) {
       }
     },
     onTurn: async (nth, signal) => {
+      // Keep both requests in flight together even if the turn is asked for first.
       if (duringRead && nth === 4) await waitOrAbort(laterSummary.promise, signal);
     },
     during: async (srv) => {
@@ -395,14 +403,7 @@ async function stopAtSummary(t, { duringRead }) {
     },
   });
   assert.equal(row.state, "stopped", JSON.stringify({ row, requests }));
-  const before = bills.length;
   await server.runs.reopen("run-1", { kind: "steer", body: { text: message } });
-  if (duringRead) {
-    // The turn waits for the parallel summary to start. Only its answer lets that summary finish.
-    await until(() => bills.slice(before).some((bill) => !bill.summary), "the turn beside the summary to answer", 30_000, report);
-    turnAnswered.resolve();
-    await until(() => bills.slice(before).some((bill) => bill.summary), "the later summary to answer", 30_000, report);
-  }
   let current;
   const afterReopen = await until(async () => {
     current = await server.runs.get("run-1");
@@ -413,8 +414,13 @@ async function stopAtSummary(t, { duringRead }) {
     requests,
   }));
   assert.equal(afterReopen.state, "ended", JSON.stringify({ afterReopen, requests }));
+  const trace = JSON.stringify(requests);
   const turns = requests.filter((request) => request.kind === "turn" && request.hasMessage);
-  assert.equal(turns.length, 1, `exactly one turn carries "${message}": ${JSON.stringify(requests)}`);
+  assert.equal(turns.length, 1, `exactly one turn carries "${message}": ${trace}`);
+  assert.ok(turns[0].answered, `the turn received an answer: ${trace}`);
+  if (duringRead) {
+    assert.ok(requests.some((request) => request.kind === "summary" && request.answered), `the later summary answered: ${trace}`);
+  }
 }
 
 test("a person's stop while the round waits for the summary ends the turn at once, and the next message is answered", { timeout: 90_000 }, async (t) => {
