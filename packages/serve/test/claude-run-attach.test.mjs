@@ -813,6 +813,8 @@ async function attachClaude(t, url, token, runId, more = {}) {
 }
 const results = (client) => client.got.filter((f) => f.message?.type === "result").length;
 const said = (client, type, words) => client.got.some((f) => f.message?.type === type && JSON.stringify(f.message).includes(words));
+/** Whether the CLI's own record, as the session keeps it, holds the message of these words (what it only queued aside). */
+const writtenDown = async (store, id, words) => (await journalEntries(store.readJournal(id), BACKGROUND_CONTEXT)).some(({ kind, data }) => kind === "kernel.start" && data.name === "journal" && (data.input.streams.claude?.entries ?? []).some(({ data: line }) => line?.type !== "queue-operation" && JSON.stringify(line ?? null).includes(words)));
 
 // Short enough that rows not checking the 30 s default do not sit on it, long enough for a close and reconnect under load.
 const SHORT_ATTACH_GRACE_MS = 3_000;
@@ -1011,6 +1013,7 @@ for (const [where, more] of [["in the runner", {}], ["in a run's own process", {
     await until(() => tui.got.some((f) => Array.isArray(f.history)), "its history first");
     tui.send({ event: { type: "user", uuid: randomUUID(), message: { role: "user", content: "start working" } }, ack: "a1" });
     await until(() => fake.messages().length > 0, "the turn's first request, held", 120_000);
+    await until(() => writtenDown(store, id, "start working"), "its message in the CLI's own record", 60_000);
     const [typed, next] = [randomUUID(), randomUUID()];
     tui.send({ event: { type: "user", uuid: typed, message: { role: "user", content: "typed before the Esc" } }, ack: "a2" });
     await until(() => tui.got.some((f) => f.ack === "a2"), "the message taken by the run", 60_000);
@@ -1059,10 +1062,13 @@ for (const [where, more] of [["in the runner", {}], ["in a run's own process", {
     const asks = (words) => fake.messages().filter((asked) => JSON.stringify(asked.messages).includes(words));
     say("start working", "a1");
     await until(() => fake.messages().length > 0, "the turn's first request, held", 120_000);
+    await until(() => writtenDown(store, id, "start working"), "its message in the CLI's own record", 60_000);
     say("typed before the Esc", "a2");
     await until(async () => (await journalEntries(store.readJournal(id), BACKGROUND_CONTEXT)).some(({ kind, data }) => kind === "kernel.submission" && data.kind === "steer"), "the message in the turn in flight", 60_000);
     esc("esc-1");
     await until(() => asks("typed before the Esc").length > 0, "the model reads the message", 120_000);
+    // The CLI writes a message down beside its request. Stopped before that, the message is the next one's to carry.
+    await until(() => writtenDown(store, id, "typed before the Esc"), "the message in the CLI's own record", 60_000);
     esc("esc-2");
     await until(async () => results(tui) >= 2 && (await api("GET", `/runs/${id}`)).body.state === "idle", "the run between turns", 60_000);
     say("and now this", "a3");
