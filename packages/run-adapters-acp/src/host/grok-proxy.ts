@@ -632,7 +632,7 @@ const SPOKEN_FILES = "They are given here because the files this conversation na
  *  the newer before the older; one that alone has no room keeps its start, cut
  *  where no held value stands (`crosses`), and each says what it lacks. */
 export function grokSpoken(said: readonly string[], crosses?: CutSpan): string {
-  const texts = said.map((each) => each.trim()).filter((each) => each !== "");
+  const texts = said.filter((each) => each.trim() !== "");
   if (texts.length === 0) return "";
   const bytes = (text: string) => Buffer.byteLength(text, "utf8");
   const shown = new Map<number, string>();

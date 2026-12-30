@@ -297,6 +297,7 @@ test('a whole summary gets, once and at its end, the messages the session was gi
 test("a summary's messages keep the first and the newest within the bound, say what is left out, and are never cut inside a held value", () => {
   assert.equal(grokSpoken([]), '');
   assert.equal(grokSpoken([' ', '']), '');
+  assert.ok(grokSpoken(['    if (red) {\n    }\n  ', 'then']).includes('<message number="1">\n    if (red) {\n    }\n  \n</message>'), 'its spaces and line ends stay');
   const size = (text) => Buffer.byteLength(text, 'utf8');
   const many = Array.from({ length: 40 }, (_, n) => `START_${n} ${'x'.repeat(4_000)} END_${n}`);
   const some = grokSpoken(many);
