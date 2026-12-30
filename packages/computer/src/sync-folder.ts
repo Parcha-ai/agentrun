@@ -28,7 +28,7 @@
 // file whole, under a grant of its size (cut to the budget, so it runs alone).
 import { createHash } from "node:crypto";
 import { pullTarStream, pushTar } from "./files.js";
-import { readFromCopy } from "./hosted/copied-read.js";
+import { readFromCopy, tarsAreCopied } from "./hosted/copied-read.js";
 import { WORKSPACE } from "./mount.js";
 import { type ComputerClient, type FileEntry, MAX_CHUNK_BYTES, MAX_LIST_DEPTH, MAX_OUTPUT_BYTES } from "./protocol.js";
 import { type ComputerError, type ComputerErrorCode, fail, failAs, ok, type Result } from "./result.js";
@@ -456,9 +456,10 @@ function treesOf(dir: string, wanted: ReadonlyMap<string, FileEntry>): Map<strin
  * Of `files`, those to read by their directory: by each topmost directory at least TREE_FILES of them are under, where
  * they are half or more of its files and of its bytes, so its tar brings no more to pass over than to keep. One with a
  * file larger than SYNC_WINDOW_BYTES under it, which is read in pieces on its own, or one already `treed`, is none, nor is
- * one something was left out of (`cut`).
+ * one something was left out of (`cut`). `copied`: where a tar comes as a downloaded copy, a large file in it is no
+ * matter, only how many tars there are, so new directories are read by the topmost one above them that is mostly read.
  */
-function mostlyRead(listing: ReadonlyMap<string, FileEntry>, files: readonly [string, FileEntry][], treed: ReadonlySet<string>, cut: ReadonlySet<string>): Map<string, Map<string, FileEntry>> {
+function mostlyRead(listing: ReadonlyMap<string, FileEntry>, files: readonly [string, FileEntry][], treed: ReadonlySet<string>, cut: ReadonlySet<string>, copied = false): Map<string, Map<string, FileEntry>> {
 	const byDir = new Map<string, Map<string, FileEntry>>();
 	const alone = files.filter(([path]) => !treed.has(path));
 	if (alone.length < TREE_FILES) return byDir;
@@ -475,7 +476,7 @@ function mostlyRead(listing: ReadonlyMap<string, FileEntry>, files: readonly [st
 				one.read++;
 				one.readBytes += entry.size;
 			}
-			if (entry.size > SYNC_WINDOW_BYTES || treed.has(path)) one.apart = true;
+			if (!copied && (entry.size > SYNC_WINDOW_BYTES || treed.has(path))) one.apart = true;
 		}
 	}
 	for (const [path, entry] of alone) {
@@ -525,6 +526,8 @@ export class FolderSync {
 	#moved: (() => void) | undefined;
 	/** Whether the daemon pages a listing by offset alone: one from before `after` refused it. */
 	#byOffset = false;
+	/** Whether the last listing came from a connection that reads each tar from a downloaded copy (tarsAreCopied). */
+	#copied = false;
 	/** Where each page of the last listing of a directory ended: the next one asks for its pages from there, side by side. */
 	readonly #marks = new Map<string, readonly string[]>();
 
@@ -749,7 +752,11 @@ export class FolderSync {
 		const roots = new Set([...newDirs].filter((dir) => !cut.has(dir) && (!newDirs.has(parentOf(dir)) || cut.has(parentOf(dir)))));
 		const wantedIn = new Map<string, Map<string, FileEntry>>();
 		const treed = new Set<string>();
-		if (roots.size > 0) {
+		// Where each tar comes as a downloaded copy, few large ones are read (mostlyRead), new directories among them. One a
+		// file is being written in is among them too: the file comes along and is passed over, as it is no wanted one.
+		const copied = this.#copied;
+		const apart = copied ? (over?.cut ?? NO_PATHS) : cut;
+		if (roots.size > 0 && !copied) {
 			for (const [path, entry] of files) {
 				for (let dir = parentOf(path); dir !== ""; dir = parentOf(dir)) {
 					if (!roots.has(dir)) continue;
@@ -762,14 +769,14 @@ export class FolderSync {
 		}
 		// So is a directory the sink holds where most of what is under it is read anyway (a racy re-read of many files, a
 		// folder written anew): one request for each file would cost a round trip each.
-		for (const [dir, wanted] of mostlyRead(listing, files, treed, cut)) {
+		for (const [dir, wanted] of mostlyRead(listed.value, files, treed, apart, copied)) {
 			wantedIn.set(dir, wanted);
 			for (const path of wanted.keys()) treed.add(path);
 		}
 		// One large tree would come a piece at a time: it is cut at its directories, so several come at once.
 		const partTrees = new Set<string>();
 		const partFiles = new Set<string>();
-		for (const [dir, wanted] of [...wantedIn]) {
+		for (const [dir, wanted] of copied ? [] : [...wantedIn]) {
 			const parts = treesOf(dir, wanted);
 			if (parts === undefined) continue;
 			wantedIn.delete(dir);
@@ -877,9 +884,18 @@ export class FolderSync {
 		const alone = (path: string, entry: FileEntry) => pulls.run(() => this.#pullFile(path, entry, put, pieces, failed, (gone) => void went.push(gone), take, giveBack, signal));
 		const tasks: Promise<unknown>[] = [];
 		// What a tar that stopped did not reach waits for places of its own, once the tar's place is free.
-		const tree = (dir: string, wanted: Map<string, FileEntry>) => {
+		// Of a copied one it is read by the directories under it, and only what is in none of them singly: one file that ends
+		// every tar it is in costs its own directory, not all beside it.
+		const ended = new Set(apart);
+		const rest = (dir: string, left: [string, FileEntry][]): Promise<unknown> => {
+			for (let at = dir; at !== ""; at = parentOf(at)) ended.add(at);
+			const under = copied ? mostlyRead(listed.value, left, NO_PATHS, ended, true) : new Map<string, Map<string, FileEntry>>();
+			const inTree = new Set([...under.values()].flatMap((files) => [...files.keys()]));
+			return Promise.all([...[...under].map(([part, files]) => tree(part, files)), ...left.filter(([path]) => !inTree.has(path)).map(([path, entry]) => alone(path, entry))]);
+		};
+		const tree = (dir: string, wanted: Map<string, FileEntry>): Promise<unknown> => {
 			const pull = () => pulls.run(() => this.#pullTree(dir, wanted, puts, put, pieces, failed, (path) => void went.push(path), take, giveBack, signal));
-			return (partTrees.has(dir) ? partPulls.run(pull) : pull()).then((left) => Promise.all(left.map(([path, entry]) => alone(path, entry))));
+			return (partTrees.has(dir) ? partPulls.run(pull) : pull()).then((left) => rest(dir, left));
 		};
 		for (const dir of trees) tasks.push(tree(dir, wantedIn.get(dir) as Map<string, FileEntry>));
 		const single = (path: string, entry: FileEntry) => (partFiles.has(path) ? partPulls.run(() => alone(path, entry)) : alone(path, entry));
@@ -895,10 +911,10 @@ export class FolderSync {
 				return false;
 			});
 			const read: Promise<unknown>[] = [];
-			const together = mostlyRead(listing, differ, treed, cut);
+			const together = mostlyRead(listed.value, differ, treed, apart, copied);
 			const inTree = new Set<string>();
 			for (const [dir, wanted] of together) {
-				const parts = treesOf(dir, wanted);
+				const parts = copied ? undefined : treesOf(dir, wanted);
 				if (parts !== undefined) for (const path of wanted.keys()) partFiles.add(path);
 				for (const [part, files] of parts ?? [[dir, wanted] as const]) {
 					if (parts !== undefined) partTrees.add(part);
@@ -1391,6 +1407,7 @@ export class FolderSync {
 					this.#byOffset = true;
 					page = await ask({ offset: entries.length });
 				}
+				this.#copied = tarsAreCopied(page);
 				if (!page.ok) return fail(page.error.code, `files.list of ${dir} at ${entries.length}: ${page.error.message}`);
 				this.#moved?.();
 				// Up to the last place in it another page was asked for from: that page gives what comes after. One that says
