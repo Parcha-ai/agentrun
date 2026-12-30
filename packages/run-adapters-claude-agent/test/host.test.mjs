@@ -195,7 +195,7 @@ test("the beta of the request that summarises on Opus passes only where a sessio
 // use, its skills, a tool search, a wider context). The body rules refuse those tools; a beta is no way around them: a
 // request that carries one is refused whole, never forwarded with the value dropped, even beside the CLI's own values.
 /** The `anthropic-beta` values the CLI knows: 2.1.286's beta table (and two internal markers it defines beside it), then
- *  those the pinned 2.1.355 names as well. The allowlist's, and the ones it would send on another model, sign-in or
+ *  those the pinned 2.1.358 names as well. The allowlist's, and the ones it would send on another model, sign-in or
  *  feature. */
 const CLI_BETAS = ['claude-code-20250219', 'oauth-2025-04-20', 'interleaved-thinking-2025-05-14', 'context-1m-2025-08-07', 'context-management-2025-06-27', 'structured-outputs-2025-12-15', 'web-search-2025-03-05', 'advanced-tool-use-2025-11-20', 'tool-search-tool-2025-10-19', 'effort-2025-11-24', 'task-budgets-2026-03-13', 'prompt-caching-scope-2026-01-05', 'prompt-caching-evict-2026-05-12', 'cache-keepalive-2026-09-03', 'extended-cache-ttl-2025-04-11', 'fast-mode-2026-02-01', 'redact-thinking-2026-02-12', 'thinking-resumption-2026-07-17', 'thinking-token-count-2026-05-13', 'afk-mode-2026-01-31', 'advisor-tool-2026-03-01', 'cache-diagnosis-2026-04-07', 'context-hint-2026-04-09', 'mcp-servers-2025-12-04', 'files-api-2025-04-14', 'environments-2025-11-01', 'ccr-byoc-2025-07-29', 'mid-conversation-system-2026-04-07', 'per-turn-control-2026-07-01', 'timing-2026-09-09', 'mid-conversation-tool-changes-2026-07-01', 'inline-tools-2026-09-15', 'server-side-fallback-2026-06-01', 'server-side-fallback-2026-07-01', 'fallback-credit-2026-06-01', 'x-cc-internal-mid-conv-cache-promotion', 'x-cc-internal-mid-conv-cache-promotion-ok', 'auto-mode-classifier-2026-07-16', 'dangerous-tool-use-2026-09-03', 'thinking-display-updates-2026-08-18', 'thinking-binding-controls-2026-08-01', 'message-threads-2026-08-12', 'mid-conversation-system-clear-at-2026-08-21', 'message-threads-2026-12-01', 'claude-code-side-query-2026-09-29', 'request-tags-2026-08-21', 'tool-provenance-2026-10-26', 'cyber-verification-status-2026-10-26', 'dangerous-tool-use-2026-10-15', 'dangerous-tool-use-classifier-tool-calls-2026-11-23', 'evaluate-safeguards-2026-11-21'];
 /** The API's betas for a tool the provider runs (code execution, the web, an MCP client, computer use, skills). */
@@ -338,7 +338,7 @@ test('usage that cannot be read stays unknown, never zero: no stop, no usage, a 
 
 test('the spawn hook starts only the pinned binary, with exactly the env the harness gave, and a resume dir that holds only the transcript', () => {
   const given = { HOME: '/s/home', CLAUDE_CONFIG_DIR: '/s/config', ANTHROPIC_AUTH_TOKEN: randomUUID() };
-  const ok = { command: '/pinned/claude', args: ['--x'], env: { ...given, CLAUDE_CODE_ENTRYPOINT: 'sdk-ts', CLAUDE_AGENT_SDK_VERSION: '0.3.355' }, signal: new AbortController().signal };
+  const ok = { command: '/pinned/claude', args: ['--x'], env: { ...given, CLAUDE_CODE_ENTRYPOINT: 'sdk-ts', CLAUDE_AGENT_SDK_VERSION: '0.3.358' }, signal: new AbortController().signal };
   const options = { executable: '/pinned/claude', env: given };
   assert.equal(spawnProblem(ok, options), undefined);
   assert.match(spawnProblem({ ...ok, command: '/usr/bin/node' }, options), /not the pinned binary/);

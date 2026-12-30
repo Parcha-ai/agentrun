@@ -36,6 +36,7 @@ import { CLAUDE_CLI, followsRecord, runAttachCliOf } from "../attach-clis.js";
 import { type PiAttachHub, piAttachHub } from "./adapters/pi-attach.js";
 import { ATTACH_FIRST_MS, type AttachableSession, attachable, keptOutput, onceNotice, type RunFront, type RunShell } from "./codex-run-front.js";
 import { idlePauseOf, openRunFront } from "./run-front-open.js";
+import { fileNames } from "./file-names.js";
 import { type BakedFound, bakedCheck, bakeRefusal, claimSettled, claudeCliOf, installDirOf, installForClaim, installingWords } from "../harness-install.js";
 import { heldHarnessLook, heldOwnedLook } from "./harness-look.js";
 import { hostsWorkspaces } from "../onepassword/lease.js";
@@ -122,7 +123,7 @@ import { runPathMetricsOverStore } from "../store-reads/learning.js";
 import { type SpecHolds, specBuilt } from "./spec-holds.js";
 import { heldRedactor, holdClaimed, mustHold, runnerSecrets, secretRedactor } from "./redact.js";
 import { planBeforeRun, PLAN_PROVIDER, withPlan } from "../chatgpt-plan.js";
-import { GO_LOGIN_PROVIDER } from "../opencode-go.js";
+import { GO_HOST_LOGIN, GO_LOGIN_PROVIDER, withGoPlan } from "../opencode-go.js";
 import { CLAUDE_LOGIN_PROVIDER, loginBeforeRun, loginByToken, loginCli, loginForRun, type RunLogin, withClaudeLogin } from "../claude-login.js";
 import { heldTokenLogin } from "../claude-login-token.js";
 import { heldSpecOf, startWithinCap } from "./held-run.js";
@@ -1008,9 +1009,12 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   const hostLogin = launch.modelAccess && !sendsNoModelKey(launch, deps.env ?? {}) ? hostLoginOf(deps, launch.modelAccess, claim, holdLogin) : undefined;
   if (hostLogin) holds.hold({ hostLogin });
   const login = hostLogin || launch.modelAccess || sendsNoModelKey(launch, deps.env ?? {}) ? undefined : await runLoginOf(deps, keyed, name, launch, holdLogin);
-  // A ChatGPT login is the run's plan reader, in place of any of this server's (chatgpt-plan.ts); a Claude login its CLI's.
-  const hostPlan = hostLogin && launch.modelAccess?.provider === "chatgpt" ? hostPlanOf(hostLogin, launch.model?.modelId ?? "") : undefined;
-  const env = withPlan(withHostModelLogin(withClaudeLogin(cliRunEnv(deps.env, deps.data, claimed, launch.plane, runKey, claim), login), hostPlan ? undefined : hostLogin), hostPlan);
+  // A ChatGPT login is the run's plan reader, in place of any of this server's (chatgpt-plan.ts); an OpenCode Go login the
+  // reader of its own route (opencode-go.ts); a Claude login its CLI's.
+  const provider = launch.modelAccess?.provider;
+  const hostPlan = hostLogin && provider !== "claude" ? hostPlanOf(hostLogin, launch.model?.modelId ?? "") : undefined;
+  const loginEnv = withHostModelLogin(withClaudeLogin(cliRunEnv(deps.env, deps.data, claimed, launch.plane, runKey, claim), login), hostPlan ? undefined : hostLogin);
+  const env = provider === GO_HOST_LOGIN ? withGoPlan(withPlan(loginEnv, undefined), hostPlan) : withPlan(loginEnv, hostPlan);
   // A plan-billed recipe's keys saved for its harness alone (harness-keys.ts), opened at each claim for this run's harness
   // and no other (a run's own process asks its runner, which opens its claim's own: held.ts harnessKeys), held by the
   // redactors, and laid on the adapter's environment alone, never enumerable (layHarnessKeys): the tools' plane copies
@@ -1097,6 +1101,10 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   let frontSession: AttachableSession | undefined;
   const { pauses, woken, pausedOnce, options: pauseBounds } = await idlePauseOf(deps, claim, { checkout: body.checkout, summary: runRow.summary }, attachCli !== undefined);
   let pausedIdle = false;
+  // A Claude Code terminal's `@` (file-names.ts): one list for the claim, however many terminals are joined. Only where
+  // the run's folder is in a computer, and never one a listing would be the first to start.
+  const lazy = computer.computer?.kind === "sandbox" ? computer.computer.lazy : undefined;
+  const files = attachCli === CLAUDE_CLI ? fileNames({ hands: tools.hands, cwd: tools.cwd, there: () => tools.shell === "computer" && (lazy?.made() ?? true), redact: (text) => run.redact(cut(text)) }) : undefined;
   const attached = attachCli
     ? { held: (now?: number) => front?.held(now) ?? false, used: () => front?.used(), promised: () => front?.promised(), idle: () => front?.idle() ?? false, pauses, busy: () => front?.busy() ?? false, stopped: (id: string) => front?.stopped(id) ?? false, begun: (id: string) => front?.begun(id) ?? false, pausing: () => void (pausedIdle = true), woken, tasks: (tasks: readonly { task_id: string; description: string }[]) => (frontSession?.background ? (frontSession.background(tasks), true) : false) }
     : undefined;
@@ -1108,6 +1116,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
       pressed: run.escape,
       cli: attachCli!,
       ...(attachCli === CLAUDE_CLI ? { stopTask: (id: string) => stopBackground(tools.hands, id) } : {}),
+      ...(files ? { files } : {}),
       claim,
       deps,
       redact,

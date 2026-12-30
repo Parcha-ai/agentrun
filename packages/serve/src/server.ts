@@ -204,6 +204,7 @@ import { serverKeyMissing } from "./run-model-key.js";
 import { keyMoveOf, signInMoveOf } from "./model-access-move.js";
 import { workerOf } from "./team-proof.js";
 import { REVISION_CODES, revisionMoveOf } from "./run-revision-move.js";
+import { GO_HARNESS, GO_HOST_LOGIN } from "./opencode-go.js";
 import { hostLoginAnswers, type HostLoginProvider, modelAccessBody, modelAccessBodyIssues, modelLoginServed } from "./model-access.js";
 import { modelLoginCheck } from "./model-login-claim.js";
 import { phoneCallKeys, phoneCallsKeyGap, phoneCallsOf, writePhoneCalls } from "./phone-calls.js";
@@ -4313,10 +4314,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     changesOf: (id) => servedRunChanges(servedTimelineDeps, store, id, ctx),
     log,
     runCut: (runId) => runCutValues({ serverSecrets, signIns, sealKey }, store, runId),
-    wakes: runWakes(env),
+    wakes: runWakes(env), teams: runTeams(env),
   });
   const { listRuns, listAllRuns, standingOf } = runListRoutes({
-    store, ctx, lister, viewDepsFor, serverSecrets, scopeOf, needAgent, linkOrigin, wakes: runWakes(env),
+    store, ctx, lister, viewDepsFor, serverSecrets, scopeOf, needAgent, linkOrigin, wakes: runWakes(env), teams: runTeams(env),
     runCut: (runId) => runCutValues({ serverSecrets, signIns, sealKey }, store, runId),
   });
   const computerHttp = computerHttpRoutes({
@@ -4595,9 +4596,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       const sandbox = await sandboxCapabilities(store.runners, store.settings).catch(() => ({ reporting: false, evidence: "unknown" }));
       const loginTaken = modelLoginServed({ launchHook: options.launchHook !== undefined, isolation: apart?.kind === "none" ? "uid" : kept }) && (await modelLoginKnown(store.runners).catch(() => false));
       const loginStarts = loginTaken && (await loginEgressUnkept(store.runners, store.settings, base).catch(() => "unread")) === undefined;
-      // A provider whose login's CLI no runner here could hold as it is set to be is not one to start a run on.
+      // A provider whose login's CLI no runner here could hold as it is set to be is not one to start a run on, nor is an
+      // OpenCode Go plan where this server doesn't run OpenCode. One that only lacks a model key runs it: the login pays.
+      const runsOpenCode = harnesses.some((offer) => offer.id === GO_HARNESS && (offer.available || offer.needs?.includes("key")));
       const loginProviders: HostLoginProvider[] = [];
       for (const provider of loginStarts ? await modelLoginProvidersKnown(store.runners).catch(() => []) : []) {
+        if (provider === GO_HOST_LOGIN && !runsOpenCode) continue;
         if ((await loginEgressUnkept(store.runners, store.settings, base, provider).catch(() => "unread")) === undefined) loginProviders.push(provider);
       }
       const doc = { ...answer, sandbox, run_isolation: kept, learning_model: servedLearningModel(answer.learning_model, servesConnectedLearning(options.apiOnly === true)), harnesses, workflows: withListedModels(answer.workflows), learning: { ...answer.learning, ...learningKeptOf(options.apiOnly === true, options.launchHook !== undefined) }, tools: withHeld(answer.tools), ...storeSchema, runner_refused: runnerRefused, features: { ...answer.features, ...readyRunFeatures, ...(deviceAnswers.length ? { device_answers: deviceAnswers } : {}), webhooks: { ...answer.features.webhooks, env: options.envWebhook !== undefined }, push_devices: pushOn, messages: { ...answer.features.messages, ...messageFields, files: messageFiles, revision: revisionMoves, ...(options.apiOnly && messageFields.expect_mode ? { durable_answer: true } : {}) }, computers: { kinds: computerView.kinds.filter((kind) => kind.offered).map((kind) => kind.kind) }, triggers: { ...answer.features.triggers, public_url: Boolean(options.publicUrl) }, claude_login: loginServed, api_keys: { ...answer.features.api_keys, routes: !options.apiOnly }, workspaces: { ...answer.features.workspaces, enforced: options.apiOnly === true, required_for_tokens: (options.workspaceTokens ?? []).length > 0, echoed: options.apiOnly === true, accounts: options.apiOnly === true }, tool_quota_check: options.launchHook !== undefined, github_operator: options.launchHook !== undefined, model_login: loginStarts, model_login_providers: loginProviders, model_login_move: loginTaken, model_login_generation: loginStarts, model_login_store: (await modeNow().catch(() => 1)) === 2, message_check: messageChecks.on && (await messageCheckKnown(store.runners).catch(() => false)), run_tool_denies: runToolDenies, run_onepassword: runOnePassword, media_program: mediaReady, inline_media_program: options.apiOnly === true && mediaReady, operator_system: await operatorSystemKnown(store.runners).catch(() => false), egress_open: egressOpenHere(boxAllow, explicitNetwork, computerView, claimRegistry().PROVIDERS) } };

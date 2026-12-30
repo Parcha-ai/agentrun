@@ -533,7 +533,14 @@ export interface SessionIO {
   /** What the host has to say to the model beside the session's next message. A harness that keeps its own conversation
    *  reads it whenever it sends one (a person's, or its own that takes a cut turn up again). Absent: nothing. */
   hostNotes?: HostNotes;
+  /** Where no cut of a tool result may stand (CutSpan): inside the values the host keeps secret. A harness's tool bridge
+   *  takes it (ToolBridgeOptions.crosses). Absent: a result is cut at its bound. */
+  crosses?: CutSpan;
 }
+
+/** The span of `text` no cut may stand inside that covers place `at` (its start < `at` < its end), undefined when none
+ *  does, or 'unread' when the host could not read there. */
+export type CutSpan = (text: string, at: number) => readonly [number, number] | undefined | 'unread';
 
 /** The host's own words to the model, said once and kept in the conversation (SessionIO.hostNotes). */
 export interface HostNotes {
@@ -751,6 +758,10 @@ export interface AdapterSession {
   /** Whether the session holds the message of this id, whether or not its model has it yet: `steer` under that id places
    *  nothing again. One withdrawn before it was placed is not held. Absent: the adapter cannot tell. */
   holds?(id: string): boolean;
+  /** Whether the message placed under `id` will never reach the model: its turn is over and the program's history does not
+   *  have it (it was handed to the program, which ended before it wrote it). `steer` under the same id places nothing, so
+   *  only a new turn delivers it. False while a turn runs or is open. */
+  lost?(id: string): Promise<boolean>;
   /** The session's own model route, for a request the host sends beside the harness's own (a learned workflow's model
    *  node): its model proxy's address with a side key minted for `label` (ModelProxy.sideKey), the model its policy
    *  takes and the API it speaks. Undefined while no proxy is up (no turn has attached one yet). Every model request of

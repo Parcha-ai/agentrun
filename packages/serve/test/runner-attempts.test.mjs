@@ -10,6 +10,7 @@ import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { LOST_READS, lostInARow, lostTooOftenWords, MAX_LOST_RUNNERS, startRunner } from "../dist/runner/runner.js";
+import { sendCommand } from "../dist/runner/commands.js";
 import { runUsageOverStore } from "../dist/run-usage.js";
 import { viewOverStore } from "../dist/store-view.js";
 import { Fenced } from "../dist/store/store.js";
@@ -363,6 +364,18 @@ test("a turn that lost its runner three times in a row is not resumed a fourth t
   assert.equal(events.find((event) => event.type === "ended").cause, "platform");
   const { error } = await viewOverStore(server, RUN, { origin: "https://run.test", serverSecrets: () => [] });
   assert.equal(error.message, lostTooOftenWords(3));
+  assert.deepEqual(error.details, { reason: "platform", runner_lost: true }, JSON.stringify(error));
+});
+
+test("a turn the guard ends while a person's stop waits names its class alone, never runner_lost", async (t) => {
+  const { server, loops, runners, lastRunner } = await lostOneAfterAnother(t, ["runner-a", "runner-b", "runner-c"], {}, {}, (store) => store, 1);
+  await until(() => loops.state.booked === 3, "the third claim booked");
+  lastRunner.kill();
+  await sendCommand(server, RUN, { kind: "stop", body: {} });
+  runnerOn(t, runners[3], loops, "runner-d", STEADY_LEASE);
+  const row = await failedRun(server);
+  assert.equal(row.summary, lostTooOftenWords(3));
+  const { error } = await viewOverStore(server, RUN, { origin: "https://run.test", serverSecrets: () => [] });
   assert.deepEqual(error.details, { reason: "platform" }, JSON.stringify(error));
 });
 
@@ -388,7 +401,7 @@ for (const harness of [undefined, "codex"]) test(`a turn the guard ends whose jo
   await until(() => events.some((event) => event.type === "ended"), "its end was said");
   assert.equal(events.find((event) => event.type === "ended").cause, "platform");
   // No end entry in its journal to keep the class: the row's words say it (run-failure.ts errorOfRow), platform, as the
-  // end line does.
+  // end line does. runner_lost is read from a kept end alone, so it is left out.
   const { error } = await viewOverStore(server, RUN, { origin: "https://run.test", serverSecrets: () => [] });
   assert.equal(error.message, lostTooOftenWords(3));
   assert.deepEqual(error.details, { reason: "platform" }, JSON.stringify(error));

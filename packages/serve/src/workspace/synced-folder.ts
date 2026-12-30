@@ -517,8 +517,9 @@ type FolderSyncs = (asked?: SyncAsked, how?: SyncHow) => Promise<Result<void>>;
  *  one call (`coalesced`), `failed` where it failed, and how many files it left not saved (`unsaved`) where that is all, the
  *  bytes it read out of the computer with the time it waited for them, the tries of its store calls that broke off and the
  *  time its large files' checks took (SyncTally.fields). `runId`: each sync is open under it while it runs (open-steps.ts),
- *  with the bytes it has taken of its budget, for a runner's stall profile. */
-export function syncOf(held: HeldFolder, mark?: StepMarks, runId?: string): FolderSyncs {
+ *  with the bytes it has taken of its budget, for a runner's stall profile. `failed`: told the code of each sync that
+ *  failed, its second try included, once. */
+export function syncOf(held: HeldFolder, mark?: StepMarks, runId?: string, failed?: (code: string) => void): FolderSyncs {
   let before: Promise<unknown> = Promise.resolve();
   return (asked, how) => {
     const run = before
@@ -549,6 +550,8 @@ export function syncOf(held: HeldFolder, mark?: StepMarks, runId?: string): Fold
       })
       .then((synced) => (synced.ok ? ok(undefined) : { ok: false as const, error: { code: synced.error.code, message: synced.error.message, ...(synced.error.unsaved ? { unsaved: synced.error.unsaved } : {}) } }), (error: unknown) => fail("refused", message(error)));
     before = run;
+    // A teller that throws is never the save's failure, nor the run's.
+    if (failed) void run.then((synced) => void (synced.ok || failed(String(synced.error.code)))).catch(() => undefined);
     return run;
   };
 }
@@ -731,6 +734,12 @@ export async function releaseCopy(copy: Promise<Result<void>>, moves: () => numb
     if (synced !== undefined) return { synced };
   }
 }
+
+/** A save of a run's folder that failed, wherever in the run it was made, as one log line: the run, the computer's provider
+ *  and a code, never a path or the provider's words. The run goes on, and its next save sends again what this one did not
+ *  land. A last one that failed is an alert of its own too (finalSyncFailedLine), and one that ran out of time is that alone. */
+export const folderSaveFailedLine = (failed: { readonly run: string; readonly provider: string; readonly code: string }): string =>
+  logLine("folder_save_failed", { run: failed.run, provider: failed.provider, level: "warn", code: failed.code });
 
 /** A last copy of a run's folder that did not land, as one alertable log line: a code, never the provider's words. */
 export const finalSyncFailedLine = (lost: { readonly run: string; readonly provider: string; readonly code: string; readonly deadlineMs: number }): string =>
