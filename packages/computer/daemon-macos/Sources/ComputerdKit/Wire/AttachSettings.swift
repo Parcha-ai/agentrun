@@ -6,6 +6,11 @@ import Foundation
 public enum Attach {
 	public static let path = "/v2/computers/attach"
 	public static let pairPath = "/v2/computers/pair"
+	/// A computer that belongs to one person: first whose a code is, then the pairing with that owner.
+	public static let ownerPath = "/v2/owned-computers/pairings/owner"
+	public static let ownedPairPath = "/v2/owned-computers/pair"
+	/// AgentRun's own server. Any other is named as not AgentRun's before this Mac is added there.
+	public static let ownHost = "api.agentrun.ai"
 	public static var subprotocol: String { "agentrun.computer.\(protocolVersion)" }
 	/// Each side pings this often, so a NAT keeps the path open.
 	public static let heartbeatMs = 20_000
@@ -64,11 +69,14 @@ public struct PairRequest: Sendable, Codable, Equatable {
 	public var name: String
 	/// The driver's hello, so the server knows what it pairs.
 	public var hello: HelloResult
+	/// Whom the person said yes to, as the server named them (PairOwner.owner).
+	public var owner: String?
 
-	public init(code: String, name: String, hello: HelloResult) {
+	public init(code: String, name: String, hello: HelloResult, owner: String? = nil) {
 		self.code = code
 		self.name = name
 		self.hello = hello
+		self.owner = owner
 	}
 }
 
@@ -76,10 +84,56 @@ public struct PairRequest: Sendable, Codable, Equatable {
 public struct PairResult: Sendable, Codable, Equatable {
 	public var computer: String
 	public var token: String
+	public var account: String?
+	public var place: String?
 
-	public init(computer: String, token: String) {
+	public init(computer: String, token: String, account: String? = nil, place: String? = nil) {
 		self.computer = computer
 		self.token = token
+		self.account = account
+		self.place = place
+	}
+}
+
+/// Whose computer a code would make this Mac, for the person to read before they say yes.
+public struct PairOwner: Sendable, Codable, Equatable {
+	public var server: String
+	/// Nil: the server does not say whose it becomes.
+	public var owner: String?
+	public var account: String?
+	public var place: String?
+
+	public init(server: String, owner: String? = nil, account: String? = nil, place: String? = nil) {
+		self.server = server
+		self.owner = owner
+		self.account = account
+		self.place = place
+	}
+
+	/// As it goes over the line (xn--…): letters of another alphabet can look like AgentRun's own address.
+	var host: String {
+		guard let parts = URLComponents(string: server), let host = parts.encodedHost else { return server }
+		return parts.port.map { "\(host):\($0)" } ?? host
+	}
+
+	/// Said first, and nil only at AgentRun's own server: a stranger may have sent the address with the code.
+	public var warning: String? {
+		AttachSettings.isOwn(server) ? nil : "This is not AgentRun's own server: \(host)"
+	}
+
+	public var question: String {
+		guard owner != nil, let account, let place else { return "\(host) does not say whose computer this becomes. Whoever runs it can use this Mac." }
+		// The workspace last and on a line of its own: its name can't read on as part of our sentence.
+		return "This computer will work for \(account), on \(AttachSettings.isOwn(server) ? "AgentRun" : host).\nWorkspace: \(place)"
+	}
+
+	public static let hint = "Only use a code you made yourself."
+
+	/// A server's words on one line, with nothing in them that turns or hides letters.
+	static func line(_ text: String) -> String {
+		let kept = text.unicodeScalars.filter { ![.control, .format, .lineSeparator, .paragraphSeparator, .surrogate, .privateUse, .unassigned].contains($0.properties.generalCategory) }
+		let line = String(String.UnicodeScalarView(kept)).trimmingCharacters(in: .whitespaces)
+		return line.count > 100 ? line.prefix(99) + "…" : line
 	}
 }
 
@@ -96,8 +150,13 @@ public struct AttachSettings: Sendable, Codable, Equatable {
 	public var stopped: Bool?
 	/// A Stop the server has not been told of yet.
 	public var untold: Bool?
+	/// Whom this Mac works for, as the server named them: shown while it is paired.
+	public var account: String?
+	public var place: String?
 
-	public init(server: String, computer: String, stopped: Bool? = nil, untold: Bool? = nil) {
+	public init(server: String, computer: String, stopped: Bool? = nil, untold: Bool? = nil, account: String? = nil, place: String? = nil) {
+		self.account = account
+		self.place = place
 		self.server = server
 		self.computer = computer
 		self.stopped = stopped
@@ -126,8 +185,22 @@ public struct AttachSettings: Sendable, Codable, Equatable {
 		return parts.url!
 	}
 
-	public static func pairURL(_ server: String) throws -> URL {
-		try base(server).appendingPathComponent(String(Attach.pairPath.dropFirst()))
+	public static func pairURL(_ server: String, _ path: String = Attach.pairPath) throws -> URL {
+		try base(server).appendingPathComponent(String(path.dropFirst()))
+	}
+
+	public static func isOwn(_ server: String) -> Bool {
+		guard let parts = URLComponents(string: server) else { return false }
+		return parts.scheme?.lowercased() == "https" && parts.encodedHost?.lowercased() == Attach.ownHost && [nil, 443].contains(parts.port) && parts.user == nil && parts.password == nil
+	}
+
+	/// What the server is called here: its address, where it is not AgentRun's own.
+	public var at: String { Self.isOwn(server) ? "AgentRun" : PairOwner(server: server).host }
+
+	/// "ada@example.com, on AgentRun", with the workspace on a line of its own, or the server alone where nobody is named.
+	public var worksFor: String {
+		guard let account, let place else { return at }
+		return "\(account), on \(at)\nWorkspace: \(place)"
 	}
 
 	public static func load(_ path: String = Paths.attach) -> AttachSettings? {
@@ -199,7 +272,7 @@ public struct PersonStop: Sendable {
 	/// What the menu says while it holds.
 	public var words: String? {
 		guard stopped else { return nil }
-		return kept ? "Stopped by you: the server can't use this Mac" : "Stopped until this program starts again"
+		return kept ? "Stopped by you: \(settings?.at ?? "AgentRun") can't use this Mac" : "Stopped until this program starts again"
 	}
 }
 
