@@ -217,6 +217,15 @@ test("agentrun pi's own agent for a GitHub checkout runs on a sandbox, on the se
   assert.deepEqual(plain.seen.creates, [], "no run started");
 });
 
+test("/session includes the server flag needed to reattach", async (t) => {
+  const stand = await standIn(t);
+  const run = joined(t, stand);
+  await drawn(run);
+  say(run, "/session");
+  await shows(run, `agentrun pi --run run-7 --base-url ${stand.base}`, 3000);
+  assert.equal(run.over(), false);
+});
+
 test("agentrun pi --run attaches to the run with no start, and its leave cancels nothing", { timeout: 60_000 }, async (t) => {
   const { seen, base } = await standIn(t);
   const run = pi(t, ["--run", "run-7", "--base-url", base]);
