@@ -4,9 +4,10 @@
 // The front is a WebSocket server of this file's own speaking the attach frames: the recorded history, then for each
 // turn the TUI sends its ack, the turn back under the TUI's uuid, and the recorded live messages under fresh ids. A
 // turn holding "refuse" is refused; an interrupt is answered; one holding "cut short" stays at its call, with no result, until
-// an interrupt ends it; one holding "hold at its call" stays there until the next turn is typed, which it takes: the hub
+// an interrupt ends it (`endsMs` after it, and what is typed meanwhile waits behind it); one holding "hold at its call" stays there until the next turn is typed, which it takes: the hub
 // then names that one on its next answer. A step ["pause", ms] ends the attach as a paused run does,
-// and the next one takes `ms` to come; ["withdraw", text] has the run's read name that typed message as refused; ["rested"] has it say idle. Prints
+// and the next one takes `ms` to come; ["withdraw", text] has the run's read name that typed message as refused; ["rested"] has it say idle;
+// ["ask"] has it wait on its questions, and ["answered"] waits for the answer to them. Prints
 // one JSON line: each capture of the pane, the frames the front got, the shim's request log, and why the shim said it
 // was over, if it did.
 import { execFileSync } from "node:child_process";
@@ -50,8 +51,10 @@ for (const [id, name, input, answer] of [
   history.splice(-1, 0, call, result);
 }
 const got = [];
-// `effort`, the run's, is the launch's; `running` has the history end at a call still running; the rest the shim's.
-const { effort, running, ...options } = JSON.parse(optionsJson ?? "{}");
+// `effort`, the run's, is the launch's; `running` has the history end at a call still running; `endsMs` is how long a
+// stopped turn takes to end, and `writes` what it writes instead of its call; `asks`, the questions the run waits on from the step ["ask"] on, its session gone; the rest
+// the shim's.
+const { effort, running, endsMs, writes, asks, ...options } = JSON.parse(optionsJson ?? "{}");
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** One WebSocket frame from the server: unmasked, whole. */
@@ -95,6 +98,7 @@ front.on("upgrade", (req, sock) => {
   hub.join({ send: ({ message }) => {
     if (message && message.subtype !== "background_tasks_changed") send({ message });
   } }, {});
+  gone = () => ((gone.done = true), sock.destroy());
   pause = () => sock.end(wsFrame(8, Buffer.concat([Buffer.from([1000 >> 8, 1000 & 0xff]), Buffer.from("the run is paused")])));
   const onText = async (text) => {
     const frame = JSON.parse(text);
@@ -103,19 +107,22 @@ front.on("upgrade", (req, sock) => {
     if (event?.type === "control_request") {
       const response = event.request?.subtype === "interrupt" ? { subtype: "success", request_id: event.request_id } : { subtype: "error", request_id: event.request_id, error: "agentrun: not served" };
       send({ message: { type: "control_response", response } });
-      return event.request?.subtype === "interrupt" && cut?.();
+      return event.request?.subtype === "interrupt" && (endsMs ? setTimeout(() => cut?.(), endsMs) : cut?.());
     }
     if (event?.type !== "user") return;
     if (JSON.stringify(event.message?.content).includes("refuse")) return send({ ack: frame.ack, error: { message: "agentrun: the run refused this turn (stand-in)" } });
     send({ ack: frame.ack });
     hub.message({ type: "user", message: event.message, uuid: event.uuid, session_id: "s", parent_tool_use_id: null }, event.uuid, [event.uuid]);
     if (event.message.content === "hello from the tui") hub.said("Conversation summarised.");
+    if (endsMs && cut) return;
     // Taken by the turn at work, as the CLI says it: no turn of its own.
     if (held) return hub.message({ type: "command_lifecycle", state: "started", command_uuid: event.uuid }), held();
     const messages = fresh();
     const holds = JSON.stringify(event.message?.content).includes("hold at its call");
     const stays = JSON.stringify(event.message?.content).includes("cut short");
+    if (stays && endsMs) send({ live: { starts: true } });
     if (stays) cut = () => ((cut = undefined), send({ message: { ...messages.at(-1), subtype: "error_during_execution", is_error: true, result: undefined } }));
+    if (stays && writes) return send({ live: { id: `msg_${randomUUID()}`, at: 0, text: writes } });
     for (const message of stays || holds ? messages.slice(0, 2) : messages) {
       await sleep(150);
       send({ message });
@@ -154,7 +161,12 @@ front.on("upgrade", (req, sock) => {
   });
 });
 await new Promise((resolve) => front.listen(0, "127.0.0.1", resolve));
+let gone; // ends the session, and no other comes
+const posts = [];
+const state = async () => ({ asks: "the questions", id: "asked-1", at: "2026-01-01T00:00:00.000Z", questions: asks });
+const post = async (content) => (posts.push(content), { id: "answer-1" });
 const attach = async () => {
+  if (gone?.done) throw Object.assign(new Error("no session"), { status: 404 });
   await sleep(wakes);
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(`ws://127.0.0.1:${front.address().port}/attach`);
@@ -164,7 +176,7 @@ const attach = async () => {
 };
 
 const log = [];
-const shim = await startClaudeShim({ runId: "0193f3a1-7c2e-7d4b-9a10-5e6f7a8b9c0d", attach, log: (line) => log.push(line), ...options });
+const shim = await startClaudeShim({ runId: "0193f3a1-7c2e-7d4b-9a10-5e6f7a8b9c0d", attach, state, post, log: (line) => log.push(line), ...options });
 let closed;
 shim.closed.then((how) => (closed = how));
 // The person's own look is read from the row's scratch folder, never from the settings of whoever runs the tests. The TUI
@@ -186,6 +198,8 @@ try {
     if (kind === "pause") (wakes = arg), pause();
     if (kind === "withdraw") for (const line of shim.refusedHere(got.filter((frame) => frame.event?.message?.content === arg).map((frame) => ({ message_id: frame.event.uuid, reason: "a stop came first (stand-in)" })))) shim.note(`agentrun: ${line}`);
     if (kind === "rested") shim.rested();
+    if (kind === "ask") gone();
+    if (kind === "answered") for (const end = Date.now() + 10_000; !posts.length; await sleep(100)) if (Date.now() > end) throw new Error("no answer came");
     if (kind === "type") tmux("send-keys", "-l", arg);
     if (kind === "key") tmux("send-keys", arg);
     if (kind === "cap") caps[arg] = pane();
@@ -222,5 +236,5 @@ const closedThen = closed;
 shim.close();
 launch.cleanup();
 front.close();
-process.stdout.write(`${JSON.stringify({ failed, caps, got, log, closed: closedThen })}\n`);
+process.stdout.write(`${JSON.stringify({ failed, caps, got, posts, log, closed: closedThen })}\n`);
 process.exit(0);

@@ -555,7 +555,8 @@ return { notes, is: typeof tools.person_location, listed: ALL_TOOLS.map((one) =>
   assert.deepEqual(ran, ["person_location", "read_notes", "read_notes"]);
   // Nor can a learned workflow's step name it.
   assert.ok(!CALL_TOOLS.includes("person_location"));
-  assert.doesNotMatch(JSON.stringify(rows), /52\.51/);
+  // The tool's whole text, its first word too: the number alone stands in a time of day as well, as in 21:40:52.517Z.
+  assert.doesNotMatch(JSON.stringify(rows), /latitude 52\.51/);
 });
 
 /** A Responses origin for Codex's stand-in on a model with no code mode: each answer is the next of `steps`, a call of a tool. */

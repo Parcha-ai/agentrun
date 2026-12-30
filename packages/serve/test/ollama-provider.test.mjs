@@ -210,7 +210,8 @@ test("an Ollama that takes the request and never answers lists nothing once its 
 
 /** A test Ollama, as the process's own fetch (ollamaModels asks with it), for an address no socket is opened to: `mode`
  *  "up" answers /api/tags and /api/show with SYNTH_MODELS, "throws" throws as a missed deadline does, "wrong" answers
- *  /api/tags 200 with no models list (an Ollama mid-load, or something else on its port). Counts each path it is asked. */
+ *  /api/tags 200 with no models list (an Ollama mid-load, or something else on its port), "empty" /api/tags with a models
+ *  list of none (an Ollama with nothing pulled yet). Counts each path it is asked. */
 function testOllama(t) {
   const real = globalThis.fetch;
   const ollama = { mode: "up", tags: 0, show: 0 };
@@ -220,6 +221,7 @@ function testOllama(t) {
     if (path === "/api/show") ollama.show += 1;
     if (ollama.mode === "throws") throw new DOMException("The operation was aborted due to timeout", "TimeoutError");
     if (ollama.mode === "wrong" && path === "/api/tags") return Response.json({ error: "loading" });
+    if (ollama.mode === "empty" && path === "/api/tags") return Response.json({ models: [] });
     return synthAnswer(url, init);
   };
   t.after(() => void (globalThis.fetch = real));
@@ -249,6 +251,30 @@ test("a listing that fails is never kept as fresh: the call after the one that a
   await ollamaAsking(env);
   assert.equal(ollama.tags, 2, "asked again at once, with no clock moved");
   assert.deepEqual(names(await ollamaModels(env)), NAMES, "the next call has the models");
+});
+
+test("a listing with no models is asked again after a few seconds, once and behind its caller; one with models is kept for OLLAMA_TTL_MS", async (t) => {
+  let clock = 1_000_000;
+  ollamaClock(() => clock);
+  t.after(() => ollamaClock());
+  const ollama = testOllama(t);
+  const env = { OLLAMA_HOST: "127.0.0.1:59105" };
+  ollama.mode = "empty";
+  assert.deepEqual(await ollamaModels(env), [], "listed: nothing pulled yet");
+  ollama.mode = "up";
+  clock += 1_000;
+  assert.deepEqual(await ollamaModels(env), []);
+  assert.equal(ollamaAsking(env), undefined, "a second later: kept, nothing asked");
+  clock += 4_000;
+  assert.deepEqual(await ollamaModels(env), [], "the kept answer at once");
+  assert.deepEqual(await ollamaModels(env), [], "and to the next caller, while the ask is out");
+  await ollamaAsking(env);
+  assert.equal(ollama.tags, 2, "asked again, once");
+  assert.deepEqual(names(await ollamaModels(env)), NAMES, "then the models are there");
+  clock += OLLAMA_TTL_MS - 1;
+  assert.deepEqual(names(await ollamaModels(env)), NAMES);
+  assert.equal(ollamaAsking(env), undefined, "models are kept for OLLAMA_TTL_MS");
+  assert.equal(ollama.tags, 2);
 });
 
 test("a good listing, then a failed ask: callers keep the good models, and each failed ask is asked again", async (t) => {

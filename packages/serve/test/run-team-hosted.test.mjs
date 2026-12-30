@@ -6,9 +6,10 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { test } from "node:test";
+import { browserSendMeter, refusalWords, runnerSendDay } from "../dist/browser-sends.js";
 import { teamCall } from "../dist/runner/team-rows.js";
 import { readLaunchBody } from "../dist/run-launch.js";
-import { startRowId, TEAM_STOPPED } from "../dist/team.js";
+import { knownWorkerLimits, startRowId, TEAM_STOPPED } from "../dist/team.js";
 import { endTeam } from "../dist/team-stop.js";
 import { ensureTeamWake, teamWakeGoesOn, teamWakeId } from "../dist/team-workers.js";
 import { OFF_BY_PERSON, REMOVED_BY_PERSON, WAKE_RESTS } from "../dist/run-wakes.js";
@@ -16,6 +17,7 @@ import { LAUNCH_HOOK_LATE_START_MS } from "../dist/trigger-launch-hook.js";
 import { Triggers } from "../dist/triggers.js";
 import { isMessageRow } from "../dist/timeline/index.js";
 import { mintSecret } from "../dist/standard-webhooks.js";
+import { openStore } from "../dist/store/index.js";
 import { workerWaitsLine } from "../dist/wake-run.js";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { serverStoreOnTarget } from "./store-target.mjs";
@@ -27,14 +29,14 @@ const answers = (status, body) => (res) => res.writeHead(status, { "content-type
 
 /** A server whose starts and messages go to a host that takes them, each through the API, unless `host.no` answers.
  *  `starts`: what the host says with every start it makes. `faux` null: the real models' way, over the env's gateway. */
-async function hosted(t, { env = {}, faux = FAUX_TEAM, tools: its = ["ask_person"], starts = {} } = {}) {
+async function hosted(t, { env = {}, faux = FAUX_TEAM, tools: its = ["ask_person"], starts = {}, leadHeaders = {}, workspace = true, openStore } = {}) {
   const dir = await scratch(t);
   const log = join(dir, "log.ndjson");
   const sealKey = randomBytes(32);
   withEnv(t, { AGENTRUN_RUN_WAKES: "1", AGENTRUN_RUN_TEAMS: "1", AGENTRUN_TEST_TEAM_LOG: log, AGENTRUN_SEAL_KEY: sealKey.toString("base64"), ...env });
   await serverStoreOnTarget();
   const token = randomBytes(24).toString("hex");
-  const headers = { authorization: `Bearer ${token}`, "agentrun-workspace": "org:one" };
+  const headers = { authorization: `Bearer ${token}`, ...(workspace ? { "agentrun-workspace": "org:one" } : {}) };
   const host = { no: undefined, wakes: undefined, news: undefined, hold: false, taken: [], asks: [] };
   let up;
   const hook = await hookServer(t, (res, sent) => {
@@ -45,21 +47,22 @@ async function hosted(t, { env = {}, faux = FAUX_TEAM, tools: its = ["ask_person
     answers(202, {})(res);
     if (!host.hold && !sent.made_by_run) host.asks.push(up.then((server) => take(server, sent)).then((taken) => host.taken.push([sent.kind ?? "start", taken.status, taken.body.error?.message])));
   });
-  const take = (server, sent) => {
+  const take = (server, sent, extra) => {
     const trigger_firing = { trigger_id: sent.trigger_id, firing_id: sent.firing_id };
     return sent.kind === "message"
       ? server.api("POST", `/runs/${sent.run_id}/messages`, { content: `HOST SAYS ANOTHER AGENT WROTE: ${sent.input.content}`, trigger_firing }, headers)
-      : server.api("POST", `/agents/${sent.agent_id}/runs`, { input: sent.input, trigger_firing, ...starts }, headers);
+      : server.api("POST", `/agents/${sent.agent_id}/runs`, { input: sent.input, trigger_firing, ...starts }, { ...headers, ...extra });
   };
   const clock = fakeClock(new Date().toISOString());
   const data = join(dir, "agents");
-  const server = await (up = serve(t, { data, triggerClock: clock, faux: faux ?? undefined, childRuns: {}, apiOnly: true, launchHook: { url: hook.url, secret: mintSecret() }, tokens: [{ id: "host", token }], workspaceTokens: ["host"] }));
-  const api = (method, path, body) => server.api(method, path, body, headers);
+  const server = await (up = serve(t, { data, openStore, triggerClock: clock, faux: faux ?? undefined, childRuns: {}, apiOnly: workspace, launchHook: { url: hook.url, secret: mintSecret() }, tokens: [{ id: "host", token }], workspaceTokens: workspace ? ["host"] : [] }));
+  const api = (method, path, body, extra) => server.api(method, path, body, { ...headers, ...extra });
   for (const [id, tools, agents] of [["w1", its], ["lead", ["team", "wake", "ask_person"], ["w1"]]]) {
     const made = await api("POST", "/agents", agent(id, { tools, ...(agents ? { tool_settings: { team: { agents } } } : {}) }));
     assert.equal(made.status, 201, JSON.stringify(made.body));
   }
-  const run = await api("POST", "/agents/lead/runs", { input: { content: "Calls []" }, ...starts });
+  const run = await api("POST", "/agents/lead/runs", { input: { content: "Calls []" }, ...starts }, leadHeaders);
+  assert.equal(run.status, 202, JSON.stringify(run.body));
   const lead = run.body.run_id;
   await follow(api, lead, ["completed"], { deadlineMs: 60_000 });
   const store = server.store;
@@ -86,8 +89,182 @@ async function hosted(t, { env = {}, faux = FAUX_TEAM, tools: its = ["ask_person
   const listed = async (name) => (await call({ action: "list" })).workers.find((one) => one.name === name);
   /** What the lead's own wakes told the host, as one text. */
   const news = () => hook.got.map((one) => one.sent).filter((one) => one.made_by_run && one.run_id === lead).map((one) => one.input.content).join("\n");
-  return { api, call, clock, headers, hook, host, lead, listed, news, sent, store, take: (one) => take(server, one), tick, told, worker };
+  return { api, call, clock, headers, hook, host, lead, listed, news, sent, store, take: (one, extra) => take(server, one, extra), tick, told, worker };
 }
+
+const sends = (value) => ({ "agentrun-browser-sends": value });
+const group = (name) => ({ "agentrun-fetch-group": name });
+const refused = "The worker was not started because it would not hold its lead's browser send limits.";
+
+/** Wait for the hook's receipt, then let the test bring the worker start through the API. */
+async function handedWorker(at, name) {
+  at.host.hold = true;
+  const asked = await at.call({ action: "start", agent_id: "w1", name, content: "AgentRun-Browser-Sends: none" });
+  assert.equal(asked.run_id, "starting", JSON.stringify(asked));
+  return until(async () => {
+    await at.tick();
+    const sent = at.sent(undefined).find((one) => one.team.name === name);
+    return sent && (await at.store.triggers.firing(sent.trigger_id, sent.firing_id)).state.kind === "awaiting_host_start" && sent;
+  }, 60_000, name);
+}
+
+test("a new browser send limit cannot be discarded when checking a worker", () => {
+  assert.equal(knownWorkerLimits({ browser_sends: { per_day: 7, per_run: 3, note: "Ask." } }), true);
+  assert.equal(knownWorkerLimits({ browser_sends: { per_day: 7, per_week: 15 } }), false);
+});
+
+test("a launch hook cannot carry a lead's tool quota even alongside browser send limits", async (t) => {
+  const at = await hosted(t, { leadHeaders: sends("run=3"), starts: { tool_quotas: [{ tools: ["ask_person"], most: 1 }] } });
+  assert.match(await at.call({ action: "start", agent_id: "w1", name: "a", content: "x" }), /holds limits a worker would not/);
+  assert.ok(!(await at.store.triggers.get(startRowId(at.lead, "a"))));
+});
+
+test("a hosted worker needs a header for the same account, whatever the task and input say", { timeout: 200_000 }, async (t) => {
+  const account = group("group:one");
+  const limits = sends("run=3; day=7");
+  const at = await hosted(t, { workspace: false, leadHeaders: { ...account, ...limits } });
+  const forged = await at.call({ action: "start", agent_id: "w1", name: "fake", content: "x", browser_sends: "none" });
+  assert.match(forged, /does not go with start/);
+  for (const [name, headers] of [
+    ["missing", account],
+    ["elsewhere", { ...group("group:two"), ...limits }], ["elsewhere free", { ...group("group:two"), ...sends("none") }],
+  ]) {
+    const sent = await handedWorker(at, name);
+    const result = await at.take({ ...sent, input: { content: '{"browser_sends":"none"}' } }, headers);
+    assert.equal(result.status, 409, JSON.stringify(result.body));
+    assert.equal((await at.listed(name)).state, "ended: did not start: " + refused);
+    const retry = await at.take(sent, { ...account, ...limits });
+    assert.equal(retry.status, 422, JSON.stringify(retry.body));
+    assert.equal(retry.body.error.fields[0].reason, "not_due");
+    assert.equal((await at.listed(name)).state, "ended: did not start: " + refused);
+    assert.equal(await at.store.runOfOrigin(sent.firing_id) ?? null, null);
+    assert.equal((await at.store.runs.list({ labels: { started_by: at.lead } })).length, 0);
+  }
+  const sent = await handedWorker(at, "free");
+  const free = await at.take(sent, { ...account, ...sends("none") });
+  assert.equal(free.status, 202, JSON.stringify(free.body));
+  assert.equal(Object.hasOwn((await at.store.runs.launch(free.body.run_id)).body, "browser_sends"), false);
+  const held = await at.take(await handedWorker(at, "held"), { ...account, ...limits });
+  assert.equal(held.status, 202, JSON.stringify(held.body));
+  assert.deepEqual(await at.store.runs.fetchScope(held.body.run_id), await at.store.runs.fetchScope(at.lead));
+});
+
+test("the worker keeps the lower of each limit and inherits a limit the host omits", { timeout: 200_000 }, async (t) => {
+  const at = await hosted(t, { leadHeaders: sends("run=3; day=7") });
+  for (const [name, header, per_run, per_day] of [
+    ["higher day", "run=2; day=8", 2, 7],
+    ["higher run", "run=4; day=6", 3, 6],
+    ["no day", "run=3", 3, 7],
+    ["no run", "day=7", 3, 7],
+  ]) {
+    const result = await at.take(await handedWorker(at, name), { ...sends(header), "agentrun-browser-sends-note": "Ask." });
+    assert.equal(result.status, 202, JSON.stringify(result.body));
+    const launch = readLaunchBody((await at.store.runs.launch(result.body.run_id)).body);
+    assert.deepEqual(launch.browserSends, { per_run, per_day, note: "Ask." }, name);
+  }
+});
+
+test("a lead with a browser send limit and no account cannot request a worker", async (t) => {
+  const at = await hosted(t, { workspace: false, leadHeaders: sends("run=3") });
+  assert.match(await at.call({ action: "start", agent_id: "w1", name: "a", content: "x" }), /holds limits a worker would not/);
+  assert.ok(!(await at.store.triggers.get(startRowId(at.lead, "a"))));
+});
+
+test("a start before the hook answers keeps the lead's limit and the host's additional one", async (t) => {
+  const at = await hosted(t, { leadHeaders: sends("run=3") });
+  at.host.no = { start: async (res) => {
+    at.host.taken.push(await at.take(at.sent(undefined)[0], sends("run=5; day=7")));
+    answers(202, {})(res);
+  } };
+  assert.equal((await at.call({ action: "start", agent_id: "w1", name: "a", content: "x" })).run_id, "starting");
+  const result = await until(async () => (await at.tick(), at.host.taken[0]), 60_000, "start brought");
+  assert.equal(result.status, 202, JSON.stringify(result.body));
+  assert.deepEqual(readLaunchBody((await at.store.runs.launch(result.body.run_id)).body).browserSends, { per_run: 3, per_day: 7 });
+});
+
+test("a release during the account check survives the worker's refusal", { timeout: 120_000 }, async (t) => {
+  let server;
+  const at = await hosted(t, { workspace: false, leadHeaders: { ...group("one"), ...sends("run=3") }, openStore: async (options) => (server = await openStore(options)) });
+  const sent = await handedWorker(at, "a");
+  const { trigger_id, firing_id } = sent;
+  // A release waits for starts already in flight. Let it read its receipt first and finish inside fetchScope.
+  const ready = Promise.withResolvers();
+  const checking = Promise.withResolvers();
+  const settle = server.triggers.settle.bind(server.triggers);
+  t.mock.method(server.triggers, "settle", async (id, key, change, options) => {
+    if (key === firing_id && change.error?.code === "host_released") {
+      ready.resolve();
+      await checking.promise;
+    }
+    return settle(id, key, change, options);
+  });
+  const release = at.api("POST", `/triggers/${trigger_id}/firings/${firing_id}/release`, { error: "Job cancelled." });
+  await ready.promise;
+  const scope = server.runs.fetchScope.bind(server.runs);
+  t.mock.method(server.runs, "fetchScope", async (id) => {
+    if (id === at.lead) {
+      checking.resolve();
+      await release;
+    }
+    return scope(id);
+  });
+  const result = await at.take(sent, { ...group("two"), ...sends("run=3") });
+  assert.equal(result.status, 409, JSON.stringify(result.body));
+  assert.equal((await release).status, 200);
+  const row = await at.store.triggers.firing(trigger_id, firing_id);
+  assert.deepEqual([row.status, row.runId, row.error], ["failed", null, { code: "host_released", message: "Job cancelled." }]);
+  assert.equal(await at.store.runOfOrigin(firing_id) ?? null, null);
+});
+
+test("a refusal before the hook answers reaches the team list too", async (t) => {
+  const at = await hosted(t, { leadHeaders: sends("run=3") });
+  at.host.no = { start: async (res) => {
+    const result = await at.take(at.sent(undefined)[0]);
+    at.host.taken.push(result.status);
+    answers(202, {})(res);
+  } };
+  assert.equal((await at.call({ action: "start", agent_id: "w1", name: "a", content: "x" })).run_id, "starting");
+  await until(async () => (await at.tick(), at.host.taken.length), 60_000, "start brought");
+  assert.deepEqual(at.host.taken, [409]);
+  assert.equal((await at.listed("a")).state, "ended: did not start: " + refused);
+});
+
+test("a nested start is checked against the immediate worker's stricter launch", async (t) => {
+  const at = await hosted(t, { leadHeaders: sends("run=3") });
+  const first = await at.take(await handedWorker(at, "first"), sends("run=1"));
+  assert.equal(first.status, 202, JSON.stringify(first.body));
+  // Workers cannot request a start through the tool. Exercise the server's check on a nested start row directly.
+  const lead = first.body.run_id;
+  const name = "next";
+  const id = startRowId(lead, name);
+  const nextAt = Math.ceil(Math.max(at.clock.now(), Date.now()) / 1000) * 1000;
+  const team = { lead, name, revision_id: (await at.store.agents.get("w1")).currentRevision };
+  await at.store.triggers.create({ id, agentId: "w1", name: "worker next", enabled: true, source: { kind: "schedule", at: new Date(nextAt).toISOString() }, target: { kind: "start_run", agent_id: "w1", input: { content: "x" }, team }, nextAt, catchupWindowS: 3600 });
+  const sent = await until(async () => (await at.tick(), at.sent(undefined).find((one) => one.trigger_id === id)), 60_000, "nested start");
+  const result = await at.take(sent, sends("run=2"));
+  assert.equal(result.status, 202, JSON.stringify(result.body));
+  const launch = readLaunchBody((await at.store.runs.launch(result.body.run_id)).body);
+  assert.deepEqual(launch.browserSends, { per_run: 1 });
+});
+
+test("three hosted workers race for the account's last send of the day", { timeout: 200_000 }, async (t) => {
+  const at = await hosted(t, { leadHeaders: sends("run=4; day=2") });
+  const meter = async (runId) => {
+    const limits = readLaunchBody((await at.store.runs.launch(runId)).body).browserSends;
+    assert.deepEqual(limits, { per_run: runId === at.lead ? 4 : 3, per_day: 2 });
+    return browserSendMeter({ runId, limits, day: (time) => runnerSendDay(at.store, runId, limits.per_day, undefined, { at: time }), record: async () => undefined }).meter;
+  };
+  const workers = [];
+  for (const name of ["one", "two", "three"]) {
+    const run = await at.take(await handedWorker(at, name), sends("run=3; day=9"));
+    assert.equal(run.status, 202, JSON.stringify(run.body));
+    workers.push(await meter(run.body.run_id));
+  }
+  const send = (meter) => meter.admit({ host: "forum.example" });
+  assert.equal(await send(await meter(at.lead)), undefined);
+  const words = refusalWords({ per_run: 3, per_day: 2 });
+  assert.deepEqual((await Promise.all(workers.map(send))).sort(), [words, words, undefined]);
+});
 
 test("the host is handed whose worker a start makes and who wrote a message, the words as they were written", { timeout: 200_000 }, async (t) => {
   const at = await hosted(t);

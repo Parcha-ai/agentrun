@@ -57,7 +57,7 @@ import { newestRootEntryOf } from "./runner/journal-reader.js";
 import { type EndData, KINDS } from "./runner/journal-kinds.js";
 import { sleeps, wakeStands } from "./runner/wake-rows.js";
 import { type RunNotice, stopMarkerOf } from "./webhooks.js";
-import { fromAgent, LEAD, startRowId, type Team, TEAM_STOPPED, teamOf, WORKER_STOPPED } from "./team.js";
+import { fromAgent, LEAD, startRowId, type Team, TEAM_STOPPED, teamOf, WorkerLimitsRefused, WORKER_STOPPED } from "./team.js";
 import { workerOf } from "./team-proof.js";
 import { anyOpen, onlyWaiting, teamWake, teamWakeGoesOn, teamWakeId, waitingWorkers } from "./team-workers.js";
 import { WAITS_ON_A_PERSON } from "./runs-over-store.js";
@@ -2378,6 +2378,15 @@ export class Triggers {
           // The run's write found the firing moved since its room was checked (its host released it): nothing was
           // written, and the start is refused in words that say what it is now.
           if (error instanceof FiringMoved) throw await this.movedRefusal(triggerId, key, error.refusal, room.pushed?.from);
+          if (error instanceof WorkerLimitsRefused) {
+            // The host can bring the start before its hook answers. If the answer moved it from due to sent
+            // during the check, fail that receipt instead. Never overwrite a run or a release that won the race.
+            const why = { code: error.code, message: error.message };
+            if (room.firing.state.kind !== "due" || !(await this.failed(triggerId, key, why, {}))) {
+              const receipt = (await this.store.triggers.firing(triggerId, key))?.state;
+              if (receipt?.kind === "awaiting_host_start") await this.failed(triggerId, key, why, { receipt });
+            }
+          }
           throw error;
         }
         room.ran(run);

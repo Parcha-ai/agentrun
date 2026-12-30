@@ -117,6 +117,15 @@ async function teamed(t, { env = {}, options: more = {}, agents: own = {} } = {}
   return one;
 }
 
+test("without a launch hook a lead with browser send limits starts nobody", async (t) => {
+  const one = await teamed(t);
+  const { body, status } = await one.api("POST", "/agents/lead/runs", { input: { content: "Hello." } }, { "agentrun-browser-sends": "run=3" });
+  assert.equal(status, 202, JSON.stringify(body));
+  await one.is(body.run_id);
+  assert.match(await one.call({ action: "start", agent_id: "w1", name: "a", content: "x" }, { run: body.run_id }), /holds limits a worker would not/);
+  assert.ok(!(await one.store().triggers.get(startRowId(body.run_id, "a"))));
+});
+
 test("a lead starts a worker, is told of its end and its message by id alone, and reads both", { timeout: 240_000 }, async (t) => {
   const one = await teamed(t);
   const task = `Tag w.\n${calls([team({ action: "list" }), team({ action: "start", agent_id: "w1", name: "deeper", content: "x" }), team({ action: "message", to: "lead", content: "the secret letter" })])}`;
@@ -1363,4 +1372,13 @@ test("a worker is never offered a place shared while it works, and takes none", 
   assert.equal((await answer({})).status, 202);
   await one.is(asks);
   assert.equal((await one.store().settings.all({ prefix: "run_live_" })).length, 0);
+});
+
+test("model downloads let a lead read a worker's OBJ under the worker's cut", { timeout: 240_000 }, async (t) => {
+  const one = await handedWorker(t);
+  await one.put("mesh.obj", `# ${HANDED}\nv 1 2 3\n`);
+  await one.hand();
+  one.end();
+  await one.ended();
+  assert.equal(await one.read("mesh.obj"), "# [redacted]\nv 1 2 3\n");
 });

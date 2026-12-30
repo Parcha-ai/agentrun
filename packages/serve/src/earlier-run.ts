@@ -69,11 +69,14 @@ export type EarlierRuns = {
   readonly carried: (runId: string, from: FilesFromRun, sealed: Uint8Array | null | undefined) => Promise<{ readonly sealed?: Uint8Array | null; readonly census?: string }>;
 };
 
+/** Why a run started with an earlier run's files that does not have them all can't be exported, as its view and its export say it. */
+export const FILES_INCOMPLETE = "files_incomplete";
+
 /** Whether run `runId` was started with an earlier run's files and never had them all: its launch names that run, or its
  *  copy was begun, and the copy never came to its end (runner/earlier-folder.ts). */
-export async function filesUnfinished(store: Pick<Store, "runs" | "settings">, runId: string): Promise<boolean> {
+export async function filesUnfinished(store: Pick<Store, "runs" | "settings">, runId: string, launch?: RunLaunch): Promise<boolean> {
   const row = await store.settings.get(earlierFolderKey(runId));
-  return !folderFinished(row) && (row !== undefined || (await launchOf(store, runId))?.filesFromRun !== undefined);
+  return !folderFinished(row) && (row !== undefined || (launch ?? (await launchOf(store, runId)))?.filesFromRun !== undefined);
 }
 
 export function earlierRuns({ store, sealKey, signIns, outOfScope }: { readonly store: Store; readonly sealKey: Buffer | undefined; readonly signIns?: SignInReader; readonly outOfScope: (runId: string) => Promise<boolean> }): EarlierRuns {
