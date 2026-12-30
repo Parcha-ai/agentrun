@@ -10,7 +10,7 @@ import { PassThrough } from "node:stream";
 import { describe, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { codexGaps, NOT_SENT, redialMs, roundMs, SAY_AWAY, SAY_BACK, UNCONFIRMED, wholeFrames } from "../lib/codex-gap.mjs";
-import { messagePost, NO_ANSWER, serversClose, STILL_ENDING } from "../lib/codex.mjs";
+import { messagePost, NO_ANSWER, serversClose, STILL_ENDING, waitsFor } from "../lib/codex.mjs";
 import { cli, onTerminal, scratch as scratchOf } from "./support.mjs";
 
 const TOKEN = "cli-test-token-0123456789";
@@ -857,6 +857,20 @@ test("a message steered into the turn that was stopped goes the same way, and it
   assert.deepEqual(posts, [["and this", "mine-a"]]);
   assert.deepEqual(answer("a").result, { turnId: "turn-1" });
   assert.equal(got.some((message) => message.method === "turn/started"), false);
+  link.gone();
+});
+
+test("a message taken into the turn whose question is still open, the line dropped then: the question is not lost, and is said in full though it was shown (twice is all right)", async () => {
+  const { link, type, session, refuse, answer, got } = terminal({ keptMs: 20, dialSession: async () => waitsFor(ASKS.body), post: async () => undefined });
+  session(QUESTION_TOLD);
+  type("a", "and this", { method: "turn/steer" });
+  refuse("a");
+  await settled(() => answer("a"));
+  assert.ok(answer("a").result);
+  link.dropped();
+  const said = () => got.filter((message) => message.params?.message === SAY_ASKS).length;
+  await settled(said);
+  assert.deepEqual([got.filter((message) => message.params?.item?.agentrunAsked).length, said()], [1, 1]);
   link.gone();
 });
 
