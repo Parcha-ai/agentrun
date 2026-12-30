@@ -494,6 +494,35 @@ func TestWindowsAreFollowed(t *testing.T) {
 	}
 }
 
+func TestARefusalSaysWhatItNeedsAndWhatRan(t *testing.T) {
+	r := newRig(t)
+	lines, bar, grid := r.ref("Gridlines"), r.ref("Formula Bar"), r.ref("Grid")
+	// A box that only takes a real click is clicked so when the call allows it, after the front check.
+	r.fake.locked(func() { r.fake.hook = refusedInBackground })
+	stepRefused(t, r.on(`{"set":"`+lines+`","value":"on"}`), rpc.KindDenied, "foreground: true")
+	step(t, r.on(`{"set":"`+lines+`","value":"on"}`, realInput), "foreground", false)
+	// A value is never written as real input, so asking for foreground would not help.
+	r.fake.locked(func() {
+		r.fake.hook = func(_ *fake, name string, _ obj) obj {
+			if name == "set_value" {
+				return failed("background_unavailable", "refused", "no")
+			}
+			return nil
+		}
+	})
+	stepRefused(t, r.on(`{"set":"`+bar+`","value":"x"}`, realInput), rpc.KindUnsupported, "press it, then type")
+	// The second axis of a scroll is refused after the first scrolled.
+	r.fake.locked(func() {
+		r.fake.hook = func(_ *fake, name string, args obj) obj {
+			if name == "scroll" && args["direction"] == "right" {
+				return failed("element_not_visible", "refused", "no")
+			}
+			return nil
+		}
+	})
+	stepRefused(t, r.on(`{"scroll":"`+grid+`","dx":40,"dy":40}`), rpc.KindRefused, "it scrolled up or down but not sideways")
+}
+
 // Names, titles and values read off a window go into an answer and nowhere else.
 func TestNothingReadOffAWindowIsInAnErrorOrALog(t *testing.T) {
 	var logged bytes.Buffer

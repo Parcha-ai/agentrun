@@ -72,7 +72,7 @@ func New(r io.Reader, w io.Writer, options Options) *Source {
 		options.Call = 15 * time.Second
 	}
 	s := &Source{
-		w: w, options: options, lines: make(chan received, 16), dead: make(chan struct{}),
+		w: w, options: options, lines: make(chan received, 1), dead: make(chan struct{}),
 		dialogs: map[uint64]bool{}, apps: map[string]bool{}, twins: map[string]int{},
 	}
 	go s.read(r)

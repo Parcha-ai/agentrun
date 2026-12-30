@@ -188,7 +188,7 @@ func (s *Source) Run(ctx context.Context, step ui.Step, with ui.StepContext) (ui
 	case ui.StepPress:
 		return s.press(ctx, native, target, with.Foreground)
 	case ui.StepSet:
-		return s.set(ctx, step, native, with.Element, target)
+		return s.set(ctx, step, native, with.Element, target, with.Foreground)
 	case ui.StepPerform:
 		return s.perform(ctx, step, native, target, with.Foreground)
 	case ui.StepClick:
@@ -235,7 +235,7 @@ func (s *Source) press(ctx context.Context, native *reading, target *known, allo
 
 // set writes a value. Its Verified asks the engine to read the value back: the program's words never verify a set. A
 // cell of a grid is refused, since the program answers such a set "sent" and the cell stays as it was.
-func (s *Source) set(ctx context.Context, step ui.Step, native *reading, element *ui.Element, target *known) (ui.Run, error) {
+func (s *Source) set(ctx context.Context, step ui.Step, native *reading, element *ui.Element, target *known, allowForeground bool) (ui.Run, error) {
 	if target == nil {
 		return ui.Run{}, unsupported("a set takes a ref")
 	}
@@ -258,7 +258,7 @@ func (s *Source) set(ctx context.Context, step ui.Step, native *reading, element
 		if (step.Value == "on") == slices.Contains(element.Flags, "checked") {
 			return ui.Run{Route: ui.RouteSemantic, Verified: true}, nil
 		}
-		done, _, err := s.input(ctx, toolClick, native, map[string]any{"element_token": handle}, background)
+		done, err := s.act(ctx, toolClick, native, map[string]any{"element_token": handle}, allowForeground)
 		if err != nil {
 			return ui.Run{}, err
 		}
@@ -267,7 +267,7 @@ func (s *Source) set(ctx context.Context, step ui.Step, native *reading, element
 		if step.Value != "on" {
 			return ui.Run{}, refused(`a radio button is turned off by choosing another: set it to "on" or press the other`)
 		}
-		done, _, err := s.input(ctx, toolClick, native, map[string]any{"element_token": handle, "action": "select"}, background)
+		done, err := s.act(ctx, toolClick, native, map[string]any{"element_token": handle, "action": "select"}, allowForeground)
 		if err != nil {
 			return ui.Run{}, err
 		}
@@ -276,7 +276,11 @@ func (s *Source) set(ctx context.Context, step ui.Step, native *reading, element
 	if !slices.Contains(target.actions, "set_value") {
 		return ui.Run{}, unsupported("this element takes no value by its ref")
 	}
-	done, _, err := s.input(ctx, toolSetValue, native, map[string]any{"element_token": handle, "value": step.Value}, "")
+	done, wantsForeground, err := s.input(ctx, toolSetValue, native, map[string]any{"element_token": handle, "value": step.Value}, "")
+	if wantsForeground {
+		// A value is never written as real input.
+		return ui.Run{}, unsupported("this element cannot be set by its ref here: press it, then type")
+	}
 	if err != nil {
 		return ui.Run{}, err
 	}
@@ -361,10 +365,15 @@ func (s *Source) scroll(ctx context.Context, step ui.Step, native *reading, targ
 		}
 		done, err := s.act(ctx, toolScroll, native, args, allowForeground)
 		if err != nil {
+			// The first axis has already scrolled.
 			if index > 0 && step.DY != 0 {
 				var lost *ui.Lost
-				if errors.As(err, &lost) {
+				var said *rpc.Error
+				switch {
+				case errors.As(err, &lost):
 					lost.Sent = true
+				case errors.As(err, &said) && said.Kind != rpc.KindAborted:
+					return ui.Run{}, rpc.Errorf(said.Kind, "it scrolled up or down but not sideways: %s", said.Message)
 				}
 			}
 			return ui.Run{}, err
