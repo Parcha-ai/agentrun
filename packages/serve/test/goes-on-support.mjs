@@ -1,6 +1,6 @@
 // A server whose runs go on (AGENTRUN_RUN_GOES_ON), and the journal of a run, for the tests of them.
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { everWoke } from "../dist/going-on.js";
@@ -8,7 +8,7 @@ import { journalEntries } from "../dist/runner/journal-reader.js";
 import { KINDS } from "../dist/runner/journal-kinds.js";
 import { goalTarget, wakeTarget } from "../dist/run-wakes.js";
 import { goalRowId } from "../dist/store/goal-row.js";
-import { agent, scratch, serve, withEnv } from "./support.mjs";
+import { agent, jsonLines, scratch, serve, withEnv } from "./support.mjs";
 import { until } from "./trigger-support.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
@@ -59,7 +59,7 @@ export async function server(t, reading, { goes = "granted", closing, opening, r
       };
     },
   });
-  const asked = () => routed ?? (existsSync(`${file}.asked`) ? readFileSync(`${file}.asked`, "utf8").trim().split("\n").map((line) => JSON.parse(line)) : []);
+  const asked = () => routed ?? jsonLines(`${file}.asked`);
   const start = async (id, { harness, more = "", tools = ["wake"] } = {}) => {
     const words = `${GOAL}${more}`;
     const made = await api("POST", "/agents", agent(id, { instructions: `The agent's own secret plan.${more}`, tools, ...(harness ? { harness } : {}) }));
@@ -81,7 +81,7 @@ export const goingOn = (t) => withEnv(t, { AGENTRUN_RUN_WAKES: "1", AGENTRUN_RUN
 export async function teamGoals(t) {
   const file = join(await scratch(t), "reading.json");
   writeFileSync(file, JSON.stringify({ answer: "not_yet", nearer: false, reason: "Not all is counted." }));
-  const goals = () => (existsSync(`${file}.asked`) ? readFileSync(`${file}.asked`, "utf8").trim().split("\n") : []).map((line) => JSON.stringify(JSON.parse(line).messages).split("THE SERVER SAYS")[0]);
+  const goals = () => jsonLines(`${file}.asked`).map(({ messages }) => JSON.stringify(messages).split("THE SERVER SAYS")[0]);
   const ends = async (store, run) => (await runEntries(store, run)).filter(({ kind }) => kind === KINDS.end).length;
   return {
     env: { AGENTRUN_RUN_GOES_ON: "granted", AGENTRUN_TEST_READER: file }, faux: FAUX, ends,
