@@ -331,6 +331,9 @@ export interface ComputerForClaimDeps {
   readonly releaseCopy?: ReleaseCopyBounds;
   /** Told of such a copy that did not land (synced-folder.ts CopyLost). Absent: the log line alone says it. */
   readonly onCopyLost?: CopyLost;
+  /** The run's redactor, through which a save's answer names the entries of a synced folder it can't keep (synced-folder.ts
+   *  unkeptWords). Absent: they are only counted. */
+  readonly redact?: (text: string) => string;
   /** Stops the run for good in `words`, from any caller (paid-calls.ts stopRunWith over the run's ledger's pause): how a
    *  loss past `recreates` ends the run, whoever's call found it (the owner's computer channel too). Absent: the ledger
    *  of the tool call that found it (stopRun), and a loss found outside one stops nothing. */
@@ -3665,7 +3668,7 @@ export async function computerForClaim(
     const { settings } = store;
     const copied = settings && deps.mode === 2 && deps.noExec !== undefined ? await settings.get(earlierFolderKey(launch.runId)) : undefined;
     const unmade = settings && folderUnmade(copied) ? async () => { await settings.replaceIf(earlierFolderKey(launch.runId), copied, { ...(copied as object), unmade: false }, fence); } : undefined;
-    started = await resolved.start({ ...(unmade ? { unmade } : {}), ...(deps.folderMounted ? { mounted: deps.folderMounted } : {}), workspace: deps.workspace, check: { ...deps.check, epoch: deps.check.epoch ?? launch.epoch }, ...(disk ? { store: disk } : {}), held: folderHeld, tell, ...(lazy ? { lazy: true as const } : {}), ...(deps.mode === 2 && deps.noExec === undefined ? { metaOnDisk: true as const } : {}), ...(lazy ? { signal: deps.signal ? AbortSignal.any([deps.signal, startCut.signal]) : startCut.signal } : deps.signal ? { signal: deps.signal } : {}), ...(deps.releaseCopy ? { copyBounds: deps.releaseCopy } : {}), ...(deps.onCopyLost ? { copyLost: deps.onCopyLost } : {}), ...(deps.close ? { close: deps.close } : {}) });
+    started = await resolved.start({ ...(unmade ? { unmade } : {}), ...(deps.folderMounted ? { mounted: deps.folderMounted } : {}), workspace: deps.workspace, check: { ...deps.check, epoch: deps.check.epoch ?? launch.epoch }, ...(disk ? { store: disk } : {}), held: folderHeld, tell, ...(lazy ? { lazy: true as const } : {}), ...(deps.mode === 2 && deps.noExec === undefined ? { metaOnDisk: true as const } : {}), ...(lazy ? { signal: deps.signal ? AbortSignal.any([deps.signal, startCut.signal]) : startCut.signal } : deps.signal ? { signal: deps.signal } : {}), ...(deps.releaseCopy ? { copyBounds: deps.releaseCopy } : {}), ...(deps.onCopyLost ? { copyLost: deps.onCopyLost } : {}), ...(deps.redact ? { redact: deps.redact } : {}), ...(deps.close ? { close: deps.close } : {}) });
   } catch (error) {
     await startFailed(error);
     throw error;
@@ -3830,8 +3833,8 @@ export async function computerForClaim(
       } else if (resolved.folder !== "archil" && started.final && started.sync) {
         lostAtKeep = await lostWithin(started.sync, FINAL_SYNC_MS);
         if (lostAtKeep) {
-          (deps.log ?? stderrLog)(finalSyncFailedLine({ run: launch.runId, provider: resolved.provider ?? "none", code: lostAtKeep.code, deadlineMs: FINAL_SYNC_MS }));
-          if (cause !== "shutdown") return leftToSave(lostAtKeep.left !== undefined);
+          (deps.log ?? stderrLog)(finalSyncFailedLine({ run: launch.runId, provider: resolved.provider ?? "none", code: lostAtKeep.code, deadlineMs: FINAL_SYNC_MS, ...(lostAtKeep.leftOut === undefined ? {} : { leftOut: lostAtKeep.leftOut }), ...(lostAtKeep.changing ? { changing: true } : {}) }));
+          if (cause !== "shutdown") return leftToSave(lostAtKeep.left !== undefined || lostAtKeep.leftOut !== undefined);
         }
       } else if (started.sync) {
         const recorded = await started.sync();
@@ -3843,8 +3846,8 @@ export async function computerForClaim(
       return true;
     })());
   /** Whether a park keeps the computer though its folder's last save did not land: a runner saves the folder out of it
-   *  while the run waits (kept-save.ts), as at a run's end. Not for what the folder's cap left out (`over`): no later copy
-   *  takes it either. */
+   *  while the run waits (kept-save.ts), as at a run's end. Not for what no save can take (`over`: past the folder's cap,
+   *  or a name or mode it can't keep): no later copy takes it either. */
   let leftAtPark = false;
   const leftToSave = async (over: boolean): Promise<boolean> => {
     if (!deps.keepsUnsaved || over) return false;
@@ -4153,7 +4156,7 @@ export async function computerForClaim(
 }
 
 /** A final sync made before the run's end or park, as a park reads it: "pending" until it answers. */
-type FinalTaken = { answered: "pending" | "ok" | "failed"; /** It left out what the folder's cap has no room for. */ over?: boolean };
+type FinalTaken = { answered: "pending" | "ok" | "failed"; /** It left out what no save can take. */ over?: boolean };
 
 /** A claim's final sync of its synced folder (ClaimComputer.finalSync): made unless its release began already (its
  *  computer let go, or going: nothing to sync). `mounted`: an Archil mount's, saved at the run's end alone, so one made at a
@@ -4168,7 +4171,8 @@ function finalSyncOf({ final, copy, copyLeft, open, moves, lostAtKeep, computer,
         const state: FinalTaken = (made = { answered: "pending" });
         taken(state);
         void final(how).then((synced) => {
-          if (!synced.ok) state.over = lostOf(synced.error).left !== undefined;
+          const lost = synced.ok ? undefined : lostOf(synced.error);
+          if (lost) state.over = lost.left !== undefined || lost.leftOut !== undefined;
           state.answered = synced.ok ? "ok" : "failed";
         }, () => void (state.answered = "failed"));
       }

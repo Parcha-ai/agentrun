@@ -145,8 +145,9 @@ export async function writeUnclaimedEnd(tx: SqliteExecutor & { readonly dialect:
 }
 
 /** What a last copy of a run's folder that did not land says on its root (timeline.ts FOLDER_SYNC_FAILED), field by field:
- *  the only data writeCopyLostAfterEnd stores. */
-export type CopyLostNote = { readonly words: string; readonly code: string; readonly timed_out: boolean; readonly deadline_ms: number; readonly provider: string; readonly at: number; readonly computer?: string };
+ *  the only data writeCopyLostAfterEnd stores. `left_out`: how many entries of the folder that copy left out, only where it
+ *  saved every other one. */
+export type CopyLostNote = { readonly words: string; readonly code: string; readonly timed_out: boolean; readonly deadline_ms: number; readonly provider: string; readonly at: number; readonly computer?: string; readonly left_out?: number };
 
 /** The one entry a run takes after its end: `note`, a FOLDER_SYNC_FAILED on its root, by the claim that ended it, whose
  *  computer's release ran on past that end. Every other write stays under the claim's fence (store/fence.ts), which this
@@ -154,17 +155,18 @@ export type CopyLostNote = { readonly words: string; readonly code: string; read
  *  run reopened, claimed again or purged since takes nothing. The run's row keeps its state, end, cost and metrics, and no
  *  ledger is written; only its listing mark moves, as with every commit. False: refused, nothing written. */
 export async function writeCopyLostAfterEnd(tx: SqliteExecutor & { readonly dialect: Dialect }, claim: { readonly runId: string; readonly epoch: number }, note: CopyLostNote): Promise<boolean> {
-  const { words, code, timed_out, deadline_ms, provider, at } = note;
-  return writeAfterEnd(tx, claim, { kind: FOLDER_SYNC_FAILED, data: { words, code, timed_out, deadline_ms, provider, at } });
+  const { words, code, timed_out, deadline_ms, provider, at, left_out } = note;
+  return writeAfterEnd(tx, claim, { kind: FOLDER_SYNC_FAILED, data: { words, code, timed_out, deadline_ms, provider, at, ...(left_out === undefined ? {} : { left_out }) } });
 }
 
 /** That such a run's folder is saved now, out of the same `computer` (FOLDER_SYNC_LANDED). */
 export type FolderSavedNote = { readonly words: string; readonly computer: string; readonly at: number };
 
-/** Takes that note back, by the same rule: only while the run stands at the end `claim` wrote. */
-export async function writeFolderSavedAfterEnd(tx: SqliteExecutor & { readonly dialect: Dialect }, claim: { readonly runId: string; readonly epoch: number }, note: FolderSavedNote): Promise<boolean> {
+/** Takes that note back, by the same rule: only while the run stands at the end `claim` wrote. `left`: what no save can take
+ *  of it, said anew in the same commit. */
+export async function writeFolderSavedAfterEnd(tx: SqliteExecutor & { readonly dialect: Dialect }, claim: { readonly runId: string; readonly epoch: number }, note: FolderSavedNote, left?: CopyLostNote): Promise<boolean> {
   const { words, computer, at } = note;
-  return writeAfterEnd(tx, claim, { kind: FOLDER_SYNC_LANDED, data: { words, computer, at } });
+  return (await writeAfterEnd(tx, claim, { kind: FOLDER_SYNC_LANDED, data: { words, computer, at } })) && (left === undefined || writeCopyLostAfterEnd(tx, claim, left));
 }
 
 async function writeAfterEnd(tx: SqliteExecutor & { readonly dialect: Dialect }, { runId, epoch }: { readonly runId: string; readonly epoch: number }, entry: { readonly kind: string; readonly data: Record<string, JsonValue> }): Promise<boolean> {

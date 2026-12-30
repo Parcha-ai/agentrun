@@ -2742,7 +2742,7 @@ class SqliteStore implements Store, LeaseStore {
         });
       },
       copyLostAfterEnd: (claim, note) => db.transaction((tx) => writeCopyLostAfterEnd(tx, claim, note)),
-      folderSavedAfterEnd: (claim, note) => db.transaction((tx) => writeFolderSavedAfterEnd(tx, claim, note)),
+      folderSavedAfterEnd: (claim, note, left) => db.transaction((tx) => writeFolderSavedAfterEnd(tx, claim, note, left)),
       // The runs healCost may write that the heal's rule (store-view.ts bookedCostOf, healOf) does not refuse by its
       // columns alone, so the start sweep never reads one that cannot heal again at each start: left out are a person's
       // stop of an agentic run (it reads running, stoppedByPerson), an agentic run whose launch names a native connection
@@ -3874,6 +3874,11 @@ class SqliteStore implements Store, LeaseStore {
       },
       forRun: async (runId) =>
         (await db.all<RunAttemptRecord>("SELECT run_id, epoch, turn, attempt, cause, cut, runner, from_state, journal_from, claimed_at FROM run_attempts WHERE run_id = ? ORDER BY epoch", runId)).map(attemptOf),
+      // A claim that ended or stopped the run moved its epoch once in that same commit (run-patch.ts applyRunPatch).
+      held: async (runId) =>
+        (await db.all<{ runner: string; epoch: number | string; claimed_at: number | string; left_at: number | string | null }>(
+          "SELECT a.runner, a.epoch, a.claimed_at, CASE WHEN r.epoch = a.epoch + 1 AND r.left_running_at >= a.claimed_at THEN r.left_running_at END AS left_at FROM run_attempts a JOIN runs r ON r.id = a.run_id WHERE a.run_id = ? AND r.state IN ('ended', 'stopped', 'failed') AND r.runner IS NULL ORDER BY a.epoch", runId,
+        )).map((row) => ({ runner: row.runner, epoch: Number(row.epoch), claimedAt: Number(row.claimed_at), leftAt: row.left_at === null ? null : Number(row.left_at) })),
       forRuns: async (runIds) => {
         const out = new Map<string, RunAttemptRow[]>(runIds.map((runId) => [runId, []]));
         if (runIds.length === 0) return out;

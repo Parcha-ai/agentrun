@@ -1431,6 +1431,7 @@ export interface components {
       reason: "timeout" | "computer_gone" | "failed";
       message: string;
       at: string | null;
+      left_out?: number;
     };
     refused_messages?: {
       message_id: string;
@@ -1455,6 +1456,12 @@ export interface components {
       epoch: number;
       until: string;
     } | null;
+    claim_history?: {
+      runner: string;
+      epoch: number;
+      from: string;
+      until: string | null;
+    }[];
     place: {
       mode: "runner";
     } | {

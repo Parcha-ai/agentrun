@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { KEEP_MS, savesSince, UNSAVED_GPU_KEEP_MS, UNSAVED_KEEPS_IN_WORKSPACE } from "../dist/workspace/computer-kept.js";
 import { SAVES_AT_ONCE, startKeptSaves } from "../dist/workspace/kept-save.js";
+import { unlandedOf } from "../dist/timeline/index.js";
 import { unsavedRun } from "./workspace-unsaved-run.mjs";
 
 // Read after the rest: loaded first, its modules would ask for one another before they are there.
@@ -66,6 +67,28 @@ for (const [how, patch] of [["completed", undefined], ["failed", { state: "faile
     assert.deepEqual([one.text("last.txt"), one.account.calls], ["made up, last\n", GONE]);
     assert.deepEqual(one.lines(OVER).map((line) => line.how), ["saved"]);
   });
+
+test("a file no save can take doesn't hold the computer: the rest is saved, and the run says what is missing and why", async (t) => {
+  const one = await unsavedRun(t);
+  const turn = await one.turn("runner-a");
+  one.account.plant.file("/workspace/odd\\name", "made up\n");
+  one.disk.away = true;
+  assert.equal(await one.end(turn, undefined, SAID), true, one.log.join("\n"));
+  one.disk.away = false;
+  await (await runnerOf(t, one, "runner-b")).look();
+  await until(() => one.account.calls.length === 2, () => `the computer stays: ${one.log.join("\n")}`);
+  await until(async () => (await one.notes()).length === 0, "a note is left");
+  assert.deepEqual([one.text("last.txt"), one.lines(SAVED).map((line) => line.outcome)], ["made up, last\n", ["saved"]]);
+  assert.deepEqual(unlandedOf(await one.entries()).map(({ words, left_out }) => [words, left_out]), [["Not saved in the run's folder: \"odd\\\\name\" (its name holds a backslash: rename or remove it). The rest is saved.", 1]]);
+});
+
+test("a last save that left out only what no save can take keeps no computer", async (t) => {
+  const one = await unsavedRun(t);
+  const turn = await one.turn("runner-a");
+  one.account.plant.file("/workspace/odd\\name", "made up\n");
+  assert.equal(await one.end(turn), false);
+  assert.deepEqual([one.text("last.txt"), one.account.calls, await one.notes()], ["made up, last\n", GONE, []]);
+});
 
 test("a save that fails is made again, by any runner, until the keep's time is over and never past it", async (t) => {
   const one = await kept(t);

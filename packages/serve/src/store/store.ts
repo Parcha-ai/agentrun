@@ -145,6 +145,16 @@ export interface RunAttemptRow {
   readonly claimedAt: number;
 }
 
+/** A claim of an ended or stopped run, as the run read says who held it (RunAttempts.held). */
+export interface HeldClaim {
+  readonly runner: string;
+  readonly epoch: number;
+  readonly claimedAt: number;
+  /** When the claim's own commit ended or stopped the run (runs.left_running_at, which a later cancel of a stopped run
+   *  leaves as it is); null for every other claim, whose end this read does not give. */
+  readonly leftAt: number | null;
+}
+
 /** Each claim of a run, its turn and attempt (RunAttemptRow): written in the claim's own transaction, its `cut` in its
  *  release's. The source-project recovery read also uses the actual claim identity and journal boundary to report a
  *  terminal attempt with no checkpoint; it never infers a completed capture or retries work from these rows. */
@@ -155,6 +165,8 @@ export interface RunAttempts {
   lapsed(runId: string, epoch: number): Promise<void>;
   /** The run's claims, by epoch. */
   forRun(runId: string): Promise<RunAttemptRow[]>;
+  /** An ended or stopped run's claims, by epoch; [] for any other run, and for claims that kept no row. */
+  held(runId: string): Promise<HeldClaim[]>;
   /** Several runs' claims, each run's by epoch, in one read (a runner's batch of claims, runner.ts lostRunnersOf): every
    *  run asked for is in the map, one with no claims as []. */
   forRuns(runIds: readonly string[]): Promise<Map<string, RunAttemptRow[]>>;
@@ -1760,8 +1772,8 @@ export interface Runs {
    *  writeCopyLostAfterEnd). False: the run was reopened, claimed again or purged since, and nothing is written. */
   copyLostAfterEnd(claim: Pick<Claim, "runId" | "epoch">, note: CopyLostNote): Promise<boolean>;
   /** Takes that back on ended run `claim.runId`'s root, its folder saved since out of the same computer
-   *  (workspace/kept-save.ts), by the same rule. False: nothing is written. */
-  folderSavedAfterEnd(claim: Pick<Claim, "runId" | "epoch">, note: FolderSavedNote): Promise<boolean>;
+   *  (workspace/kept-save.ts), by the same rule. `left`: what no save can take of it stays said. False: nothing is written. */
+  folderSavedAfterEnd(claim: Pick<Claim, "runId" | "epoch">, note: FolderSavedNote, left?: CopyLostNote): Promise<boolean>;
   /** Ended runs, not imported, whose stored cost is unknown (null, no bound), by id after `after`, at most `limit`: what
    *  the server's start sweep reads to heal (cost-heal.ts). Left out are those the heal's rule refuses by what the store
    *  holds alone: a person's stop of an agentic run, a native run, a run with no booked answer (sqlite/store.ts says

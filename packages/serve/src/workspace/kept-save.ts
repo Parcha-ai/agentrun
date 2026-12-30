@@ -11,11 +11,13 @@
 // the answer is "not_saved", and the computer and what the run says of its files stay.
 import type { ComputerProvider } from "@parcha/agentrun-computer";
 import { logLine } from "../print.js";
+import { lostNote } from "../runner/final-sync.js";
 import type { Redact } from "../runner/redact.js";
 import { FINAL_STATES, RUNNER_STALE_MS, type RunRow, type Store } from "../store/index.js";
+import type { CopyLostNote } from "../store/journal/storage.js";
 import { bounded, deleteKept, dropUnsaved, endedOrRevoked, endKept, type Kept, KEPT_DELETE_MS, KEPT_METHODS, keptBy, type KeptHolder, type KeptMountRevoke, type KeptSettings, keptUnsaved, leftPaths, readKept, recordedDaemon, savedByRunner, savingKept, stillKept, takeKept, unsavedKeepKeyOf, unsavedKeepOver, unsavedRuns, unsavedSealed, unsavedSince, untakeKept } from "./computer-kept.js";
 import { heldFolderStore } from "./held-files.js";
-import { fencedStore, type FolderStore, leavingStore, pullFolder } from "./synced-folder.js";
+import { fencedStore, FINAL_SYNC_MS, type FolderStore, leavingStore, pullFolder } from "./synced-folder.js";
 
 /** `none`: no computer of this run is kept for its files. `taken_back`: its next message has it, and saves them. */
 export type KeptSaved = "saved" | "not_saved" | "taken_back" | "none";
@@ -143,12 +145,12 @@ async function saveOut(deps: KeptSaveDeps, run: RunRow, kept: Kept, withinMs: nu
   try {
     const left = await leftPaths(settings, runId);
     const out = await copied(deps, run, row, provider, new Set(left), { signal: cut.signal, moved }, (rest) => (open = rest));
-    if (out !== undefined) return await back(bounds.signal?.aborted ? "handed_on" : out);
+    if (typeof out === "string") return await back(bounds.signal?.aborted ? "handed_on" : out);
     if (left.size > 0) return await back("changed_on_disk");
     // It waits for a person: its computer is kept for the answer as any is, and the next claim takes back what the run
     // says of its files.
     const parked = !isFinal(run);
-    const noted = parked || (await runs.folderSavedAfterEnd({ runId, epoch: epoch - 1 }, { words: "The run's folder is saved.", computer: kept.id, at: Date.now() }));
+    const noted = parked || (await runs.folderSavedAfterEnd({ runId, epoch: epoch - 1 }, { words: "The run's folder is saved.", computer: kept.id, at: Date.now() }, out));
     if (!noted) return await back("run_moved_on");
     const note = unsavedKeepKeyOf(agentId, runId);
     const said = async (): Promise<void> => {
@@ -179,9 +181,10 @@ async function saveOut(deps: KeptSaveDeps, run: RunRow, kept: Kept, withinMs: nu
   }
 }
 
-/** The folder copied out of the computer: undefined once all of it is on the disk, else why not. `late` has the copy
- *  that was still under way when its time was over. */
-async function copied(deps: KeptSaveDeps, run: RunRow, kept: Kept, provider: ComputerProvider, left: Set<string>, { signal, moved }: { readonly signal: AbortSignal; readonly moved: () => void }, late: (rest: Promise<unknown>) => void): Promise<string | undefined> {
+/** The folder copied out of the computer: undefined once all of it is on the disk, else why not, in a word; or, once all
+ *  of it is but what no save can take, what the run says of that. `late` has the copy that was still under way when its
+ *  time was over. */
+async function copied(deps: KeptSaveDeps, run: RunRow, kept: Kept, provider: ComputerProvider, left: Set<string>, { signal, moved }: { readonly signal: AbortSignal; readonly moved: () => void }, late: (rest: Promise<unknown>) => void): Promise<string | CopyLostNote | undefined> {
   const { runs, settings } = deps.store;
   const ref = { id: kept.id, name: kept.name };
   const cut = new Promise<"time">((resolve) => (signal.aborted ? resolve("time") : signal.addEventListener("abort", () => resolve("time"), { once: true })));
@@ -220,7 +223,9 @@ async function copied(deps: KeptSaveDeps, run: RunRow, kept: Kept, provider: Com
       late(pulling.catch(() => undefined));
       return "time";
     }
-    return pulled.whole ? undefined : signal.aborted ? "time" : "sync_failed";
+    if (pulled.whole) return undefined;
+    if (pulled.leftOut) return lostNote(pulled.leftOut, kept.provider, FINAL_SYNC_MS, redact);
+    return signal.aborted ? "time" : "sync_failed";
   } catch {
     return signal.aborted ? "time" : "sync_failed";
   } finally {

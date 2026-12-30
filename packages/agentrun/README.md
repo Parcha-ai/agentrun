@@ -222,6 +222,10 @@ your next message, then opens the TUI on the whole conversation. `--task TEXT` w
 `agentrun claude`, `pi`, `grok` and `muse` take the same flags. A repo whose bound agents are all on another harness is refused before any run starts: name a Codex
 agent with `--agent`.
 
+On AgentRun Cloud, a terminal opens only in a workspace that has it: in any other, the run refuses the terminal and says
+so. A workspace can have a harness and not its terminal. Its runs are then started and answered in the console or with
+`agentrun runs`.
+
 If the run's session goes away while the TUI is open (its runner handing the run over, a server restart), the terminal
 says it is reconnecting and comes back by itself, your draft kept. A message sent meanwhile goes back into the box: press
 Enter again once it is back.
