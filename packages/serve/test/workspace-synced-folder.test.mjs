@@ -138,13 +138,13 @@ test("a file whose name the disk can't take keeps nothing else from it: the comm
   let work = () => undefined;
   const { client, run } = await started(disk, loopback(root, { exec: () => (work(), undefined) }));
   const command = (now) => ((work = now), client.call("exec.run", { argv: ["true"], timeoutMs: 10_000 }));
-  const NOTE = "not saved: a\\b (its name holds a backslash: rename or remove it). The rest is saved; until then files deleted since are kept in the saved copy";
+  const NOTE = "not saved: \"a\\\\b\" (its name holds a backslash: rename or remove it). The rest is saved; until then files deleted since are kept in the saved copy";
   const first = await command(() => { writeFileSync(join(root, "a\\b"), "odd"); writeFileSync(join(root, "new"), "new"); rmSync(join(root, "old")); });
   assert.deepEqual([first.ok, first.value?.exitCode, first.value?.note], [true, 0, NOTE], JSON.stringify(first));
   assert.deepEqual([text(disk.files.get(`${ROOT}/new`)), text(disk.files.get(`${ROOT}/old`))], ["new", "old"]);
   const wrote = await client.call("files.write", { path: "/workspace/c\\d", data: "" });
   assert.equal(wrote.ok, false, "it did not save what it wrote");
-  assert.match(wrote.error.message, /not saved: a\\b \(.*c\\d \(/);
+  assert.match(wrote.error.message, /not saved: "a\\\\b" \(.*"c\\\\d" \(/);
   assert.equal((await client.call("files.write", { path: "/workspace/other", data: "" })).ok, true);
   const mended = await command(() => { renameSync(join(root, "a\\b"), join(root, "ab")); rmSync(join(root, "c\\d")); });
   assert.deepEqual([mended.ok, mended.value?.note], [true, undefined]);

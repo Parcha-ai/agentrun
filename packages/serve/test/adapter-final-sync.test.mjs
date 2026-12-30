@@ -101,10 +101,10 @@ async function lastCopy(before, now, shut) {
 test("the last copy of a folder with a name that can't be stored, or a folder its user can't read: every other file is there, nothing saved is gone, and the run says which entry is missing, why and what to do, cut of the run's secrets", async (t) => {
   const clean = await ended(t, () => ({ ok: true, value: undefined }));
   const fresh = Array.from({ length: 100 }, (_, i) => `n${i}`);
-  const named = await lastCopy(["old"], [...fresh, "made-up-secret\\b"]);
+  const named = await lastCopy(["old"], [...fresh, "made-up-secret\\b\nc"]);
   const one = await ended(t, named.final);
   assert.deepEqual([...named.files].sort(), ["old", ...fresh].sort());
-  const words = "Not saved in the run's folder: [redacted]\\b (its name holds a backslash: rename or remove it). The rest is saved.";
+  const words = "Not saved in the run's folder: \"[redacted]\\\\b\\nc\" (its name holds a backslash: rename or remove it). The rest is saved.";
   assert.deepEqual(one.said.map((entry) => [entry.data.code, entry.data.timed_out, entry.data.words]), [["refused", false, words]]);
   assert.deepEqual([one.view.folder_sync_failed.reason, one.view.folder_sync_failed.message], ["failed", words]);
   assert.deepEqual(outcomeOf(one.row), outcomeOf(clean.row));
@@ -112,7 +112,7 @@ test("the last copy of a folder with a name that can't be stored, or a folder it
   const shut = await lastCopy(["d/", "d/a", "d/b", "old"], ["d/", ...fresh], "d");
   const two = await ended(t, shut.final);
   assert.deepEqual([...shut.files].sort(), ["d/a", "d/b", "old", ...fresh].sort());
-  assert.deepEqual(two.said.map((entry) => entry.data.words), ["Not saved in the run's folder: d/ (the computer's user can't read it, so what was saved of it is kept as it is: chmod u+rx it). The rest is saved."]);
+  assert.deepEqual(two.said.map((entry) => entry.data.words), ["Not saved in the run's folder: \"d/\" (the computer's user can't read it, so what was saved of it is kept as it is: chmod u+rx it). The rest is saved."]);
   assert.deepEqual(outcomeOf(two.row), outcomeOf(clean.row));
 });
 
