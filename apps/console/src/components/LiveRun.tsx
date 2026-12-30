@@ -20,7 +20,7 @@ import { costOf, headerStatus, type RunGraph, usd } from "@/workflow-ui/lib/runG
 import { latest } from "@/lib/viewing";
 import { pollSettled } from "@/lib/needs";
 import { runTitle } from "@/lib/format";
-import { isOpen, lastWords, mayLead, teamState, workerOf } from "@/lib/team";
+import { isOpen, lastWords, mayLead, teamState, teamWaits, workerOf } from "@/lib/team";
 import { useTeam } from "@/lib/useTeam";
 import { wakeOf } from "@/lib/wake";
 import { useLearningSettle } from "@/lib/useLearningSettle";
@@ -144,19 +144,20 @@ export function LiveRun({ v2, runId, caps, agentName, embedded, onChanged }: { v
   }, [recording, runId]); // eslint-disable-line react-hooks/exhaustive-deps
   // A sleeping run's timeline is final, so nothing follows it: while it sleeps the run is read again, and once it woke
   // (also for a turn that has ended since) its timeline is followed anew.
-  const asleep = !!run && !!wakeOf(run), sleptAt = run?.ended_at;
+  const asleep = !!run && !!wakeOf(run), sleptAt = run?.ended_at, sleptAs = run?.status;
   useEffect(() => {
     if (!asleep) return;
     return pollSettled(async () => {
       if (document.hidden) return;
       const now = await refresh(true);
-      if (now && (now.status !== "completed" || now.ended_at !== sleptAt)) { restartFollow(); changed.current?.(); }
+      if (now && (now.status !== sleptAs || now.ended_at !== sleptAt)) { restartFollow(); changed.current?.(); }
     }, SLEEPING_REREAD_MS);
-  }, [asleep, sleptAt, runId]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [asleep, sleptAt, sleptAs, runId]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     const ctl = new AbortController();
     setPageCost(null);
     setInFlight([]);
+    let open = false;
     follow(v2, runId, {
       signal: ctl.signal,
       // A tool round can write files, and start a recording of its computer's screen, while the run stays working: re-read
@@ -169,11 +170,15 @@ export function LiveRun({ v2, runId, caps, agentName, embedded, onChanged }: { v
       // card the person answers) is never an earlier wait's.
       // A move of the run's own (it started, waits, or ended; not the first look at it) is told to whoever holds this view
       // too, once the run is read back, as a person's act here is: the board beside it shows the move, not 10 s later.
+      // A cancelled run reads cancelled before its files are copied out and its end is written, a minute later at most: the
+      // page that says it is over reads the run again, though its status and state are the same.
       onPage: (p) => {
+        const over = open && p.final;
+        open = !p.final;
         setTimelineError(null);
         if (p.cost) setPageCost(p.cost); setInFlight(p.final ? [] : [...(p.in_flight ?? [])]);
         const s = `${p.status}/${p.state}`, moved = status.current !== "" && s !== status.current;
-        if (s !== status.current || (p.status === "input_required" && !p.unchanged)) { status.current = s; void refresh().then(() => { if (moved) changed.current?.(); }); }
+        if (s !== status.current || over || (p.status === "input_required" && !p.unchanged)) { status.current = s; void refresh().then(() => { if (moved || over) changed.current?.(); }); }
       },
     }).catch((e) => { if (!ctl.signal.aborted) setTimelineError(failure(e)); });
     return () => ctl.abort();
@@ -212,10 +217,23 @@ export function LiveRun({ v2, runId, caps, agentName, embedded, onChanged }: { v
   // A grade's answer goes back to the Grade control (what round it opened, or the refusal it throws); the run and its
   // timeline are read again after it, since a round opens the run again.
   const grade = (body: GradeBody) => thenReread(() => v2.gradeRun(runId, body));
-  const message = async (text: string) => {
+  // A message whose reply was lost may have been taken: the same words sent again are that request, for the question it
+  // was for. Once the run waits on something else, they are for that, and a new request.
+  const lost = useRef<{ runId: string; text: string; askedAt?: string; on: string } | null>(null);
+  const message = async (text: string, shown?: string) => {
     let ok = true;
+    const pending = run?.pending as { kind: string; id?: string; asked_at?: string; at?: string } | null | undefined;
+    const on = pending ? `${pending.kind} ${pending.id ?? pending.asked_at ?? pending.at ?? ""}` : "";
+    const again = lost.current?.runId === runId && lost.current.text === text ? lost.current : null;
+    if (again && on && on !== again.on) messageKeys.done();
+    const askedAt = again && !on ? again.askedAt : shown;
+    lost.current = null;
     // The same text sent again after a lost or refused answer goes under the same key: the server never takes it twice.
-    try { await sendOnce(messageKeys, runId, text, v2.sendMessage); setError(null); } catch (e) { setError(refusal(e)); ok = false; }
+    try { await sendOnce(messageKeys, runId, text, v2.sendMessage, askedAt); setError(null); } catch (e) {
+      if (!(e instanceof ClientError) || e.status >= 500) lost.current = { runId, text, askedAt, on: on || (again?.on ?? "") };
+      setError(refusal(e));
+      ok = false;
+    }
     await completeReadback("restart-after-read");
     return ok;
   };
@@ -271,7 +289,9 @@ export function LiveRun({ v2, runId, caps, agentName, embedded, onChanged }: { v
   // An ended workflow run's record carries its final cost (its graph's totals agree); while it goes, only the graph has it.
   const costed = pageCost && !final ? { ...run, cost: pageCost } : run;
   const headed = run.kind === "workflow" ? headerStatus(run.status, graphData?.run) as Run["status"] : run.status;
-  const shown = headed === run.status ? costed : { ...costed, status: headed };
+  // The lead's word follows from its workers, as this page has read them.
+  const waiting = teamWaits(team.workers, team.starts);
+  const shown = { ...costed, status: headed, ...(waiting > 0 ? { team: { ...run.team, waiting } } : {}) };
   return (
     <div className="flex h-full min-h-0 flex-col short:h-auto">
       {failed && <div className="border-b p-3"><RunError title={failed.title} error={failed.api} /></div>}

@@ -7,7 +7,7 @@ import type { TomlValue } from "../config.js";
 import type { DriveContext } from "./kernel.js";
 
 export {
-  boundKey, boundResult, BuiltinCalls, contextNote, failureText, hostNoteEntry, hostNoteText, cutPlace, journalRecords, journalTurn, Mutex, NativeJournal, NOTE_HEAD, openTurn, placeSubmissions, recoveryNote, recoverySystemNote, recoveryUserTurn, restartEvent, resultMaxChars, resumeUnstartedCalls, STOPPED_CALL, stoppedCalls, toolKey, transcriptOf, unstartedCalls, withoutHunks,
+  boundKey, boundResult, BuiltinCalls, contextNote, failureText, hostNoteEntry, hostNoteText, cutPlace, journalRecords, journalTurn, Mutex, NativeJournal, NOTE_HEAD, openTurn, placeSubmissions, recoveryNote, recoverySystemNote, recoveryUserTurn, restartEvent, resultMaxChars, resumeUnstartedCalls, STOPPED_CALL, stoppedCalls, stoppedOpen, toolKey, transcriptOf, unstartedCalls, withoutHunks,
 } from "@parcha/agentrun-kernel/process";
 export type { BuiltinStart, CutBudget, ResultBound, ResultBudget, ToolResult, TranscriptEntry, TurnBudget } from "@parcha/agentrun-kernel/process";
 

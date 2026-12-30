@@ -46,8 +46,8 @@ macOS 14 or later.
 
 2. **Open it.** Double-click Computerd in Applications. It writes its LaunchAgent to
    `~/Library/LaunchAgents/ai.parcha.computerd.plist` and loads it with `launchctl`, which starts it now and at every
-   login. macOS lists it under System Settings > General > Login Items & Extensions. The window's **Remove** unloads
-   it and deletes the plist.
+   login. macOS lists it under System Settings > General > Login Items & Extensions; switched off there, it stays away.
+   **Quit Computerd**, in its menu, ends it until the next login or until you open it again.
 
 3. **Grant it.** The grants window opens the System Settings pane of the first grant still missing beside it. Drag the
    window's Computerd tile into the pane's list; its rows tick as the grants come in, the next pane opens, and the
@@ -56,8 +56,8 @@ macOS 14 or later.
    - **Post Event** (from the same Accessibility list): to click and type into a window.
    - **Screen Recording** (Screen & System Audio Recording): to see windows and the screen.
 
-   In the window after it, click **Raise it now** for the screen capture alert and answer it, so it never appears in
-   the middle of a task.
+   In the window after it, click **Ask now** for the screen capture alert and answer it, so it never appears in the
+   middle of a task.
 
 4. **Check it.**
 
@@ -72,7 +72,8 @@ macOS 14 or later.
 1. Ask the server for a pairing code, in its console or with `POST /v2/computers/pairings`. A code reads like
    `K7PD-W3QX` and is good once, for 10 minutes. (The server's pairing routes and console page are listed in
    `spec/computer/attach.md` under "What serve needs".)
-2. Enter the server's address and the code in Computerd's window and click **Continue**, or run:
+2. Type the code in Computerd's window and click **Continue**. The address there is AgentRun's own; for a server of
+   yours put its address in its place. Or run:
 
    ```sh
    /Applications/Computerd.app/Contents/Helpers/computerd pair https://<server> K7PD-W3QX "My Mac"
@@ -97,6 +98,8 @@ the token could not be kept, Computerd says so: remove the Mac in the console's 
   before anything else. It holds after a restart, until you choose **Allow Agents Again**. It also ends what was started
   through Computerd over SSH. It does not end a program that launchd or `open` started for an agent, or undo what was done
   to your files, and whoever can log in over SSH can still use Computerd: the Stop is between this Mac and its server.
+- **Quit Computerd**, in the same menu, ends an agent's work here in the same way, but tells the server nothing: it sees the
+  line go. Quit holds until the next login or until you open Computerd again, a Stop until you allow agents again.
 - **Which apps, and what the server gets:** `~/Library/Application Support/Computerd/policy.json` is yours to write.
   `"apps"` lets connections touch only the apps whose bundle ids it lists. `"server"` is what the server this Mac is
   paired with may use besides apps: `"exec"` (run programs), `"files"` (read and write files, tar archives too) and

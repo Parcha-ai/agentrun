@@ -21,6 +21,7 @@ import { CONTENT_FILTERED, type CapCut, type CapCutAgain, type NoteRequest, type
 import { type Ended, type InputRead, type InputSize, inputReadOf, isConnectCode, isGatewayTimeout, rejectionCode } from "../booking.js";
 import { CAP_FINAL, SPEND_CAP_REACHED } from "../kernel/cap/words.js";
 import { BROKEN_CALLS, BROKEN_CALLS_CODE, BROKEN_CALLS_MOST, brokenCallCount } from "./broken-calls.js";
+import { offeredTools } from "./offered.js";
 import { type BilledRequest, CACHE_WARM_MS, type InputMark, type MarkContext, type MarkUnused, type PromptChangedBound, type RecordedRequest, type RecordedSealed, sealedMemory, type SealedTally, type SealedAnswer } from "./overhead.js";
 import { textInputSize } from "./input-size.js";
 import type { FitReport } from "./fit.js";
@@ -3072,6 +3073,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     const onLeft = () => left.abort(new Error("the client went while its request waited for room under the run's cap"));
     res.once("close", onLeft);
     if (res.destroyed) onLeft();
+    const offered = offeredTools(body);
     try {
       if (!route.free) ticket = await hooks.beforeRequest({
         signal: left.signal,
@@ -3097,6 +3099,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         ...(feeUsd > 0 ? { feeUsd } : {}),
         ...(host === undefined ? {} : { host }),
         ...(conversation === undefined ? {} : { conversation }),
+        ...(offered === undefined ? {} : { offered }),
         ...(options.route === undefined ? {} : { route: options.route }),
       });
     } catch (error) {

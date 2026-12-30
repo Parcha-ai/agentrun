@@ -283,6 +283,64 @@ test("a CLI harness's requests are its booking's: each answered one is a model s
   ]);
 });
 
+const offering = (turn, data = {}, conversationId = 5) => [
+  { id: turn * 2, conversationId, kind: "runner.request", data: { turn, model: "gpt-6.1-terra", at: at(turn * 100), ...data } },
+  { id: turn * 2 + 1, conversationId, kind: "runner.turn", data: { turn, usd: 0.001, usage: { input: 9, output: 1, cacheRead: 0, cacheWrite: 0 }, bookedUsd: 0.001, rule: "answered", at: at(turn * 100 + 50) } },
+];
+const ASKED = { id: 1, conversationId: 0, kind: "agentrun.message", data: { role: "person", text: "Look it up.", at: T0 } };
+
+test("a request's span names the tools it offered where they change: its record's list, or a side call's before it, and null once they are not known", () => {
+  const entries = [
+    ASKED,
+    ...offering(1),
+    ...offering(2, { offered: ["web_fetch", "web_search"] }),
+    ...offering(3),
+    // A side call is no span, and its list stands for the next request all the same.
+    ...offering(4, { side: true, offered: [] }),
+    ...offering(5),
+    ...offering(6, { offered: null }),
+    ...offering(7),
+    ...offering(8, { offered: ["read"] }),
+    ...offering(9, { offered: "not a list" }),
+  ];
+  const { spans } = traceSpans(rowsOf(entries), entries, { redact: (text) => text.replace("web_fetch", "[cut]") });
+  assert.deepEqual(spans.map((s) => s.tools_offered), [undefined, ["[cut]", "web_search"], undefined, [], null, undefined, ["read"], undefined]);
+  assert.ok(spans.every((s) => s.tools_offered !== undefined || !("tools_offered" in s)));
+});
+
+test("a request of pi's names the tools its booking noted for it, not its summary's of the same time, and null where two conversations asking at once cannot be told apart", () => {
+  const answered = (id, conversationId, from, to) => ({ ...answer(id, from, to - from, [{ type: "text", text: "ok" }], usage(9, 1, 0, 0, 0.001)), conversationId });
+  const asked = (turn, from, data) => offering(turn, { at: at(from), ...data }, 8);
+  const entries = [
+    { id: 1, conversationId: 1, kind: "pi.user", model: [{ role: "user", content: "Look it up.", timestamp: T0 }] },
+    ...asked(1, 110, { conversation: "main", offered: ["web_search"] }), answered(20, 1, 100, 200),
+    ...asked(2, 310, { conversation: "main" }), answered(21, 1, 300, 400),
+    // The grader's own request in the same time is a span of its own, never pi's.
+    ...asked(3, 510, { conversation: "main", offered: ["read"] }), ...asked(4, 520, { side: true, host: "grader", offered: [] }), answered(22, 1, 500, 600),
+    ...asked(5, 710, { conversation: "main" }), ...asked(6, 720, { conversation: "child", offered: ["write"] }), answered(23, 1, 700, 800),
+    ...asked(7, 910, { conversation: "main" }), answered(24, 1, 900, 1000),
+    // The summary pi writes of its older turns while it answers offers none, and is told apart by the tokens booked for it.
+    ...asked(8, 1110, { conversation: "main" }), answered(25, 1, 1100, 1200),
+    ...asked(9, 1120, { conversation: "main", offered: [] }).map((entry) => (entry.kind === "runner.turn" ? { ...entry, data: { ...entry.data, usage: { ...entry.data.usage, input: 700 } } } : entry)),
+    ...asked(10, 1310, { conversation: "main", offered: ["read"] }), answered(26, 1, 1300, 1400),
+  ].sort((a, b) => a.id - b.id);
+  const { spans } = traceSpans(rowsOf(entries), entries);
+  assert.deepEqual(spans.map((s) => [s.agent_label, s.tools_offered]), [[null, ["web_search"]], [null, undefined], [null, ["read"]], ["grader", []], [null, null], [null, ["read"]], [null, undefined], [null, undefined]]);
+});
+
+test("a long run's trace says its tools once, and one whose every request offers others stays bounded", () => {
+  const names = (from) => Array.from({ length: 1_000 }, (_, i) => `tool_${from}_${i}`);
+  const said = (offered) => {
+    const entries = [ASKED, ...Array.from({ length: 1_000 }, (_, i) => offering(i + 1, offered(i))).flat()];
+    const { spans } = traceSpans(rowsOf(entries), entries);
+    assert.equal(spans.length, 1_000);
+    return spans.map((s) => s.tools_offered).filter((list) => list !== undefined);
+  };
+  assert.deepEqual(said((i) => (i === 0 ? { offered: names(0) } : {})), [names(0)]);
+  // Ten lists of a thousand are served; from the eleventh on they are not known.
+  assert.deepEqual(said((i) => ({ offered: names(i) })), [...Array.from({ length: 10 }, (_, i) => names(i)), null]);
+});
+
 test("a CLI request's status is how its path saw it end (its booking's rule): an HTTP error, a broken stream and an error answer failed; a stop with no hold and one out at a crash interrupted; one that never left is no span", () => {
   const booking = (id, kind, data) => ({ id, conversationId: 5, kind, data });
   const request = (id, turn, ms) => booking(id, "runner.request", { turn, model: "gpt-6.1-terra", at: at(ms) });
@@ -478,7 +536,7 @@ test("GET /runs/{id}/trace: a run that read a file is two requests and the call 
 for (const harness of ["codex", "claude-agent"]) {
   test(`GET /runs/{id}/trace: a ${harness} run's model requests are spans, each from when it left the session's proxy to when it was booked, after the run was made`, { timeout: 120_000 }, async (t) => {
     const { api } = await serve(t, { harnessTable: fauxTable(FAUX_HARNESS) });
-    assert.equal((await api("POST", "/agents", agent(harness, { harness, instructions: "Answer the question." }))).status, 201);
+    assert.equal((await api("POST", "/agents", agent(harness, { harness, instructions: "Answer the question.", tools: ["read"] }))).status, 201);
     const started = await api("POST", `/agents/${harness}/runs`, { input: { content: "What is six times seven?" } });
     assert.equal(started.status, 202, JSON.stringify(started.body));
     const runId = started.body.run_id;
@@ -495,6 +553,9 @@ for (const harness of ["codex", "claude-agent"]) {
       assert.ok(Date.parse(span.started_at) >= made, `${span.started_at} is after the run was made (${new Date(made).toISOString()})`);
       assert.ok(span.tokens && span.tokens.input + span.tokens.cache_read + span.tokens.cache_write > 0, JSON.stringify(span));
     }
+    // The tools the harness listed to the model, though it called none: on the first request, and not again.
+    assert.ok(models[0].tools_offered?.includes("read"), JSON.stringify(models[0]));
+    assert.ok(models.slice(1).every((s) => !("tools_offered" in s)), JSON.stringify(models));
     // The run's first span is its first model request: what a bench reads as the time to it.
     assert.equal(trace.spans[0].kind, "model");
   });

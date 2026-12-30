@@ -16,6 +16,7 @@
 // `input_tokens`; they are booked apart. The watch reads each `function_call` item of an answer before OpenCode has it:
 // its call id, name and arguments, which tie the MCP call OpenCode makes next (it carries no call id) to the model's own.
 import type { IncomingHttpHeaders } from "node:http";
+import type { StepApi } from "@parcha/agentrun-harness-acp";
 import { addResponsesNote, BROKEN_CALLS, lastObjectOf, limitResponsesOutput, ProxyRefusal, responsesBrokenRow, responsesContentBytes, responsesContentTokens, responsesEffort, responsesFiltered, responsesInputOverhead, responsesLocalInputTokens, responsesOutputAsked, responsesOutputLeast as responsesOutputLeastFor, responsesReasoningBytes, responsesReasoningHidden, responsesReportedCachedAfter, responsesSealedIn, type ProviderPolicy, type ProxyRoute, type ProxyUsage, unparsed } from "@parcha/agentrun-kernel/host";
 import { goRules } from "./go.js";
 
@@ -121,6 +122,72 @@ function usageFrom(usage: unknown): ProxyUsage | undefined {
 }
 
 const PAID_END = new Set(["response.completed", "response.incomplete"]);
+
+/** OpenCode tries the exact name first, then its lowercase spelling if offered. The MCP bridge
+ *  and the step counter must agree on which calls can run. */
+export function openCodeToolName(name: string, offered: ReadonlySet<string>): string {
+  const lower = name.toLowerCase();
+  return !offered.has(name) && offered.has(lower) ? lower : name;
+}
+
+/** The drive speaks streamed Responses only. OpenCode may add even a broken-off sentence to the next
+ *  input, so identify retries by the turn. A whole answer starts a fresh count even on the same input. `blank` is told of
+ *  an answer that ended cleanly with no words and no call: it counts as one that gave nothing, and it fails no turn. */
+export function openCodeSteps(isSummary: () => boolean, calls: (kind: "whole" | "cut" | "unrun") => void, blank: () => void): StepApi {
+  return {
+    isStep: () => !isSummary(),
+    inputOf: (body) => body.model,
+    ends: /(?:^|[\r\n])event: ?response\.(?:completed|incomplete)[\r\n]|"type"\s*:\s*"response\.(?:completed|incomplete)"/,
+    reads(body) {
+      const offered = new Set<string>();
+      if (Array.isArray(body.tools)) for (const tool of body.tools) {
+        if (isPlain(tool) && typeof tool.name === "string") offered.add(tool.name);
+      }
+      // Spaces and newlines alone show the person nothing: they are no words.
+      let words = false;
+      let called: "whole" | "cut" | "unrun" | undefined;
+      let useful = false;
+      return (event) => {
+        const data = event.split(/\r?\n/).filter((line) => line.startsWith("data:")).map((line) => line.slice(5)).join("\n");
+        let part: unknown;
+        try {
+          part = JSON.parse(data);
+        } catch {
+          return useful;
+        }
+        if (!isPlain(part)) return useful;
+        // A model that declines answers too: its words come as a refusal part.
+        if ((part.type === "response.output_text.delta" || part.type === "response.refusal.delta") && typeof part.delta === "string" && part.delta.trim()) words = true;
+        if (part.type === "response.output_item.done" && isPlain(part.item)) {
+          const item = part.item;
+          // A single whole call makes progress. Say "incomplete" only when all the calls were cut.
+          if (item.type === "function_call" && called !== "whole") {
+            if (typeof item.name !== "string" || !offered.has(openCodeToolName(item.name, offered))) called = "unrun";
+            else if (unparsed(item.arguments)) called ??= "cut";
+            else called = "whole";
+          }
+          if (item.type === "message" && Array.isArray(item.content)) {
+            words ||= item.content.some((p) => {
+              const said = isPlain(p) ? (p.type === "output_text" ? p.text : p.type === "refusal" ? p.refusal : undefined) : undefined;
+              return typeof said === "string" && said.trim() !== "";
+            });
+          }
+        }
+        if (part.type === "response.completed" || part.type === "response.incomplete") {
+          const details = isPlain(part.response) ? part.response.incomplete_details : undefined;
+          const reason = isPlain(details) ? details.reason : undefined;
+          if (called) calls(called);
+          // OpenCode ends on length and the run decides what to do with the cut answer.
+          if (reason === "max_output_tokens") useful = true;
+          else if (reason === "tool_calls") useful = !!called;
+          else useful = part.type === "response.completed" && reason == null && (words || !!called);
+          if (part.type === "response.completed" && reason == null && !words && !called) blank();
+        }
+        return useful;
+      };
+    },
+  };
+}
 
 /** Whether the provider stopped the answer (its content filter, or a safety policy): the kernel's reading of a Responses
  *  answer's end, the one codex's policy uses too (responsesFiltered). */

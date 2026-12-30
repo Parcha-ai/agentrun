@@ -496,6 +496,9 @@ export function tombstoneMetrics(metrics: unknown, kept: PurgeKept): Record<stri
 /** What a runner may change on its run's row, under its claim. A final state with no `endedAt` is stamped now. */
 export interface RunPatch {
   readonly state?: RunState;
+  /** With `state` "parked": a place its person shares (live-place.ts) goes on. Said only by a park for that person's answer
+   *  (an approval, a question). Any other park ends it in its own write. */
+  readonly sharesOn?: true;
   readonly costUsd?: number | null;
   /** Whether `costUsd` is the most the run can have cost (stored as runs.cost_upper_bound, read back as
    *  RunRow.costAtMostUsd): read only with `costUsd`, which always writes it (absent: false). */
@@ -538,6 +541,9 @@ export type UpdatedRun = RunRow & { readonly save?: boolean };
 export interface RunLaunchInput {
   readonly body: unknown;
   readonly sealed?: Uint8Array | null;
+  /** The census the row begins with (RunLaunchRow.census): what cuts the files a run is started with (earlier-run.ts).
+   *  Absent: none. */
+  readonly census?: string;
 }
 
 /** The census an end that erased a launch's sealed bytes writes when it has none made under them (RunLaunchRow.census): what
@@ -601,6 +607,13 @@ export interface CommandAfter { readonly kind: string; readonly id: number }
 export interface CommandWrite extends LaunchSealedWrite {
   /** The run view version read before checking the pending question. */
   readonly questionMark?: number;
+  /** Settings rows that stand when the command does: written in its commit, over what their keys held; one that is undefined goes. */
+  readonly settings?: Readonly<Record<string, unknown>>;
+  /** The body in place of the command's own when those settings would share a place (live-place.ts) and can't, for words of
+   *  somebody else's still wait: what the model reads then says that nothing is shared. */
+  readonly unshared?: unknown;
+  /** Who wrote the message, as run-caller.ts names a caller; none for a trigger's, a wake's or one not known. */
+  readonly by?: string;
   readonly turnRaise?: TurnReopen & { readonly key: MutationKey; readonly epoch: number; readonly state: RunState };
   readonly receipt?: CommandReceipt;
   /** The receipt's command may wake a parked run, as one with no receipt does: its message is sent as whatever the run takes. */
@@ -1212,8 +1225,9 @@ export interface NewTrigger {
  *  `ifSource`: its source is still this one, as the store keeps it; two writes in one millisecond share an updatedAt, so a
  *  write that must never land over another source write (a seal, an edit) gives both. */
 /** `ifAgent`: it is still that agent's (a PATCH may move it to another meanwhile). `ifNextAt`: this is still its next
- *  time, so of the servers whose timers fired for one time, one takes it. */
-export type TriggerUpdateOptions = { readonly ifUpdatedAt?: number; readonly ifSource?: unknown; readonly ifAgent?: string; readonly ifNextAt?: number };
+ *  time, so of the servers whose timers fired for one time, one takes it. `ifDisabled`: it is off for this reason still, or
+ *  for none (null), so nobody who turned it off meanwhile is overruled. */
+export type TriggerUpdateOptions = { readonly ifDisabled?: unknown; readonly ifUpdatedAt?: number; readonly ifSource?: unknown; readonly ifAgent?: string; readonly ifNextAt?: number };
 export type TriggerPatch = Partial<Pick<TriggerRow, "agentId" | "name" | "enabled" | "source" | "target" | "nextAt" | "catchupWindowS" | "failuresInARow" | "disabled" | "maxActiveRuns" | "templateId">>;
 /** The receipt read by a host operation before it tried to act. */
 type HostFiringReceipt = Extract<FiringState, { kind: "awaiting_host_start" | "awaiting_host_delivery" }>;
@@ -1317,8 +1331,9 @@ export interface Agents {
   hasExternalVersion(agentId: string, version: string): Promise<boolean>;
   /** The revision that maps `version` of its owning system, or undefined before that version's first run. */
   externalRevision(agentId: string, version: string): Promise<RevisionRow | undefined>;
-  /** The agents, by `archived` (default false). A purged agent (Agents.purge) only with `purged`: what a total counts. */
-  list(options?: { archived?: boolean; purged?: boolean; workspace?: string }): Promise<AgentRow[]>;
+  /** The agents, by `archived` (default false; `any`: both, in one read, so one archived or unarchived meanwhile is never
+   *  missed). A purged agent (Agents.purge) only with `purged`: what a total counts. */
+  list(options?: { archived?: boolean | "any"; purged?: boolean; workspace?: string }): Promise<AgentRow[]>;
   /** The agent's workspace (null: none, made unscoped), or undefined when there is no such agent. `workspace` given to
    *  `list`: only the agents in it. */
   workspace(id: string): Promise<string | null | undefined>;
@@ -1483,6 +1498,8 @@ export interface Triggers {
   ahead(triggerId: string, key: string): Promise<string | undefined>;
   /** The soonest next time of an enabled trigger, or null. */
   soonest(): Promise<number | null>;
+  /** Whether a run waits for one it started: an enabled trigger of a run source. */
+  awaited(): Promise<boolean>;
   /** What holds the trigger's room at `now` (the triggers' clock), in no order, each once (RoomTaker): every run in
    *  progress (not final) that one of its firings started or was sent to (a conversation's follow-up that opened it
    *  again), or that one of its conversations reaches; every firing its launch hook's host took with no run yet, up to
@@ -2104,8 +2121,9 @@ export interface Settings {
   replaceManyIf(changes: readonly { key: string; was: unknown; value: unknown }[]): Promise<boolean>;
   /** Drop retained native polling receipts strictly before this UTC day. */
   pruneObservationMeasurements(beforeDay: string): Promise<void>;
-  /** The key's row goes only while it still holds `was`, in one statement: true when it went. */
-  removeIf(key: string, was: unknown): Promise<boolean>;
+  /** The key's row goes only while it still holds `was`, in one statement: true when it went. `left`: what it becomes, under
+   *  a key that has no row, in place of going. */
+  removeIf(key: string, was: unknown, left?: { readonly key: string; readonly value: unknown }): Promise<boolean>;
   /** The key's row goes; a key with no row is left as it is. */
   remove(key: string): Promise<void>;
   /** Settings by key, optionally selecting a namespace and native connector owner before values are read. */
@@ -2409,7 +2427,8 @@ export interface OwnedComputers {
   seen(id: string, hello: Readonly<Record<string, unknown>>): Promise<void>;
   /** Removes `owner`'s computer: its token dials no more. False when it is not theirs, unknown or removed already. */
   revoke(id: string, owner: DeviceOwner): Promise<boolean>;
-  /** Removes every computer of `owner`'s, and a code of theirs not used yet: the ones it removed. */
+  /** Removes every computer of `owner`'s, and a code of theirs not used yet: the ones it removed. Of these and of any
+   *  removed before, the row keeps whose it was (their runs ask) and nothing the computer said of itself. */
   withdraw(owner: DeviceOwner): Promise<{ readonly id: string; readonly name: string }[]>;
 }
 
@@ -2917,8 +2936,9 @@ export interface Store {
    *  `wakes: false` in the same write, so it never wakes the run to park again. The next claim takes the mark off.
    *  `forMessage`: the run parks for a message, so one that would wake it at once was left by this claim: it wakes the run
    *  after a pause, and is refused after the last (run-patch.ts waitAtPark): the ids refused so are returned.
-   *  `passOn`: the run waits for a runner of another daemon than this build's (new-runner-wait.ts passOnToNewRunner). */
-  release(claim: Claim, options?: { state?: ReleasedState; messagesWait?: true; forMessage?: true; wakeAt?: number | null; backoffUntil?: number | null; passOn?: true; cut?: "drain" | "retry"; died?: AttemptDeath; fault?: AttemptFault }): Promise<readonly number[]>;
+   *  `passOn`: the run waits for a runner of another daemon than this build's (new-runner-wait.ts passOnToNewRunner).
+   *  `sharesOn`, with `state` "parked": as RunPatch's, said where the run goes on by itself (LoopEnd, a resume tried again). */
+  release(claim: Claim, options?: { state?: ReleasedState; sharesOn?: true; messagesWait?: true; forMessage?: true; wakeAt?: number | null; backoffUntil?: number | null; passOn?: true; cut?: "drain" | "retry"; died?: AttemptDeath; fault?: AttemptFault }): Promise<readonly number[]>;
   /** The run's journal: pi-durable's Storage for this one run, every commit fenced by the claim (store/journal). Its commit
    *  holds the store's one connection while it runs, so it awaits nothing but its own statements, under a deadline. */
   journal(claim: Claim): Journal;
@@ -2970,6 +2990,10 @@ export interface Store {
   /** Every run's commands with an id above its own cursor, in id order, in one read: a runner's poll of all it holds. A run
    *  with none is absent from the map. */
   commandsOf(cursors: readonly { runId: string; after: number }[]): Promise<Map<string, Command[]>>;
+  /** Words of `by` come to the run's model with no command of their own (a terminal's `!command`): a place that anybody else
+   *  shares with the run is shared no longer, and with `unread` none is until the model has taken its next message. One
+   *  write, under the lock a command is written under: a sharing begins before it, and ends, or after it, and does not. */
+  wroteBeside(runId: string, by: string | undefined, unread: boolean): Promise<void>;
   /** Marks the command taken (or refused, with `reason`) under the claim, once: a command already taken stays as it was.
    *  Fenced on a stale claim. */
   take(claim: Claim, commandId: number, outcome?: "taken" | "refused", reason?: string): Promise<void>;

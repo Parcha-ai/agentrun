@@ -52,9 +52,9 @@ final class PairingTests: XCTestCase {
 		let e = await error { try await p.pair(PairParams(server: "https://agentrun.example", code: "K7PD-W3QX"), name: "vesper-mac", hello: hello) }
 		XCTAssertEqual(e?.kind, .denied)
 		let words = e?.message ?? ""
-		XCTAssertTrue(words.contains("https://agentrun.example paired this Mac as vesper-mac"), words)
-		XCTAssertTrue(words.contains("could not be kept (the keychain refused the token: User interaction is not allowed.)"), words)
-		XCTAssertTrue(words.hasSuffix("remove vesper-mac in the console's Computers page and pair again"), words)
+		XCTAssertTrue(words.contains("https://agentrun.example added this Mac as vesper-mac"), words)
+		XCTAssertTrue(words.contains("couldn't be kept here (the keychain refused the token: User interaction is not allowed.)"), words)
+		XCTAssertTrue(words.hasSuffix("remove vesper-mac, and add it again."), words)
 		XCTAssertFalse(words.contains("tok_1"), "the words never hold the token")
 		XCTAssertNil(AttachSettings.load(dir + "/attach.json"), "no server is kept without its token")
 	}
@@ -62,7 +62,7 @@ final class PairingTests: XCTestCase {
 	func testTheNameGivenIsTheOneToRemove() async throws {
 		let p = pairer(status: 200, keep: { _, _ in throw RPCError.denied("no keychain") })
 		let e = await error { try await p.pair(PairParams(server: "https://agentrun.example", code: "K7PD-W3QX", name: "Studio"), name: "vesper-mac", hello: hello) }
-		XCTAssertTrue(e?.message.hasSuffix("remove Studio in the console's Computers page and pair again") ?? false, e?.message ?? "")
+		XCTAssertTrue(e?.message.hasSuffix("remove Studio, and add it again.") ?? false, e?.message ?? "")
 	}
 
 	func testARefusedCodeKeepsNothing() async throws {
@@ -111,6 +111,22 @@ final class PairingTests: XCTestCase {
 		for server in ["http://api.agentrun.ai", "https://api.agentrun.ai:8443", "https://agentrun.ai", "https://api.agentrun.ai@example.com"] { XCTAssertFalse(AttachSettings.isOwn(server), server) }
 		let e = await error { try await pairer(status: 401).owner(PairParams(server: "https://api.agentrun.ai", code: "K7PD-W3QX")) }
 		XCTAssertEqual(e?.message, "This code is wrong, used, or has run out. Make a new one.")
+	}
+
+	func testACodeTheServerDoesNotKnowIsAWrongOneAtBothSteps() async throws {
+		for status in [401, 404, 501] {
+			let refused = pairer(status: status, body: Data(#"{"error":{"message":"not served here"}}"#.utf8), keep: { _, _ in XCTFail("kept a token for a refused code") })
+			var p = PairParams(server: "https://api.agentrun.ai", code: "K7PD-W3QX")
+			let first = await error { try await refused.owner(p) }
+			XCTAssertEqual(first?.message, "This code is wrong, used, or has run out. Make a new one.", "\(status)")
+			p.owner = "m1"
+			let second = await error { try await refused.pair(p, name: "m", hello: hello) }
+			XCTAssertEqual(second?.message, "This code is wrong, used, or has run out. Make a new one.", "\(status)")
+			let foreign = try await refused.owner(PairParams(server: "https://agents.example.com", code: "K7PD-W3QX"))
+			XCTAssertNil(foreign.owner, "\(status): another server is one that names nobody")
+		}
+		let broken = await error { try await pairer(status: 500).owner(PairParams(server: "https://api.agentrun.ai", code: "K7PD-W3QX")) }
+		XCTAssertTrue(broken?.message.contains("(500)") ?? false, "a broken server is no wrong code")
 	}
 
 	/// One `computerd pair`: what is said, which calls the app gets, and why it stopped.

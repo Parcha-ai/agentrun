@@ -201,6 +201,15 @@ test("bash on the Workspace: what the folder says after a command (a file not sa
   assert.deepEqual(await call([tool], "bash", { command: "echo out" }), { text: "out\n\n[f is not saved]\n", isError: false });
 });
 
+test("bash on the Workspace: what is said after a command that ran past its limit stands below its output, however long that is", async () => {
+  const local = localWorkspace(scratch());
+  const env = piEnv({ ...local, exec: async (...args) => ({ ...(await local.exec(...args)), timedOut: true, note: "its end is not confirmed" }) }, { cwd: "/workspace", env: { PATH: "/usr/bin:/bin" }, defaultTimeoutS: 120 });
+  const tool = hostToolsOf({ env: async () => env }, ["bash"], ctx, new Map(), [bashTool()])[0];
+  const answer = await call([tool], "bash", { command: "seq 1 50000" });
+  assert.match(answer.text, /^\[earlier output omitted\]\n/);
+  assert.match(answer.text, /\n50000\n\n\[its end is not confirmed\]\n/);
+});
+
 test("bash on the Workspace: a long output keeps its tail, and is spilled whole to .agentrun/output/ in the run's folder, which read opens", async () => {
   const root = scratch();
   const { env, tool } = bashOn(root);

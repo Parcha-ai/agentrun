@@ -18,6 +18,9 @@ stand-in session with the CLI's own recorded output:
 - It shows that the session works, and sends Esc on, once an answer has begun or the person sent a message at rest. So the
   hub says when a turn begins (see `live` below), and the shim gives the TUI the start of an answer: a turn somebody else
   or a wake started, or one of a message sent as the last turn ended, can be stopped from its first moment.
+- It draws a call that a page of the session leaves with no result as lost, shows no work, and sends no Esc on. So while a
+  turn runs, the shim ends the page before the first call still running, and before one that ran beside it and is done.
+  They, and what came after them, go over the stream, where the TUI draws them as they are.
 - It takes that sign away when one of its own dialogs (`/help`, `/diff`) closes, and says nothing of it. So while a turn
   works, the shim gives it the start of an answer again every 2 seconds, with nothing in it and nothing sent to the run.
   A turn works from a `live` frame (its start, or a piece of its answer) until its result or the connection's loss: none
@@ -25,7 +28,11 @@ stand-in session with the CLI's own recorded output:
   given after Esc either, until the turn ends or the stop is refused, nor while an answer is being written. A call that
   waits for the person while it runs (the browser's hand-over) is part of its turn.
 - It draws a tool call only under a name it knows (`Bash(npm test)`); a call to `mcp__hands__bash` draws nothing. The
-  shim renames the run's tools for display only. The journal and the console keep their real names.
+  shim renames the run's tools for display only. For Write, WebFetch and WebSearch it also builds the native
+  `tool_use_result` so the terminal draws the written lines, the page's size and status, and the search summary. Tools
+  with no native name keep their line of text followed by the call under the run's name, and any host tool's answer
+  (other than Bash and Read) whose first line is a JSON object with `ok: false` is drawn as an error under it. The
+  journal and the console keep their real names.
 - It draws the person's own prompt as they send it and drops a second copy with the same id. So a client's turn is sent
   back under the client's own id, live and in the history.
 - A message with a picture or a file, or too large for the run's connection (1 MiB), is refused in words by the shim
@@ -117,6 +124,16 @@ message, a `control_request`, or (later, for the run's asks) a `control_response
 message before, under the same `uuid`, and had no answer. If the first was written, nothing is written and the answer
 is the first one's; another text or another person under that `uuid` is refused. If it was not written, it is checked
 as a first one is, and it does not open a run that has ended.
+
+A run whose start or a message brought a model key of its own is opened again only by a message that brings the next key.
+Once such a run has ended, or a stop of it is asked, a client's `user` message is refused and nothing is written: the
+error's `data` is the one a message sent with `expect_mode` `steer` gets (`details.reason` is `mode_not_expected`). The
+shim keeps the words and sends them as the run's next message once the connection has closed (see "An open terminal and a
+run with no session"). Where it still stands 8 seconds later (a long last save, or a computer its owner holds), the shim
+sends them then, once, and says what came of it: that the message is in and goes on once the run has stopped, or the
+server's reason why it is not. Several go one at a time, in the order they were typed, and none behind one that did not
+go in. A message the run took and its stop left unread is in `refused_messages`, and the shim
+says so once.
 
 ## Step 2: the host (`packages/serve`)
 

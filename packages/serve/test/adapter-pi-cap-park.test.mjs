@@ -8,6 +8,7 @@ import { closeOpenSessions, piAdapterSpec, scriptedOrigin } from "./conformance-
 import { capRun, quiet, rootEntries, SONNET, specCap } from "./adapter-pi-cap-support.mjs";
 import { FOLDER_SYNC_FAILED, timelineOf } from "../dist/timeline/index.js";
 import { keepOf } from "../dist/runner/final-sync.js";
+import { liveKey } from "../dist/store/live-place-keys.js";
 import { StoreDeadline } from "../dist/store/store.js";
 import { stores } from "./runner-support.mjs";
 
@@ -182,9 +183,18 @@ test("a park for stale usage asks for no raise, and its computer's release is to
       return { ...spec, keptWords: () => "The desktop is kept for 10 minutes while you decide.", release: async (how) => { releases.push(how); await spec.release?.(how); } };
     };
   };
-  const { row } = await capRun(t, { script, specOf, cap: specCap(100), ms: 30000, runCap: { capUsd: () => 100, modelOf: () => SONNET, async turnBudget() {
+  // A place shared with the run (live-place.ts) ends with this rest: only a message goes on from it.
+  let settings;
+  const storesOf = async () => {
+    const opened = await stores({ runners: 1 });
+    settings = opened.server.settings;
+    await settings.put(liveKey("run-1"), { by: "ada" });
+    return { server: { agents: { create: async () => {} }, runs: opened.server.runs }, store: opened.runners[0] };
+  };
+  const { row } = await capRun(t, { script, specOf, storesOf, cap: specCap(100), ms: 30000, runCap: { capUsd: () => 100, modelOf: () => SONNET, async turnBudget() {
     throw Object.assign(new Error("no fresh cut"), { name: "UsageCutUnavailable" });
   } } });
   assert.equal(row.state, "parked", row.summary);
   assert.deepEqual(releases, [{ parked: "stale" }]);
+  assert.equal(await settings.get(liveKey("run-1")), undefined, "nothing is shared with a run that rests");
 });

@@ -143,6 +143,10 @@ export interface RefusalFigures {
   readonly needsUsd: number;
   /** What the same step needs by itself, its input uncached (ModelCapRequest.alone): never below `needsUsd`. Absent: not known, or no model request's least. */
   readonly freshNeedsUsd?: number;
+  /** The same request at step zero, so a host with a journal can apply its own priced history. */
+  readonly freshStep0Usd?: number;
+  /** Room at the request's standalone minimum to avoid a wrap-up note and pass the first tool call's wrap-up gate. */
+  readonly workNeedsUsd?: number;
   readonly leastCapUsd: number;
   /** A paid call's refusal: the call (its name, hold and basis), so a pause that lands after the refusal can say it again
    *  with the run's spend as it is then (paidRefusal). */

@@ -42,7 +42,7 @@ for (const [harness, what, more, summary] of [
   test(`${harness}: a turn that ${what} is opened by the run's own wake, three times in a row at most; a Stop after the third is kept and takes broke_off away, and it opens again after the person's message`, { timeout: 280_000 }, async (t) => {
     const { api, run, over, wake, view, ends } = await broken(t, harness, more);
     const first = await view();
-    assert.deepEqual([(await ends())[0].state, typeof first.wake?.at], ["stopped", "string"], `it reads when its wake comes: ${JSON.stringify([await ends(), first.status, first.error])}`);
+    assert.deepEqual([(await ends())[0].state, typeof first.wake?.at, first.wake_held], ["stopped", "string", undefined], `it reads when its wake comes: ${JSON.stringify([await ends(), first.status, first.error])}`);
     for (let n = 1; n <= 3; n++) {
       assert.deepEqual(await wake(), ["sent", null], `opening ${n}`);
       await over(n);
@@ -120,10 +120,10 @@ for (const [what, more, state] of [["is over", "", "ended"], ["broke off", "End 
   });
 }
 
-test("a turn that broke off, its run ended by the runner that took it up: nobody there saw who ended it, so no wake opens it", { timeout: 150_000 }, async (t) => {
+test("a turn that broke off, its run ended by the runner that took it up: nobody there saw who ended it, so no wake opens it until a person writes, and the run, its list and the wake's row say that it is held", { timeout: 150_000 }, async (t) => {
   // The first runner is lost as it writes the run's end: the turn's own end is on the record by then.
   let at, lost = 0;
-  const { store, run, wake, view, ends } = await broken(t, "claude-agent", "End interrupted.", {
+  const { api, store, run, over, wake, view, ends } = await broken(t, "claude-agent", "End interrupted.", {
     up: (made) => (at = made),
     runnerTiming: { leaseMs: 5_000, renewEveryMs: 1_000, stopMarginMs: 1_000, pollMs: 20, commandPollMs: 30 },
     failJournalCommit: (_n, batches) => {
@@ -135,8 +135,18 @@ test("a turn that broke off, its run ended by the runner that took it up: nobody
   });
   assert.equal(lost, 1);
   assert.deepEqual((await ends()).map(({ state, brokeOff }) => [state, brokeOff]), [["stopped", undefined]]);
+  const says = async () => {
+    const listed = (await api("GET", "/runs")).body.runs.find((one) => one.run_id === run);
+    const row = (await api("GET", "/triggers")).body.triggers.find((one) => one.target.run_id === run && one.enabled);
+    return [(await view()).wake_held, listed.wake_held, row.wake_held, typeof row.next_at];
+  };
+  assert.deepEqual(await says(), [true, true, true, "string"], "its own wake, an hour off, is held");
   assert.deepEqual([(await view()).wake, await wake()], [undefined, ["skipped", RUN_STOPPED]]);
   assert.deepEqual((await store.commands(run, 0)).filter(({ kind }) => kind === "steer"), []);
+  assert.deepEqual(await says(), [true, true, true, "string"], "held on");
+  assert.ok((await api("POST", `/runs/${run}/messages`, { content: "Go on." })).status < 300);
+  await over(1);
+  assert.deepEqual([await says(), typeof (await view()).wake?.at], [[undefined, undefined, undefined, "string"], "string"], "free again after a person's message, though that turn broke off too");
 });
 
 test("a person who writes just as a wake looks at the run stops nothing: the wake comes after that turn", { timeout: 150_000 }, async (t) => {

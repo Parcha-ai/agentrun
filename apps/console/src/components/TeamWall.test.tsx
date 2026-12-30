@@ -9,7 +9,8 @@ import { LiveRun } from "./LiveRun";
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 let root: Root | undefined;
-afterEach(async () => { await act(async () => root?.unmount()); root = undefined; document.body.replaceChildren(); });
+// The worker that was open is kept in the history's entry, and the next test's page would open on it.
+afterEach(async () => { await act(async () => root?.unmount()); root = undefined; document.body.replaceChildren(); history.replaceState(null, ""); });
 
 const t = madeTeam(Date.now());
 async function page(lead: Run, workers: Run[], over: Parameters<typeof madeClient>[3] = {}, runId = lead.run_id, rows?: Parameters<typeof madeClient>[2]) {
@@ -218,7 +219,7 @@ describe("the page of a run that leads a team", () => {
     const listTriggers = vi.fn(async () => ({ triggers: [madeStart("stock", "No computer was free."), madeStart("cart-totals", "An older try.")] }));
     await page(t.lead, [t.working], { listTriggers });
     const did = await until(() => document.querySelector('[data-start="start-stock"]'));
-    expect(did.textContent).toContain("Did not start");
+    expect(did.textContent).toContain("Needs you");
     expect(did.textContent).toContain("No computer was free.");
     expect(document.querySelectorAll("[data-start]")).toHaveLength(1);
     expect(listTriggers).toHaveBeenCalledTimes(1);
@@ -269,6 +270,20 @@ describe("the page of a run that leads a team", () => {
     expect((await tile("cart-totals")).textContent).toContain("57 min");
     expect((await tile("cart-totals")).textContent).not.toContain("ran ");
   });
+  it("counts its workers by three words, and a word shows all it stands for", async () => {
+    history.replaceState(null, "", "#/runs/lead");
+    const stop = (name: string, pending: object) => ({ ...t.working, run_id: `run-${name}`, team: { lead: "lead", name }, status: "input_required", state: "idle", pending: { kind: "stopped", ...pending } }) as unknown as Run;
+    await page(t.lead, [t.working, t.asks, t.failed, t.asleep, t.done, stop("stopped-one", {}), stop("broken-one", { broke_off: true, message: "The model stopped answering." }),
+      { ...t.working, run_id: "run-paused-one", team: { lead: "lead", name: "paused-one" }, status: "paused", state: "idle" } as unknown as Run,
+      { ...t.working, run_id: "run-idle-one", team: { lead: "lead", name: "idle-one" }, state: "idle", idle_paused: true } as unknown as Run]);
+    await tile("cart-totals");
+    const counts = () => [...document.querySelectorAll('[aria-label="Workers by state"] button')];
+    expect(counts().map((b) => b.textContent)).toEqual(["9 all", "3 needs you", "1 working", "4 resting", "1 paused"]);
+    await says("broken-one", "The model stopped answering.");
+    await says("idle-one", "A message wakes it.");
+    await press(counts()[1]!);
+    expect([...document.querySelectorAll<HTMLElement>("[data-worker]")].map((e) => e.dataset.worker).sort()).toEqual(["run-broken-one", "run-refund-copy", "run-tax-rounding"]);
+  });
   it("gives no time for a worker its lead stopped: when it stopped isn't known", async () => {
     const stopped = { ...t.working, status: "input_required", state: "idle", pending: { kind: "stopped", by_team: true } } as unknown as Run;
     await page(t.lead, [stopped, t.asleep]);
@@ -276,6 +291,19 @@ describe("the page of a run that leads a team", () => {
     await says("cart-totals", "Stopped by its lead");
     expect(about.textContent).toBe("coder · $1.84 reported");
     expect((await tile("currency-switch")).lastElementChild!.textContent).toContain("48 min");
+  });
+  it("says that a resting lead needs you while a worker waits for you and no other works", async () => {
+    history.replaceState(null, "", "#/runs/lead");
+    const waits = { ...t.asks, pending: { kind: "approval", id: "ap1", tool: "bash", args_preview: "{}", requested_at: new Date().toISOString() } } as unknown as Run;
+    const header = () => document.querySelector("[data-title-block]")!.textContent!;
+    await page(t.lead, [waits, t.done]);
+    await until(() => header().includes("One of its workers waits for you."));
+    expect(header()).toContain("Needs you");
+    act(() => root?.unmount());
+    await page(t.lead, [waits, t.working]);
+    await tile("cart-totals");
+    expect(header()).toContain("Resting");
+    expect(header()).not.toContain("Needs you");
   });
   it("asks for an approval with its buttons before the field for a reason", async () => {
     const pending = { kind: "approval", id: "ap1", tool: "bash", args_preview: '{"command":"npm test"}', requested_at: new Date().toISOString() };
@@ -296,6 +324,45 @@ describe("the page of a run that leads a team", () => {
       await act(async () => root!.unmount()); document.body.replaceChildren();
     }
     expect(seen).toEqual([["large", 1, 1, true], ["middle", 2, 2, true], ["small", 4, 4, true]]);
+  });
+  it("takes no press on an answer for half a second after the answers moved, and leaves the keyboard's through", async () => {
+    let clock = 10_000;
+    const now = vi.spyOn(performance, "now").mockImplementation(() => clock);
+    const tap = (el: Element) => act(async () => { el.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail: 1 })); });
+    const approval = (id: string) => ({ ...t.working, status: "input_required", state: "waiting", pending: { kind: "approval", id, tool: "email_send", args_preview: "{}", requested_at: new Date().toISOString() } }) as unknown as Run;
+    let team: Run[] = [t.working, t.asks];
+    const listRuns = async (_n: number, _c: string | null, f: { archived?: boolean } = {}) => ({ runs: f.archived ? [] : team, next_cursor: null });
+    const sendMessage = vi.fn(async (..._: unknown[]) => ({ mode: "answer", message_id: "m" }));
+    const answerApproval = vi.fn(async (..._: unknown[]) => ({}));
+    try {
+      await page(t.lead, team, { listRuns, sendMessage, answerApproval });
+      expect((await tile("refund-copy")).previousElementSibling).toBeNull();
+      // The wall just opened: its answers have to stand first, too.
+      clock += 100;
+      await tap(button("Only the amount")!);
+      expect(sendMessage).not.toHaveBeenCalled();
+      clock += 500;
+      // Another worker asks meanwhile, which the read after this answer shows: its approval stands where the answers were.
+      team = [approval("a1"), t.asks];
+      await tap(button("Only the amount")!);
+      expect(sendMessage).toHaveBeenCalledTimes(1);
+      await until(() => button("Allow once"));
+      expect((await tile("cart-totals")).previousElementSibling).toBeNull();
+      await tap(button("Allow once")!);
+      clock += 499;
+      await tap(button("Allow once")!);
+      expect(answerApproval).not.toHaveBeenCalled();
+      clock += 1;
+      team = [approval("a2"), t.asks];
+      await tap(button("Allow once")!);
+      expect(answerApproval.mock.calls.map((c) => c.slice(1, 3))).toEqual([["a1", "allow"]]);
+      // Its next approval comes into the same place: the second press of a double one is not for it.
+      await until(() => button("Allow once"));
+      await tap(button("Allow once")!);
+      expect(answerApproval).toHaveBeenCalledTimes(1);
+      await press(button("Allow once")!);
+      expect(answerApproval.mock.calls.map((c) => c[1])).toEqual(["a1", "a2"]);
+    } finally { now.mockRestore(); }
   });
   it("asks once before it stops the whole team, also while the lead itself sleeps", async () => {
     const stop = vi.fn(async (_id: string) => ({}));
