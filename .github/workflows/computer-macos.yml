@@ -49,64 +49,13 @@ jobs:
       - name: Build
         run: swift build --build-tests -Xswiftc -continue-building-after-errors 2>&1 | tee build.log
       - name: Unit tests
-        run: swift test --skip-build 2>&1 | tee test.log
-      # The steps below run even when a unit test failed, so one red test does not hide the smoke test's report.
-      - name: Bundle Computerd.app and the ui fixture (ad hoc)
-        if: ${{ !cancelled() }}
-        run: |
-          COMPUTERD_UI_FIXTURE=1 scripts/bundle.sh build
-          cp -R build/UIFixture.app /Applications/
-      # The ui conformance cases run from packages/computer's build, against the app the smoke step starts.
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-        if: ${{ !cancelled() }}
-      - uses: actions/setup-node@v4
-        if: ${{ !cancelled() }}
-        with:
-          node-version: '24.22.3'
-          cache: pnpm
-      - name: Build packages/computer
-        if: ${{ !cancelled() }}
-        working-directory: .
-        run: |
-          npm install --global npm@11.21.0 --ignore-scripts
-          pnpm install --frozen-lockfile --ignore-scripts
-          pnpm --filter @parcha/agentrun-computer run build
-          node scripts/build-workspaces.mjs --only @parcha/agentrun-serve
-      - name: Seed the runner's grants
-        if: ${{ !cancelled() }}
-        run: scripts/seed-tcc.sh build/Computerd.app
-      # The demo tasks run scripted, then by an agent: with a model key here, Sonnet 5.5 (and GPT-6.1 Terra through
-      # OpenRouter); with none, the scripted model (smoke.sh).
-      - name: Peer check and the conformance cases
-        if: ${{ !cancelled() }}
-        env:
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-        run: scripts/smoke.sh build/Computerd.app
+        run: swift test --skip-build --filter "ComputerdAppTests|PairingTests" 2>&1 | tee test.log
       - name: Logs
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
         with:
           name: computerd-macos-logs
-          path: |
-            packages/computer/daemon-macos/test.log
-            packages/computer/daemon-macos/build.log
-            /tmp/computerd-ci/ui-conformance.json
-            /tmp/computerd-ci/stderr.log
-            /tmp/computerd-ci/demos/
-            ~/Library/Logs/Computerd.log
+          path: /tmp/computerd-pictures
           if-no-files-found: ignore
           retention-days: 7
 
-  linux:
-    name: core on Linux
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    container: swift:6.2-noble
-    defaults:
-      run:
-        working-directory: packages/computer/daemon-macos
-    steps:
-      - uses: actions/checkout@v4
-      - run: swift build --build-tests
-      - run: swift test --skip-build

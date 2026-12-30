@@ -43,6 +43,7 @@ let package = Package(
 			linkerSettings: [.linkedFramework("AppKit", .when(platforms: [.macOS]))]
 		),
 		.testTarget(name: "ComputerdKitTests", dependencies: ["ComputerdKit"]),
+		.testTarget(name: "ComputerdAppTests", dependencies: ["ComputerdApp", "ComputerdMac", "ComputerdKit"], swiftSettings: [.swiftLanguageMode(.v5)]),
 		.testTarget(name: "ComputerdMacTests", dependencies: ["ComputerdMac", "ComputerdKit"], swiftSettings: [.swiftLanguageMode(.v5)]),
 	]
 )
