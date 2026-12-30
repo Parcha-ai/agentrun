@@ -10,6 +10,7 @@
 // row's words are; a trigger gone keeps the id the journal wrote.
 import type { Context } from "@earendil-works/chord/context";
 import { sameRound, TRIGGER_LABELS, type TimelineEvent } from "./timeline/index.js";
+import { shownMessage } from "./timeline/timeline.js";
 import { isMessageRow, originOf } from "./timeline/origin.js";
 import { ASK_TOOL } from "./tools.js";
 import type { Offer } from "./questions.js";
@@ -88,11 +89,15 @@ const isMessage = (row: TimelineEvent): boolean => isMessageRow(row) && (row.kin
 /** Each message with what its command and its place say of it: the answers picked, linked by the command request, never by
  *  message text (two identical messages can have different answers); and `of`, on each that follows questions asked as a
  *  list (afterChoices) and on each sent with answers, whether or not those can be shown. A message taken again after a
- *  lost runner is the same message, so it says the same. */
-function withQuestionAnswers(rows: TimelineEvent[], commands: readonly Command[], records: JournalRecords, values: readonly string[]) {
+ *  lost runner is the same message, so it says the same. What the server wrote after a person's words for the agent
+ *  (`added`) is not theirs, and their row is without it. */
+function withQuestionAnswers(rows: TimelineEvent[], commands: readonly Command[], records: JournalRecords, values: readonly string[], redact: (text: string) => string) {
   const { marked, asked } = afterChoices(rows);
   const byRequest = new Map<string, { places: number; shown: TimelineEvent["answers"] }>();
+  const addedTo = new Map<string, { words: string; added: string }>();
   for (const command of commands) {
+    const { text, added } = (command.body ?? {}) as { text?: unknown; added?: unknown };
+    if (command.kind === "steer" && typeof added === "string" && typeof text === "string" && text.endsWith(added)) addedTo.set(commandRequest(command.id), { words: redact(text.slice(0, -added.length).trim()), added });
     const answers = (command.body as { answers?: unknown } | null)?.answers;
     if (command.kind !== "steer" || command.refused !== null || command.takenAt === null || !Array.isArray(answers)) continue;
     const shown = redactedOutputWhole(answers, values);
@@ -100,7 +105,7 @@ function withQuestionAnswers(rows: TimelineEvent[], commands: readonly Command[]
     const places = answers.reduce((most: number, one: { question?: unknown } | null) => Math.max(most, Number(one?.question) + 1 || 1), 1);
     byRequest.set(commandRequest(command.id), { places, shown: Array.isArray(shown) ? shown : undefined });
   }
-  if (!byRequest.size && !marked.size) return rows;
+  if (!byRequest.size && !marked.size && !addedTo.size) return rows;
   const requests = requestsOf(records);
   const requestOf = (row: TimelineEvent) => requests.get(Number(row.id.split(":")[1]));
   const ofRequest = new Map<string, number>();
@@ -108,11 +113,14 @@ function withQuestionAnswers(rows: TimelineEvent[], commands: readonly Command[]
     const request = requestOf(row);
     if (request !== undefined) ofRequest.set(request, of);
   }
-  return rows.map(row => {
-    if (!isMessage(row)) return row;
-    const request = requestOf(row);
+  return rows.map(served => {
+    if (!isMessage(served)) return served;
+    const request = requestOf(served);
+    const added = request === undefined ? undefined : addedTo.get(request);
+    // What stands after the server's line (the names of files) stays. Where the row's cut fell into that line, the words are taken from the command.
+    const row = !added || served.text === null ? served : { ...served, text: served.text.startsWith(added.words + added.added) ? added.words + served.text.slice(added.words.length + added.added.length) : shownMessage(added.words) };
     const sent = request === undefined ? undefined : byRequest.get(request);
-    const of = marked.get(row) ?? (request === undefined ? undefined : ofRequest.get(request)) ?? (sent && (asked.get(row) ?? sent.places));
+    const of = marked.get(served) ?? (request === undefined ? undefined : ofRequest.get(request)) ?? (sent && (asked.get(served) ?? sent.places));
     return of === undefined ? row : { ...row, ...(sent?.shown ? { answers: sent.shown } : {}), of };
   });
 }
@@ -212,7 +220,7 @@ async function timelineRowsNow(deps: ServedTimelineDeps, store: Store, runId: st
       const overCap = capNow === undefined ? timeline : withOverCap(timeline, capNow, { costWords });
       // Each pause at its cap shown as the server's row, and the one it stands at now as its waiting row (withBudgetRows).
       const capped = withBudgetRows(overCap, records.entries as never, { ended });
-      const rows = withApprovalRows(withQuestionAnswers(withAsks(capped), commands, records, values), asksOf(records.entries), answersOf(records.entries, { final }), redact);
+      const rows = withApprovalRows(withQuestionAnswers(withAsks(capped), commands, records, values, redact), asksOf(records.entries), answersOf(records.entries, { final }), redact);
       // A workflow's decisions: their rows among the model nodes' by time, each text shown through the cut set, with as many
       // characters held back from a text stored cut as a held value takes in its widest form (main's decisionShown).
       const receipts = await decisionsOverStore(snapshot, runId, context).catch(() => null);
