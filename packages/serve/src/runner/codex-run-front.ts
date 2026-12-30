@@ -29,7 +29,7 @@ import { ATTACH_HEARTBEAT_MS, ATTACH_IDLE_MS } from "@parcha/agentrun-computer";
 import { widestForm } from "../held-form.js";
 import { WebSocket, WebSocketServer } from "ws";
 import type { Store } from "../store/store.js";
-import { endClients, quoted, recordOutput, SESSION_GONE, SHELL_MS, type SessionEnd, userShellRecord } from "./codex-front.js";
+import { END_GRACE_MS, endClients, quoted, recordOutput, SESSION_GONE, SHELL_MS, type SessionEnd, userShellRecord } from "./codex-front.js";
 import { WAKE_HEADER } from "../idle-pause.js";
 import { type AttachCaller, CALLER_PROOF_HEADER, provenCaller, SESSION_CALLER } from "../run-caller.js";
 import { CLAUDE_SCREEN, type ScreenRules, screenClient } from "./claude-run-screen.js";
@@ -51,10 +51,14 @@ export interface AttachableSession {
   attach(client: { send(message: RpcMessage): void }, door: AttachDoor): { receive(message: RpcMessage): void; close(): void };
   /** A person's command's record (`<user_shell_command>`) put into the run's thread for the model (CodexAttachHub.record). */
   record?(text: string): Promise<void>;
+  /** The session's folders on the runner, each with the name a client is shown for it (CodexAttachHub.folders). */
+  folders?(): ReadonlyMap<string, string>;
   /** Whether a turn of the session runs now and no stop has reached it (AdapterSession.turning). */
   readonly turning?: boolean;
   /** A Claude session's background commands alive now (the hub's `background`): each list replaces the last. */
   background?(tasks: readonly { task_id: string; description: string }[]): void;
+  /** A Claude session's own notice to every client (the hub's `said`): `keep` also sends it once to each client that joins later. */
+  said?(words: string, options?: { readonly keep?: boolean }): void;
 }
 
 /** The run's ways in for a client: its message (the run's next turn, under the client's id, from the person the server
@@ -67,12 +71,19 @@ export interface AttachableSession {
  *  `interrupt` answers true when it stopped one thing: the turn running, or, with none running, the oldest message whose
  *  turn has not begun (unbegun-messages.ts). `named`: the client named the turn it stops, which is no waiting message's. */
 export interface AttachDoor {
-  submit(text: string, id: string, caller?: AttachCaller, again?: boolean): Promise<void>;
+  /** `asked`: a Claude client's `question_asked_at` (attachMessage). */
+  submit(text: string, id: string, caller?: AttachCaller, again?: boolean, asked?: string | null): Promise<void>;
+  /** The question the run waits on (attachQuestion), for a Claude client of a session held on it. */
+  question?(): Promise<HeldQuestion | undefined>;
   interrupt(named?: boolean): Promise<boolean | void>;
+  /** Writes a client's stop on its waiting message's row (Store.stopWaiting). */
+  stopWaiting?(id: string): Promise<boolean>;
   stopTask?(id: string): Promise<void>;
   files?(query: string): Promise<FileSuggestions>;
   diff?(): Promise<Record<string, unknown> | undefined>;
   check?(text: string, caller?: AttachCaller): Promise<string>;
+  /** The record of `caller`'s `!command` goes to the model next (attachWrote). */
+  wrote?(caller?: AttachCaller): Promise<void>;
 }
 
 /** The run's shell in its computer, for a person's `!command`: the run's folder there (`cwd`), and a command run in it
@@ -127,6 +138,9 @@ export interface RunFront {
   busy(): boolean;
   /** The notice (RunFrontOptions.notice), read now and sent to a client whose thread was answered, if one is attached. */
   tell(): void;
+  /** A notice that holds for the rest of this front: sent once to every client attached now and to each that joins later.
+   *  Calling it again once set does nothing. */
+  say(words: string): void;
   /** Whether a client's stop is kept for the message of this id, whose turn has not begun (unbegun-messages.ts). */
   stopped(id: string): boolean;
   /** The turn of a client's message has begun, or none will. True when a stop was kept for it: the turn is stopped at once. */
@@ -169,6 +183,8 @@ export interface RunFrontOptions {
   /** A run started with no input: held this long for its first client. */
   readonly firstMs?: number;
   readonly graceMs?: number;
+  /** How long a client's stop of its waiting message is unanswered at most (STOP_ANSWER_MS). */
+  readonly stopWaitMs?: number;
   /** Whether a background command still runs (the loop's look, no look of its own): the run then holds `backgroundMs` past
    *  the last client, not `graceMs`. */
   readonly alive?: () => boolean;
@@ -224,6 +240,8 @@ export const ATTACH_SEND_MAX = 8 << 20;
 export const NO_COMPUTER = "agentrun: this run has no computer with bash granted, so a ! command has nowhere to run: give its agent a computer (a sandbox) and the bash tool";
 /** The most `!command`s one client runs at once: one past it is refused in words until one ends. */
 export const USER_SHELLS_MAX = 4;
+/** What the client of a person's `!command` is told when its record did not reach the model. */
+export const SHELL_NOT_READ = "agentrun: the agent was not given this command or its output. Tell it what it needs to know.";
 /** What a person's client is told once, the first time a `!command` of theirs is on the run's timeline: a line Codex's TUI
  *  shows as a warning (app-server's `warning` notification, `{ threadId, message }`). It is the client's alone: never in
  *  the thread's record, the timeline or the run's messages, and no turn. */
@@ -281,16 +299,53 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
   // A stop of the run's turn that failed is told each client in plain words (STOP_FAILED), on either screen.
   const given = opts.door;
   const unbegun = unbegunMessages();
-  /** A client's stop: of the turn running, or, before its message's turn has begun, of that message. One that names its
-   *  turn is that turn's alone. A session that cannot tell whether a turn runs is told to stop, as ever. */
+  /** How many clients' stops of the turn that runs are not done yet: it still reads as running. */
+  let stopping = 0;
+  /** A client's stop: of the turn running, or, before its message's turn has begun, of that message. Each stops one thing:
+   *  one that comes while the turn is still stopping is of the message that comes next. One that names its turn is that
+   *  turn's alone. A session that cannot tell whether a turn runs is told to stop, as ever. A stop of a message is
+   *  answered once it is on the message's row, or once the message was taken or refused. Where that fails
+   *  the client is told to stop it again, and its next stop is this message's: the stop stays kept in this runner, and a
+   *  write whose answer was lost may stand. One still open after `stopWaitMs` is answered as done: it is kept here and
+   *  written once it can be, and an error reads as not stopped. */
   const interrupt = async (named = false): Promise<boolean> => {
     const { turning } = opts.session;
-    if (!named && turning === false && unbegun.stopNext()) return true;
-    await opts.pressed?.();
-    await stopTold(() => given.interrupt());
+    const kept = !named && (turning === false || stopping > 0) ? unbegun.stopNext() : undefined;
+    if (kept) {
+      // Where no row of it waits any more, this runner took it, and stops its turn as that begins: only this runner's own
+      // loss in between lets it run.
+      const holds = async (): Promise<void> => {
+        if ((await kept.sent) && !kept.used()) await given.stopWaiting?.(kept.id);
+      };
+      let timer: NodeJS.Timeout | undefined;
+      const late = new Promise<true>((resolve) => (timer = setTimeout(() => resolve(true), opts.stopWaitMs ?? STOP_ANSWER_MS)));
+      const held = holds().then(() => true as const, (error: unknown) => kept.used() || { cause: error });
+      const told = await Promise.race([held, late]);
+      clearTimeout(timer);
+      if (told === true) return true;
+      kept.untold();
+      throw new Error(STOP_NOT_KEPT, told || {});
+    }
+    stopping += 1;
+    try {
+      await opts.pressed?.();
+      await stopTold(() => given.interrupt());
+    } finally {
+      stopping -= 1;
+    }
     return turning === true;
   };
-  opts = { ...opts, door: { submit: (text, id, caller, again) => (again ? unsure(given.submit(text, id, caller, again)) : unbegun.took(id, () => unsure(given.submit(text, id, caller)))), interrupt, ...(given.stopTask ? { stopTask: (id) => given.stopTask!(id) } : {}), ...(given.files ? { files: (query) => given.files!(query) } : {}), ...(given.diff ? { diff: () => given.diff!() } : {}), ...(given.check ? { check: (text, caller) => given.check!(text, caller) } : {}) } };
+  /** The clients' messages the door has and has not answered. */
+  const atDoor = new Set<Promise<void>>();
+  const answering = (sent: Promise<void>): Promise<void> => {
+    atDoor.add(sent);
+    void sent.catch(() => undefined).then(() => atDoor.delete(sent));
+    return sent;
+  };
+  opts = { ...opts, door: { submit: (text, id, caller, again, asked) => {
+    const submit = () => (asked !== undefined ? given.submit(text, id, caller, again, asked) : again ? given.submit(text, id, caller, again) : given.submit(text, id, caller));
+    return answering(again ? unsure(submit()) : unbegun.took(id, () => unsure(submit())));
+  }, ...(given.question ? { question: () => given.question!() } : {}), interrupt, ...(given.stopTask ? { stopTask: (id) => given.stopTask!(id) } : {}), ...(given.files ? { files: (query) => given.files!(query) } : {}), ...(given.diff ? { diff: () => given.diff!() } : {}), ...(given.check ? { check: (text, caller) => given.check!(text, caller) } : {}), ...(given.wrote ? { wrote: (caller) => given.wrote!(caller) } : {}) } };
   const graceMs = opts.graceMs ?? ATTACH_HOLD_GRACE_MS;
   const idleMs = opts.idleMs ?? Infinity;
   const { heartbeatMs, silentMs, sendMax = ATTACH_SEND_MAX } = opts.liveness ?? { heartbeatMs: ATTACH_HEARTBEAT_MS, silentMs: ATTACH_IDLE_MS };
@@ -330,6 +385,15 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
     if (telling !== ws) return;
     telling = undefined;
     tellNotice();
+  };
+  /** A notice that holds for the rest of this front (RunFront.say): sent once to every joined client and to each that
+   *  joins later. */
+  let heldWords: string | undefined;
+  const toldHeld = new WeakSet<WebSocket>();
+  const tellHeld = (ws: WebSocket, sendOne: (words: string, sent: () => void) => boolean): void => {
+    if (heldWords === undefined || toldHeld.has(ws)) return;
+    toldHeld.add(ws);
+    sendOne(heldWords, () => {});
   };
   const openedAt = Date.now();
   let joined = false;
@@ -397,7 +461,7 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
       // rewritten: checked one piece at a time, a value cut across pieces would pass each check and join whole in the
       // client. Its item's end carries the whole text, rewritten as one frame.
       const streamed = typeof message.method === "string" && STREAMED.some(([kind]) => kind.test(message.method as string));
-      const shown = streamed ? text : asRunFolderText(text, sessionFolder);
+      const shown = streamed ? text : asRunFolderText(text, sessionFolder, opts.session.folders?.());
       try {
         if (shown !== text && redact(shown) === shown) text = shown;
       } catch {}
@@ -450,8 +514,10 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
       // Its thread answered: the notice goes on that thread, after the answer.
       const threadId = answers === "thread/start" || answers === "thread/resume" ? (message.result as { thread?: { id?: unknown } } | undefined)?.thread?.id : undefined;
       if (typeof threadId === "string") {
-        noticed.set(ws, (words, sent) => toClient({ method: "warning", params: { threadId, message: words }, emittedAtMs: Date.now() }, sent));
+        const tellOne = (words: string, sent: () => void) => toClient({ method: "warning", params: { threadId, message: words }, emittedAtMs: Date.now() }, sent);
+        noticed.set(ws, tellOne);
         tellNotice();
+        tellHeld(ws, tellOne);
       }
     } }, caller === undefined ? opts.door : { submit: (text, id) => opts.door.submit(text, id, caller), interrupt: (named) => opts.door.interrupt(named) });
     let gone = false;
@@ -596,7 +662,14 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
         // Cut by the run's redactor before the record keeps its first RECORD_CHARS, so no held value is cut in two there.
         const shown = opts.redact(output);
         const ms = completedAt - startedAt;
-        if (opts.session.record) await opts.session.record(opts.redact(userShellRecord(toRun, exitCode, ms, shown))).catch((error: unknown) => opts.log?.(`codex-run-front: a person's command's record did not reach the thread: ${error instanceof Error ? error.name : "failure"}`));
+        // The thread is the harness's own, not the store's: what the record ends is written just before it, or it is not given.
+        if (opts.session.record) await (async () => {
+          await opts.door.wrote?.(caller);
+          await opts.session.record!(opts.redact(userShellRecord(toRun, exitCode, ms, shown)));
+        })().catch((error: unknown) => {
+          opts.log?.(`codex-run-front: a person's command's record did not reach the thread: ${error instanceof Error ? error.name : "failure"}`);
+          toClient({ method: "warning", params: { threadId, message: SHELL_NOT_READ }, emittedAtMs: Date.now() });
+        });
         // The row takes the record's own parts, cut as the record is: never the output as it came.
         const onTimeline = opts.shellRow
           ? await opts.shellRow({ command: opts.redact(toRun), exitCode, durationMs: ms, output: opts.redact(recordOutput(shown)) }).then(() => true, (error: unknown) => (opts.log?.(`codex-run-front: a person's command's row did not reach the run's timeline: ${error instanceof Error ? error.name : "failure"}`), false))
@@ -618,7 +691,7 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
       rules,
       session: opts.session,
       // The hub names no caller: the front's is put in its place.
-      door: { submit: (text, id, _, again) => again ? opts.door.submit(text, id, caller, true) : caller === undefined ? opts.door.submit(text, id) : opts.door.submit(text, id, caller), interrupt: () => opts.door.interrupt(), ...(opts.door.stopTask ? { stopTask: opts.door.stopTask } : {}), ...(opts.door.files ? { files: opts.door.files } : {}), ...(opts.door.diff ? { diff: opts.door.diff } : {}) },
+      door: { submit: (text, id, _, again, asked) => asked !== undefined ? opts.door.submit(text, id, caller, again, asked) : again ? opts.door.submit(text, id, caller, true) : caller === undefined ? opts.door.submit(text, id) : opts.door.submit(text, id, caller), ...(opts.door.question ? { question: opts.door.question } : {}), interrupt: () => opts.door.interrupt(), ...(opts.door.stopTask ? { stopTask: opts.door.stopTask } : {}), ...(opts.door.files ? { files: opts.door.files } : {}), ...(opts.door.diff ? { diff: opts.door.diff } : {}) },
       redact: opts.redact,
       ...(opts.held ? { held: opts.held } : {}),
       ...(opts.ahead ? { ahead: opts.ahead } : {}),
@@ -684,11 +757,27 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
     promised: () => void (promised = true),
     idle: (now = Date.now()) => idleMs !== Infinity && shells.size === 0 && !working() && (opts.woken === true && !joined ? !waited(now) || now - usedAt >= idleMs : now - usedAt >= idleMs && present(now)),
     tell: tellNotice,
+    say: (words: string) => {
+      if (heldWords !== undefined) return;
+      heldWords = words;
+      if (opts.screen) {
+        opts.session.said?.(words, { keep: true });
+        return;
+      }
+      for (const [ws, tellOne] of noticed) tellHeld(ws, tellOne);
+    },
     stopped: unbegun.stopped,
     begun: unbegun.begun,
     close: async (end = SESSION_GONE) => {
       clearInterval(beat);
       for (const stop of shells.values()) stop.abort();
+      // A message the door still has is answered before its client's line closes, for END_GRACE_MS at most: a client that
+      // loses the answer cannot tell whether the run took it.
+      if (atDoor.size > 0) {
+        let timer: NodeJS.Timeout | undefined;
+        await Promise.race([Promise.allSettled(atDoor).then(() => new Promise((resolve) => setImmediate(resolve))), new Promise((resolve) => (timer = setTimeout(resolve, END_GRACE_MS)))]);
+        clearTimeout(timer);
+      }
       await endClients(clients, end);
       for (const ws of clients) ws.terminate();
       wss.close();
@@ -789,16 +878,20 @@ export function sessionFolderOf(message: RpcMessage, answers?: string): string |
 }
 
 /** `text`, a message's JSON as a client is sent it, with the session's folder on the runner (`folder`), and every path
- *  under it, named as the run's folder (RUN_FOLDER) where it is written as a whole path in a string: the folder alone, or
- *  followed by a `/`, a closing quote or an escape. A path split, encoded, or counted (a text element's byte range) is
- *  left as it is: this is the client's view, cosmetic only, and the session's own folder is unchanged. */
-export function asRunFolderText(text: string, folder: string | undefined): string {
-  if (!folder) return text;
-  const said = JSON.stringify(folder).slice(1, -1);
-  if (!text.includes(said)) return text;
+ *  under it, named as the run's folder (RUN_FOLDER) where it is written as a whole path in a string: never the start of a
+ *  longer name (`<folder>-old`, `<folder>.bak`). A path split, encoded, or counted (a text element's byte range) is
+ *  left as it is: this is the client's view, cosmetic only, and the session's own folder is unchanged. `others`: more of
+ *  the session's folders, each with its own name (AttachableSession.folders). */
+export function asRunFolderText(text: string, folder: string | undefined, others?: ReadonlyMap<string, string>): string {
+  const names = new Map([...(others ?? []), ...(folder ? [[folder, RUN_FOLDER] as const] : [])].map(([path, name]) => [JSON.stringify(path).slice(1, -1), JSON.stringify(name).slice(1, -1)]));
+  // The longest first: a folder inside another has its own name.
+  const said = [...names.keys()].filter((path) => path.length > 1 && text.includes(path)).sort((a, b) => b.length - a.length);
+  if (!said.length) return text;
   // As a whole path only: never inside a longer one (`/var<folder>/x`: a path character before it), and at its end only
-  // (the folder itself, or a path under it, never a longer name it begins).
-  return text.replace(new RegExp(`(?<![A-Za-z0-9._~/-])${said.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?=/|"|\\\\|$)`, "g"), RUN_FOLDER);
+  // (the folder itself, or a path under it, never a longer name it begins). A line's start or a tab before it is an
+  // escape in this text, its letter no part of a path.
+  const paths = said.map((path) => path.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+  return text.replace(new RegExp(`(?:(?<![A-Za-z0-9._~/-])|(?<=\\\\[nrt]))(?:${paths})(?![\\p{L}\\p{N}_~+@%=#-]|\\.[\\p{L}\\p{N}_])`, "gu"), (path) => names.get(path)!);
 }
 
 /** `message` as a client is shown it (asRunFolderText). */
@@ -963,9 +1056,30 @@ export function pageAsked(method: unknown, params: unknown): PageAsked | undefin
   return { threadId, newestFirst: method === "thread/items/list" ? page.sortDirection === "desc" : page.sortDirection !== "asc", fromEnd: (page.cursor ?? null) === null, oneTurn: method === "thread/items/list" && (rest.turnId ?? null) !== null };
 }
 
-/** The end of a thread's text, known by `known` and by `page`, a page of its history: the two joined where they overlap,
- *  so a page that says less, or an older one, never shortens it. With no overlap the page comes after. */
-function joinedEnd(known: string, page: string): string {
+/** A message of a thread as its end keeps it: Codex gives it one id, live and in every page of the history. */
+type Piece = { readonly id: unknown; readonly text: string };
+const textOf = (pieces: readonly Piece[]): string => pieces.map((one) => one.text).join("");
+/** Whether the text of one of two messages under one id holds the other's: they are one message, whole and in part. */
+const holds = (one: Piece, other: Piece): boolean => one.text.includes(other.text) || other.text.includes(one.text);
+/** Whether each of `pieces` has an id of its own among them. */
+const eachNamed = (pieces: readonly Piece[]): boolean => pieces.every((one) => typeof one.id === "string" && one.id !== "") && new Set(pieces.map((one) => one.id)).size === pieces.length;
+
+/** The end of a thread's text, known by `known` and by `page`, a page of its history: the two joined at a message both
+ *  hold, so a page that says less, or an older one, never shortens it. With none the page comes after. Where a message
+ *  has no id of its own, or one id stands on two messages (neither text holds the other), they are joined by their
+ *  letters. */
+function joinedEnd(known: readonly Piece[], page: readonly Piece[]): readonly Piece[] {
+  const two = known.some((one) => page.some((other) => other.id === one.id && !holds(one, other)));
+  if (two || !eachNamed(known) || !eachNamed(page)) return [{ id: undefined, text: joinedText(textOf(known), textOf(page)) }];
+  const at = known.findIndex((one) => page.some((other) => other.id === one.id));
+  if (at === -1) return [...known, ...page];
+  const on = page.findIndex((one) => one.id === known[at]!.id);
+  // What is kept of a message may be its end alone.
+  const whole = new Map<unknown, Piece>();
+  for (const one of [...known, ...page]) if (one.text.length >= (whole.get(one.id)?.text.length ?? 0)) whole.set(one.id, one);
+  return [...(at > on ? known.slice(0, at) : page.slice(0, on)), ...(known.length - at > page.length - on ? known.slice(at) : page.slice(on))].map((one) => whole.get(one.id)!);
+}
+function joinedText(known: string, page: string): string {
   if (known.includes(page)) return known;
   if (page.includes(known)) return page;
   for (let n = Math.min(known.length, page.length) - 1; n > 0; n--) {
@@ -975,11 +1089,11 @@ function joinedEnd(known: string, page: string): string {
   return known + page;
 }
 
-type Said = { type?: unknown; text?: unknown };
+type Said = { type?: unknown; id?: unknown; text?: unknown };
 const says = (item: unknown): item is Said & { text: string } => (item as Said | null)?.type === "agentMessage" && typeof (item as Said).text === "string";
 /** An entry of a thread's history: a turn with its items, or one item (thread/items/list). */
 type Entry = { items?: unknown; item?: unknown } | null;
-const textsOf = (entry: Entry): string[] => (Array.isArray(entry?.items) ? entry.items : [entry?.item]).filter(says).map((item) => item.text);
+const piecesOf = (entry: Entry): Piece[] => (Array.isArray(entry?.items) ? entry.items : [entry?.item]).filter(says).map(({ id, text }) => ({ id, text }));
 function withTexts(entry: Entry, texts: readonly string[]): Entry {
   let at = 0;
   const one = (item: unknown): unknown => (says(item) ? { ...item, text: texts[at++]! } : item);
@@ -987,36 +1101,44 @@ function withTexts(entry: Entry, texts: readonly string[]): Entry {
 }
 
 /** One client's view of what each thread said, its messages read as one text: in a thread's history, and as they come live.
- *  `end`: the end of what a thread said, shorter than the longest value, in memory alone, and `turn`, the same as its turn
- *  began. Each thread is read by itself. */
+ *  `end`: the end of what a thread said, shorter than the longest value, in memory alone, by its last messages, and
+ *  `turn`, the same as its turn began. Each thread is read by itself. */
 function threadSeams(held: () => readonly string[]): { covered(message: RpcMessage, asked?: PageAsked): RpcMessage; end(threadId: unknown): string } {
-  const ends = new Map<unknown, { end: string; turn: string }>();
-  const end = (threadId: unknown): string => ends.get(threadId)?.end ?? "";
-  const keep = (threadId: unknown, said: string, turn = ends.get(threadId)?.turn ?? ""): void => {
+  const ends = new Map<unknown, { end: readonly Piece[]; turn: string }>();
+  const last = (threadId: unknown): readonly Piece[] => ends.get(threadId)?.end ?? [];
+  const end = (threadId: unknown): string => textOf(last(threadId));
+  const keep = (threadId: unknown, said: readonly Piece[], turn = ends.get(threadId)?.turn ?? ""): void => {
     const longest = held().reduce((most, one) => Math.max(most, one.length), 0);
     ends.delete(threadId);
-    if (longest > 1) ends.set(threadId, { end: said.slice(1 - longest), turn });
+    let room = longest - 1;
+    const kept = said.slice(-MESSAGES_KEPT).reverse().map(({ id, text }) => {
+      const shown = room > 0 ? text.slice(-room) : "";
+      room -= shown.length;
+      return { id, text: shown };
+    });
+    if (longest > 1) ends.set(threadId, { end: kept.reverse(), turn });
     if (ends.size > THREADS_KEPT) ends.delete(ends.keys().next().value);
   };
   /** The end kept as a page that says `said` leaves it. */
-  const paged = (threadId: unknown, said: string): void => keep(threadId, joinedEnd(end(threadId), said));
+  const paged = (threadId: unknown, said: readonly Piece[]): void => keep(threadId, joinedEnd(last(threadId), said));
   /** `list`, entries of a thread's history, covered, and what they say, oldest first. `before`: what was said before
    *  them. `part`: more was said before or after them than they show, so a piece of a value a text begins or ends with,
    *  or is, is covered by itself too. */
-  const read = (list: readonly Entry[], { newestFirst = false, before = "", part = false }): { list: readonly Entry[]; said: string } => {
+  const read = (list: readonly Entry[], { newestFirst = false, before = "", part = false }): { list: readonly Entry[]; said: readonly Piece[] } => {
     const inOrder = newestFirst ? [...list].reverse() : list;
-    const own = inOrder.map(textsOf);
-    const texts = own.flat();
-    if (!texts.length) return { list, said: "" };
+    const own = inOrder.map(piecesOf);
+    const said = own.flat();
+    const texts = said.map((one) => one.text);
+    if (!texts.length) return { list, said };
     const values = held().filter((one) => one.length >= MIN_SECRET);
     const ends = part ? endsCut(values) : (text: string) => text;
     const inside = (text: string): boolean => part && text.length >= FRAGMENT_MIN && values.some((one) => one.length > text.length && one.includes(text));
     const seams = coveredEdges([before, ...texts], values, true)?.slice(1) ?? texts;
     const shown = seams.map((text) => (inside(text) ? "[redacted]" : ends(text)));
-    if (shown.every((text, n) => text === texts[n])) return { list, said: texts.join("") };
+    if (shown.every((text, n) => text === texts[n])) return { list, said };
     let at = 0;
     const covered = inOrder.map((entry, n) => (own[n]!.length ? withTexts(entry, shown.slice(at, (at += own[n]!.length))) : entry));
-    return { list: newestFirst ? covered.reverse() : covered, said: texts.join("") };
+    return { list: newestFirst ? covered.reverse() : covered, said };
   };
   /** An answer's history covered: a thread's turns, a page of them, a page of items. */
   const history = (message: RpcMessage, asked?: PageAsked): RpcMessage => {
@@ -1025,19 +1147,19 @@ function threadSeams(held: () => readonly string[]): { covered(message: RpcMessa
     let out: Record<string, unknown> = result;
     if (Array.isArray(result.thread?.turns)) {
       const { list, said } = read(result.thread.turns as Entry[], {});
-      if (said) paged(result.thread.id, said);
+      if (said.length) paged(result.thread.id, said);
       if (list !== result.thread.turns) out = { ...out, thread: { ...result.thread, turns: list } };
     }
     if (!asked) return out === result ? message : { ...message, result: out };
     const { threadId, newestFirst, fromEnd, oneTurn } = asked;
     if (Array.isArray(result.initialTurnsPage?.data)) {
       const { list, said } = read(result.initialTurnsPage.data as Entry[], { newestFirst, part: true });
-      if (said && newestFirst && fromEnd) paged(threadId, said);
+      if (said.length && newestFirst && fromEnd) paged(threadId, said);
       if (list !== result.initialTurnsPage.data) out = { ...out, initialTurnsPage: { ...result.initialTurnsPage, data: list } };
     }
     if (Array.isArray(result.data)) {
       const { list, said } = read(result.data as Entry[], { newestFirst, part: true });
-      if (said && !oneTurn && (newestFirst ? fromEnd : (result.nextCursor ?? null) === null)) paged(threadId, said);
+      if (said.length && (!oneTurn || !end(threadId)) && (newestFirst ? fromEnd : (result.nextCursor ?? null) === null)) paged(threadId, said);
       if (list !== result.data) out = { ...out, data: list };
     }
     return out === result ? message : { ...message, result: out };
@@ -1048,14 +1170,19 @@ function threadSeams(held: () => readonly string[]): { covered(message: RpcMessa
     const params = message.params as { item?: unknown; turn?: Entry; threadId?: unknown } | undefined;
     if ((method === "item/started" || method === "item/completed") && says(params?.item)) {
       const { item, threadId } = params;
-      const before = end(threadId);
+      const known = last(threadId);
+      const whole: Piece = { id: item.id, text: item.text };
+      // A page may have shown this message, or its beginning, before it comes live whole.
+      const shown = known.findIndex((one) => one.id === whole.id && one.text !== "" && holds(one, whole));
+      const at = shown === -1 ? known.length : shown;
+      const before = textOf(known.slice(0, at));
       const text = before ? wentOn(before, item.text, held()) : item.text;
-      if (method === "item/completed") keep(threadId, before + item.text);
+      if (method === "item/completed") keep(threadId, [...known.slice(0, at), whole, ...known.slice(at + 1)]);
       return text === item.text ? message : { ...message, params: { ...params, item: { ...item, text } } };
     }
     if ((method === "turn/started" || method === "turn/completed") && params?.turn) {
       const { turn, threadId } = params;
-      if (method === "turn/started") keep(threadId, end(threadId), end(threadId));
+      if (method === "turn/started") keep(threadId, last(threadId), end(threadId));
       const { list } = read([turn], { before: ends.get(threadId)?.turn ?? "", part: true });
       return list[0] === turn ? message : { ...message, params: { ...params, turn: list[0] } };
     }
@@ -1065,6 +1192,8 @@ function threadSeams(held: () => readonly string[]): { covered(message: RpcMessa
 }
 /** How many threads' ends one client's view keeps: the run's own and its sub-agents'. */
 const THREADS_KEPT = 32;
+/** How many of a thread's last messages its end knows by their ids. */
+const MESSAGES_KEPT = 64;
 
 /** A client's streamed items: only those whose start (`item/started`) it was sent (`sent`, called once the frame went to
  *  it, its withheld shape included) stream to it, through streamScreen; one it joined in the middle of (a TUI that
@@ -1100,13 +1229,27 @@ const CLIENT_ID = /^[A-Za-z0-9_-]{1,64}$/;
  *  under the client's id. A message the run takes as something else (the decline of an approval it waits on) is no turn
  *  of the client's: refused to it, in words. `said`: the person the server named at the client's attach, with its proof
  *  (run-caller.ts provenCaller), as the session hands it on: a turn whose proof does not hold for this run is refused,
- *  so a run's own process never names a person of its own. */
-export async function attachMessage(store: Store, sealKey: Buffer, runId: string, text: unknown, id: unknown, refuseHarness: (harness: string) => Promise<void>, said?: unknown, data?: string, env?: NodeJS.ProcessEnv, again?: boolean): Promise<void> {
+ *  so a run's own process never names a person of its own. `ownKey`: the run spends on a model key its caller handed it
+ *  (claim-secrets.ts everHeld), which its end erases. Only that caller hands the next one, so a client's turn never opens
+ *  such a run again: once it has ended, or a stop of it is asked, the turn is refused (RUN_OVER), nothing written. */
+export async function attachMessage(store: Store, sealKey: Buffer, runId: string, text: unknown, id: unknown, refuseHarness: (harness: string) => Promise<void>, said?: unknown, data?: string, env?: NodeJS.ProcessEnv, again?: boolean, ownKey?: boolean, asked?: string | null): Promise<void> {
   try {
-    await turnOf(store, sealKey, runId, text, id, refuseHarness, said, data, env, again);
+    await turnOf(store, sealKey, runId, text, id, refuseHarness, said, data, env, again, ownKey, asked);
   } catch (error) {
     throw await toldClient(error, DOOR_FAILED);
   }
+}
+
+/** The question run `runId` waits on, as a parked run's read names it, and when it was asked; undefined when it waits on
+ *  none. */
+export interface HeldQuestion {
+  readonly text: string;
+  readonly asked_at: string;
+}
+export async function attachQuestion(store: Store, sealKey: Buffer, runId: string): Promise<HeldQuestion | undefined> {
+  const { momentOverStore } = await import("../store-view.js");
+  const moment = await momentOverStore(store, runId, { origin: "", serverSecrets: () => [], sealKey });
+  return moment?.questionAskedAt !== undefined && moment.questionWords !== undefined ? { text: moment.questionWords, asked_at: moment.questionAskedAt } : undefined;
 }
 
 /** What a client is told of a turn (or a `!command`'s check, CHECK_FAILED) that failed: a refusal written for it as it is
@@ -1116,6 +1259,9 @@ export async function attachMessage(store: Store, sealKey: Buffer, runId: string
 // a client told to send it again would send a second turn.
 export const DOOR_FAILED = "agentrun: the server failed on the message, which may still have reached the run: check the conversation before you send it again";
 export const CHECK_FAILED = "agentrun: the server failed on its check: send it again";
+/** What a client is told of a turn that came as its run ended, on a run whose caller hands the next model key (attachMessage
+ *  `ownKey`): nothing was written, and the same words sent to the run as a message (POST /runs/{id}/messages) go on with it. */
+export const RUN_OVER = "agentrun: the run ended before it took this message, so it was not sent. Send it again";
 /** A Claude client's turn as its hub takes it: a failure told as DOOR_FAILED, after which the turn may still have reached
  *  the run, is marked `mayHaveReached`, so a stop sent while the door held it still goes to it (the hub's join). Marked by
  *  its words, which are all that crosses a run's channel (heldDoor). */
@@ -1162,6 +1308,11 @@ async function refusalForClient(error: unknown): Promise<boolean> {
 /** What a client is told of a stop of the run's turn that failed (the session's, whose failure may name the runner's
  *  insides: an address, a socket): STOP_FAILED, the failure its cause, never sent. */
 export const STOP_FAILED = "agentrun: the run's turn was not stopped: stop it again";
+/** What a client is told of a stop of its waiting message that could not be written on it. */
+export const STOP_NOT_KEPT = "agentrun: the message may not be stopped yet: stop it again";
+/** How long a client's stop of its waiting message is unanswered: the message's check may still be out, and what the client
+ *  sends next waits for the answer. */
+const STOP_ANSWER_MS = 10_000;
 async function stopTold(interrupt: () => Promise<boolean | void>): Promise<void> {
   try {
     await interrupt();
@@ -1176,9 +1327,15 @@ const ATTACH_RECEIPT_DAYS = 7;
 const DECLINED = "agentrun: the message declined the call the run waits on; no turn of its own starts. Read the thread for what ran.";
 const ANOTHER = "agentrun: another message was sent under this id, or by another person: this one is not sent";
 
-async function turnOf(store: Store, sealKey: Buffer, runId: string, text: unknown, id: unknown, refuseHarness: (harness: string) => Promise<void>, said?: unknown, data?: string, env?: NodeJS.ProcessEnv, again?: boolean): Promise<void> {
+/** Whether run `runId` has ended, or a stop of it is asked and its end follows. */
+async function endsNow(store: Store, runId: string): Promise<boolean> {
+  const [{ FINAL_STATES }, run, commands] = await Promise.all([import("../store/store.js"), store.runs.get(runId), store.commands(runId, 0)]);
+  return (run !== undefined && FINAL_STATES.includes(run.state)) || commands.some((one) => one.kind === "stop" && one.takenAt === null && one.refused === null);
+}
+
+async function turnOf(store: Store, sealKey: Buffer, runId: string, text: unknown, id: unknown, refuseHarness: (harness: string) => Promise<void>, said?: unknown, data?: string, env?: NodeJS.ProcessEnv, again?: boolean, ownKey = false, asked?: string | null): Promise<void> {
   // The server's own modules, loaded where this runs (the runner), never in a run's own process.
-  const [{ MAX_MESSAGE }, { message }, { momentOverStore }, { runnerMessageGuards }, { DEFAULT_HARNESS }, { furtherCut, messageCheckOf, messageRefusal, refuseUnlessAllowed, UNCHECKED_TEXT }, { ApiError }, { cutHanded }, { messageScope, AlreadyCommitted }, { IDEMPOTENCY_TTL_S }] = await Promise.all([import("../routes/run-commands.js"), import("../runs-over-store.js"), import("../store-view.js"), import("../message-guards.js"), import("../harness.js"), import("../message-check.js"), import("../errors.js"), import("../handed-values.js"), import("../store/mutation-receipt.js"), import("../validate.js")]);
+  const [{ MAX_MESSAGE }, { message, modeNotExpected }, { momentOverStore }, { runnerMessageGuards }, { DEFAULT_HARNESS }, { furtherCut, messageCheckOf, messageRefusal, refuseUnlessAllowed, UNCHECKED_TEXT }, { ApiError }, { cutHanded }, { messageScope, AlreadyCommitted }, { IDEMPOTENCY_TTL_S }] = await Promise.all([import("../routes/run-commands.js"), import("../runs-over-store.js"), import("../store-view.js"), import("../message-guards.js"), import("../harness.js"), import("../message-check.js"), import("../errors.js"), import("../handed-values.js"), import("../store/mutation-receipt.js"), import("../validate.js")]);
   if (typeof text !== "string" || !/\S/.test(text)) throw new Error("agentrun: a turn needs some text");
   if (text.length > MAX_MESSAGE) throw new Error(`agentrun: a message is at most ${MAX_MESSAGE} characters`);
   if (typeof id !== "string" || !CLIENT_ID.test(id)) throw new Error("agentrun: a turn's id is not a client's");
@@ -1210,6 +1367,11 @@ async function turnOf(store: Store, sealKey: Buffer, runId: string, text: unknow
   const enveloped = (error: unknown): never => {
     throw error instanceof ApiError ? Object.assign(new Error(error.message), { envelope: error.body(String(id)) }) : error;
   };
+  // Asked before the message check's host is, and again by the write (`steerOnly`): the run may end while the host answers.
+  const over = (refused: { body(requestId: string): unknown }): never => {
+    throw Object.assign(new Error(RUN_OVER), { envelope: refused.body(String(id)) });
+  };
+  if (ownKey && !again && (await endsNow(store, runId))) over(modeNotExpected("follow_up"));
   // The values the write is cut of, beside what the run holds then: those read before the check, and those the host's text
   // was cut of (`cutFor`, read again as it is made: another message may have handed the run one between the two).
   let cutFor = await guards.heldValues(runId).catch(enveloped);
@@ -1228,16 +1390,27 @@ async function turnOf(store: Store, sealKey: Buffer, runId: string, text: unknow
     const written = await guards.cutHeld(runId, text, cutFor).catch(enveloped);
     // It shows nothing the host's text did not (message-check.ts furtherCut), or it is not written.
     if (hostSent !== undefined && !furtherCut(written, hostSent)) enveloped(messageRefusal(UNCHECKED_TEXT));
-    // `anyMode`: the client names no mode. `steerOnly`, a second sending's: its write never opens a run that has ended. A
-    // first sending under an id that has a receipt is written as any is, with none of its own.
-    const write = (keyed: boolean) => message(store, now, written, { requestId: id, env, anyMode: true, steerOnly: again, ...(keyed ? { receipt: (_mode, messageId) => ({ ...slot, answer: { status: 202, body: { messageId, ...(again ? { again } : {}) } } }) } : {}) });
+    // A client that names what its words answer (`asked`; null: no question was shown to it) never answers another one,
+    // nor goes on as a plain message past the one it named.
+    if (asked !== undefined) {
+      const current = await momentOverStore(store, runId, { origin: "", serverSecrets: () => [], sealKey });
+      const waits = current?.questionAskedAt;
+      if (waits !== undefined ? asked !== waits : asked !== null) {
+        const why = waits !== undefined ? `the run asks you: ${current!.questionWords} Your next message here is the answer.` : "the run has gone on meanwhile. See where it is now, then send it again";
+        enveloped(new ApiError("precondition_failed", `agentrun: your message was not sent: ${why}`, { details: { reason: "question_not_pending", question_asked_at: waits ?? null } }));
+      }
+    }
+    // `anyMode`: the client names no mode. `steerOnly`, a second sending's, and any on a run whose caller hands its key
+    // (`ownKey`): its write never opens a run that has ended. `endsHere`: the claim is this runner's, whose build knows
+    // it. A first sending under an id that has a receipt is written as any is, with none of its own.
+    const write = (keyed: boolean) => message(store, now, written, { by: caller, requestId: id, env, anyMode: true, steerOnly: again || ownKey, endsHere: !again, ...(keyed ? { receipt: (_mode, messageId) => ({ ...slot, answer: { status: 202, body: { messageId, ...(again ? { again } : {}) } } }) } : {}) });
     // Two first sendings under one id at once are two messages: the one the receipt refuses is written with none.
     return write(!first).catch((error: unknown) => {
       if (!again && error instanceof AlreadyCommitted) return overtaken(error.result) ? answered(error.result) : write(false);
       throw error;
     });
   }).catch(async (error: unknown) => {
-    if (!again) throw error;
+    if (!again) throw ownKey && error instanceof ApiError && error.extra.details?.reason === "mode_not_expected" ? over(error) : error;
     // The first sending may have been written meanwhile. A refusal keeps its code, so "not yet" is told from "no".
     const late = await store.mutationReceipt(slot);
     if (!late) return enveloped(error);
@@ -1253,7 +1426,8 @@ async function turnOf(store: Store, sealKey: Buffer, runId: string, text: unknow
  *  (refuseCancelled), its harness offered, and the message check's host asked about its
  *  text as an attach turn's is (message-check.ts). Resolves with the text to run and record: the text cut once of what
  *  the run holds, the text the host read, never cut afresh after. Refused, unanswered, or naming a person the server did
- *  not name, it rejects in words, and the command never runs. Nothing is written: the command is no message. */
+ *  not name, it rejects in words, and the command never runs. Nothing is written but the end of a place another person
+ *  shares: the command is no message. */
 export async function attachCheck(store: Store, sealKey: Buffer, runId: string, text: unknown, refuseHarness: (harness: string) => Promise<void>, said?: unknown, data?: string): Promise<string> {
   try {
     return await checkOf(store, sealKey, runId, text, refuseHarness, said, data);
@@ -1277,5 +1451,11 @@ async function checkOf(store: Store, sealKey: Buffer, runId: string, text: unkno
   await guards.refuseHarness(moment.harness ?? DEFAULT_HARNESS);
   const checked = await guards.cutHeld(runId, text);
   await refuseUnlessAllowed(messageCheckOf(store.settings, sealKey, data), async () => ({ agent_id: moment.agentId, run_id: runId, workspace: (await store.runs.workspace(runId)) ?? null, caller: caller ?? null, labels: { ...(await store.runs.get(runId))?.labels }, source: "attach", text: checked }));
+  // Its record is read by the run's model as a message is (live-place.ts).
+  await (await import("../live-place.js")).otherWrote(store, runId, caller);
   return checked;
 }
+
+/** Before the record of a person's `!command` goes to the model: a place somebody else shares with the run by then is
+ *  shared no longer (live-place.ts otherWrote), though it was not when the command began. */
+export const attachWrote = async (store: Store, sealKey: Buffer, runId: string, said?: unknown): Promise<void> => (await import("../live-place.js")).otherWrote(store, runId, provenCaller(sealKey, runId, said), true);

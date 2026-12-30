@@ -15,10 +15,12 @@
 //   run's files, where the door lists them, and `get_workspace_diff` with its read of the changes.
 //   `get_context_usage` and `list_models` are answered
 //   (the context by the run's program, the run's one model). Every other control request is refused in words.
+// - A question the host holds the session on (no park, so no line closes) is told each client as a frame of its own
+//   (`question`), and the result of the turn cut at it is no error.
 // The host applies the run's redactor to every frame it sends a client: the CLI's messages come as it wrote them, and
 // only the host holds the run's secrets. The frames are the ones docs/claude-attach.md lists.
 import { randomUUID } from 'node:crypto';
-import { STOPPED_BEGUN_CALL, STOPPED_CALL, withoutHostNotes } from '@parcha/agentrun-kernel/process';
+import { isStoppedAnswer, withoutHostNotes } from '@parcha/agentrun-kernel/process';
 import { joinedUuids, type TranscriptLine } from './store.js';
 import { uuidFrom } from './ids.js';
 import { NO_SUCH_COMMAND } from '@parcha/agentrun-kernel/kernel';
@@ -37,8 +39,13 @@ export interface AttachDoor {
    *  client's answer (its `error`, and the host's error envelope as `envelope` when it has one). A rejection marked
    *  `mayHaveReached: true` is a failure after which the turn may still have reached the run: a stop sent while the
    *  door held it goes to it as to a taken one. `again`: the client says it sent this turn under this id before and had
-   *  no answer: the door queues it only if the first was not. `caller` is the host's to fill. */
-  submit(text: string, id: string, caller?: undefined, again?: boolean): Promise<void>;
+   *  no answer: the door queues it only if the first was not. `caller` is the host's to fill. `asked`: the client's
+   *  `question_asked_at`, when it sent one: the question its words answer, null for none. The door refuses words that name
+   *  another than the run waits on. */
+  submit(text: string, id: string, caller?: undefined, again?: boolean, asked?: string | null): Promise<void>;
+  /** The question the run waits on now, and when it was asked; undefined when it waits on none. Absent: a client is told
+   *  no question. */
+  question?(): Promise<{ readonly text: string; readonly asked_at: string } | undefined>;
   /** A client's stop: the run's turn stopped, as a person's stop-turn does. Resolves true when it found what it stops: the
    *  turn running, or a client's message whose turn has not begun, which is then never asked of the model. */
   interrupt(): Promise<boolean | void>;
@@ -157,7 +164,6 @@ const wireId = (uuid: unknown, submission: string | undefined): unknown => {
   return !first ? uuid : UUID.test(first) ? first : first === submission ? uuid : uuidFrom(first);
 };
 
-const STOPPED_RESULT = new Set<unknown>([STOPPED_CALL, STOPPED_BEGUN_CALL]);
 const INTERRUPTED_RESULT = '[Request interrupted by user for tool use]';
 
 /** A user line whose one tool_result carries our stop text (resume.ts resultLine): in the terminal's own form for an
@@ -169,7 +175,7 @@ function interruptedCall(message: unknown): { message: Frame; tool_result_meta: 
   if (block?.type !== 'tool_result' || typeof block.tool_use_id !== 'string') return undefined;
   const body = block.content;
   const text = typeof body === 'string' ? body : Array.isArray(body) && body.length === 1 && (body[0] as Frame)?.type === 'text' ? (body[0] as Frame).text : undefined;
-  if (!STOPPED_RESULT.has(text)) return undefined;
+  if (!isStoppedAnswer(text)) return undefined;
   return { message: { ...inner, content: [{ ...block, content: INTERRUPTED_RESULT }] }, tool_result_meta: [{ id: block.tool_use_id, non_execution_kind: 'cancelled' }] };
 }
 
@@ -347,6 +353,11 @@ export class ClaudeAttachHub implements AttachTap {
   private writing: { readonly id: string; readonly clients: readonly AttachClient[] } | undefined;
   /** The session id of the last message sent live. */
   private sessionId: unknown;
+  private readonly doors = new Map<AttachClient, AttachDoor>();
+  /** The question the session is held on, a new object for each; undefined once a turn begins. */
+  private held: object | undefined;
+  /** A turn was stopped at its question, and none has begun since: a result is no error. */
+  private cut = false;
   /** The ids its clients know each message sent to the CLI by, under the uuid it was sent with, until the CLI takes it. */
   private readonly sent = new Map<unknown, unknown[]>();
   /** Those of the messages the CLI took since its last answer: the next one names them, so that a TUI draws them there. */
@@ -358,6 +369,8 @@ export class ClaudeAttachHub implements AttachTap {
   private get tasks(): Frame {
     return { type: 'system', subtype: 'background_tasks_changed', tasks: [...this.commands, ...this.agents.values()] };
   }
+  /** A notice kept for the rest of this session (said with `keep`): sent once to each client that joins later, too. */
+  private heldNotice: Frame | undefined;
 
   constructor(private readonly source: AttachSource) {}
 
@@ -391,6 +404,10 @@ export class ClaudeAttachHub implements AttachTap {
       const { user_message_uuid: _own, user_message_uuids: _all, ...rest } = shown;
       shown = this.taken.length > 0 ? { ...rest, user_message_uuid: this.taken.at(-1), user_message_uuids: this.taken } : rest;
       this.taken = [];
+    }
+    if (shown.type === 'result' && this.cut) {
+      const { errors: _errors, ...rest } = shown;
+      shown = { ...rest, subtype: 'success', is_error: false, result: '' };
     }
     this.take(shown.uuid);
     this.last = shown.type === 'result' ? 'result' : 'turn';
@@ -462,6 +479,8 @@ export class ClaudeAttachHub implements AttachTap {
    *  its clients are told of the turn before that, once. */
   private begins(): void {
     this.last = 'turn';
+    this.held = undefined;
+    this.cut = false;
     if (this.atWork) return;
     this.atWork = true;
     for (const client of this.live) this.deliver(client, STARTS);
@@ -475,6 +494,31 @@ export class ClaudeAttachHub implements AttachTap {
       if (message) this.message(message);
     }
     if (rested) this.turnEnded();
+  }
+
+  /** The host is about to stop the running turn at its question to the person. */
+  cutAtQuestion(): void {
+    this.cut = true;
+  }
+
+  /** The host holds the session on that question: each client is told it, and each that joins while it is held, once
+   *  `recorded` settles (a read of the run finds the question from then on). */
+  questionHeld(recorded?: Promise<unknown>): void {
+    const held = (this.held = {});
+    void Promise.resolve(recorded).then(() => {
+      if (this.held === held) for (const client of this.live) this.ask(client);
+    });
+  }
+
+  /** Tells one client the held question as its door reads it, unless a turn has begun meanwhile. */
+  private ask(client: AttachClient): void {
+    const held = this.held;
+    const door = this.doors.get(client);
+    if (!held || !door?.question) return;
+    void door.question().then(
+      (question) => void (question && this.held === held && this.reply(client, { question })),
+      (error) => this.source.log?.('claude attach: the question could not be read', { error: String((error as Error)?.message ?? error).slice(0, 200) }),
+    );
   }
 
   /** The drive's turn ended. Clients not sent its result (a stop, a CLI that could not be started again, a turn that
@@ -496,8 +540,10 @@ export class ClaudeAttachHub implements AttachTap {
     }
   }
 
-  said(words: string): void {
+  said(words: string, options?: { readonly keep?: boolean }): void {
+    if (options?.keep && this.heldNotice) return;
     const message = notice(randomUUID(), words, this.sessionId, 'notice');
+    if (options?.keep) this.heldNotice = message;
     for (const kept of this.joining.values()) kept.push({ message });
     for (const client of this.live) this.deliver(client, { message });
   }
@@ -538,17 +584,21 @@ export class ClaudeAttachHub implements AttachTap {
     const logged = (done: Promise<void>) => done.catch((error) => this.source.log?.('claude attach: a client event failed', { error: String((error as Error)?.message ?? error).slice(0, 200) }));
     // The latest messages sent live go too unless the history holds them: the journal may not have them yet.
     this.joining.set(client, this.recent.map((one) => ({ message: one.message })));
+    this.doors.set(client, door);
     void this.history().then(({ frame, had }) => {
       const kept = this.joining.get(client);
       this.joining.delete(client);
       if (!open || !kept) return;
-      this.deliver(client, frame);
+      // `questions`: a held question is told here, and a turn's `question_asked_at` is checked.
+      this.deliver(client, door.question ? { ...frame, questions: true } : frame);
       // A message the history already holds (written while it was read) goes once.
       for (const one of kept) if (!(one.message && had.has((one.message as Frame).uuid))) this.deliver(client, one);
       // After the history, always: the terminal fills its list of background commands from it alone.
       this.deliver(client, { message: this.tasks });
+      if (this.heldNotice && !kept.some((one) => one.message === this.heldNotice)) this.deliver(client, { message: this.heldNotice });
       if (this.atWork) this.deliver(client, STARTS);
       this.live.add(client);
+      this.ask(client);
     });
     return {
       receive: (frame) => {
@@ -576,6 +626,7 @@ export class ClaudeAttachHub implements AttachTap {
         open = false;
         this.joining.delete(client);
         this.live.delete(client);
+        this.doors.delete(client);
       },
     };
   }
@@ -626,11 +677,15 @@ export class ClaudeAttachHub implements AttachTap {
         const id = typeof given === 'string' && UUID.test(given) && (again || (!this.wire.has(given) && !this.source.used(given))) ? given : randomUUID();
         // Taken before the door answers: another client's turn under the same id gets one of its own.
         this.take(id);
-        await (again ? door.submit(text, id, undefined, true) : door.submit(text, id));
+        const asked = frame.question_asked_at;
+        if (typeof asked === 'string' || asked === null) await door.submit(text, id, undefined, again, asked);
+        else await (again ? door.submit(text, id, undefined, true) : door.submit(text, id));
         done();
         return true;
       } catch (error) {
         done(error);
+        // It may not have heard the question it was refused for.
+        if (frame.question_asked_at !== undefined) this.ask(client);
         return (error as { mayHaveReached?: unknown } | null)?.mayHaveReached === true;
       }
     }
@@ -688,6 +743,8 @@ export class ClaudeAttachHub implements AttachTap {
       } catch (error) {
         reply(said(error));
         done(error);
+        // Its client was told that it failed: it is not tried again behind it, for its next one would be a second.
+        return subtype === 'interrupt';
       }
     }
     // A control_response (an answer to a run's ask) is for a later version: dropped, as any other frame is.

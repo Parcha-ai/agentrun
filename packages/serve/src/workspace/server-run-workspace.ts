@@ -21,6 +21,7 @@ import { type ArchilDisk, type ArchilDiskOptions, archilDisk } from "./archil-di
 import { archilAccount } from "./archil-key.js";
 import { archilWorkspace } from "./archil.js";
 import type { Processes } from "./attach.js";
+import { type FolderSource, localFolderStore } from "./copy-folder.js";
 import { localWorkspace } from "./local.js";
 import { recordingsKey, runFolder, runKey } from "./paths.js";
 import type { ProviderTell } from "./provider-error-words.js";
@@ -115,6 +116,19 @@ export async function serverRunWorkspace(store: Pick<Store, "runs" | "settings" 
     workspace = archilWorkspace(disk, key, { tell });
   }
   return readOnlyWorkspace(workspace);
+}
+
+/** Run `runId`'s folder as a copy reads it (copy-folder.ts), found as serverRunWorkspace finds it; null where that is. */
+export async function runFolderSource(store: Pick<Store, "runs" | "settings" | "sealedKeys">, runId: string, options: ServerRunWorkspaceOptions): Promise<FolderSource | null> {
+  const run = await store.runs.get(runId);
+  if (run === undefined || (await serverRunWorkspace(store, runId, options)) === null) return null;
+  const settings = await loadArchilSettings(store, options.env);
+  if (settings === undefined) return localFolderStore(runFolder(options.data, run.agentId, runId));
+  const location = await diskForRead(store, runId, run.agentId, settings, options.env);
+  if (location === undefined) return null;
+  const { disk, tell } = await serverDiskOf(store, runId, location, settings, options);
+  const { entries, read, readMeta } = archilWorkspace(disk, runKey(run.agentId, runId), { tell }).syncStore();
+  return { entries, read, readMeta };
 }
 
 /** The server's handle on disk `diskId` for reads of run `runId`'s files: the account key by the one resolver

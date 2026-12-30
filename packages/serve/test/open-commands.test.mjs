@@ -3,6 +3,7 @@
 // whose processes live by themselves, as computerd's do.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { END_LEFT } from "@parcha/agentrun-computer";
 import { COMMANDS_END_MS, openCommands, runnerCloseOf } from "../dist/workspace/open-commands.js";
 import { RunnerClosing } from "../dist/workspace/index.js";
 
@@ -396,4 +397,34 @@ test("one the run's own KILL ended a moment before the close was ended by this r
   };
   assert.deepEqual(await cutFirst({}), [{ ended: "stopped", exitCode: undefined, killed: undefined }]);
   assert.deepEqual(await cutFirst({ deaf: true }, 60), [{ ended: undefined, exitCode: undefined, killed: true }]);
+});
+
+/** `quiet` of a computer whose own look for what is left (END_LEFT) exits `left`. */
+async function quieted(one, commands, left = 0) {
+  const answer = commands.quiet();
+  for (let n = 0; n < 100 && !one.runs.some(({ argv }) => argv.at(-1) === END_LEFT); n++) await tick();
+  one.runs.find(({ argv }) => argv.at(-1) === END_LEFT)?.end({ ok: true, value: { exitCode: left } });
+  return await answer;
+}
+
+test("a computer to be kept is quieted: its commands, a server started to live on and its owner's program are ended, and nobody starts anything after", async () => {
+  const one = computer(), held = claim(), commands = openCommands(one.client, machine, held.of);
+  await run(commands.client, "make");
+  await run(commands.client, "npm run dev", { waitGroup: true, orphans: "keep" });
+  await run(commands.client, "top", {}, { owners: true });
+  assert.equal(await quieted(one, commands), true);
+  assert.deepEqual([...one.all.values()].map(({ running }) => running), [false, false, false]);
+  const sent = one.sent.length;
+  assert.equal((await run(commands.client, "make again")).ok, false);
+  assert.equal((await run(commands.client, "top", {}, { owners: true })).ok, false);
+  assert.equal(one.sent.length, sent, "neither was sent");
+});
+
+test("a computer is not said to be quiet where a program was not seen to end, where something it left still runs, or where nothing answers", async () => {
+  const quiet = async (how, left) => {
+    const one = computer(how), commands = openCommands(one.client, machine, claim().of, 60);
+    await run(commands.client, "npm run dev", { waitGroup: true, orphans: "keep" });
+    return await quieted(one, commands, left);
+  };
+  assert.deepEqual([await quiet({}, 0), await quiet({}, 1), await quiet({}, 2), await quiet({ deaf: true }, 0), await quiet({ mute: true }, 0)], [true, false, false, false, false]);
 });

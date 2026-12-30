@@ -42,6 +42,12 @@ const PAUSE: Record<Beat["k"], number> = { user: 0, think: 1400, say: 900, tool:
 const iso = (ms: number) => new Date(ms).toISOString();
 const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
 
+/** What the server's ask_person answers: a full stop follows the question only where it ends in no mark of its own. */
+const askedResult = (question: string) => {
+  const said = question.slice(0, 500);
+  return `Asked the person: ${said}${/[?!.…？！。]$/.test(said) ? "" : "."} Waiting for their answer.`;
+};
+
 /** A row with every field the server sends, the unused ones null. */
 function row(id: string, at: number, seq: number, kind: TimelineRow["kind"], summary: string, rest: Partial<TimelineRow> = {}): TimelineRow {
   return { id, timestamp: iso(at), created_at: iso(at), kind, summary, agent_label: null, tool_name: null, tool_use_id: null, tool_status: null, tool_input_preview: null, tool_result_preview: null, tool_result_size_bytes: null, text: null, seq, conversation_id: 1, ...rest };
@@ -92,8 +98,9 @@ export function play(beats: readonly Beat[], { start, now, answers = [], stopAt 
       if (b.saved) push(`${id}:saved:0`, t, "phase", `Saved ${b.saved}`, { path: b.saved });
     } else if (b.k === "ask") {
       const use = `toolu_demo_${i + 1}`;
+      const result = askedResult(b.question);
       push(`${id}:0`, t, "tool_use", `Asked you: ${b.question}`, { tool_name: "ask_person", tool_use_id: use, round: i + 1 });
-      push(`${id}:r`, t, "tool_result", `Asked you: ${b.question}: ok`, { tool_name: "ask_person", tool_use_id: use, tool_status: "success", tool_result_preview: `Asked the person: ${b.question}. Waiting for their answer.`, tool_result_size_bytes: b.question.length + 46, round: i + 1 });
+      push(`${id}:r`, t, "tool_result", `Asked you: ${b.question}: ok`, { tool_name: "ask_person", tool_use_id: use, tool_status: "success", tool_result_preview: result, tool_result_size_bytes: new TextEncoder().encode(result).length, round: i + 1 });
       push(`${id}:waiting`, t, "waiting", `Waiting for you: ${b.question}`, { text: b.question, round: i + 1 });
       const answer = answers[gate++];
       if (!answer || answer.at > until) { pending = stopAt === undefined ? { kind: "question", question: b.question, asked_at: iso(t) } : null; played = i; break; }

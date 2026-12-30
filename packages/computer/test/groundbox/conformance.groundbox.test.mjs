@@ -14,7 +14,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { after, before, describe, it } from "node:test";
 import { conformanceCases, formatReport, runConformance } from "../../dist/index.js";
-import { conformanceImage, conformanceNotes, createDriftedProvider, createProvider } from "../../dist/conformance/groundbox.js";
+import { conformanceImage, conformanceNotes, createDriftedProvider, createProvider, mountFor } from "../../dist/conformance/groundbox.js";
 
 const LIVE = process.env.AGENTRUN_COMPUTER_LIVE_GROUNDBOX === "1" && Boolean(process.env.COMPUTER_GROUNDBOX_API_KEY);
 const DAEMON = fileURLToPath(new URL("../../daemon", import.meta.url));
@@ -52,7 +52,7 @@ describe(`the conformance suite on a Groundbox ${KIND === "desktop" ? "desktop" 
 			return created;
 		};
 		// Release waits up to 120 s for Groundbox to read a deleted sandbox ended; cleanup gives it more.
-		report = await runConformance(provider, { image: await conformanceImage(), cleanupTimeoutMs: 150_000, notes: conformanceNotes, drifted: () => createDriftedProvider(), fixture });
+		report = await runConformance(provider, { image: await conformanceImage(), cleanupTimeoutMs: 150_000, notes: conformanceNotes, mountFor, drifted: () => createDriftedProvider(), fixture });
 		console.log(formatReport(report));
 	});
 

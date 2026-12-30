@@ -6,3 +6,5 @@ export { cursorFacts } from "./cursor-facts.js";
 export { agyFacts } from "./agy-facts.js";
 export { museFacts } from "./muse-facts.js";
 export { grokFacts } from "./grok-facts.js";
+// The one check these facts share, for a harness of another package whose facts read it too (serve's opencode).
+export { saysNotAnswering } from "./host/failing-step.js";

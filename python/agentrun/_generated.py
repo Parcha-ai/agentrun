@@ -149,6 +149,7 @@ __all__ = [
     "ConnectNativeResponseNativeSelector",
     "ConnectorsResource",
     "Cost",
+    "CostAllowancesUsedItem",
     "CostLearningSpend",
     "CostLearningSpendLinesItem",
     "CostLimits",
@@ -305,6 +306,7 @@ __all__ = [
     "DefinitionInputToolSettingsFal",
     "DefinitionInputToolSettingsJev",
     "DefinitionInputToolSettingsLlm",
+    "DefinitionInputToolSettingsOffload",
     "DefinitionInputToolSettingsOpenrouter",
     "DefinitionInputToolSettingsParallel",
     "DefinitionInputToolSettingsPdfPages",
@@ -345,6 +347,7 @@ __all__ = [
     "DefinitionToolSettingsFal",
     "DefinitionToolSettingsJev",
     "DefinitionToolSettingsLlm",
+    "DefinitionToolSettingsOffload",
     "DefinitionToolSettingsOpenrouter",
     "DefinitionToolSettingsParallel",
     "DefinitionToolSettingsPdfPages",
@@ -371,6 +374,8 @@ __all__ = [
     "DeleteTriggerResponseComposio",
     "DeleteWorkspaceArchilResponse",
     "DeleteWorkspaceArchilResponseSecret",
+    "DeleteWorkspaceDiskResponse",
+    "DeleteWorkspaceDiskResponseRemoved",
     "DiscardSuggestionResponse",
     "DiscardSuggestionResponseAgent",
     "DiscardSuggestionResponseAgentInputsItem",
@@ -1229,6 +1234,7 @@ __all__ = [
     "PutToolSettingsBodyFal",
     "PutToolSettingsBodyJev",
     "PutToolSettingsBodyLlm",
+    "PutToolSettingsBodyOffload",
     "PutToolSettingsBodyOpenrouter",
     "PutToolSettingsBodyParallel",
     "PutToolSettingsBodyPdfPages",
@@ -1256,6 +1262,7 @@ __all__ = [
     "QuestionAnswerCreateModelAccess2",
     "QuestionAnswerCreateTriggerFiring",
     "RaiseRunCapBody",
+    "RaiseRunCapBodyHostCap",
     "RaiseRunCapBodyLimits",
     "RaiseRunCapBodyLimitsAllowancesItem",
     "RaiseRunCapResponse",
@@ -1342,6 +1349,7 @@ __all__ = [
     "RotateWebhookSecretResponseDisabled",
     "Run",
     "RunClaim",
+    "RunClaimHistoryItem",
     "RunCliLearning",
     "RunCliLearningUsage",
     "RunComputer",
@@ -1351,10 +1359,12 @@ __all__ = [
     "RunCreate",
     "RunCreateArchilDisk",
     "RunCreateComputer",
+    "RunCreateHostCap",
     "RunCreateHostScope",
     "RunCreateInline",
     "RunCreateInlineArchilDisk",
     "RunCreateInlineComputer",
+    "RunCreateInlineHostCap",
     "RunCreateInlineHostScope",
     "RunCreateInlineLimits",
     "RunCreateInlineLimitsAllowancesItem",
@@ -2158,6 +2168,7 @@ class DefinitionToolSettings(TypedDict, total=False):
     calendar_events: DefinitionToolSettingsCalendarEvents
     wake: DefinitionToolSettingsWake
     team: DefinitionToolSettingsTeam
+    offload: DefinitionToolSettingsOffload
     browser: DefinitionToolSettingsBrowser
     subagent: DefinitionToolSettingsSubagent
     pdf_pages: DefinitionToolSettingsPdfPages
@@ -2247,6 +2258,10 @@ class DefinitionToolSettingsWake(TypedDict, total=False):
 class DefinitionToolSettingsTeam(TypedDict, total=False):
     permission: Literal["allow", "ask", "deny"]
     agents: list[str]
+
+
+class DefinitionToolSettingsOffload(TypedDict, total=False):
+    permission: Literal["allow", "ask", "deny"]
 
 
 class DefinitionToolSettingsBrowser(TypedDict, total=False):
@@ -2437,6 +2452,7 @@ class AgentRunsTopPending3(_AgentRunsTopPending3Required, total=False):
     held_usd: float
     needs_usd: float
     fresh_needs_usd: float
+    work_needs_usd: float
     least_cap_usd: float
     suggested_cap_usd: float
     allowance: AgentRunsTopPending3Allowance
@@ -2857,6 +2873,7 @@ class DefinitionInputToolSettings(TypedDict, total=False):
     calendar_events: DefinitionInputToolSettingsCalendarEvents
     wake: DefinitionInputToolSettingsWake
     team: DefinitionInputToolSettingsTeam
+    offload: DefinitionInputToolSettingsOffload
     browser: DefinitionInputToolSettingsBrowser
     subagent: DefinitionInputToolSettingsSubagent
     pdf_pages: DefinitionInputToolSettingsPdfPages
@@ -2946,6 +2963,10 @@ class DefinitionInputToolSettingsWake(TypedDict, total=False):
 class DefinitionInputToolSettingsTeam(TypedDict, total=False):
     permission: Literal["allow", "ask", "deny"]
     agents: list[str]
+
+
+class DefinitionInputToolSettingsOffload(TypedDict, total=False):
+    permission: Literal["allow", "ask", "deny"]
 
 
 class DefinitionInputToolSettingsBrowser(TypedDict, total=False):
@@ -3264,6 +3285,7 @@ class GetAgentResponseRunsTopPending3(_GetAgentResponseRunsTopPending3Required, 
     held_usd: float
     needs_usd: float
     fresh_needs_usd: float
+    work_needs_usd: float
     least_cap_usd: float
     suggested_cap_usd: float
     allowance: GetAgentResponseRunsTopPending3Allowance
@@ -4347,7 +4369,8 @@ class _RunListRequired(TypedDict):
 
 
 class RunList(_RunListRequired, total=False):
-    scope: Literal["active", "review"]
+    wake_unreadable: list[Id]
+    scope: Literal["active", "review", "needs_person"]
     observed_at: str
     working: list[RunListWorkingItem]
 
@@ -4373,6 +4396,7 @@ class RunSummary(_RunSummaryRequired, total=False):
     idle_paused: Literal[True]
     wake: RunSummaryWake
     wake_missed: RunSummaryWakeMissed
+    wake_held: Literal[True]
     team: RunSummaryTeam
     computer: RunSummaryComputer
     sdk: RunSummarySdk | RunSummarySdk2
@@ -4414,6 +4438,7 @@ class Cost(_CostRequired, total=False):
     credits_charged: int
     credits_held: int
     limits: CostLimits
+    allowances_used: list[CostAllowancesUsedItem]
     unknown: Literal["booking_unread", "job_unsplit"]
     repair: Literal["pending", "gave_up"]
     cut_at_end: int
@@ -4444,6 +4469,11 @@ class CostLimits(_CostLimitsRequired, total=False):
 class CostLimitsAllowancesItem(TypedDict):
     provider: str
     usd: float
+
+
+class CostAllowancesUsedItem(TypedDict):
+    provider: str
+    usd: float | None
 
 
 class _CostTokensRequired(TypedDict):
@@ -4822,6 +4852,7 @@ class RunSummaryPending3(_RunSummaryPending3Required, total=False):
     held_usd: float
     needs_usd: float
     fresh_needs_usd: float
+    work_needs_usd: float
     least_cap_usd: float
     suggested_cap_usd: float
     allowance: RunSummaryPending3Allowance
@@ -6881,6 +6912,16 @@ class ListFilesResponse(TypedDict):
 UploadFileResponse: TypeAlias = "File"
 
 
+class DeleteWorkspaceDiskResponse(TypedDict):
+    on: bool
+    workspace_disk: None
+    removed: DeleteWorkspaceDiskResponseRemoved | None
+
+
+class DeleteWorkspaceDiskResponseRemoved(TypedDict):
+    disk_id: str
+
+
 class GetWorkspaceDiskResponse(TypedDict):
     on: bool
     workspace_disk: GetWorkspaceDiskResponseWorkspaceDisk | None
@@ -8422,6 +8463,7 @@ class Run(_RunRequired, total=False):
     takes_wakes: Literal[True]
     wake: RunWake
     wake_missed: RunWakeMissed
+    wake_held: Literal[True]
     team: RunTeam
     waiting: RunWaiting
     paid_calls_refused: list[RunPaidCallsRefusedItem]
@@ -8433,8 +8475,10 @@ class Run(_RunRequired, total=False):
     recordings: list[RunRecordingsItem]
     input: dict[str, Any] | None
     file_ids: list[str]
+    not_exportable: str
     warnings: list[InputIssue]
     claim: RunClaim | None
+    claim_history: list[RunClaimHistoryItem]
     computer: RunComputer
     learning: RunLearning | None
     review: RunReview | None
@@ -8719,10 +8763,14 @@ class RunPaidCallsRefusedItem(TypedDict):
     calls: int
 
 
-class RunFolderSyncFailed(TypedDict):
+class _RunFolderSyncFailedRequired(TypedDict):
     reason: Literal["timeout", "computer_gone", "failed"]
     message: str
     at: str | None
+
+
+class RunFolderSyncFailed(_RunFolderSyncFailedRequired, total=False):
+    left_out: int
 
 
 class RunRefusedMessagesItem(TypedDict):
@@ -8743,6 +8791,9 @@ class RunClaim(TypedDict):
     runner: str
     epoch: int
     until: str
+
+
+RunClaimHistoryItem = TypedDict("RunClaimHistoryItem", {"runner": "str", "epoch": "int", "from": "str", "until": "str | None"})
 
 
 class RunPlace1(TypedDict):
@@ -8885,6 +8936,7 @@ class RunPending3(_RunPending3Required, total=False):
     held_usd: float
     needs_usd: float
     fresh_needs_usd: float
+    work_needs_usd: float
     least_cap_usd: float
     suggested_cap_usd: float
     allowance: RunPending3Allowance
@@ -10891,8 +10943,10 @@ class RunCreateInline(_RunCreateInlineRequired, total=False):
     effort: Effort
     max_cost_usd: float
     quote_id: str
+    time_zone: str
     host_scope: RunCreateInlineHostScope
     turn_rates: dict[str, float]
+    host_cap: RunCreateInlineHostCap
     operator_system: str
     media_program: RunCreateInlineMediaProgram
     limits: RunCreateInlineLimits
@@ -10900,6 +10954,7 @@ class RunCreateInline(_RunCreateInlineRequired, total=False):
     github: Literal["operator"]
     egress: Literal["open"]
     computer: RunCreateInlineComputer
+    files_from_run: str
     model_access: RunCreateInlineModelAccess
     cap_pricing: Literal["expected"]
     ceiling_usd: float
@@ -10935,6 +10990,11 @@ class RunCreateInlineHostScope(TypedDict):
     kind: str
     id: str
     version: str
+
+
+class RunCreateInlineHostCap(TypedDict):
+    usd: float | Literal["none"]
+    rate: float
 
 
 class RunCreateInlineMediaProgram(TypedDict):
@@ -11475,6 +11535,7 @@ class _MessageCreateRequired(TypedDict):
 
 
 class MessageCreate(_MessageCreateRequired, total=False):
+    time_zone: str
     file_ids: list[Id]
     max_cost_usd: float
     after_message_id: str | None
@@ -11520,6 +11581,7 @@ class _QuestionAnswerCreateRequired(TypedDict):
 
 
 class QuestionAnswerCreate(_QuestionAnswerCreateRequired, total=False):
+    time_zone: str
     file_ids: list[Id]
     max_cost_usd: float
     after_message_id: str | None
@@ -11593,8 +11655,14 @@ class PauseRunResponse(TypedDict):
 class RaiseRunCapBody(TypedDict, total=False):
     after_message_id: str | None
     ceiling_usd: float
+    host_cap: RaiseRunCapBodyHostCap
     max_cost_usd: float
     limits: RaiseRunCapBodyLimits
+
+
+class RaiseRunCapBodyHostCap(TypedDict):
+    usd: float | Literal["none"]
+    rate: float
 
 
 class RaiseRunCapBodyLimits(TypedDict, total=False):
@@ -11687,8 +11755,10 @@ class RunCreate(_RunCreateRequired, total=False):
     effort: Effort
     max_cost_usd: float
     quote_id: str
+    time_zone: str
     host_scope: RunCreateHostScope
     turn_rates: dict[str, float]
+    host_cap: RunCreateHostCap
     operator_system: str
     media_program: RunCreateMediaProgram
     revision: str
@@ -11697,6 +11767,7 @@ class RunCreate(_RunCreateRequired, total=False):
     github: Literal["operator"]
     egress: Literal["open"]
     computer: RunCreateComputer
+    files_from_run: str
     model_access: RunCreateModelAccess
     cap_pricing: Literal["expected"]
     ceiling_usd: float
@@ -11727,6 +11798,11 @@ class RunCreateHostScope(TypedDict):
     kind: str
     id: str
     version: str
+
+
+class RunCreateHostCap(TypedDict):
+    usd: float | Literal["none"]
+    rate: float
 
 
 class RunCreateMediaProgram(TypedDict):
@@ -11930,6 +12006,7 @@ class TimelineRow(_TimelineRowRequired, total=False):
     media_job: TimelineRowMediaJob
     computer_calls_dropped: int
     tool_input: dict[str, Any]
+    tool_input_described: Literal[True]
     tool_result_cut: TimelineRowToolResultCut
     tool_result_text: str | None
     learning: TimelineRowLearning
@@ -12148,6 +12225,7 @@ class _GetRunTraceResponseSpansItemRequired(TypedDict):
 class GetRunTraceResponseSpansItem(_GetRunTraceResponseSpansItemRequired, total=False):
     tier: str
     billable_units: float | None
+    tools_offered: list[str] | None
 
 
 class _GetRunTraceResponseSpansItemTokensRequired(TypedDict):
@@ -12557,7 +12635,9 @@ class Features(_FeaturesRequired, total=False):
     model_login_store: bool
     operator_system: bool
     egress_open: bool
+    files_from_run: bool
     existing_computer: bool
+    run_files_incomplete: bool
     run_mcp_grants: bool
     media_program: bool
     inline_media_program: bool
@@ -12582,6 +12662,7 @@ class Features(_FeaturesRequired, total=False):
     slack: FeaturesSlack
     triggers: FeaturesTriggers
     launch_hook: bool
+    launch_hook_news: Literal[True]
     email: FeaturesEmail
     sdk_runs: FeaturesSdkRuns
 
@@ -12613,6 +12694,7 @@ class _FeaturesMessagesRequired(TypedDict):
 
 
 class FeaturesMessages(_FeaturesMessagesRequired, total=False):
+    time_zone: bool
     revision: bool
     files: bool
     durable_after_message: bool
@@ -12735,9 +12817,13 @@ class FeaturesFetchBudget(TypedDict):
     groups: Literal[True]
 
 
-class FeaturesBrowserSends(TypedDict):
+class _FeaturesBrowserSendsRequired(TypedDict):
     header: Literal["AgentRun-Browser-Sends"]
     note_header: Literal["AgentRun-Browser-Sends-Note"]
+
+
+class FeaturesBrowserSends(_FeaturesBrowserSendsRequired, total=False):
+    none: Literal[True]
 
 
 class FeaturesApiKeys(TypedDict):
@@ -12847,7 +12933,10 @@ class _CapabilitiesBudgetsRequired(TypedDict):
 class CapabilitiesBudgets(_CapabilitiesBudgetsRequired, total=False):
     ceiling: bool
     pane_ceiling: bool
+    allowances_used: bool
     rates: bool
+    host_cap: bool
+    host_cap_with_caller: bool
     cap_pricing: bool
     raises: bool
     tool_providers: list[str]
@@ -14167,6 +14256,7 @@ class PutToolSettingsBody(TypedDict, total=False):
     calendar_events: PutToolSettingsBodyCalendarEvents
     wake: PutToolSettingsBodyWake
     team: PutToolSettingsBodyTeam
+    offload: PutToolSettingsBodyOffload
     browser: PutToolSettingsBodyBrowser
     subagent: PutToolSettingsBodySubagent
     pdf_pages: PutToolSettingsBodyPdfPages
@@ -14246,6 +14336,10 @@ class PutToolSettingsBodyWake(TypedDict, total=False):
 
 
 class PutToolSettingsBodyTeam(TypedDict, total=False):
+    permission: Literal["allow", "ask", "deny"]
+
+
+class PutToolSettingsBodyOffload(TypedDict, total=False):
     permission: Literal["allow", "ask", "deny"]
 
 
@@ -14590,6 +14684,7 @@ class _CreateTriggerResponseRequired(TypedDict):
 
 
 class CreateTriggerResponse(_CreateTriggerResponseRequired, total=False):
+    wake_held: Literal[True]
     last_check: CreateTriggerResponseLastCheck | None
     hook_url: str
     secret: SecretMeta
@@ -15036,6 +15131,7 @@ class _GetTriggerResponseRequired(TypedDict):
 
 
 class GetTriggerResponse(_GetTriggerResponseRequired, total=False):
+    wake_held: Literal[True]
     last_check: GetTriggerResponseLastCheck | None
     hook_url: str
     secret: SecretMeta
@@ -15420,6 +15516,7 @@ class _ListTriggersResponseTriggersItemRequired(TypedDict):
 
 
 class ListTriggersResponseTriggersItem(_ListTriggersResponseTriggersItemRequired, total=False):
+    wake_held: Literal[True]
     last_check: ListTriggersResponseTriggersItemLastCheck | None
     hook_url: str
     secret: SecretMeta
@@ -16098,6 +16195,7 @@ class _UpdateTriggerResponseRequired(TypedDict):
 
 
 class UpdateTriggerResponse(_UpdateTriggerResponseRequired, total=False):
+    wake_held: Literal[True]
     last_check: UpdateTriggerResponseLastCheck | None
     hook_url: str
     secret: SecretMeta
@@ -16813,6 +16911,7 @@ OPERATIONS: dict[str, Operation] = {
     "listFiles": Operation(method="GET", path="/files", path_params=(), multi_segment=(), query=("limit", "cursor"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "uploadFile": Operation(method="PUT", path="/files/{file_id}", path_params=("file_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/octet-stream",)), answer="json", secret=False, public_fields=(), tagged=False),
     "readWorkspaceDiskFile": Operation(method="GET", path="/workspace/disk/files/{path}", path_params=("path",), multi_segment=("path",), query=("download",), headers=(), body=None, answer="bytes", secret=False, public_fields=(), tagged=False),
+    "deleteWorkspaceDisk": Operation(method="DELETE", path="/workspace/disk", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getWorkspaceDisk": Operation(method="GET", path="/workspace/disk", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listWorkspaceDiskFiles": Operation(method="GET", path="/workspace/disk/files", path_params=(), multi_segment=(), query=("under",), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "deleteWorkspaceDiskFile": Operation(method="DELETE", path="/workspace/disk/files/{path}", path_params=("path",), multi_segment=("path",), query=(), headers=(), body=None, answer="none", secret=False, public_fields=(), tagged=False),
@@ -16930,7 +17029,7 @@ OPERATIONS: dict[str, Operation] = {
     "deleteRun": Operation(method="DELETE", path="/runs/{run_id}", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=None, answer="none", secret=False, public_fields=(), tagged=False),
     "getRunExport": Operation(method="GET", path="/runs/{run_id}/export", path_params=("run_id",), multi_segment=(), query=("restore",), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listRunFiles": Operation(method="GET", path="/runs/{run_id}/files", path_params=("run_id",), multi_segment=(), query=("cut",), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
-    "getRun": Operation(method="GET", path="/runs/{run_id}", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "getRun": Operation(method="GET", path="/runs/{run_id}", path_params=("run_id",), multi_segment=(), query=("claims",), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getRunBrowser": Operation(method="GET", path="/runs/{run_id}/browser", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getRunComputer": Operation(method="GET", path="/runs/{run_id}/computer", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "gradeRun": Operation(method="PUT", path="/runs/{run_id}/grade", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
@@ -17094,7 +17193,7 @@ class AgentsResource(Group):
         """Acknowledge exact unresolved run receipts and allow later runs to use the saved project (POST /agents/{agent_id}/source/project-review)."""
         return self._call("reviewSourceProject", (agent_id,), body, None, timeout=timeout)
 
-    def runs(self, agent_id: str, *, limit: int | None = None, cursor: str | None = None, status: Literal["queued", "working", "paused", "input_required", "completed", "failed", "cancelled"] | None = None, scope: Literal["active", "review"] | None = None, label: str | None = None, timeout: float | None = None) -> ListRunsResponse:
+    def runs(self, agent_id: str, *, limit: int | None = None, cursor: str | None = None, status: Literal["queued", "working", "paused", "input_required", "completed", "failed", "cancelled"] | None = None, scope: Literal["active", "review", "needs_person"] | None = None, label: str | None = None, timeout: float | None = None) -> ListRunsResponse:
         """The agent's runs index (GET /agents/{agent_id}/runs)."""
         return self._call("listRuns", (agent_id,), None, {"limit": limit, "cursor": cursor, "status": status, "scope": scope, "label": label}, timeout=timeout)
 
@@ -17305,6 +17404,10 @@ class FsResource(Group):
     def cat(self, path: str, *, download: Literal[0, 1] | None = None, stream: bool = False, timeout: float | None = None) -> bytes | StreamedResponse:
         """EXPERIMENTAL: one file of the workspace's own disk, raw (GET /workspace/disk/files/{path})."""
         return self._call("readWorkspaceDiskFile", (path,), None, {"download": download}, timeout=timeout, stream=stream)
+
+    def delete_disk(self, *, timeout: float | None = None) -> DeleteWorkspaceDiskResponse:
+        """EXPERIMENTAL: delete the workspace's own Archil disk, and everything on it (DELETE /workspace/disk)."""
+        return self._call("deleteWorkspaceDisk", (), None, None, timeout=timeout)
 
     def disk(self, *, timeout: float | None = None) -> GetWorkspaceDiskResponse:
         """EXPERIMENTAL: the workspace's own Archil disk, once it is made (GET /workspace/disk)."""
@@ -17786,9 +17889,9 @@ class RunsResource(Group):
         """The files the run wrote (GET /runs/{run_id}/files)."""
         return self._call("listRunFiles", (run_id,), None, {"cut": cut}, timeout=timeout)
 
-    def get(self, run_id: str, *, timeout: float | None = None) -> GetRunResponse:
+    def get(self, run_id: str, *, claims: Literal["whole"] | None = None, timeout: float | None = None) -> GetRunResponse:
         """One run (GET /runs/{run_id})."""
-        return self._call("getRun", (run_id,), None, None, timeout=timeout)
+        return self._call("getRun", (run_id,), None, {"claims": claims}, timeout=timeout)
 
     def grade_run(self, run_id: str, body: GradeRunBody, *, timeout: float | None = None) -> GradeRunResponse:
         """Grade an ended run's answer: right or wrong, and the fields a right answer holds (PUT /runs/{run_id}/grade)."""
@@ -17810,7 +17913,7 @@ class RunsResource(Group):
         """What the run proposed, file by file (GET /runs/{run_id}/learning/diff)."""
         return self._call("getRunLearningDiff", (run_id,), None, None, timeout=timeout)
 
-    def list(self, *, limit: int | None = None, cursor: str | None = None, agent: str | None = None, revision: str | None = None, status: Literal["queued", "working", "paused", "input_required", "completed", "failed", "cancelled"] | None = None, scope: Literal["active", "review"] | None = None, archived: bool | None = None, label: str | None = None, source: str | None = None, from_: str | None = None, to: str | None = None, model: str | None = None, view: Literal["light"] | None = None, spend: Literal["true"] | None = None, timeout: float | None = None) -> ListAllRunsResponse:
+    def list(self, *, limit: int | None = None, cursor: str | None = None, agent: str | None = None, revision: str | None = None, status: Literal["queued", "working", "paused", "input_required", "completed", "failed", "cancelled"] | None = None, scope: Literal["active", "review", "needs_person"] | None = None, archived: bool | None = None, label: str | None = None, source: str | None = None, from_: str | None = None, to: str | None = None, model: str | None = None, view: Literal["light"] | None = None, spend: Literal["true"] | None = None, timeout: float | None = None) -> ListAllRunsResponse:
         """Every agent's runs, newest first (GET /runs)."""
         return self._call("listAllRuns", (), None, {"limit": limit, "cursor": cursor, "agent": agent, "revision": revision, "status": status, "scope": scope, "archived": archived, "label": label, "source": source, "from": from_, "to": to, "model": model, "view": view, "spend": spend}, timeout=timeout)
 

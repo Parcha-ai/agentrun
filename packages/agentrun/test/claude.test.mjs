@@ -67,6 +67,14 @@ const typedNow = (again) => {
   ask("POST", "/events", JSON.stringify({ events: [{ payload: { type: "user", uuid: again ? "typed-2" : "typed-1", message: { role: "user", content: "fix the tests" } } }] }), (text) => (once && (typedNow(true)), process.env.FAKE_SAID && (writeFileSync(process.env.FAKE_SAID + ".next", text), renameSync(process.env.FAKE_SAID + ".next", process.env.FAKE_SAID))));
   if (!once) sent();
 };
+// FAKE_PICKS: the answers given to each of Claude Code's own pickers the shim opens.
+if (process.env.FAKE_PICKS) {
+  const picked = new Set();
+  setInterval(() => {
+    const ids = existsSync(process.env.FAKE_READS) ? [...readFileSync(process.env.FAKE_READS, "utf8").matchAll(/"request_id":"([^"]+)","request":\{"subtype":"can_use_tool"/g)] : [];
+    for (const [, id] of ids) if (!picked.has(id) && picked.add(id)) ask("POST", "/events", JSON.stringify({ events: [{ payload: { type: "control_response", response: { subtype: "success", request_id: id, response: { behavior: "allow", updatedInput: { answers: JSON.parse(process.env.FAKE_PICKS) } } } } }] }), () => {});
+  }, 100);
+}
 const after = process.env.FAKE_SENDS_AFTER;
 if (process.env.FAKE_SENDS && !after) setTimeout(() => typedNow(), 500);
 else if (process.env.FAKE_SENDS) {
@@ -104,7 +112,7 @@ const HISTORY = { history: [{ type: "user", uuid: "u-1", message: { role: "user"
  *  write; `closeWith` ({ code, reason, afterMs, once }) closes each socket, once the file `once` names exists when it
  *  names one, `endsWith` the status the run reads once it did, or its read, whose attach route then answers 404;
  *  `staleReads` the reads after it still answered as before (an end written just after the close). */
-async function standIn(t, { agents = { coder: { harness: "claude-agent" } }, first = "queued", refused, answers = [], closeWith, endsWith, runAnswers = [], stall = false, historyAfterMs = 0, historyCutMs, historyWith101 = false, cancelAfterMs = 0, unansweredAfter, messageAnswers = [], cloud, onCreate, history: conversation = HISTORY, timeline = () => ({ rows: [], has_more: false, next_after: 0 }) } = {}) {
+async function standIn(t, { agents = { coder: { harness: "claude-agent" } }, first = "queued", refused, answers = [], closeWith, endsWith, runAnswers = [], stall = false, historyAfterMs = 0, historyCutMs, historyWith101 = false, cancelAfterMs = 0, unansweredAfter, messageAnswers = [], cloud, onCreate, history: conversation = HISTORY, timeline = () => ({ rows: [], has_more: false, next_after: 0 }), ackWith } = {}) {
   const seen = { requests: [], reads: [], creates: [], upgrades: [], cancels: 0, stalled: [], puts: [], messages: [] };
   let status = first;
   let stale = [];
@@ -151,7 +159,9 @@ async function standIn(t, { agents = { coder: { harness: "claude-agent" } }, fir
       const no = messageAnswers.shift();
       // `lost`: no answer at all.
       if (no?.lost) return void req.socket.destroy();
-      return no ? json(no.status, { error: { code: "refused", message: no.message, ...no.error } }) : json(202, { message_id: "message-1", run_id: "run-7" });
+      // `then`: the run's read from this answer on, parked there: no session to attach to.
+      if (no?.then) (status = no.then), (refused = { status: 404 });
+      return no && no.status ? json(no.status, { error: { code: "refused", message: no.message, ...no.error } }) : json(202, { message_id: "message-1", run_id: "run-7" });
     }
     // `cancelAfterMs`: a cancel answered that late (seen.cancelAnswered, when).
     if (req.method === "POST" && req.url === "/v2/runs/run-7/cancel") return (seen.cancels += 1), void setTimeout(() => ((seen.cancelAnswered = Date.now()), json(202, { already_terminal: false })), cancelAfterMs);
@@ -160,7 +170,14 @@ async function standIn(t, { agents = { coder: { harness: "claude-agent" } }, fir
   server.on("upgrade", (req, socket) => {
     seen.upgrades.push({ url: req.url, authorization: req.headers.authorization, agent: req.headers["user-agent"] });
     sockets.add(socket);
-    socket.on("error", () => {}).on("data", () => {});
+    socket.on("error", () => {}).on("data", (chunk) => {
+      // `ackWith`: a terminal's turn (a masked text frame under 64 KiB) is answered with this error.
+      if (!ackWith || (chunk[0] & 0x0f) !== 1) return;
+      const at = (chunk[1] & 127) === 126 ? 4 : 2;
+      const mask = chunk.subarray(at, at + 4);
+      const { ack } = JSON.parse(Buffer.from(chunk.subarray(at + 4).map((byte, n) => byte ^ mask[n % 4])).toString("utf8"));
+      if (ack) socket.write(frame(1, JSON.stringify({ ack, error: ackWith })));
+    });
     // `unansweredAfter`: every upgrade past that many left unanswered (a server that took the wait's dial, then stalls).
     if (unansweredAfter !== undefined && seen.upgrades.length > unansweredAfter) return;
     const refusal = refused ?? (answers.length ? { status: answers.shift() } : undefined);
@@ -694,11 +711,31 @@ test("a run that asks, or has ended, while its session is gone: the TUI stays an
   const [question, moved, ended] = await Promise.all([
     said("asks", asks, "agentrun: the run asks you: Which color? Your next message here is the answer.", { question_asked_at: "2026-01-01T00:00:00.000Z" }),
     said("moved", asks, "agentrun: the run asks you: Which color?", { question_asked_at: "2026-01-01T00:00:00.000Z" }, [{ status: 412, message: "Not sent: the run waits on another question" }]),
-    said("ended", { status: "completed", result: { final_answer: "All 12 pass." } }, "All 12 pass.", {}, [{ status: 402, message: "this run's budget is spent" }]),
+    said("ended", { status: "completed", result: { final_answer: "All 12 pass." } }, "All 12 pass.", { expect_mode: "follow_up" }, [{ status: 402, message: "this run's budget is spent" }]),
   ]);
   assert.match(question, /^HTTP\/1\.1 200/);
   assert.match(moved, /your message was not sent: the run has gone on meanwhile/);
   assert.match(ended, /this run's budget is spent/);
+});
+
+test("a run that asks with choices while its session is gone: what is picked in Claude Code's own picker goes to the run as the answer to that question", { timeout: 60_000 }, async (t) => {
+  const { dir, claude, env } = setUp("claude-away-picks");
+  const asked_at = "2026-01-01T00:00:00.000Z";
+  const questions = [{ question: "Which color?", multiSelect: false, options: [{ label: "Red" }, { label: "Green" }] }];
+  const { base, seen } = await standIn(t, { first: "running", closeWith: { code: 1012, reason: "restarting", afterMs: 0, once: env.SAW }, messageAnswers: [{ status: 502, message: "bad gateway" }], endsWith: { status: "input_required", pending: { kind: "question", question: "Which color? [Red, Green]", asked_at, questions } } });
+  const reads = join(dir, "reads.txt");
+  const job = spawn(process.execPath, [BIN, "claude", "--run", "run-7", "--base-url", base, "--claude", claude], { cwd: dir, env: { ...env, FAKE_READS: reads, FAKE_PICKS: JSON.stringify({ "Which color?": "Green" }), FAKE_STAY_MS: "50000" }, stdio: "ignore" });
+  const closed = once(job, "close");
+  t.after(() => job.kill("SIGKILL"));
+  await until(() => seen.messages.length > 1, 45_000);
+  const [{ key, ...message }, second] = seen.messages;
+  assert.deepEqual(second, { key, ...message }, "the first got no answer: the picker came back, and the same pick is the same message");
+  assert.match(readFileSync(reads, "utf8"), /agentrun: the server did not answer, and may have what you picked\. If the question opens again, pick again: it is still one answer/);
+  assert.deepEqual(message, { answers: [{ question: 0, picked: ["Green"] }], question_asked_at: asked_at });
+  assert.match(key, /^[0-9a-f-]{36}$/);
+  assert.doesNotMatch(readFileSync(reads, "utf8"), /the run asks you/);
+  job.kill("SIGTERM");
+  await closed;
 });
 
 test("a run that ended, was sent more from elsewhere and ended again, all while its session is gone: each end comes with the messages and answers before it, the timeline read on from where it stopped; a stopped run, which has no end time, is dialed once for each of its stops", { timeout: 150_000 }, async (t) => {
@@ -747,6 +784,41 @@ test("a run that ended, was sent more from elsewhere and ended again, all while 
   await closed;
 });
 
+/** A 412 to a message sent to go on with an ended run: the run takes it as `mode` by now. */
+const takenAs = (mode) => ({ status: 412, message: "Not sent: the run is past that", error: { details: { reason: "mode_not_expected", mode } } });
+
+test("a message to go on with an ended run says so: refused by a run that works again it goes as a word to it, and one that asks takes nothing: the terminal says the question", { timeout: 90_000 }, async (t) => {
+  const steered = async () => {
+    const { posted, said } = await sentToEnded(t, "steer", [takenAs("steer"), {}], { posts: 2 });
+    assert.deepEqual(posted, ["follow_up", "steer"].map((expect_mode) => ({ key: "typed-1", content: "fix the tests", expect_mode })));
+    assert.match(said, /^HTTP\/1\.1 200/);
+  };
+  const asks = async () => {
+    const question = { status: "input_required", pending: { kind: "question", question: "Which color?", asked_at: "2026-01-01T00:00:00.000Z" } };
+    const words = "agentrun: the run asks you: Which color? Your next message here is the answer.";
+    const { posted, said, shown } = await sentToEnded(t, "asks-now", [{ ...takenAs("answer"), then: question }], { until: words });
+    assert.deepEqual(posted, [{ key: "typed-1", content: "fix the tests", expect_mode: "follow_up" }], "nothing is sent again");
+    assert.match(said, /^HTTP\/1\.1 422/);
+    assert.match(said, /your message was not sent: the run waits on a question/);
+    assert.equal(times(shown, words), 1, shown);
+  };
+  await Promise.all([steered(), asks()]);
+});
+
+test("a message a run still ending refused, its line up, goes to it by POST as a follow-up; refused as one to a run at work, it goes naming no mode, never as a steer the run's end would refuse", { timeout: 60_000 }, async (t) => {
+  const { dir, claude, env } = setUp("claude-ending");
+  const ackWith = { message: "Send it again", data: { error: { details: { reason: "mode_not_expected", mode: "follow_up" } } } };
+  const { base, seen } = await standIn(t, { first: "running", ackWith, messageAnswers: [takenAs("steer")] });
+  const job = spawn(process.execPath, [BIN, "claude", "--run", "run-7", "--base-url", base, "--claude", claude], { cwd: dir, env: { ...env, FAKE_SENDS: join(dir, "sent"), FAKE_SAID: join(dir, "said"), FAKE_STAY_MS: "60000" }, stdio: "ignore" });
+  const closed = once(job, "close");
+  t.after(() => job.kill("SIGKILL"));
+  await until(() => seen.messages.length >= 2, 45_000);
+  await sleep(500);
+  assert.deepEqual(seen.messages, [{ key: "typed-1", content: "fix the tests", expect_mode: "follow_up" }, { key: "typed-1", content: "fix the tests" }]);
+  job.kill("SIGTERM");
+  await closed;
+});
+
 /** A refusal that is for now only, naming its wait. */
 const later = (retry_after_ms, message = "The server is busy.", status = 503) => ({ status, message, error: { retryable: true, retry_after_ms } });
 const goesInLine = (about, words = "The server is busy.") => `agentrun: ${words} It goes in by itself in about ${about}. Keep this terminal open until then.`;
@@ -770,7 +842,8 @@ async function sentToEnded(t, name, messageAnswers, { posts = messageAnswers.len
 
 test("a message the server can't take yet is kept: its words and the wait said once, then sent once more under the same key", { timeout: 60_000 }, async (t) => {
   const { posted, said, shown } = await sentToEnded(t, "taken", [later(200)], { posts: 2, until: goesInLine("1 s") });
-  assert.deepEqual(posted, [{ key: "typed-1", content: "fix the tests" }, { key: "typed-1", content: "fix the tests" }]);
+  const sent = { key: "typed-1", content: "fix the tests", expect_mode: "follow_up" };
+  assert.deepEqual(posted, [sent, sent]);
   assert.match(said, /^HTTP\/1\.1 200/);
   assert.equal(times(shown, goesInLine("1 s")), 1, shown);
   assert.doesNotMatch(shown + said, /may have your message/);

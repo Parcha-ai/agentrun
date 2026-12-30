@@ -2,6 +2,7 @@
 // Check the outgoing request body and the model recorded in a served run.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { pdfPrograms, skipIfMissing } from "../../../scripts/test-program.mjs";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { jevProvider } from "@parcha/agentrun-jev";
@@ -99,6 +100,7 @@ test("on OpenRouter's route the pinned image nodes are refused unsent with or wi
 });
 
 test("served batch review and certificate check keep the pin on both passes and kyb-documents uses the default", { timeout: 240_000 }, async (t) => {
+  if (skipIfMissing(pdfPrograms, t)) return;
   const dir = await scratch(t);
   const calls = join(dir, "calls.jsonl");
   const fauxJev = fauxTable(dir, {

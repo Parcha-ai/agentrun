@@ -9,9 +9,9 @@
 import { createHash, randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { toolSchemaProblems } from "@parcha/agentrun-kernel";
-import type { AdapterEvent, AgentAdapter, CapCut, GateCall, ModelPort, TurnStatus } from "@parcha/agentrun-kernel";
+import type { AdapterEvent, AgentAdapter, CapCut, CutSpan, GateCall, ModelPort, TurnStatus } from "@parcha/agentrun-kernel";
 import { abortedOutcome, createSessionController, openDrive, pendingSubmissions, SessionHalt, type Drive } from "@parcha/agentrun-kernel/kernel";
-import { bridgeTool, eachResultBudget, keptCapCuts, recoveryNote, settleTurn, transcriptOf, type TurnBudget, windowBudget } from "@parcha/agentrun-kernel/process";
+import { bridgeTool, eachResultBudget, keptCapCuts, recoveryNote, settleTurn, settleUnread, transcriptOf, type TurnBudget, windowBudget } from "@parcha/agentrun-kernel/process";
 import { serialWriter, type ParentWatch } from "@parcha/agentrun-kernel/host";
 import { acpHarness, answerStoppedCalls, sentSubmissions, type DriveControl } from "./harness.js";
 import { recipeProblems, type AcpRecipe } from "./recipe.js";
@@ -77,6 +77,11 @@ export interface AcpProxySession {
   readonly turn?: TurnBudget;
   /** The context window that budget is kept in, in tokens, for an agent that must be told of it. */
   readonly contextWindow?: number;
+  /** The messages the agent was given so far, oldest first, whole, as the session's records hold them: the first, and each
+   *  later one the person wrote (saidSoFar). */
+  readonly said?: () => readonly string[];
+  /** The host's finder of spans no cut may stand inside (SessionIO.crosses). */
+  readonly crosses?: CutSpan;
   /** The session's run, for the proxy's log. */
   readonly runId?: string;
 }
@@ -158,7 +163,7 @@ export function acpAdapter(options: AcpAdapterOptions): AgentAdapter {
         ...(options.confine ? { confine: options.confine } : {}),
         ...(options.parentWatch ? { parentWatch: options.parentWatch } : {}),
         ...(options.env ? { env: options.env } : {}),
-        ...(options.proxy ? { proxy: (drive: { halt(reason: unknown): void; step: StepTold; server: string; runId?: string }) => options.proxy!({ models: capCuts.hooks, tools: spec.tools.map((tool) => tool.name), server: drive.server, halt: drive.halt, step: drive.step, ...(turn ? { turn } : {}), ...(budget.resultBudget?.contextWindow ? { contextWindow: budget.resultBudget.contextWindow } : {}), ...(drive.runId !== undefined ? { runId: drive.runId } : {}) }) } : {}),
+        ...(options.proxy ? { proxy: (drive: { halt(reason: unknown): void; step: StepTold; server: string; said(): readonly string[]; runId?: string }) => options.proxy!({ models: capCuts.hooks, tools: spec.tools.map((tool) => tool.name), server: drive.server, halt: drive.halt, step: drive.step, said: drive.said, ...(io.crosses ? { crosses: io.crosses } : {}), ...(turn ? { turn } : {}), ...(budget.resultBudget?.contextWindow ? { contextWindow: budget.resultBudget.contextWindow } : {}), ...(drive.runId !== undefined ? { runId: drive.runId } : {}) }) } : {}),
         ...(options.beforeStart ? { beforeStart: options.beforeStart } : {}),
         ...(options.callIdWaitMs !== undefined ? { callIdWaitMs: options.callIdWaitMs } : {}),
         ...(options.startMs !== undefined ? { startMs: options.startMs } : {}),
@@ -238,11 +243,11 @@ export function acpAdapter(options: AcpAdapterOptions): AgentAdapter {
         get state() {
           return session.state;
         },
-        async send(text) {
+        async send(text, sent) {
           await ready();
           // A submission of its own every time, as every process adapter's: the host's message id names its row, and a
           // message sent again after a runner was lost is a new turn of the session's, never folded into the one placed.
-          await drive.submit({ id: randomUUID(), kind: "prompt", text });
+          await drive.submit({ id: randomUUID(), kind: "prompt", text, ...(sent?.origin ? { origin: sent.origin } : {}) });
           void run();
         },
         async recover() {
@@ -265,6 +270,12 @@ export function acpAdapter(options: AcpAdapterOptions): AgentAdapter {
           if (session.state !== "open_turn") throw new Error("acp: there is no open turn");
           await ready();
           await answerStoppedCalls(drive);
+          // A message the agent was never sent is over with its turn, its words carried into the next; else the turn stays
+          // open, also with another message waiting (a new agent session holds none of what it did), and its log says a
+          // person stopped it (stoppedOpen: the note the next message goes with).
+          const folded = drive.state();
+          const sent = sentSubmissions(folded);
+          if (await settleUnread(drive, (recoveryNote(folded)?.turn.placed ?? []).filter((id) => !sent.has(id)), { sentStays: true })) session.settled();
         },
         turnEnd: session.turnEnd,
         async interrupt() {

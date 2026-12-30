@@ -359,9 +359,9 @@ function refusedSince(client, run, runId, code) {
  *  row counts: a server that took a message may go on answering the ended run, its last answer final, until the
  *  message's turn starts. An ended run no row of which names the message is read for what it says of it (isPast), and the
  *  wait ends at once when it is past it. A message the run refused ends the wait with its reason on stderr, nothing
- *  printed, exit 6. `turn.replayed`: a send the server answered as one before; `turn.at`: the server's
- *  clock at its answer to the send. With `refusals` (runs wait alone), a message refused after the run's answer is said on
- *  stderr too (refusedSince).
+ *  printed, exit 6, also when the read past `timeoutMs` is the first to say so. `turn.replayed`: a send the server
+ *  answered as one before; `turn.at`: the server's clock at its answer to the send. With `refusals`
+ *  (runs wait alone), a message refused after the run's answer is said on stderr too (refusedSince).
  *  With `unnamed` (a function), the caller holds a run it has not named (a start's): it is
  *  called before a read the server refuses, or one that reaches no server, ends the wait, so the run is named.
  *  A run that stays open for an attached terminal reads working and idle between turns: once it serves the turn's answer
@@ -409,6 +409,9 @@ async function waitFor(client, runId, timeoutMs, turn, failed, turnEnd, refusals
     const run = await getJson(client, `/runs/${id}`, reached, Date.now() + LAST_READ_MS);
     if (run.code !== undefined) return failed(run.code);
     const seen = run.value ?? last;
+    // A refusal may be first seen here: a run that works on is not read before its wait's end.
+    const refused = seen && refusedNow(seen);
+    if (refused !== undefined) return refused;
     if (seen !== undefined) client.print(seen);
     const again = `agentrun runs wait ${runId}${turn?.message === undefined ? "" : ` --message ${turn.message}`}`;
     client.io.stderr.write(`Run ${runId} is still ${seen?.status ?? "going"} after ${Math.ceil(timeoutMs) / 1000} s; it goes on: wait again with \`${again}\`.\n`);

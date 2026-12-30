@@ -58,6 +58,13 @@ interface Queued {
 
 const encoder = new TextEncoder();
 
+/** The drive was halted before any of a batch was written (`cause`: the halt's reason). */
+class HaltedFirst extends Error {
+  constructor(cause: unknown) {
+    super("agentrun-kernel: the drive was halted before this journal batch", { cause });
+  }
+}
+
 /**
  * The writer (and reader) of a process harness's native journal, for one drive.
  *
@@ -81,6 +88,10 @@ const encoder = new TextEncoder();
  * other's batch already in this drive's fold, where `ctx.effect` would hand
  * back its result as if it were this batch's): that is a `Restart`, and the
  * drive rebuilds from the log instead of losing the batch's records.
+ *
+ * A batch that comes up once the drive is halted is no failed write: nothing of
+ * it was written. It and what is appended after it wait for the close
+ * checkpoint (`checkpointOnClose`); `flush` rejects until then.
  */
 export class NativeJournal {
   private readonly inlineMax: number;
@@ -101,6 +112,8 @@ export class NativeJournal {
   private written = 0;
   private waiters: { target: number; resolve: () => void; reject: (err: unknown) => void }[] = [];
   private failure: { err: unknown } | undefined;
+  /** The halt that came before the batch at the head of the queue, until the close checkpoint takes it. */
+  private halted: { err: unknown } | undefined;
   private closeWindow: JournalCheckpoint | undefined;
   /** This writer, in each batch's output: a batch is this journal's only if it says so. */
   private readonly writer = randomUUID();
@@ -122,9 +135,9 @@ export class NativeJournal {
     }
   }
 
-  /** The error that poisoned this journal, if one did. */
+  /** The error that poisoned this journal, if one did, or the halt its records wait behind. */
   get poisoned(): unknown {
-    return this.failure?.err;
+    return (this.failure ?? this.halted)?.err;
   }
 
   /** How many records `stream` has (committed plus queued). */
@@ -159,6 +172,8 @@ export class NativeJournal {
   /** Apply the close deadline and owner fence to pending and subsequent journal writes. */
   checkpointOnClose(window: JournalCheckpoint): void {
     this.closeWindow ??= window;
+    this.halted = undefined;
+    if (this.queue.length > 0) this.pump();
   }
 
   /** Append an entry to the normalized transcript. */
@@ -170,6 +185,7 @@ export class NativeJournal {
   flush(): Promise<void> {
     if (this.failure) return Promise.reject(this.failure.err);
     if (this.written >= this.appended) return Promise.resolve();
+    if (this.halted) return Promise.reject(this.halted.err);
     return new Promise((resolve, reject) => this.waiters.push({ target: this.appended, resolve, reject }));
   }
 
@@ -184,7 +200,7 @@ export class NativeJournal {
   }
 
   private pump(): void {
-    if (this.inflight) return;
+    if (this.inflight || this.halted) return;
     this.inflight = (async () => {
       // Let a synchronous burst of appends ride in one batch.
       await Promise.resolve();
@@ -194,7 +210,8 @@ export class NativeJournal {
         try {
           await this.write(batch);
         } catch (err) {
-          this.poison(err);
+          if (err instanceof HaltedFirst) this.hold(batch, err.cause);
+          else this.poison(err);
           return;
         }
         this.written += batch.length;
@@ -223,6 +240,15 @@ export class NativeJournal {
     this.onPoison(err);
   }
 
+  /** `batch` back at the head of the queue, for the close checkpoint. Who waits now is told of the halt. */
+  private hold(batch: Queued[], err: unknown): void {
+    this.queue = [...batch, ...this.queue];
+    // The checkpoint can open while the batch was being prepared: the pump goes on with it.
+    if (this.closeWindow) return;
+    this.halted = { err };
+    for (const w of this.waiters.splice(0)) w.reject(err);
+  }
+
   private async write(queued: Queued[]): Promise<void> {
     const streams: JournalBatch['streams'] = {};
     for (const q of queued) {
@@ -233,6 +259,7 @@ export class NativeJournal {
     const batch: JournalBatch = { v: 1, n, streams };
     const writer = this.writer;
     // Close can arrive while a batch is being prepared. Choose its writer at dispatch.
+    if (!this.closeWindow && this.ctx.signal.aborted) throw new HaltedFirst(this.ctx.signal.reason);
     const out = this.closeWindow
       ? await journalCheckpoint(this.ctx, this.closeWindow).batch(batch, queued.length, writer)
       : await this.ctx.effect(journalKey(n), { name: JOURNAL, replay: 'safe', input: batch }, async () => ({ n, records: queued.length, writer }));

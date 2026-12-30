@@ -2,7 +2,8 @@ import type { FactoryCard, FactoryView } from "@/components/AgentFactoryBoard";
 import { cliRunLabel } from "./cliLearning";
 import type { Client } from "./client";
 import { cost, runEnded, runLabel, runTitle } from "./format";
-import { isEscalated, NO_MESSAGES, runState } from "./runState";
+import { isEscalated, listedWords, NO_MESSAGES, runState, stateWords } from "./runState";
+import { wakeOf } from "./wake";
 import type { FactoryRun, FactoryScope } from "./v2";
 
 /** Bounds work per refresh while letting a large fleet be read further explicitly. */
@@ -81,9 +82,13 @@ function attention(run: FactoryRun): string | null {
   if (pending?.kind === "budget") return pending.said;
   if (pending?.kind === "browser" || pending?.kind === "computer") return pending.instruction;
   if (run.review) return run.review.reason;
+  if (opensAgain(run)) return stateWords(run);
   if (run.status === "failed" && run.error) return run.error.message;
   if (isEscalated(run.status, run.error)) return run.error?.message ?? "Open the run to review its escalation.";
-  if (run.status === "input_required") return run.state === "idle" ? "Stopped; open the run to continue." : "Open the run to answer.";
+  // Here the server says whether a runner holds the run: one that does starts it, and without one it waits for a place.
+  if (run.status === "queued" && run.factory?.observation.basis === "runner") return run.factory.observation.status === "current" ? "Starting." : "Waits for a free place.";
+  if (run.status === "paused" || run.status === "queued") return listedWords(run);
+  if (run.status === "input_required") return run.state === "idle" ? stateWords(run) ?? "Open the run to go on." : "Open the run to answer.";
   return null;
 }
 
@@ -97,7 +102,9 @@ function nextStep(run: FactoryRun): FactoryCard["action"] {
 }
 
 /** Cancellation is optimistic in /v2: the runner can still be withdrawing effects until its end is recorded. */
-const settled = (run: FactoryRun) => runEnded(run.status) && run.ended_at !== null;
+const settled = (run: FactoryRun) => runEnded(run.status) && run.ended_at !== null && !opensAgain(run);
+/** A run whose last turn failed and that a wake of its own opens again: the server lists it as ended, and it is still open. */
+const opensAgain = (run: FactoryRun) => run.status === "failed" && wakeOf(run) !== null;
 const needsEndedAttention = (run: FactoryRun) => run.status === "failed" || !!run.review || isEscalated(run.status, run.error);
 
 /** Both scope queries can straddle an end or reopen. A committed watermark taken inside each run's snapshot orders
@@ -143,19 +150,14 @@ export function factoryCards(runs: readonly FactoryRun[], agentName: (id: string
     const ended = settled(run);
     if (review ? !ended || !needsEndedAttention(run) : ended) continue;
     const factory = run.factory;
-    const state = runState(run.status, run.state, run.kind, NO_MESSAGES, false, run.error, run.review, run.computer);
+    const state = runState(run.status, run.state, run.kind, NO_MESSAGES, false, run.error, run.review, run.computer, run.pending, run);
     const sourceOffline = factory.observation.status === "offline" || factory.observation.status === "revoked";
     const reason = attention(run);
     const lane: FactoryCard["lane"] = review ? "attention"
       : sourceOffline ? "unknown"
-      : run.status === "input_required" ? "attention"
-      : run.status === "cancelled" ? "waiting"
-      : run.status === "queued" || run.status === "paused" || run.state !== "working" ? "waiting"
-      : "working";
+      : state.label === "Needs you" ? "attention" : state.label === "Resting" ? "waiting" : "working";
     const label = sourceOffline && !review ? "Activity unknown"
       : run.status === "cancelled" && !ended ? "Cancelling"
-      : run.status === "working" && run.state === "idle" ? "Between turns"
-      : run.status === "working" && run.state === "waiting" ? "Waiting"
       : state.label;
     // A connected CLI session is named as the rest of the console names it (cliRunLabel): "Codex CLI", "Claude Code".
     const source = factory.source === "native" ? `Native · ${factory.runtime}`
@@ -174,7 +176,7 @@ export function factoryCards(runs: readonly FactoryRun[], agentName: (id: string
       controlLabel: factory.control === "managed" ? "Managed" : "Observed",
       ...github(run), activityAt: factory.last_activity_at,
       reason: [reason, observation].filter(Boolean).join(" ") || null,
-      costLabel: cost(run.cost, { ended }),
+      costLabel: cost(run.cost, { ended, queued: run.status === "queued" }),
       // An ended run waits on nobody; what it left to look at is in its panel.
       ...(!review && nextStep(run) ? { action: nextStep(run) } : {}),
     };

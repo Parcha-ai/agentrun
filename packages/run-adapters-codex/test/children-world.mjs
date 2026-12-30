@@ -21,10 +21,10 @@ export const ROOT = '/root';
 
 /** A session's world: `script(who, asked, body)` gives each answer's items, `who` the sub-agent's path and `asked` how many
  *  requests of its the model had before this one. */
-export function world(t, model, script, { gate = async () => 'allow', call = async () => 'found', replay = 'never', tools = [], subagents = { maxThreads: 4 }, attach, more, ownCalls, admit = async () => {}, finder } = {}) {
+export function world(t, model, script, { gate = async () => 'allow', call = async () => 'found', replay = 'never', tools = [], subagents = { maxThreads: 4 }, attach, more, ownCalls, admit = async () => {}, finder, effort } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'agentrun-codex-children-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const w = { asked: [], booked: [], ran: [], gated: [], events: [], bodies: [], open: 0 };
+  const w = { dir, asked: [], booked: [], ran: [], gated: [], events: [], bodies: [], open: 0 };
   let n = 0;
   const adapter = codexAdapter({
     model,
@@ -62,7 +62,7 @@ export function world(t, model, script, { gate = async () => 'allow', call = asy
   const store = memorySessionStore();
   w.store = store;
   w.open_ = async (signal = new AbortController().signal, as = gate) => {
-    const session = await adapter.open({ key: 's1', label: 'root', system: ['HOST RULES'], tools: [lookup, ...tools], context: 'fresh' }, {
+    const session = await adapter.open({ key: 's1', label: 'root', system: ['HOST RULES'], tools: [lookup, ...tools], context: 'fresh', ...(effort ? { effort } : {}) }, {
       writer: (w.writer ?? ((one) => one))(await w.store.open('s1')), signal,
       models: { beforeRequest: async (request) => { w.asked.push(request.conversation); await admit(request); return { turn: 0, of: request.conversation }; }, afterRequest: async (_usage, ticket) => void w.booked.push(ticket.of) },
       onEvent: (event) => w.events.push(event),

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { choicesOf, failureGroups, hasOwnRun, mergeNeeds, pollSettled, rerunBody } from "./needs";
+import { choicesOf, failureGroups, hasOwnRun, mergeNeeded, mergeNeeds, type Needs, type NeedsPage, needsPerson, pollSettled, readNeeded, rerunBody } from "./needs";
 import type { Run } from "./v2";
 
 const run = (id: string, over: Partial<Run> = {}): Run => ({ sha: null, updated_at: "2026-11-04T00:00:00Z", poll_after_ms: 0, place: { mode: "runner" }, learning_work: { state: "none", runs: [], ended_at: null, deadline_at: null },
@@ -7,6 +7,105 @@ const run = (id: string, over: Partial<Run> = {}): Run => ({ sha: null, updated_
   created_at: "2026-11-03T16:08:00Z", ended_at: "2026-11-03T16:08:30Z", result: null, error: null, cost: { usd: null, basis: "estimate", charge_state: null, cap_usd: null }, archived_at: null, ...over,
 });
 const failed = (id: string, message: string, over: Partial<Run> = {}) => run(id, { error: { code: "run_failed", message, retryable: false }, ...over });
+
+describe("needsPerson", () => {
+  it("takes an open run that asks or that nothing wakes, and leaves one that rests", () => {
+    const wake = { trigger_id: "t", why: "look again", at: "2099-01-01T09:00:00Z" };
+    const open = (pending: object | null, over: object = {}) => needsPerson(run("r", { status: "input_required", state: "idle", error: null, pending, ...over } as unknown as Partial<Run>));
+    expect(open({ kind: "question", question: "Which?", asked_at: "2026-11-03T16:08:00Z" }, { state: "waiting" })).toBe(true);
+    expect(open({ kind: "stopped", broke_off: true })).toBe(true);
+    expect(open({ kind: "stopped", reason: "plan_limit_reached" })).toBe(true);
+    expect(open({ kind: "stopped", broke_off: true }, { wake })).toBe(false);
+    expect(open({ kind: "stopped" })).toBe(false);
+    expect(open({ kind: "stopped", by_team: true })).toBe(false);
+    expect(open(null, { status: "paused", kind: "workflow" })).toBe(true);
+    expect(open(null, { status: "queued", state: "working" })).toBe(false);
+  });
+});
+
+// Which of the two the strip says where not all is listed: a run it would list was left out, or older ones weren't read.
+describe("readNeeded and mergeNeeded, where not all is listed", () => {
+  const now = Date.parse("2026-11-03T17:00:00Z");
+  const many = (n: number) => Array.from({ length: n }, (_, i) => failed(`f${i}`, "boom"));
+  /** A scope whose pages are `pages`, then empty ones for as long as they are asked; `ends` says the last is the last. */
+  const scope = (pages: Run[][], ends: boolean) => async (cursor: string | null): Promise<NeedsPage> => {
+    const at = Number(cursor ?? 0);
+    return { scope: "needs_person", runs: pages[at] ?? [], next_cursor: ends && at >= pages.length - 1 ? null : String(at + 1) };
+  };
+
+  it("tells a listed run left out from older runs not read, and says the first where both hold", async () => {
+    expect((await readNeeded(scope([many(101)], true), now))!.more).toBe("left_out");
+    expect((await readNeeded(scope([many(100)], false), now))!.more).toBe("older");
+    expect((await readNeeded(scope([many(101)], false), now))!.more).toBe("left_out");
+    expect((await readNeeded(scope([many(100)], true), now))!.more).toBeUndefined();
+  });
+
+  it("says a run was left out where the questions take a listed run's place", async () => {
+    const needed = (await readNeeded(scope([many(100)], false), now))!;
+    const question = run("q", { status: "input_required", state: "waiting", ended_at: null, pending: { kind: "question", question: "Which?", asked_at: "2026-11-03T16:08:00Z" } } as unknown as Partial<Run>);
+    const none: PromiseSettledResult<Run[]> = { status: "fulfilled", value: [] };
+    const { needs } = mergeNeeded(null, { status: "fulfilled", value: needed }, { status: "fulfilled", value: [question] }, none, now);
+    expect(needs.asking.map((r) => r.run_id)).toEqual(["q"]);
+    expect(needs.failed).toHaveLength(99);
+    expect(needs.more).toBe("left_out");
+  });
+});
+
+// With more than is listed the questions are read by themselves too. Where that read fails, a question of the last round
+// stays only while the scope says nothing newer of its run.
+describe("mergeNeeded, where the read of the questions fails", () => {
+  const now = Date.parse("2026-11-03T17:00:00Z");
+  const asks = (id: string, question = "Which?", over: object = {}) =>
+    run(id, { status: "input_required", state: "waiting", ended_at: null, pending: { kind: "question", question, asked_at: "2026-11-03T16:08:00Z" }, ...over } as unknown as Partial<Run>);
+  const reviews = (id: string) => run(id, { status: "completed", kind: "workflow", review: { reason: "The totals don't add up." } } as unknown as Partial<Run>);
+  const prev: Needs = { asking: [asks("q")], failed: [], live: [], paused: [] };
+  const none: PromiseSettledResult<Run[]> = { status: "fulfilled", value: [] };
+  const refused: PromiseRejectedResult = { status: "rejected", reason: new Error("The store could not be read.") };
+  /** The round after `prev`: the scope holds `rows` and more behind them, and the read of the questions fails. */
+  const round = async (rows: Run[]) => {
+    const needed = (await readNeeded(async () => ({ scope: "needs_person", runs: rows, next_cursor: "on" }), now))!;
+    const { needs, problem } = mergeNeeded(prev, { status: "fulfilled", value: needed }, refused, none, now);
+    expect(problem).toBe("The runs asking a question could not be read: The store could not be read.");
+    return needs;
+  };
+  const ids = (runs: Run[]) => runs.map((r) => r.run_id);
+
+  it("takes the scope's row of a run it lists, in that row's section", async () => {
+    const stopped = await round([failed("q", "boom")]);
+    expect([ids(stopped.asking), ids(stopped.failed)]).toEqual([[], ["q"]]);
+    // A run to review asks nothing: it keeps its place in the scope's order.
+    const done = await round([asks("n"), reviews("q")]);
+    expect(done.asking.map((r) => [r.run_id, r.status])).toEqual([["n", "input_required"], ["q", "completed"]]);
+    // One that still asks is listed first, as the scope has it now.
+    const still = await round([reviews("n"), asks("q", "Which one now?")]);
+    expect(ids(still.asking)).toEqual(["q", "n"]);
+    expect(still.asking[0]!.pending).toMatchObject({ question: "Which one now?" });
+  });
+
+  it("drops the question of a run the scope read as failed and didn't list", async () => {
+    const needs = await round([failed("q", "boom", { ended_at: "2026-11-01T09:00:00Z" })]);
+    expect([ids(needs.asking), ids(needs.failed)]).toEqual([[], []]);
+  });
+
+  it("drops the question of a run the scope read past the rows it lists", async () => {
+    const needs = await round([...Array.from({ length: 100 }, (_, i) => failed(`f${i}`, "boom")), reviews("q")]);
+    expect(ids(needs.asking)).toEqual([]);
+    expect(needs.failed).toHaveLength(100);
+  });
+
+  it("keeps the question of a run the scope says nothing of", async () => {
+    const needs = await round([failed("f", "boom")]);
+    expect([ids(needs.asking), ids(needs.failed)]).toEqual([["q"], ["f"]]);
+  });
+
+  it("keeps everything where the read of the scope failed too", () => {
+    const last: Needs = { asking: [asks("q")], failed: [failed("f", "boom")], live: [], paused: [run("p", { status: "paused", kind: "workflow" })] };
+    const { needs, problem } = mergeNeeded(last, refused, refused, none, now);
+    expect([ids(needs.asking), ids(needs.failed), ids(needs.paused)]).toEqual([["q"], ["f"], ["p"]]);
+    expect(problem).toContain("The runs that need you could not be read");
+    expect(problem).toContain("The runs asking a question could not be read");
+  });
+});
 
 // The answers a question offers, as one-tap choices: only when it plainly offers them.
 describe("choicesOf", () => {
@@ -87,13 +186,14 @@ describe("mergeNeeds", () => {
   const ok = <T,>(value: T) => ({ status: "fulfilled" as const, value });
   const no = (message: string) => ({ status: "rejected" as const, reason: new Error(message) });
   it("takes each read that landed, keeps the last answer of one that failed, and names what could not be read", () => {
-    const prev = { asking: [run("q")], failed: [run("f")], live: [run("w")] };
-    const next = mergeNeeds(prev, [ok([run("q2")]), no("Failed to fetch"), ok([])]);
+    const prev = { asking: [run("q")], failed: [run("f")], live: [run("w")], paused: [run("p")] };
+    const next = mergeNeeds(prev, [ok([run("q2")]), no("Failed to fetch"), ok([]), no("Failed to fetch")]);
     expect(next.needs.asking.map((r) => r.run_id)).toEqual(["q2"]);
     expect(next.needs.failed.map((r) => r.run_id)).toEqual(["f"]);
     expect(next.needs.live).toEqual([]);
-    expect(next.problem).toBe("The failed runs could not be read: Failed to fetch");
-    expect(mergeNeeds(null, [ok([]), ok([]), ok([])]).problem).toBeNull();
+    expect(next.needs.paused.map((r) => r.run_id)).toEqual(["p"]);
+    expect(next.problem).toBe("The failed runs could not be read: Failed to fetch · The paused runs could not be read: Failed to fetch");
+    expect(mergeNeeds(null, [ok([]), ok([]), ok([]), ok([])]).problem).toBeNull();
   });
 });
 

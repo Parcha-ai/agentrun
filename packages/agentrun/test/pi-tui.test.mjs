@@ -11,6 +11,8 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { stripVTControlCharacters } from "node:util";
+import { UserMessageComponent } from "@earendil-works/pi-coding-agent";
 import * as T from "@earendil-works/pi-tui";
 import xterm from "@xterm/headless";
 import { WebSocketServer } from "ws";
@@ -140,7 +142,7 @@ test("the TUI's pi packages are the launcher's own dependencies: pi-coding-agent
   assert.equal(own["@earendil-works/pi-tui"], pi.dependencies["@earendil-works/pi-tui"], "the pi-tui that pi draws with");
 });
 
-test("a line typed is a command for the run (a prompt; while it works a steer; with Alt+Enter a follow-up), this TUI's own, or refused here in the hub's words: !command and every pi built-in command but /quit", async () => {
+test("a line typed is a command for the run (a prompt; while it works a steer; with Alt+Enter a follow-up), this TUI's own, or refused here in the hub's words", () => {
   assert.deepEqual(commandFor("fix it"), { send: { type: "prompt", message: "fix it" } });
   assert.deepEqual(commandFor("and this", { working: true }), { send: { type: "steer", message: "and this" } });
   assert.deepEqual(commandFor("later", { working: true, followUp: true }), { send: { type: "follow_up", message: "later" } });
@@ -149,14 +151,196 @@ test("a line typed is a command for the run (a prompt; while it works a steer; w
   assert.deepEqual(commandFor("/usr/bin is where"), { send: { type: "prompt", message: "/usr/bin is where" } }, "a path is text");
   assert.deepEqual(commandFor("/review the diff"), { send: { type: "prompt", message: "/review the diff" } }, "a name of no one's here goes as typed");
   assert.equal(commandFor("   "), undefined);
-  for (const line of ["!ls -la", "!! env", "/model gpt-x", "/thinking high", "/compact keep the plan", "/raise-cap 5", "/login"]) assert.deepEqual(commandFor(line), { refused: NOT_OFFERED }, line);
-  for (const line of ["/new", "/resume", "/tree", "/fork", "/clone", "/name the plan", "/export"]) assert.deepEqual(commandFor(line), { refused: NEW_RUN }, line);
+  for (const line of ["!ls -la", "!! env", "/model gpt-x", "/thinking high", "/compact keep the plan", "/raise-cap 5", "/login", "/logout", "/settings", "/scoped-models", "/reload", "/trust", "/bug"]) assert.deepEqual(commandFor(line), { refused: NOT_OFFERED }, line);
+  for (const line of ["/new", "/resume", "/tree", "/fork", "/clone", "/import", "/name the plan", "/export", "/share"]) assert.deepEqual(commandFor(line), { refused: NEW_RUN }, line);
   assert.equal(NOT_OFFERED, "agentrun: the run decides this itself. From this terminal you can send it messages, and stop it with Esc");
   assert.equal(NEW_RUN, "agentrun: a new conversation is a new run: start one with agentrun pi");
+});
+
+test("every pi built-in has an explicit local action or a refusal", async () => {
   // pi's own list, from the pinned pi: a command a later pi adds is sent as text only once someone decided it should be.
   const { BUILTIN_SLASH_COMMANDS } = await import(new URL("./core/slash-commands.js", import.meta.resolve("@earendil-works/pi-coding-agent")).href);
   assert.ok(BUILTIN_SLASH_COMMANDS.length > 20);
-  for (const { name } of BUILTIN_SLASH_COMMANDS) if (name !== "quit") assert.ok(commandFor(`/${name}`).refused, `/${name}`);
+  for (const { name } of BUILTIN_SLASH_COMMANDS) {
+    const action = commandFor(`/${name}`);
+    if (["quit", "hotkeys", "copy", "session"].includes(name)) assert.deepEqual(action, { local: name });
+    else assert.ok(action.refused, `/${name}`);
+  }
+});
+
+// Let pi update its suggestions between keystrokes, just as on a terminal.
+async function typeIn(editor, keys) {
+  for (const key of keys) {
+    editor.handleInput(key);
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}
+
+test("/ opens pi's list of just the five local commands, and Tab completes /co", async () => {
+  const { editor } = new PiScreen({ terminal: terminal(), runId: "run-1" });
+  await typeIn(editor, "/");
+  assert.ok(editor.isShowingAutocomplete());
+  const rows = editor.render(110).slice(3).map((line) => stripVTControlCharacters(line).match(/[a-z]+/)?.[0]);
+  assert.deepEqual(rows.sort(), ["copy", "help", "hotkeys", "quit", "session"]);
+  await typeIn(editor, "co\t");
+  assert.equal(editor.getText().trim(), "/copy");
+  assert.equal(editor.isShowingAutocomplete(), false);
+});
+
+test("letters and Enter in one input run the command they name, not the one the open list still marks", async () => {
+  for (const [first, rest, asked] of [["/", "q\r", "quit"], ["/", "se\r", "session"], ["", "/q\r", "quit"], ["/", "session\r", "session"], ["/", "h\r", "help"], ["/h", "o\r", "hotkeys"], ["/", "q\t\r", "quit"]]) {
+    const sent = [];
+    const screen = new PiScreen({ terminal: terminal(), runId: "run-1", send: async (event) => (sent.push(event), {}), quit: () => {} });
+    screen.frame({ history: [] });
+    await typeIn(screen.editor, first);
+    if (first) assert.ok(screen.editor.isShowingAutocomplete(), first);
+    for (const key of rest) screen.editor.handleInput(key);
+    assert.equal(screen.typed.at(-1), `/${asked}`, JSON.stringify(first + rest));
+    assert.deepEqual(sent, []);
+    assert.equal(screen.editor.getText(), "");
+    // Typed key by key, the list gives the same.
+    const slow = new PiScreen({ terminal: terminal(), runId: "run-1", quit: () => {} });
+    await typeIn(slow.editor, first + rest);
+    assert.equal(slow.typed.at(-1), `/${asked}`, `${JSON.stringify(first + rest)}, key by key`);
+  }
+});
+
+test("Enter completes /he and runs /help, which explains the list", async () => {
+  const screen = new PiScreen({ terminal: terminal(), runId: "run-1" });
+  await typeIn(screen.editor, "/he\r");
+  assert.match(chatText(screen), /Type \/ .*commands/);
+  assert.match(chatText(screen), /Tab.*Enter.*Esc/);
+  assert.equal(screen.editor.getText(), "");
+});
+
+test("Esc closes the command list while working, then another Esc stops the turn", async (t) => {
+  const hub = await hubOf(t, { history: [], open: true });
+  const { term } = await tuiOf(t, hub);
+  await until(async () => (await term.screen()).includes("Working."), "the turn");
+  await term.type("/");
+  assert.match(await term.screen(), /hotkeys/);
+  await term.type("\x1b");
+  assert.doesNotMatch(await term.screen(), /hotkeys/);
+  assert.deepEqual(hub.got, []);
+  await term.type("\x1b");
+  await until(() => hub.got.length, "the stop");
+  assert.deepEqual(hub.got.map(({ event }) => event), [{ type: "abort" }]);
+});
+
+test("paths and prompt names are sent as typed, with no local file suggestions", async () => {
+  const sent = [];
+  const screen = new PiScreen({ terminal: terminal(), runId: "run-1", send: async (event) => (sent.push(event), {}) });
+  screen.frame({ history: [] });
+  for (const message of ["/tmp/x is broken", "/review the diff", "/hi", "/hp", "see /tmp/"]) {
+    await typeIn(screen.editor, message);
+    assert.equal(screen.editor.isShowingAutocomplete(), false, message);
+    await typeIn(screen.editor, "\r");
+    assert.deepEqual(sent.at(-1), { type: "prompt", message });
+  }
+  // The path and Enter may arrive together, before pi finishes updating the open list.
+  await typeIn(screen.editor, "/");
+  for (const key of "tmp/x is broken\r") screen.editor.handleInput(key);
+  assert.deepEqual(sent.at(-1), { type: "prompt", message: "/tmp/x is broken" });
+  await typeIn(screen.editor, "/tmp/\t");
+  assert.equal(screen.editor.isShowingAutocomplete(), false);
+  assert.equal(screen.editor.getText(), "/tmp/");
+});
+
+test("/hotkeys lists the application bindings and their actions", () => {
+  const screen = new PiScreen({ terminal: terminal(), runId: "run-1" });
+  screen.submit("/hotkeys");
+  const keys = chatText(screen);
+  for (const row of [/Esc .*Stop the turn/i, /Ctrl\+C .*Clear the editor/i, /Ctrl\+D .*Leave/i, /Ctrl\+O .*Show tools/i, /Alt\+Enter .*Queue a message/i]) assert.match(keys, row);
+});
+
+test("/session gives the run, model and return command from the history alone", () => {
+  const screen = new PiScreen({ terminal: terminal(), runId: "run-1" });
+  screen.frame({ history: [], model: "example-model" });
+  screen.submit("/session");
+  assert.match(chatText(screen), /Run run-1\nModel example-model\nagentrun pi --run run-1/);
+});
+
+test("/changelog explains the terminal's limitation in one sentence", () => {
+  const screen = new PiScreen({ terminal: terminal(), runId: "run-1" });
+  screen.submit("/changelog");
+  assert.equal(chatText(screen), "agentrun pi does not show Pi's changelog.");
+});
+
+test("/copy with no answer leaves the clipboard alone", async () => {
+  const copied = [];
+  const screen = new PiScreen({ terminal: terminal(), runId: "run-1", copyToClipboard: async (text) => copied.push(text) });
+  screen.frame({ history: [user("Hello")] });
+  await screen.submit("/copy");
+  assert.deepEqual(copied, []);
+  assert.match(chatText(screen), /No answer to copy yet/);
+});
+
+test("/copy sends the latest answer's text to the local clipboard and reports success or failure", async () => {
+  const copied = [];
+  const screen = new PiScreen({ terminal: terminal(), runId: "run-1", copyToClipboard: async (text) => {
+    if (copied.length === 2) throw new Error("unavailable");
+    copied.push(text);
+  } });
+  screen.frame({ history: HISTORY });
+  screen.frame({ message: { type: "message_end", message: assistant([], "toolUse") } });
+  await screen.submit("/copy");
+  assert.match(chatText(screen), /Copied the last answer to the local clipboard/);
+  screen.frame({ message: { type: "message_end", message: assistant([{ type: "text", text: "New " }, { type: "text", text: "**answer**" }]) } });
+  await screen.submit("/copy");
+  assert.deepEqual(copied, ["Fixed `add` and all **12** tests pass.", "New **answer**"]);
+  await screen.submit("/copy");
+  assert.match(chatText(screen), /Could not copy/);
+  assert.equal(count(chatText(screen), "Copied the last answer"), 2);
+  screen.frame({ message: { type: "message_end", message: assistant([]) } });
+  await screen.submit("/copy");
+  assert.match(chatText(screen), /No answer to copy yet/);
+  screen.frame({ history: HISTORY });
+  screen.frame({ history: [] });
+  await screen.submit("/copy");
+  assert.match(chatText(screen), /No answer to copy yet/);
+});
+
+test("/copy still has the answer after a paused run is woken, and an empty final answer brings no older one back at a pause", async () => {
+  const copied = [];
+  const screen = new PiScreen({ terminal: terminal(), runId: "run-1", copyToClipboard: async (text) => copied.push(text) });
+  const answer = "Fixed `add` and all **12** tests pass.";
+  screen.frame({ history: HISTORY });
+  screen.frame({ message: { type: "message_end", message: assistant([]) } });
+  const before = count(chatText(screen), "tests pass.");
+  screen.pause("paused", { answer });
+  assert.equal(count(chatText(screen), "tests pass."), before, "the answer drawn already is not drawn again");
+  screen.frame({ history: HISTORY });
+  screen.pause("paused", { answer });
+  screen.lastAnswer = ""; // as a message that wakes the run leaves it
+  await screen.submit("/copy");
+  assert.deepEqual(copied, [answer]);
+});
+
+test("/copy takes the answer as the screen shows it: no sign a terminal acts on, every line, tab and joined emoji whole", async (t) => {
+  const copied = [];
+  const raw = "one\x1b[2J\rtwo\u202Ethree\n\tfour \u{1F469}\u200D\u{1F4BB}";
+  const clean = "one[2Jtwothree\n\tfour \u{1F469}\u200D\u{1F4BB}";
+  const hub = await hubOf(t, { history: [user("Hello"), assistant([{ type: "text", text: raw }])] });
+  const { term } = await tuiOf(t, hub, { copyToClipboard: async (text) => copied.push(text) });
+  await until(async () => (await term.screen()).includes("twothree"), "the history");
+  const copy = async (count) => {
+    await term.type("/copy");
+    await term.type("\r");
+    await until(() => copied.length === count, "the copy");
+  };
+  await copy(1);
+  hub.live({ type: "message_end", message: assistant([{ type: "text", text: `live ${raw}` }]) });
+  await until(async () => (await term.screen()).includes("live one"), "the live answer");
+  await copy(2);
+  assert.deepEqual(copied, [clean, `live ${clean}`]);
+  assert.equal(parkOf({ idle_paused: true, result: { final_answer: raw } }).answer, clean, "and a paused run's answer is made inert as it is read");
+});
+
+test("/quit leaves locally", () => {
+  const left = [];
+  const screen = new PiScreen({ terminal: terminal(), runId: "run-1", quit: (why) => left.push(why) });
+  screen.submit("/quit");
+  assert.deepEqual(left, ["quit"]);
 });
 
 test("the footer stays one line at any width: the folder goes first, the model and the link state stay", () => {
@@ -342,7 +526,8 @@ test("a typed line goes to the run as a prompt and is drawn only when the run se
   const screen = await until(async () => ((text) => text.includes("agentrun: the run is not taking messages: it ended (stopped)") && text)(await term.screen()), "the refusal");
   assert.match(screen, /Sending: check the README too/);
   assert.equal(count(screen, "check the README too"), 1);
-  assert.doesNotMatch(screen, /then summarize/, "the refused preview goes away");
+  assert.doesNotMatch(screen, /Sending: then summarize/, "the refused preview goes away");
+  assert.equal(count(screen, "then summarize"), 1, "the refused words stand in the editor alone");
 });
 
 test("Esc sends abort only while the run works; nothing else of the person's reaches the run", async (t) => {
@@ -403,6 +588,7 @@ test("Esc right after a message stops that message: one stop a message, none onc
   await term.type("\x1b");
   await settle();
   assert.equal(types().at(-1), "prompt", "a refused message has no turn to stop");
+  await term.type("\x03");
 
   // Its turn came and went, in one frame each or with no start seen.
   for (const [text, seen] of [["three", [{ type: "agent_start" }, { type: "agent_settled" }]], ["four", [{ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "Answered four." }] } }]]]) {
@@ -638,6 +824,257 @@ test("an edit is drawn without reading the file it names on this machine: the fi
   const screen = await until(async () => ((text) => text.includes("Edited.") && text)(await term.screen()), "the edit");
   assert.match(screen, /edit .*local\.txt/);
   assert.doesNotMatch(screen, /local alpha line|sandbox beta line/, "no preview diff from this machine's file");
+});
+
+test("a succeeded edit without details.diff draws old and new lines without line numbers", async (t) => {
+  const hub = await hubOf(t, { history: [user("fix greeting")], open: false });
+  const { term } = await tuiOf(t, hub);
+  await until(async () => (await term.screen()).includes("fix greeting"), "the history");
+  hub.live(
+    { type: "message_end", message: assistant([{ type: "toolCall", id: "toolu_e1", name: "edit", arguments: { path: "/workspace/hello.txt", edits: [{ oldText: "hello world", newText: "hello agentrun" }] } }], "toolUse") },
+    { type: "tool_execution_start", toolCallId: "toolu_e1", toolName: "edit", args: { path: "/workspace/hello.txt", edits: [{ oldText: "hello world", newText: "hello agentrun" }] } },
+    { type: "tool_execution_end", toolCallId: "toolu_e1", toolName: "edit", result: { content: [{ type: "text", text: "Successfully replaced text in /workspace/hello.txt." }] }, isError: false },
+    { type: "message_end", message: assistant([{ type: "text", text: "Done." }]) },
+  );
+  const screen = await until(async () => ((text) => text.includes("Done.") && text)(await term.screen()), "the edit");
+  assert.match(screen, /edit \/workspace\/hello\.txt/);
+  assert.match(screen, /^\s*- hello world\s*$/m);
+  assert.match(screen, /^\s*\+ hello agentrun\s*$/m);
+  assert.doesNotMatch(screen, /[+-]\s*\d+\s+hello (world|agentrun)/, "no line numbers");
+});
+
+test("a succeeded edit draws two replacements in order, lone old_string/new_string, edits as a JSON string, and falls back on other args", async (t) => {
+  const hub = await hubOf(t, { history: [user("several edits")], open: false });
+  const { term } = await tuiOf(t, hub);
+  await until(async () => (await term.screen()).includes("several edits"), "the history");
+
+  const twoArgs = { path: "/workspace/a.txt", edits: [{ oldText: "first old", newText: "first new" }, { oldText: "second old", newText: "second new" }] };
+  const loneArgs = { path: "/workspace/b.txt", old_string: "lone old", new_string: "lone new" };
+  const jsonArgs = { path: "/workspace/c.txt", edits: JSON.stringify([{ oldText: "json old\x1b]0;pwned\x07", newText: "json new" }]) };
+  const badArgs = { path: "/workspace/d.txt", edits: "not-json" };
+
+  hub.live(
+    {
+      type: "message_end",
+      message: assistant([
+        { type: "toolCall", id: "e_two", name: "edit", arguments: twoArgs },
+        { type: "toolCall", id: "e_lone", name: "edit", arguments: loneArgs },
+        { type: "toolCall", id: "e_json", name: "edit", arguments: jsonArgs },
+        { type: "toolCall", id: "e_bad", name: "edit", arguments: badArgs },
+      ], "toolUse"),
+    },
+    { type: "tool_execution_end", toolCallId: "e_two", toolName: "edit", result: { content: [{ type: "text", text: "ok" }] }, isError: false },
+    { type: "tool_execution_end", toolCallId: "e_lone", toolName: "edit", result: { content: [{ type: "text", text: "ok" }] }, isError: false },
+    { type: "tool_execution_end", toolCallId: "e_json", toolName: "edit", result: { content: [{ type: "text", text: "ok" }] }, isError: false },
+    { type: "tool_execution_end", toolCallId: "e_bad", toolName: "edit", result: { content: [{ type: "text", text: "ok" }] }, isError: false },
+    { type: "message_end", message: assistant([{ type: "text", text: "All four done." }]) },
+  );
+  const screen = await until(async () => ((text) => text.includes("All four done.") && text)(await term.screen()), "the edits");
+
+  // Two replacements in order with a blank line between them.
+  assert.match(screen, /- first old\s*\n\s*\+ first new\s*\n\s*\n\s*- second old\s*\n\s*\+ second new\s*/);
+  // Lone old_string/new_string pair.
+  assert.match(screen, /^\s*- lone old\s*$/m);
+  assert.match(screen, /^\s*\+ lone new\s*$/m);
+  // edits as a JSON string, with control sequences kept inert.
+  assert.match(screen, /^\s*- json old\]0;pwned\s*$/m);
+  assert.match(screen, /^\s*\+ json new\s*$/m);
+  assert.deepEqual(term.titles, [], "escape sequence inside JSON-string edits stays inert");
+  // Anything else: the one line as today, no error.
+  assert.match(screen, /edit \/workspace\/d\.txt/);
+});
+
+function drawnEdit(args, expanded = false) {
+  const screen = new PiScreen({ terminal: terminal(), send: async () => ({}), quit: () => undefined, runId: "run-1" });
+  screen.event({ type: "tool_execution_start", toolCallId: "e", toolName: "edit", args: { path: "example.txt", ...args } });
+  screen.event({ type: "tool_execution_end", toolCallId: "e", toolName: "edit", result: result("e", "edit", "ok"), isError: false });
+  const component = screen.chat.children.at(-1);
+  if (expanded) component.setExpanded(true);
+  return component.render(110).map((line) => stripVTControlCharacters(line).trim()).filter(Boolean);
+}
+
+test("a top-level replacement follows the edits list", () => {
+  const edits = [{ oldText: "first", newText: "second" }];
+  const last = { oldText: "third", newText: "fourth" };
+  for (const list of [edits, JSON.stringify(edits)]) {
+    assert.deepEqual(drawnEdit({ edits: list, ...last }), ["edit example.txt", "- first", "+ second", "- third", "+ fourth"]);
+  }
+  assert.deepEqual(drawnEdit({ edits: [...edits, null], ...last }), ["edit example.txt"]);
+});
+
+test("edits accepts a single replacement object directly or as JSON", () => {
+  const pair = { oldText: "before", newText: "after" };
+  for (const edits of [pair, JSON.stringify(pair)]) {
+    assert.deepEqual(drawnEdit({ edits }), ["edit example.txt", "- before", "+ after"]);
+  }
+});
+
+test("one unreadable replacement leaves the whole edit at its heading", () => {
+  const edits = [{ oldText: "old", newText: "new" }, { oldText: "missing replacement" }];
+  assert.deepEqual(drawnEdit({ edits }), ["edit example.txt"]);
+  assert.deepEqual(drawnEdit({ edits: JSON.stringify(edits) }), ["edit example.txt"]);
+});
+
+test("adding a last line keeps the preceding line as context", () => {
+  assert.deepEqual(drawnEdit({ oldText: "import a", newText: "import a\nimport b" }), ["edit example.txt", "import a", "+ import b"]);
+});
+
+test("a line added after a line break takes no empty line away", () => {
+  assert.deepEqual(drawnEdit({ edits: [{ oldText: "foo\n", newText: "foo\nbar" }] }), ["edit example.txt", "foo", "+ bar"]);
+  assert.deepEqual(drawnEdit({ edits: [{ oldText: "foo\n\n", newText: "bar" }] }), ["edit example.txt", "- foo", "-", "+ bar"]);
+});
+
+test("a trailing line break after a mid-line old text shows as an empty line", async (t) => {
+  const shown = (oldText, newText) => drawnEdit({ edits: [{ oldText, newText }] });
+  await t.test("appended line with trailing break", () => {
+    assert.deepEqual(shown("import a", "import a\nimport b\n"), ["edit example.txt", "import a", "+ import b", "+"]);
+  });
+  await t.test("replaced line with trailing break", () => {
+    assert.deepEqual(shown("import a", "import c\n"), ["edit example.txt", "- import a", "+ import c", "+"]);
+  });
+  await t.test("replaced line with two trailing breaks", () => {
+    assert.deepEqual(shown("import a", "import c\n\n"), ["edit example.txt", "- import a", "+ import c", "+", "+"]);
+  });
+  await t.test("removed trailing line replaced by break", () => {
+    assert.deepEqual(shown("foo\nbar", "foo\n"), ["edit example.txt", "foo", "- bar", "+"]);
+  });
+});
+
+test("line breaks alone added or taken away at the end each show", () => {
+  const shown = (oldText, newText) => drawnEdit({ edits: [{ oldText, newText }] });
+  assert.deepEqual(shown("foo", "foo\n"), ["edit example.txt", "foo", "+"]);
+  assert.deepEqual(shown("foo\n", "foo"), ["edit example.txt", "foo", "-"]);
+  assert.deepEqual(shown("foo", "foo\n\n"), ["edit example.txt", "foo", "+", "+"]);
+  assert.deepEqual(shown("foo\n\n", "foo"), ["edit example.txt", "foo", "-", "-"]);
+});
+
+test("removing the last line keeps the preceding line as context", () => {
+  assert.deepEqual(drawnEdit({ old_text: "import a\nimport b", new_text: "import a" }), ["edit example.txt", "import a", "- import b"]);
+});
+
+test("unchanged replacements draw no diff even above the input limit", () => {
+  for (const text of ["same", "same\n".repeat(501)]) {
+    assert.deepEqual(drawnEdit({ oldText: text, newText: text }), ["edit example.txt"]);
+  }
+});
+
+test("edit lines keep three spaces per tab at both indentation levels", () => {
+  assert.deepEqual(drawnEdit({ oldText: "\told\n\t\tinner", newText: "\tnew\n\t\tnested" }), [
+    "edit example.txt", "-    old", "-       inner", "+    new", "+       nested",
+  ]);
+});
+
+test("only above 1,000 input lines does an edit show all removals followed by all additions", () => {
+  const common = "same\n".repeat(499);
+  const oldText = common + "old\n";
+  const newText = common + "new\n";
+  const atLimit = drawnEdit({ oldText, newText });
+  assert.ok(atLimit.includes("same"));
+  assert.deepEqual(atLimit.slice(-2), ["- old", "+ new"]);
+  const above = drawnEdit({ oldText, newText: newText + "extra\n" }, true);
+  assert.equal(above.length, 1002);
+  assert.equal(above[1], "- same");
+  assert.deepEqual(above.slice(500, 502), ["- old", "+ same"]);
+  assert.deepEqual(above.slice(-2), ["+ new", "+ extra"]);
+});
+
+test("ten replacements of 450 lines per side share one input limit and one preview", () => {
+  // Each pair shares a line that a per-pair diff would show as context.
+  const edits = Array.from({ length: 10 }, (_, i) => ({
+    oldText: `shared ${i}\n` + "before\n".repeat(449),
+    newText: `shared ${i}\n` + "after\n".repeat(449),
+  }));
+  // 9,000 lines and nine separators, less the 40 preview lines.
+  assert.deepEqual(drawnEdit({ edits }), ["edit example.txt", "- shared 0", ...Array(39).fill("- before"), "... 8969 more lines"]);
+  const expanded = drawnEdit({ edits: [...edits, { oldText: "same", newText: "same" }] }, true);
+  assert.equal(expanded.length, 9001);
+  for (let i = 0; i < edits.length; i++) {
+    assert.equal(expanded[1 + i * 900], `- shared ${i}`);
+    assert.equal(expanded[451 + i * 900], `+ shared ${i}`);
+  }
+});
+
+test("a 20,000-line replacement on each side draws in under a second with a 40-line preview", () => {
+  const oldText = "before\n".repeat(20_000);
+  const newText = "after\n".repeat(20_000);
+  const start = performance.now();
+  const lines = drawnEdit({ oldText, newText });
+  const elapsed = performance.now() - start;
+  assert.ok(elapsed < 1000, `render took ${elapsed} ms`);
+  assert.deepEqual(lines, ["edit example.txt", ...Array(40).fill("- before"), "... 39960 more lines"]);
+});
+
+test("a long edit of 100 changed lines is cut to 40 lines with how many more, and Ctrl+O shows all", async (t) => {
+  const oldLines = Array.from({ length: 50 }, (_, i) => `old-item-${i + 1}`).join("\n");
+  const newLines = Array.from({ length: 50 }, (_, i) => `new-item-${i + 1}`).join("\n");
+  const args = { path: "/workspace/big.txt", edits: [{ oldText: oldLines, newText: newLines }] };
+  const hub = await hubOf(t, { history: [user("big edit")], open: false });
+  const { term } = await tuiOf(t, hub);
+  await until(async () => (await term.screen()).includes("big edit"), "the history");
+  hub.live(
+    { type: "message_end", message: assistant([{ type: "toolCall", id: "e_big", name: "edit", arguments: args }], "toolUse") },
+    { type: "tool_execution_end", toolCallId: "e_big", toolName: "edit", result: { content: [{ type: "text", text: "ok" }] }, isError: false },
+    { type: "message_end", message: assistant([{ type: "text", text: "Big edit done." }]) },
+  );
+  const collapsed = await until(async () => ((text) => text.includes("Big edit done.") && text)(await term.screen()), "the big edit");
+  assert.match(collapsed, /- old-item-1\b/);
+  assert.match(collapsed, /- old-item-40\b/);
+  assert.doesNotMatch(collapsed, /- old-item-41\b/);
+  assert.doesNotMatch(collapsed, /\+ new-item-50\b/);
+  assert.match(collapsed, /\.\.\. 60 more lines/);
+
+  await term.type("\x0f");
+  const expanded = await until(async () => ((text) => text.includes("+ new-item-50") && text)(await term.screen()), "expanded edit");
+  assert.match(expanded, /- old-item-50\b/);
+  assert.match(expanded, /\+ new-item-50\b/);
+  assert.doesNotMatch(expanded, /\.\.\. 60 more lines/);
+});
+
+test("edit diffs are drawn the same from the history of an opened run, and details.diff is used when present", async (t) => {
+  const history = [
+    user("review edits"),
+    assistant([
+      { type: "toolCall", id: "h_e1", name: "edit", arguments: { path: "/workspace/hist.txt", edits: [{ oldText: "before hist", newText: "after hist" }] } },
+      { type: "toolCall", id: "h_e2", name: "edit", arguments: { path: "/workspace/server.txt", edits: [{ oldText: "arg old", newText: "arg new" }] } },
+    ], "toolUse"),
+    result("h_e1", "edit", "Successfully replaced text in /workspace/hist.txt."),
+    { ...result("h_e2", "edit", "ok"), details: { diff: "-12 from server old\n+12 from server new" } },
+    assistant([{ type: "text", text: "History loaded." }]),
+  ];
+  const hub = await hubOf(t, { history, open: false });
+  const { term } = await tuiOf(t, hub);
+  const screen = await until(async () => ((text) => text.includes("History loaded.") && text)(await term.screen()), "the history");
+  assert.match(screen, /^\s*- before hist\s*$/m);
+  assert.match(screen, /^\s*\+ after hist\s*$/m);
+  assert.doesNotMatch(screen, /[+-]\s*\d+\s+(before|after) hist/, "no line numbers on synthesized diff");
+  assert.match(screen, /-12 from server old/);
+  assert.match(screen, /\+12 from server new/);
+  assert.doesNotMatch(screen, /arg old|arg new/, "details.diff wins over args");
+
+  // A change made while disconnected arrives only in the next history.
+  history.push(
+    assistant([{ type: "toolCall", id: "h_e3", name: "edit", arguments: { path: "hist.txt", oldText: "after hist", newText: "after reconnect" } }], "toolUse"),
+    result("h_e3", "edit", "ok"),
+    assistant([{ type: "text", text: "Reconnected." }]),
+  );
+  hub.drop(1006);
+  const replay = await until(async () => ((text) => text.includes("Reconnected.") && text)(await term.screen()), "the new history");
+  assert.match(replay, /^\s*- after hist\s*$/m);
+  assert.match(replay, /^\s*\+ after reconnect\s*$/m);
+});
+
+test("a failed edit shows its error reason and no diff", async (t) => {
+  const hub = await hubOf(t, { history: [user("bad edit")], open: false });
+  const { term } = await tuiOf(t, hub);
+  await until(async () => (await term.screen()).includes("bad edit"), "the history");
+  hub.live(
+    { type: "message_end", message: assistant([{ type: "toolCall", id: "e_fail", name: "edit", arguments: { path: "/workspace/missing.txt", edits: [{ oldText: "never applied old", newText: "never applied new" }] } }], "toolUse") },
+    { type: "tool_execution_end", toolCallId: "e_fail", toolName: "edit", result: { content: [{ type: "text", text: "Could not find oldText in /workspace/missing.txt" }] }, isError: true },
+    { type: "message_end", message: assistant([{ type: "text", text: "Edit failed." }]) },
+  );
+  const screen = await until(async () => ((text) => text.includes("Edit failed.") && text)(await term.screen()), "the failed edit");
+  assert.match(screen, /Could not find oldText in \/workspace\/missing\.txt/);
+  assert.doesNotMatch(screen, /never applied old|never applied new/, "no diff on failed edit");
 });
 
 test("a lost connection (1006) is dialed again and drawn anew from a fresh history, a message waiting on it said maybe taken; any other close (1008) ends the TUI", async (t) => {
@@ -1161,6 +1598,205 @@ test("a joiner in a refusal, an agent's name or a waiting tool's name is still c
   assert.doesNotMatch(runTuiState.waits, JOINER, JSON.stringify(runTuiState));
 });
 
+const askCall = (args, id = "ask") => ({ type: "toolCall", name: "ask_person", id, arguments: args });
+const askedResult = (question, id = "ask") => result(id, "ask_person", `Asked the person: ${question} Waiting for their answer.`);
+const color = { question: "Which color?" };
+const choices = {
+  ...color, multiSelect: true,
+  options: [{ label: "Green", description: "Like moss", preview: "not shown" }, { label: "Blue" }],
+};
+
+function questionScreen(history = []) {
+  const screen = new PiScreen({ terminal: terminal(), runId: "run-1" });
+  screen.frame(inert({ history }));
+  return screen;
+}
+
+const chatText = (screen, width = 110) => screen.chat.render(width).map((line) => stripVTControlCharacters(line).trim()).filter(Boolean).join("\n");
+const showQuestion = (screen, pending) => screen.pause("question", parkOf({ pending: { kind: "question", asked_at: "now", ...pending } }));
+
+test("trigger and server inputs are dim notices, and only the person's own echo clears a lost draft", () => {
+  const words = "look again";
+  const screen = questionScreen([user("first message"), { ...user(words), origin: "trigger" }]);
+  const boxes = () => screen.chat.children.filter((child) => child instanceof UserMessageComponent);
+  assert.equal(boxes().length, 1);
+  assert.equal(screen.mine.has(words), false);
+  assert.equal(screen.mine.has(`agentrun: this came in through a trigger:\n${words}`), false, "nor for a person's draft that repeats the notice");
+  screen.editor.setText(words);
+  screen.lost = { text: words, had: 0 };
+  const echo = (message) => screen.frame(inert({ message: { type: "message_end", message } }));
+  echo({ ...user([{ type: "text", text: words }]), origin: "server" });
+  assert.equal(screen.editor.getText(), words);
+  assert.equal(boxes().length, 1);
+  echo({ ...user("one\x1b[2J\ntwo\u200dthree"), origin: "trigger" });
+  const trigger = "agentrun: this came in through a trigger:";
+  const server = "agentrun: the server wrote this:";
+  assert.equal(chatText(screen), ["first message", trigger, words, server, words, trigger, "one[2J", "two\u200dthree"].join("\n"));
+  const lines = screen.chat.render(110);
+  for (const line of lines.filter((line) => /agentrun:|look again|one\[2J|three/.test(line))) assert.ok(line.includes("\x1b[2m"), JSON.stringify(line));
+  echo(user(words));
+  assert.equal(screen.editor.getText(), "");
+  assert.equal(screen.mine.get(words), 1);
+  assert.equal(boxes().length, 2);
+  assert.equal(count(chatText(screen), words), 3);
+});
+
+test("a live question replaces the call and result once, below the streamed words, then shrinks above the accepted answer", () => {
+  const screen = questionScreen();
+  const text = "One last detail.";
+  screen.frame({ live: { id: "a", at: 0, text } });
+  assert.match(chatText(screen), /One last detail/);
+  screen.event({ type: "message_end", message: assistant([{ type: "text", text }, askCall(color)], "toolUse") });
+  screen.event({ type: "tool_execution_start", toolCallId: "ask", toolName: "ask_person", args: color });
+  screen.event({ type: "tool_execution_end", toolCallId: "ask", toolName: "ask_person", result: askedResult(color.question), isError: false });
+  screen.event({ type: "agent_settled" });
+  showQuestion(screen, color);
+  showQuestion(screen, color);
+  assert.equal(chatText(screen), "One last detail.\nagentrun: the run asks you: Which color? Your next message here is the answer.");
+  screen.outgoing("Ochre", screen.park);
+  screen.setLink("sending", { sent: true });
+  assert.equal(chatText(screen), "One last detail.\nWhich color?\nOchre");
+});
+
+test("a cut and a fresh history leave just the waiting notice for the call", async (t) => {
+  let controls;
+  const hub = await hubOf(t, { history: [user("Pick a paint.")] });
+  const { term } = await tuiOf(t, hub, { pausing: (value) => (controls = value) });
+  await until(async () => (await term.screen()).includes("Pick a paint."), "initial history");
+  hub.history = { history: [assistant([{ type: "text", text: "Checking again." }, askCall(color)], "toolUse"), askedResult(color.question)] };
+  hub.drop(1006);
+  await until(async () => (await term.screen()).includes("Checking again."), "new history");
+  controls.looking()({ pending: { kind: "question", ...color } });
+  await until(async () => (await term.screen()).includes("waiting for your answer"), "waiting notice");
+  const drawn = await term.screen();
+  assert.equal(count(drawn, color.question), 1);
+  assert.match(drawn, /the run asks you: Which color\?/);
+  assert.doesNotMatch(drawn, /ask_person|Asked the person/);
+});
+
+test("history keeps a past question and its labels above the answer even when the same question waits again", () => {
+  const args = { questions: [choices] };
+  const screen = questionScreen([
+    assistant([askCall(args)], "toolUse"), askedResult(color.question), user("Both"),
+    assistant([askCall(color, "again")], "toolUse"), askedResult(color.question, "again"),
+  ]);
+  showQuestion(screen, color);
+  assert.equal(chatText(screen), "Which color? [Green, Blue]\nBoth\nagentrun: the run asks you: Which color? Your next message here is the answer.");
+});
+
+test("several questions in a call stay readable without a notice or result, one line each", () => {
+  const args = { question: "How many?", questions: [choices, { question: "What size?" }] };
+  const screen = questionScreen([assistant([askCall(args)], "toolUse")]);
+  assert.equal(chatText(screen), "How many?\nWhich color? [Green, Blue]\nWhat size?");
+  showQuestion(screen, { question: "Which room?" });
+  assert.match(chatText(screen), /How many\?\nWhich color\? \[Green, Blue\]\nWhat size\?\n.*Which room\?/);
+});
+
+test("a plain notice can already include labels, and covers only the questions it names", () => {
+  const screen = questionScreen([assistant([askCall({ questions: [choices, { question: "Which room?" }] })], "toolUse")]);
+  showQuestion(screen, { question: "Which color? [Green, Blue]" });
+  assert.equal(chatText(screen), "Which room?\nagentrun: the run asks you: Which color? [Green, Blue] Your next message here is the answer.");
+});
+
+for (const [name, end] of [["dots", "..."], ["an ellipsis", "…"]]) {
+  test(`a long question the run read cut with ${name} stands once, whole, and stays whole above the answer`, () => {
+    const question = `Which color for ${"the long wall and ".repeat(40)}the door?`;
+    const screen = questionScreen([assistant([askCall({ question })], "toolUse")]);
+    showQuestion(screen, { question: question.slice(0, 486) + end });
+    const drawn = chatText(screen).replace(/\s+/g, " ");
+    assert.equal(drawn, `agentrun: the run asks you: ${question} Your next message here is the answer.`);
+    screen.addMessage(user("Green"));
+    assert.equal(chatText(screen).replace(/\s+/g, " "), `${question} Green`);
+  });
+}
+
+test("two long questions of one round stand once each, and one the notice does not name stays", () => {
+  const long = (what) => `${what} ${"and what goes with it ".repeat(30)}?`;
+  const [wall, door] = [long("Which wall"), long("Which door")];
+  const screen = questionScreen([assistant([askCall({ question: wall }, "a"), askCall({ question: door }, "b"), askCall({ question: "Which room?" }, "c")], "toolUse")]);
+  showQuestion(screen, { question: [wall, door].map((q) => `${q.slice(0, 486)}...`).join("\n\n") });
+  const drawn = chatText(screen).replace(/\s+/g, " ");
+  assert.equal(drawn, `Which room? agentrun: the run asks you: ${wall} ${door} Your next message here is the answer.`);
+});
+
+test("a question over several lines stands once, also where the run read has it on one line", () => {
+  const question = "Which color?\n- for the door\n- for the wall";
+  for (const said of [question, question.replaceAll("\n", " ")]) {
+    const screen = questionScreen([assistant([askCall({ question })], "toolUse")]);
+    showQuestion(screen, { question: said });
+    assert.equal(count(chatText(screen), "for the wall"), 1);
+  }
+});
+
+test("a short question that ends in dots is no cut one: another that begins like it stays", () => {
+  const screen = questionScreen([assistant([askCall({ question: "Which color do you want?" })], "toolUse")]);
+  showQuestion(screen, { question: "Which color..." });
+  assert.match(chatText(screen), /^Which color do you want\?\nagentrun: the run asks you: Which color\.\.\. /);
+});
+
+test("a failed or stopped question keeps its error alongside a successful ask", () => {
+  const screen = questionScreen([
+    assistant([askCall({ question: "Try again?" }, "bad")], "toolUse"),
+    result("bad", "ask_person", "Question refused", true),
+    assistant([askCall({ question: "Continue?" }, "stop")], "aborted"),
+  ]);
+  screen.event({ type: "tool_execution_start", toolCallId: "live", toolName: "ask_person", args: { question: "Ready?" } });
+  screen.event({ type: "agent_settled", aborted: true });
+  screen.event({ type: "tool_execution_start", toolCallId: "ask", toolName: "ask_person", args: color });
+  screen.event({ type: "tool_execution_end", toolCallId: "ask", toolName: "ask_person", result: askedResult(color.question), isError: false });
+  showQuestion(screen, color);
+  const drawn = chatText(screen);
+  assert.match(drawn, /Try again\?[\s\S]*Question refused/);
+  assert.equal(count(drawn, "Operation aborted"), 2);
+  assert.equal(count(drawn, color.question), 1);
+});
+
+test("a tool end on its own keeps the question until the notice arrives and still reports a live error", () => {
+  const screen = questionScreen();
+  screen.event({ type: "tool_execution_end", toolCallId: "bad", toolName: "ask_person", result: result("bad", "ask_person", "Bad options"), isError: true });
+  screen.event({ type: "tool_execution_end", toolCallId: "ask", toolName: "ask_person", result: askedResult(color.question), isError: false });
+  assert.match(chatText(screen), /Bad options[\s\S]*\nWhich color\?$/);
+  showQuestion(screen, color);
+  assert.equal(count(chatText(screen), color.question), 1);
+  assert.doesNotMatch(chatText(screen), /Asked the person/);
+});
+
+test("choices show labels and optional descriptions once, with controls removed and no previews", () => {
+  const screen = questionScreen();
+  const questions = [{ question: "Which\x07 color?", options: [
+    { label: "Gr\u200been", description: "Like\x1b moss 👩\u200d💻", preview: "not shown" }, { label: "Blue" },
+  ] }];
+  showQuestion(screen, { question: "Which color? [Green, Blue]", questions });
+  assert.equal(chatText(screen), "agentrun: the run asks you: Which color?\nGreen — Like moss 👩\u200d💻\nBlue\nYour next message here is the answer.");
+});
+
+test("a mixed list gives the multi-select hint only to the question with choices and collapses after the answer", () => {
+  const questions = [choices, { question: "What size?" }];
+  const screen = questionScreen([assistant([askCall({ questions })], "toolUse"), askedResult("Which color? What size?")]);
+  showQuestion(screen, { question: "1. Which color? [Green, Blue]\n\n2. What size?", questions });
+  assert.equal(chatText(screen), "agentrun: the run asks you: 1. Which color? (choose one or more)\nGreen — Like moss\nBlue\n2. What size?\nYour next message here is the answer.");
+  screen.addMessage(user("Both, large"));
+  assert.equal(chatText(screen), "Which color? [Green, Blue]\nWhat size?\nBoth, large");
+});
+
+test("a narrow terminal wraps the entire choice description", () => {
+  const screen = questionScreen();
+  const description = "compare every shade ".repeat(12) + "through the last sample";
+  showQuestion(screen, { question: "Which color? [Green, Blue]", questions: [{ ...color, options: [{ label: "Green", description }, { label: "Blue" }] }] });
+  assert.ok(chatText(screen, 24).replace(/\s+/g, " ").includes(description));
+});
+
+test("the timeline of a run without a session shows an earlier question and folds the current one", () => {
+  const screen = questionScreen();
+  screen.drawTalk({ rows: [
+    { kind: "tool_use", tool_name: "ask_person", summary: "Asked you: Which color?", questions: [choices] },
+    { kind: "user_message", text: "Both" },
+    { kind: "tool_use", tool_name: "ask_person", summary: "Asked you: Which room?" },
+  ] });
+  showQuestion(screen, { question: "Which room?" });
+  assert.equal(chatText(screen), "Which color? [Green, Blue]\nBoth\nagentrun: the run asks you: Which room? Your next message here is the answer.");
+});
+
 test("a question the run waits on keeps U+200C and U+200D, as a message does, and is still cut of its controls", () => {
   const question = "می\u200cروم 👩\u200d💻?";
   const screen = new PiScreen({ terminal: terminal(), send: async () => ({}), quit: () => undefined, runId: "run-1" });
@@ -1293,6 +1929,19 @@ for (const [name, history, open, notice] of [
   assert.doesNotMatch(screen, /not connected to the run/);
 });
 
+test("Esc in a trigger's turn during a reconnect is kept and sent once that turn is seen again", async (t) => {
+  const woken = { ...user("look again"), origin: "trigger" };
+  const hub = await hubOf(t, { history: [user("first"), woken], open: true });
+  const { term } = await tuiOf(t, hub);
+  await until(async () => (await term.screen()).includes("Working."), "working");
+  await cutBeforeHistory(hub);
+  await term.type("\x1b");
+  await settle();
+  hub.send({ history: [user("first"), woken], open: true });
+  await decided(term, hub, undefined, 1);
+  assert.deepEqual(hub.got.map(({ event }) => event), [{ type: "abort" }]);
+});
+
 test("a stop for a just-sent message precedes a line typed during the cut", async (t) => {
   const hub = await hubOf(t, { history: [user("earlier")] });
   const { term } = await tuiOf(t, hub);
@@ -1343,7 +1992,7 @@ for (const outcome of ["echo", "refusal", "cut", "queued", "history"]) test(`Sen
   await settle();
   const screen = await term.screen();
   assert.doesNotMatch(screen, /Sending:/);
-  assert.equal(count(screen, "small task"), ["echo", "queued"].includes(outcome) ? 1 : 0);
+  assert.equal(count(screen, "small task"), ["echo", "queued", "refusal"].includes(outcome) ? 1 : 0);
   if (outcome === "refusal") assert.match(screen, /Try tomorrow/);
 });
 
@@ -1385,6 +2034,80 @@ test("Esc with no socket keeps one stop and sends it only after the next history
   assert.deepEqual(hub.got.map(({ event }) => event), [{ type: "abort" }]);
   assert.equal(count(waiting, keptStop), 1);
   assert.doesNotMatch(await term.screen(), /not connected to the run/);
+});
+
+for (const acks of [true, false]) test(`a second Esc while the stopped turn winds down stops the message that waits, once${acks ? "" : ", also before the first is answered"}`, async (t) => {
+  const hub = await hubOf(t, { history: [user("first")], open: true });
+  const { term } = await tuiOf(t, hub);
+  await until(async () => (await term.screen()).includes("Working."), "working");
+  const types = () => hub.got.map(({ event }) => event.type);
+  await term.type("second");
+  await term.type("\r");
+  await until(() => hub.got.length === 1, "the message");
+  hub.acks = acks;
+  await term.type("\x1b");
+  await until(() => hub.got.length === 2, "the turn's stop");
+  await settle();
+  await term.type("\x1b");
+  await until(() => hub.got.length === 3, "the message's stop, the turn not yet over");
+  await term.type("\x1b");
+  await settle();
+  assert.deepEqual(types(), ["steer", "abort", "abort"], "nothing is left to stop");
+  hub.live({ type: "agent_settled", aborted: true });
+  hub.live({ type: "message_end", message: user("second") });
+  hub.live({ type: "agent_start" });
+  await until(async () => (await term.screen()).includes("Working."), "its turn seen to begin");
+  await term.type("\x1b");
+  await settle();
+  assert.equal(hub.got.length, 3, "it was stopped already");
+});
+
+test("a refused stop of the message that waits leaves the turn stopped: the next Esc is the message's again", async (t) => {
+  const hub = await hubOf(t, { history: [user("first")], open: true });
+  const { term } = await tuiOf(t, hub);
+  await until(async () => (await term.screen()).includes("Working."), "working");
+  await term.type("second");
+  await term.type("\r");
+  await until(() => hub.got.length === 1, "the message");
+  await term.type("\x1b");
+  await until(() => hub.got.length === 2, "the turn's stop");
+  await settle();
+  hub.acks = false;
+  await term.type("\x1b");
+  await until(() => hub.got.length === 3, "the message's stop");
+  hub.send({ ack: hub.got.at(-1).ack, error: { message: "agentrun: not now" } });
+  await until(async () => (await term.screen()).includes("agentrun: not now"), "the refusal");
+  hub.acks = true;
+  await term.type("\x1b");
+  await until(() => hub.got.length === 4, "the message's stop once more");
+  await settle();
+  await term.type("\x1b");
+  await settle();
+  assert.equal(hub.got.length, 4, "the turn was stopped already, and now the message is");
+});
+
+test("a second Esc while the stopped turn winds down sends nothing with no message waiting, or one the turn has read", async (t) => {
+  const hub = await hubOf(t, { history: [user("first")], open: true });
+  const { term } = await tuiOf(t, hub);
+  await until(async () => (await term.screen()).includes("Working."), "working");
+  await term.type("\x1b");
+  await until(() => hub.got.length === 1, "the turn's stop");
+  await term.type("\x1b");
+  await settle();
+  assert.equal(hub.got.length, 1, "nothing waits");
+  hub.live({ type: "agent_settled", aborted: true });
+  hub.live({ type: "agent_start" });
+  await until(async () => (await term.screen()).includes("Working."), "another turn");
+  await term.type("read in it");
+  await term.type("\r");
+  await until(() => hub.got.length === 2, "the message");
+  hub.live({ type: "message_end", message: user("read in it") });
+  await settle();
+  await term.type("\x1b");
+  await until(() => hub.got.length === 3, "that turn's stop");
+  await term.type("\x1b");
+  await settle();
+  assert.equal(hub.got.length, 3, "the message went with its turn");
 });
 
 test("Esc for a just-sent message stays one stop when its turn starts before settling", async (t) => {
@@ -1634,4 +2357,130 @@ test("without a kept stop a reconnect asks the run nothing, and the waiting mess
   hub.send({ history: [user("first")], open: true });
   await until(() => hub.got.length === 1, "the waiting message");
   assert.deepEqual([hub.got[0].event, hub.asked], [{ type: "steer", message: "next task" }, []]);
+});
+
+for (const [kind, working, submitKey] of [["prompt", false, "\r"], ["steer", true, "\r"], ["follow_up", true, "\x1b\r"]]) test(`a refused ${kind} restores its text above words typed meanwhile and Enter sends it as a new message`, async (t) => {
+  const hub = await hubOf(t, { history: HISTORY, open: working });
+  hub.acks = false;
+  const { term } = await tuiOf(t, hub);
+  await until(async () => (await term.screen()).includes(working ? "Working." : "Fixed add"), "attached");
+  await term.type("first message");
+  await term.type(submitKey);
+  await until(() => hub.got.length === 1, "sent");
+  assert.deepEqual(hub.got[0].event, { type: kind, message: "first message" });
+  await term.type("typed meanwhile");
+  hub.send({ ack: hub.got[0].ack, error: { message: "agentrun: try again" } });
+  const screen = await until(async () => ((text) => text.includes("agentrun: try again") && text)(await term.screen()), "the refusal");
+  assert.doesNotMatch(screen, /Sending:/);
+  assert.equal(count(screen, "first message"), 1, "restored text stands once");
+  assert.ok(screen.indexOf("first message") < screen.indexOf("typed meanwhile"), `restored above words typed meanwhile\n${screen}`);
+  await settle();
+  assert.equal(hub.got.length, 1, "nothing is sent again by itself");
+  await term.type("\r");
+  await until(() => hub.got.length === 2, "sent again with Enter");
+  assert.notEqual(hub.got[1].ack, hub.got[0].ack, "new message with new ack");
+  assert.deepEqual(hub.got[1].event, { type: working ? "steer" : "prompt", message: "first message\ntyped meanwhile" });
+});
+
+test("two messages sent one after the other and both refused come back in the order they were sent, above words typed meanwhile", async (t) => {
+  const hub = await hubOf(t, { history: HISTORY, open: true });
+  hub.acks = false;
+  const { term } = await tuiOf(t, hub);
+  await until(async () => (await term.screen()).includes("Working."), "attached");
+  for (const [n, words] of ["first words", "second words"].entries()) {
+    await term.type(words);
+    await term.type("\r");
+    await until(() => hub.got.length === n + 1, `${words} sent`);
+  }
+  await term.type("draft");
+  for (const { ack } of [...hub.got]) hub.send({ ack, error: { message: `agentrun: refused ${ack}` } });
+  await until(async () => (await term.screen()).includes(`refused ${hub.got[1].ack}`), "both refused");
+  await settle();
+  assert.equal(hub.got.length, 2, "nothing is sent again by itself");
+  await term.type("\r");
+  await until(() => hub.got.length === 3, "sent with Enter");
+  assert.deepEqual(hub.got[2].event, { type: "steer", message: "first words\nsecond words\ndraft" });
+});
+
+test("locally refused commands and a refused Esc do not restore text into the editor", async (t) => {
+  const hub = await hubOf(t, { history: HISTORY, open: true });
+  hub.acks = false;
+  const { term } = await tuiOf(t, hub);
+  await until(async () => (await term.screen()).includes("Working."), "working");
+  await term.type("!ls");
+  await term.type("\r");
+  await until(async () => (await term.screen()).replace(/\s+/g, " ").includes(NOT_OFFERED), "local refusal");
+  await term.type("\r");
+  await settle();
+  assert.deepEqual(hub.got, [], "locally refused command was not restored");
+
+  await term.type("\x1b");
+  await until(() => hub.got.length === 1 && hub.got[0].event.type === "abort", "abort sent");
+  hub.send({ ack: hub.got[0].ack, error: { message: "agentrun: cannot stop" } });
+  await until(async () => (await term.screen()).includes("agentrun: cannot stop"), "abort refusal");
+  await term.type("\r");
+  await settle();
+  assert.equal(hub.got.length, 1, "refused Esc did not restore anything into the editor");
+});
+
+test("a connection lost before the ack leaves the editor as it was", async (t) => {
+  const hub = await hubOf(t);
+  hub.acks = false;
+  const { term } = await tuiOf(t, hub);
+  await until(async () => (await term.screen()).includes("Fixed add"), "attached");
+  await term.type("maybe taken");
+  await term.type("\r");
+  await until(() => hub.got.length === 1, "sent");
+  await term.type("next draft");
+  hub.drop(1006);
+  const screen = await until(async () => ((text) => text.includes("may still have taken this message") && text)(await term.screen()), "disconnect notice");
+  assert.doesNotMatch(screen, /maybe taken/, "the in-flight message is not restored");
+  assert.equal(count(screen, "next draft"), 1, "words typed meanwhile remain in the editor");
+  await until(() => hub.sockets.length === 2, "reconnected");
+  await term.type("\r");
+  await until(() => hub.got.length === 2, "only the draft is sent");
+  assert.deepEqual(hub.got[1].event, { type: "prompt", message: "next draft" });
+});
+
+test("a message refused as the run ends stays in the editor without sending itself, and Enter once ended sends it once as the next message", async (t) => {
+  const hub = await hubOf(t);
+  hub.acks = false;
+  let ended = false;
+  const posts = [];
+  const attach = async ({ send }) => {
+    if (send) {
+      posts.push(send);
+      ended = false;
+      return hub.attach();
+    }
+    return ended ? parkOf({ status: "completed" }) : hub.attach();
+  };
+  const { term } = await tuiOf(t, hub, { attach });
+  await until(async () => (await term.screen()).includes("Fixed add"), "attached");
+  await term.type("finish the report");
+  await term.type("\r");
+  await until(() => hub.got.length === 1, "sent");
+  const refusal = "agentrun: the run ended before it took this message, so it was not sent. Send it again";
+  hub.send({ ack: hub.got[0].ack, error: { message: refusal } });
+  const afterRefusal = await until(async () => ((text) => text.replace(/\s+/g, " ").includes(refusal) && text)(await term.screen()), "the refusal");
+  assert.doesNotMatch(afterRefusal, /Sending:/);
+  assert.equal(count(afterRefusal, "finish the report"), 1, "the words are in the editor");
+  await settle();
+  assert.equal(hub.got.length, 1, "nothing goes out by itself");
+  assert.equal(posts.length, 0);
+
+  ended = true;
+  hub.drop(1006);
+  const parked = await until(async () => ((text) => text.includes("ended, send a message to continue") && text)(await term.screen()), "parked ended");
+  assert.ok(parked.replace(/\s+/g, " ").includes("agentrun: the run has ended. Its conversation is kept; send a message to go on with it."));
+  assert.equal(count(parked, "finish the report"), 1, "the words stay in the editor once ended");
+  await settle();
+  assert.equal(posts.length, 0, "still nothing goes out by itself");
+
+  await term.type("\r");
+  await until(() => posts.length === 1 && hub.sockets.length === 2, "Enter sends them once as the next message");
+  await settle();
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].text, "finish the report");
+  assert.equal(hub.got.length, 1, "not sent again over WebSocket");
 });

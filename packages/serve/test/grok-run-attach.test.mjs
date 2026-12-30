@@ -7,6 +7,8 @@ import { once } from "node:events";
 import { text } from "node:stream/consumers";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { createModels } from "@earendil-works/pi-ai/models";
+import { createRegistry, Harness, MemoryStorage } from "@earendil-works/pi-durable";
 import { WebSocket, WebSocketServer } from "ws";
 import { queue, STEADY_LEASE, stores, until } from "./runner-support.mjs";
 import { serve, withEnv } from "./support.mjs";
@@ -14,6 +16,7 @@ import { putAgentAttach, paneAttach, readAgentAttach } from "../dist/agent-attac
 import { attachSlot, RUN_ATTACH_CLIS, runAttachCliOf } from "../dist/attach-clis.js";
 import { KINDS } from "../dist/runner/journal-kinds.js";
 import { recordCallRunsOf, recordMessagesOf, recordTurnOf } from "../dist/runner/adapters/record-attach.js";
+import { openCliRecord } from "../dist/runner/loop/cli-record.js";
 import { launchBody } from "../dist/run-launch.js";
 
 const { startRunner } = await import("../dist/runner/runner.js");
@@ -101,6 +104,35 @@ test("a run whose record the loop keeps is served as pi's frames: each commit li
   ]);
   assert.deepEqual(late.frames[0], { history: [user("Find it."), said("Looking."), call], open: true, model: "grok-4.7" });
   assert.deepEqual(late.frames.slice(1).map(({ message }) => message), [{ type: "tool_execution_start", toolCallId: "c1", toolName: "look", args: { path: "a.txt" } }, ...rest], "and told its call runs");
+});
+
+test("the loop's record shows only the origin kind live and on a later join, absent for a person and an API key", async (t) => {
+  const journal = new MemoryStorage();
+  const harness = await Harness.open(journal, { models: createModels(), registry: createRegistry() }, BACKGROUND_CONTEXT);
+  const record = await openCliRecord(harness, journal, BACKGROUND_CONTEXT, Date.now);
+  const hub = await piAttachHub(await harness.root(BACKGROUND_CONTEXT), BACKGROUND_CONTEXT, undefined, {});
+  t.after(async () => {
+    await hub.close();
+    await harness.close(BACKGROUND_CONTEXT);
+  });
+  const join = async () => {
+    const frames = [];
+    hub.attach({ send: (frame) => frames.push(frame) }, { submit: async () => {}, interrupt: async () => {} });
+    await until(() => frames.length, "the client's history");
+    return frames;
+  };
+  const first = await join();
+  await record.person("Check it.");
+  await record.steered("Check it.", "mail", { kind: "trigger", source: "email", trigger_id: "private-id", owner: false });
+  await record.steered("Continue.", "resume", { kind: "server", reason: "continue" });
+  // A message sent with an API key reaches the record with a request id and no origin.
+  await record.steered("Continue.", "api");
+  const live = () => first.flatMap(({ message }) => message?.type === "message_end" ? [message.message] : []);
+  await until(() => live().length === 4, "all four inputs");
+  const later = await join();
+  const expected = [user("Check it."), { ...user("Check it."), origin: "trigger" }, { ...user("Continue."), origin: "server" }, user("Continue.")];
+  assert.deepEqual(live(), expected);
+  assert.deepEqual(later[0].history, expected);
 });
 
 test("the record's other entries: a trigger's message without its sender, a failed call and a failed turn in words, a stop; the host's own entries never", () => {

@@ -244,14 +244,22 @@ export function settingOfDefinition(definition: Definition): { computer: Compute
   return undefined;
 }
 
+/** Whether what a run of `definition` writes on its computer may still be there after the run, for another to read: a
+ *  computer the agent keeps, a board, a sandbox with named volumes. One that does not read counts as such. */
+export function outlastsRun({ computer, place }: Definition): boolean {
+  if (computer === undefined) return place !== undefined && !isObject(place);
+  if (!isObject(computer) || !(COMPUTER_KINDS as readonly unknown[]).includes(computer.kind)) return true;
+  return computer.kind === "embedded" || (computer.persistent ?? false) !== false || computer.volumes !== undefined;
+}
+
 /** Why `computer` and `place`, both given, are not one setting, at `field`; none when they agree. */
 export function settingConflict(computer: unknown, place: unknown, field: string): InputIssue[] {
   if (!isObject(computer) || !isObject(place) || computerIssues(computer, `${field}.computer`).length) return [];
   // A place says a kind and a provider only: a computer's image or GPUs are not ones it can contradict.
   const said = computerOfPlace(place as PlaceView);
   const { kind, provider } = computer as { kind: ComputerSetting["kind"]; provider?: string };
-  // The board runs the guest. Its run folder stays on the runner, as the revision read reports.
-  if (kind === "embedded" && place.mode === "runner" && Object.keys(place).length === 1) return [];
+  // A computer that holds no run folder reads with the runner for its place, so what a read gives saves again.
+  if (kind !== "none" && kind !== "sandbox" && place.mode === "runner" && Object.keys(place).length === 1) return [];
   if (sameComputer((kind === "none" ? { kind } : { kind, provider }) as ComputerSetting, said)) return [];
   return [{ field: `${field}.place`, reason: "invalid", message: "computer and place say two settings: give one (place is computer's v2 view)", fix: `Remove ${field}.place, or make it ${JSON.stringify(placeOfComputer(computer as ComputerSetting))}.` }];
 }

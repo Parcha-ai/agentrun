@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test } from "node:test";
 import { model, PROGRAMS, RUN, SECOND, until, WORDS } from "./message-programs.mjs";
-import { release, STEADY_LEASE, stores } from "./runner-support.mjs";
+import { release, STEADY_LEASE, runsOfLoops, stores } from "./runner-support.mjs";
 import { linkHarnesses } from "./support.mjs";
 const { sendCommand } = await import("../dist/runner/commands.js");
 const { startRunner } = await import("../dist/runner/runner.js");
@@ -39,14 +39,23 @@ async function play(t, harness, { when, holding = true, event = false, capped = 
   const runners = [];
   // The sessions still open: a lost runner closes none, and one left open keeps this file from ending.
   const sessions = new Set();
+  // What a lost runner's run waits on for good, let go at the case's end: a commit held, a person's wait.
+  const hung = [];
+  const runs = runsOfLoops();
+  // Before the clean-up, so that it closes first: a killed runner's run ends once the request it waits on is gone.
+  const llm = await model(t, ["ask"]);
   t.after(async () => {
     for (const runner of runners) await runner.close().catch(() => {});
+    for (const letGo of hung.splice(0)) letGo();
     for (const left of sessions) await left.close().catch(() => {});
-    await release(opened);
-    rmSync(dir, { recursive: true, force: true });
+    try {
+      await runs.ended();
+    } finally {
+      await release(opened);
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
   const program = PROGRAMS[harness];
-  const llm = await model(t, ["ask"]);
   if (harness !== "pi") await linkHarnesses(dir);
   await server.agents.create({ id: "agent-2", name: "Agent" }, { id: "rev-2", kind: "agentic", body: { instructions: "Answer briefly.", harness, tools: ["read", "ask_person"] } });
   await server.runs.create({ id: RUN, agentId: "agent-2", revisionId: "rev-2" }, { body: { input: { content: "Say hello." }, title: "t", place: { mode: "runner" }, harness, model: program.model, max_cost_usd: 5 } });
@@ -76,12 +85,12 @@ async function play(t, harness, { when, holding = true, event = false, capped = 
     }
     if (then === "lost") runners.at(-1).kill();
     followed.resolve();
-    if (then === "lost") await new Promise(() => {});
+    if (then === "lost") await new Promise((_, reject) => hung.push(() => reject(new Error("the runner died"))));
   });
   const personWait = async () => {
     holds++;
     held.resolve();
-    return { lapsed: new Promise(() => {}), drop: () => void drops++, confirmed: () => {} };
+    return { lapsed: new Promise((resolve) => hung.push(resolve)), drop: () => void drops++, confirmed: () => {} };
   };
   const watched = (journal, first) => new Proxy(journal, { get(target, key) {
     const value = Reflect.get(target, key, target);
@@ -145,7 +154,7 @@ async function play(t, harness, { when, holding = true, event = false, capped = 
       await send();
       if (then && !again && n === 0) await follow();
     } }) : undefined) });
-    runners.push(startRunner({ store, name: `runner-${n}`, ...STEADY_LEASE, pollMs: 20, commandPollMs: 30, createLoop: (given) => (claims++, loop(given)) }));
+    runners.push(startRunner({ store, name: `runner-${n}`, ...STEADY_LEASE, pollMs: 20, commandPollMs: 30, createLoop: runs.of((given) => (claims++, loop(given))) }));
   };
   startOne(0);
 

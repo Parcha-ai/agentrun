@@ -35,6 +35,19 @@ export type ComputerErrorCode =
 /** How many lines nobody asked for, and how many bytes of them (client.ts). */
 export type UnaskedSent = { readonly lines: number; readonly bytes: number };
 
+/**
+ * The entries of a synced folder a sync left out because no sync can keep them: `count` of them, `named` the first few,
+ * `entries` with all that was listed under them. `path`: relative to the folder, as the computer has it, so a program's own
+ * text: shown only once its reader's secrets are cut from it, and never on a log line. `reason`: `name`, no sink takes its
+ * name (folderPathProblem says why); `unreadable`, a folder the computer's user can't read, whose saved files stay as saved; `file` or
+ * `folder`, what the sink holds in its place, kept with every other delete until the rest are mended.
+ */
+export interface Unkept {
+	readonly count: number;
+	readonly entries: number;
+	readonly named: readonly { readonly path: string; readonly dir: boolean; readonly reason: "name" | "unreadable" | "file" | "folder" }[];
+}
+
 export interface ComputerError {
 	code: ComputerErrorCode;
 	message: string;
@@ -118,8 +131,11 @@ export interface ComputerError {
 	 * landed but deletes, which wait. `found`: one of them was refused by this sync. `links`: the folder holds links, so
 	 * two paths may be one file. With code limit, a sync of a folder over a cap that saved what fits: `left` answers
 	 * whether a path is of what it left out or holds some of it, `leftEntries` how many are, `found` says it left out more than the sync before.
+	 * `unkept`: entries left out whatever the caps, `left` and `found` as with a cap (code refused where nothing is over one).
 	 */
-	readonly unsaved?: { readonly paths: readonly string[]; readonly left?: (path: string) => boolean; readonly leftEntries?: number; readonly found?: true; readonly links?: true };
+	readonly unsaved?: { readonly paths: readonly string[]; readonly left?: (path: string) => boolean; readonly leftEntries?: number; readonly unkept?: Unkept; readonly found?: true; readonly links?: true };
+	/** The folder's last sync, made once more, still passed over what a folder holds: files in it may be missing. */
+	readonly changing?: true;
 	/** With code limit, the concurrent sessions the account allows, when the provider reported it. */
 	readonly sessionLimit?: number;
 	/**

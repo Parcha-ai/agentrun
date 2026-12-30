@@ -2,6 +2,7 @@
 // not begun is answered as stopped first (stopCalls), so neither what is sent next nor a later start runs it.
 import assert from 'node:assert/strict';
 import { test as nodeTest } from 'node:test';
+import { openDrive } from '@parcha/agentrun-kernel/kernel';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { fakeEvents, fakeRecipe, openSession, scratch, streamRecords, until } from './helpers.mjs';
 
@@ -35,6 +36,8 @@ for (const after of ['the next message', 'a start of its own']) {
     const told = fakeEvents(recipe).filter((one) => one.type === 'prompt').at(-1).text.join('\n');
     assert.equal(told.split('not run: the turn was stopped before this call ran').length - 1, 1, `the agent is told so once: ${told}`);
     assert.match(told, /- write\(\{\}\), call \S+: stopped with the turn\. Its answer:/);
+    assert.match(told, /^\[Stopped\] The user stopped your previous turn/);
+    assert.doesNotMatch(told, /the process running it stopped|carry on with the task/);
   });
 }
 
@@ -59,3 +62,81 @@ test("a stopped call's arguments and answer are told cut where the host names, n
   assert.match(told, /- write\(\{"text":"r{200,}/);
   for (let i = 0; i + 12 <= VALUE.length; i += 1) assert.equal(told.includes(VALUE.slice(i, i + 12)), false, `${VALUE.slice(i, i + 12)}: ${told.slice(0, 900)}`);
 });
+
+test('after a stop the agent is told the user stopped its turn, not that a process was lost; one lost later in that turn is told as lost', async (t) => {
+  const recipe = fakeRecipe(scratch(), { script: [{ call: 'look' }, { call: 'wait' }, { call: 'look' }, { call: 'wait' }, { say: 'done' }], keepMcpOnCancel: true, askMcp: false, http: true, load: true });
+  const [store, sessionsDir] = [memorySessionStore(), scratch()];
+  const look = { name: 'look', description: 'Look.', inputSchema: { type: 'object', properties: {} }, replay: 'never', call: async () => ({ text: 'two herons' }) };
+  let waits = 0;
+  const wait = { name: 'wait', description: 'Wait.', inputSchema: { type: 'object', properties: {} }, replay: 'never', call: (_args, { signal }) => new Promise((_, reject) => (waits += 1, signal.addEventListener('abort', () => reject(new Error('cut')), { once: true }))) };
+  const lastPrompt = () => fakeEvents(recipe).filter((one) => one.type === 'prompt').at(-1).text.join('\n');
+  const prompts = () => fakeEvents(recipe).filter((one) => one.type === 'prompt').length;
+  const { session } = await openSession(t, recipe, { store, sessionsDir, tools: [look, wait] });
+  await session.send('tell the whole story');
+  await until(() => waits === 1, 'the turn to be at work');
+  await session.interrupt();
+  assert.equal((await session.turnEnd()).status, 'interrupted');
+  await session.stopCalls();
+  assert.equal(session.state, 'open_turn');
+  await session.send('only its end');
+  await until(() => prompts() === 2, 'the next message to be sent');
+  const told = lastPrompt();
+  assert.match(told, /^\[Stopped\] The user stopped your previous turn/);
+  assert.match(told, /> tell the whole story\n[^]*- look\(\{\}\), call \S+: completed\. Its result:\n {4}two herons\n[^]*Do not go on with that turn unless the user asks you to[^]*New messages since then:\n> only its end/);
+  assert.doesNotMatch(told, /the process running it stopped|carry on with the task/);
+  await until(() => waits === 2, 'the next turn to be at work');
+  await session.close();
+  const second = await openSession(t, recipe, { store, sessionsDir, tools: [look, wait] });
+  assert.equal(second.session.state, 'open_turn');
+  await second.session.recover();
+  await until(() => prompts() === 3, 'the lost turn to be sent again');
+  assert.match(lastPrompt(), /^\[Recovery\] Your previous turn was interrupted: the process running it stopped/);
+  assert.match(lastPrompt(), /carry on with the task/);
+});
+
+test('a message the agent was never sent is over with its stop: the next message carries its words, once, and it has no turn of its own', async (t) => {
+  const recipe = fakeRecipe(scratch(), { script: [{ say: 'done' }], load: true });
+  const { session } = await openSession(t, recipe, { store: memorySessionStore(), sessionsDir: scratch(), tools: [] });
+  await session.send('count the herons');
+  await session.interrupt();
+  await session.turnEnd();
+  const prompts = () => fakeEvents(recipe).filter((one) => one.type === 'prompt').map((one) => one.text.join('\n'));
+  assert.deepEqual(prompts(), []);
+  if (session.state === 'open_turn') await session.stopCalls();
+  assert.equal(session.state, 'idle');
+  await session.send('and the storks');
+  assert.equal((await session.turnEnd()).status, 'completed');
+  assert.equal(prompts().length, 1);
+  assert.equal(prompts()[0].split('count the herons').length - 1, 1, prompts()[0]);
+  assert.match(prompts()[0], /and the storks$/);
+});
+
+for (const load of [true, false]) {
+  test(`a stop with a second message waiting: the turn stays open, and the agent is told of the call that was done and gets that message once, in ${load ? 'the session it had' : 'a new session'}`, async (t) => {
+    const recipe = fakeRecipe(scratch(), { script: [{ call: 'mail' }, { call: 'wait' }, { say: 'done' }], keepMcpOnCancel: true, askMcp: false, http: true, load });
+    const [store, sessionsDir] = [memorySessionStore(), scratch()];
+    let waits = 0;
+    const mail = { name: 'mail', description: 'Mail.', inputSchema: { type: 'object', properties: {} }, replay: 'never', call: async () => ({ text: 'sent to the keeper' }) };
+    const wait = { name: 'wait', description: 'Wait.', inputSchema: { type: 'object', properties: {} }, replay: 'never', call: (_args, { signal }) => new Promise((_, reject) => (waits += 1, signal.addEventListener('abort', () => reject(new Error('cut')), { once: true }))) };
+    const first = await openSession(t, recipe, { store, sessionsDir, tools: [mail, wait] });
+    await first.session.send('mail the keeper');
+    await until(() => waits === 1, 'the turn to be at work');
+    await first.session.interrupt();
+    await first.session.turnEnd();
+    await first.session.close();
+    // A message sent during the turn waits for its end: it was in the log when the process went.
+    const drive = await openDrive({ writer: await store.open('s1'), signal: new AbortController().signal });
+    await drive.submit({ id: 'waiting', kind: 'prompt', text: 'then the storks' });
+    const { session } = await openSession(t, recipe, { store, sessionsDir, tools: [mail, wait] });
+    await session.stopCalls();
+    assert.equal(session.state, 'open_turn');
+    await session.send('only the count');
+    const prompts = () => fakeEvents(recipe).filter((one) => one.type === 'prompt').map((one) => one.text.join('\n'));
+    await until(() => prompts().length === 2, 'the next message to be sent');
+    const told = prompts()[1];
+    assert.match(told, /\[Stopped\] The user stopped your previous turn/);
+    assert.match(told, /- mail\(\{\}\), call \S+: completed\. Its result:\n {4}sent to the keeper/);
+    assert.match(told, /New messages since then:\n> then the storks\n> only the count$/);
+    assert.equal(told.split('then the storks').length - 1, 1, told);
+  });
+}

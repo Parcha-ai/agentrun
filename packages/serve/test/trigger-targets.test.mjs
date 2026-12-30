@@ -150,6 +150,21 @@ test("start with no cap on the target and no agent default starts a run with no 
   assert.equal(readLaunchBody((await store.runs.launch(run_id)).body).maxCostUsd, undefined);
 });
 
+test("a workspace and a fetch group of the same name count as one account for a hosted worker", async () => {
+  const store = await freshStore();
+  const name = "account:one";
+  await store.runs.create({ id: "lead", agentId: "a1", revisionId: "r1", workspace: name },
+    { body: { input: {}, title: "Lead", place: { mode: "runner" }, browser_sends: { per_day: 7 } } });
+  const target = { kind: "start_run", agent_id: "a1", input: { content: "Go." }, team: { lead: "lead", name: "worker", revision_id: "r1" } };
+  await store.triggers.create({ id: "t1", agentId: "a1", name: "worker", enabled: true, source: { kind: "schedule" }, target, nextAt: null, catchupWindowS: 3600 });
+  await store.triggers.record("t1", [{ key: "f1", by: "schedule", nominalAt: Date.now(), status: "due" }]);
+  const { run_id } = await triggerTargets(store, deps()).start(target, target.input, { id: "t1", firing_key: "f1" }, from, undefined, false,
+    { body: {}, admittedAt: Date.now(), fetchGroup: name, browserSends: { per_day: 7 } });
+  assert.deepEqual(await store.runs.fetchScope("lead"), { name, by: "workspace" });
+  assert.deepEqual(await store.runs.fetchScope(run_id), { name, by: "group" });
+  assert.deepEqual(readLaunchBody((await store.runs.launch(run_id)).body).browserSends, { per_day: 7 });
+});
+
 test("a start_run target with the agent's default cap is allowed", async () => {
   const store = await freshStore();
   const t = triggerTargets(store, deps({ start: { pinnedOf: async () => ({ revision: revisionOf({ maxCostUsd: 2 }), version: 1 }) } }));

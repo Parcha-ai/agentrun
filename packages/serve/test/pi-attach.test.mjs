@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { CAP_FINAL } from "@parcha/agentrun-kernel/kernel/cap";
 import { MODEL, scriptedOrigin } from "./conformance-pi-adapter.mjs";
 import { queue, queuedInPi, sleep, STEADY_LEASE, stores, until } from "./runner-support.mjs";
 
@@ -576,6 +577,25 @@ test("a stop whose door answers that it found what it stops goes once, also with
   assert.deepEqual(own.calls.map((call) => (call.submit !== undefined ? `submit ${call.submit}` : "interrupt")), ["submit typed", "interrupt", "submit after"]);
 });
 
+test("a stop the door answers as failed goes once, also with a turn the door still holds back: its client was told to stop again", async (t) => {
+  const hub = await piAttachHub(fakeRoot(), ctx);
+  t.after(() => hub.close());
+  let take;
+  const taking = new Promise((resolve) => (take = resolve));
+  const own = door({ submit: (text) => (text === "typed" ? taking : undefined), interrupt: () => Promise.reject(new Error("agentrun: stop it again")) });
+  const one = client();
+  const attached = hub.attach(one, own);
+  await until(() => one.frames.length === 1, "the history");
+  attached.receive({ event: { type: "prompt", message: "typed" }, ack: "p1" });
+  attached.receive({ event: { type: "abort" }, ack: "s1" });
+  attached.receive({ event: { type: "prompt", message: "after" }, ack: "p2" });
+  await until(() => one.acks().some((frame) => frame.ack === "s1"), "the stop's answer");
+  assert.deepEqual(one.acks(), [{ ack: "s1", error: { message: "agentrun: stop it again" } }]);
+  take();
+  await until(() => one.acks().length === 3, "every answer");
+  assert.deepEqual(own.calls.map((call) => (call.submit !== undefined ? `submit ${call.submit}` : "interrupt")), ["submit typed", "interrupt", "submit after"]);
+});
+
 test("a stop also stops the turns its client sent before it that the door takes after it, once taken, never one the door refused; the turns sent after it wait for it", async (t) => {
   const hub = await piAttachHub(fakeRoot(), ctx);
   t.after(() => hub.close());
@@ -644,8 +664,8 @@ const CAP_STOPPED = "The run's cap stopped this request.";
 
 test("a request refused at the run's spend cap reaches a client in plain words, in the history and live", async (t) => {
   const failed = (id, errorMessage) => ({ id, kind: "pi.assistant", model: [{ role: "assistant", content: [], stopReason: "error", errorMessage }] });
-  const room = '400 {"error":{"type":"agentrun_proxy","code":"spend_cap_reached","message":"spend_cap_reached (out of budget): Not sent: this run has spent $0.44 of its $1 cap."}}';
-  const bare = '400 {"error":{"type":"agentrun_proxy","code":"spend_cap_reached","message":"spend_cap_reached: Not sent: the next model request has no price here."}}';
+  const room = `400 {"error":{"type":"agentrun_proxy","code":"spend_cap_reached","message":"spend_cap_reached (out of budget): Not sent: this run has spent $0.44 of its $1 cap.${CAP_FINAL}"}}`;
+  const bare = `400 {"error":{"type":"agentrun_proxy","code":"spend_cap_reached","message":"spend_cap_reached: Not sent: the next model request has no price here.${CAP_FINAL}"}}`;
   const root = fakeRoot({ store: [failed(1, room), failed(2, bare)], first: { entries: [], before: 2, docs: {} } });
   const hub = await piAttachHub(root, ctx);
   t.after(() => hub.close());
@@ -655,6 +675,21 @@ test("a request refused at the run's spend cap reaches a client in plain words, 
   assert.deepEqual(one.frames[0].history.map((message) => message.errorMessage), [CAP_PAUSED, CAP_STOPPED]);
   await root.emit({ entries: [failed(3, room), failed(4, bare)], docs: {} });
   assert.deepEqual(one.events().filter((event) => event.type === "message_end").map((event) => event.message.errorMessage), [CAP_PAUSED, CAP_STOPPED]);
+});
+
+test("a run stopped for good for another reason than its cap reaches a client as stopped, never the cap's doing, in the history and live", async (t) => {
+  const stopped = `400 {"error":{"type":"agentrun_proxy","code":"spend_cap_reached","message":"refused before it was sent: computer_unavailable: the run's computer could not be started${CAP_FINAL}"}}`;
+  const failed = (id) => ({ id, kind: "pi.assistant", model: [{ role: "assistant", content: [], stopReason: "error", errorMessage: stopped, agentrunRequestOutcome: { kind: "refused", category: "cap" } }] });
+  const said = "The run stopped before this request was sent.";
+  const root = fakeRoot({ store: [failed(1)], first: { entries: [], before: 1, docs: {} } });
+  const hub = await piAttachHub(root, ctx);
+  t.after(() => hub.close());
+  const one = client();
+  hub.attach(one, door());
+  await until(() => one.frames.length === 1, "the history");
+  assert.deepEqual(one.frames[0].history.map((message) => message.errorMessage), [said]);
+  await root.emit({ entries: [failed(2)], docs: {} });
+  assert.deepEqual(one.events().filter((event) => event.type === "message_end").map((event) => event.message.errorMessage), [said]);
 });
 
 test("a spend-cap refusal as a stream error, where the JSON is the whole text, reaches a client in plain words", async (t) => {

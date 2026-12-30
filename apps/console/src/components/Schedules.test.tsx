@@ -190,6 +190,13 @@ describe("the schedules list", () => {
     expect(t.text()).not.toContain("not shown here");
     expect(t.text()).not.toContain("undefined");
   });
+  it("gives no time for a run's own wake that its interrupted run holds back", async () => {
+    const wake = { ...NIGHTLY, id: "trg_wake", name: "wake", source: { kind: "schedule", at: NIGHTLY.next_at }, target: { kind: "message_run", run_id: "r1", input: {}, wake: { by: "run", reason: "Look again." } } };
+    const t = await open(server({ triggers: [{ ...wake, wake_held: true } as unknown as Trigger] }).v2, {});
+    const row = t.host.querySelector("[data-trigger]")!.textContent!;
+    expect(row).toContain("Held: its run was interrupted. It wakes nothing until somebody writes to the run.");
+    expect(row).not.toMatch(/Once,|next /);
+  });
   // A row whose agent has tools that ask says so, as the trigger's own page does (UnattendedWarning's title), naming those
   // tools, on every kind of trigger. The page reads each agent once, however many rows start it.
   it("says on each row of every kind whose agent has tools that ask that it waits for your approval, naming them, reading each agent once", async () => {

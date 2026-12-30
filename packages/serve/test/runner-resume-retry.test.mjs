@@ -9,6 +9,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { startRunner } from "../dist/runner/runner.js";
 import { sendCommand } from "../dist/runner/commands.js";
+import { liveKey } from "../dist/store/live-place-keys.js";
 import { commandRow, fauxLoops, observed, queue, recorder, sleep, STEADY_LEASE, stores, until } from "./runner-support.mjs";
 
 const BACKOFF_MS = 300;
@@ -75,8 +76,11 @@ test("a stop sent while a raised run waits out its backoff is taken at once, and
   const faux = failingResumes(100);
   // A long backoff: the stop must not wait it out.
   const { server, record } = await parkedRun(t, faux, { resumeBackoffMs: 30_000 });
+  await server.settings.put(liveKey("run-1"), { by: "ada" });
   const raise = await sendCommand(server, "run-1", RAISE);
   await until(async () => (await commandRow(server, "run-1", raise.id)).tries === 1, "the first try fails, and the backoff starts");
+  await until(async () => (await server.runs.get("run-1")).runner === null, "the first try's release");
+  assert.ok(await server.settings.get(liveKey("run-1")), "a place shared with it (live-place.ts) goes on: it is tried again");
 
   const stop = await sendCommand(server, "run-1", { kind: "stop" });
   const sentAt = Date.now();
@@ -111,6 +115,7 @@ test("a runner that dies right after ending a run stopped leaves the stop row ta
 test("a raised run whose resume keeps throwing ends its tries still parked, its raise refused saying why; a new raise brings it back", async (t) => {
   const faux = failingResumes(TRIES);
   const { server, record } = await parkedRun(t, faux);
+  await server.settings.put(liveKey("run-1"), { by: "ada" });
   const raise = await sendCommand(server, "run-1", RAISE);
 
   const row = await until(async () => {
@@ -125,6 +130,7 @@ test("a raised run whose resume keeps throwing ends its tries still parked, its 
     return now.runner === null && now;
   }, "the last try's release");
   assert.equal(run.state, "parked", "still parked at its cap: never failed");
+  assert.equal(await server.settings.get(liveKey("run-1")), undefined, "nothing is shared with a run that rests");
   const tries = record.claims.slice(1);
   assert.equal(tries.length, TRIES, "claimed once per try");
   for (let i = 1; i < tries.length; i++) assert.ok(tries[i].at - tries[i - 1].at >= BACKOFF_MS, `try ${i + 1} came ${tries[i].at - tries[i - 1].at} ms after try ${i}`);

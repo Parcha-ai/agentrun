@@ -9,9 +9,10 @@ import { broughtUnasked, type ComputerClient, type ComputerConnection, type Comp
 
 /** How long a claim waits for a computer whose connection died, from when it found so (`withinMs`), the pauses between its
  *  tries (the last one repeats), how long the call it cut waits to say more than that it was cut (`sayMs`), how long a
- *  computer that was asked for a sign of life has to give one (`pingMs`), and how long after a failed delete of one the
- *  claim is done with its provider is asked again (`deleteAgainMs`). */
-export type ReconnectBounds = { readonly withinMs: number; readonly pausesMs: readonly number[]; readonly sayMs: number; readonly pingMs: number; readonly deleteAgainMs: number };
+ *  computer that was asked for a sign of life has to give one (`pingMs`), how long after a failed delete of one the
+ *  claim is done with its provider is asked again (`deleteAgainMs`), and how long a call goes unanswered before the
+ *  computer is asked for a sign of life, and between two asks (`quietMs`; computer-for-claim.ts SIGN_MS unless given). */
+export type ReconnectBounds = { readonly withinMs: number; readonly pausesMs: readonly number[]; readonly sayMs: number; readonly pingMs: number; readonly deleteAgainMs: number; readonly quietMs?: number };
 export const RECONNECT: ReconnectBounds = { withinMs: 90_000, pausesMs: [500, 1_000, 2_000, 4_000, 5_000], sayMs: 5_000, pingMs: 5_000, deleteAgainMs: 180_000 };
 
 /** What one try found. back: connected to the same computer again. again: not reached now, so asked again. paused: there,
@@ -116,7 +117,8 @@ export function lineOf(provider: ComputerProvider, ref: ComputerRef, first: Comp
       const on = current;
       const answered = await on.client.call(method, params, options);
       if (!answered.ok) unasked.note(on, answered.error);
-      if (answered.ok || !UNHEARD.has(answered.error.code)) heard = now();
+      // What still comes over a connection that was replaced says nothing of the one in its place.
+      if (on === current && (answered.ok || !UNHEARD.has(answered.error.code))) heard = now();
       return answered;
     },
     close() {

@@ -57,6 +57,7 @@ export type Agent = {
         held_usd?: number;
         needs_usd?: number;
         fresh_needs_usd?: number;
+        work_needs_usd?: number;
         least_cap_usd?: number;
         suggested_cap_usd?: number;
         allowance?: {
@@ -360,6 +361,9 @@ export type DefinitionInput = {
       permission?: "allow" | "ask" | "deny";
       agents?: Array<string>;
     };
+    offload?: {
+      permission?: "allow" | "ask" | "deny";
+    };
     browser?: {
       provider?: "auto" | "browserbase" | "kernel" | "chrome";
       permission?: "allow" | "deny";
@@ -481,7 +485,8 @@ export type AgentList = {
 export type RunList = {
   runs: Array<RunSummary>;
   next_cursor: string | null;
-  scope?: "active" | "review";
+  wake_unreadable?: Array<Id>;
+  scope?: "active" | "review" | "needs_person";
   observed_at?: string;
   working?: Array<{
     run_id: string;
@@ -547,6 +552,7 @@ export type RunSummary = {
     at: string;
     reason: string;
   };
+  wake_held?: true;
   team?: {
     workers?: number;
     lead?: string;
@@ -747,6 +753,7 @@ export type RunSummary = {
     held_usd?: number;
     needs_usd?: number;
     fresh_needs_usd?: number;
+    work_needs_usd?: number;
     least_cap_usd?: number;
     suggested_cap_usd?: number;
     allowance?: {
@@ -834,6 +841,10 @@ export type Cost = {
     }>;
     rates?: Record<string, number>;
   };
+  allowances_used?: Array<{
+    provider: string;
+    usd: number | null;
+  }>;
   unknown?: "booking_unread" | "job_unsplit";
   repair?: "pending" | "gave_up";
   cut_at_end?: number;
@@ -1133,6 +1144,7 @@ export type Run = {
     at: string;
     reason: string;
   };
+  wake_held?: true;
   team?: {
     workers?: number;
     lead?: string;
@@ -1153,6 +1165,7 @@ export type Run = {
     reason: "timeout" | "computer_gone" | "failed";
     message: string;
     at: string | null;
+    left_out?: number;
   };
   refused_messages?: Array<{
     message_id: string;
@@ -1170,12 +1183,19 @@ export type Run = {
   }>;
   input?: Record<string, unknown> | null;
   file_ids?: Array<string>;
+  not_exportable?: string;
   warnings?: Array<InputIssue>;
   claim?: {
     runner: string;
     epoch: number;
     until: string;
   } | null;
+  claim_history?: Array<{
+    runner: string;
+    epoch: number;
+    from: string;
+    until: string | null;
+  }>;
   place: {
     mode: "runner";
   } | {
@@ -1263,6 +1283,7 @@ export type Run = {
     held_usd?: number;
     needs_usd?: number;
     fresh_needs_usd?: number;
+    work_needs_usd?: number;
     least_cap_usd?: number;
     suggested_cap_usd?: number;
     allowance?: {
@@ -1479,6 +1500,7 @@ export type RunCreateInline = {
   effort?: Effort;
   max_cost_usd?: number;
   quote_id?: string;
+  time_zone?: string;
   host_scope?: {
     source: string;
     kind: string;
@@ -1486,6 +1508,10 @@ export type RunCreateInline = {
     version: string;
   };
   turn_rates?: Record<string, number>;
+  host_cap?: {
+    usd: number | "none";
+    rate: number;
+  };
   operator_system?: string;
   media_program?: {
     version: 1;
@@ -1514,6 +1540,7 @@ export type RunCreateInline = {
     existing: string;
     folder: string;
   };
+  files_from_run?: string;
   model_access?: {
     kind: "host_login";
     provider: "claude" | "chatgpt" | "opencode";
@@ -1585,6 +1612,7 @@ export type RunFile = {
 
 export type MessageCreate = {
   content: string;
+  time_zone?: string;
   file_ids?: Array<Id>;
   max_cost_usd?: number;
   after_message_id?: string | null;
@@ -1624,6 +1652,7 @@ export type QuestionAnswerCreate = {
     text?: string;
     note?: string;
   }>;
+  time_zone?: string;
   file_ids?: Array<Id>;
   max_cost_usd?: number;
   after_message_id?: string | null;
@@ -1673,6 +1702,7 @@ export type RunCreate = {
   effort?: Effort;
   max_cost_usd?: number;
   quote_id?: string;
+  time_zone?: string;
   host_scope?: {
     source: string;
     kind: string;
@@ -1680,6 +1710,10 @@ export type RunCreate = {
     version: string;
   };
   turn_rates?: Record<string, number>;
+  host_cap?: {
+    usd: number | "none";
+    rate: number;
+  };
   operator_system?: string;
   media_program?: {
     version: 1;
@@ -1709,6 +1743,7 @@ export type RunCreate = {
     existing: string;
     folder: string;
   };
+  files_from_run?: string;
   model_access?: {
     kind: "host_login";
     provider: "claude" | "chatgpt" | "opencode";
@@ -1933,6 +1968,7 @@ export type TimelineRow = {
   };
   computer_calls_dropped?: number;
   tool_input?: Record<string, unknown>;
+  tool_input_described?: true;
   tool_result_cut?: {
     kept: number;
     whole: number;
@@ -1999,7 +2035,10 @@ export type Capabilities = {
     limits: boolean;
     ceiling?: boolean;
     pane_ceiling?: boolean;
+    allowances_used?: boolean;
     rates?: boolean;
+    host_cap?: boolean;
+    host_cap_with_caller?: boolean;
     cap_pricing?: boolean;
     raises?: boolean;
     tool_providers?: Array<string>;
@@ -2210,6 +2249,7 @@ export type Features = {
     answer: boolean;
     follow_up: boolean;
     steer_workflow_runs: boolean;
+    time_zone?: boolean;
     revision?: boolean;
     files?: boolean;
     durable_after_message?: boolean;
@@ -2272,7 +2312,9 @@ export type Features = {
   model_login_store?: boolean;
   operator_system?: boolean;
   egress_open?: boolean;
+  files_from_run?: boolean;
   existing_computer?: boolean;
+  run_files_incomplete?: boolean;
   run_mcp_grants?: boolean;
   media_program?: boolean;
   inline_media_program?: boolean;
@@ -2343,6 +2385,7 @@ export type Features = {
   };
   browser_sends?: {
     header: "AgentRun-Browser-Sends";
+    none?: true;
     note_header: "AgentRun-Browser-Sends-Note";
   };
   api_keys?: {
@@ -2374,6 +2417,7 @@ export type Features = {
     public_url?: boolean;
   };
   launch_hook?: boolean;
+  launch_hook_news?: true;
   email?: {
     mode: "account" | "host";
   };
@@ -3295,7 +3339,7 @@ export interface ListRunsParams {
   limit?: number;
   cursor?: string;
   status?: "queued" | "working" | "paused" | "input_required" | "completed" | "failed" | "cancelled";
-  scope?: "active" | "review";
+  scope?: "active" | "review" | "needs_person";
   label?: string;
 }
 export type ListRunsResponse = RunList;
@@ -4685,6 +4729,15 @@ export type UploadFileResponse = File;
 export interface ReadWorkspaceDiskFileParams {
   download?: 0 | 1;
 }
+
+/** EXPERIMENTAL: delete the workspace's own Archil disk, and everything on it (DELETE /workspace/disk). */
+export type DeleteWorkspaceDiskResponse = {
+  on: boolean;
+  workspace_disk: null;
+  removed: {
+    disk_id: string;
+  } | null;
+};
 
 /** EXPERIMENTAL: the workspace's own Archil disk, once it is made (GET /workspace/disk). */
 export type GetWorkspaceDiskResponse = {
@@ -7266,6 +7319,9 @@ export interface ListRunFilesParams {
 export type ListRunFilesResponse = RunFileList;
 
 /** One run (GET /runs/{run_id}). */
+export interface GetRunParams {
+  claims?: "whole";
+}
 export type GetRunResponse = Run;
 
 /** Watch the run's browser live and take it over: its viewer link, for the owner (GET /runs/{run_id}/browser). */
@@ -7520,7 +7576,7 @@ export interface ListAllRunsParams {
   agent?: string;
   revision?: string;
   status?: "queued" | "working" | "paused" | "input_required" | "completed" | "failed" | "cancelled";
-  scope?: "active" | "review";
+  scope?: "active" | "review" | "needs_person";
   archived?: boolean;
   label?: string;
   source?: string;
@@ -7553,6 +7609,10 @@ export type PauseRunResponse = {
 export type RaiseRunCapBody = {
   after_message_id?: string | null;
   ceiling_usd?: number;
+  host_cap?: {
+    usd: number | "none";
+    rate: number;
+  };
   max_cost_usd?: number;
   limits?: {
     time_usd?: number;
@@ -7705,6 +7765,7 @@ export type GetRunTraceResponse = {
     result_preview: string | null;
     result_size_bytes: number | null;
     billable_units?: number | null;
+    tools_offered?: Array<string> | null;
   }>;
   dropped: number;
 };
@@ -8787,6 +8848,9 @@ export type PutToolSettingsBody = {
   team?: {
     permission?: "allow" | "ask" | "deny";
   };
+  offload?: {
+    permission?: "allow" | "ask" | "deny";
+  };
   browser?: {
     provider?: "auto" | "browserbase" | "kernel" | "chrome";
     permission?: "allow" | "deny";
@@ -9213,6 +9277,7 @@ export type CreateTriggerResponse = {
     start_by?: string;
     catch_up?: true;
   } | null;
+  wake_held?: true;
   last_check?: {
     at: string;
     ok: boolean;
@@ -9506,6 +9571,7 @@ export type GetTriggerResponse = {
     start_by?: string;
     catch_up?: true;
   } | null;
+  wake_held?: true;
   last_check?: {
     at: string;
     ok: boolean;
@@ -9742,6 +9808,7 @@ export type ListTriggersResponse = {
       start_by?: string;
       catch_up?: true;
     } | null;
+    wake_held?: true;
     last_check?: {
       at: string;
       ok: boolean;
@@ -10166,6 +10233,7 @@ export type UpdateTriggerResponse = {
     start_by?: string;
     catch_up?: true;
   } | null;
+  wake_held?: true;
   last_check?: {
     at: string;
     ok: boolean;
@@ -10466,6 +10534,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   listFiles: {"method":"GET","path":"/files","pathParams":[],"multiSegment":[],"query":["limit","cursor"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   uploadFile: {"method":"PUT","path":"/files/{file_id}","pathParams":["file_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/octet-stream"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   readWorkspaceDiskFile: {"method":"GET","path":"/workspace/disk/files/{path}","pathParams":["path"],"multiSegment":["path"],"query":["download"],"headers":[],"body":null,"answer":"bytes","secret":false,"publicFields":[],"tagged":false},
+  deleteWorkspaceDisk: {"method":"DELETE","path":"/workspace/disk","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getWorkspaceDisk: {"method":"GET","path":"/workspace/disk","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listWorkspaceDiskFiles: {"method":"GET","path":"/workspace/disk/files","pathParams":[],"multiSegment":[],"query":["under"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   deleteWorkspaceDiskFile: {"method":"DELETE","path":"/workspace/disk/files/{path}","pathParams":["path"],"multiSegment":["path"],"query":[],"headers":[],"body":null,"answer":"none","secret":false,"publicFields":[],"tagged":false},
@@ -10583,7 +10652,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   deleteRun: {"method":"DELETE","path":"/runs/{run_id}","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"none","secret":false,"publicFields":[],"tagged":false},
   getRunExport: {"method":"GET","path":"/runs/{run_id}/export","pathParams":["run_id"],"multiSegment":[],"query":["restore"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listRunFiles: {"method":"GET","path":"/runs/{run_id}/files","pathParams":["run_id"],"multiSegment":[],"query":["cut"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
-  getRun: {"method":"GET","path":"/runs/{run_id}","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  getRun: {"method":"GET","path":"/runs/{run_id}","pathParams":["run_id"],"multiSegment":[],"query":["claims"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getRunBrowser: {"method":"GET","path":"/runs/{run_id}/browser","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getRunComputer: {"method":"GET","path":"/runs/{run_id}/computer","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   gradeRun: {"method":"PUT","path":"/runs/{run_id}/grade","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -10814,6 +10883,8 @@ export function resources(call: Call) {
     fs: {
       /** EXPERIMENTAL: one file of the workspace's own disk, raw (GET /workspace/disk/files/{path}). */
       cat: <S extends boolean = false>(path: string, params?: ReadWorkspaceDiskFileParams, options?: DownloadOptions<S>): Promise<S extends true ? Response : Uint8Array> => call("readWorkspaceDiskFile", [path], undefined, params, options),
+      /** EXPERIMENTAL: delete the workspace's own Archil disk, and everything on it (DELETE /workspace/disk). */
+      deleteDisk: (options?: RequestOptions): Promise<DeleteWorkspaceDiskResponse> => call("deleteWorkspaceDisk", [], undefined, undefined, options),
       /** EXPERIMENTAL: the workspace's own Archil disk, once it is made (GET /workspace/disk). */
       disk: (options?: RequestOptions): Promise<GetWorkspaceDiskResponse> => call("getWorkspaceDisk", [], undefined, undefined, options),
       /** EXPERIMENTAL: files on the workspace's own disk (GET /workspace/disk/files). */
@@ -11050,8 +11121,8 @@ export function resources(call: Call) {
       export: (runId: string, params?: GetRunExportParams, options?: RequestOptions): Promise<GetRunExportResponse> => call("getRunExport", [runId], undefined, params, options),
       /** The files the run wrote (GET /runs/{run_id}/files). */
       files: (runId: string, params?: ListRunFilesParams, options?: RequestOptions): Promise<ListRunFilesResponse> => call("listRunFiles", [runId], undefined, params, options),
-      /** One run (GET /runs/{run_id}). */
-      get: (runId: string, options?: RequestOptions): Promise<GetRunResponse> => call("getRun", [runId], undefined, undefined, options),
+      /** One run (GET /runs/{run_id}). Its second argument may be the options, as it was before it took parameters. */
+      get: (runId: string, params?: GetRunParams | RequestOptions, options?: RequestOptions): Promise<GetRunResponse> => call("getRun", [runId], undefined, ...paramsOrOptions(params, options, ["claims"])),
       /** Grade an ended run's answer: right or wrong, and the fields a right answer holds (PUT /runs/{run_id}/grade). */
       gradeRun: (runId: string, body: GradeRunBody, options?: RequestOptions): Promise<GradeRunResponse> => call("gradeRun", [runId], body, undefined, options),
       /** A workflow run's graph, live (GET /runs/{run_id}/graph). */

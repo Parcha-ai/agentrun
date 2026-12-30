@@ -9,6 +9,7 @@ import { type Client, ClientError } from "@/lib/client";
 import { askOf } from "@/lib/computerAsk";
 import { keeper, sendOnce } from "@/lib/idempotency";
 import { choicesOf } from "@/lib/needs";
+import { stateWords } from "@/lib/runState";
 import type { Run } from "@/lib/v2";
 
 /** A question longer than this shows its start, and the rest on asking. */
@@ -17,7 +18,7 @@ const LONG = 280;
 /** What a run of a team waits on a person for, answered where it stands: its question, the call it wants allowed, or its
  *  spend cap. Each answer goes the way the run's own page sends it, and names what it answers: a question by when it was
  *  asked, an approval by its id, so an answer never lands on another one. `onAnswered`: the team is read again, after a
- *  refused one too. `mayAnswer`: the server takes answers here. */
+ *  refused one too. `mayAnswer`: the server takes answers here; an archived run takes none. */
 export function NeedsAnswer({ v2, run, name, mayAnswer, onAnswered }: { v2: Client; run: Run; name: string; mayAnswer: boolean; onAnswered: () => void }) {
   // A refused answer stays said when the run asks its next question meanwhile, and the form it was typed in is gone.
   const [refused, setRefused] = useState<string | null>(null);
@@ -36,7 +37,7 @@ export function NeedsAnswer({ v2, run, name, mayAnswer, onAnswered }: { v2: Clie
   };
   return (
     <div className="min-w-0 space-y-3">
-      {pending?.kind === "question" ? <Question key={pending.asked_at} pending={pending} name={name} onAnswer={mayAnswer ? answer : undefined} />
+      {pending?.kind === "question" ? <Question key={pending.asked_at} pending={pending} name={name} onAnswer={mayAnswer && !run.archived_at ? answer : undefined} />
         : pending?.kind === "approval" ? (
           <div className="bg-background text-foreground"><ApprovalCard key={pending.id} compact pending={pending} onAnswer={async (decision, note, confirmed) => {
             try { await v2.answerApproval(run.run_id, pending.id, decision, note, confirmed); return null; } catch (e) { return approvalRefusal(e); } finally { onAnswered(); }
@@ -46,7 +47,7 @@ export function NeedsAnswer({ v2, run, name, mayAnswer, onAnswered }: { v2: Clie
           {typeof pending.cap_usd === "number" ? <div className="bg-background text-foreground"><RaiseCap key={pending.at} cap={pending.cap_usd} suggested={suggestedCap(pending)} least={leastCap(pending)} paused
             onRaise={async (usd) => { const said = await v2.raiseCap(run.run_id, usd, run.after_message_id); onAnswered(); return said; }} /></div> : <p className="text-body">{page}</p>}
         </> : ask ? <div className="bg-background text-foreground"><ComputerAskCard compact ask={ask} open={page} /></div>
-        : <p className="break-words text-lead">{run.review?.reason ?? "It waits for you."} {page}</p>}
+        : <p className="break-words text-lead">{run.review?.reason ?? stateWords(run) ?? "It waits for you."} {page}</p>}
       {refused && <p className="bg-background p-2 text-small text-destructive-text" role="alert">{refused}</p>}
     </div>
   );

@@ -24,6 +24,7 @@ import { EGRESS_IMAGE, readBackOf } from "@parcha/agentrun-computer";
 import { DockerProvider } from "@parcha/agentrun-computer/docker";
 import { fakeDocker } from "../../computer/test/fake-docker.mjs";
 import { closeOpenSessions, scriptedOrigin } from "./conformance-pi-adapter.mjs";
+import { runsOfLoops } from "./runner-support.mjs";
 import { KINDS } from "./workspace-kinds-fixture.mjs";
 
 const { openSqliteStore } = await import("../dist/store/index.js");
@@ -303,14 +304,19 @@ async function opened(t, hostOf) {
   const server = await openSqliteStore({ dataDir: data, role: "server" });
   const stores = [server];
   const runners = [];
+  const runs = runsOfLoops();
   /** The model requests left hanging: cut at the test's end. */
   const cuts = [];
   t.after(async () => {
     for (const cut of cuts) cut();
     await host.cleanup();
     for (const runner of runners) await runner.close().catch(() => {});
-    for (const store of stores.reverse()) await store.close().catch(() => {});
-    rmSync(dir, { recursive: true, force: true });
+    try {
+      await runs.ended();
+    } finally {
+      for (const store of stores.reverse()) await store.close().catch(() => {});
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
   // Its bash is what makes its sandbox, behind an allowlist: at the run's first call of it, with its egress proxy first.
   await server.agents.create({ id: "agent-1", name: "Box" }, { id: "rev-1", kind: "agentic", body: { instructions: "Work.", tools: ["bash"], computer: { kind: "sandbox", provider: "docker" } } });
@@ -344,7 +350,7 @@ async function opened(t, hostOf) {
     const deps = { env: {}, data, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim: claimComputer, computerDeps };
     const createLoop = createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(launch, run, deps, claim));
     const runner = startRunner({
-      store, name, ...TIMING, createLoop,
+      store, name, ...TIMING, createLoop: runs.of(createLoop),
       runEnded: runEndComputers({ store, computers: computerDeps, log: (line) => logged.push(line), retryMs: 50, ...(endMs === undefined ? {} : { timeoutMs: endMs }) }),
       onEvent: (event) => {
         if (event.type === "ended") ended.push({ status: event.status, at: Date.now(), left: host.left() });

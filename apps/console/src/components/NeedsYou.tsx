@@ -1,8 +1,10 @@
-import { CircleDollarSign, MessageCircleQuestion, Pause } from "lucide-react";
+import { CircleAlert, CircleDollarSign, MessageCircleQuestion, Moon } from "lucide-react";
 import { type FormEvent, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/field";
 import { ClientError } from "@/lib/client";
+import type { RunView } from "@/lib/runState";
+import { cn } from "@/lib/utils";
 import type { BudgetPending, RaiseAnswer, TimelineRow } from "@/lib/v2";
 
 /** A cap in dollars as the server words it: two decimals, or as many as it takes (up to eight) to show it whole. */
@@ -105,22 +107,23 @@ export function RaiseCap({ cap, suggested, least = null, paused, onRaise }: { ca
   );
 }
 
-/** What a run that waits for a person shows above the composer: the agent's question (input required) or that the turn
- *  was stopped and the run waits for the next message. The two read differently on purpose. */
-export function NeedsYou({ waiting }: { waiting: TimelineRow | null }) {
+/** What a run shows above the composer while no turn is under way: the agent's question, or why it needs somebody or
+ *  rests (`why`: lib/runState stateWords). `unwritable`: the page offers no box to write to it in. */
+export function NeedsYou({ waiting, state, why, unwritable = false }: { waiting: Pick<TimelineRow, "text" | "summary"> | null; state: Pick<RunView, "label" | "tone" | "cause">; why: string | null; unwritable?: boolean }) {
   if (waiting) {
     const question = (waiting.text ?? waiting.summary ?? "").replace(/^Waiting for you:\s*/, "");
     return (
       <section className="border border-warning/50 bg-warning/5 p-4" aria-label="The agent asks">
-        <p className="caps flex items-center gap-2 text-label text-warning-text"><MessageCircleQuestion className="size-3.5" aria-hidden /> Input required</p>
+        <p className="caps flex items-center gap-2 text-label text-warning-text"><MessageCircleQuestion className="size-3.5" aria-hidden /> Needs you</p>
         <p className="mt-2 whitespace-pre-line text-prose leading-relaxed">{question}</p>
       </section>
     );
   }
+  const needs = state.label === "Needs you", red = state.tone === "error", Icon = needs ? CircleAlert : Moon;
   return (
-    <section className="border border-border-strong/60 p-4" aria-label="Stopped">
-      <p className="caps flex items-center gap-2 text-label text-muted-foreground"><Pause className="size-3.5" aria-hidden /> Stopped</p>
-      <p className="mt-2 text-lead text-muted-foreground">The turn was stopped. The run stays open: send a message to continue it.</p>
+    <section className={cn("border p-4", red ? "border-destructive/50" : needs ? "border-warning/50 bg-warning/5" : "border-border-strong/60")} aria-label={state.label}>
+      <p className={cn("caps flex items-center gap-2 text-label", red ? "text-destructive-text" : needs ? "text-warning-text" : "text-muted-foreground")}><Icon className="size-3.5" aria-hidden /> {state.label}</p>
+      <p className={cn("mt-2 break-words text-lead", !needs && "text-muted-foreground")}>{why ?? "It waits for you."}{state.cause === "broke_off" && !unwritable && <span className="text-muted-foreground"> Send a message to go on.</span>}</p>
     </section>
   );
 }

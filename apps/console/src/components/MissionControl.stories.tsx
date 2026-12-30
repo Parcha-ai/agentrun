@@ -70,6 +70,9 @@ const strip = (
       // A tall card between two short ones: the second question packs in under the first, beside the approval.
       needRun("a1", "release-notes", { status: "input_required", state: "waiting", title: "Publish the changelog for this week.", pending: { kind: "approval", id: "ap_1", tool: "write", call_id: "call_1", args_preview: JSON.stringify({ path: "CHANGELOG.md", content: "## Week 47\n\n- Refunds retry with backoff.\n- The run timeline takes keyboard shortcuts." }), requested_at: ago(6) } }),
       needRun("q2", "support-triage", { status: "input_required", state: "waiting", title: "Triage ticket #4427: refund request over the policy limit.", pending: { kind: "question", question: "Which product or plan was charged twice?", asked_at: ago(3) } }),
+      // Two that ask nothing and don't go on by themselves.
+      needRun("s1", "meeting-notes", { status: "input_required", title: "Send the minutes of Monday's call.", pending: { kind: "stopped", broke_off: true, message: "The model stopped answering." } } as Partial<Run>),
+      needRun("s2", "lead-scorer", { status: "input_required", title: "Score the lead: Initech.", pending: { kind: "stopped", reason: "plan_limit_reached", message: "The plan's limit is reached." } } as Partial<Run>),
     ]}
     failed={[
       needRun("f1", "lead-scorer", { status: "failed", title: "Score the lead: Hooli, partner referral.", error: overloaded, ended_at: ago(8) }),
@@ -78,7 +81,7 @@ const strip = (
     ]}
     live={[needRun("w1", "meeting-notes", { status: "working", state: "working", title: "Summarize this week's planning call.", created_at: ago(2), cost: { usd: 0.0031, basis: "estimate", charge_state: null, cap_usd: null } })]} />
 );
-export const NeedsYou: Story = { render: () => <Shell active="mission"><MissionControl view={{ ...view({ usd: 1.6381, basis: "estimate", unknownRuns: 7 }), analytics }} scope={scope} needsYou={strip} /></Shell> };
+export const NeedsYou: Story = { render: () => <Shell active="mission"><MissionControl view={{ ...view({ usd: 1.6381, basis: "estimate", unknownRuns: 7 }), analytics }} scope={scope} needsYou={strip} asking={5} failed={3} live={1} /></Shell> };
 // Before the owner's first run: three templates, one click each, and the sessions imported from this machine.
 const ready = [{ id: "pi", available: true, default_model: "faux/faux-1" }];
 export const StartHereFirstRun: Story = { render: () => <Shell active="mission"><MissionControl view={view({ usd: null, basis: null, unknownRuns: 0 })} startHere={<StartHere harnesses={ready} tools={editorCaps.tools} onTry={async () => null} imported={6} />} /></Shell> };

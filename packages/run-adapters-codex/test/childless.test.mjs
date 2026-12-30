@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { describe, test } from 'node:test';
-import { childless } from '../dist/host/childless.js';
+import { childless, childOf } from '../dist/host/childless.js';
 
 const line = (pid, state, ppid, start = 7) => `${pid} (a (b) c) ${[state, ppid, ...Array(17).fill(0), start].join(' ')} 0`;
 const error = (code) => Object.assign(new Error(code), { code });
@@ -79,5 +79,92 @@ describe('a process known to have no running child', () => {
     } finally {
       parent.kill('SIGKILL');
     }
+  });
+});
+
+describe('sharing a whole process table read', () => {
+  // Capture the pids at the start of each read. Hold only the first, so a concurrent read is visible.
+  function held(entries = { 10: PARENT }) {
+    const started = Promise.withResolvers();
+    const first = Promise.withResolvers();
+    return {
+      ...table(entries), looks: 0, started: started.promise, first,
+      async pids() {
+        const pids = Object.keys(entries).map(Number);
+        if (++this.looks === 1) {
+          started.resolve();
+          await first.promise;
+        }
+        return pids;
+      },
+    };
+  }
+
+  test('twelve questions together read the table once', async () => {
+    const seen = held();
+    const answers = Promise.all(Array.from({ length: 12 }, () => childOf(10, 0, seen)));
+    await seen.started;
+    seen.first.resolve();
+    assert.deepEqual(await answers, Array(12).fill('none'));
+    assert.equal(seen.looks, 1);
+  });
+
+  test('eleven questions during a read share the next read', async () => {
+    const seen = held();
+    const early = childOf(10, 0, seen);
+    await seen.started;
+    const later = Promise.all(Array.from({ length: 11 }, () => childOf(10, 0, seen)));
+    await new Promise(setImmediate);
+    const during = seen.looks;
+    seen.first.resolve();
+    assert.equal(await early, 'none');
+    assert.deepEqual(await later, Array(11).fill('none'));
+    assert.equal(during, 1);
+    assert.equal(seen.looks, 2);
+  });
+
+  test('a child born after a read began is seen by a later question', async () => {
+    const entries = { 10: PARENT };
+    const seen = held(entries);
+    const early = childOf(10, 0, seen);
+    await seen.started;
+    entries[11] = line(11, 'S', 10);
+    const later = childOf(10, 0, seen);
+    await new Promise(setImmediate);
+    const during = seen.looks;
+    seen.first.resolve();
+    assert.equal(await early, 'none');
+    assert.equal(await later, 'running');
+    assert.equal(during, 1);
+    assert.equal(seen.looks, 2);
+  });
+
+  test('two parents find their own children in the same read', async () => {
+    const seen = held({ 10: PARENT, 11: line(11, 'S', 10), 12: line(12, 'S', 1) });
+    const answers = Promise.all([childOf(10, 0, seen), childOf(12, 0, seen)]);
+    await seen.started;
+    seen.first.resolve();
+    assert.deepEqual(await answers, ['running', 'none']);
+    assert.equal(seen.looks, 1);
+  });
+
+  test('a failed read answers only its own questions with unknown', async () => {
+    const seen = held();
+    const answers = Promise.all([childOf(10, 0, seen), childOf(10, 0, seen)]);
+    await seen.started;
+    const later = childOf(10, 0, seen);
+    await new Promise(setImmediate);
+    seen.first.reject(error('EACCES'));
+    assert.deepEqual(await answers, ['unknown', 'unknown']);
+    assert.equal(await later, 'none');
+    assert.equal(seen.looks, 2);
+  });
+
+  test('a read that never returns does not hold up a later question', async () => {
+    const seen = held();
+    const answers = await Promise.all([childOf(10, 0, seen, 30), childOf(10, 0, seen, 30)]);
+    assert.deepEqual(answers, ['unknown', 'unknown']);
+    assert.equal(await childOf(10, 0, seen, 1000), 'none');
+    assert.equal(seen.looks, 2);
   });
 });

@@ -1,7 +1,7 @@
-// Start a run on the faux model through the agent page's API playground option and follow it to its end: its page reads Completed, and its
+// Start a run on the faux model through the agent page's API playground option and follow it to its end: its page reads Resting, and its
 // Timeline shows the answer the model gave. The faux model (packages/serve/test/fixtures/faux-model.mjs) answers a message it
 // has no rule for with "On <the message>: done.", so the answer is known before the run starts.
-import { check } from "../harness.mjs";
+import { check, endedRun } from "../harness.mjs";
 
 const PROMPT = "Name three primes above 100.";
 const ANSWER = `On ${PROMPT}: done.`;
@@ -30,14 +30,14 @@ export default {
     await page.getByRole("button", { name: "Open this run", exact: true }).click();
     await page.waitForURL((url) => url.hash === `#/runs/${encodeURIComponent(runId)}`);
 
-    // It ends: the header's status reads Completed, as the page reads the run again.
-    await page.getByRole("heading", { level: 1 }).locator("xpath=..").getByText("Completed", { exact: true }).waitFor({ timeout: 45_000 });
+    // It ends: the header's status reads Resting, as the page reads the run again.
+    await page.getByRole("heading", { level: 1 }).locator("xpath=..").getByText("Resting", { exact: true }).waitFor({ timeout: 45_000 });
     // The Timeline shows the model's answer.
     await page.getByRole("tab", { name: /^Timeline/ }).click();
     await page.getByText(ANSWER, { exact: true }).first().waitFor();
 
     // What the page showed is the run's own end.
-    const run = await api("GET", `/runs/${encodeURIComponent(runId)}`);
+    const run = await endedRun(api, runId);
     check(run.body.status === "completed", `the run is ${run.body.status}, not completed`);
   },
 };

@@ -18,6 +18,7 @@
 import { createHash } from "node:crypto";
 import { packageSha256 } from "./agent-package.js";
 import { type DeviceKind, kindSpec } from "./device-kinds/index.js";
+import { FILES_INCOMPLETE } from "./earlier-run.js";
 import { ApiError } from "./errors.js";
 import { type Cut, type ScrubCount, SCRUB_BUDGET_MS, SCRUB_RULES, scrubFailure, ScrubOverBudget, scrubWith, type ScrubLimits, type ScrubOptions, type ScrubResult } from "./secret-cut.js";
 import { type CommandFacts, commandFacts, isPlaceholder } from "./secret-rules.js";
@@ -560,6 +561,8 @@ export interface ExportReads {
   agentName(agentId: string): Promise<string | undefined>;
   /** The kind a person gave the run, or a run of its team, that stays with it (device-kinds), as where they are. */
   stays(): Promise<DeviceKind | undefined>;
+  /** Whether it was started with an earlier run's files and never had them all (earlier-run.ts filesUnfinished). */
+  unfinished(): Promise<boolean>;
   /** The run's cut set (run-cut.ts runCutValues). */
   cut(): Promise<{ values: string[]; censusDigest?: string } | "unreadable">;
 }
@@ -578,6 +581,7 @@ export async function runExport(runId: string, reads: ExportReads, options: Pick
   const kept = async () => {
     const kind = await reads.stays();
     if (kind) throw new ApiError("not_exportable", `The run ${runId}, or a run of its team, was given ${kindSpec(kind).stays}: it can't be exported or shared.`, { details: { reason: kind } });
+    if (await reads.unfinished()) throw new ApiError("not_exportable", `The run ${runId} never had all the files it was started with: it can't be exported or shared.`, { details: { reason: FILES_INCOMPLETE } });
   };
   await kept();
   const rows = await reads.rows();
