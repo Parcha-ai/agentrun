@@ -803,7 +803,7 @@ for (const minutes of [6, 12, 29]) test(`a pause that ends ${minutes} minutes in
   const next = claim(5, { log: (line) => void lines.push(line) });
   await soon();
   const row = await deps.store.settings.get(keptKeyOf("run-1"));
-  assert.deepEqual(row, { ...kept, taking: 5, until: T0 + 31 * MINUTE }, "held while the claim waits");
+  assert.deepEqual(row, { ...kept, taking: 5, until: T0 + 31 * MINUTE, taker: { until: kept.until, waiting: true } }, "held while the claim waits");
   on(minutes * MINUTE);
   await soon();
   const during = await janitor();
