@@ -98,9 +98,11 @@ export async function putLive(store: Settings, run: RunMoment, by: string | unde
 const taking = new WeakMap<Settings, Map<string, object>>();
 
 /** putLive for a request, with run `runId` read whole (`whole`) only for a point that may be taken: whoever does not share,
- *  a sharing that is over and a point that is refused are answered from the place's own rows. `sees`: whether the caller's
- *  credential reaches the run at all. Which point is kept is the store's to say (putLive), whichever server takes it. */
-export async function sendLive(store: Settings & Pick<Store, "runs">, runId: string, { sees, whole }: { sees(): Promise<boolean>; whole(): Promise<RunMoment> }, by: string | undefined, body: Given, now: () => number): Promise<Sharing> {
+ *  a sharing that is over and a point that is refused are answered from the place's own rows. That it is over is told before
+ *  a point is refused, however soon it came: where the run's row, as the request read it, says that its work is done
+ *  (`ended`), it is read once more after the place's. `sees`: whether the caller's credential reaches the run at all. Which
+ *  point is kept is the store's to say (putLive), whichever server takes it. */
+export async function sendLive(store: Settings & Pick<Store, "runs">, runId: string, { sees, whole, ended }: { sees(): Promise<boolean>; whole(): Promise<RunMoment>; ended: boolean }, by: string | undefined, body: Given, now: () => number): Promise<Sharing> {
   const caller = (await sees()) ? by : undefined;
   let was = await read(store, runId);
   for (; ; was = await read(store, runId)) {
@@ -109,9 +111,10 @@ export async function sendLive(store: Settings & Pick<Store, "runs">, runId: str
       return overFor(store, runId, was);
     }
     const time = timeOver(was, now());
-    if (!time) break;
+    if (!time && !ended) break;
     const state = (await store.runs.get(runId))?.state;
     const why = (FINAL_STATES as readonly string[]).includes(state ?? "") ? "done" : time;
+    if (!why) break;
     if (await end(store, runId, was, why)) return { sharing: "over", ended_by: why };
   }
   checkPoint(was, body, now());

@@ -26,6 +26,7 @@ import { CommandRaced, openStore } from "../dist/store/index.js";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { PROGRAMS } from "./message-programs.mjs";
 import { agent, answered, asOwner, call, follow, serve, withEnv } from "./support.mjs";
+import { queued } from "./store-helpers.mjs";
 import { serverStoreOnTarget } from "./store-target.mjs";
 import * as stored from "./timeline-lib-support.mjs";
 
@@ -429,6 +430,46 @@ test("each end is for good: the answer done, failed, stopped, cancelled, silence
   for (const key of [liveKey, liveByKey, liveOverKey]) assert.equal(await store.settings.get(key(gone.id)), undefined);
   assert.ok([404, 410].includes((await gone.put()).status));
   for (const run of [silent, own]) await run.step("Bye.");
+});
+
+test("two servers: once the run's work is done, the very next point hears that it is over, never that it came too soon, also where the end left the place's row", { timeout: 120_000 }, (t) => twoServers(t, async ({ api, start, store, second }) => {
+  const state = async (run) => (await store.runs.get(run.id)).state;
+  for (const [end, final, why] of [
+    [(run) => run.step("Done."), "ended", "done"],
+    [(run) => run.step("fail"), "failed", "done"],
+    [(run) => api("POST", `/runs/${run.id}/stop`), "stopped", "stop"],
+    [(run) => api("POST", `/runs/${run.id}/cancel`), "stopped", "stop"],
+  ]) {
+    const run = await start(live);
+    await run.share();
+    await run.works();
+    await on(run.put({ at: at(10) }));
+    // Too soon while it works, however often it is asked.
+    assert.equal((await run.put({ at: at(20) })).status, 429);
+    const row = await run.kept();
+    await end(run);
+    await until(async () => (await state(run)) === final);
+    const there = (now) => said(sendLive(second, run.id, { sees: async () => true, whole: () => assert.fail("read whole"), ended: true }, row.by, gate({ at: at(30) }), () => now));
+    const here = async () => Object.values((await answered(run.put({ at: at(30) }), 200)).body).join(" ");
+    const soon = row.put + 1_000;
+    assert.deepEqual([await here(), await there(soon)], [`over ${why}`, `over ${why}`], final);
+    // As an end that says nothing of the place leaves it, the last point just taken.
+    for (const point of [here, () => there(soon)]) {
+      await store.settings.put(liveKey(run.id), { ...row, put: Date.now() });
+      await store.settings.remove(liveOverKey(run.id));
+      assert.deepEqual([await point(), await run.kept(), await point()], ["over done", undefined, "over done"], final);
+    }
+  }
+}));
+
+test("a run's row read as done before it was opened and shared with again ends nothing: the place is on, and a point too soon is told so", async (t) => {
+  const { store } = await serve(t, { ...ON, runner: false });
+  const now = Date.now();
+  await queued(store, "run-again");
+  await begin(store, "run-again", "token:a", { ...gate(), live: true }, now);
+  const send = (ms) => said(sendLive(store, "run-again", { sees: async () => true, whole: async () => ({ id: "run-again", ...WORKING }), ended: true }, "token:a", gate({ at: at(ms) }), () => now + ms)).catch((error) => error.code);
+  assert.deepEqual([await send(10), await send(20)], ["on", "rate_limited"]);
+  assert.ok(await store.settings.get(liveKey("run-again")));
 });
 
 const [ADA, BOB] = ["ada", "bob"].map((name) => ({ "agentrun-caller": name }));

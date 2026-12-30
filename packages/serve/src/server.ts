@@ -5084,7 +5084,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         }
         const body = await bodyOf(req);
         if (!isObject(body)) throw invalid([{ field: "body", reason: "wrong_type", message: "The body is an object with latitude, longitude, accuracy_m and at." }]);
-        return send(res, 200, await sendLive(store, id, { sees, whole: () => needRun(id) }, callerOf(req), body, Date.now), { "cache-control": "no-store" });
+        return send(res, 200, await sendLive(store, id, { sees, whole: () => needRun(id), ended }, callerOf(req), body, Date.now), { "cache-control": "no-store" });
       }
       case "stopRun":
         return await runCommands.stop(req, res, url, id);
