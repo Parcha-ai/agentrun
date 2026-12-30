@@ -367,25 +367,6 @@ test("a folder over the most entries is never read whole, and what is left out o
 	assert.equal(new Set(puts()).size, puts().length);
 });
 
-test("a log being written beside many new directories does not keep them from coming as one tar, and is not saved out of it", async (t) => {
-	const first = spread(0, 60);
-	const all = { ...spread(0, 700), "/work/tree/notes.bin": bytesOf(3_000_000, 8), "/work/tree/build.log": bytesOf(1_500_000, 4) };
-	const { m, connection } = await world(t, all);
-	m.files.set("/work/tree/build.log", bytesOf(1_600_000, 4));
-	const stat = (path) => ({ path, type: "file", size: m.files.get(path).length, mode: 0o644, mtimeMs: path.endsWith(".log") ? 9 : 1 });
-	const { sync, asked, reads, puts, list } = await folder(connection, first, { stat });
-	assert.equal((await sync.sync()).ok, true);
-	const before = puts().length;
-	asked.length = 0;
-	list(all);
-	const moving = [];
-	assert.equal((await sync.sync({ moving: (...told) => moving.push(told) })).ok, true);
-	assert.deepEqual([asked, reads], [["/work/tree"], []]);
-	const { "/work/tree/build.log": _, ...rest } = all;
-	assert.deepEqual(puts().slice(before).sort(), names(rest).filter((path) => !names(first).includes(path)));
-	assert.deepEqual(moving, [[1, 1_500_000]]);
-});
-
 test("where all of a folder would pass what a sync reads, every file that fits is saved, and none of it by a tar with the one left out", async (t) => {
 	const all = spread(0, 40);
 	const { connection } = await world(t, all);

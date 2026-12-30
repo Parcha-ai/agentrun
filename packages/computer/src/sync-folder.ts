@@ -752,8 +752,7 @@ export class FolderSync {
 		const roots = new Set([...newDirs].filter((dir) => !cut.has(dir) && (!newDirs.has(parentOf(dir)) || cut.has(parentOf(dir)))));
 		const wantedIn = new Map<string, Map<string, FileEntry>>();
 		const treed = new Set<string>();
-		// Where each tar comes as a downloaded copy, few large ones are read (mostlyRead), new directories among them. One a
-		// file is being written in is among them too: the file comes along and is passed over, as it is no wanted one.
+		// Where each tar comes as a downloaded copy, few large ones are read (mostlyRead), new directories among them.
 		const copied = this.#copied;
 		const apart = copied ? (over?.cut ?? NO_PATHS) : cut;
 		if (roots.size > 0 && !copied) {
