@@ -13,7 +13,7 @@ import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { connect } from "node:tls";
 import { fileURLToPath } from "node:url";
-import { CA_DOMAINS, CLEAR_REFUSAL, EFFORT_KEPT, claudeLaunch, leafFor, localCa, sessionIdOf, shownAs, startClaudeShim } from "../lib/claude-shim.mjs";
+import { CA_DOMAINS, CLEAR_REFUSAL, EFFORT_KEPT, claudeLaunch, leafFor, localCa, sessionIdOf, shownAs, startClaudeShim, pickable, pickedAnswers } from "../lib/claude-shim.mjs";
 
 const RUN = "0193f3a1-7c2e-7d4b-9a10-5e6f7a8b9c0d";
 const SESSION = "session_0193f3a1_7c2e_7d4b_9a10_5e6f7a8b9c0d";
@@ -434,6 +434,15 @@ test("display of results: Write, WebFetch, WebSearch, ok: false errors, and mess
   assert.deepEqual(shownTwo.message.content[0], two.message.content[0]);
   assert.equal(shownTwo.message.content[1].is_error, true);
   assert.equal(shownTwo.message.content[1].content, "no space");
+});
+
+test("a question the agent asks is drawn as its words with the choices in brackets, a line each, never as the call's JSON", () => {
+  const drawn = (input) => shownAs({ type: "assistant", message: { content: [{ type: "tool_use", id: "toolu_q", name: "mcp__hands__ask_person", input }] } }, new Map()).message.content.filter((block) => block.type === "text");
+  assert.deepEqual(drawn({ question: "Which\u001b branch?" }), [{ type: "text", text: "Which branch?" }]);
+  assert.deepEqual(drawn({ questions: [{ question: "Which color?", options: [{ label: "Red", description: "Loud" }, { label: "Green" }] }, { question: "Why?" }] }), [{ type: "text", text: "Which color? [Red, Green]\nWhy?" }]);
+  assert.deepEqual(drawn({ questions: [] }), [{ type: "text", text: "ask_person(questions: [])" }], "one with no question in it as any other call");
+  // The picker says "(preview not shown)": what the agent shows of its choices is drawn here.
+  assert.deepEqual(drawn({ questions: [{ question: "Which layout?", options: [{ label: "List", preview: "+--+\n|a\u001b |\n+--+" }, { label: "Code", preview: "```\nx\n```" }, { label: "None" }] }] }), [{ type: "text", text: "Which layout? [List, Code, None]\n\nList:\n```\n+--+\n|a  |\n+--+\n```\n\nCode:\n````\n```\nx\n```\n````" }]);
 });
 
 test("the stream: from_sequence_num or Last-Event-ID, then live messages as they come, with keepalives", async (t) => {
@@ -1396,6 +1405,19 @@ test("the pinned TUI joined while a call runs: the call is drawn at work, and Es
   assert.equal(out.caps.joined.match(/Bash\(npm test\)/g).length, 1, "the call once");
 });
 
+test("the pinned TUI at a question with several choices: its own picker takes the picks and words of the person's own, and they reach the run as its answer, each whole", { skip: CONTRACT_SKIP, timeout: 60_000 }, () => {
+  const asks = [{ question: "Which checks?", header: "Checks", multiSelect: true, options: [{ label: "Types", description: "Fast" }, { label: "Tests, all of them" }, { label: "Lint" }] }];
+  const press = (...keys) => keys.flatMap((key) => [["key", key], ["sleep", 300]]);
+  const steps = [["wait", "please run the tests", 30_000], ["sleep", 1500], ["ask"], ["wait", "Tests, all of them[\\s\\S]*esc to cancel"], ["sleep", 500], ["cap", "asked"], ...press("Space", "Down", "Space", "Down", "Down"), ["type", "one, \"more\""], ["sleep", 300], ...press("Down", "Enter"), ["answered"], ["cap", "answered"]];
+  const ran = spawnSync("unshare", ["-rn", process.execPath, fileURLToPath(new URL("./claude-shim-tui.mjs", import.meta.url)), PINNED, scratch(), JSON.stringify(steps), JSON.stringify({ asks, redialMs: 100, awayMs: 200 })], { encoding: "utf8", timeout: 55_000, env: { ...process.env, HOME: scratch(), TMPDIR: scratch() } });
+  const out = JSON.parse(ran.stdout.trim().split("\n").at(-1) || "{}");
+  assert.equal(out.failed, undefined, `${out.failed}\n${out.caps?.failed ?? ran.stderr}`);
+  assert.match(out.caps.asked, /1\. \[ \] Types\s+Fast/);
+  assert.doesNotMatch(out.caps.asked, /the run asks you/);
+  assert.deepEqual(out.posts, [{ answers: [{ question: 0, picked: ["Types", "Tests, all of them"], text: 'one, "more"' }] }]);
+  assert.doesNotMatch(out.caps.answered, /\[.\] Types/, "the picker is gone");
+});
+
 const SLOW_SKIP = CONTRACT_SKIP || (has("strace", ["-V"]) ? false : "no strace on this machine");
 
 test("the pinned TUI's header names the run's folder when this machine is slow to look the path up", { skip: SLOW_SKIP, timeout: 60_000 }, () => {
@@ -1792,6 +1814,161 @@ test("a run's next question is said and answered as the first was", async (t) =>
   assert.deepEqual(await notices(), [ASKED, ASKED]);
   assert.equal((await type("typed-2", "blue")).status, 200);
   assert.deepEqual(run.posts.map((one) => one.key), ["typed-1", "typed-2"]);
+});
+
+const CHOICES = [{ question: "Which color?", header: "Color", multiSelect: false, options: [{ label: "Red", description: "Loud" }, { label: "Green, light" }] }];
+const CHOICE = { ...ASKS, asks: "Which color? [Red, Green, light]", questions: CHOICES };
+const CHOICE_ASKED = "agentrun: the run asks you: Which color? [Red, Green, light] Your next message here is the answer.";
+/** What the shim sent the TUI of its picker, oldest first: "open" with the request, "closed" with its id. */
+const pickersIn = (payloads) => payloads.filter((one) => one.request?.tool_name === "AskUserQuestion" || one.type === "control_cancel_request").map((one) => [one.type === "control_request" ? "open" : "closed", one.request_id]);
+const pickerOf = async (shown) => (await shown()).findLast((one) => one.request?.tool_name === "AskUserQuestion");
+const answersIn = (request, updatedInput, id = request.request_id) => ({ type: "control_response", response: { subtype: "success", request_id: id, response: updatedInput ? { behavior: "allow", updatedInput } : { behavior: "deny", message: "closed" } } });
+
+test("a question with choices opens Claude Code's own picker, once however often the run is dialed and with no words beside it; the pick goes to the run as its answer, once, and is drawn from the run's own copy", async (t) => {
+  const { run, hub, notices, shown, drawn, dialed, post } = await sessionLost(t, CHOICE);
+  run.leave();
+  await dialed();
+  const picker = await pickerOf(shown);
+  assert.deepEqual(picker.request, { subtype: "can_use_tool", tool_name: "AskUserQuestion", tool_use_id: picker.request.tool_use_id, input: { questions: [{ question: "Which color?", header: "Color", multiSelect: false, options: [{ label: "Red", description: "Loud" }, { label: "Green, light", description: "" }] }] }, requires_user_interaction: true });
+  assert.deepEqual([pickersIn(await shown()).length, await notices()], [1, []]);
+  await post(answersIn(picker, { answers: { "Which color?": "Green, light" } }));
+  await post(answersIn(picker, { answers: { "Which color?": "Red" } }));
+  await dialed();
+  assert.deepEqual([run.posts.map((one) => one.content), run.to], [[{ answers: [{ question: 0, picked: ["Green, light"] }] }], [ASKS.id]], "one answer to one question");
+  run.back(userSaid("copy-1", "Picked: Green, light"), modelSaid("reply-1", "Green it is."));
+  await until(() => run.gone === false && hub.sockets.at(-1).readyState === 1);
+  for (const end = Date.now() + 3_000; !(await drawn()).length && Date.now() < end; ) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual([await drawn(), await notices(), hub.got], [[["user", "Picked: Green, light"], ["assistant", "Green it is."]], [], []], "nothing of the picker reaches the run's session");
+});
+
+test("the picker closed with Esc, or sent with nothing picked: the question is said in words, and the next message typed is its answer", async (t) => {
+  for (const given of [undefined, { answers: {} }]) {
+    const { run, notices, shown, type, dialed, post } = await sessionLost(t, CHOICE);
+    run.leave();
+    await dialed();
+    await post(answersIn(await pickerOf(shown), given));
+    await dialed();
+    assert.deepEqual([await notices(), run.posts, pickersIn(await shown()).length], [[CHOICE_ASKED], [], 1]);
+    assert.equal((await type("typed-1", "neither")).status, 200);
+    assert.deepEqual(run.posts, [{ content: "neither", key: "typed-1" }]);
+  }
+});
+
+test("a run that goes on past its question without this terminal: the picker goes away before anything new is drawn, and a pick made too late goes nowhere", async (t) => {
+  const { run, hub, shown, drawn, dialed, post } = await sessionLost(t, CHOICE);
+  run.leave();
+  await dialed();
+  const picker = await pickerOf(shown);
+  run.now = {};
+  run.back(userSaid("elsewhere", "red, please"), modelSaid("reply-1", "Red it is."));
+  for (const end = Date.now() + 3_000; (await drawn()).length < 2 && Date.now() < end; ) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual(pickersIn(await shown()), [["open", picker.request_id], ["closed", picker.request_id]]);
+  const order = (await shown()).map((one) => one.uuid ?? one.type);
+  assert.ok(order.indexOf("control_cancel_request") < order.indexOf("elsewhere"), order.join(" "));
+  await post(answersIn(picker, { answers: { "Which color?": "Red" } }));
+  assert.deepEqual([run.posts, hub.got], [[], []]);
+});
+
+test("the same question again after a session was up in between: its picker is opened again, the first one closed; the run's next question gets one of its own", async (t) => {
+  const { run, hub, shown, dialed } = await sessionLost(t, CHOICE);
+  run.leave();
+  await dialed();
+  const sockets = hub.sockets.length;
+  run.back();
+  await until(() => hub.sockets.length > sockets);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  run.leave();
+  await dialed();
+  run.now = { ...CHOICE, id: "2026-01-01T00:01:00.000Z", at: "2026-01-01T00:01:00.000Z", asks: "Which size? [S, M]", questions: [{ question: "Which size?", multiSelect: false, options: [{ label: "S" }, { label: "M" }] }] };
+  await dialed();
+  const seen = pickersIn(await shown());
+  assert.deepEqual(seen.map(([what]) => what), ["open", "closed", "open", "closed", "open"]);
+  assert.deepEqual([seen[1][1], seen[3][1]], [seen[0][1], seen[2][1]]);
+});
+
+test("another question in the same words, asked before a session was up: the first picker is closed and one of its own opened, and the pick goes to the new question", async (t) => {
+  const { run, shown, dialed, post } = await sessionLost(t, CHOICE);
+  run.leave();
+  await dialed();
+  run.now = { ...CHOICE, id: "2026-01-01T00:01:00.000Z", at: "2026-01-01T00:01:00.000Z" };
+  await dialed();
+  assert.deepEqual(pickersIn(await shown()).map(([what]) => what), ["open", "closed", "open"]);
+  await post(answersIn(await pickerOf(shown), { answers: { "Which color?": "Red" } }));
+  await until(() => run.posts.length === 1);
+  assert.deepEqual(run.to, ["2026-01-01T00:01:00.000Z"]);
+});
+
+test("a read of the run that got no answer says nothing new: the open picker stays, and what is picked in it then is the answer", async (t) => {
+  const { run, notices, shown, dialed, post } = await sessionLost(t, CHOICE);
+  run.leave();
+  await dialed();
+  const picker = await pickerOf(shown);
+  run.now = { unread: true };
+  await dialed();
+  await dialed();
+  assert.deepEqual([pickersIn(await shown()), await notices()], [[["open", picker.request_id]], []]);
+  await post(answersIn(picker, { answers: { "Which color?": "Red" } }));
+  await until(() => run.posts.length === 1);
+  assert.deepEqual([run.posts[0].content, run.to], [{ answers: [{ question: 0, picked: ["Red"] }] }, [ASKS.id]]);
+});
+
+test("a pick the server gave no answer to: said so, and the picker opens again; the same pick goes under the same key, another under its own", async (t) => {
+  for (const [second, same] of [["Red", true], ["Green, light", false]]) {
+    const { run, notices, shown, dialed, post } = await sessionLost(t, CHOICE);
+    run.answers.push({ refused: "no answer came", unsure: true });
+    run.leave();
+    await dialed();
+    const first = await pickerOf(shown);
+    await post(answersIn(first, { answers: { "Which color?": "Red" } }));
+    await until(() => run.posts.length === 1);
+    await dialed();
+    const again = await pickerOf(shown);
+    assert.notEqual(again.request_id, first.request_id);
+    assert.deepEqual(await notices(), ["agentrun: no answer came"], "not asked in words: the picker is there");
+    await post(answersIn(again, { answers: { "Which color?": second } }));
+    await until(() => run.posts.length === 2);
+    assert.deepEqual([run.posts[1].content.answers[0].picked, run.posts[1].key === run.posts[0].key], [[second], same]);
+  }
+});
+
+test("a pick the server refused: said in its words, then the question in words, and the next message typed is the answer", async (t) => {
+  const { run, notices, shown, type, dialed, post } = await sessionLost(t, CHOICE);
+  run.answers.push({ refused: "this run's budget is spent" });
+  run.leave();
+  await dialed();
+  await post(answersIn(await pickerOf(shown), { answers: { "Which color?": "Red" } }));
+  await until(() => run.posts.length === 1);
+  await dialed();
+  assert.deepEqual([await notices(), pickersIn(await shown()).length], [["agentrun: this run's budget is spent", CHOICE_ASKED], 1]);
+  assert.equal((await type("typed-1", "Red")).status, 200);
+  assert.equal(run.posts.at(-1).content, "Red");
+  assert.notEqual(run.posts[0].key, "typed-1");
+});
+
+test("a question the picker can't show whole is asked in words as before: one without choices, a set with one such, two with the same words, a label that would be shown otherwise, or a server that takes no picks", async (t) => {
+  const [one] = CHOICES;
+  const plain = { question: "Why?", multiSelect: false };
+  for (const more of [{ questions: [plain] }, { questions: [one, plain] }, { questions: [one, { ...one, header: "Again" }] }, { questions: [{ ...one, options: [{ label: "a\u001b" }, { label: "b" }] }] }, { questions: undefined }, { questions: CHOICES, at: undefined }]) {
+    const { run, notices, shown, dialed } = await sessionLost(t, { ...CHOICE, ...more });
+    run.leave();
+    await dialed();
+    assert.deepEqual([await notices(), pickersIn(await shown())], [[CHOICE_ASKED], []]);
+  }
+  assert.equal(pickable([one, { ...one, question: "And now?" }]).length, 2);
+});
+
+test("what the picker gives back, as the run takes it: a pick, several, the person's own words, a note; a question left open is left out", () => {
+  const asked = (multiSelect, ...labels) => [{ question: "Q", multiSelect, options: labels.map((label) => ({ label })) }];
+  const given = (questions, Q, notes) => pickedAnswers(questions, { answers: { Q }, ...(notes ? { annotations: { Q: { notes } } } : {}) });
+  assert.deepEqual(given(asked(false, "A", "B, too"), "B, too", " because "), [{ question: 0, picked: ["B, too"], note: "because" }]);
+  assert.deepEqual(given(asked(false, "A", "B"), "A, B"), [{ question: 0, text: "A, B" }], "one pick is never split");
+  assert.deepEqual(given(asked(true, "A", "B"), "B, A"), [{ question: 0, picked: ["B", "A"] }]);
+  // As the pinned TUI joins several: those with a comma or a quotation mark as JSON strings.
+  assert.deepEqual(given(asked(true, 'Say "hi", twice', "Back\\slash, too", "Plain"), String.raw`"Say \"hi\", twice", "Back\\slash, too", Plain, "mine, with \"marks\""`), [{ question: 0, picked: ['Say "hi", twice', "Back\\slash, too", "Plain"], text: 'mine, with "marks"' }]);
+  const two = [...asked(false, "A", "B"), { ...asked(false, "C", "D")[0], question: "R" }];
+  assert.deepEqual(pickedAnswers(two, { answers: { Q: " ", R: "D" } }), [{ question: 1, picked: ["D"] }]);
+  assert.deepEqual(given(asked(false, "A", "B"), "mine", "and why"), [{ question: 0, text: "mine\nand why" }], "the run takes a note only beside a pick");
+  for (const none of [undefined, {}, { answers: [] }, { answers: { Q: 5 } }]) assert.deepEqual(pickedAnswers(two, none), []);
 });
 
 test("a run that waits for an approval: said once, a message typed meanwhile is refused in words and goes nowhere, and the TUI is back by itself once the run goes on", async (t) => {
