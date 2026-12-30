@@ -38,16 +38,15 @@ async function hosted(t, { env = {}, faux = FAUX_TEAM, tools: its = ["ask_person
     // A worker's own wake, the lead's being the team's news.
     if (sent.made_by_run && host.wakes && sent.trigger_id !== teamWakeId(sent.run_id)) return host.wakes(res);
     answers(202, {})(res);
-    if (!host.hold && !sent.made_by_run) {
-      unanswered++;
-      void up.then((server) => take(server, sent)).then((taken) => host.taken.push([sent.kind ?? "start", taken.status, taken.body.error?.message])).finally(() => unanswered--);
-    }
+    if (!host.hold && !sent.made_by_run) void up.then((server) => take(server, sent)).then((taken) => host.taken.push([sent.kind ?? "start", taken.status, taken.body.error?.message]));
   });
   const take = (server, sent) => {
     const trigger_firing = { trigger_id: sent.trigger_id, firing_id: sent.firing_id };
-    return sent.kind === "message"
+    const asked = sent.kind === "message"
       ? server.api("POST", `/runs/${sent.run_id}/messages`, { content: `HOST SAYS ANOTHER AGENT WROTE: ${sent.input.content}`, trigger_firing }, headers)
       : server.api("POST", `/agents/${sent.agent_id}/runs`, { input: sent.input, trigger_firing, ...starts }, headers);
+    unanswered++;
+    return asked.finally(() => unanswered--);
   };
   const clock = fakeClock(new Date().toISOString());
   const data = join(dir, "agents");
