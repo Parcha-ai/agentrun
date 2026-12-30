@@ -276,3 +276,30 @@ export default () => ({ lookup: async () => ["93.184.216.40"], fetchImpl: async 
     assert.equal(sent.length, 1);
   });
 }
+
+test("a handed Monid answer saves FBX and OBJ, refuses HTML and leaves an archive at its link", async (t) => {
+  const work = await scratch(t);
+  const [clip, mesh, page, archive] = ["clip.fbx", "mesh.obj", "page.fbx", "bundle.zip"].map((name) => `https://sfs.monid.ai/${name}`);
+  const fbx = Buffer.from("Kaydara FBX Binary  \0\x1a\0");
+  const obj = Buffer.from("v 0 1 2\n");
+  const web = net({
+    [clip]: () => new Response(fbx),
+    [mesh]: () => new Response(obj, { headers: { "content-type": "text/plain" } }),
+    [page]: () => new Response("<html>expired</html>"),
+  });
+  const answer = answerOf([{ download_link: clip }, { download_link: mesh, content_type: "text/plain" }, { download_link: page }, { download_link: archive }]);
+  const { files_to_save, ...rest } = handedMonid(answer, (text) => text);
+  const got = await withMonidFiles(rest, () => localWorkspace(work), web, undefined, undefined, files_to_save);
+  assert.deepEqual(got.saved_files, [
+    { file: 1, path: `media/monid-${RUN}-1.fbx`, bytes: fbx.length, content_type: "application/octet-stream" },
+    { file: 2, path: `media/monid-${RUN}-2.obj`, bytes: obj.length, content_type: "application/octet-stream" },
+  ]);
+  assert.deepEqual(got.unsaved_files.map(({ file }) => file), [3, 4]);
+  assert.match(got.unsaved_files[0].refused, /refused/);
+  assert.match(got.unsaved_files[1].refused, /\.fbx.*\.obj/);
+  assert.deepEqual(got.output, answer.output);
+  assert.deepEqual(web.asked, [clip, mesh, page]);
+  assert.deepEqual((await media(work)).sort(), [`monid-${RUN}-1.fbx`, `monid-${RUN}-2.obj`]);
+  assert.deepEqual(await readFile(join(work, got.saved_files[0].path)), fbx);
+  assert.deepEqual(await readFile(join(work, got.saved_files[1].path)), obj);
+});

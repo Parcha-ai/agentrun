@@ -1062,3 +1062,62 @@ test("binary glTF saves by its signature as model/gltf-binary at a .glb path, an
   assert.match(typeFor(new TextEncoder().encode("<html></html>"), "model/gltf-binary", "media/mesh.glb").refused, /bytes are not model\/gltf-binary/);
   assert.match(typeFor(glb, "image/png", "media/mesh.glb").refused, /host says image\/png/);
 });
+
+test("model and motion files are listed and downloaded unchanged, always as attachments", async (t) => {
+  const { api, data, baseUrl, token } = await serve(t);
+  const { run_id } = await startRun(api, "plain", "Hello.");
+  await follow(api, run_id, ["completed"]);
+  const ws = localWorkspace(join(runDir(data, run_id), "work"));
+  const files = [
+    ["clip.fbx", bytes("Kaydara FBX Binary  \0\x1a\0", TAIL), "application/octet-stream"],
+    ["ascii.FBX", text("; FBX 7.4.0 project file\nObjects: {}"), "text/plain"],
+    ["mesh.obj", text("v 1 2 3\nf 1 2 3\n"), "text/plain; charset=utf-8"],
+    ["mesh.stl", text("solid box\nendsolid box\n"), "model/stl"],
+    ["binary.stl", Buffer.alloc(84), null],
+    ["cloud.ply", bytes("ply\nformat binary_little_endian 1.0\nend_header\n", TAIL), null],
+    ["mesh.usdz", bytes("PK\x03\x04", TAIL), "application/zip"],
+    ["mesh.gltf", text('{"asset":{"version":"2.0"}}'), "application/json"],
+    ["mesh.mtl", text("newmtl blue\nKd 0 0 1\n"), null],
+    ["clip.bvh", text("HIERARCHY\nROOT Hips\n"), null],
+  ];
+  for (const [name, body, declared] of files) {
+    const url = `https://cdn.example/${name}`;
+    const path = `media/${name}`;
+    const saved = await webSave({ url, path }, ws, serving(url, body, declared));
+    assert.deepEqual(saved, { ok: true, url, path, bytes: body.length, content_type: "application/octet-stream" });
+    const res = await fetch(`${baseUrl}/runs/${run_id}/files/${path}`, { headers: { authorization: `Bearer ${token}` } });
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get("content-type"), "application/octet-stream");
+    assert.equal(res.headers.get("content-disposition"), `attachment; filename="${name}"; filename*=UTF-8''${name}`);
+    assert.deepEqual(Buffer.from(await res.arrayBuffer()), Buffer.from(body));
+  }
+  const list = (await api("GET", `/runs/${run_id}/files`)).body.files;
+  for (const [name, body] of files) {
+    const entry = list.find(({ path }) => path === `media/${name}`);
+    assert.equal(entry.size_bytes, body.length);
+    assert.equal(entry.content_type, "application/octet-stream");
+  }
+  assert.equal(webSaveModule.extensionFor({ url: "https://cdn.example/part.gltf", content_type: "application/json" }), "gltf");
+  assert.equal(webSaveModule.extensionFor({ url: "https://cdn.example/part.zip", content_type: "application/octet-stream" }), "zip");
+});
+
+test("a page, error or bad binary signature never reaches the model file write", async (t) => {
+  const { ws, work } = await folders(t);
+  const url = "https://cdn.example/download";
+  for (const [ext, body, declared] of [
+    ["fbx", text("\uFEFF \n<!DOCTYPE HTML><title>expired</title>"), "application/octet-stream"],
+    ["fbx", text("Access denied"), "text/plain"],
+    ["fbx", bytes("wrong", TAIL), null],
+    ["obj", text("v 1 2 3"), "Text/HTML; charset=utf-8"],
+    ["obj", text("  <HTML>expired"), "text/plain"],
+    ["mtl", text("<script>oops</script>"), null],
+    ["gltf", text("{}"), "application/xhtml+xml"],
+    ["ply", text("error"), "application/octet-stream"],
+    ["usdz", text("error"), "application/octet-stream"],
+  ]) {
+    const path = `media/bad.${ext}`;
+    const saved = await webSave({ url, path }, ws, serving(url, body, declared));
+    assert.match(saved.refused, /HTML|bytes/, path);
+    assert.equal(existsSync(join(work, path)), false);
+  }
+});
