@@ -24,7 +24,8 @@ const DAEMON = fileURLToPath(new URL(`../dist/computerd-linux-${ARCH}`, import.m
 const userns = spawnSync("unshare", ["-Ur", "unshare", "-n", "true"]).status === 0;
 const skip = !existsSync(DAEMON) ? `needs ${DAEMON}: npm run build:daemon` : !userns ? "needs a user namespace with its capabilities (unshare -Ur), which this host refuses" : false;
 
-test("the cases against a real computerd are run in CI on Linux, never passed over", { skip: !process.env.CI || process.platform !== "linux" }, () => assert.equal(skip, false));
+// A host that refuses user namespaces (a fork's runner) still skips them, in the words above.
+test("in CI on Linux the cases against a real computerd have its program: they are never passed over for want of it", { skip: !process.env.CI || process.platform !== "linux" }, () => assert.ok(existsSync(DAEMON), `no ${DAEMON}`));
 
 describe("the synced folder's delta against computerd in a user namespace", { skip }, () => {
 	const dir = mkdtempSync(join(tmpdir(), "computer-sync-folder-"));
@@ -1325,7 +1326,7 @@ test("a new file is saved while the sums of saved ones are still awaited, also w
 	assert.deepEqual([...sink.puts.values()].filter((n) => n !== 1), []);
 });
 
-test("sums that never answer hold a sync 3 seconds, then every file due is read: one rewritten at its size in the same second is saved", async () => {
+test("sums that never answer hold a sync 3 seconds, then every file due is read: one rewritten at its size in the same second is saved", async (t) => {
 	const files = project(6, 10, 60_000);
 	const { client, seen } = pulling(files);
 	const sink = keeping();
@@ -1334,6 +1335,9 @@ test("sums that never answer hold a sync 3 seconds, then every file due is read:
 	assert.equal((await sync.sync()).ok, true);
 	const path = "repo/deps/package-3/src/f4.js";
 	files.set(path, Buffer.alloc(files.get(path).length, "z"));
+	// The signal's own timer keeps no process alive: this one does, as a runner's line would.
+	const alive = setInterval(() => {}, 1000);
+	t.after(() => clearInterval(alive));
 	seen.exec = (_params, { signal }) => new Promise((resolve) => signal.addEventListener("abort", () => resolve({ ok: false, error: { code: "timeout", message: "no answer" } })));
 	clock = 1000;
 	const began = performance.now();
