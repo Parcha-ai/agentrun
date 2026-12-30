@@ -202,7 +202,7 @@ test("what is asked with is held to first, with nothing read; an abort is an abo
 	const { vendor, provider, id, open } = theirs();
 	for (const holder of [0, -1, 1.5, "1", undefined, Number.MAX_SAFE_INTEGER + 1]) refusedAs(await open(1, { holder }), { code: "invalid", words: /holder's number/ }, id);
 	for (const folder of ["", "work", "../work", "/work\0", undefined, 7]) refusedAs(await open(1, { folder }), { code: "invalid", words: /absolute path/ }, id);
-	refusedAs(await provider.openExisting("../other", { holder: 1, folder: FOLDER }), { code: "invalid", words: /machine id/ }, id);
+	refusedAs(await provider.openExisting("../other", { holder: 1, folder: FOLDER }), { code: "invalid", words: /machine id/ }, "../other");
 	assert.deepEqual([vendor.named("get"), vendor.named("run")], [[], []]);
 	const aborted = await open(1, { signal: AbortSignal.abort() });
 	assert.deepEqual([aborted.ok, aborted.error?.code], [false, "aborted"]);

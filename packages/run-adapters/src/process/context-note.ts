@@ -2,7 +2,8 @@
 import type { SessionState } from "../kernel/index.js";
 import { HOST_NOTE } from "./host-notes.js";
 import { openTurn, transcriptOf } from "./records.js";
-import { clip } from "./tools.js";
+import type { CutSpan } from "../types.js";
+import { clip, clipAnswer } from "./tools.js";
 
 /** The most of an earlier call's input, and of its result or error, a context note quotes. */
 export const NOTE_INPUT_CHARS = 1_000;
@@ -33,18 +34,19 @@ const outputText = (output: unknown): string => {
  *  bound (NOTE_INPUT_CHARS, NOTE_RESULT_CHARS) that says how much was left out; an answer whose turn did not end
  *  completed is marked (NOTE_UNFINISHED). The inputs and results are quoted as
  *  the session's records hold them, as the kernel's recovery note quotes them. Empty when there is none. */
-export function contextNote(state: SessionState): string | undefined {
+export function contextNote(state: SessionState, crosses?: CutSpan): string | undefined {
   const since = openTurn(state)?.since;
   const lines: { at: number; line: string }[] = [];
   state.effectOrder.forEach((effect, at) => {
     if (since !== undefined && at > since) return;
     if (effect.name.startsWith("tool.")) {
-      const head = `- ${effect.name.slice("tool.".length)}(${clip(JSON.stringify(effect.input ?? {}) ?? "{}", NOTE_INPUT_CHARS)}), call ${effect.key.slice("tool:".length)}:`;
+      const callId = effect.key.slice("tool:".length);
+      const head = `- ${effect.name.slice("tool.".length)}(${clip(JSON.stringify(effect.input ?? {}) ?? "{}", NOTE_INPUT_CHARS, crosses)}), call ${callId}:`;
       const line =
         effect.status === "completed"
-          ? `${head} completed. Its result:\n${indentNoted(clip(outputText(effect.output), NOTE_RESULT_CHARS))}`
+          ? `${head} completed. Its result:\n${indentNoted(clipAnswer(state, callId, effect.output, outputText(effect.output), NOTE_RESULT_CHARS, crosses))}`
           : effect.status === "failed" && !effect.error?.interrupted
-            ? `${head} failed: ${clip(effect.error?.message || "the tool failed with no message", NOTE_RESULT_CHARS).replace(/\n/g, "\n    ")}`
+            ? `${head} failed: ${clipAnswer(state, callId, undefined, effect.error?.message || "the tool failed with no message", NOTE_RESULT_CHARS, crosses).replace(/\n/g, "\n    ")}`
             : effect.status === "failed"
               ? `${head} interrupted before it reported a result; it may have taken effect.`
               : `${head} never ended; it may have taken effect.`;
@@ -55,7 +57,7 @@ export function contextNote(state: SessionState): string | undefined {
     for (const id of effect.placed) {
       const submission = state.submissions.find((s) => s.id === id);
       if (!submission?.text || (submission.kind !== "prompt" && submission.kind !== "followUp" && submission.kind !== "steer")) continue;
-      lines.push({ at, line: `- user: ${clip(submission.text, 2000).replace(/\n/g, "\n  ")}` });
+      lines.push({ at, line: `- user: ${clip(submission.text, 2000, crosses).replace(/\n/g, "\n  ")}` });
     }
   });
   const records = transcriptOf(state);
@@ -71,7 +73,7 @@ export function contextNote(state: SessionState): string | undefined {
       if (answer && entry.status !== "completed") answer.line += `\n  ${NOTE_UNFINISHED}`;
       answer = undefined;
     } else if (entry?.type === "message" && entry.role === "assistant" && entry.text) {
-      const told = { at: record.at, line: `- assistant: ${clip(entry.text, 2000).replace(/\n/g, "\n  ")}` };
+      const told = { at: record.at, line: `- assistant: ${clip(entry.text, 2000, crosses).replace(/\n/g, "\n  ")}` };
       lines.push(told);
       answer = told;
     }

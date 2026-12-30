@@ -5,6 +5,7 @@ import { embeddedHelloProblem, EMBEDDED_PROTOCOL_VERSION, GROUPS, PROTOCOL_VERSI
 import { kindServed } from "../../kinds.js";
 import { kindRefusals } from "../../provider.js";
 import { type Case, coreGroups } from "../types.js";
+import { testedNetwork } from "./util.js";
 
 export const healthCases: Case[] = [
 	{
@@ -123,8 +124,7 @@ export const healthCases: Case[] = [
 		async run(t) {
 			const { provider, secrets } = await t.planted();
 			t.assert(secrets.length > 0 && secrets.every((secret) => typeof secret === "string" && secret.length >= 16), "the planted secrets are named, each 16 characters or more");
-			const networks = provider.capabilities().network;
-			const network = networks.includes("none") ? "none" : "open";
+			const network = testedNetwork(provider.capabilities().network);
 			// The case's own computer, a real one of the provider's: each path that takes a ref passes the provider's own
 			// checks of its shape and reaches the vendor with the planted secret, where a made-up ref could be refused first.
 			const ref = t.ref;

@@ -8,7 +8,7 @@ import { READING_TOOLS, readsFiles } from "./skills.js";
 import type { MessageOrigin } from "./timeline/index.js";
 import { EVENT_INPUT } from "./trigger-adapter.js";
 import { INPUTS_DIR, MESSAGE_FILE } from "./uploads.js";
-import { type Entry, type Workspace, workspaceAt } from "./workspace/index.js";
+import { type Entry, toldPath, type Workspace, workspaceAt } from "./workspace/index.js";
 
 const MESSAGE_PATH = `${INPUTS_DIR}/${MESSAGE_FILE}`;
 
@@ -134,9 +134,10 @@ export function inputMessage(input: unknown, origin?: MessageOrigin): string {
 /** The run's first message: `content`, then, after a blank line, the files given to it, when it has any: as many named
  *  as keep the message within `budget` (FIRST_MESSAGE_BYTES), else only how many, else no line at all, so the line never
  *  turns a message the run took into one its door refuses. `readable` false (opensFiles: its agent has no tool that reads
- *  files): the line says they are attached but out of its reach (UNREAD_FILES). */
-export async function firstMessage(content: string, work: Workspace | string, budget = FIRST_MESSAGE_BYTES, readable = true): Promise<string> {
-  const files = await inputFiles(work);
+ *  files): the line says they are attached but out of its reach (UNREAD_FILES). `there`: the folder the agent finds them
+ *  in, where that is not `work` (the run's own files on a machine's own disk). */
+export async function firstMessage(content: string, work: Workspace | string, budget = FIRST_MESSAGE_BYTES, readable = true, there: Pick<Workspace, "at"> = {}): Promise<string> {
+  const files = (await inputFiles(work)).map((file) => ({ ...file, path: toldPath(there, file.path) }));
   const label = readable ? "Files for this run" : UNREAD_FILES;
   for (let entries = Math.min(files.length, MANIFEST_ENTRIES); entries >= 0 && files.length > 0; entries--) {
     const message = `${content}\n\n${filesLine(label, files, entries)}`;

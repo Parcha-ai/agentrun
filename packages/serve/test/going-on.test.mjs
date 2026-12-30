@@ -273,6 +273,14 @@ test("three openings in a row with no answer are the most: a turn that ended wel
   assert.equal(mayOpenAgain([woken(), broke(), woken(), broke(), woken(), broke(), woken()]), false, "a run no person began");
 });
 
+test("three turns a webhook opened that broke off before the run ever set a wake are no openings in vain: its first wake may open it", () => {
+  const broke = (marks) => end({ state: "stopped", outcome: "stopped", summary: "the turn was interrupted", byItself: true, ...marks });
+  const before = [woken(), broke(), woken(), broke(), woken(), broke(), woken()];
+  assert.equal(mayOpenAgain(before), true);
+  assert.equal(mayOpenAgain([...before, broke({ brokeOff: true }), woken(), broke({ brokeOff: true }), woken()]), true, "two of its own wakes' since");
+  assert.equal(mayOpenAgain([...before, broke({ brokeOff: true }), woken(), broke({ brokeOff: true }), woken(), broke({ brokeOff: true }), woken()]), false);
+});
+
 test("the sentence on a run its wakes opened in vain follows one full stop, and leaves a login's code to be read", () => {
   const SAID = "It woke three times and gave no answer, so it waits for you.";
   assert.equal(wokenInVain("the turn was interrupted"), `the turn was interrupted. ${SAID}`);

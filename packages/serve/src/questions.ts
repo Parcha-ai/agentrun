@@ -175,3 +175,13 @@ export const questionText = (questions: Question[]) => visibleQuestionPlaces(que
   const q = questions[place]!;
   return (places.length > 1 ? `${i + 1}. ` : "") + q.question + (q.options ? ` [${q.options.map(o => o.label).join(", ")}]` : "");
 }).join("\n\n");
+
+/** What a run asks with a call of ask_person, in words: its one `question` as written, or with `questions` their text,
+ *  fitted as the run's is. Undefined: the arguments hold no question. `questions`: what questionsOf read of them. */
+export function askedWords(args: unknown, questions = record(args) ? questionsOf(args) : []): string | undefined {
+  const input = args as Fields;
+  if (!questions.length) return;
+  if (input.questions === undefined) return input.question as string;
+  fitQuestions(questions);
+  return questionText(questions);
+}

@@ -63,6 +63,14 @@ test("a final sync that fails is said once on the run's root, before the end, an
   assert.deepEqual(outcomeOf(failed.row), outcomeOf(clean.row), "the run's outcome is its own");
 });
 
+test("a final sync of a folder over a cap, what fits saved: the run says how many of its entries are not, never which, and ends with its own outcome", async (t) => {
+  const clean = await ended(t, () => ({ ok: true, value: undefined }));
+  const words = "the run's folder holds 30002 entries, more than 20000, the most a synced folder holds, so this is not saved: deps/ (30001 entries, 212 MiB). The rest is saved";
+  const over = await ended(t, () => ({ ok: false, error: { code: "limit", message: words, unsaved: { paths: [], left: () => false, leftEntries: 30001 } } }));
+  assert.deepEqual(over.said.map((entry) => [entry.data.code, entry.data.timed_out, entry.data.words]), [["limit", false, "The run's folder holds more than can be saved, so 30001 files and folders of it were not saved. The rest is saved."]]);
+  assert.deepEqual(outcomeOf(over.row), outcomeOf(clean.row));
+});
+
 test("a final sync that hangs is cut at its deadline: said as timed out, and the run ends at once after, with its own outcome", async (t) => {
   const clean = await ended(t, () => ({ ok: true, value: undefined }));
   const hung = await ended(t, () => new Promise(() => {}), 200);
