@@ -519,9 +519,11 @@ export class PiScreen {
       this.submit(text, true);
     });
     this.editor.onEscape = () => {
-      // A message whose turn has not begun is stopped too: the run keeps the stop for it.
-      const next = this.working ? undefined : this.unbegun.find((one) => !one.stopped);
-      if (this.stopRequest || (this.working ? this.stopped : !next)) return;
+      // Each Esc stops one thing. A message whose turn has not begun is stopped too, also while the stopped turn before it
+      // still winds down: the run keeps the stop for it. One the turn has read already was stopped with it.
+      const turn = this.working && !this.stopped;
+      const next = turn ? undefined : this.unbegun.find((one) => !one.stopped && !(this.working && one.drawn));
+      if (this.stopRequest?.kept || (turn ? this.stopRequest : !next)) return;
       const text = next?.text ?? this.lastUser;
       // Keep the target across history(), which replaces both mine and unbegun.
       const copies = (this.mine.get(text) ?? 0) + (next && !next.drawn ? 1 : 0);
@@ -627,14 +629,17 @@ export class PiScreen {
     request.kept = false;
     if (this.working) this.stopped = true;
     this.send({ type: "abort" }).then((answer) => {
-      if (this.stopRequest !== request) return;
+      // An Esc after this one has a request of its own: only the last is kept over a cut.
+      const last = this.stopRequest === request;
       if (answer.disconnected) {
+        if (!last) return;
         if (answer.lostAck) request.lostAck = true;
         return this.keepStop();
       }
-      this.stopRequest = undefined;
+      if (last) this.stopRequest = undefined;
       if (answer.error) {
-        this.stopped = false;
+        // A message's refused stop says nothing of the turn before it, which can still wind down.
+        if (!request.next || request.next.drawn) this.stopped = false;
         if (request.next) request.next.stopped = false;
         this.refusal(answer.error, "abort");
       }
