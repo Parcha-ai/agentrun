@@ -904,16 +904,34 @@ test("a pane start joins a live pane only when both have the same egress \"none\
 });
 
 test("a start that names no egress never joins a live pane whose egress can't be read, the server token's neither: a retryable 503 and nothing made", { timeout: 120_000 }, async (t) => {
-  const { api, made, runsOf, data } = await paneServer(t);
+  const { api, made, runsOf, data, store } = await paneServer(t);
   assert.equal((await made("offline-pane")).status, 201);
   const pane = (extra = {}) => api("POST", "/agents/offline-pane/runs", { input: { content: "" }, pane: "codex", ...extra });
   const offline = await pane(NONE);
   assert.equal(offline.status, 202, JSON.stringify(offline.body));
-  await editLaunch(data, offline.body.run_id, (body) => ({ ...body, egress: "none-v2" }));
-  for (const extra of [{}, { labels: { team: "one" } }]) {
-    const answer = await pane(extra);
-    assert.deepEqual([answer.status, answer.body.error?.code, answer.body.error?.retryable], [503, "unavailable", true], JSON.stringify(answer.body));
+  const db = await raw(join(data, "store.sqlite"), { timeout: 30_000 });
+  const { body: kept } = await db.get("SELECT body FROM run_launch WHERE run_id = ?", offline.body.run_id);
+  await db.close();
+  // A launch damaged elsewhere still says its pane has no network; one with a word nobody knows can't say.
+  for (const [row, body, status, code] of [
+    ["damaged elsewhere", JSON.stringify({ ...JSON.parse(kept), host_scope: 5 }), 409, "agent_not_runnable"],
+    ["a word nobody knows", JSON.stringify({ ...JSON.parse(kept), egress: "none-v2" }), 503, "unavailable"],
+  ]) {
+    const writing = await raw(join(data, "store.sqlite"), { timeout: 30_000 });
+    await writing.run("UPDATE run_launch SET body = ? WHERE run_id = ?", body, offline.body.run_id);
+    await writing.close();
+    for (const extra of [{}, { labels: { team: "one" } }]) {
+      const answer = await pane(extra);
+      assert.deepEqual([answer.status, answer.body.error?.code], [status, code], `${row}: ${JSON.stringify(answer.body)}`);
+    }
   }
+  // Nor can a read the store fails just now.
+  const read = store.runs.launch;
+  store.runs.launch = async () => { throw new Error("the store is away for a moment"); };
+  t.after(() => void (store.runs.launch = read));
+  const away = await pane();
+  assert.deepEqual([away.status, away.body.error?.code, away.body.error?.retryable], [503, "unavailable", true], JSON.stringify(away.body));
+  store.runs.launch = read;
   assert.equal(await runsOf("offline-pane"), 1, "nothing more was made");
 });
 
