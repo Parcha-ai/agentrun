@@ -38,10 +38,11 @@ const ROWS: [string, object, string, string | null][] = [
   ["leading workers, two of which wait for their person", { status: "completed", state: "idle", team: { workers: 3, waiting: 2 } }, "Needs you", "2 of its workers wait for you."],
   ["at work while a worker waits", { status: "working", state: "working", team: { workers: 3, waiting: 1 } }, "Working", null],
   ["leading workers", { status: "completed", state: "idle", wake: { trigger_id: "t", why: "Your workers' news.", at: null } }, "Resting", "Wakes when a worker has news."],
-  ["a workflow somebody paused", { status: "paused", state: "idle", kind: "workflow" }, "Paused", null],
+  ["a workflow somebody paused", { status: "paused", state: "idle", kind: "workflow" }, "Needs you", "It was paused. No new step starts until somebody resumes it."],
   // Nothing wakes a cancelled run, and one in line does not work yet: no other word is true of them.
-  ["cancelled", { status: "cancelled", state: "idle" }, "Cancelled", null],
-  ["in line", { status: "queued", state: "idle" }, "Queued", null],
+  ["cancelled", { status: "cancelled", state: "idle" }, "Resting", "It was cancelled."],
+  ["in line", { status: "queued", state: "idle" }, "Working", "Waits for a free place."],
+  ["its computer starts", { status: "queued", state: "working", computer: { kind: "desktop", state: "starting" } }, "Working", "Starting."],
 ];
 
 describe("how a run stands, in a person's words", () => {

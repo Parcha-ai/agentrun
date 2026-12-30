@@ -138,6 +138,7 @@ function StartTile({ start, size, agent }: { start: Start; size: TileSize; agent
       <div className="flex items-start justify-between gap-2"><Face name={start.name} className={cn(FACE[size], "text-muted-foreground")} /><Mark state={start.state} size={size} className={TONE[start.state]} /></div>
       <p className={cn("truncate font-mono font-semibold", size === "small" ? "text-label md:text-small" : "text-lead")} title={start.name}>{start.name}</p>
       {start.why && <p title={start.why} className={cn("break-words", size === "large" ? "text-lead text-destructive-text" : "text-body text-muted-foreground", size === "small" ? "truncate max-md:hidden" : size === "middle" && "line-clamp-2")}>{start.why}</p>}
+      {start.state === "starting" && size !== "small" && <p className="text-body text-muted-foreground">Starting.</p>}
       {size !== "small" && <p className="mt-auto truncate font-mono text-small text-muted-foreground">{agent}</p>}
     </li>
   );
@@ -181,9 +182,7 @@ const newest = (rows: readonly TimelineRow[]) => stepsOf(rows).slice(-LAST_STEPS
 
 /** A tile's one sentence: why it stands as it does, what it does now, or what it said last. */
 function line(run: Run, task: string, state: TeamState, rows: readonly TimelineRow[]): ReactNode {
-  if (state === "failed" || state === "asleep" || state === "stopped") return stateWords(run) ?? "Stopped.";
-  if (state === "cancelled") return "It was cancelled.";
-  if (state === "paused") return "It is paused.";
+  if (state === "failed" || state === "asleep" || state === "stopped" || state === "cancelled" || state === "paused" || state === "starting") return stateWords(run) ?? "Stopped.";
   if (state === "between" && stateWords(run)) return stateWords(run);
   if (state === "done" || state === "between") return lastWords(rows, run) ?? plainWords(task);
   const last = newest(rows).at(-1);

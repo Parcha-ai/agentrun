@@ -760,7 +760,7 @@ function ConsolePage({ v2, onSignedOut, demo = false }: ConsoleProps) {
         setMissionAgents(agents);
         setMissionAgentsError(null);
       } }, (error) => { if (live) setMissionAgentsError(problemOf(error)); });
-    const read = () => Promise.allSettled([upTo("input_required"), upTo("failed"), upTo("working"), waiting()])
+    const read = () => Promise.allSettled([Promise.all([upTo("input_required"), upTo("paused")]).then((lists) => lists.flat()), upTo("failed"), upTo("working"), waiting()])
       .then(([asking, failed, working]) => {
         if (!live) return;
         const reads = [asking, failed, working];

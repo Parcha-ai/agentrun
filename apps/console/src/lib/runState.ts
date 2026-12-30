@@ -26,7 +26,7 @@ export type RunCause = "asks" | "failed" | "broke_off" | "login" | "goes_on" | "
 export const CAUSE_WORDS: Record<RunCause, string> = {
   asks: "Needs you", failed: "Needs you", broke_off: "Needs you", login: "Needs you", not_woken: "Needs you", team_waits: "Needs you", escalated: "Needs you", review: "Needs you",
   ended: "Resting", between: "Resting", stopped: "Resting", goes_on: "Resting",
-  working: "Working", queued: "Queued", starting: "Starting", cancelled: "Cancelled", paused: "Paused",
+  working: "Working", queued: "Working", starting: "Working", cancelled: "Resting", paused: "Needs you",
 };
 
 export type RunView = {
@@ -70,7 +70,7 @@ export const needsReview = (status: RunStatus, review?: unknown) => status === "
 
 /** How the console shows a run: serve's status and state, by its contract table and its guards (runs.ts message, stop,
  *  cancel), and the word for it (CAUSE_WORDS). A queued run whose desktop or phone is starting (the run read's `computer`:
- *  the run's claim makes it before the agent starts) reads Starting, never Queued: it isn't waiting in line. An agentic
+ *  the run's claim makes it before the agent starts) says that it starts, never that it waits for a place. An agentic
  *  run working with no live turn (working, idle) rests: nothing runs until its next turn. */
 export function runState(status: RunStatus, state: RunState, kind: Run["kind"], messages: MessageFeatures, steers: boolean, error?: { code: string } | null, review?: unknown, computer?: Pick<RunMachine, "kind" | "state"> | null, pending?: Run["pending"], wakes: Wakes = {}): RunView {
   const final = isTerminalStatus(status);
@@ -91,7 +91,7 @@ export function runState(status: RunStatus, state: RunState, kind: Run["kind"], 
     : agentic && status === "working" && state === "idle" ? "between"
     : status === "completed" ? "ended" : status;
   const label = CAUSE_WORDS[cause];
-  const tone: Tone = cause === "failed" || cause === "broke_off" ? "error" : label === "Needs you" || cause === "paused" ? "warning" : label === "Resting" || cause === "cancelled" ? "muted" : "active";
+  const tone: Tone = cause === "failed" || cause === "broke_off" ? "error" : label === "Needs you" ? "warning" : label === "Resting" ? "muted" : "active";
   const messageMode = modeFor(status, state, kind, messages, steers);
   return {
     cause,
@@ -117,8 +117,13 @@ export function setbackWords(run: Pick<Run, "status" | "state" | "kind" | "pendi
 
 /** Why a run stands as it does, in one sentence: until when it rests, who stopped it, or what went wrong. Null where the
  *  word alone says it, and for what is asked, which stands beside its answer. */
-export function stateWords(run: Pick<Run, "status" | "state" | "kind" | "pending"> & Wakes & { error?: Run["error"]; review?: Run["review"]; idle_paused?: boolean; pane?: string }): string | null {
-  const { cause } = runState(run.status, run.state, run.kind, NO_MESSAGES, true, run.error, run.review, null, run.pending, run);
+export function stateWords(run: Pick<Run, "status" | "state" | "kind" | "pending"> & Wakes & { error?: Run["error"]; review?: Run["review"]; computer?: Pick<RunMachine, "kind" | "state"> | null; idle_paused?: boolean; pane?: string }): string | null {
+  const { cause } = runState(run.status, run.state, run.kind, NO_MESSAGES, true, run.error, run.review, run.computer, run.pending, run);
+  // As the hosted console says them.
+  if (cause === "queued") return "Waits for a free place.";
+  if (cause === "starting") return "Starting.";
+  if (cause === "cancelled") return "It was cancelled.";
+  if (cause === "paused") return "It was paused. No new step starts until somebody resumes it.";
   const wake = wakeOf(run), stop = run.pending?.kind === "stopped" ? run.pending : null;
   if (cause === "review") return run.review!.reason;
   if (cause === "goes_on") return `${setbackWords(run)} ${sleepWords(wake!)}`;

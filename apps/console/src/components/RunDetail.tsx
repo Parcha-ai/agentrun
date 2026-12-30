@@ -175,7 +175,7 @@ function beforeAnswer(run: Pick<Run, "status" | "state" | "pending" | "pane">, v
   // The model gateway refused the run's own key (on_model_key_spent "wait"): a message with a new key goes on.
   if (run.status === "input_required" && run.pending?.kind === "model_key_spent") return { title: "Waiting on its model key", note: "The key's budget is spent or it is blocked. The run continues with the next message and its new model key.", spin: false };
   if (run.status === "input_required") return { title: view.label, note: `Stopped before it wrote an answer.${view.canMessage ? " Send a message below to continue it." : ""}`, spin: false };
-  if (run.status === "paused") return { title: "Paused", note: "No new step starts until it's resumed. The answer appears here when it finishes.", spin: false };
+  if (run.status === "paused") return { title: "Waiting to be resumed", note: "No new step starts until it's resumed. The answer appears here when it finishes.", spin: false };
   return { title: "Writing the answer", note: "The answer appears here when the run finishes. Follow it on the timeline.", spin: view.live };
 }
 

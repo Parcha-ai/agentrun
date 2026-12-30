@@ -67,8 +67,8 @@ export function RunHeader({ run, agentName, embedded = false, actions = {}, cost
   const missed = missedWakeOf(run), next = wakeOf(run);
   // Beside one that was missed, a wake whose time is past as well says nothing more.
   const wake = next && !(missed && isPast(next)) ? next : null;
-  // Why it needs somebody, whatever tab is open. What it asks stands in its card.
-  const why = view.label === "Needs you" ? stateWords(run) : setbackWords(run);
+  // Why it needs somebody, or works on nothing yet, whatever tab is open. What it asks stands in its card.
+  const why = view.label === "Needs you" || view.cause === "queued" || view.cause === "starting" ? stateWords(run) : setbackWords(run);
   // The wake the question is about: one that woke the run meanwhile, or gave way to the next, takes the question with it.
   const [toRemove, setToRemove] = useState<string | null>(null);
   const archived = !!run.archived_at;

@@ -88,10 +88,10 @@ export const asksPerson = (run: Pick<Run, "pending">) => run.pending != null && 
 /** A run that waits for the person's message, never for an answer: input_required and idle, asking nothing (one they
  *  stopped, pending kind stopped, or one whose harness ended its turn on its own, nothing pending). */
 export const stoppedRun = (run: Pick<Run, "status" | "state" | "pending">) => run.status === "input_required" && run.state !== "waiting" && !asksPerson(run);
-/** Whether an open run needs somebody, as its word says (lib/runState): it asks, or its turn broke off or its model login
- *  is used up and nothing wakes it. Mission Control lists exactly these, and its Needs input tile counts them. */
+/** Whether an open run needs somebody, as its word says (lib/runState): it asks, somebody paused it, or its turn broke off
+ *  or its model login is used up and nothing wakes it. Mission Control lists exactly these, and its Needs input tile counts them. */
 export const needsPerson = (run: Run) =>
-  asksPerson(run) || (run.status === "input_required" && runState(run.status, run.state, run.kind, NO_MESSAGES, true, run.error, run.review, run.computer, run.pending, run).label === "Needs you");
+  asksPerson(run) || ((run.status === "input_required" || run.status === "paused") && runState(run.status, run.state, run.kind, NO_MESSAGES, true, run.error, run.review, run.computer, run.pending, run).label === "Needs you");
 const SECTIONS = [["asking", "The runs asking a question"], ["failed", "The failed runs"], ["live", "The running runs"]] as const;
 
 /** The strip's three reads, landed apart: each that landed is taken, one that failed keeps the section's last answer,

@@ -20,7 +20,7 @@ const base: Draft = {
 };
 const cards: FactoryCard[] = ([
   base,
-  { ...base, id: "run-roles-client", runId: "run-roles-client", title: "Team roles · client", lane: "waiting", stateLabel: "Waiting", reason: "Waiting for the API result", parentLabel: "Coordinator · run-roles-plan", activityAt: null, costLabel: "Cost not reported" },
+  { ...base, id: "run-roles-client", runId: "run-roles-client", title: "Team roles · client", lane: "waiting", stateLabel: "Resting", reason: "Waiting for the API result", parentLabel: "Coordinator · run-roles-plan", activityAt: null, costLabel: "Cost not reported" },
   { ...base, id: "run-webhooks", runId: "run-webhooks", agentName: "Pax", title: "Webhook replay", repo: "example/api", lane: "waiting", stateLabel: "Queued", reason: "Waiting for a runner", githubLinks: [], costLabel: "$0 recorded" },
   { ...base, id: "sdk-docs", runId: "sdk-docs", agentName: "Mira", title: "Update setup guide", sourceLabel: "SDK backend", controlLabel: "Observed", repo: null, githubLinks: [], costLabel: "Cost not reported" },
   { ...base, id: "run-roles-plan", runId: "run-roles-plan", agentName: "Riley", title: "Team roles · plan", sourceLabel: "Claude", lane: "attention", stateLabel: "Needs you", reason: "Who may invite admins?", costLabel: "$0.90 recorded so far" },

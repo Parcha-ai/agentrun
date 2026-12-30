@@ -605,7 +605,7 @@ describe("LiveRun, a take-over while the run is slow to read", () => {
 // A workflow's pause lands at its next step, after the calls in flight end: the run's status stays working until then,
 // while the graph says paused at once. A resume is the same the other way. The header says what the graph says.
 describe("LiveRun, a workflow's pause and resume", () => {
-  it("the header reads Paused as soon as the pause is answered, and Working as soon as the resume is, as the graph does", async () => {
+  it("the header says that it was paused as soon as the pause is answered, and Working as soon as the resume is, as the graph does", async () => {
     let graphRun = { status: "working", paused: false };
     const runStatus = { now: "working" as Run["status"] };
     const v2 = {
@@ -630,7 +630,7 @@ describe("LiveRun, a workflow's pause and resume", () => {
     await settle();
     // The run's own read still says working: the header follows the graph's pause.
     expect(button("Resume"), "the graph's Resume").toBeTruthy();
-    expect(header()).toContain("Paused");
+    expect(header()).toContain("It was paused. No new step starts until somebody resumes it.");
     expect(header()).not.toContain("Working");
     // The pause has landed; then the resume is answered while the run still reads paused.
     runStatus.now = "paused";
@@ -639,7 +639,7 @@ describe("LiveRun, a workflow's pause and resume", () => {
     await settle();
     expect(button("Pause"), "the graph's Pause").toBeTruthy();
     expect(header()).toContain("Working");
-    expect(header()).not.toContain("Paused");
+    expect(header()).not.toContain("It was paused");
   });
 
   it("a pause refused while the server was starting is said until the run is read well, with no click", async () => {

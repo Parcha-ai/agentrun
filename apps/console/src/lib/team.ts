@@ -15,9 +15,9 @@ const STARTED_BY = "started_by";
 
 export type TeamState = "needs_you" | "failed" | "not_started" | "working" | "starting" | "between" | "asleep" | "done" | "paused" | "stopped" | "cancelled";
 /** The states in the order the wall shows them: what a person can act on first. */
-export const TEAM_STATES: readonly TeamState[] = ["needs_you", "failed", "not_started", "working", "starting", "between", "asleep", "done", "paused", "stopped", "cancelled"];
+export const TEAM_STATES: readonly TeamState[] = ["needs_you", "failed", "not_started", "paused", "working", "starting", "between", "asleep", "done", "stopped", "cancelled"];
 /** The word a person reads for each, as on every run (lib/runState): one that rests may have a wake ahead or none. */
-export const STATE_WORDS: Record<TeamState, string> = { needs_you: "Needs you", failed: "Needs you", not_started: "Needs you", working: "Working", starting: "Starting", between: "Resting", asleep: "Resting", done: "Resting", paused: "Paused", stopped: "Resting", cancelled: "Cancelled" };
+export const STATE_WORDS: Record<TeamState, string> = { needs_you: "Needs you", failed: "Needs you", not_started: "Needs you", working: "Working", starting: "Working", between: "Resting", asleep: "Resting", done: "Resting", paused: "Needs you", stopped: "Resting", cancelled: "Resting" };
 
 export { workerOf };
 export const workerName = (run: Run): string => workerOf(run)?.name ?? run.title;

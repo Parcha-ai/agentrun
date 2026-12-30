@@ -85,6 +85,7 @@ function attention(run: FactoryRun): string | null {
   if (opensAgain(run)) return stateWords(run);
   if (run.status === "failed" && run.error) return run.error.message;
   if (isEscalated(run.status, run.error)) return run.error?.message ?? "Open the run to review its escalation.";
+  if (run.status === "paused") return stateWords(run);
   if (run.status === "input_required") return run.state === "idle" ? stateWords(run) ?? "Open the run to go on." : "Open the run to answer.";
   return null;
 }
@@ -152,13 +153,9 @@ export function factoryCards(runs: readonly FactoryRun[], agentName: (id: string
     const reason = attention(run);
     const lane: FactoryCard["lane"] = review ? "attention"
       : sourceOffline ? "unknown"
-      : run.status === "input_required" ? (state.label === "Resting" ? "waiting" : "attention")
-      : run.status === "cancelled" ? "waiting"
-      : run.status === "queued" || run.status === "paused" || run.state !== "working" ? "waiting"
-      : "working";
+      : state.label === "Needs you" ? "attention" : state.label === "Resting" ? "waiting" : "working";
     const label = sourceOffline && !review ? "Activity unknown"
       : run.status === "cancelled" && !ended ? "Cancelling"
-      : run.status === "working" && run.state === "waiting" ? "Waiting"
       : state.label;
     // A connected CLI session is named as the rest of the console names it (cliRunLabel): "Codex CLI", "Claude Code".
     const source = factory.source === "native" ? `Native · ${factory.runtime}`
