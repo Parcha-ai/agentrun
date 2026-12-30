@@ -14,6 +14,7 @@
 import type { RunLaunch } from "../run-launch.js";
 import { folderGone, notAtRest } from "../earlier-run.js";
 import { noExecRegionOf } from "../archil-settings.js";
+import { logLine } from "../print.js";
 import { withSecrets } from "../secrets.js";
 import type { Claim, Store } from "../store/index.js";
 import { stepMarks, stepNow } from "../step-marks.js";
@@ -35,7 +36,7 @@ import type { Workspace } from "../workspace/workspace.js";
 const ALONE = [".learning", "inputs/message.md", ".agentrun/tmp", ".agentrun/output", ".agentrun/computerd", ".agentrun/size"] as const;
 export const staysBehind = (path: string): boolean => ALONE.some((one) => path === one || path.startsWith(`${one}/`));
 
-type Row = { readonly v: 1; readonly from: string; readonly epoch: number; readonly own: readonly string[]; readonly done?: true; readonly unmade?: true };
+type Row = { readonly v: 1; readonly from: string; readonly epoch: number; readonly own: readonly string[]; /** How many claims began the copy. */ readonly tries?: number; readonly done?: true; readonly unmade?: true };
 const rowOf = (value: unknown): Row | undefined => {
   const row = value as Row | undefined;
   return row?.v === 1 && Array.isArray(row.own) ? row : undefined;
@@ -87,7 +88,8 @@ export async function takeEarlierFolder(deps: EarlierFolderDeps, claim: Claim, a
   const held = rowOf(before);
   const own: string[] = held ? [...held.own] : [];
   if (!held) for await (const entry of to.entries()) own.push(entry.type === "dir" ? `${entry.path}/` : entry.path);
-  const begun: Row = { v: 1, from: from.run, epoch: claim.epoch, own };
+  const tries = held ? (held.tries ?? 1) + 1 : 1;
+  const begun: Row = { v: 1, from: from.run, epoch: claim.epoch, own, tries };
   const gone = () => new Error("this runner no longer holds the run's claim, so the earlier run's files were not copied by it");
   if (before === undefined) {
     const row = rowOf(await store.settings.putIfAbsent(key, begun, undefined, claim));
@@ -103,7 +105,7 @@ export async function takeEarlierFolder(deps: EarlierFolderDeps, claim: Claim, a
   let made = true;
   let copied: Awaited<ReturnType<typeof copyFolder>>;
   try {
-    copied = await copyFolder(source, to, { leave: staysBehind, own: new Set(own), ...options });
+    copied = await copyFolder(source, to, { leave: staysBehind, own: new Set(own), ...options, ...(tries > 1 ? { listed: ({ files, bytes }) => log(logLine("earlier_folder_again", { run: claim.runId, try: tries, files, bytes })) } : {}) });
     if (disk) made = await madeOnDisk(disk, to, archil!, signal);
   } catch (error) {
     if (signal?.aborted) throw error;

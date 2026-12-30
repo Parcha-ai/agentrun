@@ -29,6 +29,8 @@ export type CopyFolderOptions = {
   /** What the destination held before any copy began, a folder's path with a "/" after it: never written over. */
   readonly own?: ReadonlySet<string>;
   readonly signal?: AbortSignal;
+  /** Told what the source lists, before the first file is read. */
+  readonly listed?: (found: { readonly files: number; readonly bytes: number }) => void;
   /** The pause before a file's next try, by how many it had (a test's); undefined: none. */
   readonly pauseMs?: (tries: number) => number;
 };
@@ -92,8 +94,9 @@ const text = (record: Readonly<Record<string, unknown>>): Map<string, unknown> =
 
 /** Copies folder `from` into folder `to` (this module's header). Resolves only once every file reads back as it was read,
  *  the destination lists all of it, and the source still lists what it did when the copy began. */
-export async function copyFolder(from: FolderSource, to: FolderTarget, { leave = () => false, own = new Set(), signal, pauseMs = (tries) => 500 * 2 ** tries }: CopyFolderOptions = {}): Promise<FolderCopied> {
+export async function copyFolder(from: FolderSource, to: FolderTarget, { leave = () => false, own = new Set(), signal, listed: found, pauseMs = (tries) => 500 * 2 ** tries }: CopyFolderOptions = {}): Promise<FolderCopied> {
   const source = await listed(from, leave, signal);
+  found?.({ files: source.files.size, bytes: [...source.files.values()].reduce((sum, size) => sum + size, 0) });
   const links = Object.keys(source.meta.links);
   for (const path of [...source.files.keys(), ...links]) {
     if (own.has(path) || own.has(`${path}/`)) throw new FolderNotCopied("a file of the earlier run has the name of one this run was started with");
@@ -110,7 +113,8 @@ export async function copyFolder(from: FolderSource, to: FolderTarget, { leave =
       try {
         return await work();
       } catch (error) {
-        if (signal?.aborted || tries >= TRIES) throw error;
+        signal?.throwIfAborted();
+        if (tries >= TRIES) throw error;
         await sleep(pauseMs(tries), undefined, signal ? { signal } : {}).catch(() => undefined);
       }
     }
@@ -143,6 +147,7 @@ export async function copyFolder(from: FolderSource, to: FolderTarget, { leave =
   return { files: files.length, bytes, dirs: source.dirs.size, links: links.length };
 }
 
+const READ_BYTES = 256 * 1024;
 const FILE_MODE = 0o644;
 const DIR_MODE = 0o755;
 
@@ -177,7 +182,15 @@ export function localFolderStore(root: string): FolderSource & FolderTarget {
     async *read(path, size, signal) {
       const file = await open(join(root, path), constants.O_RDONLY | constants.O_NOFOLLOW);
       try {
-        if (size > 0) for await (const chunk of file.createReadStream({ start: 0, end: size - 1, autoClose: false, ...(signal ? { signal } : {}) })) yield chunk as Uint8Array;
+        // Read a chunk at a time by hand: a signal that ends between two chunks is thrown here, where a stream's own error
+        // could reach nobody.
+        for (let at = 0; at < size;) {
+          signal?.throwIfAborted();
+          const { bytesRead, buffer } = await file.read(Buffer.allocUnsafe(Math.min(READ_BYTES, size - at)), 0, undefined, at);
+          if (bytesRead === 0) return;
+          at += bytesRead;
+          yield buffer.subarray(0, bytesRead);
+        }
       } finally {
         await file.close();
       }

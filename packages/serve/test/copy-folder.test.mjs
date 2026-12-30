@@ -118,6 +118,24 @@ test("a signal that ends the claim ends the copy", async (t) => {
   await assert.rejects(copyFolder(from, to, { pauseMs, signal: AbortSignal.abort(new Error("let go")) }), /let go/);
 });
 
+test("this machine: a signal that ends at any moment of the copy ends it with its own reason, and nothing is thrown beside it", async (t) => {
+  const { from, to } = await FOLDERS["this machine"](t);
+  await fill(from, Object.fromEntries(Array.from({ length: 200 }, (_, n) => [`f${n}`, Buffer.alloc(5000, n)])));
+  const beside = [];
+  const note = (error) => void beside.push(error.message);
+  process.on("uncaughtException", note);
+  t.after(() => process.off("uncaughtException", note));
+  for (let reads = 1; reads <= 300; reads += 23) {
+    const cut = new AbortController();
+    let left = reads;
+    // Ended right as a read begins, whichever side's it is.
+    const cutting = (store) => ({ ...store, read: (path, size, signal) => (--left === 0 && cut.abort(new Error("let go")), store.read(path, size, signal)) });
+    await assert.rejects(copyFolder(cutting(from), cutting(to), { pauseMs, signal: cut.signal }), /let go/);
+  }
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.deepEqual(beside, []);
+});
+
 test("this machine: a link in the folder is never followed, and clearing a part copy removes links and leaves what the run was started with", async (t) => {
   const { from, to, one, two } = await FOLDERS["this machine"](t);
   const apart = join(dirname(one), "apart");

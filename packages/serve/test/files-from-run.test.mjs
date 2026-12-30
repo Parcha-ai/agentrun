@@ -123,6 +123,28 @@ for (const archil of [false, true]) test(`${archil ? "on an Archil disk" : "on t
   assert.equal(await textOf(id, "inputs/note-2.txt"), "new note");
 });
 
+test("an earlier run whose last files may be missing is taken, and the start's answer says so, its repeat too, and so does a start from the run it made", async (t) => {
+  const { api, start, ended, store } = await world(t);
+  const whole = await ended({ "a.txt": "a" });
+  const first = await ended({ "a.txt": "a" });
+  const words = "The run's final sync failed, so files written in its computer since the last sync may be missing from the run's folder.";
+  const { epoch } = await store.runs.get(first);
+  assert.equal(await store.runs.copyLostAfterEnd({ runId: first, epoch: epoch - 1 }, { words, code: "failed", timed_out: false, deadline_ms: 1, provider: "e2b", at: Date.now() }), true);
+  assert.equal((await api("GET", `/runs/${first}`)).body.folder_sync_failed.message, words);
+  const said = (answer) => (assert.equal(answer.status, 202, JSON.stringify(answer.body)), (answer.body.warnings ?? []).map(({ field, reason }) => [field, reason]));
+  const missing = [["files_from_run", "files_may_be_missing"]];
+  const send = () => api("POST", "/agents/one/runs", { input, files_from_run: first }, { "idempotency-key": "again-1" });
+  const second = await send();
+  assert.deepEqual(said(second), missing);
+  assert.match(second.body.warnings[0].message, new RegExp(first));
+  assert.deepEqual(said(await send()), missing);
+  assert.equal((await follow(api, second.body.run_id, ["completed"])).last.status, "completed");
+  assert.equal((await api("GET", `/runs/${second.body.run_id}`)).body.warnings, undefined, "a start's answer alone");
+  const [third, other] = [await start({ files_from_run: second.body.run_id }), await start({ files_from_run: whole })];
+  assert.deepEqual([said(third), said(other)], [missing, []]);
+  for (const { body } of [third, other]) await follow(api, body.run_id, ["completed"]);
+});
+
 test("a run in a process of its own: the files are there before the process starts", async (t) => {
   const { api, start, ended, textOf, store } = await world(t, { childRuns: {} });
   const first = await ended({ "report.md": "the report" });
@@ -235,7 +257,7 @@ test("while an earlier runner is there the start is 503, nothing is made, and fe
 });
 
 test("a runner that dies in the middle leaves no mark: the next claim copies again from the start and keeps the start's own files", async (t) => {
-  const { start, ended, store, claimed, textOf, data } = await world(t, { runner: false });
+  const { start, ended, store, claimed, textOf, data, lines } = await world(t, { runner: false });
   const first = await ended({ "a.txt": "a", "b.txt": "b" });
   const id = (await start({ files_from_run: first })).body.run_id;
   const one = await claimed(id);
@@ -247,9 +269,13 @@ test("a runner that dies in the middle leaves no mark: the next claim copies aga
   await writeFile(join(folder, "left.part"), "x");
   await store.release(one.claim, { state: "queued" });
   const two = await claimed(id);
+  assert.deepEqual(lines.filter((line) => line.includes("earlier_folder_again")), []);
   // The claim that was lost can finish nothing any more.
   await assert.rejects(one.take(), /no longer (holds|the run's)/);
   await two.take();
+  const again = lines.filter((line) => line.includes("earlier_folder_again"));
+  assert.equal(again.length, 1);
+  assert.match(again[0], new RegExp(`run=${id} try=2 files=2 bytes=2`));
   assert.equal(await textOf(id, "a.txt"), "a");
   assert.equal(existsSync(join(folder, "left.part")), false);
   assert.equal((await store.settings.get(earlierFolderKey(id))).done, true);

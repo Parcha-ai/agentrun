@@ -716,9 +716,9 @@ export async function existingComputerKnown(runners: Pick<Runners, "live">, buil
 }
 
 /** The first release whose runner puts an earlier run's folder in a run's own (RunCreate `files_from_run`,
- *  runner/earlier-folder.ts): one before it would start the run on an empty folder. A few releases past the newest tag
- *  when it landed (v0.1.0-beta.1674), by OPENCODE_LOGIN_FLOOR's rule. */
-export const FILES_FROM_RUN_FLOOR = "0.1.0-beta.1680";
+ *  runner/earlier-folder.ts): one before it would start the run on an empty folder. By OPENCODE_LOGIN_FLOOR's
+ *  rule (v0.1.0-beta.1681 was the newest when this was written): it stays above every tag cut before this landed. */
+export const FILES_FROM_RUN_FLOOR = "0.1.0-beta.1700";
 const knowsFilesFromRun = (version: string | null, server: string, row: RunnerRow): boolean => knowsSince(FILES_FROM_RUN_FLOOR, version, server) || ownRunners.has(runnerKeyOf(row));
 /** Refuses a start with `files_from_run` while a runner that does not know it is there. 503 `unavailable`, retryable:
  *  nothing is written. */

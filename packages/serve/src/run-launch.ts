@@ -63,11 +63,12 @@ function storedFeatures(value: unknown): value is RunFeatures {
     (name === "tool_admission_v1" || name === "live_usage_v1" || name === "turn_budget_v1") && bit === true);
 }
 
-/** An earlier run as a launch names it (RunLaunch.filesFromRun). */
-export type FilesFromRun = { readonly run: string; readonly epoch: number };
+/** An earlier run as a launch names it (RunLaunch.filesFromRun). `missing`: its last files, or those of the run its own
+ *  came from, may be missing from its folder (earlier-run.ts). */
+export type FilesFromRun = { readonly run: string; readonly epoch: number; readonly missing?: true };
 const filesFromRunOf = (value: unknown): FilesFromRun | undefined => {
-  const { run, epoch } = (typeof value === "object" && value !== null ? value : {}) as { run?: unknown; epoch?: unknown };
-  return typeof run === "string" && run !== "" && Number.isSafeInteger(epoch) ? { run, epoch: epoch as number } : undefined;
+  const { run, epoch, missing } = (typeof value === "object" && value !== null ? value : {}) as { run?: unknown; epoch?: unknown; missing?: unknown };
+  return typeof run === "string" && run !== "" && Number.isSafeInteger(epoch) ? { run, epoch: epoch as number, ...(missing === true ? { missing } : {}) } : undefined;
 };
 
 export interface RunLaunch {

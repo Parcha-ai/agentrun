@@ -6,6 +6,7 @@ import { paneIssues } from "../attach-clis.js";
 import { ApiError, type InputIssue, invalid } from "../errors.js";
 import { runRevision } from "../default-tools.js";
 import { cutHanded, handedSecretValues, launchOf } from "../handed-values.js";
+import { missingFilesWarning } from "../earlier-run.js";
 import { opensFiles, unreadFilesWarning } from "../run-manifest.js";
 import { agentlessCall, inlinePath, MEDIA_SOURCE, SERVER_SOURCES } from "../in-process.js";
 import { RUN_LEARNING_NEEDS_CAP, RUN_LEARNING_OFF, triggerLearningIssue } from "../learning-setting.js";
@@ -107,11 +108,18 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
     return { ...view, input: isObject(sent) && isDeepStrictEqual(launch?.input, sent) ? sent : null };
   }
 
-  /** A run create's answer (`view`, the run as read): with what its start lacks in `warnings`, where `fileIds` (the body's
-   *  file_ids) names files and the run's revision grants no tool that reads them (run-manifest.ts opensFiles). The run
+  /** A run create's answer (`view`, the run as read): with what its start lacks in `warnings`, where `body`'s
+   *  file_ids names files and the run's revision grants no tool that reads them (run-manifest.ts opensFiles), and where
+   *  the earlier run it takes its files from may miss some (earlier-run.ts missingFilesWarning). The run
    *  starts all the same, its model told the files' names only; a replay under the same key answers the same. */
-  async function withFileWarning(view: View, runId: string, fileIds: unknown): Promise<View> {
-    if (!view || !Array.isArray(fileIds) || fileIds.length === 0) return view;
+  async function withFileWarning(view: View, runId: string, body: { readonly file_ids?: unknown; readonly files_from_run?: unknown }): Promise<View> {
+    const from = view && body.files_from_run !== undefined ? (await launchOf(store, runId))?.filesFromRun : undefined;
+    const warnings = [...(from?.missing ? [missingFilesWarning(from)] : []), ...(await fileWarnings(view, runId, body.file_ids))];
+    return view && warnings.length ? { ...view, warnings } : view;
+  }
+
+  async function fileWarnings(view: View, runId: string, fileIds: unknown): Promise<InputIssue[]> {
+    if (!view || !Array.isArray(fileIds) || fileIds.length === 0) return [];
     const row = await store.runs.get(runId);
     const stored = row ? await store.agents.revision(row.revisionId) : undefined;
     // As the run runs it (default-tools.ts runRevision): its start's defaults and its own denies (RunCreate tool_settings).
@@ -120,8 +128,8 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
     // A reader whose permission in force is deny (the agent's setting, the run's or this server's) reads nothing, as the run's gate refuses it.
     const server = settings.get() as Parameters<typeof permissionFrom>[1];
     const denied = (tool: string) => permissionFrom(tool, server, body?.toolSettings ?? {}).permission === "deny";
-    if (!revision || opensFiles(revision.kind, body?.tools, toolGateFor(body), denied)) return view;
-    return { ...view, warnings: [unreadFilesWarning()] };
+    if (!revision || opensFiles(revision.kind, body?.tools, toolGateFor(body), denied)) return [];
+    return [unreadFilesWarning()];
   }
 
   /** Why a create's request may start no run any more (StartOptions.still), `origin` its Idempotency-Key's: its key was
@@ -252,7 +260,7 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
       if (first) {
         checkFingerprint(first, origin);
         const headers = replayHeaders(first);
-        return { status: 202, body: await inputAsSent(await withFileWarning(await viewOverStore(store, first.runId, viewDepsFor(linkOrigin(req))), first.runId, body.file_ids), first.runId, body.input), headers };
+        return { status: 202, body: await inputAsSent(await withFileWarning(await viewOverStore(store, first.runId, viewDepsFor(linkOrigin(req))), first.runId, body), first.runId, body.input), headers };
       }
       await refuseTakenRunId(body);
       const secrets = await handed(runIn);
@@ -264,7 +272,7 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
       // and `existing`. Nothing was started, so nothing of this request's input is in it.
       if (run.existing) return { status: 200, body: { ...(await viewOverStore(store, run.id, viewDepsFor(linkOrigin(req)))), existing: true }, headers: { location: `/v2/runs/${run.id}` } };
       // Its view from the store: the run and its launch were inserted in one transaction, so the view reads it whole.
-      return { status: 202, body: await inputAsSent(await withFileWarning(await viewOverStore(store, run.id, viewDepsFor(linkOrigin(req))), run.id, body.file_ids), run.id, body.input), headers: { location: `/v2/runs/${run.id}` } };
+      return { status: 202, body: await inputAsSent(await withFileWarning(await viewOverStore(store, run.id, viewDepsFor(linkOrigin(req))), run.id, body), run.id, body.input), headers: { location: `/v2/runs/${run.id}` } };
     });
   }
 
@@ -329,7 +337,7 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
       if (first) {
         checkFingerprint(first, origin);
         const headers = replayHeaders(first);
-        return { status: 202, body: await inputAsSent(await withFileWarning(await viewOverStore(store, first.runId, viewDepsFor(linkOrigin(req))), first.runId, run.file_ids), first.runId, run.input), headers };
+        return { status: 202, body: await inputAsSent(await withFileWarning(await viewOverStore(store, first.runId, viewDepsFor(linkOrigin(req))), first.runId, run), first.runId, run.input), headers };
       }
       await refuseTakenRunId(run);
       // An inline agent already stored is in its own workspace: its runs call that workspace's servers.
@@ -343,7 +351,7 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
         const queued = stepNow();
         mark("run.queued", queued, {}, queued);
       }
-      return { status: 202, body: await inputAsSent(await withFileWarning(await viewOverStore(store, started.id, viewDepsFor(linkOrigin(req))), started.id, run.file_ids), started.id, run.input), headers: { location: `/v2/runs/${started.id}` } };
+      return { status: 202, body: await inputAsSent(await withFileWarning(await viewOverStore(store, started.id, viewDepsFor(linkOrigin(req))), started.id, run), started.id, run.input), headers: { location: `/v2/runs/${started.id}` } };
     });
   }
 

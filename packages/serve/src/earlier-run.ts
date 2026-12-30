@@ -9,7 +9,10 @@
 //   handed it sat, and the values still known (what its person typed, its sign-in's pointers), sealed in the new launch as
 //   values that are only cut (store/seal.ts `retired`). Both are in the new run's launch row from the moment it is made,
 //   and stay there when the earlier run is deleted.
-import { ApiError, invalid } from "./errors.js";
+// - A run whose last files could not all be saved is taken, and the start's answer says so (`warnings`).
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
+import { ApiError, type InputIssue, invalid } from "./errors.js";
 import { launchOf, RETIRED_MAX } from "./handed-values.js";
 import { carriedCensus } from "./run-census.js";
 import { runCutValues } from "./run-cut.js";
@@ -17,6 +20,7 @@ import type { FilesFromRun, RunLaunch } from "./run-launch.js";
 import type { SignInReader } from "./run-view.js";
 import { openRunLaunch, sealRunLaunch } from "./store/seal.js";
 import { FINAL_STATES, type RunRow, CENSUS_UNSCANNED, type Store, StoreLaunchMissing } from "./store/store.js";
+import { FOLDER_SYNC_FAILED, FOLDER_SYNC_LANDED, unlandedOf } from "./timeline/timeline.js";
 import { readKept } from "./workspace/computer-kept.js";
 import { earlierFolderKey, folderFinished, folderGoingKey } from "./workspace/earlier-folder-row.js";
 
@@ -30,6 +34,30 @@ export async function notAtRest(store: Pick<Store, "settings">, run: Pick<RunRow
   const kept = await readKept(store.settings, run.id);
   return kept !== undefined && !kept.ending && !kept.ended ? "earlier_run_saving" : undefined;
 }
+
+/** Whether a last copy of run `id`'s folder did not land (its view's `folder_sync_failed`). */
+async function filesMayBeMissing(store: Pick<Store, "readJournal">, id: string): Promise<boolean> {
+  const journal = store.readJournal(id, { withoutState: true });
+  try {
+    if ((await journal.conversation(ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT)) === undefined) return false;
+    const notes: { readonly kind?: string; readonly data?: unknown }[] = [];
+    let cursor: Parameters<typeof journal.scanEntries>[2];
+    do {
+      const page = await journal.scanEntries({ conversationId: ROOT_CONVERSATION_ID, order: "ascending" }, 500, cursor, BACKGROUND_CONTEXT);
+      notes.push(...page.items.filter(({ kind }) => kind === FOLDER_SYNC_FAILED || kind === FOLDER_SYNC_LANDED));
+      cursor = page.next;
+    } while (cursor !== undefined);
+    return unlandedOf(notes).length > 0;
+  } finally {
+    await journal.close(BACKGROUND_CONTEXT);
+  }
+}
+
+/** What a create's answer says of a run started with `from`'s files where some may be missing. */
+export const missingFilesWarning = (from: FilesFromRun): InputIssue => ({
+  field: FIELD, reason: "files_may_be_missing",
+  message: `Run ${from.run}'s last files could not all be saved, so files it wrote last may be missing from this run's folder too.`,
+});
 
 const refused = (reason: string, message: string, retryable: boolean): ApiError => new ApiError("agent_not_runnable", message, { retryable, details: { reason, field: FIELD } });
 
@@ -55,7 +83,7 @@ export function earlierRuns({ store, sealKey, signIns, outOfScope }: { readonly 
       if (launch.filesFromRun && !folderFinished(await store.settings.get(earlierFolderKey(id)))) {
         throw refused("earlier_run_no_folder", `Run ${id} never had all the files it was started with, so its folder is not taken.`, false);
       }
-      return { run: id, epoch: run.epoch };
+      return { run: id, epoch: run.epoch, ...(launch.filesFromRun?.missing || (await filesMayBeMissing(store, id)) ? { missing: true as const } : {}) };
     },
     carried: async (runId, from, sealed) => {
       const cut = await runCutValues({ serverSecrets: () => [], ...(signIns ? { signIns } : {}), sealKey }, store, from.run);
