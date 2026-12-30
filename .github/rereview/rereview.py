@@ -246,7 +246,7 @@ def mended(e, o, since):
 
 def checked(a, open_, files, since=lambda o: {}, names=(), words=()):
     """The answer in its fixed form, or Stop. Each finding gets `on`: its line is in this change, so it can stand beside it.
-    One that is not is still said, in the summary. An earlier finding the answer does not name is not fixed.
+    One that is not stands at a file. An earlier finding the answer does not name is not fixed.
     One said to be mended in another file, or by a file that is gone, gets `where`: it counts, but its thread stays open and it is asked about again."""
     try:
         assert set(a) == {"summary", "findings", "earlier", "read"} and isinstance(a["summary"], str) and all(isinstance(p, str) for p in a["read"])
@@ -298,7 +298,7 @@ def safe(text, most):
     out, at, table = [], 0, TABLE.search(t)
     for m in [*SPAN.finditer(t), None]:
         if m and table and "|" in m[0] and not m[1]: continue  # a table ends its cell at a bar, inside code too
-        p = t[at:m.start() if m else len(t)]; p = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", p)
+        p = t[at:m.start() if m else len(t)]; p = re.sub(r"\](?=[(:\[])", "]\u2060", re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", p))  # no link, not by address nor by name
         out.append(re.sub(r"(?<![\w&])#(?=\d)", "#\u2060", p.replace("`", "'").replace("~~~", "~\u2060~\u2060~").replace("<", "<\u2060").replace("@", "@\u2060")))
         if m: out.append(m[0]); at = m.end()
     return "".join(out)
@@ -310,12 +310,20 @@ def in_line(text, most): return safe(" ".join(text.split()), most)  # in one lin
 def as_path(p): return in_line("`" + " ".join(p.replace("`", "").split())[:300] + "`", 400)
 
 
-def review(repo, head, findings, left, fixed, summary, media=(), by_person=()):
-    """The body of the review and its comments on lines."""
+def beside(f, changed):
+    """The changed file a finding off every changed line stands at: its own, else one its words name, else the first."""
+    said = f["title"] + " " + f["failure"]
+    return next((p for p in changed if p == f["path"]), None) or next((p for p in changed if p in said), None) or next((p for p in changed if p.rsplit("/", 1)[-1] in said), None) or changed[0]
+
+
+def review(repo, head, findings, left, fixed, summary, media=(), by_person=(), changed=()):
+    """The body of the review, its comments on lines, and those on files: every finding has a thread, since what is still
+    open next time is read from the threads alone."""
     say = lambda o: f"- {as_path(o['path'])}: {safe(o['finding'].splitlines()[0] if o['finding'] else 'a finding', 200)}" + (f" (said to be fixed in {in_line(o['where'], 300)}; its thread stays open)" if o.get("where") else "")
     off = [f for f in findings if not f["on"]]
     b = [safe(summary, 2400), f"**Confidence Score: {score(findings, left)}/5**"]
-    if off: b.append("Not on a line this pull request changes:\n" + "\n".join(f"- **{f['priority']}** {as_path(f['path'])} line {f['line']}: **{in_line(f['title'], 240)}** {safe(f['failure'], 1500)}" for f in off))
+    if off and not changed: raise Stop("a finding has no changed file to stand at")
+    if off: b.append("Not on a line this pull request changes, so in a thread on a file:\n" + "\n".join(f"- **{f['priority']}** {as_path(f['path'])} line {f['line']}: **{in_line(f['title'], 240)}**" for f in off))
     if left: b.append("Still open from before:\n" + "\n".join(map(say, left)))
     back = [o for o in fixed if o.get("why")]; done = [o for o in fixed if not o.get("why")]
     if done: b.append("Fixed since the last review:\n" + "\n".join(map(say, done)))
@@ -324,7 +332,7 @@ def review(repo, head, findings, left, fixed, summary, media=(), by_person=()):
     if media: b.append("Changed, but no text a reviewer can read: " + ", ".join(f"{as_path(m)}" for m in media))
     b.append(f"Last reviewed commit: [{head[:10]}](https://github.com/{repo}/commit/{head})")
     b.append(MARK + "".join(f"<!-- settled:{o['comment']} -->" for o in fixed if not o.get("where")))
-    return "\n\n".join(b), [{"path": f["path"], "line": f["line"], "side": "RIGHT", "body": f"**{f['priority']}** **{in_line(f['title'], 240)}**\n\n{safe(f['failure'], 3000)}\n\n{MARK}"} for f in findings if f["on"]]
+    return "\n\n".join(b), [{"path": f["path"], "line": f["line"], "side": "RIGHT", "body": f"**{f['priority']}** **{in_line(f['title'], 240)}**\n\n{safe(f['failure'], 3000)}\n\n{MARK}"} for f in findings if f["on"]], [{"commit_id": head, "path": beside(f, changed), "subject_type": "file", "body": f"**{f['priority']}** **{in_line(f['title'], 240)}**\n\nAt {as_path(f['path'])}, line {f['line']}. {safe(f['failure'], 3000)}\n\n{MARK}"} for f in off]
 
 
 # ---- the two services
@@ -557,7 +565,8 @@ def main_run():
         findings, left, fixed, summary = checked(a, open_, whole, lambda o: hunks(d, o["at"] if o["at"] and (known(o["at"]) or not _try(fetch, o["at"])) else last, head, gone=True), names, words)
         after = gh("GET", f"/repos/{repo}/pulls/{n}")
         if (after["head"]["sha"], after["base"]["ref"]) != (head, pull["base"]["ref"]): raise Stop("the branch or its base moved while it was read")
-        body, comments = review(repo, head, findings, left, fixed, summary, media, by_person)
+        body, comments, at_files = review(repo, head, findings, left, fixed, summary, media, by_person, sorted(entries(d, base, head)))
+        for c in at_files: gh("POST", f"/repos/{repo}/pulls/{n}/comments", c)  # one by one, a review can't carry them; first, so that a review never stands without them
         gh("POST", f"/repos/{repo}/pulls/{n}/reviews", {"commit_id": head, "event": "COMMENT", "body": body, "comments": comments})
         s = score(findings, left); back = sum("why" in o for o in fixed); close(gh, repo, k, "success" if s == 5 else "failure", f"{s}/5", f"{len(findings)} new, {len(left)} still open, {len(fixed) - back} fixed, {back} taken back, {len(by_person)} settled by a person. This check is not an approval.", mark, voices)
         for o in fixed:

@@ -95,6 +95,7 @@ class World:
 
     closed = property(lambda s: [b for m, p, b in s.log if m == "PATCH"])
     posted = property(lambda s: [b for m, p, b in s.log if m == "POST" and p.endswith("/reviews")])
+    at_files = property(lambda s: [b for m, p, b in s.log if m == "POST" and p.endswith("/pulls/3/comments")])
     runs = property(lambda s: [b for m, p, b in s.log if m == "POST" and p.endswith("/runs")])
 
 
@@ -124,6 +125,16 @@ class T(unittest.TestCase):
     def test_finding(self):
         w = self.world(); w.answer = A([F(), F(path="nowhere.py", line=1, title="Elsewhere")], [FIXED]); w.go()
         self.assertEqual((w.closed[0]["conclusion"], w.closed[0]["output"]["title"]), ("failure", "2/5")); c, = w.posted[0]["comments"]; self.assertEqual((c["path"], c["line"]), ("src/a.py", 40)); self.assertIn("Elsewhere", w.posted[0]["body"])
+        f, = w.at_files; self.assertEqual((f["subject_type"], f["commit_id"], f["path"]), ("file", w.head, "gone.py")); self.assertIn("`nowhere.py`, line 1. it breaks", f["body"]); self.assertLess([p.endswith("/comments") for m, p, b in w.log if m == "POST" and "/pulls/3/" in p].index(True), [p.endswith("/reviews") for m, p, b in w.log if m == "POST" and "/pulls/3/" in p].index(True))
+
+    def test_a_finding_off_the_lines_is_not_forgotten(self):
+        """It has a thread like the others, so an answer that doesn't name it leaves it open. If the thread can't be made, nobody has read this commit."""
+        gone = {"title": "The command still loads it", "path": "src/a.py", "line": 60, "failure": "gone.py is deleted, line 60 loads it"}
+        w = self.world(more={"gone.py": None}); w.answer = A([F(**gone)], [FIXED | {"status": "not_fixed"}]); w.go(); self.assertIsNone(w.error); c, = w.at_files; self.assertEqual((c["path"], w.posted[0]["comments"]), ("src/a.py", []))
+        self.assertEqual(R.beside({"path": "cli.py", "title": "x", "failure": "since gone.py went"}, ["a.py", "src/gone.py"]), "src/gone.py"); self.assertEqual(R.beside({"path": "z", "title": "x", "failure": "y"}, ["a.py"]), "a.py")
+        w.threads = [w.thread(201, int(ME), c["path"], None, c["body"])]; w.log = []; w.sent = {}; w.answer = A(); w.go(); self.assertIsNone(w.error)
+        self.assertEqual((w.closed[0]["conclusion"], w.closed[0]["output"]["title"]), ("failure", "3/5")); self.assertIn("Still open from before:\n- `src/a.py`: **P1** **The command still loads it**", w.posted[0]["body"])
+        with tempfile.TemporaryDirectory() as t: w = World(t); w.answer = A([F(**gone)], [FIXED]); w.fail = "POST /repos/o/r/pulls/3/comments"; w.go(); self.unread(w)
 
     def test_strangers(self):
         for k in ({"perm": "read"}, {"perm": "none"}, {"kind": "Bot", "uid": 34}, {"body": "please @our-bot review"}, {"body": "@our-bot-2 review"}, {"body": ""}, {"fork": "x/r"}, {"fork": None}):
@@ -248,13 +259,14 @@ class T(unittest.TestCase):
             with self.subTest(c): self.assertEqual(R.safe(c, 500), c)
         for c in WAYS_ROUND:
             with self.subTest(c): x = R.safe(c, 500); self.assertNotIn("@bob", R.SPAN.sub("", x)); self.assertNotIn("@bob", x)
+        for c in ("[[see](a)](//example.com/x)", "[see][n]\n\n[n]: //example.com/x", "![[a](b)](//example.com/x)"): self.assertNotRegex(R.safe(c, 500), r"\][(:\[]")
         x = R.safe("x `" + "y" * 50 + " @bob`", 40); self.assertNotIn("`", x); self.assertTrue(x.endswith("(cut)"))
         self.assertNotIn("settled:5", R.safe("`<!-- settled:5 -->`", 99)); self.assertNotIn("Last reviewed commit", R.safe("`Last reviewed commit: x`", 99))
 
     def test_a_title_and_a_path_are_one_line(self):
         """Neither can begin a block or leave one open in the text that follows."""
         f = {"priority": "P1", "title": "a\n```\nx\n```", "path": "a\n`@bob`\r`b", "line": 1, "failure": "@bob breaks", "on": False}
-        for on in (False, True): b, c = R.review("o/r", "f" * 40, [{**f, "on": on}], [], [], "s"); x = b + "".join(k["body"] for k in c); self.assertNotIn("\n```", x); self.assertNotIn("@bob breaks", x)
+        for on in (False, True): b, c, g = R.review("o/r", "f" * 40, [{**f, "on": on}], [], [], "s", changed=["a"]); self.assertEqual(len(c + g), 1); x = b + "".join(k["body"] for k in c + g); self.assertNotIn("\n```", x); self.assertNotIn("@bob breaks", x)
         self.assertEqual(R.as_path("a\n`@bob`\r`b"), "`a @bob b`")
 
     def test_no_name_twice(self):
