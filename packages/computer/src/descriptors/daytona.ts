@@ -134,6 +134,8 @@ export const DAYTONA = defineProvider({
 	// How the server reaches its machines: exec (the provider's default, when the server's settings name none), a session
 	// command through the toolbox per connection, or dial, the machine dials the server (a snapshot of box/Dockerfile).
 	settings: [{ name: "daytonaConnect", option: "connect" }],
+	// What the provider says that is no failure.
+	notes: { option: "onNote" },
 	connect: "either",
 	metered: true,
 	// A sandbox's create takes no size of its own: its snapshot fixes it (daytona.ts create: the image is the snapshot).
