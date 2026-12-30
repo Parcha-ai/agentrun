@@ -22,7 +22,7 @@
 // the store's sealed keys and the seal key are handed in.
 import { ARCHIL_API_KEY_ROW, ArchilClaimRefused, archilPlacementEnabled, archilRegionsEnabled, type ArchilSettings, DEFAULT_ARCHIL_EXEC_IMAGE, runDiskRegion } from "../archil-settings.js";
 import type { KeyEnv } from "../key-meta.js";
-import type { SealedKeys } from "../store/store.js";
+import type { SealedKeys, Settings } from "../store/store.js";
 import { folderHeld, type FolderTakeover, takeOverFolder } from "./folder-takeover.js";
 import { leaveMountRevoke, leaveMountRevokeAfter } from "./mount-revoke-left.js";
 import { stderrLog } from "./computer-intervals.js";
@@ -80,7 +80,7 @@ export interface ArchilClaimOptions {
   /** The run whose disk the claim resolves (run-disk.ts runDiskOf): its agent, the disk its launch record names, and the
    *  store the agent's disk and the server's id are kept in, where a remove left for the janitor is written (leave), with
    *  the runs and agents a launch disk's workspace is read from. */
-  readonly run: Pick<RunDiskOptions, "agentId" | "launch" | "store" | "claim">;
+  readonly run: Pick<RunDiskOptions, "agentId" | "launch" | "claim"> & { readonly store: RunDiskOptions["store"] & { readonly settings: Pick<Settings, "removeIf"> } };
   /** Where a remove the claim's end could not leave for the janitor is said (its release's, a lost claim's). Default: the
    *  runner's stderr. */
   readonly log?: (line: string) => void;
