@@ -442,7 +442,7 @@ export const CLAUDE_SAFE_BUILTINS = ['Read', 'Glob', 'Grep', 'LS', 'NotebookRead
  * deferred (the kernel's defersCatalog: more than DEFER_CATALOG_OVER of them; the host's own tools_search and tools_call
  * are never offered beside it), `true`: the CLI's own tool search is on, its ToolSearch among its tools, and those tools are
  * deferred (served through `hands`, the rest of the session's tools listed to load always: tool-server.ts listedTools),
- * each sent to the model once ToolSearch finds it. Without, `false`. The pinned CLI (2.1.355) leaves it off behind a
+ * each sent to the model once ToolSearch finds it. Without, `false`. The pinned CLI (2.1.358) leaves it off behind a
  * proxy unless told, and its `auto` defers only past a tenth of the model's context (on a 1M-token model, never in
  * practice); set either way, so a CLI that changes that default changes nothing here. The session's proxy admits what the
  * CLI sends with it on (anthropicPolicy `toolSearch`).
