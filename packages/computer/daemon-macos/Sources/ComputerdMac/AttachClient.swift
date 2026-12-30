@@ -8,6 +8,7 @@ public final class AttachClient: NSObject, URLSessionWebSocketDelegate, @uncheck
 	let settings: AttachSettings
 	let token: String
 	let makeDriver: @Sendable () -> Driver
+	/// Called under the lock: never call back into this client from it.
 	let onStatus: @Sendable (String) -> Void
 	private var session: URLSession!
 	private let lock = NSLock()
@@ -36,6 +37,11 @@ public final class AttachClient: NSObject, URLSessionWebSocketDelegate, @uncheck
 	/// What the live socket's lines go into: finished, all it works on ends.
 	private var work: AsyncStream<Line>.Continuation?
 	private var nap: Task<Void, Never>?
+	/// When the live socket opened, on the system's clock that no one sets.
+	private var openedAt: TimeInterval?
+	/// Says that this Mac isn't connected once a moved line is not back soon.
+	private var late: Task<Void, Never>?
+	private static let notConnected = "Not connected. Trying again…"
 	private let onTold: @Sendable () -> Void
 
 	public func start() {
@@ -102,7 +108,7 @@ public final class AttachClient: NSObject, URLSessionWebSocketDelegate, @uncheck
 		// The session retains its delegate (this client): let it go when the client dials no more, or every re-pair
 		// leaves another client and session alive.
 		defer { session.finishTasksAndInvalidate() }
-		var attempt = 0
+		var wait = Attach.RedialWait()
 		while !isStopped {
 			if let telling = lock.withLock({ untold ? tell() : nil }) {
 				let told = await telling.value
@@ -114,22 +120,23 @@ public final class AttachClient: NSObject, URLSessionWebSocketDelegate, @uncheck
 				if told {
 					log("attach: the server knows that this Mac was stopped")
 					onTold()
-					attempt = 0
+					wait.restart()
 				}
 			}
 			if lock.withLock({ paused && !untold }) { return }
-			let started = Date()
 			// While a Stop is untold this only asks why: a socket that opens is dropped unanswered.
 			let code = await dialOnce()
-			let pressed = lock.withLock { () -> Bool in
-				defer { hurry = false }
-				return hurry
+			let now = ProcessInfo.processInfo.systemUptime
+			let (pressed, stood) = lock.withLock { () -> (Bool, TimeInterval) in
+				defer { (hurry, openedAt, late) = (false, nil, nil) }
+				late?.cancel()
+				return (hurry, openedAt.map { now - $0 } ?? 0)
 			}
 			// Removed at the server: what an agent left here ends as at a Stop.
 			if pressed || code == Attach.Close.unauthorized { await Leftovers.end() }
 			if isStopped { return }
 			if pressed {
-				attempt = 0
+				wait.restart()
 				continue
 			}
 			if let why = Attach.stop(code) {
@@ -137,16 +144,27 @@ public final class AttachClient: NSObject, URLSessionWebSocketDelegate, @uncheck
 				onStatus(why)
 				return
 			}
-			if Date().timeIntervalSince(started) * 1000 >= Double(Attach.steadyMs) { attempt = 0 }
-			let delay = Attach.redialDelayMs(attempt)
-			attempt += 1
+			let (delay, moved) = wait.after(code, stoodMs: stood * 1000, nowMs: now * 1000)
 			log("attach: closed (\(code)), dialing again in \(delay) ms")
-			onStatus("Not connected. Trying again…")
+			if moved { sayIfLate() } else { onStatus(Self.notConnected) }
 			let sleep = Task { _ = try? await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000) }
 			// A Stop pressed since the dial ended does not wait.
 			if lock.withLock({ () -> Bool in nap = sleep; return hurry }) { sleep.cancel() }
 			await sleep.value
 			lock.withLock { (nap, hurry) = (nil, false) }
+		}
+	}
+
+	/// The server moved the line and it is back in a second: nobody is told, unless it is not back after five.
+	private func sayIfLate() {
+		lock.withLock {
+			late = Task { [weak self] in
+				try? await Task.sleep(nanoseconds: 5_000_000_000)
+				guard let self else { return }
+				self.lock.withLock {
+					if !Task.isCancelled, !self.paused, !self.stopped { self.onStatus(Self.notConnected) }
+				}
+			}
 		}
 	}
 
@@ -251,7 +269,12 @@ public final class AttachClient: NSObject, URLSessionWebSocketDelegate, @uncheck
 		}
 		if silent { return webSocketTask.cancel(with: .goingAway, reason: nil) }
 		log("attach: up to \(settings.server) as computer \(settings.computer)")
-		onStatus("Connected")
+		lock.withLock {
+			openedAt = ProcessInfo.processInfo.systemUptime
+			late?.cancel()
+			late = nil
+			onStatus("Connected")
+		}
 	}
 
 	public func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didCloseWith closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
