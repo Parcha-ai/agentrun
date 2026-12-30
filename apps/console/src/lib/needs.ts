@@ -144,7 +144,7 @@ export async function readNeeded(page: (cursor: string | null) => Promise<NeedsP
 }
 const SECTIONS = [["asking", "The runs asking a question"], ["failed", "The failed runs"], ["live", "The running runs"], ["paused", "The paused runs"]] as const;
 
-/** The strip's four reads, landed apart: each that landed is taken, one that failed keeps the section's last answer,
+/** The strip's four reads of a server of an earlier build (`readNeeded`), landed apart: each that landed is taken, one that failed keeps the section's last answer,
  *  and `problem` names what could not be read (null when all landed). */
 export function mergeNeeds(prev: Needs | null, reads: readonly PromiseSettledResult<Run[]>[]): { needs: Needs; problem: string | null } {
   const needs = { asking: prev?.asking ?? [], failed: prev?.failed ?? [], live: prev?.live ?? [], paused: prev?.paused ?? [] };
@@ -161,16 +161,18 @@ const said = (name: string, read: PromiseRejectedResult) => `${name} could not b
 
 /** mergeNeeds for a round that reads the scope. A read that failed keeps the last answer, and so does a run the server
  *  couldn't check. `questions`: where there are more runs than the scope's rows, the runs of status input_required; the
- *  ones asking are listed first, within the same NEEDS_MOST rows. */
+ *  ones asking are listed first. They and the runs kept take their place in the NEEDS_MOST rows before any other. */
 export function mergeNeeded(prev: Needs | null, needed: PromiseSettledResult<Needed>, questions: PromiseSettledResult<Run[]> | null, live: PromiseSettledResult<Run[]>, now: number): { needs: Needs; problem: string | null } {
   const held = prev ? [...prev.asking, ...prev.failed, ...prev.paused] : [];
   const problems: string[] = [];
+  const first = new Set<string>();
   let rows = held, more = prev?.more ?? false, partial = prev?.partial ?? false;
   if (needed.status === "rejected") problems.push(said("The runs that need you", needed));
   else {
     const { runs, unreadable } = needed.value;
     const listed = new Set(runs.map((r) => r.run_id));
     const kept = held.filter((r) => !listed.has(r.run_id) && unreadable.includes(r.run_id));
+    for (const r of kept) first.add(r.run_id);
     rows = kept.length ? [...runs, ...kept].sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at)) : runs;
     more = needed.value.more;
     partial = more || unreadable.some((id) => !listed.has(id) && !kept.some((r) => r.run_id === id));
@@ -178,11 +180,15 @@ export function mergeNeeded(prev: Needs | null, needed: PromiseSettledResult<Nee
   if (questions) {
     if (questions.status === "rejected") problems.push(said("The runs asking a question", questions));
     const asked = questions.status === "fulfilled" ? questions.value : held.filter((r) => r.status === "input_required");
-    const first = asked.filter((r) => sectionOf(r, now) === "asking");
-    rows = [...first, ...rows.filter((r) => !first.some((q) => q.run_id === r.run_id))];
+    const asking = asked.filter((r) => sectionOf(r, now) === "asking");
+    for (const r of asking) first.add(r.run_id);
+    rows = [...asking, ...rows.filter((r) => !asking.some((q) => q.run_id === r.run_id))];
   }
   if (live.status === "rejected") problems.push(said("The running runs", live));
+  const listable = rows.filter((r) => sectionOf(r, now));
+  const room = new Set([...listable.filter((r) => first.has(r.run_id)), ...listable.filter((r) => !first.has(r.run_id))].slice(0, NEEDS_MOST).map((r) => r.run_id));
+  if (listable.length > room.size) more = partial = true;
   const sections: Record<"asking" | "failed" | "paused", Run[]> = { asking: [], failed: [], paused: [] };
-  for (const run of rows.filter((r) => sectionOf(r, now)).slice(0, NEEDS_MOST)) sections[sectionOf(run, now)!].push(run);
+  for (const run of listable) if (room.has(run.run_id)) sections[sectionOf(run, now)!].push(run);
   return { needs: { ...sections, live: live.status === "fulfilled" ? live.value : prev?.live ?? [], more, partial }, problem: problems.length ? problems.join(" · ") : null };
 }

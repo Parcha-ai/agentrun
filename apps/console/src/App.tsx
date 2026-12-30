@@ -101,8 +101,6 @@ const MODEL_CHECK_MS = 10_000;
  *  one. `compare`: the runs a comparison names (lib/traceCompare.ts). `settings`: a settings page. `templateModel`: the
  *  model a template's Apply screen sets (`?model=`, the Free shelf's Use free), apart from the runs list's `model`. */
 type Where = { workflow?: string | null; learned?: LearnedCopy; factory?: FactoryPlace; year?: number; repo?: string; observation?: string; nativeConnect?: boolean; connectionSource?: "server" | "remote" | "observe"; section: Section; template?: string; templateModel?: string; install?: string; playgroundAgent?: string; operation?: AgentOperation | "list-runs" | "apply-template"; draft?: string; run?: string; race?: string; newRace?: boolean; compare?: string[]; trigger?: string | null; kind?: "schedule" | "webhook" | "github" | "composio" | "feed" | "email"; agent?: string | null; edit?: boolean; tool?: string; tab?: string; runsOf?: string; archived?: boolean; status?: RunStatus; source?: string; from?: string; to?: string; model?: string; settings?: SettingsPage; signIn?: ReturnType<typeof signInOf>; add?: ReturnType<typeof addOf>; github?: ReturnType<typeof githubReturnOf> };
-/** The page an address opens. Exported for its test. An id with a malformed escape (`#/workflows/%E0/edit`) names
- *  nothing: the address opens its section's list (an observation's, the agents'). */
 /** The one runs list that holds all of the runs that wait, for the Needs input tile: null where no one list does, and
  *  undefined for the tile's own (the runs that ask). */
 function waitingList(waiting: readonly Run[]): string | null | undefined {
@@ -110,6 +108,8 @@ function waitingList(waiting: readonly Run[]): string | null | undefined {
   return waiting.every((r) => r.status === "paused") ? "#/runs?status=paused" : null;
 }
 
+/** The page an address opens. Exported for its test. An id with a malformed escape (`#/workflows/%E0/edit`) names
+ *  nothing: the address opens its section's list (an observation's, the agents'). */
 export function route(h: string = location.hash): Where & AgentEditorLocation {
   try {
     return routeOf(h);
@@ -798,12 +798,12 @@ function ConsolePage({ v2, onSignedOut, demo = false }: ConsoleProps) {
         setMissionAgentsError(null);
       } }, (error) => { if (live) setMissionAgentsError(problemOf(error)); });
     const read = () => Promise.allSettled([person(), upTo("working"), waiting()])
-      .then(([person, working]) => {
+      .then(([found, working]) => {
         if (!live) return;
         const now = Date.now();
         if (working.status === "fulfilled") setLiveRead(true);
-        if (person.status === "fulfilled" && person.value.lists) {
-          const [asking, failed, paused] = person.value.lists as [PromiseSettledResult<Run[]>, PromiseSettledResult<Run[]>, PromiseSettledResult<Run[]>];
+        if (found.status === "fulfilled" && found.value.lists) {
+          const [asking, failed, paused] = found.value.lists as [PromiseSettledResult<Run[]>, PromiseSettledResult<Run[]>, PromiseSettledResult<Run[]>];
           const reads = [asking, failed, working, paused];
           const day = now - FAILED_WINDOW_MS;
           setNeedsProblem(mergeNeeds(null, reads).problem);
@@ -819,8 +819,8 @@ function ConsolePage({ v2, onSignedOut, demo = false }: ConsoleProps) {
           });
           return;
         }
-        const needed: PromiseSettledResult<Needed> = person.status === "fulfilled" ? { status: "fulfilled", value: person.value.needed! } : person;
-        const questions = person.status === "fulfilled" ? person.value.questions ?? null : null;
+        const needed: PromiseSettledResult<Needed> = found.status === "fulfilled" ? { status: "fulfilled", value: found.value.needed! } : found;
+        const questions = found.status === "fulfilled" ? found.value.questions ?? null : null;
         setNeedsProblem(mergeNeeded(null, needed, questions, working, now).problem);
         if (needed.status === "fulfilled") {
           if (questions?.status !== "rejected") setAskingRead(true);

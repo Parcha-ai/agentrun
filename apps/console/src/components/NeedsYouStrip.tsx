@@ -18,7 +18,8 @@ import { askOf } from "@/lib/computerAsk";
 import type { BudgetPending, ComputerAsk, HandBackOutcome, PendingApproval, Run } from "@/lib/v2";
 
 export type NeedsYouProps = {
-  /** Open runs that need a person (lib/needs `needsPerson`): they ask something, or don't go on by themselves. */
+  /** The runs that need a person and didn't fail (lib/needs `needsPerson`): they ask something, or don't go on by
+   *  themselves. */
   asking: readonly Run[];
   /** The failed runs of the last 24 h; imported history is left out, and identical failures are said once. */
   failed: readonly Run[];

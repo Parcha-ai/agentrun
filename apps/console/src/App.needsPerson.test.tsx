@@ -212,6 +212,21 @@ describe("Mission Control's Needs you, from the server's needs_person scope", ()
     expect(tile(host, "Needs input")).toBe("1");
   });
 
+  it("keeps a run it can't check among the 100 rows, though newer ones would fill them", async () => {
+    fakeTimers();
+    const lost = missed("lost", 3 * HOUR);
+    let flood = false;
+    const newer = failures(100, HOUR, "f");
+    const server: Server = { runs: [], asked: [], scope: () => (flood ? { runs: newer, next_cursor: null, wake_unreadable: ["lost"] } : { runs: [lost], next_cursor: null }) };
+    const host = open(server);
+    await wait(() => cards(host).includes("lost"), "the run");
+    flood = true;
+    await tick(11_000);
+    expect(cards(host)).toEqual(["lost"]);
+    expect(failedHead(host)).toBe("Failed in the last 24 h · 99+");
+    expect(moreLine(host)).toBeDefined();
+  });
+
   it("claims no count while a run it never listed can't be checked", async () => {
     const host = open({ runs: [], scope: () => ({ runs: [], next_cursor: null, wake_unreadable: ["unseen"] }), asked: [] });
     await wait(() => tile(host, "Needs input") === "–" && tile(host, "Failed · last 24 h") === "–", "neither tile says 0");
