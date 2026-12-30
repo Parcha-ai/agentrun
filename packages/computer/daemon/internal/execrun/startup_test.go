@@ -226,6 +226,15 @@ func TestAStartCancelledWhileItsGuardStallsIsAborted(t *testing.T) {
 }
 
 func TestAStartWhoseProgramStopsItsGuardTimesOutAndSparesOtherPrograms(t *testing.T) {
+	t.Run("waiting for the report", func(t *testing.T) { stoppedGuard(t, nil) })
+	t.Run("writing the spec", func(t *testing.T) {
+		// More than a pipe can hold when the guard reads nothing.
+		stoppedGuard(t, map[string]string{"FILL": strings.Repeat("x", 1<<20)})
+	})
+}
+
+func stoppedGuard(t *testing.T, env map[string]string) {
+	t.Helper()
 	ctx := execrun.WithHolder(context.Background(), 1)
 	others := make(map[int64]pidfd)
 	for _, holder := range []int64{1, 2} {
@@ -239,7 +248,7 @@ func TestAStartWhoseProgramStopsItsGuardTimesOutAndSparesOtherPrograms(t *testin
 
 	execrun.SetGuardArgs(t, func(p execrun.Program) []string { return append([]string{"wait-for-program"}, p.Argv...) })
 	file := filepath.Join(t.TempDir(), "pids")
-	program := execrun.Program{Argv: []string{"/bin/sh", "-c", `kill -STOP $PPID; echo $PPID $$ > "$0"; exec /bin/sleep 300`, file}}
+	program := execrun.Program{Env: env, Argv: []string{"/bin/sh", "-c", `kill -STOP $PPID; echo $PPID $$ > "$0"; exec /bin/sleep 300`, file}}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	done := make(chan startOutcome, 1)
@@ -269,8 +278,6 @@ func TestAStartWhoseProgramStopsItsGuardTimesOutAndSparesOtherPrograms(t *testin
 			t.Fatalf("want a timeout naming the guard, got %v, %v", r.g, r.err)
 		}
 	case <-time.After(40 * time.Second):
-		cancel()
-		<-done
 		t.Fatal("start still waits for a stopped guard")
 	}
 	if !guard.ended(0) || !child.ended(0) || slices.Contains(execrun.Guards(), guard.pid) {
