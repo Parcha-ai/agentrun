@@ -5,9 +5,9 @@
 // attach frames: a `history` first, then each live `message`, and an `ack` for each thing this TUI sent.
 //
 // At each attach (the first, and each again after the connection went) the screen is drawn anew from the history the
-// run sends first, and the live messages after it are drawn on top. A typed line is drawn only when the run sends it
-// back, as it sends a line from the console, MCP or another terminal: nothing shows twice, and nothing shows that the
-// run did not take. The editor is this machine's: while the run is away (reconnecting), what is typed stays in it.
+// run sends first, and the live messages after it are drawn on top. A typed line enters the chat only when the run sends it
+// back, as it sends a line from the console, MCP or another terminal: a separate preview shows what is
+// still on its way.
 //
 // A run paused with nothing to do leaves the TUI open and undialed: Enter wakes it (a message typed is sent once it is
 // back), as a message from elsewhere does. Only that Enter's dial asks the server to wake it.
@@ -252,8 +252,8 @@ function toolDefinitions() {
 
 let themed = false;
 
-/** A tool call of a timeline's, as one dim line at any width. */
-class CallLine {
+/** One dim line at any width. */
+class DimLine {
   constructor(text) { this.text = text; }
   render(width) { return [` ${DIM(T.truncateToWidth(this.text, Math.max(1, width - 2)))}`]; }
   invalidate() {}
@@ -290,10 +290,12 @@ export class PiScreen {
     this.definitions = toolDefinitions();
     this.chat = new T.Container();
     this.pending = new T.Container();
+    this.previews = new T.Container();
+    this.stopNotice = new T.Container();
     this.status = new T.Text("", 1, 0);
     this.footer = new Footer();
     this.editor = new P.CustomEditor(this.ui, { borderColor: DIM, selectList: P.getSelectListTheme() }, this.keys, { paddingX: 1 });
-    for (const part of [new T.Text(DIM(`pi on AgentRun, run ${inertPlain(runId)}: its agent loop and its tools run in AgentRun. /help for keys.`), 1, 0), new T.Spacer(1), this.chat, this.pending, this.status, this.editor, this.footer]) this.ui.addChild(part);
+    for (const part of [new T.Text(DIM(`pi on AgentRun, run ${inertPlain(runId)}: its agent loop and its tools run in AgentRun. /help for keys.`), 1, 0), new T.Spacer(1), this.chat, this.previews, this.pending, this.stopNotice, this.status, this.editor, this.footer]) this.ui.addChild(part);
 
     /** The conversation's model, as the history named it. */
     this.model = undefined;
@@ -344,8 +346,14 @@ export class PiScreen {
     this.editor.onEscape = () => {
       // A message whose turn has not begun is stopped too: the run keeps the stop for it.
       const next = this.working ? undefined : this.unbegun.find((one) => !one.stopped);
+      if (this.stopRequest || (this.working ? this.stopped : !next)) return;
+      const text = next?.text ?? this.lastUser;
+      // Keep the target across history(), which replaces both mine and unbegun.
+      const copies = (this.mine.get(text) ?? 0) + (next && !next.drawn ? 1 : 0);
+      this.stopRequest = { text, ambiguous: copies !== 1, next };
       if (next) next.stopped = true;
-      if (this.working || next) this.ask({ type: "abort" });
+      if (this.synced) this.sendStop();
+      else this.keepStop();
     };
     this.editor.onAction("app.clear", () => {
       const now = Date.now();
@@ -409,7 +417,7 @@ export class PiScreen {
         } else if ((one.kind === "text_block" || one.kind === "final_answer") && text.trim()) {
           this.addMessage({ role: "assistant", content: [{ type: "text", text }] });
         } else if (one.kind === "tool_use") {
-          this.chat.addChild(new CallLine(inertPlain(one.summary || one.tool_name || "tool").replace(/\s+/g, " ")));
+          this.chat.addChild(new DimLine(inertPlain(one.summary || one.tool_name || "tool").replace(/\s+/g, " ")));
         }
       } catch {
         // A row pi's components cannot draw is left out, as a history's message is.
@@ -424,11 +432,47 @@ export class PiScreen {
     return `tui-${this.tag}-${++this.n}`;
   }
 
-  /** Sends `command`; the run's refusal said in the chat in its own words. */
-  ask(command, refused) {
-    this.send(command).then((answer) => {
-      if (answer?.error) refused?.(), this.say(typeof answer.error.message === "string" && answer.error.message ? answer.error.message : `agentrun: the run refused ${command.type}`, "error");
+  keepStop() {
+    this.stopRequest.kept = true;
+    this.stopNotice.clear();
+    this.stopNotice.addChild(new DimLine("The stop is sent once the run is back."));
+    this.ui.requestRender();
+  }
+
+  sendStop() {
+    const request = this.stopRequest;
+    request.kept = false;
+    if (this.working) this.stopped = true;
+    this.send({ type: "abort" }).then((answer) => {
+      if (this.stopRequest !== request) return;
+      if (answer.disconnected) return this.keepStop();
+      this.stopRequest = undefined;
+      if (answer.error) {
+        this.stopped = false;
+        if (request.next) request.next.stopped = false;
+        this.say(answer.error.message || "agentrun: the run refused abort", "error");
+      }
     });
+  }
+
+  finishStop(line) {
+    this.stopNotice.clear();
+    this.stopRequest = undefined;
+    this.say(line);
+  }
+
+  /** A fresh socket can already be open while its history is still on the way. Only that history can
+   *  identify the turn, and the abort must precede any message waiting for this connection. */
+  replayStop(frame) {
+    const request = this.stopRequest;
+    if (!request?.kept) return;
+    this.stopNotice.clear();
+    if (!frame.error && !this.working) return this.finishStop("The turn had already ended.");
+    if (frame.error || request.ambiguous || !request.text || this.mine.get(request.text) !== 1) {
+      return this.finishStop("The run may have gone on to another turn. Press Esc again to stop it.");
+    }
+    if (this.lastUser !== request.text) return this.finishStop("The turn had already ended.");
+    this.sendStop();
   }
 
   /** A line of the TUI's own in the chat. An error said while no history is drawn (a message the lost connection may
@@ -519,11 +563,13 @@ export class PiScreen {
   /** The connection went: the editor stays, and nothing is sent until the next history is drawn. */
   detached(why) {
     this.synced = false;
+    this.previews.clear();
     this.setLink(why);
   }
 
   /** The run paused, completed, or asks a question: the chat stays, and a queued message goes back or goes on. */
   pause(mode = "paused", { id = mode, at, notice, answer } = {}) {
+    if (this.stopRequest) this.finishStop("The turn had already ended.");
     const reply = answer?.trim();
     if (reply && reply !== this.lastAnswer) this.addMessage({ role: "assistant", content: [{ type: "text", text: reply }] });
     else this.clearStreaming(false);
@@ -590,9 +636,21 @@ export class PiScreen {
     // Not drawn here: the run sends it back once its door took it (message_end), or its refusal comes in the ack.
     if (this.lost?.text === asked.send.message) return void this.again(text);
     this.lost = undefined;
-    const sent = { text: asked.send.message };
+    const preview = new DimLine(`Sending: ${inertPlain(asked.send.message).replace(/\s+/g, " ")}`);
+    this.previews.addChild(preview);
+    this.ui.requestRender();
+    const sent = { text: asked.send.message, preview };
     this.unbegun.push(sent);
-    this.ask(asked.send, () => (this.unbegun = this.unbegun.filter((one) => one !== sent)));
+    this.send(asked.send).then((answer) => {
+      this.previews.removeChild(preview);
+      this.ui.requestRender();
+      if (!answer.error) return;
+      if (!answer.disconnected) {
+        this.unbegun = this.unbegun.filter((one) => one !== sent);
+        if (this.stopRequest?.next === sent) this.stopRequest = undefined;
+      }
+      this.say(answer.error.message || `agentrun: the run refused ${asked.send.type}`, "error");
+    });
   }
 
   tool(name, id, args) {
@@ -664,6 +722,9 @@ export class PiScreen {
     this.pending.clear();
     this.tools.clear();
     this.mine.clear();
+    this.lastUser = undefined;
+    this.stopped = false;
+    this.previews.clear();
     this.synced = true;
     this.attached = true;
     this.park = this.parkId = undefined;
@@ -698,6 +759,7 @@ export class PiScreen {
     for (const text of this.held.splice(0)) this.say(text, "error");
     this.setLink("attached");
     this.drawStatus();
+    this.replayStop(frame);
     const queued = this.queued;
     this.queued = undefined;
     // A question is about to be shown below: what was typed before it is no answer to it.
@@ -714,6 +776,7 @@ export class PiScreen {
     const text = userText(message).trim();
     const out = this.unbegun.filter((one) => !one.drawn);
     const own = out.find((one) => one.text === text) ?? (/\[redacted\]|^\[too large to show\]$/.test(text) ? out[0] : undefined);
+    if (own) this.previews.removeChild(own.preview);
     if (own) this.working ? (this.unbegun = this.unbegun.filter((one) => one !== own)) : (own.drawn = true);
   }
 
@@ -725,7 +788,9 @@ export class PiScreen {
   addMessage(message) {
     switch (message.role) {
       case "user": {
+        this.lastUser = undefined;
         const text = userText(message);
+        this.lastUser = text.trim();
         if (!text) return;
         this.mine.set(text.trim(), (this.mine.get(text.trim()) ?? 0) + 1);
         if (this.chat.children.length) this.chat.addChild(new T.Spacer(1));
@@ -769,6 +834,8 @@ export class PiScreen {
         this.turned();
         return this.drawStatus();
       case "agent_settled":
+        this.stopped = false;
+        this.stopRequest = undefined;
         this.working = false;
         this.clearStreaming(false);
         this.turned();
@@ -781,6 +848,10 @@ export class PiScreen {
         return this.drawFooter();
       case "queue_update": {
         this.pending.clear();
+        for (const text of [...(event.steering ?? []), ...(event.followUp ?? [])]) {
+          const sent = this.unbegun.find((one) => one.text === text && this.previews.children.includes(one.preview));
+          if (sent) this.previews.removeChild(sent.preview);
+        }
         for (const text of event.steering ?? []) this.pending.addChild(new T.Text(DIM(`Steering: ${text}`), 1, 0));
         for (const text of event.followUp ?? []) this.pending.addChild(new T.Text(DIM(`Follow-up: ${text}`), 1, 0));
         return this.ui.requestRender();
@@ -829,7 +900,7 @@ export class PiScreen {
  *
  * Resolves how it ended: `{ left }` (the person left with Ctrl+D or /quit, "quit", or the process got SIGTERM or SIGHUP,
  * "signal" with `signal`; the run goes on), `{ ended }` (`ended`'s value), `{ closed: { code, reason } }` (a close it does not redial
- * at: the run's end, a refusal), or `{ failed }` (`attach` threw it). A `left` of a paused run says `paused`, one with a
+ * at: the run's end, a refusal), or `{ failed }` (`attach` threw it). A stop awaiting reconnect says `unsentStop`. A `left` of a paused run says `paused`, one with a
  * message still waiting for the run `unsent`, one whose message the server has not answered `unsure`, and one of a run that
  * ended or asks a question `parked` ("completed", "question"). The screen is stopped before it resolves.
  */
@@ -841,7 +912,7 @@ export async function runPiTui({ runId, attach, post, terminal = new T.ProcessTe
   const waiting = new Map();
   /** Sends `command` under an ack of its own: resolves with the run's answer, `{ ack }` or `{ ack, error }`. */
   const send = (command) => new Promise((resolve) => {
-    if (socket?.readyState !== 1) return resolve({ error: { message: "agentrun: not connected to the run: send it again in a moment" } });
+    if (socket?.readyState !== 1) return resolve({ disconnected: true, error: { message: "agentrun: not connected to the run: send it again in a moment" } });
     const ack = screen.id();
     waiting.set(ack, resolve);
     socket.send(JSON.stringify({ event: command, ack }));
@@ -1002,7 +1073,7 @@ export async function runPiTui({ runId, attach, post, terminal = new T.ProcessTe
       // Detached first, so what the waiting messages are told is said again under the next history.
       if (paused && !parked) pause();
       else if (again) screen.detached("reconnecting");
-      for (const resolve of waiting.values()) resolve({ error: { message: LOST } });
+      for (const resolve of waiting.values()) resolve({ disconnected: true, error: { message: LOST } });
       waiting.clear();
       if (leaving) return;
       if (paused) {
@@ -1029,5 +1100,5 @@ export async function runPiTui({ runId, attach, post, terminal = new T.ProcessTe
   for (const [signal, onSignal] of signals) process.off(signal, onSignal);
   socket?.close(1000);
   await screen.stop();
-  return { ...result, ...(result.left && screen.park ? (screen.park.mode === "paused" ? { paused: true } : { parked: screen.park.mode }) : {}), ...(screen.queued || screen.kept === "unsent" ? { unsent: true } : {}), ...(screen.kept === "unsure" || (screen.sending && !screen.kept) ? { unsure: true } : {}) };
+  return { ...result, ...(screen.stopRequest?.kept ? { unsentStop: true } : {}), ...(result.left && screen.park ? (screen.park.mode === "paused" ? { paused: true } : { parked: screen.park.mode }) : {}), ...(screen.queued || screen.kept === "unsent" ? { unsent: true } : {}), ...(screen.kept === "unsure" || (screen.sending && !screen.kept) ? { unsure: true } : {}) };
 }

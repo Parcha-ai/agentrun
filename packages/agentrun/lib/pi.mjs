@@ -302,6 +302,7 @@ export const PI = {
     holdUnheard();
     clearTimeout(watch);
     reads.abort();
+    if (how.unsentStop && how.signal !== "SIGHUP") io.stderr.write(`${say}: the stop was not sent. To stop the run, use agentrun runs stop ${inertPlain(runId)}.\n`);
     // Left by a SIGTERM or SIGHUP: a run this command started that never sent the TUI anything is cancelled too;
     // otherwise the run goes on. A terminal hung up (SIGHUP) takes nothing.
     if (how.left === "signal") {
