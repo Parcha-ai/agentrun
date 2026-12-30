@@ -3,6 +3,7 @@
 // message and after a raise. Anything else keeps the byte bound. Each proxy from its factory, on the kernel's booking
 // and cap, over one journal; the provider is a fake origin that bills by what it is sent. No binary, no model.
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { modelPortFor, RUNNER_RECORDS } from '@parcha/agentrun-kernel';
 import { beforeRequestOf } from '@parcha/agentrun-kernel/kernel/cap';
@@ -10,7 +11,6 @@ import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { agyToolName, geminiProxy, gooseProxy, GROK_PROXY_ENV, grokProxy, museProxy } from '@parcha/agentrun-harness-acp';
 import { fakeAnthropic } from './fake-anthropic.mjs';
 import { fakeResponses } from './fake-responses.mjs';
-import { readFileSync } from 'node:fs';
 import { fakeEvents, fakeRecipe, openSession, scratch, tool } from './helpers.mjs';
 
 // Every request here comes from this test's own process or its fake agent, never the program named: the peer check is off.
@@ -124,7 +124,8 @@ const PROGRAMS = {
     }),
     changedTool: (body) => ({ ...body, tools: [{ functionDeclarations: [{ ...body.tools[0].functionDeclarations[0], description: 'Echo the text.' }] }] }),
     edit: (history) => [{ role: 'user', parts: [{ text: `${PROMPT} And one more.` }] }, ...history.slice(1)],
-    origin: async (fresh) => geminiOrigin(fresh),
+    // Gemini writes no cache of its own: every token it bills here is input.
+    origin: async () => geminiOrigin(),
     async open(origin, model, session, log) {
       const proxy = await geminiProxy({ model, provider: { origin: origin.url, credential: () => PROVIDER_KEY }, price, log, fetch: origin.fetch })(session);
       return { proxy, url: `${proxy.env.GOOGLE_GEMINI_BASE_URL}/v1beta/models/${model}:streamGenerateContent?alt=sse`, headers: { 'x-goog-api-key': proxy.env.GEMINI_API_KEY } };
@@ -132,12 +133,14 @@ const PROGRAMS = {
   },
 };
 
-/** A Gemini origin as the proxy's fetch: it bills the request's text and pictures, and answers one stream. */
+/** A Gemini origin as the proxy's fetch: it bills the request's text and pictures (not the copy of them in `input`, which
+ *  the proxy adds for a gateway that counts and drops it), and answers one stream. */
 function geminiOrigin() {
   return {
     url: 'https://gateway.example',
     fetch: async (_url, init) => {
-      const n = billOf(JSON.parse(String(init.body)));
+      const { input: _counted, ...body } = JSON.parse(String(init.body));
+      const n = billOf(body);
       const answer = { candidates: [{ content: { role: 'model', parts: [{ text: 'ok' }] }, finishReason: 'STOP' }], usageMetadata: { promptTokenCount: n, candidatesTokenCount: 100, totalTokenCount: n + 100 } };
       return new Response(`data: ${JSON.stringify(answer)}\r\n\r\n`, { headers: { 'content-type': 'text/event-stream' } });
     },
@@ -208,7 +211,7 @@ async function booked(store) {
   const records = await store.read('s1');
   const requests = records.filter((r) => r.kind === RUNNER_RECORDS.request).map((r) => r.data);
   const turns = new Map(records.filter((r) => r.kind === RUNNER_RECORDS.turn).map((r) => [r.data.turn, r.data]));
-  return requests.map((request) => ({ ...request, usd: turns.get(request.turn)?.usage?.usd, billed: turns.get(request.turn)?.usage }));
+  return requests.map((request) => ({ ...request, usd: turns.get(request.turn)?.usd, billed: turns.get(request.turn)?.usage }));
 }
 
 /** A cap the first request's bytes fit, that three bills leave too little of for another request at its bytes. */
