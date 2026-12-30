@@ -962,9 +962,26 @@ export function pageAsked(method: unknown, params: unknown): PageAsked | undefin
   return { threadId, newestFirst: method === "thread/items/list" ? page.sortDirection === "desc" : page.sortDirection !== "asc", fromEnd: (page.cursor ?? null) === null, oneTurn: method === "thread/items/list" && (rest.turnId ?? null) !== null };
 }
 
-/** The end of a thread's text, known by `known` and by `page`, a page of its history: the two joined where they overlap,
- *  so a page that says less, or an older one, never shortens it. With no overlap the page comes after. */
-function joinedEnd(known: string, page: string): string {
+/** A message of a thread as its end keeps it: Codex gives it one id, live and in every page of the history. */
+type Piece = { readonly id: unknown; readonly text: string };
+const textOf = (pieces: readonly Piece[]): string => pieces.map((one) => one.text).join("");
+/** Whether each of `pieces` has an id of its own among them. */
+const eachNamed = (pieces: readonly Piece[]): boolean => pieces.every((one) => typeof one.id === "string" && one.id !== "") && new Set(pieces.map((one) => one.id)).size === pieces.length;
+
+/** The end of a thread's text, known by `known` and by `page`, a page of its history: the two joined at a message both
+ *  hold, so a page that says less, or an older one, never shortens it. With none the page comes after. Where a message
+ *  has no id of its own, they are joined by their letters. */
+function joinedEnd(known: readonly Piece[], page: readonly Piece[]): readonly Piece[] {
+  if (!eachNamed(known) || !eachNamed(page)) return [{ id: undefined, text: joinedText(textOf(known), textOf(page)) }];
+  const at = known.findIndex((one) => page.some((other) => other.id === one.id));
+  if (at === -1) return [...known, ...page];
+  const on = page.findIndex((one) => one.id === known[at]!.id);
+  // What is kept of a message may be its end alone.
+  const whole = new Map<unknown, Piece>();
+  for (const one of [...known, ...page]) if (one.text.length >= (whole.get(one.id)?.text.length ?? 0)) whole.set(one.id, one);
+  return [...(at > on ? known.slice(0, at) : page.slice(0, on)), ...(known.length - at > page.length - on ? known.slice(at) : page.slice(on))].map((one) => whole.get(one.id)!);
+}
+function joinedText(known: string, page: string): string {
   if (known.includes(page)) return known;
   if (page.includes(known)) return page;
   for (let n = Math.min(known.length, page.length) - 1; n > 0; n--) {
@@ -974,11 +991,11 @@ function joinedEnd(known: string, page: string): string {
   return known + page;
 }
 
-type Said = { type?: unknown; text?: unknown };
+type Said = { type?: unknown; id?: unknown; text?: unknown };
 const says = (item: unknown): item is Said & { text: string } => (item as Said | null)?.type === "agentMessage" && typeof (item as Said).text === "string";
 /** An entry of a thread's history: a turn with its items, or one item (thread/items/list). */
 type Entry = { items?: unknown; item?: unknown } | null;
-const textsOf = (entry: Entry): string[] => (Array.isArray(entry?.items) ? entry.items : [entry?.item]).filter(says).map((item) => item.text);
+const piecesOf = (entry: Entry): Piece[] => (Array.isArray(entry?.items) ? entry.items : [entry?.item]).filter(says).map(({ id, text }) => ({ id, text }));
 function withTexts(entry: Entry, texts: readonly string[]): Entry {
   let at = 0;
   const one = (item: unknown): unknown => (says(item) ? { ...item, text: texts[at++]! } : item);
@@ -986,36 +1003,44 @@ function withTexts(entry: Entry, texts: readonly string[]): Entry {
 }
 
 /** One client's view of what each thread said, its messages read as one text: in a thread's history, and as they come live.
- *  `end`: the end of what a thread said, shorter than the longest value, in memory alone, and `turn`, the same as its turn
- *  began. Each thread is read by itself. */
+ *  `end`: the end of what a thread said, shorter than the longest value, in memory alone, by its last messages, and
+ *  `turn`, the same as its turn began. Each thread is read by itself. */
 function threadSeams(held: () => readonly string[]): { covered(message: RpcMessage, asked?: PageAsked): RpcMessage; end(threadId: unknown): string } {
-  const ends = new Map<unknown, { end: string; turn: string }>();
-  const end = (threadId: unknown): string => ends.get(threadId)?.end ?? "";
-  const keep = (threadId: unknown, said: string, turn = ends.get(threadId)?.turn ?? ""): void => {
+  const ends = new Map<unknown, { end: readonly Piece[]; turn: string }>();
+  const last = (threadId: unknown): readonly Piece[] => ends.get(threadId)?.end ?? [];
+  const end = (threadId: unknown): string => textOf(last(threadId));
+  const keep = (threadId: unknown, said: readonly Piece[], turn = ends.get(threadId)?.turn ?? ""): void => {
     const longest = held().reduce((most, one) => Math.max(most, one.length), 0);
     ends.delete(threadId);
-    if (longest > 1) ends.set(threadId, { end: said.slice(1 - longest), turn });
+    let room = longest - 1;
+    const kept = said.slice(-MESSAGES_KEPT).reverse().map(({ id, text }) => {
+      const shown = room > 0 ? text.slice(-room) : "";
+      room -= shown.length;
+      return { id, text: shown };
+    });
+    if (longest > 1) ends.set(threadId, { end: kept.reverse(), turn });
     if (ends.size > THREADS_KEPT) ends.delete(ends.keys().next().value);
   };
   /** The end kept as a page that says `said` leaves it. */
-  const paged = (threadId: unknown, said: string): void => keep(threadId, joinedEnd(end(threadId), said));
+  const paged = (threadId: unknown, said: readonly Piece[]): void => keep(threadId, joinedEnd(last(threadId), said));
   /** `list`, entries of a thread's history, covered, and what they say, oldest first. `before`: what was said before
    *  them. `part`: more was said before or after them than they show, so a piece of a value a text begins or ends with,
    *  or is, is covered by itself too. */
-  const read = (list: readonly Entry[], { newestFirst = false, before = "", part = false }): { list: readonly Entry[]; said: string } => {
+  const read = (list: readonly Entry[], { newestFirst = false, before = "", part = false }): { list: readonly Entry[]; said: readonly Piece[] } => {
     const inOrder = newestFirst ? [...list].reverse() : list;
-    const own = inOrder.map(textsOf);
-    const texts = own.flat();
-    if (!texts.length) return { list, said: "" };
+    const own = inOrder.map(piecesOf);
+    const said = own.flat();
+    const texts = said.map((one) => one.text);
+    if (!texts.length) return { list, said };
     const values = held().filter((one) => one.length >= MIN_SECRET);
     const ends = part ? endsCut(values) : (text: string) => text;
     const inside = (text: string): boolean => part && text.length >= FRAGMENT_MIN && values.some((one) => one.length > text.length && one.includes(text));
     const seams = coveredEdges([before, ...texts], values, true)?.slice(1) ?? texts;
     const shown = seams.map((text) => (inside(text) ? "[redacted]" : ends(text)));
-    if (shown.every((text, n) => text === texts[n])) return { list, said: texts.join("") };
+    if (shown.every((text, n) => text === texts[n])) return { list, said };
     let at = 0;
     const covered = inOrder.map((entry, n) => (own[n]!.length ? withTexts(entry, shown.slice(at, (at += own[n]!.length))) : entry));
-    return { list: newestFirst ? covered.reverse() : covered, said: texts.join("") };
+    return { list: newestFirst ? covered.reverse() : covered, said };
   };
   /** An answer's history covered: a thread's turns, a page of them, a page of items. */
   const history = (message: RpcMessage, asked?: PageAsked): RpcMessage => {
@@ -1024,19 +1049,19 @@ function threadSeams(held: () => readonly string[]): { covered(message: RpcMessa
     let out: Record<string, unknown> = result;
     if (Array.isArray(result.thread?.turns)) {
       const { list, said } = read(result.thread.turns as Entry[], {});
-      if (said) paged(result.thread.id, said);
+      if (said.length) paged(result.thread.id, said);
       if (list !== result.thread.turns) out = { ...out, thread: { ...result.thread, turns: list } };
     }
     if (!asked) return out === result ? message : { ...message, result: out };
     const { threadId, newestFirst, fromEnd, oneTurn } = asked;
     if (Array.isArray(result.initialTurnsPage?.data)) {
       const { list, said } = read(result.initialTurnsPage.data as Entry[], { newestFirst, part: true });
-      if (said && newestFirst && fromEnd) paged(threadId, said);
+      if (said.length && newestFirst && fromEnd) paged(threadId, said);
       if (list !== result.initialTurnsPage.data) out = { ...out, initialTurnsPage: { ...result.initialTurnsPage, data: list } };
     }
     if (Array.isArray(result.data)) {
       const { list, said } = read(result.data as Entry[], { newestFirst, part: true });
-      if (said && !oneTurn && (newestFirst ? fromEnd : (result.nextCursor ?? null) === null)) paged(threadId, said);
+      if (said.length && (!oneTurn || !end(threadId)) && (newestFirst ? fromEnd : (result.nextCursor ?? null) === null)) paged(threadId, said);
       if (list !== result.data) out = { ...out, data: list };
     }
     return out === result ? message : { ...message, result: out };
@@ -1047,14 +1072,18 @@ function threadSeams(held: () => readonly string[]): { covered(message: RpcMessa
     const params = message.params as { item?: unknown; turn?: Entry; threadId?: unknown } | undefined;
     if ((method === "item/started" || method === "item/completed") && says(params?.item)) {
       const { item, threadId } = params;
-      const before = end(threadId);
+      const known = last(threadId);
+      // A page may have shown this message before it comes live: it is told by its id and its words, for a model behind
+      // a gateway may name every message alike.
+      const at = known.findIndex((one) => one.id === item.id && one.text !== "" && item.text.endsWith(one.text));
+      const before = textOf(at === -1 ? known : known.slice(0, at));
       const text = before ? wentOn(before, item.text, held()) : item.text;
-      if (method === "item/completed") keep(threadId, before + item.text);
+      if (method === "item/completed" && at === -1) keep(threadId, [...known, { id: item.id, text: item.text }]);
       return text === item.text ? message : { ...message, params: { ...params, item: { ...item, text } } };
     }
     if ((method === "turn/started" || method === "turn/completed") && params?.turn) {
       const { turn, threadId } = params;
-      if (method === "turn/started") keep(threadId, end(threadId), end(threadId));
+      if (method === "turn/started") keep(threadId, last(threadId), end(threadId));
       const { list } = read([turn], { before: ends.get(threadId)?.turn ?? "", part: true });
       return list[0] === turn ? message : { ...message, params: { ...params, turn: list[0] } };
     }
@@ -1064,6 +1093,8 @@ function threadSeams(held: () => readonly string[]): { covered(message: RpcMessa
 }
 /** How many threads' ends one client's view keeps: the run's own and its sub-agents'. */
 const THREADS_KEPT = 32;
+/** How many of a thread's last messages its end knows by their ids. */
+const MESSAGES_KEPT = 64;
 
 /** A client's streamed items: only those whose start (`item/started`) it was sent (`sent`, called once the frame went to
  *  it, its withheld shape included) stream to it, through streamScreen; one it joined in the middle of (a TUI that
