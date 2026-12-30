@@ -804,7 +804,7 @@ test("read with save copies a worker's file into the lead's folder, under team/ 
 });
 
 const HANDED = `not-a-secret-${"team-worker-handed-value"}-7c41e9`;
-const FILE_REFUSED = /that file can't be shown or saved: this server can't tell what has to be cut from it\. Reading it again won't change that\./;
+const FILE_REFUSED = /This file can't be read here\. Reading it again won't change that\. Ask the worker for its branch or pull request, or for the change in words\./;
 
 /** A lead that writes no file of its own, and its worker `a`, held in its first turn until `end`. `put`: a file of the
  *  worker's folder; `hand`: a key sealed with a message, as the worker's caller hands one; `read`, `saved`: what the
