@@ -30,6 +30,7 @@ export const NOT_OFFERED = "agentrun: the run decides this itself. From this ter
 const TALK_CUT = "agentrun: older parts of this conversation are left out";
 const TALK_UNREAD = "agentrun: the conversation before this question was not read";
 const NOT_SENT = "agentrun: your message was not sent: the run asks you something first. It is back in the editor.";
+const TAKEN_BACK = "Your message was not sent.";
 const COMPLETED_NOTICE = "agentrun: the run has ended. Its conversation is kept; send a message to go on with it.";
 
 /** A call can supply both forms. In a pending question the single string is already a summary of the list. */
@@ -572,6 +573,8 @@ export class PiScreen {
      *  question about to be shown. */
     this.promise = [];
     this.gaveBack = false;
+    /** Esc took a waiting message back while no history was drawn: the next one, which clears the chat, says so again. */
+    this.takenBack = false;
     /** Whether the conversation was drawn from the run's timeline. */
     this.talked = false;
     this.n = 0;
@@ -588,7 +591,8 @@ export class PiScreen {
       // still winds down: the run keeps the stop for it. One the turn has read already was stopped with it.
       const turn = this.working && !this.stopped;
       const next = turn ? undefined : this.unbegun.find((one) => !one.stopped && !(this.working && one.drawn));
-      if (this.stopRequest?.kept || (turn ? this.stopRequest : !next)) return;
+      // With neither left to stop, the Esc is the waiting message's.
+      if (this.stopRequest?.kept || (turn ? this.stopRequest : !next)) return this.takeBack();
       const text = next?.text ?? this.lastUser;
       // Keep the target across history(), which replaces both mine and unbegun.
       const copies = (this.mine.get(text) ?? 0) + (next && !next.drawn ? 1 : 0);
@@ -760,8 +764,20 @@ export class PiScreen {
 
   /** A line saying a waiting message goes in later, taken back if a question keeps the message here (pause). */
   promised(line) {
+    this.takenBack = false;
     this.say(line);
     this.promise = this.chat.children.slice(-2);
+  }
+
+  /** The message that waits for this connection is not sent: its words go back to the editor, and its line goes. */
+  takeBack() {
+    if (!this.queued) return;
+    const { text } = this.queued;
+    this.queued = undefined;
+    for (const line of this.promise) this.chat.removeChild(line);
+    this.restore(text);
+    this.say(TAKEN_BACK);
+    this.takenBack = !this.synced;
   }
 
   /** Why a message sent by POST did not go in, or is not known to have. */
@@ -793,6 +809,7 @@ export class PiScreen {
     // Sent again by POST: an arrival of these words no longer answers the warning.
     this.out = this.out.filter((one) => !(one.lost && one.text === text));
     this.sending = text;
+    this.takenBack = false;
     return { text, raw, key, asked, had, park: mode, id, at };
   }
 
@@ -1140,6 +1157,8 @@ export class PiScreen {
     // Its first copy may still be on the way: one more than this history has.
     if (this.lost) this.lost.had = Math.min(this.lost.had, this.mine.get(this.lost.text) ?? 0);
     for (const text of this.held.splice(0)) this.say(text, "error");
+    if (this.takenBack) this.say(TAKEN_BACK);
+    this.takenBack = false;
     this.setLink("attached");
     this.drawStatus();
     if (this.stopRequest?.kept) void this.replayStop(typeof frame.error === "string");

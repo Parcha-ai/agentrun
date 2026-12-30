@@ -2318,9 +2318,9 @@ test("until the run has answered, a kept stop and all typed wait; a connection l
   await term.type("\x1b");
   hub.send({ history: [user("first")], open: true });
   await until(() => hub.asked.length === 1, "asked");
+  await term.type("\x1b");
   await term.type("typed meanwhile");
   await term.type("\r");
-  await term.type("\x1b");
   await settle();
   assert.deepEqual(hub.got, [], "nothing before the answer");
   assert.ok((await term.screen()).includes(keptStop));
@@ -2609,3 +2609,147 @@ for (const [name, steps] of Object.entries({
     }
   });
 }
+
+const NOT_SENT_LINE = "Your message was not sent.";
+const promises = /(Waking the run|Attaching|Reconnecting): your message is sent/;
+
+/** The TUI on `hub`, its run paused, and every dial after the first held until `back()`. */
+async function resting(t, hub) {
+  let back;
+  const gate = new Promise((resolve) => (back = resolve));
+  const wakes = [];
+  const on = await tuiOf(t, hub, { attach: async ({ wake }) => { if (wakes.push(wake) > 1) await gate; return hub.attach(); } });
+  await until(async () => (await on.term.screen()).includes("Fixed add"), "the history");
+  hub.drop(1000, "the run is paused");
+  await until(async () => (await on.term.screen()).includes(PAUSED_FOOTER), "the paused footer");
+  return { ...on, wakes, back: async () => { back(); await until(() => hub.sockets.length === 2, "the run back"); await settle(); } };
+}
+
+/** `words` stand in the editor: once, below the line that says they were not sent, and no line promises them. */
+async function givenBack(term, words) {
+  const screen = await term.screen();
+  assert.equal(count(screen, NOT_SENT_LINE), 1, screen);
+  assert.equal(count(screen, words), 1, screen);
+  assert.ok(screen.indexOf(NOT_SENT_LINE) < screen.indexOf(words), screen);
+  assert.doesNotMatch(screen, promises);
+}
+
+test("Esc takes back a message that waits for a paused run to wake: the run is sent nothing, and the words, sent again, go once", async (t) => {
+  const hub = await hubOf(t);
+  const { term, wakes, back } = await resting(t, hub);
+  await term.type("wake and do it");
+  await term.type("\r");
+  await until(() => wakes.length === 2, "the wake's dial");
+  await term.type("\x1b");
+  await term.type("\x1b");
+  await givenBack(term, "wake and do it");
+  await back();
+  assert.deepEqual(hub.got, [], "no prompt and no abort");
+  assert.deepEqual(wakes, [false, true], "the dial that was begun goes on");
+  await givenBack(term, "wake and do it");
+  await term.type("\r");
+  await until(() => hub.got.length === 1, "the message");
+  await settle();
+  assert.deepEqual(hub.got.map(({ event }) => event), [{ type: "prompt", message: "wake and do it" }]);
+  // Sent on the socket, it is stopped by an abort, as before.
+  await term.type("\x1b");
+  await term.type("\x1b");
+  await settle();
+  assert.deepEqual(hub.got.map(({ event }) => event.type), ["prompt", "abort"]);
+});
+
+test("after Esc took a waiting message back, another one typed and sent is the only one that goes", async (t) => {
+  const hub = await hubOf(t);
+  const { term, back } = await resting(t, hub);
+  await term.type("the first words");
+  await term.type("\r");
+  await term.type("\x1b");
+  await term.type("\x03");
+  await term.type("the second words");
+  await term.type("\r");
+  await back();
+  assert.deepEqual(hub.got.map(({ event }) => event), [{ type: "prompt", message: "the second words" }]);
+  assert.ok(!(await term.screen()).includes(NOT_SENT_LINE), "the line of the first is not said over the second");
+});
+
+test("a message taken back comes back whole, above what was typed meanwhile", async (t) => {
+  const hub = await hubOf(t);
+  const { term, back } = await resting(t, hub);
+  const lines = Array.from({ length: 30 }, (_, i) => `line ${i + 1}`).join("\n");
+  await term.type(`\x1b[200~${lines}\x1b[201~`);
+  await term.type("\r");
+  await term.type("typed meanwhile");
+  await term.type("\x1b");
+  await back();
+  assert.deepEqual(hub.got, []);
+  await term.type("\r");
+  await until(() => hub.got.length === 1, "the editor's words");
+  assert.equal(hub.got[0].event.message, `${lines}\ntyped meanwhile`);
+});
+
+test("Esc takes back a message that waits for the first attach; an open command list takes the Esc first", async (t) => {
+  const hub = await hubOf(t);
+  let open;
+  const gate = new Promise((resolve) => (open = resolve));
+  const { term, result } = await tuiOf(t, hub, { attach: async () => (await gate, hub.attach()) });
+  await term.type("start here");
+  await term.type("\r");
+  await term.type("/");
+  await term.type("\x1b");
+  assert.match(await term.screen(), /Attaching: your message is sent once the run is there\./, "the list's Esc");
+  await term.type("\x1b");
+  assert.doesNotMatch(await term.screen(), promises);
+  assert.equal(count(await term.screen(), NOT_SENT_LINE), 1);
+  open();
+  await until(async () => (await term.screen()).includes("Fixed add"), "the history");
+  await settle();
+  assert.deepEqual(hub.got, []);
+  await term.type("\x03");
+  await term.type("\x04");
+  assert.deepEqual(await result, { left: "quit" }, "nothing is said unsent");
+});
+
+for (const sent of [false, true]) test(`during a reconnect the first Esc stops ${sent ? "the message just sent" : "the running turn"}, the next takes the waiting line back`, async (t) => {
+  const hub = await hubOf(t, { history: [user("first")], open: !sent });
+  const { term } = await tuiOf(t, hub);
+  await until(async () => (await term.screen()).includes(sent ? "first" : "Working."), "attached");
+  if (sent) {
+    await term.type("new task");
+    await term.type("\r");
+    await until(() => hub.got.length === 1, "prompt");
+  }
+  await cutBeforeHistory(hub);
+  await term.type("waiting line");
+  await term.type("\r");
+  await term.type("\x1b");
+  assert.ok((await term.screen()).includes(keptStop));
+  assert.match(await term.screen(), promises, "one Esc stops one thing");
+  await term.type("\x1b");
+  await term.type("\x1b");
+  assert.ok((await term.screen()).includes(keptStop), "the stop stays kept");
+  await givenBack(term, "waiting line");
+  hub.send(sent ? { history: [user("first"), user("new task")], open: true } : { history: [user("first")], open: true });
+  await decided(term, hub, undefined, sent ? 2 : 1);
+  await settle();
+  assert.deepEqual(hub.got.map(({ event }) => event.type), sent ? ["prompt", "abort"] : ["abort"]);
+  assert.equal(count(await term.screen(), NOT_SENT_LINE), 1, "still said once the history is drawn");
+});
+
+test("Esc takes back a waiting line while a kept stop is being decided", async (t) => {
+  const hub = await hubOf(t, { history: [user("first")], open: true });
+  hub.tells = false;
+  const { term } = await tuiOf(t, hub);
+  await until(async () => (await term.screen()).includes("Working."), "working");
+  await cutBeforeHistory(hub);
+  await term.type("\x1b");
+  await term.type("waiting line");
+  await term.type("\r");
+  hub.send({ history: [user("first")], open: true });
+  await until(() => hub.asked.length === 1, "asked");
+  await term.type("\x1b");
+  hub.tell();
+  await until(() => hub.got.length === 1, "the stop");
+  await settle();
+  assert.deepEqual(hub.got.map(({ event }) => event), [{ type: "abort" }]);
+  assert.equal(count(await term.screen(), NOT_SENT_LINE), 1);
+});
