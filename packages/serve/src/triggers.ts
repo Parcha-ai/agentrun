@@ -61,7 +61,7 @@ import { fromAgent, LEAD, startRowId, type Team, TEAM_STOPPED, teamOf, WORKER_ST
 import { workerOf } from "./team-proof.js";
 import { anyOpen, teamWake, waitingWorkers } from "./team-workers.js";
 import { WAITS_ON_A_PERSON } from "./runs-over-store.js";
-import { lastOf, OFF_BY_PERSON, offReason, REMOVED_BY_PERSON, removedWake, RUN_STOPPED, START_TURNED_OFF, type Wake, WAKE_ARCHIVED, WAKE_BEHIND_TURN, WAKE_CANCELLED, WAKE_GATHERS, WAKE_KEPT_PAST_MS, WAKE_KEPT_TOO_LONG, WAKE_MOVED, WAKE_NOT_ITS_OWN, WAKE_REMOVED, WAKE_RESTS, WAKE_SETTLE_MS, WAKE_TURNED_OFF, defused, wakeInput, wakeOf, type WakeTold, wakeToldWith } from "./run-wakes.js";
+import { lastOf, LEAD_SETTLE_MS, OFF_BY_PERSON, offReason, REMOVED_BY_PERSON, removedWake, RUN_STOPPED, START_TURNED_OFF, type Wake, WAKE_ARCHIVED, WAKE_BEHIND_TURN, WAKE_CANCELLED, WAKE_GATHERS, WAKE_KEPT_PAST_MS, WAKE_KEPT_TOO_LONG, WAKE_MOVED, WAKE_NOT_ITS_OWN, WAKE_REMOVED, WAKE_RESTS, WAKE_SETTLE_MS, WAKE_TURNED_OFF, defused, wakeInput, wakeOf, type WakeTold, wakeToldWith } from "./run-wakes.js";
 import { isFinalRunState } from "./store/run-states.js";
 import type { GivenSecret } from "./trigger-signatures.js";
 import { ID, IDEMPOTENCY_TTL_S, isObject, type Json, unknownFields } from "./validate.js";
@@ -1005,11 +1005,11 @@ export class Triggers {
   }
 
   /** receive, for a wake that waits for a pull request (wake-pull-request.ts) or on a connection (wake-connection.ts, with
-   *  a time of its own to gather in, and its last event kept however many wait) or for the runs it started (the
-   *  last open one's end is told at once): kept due for WAKE_SETTLE_MS, told with what else comes by then. A push (`moved`)
-   *  wakes nobody: a check of an older commit not told yet is dropped with it. A closed pull request is the wake's last
-   *  event. One that comes once the wake's last time is over is ignored, a push too: what came before it and waits is
-   *  told as it was. */
+   *  a time of its own to gather in, and its last event kept however many wait) or for the runs it started (the last open
+   *  one's end: LEAD_SETTLE_MS): kept due for WAKE_SETTLE_MS, told with what else comes by then. A push (`moved`) wakes
+   *  nobody: a check of an older commit not told yet is dropped with it. A closed pull request is the wake's last event.
+   *  One that comes once the wake's last time is over is ignored, a push too: what came before it and waits is told as it
+   *  was. */
   private async receiveWake(trigger: Trigger, key: string, payload: string, attrs: Record<string, string> = {}): Promise<{ created: boolean; firing: ReturnType<typeof firingView> | { ok: "duplicate" }; settled?: boolean }> {
     const { id } = trigger;
     const now = this.clock.now();
@@ -1026,7 +1026,7 @@ export class Triggers {
       return recorded.created ? { created: true, firing: firingView(recorded.firing), settled: true } : { created: false, firing: { ok: "duplicate" } };
     }
     if (recorded.created) {
-      await this.store.triggers.settle(id, key, place ? { retryAt: await this.gatheredAt(trigger, now), reason: WAKE_GATHERS } : { retryAt: now + (closed && watchedRun(trigger.source) !== undefined ? 0 : WAKE_SETTLE_MS) });
+      await this.store.triggers.settle(id, key, place ? { retryAt: await this.gatheredAt(trigger, now), reason: WAKE_GATHERS } : { retryAt: now + (closed && watchedRun(trigger.source) !== undefined ? LEAD_SETTLE_MS : WAKE_SETTLE_MS) });
       if (closed) await this.store.triggers.update(id, { enabled: false, nextAt: null });
       await this.arm();
     } else if (recorded.firing.status === "ignored") return { created: false, firing: { ok: "duplicate" } };

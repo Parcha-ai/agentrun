@@ -12,7 +12,7 @@ import { typeOf } from "../file-types.js";
 import { checkedPath, checkPathLength, checkPlainSegments, checkWriteDepth } from "../home-path.js";
 import { forModel, forModelBlocks } from "../result.js";
 import { hooked } from "../learning-judge.js";
-import { LETTER_SETTLE_MS, needsOwnKey, offReason } from "../run-wakes.js";
+import { LEAD_SETTLE_MS, needsOwnKey, offReason } from "../run-wakes.js";
 import { WAKE_UNDELIVERED } from "../run-wakes-host.js";
 import { momentOverStore } from "../store-view.js";
 import { KINDS } from "./journal-kinds.js";
@@ -406,7 +406,7 @@ async function tellLead(store: Store, lead: string, runId: string, callId: strin
   if (!wake) return false;
   const key = `fir_${hash("wrote", wake.id, runId, callId).slice(0, 32)}`;
   const made = await store.triggers.record(wake.id, [{ key, by: "run", nominalAt: Math.floor(now / 1000) * 1000, status: "due", payload: `Run ${runId} wrote to you.` }]);
-  if (made?.created[0]) await store.triggers.settle(wake.id, key, { retryAt: now + LETTER_SETTLE_MS });
+  if (made?.created[0]) await store.triggers.settle(wake.id, key, { retryAt: now + LEAD_SETTLE_MS });
   return true;
 }
 

@@ -110,9 +110,11 @@ async function leading(t, { wake = null, faux = FAUX_WAKE, cap = 1, leadCap = 1,
 
 test("two runs that end together are one message of ids and fixed words, and the lead waits on", { timeout: 180_000 }, async (t) => {
   const one = await leading(t);
-  const [a, b] = [await one.worker(), await one.worker()];
+  const hold = join(await scratch(t), "go");
+  const [a, b] = [await one.worker([], { hold }), await one.worker([], { hold })];
+  await writeFile(hold, "");
   await one.heard(2);
-  await one.settle();
+  await one.after(5_000);
   const [, told, ...more] = await one.messages(2);
   assert.equal(more.length, 0);
   assert.ok(told.includes(`Run ${a} ended: completed.`) && told.includes(`Run ${b} ended: completed.`), told);
@@ -121,7 +123,7 @@ test("two runs that end together are one message of ids and fixed words, and the
   assert.deepEqual((await one.triggers()).map((row) => [row.enabled, row.disabled ?? null]), [[false, null]], "off with no reason after the last end");
 });
 
-test("a worker's end is gathered for half a minute while others work, one that writes is told within ten seconds with what was gathered, and the last one's end at once", { timeout: 240_000 }, async (t) => {
+test("a worker's end is gathered for half a minute while others work, one that writes is told within ten seconds with what was gathered, and the last one's end within five", { timeout: 240_000 }, async (t) => {
   const one = await leading(t);
   await until(() => onlyLooks(one.clock), 10_000, "no team: the longest look");
   const hold = join(await scratch(t), "go");
@@ -141,7 +143,9 @@ test("a worker's end is gathered for half a minute while others work, one that w
   for (const line of [...ended.map((run) => `Run ${run} ended: completed.`), `Run ${last} wrote to you.`]) assert.ok(told.includes(line), told);
   await writeFile(hold, "");
   await one.heard(4);
-  await one.after(0);
+  const due = await one.store().triggers.pending((await one.triggers())[0].id);
+  assert.deepEqual(due.map(({ retryAt }) => retryAt - one.clock.now()), [5_000], "one that ended at the same moment is told with it");
+  await one.after(5_000);
   const [, , end, ...more] = await one.messages(3);
   assert.ok(end.includes(`Run ${last} ended: completed.`) && !end.includes(ended[0]), end);
   assert.equal(more.length, 0);
