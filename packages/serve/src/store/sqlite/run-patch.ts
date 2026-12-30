@@ -410,6 +410,12 @@ export async function refuseLeftovers(tx: Pick<SqliteExecutor, "run" | "get" | "
       return;
     }
   }
+  // A message that opens no run again (`reopens: false`) and that the stop left unread is said as one a stop withdrew.
+  if (state === "stopped") {
+    const body = readableJson(dialect, "commands.body");
+    await tx.run(`UPDATE commands SET taken_at = ?, refused = ?, ${settledBody(dialect)} WHERE run_id = ? AND taken_at IS NULL AND kind = 'steer'
+      AND NOT (${dialect.jsonNotFalse(body, ["reopens"])}) AND ${dialect.jsonText(body, ["origin"])} IS NULL AND ${dialect.jsonText(body, ["feedback"])} IS NULL`, now, WITHDRAWN_BY_STOP, runId);
+  }
   await tx.run(`UPDATE commands SET taken_at = ?, refused = ?, ${settledBody(dialect)} WHERE run_id = ? AND taken_at IS NULL`, now, endedReason(state), runId);
   // The run is over: the secrets its launch held for its life go with this same commit. A message that opens it again
   // hands its own (runs.reopen).

@@ -1677,6 +1677,75 @@ const drawnAre = async (made, wanted) => {
   assert.deepEqual(await made.drawn(), wanted);
 };
 
+/** The refusal of a turn whose run ended before it was written (codex-run-front.ts RUN_OVER). */
+const RUN_OVER = { message: "agentrun: the run ended before it took this message, so it was not sent. Send it again", data: { error: { code: "precondition_failed", message: "Not sent", retryable: false, details: { reason: "mode_not_expected", mode: "follow_up" } } } };
+
+test("a message the run refused because it had ended goes to the run as its next one once the connection has closed, once, with nothing said of the refusal", async (t) => {
+  for (const ended of ["stopped", "completed"]) {
+    const { run, hub, type, notices, dialed } = await sessionLost(t, { ended, end: "2026-01-01T00:00:01.000Z" });
+    const answered = type("0a0a0a0a-1111-4222-8333-444444444444", "go on");
+    await until(() => hub.got.length === 1);
+    hub.send({ ack: hub.got[0].ack, error: RUN_OVER });
+    await sleep(50);
+    assert.deepEqual([hub.got.length, run.posts.length], [1, 0], "nothing before the connection has closed");
+    run.leave(1000, "the run ended");
+    assert.equal((await answered).status, 200);
+    assert.deepEqual(run.posts, [{ content: "go on", key: "0a0a0a0a-1111-4222-8333-444444444444" }]);
+    await dialed();
+    assert.deepEqual([hub.got.length, run.posts.length], [1, 1]);
+    assert.ok(!(await notices()).some((line) => /not sent|Send it again/.test(line)), JSON.stringify(await notices()));
+  }
+});
+
+test("a message the run refused because it is ending, whose line stays up: sent to the run as its next one, once, with what is true said; what the run answers instead is said, and the same words typed again go again", async (t) => {
+  const ID = "0a0a0a0a-1111-4222-8333-444444444446";
+  const SAYS = ["agentrun: the run is ending: your message goes to it as its next one. Keep this terminal open until then."];
+  for (const [answer, says, status] of [[{}, [...SAYS, "agentrun: the run is still ending. Your message is in, and goes on once the run has stopped; a computer that is held has to be released first."], 200], [{ refused: "The turn is ending." }, [...SAYS, "agentrun: The turn is ending."], 200]]) {
+    const { run, hub, type, notices, dialed } = await sessionLost(t, {}, { holdMs: 100, endingMs: 200 });
+    run.answers.push(answer);
+    const typed = type(ID, "go on");
+    await until(() => hub.got.length === 1);
+    hub.send({ ack: hub.got[0].ack, error: RUN_OVER });
+    assert.equal((await typed).status, status, "answered past holdMs");
+    await until(() => run.posts.length === 1);
+    await sleep(400);
+    assert.deepEqual([hub.got.length, run.posts], [1, [{ content: "go on", key: ID }]], "asked once, sent once");
+    assert.deepEqual(await notices(), says);
+    // Its line closes with the end: sent no second time.
+    run.leave(1000, "the run ended");
+    await dialed();
+    assert.deepEqual([hub.got.length, run.posts.length], [1, 1]);
+  }
+});
+
+test("messages typed while a run is ending, its line up, go to it in the order they were typed, each asked once and sent once", async (t) => {
+  const { run, hub, type } = await sessionLost(t, {}, { holdMs: 5_000, endingMs: 100 });
+  const answered = [];
+  hub.refuses = setInterval(() => hub.got.slice(answered.length).forEach((frame) => (answered.push(frame.ack), hub.send({ ack: frame.ack, error: RUN_OVER }))), 5);
+  t.after(() => clearInterval(hub.refuses));
+  const both = [type("0a0a0a0a-1111-4222-8333-444444444447", "one")];
+  await until(() => hub.got.length === 1);
+  await sleep(20);
+  both.push(type("0a0a0a0a-1111-4222-8333-444444444448", "two"));
+  await sleep(20);
+  both.push(type("0a0a0a0a-1111-4222-8333-444444444449", "three"));
+  assert.deepEqual((await Promise.all(both)).map((one) => one.status), [200, 200, 200]);
+  assert.deepEqual(run.posts.map((post) => post.content), ["one", "two", "three"]);
+  assert.equal(hub.got.length, 3);
+});
+
+test("a message the run refused because it had ended is told once when the run does not take it as its next one either", async (t) => {
+  const { run, hub, type } = await sessionLost(t, { ended: "stopped", end: "2026-01-01T00:00:01.000Z" });
+  run.answers.push({ refused: "No budget is left." });
+  const answered = type("0a0a0a0a-1111-4222-8333-444444444445", "go on");
+  await until(() => hub.got.length === 1);
+  hub.send({ ack: hub.got[0].ack, error: RUN_OVER });
+  run.leave(1000, "the run ended");
+  const answer = await answered;
+  assert.deepEqual([answer.status, answer.json.error.message], [422, "agentrun: No budget is left."]);
+  assert.deepEqual([hub.got.length, run.posts.length], [1, 1]);
+});
+
 test("an ended run that went on and ended again before this terminal read it: each later end is shown once, with its answer, also one in the same words", async (t) => {
   const made = await sessionLost(t, endOf(1, "Nothing new."));
   const { run, shim, notices } = made;

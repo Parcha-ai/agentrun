@@ -1316,6 +1316,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
           pressed: run.escape,
           cli: attachCli,
           claim,
+          ownKey: () => runKey?.everHeld() ?? false,
           deps,
           redact: (text) => cut(text),
           layers: [cut],
