@@ -971,6 +971,22 @@ test("a terminal that joins with the first of two calls still running: the page 
   assert.deepEqual(streamed(), ["a-t-1", "a-t-2", "u-t-2"]);
 });
 
+test("a terminal that joins with two calls started together, the first done and the second still running: the page ends before both, so none is there without its result", async (t) => {
+  const history = [typedOf("u-ask", "Run three"), callOf("t-0", "m-0"), resultOf("t-0"), callOf("t-1"), callOf("t-2"), resultOf("t-1")];
+  const { page, streamed } = await joined(await shimOf(t, standIn({ history, open: true })), t);
+  assert.deepEqual(page, ["u-ask", "a-t-0", "u-t-0"]);
+  await until(() => streamed().length === 3);
+  assert.deepEqual(streamed(), ["a-t-1", "a-t-2", "u-t-1"]);
+});
+
+test("a terminal that joins with calls that overlap in a chain: the page ends before the first of them", async (t) => {
+  const history = [typedOf("u-ask", "Run four"), callOf("t-0"), resultOf("t-0"), callOf("t-1"), callOf("t-2"), resultOf("t-1"), callOf("t-3"), resultOf("t-2")];
+  const { page, streamed } = await joined(await shimOf(t, standIn({ history, open: true })), t);
+  assert.deepEqual(page, ["u-ask", "a-t-0", "u-t-0"]);
+  await until(() => streamed().length === 5);
+  assert.deepEqual(streamed(), ["a-t-1", "a-t-2", "u-t-1", "a-t-3", "u-t-2"]);
+});
+
 test("a call whose result never came here, once the model has answered: the page has it, as every call that is over", async (t) => {
   const answered = { type: "assistant", uuid: "a-2", message: { id: "m-2", role: "assistant", content: [{ type: "text", text: "Done." }] } };
   const { page } = await joined(await shimOf(t, standIn({ history: [callOf("t-1"), answered], open: true })), t);
