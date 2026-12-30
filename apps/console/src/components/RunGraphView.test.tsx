@@ -41,6 +41,23 @@ describe("useRunGraph", () => {
 });
 
 describe("RunGraphView", () => {
+  it("says a cost once a run has begun or a call is made, and none while it waits to begin", () => {
+    const bar = (status: string, over: Partial<RunGraph>) => {
+      const g = { ...(escalated.body as unknown as RunGraph), decisions: [], totals: { cost_usd: 0, decisions: 0, effects: 0, elapsed_ms: 0 }, ...over } as RunGraph;
+      const host = document.createElement("div");
+      root = createRoot(host);
+      act(() => root!.render(createElement(RunGraphView, { data: { ...g, run: { ...g.run, status, paused: false, endedAt: null } }, readFile: async () => new Blob() })));
+      const words = host.textContent ?? "";
+      act(() => root!.unmount()); root = undefined;
+      return words;
+    };
+    const unpriced = { ...(escalated.body as unknown as RunGraph).decisions[0]!, cost_usd: null };
+    expect(bar("queued", {})).toContain("Elapsed");
+    expect(bar("queued", {})).not.toContain("Cost");
+    expect(bar("working", {})).toContain("Cost$0.0000");
+    expect(bar("queued", { totals: { cost_usd: 0.02, decisions: 1, effects: 0, elapsed_ms: 0 } })).toContain("Cost$0.0200");
+    expect(bar("queued", { decisions: [unpriced], totals: { cost_usd: null, decisions: 1, effects: 0, elapsed_ms: 0 } })).toContain("+ 1 unknown");
+  });
   it("draws a cap-parked run's begun map item and its map held, with no working node; a running run's still work", () => {
     const draw = (status: string) => {
       const g = batchRunAt(BATCH_MID);

@@ -399,7 +399,9 @@ describe("LiveRun, a working run's cost", () => {
     const header = host.querySelector("header")?.textContent ?? "";
     expect(header).toContain("Waits for a free place.");
     expect(header).toContain("cap $2.00");
-    expect(header).not.toContain("$0");
+    // The graph's own bar, on the tab that opens first, says none either.
+    expect(host.textContent).toContain("Elapsed");
+    expect(host.textContent).not.toContain("$0");
   });
   it("follows each later page's cost while the run works, then the run's own read once it ends", async () => {
     // Fake timers: the follow loop's pause between reads is stepped through, never waited for.
