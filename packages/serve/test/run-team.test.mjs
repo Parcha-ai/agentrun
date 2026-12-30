@@ -1163,13 +1163,33 @@ test("where a person is, given to one run of a team, keeps every run of it from 
   assert.equal((await one.api("GET", `/runs/${other}/export`)).status, 200);
 });
 
+test("a contact a person chose, given to one run of a team, keeps every run of it from being exported, by its own name", { timeout: 240_000 }, async (t) => {
+  const one = await teamed(t, { options: { deviceAnswers: "location,contact" } });
+  const [asks, beside] = [await one.worker("asks", `Tag a.\n${calls([["ask_person", { questions: [{ question: "Whom do I write to?", wants: "contact", fields: ["email"] }] }]])}`, { agentId: "w2" }), await one.worker("beside", "Hello.", { agentId: "w3" })];
+  await Promise.all([one.is(asks, "input_required"), one.is(beside)]);
+  const { pending } = (await one.api("GET", `/runs/${asks}`)).body;
+  const sent = await one.api("POST", `/runs/${asks}/messages`, { answers: [{ question: 0, given: { name: "Ada Example", mails: ["ada@example.com"] } }], question_asked_at: pending.asked_at });
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  await one.is(asks);
+  const holds = async (run) => (await one.api("GET", `/runs/${run}`)).body.not_exportable;
+  assert.deepEqual(await Promise.all([asks, beside, one.lead].map(holds)), ["contact", "contact", "contact"]);
+  // The message that gave it goes with its run; what the others hold keeps its name.
+  assert.equal((await one.api("DELETE", `/runs/${asks}`)).status, 204);
+  assert.deepEqual(await Promise.all([beside, one.lead].map(holds)), ["contact", "contact"]);
+  for (const run of [beside, one.lead]) {
+    const { error } = (await one.api("GET", `/runs/${run}/export`)).body;
+    assert.deepEqual([error?.code, error?.details?.reason], ["not_exportable", "contact"]);
+    assert.match(error.message, /was given a contact a person chose/);
+  }
+});
+
 test("a place given to a worker stays with its team, a worker started later too, whoever is deleted", { timeout: 240_000 }, async (t) => {
   const one = await teamed(t, { options: { deviceAnswers: "location" } });
   const asks = await one.worker("asks", `Tag a.\n${calls([["ask_person", { questions: [{ question: "Where are you?", wants: "location" }] }]])}`, { agentId: "w2" });
   await one.is(asks, "input_required");
   // An answer refused as it is written gave nothing: the team is as it was.
   const holds = async (run) => (await one.api("GET", `/runs/${run}`)).body.not_exportable;
-  const refused = (run) => assert.rejects(givePlace(one.store(), run, () => Promise.reject(new Error("refused"))), /refused/);
+  const refused = (run) => assert.rejects(givePlace(one.store(), run, "location", () => Promise.reject(new Error("refused"))), /refused/);
   await refused(asks);
   assert.deepEqual(await Promise.all([asks, one.lead].map(holds)), [undefined, undefined]);
   const { pending } = (await one.api("GET", `/runs/${asks}`)).body;

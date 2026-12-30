@@ -5711,8 +5711,11 @@ function withDeviceAnswers(schemas: Record<string, Json>, kinds: readonly Device
   put("Run.pending", pending.oneOf[0]!.properties, "questions");
   run.pending = pending as unknown as Json;
   (schemas.Features as { properties: Record<string, Json> }).properties.device_answers = { type: "array", items: { type: "string", enum: [...kinds] }, description: "The kinds of answer a person can give from their device here (a question's `wants`, an answer's `given`).", "x-agentrun-serve": "deviceanswers/1" };
-  if (kinds.some((kind) => kindSpec(kind).stays)) {
-    run.not_exportable = { const: "location", description: "Somebody gave the run, or a run of its team, where they are: GET /runs/{run_id}/export answers 409 `not_exportable`, and nothing is learned from the run. A client that shares a run in another way must not share this one.", ...mark };
+  const staying = kinds.filter((kind) => kindSpec(kind).stays);
+  if (staying.length) {
+    run.not_exportable = staying.some((kind) => kind !== "location")
+      ? { type: "string", enum: staying, description: "What a person gave the run, or a run of its team, from their device that stays with it, the first one found: GET /runs/{run_id}/export answers 409 `not_exportable`, and nothing is learned from the run. A client that shares a run in another way must not share this one.", ...mark }
+      : { const: "location", description: "Somebody gave the run, or a run of its team, where they are: GET /runs/{run_id}/export answers 409 `not_exportable`, and nothing is learned from the run. A client that shares a run in another way must not share this one.", ...mark };
     fields.push("Run.not_exportable");
   }
   return [...fields, "Features.device_answers"];

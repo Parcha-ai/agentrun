@@ -126,6 +126,50 @@ test("a repeat of an answer taken while it was on gets its first answer once it 
   assert.equal((await off.api("GET", `/runs/${run.id}`)).body.not_exportable, "location");
 });
 
+const CONTACT = { faux, deviceAnswers: "contact" };
+const ada = { name: "Ada Example", phones: ["+49 30 5550 100"], mails: ["ada@example.com"] };
+
+test("a contact answers its question with what was asked for, and its run is not exported or learned from", { timeout: 120_000 }, async t => {
+  const { api, ask, store } = await setup(t, CONTACT);
+  assert.deepEqual((await api("GET", "/capabilities")).body.features.device_answers, ["contact"]);
+  // A field nobody knows is left out of the question, and a place is not asked for where only a contact is on.
+  const run = await ask({ question: "Whom do I call?", wants: "contact", fields: ["phone", "birthday"] }, where);
+  assert.deepEqual(run.pending.questions, [{ question: "Whom do I call?", multiSelect: false, wants: "contact", fields: ["phone"] }, { question: where.question, multiSelect: false }]);
+  const { mails, ...given } = ada;
+  const sent = await run.post([{ question: 0, given }]);
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  const row = (await follow(api, run.id, ["completed"])).rows.findLast(one => one.kind === "user_message");
+  assert.deepEqual(row.answers, [{ question: 0, given }]);
+  assert.ok(row.text.includes('Given: a contact they chose, "Ada Example", phone "+49 30 5550 100"\n'), row.text);
+  assert.equal((await api("GET", `/runs/${run.id}`)).body.not_exportable, "contact");
+  const shared = await api("GET", `/runs/${run.id}/export`);
+  assert.deepEqual([shared.status, shared.body.error?.code, shared.body.error?.details?.reason], [409, "not_exportable", "contact"], JSON.stringify(shared.body));
+  assert.ok(!JSON.stringify(shared.body).includes("Ada"));
+  assert.equal((await store.commands(run.id, 0))[0].body.learn, false);
+  await assert.rejects(traceOf(store, run.id, []));
+});
+
+test("a contact with more than the question asked for is refused, and what is none", { timeout: 120_000 }, async t => {
+  const { ask, store } = await setup(t, CONTACT);
+  const run = await ask({ question: "Who is it?", wants: "contact" }, { question: "How do I reach them?", wants: "contact", fields: ["phone", "email"] });
+  for (const [question, given, field, reason] of [
+    [0, ada, ".phones", "not_allowed"], [0, { name: "Ada Example", mails: ada.mails }, ".mails", "not_allowed"],
+    [1, { ...ada, birthday: "1 May" }, "", "not_allowed"], [1, { phones: ada.phones }, ".name", "missing"], [1, { name: " " }, ".name", "missing"],
+    [1, { name: "a".repeat(201) }, ".name", "wrong_type"], [1, { ...ada, phones: [] }, ".phones", "wrong_type"], [1, { ...ada, phones: Array(6).fill("1") }, ".phones", "wrong_type"], [1, { ...ada, mails: [7] }, ".mails", "wrong_type"],
+  ]) refused(await run.post([{ question, given }]), `answers[${0}].given${field}`, reason);
+  assert.equal((await store.commands(run.id, 0)).length, 0);
+  // Without a name of its own it is somebody all the same, and no word of it ends the agent's line or is hidden in it.
+  const sent = await run.post([{ question: 1, given: { name: "", phones: ["1\n2\u202e3"] } }]);
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  assert.ok((await store.commands(run.id, 0))[0].body.text.includes('a contact they chose, phone "1\\n2\\u202e3"'), (await store.commands(run.id, 0))[0].body.text);
+});
+
+test("the served document says of a run what it can hold: a place alone as before, and each kind there is", () => {
+  const held = (...kinds) => openapiDocument(() => undefined, undefined, kinds).components.schemas.Run.properties.not_exportable;
+  assert.equal(held("location").const, "location");
+  assert.deepEqual([held("contact").enum, held("location", "contact").enum], [["contact"], ["location", "contact"]]);
+});
+
 test("the tool says when to ask for a place, and the setting names only kinds there are", () => {
   const { wants, exact } = askPersonWith(["location"]).parameters.properties.questions.items.properties;
   assert.deepEqual([wants.enum, exact.type], [["location"], "boolean"]);
