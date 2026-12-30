@@ -82,7 +82,7 @@ An adapter made with `attach: true` gives each session `attach(client, door)` (`
 - **A question the session is held on.** A run that asks its person (`ask_person`) usually parks, and the connection
   closes (see "An open terminal and a run with no session"). With a browser open it keeps its session at the question and
   the line stays up. The hub then tells each client the question as a frame of its own (`question` below), and each client
-  that joins while it is held. The turn cut at the question ends for clients in a result that is no error
+  that joins while it is held. A client may answer it with its choices (`answers` below). The turn cut at the question ends for clients in a result that is no error
   (`success`, with an empty `result`). The host cuts the turn before it knows whether the run parks, so a parked run's
   cut turn ends that way too.
 - **One door.** A client's `user` event is the run's next message through the host's door, the console's own way in,
@@ -119,12 +119,13 @@ An adapter made with `attach: true` gives each session `attach(client, door)` (`
 One JSON object per WebSocket text frame. The host redacts every frame it sends.
 
 Hub to client:
-- `{"history": [...], "open": bool, "again"?: true, "questions"?: true, "truncated"?: true, "error"?: "..."}`: once,
+- `{"history": [...], "open": bool, "again"?: true, "questions"?: true, "answers"?: true, "truncated"?: true, "error"?: "..."}`: once,
   first. `open`: a turn runs now and its result has not been sent. `again`: this server takes a `user` message sent a
-  second time. `questions`: this server tells a held question and checks a message's `question_asked_at`. The latest
+  second time. `questions`: this server tells a held question and checks a message's `question_asked_at`. `answers`: it
+  takes a message's `answers`. The latest
   128 KB, a tool result past 4,000 characters as its size alone.
-- `{"question": {"text", "asked_at"}}`: the session is held on this question, `text` and `asked_at` as the run's read has
-  them in `pending`. It can come again for the same question (on joining, and after a message refused for it). A client
+- `{"question": {"text", "asked_at", "questions"?}}`: the session is held on this question, `text`, `asked_at` and
+  `questions` (each with its choices) as the run's read has them in `pending`. It can come again for the same question (on joining, and after a message refused for it). A client
   may pass it over.
 - `{"message": <SDK message>}`: live, to every client; or a `control_response` to the one client that asked. The result
   of an edit also carries its changed lines, for display alone (no model reads them), live and in the history:
@@ -137,14 +138,19 @@ Hub to client:
   history). A client may pass it over.
 - `{"ack": A}` or `{"ack": A, "error": {"message", "data"?}}`: the answer to a client's event that carried `ack`.
 
-Client to hub: `{"event": <payload as the TUI posted it>, "ack"?: A, "again"?: true, "question_asked_at"?: string|null}`,
+Client to hub: `{"event": <payload as the TUI posted it>, "ack"?: A, "again"?: true, "question_asked_at"?: string|null,
+"answers"?: [...]}`,
 where the payload is a `user` message, a `control_request`, or (later, for the run's asks) a `control_response`.
 `question_asked_at`, on a `user` message: the question its words answer, by its `asked_at`, or `null` when the client
 had shown none as they were typed. Where the run waits on another question than that, or `null` came and it waits on
 one, or a question is named and it waits on none, nothing is written: the error's `data` has `details.reason`
 `question_not_pending` and `details.question_asked_at`, and its message says what the run asks. A client that sends no
 `question_asked_at` is not checked. The read and the write are two steps: a run that begins to ask between them takes
-the words as its answer, as it takes any message then. `again`: the client sent this `user`
+the words as its answer, as it takes any message then. `answers`, on a `user` message: the choices picked for that
+question, in the form of `POST /v2/runs/{run_id}/messages`, without `given`. They are checked as there, and written in
+place of the message's words, only while the run still waits on the question. Another question than the one asked, no
+`question_asked_at`, or a choice the question does not have is refused, and nothing is written. A client sends them only
+where the history says `answers`: an older server would take the words for the answer. `again`: the client sent this `user`
 message before, under the same `uuid`, and had no answer. If the first was written, nothing is written and the answer
 is the first one's; another text or another person under that `uuid` is refused. If it was not written, it is checked
 as a first one is, and it does not open a run that has ended.
@@ -175,8 +181,9 @@ says so once.
   held value stands in the text, and all of a private key block until its end is there. What is held back is never sent
   as a piece: the whole message follows, redacted whole. So of an answer that is stopped or refused the terminal shows
   what was sent by then and no more. An answer with over 64 KB held back is sent whole at its end.
-- **In.** `{"event", "ack"}`, with `again` when it is `true` and `question_asked_at` when it is a string or `null`, and
-  nothing else. Its event is a `user` turn (with an
+- **In.** `{"event", "ack"}`, with `again` when it is `true`, `question_asked_at` when it is a string or `null` and
+  `answers` when it is there, and nothing else. The words of the person's own in `answers` are redacted as a message's
+  are. Its event is a `user` turn (with an
   ack) or a `control_request`; any other event is refused under its ack, anything else dropped. At most 256 acks of one
   client wait at once, and an ack still waiting, sent again, is dropped.
 - **One door.** A client's turn is the console's message (`attachMessage`), with its checks, as the person named at the
@@ -233,16 +240,19 @@ gone on meanwhile, nothing is sent and the terminal says so. The message after a
 (412), nothing is written, and the terminal says what the run asks. A message sent because a run that is still ending
 refused it names no mode once the run has answered that it is at work: a `steer` would be refused at its end.
 
-At a question the run holds its session on, the line stays up and the terminal says that sentence, choices included,
-from the `question` frame, once, also after a reconnect; no picker opens while the session is held. When the run then
-parks, a question the picker takes opens it. The next message typed is its answer and names it. A message typed
+At a question the run holds its session on, the line stays up, and the `question` frame opens the same picker as at a
+parked run (below), once, also after a reconnect. What is picked goes over the line as a message's `answers`; a pick made
+while the line is lost goes once it is back. The picker closes when the run goes on without this terminal, pauses or
+ends, and stays when it parks on that question. Where the picker can't show the questions, the server takes no `answers`
+over the line, the person closed the picker, or the run refused the pick, the terminal says that sentence, choices
+included, once. The next message typed is then its answer and names it. A message typed
 before the sentence was shown is not sent as the answer: it comes back with "your message was not sent" and the
 question.
 
 At an approval a message is refused in words. A run that
 failed, was cancelled or expired, or that waits at its cap, closes the terminal.
 
-With no session up, a question with choices opens Claude Code's own picker (a `can_use_tool` request for `AskUserQuestion`, which the run never
+With no session up, or one held on the question, a question with choices opens Claude Code's own picker (a `can_use_tool` request for `AskUserQuestion`, which the run never
 sees). What is picked, and the person's own words, go in as the message's `answers`; Esc goes back to typing, and so does an
 answer the run refused. After a pick the server gave no answer to, the picker opens again, and the same pick is still one
 answer. The picker closes when the run goes on without this terminal. It draws no previews: what the agent shows of its

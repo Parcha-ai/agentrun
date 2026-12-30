@@ -53,6 +53,11 @@ export interface RunFrontOpen {
   readonly diff?: AttachDoor["diff"];
 }
 
+/** A client's `answers` with each one's `text` and `note` redacted. Anything else in them stays as it came, for the door's
+ *  checks to refuse. */
+const cutAnswers = (answers: unknown, redact: (text: string) => string): unknown => (!Array.isArray(answers) ? answers : answers.map((one: unknown) => (one === null || typeof one !== "object" || Array.isArray(one) ? one
+  : Object.fromEntries(Object.entries(one).map(([key, value]) => [key, (key === "text" || key === "note") && typeof value === "string" ? redact(value) : value])))));
+
 /** The front opened on `session`, a client's stop its `interrupt`: the front (none when its runner handed this process
  *  no listening socket: the run goes on with no front, and holds for no client) and its close, which takes back its
  *  hand-over and tells its clients why. */
@@ -75,7 +80,11 @@ export async function openRunFront(session: AttachableSession, interrupt: () => 
     door: {
       // A client's words are cut of what the run holds, as a console message's are, before they are written.
       // The person the server named at the client's attach (caller) is whom the turn is checked for (message-check.ts).
-      submit: (text, id, caller, again, asked) => (sealKey ? attachMessage(deps.store, sealKey, claim.runId, redact(text), id, refuseHarnessOff, caller, deps.data, deps.env, again === true, open.ownKey(), asked) : heldDoor(() => heldOrThrow("a Codex client's turn").codexAttachMessage(redact(text), id, caller, again === true, open.ownKey(), asked), DOOR_FAILED)),
+      // The words of the person's own among picked choices are cut as their typed words are.
+      submit: (text, id, caller, again, asked, answers) => {
+        const cut = cutAnswers(answers, redact);
+        return sealKey ? attachMessage(deps.store, sealKey, claim.runId, redact(text), id, refuseHarnessOff, caller, deps.data, deps.env, again === true, open.ownKey(), asked, cut) : heldDoor(() => heldOrThrow("a Codex client's turn").codexAttachMessage(redact(text), id, caller, again === true, open.ownKey(), asked, cut), DOOR_FAILED);
+      },
       // The question a Claude client is told while its session is held on it (a Codex hub says its own).
       question: () => (sealKey ? attachQuestion(deps.store, sealKey, claim.runId) : heldOrThrow("a session's question").codexAttachQuestion()),
       // A person's `!command`, held to the checks a turn of theirs is (the message check for the person named at its

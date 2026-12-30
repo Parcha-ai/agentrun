@@ -16,7 +16,7 @@
 //   `get_context_usage` and `list_models` are answered
 //   (the context by the run's program, the run's one model). Every other control request is refused in words.
 // - A question the host holds the session on (no park, so no line closes) is told each client as a frame of its own
-//   (`question`), and the result of the turn cut at it is no error.
+//   (`question`), and the result of the turn cut at it is no error. A turn may answer it with its choices (`answers`).
 // The host applies the run's redactor to every frame it sends a client: the CLI's messages come as it wrote them, and
 // only the host holds the run's secrets. The frames are the ones docs/claude-attach.md lists.
 import { randomUUID } from 'node:crypto';
@@ -41,11 +41,12 @@ export interface AttachDoor {
    *  door held it goes to it as to a taken one. `again`: the client says it sent this turn under this id before and had
    *  no answer: the door queues it only if the first was not. `caller` is the host's to fill. `asked`: the client's
    *  `question_asked_at`, when it sent one: the question its words answer, null for none. The door refuses words that name
-   *  another than the run waits on. */
-  submit(text: string, id: string, caller?: undefined, again?: boolean, asked?: string | null): Promise<void>;
-  /** The question the run waits on now, and when it was asked; undefined when it waits on none. Absent: a client is told
-   *  no question. */
-  question?(): Promise<{ readonly text: string; readonly asked_at: string } | undefined>;
+   *  another than the run waits on. `answers`: the choices the client picked, as it sent them; the door checks them as the
+   *  API's message does, and writes them in place of `text`. */
+  submit(text: string, id: string, caller?: undefined, again?: boolean, asked?: string | null, answers?: unknown): Promise<void>;
+  /** The question the run waits on now, when it was asked, and its questions with their choices where a read of the run
+   *  has them; undefined when it waits on none. Absent: a client is told no question. */
+  question?(): Promise<{ readonly text: string; readonly asked_at: string; readonly questions?: readonly unknown[] } | undefined>;
   /** A client's stop: the run's turn stopped, as a person's stop-turn does. Resolves true when it found what it stops: the
    *  turn running, or a client's message whose turn has not begun, which is then never asked of the model. */
   interrupt(): Promise<boolean | void>;
@@ -589,8 +590,9 @@ export class ClaudeAttachHub implements AttachTap {
       const kept = this.joining.get(client);
       this.joining.delete(client);
       if (!open || !kept) return;
-      // `questions`: a held question is told here, and a turn's `question_asked_at` is checked.
-      this.deliver(client, door.question ? { ...frame, questions: true } : frame);
+      // `questions`: a held question is told here, and a turn's `question_asked_at` is checked. `answers`: a turn's picks
+      // are taken.
+      this.deliver(client, door.question ? { ...frame, questions: true, answers: true } : frame);
       // A message the history already holds (written while it was read) goes once.
       for (const one of kept) if (!(one.message && had.has((one.message as Frame).uuid))) this.deliver(client, one);
       // After the history, always: the terminal fills its list of background commands from it alone.
@@ -669,7 +671,9 @@ export class ClaudeAttachHub implements AttachTap {
     if (event.type === 'user') {
       try {
         const text = textOf((event.message as { content?: unknown } | undefined)?.content);
-        const refusal = commandRefusal(text);
+        const { answers } = frame;
+        // A pick's words are its labels: never a command.
+        const refusal = answers === undefined ? commandRefusal(text) : undefined;
         if (refusal !== undefined) throw new Error(refusal);
         const given = event.uuid;
         // A second sending keeps its id: the door answers for it.
@@ -678,7 +682,8 @@ export class ClaudeAttachHub implements AttachTap {
         // Taken before the door answers: another client's turn under the same id gets one of its own.
         this.take(id);
         const asked = frame.question_asked_at;
-        if (typeof asked === 'string' || asked === null) await door.submit(text, id, undefined, again, asked);
+        if (answers !== undefined) await door.submit(text, id, undefined, again, typeof asked === 'string' || asked === null ? asked : undefined, answers);
+        else if (typeof asked === 'string' || asked === null) await door.submit(text, id, undefined, again, asked);
         else await (again ? door.submit(text, id, undefined, true) : door.submit(text, id));
         done();
         return true;

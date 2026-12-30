@@ -1551,6 +1551,18 @@ test("the pinned TUI at a question with several choices: its own picker takes th
   assert.doesNotMatch(out.caps.answered, /\[.\] Types/, "the picker is gone");
 });
 
+test("the pinned TUI at a question whose session is held: its own picker is on the screen, and a pick reaches the run over the line", { skip: CONTRACT_SKIP, timeout: 60_000 }, () => {
+  const held = [{ question: "Which colour?", header: "Colour", multiSelect: false, options: [{ label: "Blue", description: "Calm" }, { label: "Green" }] }];
+  const steps = [["wait", "please run the tests", 30_000], ["sleep", 1500], ["hold"], ["wait", "Green[\\s\\S]*[Ee]sc to cancel"], ["sleep", 500], ["cap", "asked"], ["key", "Enter"], ["picked"], ["sleep", 1500], ["cap", "answered"]];
+  const ran = spawnSync("unshare", ["-rn", process.execPath, fileURLToPath(new URL("./claude-shim-tui.mjs", import.meta.url)), PINNED, scratch(), JSON.stringify(steps), JSON.stringify({ held })], { encoding: "utf8", timeout: 55_000, env: { ...process.env, HOME: scratch(), TMPDIR: scratch() } });
+  const out = JSON.parse(ran.stdout.trim().split("\n").at(-1) || "{}");
+  assert.equal(out.failed, undefined, `${out.failed}\n${out.caps?.failed ?? ran.stderr}`);
+  assert.match(out.caps.asked, /1\. Blue\s+Calm|1\. Blue/);
+  assert.doesNotMatch(out.caps.asked, /the run asks you/);
+  assert.deepEqual(out.got.filter((frame) => frame.answers).map((frame) => [frame.question_asked_at, frame.answers]), [["2026-01-01T00:00:00.000Z", [{ question: 0, picked: ["Blue"] }]]]);
+  assert.deepEqual(out.posts, []);
+});
+
 const SLOW_SKIP = CONTRACT_SKIP || (has("strace", ["-V"]) ? false : "no strace on this machine");
 
 test("the pinned TUI's header names the run's folder when this machine is slow to look the path up", { skip: SLOW_SKIP, timeout: 60_000 }, () => {
@@ -3569,6 +3581,127 @@ test("a held question with choices whose run then parks: said in words while hel
   assert.deepEqual([await notices(), pickersIn(await shown()).length], [[WHICH_SAID], 1]);
   await post(answersIn(picker, { answers: { "Which color?": "Red" } }));
   assert.deepEqual([run.posts.map((one) => one.content), run.to], [[{ answers: [{ question: 0, picked: ["Red"] }] }], [AT]]);
+});
+
+const PICKS = { ...HELD, answers: true };
+const heldChoice = (asked_at = AT, questions = CHOICES) => ({ question: { text: CHOICE.asks, asked_at, questions } });
+const RED = { answers: { "Which color?": "Red" } };
+/** A shim on a line that stays up, its TUI shown the picker of a held question. */
+async function heldPicker(t, history = PICKS, options = {}) {
+  const made = await heldShim(t, history, options);
+  const shown = async () => (await made.events("limit=500&sort_order=asc")).data.map((event) => event.payload).slice(6);
+  made.hub.send(heldChoice());
+  return { ...made, shown, picker: await pickerOf(shown) };
+}
+
+test("a held question with choices opens Claude Code's own picker, once, also when told again and after a reconnect, with no words beside it; the pick goes over the line once with the question it answers, and is drawn from the run's own copy", async (t) => {
+  const { hub, shown, notices, post, picker } = await heldPicker(t);
+  assert.deepEqual(picker.request.input, { questions: [{ question: "Which color?", header: "Color", multiSelect: false, options: [{ label: "Red", description: "Loud" }, { label: "Green, light", description: "" }] }] });
+  hub.send(heldChoice());
+  hub.drop(1006);
+  await until(() => hub.attaches === 2);
+  await sleep(20);
+  hub.send(heldChoice());
+  assert.deepEqual([pickersIn(await shown()), await notices()], [[["open", picker.request_id]], []]);
+  const picked = post(answersIn(picker, RED));
+  await until(() => hub.got.length === 1);
+  // Told again while the pick is on its way.
+  hub.send(heldChoice());
+  await post(answersIn(picker, RED));
+  const [frame] = hub.got;
+  assert.deepEqual([frame.question_asked_at, frame.answers, frame.event.message, "answers" in frame.event], [AT, [{ question: 0, picked: ["Red"] }], { role: "user", content: "Red" }, false]);
+  hub.send({ message: userSaid(frame.event.uuid, 'Picked: "Red"') });
+  hub.send({ ack: frame.ack });
+  assert.equal((await picked).status, 200);
+  hub.send(heldChoice());
+  await sleep(20);
+  assert.deepEqual([hub.got.length, pickersIn(await shown()).length, await notices()], [1, 1, []]);
+  assert.deepEqual(textsOf(await shown()), [["user", 'Picked: "Red"']]);
+});
+
+test("a held question's picker closed with Esc: said in words, once, and the next message typed is its answer, with no picks", async (t) => {
+  const { hub, shown, notices, post, typed, picker } = await heldPicker(t);
+  await post(answersIn(picker, undefined));
+  hub.send(heldChoice());
+  await sleep(20);
+  assert.deepEqual([await notices(), pickersIn(await shown()).length, hub.got], [[CHOICE_ASKED], 1, []]);
+  const { frame } = await typed("neither");
+  assert.deepEqual([frame.question_asked_at, "answers" in frame, frame.event.message.content], [AT, false, "neither"]);
+});
+
+test("a held pick the run refused: said in its words, then the question in words, and the next message typed is the answer", async (t) => {
+  const { hub, shown, notices, post, typed, picker } = await heldPicker(t);
+  const picked = post(answersIn(picker, RED));
+  await until(() => hub.got.length === 1);
+  hub.send({ ack: hub.got[0].ack, error: { message: "agentrun: no budget is left" } });
+  await picked;
+  hub.send(heldChoice());
+  await sleep(20);
+  assert.deepEqual([await notices(), pickersIn(await shown()).length], [["agentrun: no budget is left", CHOICE_ASKED], 1]);
+  assert.equal((await typed("Red")).frame.question_asked_at, AT);
+});
+
+test("a held question's picker is closed when the question is answered elsewhere, a turn begins, or a history says one runs; the next question gets its own", async (t) => {
+  for (const frame of [{ message: userSaid("elsewhere-1", "Red") }, { live: { starts: true } }, { ...PICKS, open: true }]) {
+    const { hub, shown, post, picker } = await heldPicker(t);
+    hub.send(frame);
+    await sleep(20);
+    assert.deepEqual(pickersIn(await shown()), [["open", picker.request_id], ["closed", picker.request_id]], JSON.stringify(frame).slice(0, 60));
+    await post(answersIn(picker, RED));
+    assert.deepEqual(hub.got, []);
+    hub.send(heldChoice(LATER_AT));
+    await sleep(20);
+    assert.deepEqual(pickersIn(await shown()).map(([what]) => what), ["open", "closed", "open"]);
+  }
+});
+
+test("a held question is said in words where its frame has no choices the picker can show, or the server takes no picks over the line", async (t) => {
+  for (const [history, frame] of [[PICKS, heldAsk(AT, CHOICE.asks)], [PICKS, heldChoice(AT, [{ question: "Why?", multiSelect: false }])], [HELD, heldChoice()]]) {
+    const { hub, notices, typed, events } = await heldShim(t, history);
+    hub.send(frame);
+    hub.send(frame);
+    await sleep(20);
+    assert.deepEqual([await notices(), pickersIn((await events("limit=500&sort_order=asc")).data.map((event) => event.payload))], [[CHOICE_ASKED], []]);
+    assert.equal("answers" in (await typed("Red")).frame, false);
+  }
+});
+
+test("a pick made while the line is cut is sent once, when the run is back", async (t) => {
+  const { hub, post, picker } = await heldPicker(t, PICKS, { redialMs: 200 });
+  hub.history = undefined;
+  hub.drop(1006);
+  const picked = post(answersIn(picker, RED));
+  await until(() => hub.attaches === 2);
+  await sleep(20);
+  assert.equal(hub.got.length, 0);
+  hub.send(PICKS);
+  hub.send(heldChoice());
+  await until(() => hub.got.length === 1);
+  hub.send({ ack: hub.got[0].ack });
+  assert.equal((await picked).status, 200);
+  await sleep(50);
+  assert.deepEqual([hub.got.length, hub.got[0].question_asked_at, hub.got[0].answers], [1, AT, [{ question: 0, picked: ["Red"] }]]);
+});
+
+test("a held question's picker stays the one picker when the run then parks, and its pick goes as the message's answers", async (t) => {
+  const { run, hub, notices, shown, dialed, post } = await sessionLost(t, CHOICE);
+  hub.history = { ...hub.history, questions: true, answers: true };
+  hub.send(hub.history);
+  hub.send(heldChoice(AT));
+  const picker = await pickerOf(shown);
+  run.leave(1000, "the run ended");
+  await dialed();
+  assert.deepEqual([pickersIn(await shown()), await notices()], [[["open", picker.request_id]], []]);
+  await post(answersIn(picker, RED));
+  await until(() => run.posts.length === 1);
+  assert.deepEqual([run.posts[0].content, run.to], [{ answers: [{ question: 0, picked: ["Red"] }] }, [AT]]);
+});
+
+test("a held question's picker closes when the run pauses", async (t) => {
+  const { hub, shown, picker } = await heldPicker(t);
+  hub.sockets.at(-1).close(1000, "the run is paused");
+  await sleep(20);
+  assert.deepEqual(pickersIn(await shown()), [["open", picker.request_id], ["closed", picker.request_id]]);
 });
 
 test("a pick made in the picker leaves no question to answer: a message typed before the run is back goes in once and names none", async (t) => {

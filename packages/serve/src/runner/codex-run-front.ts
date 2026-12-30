@@ -23,6 +23,7 @@
 // output: Codex's TUI leaves on an error answer to one.
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import type { Question } from "../questions.js";
 import type { AddressInfo } from "node:net";
 import type { Duplex } from "node:stream";
 import { ATTACH_HEARTBEAT_MS, ATTACH_IDLE_MS } from "@parcha/agentrun-computer";
@@ -71,8 +72,8 @@ export interface AttachableSession {
  *  `interrupt` answers true when it stopped one thing: the turn running, or, with none running, the oldest message whose
  *  turn has not begun (unbegun-messages.ts). `named`: the client named the turn it stops, which is no waiting message's. */
 export interface AttachDoor {
-  /** `asked`: a Claude client's `question_asked_at` (attachMessage). */
-  submit(text: string, id: string, caller?: AttachCaller, again?: boolean, asked?: string | null): Promise<void>;
+  /** `asked`: a Claude client's `question_asked_at`; `answers`: the choices it picked for that question (attachMessage). */
+  submit(text: string, id: string, caller?: AttachCaller, again?: boolean, asked?: string | null, answers?: unknown): Promise<void>;
   /** The question the run waits on (attachQuestion), for a Claude client of a session held on it. */
   question?(): Promise<HeldQuestion | undefined>;
   interrupt(named?: boolean): Promise<boolean | void>;
@@ -342,8 +343,8 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
     void sent.catch(() => undefined).then(() => atDoor.delete(sent));
     return sent;
   };
-  opts = { ...opts, door: { submit: (text, id, caller, again, asked) => {
-    const submit = () => (asked !== undefined ? given.submit(text, id, caller, again, asked) : again ? given.submit(text, id, caller, again) : given.submit(text, id, caller));
+  opts = { ...opts, door: { submit: (text, id, caller, again, asked, answers) => {
+    const submit = () => (answers !== undefined ? given.submit(text, id, caller, again, asked, answers) : asked !== undefined ? given.submit(text, id, caller, again, asked) : again ? given.submit(text, id, caller, again) : given.submit(text, id, caller));
     return answering(again ? unsure(submit()) : unbegun.took(id, () => unsure(submit())));
   }, ...(given.question ? { question: () => given.question!() } : {}), interrupt, ...(given.stopTask ? { stopTask: (id) => given.stopTask!(id) } : {}), ...(given.files ? { files: (query) => given.files!(query) } : {}), ...(given.diff ? { diff: () => given.diff!() } : {}), ...(given.check ? { check: (text, caller) => given.check!(text, caller) } : {}), ...(given.wrote ? { wrote: (caller) => given.wrote!(caller) } : {}) } };
   const graceMs = opts.graceMs ?? ATTACH_HOLD_GRACE_MS;
@@ -691,7 +692,7 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
       rules,
       session: opts.session,
       // The hub names no caller: the front's is put in its place.
-      door: { submit: (text, id, _, again, asked) => asked !== undefined ? opts.door.submit(text, id, caller, again, asked) : again ? opts.door.submit(text, id, caller, true) : caller === undefined ? opts.door.submit(text, id) : opts.door.submit(text, id, caller), ...(opts.door.question ? { question: opts.door.question } : {}), interrupt: () => opts.door.interrupt(), ...(opts.door.stopTask ? { stopTask: opts.door.stopTask } : {}), ...(opts.door.files ? { files: opts.door.files } : {}), ...(opts.door.diff ? { diff: opts.door.diff } : {}) },
+      door: { submit: (text, id, _, again, asked, answers) => answers !== undefined ? opts.door.submit(text, id, caller, again, asked, answers) : asked !== undefined ? opts.door.submit(text, id, caller, again, asked) : again ? opts.door.submit(text, id, caller, true) : caller === undefined ? opts.door.submit(text, id) : opts.door.submit(text, id, caller), ...(opts.door.question ? { question: opts.door.question } : {}), interrupt: () => opts.door.interrupt(), ...(opts.door.stopTask ? { stopTask: opts.door.stopTask } : {}), ...(opts.door.files ? { files: opts.door.files } : {}), ...(opts.door.diff ? { diff: opts.door.diff } : {}) },
       redact: opts.redact,
       ...(opts.held ? { held: opts.held } : {}),
       ...(opts.ahead ? { ahead: opts.ahead } : {}),
@@ -1232,9 +1233,9 @@ const CLIENT_ID = /^[A-Za-z0-9_-]{1,64}$/;
  *  so a run's own process never names a person of its own. `ownKey`: the run spends on a model key its caller handed it
  *  (claim-secrets.ts everHeld), which its end erases. Only that caller hands the next one, so a client's turn never opens
  *  such a run again: once it has ended, or a stop of it is asked, the turn is refused (RUN_OVER), nothing written. */
-export async function attachMessage(store: Store, sealKey: Buffer, runId: string, text: unknown, id: unknown, refuseHarness: (harness: string) => Promise<void>, said?: unknown, data?: string, env?: NodeJS.ProcessEnv, again?: boolean, ownKey?: boolean, asked?: string | null): Promise<void> {
+export async function attachMessage(store: Store, sealKey: Buffer, runId: string, text: unknown, id: unknown, refuseHarness: (harness: string) => Promise<void>, said?: unknown, data?: string, env?: NodeJS.ProcessEnv, again?: boolean, ownKey?: boolean, asked?: string | null, answers?: unknown): Promise<void> {
   try {
-    await turnOf(store, sealKey, runId, text, id, refuseHarness, said, data, env, again, ownKey, asked);
+    await turnOf(store, sealKey, runId, text, id, refuseHarness, said, data, env, again, ownKey, asked, answers);
   } catch (error) {
     throw await toldClient(error, DOOR_FAILED);
   }
@@ -1245,11 +1246,14 @@ export async function attachMessage(store: Store, sealKey: Buffer, runId: string
 export interface HeldQuestion {
   readonly text: string;
   readonly asked_at: string;
+  /** Its questions with their choices, as the read's `pending.questions`; absent where an answer can't pick among them. */
+  readonly questions?: readonly Question[];
 }
 export async function attachQuestion(store: Store, sealKey: Buffer, runId: string): Promise<HeldQuestion | undefined> {
   const { momentOverStore } = await import("../store-view.js");
   const moment = await momentOverStore(store, runId, { origin: "", serverSecrets: () => [], sealKey });
-  return moment?.questionAskedAt !== undefined && moment.questionWords !== undefined ? { text: moment.questionWords, asked_at: moment.questionAskedAt } : undefined;
+  if (moment?.questionAskedAt === undefined || moment.questionWords === undefined) return undefined;
+  return { text: moment.questionWords, asked_at: moment.questionAskedAt, ...(moment.questions && !moment.ambiguousQuestion ? { questions: moment.questions } : {}) };
 }
 
 /** What a client is told of a turn (or a `!command`'s check, CHECK_FAILED) that failed: a refusal written for it as it is
@@ -1333,9 +1337,9 @@ async function endsNow(store: Store, runId: string): Promise<boolean> {
   return (run !== undefined && FINAL_STATES.includes(run.state)) || commands.some((one) => one.kind === "stop" && one.takenAt === null && one.refused === null);
 }
 
-async function turnOf(store: Store, sealKey: Buffer, runId: string, text: unknown, id: unknown, refuseHarness: (harness: string) => Promise<void>, said?: unknown, data?: string, env?: NodeJS.ProcessEnv, again?: boolean, ownKey = false, asked?: string | null): Promise<void> {
+async function turnOf(store: Store, sealKey: Buffer, runId: string, text: unknown, id: unknown, refuseHarness: (harness: string) => Promise<void>, said?: unknown, data?: string, env?: NodeJS.ProcessEnv, again?: boolean, ownKey = false, asked?: string | null, answers?: unknown): Promise<void> {
   // The server's own modules, loaded where this runs (the runner), never in a run's own process.
-  const [{ MAX_MESSAGE }, { message, modeNotExpected }, { momentOverStore }, { runnerMessageGuards }, { DEFAULT_HARNESS }, { furtherCut, messageCheckOf, messageRefusal, refuseUnlessAllowed, UNCHECKED_TEXT }, { ApiError }, { cutHanded }, { messageScope, AlreadyCommitted }, { IDEMPOTENCY_TTL_S }] = await Promise.all([import("../routes/run-commands.js"), import("../runs-over-store.js"), import("../store-view.js"), import("../message-guards.js"), import("../harness.js"), import("../message-check.js"), import("../errors.js"), import("../handed-values.js"), import("../store/mutation-receipt.js"), import("../validate.js")]);
+  const [{ MAX_MESSAGE }, { message, modeNotExpected }, { momentOverStore }, { runnerMessageGuards }, { DEFAULT_HARNESS }, { furtherCut, messageCheckOf, messageRefusal, refuseUnlessAllowed, UNCHECKED_TEXT }, { ApiError }, { cutHanded }, { messageScope, AlreadyCommitted }, { IDEMPOTENCY_TTL_S }, { answerText, answerWords, readAnswers, validateAnswers }, { CommandRaced }, { SAID_MAX }] = await Promise.all([import("../routes/run-commands.js"), import("../runs-over-store.js"), import("../store-view.js"), import("../message-guards.js"), import("../harness.js"), import("../message-check.js"), import("../errors.js"), import("../handed-values.js"), import("../store/mutation-receipt.js"), import("../validate.js"), import("../question-answers.js"), import("../store/index.js"), import("../learning.js")]);
   if (typeof text !== "string" || !/\S/.test(text)) throw new Error("agentrun: a turn needs some text");
   if (text.length > MAX_MESSAGE) throw new Error(`agentrun: a message is at most ${MAX_MESSAGE} characters`);
   if (typeof id !== "string" || !CLIENT_ID.test(id)) throw new Error("agentrun: a turn's id is not a client's");
@@ -1343,7 +1347,7 @@ async function turnOf(store: Store, sealKey: Buffer, runId: string, text: unknow
   const moment = await momentOverStore(store, runId, { origin: "", serverSecrets: () => [], sealKey });
   if (!moment) throw new Error("agentrun: the run is gone");
   // The message's receipt, written in its own commit: what it said and who sent it, under the client's id.
-  const slot = { scope: messageScope(runId), key: `attach.${id}`, fingerprint: `v1:${digest(JSON.stringify([caller ?? null, text])).toString("hex")}`, lifetimeMs: ATTACH_RECEIPT_DAYS * IDEMPOTENCY_TTL_S * 1000 };
+  const slot = { scope: messageScope(runId), key: `attach.${id}`, fingerprint: `v1:${digest(JSON.stringify([caller ?? null, text, ...(answers === undefined ? [] : [answers])])).toString("hex")}`, lifetimeMs: ATTACH_RECEIPT_DAYS * IDEMPOTENCY_TTL_S * 1000 };
   /** The first sending's answer, or a refusal of another message or person under its id. */
   const answered = (first: { fingerprint: string; answer: { body: unknown } }): undefined => {
     if (first.fingerprint !== slot.fingerprint) throw new Error(ANOTHER);
@@ -1367,6 +1371,15 @@ async function turnOf(store: Store, sealKey: Buffer, runId: string, text: unknow
   const enveloped = (error: unknown): never => {
     throw error instanceof ApiError ? Object.assign(new Error(error.message), { envelope: error.body(String(id)) }) : error;
   };
+  // Picked choices, checked as a POST's `answers` are: their form here, and against the question the run asks before the
+  // host is asked and again in the write. Something from the person's device is no terminal's to give.
+  let picks: ReturnType<typeof readAnswers>;
+  try {
+    if (answers !== undefined) picks = readAnswers({ answers, question_asked_at: asked }, MAX_MESSAGE);
+    if (picks && !again && moment.questionAskedAt === asked) validateAnswers(moment, asked, picks);
+  } catch (error) {
+    enveloped(error);
+  }
   // Asked before the message check's host is, and again by the write (`steerOnly`): the run may end while the host answers.
   const over = (refused: { body(requestId: string): unknown }): never => {
     throw Object.assign(new Error(RUN_OVER), { envelope: refused.body(String(id)) });
@@ -1379,17 +1392,19 @@ async function turnOf(store: Store, sealKey: Buffer, runId: string, text: unknow
   let hostSent: string | undefined;
   const hostText = async (): Promise<string> => {
     cutFor = [...cutFor, ...(await guards.heldValues(runId))];
-    return (hostSent = cutHanded(text, cutFor));
+    return (hostSent = picks ? answerWords(cutHanded(picks, cutFor)) : cutHanded(text, cutFor));
   };
   await refuseUnlessAllowed(messageCheckOf(store.settings, sealKey, data), async () => ((checked = true), { agent_id: moment.agentId, run_id: runId, workspace: (await store.runs.workspace(runId)) ?? null, caller: caller ?? null, labels: { ...(await store.runs.get(runId))?.labels }, source: "attach", text: await hostText() })).catch(enveloped);
   // Written to the run as it is once the host answered (it may have ended, or begun to wait, meanwhile), in its delete turn,
   // cut of `cutFor` and of what the run holds now in one cut: a seal that no longer opens is refused in its envelope.
-  const sent = await guards.runWrite(moment.agentId, runId, async () => {
-    const now = checked ? await momentOverStore(store, runId, { origin: "", serverSecrets: () => [], sealKey }) : moment;
+  const writeOnce = () => guards.runWrite(moment.agentId, runId, async () => {
+    // Picks are written on the question the run asks now, and only if it still does (`questionMark`, read first).
+    const mark = picks ? await store.runs.listMark(runId) : undefined;
+    const now = checked || picks ? await momentOverStore(store, runId, { origin: "", serverSecrets: () => [], sealKey }) : moment;
     if (!now) throw new Error("agentrun: the run is gone");
-    const written = await guards.cutHeld(runId, text, cutFor).catch(enveloped);
+    let written = picks ? "" : await guards.cutHeld(runId, text, cutFor).catch(enveloped);
     // It shows nothing the host's text did not (message-check.ts furtherCut), or it is not written.
-    if (hostSent !== undefined && !furtherCut(written, hostSent)) enveloped(messageRefusal(UNCHECKED_TEXT));
+    if (!picks && hostSent !== undefined && !furtherCut(written, hostSent)) enveloped(messageRefusal(UNCHECKED_TEXT));
     // A client that names what its words answer (`asked`; null: no question was shown to it) never answers another one,
     // nor goes on as a plain message past the one it named.
     if (asked !== undefined) {
@@ -1400,16 +1415,40 @@ async function turnOf(store: Store, sealKey: Buffer, runId: string, text: unknow
         enveloped(new ApiError("precondition_failed", `agentrun: your message was not sent: ${why}`, { details: { reason: "question_not_pending", question_asked_at: waits ?? null } }));
       }
     }
+    // As the API writes an answer: the picks cut of what the run holds, the run's model given them in words, and the
+    // person's own words among them kept for its learning.
+    let picking: { questionAnswers: NonNullable<typeof picks>; answers: "question"; questionMark: number; said?: string; learn?: false } | undefined;
+    if (picks) {
+      try {
+        const values = [...cutFor, ...(await guards.heldValues(runId))];
+        const kept = cutHanded(picks, values);
+        const questions = validateAnswers(now, asked, kept);
+        const own = answerWords(kept);
+        if (cutHanded(own, values) !== own || (hostSent !== undefined && !furtherCut(own, hostSent))) throw messageRefusal(UNCHECKED_TEXT)!;
+        if (mark === undefined) throw new Error("agentrun: the run is gone");
+        written = cutHanded(answerText(questions, kept), values);
+        picking = { questionAnswers: kept, answers: "question", questionMark: mark, ...(!own || [...own].length > SAID_MAX ? { learn: false } : { said: own }) };
+      } catch (error) {
+        enveloped(error);
+      }
+    }
     // `anyMode`: the client names no mode. `steerOnly`, a second sending's, and any on a run whose caller hands its key
     // (`ownKey`): its write never opens a run that has ended. `endsHere`: the claim is this runner's, whose build knows
     // it. A first sending under an id that has a receipt is written as any is, with none of its own.
-    const write = (keyed: boolean) => message(store, now, written, { by: caller, requestId: id, env, anyMode: true, steerOnly: again || ownKey, endsHere: !again, ...(keyed ? { receipt: (_mode, messageId) => ({ ...slot, answer: { status: 202, body: { messageId, ...(again ? { again } : {}) } } }) } : {}) });
+    const write = (keyed: boolean) => message(store, now, written, { by: caller, requestId: id, env, anyMode: true, steerOnly: again || ownKey, endsHere: !again, ...picking, ...(keyed ? { receipt: (_mode, messageId) => ({ ...slot, answer: { status: 202, body: { messageId, ...(again ? { again } : {}) } } }) } : {}) });
     // Two first sendings under one id at once are two messages: the one the receipt refuses is written with none.
     return write(!first).catch((error: unknown) => {
       if (!again && error instanceof AlreadyCommitted) return overtaken(error.result) ? answered(error.result) : write(false);
       throw error;
     });
-  }).catch(async (error: unknown) => {
+  });
+  // The run's row can move under its question (a claim released) with the question unchanged: checked and written again.
+  const write = async (attempt: number): ReturnType<typeof writeOnce> => writeOnce().catch(async (error: unknown) => {
+    if (!(error instanceof CommandRaced)) throw error;
+    if (attempt < 3) return write(attempt + 1);
+    throw new ApiError("unavailable", "The run changed while answering. Send the same answer again.");
+  });
+  const sent = await write(1).catch(async (error: unknown) => {
     if (!again) throw ownKey && error instanceof ApiError && error.extra.details?.reason === "mode_not_expected" ? over(error) : error;
     // The first sending may have been written meanwhile. A refusal keeps its code, so "not yet" is told from "no".
     const late = await store.mutationReceipt(slot);
