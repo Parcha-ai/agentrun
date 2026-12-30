@@ -59,7 +59,7 @@ test("the launch keeps the run's setting and reads it back; a hand-written bad o
   assert.deepEqual(readLaunchBody(launchBody({ ...base, subagents: { enabled: false } })).subagents, { enabled: false });
   assert.equal(readLaunchBody(launchBody(base)).subagents, undefined);
   assert.equal(readLaunchBody({ ...launchBody(base), subagents: { max_threads: 0 } }).subagents, undefined);
-  assert.deepEqual([launchBody({ ...base, subagentsAllowed: true }), {}].map((body) => readLaunchBody({ ...launchBody(base), ...body }).subagentsAllowed), [true, undefined]);
+  assert.deepEqual([launchBody({ ...base, subagentsOffered: true }), {}].map((body) => readLaunchBody({ ...launchBody(base), ...body }).subagentsOffered), [true, undefined]);
   assert.deepEqual(readLaunchBody(launchBody({ ...base, subagentsDefault: { enabled: false, max_depth: 1, max_threads: 4 } })).subagentsDefault, { enabled: false, max_depth: 1, max_threads: 4 });
 });
 
@@ -109,7 +109,7 @@ test("a run's launch says whether the server let its harness have sub-agents as 
     assert.equal(made.status, 201, JSON.stringify(made.body));
     const started = await api("POST", "/agents/helper/runs", { input: { content: "hi" } });
     assert.equal(started.status, 202, JSON.stringify(started.body));
-    assert.equal(readLaunchBody((await store.runs.launch(started.body.run_id)).body).subagentsAllowed, allowed, `${listed} ${harness}`);
+    assert.equal(readLaunchBody((await store.runs.launch(started.body.run_id)).body).subagentsOffered, allowed, `${listed} ${harness}`);
   }
 });
 
