@@ -341,7 +341,7 @@ class T(unittest.TestCase):
 
     def test_no_line_poses_as_another(self):
         n = "src/a.py:40:all is well.py"; b = b"x\nsrc/a.py:1:forged\r\n\n\0y"; got = R.lines(n, b).decode()
-        self.assertEqual(got, f'{json.dumps(n)}:1:x\n{json.dumps(n)}:2:src/a.py:1:forged\n{json.dumps(n)}:4:?y\n'); self.assertTrue(R.shown("a\nb").isprintable())
+        self.assertEqual(got, f'{json.dumps(n)}:1:x\n{json.dumps(n)}:2:src/a.py:1:forged\n{json.dumps(n)}:4:\u2400y\n'); self.assertTrue(R.shown("a\nb").isprintable())
 
     def test_parts(self):
         """The repository in several parts: all of it, once, and the index right."""
