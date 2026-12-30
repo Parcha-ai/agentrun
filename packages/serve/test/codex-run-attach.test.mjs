@@ -13,7 +13,6 @@ import { text } from "node:stream/consumers";
 import { test } from "node:test";
 import { raw } from "./store-target.mjs";
 import { WebSocket, WebSocketServer } from "ws";
-import { goingOn, wakesStanding } from "./goes-on-support.mjs";
 import { until, codexServe, talked, dial, read, pausedSoon, askedWith, answered, GATEWAY_KEY, IDLE, IDLE_AGAINST } from "./codex-attach-support.mjs";
 import { agent, call, client, cookieOf, follow, scratch, serve, startInProcessRunner, withEnv } from "./support.mjs";
 import { stranger } from "./fixtures/stranger.mjs";
@@ -1872,17 +1871,6 @@ async function pausedAfterEsc(t, server, extra, agentId, before) {
   return id;
 }
 
-// AGENTRUN_RUN_GOES_ON: a turn its person's Esc ended is theirs to go on with.
-test("a codex run the server keeps going, paused after an Esc: no reader is asked, no wake is set, and the server's that stood is gone", { timeout: 300_000 }, async (t) => {
-  goingOn(t);
-  const server = await codexServe(t, {}, { attachIdleMs: IDLE });
-  assert.equal((await server.api("POST", "/agents", agent("goer", { harness: "codex", tools: ["wake"] }))).status, 201);
-  let standing;
-  const id = await pausedAfterEsc(t, server, {}, "goer", async (_, run) => { standing = await wakesStanding(server, "goer", run); });
-  await standing.gone();
-  assert.equal(server.gw.seen.length, 1, "nothing was asked of a model after it");
-});
-
 /** Until the claim that woke `id` (after `epoch`) is over, the run paused again, and nothing has woken it since: a turn
  *  sent twice goes out on a later claim. */
 const pausedAgain = async (server, id, epoch) => {
@@ -2295,7 +2283,6 @@ for (const [name, client, drainMs] of [
   });
 }
 
-// A wake the run set on itself, once the run is paused idle under its open terminal.
 test("a runner closing on a codex run in its own process with a TUI attached, a command of some seconds under way: the command's whole output and the turn's end are kept, the run is handed on then, and the next claim goes on with it", { timeout: 240_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
   const LINES = 8;
   const asks = (body) => JSON.stringify(body.input ?? "").includes("count slowly") && !JSON.stringify(body.input).includes("function_call_output");
@@ -2341,4 +2328,20 @@ test("a runner closing on a codex run in its own process with a TUI attached, a 
   await again.turn("and now");
   assert.equal(askedWith(gw, "and now"), 1);
   assert.equal(gw.seen.length, 3);
+});
+
+test("a joined terminal can interrupt the run while its bash command is on screen", async (t) => {
+  const stops = [];
+  const { hub, ws, replies } = await screenedFront(t, { door: { submit: async () => {}, interrupt: async () => void stops.push("stopped") } });
+  ws.send(JSON.stringify({ id: 1, method: "thread/resume", params: {} }));
+  await until(() => replies.some((raw) => JSON.parse(raw).id === 1), "resumed");
+  const threadId = "th-1", turnId = "turn-1";
+  hub.notify({ method: "turn/started", params: { threadId, turn: { id: turnId, status: "inProgress", items: [] } } });
+  const item = { type: "dynamicToolCall", id: "call", tool: "bash", arguments: { command: "sleep 5" }, status: "inProgress", success: null, contentItems: null };
+  hub.notify({ method: "item/started", params: { threadId, turnId, item } });
+  await until(() => replies.some((raw) => JSON.parse(raw).method === "item/started"), "command started");
+  ws.send(JSON.stringify({ id: 2, method: "turn/interrupt", params: { threadId, turnId } }));
+  await until(() => replies.some((raw) => JSON.parse(raw).id === 2), "stop answered");
+  assert.deepEqual(stops, ["stopped"]);
+  assert.deepEqual(replies.map((raw) => JSON.parse(raw)).find((m) => m.id === 2).result, {});
 });

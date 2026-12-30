@@ -72,11 +72,16 @@ macOS 14 or later.
 1. Ask the server for a pairing code, in its console or with `POST /v2/computers/pairings`. A code reads like
    `K7PD-W3QX` and is good once, for 10 minutes. (The server's pairing routes and console page are listed in
    `spec/computer/attach.md` under "What serve needs".)
-2. Enter the server's address and the code in Computerd's window and click **Pair**, or run:
+2. Enter the server's address and the code in Computerd's window and click **Continue**, or run:
 
    ```sh
    /Applications/Computerd.app/Contents/Helpers/computerd pair https://<server> K7PD-W3QX "My Mac"
    ```
+
+Where a code belongs to one person, Computerd first shows whose computer this Mac becomes, and names a server that is not
+AgentRun's own. Only your yes to that adds it (**Add this Mac**, or `y` in the terminal), and the window goes on showing
+whom it works for. Only use a code you made yourself: with somebody else's, this Mac works for them. A script that sets
+up a Mac for a server of its own says `computerd pair --yes`; without it, and without a terminal, nothing is paired.
 
 Computerd trades the code for its computer id and a token, keeps the token in your keychain, and dials the server. The
 console then lists the Mac as online. A run that names it gets it, one run at a time. The command hands the server and
