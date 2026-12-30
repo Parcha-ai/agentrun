@@ -649,10 +649,12 @@ test("the workflow views install in a registry consumer of their own, with the D
 });
 
 test("a failed check's note holds npm's error lines, or its first line, and no address", () => {
-  const refused = ['Command failed: npm install --registry=https://registry.npmjs.org/ one@1.0.0', 'npm error code E404', 'npm error 404 Not Found - GET https://registry.npmjs.org/one/-/one-1.0.0.tgz - Not found',
+  const refused = ['Command failed: npm install --registry=https://registry.npmjs.org/ one@1.0.0', 'npm error code E404', 'npm error 404', 'npm error 404 Not Found - GET https://registry.npmjs.org/one/-/one-1.0.0.tgz - Not found',
     'npm error A complete log of this run can be found in: debug-0.log'].join('\n');
   assert.equal(errorNote(refused), '::error::npm error code E404; npm error 404 Not Found - GET [address] - Not found');
   assert.equal(errorNote('Command failed: npm install --registry=https://registry.npmjs.org/ one@1.0.0\n'), '::error::Command failed: npm install --registry=[address] one@1.0.0');
+  const conflict = ['npm error code ERESOLVE', 'npm error ERESOLVE unable to resolve dependency tree', 'npm error', 'npm error While resolving: three@1.0.0', 'npm error Could not resolve dependency:', 'npm error peer react@"19.3.0" from one@1.0.0'].join('\n');
+  assert.equal(errorNote(conflict), '::error::npm error code ERESOLVE; npm error ERESOLVE unable to resolve dependency tree; npm error peer react@"19.3.0" from one@1.0.0');
   assert.equal(errorNote('100% of it\r\n::warning::two'), '::error::100%25 of it');
   assert.equal(errorNote('x'.repeat(900)).length, '::error::'.length + 300);
 });

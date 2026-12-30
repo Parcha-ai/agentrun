@@ -302,7 +302,7 @@ export function commandArgs(argv) {
  *  else the first line. No address is in it. */
 export function errorNote(words) {
   const lines = String(words).split(/\r?\n/).map(line => line.trim()).filter(Boolean);
-  const npm = lines.filter(line => /^npm (?:error|ERR!) (?:code|notarget|[45]\d\d)\b/.test(line)).slice(0, 3);
+  const npm = lines.filter(line => /^npm (?:error|ERR!) (?:code|notarget|peer|[45]\d\d|E[A-Z]+) +\S/.test(line)).slice(0, 3);
   const said = (npm.length ? npm.join('; ') : lines[0] ?? 'no words').replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/gi, '[address]').slice(0, 300);
   return `::error::${said.replaceAll('%', '%25')}`;
 }
