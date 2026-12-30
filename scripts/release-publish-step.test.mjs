@@ -34,7 +34,8 @@ const step = steps.join('\n');
 // or 1 (MISMATCH: other bytes); --pins, the wait before the launcher's upload for the packages it pins, logs its start (`deps`) and
 // passes once npm serves them: at once, a second later for a package in DEPS_LATE, or never for one in DEPS_NEVER (exit 1); --pins
 // --self, the wait for the launcher and the packages it pins, logs its start and passes once they are served: at once, a second
-// later for a package in PINS_LATE, or never for one in PINS_NEVER (exit 1, as the real wait's budget running out); a plain verification waits a little, so the waits can be seen to overlap, then passes unless the package is BAD. For a
+// later for a package in PINS_LATE, never for one in PINS_NEVER (exit 1), or not within the real wait's budget (exit 4, its registry
+// visibility timeout) for one in PINS_UNLISTED, every time, or in PINS_UNLISTED_ONCE, the first time only; a plain verification waits a little, so the waits can be seen to overlap, then passes unless the package is BAD. For a
 // package in KILL_CHECK, --allow-absent first kills the check that runs it, so that check ends without saying what it found.
 const verifier = `import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 const [, , , pkg, flag] = process.argv;
@@ -54,6 +55,8 @@ if (flag === '--pins' && process.argv[5] === undefined) {
   if (process.argv[5] !== '--self') { console.error('unexpected: ' + process.argv.slice(2).join(' ')); process.exit(2); }
   log('pins');
   if (has('PINS_NEVER')) { log('pins-never'); console.error('Registry packuments never listed @scope/a@0.1.0-beta.99 (full: HTTP 404)'); process.exit(1); }
+  const first = readFileSync('events.log', 'utf8').split('\\n').filter(event => event === 'pins ' + pkg).length === 1;
+  if (has('PINS_UNLISTED') || (has('PINS_UNLISTED_ONCE') && first)) { log('pins-unlisted'); console.error('registry visibility timeout after 20 minutes: Registry packuments never listed @scope/a@0.1.0-beta.99 (abbreviated)'); process.exit(4); }
   setTimeout(() => { log('pins-listed'); process.exit(0); }, has('PINS_LATE') ? 1000 : 0);
 } else {
 log('wait');
@@ -398,10 +401,43 @@ test('pins npm never lists hold the launcher tag back as a refused publish: it s
   const { status, stdout, stderr, events, npm, receipts } = await publish({ PINS_NEVER: 'c' });
   assert.equal(status, 1);
   assert.ok(events.includes('pins-never c') && events.includes(`tagged c ${HOLD}`), 'the launcher went up under the holding tag');
+  assert.equal(events.filter(event => event === 'pins c').length, 1, 'a failure other than registry visibility gets no second wait');
+  assert.doesNotMatch(stdout, /waiting once more/);
   assert.deepEqual(npm.filter(line => /\bdist-tag\b/.test(line)), [], 'its tag never moves, and the holding tag stays for a re-run');
   assert.deepEqual(receipts, { a: 'passed', b: 'passed', c: undefined });
   assert.match(stdout, /never listed @scope\/a@0\.1\.0-beta\.99/, 'its log says which pin npm never listed');
   assert.match(stderr, /npm refused publishing c; every package published was verified/);
+});
+
+// beta.1046 and beta.1053: npm accepted every upload and listed one pin more than 20 minutes later, after the launcher's wait gave up;
+// the verification that followed found every version listed. A wait that ends on registry visibility gets one more budget.
+test('a launcher wait that ends on registry visibility waits once more: npm listing the pins then moves its tag, and the release passes', async () => {
+  const { status, stdout, stderr, events, npm, receipts } = await publish({ PINS_UNLISTED_ONCE: 'c' });
+  assert.equal(status, 0, stderr);
+  assert.deepEqual(events.filter(event => /^pins(-unlisted|-listed)? c$/.test(event)), ['pins c', 'pins-unlisted c', 'pins c', 'pins-listed c']);
+  assert.match(stdout, /^npm does not list every release package c needs after one wait; waiting once more\.$/m);
+  assert.ok(npm.includes(moved('latest')) && npm.includes(UNHELD), npm.join('\n'));
+  assert.ok(stdout.includes('The launcher c went out under latest.'), stdout);
+  assert.deepEqual(receipts, { a: 'passed', b: 'passed', c: 'passed' });
+});
+
+test('pins npm does not list within two waits hold the launcher back as a visibility timeout, not a refusal: the others are verified, and the step fails naming it', async () => {
+  const { status, stdout, stderr, events, npm, receipts } = await publish({ PINS_UNLISTED: 'c' });
+  assert.equal(status, 1);
+  assert.equal(events.filter(event => event === 'pins-unlisted c').length, 2, 'two waits, no third');
+  assert.ok(events.includes(`tagged c ${HOLD}`), 'the launcher went up under the holding tag');
+  assert.deepEqual(npm.filter(line => /\bdist-tag\b/.test(line)), [], 'its tag never moves, and the holding tag stays for a re-run');
+  assert.deepEqual(receipts, { a: 'passed', b: 'passed', c: undefined });
+  assert.match(stdout, /registry visibility timeout after 20 minutes: Registry packuments never listed @scope\/a@0\.1\.0-beta\.99/, 'its log names the version');
+  assert.match(stderr, /^registry visibility timeout: npm accepted c but did not list every release package it needs within two waits, so its tag did not move/m);
+  assert.doesNotMatch(stderr, /npm refused/);
+});
+
+test('a visibility timeout is reported beside a refused upload, and both fail the step', async () => {
+  const { status, stderr } = await publish({ PINS_UNLISTED: 'c', PUBLISH_FAILS: 'a' });
+  assert.equal(status, 1);
+  assert.match(stderr, /registry visibility timeout: npm accepted c /);
+  assert.match(stderr, /npm refused publishing a; every package published was verified/);
 });
 
 // After a refused upload a pin may never come, so the launcher goes up only once npm serves what it pins: a launcher on npm whose
@@ -839,7 +875,7 @@ test('a re-run whose earlier attempts logged no tag, or whose logs cannot be rea
 
 // An attempt that ended between the launcher's upload and its move: the re-run finds it on npm under the holding tag alone.
 test('a re-run after the launcher\'s tag move failed moves it, uploads nothing, and reads latest back', async () => {
-  for (const first of [{ MOVE_REFUSED: 'c' }, { PINS_NEVER: 'c' }, { OLDER_LAUNCHERS_FAIL: '1' }]) {
+  for (const first of [{ MOVE_REFUSED: 'c' }, { PINS_NEVER: 'c' }, { PINS_UNLISTED: 'c' }, { OLDER_LAUNCHERS_FAIL: '1' }]) {
     const [failed, again] = await publishRuns([first, {}]);
     assert.equal(failed.status, 1, JSON.stringify(first));
     assert.ok(!failed.stdout.includes('The launcher c went out under'), failed.stdout);
