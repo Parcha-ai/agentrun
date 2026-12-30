@@ -1,10 +1,24 @@
 // The offload tool's name, words and setting, read by the tool table, the tool list and the label apart from the code that
 // runs it.
+import type { ComputerIntervalRow } from "./store/index.js";
 import type { OffloadSize } from "./workspace/offload-computer.js";
 
 export const OFFLOAD_TOOL = "offload";
 /** The second computer's label's value (RUN_ROLE_LABEL), and its interval row's kind. */
 export const OFFLOAD = "offload";
+/** The longest a second computer lives: its provider ends it then, whatever became of this server. */
+export const OFFLOAD_LIFE_MS = 60 * 60_000;
+/** What its interval row's provider id starts with until its provider named it: whether there is one isn't known yet. */
+export const OFFLOAD_MAKING = "making:";
+/** How long the computer of `row` lived, in ms, an open one up to `at`: an open second one no further than the longest it
+ *  lives; an ended one's row has that end already. */
+export function livedMsOf(row: Pick<ComputerIntervalRow, "kind" | "startedAt" | "endedAt">, at: number): number {
+  const end = row.endedAt ?? (row.kind === OFFLOAD ? Math.min(at, row.startedAt + OFFLOAD_LIFE_MS) : at);
+  return Math.max(0, end - row.startedAt);
+}
+/** The part of that the run is billed for, in ms: what its claims booked. The one reading of it, for the run's usage lines
+ *  (a quantity less its unheld part) and for what a host is told of a second computer. */
+export const heldMsOf = (row: Pick<ComputerIntervalRow, "kind" | "startedAt" | "endedAt" | "bookedMs">, at: number): number => Math.min(livedMsOf(row, at), row.bookedMs);
 /** The operator's switch: `1` on, anything else off. Who may have one is the launch hook's host's to say (offload-check.ts). */
 export const OFFLOAD_ENV = "AGENTRUN_OFFLOAD";
 export const offloadOn = (env: NodeJS.ProcessEnv | undefined): boolean => env?.[OFFLOAD_ENV] === "1";

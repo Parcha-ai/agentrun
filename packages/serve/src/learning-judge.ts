@@ -175,8 +175,9 @@ export type ComputerNeededQuestion = { readonly kind: "computer_needed"; readonl
 /** A second computer a run would take for one heavy command, put to the host before it is made (offload-check.ts): its
  *  provider and size, and the longest it lives. A workspace, caller or call this server doesn't know is left out. */
 export type ComputerCheckQuestion = { readonly kind: "computer_check"; readonly run_id: string; readonly workspace?: string; readonly caller?: string; readonly call_id?: string; readonly provider: string; readonly cpus: number; readonly memory_mb: number; readonly max_seconds: number };
-/** That computer is gone: a note, its answer read by nobody. */
-export type ComputerEndedQuestion = Pick<ComputerCheckQuestion, "run_id" | "workspace" | "call_id" | "provider"> & { readonly kind: "computer_ended" };
+/** That computer is gone: a note, its answer read by nobody. `seconds`: the time of it the run is billed for, as its usage
+ *  lines count it, to the nearest whole second; left out where that is not final or not known, and where none was made. */
+export type ComputerEndedQuestion = Pick<ComputerCheckQuestion, "run_id" | "workspace" | "call_id" | "provider"> & { readonly kind: "computer_ended"; readonly seconds?: number };
 /** Any question the host is asked: a learning end's, a tool check's, what a run is about to be given, a send, a run's
  *  GitHub token, or a person's message. */
 export type HostQuestion = PhoneCallQuestion | LearningQuestion | ToolCheckQuestion | ConnectorResultQuestion | ServedQuestion | EmailSendQuestion | GithubTokenQuestion | PullRequestQuestion | ConnectionQuestion | MessageCheckQuestion | ModelLoginQuestion | ComputerNeededQuestion | ComputerCheckQuestion | ComputerEndedQuestion;

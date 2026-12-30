@@ -74,7 +74,7 @@ import { runCutValues } from "./run-cut.js";
 import { type SignInReader, WITHHELD_SIGN_IN } from "./run-view.js";
 import { type ComputerIntervalRow, FINAL_STATES, type RunAttemptRow, type Store } from "./store/index.js";
 import { COMPUTE_UNITS, type ComputeResource, type ComputeUnit, computeStretchOf, computeTag, resourcesOf, unmetered } from "./compute-cost.js";
-import { OFFLOAD } from "./offload-names.js";
+import { heldMsOf, livedMsOf, OFFLOAD, OFFLOAD_MAKING } from "./offload-names.js";
 import { type EntryLike, TOOL_UNMETERED } from "./timeline/index.js";
 
 /** The meters a run's lines are on: the contract's `tokens` and `browser_time`, and this server's `tools` and
@@ -958,25 +958,30 @@ const micro = (value: number) => Math.round(value * 1e6) / 1e6;
  *  its figure, an open one's up to `at` (the read), and the part no claim held (its life less its booked time) apart in
  *  `unheld_quantity` (0 for a provider that bills nothing: none of its time costs anything, booked or not, so none is
  *  outside the run's cost). Its money is what the run's ledger booked for it (`booked`, by computeKey): `estimate` when any was;
- *  $0 for a provider that bills nothing, and for ended second computers (kind `offload`) the run never booked: one is
- *  made only where its provider has a price, so its time is all unheld, not of unknown cost; else `unpriced`, its usd null. A figure no one said makes its quantity null. */
+ *  $0 for a provider that bills nothing, and for second computers (kind `offload`) the run never booked: one is made only
+ *  where its provider has a price, so its time, open or ended, is all unheld, not of unknown cost; else `unpriced`, its
+ *  usd null. A figure no one said makes its quantity null. All attempts together, a second computer's end never takes away
+ *  unheld time an earlier read had: one its provider hasn't named yet, which may never have been, is on no line, and an
+ *  open one's time is counted no further than the longest it can live. */
 export function computeLinesOf(rows: readonly ComputerIntervalRow[], at: number, booked: ReadonlyMap<string, { booked: ReturnType<typeof joined>; at: AttemptTag }>, spans: (from: number, to: number) => { at: AttemptTag; ms: number }[]): RunUsageLine[] {
   type Sum = { provider: string; resource: ComputeResource; gpuType: string | null; quantity: number | null; unheld: number | null; open: number; at: AttemptTag; offload?: boolean };
   const sums = new Map<string, Sum>();
   for (const row of rows) {
-    const end = row.endedAt ?? at;
-    const livedS = Math.max(0, end - row.startedAt) / 1000;
-    const unheldS = Math.max(0, livedS - row.bookedMs / 1000);
+    const second = row.kind === OFFLOAD;
+    if (second && row.providerId.startsWith(OFFLOAD_MAKING)) continue;
+    const livedMs = livedMsOf(row, at);
+    const livedS = livedMs / 1000;
+    const unheldS = (livedMs - heldMsOf(row, at)) / 1000;
     // Its time is the claims' that held it, by each claim's window (a computer kept across a park is billed by the claim
     // that resumed it), so each stretch sits with the attempt whose bookings paid for it. The part no claim held is kept
     // per computer alone: it is spread over the windows by their share of its life.
-    const pieces = spans(row.startedAt, end);
+    const pieces = spans(row.startedAt, row.startedAt + livedMs);
     for (const span of pieces) {
       const share = livedS > 0 ? span.ms / 1000 / livedS : 1;
       for (const one of resourcesOf(row)) {
         const key = computeKey(row.provider, computeTag(one), span.at);
         const sum = sums.get(key) ?? { provider: row.provider, resource: one.resource, gpuType: one.gpuType, quantity: 0, unheld: 0, open: 0, at: span.at, offload: true };
-        sum.offload &&= row.kind === OFFLOAD && row.endedAt !== null && (one.resource === "vcpu" || one.resource === "memory");
+        sum.offload &&= second && (one.resource === "vcpu" || one.resource === "memory");
         sum.quantity = sum.quantity === null || one.perSecond === null ? null : sum.quantity + one.perSecond * (span.ms / 1000);
         sum.unheld = sum.unheld === null || one.perSecond === null ? null : sum.unheld + one.perSecond * unheldS * share;
         // An open computer counts once, on the line of the window it is in now.

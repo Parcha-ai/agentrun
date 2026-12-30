@@ -10,6 +10,7 @@ import { hookServer } from "./trigger-support.mjs";
 
 const { offloadCheckOf } = await import("../dist/offload-check.js");
 const { besideLearningJudge, LEARNING_JUDGE_KEY, startLearningRelay, writeLearningJudge } = await import("../dist/learning-judge.js");
+const { computeLinesOf } = await import("../dist/run-usage.js");
 const { mintSecret } = await import("../dist/standard-webhooks.js");
 
 const KEY = randomBytes(32);
@@ -44,6 +45,7 @@ for (const relay of [false, true]) test(`asked before each one is made, ${relay 
     const got = await one.claim.offload.take(size, undefined, one.check());
     assert.equal(got.ok, true, got.words);
     assert.equal(one.asks("computer_check").length, n, "a second one asks again: a yes is never used twice");
+    one.clock.at += n === 1 ? 90_000 : 61 * 60_000;
     await one.claim.offload.letGo("its command is over");
     await until(() => one.asks("computer_ended").length === n, "the host hears that it is gone");
   }
@@ -53,7 +55,10 @@ for (const relay of [false, true]) test(`asked before each one is made, ${relay 
   assert.notEqual(event_id, second.event_id);
   assert.equal(one.hook.got[0].headers["webhook-id"], event_id);
   const { event_id: _id, ...ended } = one.asks("computer_ended")[0];
-  assert.deepEqual(ended, { kind: "computer_ended", run_id: "run-1", workspace: "ws-1", call_id: "call-1", provider: "modal" });
+  assert.deepEqual(ended, { kind: "computer_ended", run_id: "run-1", workspace: "ws-1", call_id: "call-1", provider: "modal", seconds: 90 }, "the time it is billed for, in whole seconds");
+  assert.equal(one.asks("computer_ended")[1].seconds, 3600, "never above the longest it lives");
+  const held = (await one.rows()).map((row) => computeLinesOf([row], one.clock.at, new Map(), (from, to) => [{ at: { attempt: null, billable: true }, ms: to - from }]).find((line) => line.resource === "vcpu")).map((line) => line.quantity - line.unheld_quantity);
+  assert.deepEqual(held, one.asks("computer_ended").map((sent, n) => sent.seconds * [8, 16][n]), "the held part of its usage line");
 });
 
 test("a refusal is given in the host's words, and any answer that is no yes makes no computer", async (t) => {
@@ -99,6 +104,15 @@ test("a yes is taken only as this server sealed it, only within a minute, and wh
   const refused = await setUp(t, { on: { create: async () => ({ ok: false, error: { code: "limit", message: "full" } }) } });
   assert.equal((await refused.claim.offload.take(4, undefined, refused.check())).ok, false);
   await until(() => refused.asks("computer_ended").length === 1, "the host hears that none came of its yes");
+  assert.equal("seconds" in refused.asks("computer_ended")[0], false, "nothing ran");
+
+  const unwritten = await setUp(t);
+  assert.equal((await unwritten.claim.offload.take(4, undefined, unwritten.check())).ok, true);
+  t.mock.method(unwritten.real.computerIntervals, "booked", async () => { throw new Error("down"); });
+  unwritten.clock.at += 60_000;
+  await unwritten.claim.offload.letGo("its command is over");
+  await until(() => unwritten.asks("computer_ended").length === 1, "the host hears that it is gone");
+  assert.equal("seconds" in unwritten.asks("computer_ended")[0], false, "a booked time its row lacks is no figure");
 
   const late = await setUp(t);
   const check = late.check();

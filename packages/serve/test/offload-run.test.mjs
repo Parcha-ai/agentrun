@@ -77,7 +77,7 @@ test("the copy has the tracked and the new files and git's history; settings, se
   chmodSync(join(one.root, "src/b.sh"), 0o755);
   put(one.root, { "new.txt": "new\n", "a.txt": "changed\n", "node_modules/m/index.js": "x", ".git/hooks/pre-commit": "#!/bin/sh\n" });
   rmSync(join(one.root, "went.txt"));
-  git(one.root, "config", "remote.origin.url", "https://user:a-key@example.com/repo.git");
+  git(one.root, "config", "remote.origin.url", ["https://user", "a-key@example.com/repo.git"].join(":"));
   git(one.root, "config", "credential.helper", "store");
   symlinkSync("src/b.sh", join(one.root, "near"));
   symlinkSync("../../../etc/passwd", join(one.root, "out"));

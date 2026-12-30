@@ -13,7 +13,7 @@ const { startJanitor } = await import("../dist/workspace/computer-janitor.js");
 const { computeMeter } = await import("../dist/compute-cost.js");
 const { intervalWrites } = await import("../dist/workspace/computer-intervals.js");
 const { runEndComputers } = await import("../dist/workspace/run-end-computers.js");
-const { computeLinesOf, runUsageOverStore } = await import("../dist/run-usage.js");
+const { computeLinesOf, runUsageOverStore, usageLinesOf } = await import("../dist/run-usage.js");
 const { archilWorkspace, serverIdOf } = await import("../dist/workspace/index.js");
 const { runLabels } = await import("@parcha/agentrun-computer");
 
@@ -34,9 +34,10 @@ async function setUp(t, { cap, on, epoch = 1 } = {}) {
   const left = (more = {}) => ({ store, computers: computersOf(account), env: {}, sealKey: randomBytes(32), now: () => clock.at, log: (line) => lines.push(line), ...more });
   return { store, real, holds, clock, account, run, lines, time, claim, rows, left };
 }
-/** Once `check` holds, with setTimeout stopped. */
+/** Once `check` holds, with setTimeout stopped: 10 s of the real clock, never a number of turns, which are over in
+ *  milliseconds, before a database apart from this process has answered. */
 const turns = async (check) => {
-  for (let n = 0; n < 5_000 && !(await check()); n++) await new Promise((resolve) => setImmediate(resolve));
+  for (const from = performance.now(); performance.now() - from < 10_000 && !(await check()); ) await new Promise((resolve) => setImmediate(resolve));
   assert.ok(await check());
 };
 const gone = (one) => turns(async () => one.account.machines.size === 0 && (await one.rows()).every((row) => row.endedAt !== null));
@@ -122,6 +123,24 @@ test("a run with no cap: an hour of 16 processors goes through, its whole time b
   assert.equal(computer.gone.aborted, false);
   await claim.offload.letGo("done");
   assert.ok(Math.abs(one.run.spent() - usd(16, 64, 3600)) < 1e-6, `${one.run.spent()}`);
+});
+
+test("no time past its 60 minutes is billed: a silent step from minute 58 on books 2 minutes, and its dollars are its quantity's", async (t) => {
+  const one = await setUp(t, { cap: Infinity });
+  const claim = await one.claim();
+  await taken(claim, 16);
+  for (const [at, minutes] of [[58, 58], [63, 60]]) {
+    one.clock.at = T0 + at * MINUTE;
+    one.time.tick();
+    await until(async () => (await one.rows())[0].bookedMs === minutes * MINUTE, `${minutes} minutes are booked`);
+  }
+  await until(() => one.run.held() === 0, "nothing is held for a stretch past them");
+  one.clock.at = T0 + 65 * MINUTE;
+  await claim.offload.letGo("done");
+  assert.deepEqual((await one.rows()).map((row) => [row.endedAt, row.bookedMs]), [[T0 + 60 * MINUTE, 60 * MINUTE]]);
+  const lines = await usageOf(one);
+  assert.deepEqual(lines.map((line) => line.slice(1, 4)), [["vcpu", 16 * 3600, 0], ["memory", 64 * 3600, 0]]);
+  for (const [n, price] of [usd(1, 0, 1), usd(0, 1, 1)].entries()) assert.ok(Math.abs(lines[n][5] - lines[n][2] * price) < 1e-6);
 });
 
 test("a next stretch the cap has no room for lets the second computer go, and the run is not paused", async (t) => {
@@ -489,22 +508,123 @@ test("the run's usage lines after a delete that failed: its time up to its real 
   let fails = 2;
   const one = await setUp(t, { on: { release: async (ref, machines) => ((one.clock.at += MINUTE / 2), fails-- > 0 ? { ok: false, error: { code: "unreachable", message: "down" } } : (machines.delete(ref.id), { ok: true, value: undefined })) } });
   const claim = await one.claim();
-  await taken(claim);
+  const told = [];
+  assert.equal((await claim.offload.take(4, undefined, { ask: async () => undefined, ended: (...said) => told.push(said) })).ok, true);
   one.clock.at += MINUTE;
   await claim.offload.letGo("done");
   await turns(() => fails === 0);
   one.clock.at += MINUTE / 2;
   t.mock.timers.tick(MINUTE);
   await gone(one);
+  await turns(() => told.length > 0);
+  assert.deepEqual(told, [["modal", 60]], "the host hears it once, with its billed time and not the time until it was gone");
   const lines = await usageOf(one);
   assert.deepEqual(lines.map((line) => line.slice(0, 5)), [["modal", "vcpu", 720, 480, "estimate"], ["modal", "memory", 2880, 1920, "estimate"]]);
+  assert.equal(told[0][1] * 4, lines[0][2] - lines[0][3], "the time the host hears is the held part of its line");
   assert.ok(Math.abs(lines[0][5] + lines[1][5] - usd(4, 16, 60)) < 1e-9);
 });
 
-test("an own computer nobody booked stays unpriced, alone or on one line with a second one", () => {
+test("an own computer nobody booked stays unpriced, alone or on one line with a second one; a second one alone is at $0, open or ended", () => {
   const row = (kind, more = {}) => ({ runId: "run-1", provider: "modal", providerId: kind, kind, gpuType: null, gpuCount: null, cpus: 4, memoryMb: 4096, diskGb: null, startedAt: T0, endedAt: T0 + MINUTE, kept: false, bookedMs: 0, ...more });
   const basis = (...rows) => computeLinesOf(rows, T0 + MINUTE, new Map(), (from, to) => [{ at: { attempt: null, billable: true }, ms: to - from }])[0].basis;
-  assert.deepEqual([basis(row("sandbox")), basis(row("sandbox"), row("offload")), basis(row("offload"), row("sandbox")), basis(row("offload", { endedAt: null })), basis(row("offload"))], ["unpriced", "unpriced", "unpriced", "unpriced", "estimate"]);
+  assert.deepEqual([basis(row("sandbox")), basis(row("sandbox"), row("offload")), basis(row("offload"), row("sandbox")), basis(row("offload", { endedAt: null })), basis(row("offload"))], ["unpriced", "unpriced", "unpriced", "estimate", "estimate"]);
+  const [open] = computeLinesOf([row("offload", { endedAt: null })], T0 + MINUTE, new Map(), (from, to) => [{ at: { attempt: null, billable: true }, ms: to - from }]);
+  assert.deepEqual([open.usd, open.quantity, open.unheld_quantity, open.open_computers], [0, 240, 240, 1], "one still open: all of its time unheld");
+});
+
+/** The compute lines of a run of two attempts, the first cut by a drain and the second from its fifth minute, read at
+ *  minute `read`: `rows` as [id, kind, processors, from, to (null: open)] in minutes, with 4 GiB a processor, or 2 for the
+ *  run's own; `booked` as [id, from, to, the attempt that booked it, whether in its end-of-run turn]. */
+function linesOf(rows, booked, read = 10) {
+  const minute = (n) => T0 + n * MINUTE;
+  const claimed = (epoch, journalFrom, at) => ({ runId: "run-1", epoch, turn: 1, attempt: epoch, cause: epoch > 1 ? "drain" : null, cut: epoch === 1 ? "drain" : null, runner: "r", from: epoch === 1 ? "queued" : "running", journalFrom, claimedAt: at });
+  const gib = ([, kind, cpus]) => cpus * (kind === "offload" ? 4 : 2);
+  const intervals = rows.map((row) => {
+    const [providerId, kind, cpus, from, to] = row;
+    const bookedMs = booked.filter(([id]) => id === providerId).reduce((sum, [, a, b]) => sum + (b - a) * MINUTE, 0);
+    return { runId: "run-1", provider: "modal", providerId, kind, gpuType: null, gpuCount: null, cpus, memoryMb: gib(row) * 1024, diskGb: null, startedAt: minute(from), endedAt: to === null ? null : minute(to), kept: false, bookedMs };
+  });
+  const entries = [{ id: "1", conversationId: 1, kind: "agentrun.session.key", data: { key: "paid-tools", conversation: 9 } }];
+  const next = { 1: 2, 2: 100 };
+  let turn = 0;
+  const learned = new Set();
+  for (const [id, from, to, attempt, learning] of booked) {
+    const row = rows.find(([one]) => one === id);
+    for (const [tag, cost] of [["vcpu", usd(row[2], 0, (to - from) * 60)], ["memory", usd(0, gib(row), (to - from) * 60)]]) {
+      turn += 1;
+      const add = (kind, data) => {
+        const entry = { id: String(next[attempt]++), conversationId: 9, kind, data: { turn, ...data } };
+        entries.push(entry);
+        if (learning) learned.add(entry);
+      };
+      add("runner.request", { model: "paid:compute", paid: true, charged_by: "modal", tool: "compute", tag, ref: `compute:modal:${id}:${tag}@${minute(from)}-${minute(to)}`, owed: true });
+      add("runner.turn", { usd: cost, bookedUsd: cost, rule: "answered" });
+    }
+  }
+  entries.sort((a, b) => Number(a.id) - Number(b.id));
+  return usageLinesOf(entries.filter((entry) => !learned.has(entry)), undefined, new Map(), { rows: intervals, at: minute(read) }, [claimed(1, 1, T0), claimed(2, 100, minute(5))], entries).lines.filter((line) => line.meter === "compute_time");
+}
+/** All attempts' unheld part of a resource, and the held one, as whoever bills by them adds them up. */
+const sumsOf = (lines, resource = "vcpu") => lines.filter((line) => line.resource === resource).reduce(([unheld, held], line) => [unheld + line.unheld_quantity, held + line.quantity - line.unheld_quantity], [0, 0]).map((sum) => Math.round(sum * 1e3) / 1e3);
+
+const SECOND = [["lost", "offload", 4, 1, 8], ["paid", "offload", 16, 6, 9], ["open", "offload", 8, 9, null]];
+const OWN = ["own", "sandbox", 2, 0, 10];
+for (const [name, rows, booked, sums] of [
+  ["one second computer never booked over both attempts, a larger one booked in part, and one still open", SECOND, [["paid", 6, 8, 2]], [3120, 1920]],
+  ["the same beside the run's own at that provider, a minute of it booked by nobody", [OWN, ...SECOND], [["own", 0, 4, 1], ["own", 5, 10, 2], ["paid", 6, 8, 2]], [3240, 3000]],
+  ["the same with that minute booked by the attempt after it", [OWN, ...SECOND], [["own", 0, 4, 1], ["own", 4, 5, 2], ["own", 5, 10, 2], ["paid", 6, 8, 2]], [3120, 3120]],
+  ["the run's own alone, that minute booked by nobody", [OWN], [["own", 0, 4, 1], ["own", 5, 10, 2]], [120, 1080]],
+  ...[4, 8, 16].map((cpus) => [`a second computer of ${cpus} processors, six of its seven minutes booked over both attempts`, [["paid", "offload", cpus, 1, 8]], [["paid", 2, 5, 1], ["paid", 5, 8, 2]], [cpus * 60, cpus * 360]]),
+]) test(`all attempts together, the time held is what the dollars are for: ${name}`, () => {
+  const lines = linesOf(rows, booked);
+  assert.deepEqual(sumsOf(lines), sums);
+  assert.deepEqual([...new Set(lines.map((line) => line.basis))], ["estimate"]);
+  for (const resource of ["vcpu", "memory"]) {
+    const [, held] = sumsOf(lines, resource);
+    const dollars = lines.filter((line) => line.resource === resource).reduce((sum, line) => sum + line.usd, 0);
+    assert.ok(Math.abs((resource === "vcpu" ? usd(held, 0, 1) : usd(0, held, 1)) - dollars) < 1e-9, `${resource}: ${held} held, the lines say ${dollars}`);
+  }
+});
+
+test("a cut attempt's second computer stays on that attempt's line, and the next attempt's line has its own time alone; both are billable", () => {
+  const lines = linesOf([OWN, ["first", "offload", 16, 1, 4]], [["own", 0, 5, 1], ["own", 5, 10, 2], ["first", 1, 3, 1]]);
+  assert.deepEqual(lines.map((line) => [line.resource, line.attempt, line.billable, line.quantity, line.unheld_quantity]), [
+    ["vcpu", 1, true, 3480, 960], ["vcpu", 2, true, 600, 0], ["memory", 1, true, 12_720, 3840], ["memory", 2, true, 1200, 0],
+  ]);
+  for (const line of lines) {
+    const held = line.quantity - line.unheld_quantity;
+    assert.ok(Math.abs((line.resource === "vcpu" ? usd(held, 0, 1) : usd(0, held, 1)) - line.usd) < 1e-9);
+  }
+  // Were an attempt marked not billable, its time would be on a line of its own all the same.
+  const row = { runId: "run-1", provider: "modal", providerId: "first", kind: "offload", gpuType: null, gpuCount: null, cpus: 4, memoryMb: 16_384, diskGb: null, startedAt: T0, endedAt: T0 + MINUTE, kept: false, bookedMs: 0 };
+  const split = computeLinesOf([row], T0 + MINUTE, new Map(), () => [{ at: { attempt: 1, billable: false }, ms: MINUTE / 2 }, { at: { attempt: 2, billable: true }, ms: MINUTE / 2 }]);
+  assert.deepEqual(split.filter((line) => line.resource === "vcpu").map((line) => [line.attempt, line.billable, line.quantity, line.unheld_quantity, line.usd]), [[1, false, 120, 120, 0], [2, true, 120, 120, 0]]);
+});
+
+test("from one read to a later one a second computer's unheld part never goes down: never named, past its longest life, or its minutes on another attempt's line", () => {
+  const own = [["own", 0, 5, 1], ["own", 5, 10, 2]];
+  const without = sumsOf(linesOf([OWN], own));
+  const making = ["making:run-1#2#offload-1", "offload", 8, 6, null];
+  assert.deepEqual(sumsOf(linesOf([OWN, making], own)), without, "one that may never have been is on no line, so its row's end takes nothing away");
+  const reads = [
+    linesOf([OWN, ["second", "offload", 8, 6, null]], own, 65), linesOf([OWN, ["second", "offload", 8, 6, null]], own, 75), linesOf([OWN, ["second", "offload", 8, 6, 66]], own, 80),
+  ].map((lines) => sumsOf(lines));
+  assert.deepEqual(reads, [[8 * 59 * 60, 1200], [8 * 3600, 1200], [8 * 3600, 1200]], "counted to its longest life, as its row is closed at");
+  const moved = (attempt) => sumsOf(linesOf([OWN, ["second", "offload", 8, 6, 9]], [["own", 0, 4, 1], ["own", 4, 5, attempt], ["own", 5, 10, 2]]));
+  assert.deepEqual(moved(1), moved(2), "a minute on another attempt's line changes no sum");
+});
+
+test("a stretch booked only after a read takes its time out of the unheld part, in any run; the held part never goes down", () => {
+  for (const rows of [[OWN], [OWN, ["second", "offload", 8, 6, 9]]]) {
+    const [before, after] = [[["own", 0, 4, 1], ["own", 5, 10, 2]], [["own", 0, 4, 1], ["own", 5, 10, 2], ["own", 4, 5, 2]]].map((booked) => sumsOf(linesOf(rows, booked)));
+    assert.deepEqual([after[0] - before[0], after[1] - before[1]], [-120, 120]);
+  }
+});
+
+test("time the end-of-run turn booked is held in a run with a second computer as in one without, though no line has its money", () => {
+  const booked = [["own", 0, 5, 1], ["own", 5, 8, 2], ["own", 8, 10, 2, true]];
+  assert.deepEqual(sumsOf(linesOf([OWN], booked)), [0, 1200]);
+  assert.deepEqual(sumsOf(linesOf([OWN, ["second", "offload", 8, 6, 7]], booked)), [480, 1200], "the second one's minute, booked by nobody, is all that is unheld");
 });
 
 test("a run at rest with one left: gone at the janitor's next pass; one a claim holds, or takes up meanwhile, keeps its own", async (t) => {

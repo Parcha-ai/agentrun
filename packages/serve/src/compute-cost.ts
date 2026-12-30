@@ -279,6 +279,9 @@ export type ComputeMeterOptions = {
   /** How long a computer has been silent, in ms (0 or undefined: it answers): its time is booked up to its last answer.
    *  What is not booked is no one's until the computer answers again, and is booked then, once. */
   readonly silentFor?: (provider: string, providerId: string) => Promise<number | undefined>;
+  /** The time no computer of this meter is billed past (a second computer's longest life, from its row's start): what runs
+   *  after it is booked and held by nothing. Absent: there is none. */
+  readonly until?: () => number;
   /** Runs `tick` every `ms` until the answer is called; default setInterval, unref'd. */
   readonly every?: (tick: () => void, ms: number) => () => void;
   readonly log?: (line: string) => void;
@@ -323,10 +326,11 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
   };
   /** Whether the run's cap can judge a step now: false while the run's spec, whose cap it is, is built. */
   const judging = () => ledger.judges?.() !== false;
-  /** Up to when `one`'s time may be booked now (ComputeMeterOptions.silentFor), never before its last booking. */
+  const until = options.until ?? (() => Infinity);
+  /** Up to when `one`'s time may be booked now (ComputeMeterOptions.silentFor, until), never before its last booking. */
   const upToOf = async (one: { readonly provider: string; readonly providerId: string; readonly from: number }): Promise<number> => {
     const silent = (await options.silentFor?.(one.provider, one.providerId).catch(() => undefined)) ?? 0;
-    return Math.max(one.from, now() - silent);
+    return Math.max(one.from, Math.min(now() - silent, until()));
   };
   const stretchUsd = (priced: readonly Priced[]) => microUsd(priced.reduce((sum, one) => sum + one.usdPerSecond, 0) * COMPUTE_STRETCH_S);
   const basisOf = (provider: string, priced: readonly Priced[]) =>
@@ -369,7 +373,7 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
     const last = one.hold;
     one.hold = undefined;
     await last?.drop();
-    if (endingNow) return;
+    if (endingNow || one.from >= until()) return;
     // Time that ran and could not be booked (its computer has not answered since) still counts against the run's cap: it
     // is held beside the next stretch, and booked or given back once it is known.
     const waiting = Math.max(0, now() - one.from) / (COMPUTE_STRETCH_S * 1000);

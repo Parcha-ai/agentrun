@@ -13,8 +13,8 @@ export const OFFLOAD_YES_MS = 60_000;
 export type OffloadCheck = {
   /** The words it is refused in; undefined once the host allowed it, or where there is no host to ask. */
   ask(of: Pick<ComputerCheckQuestion, "provider" | "cpus" | "memory_mb" | "max_seconds">): Promise<string | undefined>;
-  /** Tells the host that the computer is gone, once, for one it allowed. */
-  ended(provider: string): void;
+  /** Tells the host that the computer is gone, and the time it is billed for where that is final, once, for one it allowed. */
+  ended(provider: string, seconds?: number): void;
 };
 
 /** The check of one call of a run, by the server's row read at the ask: the server's host in this process when the runner is
@@ -35,10 +35,10 @@ export function offloadCheckOf(settings: AskStore, sealKey: Buffer | undefined, 
       if ("refused" in verdict) return hostWordsOf(verdict.message) ?? "This server's host refused a second computer.";
       return `This server's host could not say whether a second computer may be made (${verdict.unjudged}), so none was made. Try again.`;
     },
-    ended(provider) {
+    ended(provider, seconds) {
       if (!allowed) return;
       allowed = false;
-      void asked(settings, data, { kind: "computer_ended", event_id: eventId(), run_id: of.run_id, ...(of.workspace ? { workspace: of.workspace } : {}), ...(of.call_id ? { call_id: of.call_id } : {}), provider }, now() + LAUNCH_HOOK_TIMEOUT_MS, clock).catch(() => undefined);
+      void asked(settings, data, { kind: "computer_ended", event_id: eventId(), run_id: of.run_id, ...(of.workspace ? { workspace: of.workspace } : {}), ...(of.call_id ? { call_id: of.call_id } : {}), provider, ...(seconds === undefined ? {} : { seconds }) }, now() + LAUNCH_HOOK_TIMEOUT_MS, clock).catch(() => undefined);
     },
   };
 }
