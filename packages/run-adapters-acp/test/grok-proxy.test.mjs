@@ -15,7 +15,7 @@ import { modelPortFor, RUNNER_RECORDS } from '@parcha/agentrun-kernel';
 import { startModelProxy, streamErrorOf } from '@parcha/agentrun-kernel/host';
 import { beforeRequestOf } from '@parcha/agentrun-kernel/kernel/cap';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
-import { acpAdapter, applyGrok, checkGrokCalls, goosePolicy, GROK_COMPACTION, GROK_EVENT_CAP, GROK_MCP_TOOLS, GROK_PROXY_ENV, GROK_REFUSED_TOOL, GROK_SOCKETS, GROK_SUMMARY_AGAIN, GROK_SUMMARY_UNFINISHED, GROK_UNREAD_TOOL, grokCallAllowed, grokPolicy, grokProxy, grokSideCall, grokToolCheck, grokUsage } from '@parcha/agentrun-harness-acp';
+import { acpAdapter, applyGrok, checkGrokCalls, goosePolicy, GROK_COMPACTION, GROK_EVENT_CAP, GROK_MCP_TOOLS, GROK_PROXY_ENV, GROK_REFUSED_TOOL, GROK_SOCKETS, GROK_SPOKEN_BYTES, GROK_SUMMARY_AGAIN, GROK_SUMMARY_UNFINISHED, GROK_UNREAD_TOOL, grokCallAllowed, grokPolicy, grokProxy, grokSideCall, grokSpoken, grokToolCheck, grokUsage } from '@parcha/agentrun-harness-acp';
 import { fakeAnthropic } from './fake-anthropic.mjs';
 import { fakeEvents, fakeRecipe, openSession, scratch, tool, until } from './helpers.mjs';
 
@@ -266,6 +266,56 @@ test("a summary's text is held to its end: whole at end_turn, and at any other e
   assert.ok(!late.includes('content_block'), 'nor does one that goes on past its end');
   const { said: words } = await run([...head, 'event: error\ndata: the upstream went away\n\n']);
   assert.match(words, /event: error\ndata: the upstream went away/);
+});
+
+test('a whole summary gets, once and at its end, the messages the session was given; one that did not finish gets nothing', async () => {
+  const calls = { server: 'agentrun', tools: new Set(['echo']) };
+  const answer = async (stop, besides, content = 'SUMMED') => {
+    const pieces = [
+      sse({ type: 'message_start', message: { id: 'm', type: 'message', role: 'assistant', content: [], usage: { input_tokens: 5, output_tokens: 1 } } }),
+      sse({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }),
+      sse({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: content } }),
+      sse({ type: 'content_block_stop', index: 0 }),
+      sse({ type: 'message_delta', delta: { stop_reason: stop }, usage: { output_tokens: 9 } }),
+      sse({ type: 'message_stop' }),
+    ];
+    const said = await new Response(new Blob(pieces).stream().pipeThrough(grokToolCheck(calls, () => {}, () => {}, undefined, besides))).text();
+    return { said, text: eventsIn(said).map((event) => event.delta?.text ?? '').join(''), types: eventsIn(said).map((event) => event.type).filter((type) => type !== 'ping') };
+  };
+  const plain = await answer('end_turn');
+  const more = await answer('end_turn', () => grokSpoken(['TASK: the red bridge', 'then paint it']));
+  assert.ok(more.text.startsWith('SUMMED\n\n## The messages you were given'));
+  assert.match(more.text, /<message number="1">\nTASK: the red bridge\n<\/message>\n<message number="2">\nthen paint it\n<\/message>\n$/);
+  assert.deepEqual(more.types, [...plain.types.slice(0, 3), 'content_block_delta', ...plain.types.slice(3)], 'one piece more, in the text block');
+  const policy = grokPolicy({ model: MODEL, tools: ['echo'], server: 'agentrun' });
+  const counted = ({ said }) => said.split('\n\n').filter(Boolean).reduce((sum, event) => sum + policy.contentBytesOf(event), 0);
+  assert.equal(counted(more), counted(plain), 'what we add is not counted as the provider streamed it');
+  assert.equal((await answer('end_turn', () => '')).said, plain.said, 'none given: as the provider sent it');
+  for (const besides of [undefined, () => grokSpoken(['TASK'])]) assert.ok(!(await answer('max_tokens', besides)).said.includes('content_block'));
+});
+
+test("a summary's messages keep the first and the newest within the bound, say what is left out, and are never cut inside a held value", () => {
+  assert.equal(grokSpoken([]), '');
+  assert.equal(grokSpoken([' ', '']), '');
+  const size = (text) => Buffer.byteLength(text, 'utf8');
+  const many = Array.from({ length: 40 }, (_, n) => `START_${n} ${'x'.repeat(4_000)} END_${n}`);
+  const some = grokSpoken(many);
+  assert.ok(some.includes(many[0]) && some.includes(many[39]) && some.includes(many[38]) && !some.includes('START_1 '));
+  assert.match(some, /<\/message>\n\[\d+ messages left out here\]\n<message number="\d+">/);
+  assert.ok(size(some) < GROK_SPOKEN_BYTES + 5_000);
+  const long = `FIRST ${'é'.repeat(80_000)} TAIL`;
+  const both = grokSpoken([long, 'middle', `NEWEST ${'y'.repeat(50_000)} TAIL`]);
+  assert.ok(both.includes('FIRST é') && both.includes('NEWEST y') && !both.includes('middle') && !both.includes('TAIL'));
+  assert.match(both, /… \[\d+ more characters\]/);
+  assert.match(both, /\[1 message left out here\]/);
+  assert.ok(size(both) < GROK_SPOKEN_BYTES + 1_000);
+  assert.ok(grokSpoken([long, 'the newest']).includes('\nthe newest\n'), 'a short newest stays whole beside a long first');
+  // A value the run was handed stands across the place of the cut.
+  const at = GROK_SPOKEN_BYTES - 4;
+  const secret = `${'a'.repeat(at)}HELD_VALUE${'b'.repeat(100)}`;
+  const crosses = (text, place) => (text.startsWith('a') && place > at && place < at + 10 ? [at, at + 10] : undefined);
+  assert.ok(grokSpoken([secret]).includes('aHELD…'), 'the cut would stand inside it');
+  assert.ok(!grokSpoken([secret], crosses).includes('HELD'), 'none of it is left');
 });
 
 /** A summary's answer a word at a time: `count` pieces, the first half thinking and the rest text. */
