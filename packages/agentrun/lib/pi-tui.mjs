@@ -497,9 +497,26 @@ export class PiScreen {
     this.editor = new P.CustomEditor(this.ui, { borderColor: DIM, selectList: P.getSelectListTheme() }, this.keys, { paddingX: 1 });
     const completion = new CommandCompletion(COMMANDS, CWD);
     this.editor.setAutocompleteProvider(completion);
-    this.editor.onChange = (text) => {
-      // Reset the list synchronously if Enter could arrive before pi refreshes the suggestions.
-      if (this.editor.isShowingAutocomplete() && !commandPrefix(text)) this.editor.setAutocompleteProvider(completion);
+    // pi refreshes the list after the input it came with: an Enter or Tab in that same input would take the entry marked for
+    // the text before. Such a one closes the list first, and takes what the refreshed one would have marked.
+    let typing = false;
+    this.editor.onChange = () => {
+      typing = true;
+      setImmediate(() => (typing = false));
+    };
+    const input = this.editor.handleInput.bind(this.editor);
+    this.editor.handleInput = (data) => {
+      const tab = this.keys.matches(data, "tui.input.tab");
+      if (typing && (tab || this.keys.matches(data, "tui.select.confirm"))) {
+        const text = this.editor.getText();
+        if (this.editor.isShowingAutocomplete()) this.editor.setAutocompleteProvider(completion);
+        if (commandPrefix(text)) {
+          const { name } = COMMANDS.find((command) => command.name.startsWith(text.slice(1)));
+          this.editor.setText(`/${name}${tab ? " " : ""}`);
+          if (tab) return;
+        }
+      }
+      input(data);
     };
     for (const part of [new T.Text(DIM(`pi on AgentRun, run ${inertPlain(runId)}: its agent loop and its tools run in AgentRun. Type / for commands.`), 1, 0), new T.Spacer(1), this.chat, this.previews, this.pending, this.stopNotice, this.status, this.editor, this.footer]) this.ui.addChild(part);
 

@@ -187,6 +187,24 @@ test("/ opens pi's list of just the five local commands, and Tab completes /co",
   assert.equal(editor.isShowingAutocomplete(), false);
 });
 
+test("letters and Enter in one input run the command they name, not the one the open list still marks", async () => {
+  for (const [first, rest, asked] of [["/", "q\r", "quit"], ["/", "se\r", "session"], ["", "/q\r", "quit"], ["/", "session\r", "session"], ["/", "h\r", "help"], ["/h", "o\r", "hotkeys"], ["/", "q\t\r", "quit"]]) {
+    const sent = [];
+    const screen = new PiScreen({ terminal: terminal(), runId: "run-1", send: async (event) => (sent.push(event), {}), quit: () => {} });
+    screen.frame({ history: [] });
+    await typeIn(screen.editor, first);
+    if (first) assert.ok(screen.editor.isShowingAutocomplete(), first);
+    for (const key of rest) screen.editor.handleInput(key);
+    assert.equal(screen.typed.at(-1), `/${asked}`, JSON.stringify(first + rest));
+    assert.deepEqual(sent, []);
+    assert.equal(screen.editor.getText(), "");
+    // Typed key by key, the list gives the same.
+    const slow = new PiScreen({ terminal: terminal(), runId: "run-1", quit: () => {} });
+    await typeIn(slow.editor, first + rest);
+    assert.equal(slow.typed.at(-1), `/${asked}`, `${JSON.stringify(first + rest)}, key by key`);
+  }
+});
+
 test("Enter completes /he and runs /help, which explains the list", async () => {
   const screen = new PiScreen({ terminal: terminal(), runId: "run-1" });
   await typeIn(screen.editor, "/he\r");
