@@ -1,5 +1,5 @@
 {
- "about": "Seconds on a Blacksmith runner (the merge queue's), medians over CI job logs, written by scripts/ci-timings.mjs: files, each test file's own time, over how many of its tests run at once; parallelism, a suite's file total over its wall time (90th percentile); walls, a suite run as a whole; typecheck, a workspace's type-check in a pi part.",
+ "about": "Seconds on a Blacksmith runner (the merge queue's), medians over CI job logs, written by scripts/ci-timings.mjs: files, each test file's own time; parallelism, a suite's file total over its wall time (90th percentile); walls, a suite run as a whole; typecheck, a workspace's type-check in a pi part.",
  "parallelism": {
   "@parcha/agentrun": 2.8,
   "@parcha/agentrun-client": 1.7,

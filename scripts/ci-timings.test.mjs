@@ -88,14 +88,16 @@ test("the timings are each file's median over the logs, each suite's file total 
   assert.deepEqual(timings.walls, { 'test:viewer': 6 });
 });
 
-test('kept results weigh each file by its own tests, whatever their names: the median over the runs, over how many it runs at once', () => {
+test('kept results weigh each file by what no other test holds, whatever the names: a suite by its own time, a test with its subtests, the median over the runs', () => {
   const root = join(scratch, 'kept');
-  write(join(root, 'packages/a/test/one.test.mjs'), "describe('a', { concurrency: 4 }, () => {}); describe('b', { concurrency: 2 }, () => {});");
-  write(join(root, 'packages/a/test/two.test.mjs'), "test('the same name', () => {});");
-  const line = (file, ms, more = {}) => JSON.stringify({ type: 'pass', name: 'the same name', of: `/work/repo/repo/packages/a/test/${file}.test.mjs`, ms, ...more });
-  const run = (one, two) => [line('one', one), line('one', one, { type: 'fail' }), line('one', 2 * one, { suite: true }), line('two', two), line('gone', 9_000), JSON.stringify({ type: 'end', counts: {} })].join('\n') + '\n';
-  assert.deepEqual(keptTimes(root, [run(20_000, 1_000), run(40_000, 3_000), run(60_000, 2_000)]), { 'packages/a/test/one.test.mjs': 20, 'packages/a/test/two.test.mjs': 2 });
+  for (const file of ['one', 'two']) write(join(root, `packages/a/test/${file}.test.mjs`), '');
+  const line = (file, ms, more = {}) => JSON.stringify({ type: 'pass', name: 'the same name', of: `/work/repo/repo/packages/a/test/${file}.test.mjs`, nesting: 0, ms, ...more });
+  // One: a suite of two side by side, then a test. Two: a test that holds one.
+  const run = (one, two) => [line('one', one, { nesting: 1 }), line('one', one, { nesting: 1, type: 'fail' }), line('one', one, { suite: true }), line('one', 1_000),
+    line('two', two, { nesting: 1 }), line('two', two), line('gone', 9_000), JSON.stringify({ type: 'end', counts: {} })].join('\n') + '\n';
+  assert.deepEqual(keptTimes(root, [run(20_000, 1_000), run(40_000, 3_000), run(60_000, 2_000)]), { 'packages/a/test/one.test.mjs': 41, 'packages/a/test/two.test.mjs': 2 });
   assert.deepEqual(keptTimes(root, []), {});
+  assert.throws(() => keptTimes(root, [line('one', 1, { nesting: undefined })]), /do not say which test holds which/);
 });
 
 test('a refresh keeps the weight of a file the logs did not measure while the file exists, and drops a file that is gone', () => {
