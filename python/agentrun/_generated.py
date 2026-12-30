@@ -10913,6 +10913,7 @@ class RunCreateInline(_RunCreateInlineRequired, total=False):
     github: Literal["operator"]
     egress: Literal["open"]
     computer: RunCreateInlineComputer
+    files_from_run: str
     model_access: RunCreateInlineModelAccess
     cap_pricing: Literal["expected"]
     ceiling_usd: float
@@ -11710,6 +11711,7 @@ class RunCreate(_RunCreateRequired, total=False):
     github: Literal["operator"]
     egress: Literal["open"]
     computer: RunCreateComputer
+    files_from_run: str
     model_access: RunCreateModelAccess
     cap_pricing: Literal["expected"]
     ceiling_usd: float
@@ -12570,6 +12572,7 @@ class Features(_FeaturesRequired, total=False):
     model_login_store: bool
     operator_system: bool
     egress_open: bool
+    files_from_run: bool
     existing_computer: bool
     run_mcp_grants: bool
     media_program: bool

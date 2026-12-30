@@ -1517,6 +1517,7 @@ export type RunCreateInline = {
     existing: string;
     folder: string;
   };
+  files_from_run?: string;
   model_access?: {
     kind: "host_login";
     provider: "claude" | "chatgpt" | "opencode";
@@ -1712,6 +1713,7 @@ export type RunCreate = {
     existing: string;
     folder: string;
   };
+  files_from_run?: string;
   model_access?: {
     kind: "host_login";
     provider: "claude" | "chatgpt" | "opencode";
@@ -2275,6 +2277,7 @@ export type Features = {
   model_login_store?: boolean;
   operator_system?: boolean;
   egress_open?: boolean;
+  files_from_run?: boolean;
   existing_computer?: boolean;
   run_mcp_grants?: boolean;
   media_program?: boolean;

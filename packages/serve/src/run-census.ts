@@ -326,6 +326,15 @@ export function markerOver(prior: string | null, values: readonly string[], seal
  *  the count is not an operator's: only the runner's one retry counts what that end didn't. */
 export type CountRefusal = "unscanned" | "uncovered" | "locked" | "uncounted";
 
+/** What a run started with another's files takes of that run's census `text` (null: no end counted any): the census as it
+ *  is, so each file is cut where that end counted it and any other is withheld, as in a later turn of the same run. None
+ *  when that end read every file and cut nothing in any: no file taken holds what it erased. */
+export function carriedCensus(text: string | null): string | undefined {
+  if (text === null) return undefined;
+  const census = parsedCensus(text);
+  return census && !census.partial && Object.values(census.files).every((file) => file.cut !== "whole" && file.cut.length === 0) ? undefined : text;
+}
+
 /** What a count for `values` over `prior` (a launch's census) merges with (censusAfter): nothing (null) for none, the
  *  census for a census, and for a marker its prior census, but only for an operator (`operator`) and when the MACs of
  *  `values` hold every one of its `held`: a count without one of them would leave where it sat uncut. A run's own end over a
