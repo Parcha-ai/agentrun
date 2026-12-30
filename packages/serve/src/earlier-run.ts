@@ -9,10 +9,12 @@
 //   handed it sat, and the values still known (what its person typed, its sign-in's pointers), sealed in the new launch as
 //   values that are only cut (store/seal.ts `retired`). Both are in the new run's launch row from the moment it is made,
 //   and stay there when the earlier run is deleted.
+// - A run that can't be exported (given-place.ts) can't be started from: asked here, and by the copy before and after it.
 // - A run whose last files could not all be saved is taken, and the start's answer says so (`warnings`).
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { ApiError, type InputIssue, invalid } from "./errors.js";
+import { holdsPlace } from "./given-place.js";
 import { launchOf, RETIRED_MAX } from "./handed-values.js";
 import { runCutValues } from "./run-cut.js";
 import type { FilesFromRun, RunLaunch } from "./run-launch.js";
@@ -82,6 +84,7 @@ export function earlierRuns({ store, sealKey, signIns, outOfScope }: { readonly 
       if (launch.filesFromRun && !folderFinished(await store.settings.get(earlierFolderKey(id)))) {
         throw refused("earlier_run_no_folder", `Run ${id} never had all the files it was started with, so its folder is not taken.`, false);
       }
+      if (await holdsPlace(store, id)) throw refused("earlier_run_not_exportable", `Run ${id} can't be exported, so no run can be started from it.`, false);
       return { run: id, epoch: run.epoch, ...(launch.filesFromRun?.missing || (await filesMayBeMissing(store, id)) ? { missing: true as const } : {}) };
     },
     carried: async (runId, from, sealed) => {

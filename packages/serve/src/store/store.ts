@@ -496,6 +496,9 @@ export function tombstoneMetrics(metrics: unknown, kept: PurgeKept): Record<stri
 /** What a runner may change on its run's row, under its claim. A final state with no `endedAt` is stamped now. */
 export interface RunPatch {
   readonly state?: RunState;
+  /** With `state` "parked": a place its person shares (live-place.ts) goes on. Said only by a park for that person's answer
+   *  (an approval, a question). Any other park ends it in its own write. */
+  readonly sharesOn?: true;
   readonly costUsd?: number | null;
   /** Whether `costUsd` is the most the run can have cost (stored as runs.cost_upper_bound, read back as
    *  RunRow.costAtMostUsd): read only with `costUsd`, which always writes it (absent: false). */
@@ -604,6 +607,13 @@ export interface CommandAfter { readonly kind: string; readonly id: number }
 export interface CommandWrite extends LaunchSealedWrite {
   /** The run view version read before checking the pending question. */
   readonly questionMark?: number;
+  /** Settings rows that stand when the command does: written in its commit, over what their keys held; one that is undefined goes. */
+  readonly settings?: Readonly<Record<string, unknown>>;
+  /** The body in place of the command's own when those settings would share a place (live-place.ts) and can't, for words of
+   *  somebody else's still wait: what the model reads then says that nothing is shared. */
+  readonly unshared?: unknown;
+  /** Who wrote the message, as run-caller.ts names a caller; none for a trigger's, a wake's or one not known. */
+  readonly by?: string;
   readonly turnRaise?: TurnReopen & { readonly key: MutationKey; readonly epoch: number; readonly state: RunState };
   readonly receipt?: CommandReceipt;
   /** The receipt's command may wake a parked run, as one with no receipt does: its message is sent as whatever the run takes. */
@@ -2110,8 +2120,9 @@ export interface Settings {
   replaceManyIf(changes: readonly { key: string; was: unknown; value: unknown }[]): Promise<boolean>;
   /** Drop retained native polling receipts strictly before this UTC day. */
   pruneObservationMeasurements(beforeDay: string): Promise<void>;
-  /** The key's row goes only while it still holds `was`, in one statement: true when it went. */
-  removeIf(key: string, was: unknown): Promise<boolean>;
+  /** The key's row goes only while it still holds `was`, in one statement: true when it went. `left`: what it becomes, under
+   *  a key that has no row, in place of going. */
+  removeIf(key: string, was: unknown, left?: { readonly key: string; readonly value: unknown }): Promise<boolean>;
   /** The key's row goes; a key with no row is left as it is. */
   remove(key: string): Promise<void>;
   /** Settings by key, optionally selecting a namespace and native connector owner before values are read. */
@@ -2923,8 +2934,9 @@ export interface Store {
    *  `wakes: false` in the same write, so it never wakes the run to park again. The next claim takes the mark off.
    *  `forMessage`: the run parks for a message, so one that would wake it at once was left by this claim: it wakes the run
    *  after a pause, and is refused after the last (run-patch.ts waitAtPark): the ids refused so are returned.
-   *  `passOn`: the run waits for a runner of another daemon than this build's (new-runner-wait.ts passOnToNewRunner). */
-  release(claim: Claim, options?: { state?: ReleasedState; messagesWait?: true; forMessage?: true; wakeAt?: number | null; backoffUntil?: number | null; passOn?: true; cut?: "drain" | "retry"; died?: AttemptDeath; fault?: AttemptFault }): Promise<readonly number[]>;
+   *  `passOn`: the run waits for a runner of another daemon than this build's (new-runner-wait.ts passOnToNewRunner).
+   *  `sharesOn`, with `state` "parked": as RunPatch's, said where the run goes on by itself (LoopEnd, a resume tried again). */
+  release(claim: Claim, options?: { state?: ReleasedState; sharesOn?: true; messagesWait?: true; forMessage?: true; wakeAt?: number | null; backoffUntil?: number | null; passOn?: true; cut?: "drain" | "retry"; died?: AttemptDeath; fault?: AttemptFault }): Promise<readonly number[]>;
   /** The run's journal: pi-durable's Storage for this one run, every commit fenced by the claim (store/journal). Its commit
    *  holds the store's one connection while it runs, so it awaits nothing but its own statements, under a deadline. */
   journal(claim: Claim): Journal;
@@ -2976,6 +2988,10 @@ export interface Store {
   /** Every run's commands with an id above its own cursor, in id order, in one read: a runner's poll of all it holds. A run
    *  with none is absent from the map. */
   commandsOf(cursors: readonly { runId: string; after: number }[]): Promise<Map<string, Command[]>>;
+  /** Words of `by` come to the run's model with no command of their own (a terminal's `!command`): a place that anybody else
+   *  shares with the run is shared no longer, and with `unread` none is until the model has taken its next message. One
+   *  write, under the lock a command is written under: a sharing begins before it, and ends, or after it, and does not. */
+  wroteBeside(runId: string, by: string | undefined, unread: boolean): Promise<void>;
   /** Marks the command taken (or refused, with `reason`) under the claim, once: a command already taken stays as it was.
    *  Fenced on a stale claim. */
   take(claim: Claim, commandId: number, outcome?: "taken" | "refused", reason?: string): Promise<void>;

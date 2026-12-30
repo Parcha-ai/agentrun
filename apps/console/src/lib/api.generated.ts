@@ -262,6 +262,7 @@ export interface components {
       pane_ceiling?: boolean;
       allowances_used?: boolean;
       rates?: boolean;
+      host_cap?: boolean;
       cap_pricing?: boolean;
       raises?: boolean;
       tool_providers?: string[];
@@ -1401,6 +1402,7 @@ export interface components {
       at: string;
       reason: string;
     };
+    wake_held?: true;
     team?: {
       workers?: number;
       lead?: string;
@@ -1716,6 +1718,10 @@ export interface components {
       version: string;
     };
     turn_rates?: Record<string, number>;
+    host_cap?: {
+      usd: number | "none";
+      rate: number;
+    };
     operator_system?: string;
     media_program?: {
       version: 1;
@@ -1829,6 +1835,10 @@ export interface components {
       version: string;
     };
     turn_rates?: Record<string, number>;
+    host_cap?: {
+      usd: number | "none";
+      rate: number;
+    };
     operator_system?: string;
     media_program?: {
       version: 1;
@@ -2055,6 +2065,7 @@ export interface components {
       at: string;
       reason: string;
     };
+    wake_held?: true;
     team?: {
       workers?: number;
       lead?: string;
@@ -3458,6 +3469,7 @@ export interface operations {
         start_by?: string;
         catch_up?: true;
       } | null;
+      wake_held?: true;
       last_check?: {
         at: string;
         ok: boolean;
@@ -5993,6 +6005,7 @@ export interface operations {
         start_by?: string;
         catch_up?: true;
       } | null;
+      wake_held?: true;
       last_check?: {
         at: string;
         ok: boolean;
@@ -8285,6 +8298,7 @@ export interface operations {
           start_by?: string;
           catch_up?: true;
         } | null;
+        wake_held?: true;
         last_check?: {
           at: string;
           ok: boolean;
@@ -8835,6 +8849,10 @@ export interface operations {
     body: {
       after_message_id?: string | null;
       ceiling_usd?: number;
+      host_cap?: {
+        usd: number | "none";
+        rate: number;
+      };
       max_cost_usd?: number;
       limits?: {
         time_usd?: number;
@@ -11011,6 +11029,7 @@ export interface operations {
         start_by?: string;
         catch_up?: true;
       } | null;
+      wake_held?: true;
       last_check?: {
         at: string;
         ok: boolean;

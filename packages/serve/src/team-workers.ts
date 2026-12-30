@@ -4,9 +4,11 @@ import { createHash } from "node:crypto";
 import { momentOverStore } from "./store-view.js";
 import { OFF_BY_PERSON, offReason, WAKE_RESTS, wakeOf, wakeTarget } from "./run-wakes.js";
 import { sleeps } from "./runner/wake-rows.js";
+import { moneyOf, type RunMoney } from "./host-cap.js";
+import { readLaunchBody } from "./run-launch.js";
 import { isFinalRunState } from "./store/run-states.js";
 import type { WaitsFor } from "./run-view.js";
-import type { RunRow, Store, TriggerRow } from "./store/index.js";
+import { type RunRow, type Store, StoreLaunchMissing, type TriggerRow } from "./store/index.js";
 import { workerOf } from "./team-proof.js";
 import { teamRows } from "./team-stop.js";
 import { LEAD, TEAM_STOPPED, teamOf, WORKER_LABEL } from "./team.js";
@@ -16,8 +18,17 @@ const iso = (ms: number) => new Date(ms).toISOString();
 /** What is read to tell a lead's workers and how each stands. */
 export type Workers = Pick<Store, "runs" | "triggers" | "runOfOrigin" | "commands">;
 
+/** Run `runId`'s money as it stands now, its raises counted; a purged run's launch is gone, and names no cap. */
+export async function moneyNow(store: Pick<Store, "runs" | "commands">, runId: string): Promise<RunMoney> {
+  const launch = await store.runs.launch(runId).catch((error: unknown) => (error instanceof StoreLaunchMissing ? undefined : Promise.reject(error)));
+  return moneyOf(readLaunchBody(launch?.body), await store.commands(runId, 0));
+}
+
 /** `incoming`: the messages written to it. */
 export type Worker = { readonly name: string; row?: TriggerRow; run?: RunRow; incoming?: TriggerRow[] };
+
+/** How the state of a worker whose start came to nothing begins; why follows. */
+export const NO_START = "ended: did not start: ";
 
 /** The workers of run `lead`, by name: those asked for and those that run. */
 export async function workersOf(store: Workers, lead: string): Promise<Map<string, Worker>> {
@@ -58,9 +69,9 @@ export async function standing(store: Workers, { row, run, incoming }: Worker, n
     if (row && yetToFire(row)) return { state: "starting", open: true };
     const [firing] = row ? await store.triggers.firings(row.id) : [];
     if (!firing && row?.disabled) return { state: `ended: ${offReason(row.disabled) === OFF_BY_PERSON ? "a person turned it off" : "removed"} before it started`, open: false };
-    if (firing && (firing.status === "failed" || firing.status === "skipped" || firing.status === "missed")) return { state: `ended: did not start: ${firing.error?.message ?? firing.reason ?? ""}`, open: false };
+    if (firing && (firing.status === "failed" || firing.status === "skipped" || firing.status === "missed")) return { state: `${NO_START}${firing.error?.message ?? firing.reason ?? ""}`, open: false };
     // Its host took it and may no longer start it.
-    if (firing?.state.kind === "awaiting_host_start" && firing.state.startBy < now) return { state: "ended: did not start: its host took it and started no run in time", open: false };
+    if (firing?.state.kind === "awaiting_host_start" && firing.state.startBy < now) return { state: `${NO_START}its host took it and started no run in time`, open: false };
     return { state: "starting", open: true };
   }
   if (isFinalRunState(run.state)) {

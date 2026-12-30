@@ -480,7 +480,7 @@ test("a first frame arriving after the first-frame bound on an open connection s
   assert.doesNotMatch(run.err(), /To attach again/);
 });
 
-const ENDED_NOTICE = "agentrun: the run ended while this terminal was away. Its conversation is kept, and your next message here goes on with it.";
+const ENDED_NOTICE = "agentrun: the run has ended. Its conversation is kept; send a message to go on with it.";
 
 test("completed run while away keeps the terminal open with the notice once; next message is one POST with a key, rejoins once, and the same words later are a new message", { timeout: 60_000 }, async (t) => {
   let phase = "open";
@@ -529,6 +529,48 @@ test("completed run while away keeps the terminal open with the notice once; nex
   run.term.type("\r");
   await until(() => run.over() || stand.seen.messages.length === 2, "the second POST");
   assert.notEqual(stand.seen.messages[1].key, stand.seen.messages[0].key, "new Idempotency-Key for a new message");
+});
+
+test("paused run that then reads completed shows the notice once, Enter alone sends nothing, and a typed message goes out once", { timeout: 60_000 }, async (t) => {
+  const stand = await standIn(t, {
+    closeWith: PAUSED,
+    closeOnce: true,
+    onMessage: (_entry, { json, run }) => {
+      run.status = "running";
+      return json(202, { message_id: `m-${stand.seen.messages.length}`, status: "queued" });
+    },
+    history: (_n, seen) => ({
+      history: [...HISTORY.history, ...seen.messages.map((m, i) => ({ role: "user", content: m.body.content, timestamp: i + 2 }))],
+      open: false,
+      model: PI_MODEL,
+    }),
+  });
+  stand.run.idle_paused = true;
+  const run = pi(t, ["--run", "run-7", "--base-url", stand.base]);
+  await saidPaused(run);
+
+  delete stand.run.idle_paused;
+  stand.run.status = "completed";
+  await until(async () => run.over() || (await run.term.screen()).replace(/\s+/g, " ").includes(ENDED_NOTICE), "the ended notice");
+  await sleep(900);
+  assert.equal(run.over(), false, run.err());
+  const screen = (await run.term.screen()).replace(/\s+/g, " ");
+  assert.equal(screen.split(ENDED_NOTICE).length - 1, 1, "notice said once");
+  assert.match(screen, /ended, send a message to continue/);
+
+  run.term.type("\r");
+  await sleep(300);
+  assert.equal(stand.seen.messages.length, 0, "Enter alone sends nothing");
+  assert.equal(stand.seen.upgrades.length, 2, "Enter alone does not wake");
+
+  run.term.type("pick up here");
+  run.term.type("\r");
+  await until(async () => run.over() || (stand.seen.messages.length === 1 && (await run.term.screen()).includes("pick up here")), "the continuation drawn");
+  await sleep(200);
+  assert.equal(stand.seen.messages.length, 1, "message goes out once");
+  assert.deepEqual(stand.seen.messages[0].body, { content: "pick up here" });
+  assert.ok(stand.seen.messages[0].key, "Idempotency-Key present");
+  assert.equal(stand.seen.ws.length, 0, "not sent again over WebSocket");
 });
 
 test("POST refused with 402 and 409 shows the server's words, keeps the text, and gives the next send a new key", { timeout: 60_000 }, async (t) => {

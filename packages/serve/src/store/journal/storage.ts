@@ -6,6 +6,7 @@
 // commit error is final). A patch of the run row (state, cost, metrics, ended_at) staged before a commit lands in that
 // same transaction, so a run's end and its last journal commit are one commit; a command it takes lands with its effect
 // (taken_at, exactly once). `close` leaves the store's connection open: the store owns it.
+import { type Ended, endsLive, forgetsRead, TURN_OVER } from "../live-place-keys.js";
 import { requireTimeSample, indexBrowser } from "../time-evidence.js";
 import { createHash } from "node:crypto";
 import { setTimeout as wait } from "node:timers/promises";
@@ -567,6 +568,7 @@ export class RunStorage implements Journal {
       let next = Number(metadata.next_seq);
       // The commit's writes: on Postgres sent with the COMMIT behind them, never awaited one by one (writesOf).
       const writer = writesOf(tx);
+      let over: Ended | undefined;
       for (const [index, writes] of batches.entries()) {
         let documentActions: Map<number, DocumentAction>;
         let read: CheckReads;
@@ -595,6 +597,7 @@ export class RunStorage implements Journal {
         for (const write of writes) {
           if (write.type !== "entry") continue;
           const { kind, data } = write.value;
+          if (Number(write.value.conversationId) === 1) over ??= TURN_OVER.get(kind);
           if (Number(write.value.conversationId) === 1 && kind.startsWith("agentrun.browser")) {
             await indexBrowser(writer, this.#dialect, this.#runId, Number(write.value.id), this.#now());
           }
@@ -624,6 +627,9 @@ export class RunStorage implements Journal {
         // What the run's list shows may have moved with what this commit stored (a turn, an ask, a request's cost): its
         // listing is behind from this commit on (store/schema.ts RUN_LISTING_COLUMNS), in this commit's transaction.
         await writer.run("UPDATE runs SET list_mark = list_mark + 1 WHERE id = ?", this.#runId);
+        // The work is over, and with it what the person shared for it (live-place.ts), in this same commit: after
+        // the run's row (live-place-keys.ts).
+        if (over) await writer.run(...endsLive(this.#runId, over));
         // The run patch's fenced UPDATE (0 rows: Fenced), then its rows (store/sqlite/run-patch.ts, as runs.update writes
         // them), then the takes.
         const now = this.#now();
@@ -635,6 +641,7 @@ export class RunStorage implements Journal {
             throw new CommandTaken(this.#runId, commandId);
           }
         }
+        if (taking.length > 0) await tx.run(...forgetsRead(this.#runId, taking));
         // A run patch that made the run final: its other untaken rows are refused in this commit, after its own takes.
         // A person's message that came while it was ending opens a completed run again instead (refuseLeftovers).
         if (patching && staged?.run) {

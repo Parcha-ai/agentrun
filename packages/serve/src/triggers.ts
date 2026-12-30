@@ -47,7 +47,7 @@ import { RUN_DELETED } from "./store/trigger-firings.js";
 import { type Handed, handToHost, HookFailed, type HookFiring, type HookMessage, LAUNCH_HOOK_LATE_START_MS, LAUNCH_HOOK_SECRET_ENV, LAUNCH_HOOK_URL_ENV, type LaunchHook, RUN_ASKS } from "./trigger-launch-hook.js";
 import { API_ONLY_ENV } from "./env-switch.js";
 import { MAX_EVERY_S } from "./trigger-schedule.js";
-import { shownReason } from "./run-wake-view.js";
+import { shownReason, stands } from "./run-wake-view.js";
 import type { RunCut } from "./run-cut.js";
 import { earlierFirings, hostKeptUntil, spentBefore, WAKE_AT_HOST, WAKE_HOST_KEPT_MS, WAKE_HOST_WAITS, WAKE_MAYBE_MISSED, WAKE_SPENT, WAKE_SPENT_GOES_ON, WAKE_SPENT_RESTS, WAKE_UNDELIVERED } from "./run-wakes-host.js";
 import { CONNECTION_GATHER_MS, connection, type ConnectionEvent, connectionOf, connectionTold, gatherMs, heard } from "./wake-connection.js";
@@ -307,6 +307,8 @@ export type TriggerDeps = {
   settings(adapterId: string): { mint(scope: string, field: string): Promise<string>; set(scope: string, field: string, value: string, as?: "utf8"): Promise<void>; remove(scope: string): Promise<void>; get(scope: string, field: string): string | undefined; refresh(scope: string): Promise<void>; unopenedAt(scope: string, field: string): boolean } | undefined;
   /** A run's status, or null when there is no such run. */
   statusOf(runId: string): Promise<string | null>;
+  /** Whether the turn that run `runId` waits after was interrupted (run-wake-view.ts): its wakes are held. */
+  interrupted?(runId: string): Promise<boolean>;
   /** The run the store started under origin `key`, if one: a firing left due by a server that went down mid-start. A run
    *  is inserted whole (its row and launch in one transaction), so a found run started. */
   runOf(key: string): Promise<{ run_id: string } | null>;
@@ -2933,11 +2935,14 @@ export class Triggers {
 
   /** A trigger as the API answers it: its fields (openapi.ts TRIGGER), named one by one, with its newest firing; a pushed
    *  source's, where its sender posts (`hook_url`: its own hook, or its source's one hook when its settings are the
-   *  server's). A wake's reason is cut as its run's reads are (run-wake-view.ts). */
+   *  server's). A wake's reason is cut as its run's reads are, and one that its interrupted run holds back says so (run-wake-view.ts). */
   private async view(trigger: Trigger, cut = this.deps.runCut) {
     const wake = wakeOf(trigger.target);
     const target = wake && trigger.target.kind === "message_run" ? { ...trigger.target, wake: { ...wake, reason: await shownReason(wake.reason, trigger.target.run_id, cut) } } : trigger.target;
     const [last] = await this.store.triggers.firings(trigger.id);
+    const runId = wake && trigger.target.kind === "message_run" ? trigger.target.run_id : undefined;
+    // A run that can't be read says nothing of it, and hides no row.
+    const held = runId !== undefined && stands(trigger, last?.status === "due") && (await this.deps.interrupted?.(runId).catch(() => false)) === true && !(await this.store.triggers.opensEnd(trigger.id, runId));
     const adapter = adapterIn(this.adapters, trigger.source.kind);
     const hook = adapter?.push ? `/v2/hooks/${adapter.hookOf?.(trigger.source) ?? (adapter.settings?.scope === "server" ? adapter.id : trigger.id)}` : undefined;
     // A polled source's last check: when, whether it read, in words; null before its first.
@@ -2947,7 +2952,7 @@ export class Triggers {
       ...(adapter?.poll ? { last_check: check ? { at: check.at, ok: check.ok, message: check.message } : null } : {}),
       id: trigger.id, name: trigger.name, enabled: trigger.enabled, source: adapter?.shown ? adapter.shown(trigger.source) : trigger.source, target, catchup_window_s: trigger.catchupWindowS ?? CATCHUP_WINDOW_S,
       max_active_runs: trigger.maxActiveRuns ?? null, failures_in_a_row: trigger.failuresInARow, disabled: trigger.disabled ?? null, next_at: trigger.nextAt === null || connectionOf(trigger.source) ? null : iso(trigger.nextAt), last_run_id: trigger.lastRunId,
-      created_at: iso(trigger.createdAt), updated_at: iso(trigger.updatedAt), last_firing: last ? firingView(last) : null,
+      created_at: iso(trigger.createdAt), updated_at: iso(trigger.updatedAt), last_firing: last ? firingView(last) : null, ...(held ? { wake_held: true } : {}),
     };
   }
 

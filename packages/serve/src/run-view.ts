@@ -6,6 +6,7 @@
 // The pieces here so far: the cost reads (a run's cost, its paid tools' charges, the cost a view shows, what it has cost so
 // far when the total is unknown) and the served row transforms a view applies to the timeline (the over-cap row, the
 // paused run's waiting row). All read the same rows the timeline renders.
+import { LIVE_TOOL } from "./device-kinds/index.js";
 import { approvalCardDigest } from "./approval-card.js";
 import { type TimelineEvent, PAID_CALL_REFUSED, chargedTool, isMessageRow, isPersonShellRow, NOTE_SUFFIX, registerLabel, registerTurnEnding, roundEnd, sameRound, scrubUrls, unlandedOf } from "./timeline/index.js";
 import type { RevisionKind } from "./agent-rows.js";
@@ -173,6 +174,7 @@ function askedWords(args: Record<string, unknown>): string {
 // here so both the file path and the store-backed view render the call the same, whichever module loads first.
 registerLabel(ASK_TOOL, (args) => `${ASKED}${askedWords(args)}`, undefined, { name: "Ask you a question" });
 registerTurnEnding(ASK_TOOL);
+registerLabel(LIVE_TOOL, () => "Read where the person is", undefined, { name: "Read where you are" });
 
 /** The waiting row of each answered `ask_person` call, which the timeline module does not know, after the last row of the
  *  round that asked (roundEnd): the run waits once the round's other calls have their results (endedOnTurnEndingTool), so none shows

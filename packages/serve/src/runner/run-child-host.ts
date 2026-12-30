@@ -91,6 +91,7 @@ import { isFinalRunState } from "../store/run-states.js";
 import type { Workspace } from "../workspace/workspace.js";
 import { keptKeyOf } from "../workspace/computer-kept.js";
 import { keptBefore } from "./kept-folder.js";
+import { readsLive } from "../live-place-tool.js";
 import { waitEndedKey, waitEndedWriter } from "../browser-wait-ended.js";
 import { browserHoldKey, browserHoldWriter } from "../browser-hold.js";
 import { claimRunToken, hostsWorkspaces } from "../onepassword/lease.js";
@@ -103,7 +104,7 @@ import { isObject } from "../validate.js";
 import { LOOPBACK as LIVE_LOOPBACK, liveForRun, runnerLiveOf } from "../live-reach.js";
 import { putAgentAttach } from "../agent-attach.js";
 import { attachSlot, runAttachCliOf } from "../attach-clis.js";
-import { ATTACH_FD_ENV, attachCheck, attachMessage } from "./codex-run-front.js";
+import { ATTACH_FD_ENV, attachCheck, attachMessage, attachWrote } from "./codex-run-front.js";
 import { type LearnedWorkflow, secretsShown } from "../learning.js";
 import { learningStartOf, seedFailed } from "../run-launch.js";
 import { messageText } from "../run-manifest.js";
@@ -166,6 +167,7 @@ import { TOOL_PLANE_ENV } from "../tool-plane.js";
 import { TOOL_SETTINGS_SAVED_BY_KEY } from "../tool-settings-saved-by.js";
 import { runnerAdmit, withFetchRun } from "../fetch-budget.js";
 import { runnerSendDay } from "../browser-sends.js";
+import { moneyOf } from "../host-cap.js";
 import { launchOnItsDisk, personStarted, readLaunchBody, type RunLaunch } from "../run-launch.js";
 import { claimRefusal, MODEL_ACCESS_CODES, MODEL_LOGIN_FAILURES } from "../model-access.js";
 import { HostModelLoginRefused, runnerModelLogin } from "./host-model-login.js";
@@ -1797,6 +1799,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
     codexAttachMessage: (text, id, caller, again, ownKey) => attachMessage(store, sealKey, claim.runId, text, id, (harness) => refuseHarnessOff(deps, harness), caller, deps.data, deps.env, again === true, ownKey === true),
     // A `!command`'s person too, as the process hands it on: taken only where the server's proof holds (attachCheck).
     codexAttachCheck: (text, caller) => attachCheck(store, sealKey, claim.runId, text, (harness) => refuseHarnessOff(deps, harness), caller, deps.data),
+    codexAttachWrote: (caller) => attachWrote(store, sealKey, claim.runId, caller),
     // The claim's own run, whatever the process names: its view on this runner hears the change.
     computerHold: async (change) => heardComputerHold(claim.runId, change, cut),
     handOn: async (from, id, keyed) => {
@@ -1862,10 +1865,14 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       const call = teamLine.then(() => accountCall(TEAM_TOOL, input, callId, async (args) => {
         const id = typeof callId === "string" ? callId : undefined;
         return (await import("./team-rows.js")).teamCall({ store, env: deps.env, data: deps.data, sealKey, moderate: (text, asked) => teamChecked(text, asked, id) },
-          { runId: claim.runId, agentId: run.agentId, labels: run.labels ?? {}, ...(launch.maxCostUsd === undefined ? {} : { maxCostUsd: launch.maxCostUsd }) }, args, id, Date.now());
+          { runId: claim.runId, agentId: run.agentId, labels: run.labels ?? {}, money: moneyOf(launch, await store.commands(claim.runId, 0)) }, args, id, Date.now());
       }));
       teamLine = call.then(() => undefined, () => undefined);
       return call;
+    },
+    personLocation: async () => {
+      if (!readsLive(launch, granted)) throw new ClaimRefused("This run reads no place.");
+      return (await import("../live-place.js")).liveWords(store, claim.runId, Date.now(), deps.serverFacts?.().livePlaces !== true);
     },
     offloadOffered: async () => mayUse(OFFLOAD_TOOL) && offloadOn(deps.env),
     offloadCall: async (input, callId, signal) => {

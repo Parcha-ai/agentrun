@@ -195,7 +195,7 @@ async function piRun(t, provider, { capUsd = 0.1, read = () => "hello", window, 
     assert.ok(Date.now() - from < 90_000, `the run settles: ${JSON.stringify(row)}`);
   }
   const state = await store.runs.get("run-1");
-  const harness = await Harness.open(store.journal({ runId: "run-1", runner: "test-reader", epoch: state.epoch, until: 0, from: state.state }), { models: createModels(), registry: createRegistry(), onReport: () => {} }, ctx);
+  const harness = await Harness.open(store.journal({ runId: "run-1", runner: "test-reader", epoch: state.epoch, until: 0, from: state.state }), { models: createModels(), registry: createRegistry(), onReport: () => {}, readOnly: true }, ctx);
   let spend, entries;
   try {
     const sessions = journalSessions(harness, ctx, store);
@@ -268,13 +268,17 @@ for (const [name, thinking] of [["with text in the thinking", "I should read fir
 }
 
 test("Pi's own summary: the kept thinking is dropped, its line says summary", { timeout: 120_000 }, async (t) => {
-  const { provider } = await thinker(t, calls(6), { usage: (request) => ({ input_tokens: Math.ceil(request.text.length / 4), output_tokens: 100 }) });
+  // Pi writes its summary beside the turn: the model calls the tool until a request holds that summary, then says its last words.
+  const summed = (request) => request.text.includes("THE-SUMMARY");
+  const { provider } = await thinker(t, (k, request) => (summed(request) || k >= 20 ? { text: "All read." } : call), { usage: (request) => ({ input_tokens: Math.ceil(request.text.length / 4), output_tokens: 100 }) });
   const ran = await piRun(t, provider, { capUsd: 50, window: 60_000, read: (n) => `FILE-${n}. ${"word ".repeat(8_000)}` });
   wentOn(ran);
   const summary = ran.sent.findIndex((request) => request.tools.length === 0);
   assert.ok(summary > 0);
   assert.deepEqual(asks(ran.sent[summary]), ASKS, "the summary request is Pi's too");
-  assert.ok(held(ran.sent[summary + 1]).length > 0, "the request after the summary holds older thinking");
+  const after = ran.sent.find(summed);
+  assert.ok(after, "a request holds the summary");
+  assert.ok(held(after).length > 0, "the request after the summary holds older thinking");
   assert.ok(ran.said.length > 0);
   for (const line of ran.said) assert.deepEqual([line.why, line.level], ["summary", undefined]);
 });

@@ -21,7 +21,7 @@ import { ObservationLearning } from "./observation/learning.js";
 import { cliLearningOf, learningSettingForBody } from "./store/agent-body.js";
 import { maintainObservations, Observations } from './observation/observer.js';
 import { observationHttp } from './observation/http.js';
-import { ROUTES, takesBytes } from "./http-routes.js";
+import { LIVE_ROUTES, ROUTES, takesBytes } from "./http-routes.js";
 export { ROUTES, takesBytes, type Route } from "./http-routes.js";
 import { send } from "./http-reply.js";
 import { answerFileContent, type ContentOpener } from "./file-content.js";
@@ -132,7 +132,9 @@ import { Owner } from "./owner.js";
 import { ownerRoutes } from "./routes/owner.js";
 import { API_KEY_SETTING, API_KEYS_LIMIT, ApiKeys } from "./api-keys.js";
 import { acceptedTokens, type ApiToken, bearerCheck, tokenProblem } from "./api-token.js";
-import { DEVICE_ANSWERS_ENV, deviceAnswersFrom } from "./device-answers.js";
+import { LIVE } from "./device-kinds/index.js";
+import { endLive, sendLive, startLiveSweep } from "./live-place.js";
+import { DEVICE_ANSWERS_ENV, deviceAnswersFrom, LIVE_LOCATION_ENV, liveLocationFrom } from "./device-answers.js";
 import { CALLER, CALLER_HEADER, CALLER_NAME, callerNow, callerProof, keyCaller, SESSION_CALLER, tokenCaller } from "./run-caller.js";
 import { answerPage, byConsoleSession, byOwnerSession, ConsoleSessions, ownerCookieName, ownOrigin, signedIn } from "./page.js";
 import { loopbackNames } from "./host-check.js";
@@ -168,6 +170,7 @@ import { earlierFolderKey, folderGoingKey } from "./workspace/earlier-folder-row
 import { existingComputerKnown, filesFromRunKnown, noteOwnRunner, sandboxCapabilities, harnessBehind, loginEgressUnkept, mediaRunnersReady, messageCheckKnown, messageFieldsKnown, messageFilesKnown, MESSAGE_FILES_ENV, modelLoginKnown, modelLoginProvidersKnown, offersRunnersRun, operatorSystemKnown, refuseHarnessSharingUser, refuseLoginEgressUnkept, refuseLoginMoveWhileEarlierRunner, refuseRevisionMoveWhileEarlierRunner, revisionMoveKnown, refuseModelLoginWhileEarlierRunner, refuseModelLoginWhileShared, refuseRunKeyWaitWhileEarlierRunner, refuseRunOnePasswordWhileEarlierRunner, refuseRunToolDeniesWhileEarlierRunner, runnersIsolation, runnersRefused, runOnePasswordKnown, runToolDeniesKnown } from "./runner/presence.js";
 import { openRoundsOf } from "./learning-rounds.js";
 import { archiveRun, cancel, cancelStart, type HostDriven, hostDrivenOf, prepareLaunch, raiseBudgets, raiseCap, openRunStatus, refuseOpenRun, refuseReplayedOpenRun, runExists, type StartDeps, type StartedRun, type StartOptions, startRun } from "./runs-over-store.js";
+import { hostCapIssues, hostCapOf } from "./host-cap.js";
 import { capOfBody, ceilingIssues, type KnownProviders, limitsBody, limitsIssues } from "./run-limits.js";
 import { warnSchemaUnread } from "./store-schema-warning.js";
 import { factsOverStore, lookingBackEnd, momentOverStore, summaryOverStore, timelineOverStore, type ViewDeps, statusOverStore, viewOverStore, withheldOverStore } from "./store-view.js";
@@ -215,6 +218,7 @@ import { exportOffLoop } from "./export-pool.js";
 import { shareHost } from "./share-host.js";
 import { fixedOperationsOf, templatesOf } from "./otel/request-spans.js";
 import { requestReporting } from "./request-reporting.js";
+import { interrupted } from "./run-wake-view.js";
 import { triggerTargets, type TriggerTargetDeps } from "./trigger-targets.js";
 import { labelsIssues } from "./run-labels.js";
 import { STARTED_BY, STARTED_BY_REFUSED } from "./wake-run.js";
@@ -795,6 +799,9 @@ export type ServeOptions = {
   /** What a question may ask for from the person's device, separated by commas (device-answers.ts): none by default, the
    *  CLI's AGENTRUN_DEVICE_ANSWERS. */
   deviceAnswers?: string;
+  /** Whether a person may share where they are while the agent works (live-place.ts): `1` or `0`, off by default, the
+   *  CLI's AGENTRUN_LIVE_LOCATION. Only with location in deviceAnswers. */
+  liveLocation?: string;
   /** Whether a message to a run may bring files (`file_ids`): off by default, the CLI's AGENTRUN_MESSAGE_FILES=1. */
   messageFiles?: boolean;
   /** A test's seam: the push service in place of Expo's (an http address on this machine), its retry waits and how long
@@ -859,7 +866,7 @@ export type Serve = { url: string; baseUrl: string; port: number; token: string;
    *  runner beside it reads them at each claim (runner/beside.ts serverFacts), for the harnesses it offers
    *  (harness-allow.ts), and drops the arguments a model's Skill call hands claude-agent's skills where they say it serves
    *  others (claude-skill-args.ts). */
-  serverFacts: () => ServesOthersFacts;
+  serverFacts: () => ServesOthersFacts & { readonly livePlaces: boolean };
   /** The OLLAMA_HOST its runner beside it asks (ollama-provider.ts ollamaHostOf): this server's own, else the default
    *  address where this is one owner's own machine; none on a shared one that names none (runner/beside.ts ollamaHost). */
   ollamaHost: string | undefined;
@@ -1287,7 +1294,7 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
      *  a pane can start with a ceiling and enforces it on every raise. `rates`: a run's start
      *  takes `limits.rates` (rates/1, run-limits.ts rateOfLimits), the host's multiplier for each provider's charges, so
      *  its cap and allowances are the host's dollars. */
-    budgets: { limits: false, allowances: true, tool_providers: [...TOOL_PROVIDERS], raises: true, cap_pricing: true, ceiling: true, pane_ceiling: true, rates: true, allowances_used: true },
+    budgets: { limits: false, allowances: true, tool_providers: [...TOOL_PROVIDERS], raises: true, cap_pricing: true, ceiling: true, pane_ceiling: true, rates: true, allowances_used: true, host_cap: true },
     regions: [{ id: "local", jurisdiction: null, state: "live" }],
     /** This server's own: where its OpenAPI document is, beside this one. */
     links: { openapi: "/v2/openapi.json" },
@@ -2237,8 +2244,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         }).catch(() => undefined);
   const messageFilesOn = options.messageFiles ?? process.env[MESSAGE_FILES_ENV] === "1";
   const deviceAnswers = deviceAnswersFrom(options.deviceAnswers ?? process.env[DEVICE_ANSWERS_ENV]);
+  const liveOn = liveLocationFrom(options.liveLocation ?? process.env[LIVE_LOCATION_ENV], deviceAnswers);
+  /** What a run's questions may ask for here: the kinds, and live beside them. */
+  const deviceOffers = liveOn ? [...deviceAnswers, LIVE] as const : deviceAnswers;
+  const routes = liveOn ? [...ROUTES, ...LIVE_ROUTES] : ROUTES;
   const adapters = options.triggerAdapters ?? TRIGGER_ADAPTERS;
-  const openapi = openapiDocument((operationId) => ROUTES.find((r) => r.name === operationId)?.capability, adapters, deviceAnswers);
+  const openapi = openapiDocument((operationId) => ROUTES.find((r) => r.name === operationId)?.capability, adapters, deviceOffers);
   const { bodies, editing, told, examplesOf, rethrow } = requestIssues(openapi, harnesses);
   // Each operation's template (`/runs/{run_id}`), a request span's route: never the path, which holds ids.
   const routeTemplates = templatesOf(openapi.paths as Record<string, unknown>);
@@ -2740,6 +2751,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     refusal.cancel();
     await refusal.current;
   });
+  const stopLiveSweep = startLiveSweep(store, liveOn);
+  stops.unshift(stopLiveSweep);
   const stopRerecord = startLedgerRerecord(store);
   stops.unshift(stopRerecord);
   stops.unshift(startNewRunnerWaits(store));
@@ -2800,7 +2813,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       return policy.managed_by === "vendor" ? "vendor" : policy.mode;
     },
     runFeatures: readyRunFeatures,
-    deviceAnswers,
+    deviceAnswers: deviceOffers,
     subagentsDefault: serverSubagents(env),
     subagentsOffered: (harness) => harnessSubagents(env, harness, factsOf(env, harness)),
     project: { ...sourceProjects, place: async given => {
@@ -2929,7 +2942,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const keyEnv = () => withSavedGateway(own(withSecrets(process.env, "all", storedKeys)), savedGateway);
   // What a run's answers are read from beside the store: the server's own, or, for an answer that may be kept, the same
   // noted as they are read (kept-answers.ts).
-  const viewDepsFor = (origin: string, from: ReadSources = readSources): ViewDeps => ({ origin, serverSecrets: from.serverSecrets, passingSecrets, madeAt, signIns: from.signIns, sealKey, keyEnv: from.keyEnv, statuses: from.statuses, ...(deviceAnswers.length ? { deviceAnswers } : {}) });
+  const viewDepsFor = (origin: string, from: ReadSources = readSources): ViewDeps => ({ origin, serverSecrets: from.serverSecrets, passingSecrets, madeAt, signIns: from.signIns, sealKey, keyEnv: from.keyEnv, statuses: from.statuses, ...(deviceAnswers.length ? { deviceAnswers: deviceOffers } : {}) });
   // A run's recordings folder on its Archil disk (Mode 2), read-only, where its runner puts each finished file
   // (recordings-disk.ts); null in Mode 1.
   const recordingsOnDisk = (runId: string) => serverRecordingsWorkspace(store, runId, { data, sealKey, env: withSecrets(process.env, "own"), ...(options.archilControl?.makeDisk ? { makeDisk: options.archilControl.makeDisk } : {}) });
@@ -2985,7 +2998,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     liveViewer: (runId: string) => liveViewerLink(store, sealKey, runId, answers(runId)),
     ...(options.cutMs !== undefined ? { cutMs: options.cutMs } : {}),
   };
-  const timelineDepsFor = (from: ReadSources): ServedTimelineDeps => ({ serverSecrets: from.serverSecrets, madeAt, signIns: from.signIns, sealKey, keyEnv: from.keyEnv, statuses: from.statuses, ...(options.noCostWords ? { costWords: false } : {}), ...(deviceAnswers.length ? { deviceAnswers } : {}) });
+  const timelineDepsFor = (from: ReadSources): ServedTimelineDeps => ({ serverSecrets: from.serverSecrets, madeAt, signIns: from.signIns, sealKey, keyEnv: from.keyEnv, statuses: from.statuses, ...(options.noCostWords ? { costWords: false } : {}), ...(deviceAnswers.length ? { deviceAnswers: deviceOffers } : {}) });
   const servedTimelineDeps = timelineDepsFor(readSources);
   const timeline = runTimelineRoute({
     store, servedTimelineDeps, keptAnswers,
@@ -3024,6 +3037,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     runWrite: (agentId, runId, work) => runWrite(agentId, runId, work),
     cutHeld: (runId, text, handed) => cutHeld(runId, text, handed),
     runStatus: async (runId: string) => ((await viewOverStore(store, runId, viewDepsFor(ownOriginOf())))?.status as string | undefined) ?? null,
+    // Its row first: a run that is no stopped one needs no view built.
+    interrupted: async (runId: string) => (await store.runs.get(runId))?.state === "stopped" && interrupted((await viewOverStore(store, runId, viewDepsFor(ownOriginOf()))) ?? {}),
     completedOutput: async (runId: string) => {
       // Its rows' cut refused is a 503, so the firing is tried again: never a run started with nothing handed to it.
       const view = await viewOverStore(store, runId, viewDepsFor(ownOriginOf()), true);
@@ -4245,12 +4260,15 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     return { ...(fetchGroup === undefined ? {} : { fetchGroup }), ...(browserSends ? { browserSends } : {}) };
   };
 
+  const hostCapHostOnly = () => new ApiError("forbidden", "Only a server token without AgentRun-Caller can set host_cap.");
+
   // Check the original caller before a media start dispatches its own inline request.
   async function runStartBody(req: IncomingMessage): Promise<Json> {
     const body = await bodyOf(req);
     if (body.turn_rates !== undefined && !byHost(req)) {
       throw new ApiError("forbidden", "Only a server token without AgentRun-Caller can set turn_rates.");
     }
+    if (body.host_cap !== undefined && !byHost(req)) throw hostCapHostOnly();
     if (body.host_scope !== undefined) {
       if (!byHost(req)) throw new ApiError("forbidden", "Only a server token without AgentRun-Caller can set host_scope.");
       if (!Object.values(runSwitches).some(Boolean)) {
@@ -4331,6 +4349,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     issues.push(...limitsIssues(body, knownProviders));
     // How far its host may raise the run's cap (ceiling/1): beside a cap, at or above it.
     issues.push(...ceilingIssues(body, capOfBody(body), body.pane === undefined ? undefined : 0));
+    issues.push(...hostCapIssues(body.host_cap, capOfBody(body), body.limits));
     if (body.cap_pricing !== undefined && body.cap_pricing !== "expected") issues.push({ field: "cap_pricing", reason: "not_an_option", message: `cap_pricing is "expected": the run's cap prices its model requests at what their cache is expected to make them cost, and its booked spend can pass the cap by what a cache miss cost. Absent: every request is priced at its worst case.` });
     // Its GitHub token from the launch hook's host (githuboperator/1): only where there is a host to ask.
     if (body.github !== undefined && body.github !== GITHUB_OPERATOR) issues.push({ field: "github", reason: "not_an_option", message: `github is "${GITHUB_OPERATOR}": the runner can ask the launch hook's host for a GitHub installation token. Omit github to skip this grant.` });
@@ -4611,13 +4630,13 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     try {
       return await routeOf(req, res, url, path);
     } catch (error) {
-      const name = ROUTES.find((r) => r.pattern.test(path) && r.method === req.method)?.name;
+      const name = routes.find((r) => r.pattern.test(path) && r.method === req.method)?.name;
       rethrow(req, name, error);
     }
   }
 
   async function routeOf(req: IncomingMessage, res: ServerResponse, url: URL, path: string): Promise<void> {
-    const matching = ROUTES.filter((r) => r.pattern.test(path));
+    const matching = routes.filter((r) => r.pattern.test(path));
     // `/v2` twice: a path an answer gives (upload.url, a Location) appended to the /v2 base, where it starts at the root.
     if (!matching.length) throw new ApiError("not_found", path.startsWith("/v2/") ? `no route /v2${path}: /v2 is in it twice. A path an answer gives (upload.url, a Location) starts at the server's root: send it to the server's address, not after the /v2 base.` : `no route ${path}`);
     const found = matching.find((r) => r.method === req.method || (req.method === "HEAD" && r.method === "GET"));
@@ -4700,7 +4719,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         if (provider === GO_HOST_LOGIN && !runsOpenCode) continue;
         if ((await loginEgressUnkept(store.runners, store.settings, base, provider).catch(() => "unread")) === undefined) loginProviders.push(provider);
       }
-      const doc = { ...answer, sandbox, run_isolation: kept, learning_model: servedLearningModel(answer.learning_model, servesConnectedLearning(options.apiOnly === true)), harnesses, workflows: withListedModels(answer.workflows), learning: { ...answer.learning, ...learningKeptOf(options.apiOnly === true, options.launchHook !== undefined) }, tools: withHeld(answer.tools), ...storeSchema, runner_refused: runnerRefused, features: { ...answer.features, files_from_run: await filesFromRunKnown(store.runners).catch(() => false), ...readyRunFeatures, ...(deviceAnswers.length ? { device_answers: deviceAnswers } : {}), webhooks: { ...answer.features.webhooks, env: options.envWebhook !== undefined }, push_devices: pushOn, messages: { ...answer.features.messages, ...messageFields, files: messageFiles, revision: revisionMoves, ...(options.apiOnly && messageFields.expect_mode ? { durable_answer: true } : {}) }, computers: { kinds: computerView.kinds.filter((kind) => kind.offered).map((kind) => kind.kind) }, triggers: { ...answer.features.triggers, public_url: Boolean(options.publicUrl) }, claude_login: loginServed, api_keys: { ...answer.features.api_keys, routes: !options.apiOnly }, workspaces: { ...answer.features.workspaces, enforced: options.apiOnly === true, required_for_tokens: (options.workspaceTokens ?? []).length > 0, echoed: options.apiOnly === true, accounts: options.apiOnly === true }, tool_quota_check: options.launchHook !== undefined, github_operator: options.launchHook !== undefined, model_login: loginStarts, model_login_providers: loginProviders, model_login_move: loginTaken, model_login_generation: loginStarts, model_login_store: (await modeNow().catch(() => 1)) === 2, message_check: messageChecks.on && (await messageCheckKnown(store.runners).catch(() => false)), run_tool_denies: runToolDenies, run_onepassword: runOnePassword, media_program: mediaReady, inline_media_program: options.apiOnly === true && mediaReady, operator_system: await operatorSystemKnown(store.runners).catch(() => false), egress_open: egressOpenHere(boxAllow, explicitNetwork, computerView, claimRegistry().PROVIDERS), existing_computer: await existingComputersHere().catch(() => false) } };
+      const doc = { ...answer, sandbox, run_isolation: kept, learning_model: servedLearningModel(answer.learning_model, servesConnectedLearning(options.apiOnly === true)), harnesses, workflows: withListedModels(answer.workflows), learning: { ...answer.learning, ...learningKeptOf(options.apiOnly === true, options.launchHook !== undefined) }, tools: withHeld(answer.tools), ...storeSchema, runner_refused: runnerRefused, features: { ...answer.features, files_from_run: await filesFromRunKnown(store.runners).catch(() => false), ...readyRunFeatures, ...(deviceAnswers.length ? { device_answers: deviceAnswers } : {}), ...(liveOn ? { live_location: true } : {}), webhooks: { ...answer.features.webhooks, env: options.envWebhook !== undefined }, push_devices: pushOn, messages: { ...answer.features.messages, ...messageFields, files: messageFiles, revision: revisionMoves, ...(options.apiOnly && messageFields.expect_mode ? { durable_answer: true } : {}) }, computers: { kinds: computerView.kinds.filter((kind) => kind.offered).map((kind) => kind.kind) }, triggers: { ...answer.features.triggers, public_url: Boolean(options.publicUrl) }, claude_login: loginServed, api_keys: { ...answer.features.api_keys, routes: !options.apiOnly }, workspaces: { ...answer.features.workspaces, ...(liveOn ? { routes: [...answer.features.workspaces.routes, ...LIVE_ROUTES.map((route) => route.name)].sort() } : {}), enforced: options.apiOnly === true, required_for_tokens: (options.workspaceTokens ?? []).length > 0, echoed: options.apiOnly === true, accounts: options.apiOnly === true }, tool_quota_check: options.launchHook !== undefined, github_operator: options.launchHook !== undefined, model_login: loginStarts, model_login_providers: loginProviders, model_login_move: loginTaken, model_login_generation: loginStarts, model_login_store: (await modeNow().catch(() => 1)) === 2, message_check: messageChecks.on && (await messageCheckKnown(store.runners).catch(() => false)), run_tool_denies: runToolDenies, run_onepassword: runOnePassword, media_program: mediaReady, inline_media_program: options.apiOnly === true && mediaReady, operator_system: await operatorSystemKnown(store.runners).catch(() => false), egress_open: egressOpenHere(boxAllow, explicitNetwork, computerView, claimRegistry().PROVIDERS), existing_computer: await existingComputersHere().catch(() => false) } };
       // Whom it serves now (serves-others.ts), its API keys as they are counted now among the facts: a key made since its start counts.
       if (readsRemedies({ servesOthers: await servesOthersOf(serverFacts()), writesSecrets: mayHoldSecrets(req) })) return send(res, 200, doc);
       // An unsigned caller reads no variable of the server's by name either; a signed one (an API-only server's backend)
@@ -5046,6 +5065,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         // while this body was on its way.
         if (!ID.test(id) || !(await store.runs.get(id))) throw new ApiError("not_found", `no run ${id}`);
         const body = await bodyOf(req);
+        if (body.host_cap !== undefined && !byHost(req)) throw hostCapHostOnly();
         if ((await store.usageSnapshots.head(id))?.turnBudgetV1) {
           const extra = unknownFields(body, [...BODY_FIELDS.raiseRunCap, "expected_turn_id", "max_cost_micros"]);
           if (extra.length) throw invalid(extra);
@@ -5064,6 +5084,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         // A run started with budgets is raised by them (run-limits.ts raisedLimits): its cap is their new sum.
         if (body.limits !== undefined) {
           const run = await needRun(id);
+          const hostIssued = hostCapIssues(body.host_cap, run.maxCostUsd, run.limits);
+          if (hostIssued.length) throw invalid(hostIssued);
           const { capUsd, limits, resumed, messageId, note } = await raiseBudgets(store, run, body, knownProviders, after);
           const { status, state } = await runStatusState(run.id);
           return send(res, 200, { run_id: run.id, max_cost_usd: capUsd, limits: limitsBody(limits), resumed, ...(messageId ? { message_id: messageId } : {}), ...(note ? { note } : {}), status, state });
@@ -5075,12 +5097,23 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         const run = await needRun(id);
         const now = run.maxCostUsd;
         if (now === undefined) throw invalid([{ field: "max_cost_usd", reason: "not_allowed", message: "This run has no cap to raise: a cap is named when a run starts." }]);
-        const { resumed, messageId, note } = await raiseCap(store, run, cap, undefined, undefined, ceiling, after);
+        const hostIssued = hostCapIssues(body.host_cap, cap, run.limits);
+        if (hostIssued.length) throw invalid(hostIssued);
+        const { resumed, messageId, note } = await raiseCap(store, run, cap, undefined, undefined, ceiling, after, hostCapOf(body.host_cap));
         const { status, state } = await runStatusState(run.id);
         return send(res, 200, { run_id: run.id, max_cost_usd: cap, resumed, ...(messageId ? { message_id: messageId } : {}), ...(note ? { note } : {}), status, state });
       }
       case "deleteRun":
         return await runCommands.deleteRun(res, id);
+      case "putRunLocation": {
+        const body = await bodyOf(req);
+        if (!isObject(body)) throw invalid([{ field: "body", reason: "wrong_type", message: "The body is an object with latitude, longitude, accuracy_m and at." }]);
+        const run = { sees: async () => ID.test(id) && !(await runOutOfScope(id)), whole: () => needRun(id) };
+        return send(res, 200, await sendLive(store, id, run, callerOf(req), body, Date.now), { "cache-control": "no-store" });
+      }
+      case "deleteRunLocation":
+        await endLive(store, await needRun(id), callerOf(req));
+        return void res.writeHead(204, { "cache-control": "no-store" }).end();
       case "stopRun":
         return await runCommands.stop(req, res, url, id);
       case "cancelRun":
@@ -5816,6 +5849,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   });
 
   const { onRequest, onUpgrade } = httpListener({
+    routes,
     callerOf, observeRequest, markRoute, routeLabel, fixedOperations, moved, serverTokenOrLog, workspaceRequired, servesOwned,
     fileContent, route, shareRoute, mcp, liveRoute, upgrades, upgradeViewer,
     get names() { return names; },
@@ -6048,6 +6082,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // No more tries at the reopened runs' ledger mark: a pass in flight ends before the store closes, and the next start
     // tries again.
     await stopRerecord();
+    // Nor a look for shared places whose time is over: one in flight ends first.
+    await stopLiveSweep();
     // A ChatGPT renewal OpenAI is answering saves its new pair first (renewalsStopped, above): none started since.
     await renewalsStopped;
     await uploadRetentionStopped;
@@ -6074,7 +6110,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     beside,
     dial: { ...(options.publicUrl ? { url: options.publicUrl.replace(/\/+$/, "") } : {}), tokens: attach.machineTokens, hub: attachHub },
     localInstall,
-    serverFacts,
+    serverFacts: () => ({ ...serverFacts(), livePlaces: liveOn }),
     ollamaHost,
     own: mcpServers.own,
     ...(fauxGitHub ? { fauxGitHub: { api: fauxGitHub.url, ...(fauxGitHub.web ? { web: fauxGitHub.web } : {}) } } : {}),

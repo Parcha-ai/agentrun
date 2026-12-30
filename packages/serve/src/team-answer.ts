@@ -58,12 +58,13 @@ export function filePartAnswer({ name, path, from, text }: { readonly name: stri
 
 export type ListedWorker = { readonly name: string; readonly agent?: string; readonly state: string; readonly run?: { readonly id: string; readonly costUsd: number | null; readonly lost: readonly string[]; readonly words: string } };
 /** The lead's `list`: its workers, and the agents it may start. */
-export function listAnswer(workers: readonly ListedWorker[], startable: readonly { readonly id: string; readonly name: string; readonly description?: string | null }[]): string {
+export function listAnswer(workers: readonly ListedWorker[], startable: readonly { readonly id: string; readonly name: string; readonly description?: string | null; readonly refused?: string | undefined }[], cap?: string): string {
   const short = (text: string) => cutJson(text, FIELD_SHOWN);
   return JSON.stringify({
+    ...(cap === undefined ? {} : { your_cap: cap }),
     workers: workers.map(({ name, agent, state, run }) => !run ? { name, agent, state: short(state) } : {
       name, run_id: run.id, agent, state: short(state), cost_usd: run.costUsd, ...(run.lost.length ? { messages_not_delivered: run.lost.slice(0, REASONS_SHOWN).map(short) } : {}), last_words: cutJson(run.words, SAID_SHOWN),
     }),
-    you_may_start: startable.map((one) => ({ agent_id: one.id, name: short(one.name), ...(one.description ? { description: short(one.description) } : {}) })),
+    you_may_start: startable.map((one) => ({ agent_id: one.id, name: short(one.name), ...(one.description ? { description: short(one.description) } : {}), ...(one.refused === undefined ? {} : { last_start_refused: short(one.refused) }) })),
   });
 }
