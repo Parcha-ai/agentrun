@@ -39,7 +39,7 @@ public final class AttachClient: NSObject, URLSessionWebSocketDelegate, @uncheck
 	private var nap: Task<Void, Never>?
 	/// When the live socket opened, on the system's clock that no one sets.
 	private var openedAt: TimeInterval?
-	/// Says that this Mac isn't connected once a moved line is not back soon.
+	/// Says that this Mac isn't connected once a moved line is not back soon. Until then no dial that fails says so.
 	private var late: Task<Void, Never>?
 	private static let notConnected = "Not connected. Trying again…"
 	private let onTold: @Sendable () -> Void
@@ -128,8 +128,7 @@ public final class AttachClient: NSObject, URLSessionWebSocketDelegate, @uncheck
 			let code = await dialOnce()
 			let now = ProcessInfo.processInfo.systemUptime
 			let (pressed, stood) = lock.withLock { () -> (Bool, TimeInterval) in
-				defer { (hurry, openedAt, late) = (false, nil, nil) }
-				late?.cancel()
+				defer { (hurry, openedAt) = (false, nil) }
 				return (hurry, openedAt.map { now - $0 } ?? 0)
 			}
 			// Removed at the server: what an agent left here ends as at a Stop.
@@ -141,12 +140,19 @@ public final class AttachClient: NSObject, URLSessionWebSocketDelegate, @uncheck
 			}
 			if let why = Attach.stop(code) {
 				log("attach: stopped (\(code)): \(why)")
-				onStatus(why)
+				lock.withLock {
+					late?.cancel()
+					late = nil
+					onStatus(why)
+				}
 				return
 			}
 			let (delay, moved) = wait.after(code, stoodMs: stood * 1000, nowMs: now * 1000)
 			log("attach: closed (\(code)), dialing again in \(delay) ms")
-			if moved { sayIfLate() } else { onStatus(Self.notConnected) }
+			lock.withLock {
+				if late != nil { return }
+				if moved { sayIfLate() } else { onStatus(Self.notConnected) }
+			}
 			let sleep = Task { _ = try? await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000) }
 			// A Stop pressed since the dial ended does not wait.
 			if lock.withLock({ () -> Bool in nap = sleep; return hurry }) { sleep.cancel() }
@@ -155,15 +161,15 @@ public final class AttachClient: NSObject, URLSessionWebSocketDelegate, @uncheck
 		}
 	}
 
-	/// The server moved the line and it is back in a second: nobody is told, unless it is not back after five.
+	/// The server moved the line and it is back in a second: nobody is told, unless it is not back after five. Called with the lock held.
 	private func sayIfLate() {
-		lock.withLock {
-			late = Task { [weak self] in
-				try? await Task.sleep(nanoseconds: 5_000_000_000)
-				guard let self else { return }
-				self.lock.withLock {
-					if !Task.isCancelled, !self.paused, !self.stopped { self.onStatus(Self.notConnected) }
-				}
+		late = Task { [weak self] in
+			try? await Task.sleep(nanoseconds: 5_000_000_000)
+			guard let self else { return }
+			self.lock.withLock {
+				if Task.isCancelled { return }
+				self.late = nil
+				if !self.paused, !self.stopped { self.onStatus(Self.notConnected) }
 			}
 		}
 	}
