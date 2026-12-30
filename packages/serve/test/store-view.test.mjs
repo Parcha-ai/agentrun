@@ -259,6 +259,43 @@ test("a working run whose computer gives no sign of life says since when, on the
   assert.ok(!("computer_silent" in (await read())), "no runner holds the run");
 });
 
+test("a run's process and its runner share its live row: the process posts, the runner says silent, the process posts again, the runner says over", async (t) => {
+  const { runViewOverStore } = await import("../dist/store-view.js");
+  const { liveRow } = await import("../dist/runner/live-row.js");
+  const { store, clock } = await storeOn(t);
+  await agent(store);
+  await store.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { message: "Do it." }, title: "Working run", place: { mode: "runner" } } });
+  const claim = await store.claim("run-1", "runner-a", { leaseMs: 200_000 });
+  const journal = store.journal(claim);
+  const userId = await journal.mintId();
+  await commitWrites(journal, [
+    { type: "conversation", value: { id: ROOT } },
+    { type: "entry", value: { id: userId, conversationId: ROOT, kind: "pi.user", model: [{ role: "user", content: "Do it." }] } },
+    { type: "submission", value: { type: "input", id: await journal.mintId(), conversationId: ROOT, status: "placed", entry: userId } },
+  ], context);
+  const row = liveRow(() => clock.now);
+  // One word on the row at `ms`: the silence, the last text and the progress the run's read then says.
+  const after = async (ms, word) => {
+    clock.now = T0 + ms;
+    word();
+    await store.live.put([{ claim, state: row.read() ?? { tools: [] } }]);
+    const { view } = await runViewOverStore(store, "run-1", { ...deps, now: () => clock.now });
+    return [view.computer_silent?.since, row.read()?.partial?.text, view.last_progress_at];
+  };
+  const text = (words) => () => row.posted({ tools: [], partial: { text: words } });
+  // Before the process has posted anything: nothing is held, no text is there, and neither word is progress.
+  assert.deepEqual(await after(10_000, () => row.silent(T0 + 2_000)), [iso(T0 + 2_000), undefined, iso(T0)]);
+  assert.deepEqual(row.read().tools, []);
+  assert.deepEqual(await after(15_000, () => row.silent(undefined)), [undefined, undefined, iso(T0)]);
+  assert.deepEqual(await after(20_000, text("one")), [undefined, "one", iso(T0 + 20_000)]);
+  assert.deepEqual(await after(90_000, () => row.silent(T0 + 25_000)), [iso(T0 + 25_000), "one", iso(T0 + 20_000)]);
+  assert.deepEqual(await after(95_000, text("two")), [iso(T0 + 25_000), "two", iso(T0 + 95_000)]);
+  assert.deepEqual(await after(110_000, () => row.silent(undefined)), [undefined, "two", iso(T0 + 95_000)]);
+  // What a process posts beside its tools and its answer is not on the row.
+  assert.deepEqual(await after(115_000, () => row.posted({ tools: [], computerSilentSince: T0, toldAt: T0 })), [undefined, undefined, iso(T0 + 115_000)]);
+  assert.deepEqual(await after(120_000, () => row.posted(undefined)), [undefined, undefined, iso(T0 + 120_000)]);
+});
+
 test("a working CLI run's last_progress_at holds at its newest call, not its tick, after an entry that says no time", async (t) => {
   const { KINDS } = await import("../dist/runner/journal-kinds.js");
   const { COMPUTER_CALLS } = await import("../dist/computer-calls.js");

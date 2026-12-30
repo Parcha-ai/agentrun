@@ -136,6 +136,7 @@ import { type Held, type HeldComputerAsk, type HeldEmailSend, type HeldProjectCh
 import { heardComputerHold } from "./computer-journal.js";
 import { stopGrace } from "./process-close.js";
 import { FINAL_SYNC_MAX_MS } from "../workspace/synced-folder.js";
+import { liveRow } from "./live-row.js";
 import { type Claim, type Command, type CommandOutcome, type HeldState, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, releaseBoundMs, type StopReason, ClaimRefused, closeMayHandBack, PlatformEnded, RunProcessDied, RunProcessGone, traceEndsAfter } from "./loop-contract.js";
 import { GUARD_CHARS } from "@parcha/agentrun-web/server";
 import type { ConnectorResultQuestion } from "../result-guard.js";
@@ -2586,17 +2587,8 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
   /** Whether its claim waits for the pause of the run's kept computer to end (ComputerForClaimDeps.onPauseWait). */
   let waitsForPause = false;
   const handable = (): boolean => heldByClients || waitsForPause;
-  let latest: HeldState | undefined;
-  /** Since when the claim's computer gives no sign of life (ComputerForClaimDeps.onComputerSilent). */
-  let silentSince: number | undefined;
-  /** When the run's process last posted its state, once the runner has said something of the computer since. */
-  let latestAt = Date.now();
-  let toldAt: number | undefined;
-  /** What the run's live row says: its process's own state, and the runner's word on its computer, whatever it posted. */
-  const heldNow = (): HeldState | undefined => {
-    if (toldAt === undefined && silentSince === undefined) return latest;
-    return { tools: latest?.tools ?? [], ...(latest?.partial ? { partial: latest.partial } : {}), ...(silentSince === undefined ? {} : { computerSilentSince: silentSince }), ...(toldAt === undefined ? {} : { toldAt }) };
-  };
+  /** What the run's live row says, from its process's posts and the runner's word on its computer. */
+  const liveSaid = liveRow();
   let started: Promise<LoopEnd> | undefined;
   /** Resolved once the run's process has its channel (or its start failed first): a command or a stop handed over
    *  before then waits for it, as the dispatch buffers what comes before its inner loop is chosen. */
@@ -2945,7 +2937,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         // run on a sandbox), the same way (fd 6): the one address its hand-over names.
         const front = runAttachCliOf(launch.harness ?? harnessOfBody(revision.body as { harness?: string }), revision.body, launch.place, launch.existingComputer !== undefined) ? await openRunViewer(deps, claim.runId, log, "attach front") : undefined;
         mark("runner.viewer", at);
-        const heldSide = isolatedHeldFor({ ...deps, env: claimEnv, resultCheck, claimedPlane: capped.plane }, { claim, run: runRow, launch, revision, claimed: gatewayKey ? withGatewayKey(claimed, gatewayKey) : claimed, signal: loopDeps.signal, ...(loopDeps.claimGone ? { claimGone: loopDeps.claimGone } : {}), stopped: AbortSignal.any([loopDeps.signal, personStop.signal]), mailStop, login, ...(onepasswordRead ? { onepassword: onepasswordRead } : {}), ...(loopDeps.incarnation ? { incarnation: loopDeps.incarnation } : {}), ...(loopDeps.handBack ? { handBack: loopDeps.handBack } : {}), ...(loopDeps.passOn ? { passOn: loopDeps.passOn } : {}), onPauseWait: (waiting) => { waitsForPause = waiting; loopDeps.heldForClients?.(handable()); }, onComputerSilent: (since) => { silentSince = since; toldAt = latestAt; loopDeps.live?.(heldNow); }, ...(viewer ? { viewer: viewer.at } : {}), ...(front ? { front: front.at } : {}), ...(isolation.kind === "uid" && slot !== undefined ? { slotUid: slotId(slot) } : {}), archil: archilBegun, ...claimFlushBounds(loopDeps) }, cut, log, bigs);
+        const heldSide = isolatedHeldFor({ ...deps, env: claimEnv, resultCheck, claimedPlane: capped.plane }, { claim, run: runRow, launch, revision, claimed: gatewayKey ? withGatewayKey(claimed, gatewayKey) : claimed, signal: loopDeps.signal, ...(loopDeps.claimGone ? { claimGone: loopDeps.claimGone } : {}), stopped: AbortSignal.any([loopDeps.signal, personStop.signal]), mailStop, login, ...(onepasswordRead ? { onepassword: onepasswordRead } : {}), ...(loopDeps.incarnation ? { incarnation: loopDeps.incarnation } : {}), ...(loopDeps.handBack ? { handBack: loopDeps.handBack } : {}), ...(loopDeps.passOn ? { passOn: loopDeps.passOn } : {}), onPauseWait: (waiting) => { waitsForPause = waiting; loopDeps.heldForClients?.(handable()); }, onComputerSilent: (since) => { liveSaid.silent(since); loopDeps.live?.(liveSaid.read); }, ...(viewer ? { viewer: viewer.at } : {}), ...(front ? { front: front.at } : {}), ...(isolation.kind === "uid" && slot !== undefined ? { slotUid: slotId(slot) } : {}), archil: archilBegun, ...claimFlushBounds(loopDeps) }, cut, log, bigs);
         // A run's end asks for this claim's ledger writes before it reads its late stop (LoopDeps.ledgerSettled), and its
         // end commit asks again (journalTarget): the two waits share one release margin (endLedgerWaits), so a write that
         // outlasted the first gets no second whole margin, and the end's reads between them take none of it.
@@ -3134,9 +3126,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
                 // Its first model request (LoopDeps.modelAsked), told on to the runner's claim reserve.
                 return void loopDeps.modelAsked?.();
               case "live":
-                latest = (args[0] ?? undefined) as HeldState | undefined;
-                latestAt = Date.now();
-                toldAt = undefined;
+                liveSaid.posted((args[0] ?? undefined) as HeldState | undefined);
                 keeps = args[1] === true;
                 return undefined;
               case "log":
@@ -3179,7 +3169,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
                 throw new ClaimRefused(`the runner has no ${method} for a run`);
             }
           });
-          loopDeps.live?.(heldNow);
+          loopDeps.live?.(liveSaid.read);
           at = stepNow();
           const reach = await mcpReachOf(deps);
           const init = {
