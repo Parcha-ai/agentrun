@@ -1,3 +1,4 @@
+import { withoutPersonDay } from "../person-day.js";
 import { LIVE_TOOL } from "../device-kinds/index.js";
 import { type Answer, type Offer, type Question, asCalled, questionsOf, withoutServerLines } from "../questions.js";
 import { sandboxEvent, type SandboxEvent } from "./sandbox.js";
@@ -185,7 +186,7 @@ export const CAPS = { summary: 500, preview: 500, text: 2000, thinking: 100 };
  *  (withoutServerLines), trimmed, then cut at `max` (CAPS.text). The one rule
  *  every such row is made by, so a reader that pairs a row with the message it came from (runner/learning-end.ts
  *  messagesOf) reads the message's text by it, never by a rule of its own. */
-export const shownMessage = (text: string, max: number = CAPS.text): string => cut(withoutServerLines(text).trim(), max);
+export const shownMessage = (text: string, max: number = CAPS.text): string => cut(withoutPersonDay(withoutServerLines(text)).trim(), max);
 /** The most of a call's output a read for a grader shows (`calls`, tool_result_text): most of what a grader's whole
  *  prompt takes (template-eval.ts GRADER_PROMPT_MAX), so a grader judges what the run read, not a head of it; the grader's own
  *  fit (fitCalls) shares that room among the calls. The run's redaction reads it in pieces of an answer's size
@@ -1642,7 +1643,7 @@ function createProjector(options: TimelineOptions) {
       // and the row says it is the server's. Its whole text is redacted as a person's is (a resume's later lines hold the
       // call's result, where a held key can be), then its first line is taken, scrubbed and cut as a phase's. No `path`:
       // a phase row with one folds into the tool row before it.
-      const text = redactText(textOf(message));
+      const text = withoutPersonDay(redactText(textOf(message)));
       // A person's message that declined the call: their words are the message the turn took, a row of theirs under a
       // person's rules, with the entry's own id; the server's resume beside it is the server's (`origin: "server"`) but
       // not a message (an id of its own, BESIDE_SUFFIX, which isMessageRow passes over). Any other: the server's row is
@@ -1650,7 +1651,7 @@ function createProjector(options: TimelineOptions) {
       // (TRIGGER_LABELS; serve names the trigger as it is now), `origin: "trigger"`, never the person's.
       if (origin.kind === "trigger") add(make("phase", conv, base, { summary: `${TRIGGER_LABELS[origin.source]} ${origin.trigger_id}: ${firstLine(text)}`, text, origin: "trigger", trigger: { id: origin.trigger_id, source: origin.source, owner: origin.owner } }));
       else if (origin.reason === "approval_declined") {
-        const said = redactText(origin.said.trim());
+        const said = withoutPersonDay(redactText(origin.said.trim()));
         add(make("phase", conv, `${base}${BESIDE_SUFFIX}`, { summary: `AgentRun: ${firstLine(text)}`, text, origin: "server", phase: origin.reason }));
         add(make("user_message", conv, base, { summary: `You: ${firstLine(said)}`, text: shownMessage(said, caps.text) }));
       } else add(make("phase", conv, base, { summary: `AgentRun: ${firstLine(text)}`, text, origin: "server", phase: origin.reason }));
@@ -1668,7 +1669,7 @@ function createProjector(options: TimelineOptions) {
       const steer = previous.get(conv) === "pi.tool-result" && !ended.get(conv) && !cutTurns.has(conv);
       // A person can paste a held key: their row shows it redacted, as the host's `redact` makes it. The entry, which the
       // model reads, keeps what they typed.
-      const text = redactText(textOf(message));
+      const text = withoutPersonDay(redactText(textOf(message)));
       add(make("user_message", conv, base, { summary: `${author ?? "You"}${steer ? " (steer)" : ""}: ${firstLine(text)}`, text: shownMessage(text, caps.text) }));
       provisional.delete(conv);
       turnAnswer.delete(conv);

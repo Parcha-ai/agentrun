@@ -10943,6 +10943,7 @@ class RunCreateInline(_RunCreateInlineRequired, total=False):
     effort: Effort
     max_cost_usd: float
     quote_id: str
+    time_zone: str
     host_scope: RunCreateInlineHostScope
     turn_rates: dict[str, float]
     host_cap: RunCreateInlineHostCap
@@ -11534,6 +11535,7 @@ class _MessageCreateRequired(TypedDict):
 
 
 class MessageCreate(_MessageCreateRequired, total=False):
+    time_zone: str
     file_ids: list[Id]
     max_cost_usd: float
     after_message_id: str | None
@@ -11579,6 +11581,7 @@ class _QuestionAnswerCreateRequired(TypedDict):
 
 
 class QuestionAnswerCreate(_QuestionAnswerCreateRequired, total=False):
+    time_zone: str
     file_ids: list[Id]
     max_cost_usd: float
     after_message_id: str | None
@@ -11752,6 +11755,7 @@ class RunCreate(_RunCreateRequired, total=False):
     effort: Effort
     max_cost_usd: float
     quote_id: str
+    time_zone: str
     host_scope: RunCreateHostScope
     turn_rates: dict[str, float]
     host_cap: RunCreateHostCap
@@ -12689,6 +12693,7 @@ class _FeaturesMessagesRequired(TypedDict):
 
 
 class FeaturesMessages(_FeaturesMessagesRequired, total=False):
+    time_zone: bool
     revision: bool
     files: bool
     durable_after_message: bool
