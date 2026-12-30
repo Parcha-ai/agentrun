@@ -163,6 +163,21 @@ for (const [said, steers, refused, requests, end] of [
   await a.close();
 });
 
+test('a steer that comes while the turn\'s last request is out is in one more request of the same turn', { timeout: 60_000 }, async () => {
+  let answer;
+  const s = await session(['', '', ''], [], { FAKE_CODEX_MODEL: 'responses' }, new Promise((resolve) => (answer = resolve)));
+  const a = await s.open();
+  await a.send('go');
+  await until(() => s.requests.length === 1, 'the first request');
+  await a.steer('check the totals', 'steer-1');
+  await until(() => s.events.some((e) => e.type === 'message_taken'), 'the steer said taken');
+  answer();
+  assert.equal((await a.turnEnd()).status, 'completed');
+  assert.deepEqual(s.requests.map((body) => JSON.stringify(body.input).split('check the totals').length - 1), [0, 1]);
+  assert.equal(turnsOf(await s.folded()).length, 1, 'one session turn');
+  await a.close();
+});
+
 for (const [mode, lost] of [['lost', true], ['late', false]]) test(`after a failed turn, a steer Codex ${lost ? 'took and never recorded' : 'recorded'} is ${lost ? '' : 'not '}said lost`, { timeout: 60_000 }, async () => {
   let answer;
   const s = await session(['', '', ''], [], { FAKE_CODEX_MODEL: 'responses', FAKE_CODEX_STEER: mode }, new Promise((resolve) => (answer = resolve)), [1, 2]);
