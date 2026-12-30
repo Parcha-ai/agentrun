@@ -120,7 +120,7 @@ const UNKNOWN = { usd: null, so_far_usd: 0, unpriced: 1 };
 
 /** Runs one whole run; `plan` null is a plain answer. Returns its end state, usage, booked requests and the journal's
  *  mentions of the CLI's words (one string per record, the words joined by `+`). */
-async function run(t, plan, { booked = false, stopAt, commandPollMs, command, read, attached, once = attached !== undefined, drive, woke } = {}) {
+async function run(t, plan, { booked = false, stopAt, commandPollMs, command, read, attached, once = attached !== undefined, drive, closing, woke } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "claude-echo-run-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -170,6 +170,9 @@ async function run(t, plan, { booked = false, stopAt, commandPollMs, command, re
       return {
         adapter: { ...harness.adapter, open: async (...args) => {
           session = await harness.adapter.open(...args);
+          // `closing`: awaited as the session closes, after its last turn is over and before the run's end is written.
+          const close = session.close.bind(session);
+          if (closing) session.close = async (...how) => (await closing({ server, escape }), close(...how));
           return session;
         } },
         ...(attached ? { attached: { held: () => true, used: () => {}, idle: () => false, ...attached } } : {}),
