@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { after, test } from 'node:test';
-import { carriedOver, fileOf, literals, readLog, timingsOf } from './ci-timings.mjs';
+import { carriedOver, fileOf, keptTimes, literals, readLog, timingsOf } from './ci-timings.mjs';
 
 const scratch = mkdtempSync(join(tmpdir(), 'ci-timings-'));
 after(() => rmSync(scratch, { recursive: true, force: true }));
@@ -86,6 +86,16 @@ test("the timings are each file's median over the logs, each suite's file total 
   // Totals 6/2, 10/4 and 16/3: the 90th percentile of 3, 2.5 and 5.33, what the suite keeps up with its slots full.
   assert.deepEqual(timings.parallelism['@x/a'], 5.3);
   assert.deepEqual(timings.walls, { 'test:viewer': 6 });
+});
+
+test('kept results weigh each file by its own tests, whatever their names: the median over the runs, over how many it runs at once', () => {
+  const root = join(scratch, 'kept');
+  write(join(root, 'packages/a/test/one.test.mjs'), "describe('a', { concurrency: 4 }, () => {}); describe('b', { concurrency: 2 }, () => {});");
+  write(join(root, 'packages/a/test/two.test.mjs'), "test('the same name', () => {});");
+  const line = (file, ms, more = {}) => JSON.stringify({ type: 'pass', name: 'the same name', of: `/home/runner/_work/repo/repo/packages/a/test/${file}.test.mjs`, ms, ...more });
+  const run = (one, two) => [line('one', one), line('one', one, { type: 'fail' }), line('one', 2 * one, { suite: true }), line('two', two), line('gone', 9_000), JSON.stringify({ type: 'end', counts: {} })].join('\n') + '\n';
+  assert.deepEqual(keptTimes(root, [run(20_000, 1_000), run(40_000, 3_000), run(60_000, 2_000)]), { 'packages/a/test/one.test.mjs': 20, 'packages/a/test/two.test.mjs': 2 });
+  assert.deepEqual(keptTimes(root, []), {});
 });
 
 test('a refresh keeps the weight of a file the logs did not measure while the file exists, and drops a file that is gone', () => {
