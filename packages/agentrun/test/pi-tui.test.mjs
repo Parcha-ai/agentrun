@@ -343,7 +343,8 @@ test("a typed line goes to the run as a prompt and is drawn only when the run se
   const screen = await until(async () => ((text) => text.includes("agentrun: the run is not taking messages: it ended (stopped)") && text)(await term.screen()), "the refusal");
   assert.match(screen, /Sending: check the README too/);
   assert.equal(count(screen, "check the README too"), 1);
-  assert.doesNotMatch(screen, /then summarize/, "the refused preview goes away");
+  assert.doesNotMatch(screen, /Sending: then summarize/, "the refused preview goes away");
+  assert.equal(count(screen, "then summarize"), 1, "the refused words stand in the editor alone");
 });
 
 test("Esc sends abort only while the run works; nothing else of the person's reaches the run", async (t) => {
@@ -404,6 +405,7 @@ test("Esc right after a message stops that message: one stop a message, none onc
   await term.type("\x1b");
   await settle();
   assert.equal(types().at(-1), "prompt", "a refused message has no turn to stop");
+  await term.type("\x03");
 
   // Its turn came and went, in one frame each or with no start seen.
   for (const [text, seen] of [["three", [{ type: "agent_start" }, { type: "agent_settled" }]], ["four", [{ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "Answered four." }] } }]]]) {
@@ -1579,7 +1581,7 @@ for (const outcome of ["echo", "refusal", "cut", "queued", "history"]) test(`Sen
   await settle();
   const screen = await term.screen();
   assert.doesNotMatch(screen, /Sending:/);
-  assert.equal(count(screen, "small task"), ["echo", "queued"].includes(outcome) ? 1 : 0);
+  assert.equal(count(screen, "small task"), ["echo", "queued", "refusal"].includes(outcome) ? 1 : 0);
   if (outcome === "refusal") assert.match(screen, /Try tomorrow/);
 });
 
@@ -1870,4 +1872,130 @@ test("without a kept stop a reconnect asks the run nothing, and the waiting mess
   hub.send({ history: [user("first")], open: true });
   await until(() => hub.got.length === 1, "the waiting message");
   assert.deepEqual([hub.got[0].event, hub.asked], [{ type: "steer", message: "next task" }, []]);
+});
+
+for (const [kind, working, submitKey] of [["prompt", false, "\r"], ["steer", true, "\r"], ["follow_up", true, "\x1b\r"]]) test(`a refused ${kind} restores its text above words typed meanwhile and Enter sends it as a new message`, async (t) => {
+  const hub = await hubOf(t, { history: HISTORY, open: working });
+  hub.acks = false;
+  const { term } = await tuiOf(t, hub);
+  await until(async () => (await term.screen()).includes(working ? "Working." : "Fixed add"), "attached");
+  await term.type("first message");
+  await term.type(submitKey);
+  await until(() => hub.got.length === 1, "sent");
+  assert.deepEqual(hub.got[0].event, { type: kind, message: "first message" });
+  await term.type("typed meanwhile");
+  hub.send({ ack: hub.got[0].ack, error: { message: "agentrun: try again" } });
+  const screen = await until(async () => ((text) => text.includes("agentrun: try again") && text)(await term.screen()), "the refusal");
+  assert.doesNotMatch(screen, /Sending:/);
+  assert.equal(count(screen, "first message"), 1, "restored text stands once");
+  assert.ok(screen.indexOf("first message") < screen.indexOf("typed meanwhile"), `restored above words typed meanwhile\n${screen}`);
+  await settle();
+  assert.equal(hub.got.length, 1, "nothing is sent again by itself");
+  await term.type("\r");
+  await until(() => hub.got.length === 2, "sent again with Enter");
+  assert.notEqual(hub.got[1].ack, hub.got[0].ack, "new message with new ack");
+  assert.deepEqual(hub.got[1].event, { type: working ? "steer" : "prompt", message: "first message\ntyped meanwhile" });
+});
+
+test("two messages sent one after the other and both refused come back in the order they were sent, above words typed meanwhile", async (t) => {
+  const hub = await hubOf(t, { history: HISTORY, open: true });
+  hub.acks = false;
+  const { term } = await tuiOf(t, hub);
+  await until(async () => (await term.screen()).includes("Working."), "attached");
+  for (const [n, words] of ["first words", "second words"].entries()) {
+    await term.type(words);
+    await term.type("\r");
+    await until(() => hub.got.length === n + 1, `${words} sent`);
+  }
+  await term.type("draft");
+  for (const { ack } of [...hub.got]) hub.send({ ack, error: { message: `agentrun: refused ${ack}` } });
+  await until(async () => (await term.screen()).includes(`refused ${hub.got[1].ack}`), "both refused");
+  await settle();
+  assert.equal(hub.got.length, 2, "nothing is sent again by itself");
+  await term.type("\r");
+  await until(() => hub.got.length === 3, "sent with Enter");
+  assert.deepEqual(hub.got[2].event, { type: "steer", message: "first words\nsecond words\ndraft" });
+});
+
+test("locally refused commands and a refused Esc do not restore text into the editor", async (t) => {
+  const hub = await hubOf(t, { history: HISTORY, open: true });
+  hub.acks = false;
+  const { term } = await tuiOf(t, hub);
+  await until(async () => (await term.screen()).includes("Working."), "working");
+  await term.type("!ls");
+  await term.type("\r");
+  await until(async () => (await term.screen()).replace(/\s+/g, " ").includes(NOT_OFFERED), "local refusal");
+  await term.type("\r");
+  await settle();
+  assert.deepEqual(hub.got, [], "locally refused command was not restored");
+
+  await term.type("\x1b");
+  await until(() => hub.got.length === 1 && hub.got[0].event.type === "abort", "abort sent");
+  hub.send({ ack: hub.got[0].ack, error: { message: "agentrun: cannot stop" } });
+  await until(async () => (await term.screen()).includes("agentrun: cannot stop"), "abort refusal");
+  await term.type("\r");
+  await settle();
+  assert.equal(hub.got.length, 1, "refused Esc did not restore anything into the editor");
+});
+
+test("a connection lost before the ack leaves the editor as it was", async (t) => {
+  const hub = await hubOf(t);
+  hub.acks = false;
+  const { term } = await tuiOf(t, hub);
+  await until(async () => (await term.screen()).includes("Fixed add"), "attached");
+  await term.type("maybe taken");
+  await term.type("\r");
+  await until(() => hub.got.length === 1, "sent");
+  await term.type("next draft");
+  hub.drop(1006);
+  const screen = await until(async () => ((text) => text.includes("may still have taken this message") && text)(await term.screen()), "disconnect notice");
+  assert.doesNotMatch(screen, /maybe taken/, "the in-flight message is not restored");
+  assert.equal(count(screen, "next draft"), 1, "words typed meanwhile remain in the editor");
+  await until(() => hub.sockets.length === 2, "reconnected");
+  await term.type("\r");
+  await until(() => hub.got.length === 2, "only the draft is sent");
+  assert.deepEqual(hub.got[1].event, { type: "prompt", message: "next draft" });
+});
+
+test("a message refused as the run ends stays in the editor without sending itself, and Enter once ended sends it once as the next message", async (t) => {
+  const hub = await hubOf(t);
+  hub.acks = false;
+  let ended = false;
+  const posts = [];
+  const attach = async ({ send }) => {
+    if (send) {
+      posts.push(send);
+      ended = false;
+      return hub.attach();
+    }
+    return ended ? parkOf({ status: "completed" }) : hub.attach();
+  };
+  const { term } = await tuiOf(t, hub, { attach });
+  await until(async () => (await term.screen()).includes("Fixed add"), "attached");
+  await term.type("finish the report");
+  await term.type("\r");
+  await until(() => hub.got.length === 1, "sent");
+  const refusal = "agentrun: the run ended before it took this message, so it was not sent. Send it again";
+  hub.send({ ack: hub.got[0].ack, error: { message: refusal } });
+  const afterRefusal = await until(async () => ((text) => text.replace(/\s+/g, " ").includes(refusal) && text)(await term.screen()), "the refusal");
+  assert.doesNotMatch(afterRefusal, /Sending:/);
+  assert.equal(count(afterRefusal, "finish the report"), 1, "the words are in the editor");
+  await settle();
+  assert.equal(hub.got.length, 1, "nothing goes out by itself");
+  assert.equal(posts.length, 0);
+
+  ended = true;
+  hub.drop(1006);
+  const parked = await until(async () => ((text) => text.includes("ended, send a message to continue") && text)(await term.screen()), "parked ended");
+  assert.ok(parked.replace(/\s+/g, " ").includes("agentrun: the run has ended. Its conversation is kept; send a message to go on with it."));
+  assert.equal(count(parked, "finish the report"), 1, "the words stay in the editor once ended");
+  await settle();
+  assert.equal(posts.length, 0, "still nothing goes out by itself");
+
+  await term.type("\r");
+  await until(() => posts.length === 1 && hub.sockets.length === 2, "Enter sends them once as the next message");
+  await settle();
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].text, "finish the report");
+  assert.equal(hub.got.length, 1, "not sent again over WebSocket");
 });
