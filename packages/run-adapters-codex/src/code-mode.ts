@@ -14,17 +14,18 @@
 import type { CutSpan, OwnCalls } from "@parcha/agentrun-kernel";
 import type { DriveContext, SessionState } from "./host/kernel.js";
 import type { CutBudget, ResultBound, SessionMachine } from "./host/process.js";
-import { boundKey, boundResult, failureText, openTurn, recoveryNote, recoverySystemNote, recoveryUserTurn, toolKey, transcriptOf } from "./host/process.js";
+import { boundKey, boundResult, failureText, openTurn, recoveryNote, recoverySystemNote, recoveryUserTurn, stoppedOpen, toolKey, transcriptOf } from "./host/process.js";
 // cycle with harness.ts: read repairOutput only inside functions, never at module top level (pinned by "code mode and the harness
 // load in either order and the repair reads repairOutput"). A host loads harness.js first, so at that point none of its const bindings is set.
 import { repairOutput } from "./harness.js";
 import { untilLogged } from "./barrier.js";
-import { parseLine, type RolloutSummary, summarizeRollout } from "./rollout.js";
+import { parseLine, type RolloutSummary, summarizeRollout, THREAD_STREAM } from "./rollout.js";
 import { answeredCalls, callKey, completedNested, cutOffText, execRecovery, LOST_SCRIPT, NESTED_CALL, type NestedFact, outputTextOf, parkedKey, recoveredFailed, recoveredRowText, recoveryFacts, Scripts, settle, UNWATCHED, waitResumed } from "./scripts.js";
 
 /** The stream that ties each nested call to the `exec` it ran under: `{ callId, exec, since }` (`since`: the turn it ran in), written before the call runs. */
 export const NESTED_STREAM = "codex.nested";
-/** The stream that records the interrupted turns whose recovery note was injected: `{ since }`, once per interrupted turn. */
+/** The stream that records the interrupted turns whose recovery note was injected: `{ since }`, once per interrupted turn
+ *  (`stopped`: the one told was the note about a person's stop). */
 export const RECOVERY_NOTE_STREAM = "codex.recovery-note";
 /** A yielded exec's nested call run on a resume (recoverItems), written before it runs: a later recovery of the same turn tells
  *  the model's `wait` its outcome from the session's record, never running it again. */
@@ -47,7 +48,8 @@ export const CUT_OFF_STREAM = "codex.exec-cut-off-told";
 interface Journal {
   append(stream: string, record: unknown): void;
   flush(): Promise<void>;
-  read<T>(stream: string): Promise<{ data: T }[]>;
+  /** `at`: the record's place in the session's log. */
+  read<T>(stream: string): Promise<{ data: T; at?: number }[]>;
   /** The same, from the log as it is held: a record moved out of it for its size has no `data` here. */
   records?<T>(stream: string): { data: T | undefined }[];
 }
@@ -760,7 +762,8 @@ export function codeMode(deps: CodeModeDeps) {
     /** The user's turn that resumes an interrupted one: only the user's own words, or a bare nudge. The harness's note about the turn goes to
      *  the model as a developer message, injected once for this interrupted turn on each thread (every turn opens with `thread/resume`, so
      *  injecting on each would repeat it; a thread started in place of the one told, harness.ts CONVERSATION_RESTARTED, holds none of it and is
-     *  told again). A record that names no thread counts for none. With no statuses-only note to give, nothing is injected: the full note
+     *  told again). Of a turn a person stopped, only a thread started after the stop is told: the one it ran on holds it.
+     *  A record that names no thread counts for none. With no statuses-only note to give, nothing is injected: the full note
      *  carries tool outputs and goes in no slot of the model's. `lines`: the rollout the thread resumed from, none for a new thread. */
     async resumeTurn(note: { turn: { since: number }; pending: { text?: string }[] }, owed: { text?: string }[], lines: readonly string[] = []): Promise<string> {
       await arm(note.turn.since);
@@ -772,13 +775,19 @@ export function codeMode(deps: CodeModeDeps) {
       const above = new Map<string, "own" | "script">([...answeredCalls(lines)].map((id) => [id, "own"]));
       const cut = new Set(scripts.cutOff().map(({ exec }) => exec));
       for (const { callId, exec } of (await journal.read<Tie>(NESTED_STREAM)).map((r) => r.data)) if (typeof exec === "string" && above.has(exec) && !cut.has(exec)) above.set(callId, "script");
-      const system = recoverySystemNote(ctx.state(), shown, above);
-      const noted = (await journal.read<{ since: number; threadId?: string }>(RECOVERY_NOTE_STREAM)).some((r) => r.data.since === note.turn.since && r.data.threadId === thread);
+      const stoppedAt = stoppedOpen(ctx.state());
+      // A thread this drive started may still be on its way to the log.
+      if (stoppedAt !== undefined) await deps.guard(journal.flush());
+      const startedAt = (await journal.read<{ threadId: string }>(THREAD_STREAM)).findLast((r) => r.data.threadId === thread)?.at;
+      const afresh = stoppedAt !== undefined && startedAt !== undefined && startedAt > stoppedAt;
+      const system = recoverySystemNote(ctx.state(), shown, above, afresh);
+      // A thread told of the stop is told as well when a process is lost later in that turn.
+      const noted = (await journal.read<{ since: number; threadId?: string; stopped?: true }>(RECOVERY_NOTE_STREAM)).some((r) => r.data.since === note.turn.since && r.data.threadId === thread && (r.data.stopped === true) === afresh);
       if (system !== undefined && !noted) {
         await deps.guard(deps.rpc().request("thread/inject_items", { threadId: thread, items: [{ type: "message", role: "developer", content: [{ type: "input_text", text: system }] }] }));
         // The injected item is in the log before it is recorded as injected: a record without it would leave the note out of every later resume.
         await deps.guard(synced());
-        journal.append(RECOVERY_NOTE_STREAM, { since: note.turn.since, threadId: thread });
+        journal.append(RECOVERY_NOTE_STREAM, { since: note.turn.since, threadId: thread, ...(afresh ? { stopped: true as const } : {}) });
         await deps.guard(journal.flush());
       }
       return recoveryUserTurn(owed.map((s) => s.text ?? ""), note.pending.map((s) => s.text ?? ""));

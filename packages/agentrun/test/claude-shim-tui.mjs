@@ -50,6 +50,8 @@ for (const [id, name, input, answer] of [
   history.splice(-1, 0, call, result);
 }
 const got = [];
+// `effort`, the run's, is the launch's; `running` has the history end at a call still running; the rest the shim's.
+const { effort, running, ...options } = JSON.parse(optionsJson ?? "{}");
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** One WebSocket frame from the server: unmasked, whole. */
@@ -85,7 +87,9 @@ front.on("upgrade", (req, sock) => {
   const accept = createHash("sha1").update(`${req.headers["sec-websocket-key"]}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
   sock.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
   const send = (frame) => sock.write(wsFrame(1, Buffer.from(JSON.stringify(frame))));
-  send({ history, open: false });
+  // Joined while the turn's first call runs: it stays at it until an interrupt ends it.
+  if (running) cut = () => ((cut = undefined), send({ message: { ...fresh().at(-1), subtype: "error_during_execution", is_error: true, result: undefined } }));
+  send(running ? { history: history.slice(0, 3), open: true } : { history, open: false });
   // Use the hub for the prompt echo and the harness notice. The recorded history and replies stay with the stand-in.
   const hub = new ClaudeAttachHub({ history: async () => ({ lines: [], submissionOf: () => undefined }), open: () => false });
   hub.join({ send: ({ message }) => {
@@ -160,8 +164,6 @@ const attach = async () => {
 };
 
 const log = [];
-// `effort`, the run's, is the launch's; the rest the shim's.
-const { effort, ...options } = JSON.parse(optionsJson ?? "{}");
 const shim = await startClaudeShim({ runId: "0193f3a1-7c2e-7d4b-9a10-5e6f7a8b9c0d", attach, log: (line) => log.push(line), ...options });
 let closed;
 shim.closed.then((how) => (closed = how));

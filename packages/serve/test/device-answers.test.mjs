@@ -52,6 +52,9 @@ test("a place answers its question, and its run is not exported or learned from"
   const [message] = await store.commands(run.id, 0);
   assert.equal(message.body.learn, false);
   await assert.rejects(traceOf(store, run.id, []), /where a person is/);
+  // Nor does another run start with its files.
+  const next = await api("POST", "/agents/forms/runs", { input: { content: "Go on." }, files_from_run: run.id });
+  assert.deepEqual([next.status, next.body.error?.details?.reason], [409, "earlier_run_not_exportable"], JSON.stringify(next.body));
 });
 
 test("a question in words alone leaves its run as every other: exported, and read by learning", { timeout: 120_000 }, async t => {

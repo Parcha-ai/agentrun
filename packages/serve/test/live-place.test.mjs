@@ -1,7 +1,7 @@
 // Where a person is while the agent works (livelocation/1): begun by their answer, the newest point alone kept, read by the
 // run that asked, over when the agent is done or somebody else writes. Off, none of it is there. Every place here is the Brandenburg Gate's or beside it.
 import assert from "node:assert/strict";
-import { cp, mkdtemp, symlink, writeFile } from "node:fs/promises";
+import { access, cp, mkdtemp, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -73,7 +73,9 @@ async function setup(t, options = ON) {
       await server.store.settings.put(liveKey(id), { ...was, since: since - ms, heard: heard - ms, received: received - ms, ...(last === undefined ? {} : { put: last - ms }) });
     };
     const works = () => until(async () => (await server.api("GET", `/runs/${id}`)).body.status === "working", LONG_MS);
-    return { id, step, rows, post, share, put, stop, kept, pass, works, view: async () => (await server.api("GET", `/runs/${id}`)).body };
+    /** The model was called and waits for the test's first step: a message sent now comes to it only after that one. */
+    const called = () => until(() => access(`${steps}/called-1`).then(() => true, () => false), LONG_MS);
+    return { id, step, called, rows, post, share, put, stop, kept, pass, works, view: async () => (await server.api("GET", `/runs/${id}`)).body };
   };
   return { ...server, start };
 }
@@ -644,15 +646,13 @@ test("whose terminal command the agent has still to read about is in no read, li
   }
   const { api, start, store } = await setup(t);
   const run = await start();
-  await run.works();
+  await run.called();
   const write = (content) => answered(api("POST", `/runs/${run.id}/messages`, { content }, ADA), 202);
   const reads = async () => [await run.view(), (await api("GET", "/runs")).body, await run.rows(), (await api("GET", `/runs/${run.id}/timeline?calls=whole`)).body];
   await store.wroteBeside(run.id, "token:t/bob", true);
-  // Looked at before the message: the agent is at work, and may take that one at any moment, which forgets the name.
+  await write("Come to me.");
   assert.deepEqual(await senders(store, run.id), ["token:t/bob"]);
   const seen = await reads();
-  await write("Come to me.");
-  seen.push(...await reads());
   await run.step("First.");
   await until(async () => (await senders(store, run.id)).length === 0);
   await run.step("Second.");
@@ -662,7 +662,7 @@ test("whose terminal command the agent has still to read about is in no read, li
   assert.doesNotMatch(lines.join(""), /t\/bob|run_live/);
   // One that nothing took goes with the run's end, and any left with the run.
   const stopped = await start();
-  await stopped.works();
+  await stopped.called();
   await store.wroteBeside(stopped.id, "token:t/bob", true);
   assert.equal((await senders(store, stopped.id)).length, 1);
   assert.equal((await api("POST", `/runs/${stopped.id}/stop`)).status, 200);
@@ -1311,7 +1311,7 @@ test("no point in the run, its lists, the export's refusal or the log", { timeou
   const refusal = await api("GET", `/runs/${run.id}/export`);
   assert.deepEqual([refusal.status, refusal.body.error.code], [409, "not_exportable"]);
   for (const body of [refusal.body, await run.view(), (await api("GET", "/runs")).body, (await run.rows()).rows.filter((row) => row.kind !== "user_message")]) noNumbers(JSON.stringify(body));
-  noNumbers(lines.join(""));
+  noNumbers(lines.join(""), /52\.51|13\.38/);
   noNumbers(JSON.stringify((await store.settings.all()).map(({ value }) => value)));
 });
 

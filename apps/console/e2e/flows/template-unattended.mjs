@@ -3,7 +3,7 @@
 // Ask me). The agent reads Unattended, and a run of it calls a tool this server sets to ask without waiting for anyone: the call runs, and the run ends. The template is
 // market-monitor, which the server ships: a weekly schedule, no key and no MCP server it needs, and one required parameter.
 // The faux model's "Read these paths" rule calls read once (packages/serve/test/fixtures/faux-model.mjs), then answers.
-import { check } from "../harness.mjs";
+import { check, endedRun } from "../harness.mjs";
 
 const TEMPLATE = "market-monitor";
 const PROMPT = 'Read these paths: ["missing.md"]';
@@ -75,7 +75,7 @@ export default {
     await head.getByText("Unattended", { exact: true }).waitFor();
 
     // What the page showed is the run's own: it never waited for an approval, its read ran, and it knows it never asks.
-    const run = await api("GET", `/runs/${encodeURIComponent(runId)}`);
+    const run = await endedRun(api, runId);
     check(run.body.status === "completed", `the run is ${run.body.status}, not completed`);
     check(run.body.approvals === "never", `the run's approvals are ${JSON.stringify(run.body.approvals)}, not never`);
     check(!run.body.pending, `the run waits on ${JSON.stringify(run.body.pending)}`);

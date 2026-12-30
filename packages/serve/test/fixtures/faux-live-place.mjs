@@ -2,8 +2,9 @@
 // many answers it has given: "look" reads the shared place, "script" tries to from a program, "ask" asks in words,
 // "ask live" for the shared place again, "fetch" makes a call the test has set to wait for an approval, and "told" ends
 // with what the last look read, a place of just now or that none is shared, "heard" with what the last
-// message said of the place, and any other text is its last answer.
-import { readFile } from "node:fs/promises";
+// message said of the place, and any other text is its last answer. That it was called for a step is a file there too,
+// `called-` and the step's name.
+import { readFile, writeFile } from "node:fs/promises";
 
 const text = (m) => (typeof m.content === "string" ? m.content : m.content.map((c) => c.text ?? "").join(""));
 export default async function reply(context, faux) {
@@ -11,6 +12,7 @@ export default async function reply(context, faux) {
   const count = context.messages.filter((m) => m.role === "assistant").length;
   const call = (name, input) => faux.message(faux.toolCall(name, input), { stopReason: "toolUse" });
   if (count === 0 && questions) return call("ask_person", { questions });
+  await writeFile(`${steps}/called-${count}`, "").catch(() => {});
   for (;;) {
     if (faux.signal?.aborted) return faux.message("", { stopReason: "aborted" });
     const step = await readFile(`${steps}/${count}`, "utf8").catch(() => undefined);

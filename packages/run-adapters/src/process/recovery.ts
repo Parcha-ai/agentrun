@@ -3,7 +3,7 @@
 // Changed by Parcha, and AgentRun's own since the port from upstream froze on 2026-11-07.
 import { type EffectRecord, pendingSubmissions, type ReplayPolicy, type SessionState, type Submission } from '../kernel/index.js';
 import { NOTE_MESSAGE_BYTES, wholeMessages, writerOf } from './context-note.js';
-import { type OpenTurn, openTurn } from './records.js';
+import { type OpenTurn, openTurn, stoppedOpen } from './records.js';
 import type { CutSpan } from '../types.js';
 import { clip, clipAnswer, withoutHunks } from './tools.js';
 
@@ -165,11 +165,14 @@ export function recoveryNote(state: SessionState, options: RecoveryOptions = {})
  * `above`: the other calls whose output the conversation holds, their own or that of the script that made them. The completed
  * ones are counted, not listed: the note stays in the conversation, so each line of it is paid for on every request after.
  * With neither, each call's output is not shown here, as it says.
- * `undefined` when no turn is open.
+ * `undefined` when no turn is open, or a person stopped the open one: no process was lost, its calls are answered as stopped
+ * in the conversation, and the agent is not to carry on with it. `afresh`: the conversation was started after that stop and
+ * holds nothing of the turn, so the note tells the stop and the calls, and leaves the rest to the person's next message.
  */
-export function recoverySystemNote(state: SessionState, shown: ReadonlySet<string> = new Set(), above: ReadonlyMap<string, 'own' | 'script'> = new Map()): string | undefined {
+export function recoverySystemNote(state: SessionState, shown: ReadonlySet<string> = new Set(), above: ReadonlyMap<string, 'own' | 'script'> = new Map(), afresh = false): string | undefined {
   const turn = openTurn(state);
-  if (!turn) return undefined;
+  const stopped = stoppedOpen(state) !== undefined;
+  if (!turn || (stopped && !afresh)) return undefined;
   const calls = turn.calls.map((e) => recoveryCall(state, e, 0));
   const words = (c: RecoveryCall): string | undefined => {
     if (c.status !== 'completed' && c.status !== 'failed') return undefined;
@@ -181,7 +184,9 @@ export function recoverySystemNote(state: SessionState, shown: ReadonlySet<strin
   const listed = calls.filter((c) => !counted.includes(c));
   const lines: string[] = [
     'The harness, not the user, adds this about the turn before this one:',
-    '[Recovery] Your previous turn was interrupted: the process running it stopped, and this session was resumed from its durable log.',
+    stopped
+      ? '[Stopped] The user stopped your previous turn, and this conversation was started after that: it does not hold what you did in that turn.'
+      : '[Recovery] Your previous turn was interrupted: the process running it stopped, and this session was resumed from its durable log.',
     '',
   ];
   if (calls.length === 0) lines.push('No tool call had started in that turn.');
@@ -197,7 +202,9 @@ export function recoverySystemNote(state: SessionState, shown: ReadonlySet<strin
     if (unshown === calls.length) lines.push('', 'The output of those calls is not shown here. Check the actual state before relying on it.');
     else if (unshown > 0) lines.push('', `The output of the ${unshown === listed.length ? 'listed' : 'other'} calls is not shown here. Check the actual state before relying on it.`);
   }
-  lines.push('', 'Check the actual state before repeating anything that may have taken effect, then carry on with the task.');
+  lines.push('', stopped
+    ? 'What you were asked in that turn may stand again before what the user says now. Do not go on with it unless they ask you to. Check the actual state before repeating anything that may have taken effect.'
+    : 'Check the actual state before repeating anything that may have taken effect, then carry on with the task.');
   return lines.join('\n');
 }
 
