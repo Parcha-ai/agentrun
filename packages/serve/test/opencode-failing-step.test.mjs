@@ -1,6 +1,8 @@
-// The model is scripted at the session proxy. A sixth request gets a whole answer so a missed stop fails promptly.
+// The model is scripted: at the session proxy, or a whole run's on a loopback gateway. A sixth request gets a whole
+// answer so a missed stop fails promptly.
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -11,6 +13,8 @@ import { findOpenCode } from "../dist/harness-opencode/binary.js";
 import { facts } from "../dist/harness-opencode/facts.js";
 import { openCodeAdapter } from "../dist/harness-opencode/index.js";
 import { verifyOpenCodeBinary } from "../dist/harness-opencode/verify.js";
+import { stranger } from "./fixtures/stranger.mjs";
+import { agent, follow, journalOf, serve } from "./support.mjs";
 
 const pinned = verifyOpenCodeBinary(findOpenCode());
 const skip = pinned instanceof Error && process.env.AGENTRUN_OPENCODE_REQUIRE_BINARY !== "1" ? pinned.message : false;
@@ -40,10 +44,11 @@ function answer(kind, n) {
     if (kind !== "blank whole") events.push({ type: "response.output_text.delta", item_id: item.id, output_index: 0, content_index: 0, delta: text });
     if (kind !== "partial") events.push({ type: "response.output_item.done", output_index: 0, item });
   }
+  // "nothing" is a completed answer with no output at all. "completed, <reason>" names an end reason on a completed one.
   if (kind !== "empty" && kind !== "partial") {
-    const incomplete = kind === "tool_calls" || kind === "unknown";
-    const status = incomplete ? "incomplete" : "completed";
-    events.push({ type: `response.${status}`, response: { ...response, status, ...(incomplete && { incomplete_details: { reason: kind } }), usage: { input_tokens: 100, output_tokens: 10, input_tokens_details: { cached_tokens: 0 } } } });
+    const reason = kind === "tool_calls" || kind === "unknown" ? kind : kind.split("completed, ")[1];
+    const status = kind === reason ? "incomplete" : "completed";
+    events.push({ type: `response.${status}`, response: { ...response, status, ...(reason && { incomplete_details: { reason } }), usage: { input_tokens: 100, output_tokens: 10, input_tokens_details: { cached_tokens: 0 } } } });
   }
   return new Response(events.map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
 }
@@ -124,11 +129,18 @@ for (const [name, program] of [["stand-in", standIn], ["pinned", undefined]]) {
     assert.deepEqual([seen.sent, seen.booked.length], [11, 11]);
   });
 
-  for (const blank of ["blank", "blank whole"]) test(`${name}: an answer of only spaces and newlines (${blank}) is no answer`, options, async (t) => {
+  for (const blank of ["blank", "blank whole", "nothing"]) test(`${name}: a whole answer with no words and no call (${blank}) ends the turn with nothing said`, options, async (t) => {
     const { ask, seen } = await open(t, program, [blank]);
-    assert.deepEqual(await ask(), { status: "failed", error: `${STEP_FAILED_CODE}: ${STEP_BROKE_ONCE}` });
+    assert.deepEqual(await ask(), { status: "completed" });
+    assert.equal(seen.said.join("").trim(), "");
     assert.deepEqual([seen.sent, seen.booked], [1, [[1, 110 / 1e6]]]);
     assert.deepEqual(await ask("Next."), { status: "completed" });
+  });
+
+  test(`${name}: a whole blank answer after four failures ends the turn with nothing said`, options, async (t) => {
+    const { ask, seen } = await open(t, program, [...kinds, "blank"]);
+    assert.deepEqual(await ask(), { status: "completed" });
+    assert.deepEqual([seen.sent, seen.booked.length], [5, 5]);
   });
 
   for (const call of ["call", "Hands_lookup"]) test(`${name}: a whole ${call} starts the count again`, options, async (t) => {
@@ -165,3 +177,46 @@ for (const [name, program] of [["stand-in", standIn], ["pinned", undefined]]) {
     assert.deepEqual([seen.sent, seen.booked.length], [2, 2]);
   });
 }
+
+/** The server's one message to a model whose turn ended with no answer. */
+const CONTINUE = "Your last turn ended without an answer. If the task is not finished, finish it with your tools first. Then reply with your final answer.";
+
+test("a run whose model answers blank twice is asked once to go on, and fails with no answer", { skip, timeout: 240_000 }, async (t) => {
+  let sent = 0;
+  const gateway = createServer(async (req, res) => {
+    if (stranger(req, res, { own: (path) => path.startsWith("/v1/") })) return;
+    for await (const _ of req);
+    const n = ++sent;
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.end(await answer(n <= 2 ? "blank" : "done", n).text());
+  });
+  await new Promise((resolve) => gateway.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => gateway.close(resolve)));
+  const saved = { ...process.env };
+  t.after(() => {
+    for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
+    Object.assign(process.env, saved);
+  });
+  delete process.env.AGENTRUN_OPENCODE_STANDIN;
+  Object.assign(process.env, { AGENT_MODEL_BASE_URL: `http://127.0.0.1:${gateway.address().port}`, AGENT_MODEL: "gpt-test", AGENT_MODEL_API_KEY: `not-a-secret-${"gateway"}`, AGENT_MODEL_PRICE: "1,2,0.5" });
+  const { api, data } = await serve(t, { faux: undefined });
+  assert.equal((await api("POST", "/agents", agent("quiet", { harness: "opencode" }))).status, 201);
+  const run = await api("POST", "/agents/quiet/runs", { input: { content: "Answer." } });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  const { rows } = await follow(api, run.body.run_id, ["completed", "failed"], { deadlineMs: 120_000 });
+  const view = (await api("GET", `/runs/${run.body.run_id}`)).body;
+  assert.deepEqual([view.status, view.error?.code, view.error?.details], ["failed", "run_failed", { reason: "no_answer" }], JSON.stringify(view.error ?? view.result));
+  assert.equal(rows.filter((row) => row.text === CONTINUE).length, 1, "asked once to go on");
+  assert.equal(sent, 2);
+  const said = journalOf(data, run.body.run_id).filter((e) => e.kind === "agentrun.message" && e.data?.role === "model").map((e) => String(e.data.text).trim());
+  assert.deepEqual(said.filter(Boolean), [], "no blank answer is on the record as words");
+});
+
+// The pinned OpenCode asks again after these, so their five-in-a-row rows are above. The stand-in ends its turn on any
+// completed answer, which makes one of them the turn's last.
+for (const kind of ["completed, unknown", "completed, tool_calls"]) test(`stand-in: a last answer that did not end cleanly (${kind}, no words, no call) fails the turn`, { timeout: 60_000 }, async (t) => {
+  const { ask, seen } = await open(t, standIn, [kind]);
+  assert.deepEqual(await ask(), { status: "failed", error: `${STEP_FAILED_CODE}: ${STEP_BROKE_ONCE}` });
+  assert.deepEqual([seen.sent, seen.booked], [1, [[1, 110 / 1e6]]]);
+  assert.deepEqual(await ask("Next."), { status: "completed" });
+});
