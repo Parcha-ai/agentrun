@@ -23,7 +23,7 @@ async function setup(t, options) {
   await answered(server.api("POST", "/agents", agent("forms", { tools: ["ask_person"] })), 201);
   const ask = async (...questions) => {
     const id = (await answered(server.api("POST", "/agents/forms/runs", { input: { content: JSON.stringify([{ questions }]) } }), 202)).body.run_id;
-    await follow(server.api, id, ["input_required", "failed"]);
+    await follow(server.api, id, ["input_required", "failed", "completed"]);
     const { pending } = (await server.api("GET", `/runs/${id}`)).body;
     return { id, pending, post: (answers, headers) => server.api("POST", `/runs/${id}/messages`, { answers, question_asked_at: pending.asked_at }, headers) };
   };
@@ -177,7 +177,7 @@ test("free times answer their question, the agent reads whose calendars they are
   assert.deepEqual(run.pending.questions, [{ ...free, multiSelect: false }, { ...free, multiSelect: false }]);
   for (const given of [
     { free: [{ ...span, title: "Dentist" }] }, { free: [{ ...span, from: "2027-01-04T07:00:00+01:00" }] }, { free: [{ ...span, to: "2027-01-05T10:00:00+01:00" }] },
-    { free: [{ from: "2027-01-06T09:00:00+01:00", to: "2027-01-06T10:00:00+01:00" }] },
+    { free: [{ from: "2027-01-06T09:00:00+01:00", to: "2027-01-06T10:00:00+01:00" }] }, { free: [{ ...span, to: "2027-01-04T20:00:59+01:00" }] }, { free: Array(201).fill(span) },
   ]) refused(await run.post([{ question: 0, given }]), "answers[0].given.free", "not_allowed");
   refused(await run.post([{ question: 0, given: { free: "all" } }]), "answers[0].given.free", "wrong_type");
   assert.equal((await store.commands(run.id, 0)).length, 0);
@@ -196,9 +196,8 @@ test("free times answer their question, the agent reads whose calendars they are
 
 test("an entry that was added is said as that, and its run is exported as every other", { timeout: 120_000 }, async t => {
   const { api, ask } = await setup(t, CALENDAR);
-  const run = await ask(entry, { ...entry, title: "Lunch\nand more" });
-  // One whose title is no single line carries none of it.
-  assert.deepEqual(run.pending.questions, [{ ...entry, multiSelect: false }, { question: entry.question, multiSelect: false, wants: "calendar_entry" }]);
+  const run = await ask(entry);
+  assert.deepEqual(run.pending.questions, [{ ...entry, multiSelect: false }]);
   refused(await run.post([{ question: 0, given: { added: "yes" } }]), "answers[0].given.added", "wrong_type");
   refused(await run.post([{ question: 0, given: { added: true, title: "Other" } }]), "answers[0].given", "not_allowed");
   assert.equal((await run.post([{ question: 0, given: { added: true } }])).status, 202);
@@ -206,6 +205,34 @@ test("an entry that was added is said as that, and its run is exported as every 
   assert.ok(row.text.includes('Given: they say they added "Lunch" to their calendar; they may have changed it first'), row.text);
   assert.ok(!("not_exportable" in (await api("GET", `/runs/${run.id}`)).body));
   assert.equal((await api("GET", `/runs/${run.id}/export`)).status, 200);
+});
+
+test("a whole month of a full calendar can be answered with", { timeout: 120_000 }, async t => {
+  const { ask, store } = await setup(t, CALENDAR);
+  const run = await ask({ ...free, to: "2027-02-03" });
+  const days = Array.from({ length: 31 }, (_, i) => new Date(Date.parse("2027-01-04") + i * 86_400_000).toISOString().slice(0, 10));
+  const many = days.flatMap(day => [8, 10, 12, 14, 16, 18, 19].map(hour => ({ from: `${day}T${String(hour).padStart(2, "0")}:00:00.000+01:00`, to: `${day}T${String(hour).padStart(2, "0")}:30:00.000+01:00` }))).slice(0, 200);
+  assert.equal((await run.post([{ question: 0, given: { free: many } }])).status, 202);
+  assert.ok((await store.commands(run.id, 0))[0].body.text.includes(many[199].to));
+});
+
+test("a question nobody could answer goes back to the agent, and no person sees it", { timeout: 120_000 }, async t => {
+  const { api, ask } = await setup(t, CALENDAR);
+  const { from: _, ...noDay } = free;
+  const wrong = [
+    noDay, { ...free, to: "2027-01-03" }, { ...free, from: "2027-02-31" }, { ...free, to: "2027-02-04" }, { ...free, to: "2036-12-31" },
+    { ...free, from: "2027-01-04T09:00:00Z", to: "2027-02-04T09:00:01Z" }, { ...entry, title: "Lunch\nand more" }, { ...entry, end: "2027-01-04T11:00:00+01:00" }, { ...entry, start: "noon" },
+  ];
+  const tool = askPersonWith(["free_times", "calendar_entry"]);
+  const said = async (...questions) => { const input = tool.prepareArguments({ questions }); return JSON.stringify(await tool.execute(input)); };
+  for (const one of wrong) assert.match(await said(entry, one), one.wants === "free_times" ? /Nobody was asked: free_times needs from and to.*31 days at most/ : /Nobody was asked: calendar_entry needs a title/);
+  // 31 days, the last whole.
+  assert.doesNotMatch(await said({ ...free, to: "2027-02-03" }), /Nobody was asked/);
+  assert.equal((await ask(noDay)).pending, null);
+  // One that waits since before the server knew better: none of its answers is one.
+  for (const [kind, given] of [["free_times", { free: [] }], ["free_times", { free: [span] }], ["calendar_entry", { added: true }]]) assert.equal(kindSpec(kind).check(given, {})?.reason, "not_allowed");
+  // As many as the check takes.
+  assert.ok(JSON.stringify(openapiDocument(() => undefined, undefined, ["free_times"])).includes('"maxItems":200'));
 });
 
 test("the tool tells the agent never to say more than the calendars do", () => {

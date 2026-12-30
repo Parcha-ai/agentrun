@@ -7685,13 +7685,14 @@ question did not ask for. The name was written by others, so the agent reads it 
 a contact is kept like one that was given a place, with `not_exportable: "contact"`.
 
 With `free_times` in it a question can ask when the person is free (experimental): `wants: "free_times"`, the days in `from`
-and `to`, and in `hours` the part of each day, 08:00 to 20:00 without it. A client answers with the free times, each within
-one day, by the calendars the person counts as their own on that device:
+and `to`, 31 at most, and in `hours` the part of each day, 08:00 to 20:00 without it. A client answers with the free times,
+200 at most, each within one day, by the calendars the person counts as their own on that device:
 `"given": {"free": [{"from": "2027-01-04T09:00:00+01:00", "to": "2027-01-04T10:30:00+01:00"}]}`. Nothing of what is in the
 calendar can be sent, and a time outside the days and hours asked about is refused. The agent reads that other calendars may
 not have been looked at. Such a run is kept like one that was given a place, with `not_exportable: "free_times"`. With
 `calendar_entry` a question can propose one entry (`title`, `start`, `end`, `place`, `all_day`), and
-`"given": {"added": true}` says that the person added it, perhaps changed.
+`"given": {"added": true}` says that the person added it, perhaps changed. A question of either kind that lacks its days, or
+its title and times, reaches no person: the agent's call fails and says what is missing.
 
 A run names up to `limits.max_files_per_run`, 20, ready files in `file_ids`: an unknown, pending or repeated one is
 `422` at `file_ids` before anything starts. Each is copied, never linked, into the run's `work/inputs/` at its `path`,
