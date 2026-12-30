@@ -71,7 +71,10 @@ export interface AttachableSession {
  *  `interrupt` answers true when it stopped one thing: the turn running, or, with none running, the oldest message whose
  *  turn has not begun (unbegun-messages.ts). `named`: the client named the turn it stops, which is no waiting message's. */
 export interface AttachDoor {
-  submit(text: string, id: string, caller?: AttachCaller, again?: boolean): Promise<void>;
+  /** `asked`: a Claude client's `question_asked_at` (attachMessage). */
+  submit(text: string, id: string, caller?: AttachCaller, again?: boolean, asked?: string | null): Promise<void>;
+  /** The question the run waits on (attachQuestion), for a Claude client of a session held on it. */
+  question?(): Promise<HeldQuestion | undefined>;
   interrupt(named?: boolean): Promise<boolean | void>;
   /** Writes a client's stop on its waiting message's row (Store.stopWaiting). */
   stopWaiting?(id: string): Promise<boolean>;
@@ -339,7 +342,10 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
     void sent.catch(() => undefined).then(() => atDoor.delete(sent));
     return sent;
   };
-  opts = { ...opts, door: { submit: (text, id, caller, again) => answering(again ? unsure(given.submit(text, id, caller, again)) : unbegun.took(id, () => unsure(given.submit(text, id, caller)))), interrupt, ...(given.stopTask ? { stopTask: (id) => given.stopTask!(id) } : {}), ...(given.files ? { files: (query) => given.files!(query) } : {}), ...(given.diff ? { diff: () => given.diff!() } : {}), ...(given.check ? { check: (text, caller) => given.check!(text, caller) } : {}), ...(given.wrote ? { wrote: (caller) => given.wrote!(caller) } : {}) } };
+  opts = { ...opts, door: { submit: (text, id, caller, again, asked) => {
+    const submit = () => (asked !== undefined ? given.submit(text, id, caller, again, asked) : again ? given.submit(text, id, caller, again) : given.submit(text, id, caller));
+    return answering(again ? unsure(submit()) : unbegun.took(id, () => unsure(submit())));
+  }, ...(given.question ? { question: () => given.question!() } : {}), interrupt, ...(given.stopTask ? { stopTask: (id) => given.stopTask!(id) } : {}), ...(given.files ? { files: (query) => given.files!(query) } : {}), ...(given.diff ? { diff: () => given.diff!() } : {}), ...(given.check ? { check: (text, caller) => given.check!(text, caller) } : {}), ...(given.wrote ? { wrote: (caller) => given.wrote!(caller) } : {}) } };
   const graceMs = opts.graceMs ?? ATTACH_HOLD_GRACE_MS;
   const idleMs = opts.idleMs ?? Infinity;
   const { heartbeatMs, silentMs, sendMax = ATTACH_SEND_MAX } = opts.liveness ?? { heartbeatMs: ATTACH_HEARTBEAT_MS, silentMs: ATTACH_IDLE_MS };
@@ -685,7 +691,7 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
       rules,
       session: opts.session,
       // The hub names no caller: the front's is put in its place.
-      door: { submit: (text, id, _, again) => again ? opts.door.submit(text, id, caller, true) : caller === undefined ? opts.door.submit(text, id) : opts.door.submit(text, id, caller), interrupt: () => opts.door.interrupt(), ...(opts.door.stopTask ? { stopTask: opts.door.stopTask } : {}), ...(opts.door.files ? { files: opts.door.files } : {}), ...(opts.door.diff ? { diff: opts.door.diff } : {}) },
+      door: { submit: (text, id, _, again, asked) => asked !== undefined ? opts.door.submit(text, id, caller, again, asked) : again ? opts.door.submit(text, id, caller, true) : caller === undefined ? opts.door.submit(text, id) : opts.door.submit(text, id, caller), ...(opts.door.question ? { question: opts.door.question } : {}), interrupt: () => opts.door.interrupt(), ...(opts.door.stopTask ? { stopTask: opts.door.stopTask } : {}), ...(opts.door.files ? { files: opts.door.files } : {}), ...(opts.door.diff ? { diff: opts.door.diff } : {}) },
       redact: opts.redact,
       ...(opts.held ? { held: opts.held } : {}),
       ...(opts.ahead ? { ahead: opts.ahead } : {}),
@@ -1226,12 +1232,24 @@ const CLIENT_ID = /^[A-Za-z0-9_-]{1,64}$/;
  *  so a run's own process never names a person of its own. `ownKey`: the run spends on a model key its caller handed it
  *  (claim-secrets.ts everHeld), which its end erases. Only that caller hands the next one, so a client's turn never opens
  *  such a run again: once it has ended, or a stop of it is asked, the turn is refused (RUN_OVER), nothing written. */
-export async function attachMessage(store: Store, sealKey: Buffer, runId: string, text: unknown, id: unknown, refuseHarness: (harness: string) => Promise<void>, said?: unknown, data?: string, env?: NodeJS.ProcessEnv, again?: boolean, ownKey?: boolean): Promise<void> {
+export async function attachMessage(store: Store, sealKey: Buffer, runId: string, text: unknown, id: unknown, refuseHarness: (harness: string) => Promise<void>, said?: unknown, data?: string, env?: NodeJS.ProcessEnv, again?: boolean, ownKey?: boolean, asked?: string | null): Promise<void> {
   try {
-    await turnOf(store, sealKey, runId, text, id, refuseHarness, said, data, env, again, ownKey);
+    await turnOf(store, sealKey, runId, text, id, refuseHarness, said, data, env, again, ownKey, asked);
   } catch (error) {
     throw await toldClient(error, DOOR_FAILED);
   }
+}
+
+/** The question run `runId` waits on, as a parked run's read names it, and when it was asked; undefined when it waits on
+ *  none. */
+export interface HeldQuestion {
+  readonly text: string;
+  readonly asked_at: string;
+}
+export async function attachQuestion(store: Store, sealKey: Buffer, runId: string): Promise<HeldQuestion | undefined> {
+  const { momentOverStore } = await import("../store-view.js");
+  const moment = await momentOverStore(store, runId, { origin: "", serverSecrets: () => [], sealKey });
+  return moment?.questionAskedAt !== undefined && moment.questionWords !== undefined ? { text: moment.questionWords, asked_at: moment.questionAskedAt } : undefined;
 }
 
 /** What a client is told of a turn (or a `!command`'s check, CHECK_FAILED) that failed: a refusal written for it as it is
@@ -1315,7 +1333,7 @@ async function endsNow(store: Store, runId: string): Promise<boolean> {
   return (run !== undefined && FINAL_STATES.includes(run.state)) || commands.some((one) => one.kind === "stop" && one.takenAt === null && one.refused === null);
 }
 
-async function turnOf(store: Store, sealKey: Buffer, runId: string, text: unknown, id: unknown, refuseHarness: (harness: string) => Promise<void>, said?: unknown, data?: string, env?: NodeJS.ProcessEnv, again?: boolean, ownKey = false): Promise<void> {
+async function turnOf(store: Store, sealKey: Buffer, runId: string, text: unknown, id: unknown, refuseHarness: (harness: string) => Promise<void>, said?: unknown, data?: string, env?: NodeJS.ProcessEnv, again?: boolean, ownKey = false, asked?: string | null): Promise<void> {
   // The server's own modules, loaded where this runs (the runner), never in a run's own process.
   const [{ MAX_MESSAGE }, { message, modeNotExpected }, { momentOverStore }, { runnerMessageGuards }, { DEFAULT_HARNESS }, { furtherCut, messageCheckOf, messageRefusal, refuseUnlessAllowed, UNCHECKED_TEXT }, { ApiError }, { cutHanded }, { messageScope, AlreadyCommitted }, { IDEMPOTENCY_TTL_S }] = await Promise.all([import("../routes/run-commands.js"), import("../runs-over-store.js"), import("../store-view.js"), import("../message-guards.js"), import("../harness.js"), import("../message-check.js"), import("../errors.js"), import("../handed-values.js"), import("../store/mutation-receipt.js"), import("../validate.js")]);
   if (typeof text !== "string" || !/\S/.test(text)) throw new Error("agentrun: a turn needs some text");
@@ -1372,6 +1390,16 @@ async function turnOf(store: Store, sealKey: Buffer, runId: string, text: unknow
     const written = await guards.cutHeld(runId, text, cutFor).catch(enveloped);
     // It shows nothing the host's text did not (message-check.ts furtherCut), or it is not written.
     if (hostSent !== undefined && !furtherCut(written, hostSent)) enveloped(messageRefusal(UNCHECKED_TEXT));
+    // A client that names what its words answer (`asked`; null: no question was shown to it) never answers another one,
+    // nor goes on as a plain message past the one it named.
+    if (asked !== undefined) {
+      const current = await momentOverStore(store, runId, { origin: "", serverSecrets: () => [], sealKey });
+      const waits = current?.questionAskedAt;
+      if (waits !== undefined ? asked !== waits : asked !== null) {
+        const why = waits !== undefined ? `the run asks you: ${current!.questionWords} Your next message here is the answer.` : "the run has gone on meanwhile. See where it is now, then send it again";
+        enveloped(new ApiError("precondition_failed", `agentrun: your message was not sent: ${why}`, { details: { reason: "question_not_pending", question_asked_at: waits ?? null } }));
+      }
+    }
     // `anyMode`: the client names no mode. `steerOnly`, a second sending's, and any on a run whose caller hands its key
     // (`ownKey`): its write never opens a run that has ended. `endsHere`: the claim is this runner's, whose build knows
     // it. A first sending under an id that has a receipt is written as any is, with none of its own.

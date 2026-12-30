@@ -12,7 +12,7 @@ import type { TurnEnd } from "./turn-messages.js";
 const TURN_CUT_AT_QUESTION = "the turn ended at its question to the person";
 
 /** What a session with clients on it hears of its turn's question (run-adapters-codex CodexAttachSession). */
-type QuestionSession = { cutAtQuestion?(): Promise<void>; questionHeld?(): void };
+type QuestionSession = { cutAtQuestion?(): Promise<void>; questionHeld?(recorded: Promise<void>): void };
 
 /** A CLI's turn cut at a turn-ending host tool's call (ask_person; timeline endsTurn). pi ends its turn on the tool's
  *  control.terminate; a CLI hands the tool's answer to its model and goes on. So once the call's end is on the record
@@ -306,8 +306,11 @@ export function createPersonWait(live: {
       endWait(mine);
       return parkingOnAsk();
     }
-    // No park, so no socket closes: a session with clients tells them the question.
-    if (!mine.sent) (theSession as QuestionSession).questionHeld?.();
+    // No park, so no socket closes: a session with clients tells them the question. `recorded` settles once the wait's start
+    // is in the journal, from when a read of the run finds the question (a Claude session's clients are told by that read).
+    let inJournal = (): void => {};
+    const recorded = new Promise<void>((resolve) => (inJournal = resolve));
+    if (!mine.sent) (theSession as QuestionSession).questionHeld?.(recorded);
     // The wait's start, once, in the journal, with the row's waiting summary (the server tells run.needs_input by it).
     if (wait.since === undefined && !mine.sent) {
       const shown = theGate.expect(writesEntry(KINDS.personAsked, (data) => holdsQuestion(data, callId)), { run: { summary: ASK_PERSON_WAITING } });
@@ -315,6 +318,7 @@ export function createPersonWait(live: {
       await on.commit((tx) => tx.appendEntry(conversation.id, { kind: KINDS.personAsked, data: { callId, inClaim: true, at: since } }), live.context);
       await shown;
     }
+    inJournal();
     const next = new Promise<TurnEnd | "lapsed">((resolve, reject) => {
       let done = false;
       let lapsed = false;
