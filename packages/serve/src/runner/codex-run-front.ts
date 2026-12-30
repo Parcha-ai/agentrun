@@ -1417,7 +1417,7 @@ async function turnOf(store: Store, sealKey: Buffer, runId: string, text: unknow
     }
     // As the API writes an answer: the picks cut of what the run holds, the run's model given them in words, and the
     // person's own words among them kept for its learning.
-    let picking: { questionAnswers: NonNullable<typeof picks>; answers: "question"; questionMark: number; said?: string; learn?: false } | undefined;
+    let chosen: { questionAnswers: NonNullable<typeof picks>; answers: "question"; questionMark: number; said?: string; learn?: false } | undefined;
     if (picks) {
       try {
         const values = [...cutFor, ...(await guards.heldValues(runId))];
@@ -1427,7 +1427,7 @@ async function turnOf(store: Store, sealKey: Buffer, runId: string, text: unknow
         if (cutHanded(own, values) !== own || (hostSent !== undefined && !furtherCut(own, hostSent))) throw messageRefusal(UNCHECKED_TEXT)!;
         if (mark === undefined) throw new Error("agentrun: the run is gone");
         written = cutHanded(answerText(questions, kept), values);
-        picking = { questionAnswers: kept, answers: "question", questionMark: mark, ...(!own || [...own].length > SAID_MAX ? { learn: false } : { said: own }) };
+        chosen = { questionAnswers: kept, answers: "question", questionMark: mark, ...(!own || [...own].length > SAID_MAX ? { learn: false } : { said: own }) };
       } catch (error) {
         enveloped(error);
       }
@@ -1435,7 +1435,7 @@ async function turnOf(store: Store, sealKey: Buffer, runId: string, text: unknow
     // `anyMode`: the client names no mode. `steerOnly`, a second sending's, and any on a run whose caller hands its key
     // (`ownKey`): its write never opens a run that has ended. `endsHere`: the claim is this runner's, whose build knows
     // it. A first sending under an id that has a receipt is written as any is, with none of its own.
-    const write = (keyed: boolean) => message(store, now, written, { by: caller, requestId: id, env, anyMode: true, steerOnly: again || ownKey, endsHere: !again, ...picking, ...(keyed ? { receipt: (_mode, messageId) => ({ ...slot, answer: { status: 202, body: { messageId, ...(again ? { again } : {}) } } }) } : {}) });
+    const write = (keyed: boolean) => message(store, now, written, { by: caller, requestId: id, env, anyMode: true, steerOnly: again || ownKey, endsHere: !again, ...chosen, ...(keyed ? { receipt: (_mode, messageId) => ({ ...slot, answer: { status: 202, body: { messageId, ...(again ? { again } : {}) } } }) } : {}) });
     // Two first sendings under one id at once are two messages: the one the receipt refuses is written with none.
     return write(!first).catch((error: unknown) => {
       if (!again && error instanceof AlreadyCommitted) return overtaken(error.result) ? answered(error.result) : write(false);
