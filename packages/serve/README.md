@@ -3482,6 +3482,10 @@ with the server token, `AgentRun-Workspace`, an `Idempotency-Key` and these JSON
   Its script may take 180 seconds in all, waits for a model apart. Going over either limit ends the run with
   `media_failed`, and files saved and jobs charged before it stay as they are.
 
+For a model or motion output with MIME type `application/octet-stream`, `media.save` keeps the original
+extension. For example, save an OBJ output as `mesh.obj`. These files are available for download only
+and cannot be staged as inputs to another job.
+
 The server builds a fixed definition granting fal. Its internal reference and revision never appear in
 the workspace's agent list. The program runs under the supplied cap. Follow the returned run ID as
 for any other run, including `GET /v2/runs/{id}/usage`. If the answer is lost, send the same request
