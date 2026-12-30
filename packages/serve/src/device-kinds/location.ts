@@ -53,14 +53,15 @@ export const location: DeviceKindSpec<{ exact?: true; live?: true }> = {
     const finer = exact ? undefined : (["latitude", "longitude"] as const).find((field) => !rounded(given[field] as number));
     return finer && { field: finer, reason: "not_allowed" };
   },
-  line: (given) => {
+  line: (given, asked) => {
     const { latitude, longitude, accuracy_m, at } = given as Place;
     // Rounded numbers are never better than their rounding, whatever the device said of its own.
     const within = Math.round(rounded(latitude) && rounded(longitude) ? Math.max(accuracy_m, ROUNDED_M) : accuracy_m);
     const age = Date.now() - Date.parse(at);
     return `where they were at ${at}: latitude ${latitude}, longitude ${longitude}, within about ${within} m`
       + (given.live === true && age > OLD_MS ? `. It is their last known place, from ${ago(age)}, so they may be elsewhere now` : "")
-      + (given.live === true ? `. They share it while you work, at most an hour, and it ends when somebody else writes: read the newest with ${LIVE_TOOL}` : "");
+      + (given.live === true ? `. They share it while you work, at most an hour, and it ends when somebody else writes: read the newest with ${LIVE_TOOL}`
+        : asked.live ? ". It is this one place: they do not share where they go from there" : "");
   },
   stays: true,
 };

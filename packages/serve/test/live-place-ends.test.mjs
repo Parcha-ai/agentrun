@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
-import { liveKey, liveOverKey } from "../dist/store/live-place-keys.js";
+import { liveFromKey, liveKey, liveOverKey } from "../dist/store/live-place-keys.js";
 import { endLive, liveRows, putLive } from "../dist/live-place.js";
 import { HOLD_TURN, KINDS } from "../dist/runner/journal-kinds.js";
 import { CommandRaced, RunFinal } from "../dist/store/index.js";
@@ -31,6 +31,8 @@ async function sides(t) {
     return {
       answer: () => server.command(id, { kind: "steer", body: { text: "Here.", message_id: `m-${id}`, reopens: false } }, { by: "ada", questionMark, settings }),
       stop: () => server.command(id, { kind: "stop" }),
+      // The record of another person's command in a terminal goes to the model.
+      record: () => server.wroteBeside(id, "bob", true),
       // The turn's end that ends the run, the pause at its cap, and the hold for an attached client.
       end: () => {
         journal.stage({ run: { state: "ended", summary: "done" }, effect: over });
@@ -69,8 +71,8 @@ async function together(t, schema, id, first, second) {
   return Promise.allSettled(both);
 }
 
-const WORDS = { answer: "an answer", stop: "a stop", end: "end", cap: "pause at its cap", hold: "hold for an attached client" };
-for (const end of ["end", "cap", "hold"]) for (const act of ["answer", "stop"]) {
+const WORDS = { answer: "an answer", stop: "a stop", record: "the record of another person's command", end: "end", cap: "pause at its cap", hold: "hold for an attached client" };
+for (const end of ["end", "cap", "hold"]) for (const act of ["answer", "stop", "record"]) {
   test(`${WORDS[act]} beside the turn's ${WORDS[end]}, in either order: the shared place ends with the turn`, { timeout: 60_000 }, async (t) => {
     const { begin, schema } = await sides(t);
     for (const order of [[act, end], [end, act]]) {
@@ -79,7 +81,7 @@ for (const end of ["end", "cap", "hold"]) for (const act of ["answer", "stop"]) 
       const [first, second] = await together(t, schema, id, run[order[0]], run[order[1]]);
       assert.equal(first.status, "fulfilled", `${order[0]} first: ${first.reason}`);
       // Asked second, the end is written; what comes after it is refused for it, but a stop of a run that only waits.
-      if (order[1] === end || (act === "stop" && end !== "end")) assert.equal(second.status, "fulfilled", `${order[1]} second: ${second.reason}`);
+      if (order[1] === end || act === "record" || (act === "stop" && end !== "end")) assert.equal(second.status, "fulfilled", `${order[1]} second: ${second.reason}`);
       else assert.ok(second.reason instanceof (act === "answer" ? CommandRaced : RunFinal), `${second.reason}`);
       assert.equal(await run.left(), undefined, order.join(", then "));
     }
@@ -99,7 +101,7 @@ test("with no place shared, as on every server with the setting off, a stop, a m
     // The turn's end is always written; what comes after the run's own is refused for it, and for nothing else.
     assert.equal(done[turned.indexOf(run[over])].status, "fulfilled", `round ${round}`);
     for (const { reason } of done) assert.ok(reason === undefined || (over === "end" && reason instanceof RunFinal), `round ${round}: ${reason}`);
-    assert.deepEqual([await run.left(), await run.why()], [undefined, undefined]);
+    assert.deepEqual([await run.left(), await run.why(), await server.settings.all({ prefix: liveFromKey(id, "") })], [undefined, undefined, []]);
   }
 });
 
@@ -140,12 +142,24 @@ test("an event that brings the run a message ends the shared place in the same w
   assert.deepEqual([await run.left(), await run.why()], [undefined, "other"]);
 });
 
-test("an answer that shares while an earlier message still waits shares nothing: whose that is, is not known", { timeout: 60_000 }, async (t) => {
+test("an answer that shares while an earlier message still waits shares nothing, and says so: whose that is, is not known", { timeout: 60_000 }, async (t) => {
   const { begin, server } = await sides(t);
   const run = await begin("run-waits", false);
   await server.command("run-waits", { kind: "steer", body: { text: "Where are they?" } }, { by: "bob" });
-  await server.command("run-waits", { kind: "steer", body: { text: "Here." } }, { by: "ada", settings: await liveRows(server, "run-waits", "ada", given, T0) });
-  assert.deepEqual([await run.left(), await run.why()], [undefined, "other"]);
+  const answer = await server.command("run-waits", { kind: "steer", body: { text: "Shared." } }, { by: "ada", settings: await liveRows(server, "run-waits", "ada", given, T0), unshared: { text: "Not shared." } });
+  assert.deepEqual([await run.left(), await run.why(), answer.body.text], [undefined, "other", "Not shared."]);
+});
+
+test("another person's command in a terminal ends beside an answer that shares, by two servers: whichever is first, nothing is shared once its record goes to the model", { timeout: 60_000 }, async (t) => {
+  const { begin, server, runner } = await sides(t);
+  for (let round = 0; round < 8; round++) {
+    const id = `run-beside-${round}`;
+    const run = await begin(id, false);
+    const settings = await liveRows(server, id, "ada", given, T0);
+    const answer = () => runner.command(id, { kind: "steer", body: { text: "Shared." } }, { by: "ada", settings, unshared: { text: "Not shared." } });
+    await Promise.all(round % 2 ? [answer(), run.record()] : [run.record(), answer()]);
+    assert.deepEqual([await run.left(), await run.why()], [undefined, "message"]);
+  }
 });
 
 test("a place shared anew beside a new point and the end of the one before, by two servers: no write fails, and why the last one ended never stands beside a shared place", { timeout: 60_000 }, async (t) => {

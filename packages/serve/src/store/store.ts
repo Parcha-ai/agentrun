@@ -610,6 +610,9 @@ export interface CommandWrite extends LaunchSealedWrite {
   readonly questionMark?: number;
   /** Settings rows that stand when the command does: written in its commit, over what their keys held; one that is undefined goes. */
   readonly settings?: Readonly<Record<string, unknown>>;
+  /** The body in place of the command's own when those settings would share a place (live-place.ts) and can't, for words of
+   *  somebody else's still wait: what the model reads then says that nothing is shared. */
+  readonly unshared?: unknown;
   /** Who wrote the message, as run-caller.ts names a caller; none for a trigger's, a wake's or one not known. */
   readonly by?: string;
   readonly turnRaise?: TurnReopen & { readonly key: MutationKey; readonly epoch: number; readonly state: RunState };
@@ -2919,6 +2922,10 @@ export interface Store {
   /** Every run's commands with an id above its own cursor, in id order, in one read: a runner's poll of all it holds. A run
    *  with none is absent from the map. */
   commandsOf(cursors: readonly { runId: string; after: number }[]): Promise<Map<string, Command[]>>;
+  /** Words of `by` come to the run's model with no command of their own (a terminal's `!command`): a place that anybody else
+   *  shares with the run is shared no longer, and with `unread` none is until the model has taken its next message. One
+   *  write, under the lock a command is written under: a sharing begins before it, and ends, or after it, and does not. */
+  wroteBeside(runId: string, by: string | undefined, unread: boolean): Promise<void>;
   /** Marks the command taken (or refused, with `reason`) under the claim, once: a command already taken stays as it was.
    *  Fenced on a stale claim. */
   take(claim: Claim, commandId: number, outcome?: "taken" | "refused", reason?: string): Promise<void>;

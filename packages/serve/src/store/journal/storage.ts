@@ -6,7 +6,7 @@
 // commit error is final). A patch of the run row (state, cost, metrics, ended_at) staged before a commit lands in that
 // same transaction, so a run's end and its last journal commit are one commit; a command it takes lands with its effect
 // (taken_at, exactly once). `close` leaves the store's connection open: the store owns it.
-import { type Ended, endsLive, TURN_OVER } from "../live-place-keys.js";
+import { type Ended, endsLive, forgetsRead, TURN_OVER } from "../live-place-keys.js";
 import { requireTimeSample, indexBrowser } from "../time-evidence.js";
 import { createHash } from "node:crypto";
 import { setTimeout as wait } from "node:timers/promises";
@@ -644,6 +644,7 @@ export class RunStorage implements Journal {
             throw new CommandTaken(this.#runId, commandId);
           }
         }
+        if (taking.length > 0) await tx.run(...forgetsRead(this.#runId, taking));
         // A run patch that made the run final: its other untaken rows are refused in this commit, after its own takes.
         // A person's message that came while it was ending opens a completed run again instead (refuseLeftovers).
         if (patching && staged?.run) {
