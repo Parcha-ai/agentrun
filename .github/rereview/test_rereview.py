@@ -65,7 +65,7 @@ class World:
         subprocess.run(["git", "clone", "-q", up, d], check=True, capture_output=True, env={**os.environ, **ENV})
         self.body, self.kind, self.uid, self.perm, self.fork = "@our-bot review", "User", 5, "write", REPO
         self.move = self.dead = False; self.status = "completed"; self.answer = None; self.checks = []; self.log = []; self.sent = {}; self.fail = None; self.reviews = []; self.leave = "secret"
-        self.threads = [self.thread(101, GR, "src/a.py", 10, "**Bug one** is wrong", True)]; self.reads = 0; self.guest = None; self.set_ = {}; self.busy = self.under_way = 0; self.slept = []; self.files = self.refuse = self.refuse_file = self.code = self.named = None; self.edits = None; self.key = "x"
+        self.threads = [self.thread(101, GR, "src/a.py", 10, "**Bug one** is wrong", True)]; self.reads = 0; self.guest = None; self.set_ = {}; self.busy = self.under_way = 0; self.slept = []; self.files = self.refuse = self.refuse_file = self.code = self.named = None; self.edits = None; self.key = "x"; self.before = []
 
     def thread(self, i, by, path, line, body, resolved=False, closer="claudio-michel[bot]", answers=(), sign=True):
         """As GitHub gives it: whoever resolved it is a "User" there, an App too."""
@@ -93,6 +93,7 @@ class World:
         if q.endswith("/reviews") and body["comments"] and self.refuse: raise RuntimeError(f"{m} {q}: {self.refuse}")
         if q.endswith("/events"): return self.events
         if q == "/graphql" and "userContentEdits" in body["query"]: return {"data": {"repository": {"pullRequest": {"comments": {"nodes": [note((1, "someone", line(self.base)), by=1)] + (self.edits if self.edits is not None else [note((1, "other", line(self.named or self.last)))])}}}}}
+        if q == "/graphql" and "FORCE_PUSHED" in body["query"]: return {"data": {"repository": {"pullRequest": {"timelineItems": {"nodes": [{"beforeCommit": s and {"oid": s}} for s in self.before]}}}}}
         if q == "/graphql": return {"data": {"repository": {"pullRequest": {"reviewThreads": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": self.threads}}}}}
         return {}
 
@@ -219,6 +220,28 @@ class T(unittest.TestCase):
                 if last: self.assertIsNone(w.error); self.assertIn(f"You reviewed this pull request before, at {last}.", w.runs[0]["input"]["content"]); self.assertIn(f"This reviewer has read this pull request from `{last[:12]}` on. What came before `{last[:12]}` was read by the other reviewer, by its own summary.", w.posted[0]["body"])
                 else: self.unread(w); self.assertEqual(w.runs, []); self.assertRegex(w.told[0], "no earlier review|nothing was pushed since")
         w = self.world(); w.edits = [note((1, "other", line(w.last)), (5, "other", line(w.last)))]; self.assertEqual(R.summaries(w.gh, REPO, 3, [str(GR)]), [("2026-01-01T00:00:00Z", w.last)])  # where it was named first
+
+    def rebased(self, t):
+        """The base went on, and the branch was put on top of it: nothing read before is in the branch now."""
+        w = World(t); w.old = w.last; w.mid = w.head; g = lambda *a: R.git(w.up, *a, env=ENV); g("checkout", "-q", "main"); w.base = put(w.up, {"src/new.py": "n\n"}, "base goes on"); g("checkout", "-q", "-B", "pr", w.base)
+        w.head = put(w.up, {"src/a.py": LINES((10, "mended"), (40, "new bug")), "src/b.py": "b1\nB2\n", "gone.py": "y\n"}, "all in one"); R.git(w.d, "fetch", "-q", "origin", "+refs/heads/*:refs/remotes/origin/*"); return w
+
+    def test_after_a_rebase(self):
+        """What we read ourselves counts, for it is signed; what the other reviewer read, when GitHub says that head was replaced."""
+        ours = lambda w, s: [{"user": {"id": ME}, "body": own_review(s), "submitted_at": "2026-03-01T00:00:00Z"}]; none = [note((1, "other", line("e" * 40)))]
+        rows = {"ours": (lambda w: (ours(w, w.mid), none, []), "mid"), "the other's": (lambda w: ([], [note((1, "other", line(w.mid)))], [w.mid]), "mid"), "under the replaced head": (lambda w: ([], [note((1, "other", line(w.old)))], [w.mid]), "old"),
+                "nobody says it was replaced": (lambda w: ([], [note((1, "other", line(w.mid)))], []), None), "another head was": (lambda w: ([], [note((1, "other", line(w.mid)))], [w.old]), None), "GitHub no longer has it": (lambda w: ([], [note((1, "other", line(w.mid)))], [None]), None),
+                "the base's own": (lambda w: ([], [note((1, "other", line(w.base)))], [w.mid]), None), "unsigned": (lambda w: ([{**ours(w, w.mid)[0], "body": f"<!-- rereview:review {w.mid} -->"}], none, []), None)}
+        for name, (row, last) in rows.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as t:
+                w = self.rebased(t); w.reviews, w.edits, w.before = row(w); w.last = getattr(w, last or "old"); w.answer = A(earlier=[{**FIXED, "status": "not_fixed"}]); w.go()
+                if not last: self.unread(w); self.assertEqual(w.runs, []); self.assertIn("no earlier review", w.told[0]); continue
+                self.assertIsNone(w.error); m = w.runs[0]["input"]["content"]; self.assertIn(f"You reviewed this pull request before, at {w.last}.", m); self.assertIn("this push rewrote the branch", m); names = m.split("Your part now is", 1)[1].split("```")[1]
+                self.assertIn("src/b.py", names); self.assertNotIn("src/new.py", names); self.assertEqual("src/a.py" in names, last == "old"); self.assertEqual(w.closed[0]["conclusion"], "failure"); self.assertIn("1 still open", w.closed[0]["output"]["summary"])
+
+    def test_no_list_of_the_day(self):
+        """Without a limit for the day those that wait ask only for what is under way."""
+        w = self.none(under_way=3); self.assertEqual(len(w.runs), 1); self.assertFalse([p for m, p, b in w.log if "/runs?" in p and "&status=" not in p]); self.assertIn(60, w.slept); self.assertNotIn(20, w.slept)
 
     def test_how_far_back(self):
         """Every review says from which commit on this reviewer has read, the third one too, and who read what came before."""
