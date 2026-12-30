@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
-import { liveKey, liveOverKey } from "../dist/live-place-keys.js";
+import { liveKey, liveOverKey } from "../dist/store/live-place-keys.js";
 import { endLive, liveRows, putLive } from "../dist/live-place.js";
 import { HOLD_TURN, KINDS } from "../dist/runner/journal-kinds.js";
 import { CommandRaced, RunFinal } from "../dist/store/index.js";

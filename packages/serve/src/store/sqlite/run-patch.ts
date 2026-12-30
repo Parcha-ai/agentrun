@@ -3,7 +3,7 @@
 // runs.update and for the journal's commit (store/journal), which stages the patch and calls this inside its own
 // transaction: the run's end and its outbox rows commit with the journal's last entry, or none of them do. The fence is
 // the first statement: `WHERE id = ? AND epoch = ?` changing no row throws Fenced, and the caller's transaction rolls back.
-import { endsLive } from "../../live-place-keys.js";
+import { endsLive } from "../live-place-keys.js";
 import { CapFenced, CENSUS_UNSCANNED, endedReason, Fenced, lastMessageId, NEVER_DELIVERED, RUNNER_STALE_MS, STOPPED_WHILE_SENDING, UNANSWERED_AT_CANCEL, GOAL_WAKE_OPENS, WAKE_OPENS, WITHDRAWN_BY_STOP, type AlsoRow, type Claim, type ImportedFrom, type RunOutcome, type RunLabels, type RunPatch, type RunRow, type RunState } from "../store.js";
 import { NOT_A_LEARNING_RUN, reopenableRun } from "../run-life-sql.js";
 import { FINAL_SQL, isFinalRunState } from "../run-states.js";

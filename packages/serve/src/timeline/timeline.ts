@@ -1473,6 +1473,8 @@ function createProjector(options: TimelineOptions) {
             const fresh = resultRow(conv, before.row.id, { name, callId: id, round }, named, before.view, before.shown);
             if (fresh.wake) before.row.wake = fresh.wake;
             else delete before.row.wake;
+            // One stored without a name was made as any tool's: a place's row is made whole again, so it shows none.
+            if (labelled(name) === LIVE_TOOL) Object.assign(before.row, fresh);
             Object.assign(before.row, { summary: fresh.summary, tool_name: fresh.tool_name, tool_status: fresh.tool_status, seq: (use.seq ?? 0) + 0.5, ...(round === undefined ? {} : { round }), ...(fresh.refused ? { refused: true as const } : {}) });
             rows.splice(rows.indexOf(before.row), 1);
             rows.splice(rows.indexOf(use) + 1, 0, before.row);

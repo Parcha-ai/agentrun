@@ -9,13 +9,14 @@ import { servedApiOnly, servedScoped } from "../dist/api-only.js";
 import { liveLocationFrom } from "../dist/device-answers.js";
 import { holdsPlace } from "../dist/given-place.js";
 import { LIVE_ROUTES, ROUTES } from "../dist/http-routes.js";
-import { liveByKey, liveKey, liveOverKey } from "../dist/live-place-keys.js";
+import { liveByKey, liveKey, liveOverKey } from "../dist/store/live-place-keys.js";
 import { endLive, liveRows, liveWords, putLive, sendLive, sweepLive } from "../dist/live-place.js";
 import { openapiDocument } from "../dist/openapi.js";
 import { answerText } from "../dist/question-answers.js";
 import { callerProof } from "../dist/run-caller.js";
 import { attachCheck, attachMessage } from "../dist/runner/codex-run-front.js";
 import { launchBody, readLaunchBody } from "../dist/run-launch.js";
+import { timelineOf } from "../dist/timeline/index.js";
 import { askPersonWith } from "../dist/tools.js";
 import { momentOverStore } from "../dist/store-view.js";
 import { CommandRaced, openStore } from "../dist/store/index.js";
@@ -23,6 +24,7 @@ import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { PROGRAMS } from "./message-programs.mjs";
 import { agent, answered, asOwner, call, follow, serve, withEnv } from "./support.mjs";
 import { serverStoreOnTarget } from "./store-target.mjs";
+import * as stored from "./timeline-lib-support.mjs";
 
 const faux = new URL("./fixtures/faux-live-place.mjs", import.meta.url).pathname;
 const ON = { faux, deviceAnswers: "location", liveLocation: "1" };
@@ -554,6 +556,22 @@ test("a terminal's turn and its command end it too, unless the server names the 
     await begin(store, id, "token:t/ada", { ...gate(), live: true }, Date.now());
     await go(id, name && { caller: name, proof: callerProof(key, id, name) });
     assert.deepEqual([(await store.settings.get(liveKey(id))) === undefined, await store.settings.get(liveOverKey(id))], [why !== undefined, why], id);
+  }
+});
+
+test("no row of person_location's result has a number of a place in its preview or its text: after its call, before it, and before it with no name", () => {
+  const read = "The newest, from 12 seconds ago: where they were at 2026-12-30T12:00:00.000Z: latitude 52.52, longitude 13.38, within about 39 m";
+  const [result, call] = [(name) => stored.result("p1", name, read, 1), () => stored.assistant([stored.call("p1", "person_location")], 2)];
+  for (const [entries, options] of [
+    [[call(), result("person_location")]],
+    [[result("person_location"), call()]],
+    [[result(undefined), call()]],
+    [[result(undefined), call()], { calls: { result: 1_000 } }],
+  ]) {
+    const rows = timelineOf([stored.user("Where am I?", 0), ...entries], options);
+    const [row, ...more] = rows.filter((one) => one.kind === "tool_result");
+    assert.deepEqual([more.length, row.tool_name, row.tool_status, row.tool_result_preview], [0, "person_location", "success", "Shown to the agent alone."]);
+    assert.doesNotMatch(JSON.stringify(rows), NUMBERS);
   }
 });
 

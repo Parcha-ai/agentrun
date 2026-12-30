@@ -7,7 +7,7 @@
 import { type Given, kindSpec } from "./device-kinds/index.js";
 import { ago, isExact, OLD_MS } from "./device-kinds/location.js";
 import { ApiError, invalid, type InputIssue } from "./errors.js";
-import { type Ended, liveByKey, liveKey, liveOverKey } from "./live-place-keys.js";
+import { type Ended, liveByKey, liveKey, liveOverKey } from "./store/live-place-keys.js";
 import type { RunMoment } from "./run-view.js";
 import type { Store } from "./store/index.js";
 import { FINAL_STATES } from "./store/index.js";

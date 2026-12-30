@@ -6,7 +6,7 @@
 // commit error is final). A patch of the run row (state, cost, metrics, ended_at) staged before a commit lands in that
 // same transaction, so a run's end and its last journal commit are one commit; a command it takes lands with its effect
 // (taken_at, exactly once). `close` leaves the store's connection open: the store owns it.
-import { type Ended, endsLive, TURN_OVER } from "../../live-place-keys.js";
+import { type Ended, endsLive, TURN_OVER } from "../live-place-keys.js";
 import { requireTimeSample, indexBrowser } from "../time-evidence.js";
 import { createHash } from "node:crypto";
 import { setTimeout as wait } from "node:timers/promises";

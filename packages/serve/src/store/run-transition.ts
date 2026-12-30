@@ -2,7 +2,6 @@
 import { claimFence, storeNow, type StoreNow } from "./fence.js";
 import { HAND_BACKS_KEPT_MS } from "./schema.js";
 import { writeUnclaimedEnd } from "./journal/storage.js";
-import { endsLive } from "../live-place-keys.js";
 import type { EndData } from "../runner/journal-kinds.js";
 import type { SqliteValue, Statement, Tx } from "./sqlite/connection.js";
 import { followableTurn } from "./run-life-sql.js";
@@ -65,10 +64,7 @@ export async function transitionRunIn(tx: Tx, change: ClaimPicked | Release | Re
     // spent); the end's own fields go. Only a run reopenableWhere takes; named by its turn, only at a followableTurn.
     const at = endedAt === undefined ? { sql: "", params: [] } : { sql: " AND ended_at = ?", params: [endedAt] };
     const turn = epoch === undefined ? "" : ` AND epoch = ? AND ${followableTurn}`;
-    const reopened = await tx.runCounted(`UPDATE runs SET ${REOPEN_SET} WHERE id = ? AND ${reopenableWhere(tx.dialect, failedAt)}${at.sql}${turn}`, runId, ...at.params, ...(epoch === undefined ? [] : [epoch]));
-    // A place shared in the turn before is not shared in this one, whatever ended that turn.
-    await tx.run(...endsLive(runId, "other"));
-    return reopened;
+    return tx.runCounted(`UPDATE runs SET ${REOPEN_SET} WHERE id = ? AND ${reopenableWhere(tx.dialect, failedAt)}${at.sql}${turn}`, runId, ...at.params, ...(epoch === undefined ? [] : [epoch]));
   }
   if (change.kind === "failUnclaimed") {
     const { id, summary, at } = change;
