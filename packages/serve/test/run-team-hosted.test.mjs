@@ -323,7 +323,7 @@ test("a team's only worker whose key is spent wakes its lead once, by its name a
 
 test("each question of a team whose runs hold keys of their own wakes the lead once, as a question", { timeout: 240_000 }, async (t) => {
   // A run started with a key keeps it sealed, and what the run says is withheld from a reader without the seal key.
-  const at = await hosted(t, { runKeys: true, more: ["web_search"], starts: { keys: { PARALLEL_API_KEY: "not-a-secret-own" } } });
+  const at = await hosted(t, { runKeys: true, more: ["web_search"], starts: { keys: { PARALLEL_API_KEY: "fake-test-key" } } });
   const ask = `Calls ${JSON.stringify([["ask_person", { question: "Which colour?" }]])}`;
   const runs = [];
   for (const name of ["a", "b"]) {
