@@ -226,14 +226,14 @@ func TestAStartCancelledWhileItsGuardStallsIsAborted(t *testing.T) {
 }
 
 func TestAStartWhoseProgramStopsItsGuardTimesOutAndSparesOtherPrograms(t *testing.T) {
-	t.Run("waiting for the report", func(t *testing.T) { stoppedGuard(t, nil) })
-	t.Run("writing the spec", func(t *testing.T) {
-		// More than a pipe can hold when the guard reads nothing.
-		stoppedGuard(t, map[string]string{"FILL": strings.Repeat("x", 1<<20)})
-	})
+	t.Run("waiting for the report", func(t *testing.T) { stoppedGuard(t, nil, false) })
+	// More than a pipe can hold when the guard reads nothing.
+	large := map[string]string{"FILL": strings.Repeat("x", 1<<20)}
+	t.Run("writing the spec", func(t *testing.T) { stoppedGuard(t, large, false) })
+	t.Run("cancel while writing", func(t *testing.T) { stoppedGuard(t, large, true) })
 }
 
-func stoppedGuard(t *testing.T, env map[string]string) {
+func stoppedGuard(t *testing.T, env map[string]string, abort bool) {
 	t.Helper()
 	ctx := execrun.WithHolder(context.Background(), 1)
 	others := make(map[int64]pidfd)
@@ -273,10 +273,18 @@ func stoppedGuard(t *testing.T, env map[string]string) {
 			t.Fatal("the program did not stop its guard")
 		}
 	}
+	want := rpc.KindTimeout
+	if abort {
+		cancel()
+		want = rpc.KindAborted
+	}
 	select {
 	case r := <-done:
-		if r.g != nil || kindOf(t, r.err) != rpc.KindTimeout || !strings.Contains(r.err.Error(), "guard") {
-			t.Fatalf("want a timeout naming the guard, got %v, %v", r.g, r.err)
+		if r.g != nil || kindOf(t, r.err) != want {
+			t.Fatalf("want %s, got %v, %v", want, r.g, r.err)
+		}
+		if !abort && !strings.Contains(r.err.Error(), "guard") {
+			t.Errorf("timeout did not name the guard: %v", r.err)
 		}
 	case <-time.After(patience):
 		t.Fatal("start still waits for a stopped guard")
