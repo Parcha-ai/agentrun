@@ -753,8 +753,9 @@ export interface AdapterSession {
    *  runner was lost before it wrote that down sends it to no turn. Without an id: whether nothing came after the last
    *  message stopped so, so the turn still open was stopped before it, and is not to be recovered. Absent as stopUnread is. */
   stoppedUnread?(id?: string): boolean;
-  /** Whether the turn last sent was told to stop here (interrupt), so a host that parks on one of its calls can tell that
-   *  the call goes with the turn. Absent: the harness's calls never park beside others that still run. */
+  /** Whether the turn last sent was told to stop (interrupt), so a host that parks on one of its calls can tell that the
+   *  call goes with the turn, and one that takes the run over leaves it stopped: Codex answers from its record, also for a
+   *  stop in a process before this one. Absent: the harness's calls never park beside others that still run. */
   readonly stopped?: boolean;
   /** Resolves when the turn in flight ends. `reason`: its engine's own word for a failed end, for the host's log alone:
    *  it is no error of the turn's, so the run's end never reads it. */
