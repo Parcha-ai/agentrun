@@ -58,7 +58,7 @@ export interface FakeRequest {
 }
 
 /** A thinking model's blocks before its answer: its thinking (signed), and a redacted one. */
-type Thought = { thinking?: string; redacted?: string };
+type Thought = { thinking?: string; redacted?: string; inputTransformations?: { type: string; path: string; reason: string }[] };
 
 /** What the model says for one request. */
 export type FakeReply =
@@ -279,14 +279,16 @@ export async function fakeAnthropic(options: FakeAnthropicOptions): Promise<Fake
     const usage = { input_tokens: Math.ceil(text.length / 4), cache_creation_input_tokens: 0, cache_read_input_tokens: 0, cache_creation: { ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 0 }, output_tokens: 12, output_tokens_details: { thinking_tokens: 0 }, service_tier: 'standard', ...searched, ...options.usage?.(request) };
     const id = `msg_fake_${requests.length}`;
     const metadata = { gateway: { cost, gatewayCost: cost } };
+    // What the provider says it did to the input (thinking it dropped), on the message as it starts.
+    const transformed = 'inputTransformations' in reply && reply.inputTransformations ? { input_transformations: reply.inputTransformations } : {};
 
     if (parsed.stream !== true) {
       res.writeHead(200, { 'content-type': 'application/json', 'request-id': `req_fake_${requests.length}` });
-      return void res.end(JSON.stringify({ id, type: 'message', role: 'assistant', model: parsed.model, content: blocks, stop_reason: stopReason, stop_sequence: null, ...stopDetails, usage, provider_metadata: metadata }));
+      return void res.end(JSON.stringify({ id, type: 'message', role: 'assistant', model: parsed.model, ...transformed, content: blocks, stop_reason: stopReason, stop_sequence: null, ...stopDetails, usage, provider_metadata: metadata }));
     }
     res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', 'request-id': `req_fake_${requests.length}` });
     const ev = (type: string, data: unknown) => res.write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`);
-    ev('message_start', { type: 'message_start', message: { id, type: 'message', role: 'assistant', model: parsed.model, content: [], stop_reason: null, stop_sequence: null, usage: { ...usage, output_tokens: 1, output_tokens_details: undefined, ...('search' in reply ? { server_tool_use: { web_search_requests: 0 } } : {}) } } });
+    ev('message_start', { type: 'message_start', message: { id, type: 'message', role: 'assistant', model: parsed.model, ...transformed, content: [], stop_reason: null, stop_sequence: null, usage: { ...usage, output_tokens: 1, output_tokens_details: undefined, ...('search' in reply ? { server_tool_use: { web_search_requests: 0 } } : {}) } } });
     if (held) await held;
     blocks.forEach((b, index) => {
       if (b.type === 'thinking') {

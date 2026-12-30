@@ -1023,9 +1023,25 @@ export function cutBody(body: unknown, cut: (text: string) => string): unknown {
   return walk(body, false);
 }
 
+/** A setting the host's requests carry and can do without, which a server between the proxy and the provider may not take
+ *  (ModelProxyOptions.optional). A 400 that refuses it is followed by one more try of the same request without it, under
+ *  the same admission: booked once, by the answer that try gets. */
+export interface OptionalSetting {
+  /** `body` and `headers` without it; undefined where they carry none of it. */
+  without(body: Record<string, unknown>, headers: Readonly<Record<string, string>>): { body: Record<string, unknown>; headers: Record<string, string> } | undefined;
+  /** Whether a 400 in these words of the provider's refuses the setting itself. */
+  refusedBy(words: string): boolean;
+  /** Whether it was refused in this conversation before: its requests then go without it. Never rejects. */
+  wasRefused(conversation: string | undefined): Promise<boolean>;
+  /** It was just refused, awaited before the request goes once more. Never rejects. */
+  refused(conversation: string | undefined, of: { status: number; model: string }): Promise<void>;
+}
+
 export interface ModelProxyOptions {
   policy: ProviderPolicy;
   hooks: ModelProxyHooks;
+  /** A setting the host's requests carry and can do without (OptionalSetting): one refused is tried once more without it. */
+  optional?: OptionalSetting;
   /** The proxy's clock, in ms since the epoch: when a request's answer was read, against CACHE_WARM_MS. Default Date.now. */
   now?: () => number;
   /** The session's turn budget (the harness's ResultBudget.turn): each answer of the turn's (ProviderPolicy.answers, the
@@ -2765,6 +2781,19 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       }
       return refuseChecked(status, message, e instanceof ProxyRefusal ? e.unlisted : undefined);
     }
+    /** `headers` as `kept` has them, in place: the request is sent from this object. */
+    const keepHeaders = (kept: Readonly<Record<string, string>>) => {
+      for (const name of Object.keys(headers)) delete headers[name];
+      Object.assign(headers, kept);
+    };
+    const { optional } = options;
+    if (optional && await optional.wasRefused(conversation)) {
+      const left = optional.without(body, headers);
+      if (left) {
+        body = left.body;
+        keepHeaders(left.headers);
+      }
+    }
     // The body cut by the host (ModelProxyHooks.cutRequest) before anything reads it: what it is measured, counted, noted
     // and booked on below is what is sent. A cut that fails refuses the request unsent, in words that carry none of it.
     if (hooks.cutRequest) {
@@ -3371,6 +3400,29 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
           upstream = await send();
           downstream.waitProvider();
           if (upstream.status === 401) await renewedAfter(next, true);
+        }
+      }
+      // A 400 that refuses a setting this request can do without (ModelProxyOptions.optional): the same request goes once
+      // more without it. Nothing of the refusal has reached the client, and nothing is booked for it.
+      if (optional && upstream.status === 400) {
+        const left = optional.without(JSON.parse(sent) as Record<string, unknown>, headers);
+        if (left && optional.refusedBy(providerErrorOf(await upstream.clone().text().catch(() => "")).words)) {
+          downstream.holdStall();
+          await optional.refused(conversation, { status: upstream.status, model: asked === model ? asked : "another" });
+          tellResponse(upstream.status);
+          await upstream.body?.cancel().catch(() => {});
+          // A client that left meanwhile leaves a refused request, booked at nothing.
+          if (controller.signal.aborted) {
+            move({ kind: "headers", reply: { ok: false, status: upstream.status } });
+            throw controller.signal.reason;
+          }
+          body = left.body;
+          sent = JSON.stringify(body);
+          keepHeaders(left.headers);
+          move({ kind: "send", at: clock() });
+          downstream.waitProvider();
+          upstream = await send();
+          downstream.waitProvider();
         }
       }
       // The gateway refused the run's key, spent: asked once more after what else of the run is open, and then, where its
