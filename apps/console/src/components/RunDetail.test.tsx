@@ -221,7 +221,7 @@ describe("RunDetail, a run that needs somebody", () => {
 });
 
 // A run started with on_model_key_spent "wait" takes a message that starts a turn only with a new model key (422
-// model_key_required), and the message box sends none: between turns and once ended, a sentence stands in its place.
+// model_key_required), and the message box sends none: once its turn has ended, a sentence stands in its place.
 describe("RunDetail, a run that spends only its caller's model keys", () => {
   const stopped = runFixture("run.input_required.idle.1");
   // The recorded completed runs are workflows', which take no follow-up: an agent's run that completed is made from one.
@@ -239,7 +239,6 @@ describe("RunDetail, a run that spends only its caller's model keys", () => {
   const RESTS: [string, Run][] = [
     ["its model key is spent", { ...stopped.run, pending: SPENT } as Run],
     ["it was stopped", stopped.run],
-    ["between its turns", { ...stopped.run, status: "working", state: "idle", pending: null } as Run],
     ["it has completed", completed],
   ];
 
@@ -254,6 +253,8 @@ describe("RunDetail, a run that spends only its caller's model keys", () => {
 
   it.each([
     ["a turn is going", { ...stopped.run, status: "working", state: "working", pending: null } as Run],
+    ["it is open between turns and holds its key", { ...stopped.run, status: "working", state: "idle", pending: null } as Run],
+    ["it is put away with nothing to do and holds its key", { ...stopped.run, status: "working", state: "idle", idle_paused: true, pending: null } as Run],
     ["it is in line", { ...stopped.run, status: "queued", state: "working", pending: null } as Run],
     ["a question is open", asking.run],
     ["an approval is open", { ...asking.run, pending: { kind: "approval", id: "a1", call_id: "c1", tool: "bash", input: {}, asked_at: asking.run.created_at } } as unknown as Run],
@@ -292,6 +293,18 @@ describe("RunDetail, a run that spends only its caller's model keys", () => {
     const broke = words(html(keyed(stopped.run, { pending: { kind: "stopped", broke_off: true, message: "The model stopped answering." } })));
     expect(broke).toContain("The model stopped answering.");
     for (const shown of [before, none, broke]) expect(shown).not.toMatch(/Send a (message|follow-up)/);
+  });
+
+  it("says it on the lead's page, which opens first, but not beside an open worker", () => {
+    const lead = (opened: boolean) => words(html(keyed(stopped.run, { pending: SPENT }), { team: { workers: 1, open: true, opened, view: null } }));
+    expect(lead(false)).toContain(ONLY_BY_KEY);
+    expect(lead(true)).not.toContain(ONLY_BY_KEY);
+  });
+
+  it("says nothing of a message to an archived run, and offers it no box", () => {
+    const shown = html(keyed(completed, { archived_at: "2026-11-05T09:00:00Z" }));
+    expect(words(shown)).not.toContain(ONLY_BY_KEY);
+    expect(boxed(shown)).toBe(false);
   });
 
   it("says it beside the wake a resting run sleeps for", () => {

@@ -386,7 +386,7 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
     box?.scrollIntoView({ block: "center" });
     box?.querySelector("input")?.focus();
   }, [raiseAsked]);
-  // Where the box is the lead's to show, or the sentence in its place: not beside an open worker or the lead's question.
+  // Where the box is the lead's to show: not beside an open worker or the lead's question.
   const boxHere = !(tab === "team" && team && (team.opened || asksPerson(run)));
   const tabs: [Tab, string][] = [...(team ? [["team", `Team ${team.workers}`] as [Tab, string]] : []), ...(graphView ? [["graph", "Graph"] as [Tab, string]] : []), ["report", "Report"], ["timeline", "Timeline"], ...(readTrace ? [["trace", "Dev tools"] as [Tab, string]] : []), ...(run.learning ? [["learning", "Learning"] as [Tab, string]] : []), ["files", `Files ${listedFiles(files, showHidden).length}`], ...(hasScreen ? [["screen", "Screen"] as [Tab, string]] : [])];
   return (
@@ -464,7 +464,8 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
       {pane && !view.final && <p className="border-t px-5 py-4 text-small text-muted-foreground md:px-8">This run is a session in {pane.name}. Send it messages there: attach with <code className="font-mono">{pane.command} --run {run.run_id}</code>.</p>}
       {sdk && <p className="border-t px-5 py-4 text-small text-muted-foreground md:px-8">{backendSdkLabel(sdk)} runs in your backend. Start, stop and follow up through that application's controls. AgentRun records the result and checked learning.</p>}
       {/* While a call waits on an approval, a message declines it, as its reason: the box says so. */}
-      {keyOnly && boxHere && <p className="border-t px-5 py-4 text-small text-muted-foreground md:px-8">{keyOnly}</p>}
+      {/* It answers nothing, so the lead's page shows it too; an archived run takes no message, with a key or without. */}
+      {keyOnly && !run.archived_at && !(tab === "team" && team?.opened) && <p className="border-t px-5 py-4 text-small text-muted-foreground md:px-8">{keyOnly}</p>}
       {view.canMessage && boxHere && (
         <div className="border-t px-5 py-4 md:px-8"><div className="mx-auto max-w-4xl"><Composer mode={view.messageMode!} asks={waitsOn} onSend={onMessage && ((text) => onMessage(text, run.pending?.kind === "question" ? run.pending.asked_at : undefined))} purpose={tab === "team" && team ? TO_THE_LEAD[view.messageMode!] : approval ? DECLINES : ask && askMode ? NOT_THE_ASK[askMode] : undefined} /></div></div>
       )}

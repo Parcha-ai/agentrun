@@ -81,8 +81,8 @@ const SPENT = { kind: "model_key_spent", said: "The key's budget is spent.", at:
 const stoppedAt = (over: object = {}) => ({ status: "input_required", state: "idle", pending: { kind: "stopped" }, ...over });
 const KEY_ONLY: [string, object, string, string | null, string | null][] = [
   ["its turn ended", { status: "completed", state: "idle" }, "Resting", null, ONLY_BY_KEY],
-  ["between its turns", { status: "working", state: "idle" }, "Resting", null, ONLY_BY_KEY],
-  ["put away with nothing to do", { status: "working", state: "idle", idle_paused: true }, "Resting", BY_KEY, ONLY_BY_KEY],
+  ["between its turns", { status: "working", state: "idle" }, "Resting", null, null],
+  ["put away with nothing to do", { status: "working", state: "idle", idle_paused: true }, "Resting", "A message wakes it.", null],
   ["its model key is spent", { status: "input_required", state: "idle", pending: SPENT }, "Needs you", `The key's budget is spent. ${BY_KEY}`, ONLY_BY_KEY],
   ["it was stopped", stoppedAt(), "Resting", `It was stopped. ${BY_KEY}`, ONLY_BY_KEY],
   ["its lead stopped it", stoppedAt({ pending: { kind: "stopped", by_team: true } }), "Resting", `Stopped by its lead. ${BY_KEY}`, ONLY_BY_KEY],
