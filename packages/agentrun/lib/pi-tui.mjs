@@ -30,7 +30,7 @@ export const NOT_OFFERED = "agentrun: the run decides this itself. From this ter
 const TALK_CUT = "agentrun: older parts of this conversation are left out";
 const TALK_UNREAD = "agentrun: the conversation before this question was not read";
 const NOT_SENT = "agentrun: your message was not sent: the run asks you something first. It is back in the editor.";
-const COMPLETED_NOTICE = "agentrun: the run ended while this terminal was away. Its conversation is kept, and your next message here goes on with it.";
+const COMPLETED_NOTICE = "agentrun: the run has ended. Its conversation is kept; send a message to go on with it.";
 
 /** What parks the TUI instead of dialing or ending: idle pause, a completed run, or a pending question. */
 export function parkOf(answer) {
@@ -765,6 +765,7 @@ export class PiScreen {
       if (!answer.disconnected) {
         this.unbegun = this.unbegun.filter((one) => one !== sent);
         if (this.stopRequest?.next === sent) this.stopRequest = undefined;
+        this.restore(text);
       }
       this.refusal(answer.error, asked.send.type);
     });
