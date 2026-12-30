@@ -598,10 +598,11 @@ async function atRest(server, requests) {
   const { entries } = await journalRecords(server.readJournal("run-1"), ctx);
   const ends = entries.filter((entry) => entry.kind === KINDS.end);
   const marker = ends[0]?.data.modelKeySpent;
+  const turnEnds = entries.filter((entry) => entry.kind === KINDS.turnEnd).length;
   if (marker) assert.ok(Number.isFinite(Date.parse(marker.at)));
   const usage = await runUsageOverStore(server, "run-1");
   const compute = usage.lines.filter((line) => line.meter === "compute_time");
-  return { ...await readOutcome(server, requests), said: marker?.said, computer: eight(compute.reduce((sum, line) => sum + line.usd, 0)) };
+  return { ...await readOutcome(server, requests), turnEnds, said: marker?.said, computer: eight(compute.reduce((sum, line) => sum + line.usd, 0)) };
 }
 
 for (const when of ["after", "never", "between"]) {
@@ -655,7 +656,7 @@ for (const when of ["after", "never", "between"]) {
       }
       proceed.resolve();
       const first = await atRest(server, requests);
-      if (recorded) {
+      if (first.said) {
         const { entries } = await journalRecords(server.readJournal("run-1"), ctx);
         assert.deepEqual(entries.find((entry) => entry.kind === KINDS.end).data.modelKeySpent, recorded);
       }
@@ -665,6 +666,7 @@ for (const when of ["after", "never", "between"]) {
       return { first, last: await atRest(server, requests) };
     });
     assert.deepEqual(takenOver, noLoss);
+    assert.equal(noLoss.first.turnEnds, 1);
     assert.equal(noLoss.first.said, "Budget has been exceeded");
     if (when !== "between") {
       assert.deepEqual([noLoss.first.state, noLoss.first.status, noLoss.first.requests], ["stopped", "input_required", 1]);
@@ -750,6 +752,7 @@ for (const later of [false, true]) for (const client of ["present", "returning",
     });
     assert.deepEqual(takenOver, noLoss);
     assert.deepEqual([noLoss.held, noLoss.state, noLoss.status, noLoss.requests, noLoss.ends], [client !== "gone", "stopped", "input_required", later ? 2 : 1, 1]);
+    assert.equal(noLoss.turnEnds, 1);
     assert.equal(noLoss.recorded, "interrupted");
     assert.equal(noLoss.computer, 0.0013);
   });
