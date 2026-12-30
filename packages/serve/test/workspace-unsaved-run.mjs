@@ -1,0 +1,141 @@
+// A run of a synced sandbox over a real store, whose last save can be made to fail: what the tests of a computer kept for
+// a run's unsaved files share (workspace-computer-kept-store.test.mjs, workspace-kept-save.test.mjs).
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, relative } from "node:path";
+import { readBackOf } from "@parcha/agentrun-computer";
+import { launchBody } from "../dist/run-launch.js";
+import { putSealedKey } from "../dist/server-keys.js";
+import { readKept, sweepKept } from "../dist/workspace/computer-kept.js";
+import { archilWorkspace, computerForClaim, runKey, serverIdOf } from "../dist/workspace/index.js";
+import { runnerCloseOf } from "../dist/workspace/open-commands.js";
+import { runEndComputers } from "../dist/workspace/run-end-computers.js";
+import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
+import { storeOn } from "./store-helpers.mjs";
+import { fakeComputer } from "./workspace-fake-computer.mjs";
+import { KINDS } from "./workspace-kinds-fixture.mjs";
+
+import { commitWrites } from "@earendil-works/pi-durable/testing";
+import { journalEntries } from "../dist/runner/journal-reader.js";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { lostNote } from "../dist/runner/final-sync.js";
+import { FOLDER_SYNC_FAILED } from "../dist/timeline/index.js";
+
+const MINUTE = 60_000;
+/** Shorter than a keep's 10 minutes: the row still stands when the lease of the runner that is gone has run out. */
+export const LEASE_MS = 8 * MINUTE;
+
+/** A vendor's account with one kind of sandbox, whose folder is `root`; `calls` holds each create and delete. */
+export function vendor(root, more) {
+  const computer = fakeComputer(root, more);
+  const held = new Map();
+  const calls = [];
+  // The fake has no tar: a push into a new computer is taken as landed, and a new folder is read by this host's.
+  let tar;
+  computer.overrides["tar.pull.begin"] = ({ path }) => ((tar = execFileSync("tar", ["-cf", "-", "-C", join(root, relative("/workspace", path)), "."])), { id: "pull-1" });
+  computer.overrides["tar.pull.read"] = () => ({ data: tar.toString("base64"), eof: true });
+  computer.overrides["tar.pull.end"] = () => ({});
+  const call = (method, params, options) => (method.startsWith("tar.push.") ? Promise.resolve({ ok: true, value: method === "tar.push.begin" ? { id: "push-1" } : {} }) : computer.client.call(method, params, options));
+  const client = Object.assign(Object.create(computer.client), { call });
+  const provider = {
+    id: "fake", version: "0", check: () => [],
+    capabilities: () => ({ lifetime: "janitor", maxLifetimeMs: 86_400_000 }),
+    prepareImage: async () => ({ ok: true, value: "agentrun/computer:prepared" }),
+    list: async () => ({ ok: true, value: [...held].map(([id, { labels }]) => ({ ref: { id, name: id }, labels })) }),
+    async create(spec) {
+      const id = `c${calls.filter(([what]) => what === "create").length + 1}`;
+      calls.push(["create", id]);
+      held.set(id, spec);
+      return { ok: true, value: { id, name: id } };
+    },
+    async connect({ id }) {
+      if (!held.has(id)) return { ok: false, error: { code: "gone", message: `no computer ${id}` } };
+      return { ok: true, value: { client, hello: { version: "0", os: "linux", kind: "linux", arch: "amd64", groups: ["exec", "files", "processes"] }, close: async () => {} } };
+    },
+    attach: async ({ id }) => (held.has(id) ? { ok: true, value: { id, name: id, spec: { image: "i", user: "1000:1000", network: "none" } } } : { ok: false, error: { code: "not_found", message: `no computer ${id}` } }),
+    async release({ id }, how) {
+      if (how === "delete" && held.delete(id)) calls.push(["delete", id]);
+      return { ok: true, value: undefined };
+    },
+  };
+  return { provider, calls, plant: computer.plant };
+}
+
+/** What the run's root says of a last save that failed (final-sync.ts), in a commit under `claim`. */
+async function sayLost(store, claim) {
+  const journal = store.journal(claim);
+  const root = await journal.conversation(1, BACKGROUND_CONTEXT);
+  await commitWrites(journal, [...(root ? [] : [{ type: "conversation", value: { id: 1 } }]), { type: "entry", value: { id: await journal.mintId(), conversationId: 1, kind: FOLDER_SYNC_FAILED, data: lostNote({ code: "failed" }, "daytona", 45_000, "c1") } }], BACKGROUND_CONTEXT);
+}
+
+/** A run on a synced sandbox over the store, whose disk refuses every write while `disk.away`. `turn(runner)`: a claim of
+ *  the run and its computer, with `run` its row's changes; `end(turn, patch)`: its last save, what a run's end does next
+ *  where that failed (final-sync.ts, spec-holds.ts), the end's commit, and the runner's work after it. */
+export async function unsavedRun(t, { programs, keepsUnsaved = true } = {}) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "agentrun-unsaved-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, "work"));
+  const { store, clock } = await storeOn(t);
+  const sealKey = randomBytes(32);
+  await putSealedKey(store, sealKey, "DAYTONA_API_KEY", "fake-test-key");
+  const account = vendor(join(root, "work"), programs);
+  const disk = new FakeArchilDisk();
+  const put = disk.putObject;
+  disk.putObject = async (...args) => {
+    if (disk.away) throw new Error("the disk is away");
+    await disk.held;
+    // One asked before the disk went away, too.
+    if (disk.away) throw new Error("the disk is away");
+    return put.apply(disk, args);
+  };
+  const server = await serverIdOf(store);
+  const log = [];
+  const revoked = [];
+  const providers = { daytona: () => account.provider };
+  const turn = async (runner, runId = "run-1") => {
+    if (!(await store.agents.get("agent-1"))) await store.agents.create({ id: "agent-1", name: "agent-1" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", computer: { kind: "sandbox", provider: "daytona" } } });
+    if (!(await store.runs.get(runId))) await store.runs.create({ id: runId, agentId: "agent-1", revisionId: "rev-1" }, { body: launchBody({ input: { content: "Answer." }, title: "Answer", place: { mode: "runner" } }) });
+    const claim = await store.claim(runId, runner, { leaseMs: LEASE_MS });
+    const { startedAt } = await store.runs.get(runId);
+    const got = await computerForClaim({ runId, agentId: "agent-1", claim, epoch: claim.epoch, server, startedAt, computer: { kind: "sandbox", provider: "daytona" }, holder: { runner, incarnation: `${runner}-1` } }, store, {
+      mode: 2, kinds: KINDS, sealKey, providers, spec: () => ({ image: "agentrun/computer:test", lifetimeMs: MINUTE, network: "none" }),
+      workspace: archilWorkspace(disk, runKey("acme", runId)), check: { readBackOf, epoch: claim.epoch }, revokeMount: async () => void revoked.push(runId), inheritMount: () => {}, startNow: true, now: () => clock.now, log: (line) => log.push(line), hadComputer: async () => claim.epoch > 1, close: runnerCloseOf(new AbortController().signal), ...(keepsUnsaved ? { keepsUnsaved } : {}),
+    });
+    return { claim, got, startedAt };
+  };
+  const ended = runEndComputers({ store, computers: { providers, kinds: KINDS, keyOf: async () => "fake-test-key", launch() {}, launches: () => false }, env: {}, sealKey, log: (line) => log.push(line), timeoutMs: 500, retryMs: 5 });
+  const end = async ({ claim, got, startedAt }, patch = { state: "ended", outcome: "completed" }, { said = false } = {}) => {
+    account.plant.file("/workspace/last.txt", "made up, last\n");
+    const saved = await got.finalSync.sync({ last: true });
+    const kept = saved.ok ? false : (await got.finalSync.keepUnsaved?.()) ?? false;
+    if (said && !saved.ok) await sayLost(store, claim);
+    const waiting = (await store.commandsOf([{ runId: claim.runId, after: 0 }])).get(claim.runId) ?? [];
+    await store.runs.update(claim, patch, { take: waiting.map(({ id }) => id) });
+    // As the claim's holder asks them: the release comes after a keep too.
+    await got.parkUnsaved?.();
+    await got.release("ended");
+    await store.release(claim);
+    await ended({ runId: claim.runId, epoch: claim.epoch, startedAt });
+    return kept;
+  };
+  const sweep = () => sweepKept({ settings: store.settings, runs: store.runs, now: clock.now, providerOf: async () => account.provider, log: (line) => log.push(line) });
+  /** The log's lines of the event `name`, each its fields. */
+  const lines = (name) => log.map((line) => Object.fromEntries([...line.matchAll(/([a-z_]+)=(\S+)/g)].map(([, key, value]) => [key, value]))).filter((line) => line.event === name);
+  const entries = async (runId = "run-1") => (await journalEntries(store.readJournal(runId), BACKGROUND_CONTEXT)).slice().sort((a, b) => Number(a.id) - Number(b.id));
+  return { account, clock, disk, end, entries, lines, log, revoked, row: (runId = "run-1") => readKept(store.settings, runId), store, sweep, turn };
+}
+
+/** A run kept for its files, its next message's claim begun while the disk answers no write: `land()` lets them through. */
+export async function besideRun(t) {
+  const one = await unsavedRun(t);
+  one.disk.away = true;
+  assert.equal(await one.end(await one.turn("runner-a")), true, one.log.join("\n"));
+  one.disk.away = false;
+  let land;
+  one.disk.held = new Promise((resolve) => (land = resolve));
+  await one.store.runs.reopen("run-1", { kind: "steer", body: { text: "go on" } });
+  return { one, next: await one.turn("runner-b"), land };
+}

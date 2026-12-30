@@ -5671,12 +5671,19 @@ runner that token is for, in one step with the run's own record, so two runners 
 Off by default: a run's sandbox goes with the run's end, and where the last save of its folder failed, the run says that
 files may be missing (`folder_sync_failed`).
 
-With the switch on, that sandbox stays for ten minutes instead, after a turn that completed or one a person stopped. The
-run's next message goes on in it at once, and its files are saved while it works; until they are, the run goes on saying
+With the switch on, that sandbox stays for ten minutes instead, whether the turn completed, failed or was stopped by a
+person. The run's next message goes on in it at once, and its files are saved while it works; until they are, the run goes on saying
 that files may be missing. The turn's end waits for them as for any save.
 
+Where no message comes, the server saves them itself, one minute after the run's end and again after five. Once they are
+saved, the run no longer says that files may be missing, and the sandbox goes. A message always comes first: one sent
+during such a save has the sandbox at once.
+
+- **Files changed by hand.** A file of that run you write or delete through the workspace disk's file API in the meantime
+  stays as you left it: the rest is saved, and the run goes on saying that files may be missing. While a save is under way
+  such a change answers 409 `home_busy`; send it again.
 - **What it doesn't cover.** A sandbox that does not answer, or whose programs can't all be ended, goes as ever, and so
-  does one no message comes for in the ten minutes. An agent's runs keep three at once at most.
+  does one whose files could not be saved in the ten minutes. An agent's runs keep three at once at most.
 - **What it costs.** The provider bills the kept time to its account; it is counted to no run.
 - **Turning it on and off.** Set it on every runner. One that is kept when it is turned off is still taken back, or
   ended at its time.

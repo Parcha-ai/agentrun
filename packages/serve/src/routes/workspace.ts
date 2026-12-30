@@ -9,11 +9,13 @@ import type { Store } from "../store/index.js";
 import { type Json, unknownFields } from "../validate.js";
 import { diskFilePath, LISTED_BY_DEFAULT } from "../workspace-disk-files.js";
 import { workspaceNow } from "../workspace-scope.js";
+import { leftToPerson } from "../workspace/computer-kept.js";
 import { isWorkspaceError } from "../workspace/index.js";
+import { agentDirName } from "../workspace/paths.js";
 
 interface WorkspaceRouteDeps {
   readonly archil: ArchilRoutes;
-  readonly store: Pick<Store, "runs" | "agents">;
+  readonly store: Pick<Store, "runs" | "agents" | "settings">;
   needAgent(id: string): Promise<AgentEntry>;
   listAgents(options: { archived: boolean | "any" }): Promise<AgentEntry[]>;
   boxesAgain(): Promise<void>;
@@ -30,6 +32,9 @@ function writablePath(first: string, verb: "written" | "removed") {
   const rel = diskFilePath(first, true, { verb });
   return { rel, cut: rel.indexOf("/") };
 }
+
+const RUN_FILE = /^agents\/([^/]+)\/runs\/([^/]+)\/work\/(.+)$/;
+const FOLDER_BEING_SAVED = "This run's files are being saved right now. Try again in a minute.";
 
 export function workspaceRoutes({
   archil, store, needAgent, listAgents, boxesAgain, jsonBody, bodyOf, bytesOf, byHost,
@@ -98,6 +103,16 @@ export function workspaceRoutes({
     return sendWorkspaceFile(req, res, url, folder(rel.slice(0, cut)), rel.slice(cut + 1), "a pane");
   }
 
+  /** A person's change of an ended run's folder, whose files may be saved once more out of its computer: it stays
+   *  (computer-kept.ts leftToPerson), and waits for such a save under way. */
+  async function changedByPerson(rel: string): Promise<void> {
+    const [, agent, runId, path] = RUN_FILE.exec(rel) ?? [];
+    if (runId === undefined || path === undefined) return;
+    const run = await store.runs.get(runId);
+    if (!run || agentDirName(run.agentId) !== agent || ((await store.runs.workspace(runId)) ?? null) !== (workspaceNow() ?? null)) return;
+    if ((await leftToPerson(store.settings, run, runId, path)) === "saving") throw new ApiError("home_busy", FOLDER_BEING_SAVED);
+  }
+
   async function writeFile(req: IncomingMessage, res: ServerResponse, first: string) {
     // Under desk/ and agents/<agent>/ alone (workspace-disk-files.ts); each write lands whole, and of two at once the
     // last one wins.
@@ -114,6 +129,7 @@ export function workspaceRoutes({
       if (issues.length) throw invalid(issues);
       bytes = Buffer.from((body as { content: string }).content, "utf8");
     } else bytes = await bytesOf(req);
+    await changedByPerson(rel);
     await disk.write(rel.slice(cut + 1), bytes).catch((error: unknown) => {
       throw new ApiError("upstream_failed", `The workspace's disk did not take ${rel}: ${String((error as Error)?.message ?? error).slice(0, 300)}`);
     });
@@ -136,6 +152,7 @@ export function workspaceRoutes({
     });
     if (entry?.kind === "dir") throw new ApiError("invalid_file_path", `${rel} is a folder: name a file in it`);
     if (entry === undefined) throw new ApiError("not_found", "no such file");
+    await changedByPerson(rel);
     await disk.remove(rel.slice(cut + 1)).catch((error: unknown) => {
       if (isWorkspaceError(error, "NOT_FOUND")) throw new ApiError("not_found", "no such file");
       throw new ApiError("upstream_failed", `The workspace's disk did not remove ${rel}: ${String((error as Error)?.message ?? error).slice(0, 300)}`);

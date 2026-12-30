@@ -89,7 +89,7 @@ import { byProvider, noteStart, type StartNote } from "./provider-last-start.js"
 import { bookOwed, type ComputeLedger, type ComputeMeter, computeMeter, type ComputeMeterOptions, teeMeter, unsized } from "../compute-cost.js";
 import { type OwnedComputerRow, StoreLaunchMissing } from "../store/index.js";
 import { readLaunchBody } from "../run-launch.js";
-import { bounded, capKeepKeyOf, capKeepOf, deleteKept, endedOrRevoked, endKept, finishedKept, HANDOVER_KEEP_MS, heldElsewhere, KEEP_MS, keepKept, keepWithdrawn, type Kept, KEPT_DELETE_MS, KEPT_METHODS, keptBy, type KeptHolder, keptTaken, keptUnsaved, noteUnsaved, ownUntil, type ParkCause, type ParkedEnd, pinnedOf, readKept, restampKept, restoreKept, returningWords, SAVE_KEPT_MS, SAVE_STAMP_MS, savingKept, stillKept, TAKE_PAUSED_MS, takeHandedOver, takeKept, takenOver, unsavedKeepKeyOf, unsavedKeepOver, untakeKept, type Untold, waitingKept, wakingKept } from "./computer-kept.js";
+import { bounded, capKeepKeyOf, capKeepOf, deleteKept, dropUnsaved, endedOrRevoked, endKept, finishedKept, HANDOVER_KEEP_MS, heldElsewhere, KEEP_MS, keepKept, keepWithdrawn, type Kept, KEPT_DELETE_MS, KEPT_METHODS, keptBy, type KeptHolder, keptTaken, keptUnsaved, leftPaths, recordedDaemon, noteUnsaved, ownUntil, type ParkCause, type ParkedEnd, pinnedOf, readKept, restampKept, restoreKept, returningWords, SAVE_KEPT_MS, SAVE_STAMP_MS, savingKept, stillKept, TAKE_PAUSED_MS, takeHandedOver, takeKept, takenOver, unsavedKeepKeyOf, unsavedKeepOver, untakeKept, type Untold, waitingKept, wakingKept } from "./computer-kept.js";
 import { expiryResult, keeperResult, type KeptResult, noKeptReason, provesReplacement, replacementOf, restoredResult } from "./kept-result.js";
 import { type ProviderLedger, storeLedger } from "./computer-ledger.js";
 import { type Left, leaveComputer, takeLeft } from "./computer-left.js";
@@ -2351,23 +2351,6 @@ async function keptLaunch(provider: ComputerProvider, kept: Pick<Kept, "id" | "n
   return providerComputer(provider, ref, connected.value, ended, undefined, attaches);
 }
 
-/** `provider`, told the daemon version the server recorded putting in the computer `id` (Kept.daemon): its attach and
- *  connect of that computer, this claim's later ones included, expect exactly that version. Every other computer is held
- *  to the provider's own. */
-function recordedDaemon(provider: ComputerProvider, id: string, daemonVersion: string | undefined): ComputerProvider {
-  if (daemonVersion === undefined) return provider;
-  const attach: ComputerProvider["attach"] = (target, context) => provider.attach(target, "id" in target && target.id === id ? { ...context, daemonVersion } : context);
-  const connect: ComputerProvider["connect"] = (ref, context) => provider.connect(ref, ref.id === id ? { ...context, daemonVersion } : context);
-  return new Proxy(provider, {
-    get(target, name) {
-      if (name === "attach") return attach;
-      if (name === "connect") return connect;
-      const value: unknown = Reflect.get(target, name, target);
-      return typeof value === "function" ? value.bind(target) : value;
-    },
-  });
-}
-
 /** `provider`, whose every connect tells `failed` the code of each save of a mounted folder that failed. */
 function savesTold(provider: ComputerProvider, failed: (code: string) => void): ComputerProvider {
   const connect: ComputerProvider["connect"] = (ref, context) => provider.connect(ref, { ...context, onSaveFailed: failed });
@@ -3375,6 +3358,7 @@ export async function computerForClaim(
         const row = meter ? (await store.computerIntervals?.forRun(launch.runId).catch(() => undefined))?.find((one) => one.provider === entry.id && one.providerId === record.id) : undefined;
         if (row) meterTakenBack = async () => void (await meter?.start(entry.id, record.id, row));
         takenBack = record.id;
+        const left = await leftPaths(settings, launch.runId);
         takenUnsaved = launch.agentId !== undefined && (await keptUnsaved(settings, { agentId: launch.agentId, runId: launch.runId }, record)) ? record : undefined;
         deps.inheritMount?.();
         // A sandbox taken back is started again when it is lost as one this claim made (lostAware): the new one is this
@@ -3411,7 +3395,7 @@ export async function computerForClaim(
             },
           };
         }
-        return { ...again, epoch: record.epoch, ...(beside ? { beside: true as const } : {}), ...(mark ? {
+        return { ...again, epoch: record.epoch, ...(beside ? { beside: true as const, left } : {}), ...(mark ? {
           saving: () => {
             if (now() - stampedAt < SAVE_STAMP_MS) return;
             stampedAt = now();
@@ -3795,7 +3779,7 @@ export async function computerForClaim(
       await Promise.all(recordings.map((one) => one.stop(typeof why === "object" ? "parked" : why)));
       await Promise.resolve(view?.close(why)).catch(() => undefined);
       endHold();
-      if (unsavedKeep && settings) await settings.remove(unsavedKeepKeyOf(launch.agentId!, launch.runId)).catch(() => undefined);
+      if (unsavedKeep && settings) await dropUnsaved(settings, launch.runId, unsavedKeepKeyOf(launch.agentId!, launch.runId)).catch(() => undefined);
       if (made === undefined) startCut.abort(new Error("the claim let its computer go"));
       try {
         await started.release();
@@ -3976,7 +3960,7 @@ export async function computerForClaim(
   if (takenUnsaved && settings) {
     // Taken back: the note has said what it had to.
     (deps.log ?? stderrLog)(unsavedKeepOver(launch.runId, takenUnsaved, "taken_back", await storeClock().catch(() => now())));
-    await settings.remove(unsavedKeepKeyOf(launch.agentId!, launch.runId)).catch(() => undefined);
+    await dropUnsaved(settings, launch.runId, unsavedKeepKeyOf(launch.agentId!, launch.runId)).catch(() => undefined);
   }
   // The run's journal told of the computer this claim made or took back (a lazy sandbox's, once made).
   if (outcome.ownKind) await deps.onMade?.(outcome.ownKind);
@@ -4111,7 +4095,7 @@ export async function computerForClaim(
       keeps.computer.keep?.();
       await intoRow(keeps, kept, "ended", undefined, async () => {
         (deps.log ?? stderrLog)(unsavedKeepOver(launch.runId, kept.row, "gone", kept.row.until));
-        await settings.remove(unsavedKeepKeyOf(launch.agentId!, launch.runId));
+        await dropUnsaved(settings, launch.runId, unsavedKeepKeyOf(launch.agentId!, launch.runId));
       });
       return true;
     } } : {}),

@@ -72,6 +72,8 @@ import { type MountRevokeStart, sweepMountRevokes } from "./mount-revoke-left.js
 import { providerKeys } from "./resolve-computer.js";
 import { intervalWrites } from "./computer-intervals.js";
 import { redactedProviderText } from "./provider-error-words.js";
+import { type KeptSaveDeps, saveTries } from "./kept-save.js";
+import { runFolderStore, type ServerRunWorkspaceOptions } from "./server-run-workspace.js";
 import { releaseBoundMs } from "../runner/loop-contract.js";
 
 /** How often the janitor sweeps after its first sweep at the runner's start. */
@@ -115,6 +117,8 @@ export interface JanitorDeps {
   readonly sealKey: Buffer | undefined;
   /** Archil's control plane for that remove, as the claims' mountControl: a test's fake. Absent: the region's own. */
   readonly mountControl?: { readonly baseUrl?: string; readonly fetch?: typeof fetch };
+  /** Makes the Archil disk a kept computer's folder is saved on (default archilDisk): a test's fake. */
+  readonly makeDisk?: ServerRunWorkspaceOptions["makeDisk"];
   /** The runner this janitor sweeps for (its name and presence incarnation): a computer kept at a park pinned to another
    *  runner still there is that runner's to end, never this one's kept pass's (computer-kept.ts sweepKept). Absent:
    *  every pinned row whose runner is there is left. */
@@ -653,6 +657,38 @@ export function keptMountRevoke(deps: {
   };
 }
 
+/** The provider a kept row names, made with this server's keys; undefined where this server can't make it. */
+export const keptProviders = (deps: Pick<JanitorDeps, "computers" | "env" | "sealKey"> & { readonly store: Pick<Store, "computerLedger" | "sealedKeys"> & Partial<Pick<Store, "settings">> }, secrets?: Set<string>) =>
+  async (id: string, region?: string): Promise<ComputerProvider | undefined> => {
+    const { computers, store } = deps;
+    const make = Object.hasOwn(computers.providers, id) ? computers.providers[id] : undefined;
+    if (!make || !computers.kinds.PROVIDERS.some((entry) => entry.id === id)) return undefined;
+    const options = await cleanupProviderOptions(id, region, deps, key => secrets?.add(key));
+    return options.ok ? make(options.options, { ledger: storeLedger(store.computerLedger, id) }) : undefined;
+  };
+
+/** What a save of an ended run's folder out of its kept computer needs of the janitor's own (kept-save.ts); undefined
+ *  without the store's settings, where none is kept. */
+export function keptSaveDeps(deps: Pick<JanitorDeps, "computers" | "env" | "sealKey" | "mountControl" | "now" | "self" | "log" | "makeDisk" | "store">): KeptSaveDeps | undefined {
+  const { store, env, sealKey, log } = deps;
+  const { settings } = store;
+  if (!settings) return undefined;
+  const secrets = new Set<string>();
+  const said = (line: string): void => log(redactedProviderText(line, [...secrets]));
+  const writes = intervalWrites(store, said, deps.now);
+  return {
+    store: store as KeptSaveDeps["store"], log: said, providerOf: keptProviders(deps, secrets),
+    folderOf: (run) => runFolderStore({ ...store, settings }, run, { sealKey, env, log: said, ...(deps.makeDisk ? { makeDisk: deps.makeDisk } : {}) }),
+    revokeMount: keptMountRevoke({ settings, sealedKeys: store.sealedKeys, env, sealKey, ...(deps.mountControl ? { mountControl: deps.mountControl } : {}), log: said }, () => store.sealedKeys.clock(), secrets),
+    deleted: (provider, id) => writes.ended(provider, id),
+    ...(deps.self ? { self: deps.self } : {}),
+  };
+}
+const keptSaves = (deps: Parameters<typeof keptSaveDeps>[0]) => {
+  const made = keptSaveDeps(deps);
+  return made && saveTries(made);
+};
+
 /** The pass over the desktops and phones kept at a run's park (computer-kept.ts sweepKept): one past its time, or whose
  *  run ended, is ended through its provider, made with this server's keys, whatever its lifetime (a vendor's own end is
  *  hours away); one pinned to another runner still there (the store's runners) is left to that runner. One that held the
@@ -663,7 +699,7 @@ export function keptMountRevoke(deps: {
  *  bounded as a whole by `deleteMs` and started where `leftStart` (the janitor's, kept across its passes) says.
  *  `only`: that run's row alone, the left removes not asked.
  *  Undefined without the store's settings, where none is kept. Never throws. */
-export async function sweepKeptComputers(deps: Pick<JanitorDeps, "computers" | "env" | "sealKey" | "mountControl" | "now" | "self" | "deleteMs"> & { readonly store: Pick<Store, "computerLedger" | "sealedKeys"> & Partial<Pick<Store, "settings" | "computerIntervals" | "runners">> & { readonly runs: Pick<Store["runs"], "get"> }; readonly log?: (line: string) => void; readonly leftStart: MountRevokeStart; readonly only?: string }, secrets?: Set<string>): Promise<KeptSweep | undefined> {
+export async function sweepKeptComputers(deps: Pick<JanitorDeps, "computers" | "env" | "sealKey" | "mountControl" | "now" | "self" | "deleteMs"> & { readonly store: Pick<Store, "computerLedger" | "sealedKeys"> & Partial<Pick<Store, "settings" | "computerIntervals" | "runners">> & { readonly runs: Pick<Store["runs"], "get"> }; readonly log?: (line: string) => void; readonly leftStart: MountRevokeStart; readonly only?: string; readonly save?: (runId: string, n: number) => void }, secrets?: Set<string>): Promise<KeptSweep | undefined> {
   const { store, computers } = deps;
   const writes = intervalWrites(store, deps.log, deps.now);
   const { settings } = store;
@@ -677,14 +713,9 @@ export async function sweepKeptComputers(deps: Pick<JanitorDeps, "computers" | "
     return { ended: [], failed: [`the store's clock could not be read, so no kept computer's time could be judged this pass: ${error instanceof Error ? error.message : String(error)}`] };
   }
   const revokeMount = keptMountRevoke({ settings, sealedKeys: store.sealedKeys, env: deps.env, sealKey: deps.sealKey, ...(deps.mountControl ? { mountControl: deps.mountControl } : {}), ...(deps.log ? { log: deps.log } : {}) }, async () => now, secrets);
-  const providerOf = async (id: string, region?: string): Promise<ComputerProvider | undefined> => {
-    const make = Object.hasOwn(computers.providers, id) ? computers.providers[id] : undefined;
-    if (!make || !computers.kinds.PROVIDERS.some((entry) => entry.id === id)) return undefined;
-    const options = await cleanupProviderOptions(id, region, deps, key => secrets?.add(key));
-    return options.ok ? make(options.options, { ledger: storeLedger(store.computerLedger, id) }) : undefined;
-  };
+  const providerOf = keptProviders(deps, secrets);
   const bound = deps.deleteMs === undefined ? {} : { deleteMs: deps.deleteMs };
-  const kept = await sweepKept({ settings, runs: store.runs, now, providerOf, log: deps.log, deleted: (provider, id) => writes.ended(provider, id), revokeMount, ...bound, ...(store.runners ? { runners: store.runners } : {}), ...(deps.self ? { self: deps.self } : {}), ...(deps.only === undefined ? {} : { only: deps.only }) });
+  const kept = await sweepKept({ settings, runs: store.runs, now, providerOf, log: deps.log, deleted: (provider, id) => writes.ended(provider, id), revokeMount, ...bound, ...(store.runners ? { runners: store.runners } : {}), ...(deps.self ? { self: deps.self } : {}), ...(deps.only === undefined ? {} : { only: deps.only }), ...(deps.save ? { save: deps.save } : {}) });
   if (deps.only !== undefined) return kept;
   // The removes a claim that kept nothing left at its end (mount-revoke-left.ts), by the same remove, its give-up and its
   // bound, so one Archil does not answer never holds the pass from its provider sweep and its next wake.
@@ -774,8 +805,9 @@ export function startJanitor(deps: JanitorDeps): { readonly first: Promise<void>
   const leftStart: MountRevokeStart = {};
   const unusedCursor: { after?: string } = {};
   const scopedCursor: ScopedCursor = { state: 0, before: {} };
+  const tries = keptSaves(deps);
   const keptPass = async (secrets: Set<string>): Promise<void> => {
-    const kept = await sweepKeptComputers({ ...deps, leftStart }, secrets);
+    const kept = await sweepKeptComputers({ ...deps, leftStart, ...(tries ? { save: tries } : {}) }, secrets);
     if (!kept || cut.signal.aborted) return;
     if (kept.ended.length > 0) deps.log(`the computer janitor ended the computers kept at a park past their time: ${kept.ended.join(", ")}`);
     for (const words of kept.failed) deps.log(`the computer janitor could not end a computer kept at a park: ${redactedProviderText(words, [...secrets])}`);

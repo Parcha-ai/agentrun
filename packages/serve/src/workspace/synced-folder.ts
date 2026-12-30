@@ -506,6 +506,29 @@ export function fencedStore(store: FolderStore, holds: () => Promise<boolean>): 
   };
 }
 
+/** `store`, on which what a person did stays: the first write or remove at each path of `left` is not sent and answers as if
+ *  it had landed, the path then off `left`, since a later one is of a later change; nor is one at a path over or under one
+ *  of them. */
+export function leavingStore(store: FolderStore, left: Set<string>): FolderStore {
+  const stays = (path: string): boolean => left.delete(path) || [...left].some((one) => one.startsWith(`${path}/`) || path.startsWith(`${one}/`));
+  const { putStream } = store;
+  return {
+    entries: (onPage) => store.entries(onPage),
+    read: (path, size, signal) => store.read(path, size, signal),
+    readMeta: (signal) => store.readMeta(signal),
+    put: async (path, body) => (stays(path) ? ok(undefined) : store.put(path, body)),
+    ...(putStream === undefined ? {} : { putStream: async (path: string, size: number, chunks: AsyncIterable<Uint8Array>) => {
+      if (!stays(path)) return putStream.call(store, path, size, chunks);
+      for await (const _ of chunks);
+      return ok(undefined);
+    } }),
+    mkdir: async (path) => (stays(path) ? ok(undefined) : store.mkdir(path)),
+    // A folder's own record goes though a person's file is under it: that file is an entry of its own.
+    remove: async (path, type) => ((type === "file" ? stays(path) : left.delete(path)) ? ok(undefined) : store.remove(path, type)),
+    meta: (meta) => store.meta(meta),
+  };
+}
+
 /** How a sync is made: `last`, the folder's last before its computer is let go for good (FolderSync.sync). */
 export type SyncHow = { readonly last?: true; readonly quiet?: true };
 /** The longest a large file being written stays out of the saved copy once a sync left it, where no other sync comes. */

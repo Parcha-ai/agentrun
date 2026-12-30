@@ -66,7 +66,7 @@ import { serverIdOf } from "./agent-computer.js";
 import { ArchilClaimRefused } from "./archil-claim.js";
 import type { ComputerDeps } from "./computer-deps.js";
 import { cleanupProviderOptions, keptMountRevoke, sweepKeptComputers } from "./computer-janitor.js";
-import { capKeepKeyOf, endingKept, finishedKept, forgetEnded, type Kept, type KeptHolder, type KeptMountRevoke, keptPastEnd, keptUnsaved, readKept, unsavedKeepKeyOf, unsavedKeepOver } from "./computer-kept.js";
+import { capKeepKeyOf, dropUnsaved, endingKept, finishedKept, forgetEnded, type Kept, type KeptHolder, type KeptMountRevoke, keptPastEnd, keptUnsaved, readKept, unsavedKeepKeyOf, unsavedKeepOver } from "./computer-kept.js";
 import { apartFromOffload, letGoLeft } from "./offload-computer.js";
 import { storeLedger } from "./computer-ledger.js";
 import type { ComputerSetting } from "./resolve-computer.js";
@@ -319,7 +319,7 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: Pick<Claim, 
     const agentId = (await store.runs.get(runId))?.agentId;
     if (agentId === undefined || !(await keptUnsaved(store.settings, { agentId, runId }, kept))) return;
     log(unsavedKeepOver(runId, kept, "gone", await store.sealedKeys.clock().catch(() => Date.now())));
-    await store.settings.remove(unsavedKeepKeyOf(agentId, runId));
+    await dropUnsaved(store.settings, runId, unsavedKeepKeyOf(agentId, runId));
   };
   /** The run's kept computer its end leaves for its next message (keptPastEnd), its time still ahead. A read that
    *  fails leaves nothing: the end goes on as at any stop. */
