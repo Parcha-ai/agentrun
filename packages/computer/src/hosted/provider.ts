@@ -3189,12 +3189,13 @@ export class HostedProvider implements ComputerProvider {
 
 	/** ComputerProvider.openExisting, on a vendor whose machines outlive a run (MachineHost.lasting). */
 	async openExisting(id: string, { holder, folder, signal }: ExistingContext): Promise<Result<ExistingComputer>> {
-		const problem = this.#lastingProblem(id);
+		// The machine's id is its owner's to tell, here and in every refusal below: whoever reads why a run failed may not
+		// know it.
+		const problem = this.#lastingProblem(id, "the id given");
 		if (problem) return problem;
 		if (!Number.isSafeInteger(holder) || holder < 1) return this.#fail("invalid", `a holder's number is a whole number from 1, not ${show(holder)}`);
 		if (typeof folder !== "string" || !folder.startsWith("/") || folder.includes("\0")) return this.#fail("invalid", `the folder to work in is an absolute path, not ${show(folder)}`);
 		const opened = await this.#openedExisting({ id, name: "the machine" }, { holder, folder, ...(signal ? { signal } : {}) });
-		// The machine's id is its owner's to tell: whoever reads why a run failed may not know it.
 		return opened.ok ? opened : { ok: false, error: { ...opened.error, message: opened.error.message.replaceAll(id, "the machine's id") } };
 	}
 
@@ -3245,9 +3246,9 @@ export class HostedProvider implements ComputerProvider {
 		return this.#fail("invalid", exitCode === FOLDER_MISSING ? `${ref.name} has no folder ${show(folder)} that its programs' user, ${user}, can reach` : `the folder ${show(folder)} in ${ref.name} can't be written in by its programs' user, ${user}`);
 	}
 
-	/** Why the machine id of a lasting machine is not taken here; undefined where it is. */
-	#lastingProblem(id: unknown): Result<never> | undefined {
-		if (typeof id !== "string" || !MACHINE_ID.test(id)) return this.#fail("invalid", `${String(id)} is not ${a(this.#label)} machine id`);
+	/** Why the machine id of a lasting machine is not taken here, naming it as `shown`; undefined where it is. */
+	#lastingProblem(id: unknown, shown = String(id)): Result<never> | undefined {
+		if (typeof id !== "string" || !MACHINE_ID.test(id)) return this.#fail("invalid", `${shown} is not ${a(this.#label)} machine id`);
 		if (this.host.lasting === undefined || this.#dialing || this.host.facts.daemon !== "child") return this.#fail("unsupported", `${a(this.#label)} computer does not outlive its run`);
 		return undefined;
 	}

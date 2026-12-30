@@ -18,7 +18,7 @@ import { fakeComputer } from "./workspace-fake-computer.mjs";
 const ID = "machine-0a1b2c";
 const REPO = "/work/repo";
 const NAMED = { provider: "archil", id: ID, folder: REPO };
-const API_KEY = "a-provider-key-0123456789";
+const API_KEY = "not-a-secret";
 const VENDOR_WORDS = `the vendor said: E1234 at host-7.internal for ${API_KEY}`;
 const dirs = [];
 after(() => { for (const dir of dirs) rmSync(dir, { recursive: true, force: true }); });
