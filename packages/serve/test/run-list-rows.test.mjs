@@ -153,6 +153,57 @@ test("a runs list shows each run as the run's own read does, field by field, in 
   await filtersMatchViews(api, "?agent=asks");
 });
 
+// The tool result and the submission settling on it are separate commits. Build a working listing on either
+// side of the result, then read both routes after settlement while the runner still holds the run.
+for (const prime of ["before", "after"]) {
+  test(`a list built ${prime} the question's tool result shows the question once the run does, before the runner parks`, { timeout: 60_000 }, async (t) => {
+    const { RunStorage } = await import("../dist/store/journal/storage.js");
+    const { KINDS } = await import("../dist/runner/journal-kinds.js");
+    const { api, store } = await serve(t, { listerIdleMs: Infinity });
+    const ready = Promise.withResolvers();
+    const settle = Promise.withResolvers();
+    const settled = Promise.withResolvers();
+    const park = Promise.withResolvers();
+    const commit = RunStorage.prototype.commit;
+    t.mock.method(RunStorage.prototype, "commit", async function (batches, ...rest) {
+      const writes = batches.flat();
+      if (writes.some(({ type, value }) => prime === "before"
+        ? type === "entry" && value.kind === "pi.tool-result"
+        : type === "submission" && value.status === "done")) {
+        ready.resolve();
+        await settle.promise;
+      }
+      if (writes.some(({ type, value }) => type === "entry" && value.kind === KINDS.personAsked)) {
+        settled.resolve();
+        await park.promise;
+      }
+      return commit.call(this, batches, ...rest);
+    });
+    try {
+      assert.equal((await api("POST", "/agents", agent("asks", { tools: ["ask_person"] }))).status, 201);
+      const started = await api("POST", "/agents/asks/runs", { input: { content: "Pick a region." } });
+      assert.equal(started.status, 202);
+      const id = started.body.run_id;
+      await ready.promise;
+      assert.equal((await everyItem(api, "/runs"))[0].status, "working");
+      settle.resolve();
+      await settled.promise;
+      const { body: view } = await api("GET", `/runs/${id}`);
+      assert.equal(view.status, "input_required");
+      assert.equal(view.pending.kind, "question");
+      const row = await listedRow(store, id);
+      assert.equal(row.row.state, "running");
+      assert.equal(row.behind, true);
+      const [item] = await everyItem(api, "/runs");
+      assert.equal(item.status, view.status);
+      assert.deepEqual(item.pending, summaryOfView(view).pending);
+    } finally {
+      settle.resolve();
+      park.resolve();
+    }
+  });
+}
+
 test("a run's learning, and a grade with words that opens the run again, are listed as the run's read says them at once", { timeout: 240_000 }, async (t) => {
   const first = await serve(t);
   assert.equal((await first.api("POST", "/agents", agent("learner", { learning: true }))).status, 201);

@@ -14,8 +14,14 @@ const fail = (code, message) => ({ ok: false, error: { code, message } });
 const CODES = { ENOENT: "not_found", EISDIR: "is_dir", ENOTDIR: "not_dir", EEXIST: "exists", ENOTEMPTY: "invalid", EACCES: "denied" };
 const b64 = (bytes) => Buffer.from(bytes).toString("base64");
 
+/** Every name under `dir`, `depth` levels down, as computerd walks one: by name, a folder before what it holds, no link
+ *  entered. */
+const walked = (dir, depth) => readdirSync(dir).sort().flatMap((name) => [name, ...(depth > 1 && lstatSync(join(dir, name)).isDirectory() ? walked(join(dir, name), depth - 1).map((under) => `${name}/${under}`) : [])]);
+
 /**
  * root: the host folder the computer binds at /workspace.
+ * options.folders: the folders the computer has in place of /workspace, each absolute path there to the host folder that
+ * holds it ({ "/work/repo": dir }): a machine whose own disk a run works on. A path outside them is refused.
  * options.readBack: what readBack() answers (a value, or a Result to answer as is); default the bind of root.
  * options.page: the most entries one files.list returns. options.chunk: the most bytes one files.read returns.
  * options.exec: (params) => the exec.run value with stdout and stderr as bytes, default an exit 0 with no output.
@@ -28,9 +34,16 @@ export function fakeComputer(root, options = {}) {
   const pushes = new Map();
   let begun = 0;
   const chunk = options.chunk ?? 512 * 1024;
+  const folders = Object.entries(options.folders ?? { "/workspace": root });
+  /** The host path of `path`, or undefined when it is in no folder the computer has. */
+  const placed = (path) => {
+    const held = folders.find(([at]) => path === at || path.startsWith(`${at}/`));
+    return held && join(held[1], path.slice(held[0].length));
+  };
   const host = (path) => {
-    if (path !== "/workspace" && !path.startsWith("/workspace/")) throw new Error(`the fake computer was asked for ${path}, outside /workspace`);
-    return join(root, path.slice("/workspace".length));
+    const at = placed(path);
+    if (at === undefined) throw new Error(`the fake computer was asked for ${path}, outside ${folders.map(([at]) => at).join(" and ")}`);
+    return at;
   };
   const statOf = (stats) => ({ type: stats.isSymbolicLink() ? "symlink" : stats.isFile() ? "file" : stats.isDirectory() ? "dir" : "other", size: stats.size, mode: stats.mode & 0o7777, mtimeMs: stats.mtimeMs, uid: stats.uid, gid: stats.gid });
   const methods = {
@@ -64,9 +77,10 @@ export function fakeComputer(root, options = {}) {
       return { size: lstatSync(host(path)).size };
     },
     // One level, or with options.deep every entry below `path`, as computerd's lists them (a synced folder's sync needs it).
-    "files.list": ({ path, offset = 0 }) => {
-      const names = readdirSync(host(path), { recursive: Boolean(options.deep) }).sort();
+    "files.list": ({ path, depth = 1, offset = 0, after }) => {
+      const names = depth > 1 && !options.deep ? walked(host(path), depth) : readdirSync(host(path), { recursive: Boolean(options.deep) }).sort();
       const page = options.page ?? names.length;
+      if (after !== undefined) offset = names.indexOf(after.slice(path.length + 1)) + 1;
       // A link's target, as computerd's listing gives it (entry.go), never followed.
       const entries = names.slice(offset, offset + page).map((name) => {
         const stats = lstatSync(join(host(path), name));
@@ -127,6 +141,7 @@ export function fakeComputer(root, options = {}) {
   const computer = {
     id: "fake-1",
     calls,
+    ...(options.folders ? { placed } : {}),
     client: {
       async call(method, params) {
         calls.push([method, params]);

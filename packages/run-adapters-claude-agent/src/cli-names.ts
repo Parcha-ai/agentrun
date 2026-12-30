@@ -1,7 +1,7 @@
 // The names the pinned Claude Agent CLI keeps for itself. Written for AgentRun.
 
 /**
- * The names the pinned CLI (2.1.355) answers `Skill("<name>")` with itself, whatever the session's skills: its commands
+ * The names the pinned CLI (2.1.358) answers `Skill("<name>")` with itself, whatever the session's skills: its commands
  * and bundled skills. A host skill by one of these names is reachable only as `agentrun:<name>`, never by the bare name a
  * prompt writes: the Skill hook never maps a bare one of these to the session's skill. Measured: each name's call is
  * answered by the CLI's own check, before any hook (test/skills.test.mjs pins the list against the CLI's own).

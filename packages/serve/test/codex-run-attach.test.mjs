@@ -301,6 +301,23 @@ for (const [road, method, order] of [["the run's turn", "stop", ["pressed", "sto
   });
 }
 
+test("a stop that names an earlier turn than its thread's latest is not told as one of the turn that runs; one that names that turn, or none, is", async (t) => {
+  const heard = [];
+  let tell;
+  const session = { attach: (client) => ((tell = client.send), { receive: (m) => heard.push(m.id), close: () => {} }) };
+  const { front } = await echoFront(t, { session, pressed: async () => void heard.push("pressed"), door: { submit: async () => {}, interrupt: async () => {} } });
+  const { ws } = await dialFront(t, front, front.token);
+  const begins = (threadId, id) => tell({ method: "turn/started", params: { threadId, turn: { id, items: [], status: "inProgress" } } });
+  const stop = async (id, params) => { ws.send(JSON.stringify({ id, method: "turn/interrupt", params })); await until(() => heard.includes(id), `stop ${id}`); return heard.splice(0); };
+  assert.deepEqual(await stop(1, { threadId: "t", turnId: "a" }), ["pressed", 1], "no turn told yet");
+  begins("t", "a");
+  begins("t", "b");
+  begins("sub", "c");
+  assert.deepEqual(await stop(2, { threadId: "t", turnId: "a" }), [2]);
+  assert.deepEqual(await stop(3, { threadId: "t", turnId: "b" }), ["pressed", 3]);
+  assert.deepEqual(await stop(4, { threadId: "t" }), ["pressed", 4]);
+});
+
 test("the front drops a client it no longer hears from, and keeps one that answers its pings", async (t) => {
   const { front } = await echoFront(t, { graceMs: 200, liveness: { heartbeatMs: 50, silentMs: 300 } });
   const live = (await dialFront(t, front, front.token)).ws;

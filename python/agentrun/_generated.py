@@ -4717,6 +4717,7 @@ class _RunErrorDetailsRequired(TypedDict):
 
 class RunErrorDetails(_RunErrorDetailsRequired, total=False):
     model: str
+    runner_lost: Literal[True]
     spec: Literal[True]
     provider: str
     status: int

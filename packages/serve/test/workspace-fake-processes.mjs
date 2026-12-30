@@ -2,10 +2,13 @@
 // program started in its own process group, with /workspace/<path> mapped onto the bound host folder (its cwd, and each
 // argument that is such a path); stdout and stderr kept whole and read by offset, a read waiting up to waitMs for bytes
 // or the end; a signal to the program's group; and, as computerd's guard does, every process the program left killed
-// once it ends, so nothing it started outlives it. Only what the attached Workspace's exec calls: start, write (stdin,
-// for a process started with `stdin`), read, signal, wait.
+// once it ends, so nothing it started outlives it. What the attached Workspace's exec calls: start, write (stdin, for a
+// process started with `stdin`), read, signal, wait. On a computer with its own folders (fakeComputer's
+// `folders`), a process started with a `log` (a background tool's) also writes both its streams there, is read by its
+// "log" stream, and is the only kind process.list lists; on any other, `log` is passed by.
 import { spawn } from "node:child_process";
-import { join } from "node:path";
+import { appendFileSync, mkdirSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { readBackOf } from "@parcha/agentrun-computer";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 
@@ -13,12 +16,17 @@ import { fakeComputer } from "./workspace-fake-computer.mjs";
 const BASE_ENV = { PATH: "/usr/local/bin:/usr/bin:/bin" };
 const fail = (code, message) => Object.assign(new Error(message), { code });
 
-/** `computer`'s process calls answered by real processes on this machine, its /workspace being `root`, and its /tmp
- *  `tmp` when given (a sandbox's own, apart from this machine's). */
+/** `computer`'s process calls answered by real processes on this machine, its /workspace being `root` (or its own
+ *  `folders`, fakeComputer's), and its /tmp `tmp` when given (a sandbox's own, apart from this machine's). */
 export function realProcesses(computer, root, { tmp } = {}) {
   const table = new Map();
   let next = 1;
-  const host = (path) => join(root, path.slice("/workspace".length));
+  const placed = computer.placed ?? ((path) => (path === "/workspace" || path.startsWith("/workspace/") ? join(root, path.slice("/workspace".length)) : undefined));
+  const host = (path) => {
+    const at = placed(path);
+    if (at === undefined) throw fail("denied", `the fake computer's processes were asked for ${path}, outside its folders`);
+    return at;
+  };
   const waiters = new Set();
   const wake = () => { for (const waiter of [...waiters]) waiter(); };
   const until = (ready, ms) => new Promise((resolve) => {
@@ -29,17 +37,25 @@ export function realProcesses(computer, root, { tmp } = {}) {
   });
 
   // An argument that is a path in /workspace (a pi pane's file tool names its file so) is the same path on the bound folder.
-  const inBox = (arg) => (arg === "/workspace" || arg.startsWith("/workspace/") ? host(arg) : tmp && (arg === "/tmp" || arg.startsWith("/tmp/")) ? join(tmp, arg.slice("/tmp".length)) : arg);
-  computer.overrides["process.start"] = ({ argv, cwd = "/workspace", env = {}, stdin = false }) => new Promise((resolve, reject) => {
+  const inBox = (arg) => placed(arg) ?? (tmp && (arg === "/tmp" || arg.startsWith("/tmp/")) ? join(tmp, arg.slice("/tmp".length)) : arg);
+  computer.overrides["process.start"] = ({ argv, cwd = "/workspace", env = {}, stdin = false, log }) => new Promise((resolve, reject) => {
     const child = spawn(argv[0], argv.slice(1).map(inBox), { cwd: host(cwd), env: { ...BASE_ENV, ...env }, detached: true, stdio: [stdin ? "pipe" : "ignore", "pipe", "pipe"] });
     child.stdin?.on("error", () => {});
     const id = `p${next++}`;
-    const entry = { child, out: { stdout: [], stderr: [] }, size: { stdout: 0, stderr: 0 }, exit: undefined, closed: false };
-    for (const stream of ["stdout", "stderr"]) child[stream].on("data", (chunk) => { entry.out[stream].push(chunk); entry.size[stream] += chunk.length; wake(); });
+    const entry = { child, argv, startedAt: Date.now(), out: { stdout: [], stderr: [], log: [] }, size: { stdout: 0, stderr: 0, log: 0 }, exit: undefined, closed: false, ...(log === undefined || !computer.placed ? {} : { log: host(log) }) };
+    if (entry.log) { mkdirSync(dirname(entry.log), { recursive: true }); appendFileSync(entry.log, ""); }
+    for (const each of ["stdout", "stderr"]) child[each].on("data", (chunk) => {
+      const stream = entry.log ? "log" : each;
+      if (entry.log) appendFileSync(entry.log, chunk);
+      entry.out[stream].push(chunk);
+      entry.size[stream] += chunk.length;
+      wake();
+    });
     child.on("error", (error) => reject(error.code === "ENOENT" ? fail("ENOENT", `${argv[0]}: not found`) : error));
     child.on("spawn", () => { table.set(id, entry); resolve({ id, pid: child.pid }); });
     child.on("exit", (code, signal) => {
       entry.exit = { exitCode: code, signal: signal ? signal.replace(/^SIG/, "") : null };
+      entry.endedAt = Date.now();
       try { process.kill(-child.pid, "SIGKILL"); } catch { /* the group is gone */ }
       wake();
     });
@@ -81,6 +97,11 @@ export function realProcesses(computer, root, { tmp } = {}) {
     await until(() => entry.exit !== undefined, timeoutMs);
     return entry.exit === undefined ? { running: true, exitCode: null, signal: null } : { running: false, ...entry.exit };
   };
+
+  if (computer.placed) computer.overrides["process.list"] = () => ({
+    processes: [...table].filter(([, entry]) => entry.log).map(([id, entry]) => ({ id, pid: entry.child.pid, argv: entry.argv, running: entry.exit === undefined, exitCode: null, signal: null, ...entry.exit, startedAt: entry.startedAt, endedAt: entry.endedAt ?? null, pty: false })),
+    truncated: false, next: 0,
+  });
 
   return computer;
 }

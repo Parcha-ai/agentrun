@@ -188,9 +188,9 @@ test("claude-agent's adapter is handed the SDK, its CLI and the MCP library as t
   const load = async () => ({ ...real, claudeAgentAdapter: (options) => (given.push(options), { id: "claude-agent" }) });
   const needs = { model: { provider: "anthropic", modelId: "claude-haiku-5-5" }, models: { getModel: () => undefined } };
   const env = { ANTHROPIC_API_KEY: `not-a-secret-${"k"}`, AGENTRUN_SERVE_DATA: "/d" };
-  const sdk = await loadedSdk("0.3.355");
+  const sdk = await loadedSdk("0.3.358");
   await claudeOf(env, needs, load, async () => sdk);
-  assert.deepEqual([given[0].sdk, given[0].sdkVersion, given[0].cliPath, given[0].mcp], [sdk.sdk, "0.3.355", "/nowhere/claude", sdk.mcp]);
+  assert.deepEqual([given[0].sdk, given[0].sdkVersion, given[0].cliPath, given[0].mcp], [sdk.sdk, "0.3.358", "/nowhere/claude", sdk.mcp]);
   // Sub-agents on the host's model route alone: the plan's login books none of their requests, so a run on it has none.
   const subagents = { maxThreads: 2, maxDepth: 1 };
   await claudeOf(env, { ...needs, subagents }, load, async () => sdk);

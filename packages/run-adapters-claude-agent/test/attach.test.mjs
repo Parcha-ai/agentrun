@@ -21,8 +21,8 @@ const ROOT = mkdtempSync(join(tmpdir(), 'agentrun-claude-attach-'));
 after(() => rmSync(ROOT, { recursive: true, force: true }));
 
 const jsonl = (name) => readFileSync(new URL(`fixtures/${name}`, import.meta.url), 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line));
-const TRANSCRIPT = jsonl('attach-transcript-cli-2.1.355.jsonl');
-const SDK = jsonl('attach-sdk-cli-2.1.355.jsonl');
+const TRANSCRIPT = jsonl('attach-transcript-cli-2.1.358.jsonl');
+const SDK = jsonl('attach-sdk-cli-2.1.358.jsonl');
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
 /** A client that keeps what it is sent, and a door that keeps what it is handed. */
@@ -102,7 +102,7 @@ test('each message the CLI emits goes to every client, an answer\'s text in piec
     const result = live.at(-1);
     assert.equal(result.total_cost_usd, 0);
     assert.equal(result.modelUsage, undefined);
-    // The CLI's estimate under any other name (2.1.355 repeats it by model in model_usage_since_last_result).
+    // The CLI's estimate under any other name (2.1.358 repeats it by model in model_usage_since_last_result).
     assert.doesNotMatch(JSON.stringify({ ...result, total_cost_usd: undefined }), /"[^"]*cost[^"]*":/i);
     assert.equal(result.subtype, 'success');
   }
@@ -236,6 +236,43 @@ const responses = (one) => one.frames.slice(1).map((f) => f.message.response);
 const refused = (id, error = CLAUDE_ATTACH_NOT_OFFERED) => ({ subtype: 'error', request_id: id, error });
 
 const LATER = 'agentrun: the run has nothing to count right now. Ask again after its next answer';
+
+test('file_suggestions is answered with what the door lists, as the terminal takes it; without that function it is refused as before; a list that fails is an empty one', async () => {
+  const hub = hubOn();
+  const [one, bare, failing] = [client(), client(), client()];
+  const asked = [];
+  const found = { suggestions: [{ path: 'src/' }, { path: 'src/alpha.ts' }], cwd: '/workspace' };
+  const listed = hub.join(one, { ...door(), files: async (query) => (asked.push(query), found) });
+  const without = hub.join(bare, door());
+  const broken = hub.join(failing, { ...door(), files: () => { throw new Error('the list broke in /srv/runs'); } });
+  await tick();
+  asks(listed, 'r1', { subtype: 'file_suggestions', query: 'al' });
+  asks(listed, 'r2', { subtype: 'file_suggestions', query: 7 });
+  asks(without, 'r3', { subtype: 'file_suggestions', query: 'al' });
+  asks(broken, 'r4', { subtype: 'file_suggestions', query: 'al' });
+  await tick();
+  assert.deepEqual(asked, ['al', '']);
+  assert.deepEqual(responses(one), ['r1', 'r2'].map((id) => ({ subtype: 'success', request_id: id, response: found })));
+  assert.deepEqual(responses(bare), [refused('r3')]);
+  assert.deepEqual(responses(failing), [{ subtype: 'success', request_id: 'r4', response: { suggestions: [] } }]);
+});
+
+test('a slow list of files holds back none of the client\'s next requests: a stop goes at once, and the list is answered when it comes', async () => {
+  const hub = hubOn();
+  const one = client();
+  let list;
+  const open = { ...door(), files: () => new Promise((resolve) => (list = resolve)) };
+  const attached = hub.join(one, open);
+  await tick();
+  asks(attached, 'r1', { subtype: 'file_suggestions', query: 'al' });
+  asks(attached, 'r2', { subtype: 'interrupt' });
+  await tick();
+  assert.deepEqual(open.calls, [['interrupt']]);
+  assert.deepEqual(responses(one), [{ subtype: 'success', request_id: 'r2' }]);
+  list({ suggestions: [], cwd: '/workspace' });
+  await tick();
+  assert.deepEqual(responses(one).map((r) => r.request_id), ['r2', 'r1']);
+});
 
 const SQUARE = { color: 'c', isFilled: true, categoryName: 'Messages', tokens: 5, percentage: 1, squareFullness: 0.5 };
 const FULL = {
