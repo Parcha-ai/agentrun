@@ -33,7 +33,7 @@ import { type BrowserSendLimits, browserSendsBody, readBrowserSends } from "./br
 import type { ExistingMachine } from "./workspace/existing-for-claim.js";
 import type { Place } from "./workspace/place.js";
 import { relativeSegments } from "./workspace/paths.js";
-import { egressUnread, RUN_EGRESS_OPEN, type RunEgress, runEgressOf } from "./run-egress.js";
+import { egressUnread, type RunEgress, runEgressOf } from "./run-egress.js";
 
 /** What a run is launched with: everything its runner needs to build the run's spec at its claim, nothing derived later.
  *  The server writes it once at start; the runner reads it at each claim (its claim rebuilds the run from the store, this
@@ -154,9 +154,10 @@ export interface RunLaunch {
   /** The operator set AGENTRUN_BOX_ALLOW (box-settings.ts boxAllowSetIn): `boxAllow` is theirs, not the default. A
    *  browser is held to an operator's list and runs open under the default. Absent: the default. */
   readonly boxAllowSet?: true;
-  /** "open": its start's `egress` (RunCreate, a server token's alone: run-egress.ts), so its computer reaches the public
-   *  internet in place of `boxAllow` where its provider makes an open network (computer-deps.ts networkOf). Kept for the
-   *  run: every claim and turn of it reads it. Absent: `boxAllow`, as ever. */
+  /** Its start's `egress` (RunCreate, run-egress.ts), in place of `boxAllow` (computer-deps.ts networkOf). "none": the
+   *  programs on its computer have no network, or no computer is made. "open" (a server token's alone): its computer
+   *  reaches the public internet where its provider makes an open network. Kept for the run: every claim and turn of it
+   *  reads it. Absent: `boxAllow`, as ever. */
   readonly egress?: RunEgress;
   /** An `egress` kept on the launch that this server does not read (a later server's value, or a damaged field:
    *  run-egress.ts egressUnread), as it was kept. Never read as `egress`, nor as none: written back as it is (launchBody),
@@ -574,7 +575,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(boxAllow !== undefined ? { boxAllow } : {}),
     ...(network === "allow" || network === "open" || network === "none" || network === "vendor" ? { heldNetwork: network } : {}),
     ...(stored.box_allow_set === true ? { boxAllowSet: true as const } : {}),
-    ...(runEgressOf(stored.egress) ? { egress: RUN_EGRESS_OPEN } : egressUnread(stored) ? { unreadEgress: stored.egress as Json | null } : {}),
+    ...(runEgressOf(stored.egress) ? { egress: runEgressOf(stored.egress)! } : egressUnread(stored) ? { unreadEgress: stored.egress as Json | null } : {}),
     ...(existingComputer ? { existingComputer } : {}),
     ...(Array.isArray(stored.files) && stored.files.every((id) => typeof id === "string") ? { files: stored.files as string[] } : {}),
     ...(stored.files_placed === true ? { filesPlaced: true as const } : {}),

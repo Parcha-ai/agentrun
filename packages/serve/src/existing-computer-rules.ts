@@ -6,6 +6,7 @@
 import { type Definition, settingOfDefinition } from "./computer-setting.js";
 import { DEFAULT_HARNESS, harnessOfBody } from "./harness.js";
 import { builtinHarness } from "./harness-table.js";
+import { RUN_EGRESS_NONE } from "./run-egress.js";
 import type { RunLaunch } from "./run-launch.js";
 import { refusedOnMachine } from "./tool-list.js";
 import { isObject } from "./validate.js";
@@ -13,7 +14,7 @@ import { isObject } from "./validate.js";
 /** One thing such a run can't have: the field that asks for it, and why not. */
 export type ExistingComputerIssue = { readonly field: string; readonly message: string };
 
-type Asked = Partial<Pick<RunLaunch, "harness" | "repo" | "github" | "hold" | "pane" | "replay" | "audit" | "sourceProject" | "native" | "sdk" | "cli_learning">>;
+type Asked = Partial<Pick<RunLaunch, "egress" | "harness" | "repo" | "github" | "hold" | "pane" | "replay" | "audit" | "sourceProject" | "native" | "sdk" | "cli_learning">>;
 
 /** What `launch` and its `revision`, as its run runs it (default-tools.ts runRevision), ask for that a run on a machine
  *  somebody else made can't have. Empty where it can run. */
@@ -33,6 +34,7 @@ export function existingComputerIssues(revision: { readonly kind: string; readon
   if (launch.repo !== undefined || body.repo !== undefined || body.checkout !== undefined) no("repo", "this server checks nothing out on a computer that exists already: put the repository there first");
   if (launch.sourceProject !== undefined || body.sourceSync !== undefined) no("computer", "an agent's project moved here is not put on a computer that exists already");
   if (launch.github !== undefined) no("github", "no GitHub token of this server's host goes on a computer that exists already");
+  if (launch.egress === RUN_EGRESS_NONE) no("egress", `this run asks for no network (egress "${RUN_EGRESS_NONE}"), and a computer that exists already was not made for it`);
   if (launch.hold !== undefined) no("hold", "a computer that exists already is its owner's to hold and to let go");
   if (launch.pane !== undefined) no("pane", "a pane's session runs on a computer of its own");
   if (launch.replay !== undefined || launch.audit !== undefined) no("computer", "a run this server starts to check what an agent learned gets a computer of its own");

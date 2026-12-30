@@ -13,7 +13,7 @@ import { type LearningMode, RUN_LEARNING_USE } from "../learning.js";
 import { capOfBody } from "../run-limits.js";
 import { MODEL_ACCESS_CODES, modelAccessOf } from "../model-access.js";
 import { refuseLoginEgressUnkept, refuseModelLoginWhileEarlierRunner, refuseModelLoginWhileShared, refuseOperatorSystemWhileEarlierRunner } from "../runner/presence.js";
-import { EGRESS_SERVER_ONLY, RUN_EGRESS_OPEN, runEgressIssues, runEgressOf } from "../run-egress.js";
+import { EGRESS_SERVER_ONLY, RUN_EGRESS_NONE, RUN_EGRESS_OPEN, runEgressIssues, runEgressOf } from "../run-egress.js";
 import { heldEgressOf, idempotencyMismatch as mismatch, inlineAgentOf, type StartDeps, type StartedRun, startInline, type StartOptions } from "../runs-over-store.js";
 import { stepMarks, stepNow } from "../step-marks.js";
 import type { runOfOrigin } from "../store-reads/runs.js";
@@ -168,7 +168,8 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
     }
     // Open egress for the run's computer (RunCreate `egress`): the host's decision alone, like operator_system. A key made
     // in the console, the owner's or the console's session, and so every workspace member's key, is refused by name.
-    if (isObject(body) && body.egress !== undefined && !byServerToken(req)) {
+    // "none" only narrows, so anyone who may start the run sends it (run-egress.ts).
+    if (isObject(body) && body.egress !== undefined && body.egress !== RUN_EGRESS_NONE && !byServerToken(req)) {
       throw new ApiError("forbidden", `Only a server token can set egress: "${RUN_EGRESS_OPEN}" opens the run's computer to the public internet.`, { details: { reason: EGRESS_SERVER_ONLY, field: "egress" } });
     }
     return body;

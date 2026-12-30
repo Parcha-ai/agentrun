@@ -40,6 +40,7 @@ import { attachSlot, CLAUDE_CLI, paneMessageRefusal } from "../attach-clis.js";
 import { planBeforeRun, PLAN_PROVIDER } from "../chatgpt-plan.js";
 import { runRevision } from "../default-tools.js";
 import { paneRaiseIssue } from "../run-limits.js";
+import { RUN_EGRESS_OPEN } from "../run-egress.js";
 import type { RunLaunch } from "../run-launch.js";
 import type { RunPatch } from "../store/store.js";
 import { archilWhereHeld, archilMount, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
@@ -600,7 +601,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // A pane whose computer has open egress (or keeps one this server does not read) is told the layers its first claim
             // read, kept in its journal (PANE_LAYERS), at every later claim: a file written on the disk after its start, by a
             // caller who may not drive it, never reaches its next turn on the open network. Other panes read them at each claim.
-            const openPane = launch.egress !== undefined || launch.unreadEgress !== undefined;
+            const openPane = launch.egress === RUN_EGRESS_OPEN || launch.unreadEgress !== undefined;
             // One kept that isn't readable as layers is told as none, never read from the disk again.
             const keptEntry = openPane ? previous.findLast((e) => e.kind === PANE_LAYERS && atRoot(e)) : undefined;
             const keptLayers = keptEntry === undefined ? undefined : layersKept(keptEntry.data) ?? {};

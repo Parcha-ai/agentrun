@@ -21,7 +21,8 @@ import { raw } from "./store-target.mjs";
 import { StoreLaunchMissing } from "../dist/store/index.js";
 import { egressOpenHere } from "../dist/run-egress.js";
 import { bookedIn } from "../dist/paid-calls.js";
-import { computerDepsFrom, localWorkspace } from "../dist/workspace/index.js";
+import { archilWorkspace, computerDepsFrom, localWorkspace, runKey } from "../dist/workspace/index.js";
+import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { agent, call, client, clientOwnerSession, cookieOf, follow, scratch, serve, whenFree, withEnv } from "./support.mjs";
 import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
@@ -642,7 +643,7 @@ const NONE = { egress: "none" };
  *  (computerDepsFrom), and a stand-in in place of the vendor's provider that declares `network` and keeps each spec it was
  *  asked to make and each request sent to it. A sandbox is made as the run's first call of it makes it. `exec`: what the
  *  computer runs for exec.run, told the spec it was made with. `readBack`: the mount the computer reports. */
-async function claimOf(t, store, runId, { env = {}, epoch = 1, mode = 1, computer: setting, network = ["none", "open", "allow"], kind = "linux", exec, readBack } = {}) {
+async function claimOf(t, store, runId, { env = {}, epoch = 1, mode = 1, computer: setting, network = ["none", "open", "allow"], kind = "linux", exec, readBack, workspace } = {}) {
   const dir = await scratch(t);
   const [folder, disk] = [join(dir, "computer"), join(dir, "run")];
   await mkdir(folder);
@@ -668,7 +669,7 @@ async function claimOf(t, store, runId, { env = {}, epoch = 1, mode = 1, compute
   const run = await store.runs.get(runId);
   const { place } = await launchOf(store, runId);
   const claim = async () => {
-    const answer = await computerForClaim({ runId, epoch, agentId: run.agentId, revisionId: run.revisionId, place, ...(setting ? { computer: setting } : {}) }, store, { ...computerDeps, mode, workspace: localWorkspace(disk), sealKey });
+    const answer = await computerForClaim({ runId, epoch, agentId: run.agentId, revisionId: run.revisionId, place, ...(setting ? { computer: setting } : {}) }, store, { ...computerDeps, mode, workspace: workspace ?? localWorkspace(disk), sealKey });
     if (answer.computer?.lazy) await bookedIn({ call: "toolu_0", pause: async () => {} }, () => answer.computer.lazy.make());
     return answer;
   };
@@ -725,12 +726,14 @@ for (const [list, env] of [["the default list", {}], ["an operator's list", { AG
     for (const [id, kind, listed] of [["boxed", "linux", "allow"], ["screened", "desktop", env.AGENTRUN_BOX_ALLOW ? "allow" : "open"]]) {
       const plain = await session("POST", `/agents/${id}/runs`, { input }, keyHeaders);
       assert.equal(plain.status, 202, JSON.stringify(plain.body));
-      const network = await networkMade(t, store, plain.body.run_id, { env, kind });
+      // A Docker desktop takes an image its operator names.
+      const claimed = { env: { AGENTRUN_DOCKER_IMAGE: "example/desktop:1", ...env }, kind };
+      const network = await networkMade(t, store, plain.body.run_id, claimed);
       assert.equal(typeof network === "object" ? "allow" : network, listed, `${id}: without it, what the list leaves`);
       const none = await session("POST", `/agents/${id}/runs`, { input, ...NONE }, keyHeaders);
       assert.equal(none.status, 202, JSON.stringify(none.body));
       // The first claim, a later turn's, and one that makes a new computer in place of a lost one.
-      for (const epoch of [1, 2, 3]) assert.equal(await networkMade(t, store, none.body.run_id, { env, kind, epoch }), "none", `${id}, claim ${epoch}`);
+      for (const epoch of [1, 2, 3]) assert.equal(await networkMade(t, store, none.body.run_id, { ...claimed, epoch }), "none", `${id}, claim ${epoch}`);
     }
   });
 }
@@ -791,14 +794,15 @@ test("a harness that runs programs of its own on this server is refused egress \
 });
 
 test("a later turn can't widen a run with egress \"none\": a message, a raise or a replay that names an egress is refused in words, and its claim still makes no network", { timeout: 120_000 }, async (t) => {
-  const { api, store, made } = await paneServer(t);
+  const { api, store, made, session, sessionHeaders } = await paneServer(t, { accounts: true });
   assert.equal((await made("boxed")).status, 201);
   const first = await api("POST", "/agents/boxed/runs", { input, ...NONE }, { "idempotency-key": "offline-1" });
   assert.equal(first.status, 202, JSON.stringify(first.body));
   const run = first.body.run_id;
   for (const egress of ["open", "none"]) {
-    for (const [method, path, body] of [["POST", `/runs/${run}/messages`, { content: "go on", egress }], ["PATCH", `/runs/${run}`, { max_cost_usd: 5, egress }], ["POST", "/agents/boxed/learning/workflows/answer/replay", { egress }]]) {
-      const refused = await api(method, path, body);
+    for (const [method, path, body] of [["POST", `/runs/${run}/messages`, { content: "go on", egress }], ["PATCH", `/runs/${run}`, { max_cost_usd: 5, egress }], ["POST", `/agents/boxed/learning/workflows/answer/revisions/${"a".repeat(64)}/replays`, { egress }]]) {
+      // A replay is its owner's alone: the console's session.
+      const refused = path.endsWith("/replays") ? await session(method, path, body, sessionHeaders) : await api(method, path, body);
       assert.equal(refused.status, 422, `${method} ${path} ${egress}: ${JSON.stringify(refused.body)}`);
       assert.match(refused.body.error.message, /keeps no field egress/);
     }
@@ -903,12 +907,19 @@ test("on a made-up provider that takes a folder, a run with egress \"none\" has 
   assert.equal((await made("boxed")).status, 201);
   const run = await api("POST", "/agents/boxed/runs", { input, ...NONE });
   assert.equal(run.status, 202, JSON.stringify(run.body));
+  // The run's folder, kept on a stand-in disk, as a server in Mode 2 keeps it.
+  const [disk, root] = [new FakeArchilDisk(), runKey("boxed", run.body.run_id)];
   const { record, computer, claim } = await claimOf(t, store, run.body.run_id, {
+    workspace: archilWorkspace(disk, root),
     computer: { kind: "sandbox", provider: "daytona" },
+    // A Daytona sandbox takes the run's folder by a sync, on a server whose folders are on a disk.
+    mode: 2,
     exec: (params, spec, folder) => ran(params.argv, spec.network, folder),
-    readBack: { kind: "sync", epoch: 1 },
+    // No runner claimed it here: the claim is at the run's own epoch, so this server's writes on the folder are its own.
+    epoch: 0,
+    readBack: { kind: "sync", epoch: 0 },
   });
-  await writeFile(join(record.disk, "given.txt"), "the code to review\n");
+  disk.files.set(`${root}/given.txt`, Buffer.from("the code to review\n"));
   const answer = await claim();
   assert.deepEqual([record.created[0].network, record.created[0].mount], ["none", { kind: "sync" }]);
   assert.equal(await readFile(join(record.folder, "given.txt"), "utf8"), "the code to review\n", "the folder is in the computer");
@@ -940,5 +951,5 @@ test("on a made-up provider that takes a folder, a run with egress \"none\" has 
 
   await program("sh", "-c", "echo reviewed > verdict.txt");
   await answer.release();
-  assert.equal(await readFile(join(record.disk, "verdict.txt"), "utf8"), "reviewed\n", "the folder is saved, by the server's own way");
+  assert.equal(Buffer.from(disk.files.get(`${root}/verdict.txt`)).toString(), "reviewed\n", "the folder is saved, by the server's own way");
 });

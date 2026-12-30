@@ -49,7 +49,8 @@ import { computerProviderFactories, computerProviderMakers, type ProviderLoad, p
 import { filesKeepWords } from "./own-disk.js";
 import { servesOthers, type ServesOthersFacts } from "../serves-others.js";
 import { claimNetwork, NetworkRefused } from "../computer-network.js";
-import { egressUnread, RUN_EGRESS_OPEN } from "../run-egress.js";
+import { runsOwnPrograms } from "../harness-table.js";
+import { egressUnread, noNetworkProviderWords, RUN_EGRESS_NONE, RUN_EGRESS_OPEN } from "../run-egress.js";
 import { aLabel, type ComputerSettingKind, type KindRegistry, networkRefusal, type ProviderEntry, vendorNetworkOnly } from "./resolve-computer.js";
 
 type ComputerKindOf = Exclude<ComputerSettingKind, "none">;
@@ -329,6 +330,13 @@ function networkOf(entry: ProviderEntry, kind: ComputerKindOf, run: ComputerRun,
   // Either the descriptor or the live provider can rule out a host list. The provider may omit its forms.
   const forms = vendorNetworkOnly(entry.network) ? entry.network : run.networks;
   const vendorOnly = vendorNetworkOnly(forms);
+  // A run that asked for no network (run-egress.ts), whatever the list is and for every kind: none, where the registry's
+  // provider makes it and the live one doesn't say otherwise; else no computer, never the list.
+  if (run.egress === RUN_EGRESS_NONE) {
+    if (entry.network?.includes("none") && (run.networks?.includes("none") ?? true)) return "none";
+    run.networkRequired?.();
+    throw new NetworkRefused(noNetworkProviderWords(entry.label));
+  }
   const saved = run.boxAllow ?? (kind === "sandbox" ? "none" : current());
   const allow = vendorOnly && current() === "none" ? "none" : saved;
   const explicit = run.boxAllowSet === true || ((run.boxAllow === undefined || vendorOnly) && currentSet());
@@ -453,6 +461,9 @@ export const claimComputer = async (
   if (!row) throw new Error(`run ${launch.runId}: its row is gone from the store, so no computer is made for it`);
   const identified: ClaimLaunch = { ...launch, server: await serverIdOf(store), startedAt: row.startedAt };
   const kept = (await store.runs.launch(launch.runId)).body;
+  // An egress there that this server does not read (a later server's value, or a damaged field: run-egress.ts
+  // egressUnread) makes no computer: readLaunchBody reads it as none, and the list in its place is not what the run asked.
+  if (egressUnread(kept)) throw refused(`Run ${launch.runId}'s launch names an egress this server does not read, so no computer is made for it: a server that reads it can run it.`);
   // A machine somebody else made, in place of the agent's own setting. A launch that names one this server can't read
   // gets no computer: never another in its place.
   const named = readLaunchBody(kept);
@@ -467,15 +478,12 @@ export const claimComputer = async (
     return existingForClaim(identified, named.existingComputer, row, store, deps);
   }
   if ((kept as { existing_computer?: unknown } | null)?.existing_computer !== undefined) throw refused(`Run ${launch.runId}'s launch names a computer this server can't read, so no computer is made for it.`);
-  if (identified.boxAllow !== undefined) return computerForClaim(identified, store, deps);
-  // An egress there that this server does not read (a later server's value, or a damaged field: run-egress.ts
-  // egressUnread) makes no computer: readLaunchBody reads it as none, and the list in its place is not what the run asked.
-  if (egressUnread(kept)) throw refused(`Run ${launch.runId}'s launch names an egress this server does not read, so no computer is made for it: a server that reads it can run it.`);
-  const body = readLaunchBody(kept);
-  const boxAllow = body?.boxAllow;
-  // Its egress is read from the same launch (run-launch.ts egress): "open" only where a server token's start set it.
-  const egress = body?.egress ? { egress: body.egress } : {};
-  return computerForClaim(boxAllow === undefined ? { ...identified, ...egress } : { ...identified, boxAllow, ...(body?.boxAllowSet ? { boxAllowSet: true as const } : {}), ...egress }, store, deps);
+  // Its egress is read from the launch (run-launch.ts egress), whatever the claim says of its list: "open" only where a
+  // server token's start set it. With it, the harness the launch names, which a run with no network is judged by.
+  const egress = named?.egress ? { egress: named.egress, ...(named.harness === undefined ? {} : { harness: named.harness }) } : {};
+  if (identified.boxAllow !== undefined) return computerForClaim({ ...identified, ...egress }, store, deps);
+  const boxAllow = named?.boxAllow;
+  return computerForClaim(boxAllow === undefined ? { ...identified, ...egress } : { ...identified, boxAllow, ...(named?.boxAllowSet ? { boxAllowSet: true as const } : {}), ...egress }, store, deps);
 };
 
 /** The kind registry a claim composed with `options` resolves a setting against: a test's own, else the computer
@@ -563,6 +571,7 @@ export function computerDepsFrom(options: ComputerDepsOptions): { computerForCla
     kinds,
     providers,
     spec: computerSpecOf(env),
+    ownPrograms: (harness) => runsOwnPrograms(env as NodeJS.ProcessEnv, harness),
     check: { readBackOf },
     keyOf: callingKeyOf(keyReader(store, sealKey, env), new Set(calling.flatMap((one) => one.keys.map((key) => key.name))), serverMakes),
     archilCleanup: () => ({ env }),

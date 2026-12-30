@@ -6,7 +6,7 @@ import { type RevisionChange, RevisionMovedOn, TurnConflict } from "./store/stor
 import { UsageCutUnavailable } from "./store/usage-snapshots.js";
 import { staleTurn, turnBudget, usageUnavailable } from "./turn-budget.js";
 import { boxAllowBoth } from "./box-settings.js";
-import { egressUnread, RUN_EGRESS_OPEN, type RunEgress, runEgressOf } from "./run-egress.js";
+import { egressUnread, RUN_EGRESS_NONE, RUN_EGRESS_OPEN, type RunEgress, runEgressOf } from "./run-egress.js";
 import { reconcileProjectCheckpoints } from "./source-sync/checkpoints.js";
 import { requireSavedProject } from "./source-sync/checkpoint-gate.js";
 import type { SourceIOReceipt } from "./source-sync/io.js";
@@ -37,7 +37,7 @@ import type { BrowserSendLimits } from "./browser-sends.js";
 import type { AgentlessStart } from "./in-process.js";
 import { heldRefused, holdOf, NO_AGENT } from "./computer-held.js";
 import { type AttachCli, paneCliRefusal, paneHarnessOf, paneMessageRefusal, paneOf, runAttachCliOf } from "./attach-clis.js";
-import { computerOfPlace, settingOfDefinition } from "./computer-setting.js";
+import { computerOfPlace, type ComputerSetting, settingOfDefinition } from "./computer-setting.js";
 import { ApiError, type InputIssue, invalid, unsupported } from "./errors.js";
 import { labelsOf } from "./run-labels.js";
 import { DEFAULT_HARNESS, harnessOfBody } from "./harness.js";
@@ -873,6 +873,9 @@ export interface StartDeps {
    *  there (runner/presence.ts harnessBehind); undefined while every one runs it. prepareLaunch refuses a start with it
    *  (503 unavailable, retryable). */
   harnessBehind?(harness: string): Promise<string | undefined>;
+  /** Why a run of `harness` with computer `setting` can't be held to egress "none" (run-egress.ts noNetworkRefusal), in
+   *  words, or undefined where it can. Absent: this server starts no such run. */
+  noNetworkRefusal?(setting: ComputerSetting, harness: string): Promise<string | undefined>;
   /** Refuses a start of a harness that needs a user of its own for each run where runs here share one
    *  (runner/presence.ts refuseHarnessSharingUser). */
   refuseSharedUser?(harness: string): Promise<void>;
@@ -1320,6 +1323,14 @@ export async function heldEgressOf(runs: Pick<Store["runs"], "launch">, runId: s
 const openRunRefusal = (runId: string): string =>
   `Run ${runId}'s computer has open egress, which only this server's token starts, joins or attaches to. Ask its host to open it, or end it and start one held to this server's list.`;
 
+/** A live pane whose computer has no network (egress "none") is joined only by a start that asks the same: every other
+ *  start of it is refused, the server token's too. A launch that doesn't read is left to the checks beside this one. */
+async function refuseUnaskedOfflinePane(runs: Pick<Store["runs"], "launch">, runId: string): Promise<void> {
+  const held = await runs.launch(runId).catch(() => undefined);
+  if (readLaunchBody(held?.body)?.egress !== RUN_EGRESS_NONE) return;
+  throw new ApiError("agent_not_runnable", `The live pane's computer has no network (egress "none"), and this start does not ask for that. Start it with egress "none", or end the pane (run ${runId}) first.`);
+}
+
 /** A new start must not pick up another person's connected apps or silently drop its own.
  *  Even matching tool names can have different credentials. A retry by Idempotency-Key already
  *  answered its original run before reaching either live-pane join path. */
@@ -1374,6 +1385,8 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
     // drives no open computer (refuseOpenRun).
     if (joined) {
       if (!serverToken) await refuseOpenRun(store.runs, livePane);
+      // A join asks no egress (JOIN_FIELDS has none).
+      await refuseUnaskedOfflinePane(store.runs, livePane);
       return joined;
     }
   }
@@ -1424,13 +1437,16 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
       const live = await store.runs.get(error.runId);
       if (live) {
         // Its computer's egress is fixed at its start, and checked first: the reads below take a failed read for no launch,
-        // where this one is a retryable 503 (heldEgressOf), never a refusal in other words. A start that asks open joins only
-        // a pane whose launch recorded open, whatever this server's setting was or is now. A pane that recorded open is
-        // joined by a server token's start alone (refuseOpenRun): a caller that could not open it drives no open computer.
-        if (launch.egress === RUN_EGRESS_OPEN && (await heldEgressOf(store.runs, error.runId, `The live pane's launch (run ${error.runId}) could not be read just now to check its egress: start again.`)) !== RUN_EGRESS_OPEN) {
-          throw new ApiError("agent_not_runnable", `The live pane's computer did not record open egress, and this start asks for it. End it (run ${error.runId}) before starting a pane with egress "open".`);
+        // where this one is a retryable 503 (heldEgressOf), never a refusal in other words. A start that asks an egress joins
+        // only a pane whose launch recorded the same, whatever this server's setting was or is now. A pane that recorded open
+        // is joined by a server token's start alone (refuseOpenRun): a caller that could not open it drives no open computer.
+        // One that recorded none is joined only by a start that asks none.
+        if (launch.egress !== undefined && (await heldEgressOf(store.runs, error.runId, `The live pane's launch (run ${error.runId}) could not be read just now to check its egress: start again.`)) !== launch.egress) {
+          const asked = launch.egress === RUN_EGRESS_OPEN ? "open egress" : `egress "${launch.egress}"`;
+          throw new ApiError("agent_not_runnable", `The live pane's computer did not record ${asked}, and this start asks for it. End it (run ${error.runId}) before starting a pane with egress "${launch.egress}".`);
         }
         if (!serverToken) await refuseOpenRun(store.runs, error.runId);
+        if (launch.egress !== RUN_EGRESS_NONE) await refuseUnaskedOfflinePane(store.runs, error.runId);
         const cli = await joinablePaneCli(store, error.runId, launch.paneMcpPin);
         if (cli !== launch.pane) throw new ApiError("agent_not_runnable", paneCliRefusal(cli, error.runId, launch.pane));
         // A start's own denies (RunCreate tool_settings) join only a pane that holds them all: the live pane runs as it
@@ -1726,7 +1742,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   // Its source's own session runs it, on its own machine: no computer of this server's, so no network to open. Nor has a
   // workflow run a computer (runner/workflow-spec.ts).
   if (native && body.egress !== undefined) throw invalid([{ field: "egress", reason: "not_allowed", message: "A native job runs in its source's own session, on its machine, with no computer of this server's, so it takes no egress.", fix: "Remove egress." }]);
-  if (revision.kind === "workflow" && body.egress !== undefined) throw invalid([{ field: "egress", reason: "not_allowed", message: "A workflow run has no computer, so it takes no egress: egress opens an agent's run's computer.", fix: "Remove egress." }]);
+  if (revision.kind === "workflow" && body.egress !== undefined) throw invalid([{ field: "egress", reason: "not_allowed", message: "A workflow run has no computer, so it takes no egress: egress is the network of an agent's run's computer.", fix: "Remove egress." }]);
   // Nor its own denies: they would be kept by nothing.
   if (native && runToolSettingsOf(body.tool_settings) !== undefined) throw invalid([{ field: "tool_settings", reason: "not_allowed", message: "A native job's tool calls are made by its source, which this server's gate does not hold, so it takes no tool_settings.", fix: "Remove tool_settings." }]);
   if (fileIds.length) await deps.readyFiles(fileIds);
@@ -1794,9 +1810,14 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   // A held computer (computer-held.ts): only one that speaks the protocol, its kind as the claim reads it (the
   // revision's computer, else its place's). Read before the run's check, which defers a held run's model refusal.
   const setting = settingOfDefinition(rbody as { computer?: unknown; place?: unknown })?.computer ?? computerOfPlace(place);
-  // Nor has an agent whose computer resolves to none (its definition's, else its place's): egress opens a computer's
-  // network, and its claim makes none.
-  if (body.egress !== undefined && setting.kind === "none") throw invalid([{ field: "egress", reason: "not_allowed", message: "This agent's run has no computer (its computer resolves to none), so egress opens nothing: egress opens the run's computer's network.", fix: "Remove egress, or give the agent a computer." }]);
+  // Nor has an agent whose computer resolves to none (its definition's, else its place's): egress "open" opens a
+  // computer's network, and its claim makes none.
+  if (body.egress === RUN_EGRESS_OPEN && setting.kind === "none") throw invalid([{ field: "egress", reason: "not_allowed", message: "This agent's run has no computer (its computer resolves to none), so egress opens nothing: egress opens the run's computer's network.", fix: "Remove egress, or give the agent a computer." }]);
+  // A run with no network is refused where it can't be held to that, never started on the list (its claim asks again).
+  if (body.egress === RUN_EGRESS_NONE) {
+    const why = deps.noNetworkRefusal ? await deps.noNetworkRefusal(setting, harness) : "This server can't start a run with no network (egress \"none\").";
+    if (why !== undefined) throw invalid([{ field: "egress", reason: "not_allowed", message: why }]);
+  }
   const hold = holdOf(body, setting.kind);
   // A held computer's later attempt keeps the network rule its start began with, or a stricter one.
   const began = agentless?.startedWith;
@@ -1980,9 +2001,9 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
     ...(deps.documents !== undefined ? { documents: deps.documents } : {}),
     ...(heldNetwork ? { heldNetwork } : {}),
     ...boxRule,
-    // Open egress for its computer (RunCreate `egress`, run-egress.ts): only a server token's start carries it here (the
+    // Its computer's egress (RunCreate `egress`, run-egress.ts). "open": only a server token's start carries it here (the
     // route's check), and a trigger's run only when the launch hook's host sent it on the firing's start.
-    ...(runEgressOf(body.egress) ? { egress: RUN_EGRESS_OPEN } : {}),
+    ...(runEgressOf(body.egress) ? { egress: runEgressOf(body.egress)! } : {}),
     ...(fileIds.length ? { files: fileIds } : {}),
     ...(learning ? { learning } : {}),
     ...(body.workflow_first === false ? { workflowFirst: false as const } : {}),

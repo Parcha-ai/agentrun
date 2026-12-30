@@ -94,6 +94,7 @@ import { expiryResult, keeperResult, type KeptResult, noKeptReason, provesReplac
 import { type ProviderLedger, storeLedger } from "./computer-ledger.js";
 import { type Left, leaveComputer, takeLeft } from "./computer-left.js";
 import { NetworkRefused } from "../computer-network.js";
+import { harnessOfBody } from "../harness.js";
 import { type BrowserHolds, type ClaimBrowser, type ClaimSide, type ComputerSetting, type ComputerSettingKind, type ComputerSize, type KindCapabilities, type KindRegistry, type LaunchedComputer, type LazyStart, type ProviderEntry, providerKeys, pushUnanswered, registryHere, resolveComputer, runShellOf, vendorNetworkOnly, type ShellPlace, type UnheldOptions, type UnheldSession } from "./resolve-computer.js";
 import { computerDenied } from "../tool-gate.js";
 import { type RunToolSettings, withRunToolSettings } from "../run-tool-settings.js";
@@ -113,7 +114,7 @@ import type { Workspace } from "./workspace.js";
 import { BOX_ALLOW_ENV } from "../box-settings.js";
 import { ownerTag, ownedVolumes, type VolumeOwner } from "../volume-owner.js";
 import { initialRenewal, move, type RenewalEvent, superseded } from "./computer-renewal.js";
-import type { RunEgress } from "../run-egress.js";
+import { noNetworkRefusal, RUN_EGRESS_NONE, type RunEgress } from "../run-egress.js";
 import type { ComputerAsk } from "../learning-judge.js";
 import type { ExistingBounds } from "./existing-for-claim.js";
 
@@ -149,9 +150,11 @@ export interface ClaimLaunch extends ClaimIdentity {
   readonly boxAllow?: readonly string[] | "none";
   /** The operator set that (run-launch.ts boxAllowSet), not the default. */
   readonly boxAllowSet?: true;
-  /** "open": the run's start opened its computer's egress (run-launch.ts egress, a server token's alone). The spec takes
-   *  an open network in place of `boxAllow` where the provider makes one. */
+  /** The run's egress (run-launch.ts egress). "none": no computer but one with no network is made. "open" (a server
+   *  token's start alone): the spec takes an open network in place of `boxAllow` where the provider makes one. */
   readonly egress?: RunEgress;
+  /** The harness the run's launch names, where it says one and has an egress; absent, its revision's. */
+  readonly harness?: string;
   /** The runner this claim runs in: its name and its process's presence incarnation (runner/presence.ts). A park that
    *  keeps a computer only this runner can reach again (computer-kept.ts pinnedOf) names both on its row, so the claim
    *  rule gives the run back to this runner while it is there. Absent: nothing kept is pinned. */
@@ -225,6 +228,9 @@ export interface ComputerForClaimDeps {
    *  `image`: the one the setting's configuration names, over the kind's default. No image: a provider that prepares
    *  its own (prepareImage), which the claim starts from. */
   readonly spec: (entry: ProviderEntry, kind: Exclude<ComputerSettingKind, "none">, run: ComputerRun, image?: string) => Omit<ComputerSpec, "labels" | "mount" | "image"> & { readonly image?: string };
+  /** Whether a harness runs programs of its own on this server (harness-table.ts runsOwnPrograms), which a run with no
+   *  network may not. Absent: every harness is taken to. */
+  readonly ownPrograms?: (harness: string | undefined) => boolean;
   /** A provider key's value by its name, as the server reads it (key-meta.ts keyReader: the environment's, else the
    *  saved one). Absent: the saved one alone, opened with `sealKey`. */
   readonly keyOf?: (name: string) => Promise<string | undefined>;
@@ -2654,7 +2660,7 @@ export async function computerForClaim(
     const provider = personal ? "paired" : PROVIDERS.find(one => one.id === entry.id)?.id ?? "unknown";
     policy = {
       surface: "computer", phase: "claim", provider, layer: "computer", evidence: "spec",
-      requested: run.egress === "open" ? "open" : run.boxAllow === "none" ? "none" : run.boxAllow ? "allow" : "unknown",
+      requested: run.egress ?? (run.boxAllow === "none" ? "none" : run.boxAllow ? "allow" : "unknown"),
       selected: personal || !network ? "unknown" : networkMode(network), enforced: "unknown", expires_at: null,
       managed_by: personal || !network || !run.networks?.length ? "unknown" : vendorNetworkOnly(run.networks) ? "vendor" : "server",
     };
@@ -3397,6 +3403,15 @@ export async function computerForClaim(
     return { computer: undefined, off: true, release: noop };
   }
   const setting = await settingOf(launch, store);
+  // A run with no network (egress "none", run-egress.ts), asked again of what this claim would use, since the agent's
+  // setting, the server's folder mode and its harnesses may have changed since its start: refused before the provider is
+  // sent anything. The computer's spec then holds the live provider to the same (computer-deps.ts networkOf).
+  if (launch.egress === RUN_EGRESS_NONE) {
+    const asked = setting ?? { kind: "none" };
+    const harness = launch.harness ?? harnessOfBody((launch.revisionId ? (await store.agents.revision(launch.revisionId))?.body : undefined) ?? {});
+    const why = noNetworkRefusal({ harness, ownPrograms: deps.ownPrograms?.(harness) ?? true, setting: asked, entry: kinds.PROVIDERS.find((one) => one.id === asked.provider), shell: runShellOf(asked, deps.mode, kinds, deps.noExec) });
+    if (why !== undefined) throw new NetworkRefused(why);
+  }
   // The run row is authoritative even when all tenants share the same inline agent. Never send its raw workspace
   // name to a vendor. The claim's existing unique identity still controls recovery and release on every adapter.
   const owner = deps.noFolder && store.runs ? await store.runs.workspace(launch.runId) : null;

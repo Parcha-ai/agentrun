@@ -30,6 +30,7 @@ import { permissionOf, type PermissionSettings } from "../tool-gate.js";
 import { endWorker, teamRows } from "../team-stop.js";
 import { workerOf } from "../team-proof.js";
 import { isObject, type Json } from "../validate.js";
+import { RUN_EGRESS_NONE } from "../run-egress.js";
 import { readLaunchBody } from "../run-launch.js";
 import { ApiError } from "../errors.js";
 import { storeTurns } from "../store-turn.js";
@@ -244,6 +245,8 @@ async function start(deps: TeamDeps, run: TeamRun, args: Record<string, unknown>
   // put on this run alone.
   if (launch.replay || launch.audit) return refuse("a run that replays or audits another starts no workers.");
   if (launch.toolQuotas?.length || launch.browserSends) return refuse("your run holds limits a worker would not, so it starts none.");
+  // Nor would a worker's computer be held to no network (run-egress.ts): its start is the server's, with no egress.
+  if (launch.egress === RUN_EGRESS_NONE) return refuse("your run's computer has no network and a worker's would, so it starts none.");
   // Only its person's next message opens such a run again (store.runs.reopen), so no worker's news would reach it.
   if (launch.features?.turn_budget_v1) return refuse("your run has a budget for each turn, so nothing can wake it when a worker ends: it starts none.");
   // A run that is denied the wake tool never wakes, by the server's wake neither.

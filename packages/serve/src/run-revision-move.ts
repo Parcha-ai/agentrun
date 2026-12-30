@@ -16,6 +16,7 @@ import { harnessOf } from "./harness-table.js";
 import type { McpPin } from "./mcp-gateway.js";
 import type { AccessMove } from "./model-access-move.js";
 import { nativeOf } from "./native/binding.js";
+import { RUN_EGRESS_NONE } from "./run-egress.js";
 import { launchBody, readRevisionMoves, revisionMovesBody, type RunLaunch } from "./run-launch.js";
 import { limitsBody } from "./run-limits.js";
 import type { ModelKeyTarget } from "./run-model-key.js";
@@ -142,6 +143,8 @@ export async function revisionMoveOf(
     ...(effort !== undefined ? { effort } : {}),
     ...(launch.toolSettings ? { tool_settings: launch.toolSettings as Json } : {}),
     ...(disk ? { archil_disk: { disk_id: disk.diskId } } : {}),
+    // A run with no network stays held to it: the new version is checked as such a start of it is (run-egress.ts).
+    ...(launch.egress === RUN_EGRESS_NONE ? { egress: launch.egress } : {}),
   };
   const { launch: prepared } = await prepareLaunch(asRun, entry, body, { revision: { ...next, body: cap === undefined ? uncapped : next.body } as Revision, keys, ...(ownModelKey ? { ownModelKey: true as const } : {}) });
   if (!sameMachine(computerOf(from.body, launch), computerOf(next.body, prepared))) throw refused(REVISION_CODES.computer, "This run stays on the version it is on: that version runs on another computer. Start a new run on the new version.");
