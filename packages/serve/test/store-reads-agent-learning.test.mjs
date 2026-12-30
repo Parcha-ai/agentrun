@@ -205,14 +205,15 @@ for (const [name, later, counts] of [
 }
 
 /** Ended run `id` opened again by a message, that follow-up ended at `at` with the run's cost `usd`, keeping no round of its
- *  own. `row`: a learning row its end hands the store with no round, which round 1 keeps out (a reset's: learning-end.ts). */
-async function followedUp(store, clock, { id, at, usd, row, state = "ended" }) {
+ *  own. `row`: a learning row its end hands the store with no round, which round 1 keeps out (a reset's: learning-end.ts).
+ *  `origin`: the trigger whose message it was, one of the run's own wakes too; a person's without. */
+async function followedUp(store, clock, { id, at, usd, row, origin, state = "ended" }) {
   const rounds = (await store.learning.proposal(id))?.round;
   clock.now = at - 5_000;
-  const steer = await store.runs.reopen(id, { kind: "steer", body: { text: "And in short?" } });
+  const steer = await store.runs.reopen(id, { kind: "steer", body: { text: "And in short?", ...(origin ? { origin, answers: false } : {}) } });
   const claim = await store.claim(id, "runner-a", { leaseMs: 60_000 });
   await store.take(claim, steer.id);
-  await wrote(store, claim, [message("And in short?"), ...(state === "running" ? [] : [END])]);
+  await wrote(store, claim, [{ ...message("And in short?"), ...(origin ? { data: { origin } } : {}) }, ...(state === "running" ? [] : [END])]);
   const also = row ? [{ table: "learning_proposals", row: { turn: null, proposal: row } }] : [];
   if (state !== "running") await store.runs.update(claim, { state, ...(state === "stopped" ? { outcome: "stopped" } : {}), costUsd: usd, endedAt: at }, { also });
   assert.equal((await store.learning.proposal(id))?.round, rounds, `${id}'s follow-up kept no round`);
@@ -230,6 +231,8 @@ for (const [name, side, { learning, kept }, how] of [
   ["a person stopped", "after", LEARNS, { state: "stopped" }],
   ["that failed with no answer", "after", LEARNS, { state: "failed" }],
   ["still at work", "after", LEARNS, { state: "running" }],
+  ["by one of its own wakes", "after", LEARNS, { origin: { kind: "trigger", trigger_id: "wake-1", source: "schedule", owner: true } }],
+  ["by a trigger, of a run with learning off,", "before", {}, { origin: { kind: "trigger", trigger_id: "hook-1", source: "webhook", owner: false } }],
 ]) {
   test(`a follow-up ${name} leaves its run out of the impact`, async (t) => {
     const { store, clock } = await storeOn(t);
@@ -249,21 +252,36 @@ for (const [name, side, { learning, kept }, how] of [
   });
 }
 
-test("a run claimed again before it answered, with no follow-up, keeps its time in the impact", async (t) => {
-  const { store, clock } = await storeOn(t);
-  await store.agents.create({ id: "agent-1", name: "Agent" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", tools: ["read"], learning: true } });
-  for (const [at, learning] of [undefined, undefined, FROM_WORKFLOW].entries()) await run(store, clock, { id: `r${at}`, start: T0 + at * 100_000, seconds: 10, usd: 0.3, learning });
-  const start = (clock.now = T0 + 1_000_000);
-  await store.runs.create({ id: "resumed", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "Go." }, title: "resumed", place: { mode: "runner" }, learning: { ...FROM_WORKFLOW } } });
-  const first = await store.claim("resumed", "runner-a", { leaseMs: 60_000 });
-  await wrote(store, first, [{ kind: "agentrun.learning.laid", data: { workflows: ["answer"] } }, message("Go.")], true);
-  await store.release(first);
-  const second = await store.claim("resumed", "runner-a", { leaseMs: 60_000 });
-  await wrote(store, second, [END]);
-  await store.runs.update(second, { state: "ended", costUsd: 0.3, endedAt: start + 40_000 }, { also: [{ table: "learning_proposals", row: { turn: null, proposal: lookedBack(start, 30, 0.2, 0.05) } }] });
-  await run(store, clock, { id: "r3", start: T0 + 2_000_000, seconds: 10, usd: 0.3, learning: FROM_WORKFLOW, kept: lookedBack(T0 + 2_000_000, 10, 0.2, 0.05) });
-  assert.deepEqual((await agentLearningOverStore(store, "agent-1")).impact?.after, { runs: 2, median_duration_s: 20 });
-});
+// How a run's first answer came to be worked by more than one claim. None ended the run in between, so it answered once, though
+// a person's message reached it at work: its time (30 s) is the job's.
+const claimed = (store) => store.claim("resumed", "runner-a", { leaseMs: 60_000 });
+for (const [name, next] of [
+  ["handed over as its runner shut down", async (store, first) => (await store.release(first, { cut: "drain" }), claimed(store))],
+  ["given back by a claim that never began", async (store, first) => {
+    await store.release(first, { cut: "drain" });
+    await store.release(await claimed(store), {});
+    return claimed(store);
+  }],
+  ["parked and taken up again", async (store, first, clock) => (await store.release(first, { state: "parked", wakeAt: clock.now }), claimed(store))],
+  ["taken over once its runner's lease ran out", async (store, first, clock) => ((clock.now += 61_000), claimed(store))],
+]) {
+  test(`a run ${name} before it answered, a message taken at work, keeps its time in the impact`, async (t) => {
+    const { store, clock } = await storeOn(t);
+    await store.agents.create({ id: "agent-1", name: "Agent" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", tools: ["read"], learning: true } });
+    for (const [at, learning] of [undefined, undefined, FROM_WORKFLOW].entries()) await run(store, clock, { id: `r${at}`, start: T0 + at * 100_000, seconds: 10, usd: 0.3, learning });
+    const start = (clock.now = T0 + 1_000_000);
+    await store.runs.create({ id: "resumed", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "Go." }, title: "resumed", place: { mode: "runner" }, learning: { ...FROM_WORKFLOW } } });
+    const first = await claimed(store);
+    await wrote(store, first, [{ kind: "agentrun.learning.laid", data: { workflows: ["answer"] } }, message("Go.")], true);
+    const last = await next(store, first, clock);
+    const steer = await store.command("resumed", { kind: "steer", body: { text: "In two lines." } });
+    await store.take(last, steer.id);
+    await wrote(store, last, [message("In two lines."), END]);
+    await store.runs.update(last, { state: "ended", costUsd: 0.3, endedAt: start + 90_000 }, { also: [{ table: "learning_proposals", row: { turn: null, proposal: lookedBack(start, 30, 0.2, 0.05) } }] });
+    await run(store, clock, { id: "r3", start: T0 + 2_000_000, seconds: 10, usd: 0.3, learning: FROM_WORKFLOW, kept: lookedBack(T0 + 2_000_000, 10, 0.2, 0.05) });
+    assert.deepEqual((await agentLearningOverStore(store, "agent-1")).impact?.after, { runs: 2, median_duration_s: 20 });
+  });
+}
 
 test("a run whose look-back's cost was still pending as a follow-up opened it again never costs its first answer alone", async (t) => {
   const { store, clock } = await storeOn(t);
