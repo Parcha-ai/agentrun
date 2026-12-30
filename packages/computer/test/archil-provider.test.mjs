@@ -1052,7 +1052,7 @@ test("on the fake, the module's own cases, the provider group's Core cases, pers
 	assert.deepEqual([...vendor.records.values()].filter((rec) => rec.status !== "deleted").map((rec) => rec.name), [], "every sandbox made was deleted");
 });
 
-test("server-scoped Archil takeover leaves another server's lower epoch", async () => {
+test("server-scoped Archil takeover leaves another server's lower epoch, and one with no server label", async () => {
 	const { vendor, provider } = await setup({}, QUIET);
 	const here = "0123456789ab";
 	const there = "fedcba987654";
@@ -1061,10 +1061,11 @@ test("server-scoped Archil takeover leaves another server's lower epoch", async 
 	const legacy = made(await create(provider, { ...SPEC, labels: runLabels(RUN, 1) }));
 	const current = made(await create(provider, archilSpec({ labels: runLabels(RUN, 2, here) })));
 	assert.equal(vendor.records.get(local.id).status, "deleted");
-	assert.equal(vendor.records.get(legacy.id).status, "deleted");
+	assert.equal(vendor.records.get(legacy.id).status, "running");
 	assert.equal(vendor.records.get(foreign.id).status, "running");
 	made(await provider.release(current, "delete"));
 	made(await provider.release(foreign, "delete"));
+	made(await provider.release(legacy, "delete"));
 });
 
 for (const foreignEpoch of [1, 3]) {

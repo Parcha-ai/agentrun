@@ -132,16 +132,16 @@ function sharedAccount(id, foreignEpoch = 1, options) {
 }
 
 for (const foreignEpoch of [1, 3]) {
-  test(`server-scoped releaseOlder leaves the other server's computer at epoch ${foreignEpoch}`, async () => {
+  test(`server-scoped releaseOlder leaves the other server's computer at epoch ${foreignEpoch}, and one with no server label`, async () => {
     const { account, run } = sharedAccount("daytona", foreignEpoch);
     const result = await releaseOlder(account.made, run, 2, { serverId: HERE });
     assert.equal(result.ok, true, JSON.stringify(result));
-    assert.deepEqual(account.released, [["local", "delete"], ["legacy", "delete"]]);
-    assert.deepEqual(account.computers.map((one) => one.name), ["foreign"]);
+    assert.deepEqual(account.released, [["local", "delete"]]);
+    assert.deepEqual(account.computers.map((one) => one.name), ["foreign", "legacy"]);
   });
 }
 
-test("server-scoped releaseOlder leaves the other server's leftover parts", async () => {
+test("server-scoped releaseOlder leaves the other server's leftover parts, and those with no server label", async () => {
   const { account, run } = sharedAccount("docker");
   const parts = account.computers.map(({ name, labels: held }) => ({ name, held }));
   account.made.sweepLeftovers = async ({ mine }) => {
@@ -150,7 +150,7 @@ test("server-scoped releaseOlder leaves the other server's leftover parts", asyn
     return { ok: true, value: removed };
   };
   const result = await releaseOlder(account.made, run, 2, { serverId: HERE });
-  assert.deepEqual(result.value?.leftovers, ["local", "legacy"]);
+  assert.deepEqual(result.value?.leftovers, ["local"]);
 });
 
 test("server-scoped run end leaves the other store's live computer on a shared account", async () => {

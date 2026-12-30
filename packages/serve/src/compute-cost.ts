@@ -252,8 +252,9 @@ export interface ComputeMeter {
    *  (teeMeter) then rejects with the signal's reason, lets go what it held, and gives back a hold that lands later. */
   before(provider: string, figures: ComputeFigures, signal?: AbortSignal): Promise<Hold | undefined>;
   /** The claim holds computer `providerId` of `provider` from now, with `figures` (its provider's where it said them):
-   *  its time is booked each stretch, the next one held; `ahead` (before's hold) is let go once the first is. */
-  start(provider: string, providerId: string, figures: ComputeFigures, ahead?: Hold): void | Promise<void>;
+   *  its time is booked each stretch, the next one held; `ahead` (before's hold) is let go once the first is. `since`:
+   *  held from then instead, for one whose time counts only once it was reached. */
+  start(provider: string, providerId: string, figures: ComputeFigures, ahead?: Hold, since?: number): void | Promise<void>;
   /** The claim lets the computer go (its delete answered ok, or its run's park kept it): the time since its last
    *  booking booked, its hold let go. Once; one the meter never started is nothing. */
   stop(provider: string, providerId: string): Promise<void>;
@@ -337,8 +338,9 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
     `${provider}'s computer time for its next ${COMPUTE_STRETCH_S} s: ${priced.map((one) => `${one.perSecond} ${COMPUTE_UNITS[one.resource].replace("_second", "")}${one.gpuType ? ` ${one.gpuType}` : ""} at $${one.rate} a ${COMPUTE_UNITS[one.resource].replace(/^[a-z]+_/, "")}`).join(", ")}`;
 
   /** A computer the claim holds: its priced resources, where its next booking starts (`from`), its hold for the next
-   *  stretch, its timer, the tick under way (`ticking`), whether a refusal paused the run, and its stop once asked. */
-  type Held = { custody?: boolean; custodyPrices: OwedPrice[]; provider: string; providerId: string; priced: Priced[]; since: number; from: number; hold: Hold | undefined; cancel: () => void; ticking: Promise<void>; paused: boolean; stopped?: Promise<void> };
+   *  stretch, its timer, the tick under way (`ticking`), whether a refusal paused the run, its stop once asked, and its
+   *  custody start while that is being written (`recording`). */
+  type Held = { custody?: boolean; recording?: Promise<void>; custodyPrices: OwedPrice[]; provider: string; providerId: string; priced: Priced[]; since: number; from: number; hold: Hold | undefined; cancel: () => void; ticking: Promise<void>; paused: boolean; stopped?: Promise<void> };
   const held = new Map<string, Held>();
   const key = (provider: string, providerId: string) => `${provider}\u0000${providerId}`;
   /** Set once the run is ending (`ending`): a tick under way books what ran and holds nothing next. */
@@ -408,13 +410,17 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
       const to = await upToOf(one);
       // Only a recorded start needs a stop. An evidence failure cannot
       // cancel money already owed or prevent release of the advance hold.
-      if (one.custody) {
+      const close = async (): Promise<void> => {
+        if (!one.custody) return;
         try {
           await options.custody?.(provider, providerId, one.since, to, one.custodyPrices);
         } catch (error) {
           log(`Could not close custody for ${provider} ${providerId}: ${String(error)}`);
         }
-      }
+      };
+      // Let go while its start is still being written: its time is booked now, and its stop follows that write.
+      if (one.recording) void one.recording.then(close, () => undefined);
+      else await close();
       if (judging()) await book(one, to);
       else void book(one, to);
       const last = one.hold;
@@ -435,7 +441,7 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
       if ("refused" in held) throw new ComputeRefused(held.refused, held.refusal?.figures);
       return held.hold;
     },
-    start(provider, providerId, figures, ahead) {
+    start(provider, providerId, figures, ahead, begun) {
       const priced = pricedOf(provider, figures, env);
       const k = key(provider, providerId);
       // A computer with nothing priced is held and booked by nothing (its time unpriced), as is a provider that bills
@@ -445,7 +451,7 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
         void ahead?.drop();
         return;
       }
-      const since = now();
+      const since = begun ?? now();
       // Keep the rate as evidence only. Without a disk size there is no quantity to reserve or book.
       const custodyPrices = priced.map(owedPriceOf);
       if (figures.diskGb === null && DESCRIPTORS.some(d => d.id === provider && "billableDisk" in d && d.billableDisk)) {
@@ -475,8 +481,13 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
         one.cancel = () => {};
       };
       if (endingNow) one.cancel();
-      return options.custody?.(provider, providerId, since, undefined, custodyPrices)
-        .then(recorded => { one.custody = recorded !== false; });
+      if (!options.custody) return;
+      const recording = options.custody(provider, providerId, since, undefined, custodyPrices).then((recorded) => {
+        one.custody = recorded !== false;
+      }).finally(() => {
+        delete one.recording;
+      });
+      return (one.recording = recording);
     },
     stop,
     async stopAll() {
@@ -541,10 +552,10 @@ export function teeMeter(own: ComputeMeter, run: ComputeMeter): ComputeMeter {
       parts.set(both, { ...(mine ? { own: mine } : {}), ...(theirs ? { run: theirs } : {}) });
       return both;
     },
-    start(provider, providerId, figures, ahead) {
+    start(provider, providerId, figures, ahead, since) {
       const held = ahead ? parts.get(ahead) : undefined;
-      const mine = own.start(provider, providerId, figures, held?.own);
-      const theirs = run.start(provider, providerId, figures, held?.run);
+      const mine = own.start(provider, providerId, figures, held?.own, since);
+      const theirs = run.start(provider, providerId, figures, held?.run, since);
       if (mine || theirs) return Promise.all([mine, theirs]).then(() => {});
     },
     stop: async (provider, providerId) => void (await Promise.all([own.stop(provider, providerId), run.stop(provider, providerId)])),
