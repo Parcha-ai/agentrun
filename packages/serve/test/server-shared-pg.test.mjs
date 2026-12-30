@@ -69,7 +69,11 @@ test("two servers serve one store at once: what one takes the other reads, and a
  *  These servers serve no route for triggers and have no runner, so the store is written as a server and a runner write it. */
 async function held(t, targets) {
   const { d, servers: [a] } = await sharing(t, ["a"], { AGENTRUN_RUN_WAKES: "1" });
-  const { runId, agentId } = await seedInline(base(a));
+  const { agentId } = await seedInline(base(a));
+  // A trigger messages no run without a cap.
+  const run = await call(a, "POST", `/agents/${agentId}/runs`, { input: { content: "Read." }, max_cost_usd: 1 });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  const runId = run.body.run_id;
   const ids = targets.map((_, n) => `trg_held_${n}`);
   const store = await openPostgresStore({ url: PG_URL, schema: d.schema, role: "runner" });
   const at = Math.ceil(Date.now() / 1_000) * 1_000 + 90_000;
@@ -114,8 +118,11 @@ test("two servers whose timers hold the wakes a run set itself: at their time on
   assert.equal(messages.length, 1, messages.join("\n---\n"));
   const named = reasons.map((reason) => messages[0].split(reason).length - 1);
   assert.ok(named.every((times) => times <= 1) && named.includes(1), `each wake at most once: ${named}`);
-  // One the message doesn't name came due with the run already open: it waits for that turn's end.
-  assert.deepEqual(await states(), named.map((times) => [times === 1 ? "sent" : "due"]));
+  // The wake that opened the run is sent and those told with it are settled as told. One the message doesn't name came due
+  // with the run already open: it waits for that turn's end.
+  const all = (await states()).flat();
+  assert.equal(all.length, reasons.length, "each wake once");
+  assert.deepEqual(["sent", "skipped", "due"].map((status) => all.filter((one) => one === status).length), [1, named.filter(Boolean).length - 1, named.filter((times) => times === 0).length]);
 });
 
 test("servers that share a store are replaced one at a time under load: no request fails and no key makes two runs", { ...postgresOnly("servers sharing a store"), timeout: 240_000 }, async (t) => {
