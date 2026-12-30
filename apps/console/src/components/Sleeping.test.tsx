@@ -86,7 +86,7 @@ describe.each([["the run page", header], ["the runs list", list]])("where %s say
     expect(text).not.toContain("Resting");
     expect(text).not.toContain("Wakes ");
   });
-  it.each([["no wake", { wake: null }, "Resting"], ["a server that knows no wakes", {}, "Resting"], ["at work", { wake: WAKE, status: "working", state: "working", ended_at: null }, "Working"], ["cancelled", { wake: WAKE, status: "cancelled" }, "Cancelled"]] as const)("%s: as before", (_case, more, label) => {
+  it.each([["no wake", { wake: null }, "Resting"], ["a server that knows no wakes", {}, "Resting"], ["at work", { wake: WAKE, status: "working", state: "working", ended_at: null }, "Working"], ["cancelled", { wake: WAKE, status: "cancelled" }, "Resting"]] as const)("%s: as before", (_case, more, label) => {
     const text = shown(run(more as Partial<Sleeper>));
     expect(text).toContain(label);
     expect(text).not.toContain(WAKE.why);

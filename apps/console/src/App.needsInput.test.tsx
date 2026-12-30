@@ -17,12 +17,13 @@ const CAPS = { models: { source: "providers", ready: true }, harnesses: [], feat
 const run = (id: string, title: string, extra: object) => ({ run_id: id, agent_id: "calc", agent_version: 1, revision: "rv1", kind: "agentic", title, created_at: "2026-11-05T00:30:00Z", ended_at: null, result: null, error: null, cost: null, archived_at: null, ...extra });
 const ASKING = run("q1", "Which city do you mean", { status: "input_required", state: "waiting", pending: { kind: "question", question: "Which city do you mean?", asked_at: "2026-11-05T00:31:00Z" } });
 const STOPPED = run("s1", "Write five files", { status: "input_required", state: "idle", pending: { kind: "stopped" } });
+const PAUSED = run("p1", "Check the invoices", { kind: "workflow", status: "paused", state: "idle" });
 const STATS = {
   agents: 1, runs: { total: 2, active: 0, needs_input: 2, failed: 0, status_unknown: 0, needs_review: 0 },
   per_agent: [{ agent_id: "calc", name: "Calculator", runs: 2 }], cost: { usd: null, basis: null, unknown_runs: 2 }, archived: { agents: 0, runs: 0 }, analytics: ANALYTICS,
 };
 
-function serve({ askingFails = false } = {}) {
+function serve({ askingFails = false, paused = false } = {}) {
   vi.stubGlobal("fetch", async (url: string) => {
     const u = new URL(url, "http://serve.test");
     if (u.pathname === "/v2/auth/session") return json(200, { password_set: true, signed_in: true });
@@ -33,7 +34,7 @@ function serve({ askingFails = false } = {}) {
     if (u.pathname === "/v2/runs") {
       const status = u.searchParams.get("status");
       if (askingFails && status === "input_required") return json(500, { error: { code: "internal", message: "The store could not be read.", retryable: false } });
-      return json(200, { runs: !status || status === "input_required" ? [STOPPED, ASKING] : [], next_cursor: null });
+      return json(200, { runs: !status || status === "input_required" ? [STOPPED, ASKING] : paused && status === "paused" ? [PAUSED] : [], next_cursor: null });
     }
     return json(404, { error: { code: "not_found", message: `no route ${u.pathname}`, retryable: false } });
   });
@@ -60,6 +61,17 @@ describe("Mission Control's Needs input", () => {
     const stopped = [...(section(host, "Recent runs")?.querySelectorAll("li") ?? [])].find((li) => li.textContent?.includes("Write five files"));
     expect(stopped?.textContent).toContain("Resting");
     expect(stopped?.textContent).toContain("send a message to continue");
+  });
+
+  it("a workflow somebody paused is listed and counted beside the question", async () => {
+    serve({ paused: true });
+    location.hash = "#/";
+    const host = document.body.appendChild(document.createElement("div"));
+    root = createRoot(host);
+    act(() => root!.render(createElement(App)));
+    await wait(() => !!host.querySelector('[data-asking] [data-run="p1"]'), "Mission Control with the paused workflow");
+    expect(host.querySelector('[data-run="p1"]')!.textContent).toContain("No new step starts until somebody resumes it.");
+    expect(tile(host, "Needs input")).toBe("2");
   });
 
   it("a first read of the questions that fails leaves the tile unknown, never a definite 0", async () => {

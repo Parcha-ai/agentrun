@@ -18,6 +18,8 @@ describe("needsPerson", () => {
     expect(open({ kind: "stopped", broke_off: true }, { wake })).toBe(false);
     expect(open({ kind: "stopped" })).toBe(false);
     expect(open({ kind: "stopped", by_team: true })).toBe(false);
+    expect(open(null, { status: "paused", kind: "workflow" })).toBe(true);
+    expect(open(null, { status: "queued", state: "working" })).toBe(false);
   });
 });
 

@@ -192,7 +192,7 @@ function line(run: Run, task: string, state: TeamState, rows: readonly TimelineR
 /** What a large tile has room for: a worker at work shows its last steps, one asleep until when and why over its last
  *  words, one that is done its last words and the files it wrote. All of it is text: no picture and no page is loaded. */
 function Large({ run, task, state, rows, files }: { run: Run; task: string; state: TeamState; rows: readonly TimelineRow[]; files: readonly string[] }) {
-  if (state === "failed" || state === "stopped" || state === "paused" || state === "cancelled") return <p className={cn("break-words text-lead", state === "failed" && "text-destructive-text")}>{line(run, task, state, rows)}</p>;
+  if (state === "failed" || state === "stopped" || state === "paused" || state === "cancelled" || state === "starting") return <p className={cn("break-words text-lead", state === "failed" && "text-destructive-text")}>{line(run, task, state, rows)}</p>;
   if (state === "asleep" || state === "done" || state === "between") {
     const said = lastWords(rows, run);
     return <>
