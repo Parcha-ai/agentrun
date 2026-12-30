@@ -545,6 +545,9 @@ export type UpdatedRun = RunRow & { readonly save?: boolean };
 export interface RunLaunchInput {
   readonly body: unknown;
   readonly sealed?: Uint8Array | null;
+  /** The census the row begins with (RunLaunchRow.census): what cuts the files a run is started with (earlier-run.ts).
+   *  Absent: none. */
+  readonly census?: string;
 }
 
 /** The census an end that erased a launch's sealed bytes writes when it has none made under them (RunLaunchRow.census): what

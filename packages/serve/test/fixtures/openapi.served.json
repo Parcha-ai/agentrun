@@ -379,6 +379,7 @@
         "RunCreate.github",
         "RunCreate.egress",
         "RunCreate.computer",
+        "RunCreate.files_from_run",
         "RunCreate.model_access",
         "RunCreate.goal",
         "RunCreate.cap_pricing",
@@ -623,6 +624,7 @@
         "Features.model_login_store",
         "Features.operator_system",
         "Features.egress_open",
+        "Features.files_from_run",
         "Features.existing_computer",
         "Features.run_mcp_grants",
         "Features.media_program",
@@ -68061,6 +68063,11 @@
             "description": "Whether POST /agents/{agent_id}/runs and POST /runs take `egress: \"open\"` from a server token (RunCreate `egress`) and it opens anything here: true only where this server's list (AGENTRUN_BOX_ALLOW) is not `none` and a computer provider set up here, with no run refused it (`runs_refused`), makes an open network through its egress proxy for a computer the list would not leave open already: a sandbox under any list, a desktop or Local Chrome only under a list the operator set. Where it is false a start that sends it is still taken, and its computer keeps the list or no network. A runner from before it ignores the field and holds the run to the list, which reaches less. Earlier servers omit this feature and refuse the field (422).",
             "x-agentrun-serve": "runegress/1"
           },
+          "files_from_run": {
+            "type": "boolean",
+            "description": "Whether POST /agents/{agent_id}/runs and POST /runs take `files_from_run` (RunCreate `files_from_run`: an earlier run's whole folder to start with) from a server token: true while every runner seen in the last 30 seconds runs release 0.1.0-beta.1680 or later. Earlier servers omit this feature and refuse the field (422).",
+            "x-agentrun-serve": "filesfromrun/1"
+          },
           "existing_computer": {
             "type": "boolean",
             "description": "Whether POST /agents/{agent_id}/runs and POST /runs take `computer` (RunCreate `computer`: a sandbox that exists already) from a server token the operator lists: true only where AGENTRUN_EXISTING_COMPUTER_TOKENS lists one, a launch hook is set, this server has a key for the sandboxes' provider, and every runner seen in the last 30 seconds runs release 0.1.0-beta.1670 or later or a canary of this server's own build. While an earlier runner is present, a start with it, and a message to such a run, is 503 `unavailable`, nothing written. Earlier servers omit this feature and refuse the field (422).",
@@ -72090,6 +72097,11 @@
             },
             "description": "A sandbox that exists already, for this run to work on in place of one this server makes. Whoever made it keeps it, pays for it, and starts, pauses and deletes it; this server does none of those. The agent's shell and file tools work in `folder` on its own disk, and the run's own files are in `/tmp/agentrun-<run id>` there. Kept for the run: every turn works there, and no other run has the sandbox until this one ends.\n\nOnly a server token that the operator lists in AGENTRUN_EXISTING_COMPUTER_TOKENS may send it: any other credential is 403 `forbidden` with `details.reason` `listed_token_only`. After the start, only a server token drives the run (messages, resume, a raise of its cap), listed or not. It needs a launch hook, whose host is asked for a sandbox that does not run (`computer_needed`); without one it is 422 `not_allowed`. So is what such a run can't have, on the field that asks for it: a workflow, a harness other than `pi`, an agent whose own computer is a desktop, a phone, a browser or an embedded one, a tool that works on files this server holds (`browser`, `codemode` and others), `repo`, `github`, `egress`, `learning`, `hold`, `pane` and `onepassword_token`. A run made by a trigger, `message_run` included, never has one.\n\nThe sandbox is not opened at the start. A run whose turn can't have it, because it is held by another run, its network is not closed or it did not come back in time, fails with `computer_unavailable`, and a message goes on from there. Check `capabilities.features.existing_computer` before sending it.",
             "x-agentrun-serve": "existingcomputer/1"
+          },
+          "files_from_run": {
+            "type": "string",
+            "description": "An earlier run of this agent, in the same workspace, whose whole folder this one starts with: every file, folder, link and mode of it is copied before the agent's first step, read back and compared, and the earlier run is only read. A copy that can't be finished fails this run in words, its agent never started. Its opening message, its `.learning` folder and this server's own files under `.agentrun` stay behind. What the earlier run's reads cut of its files is cut of them here too. This run's own `file_ids` get the next free name where the earlier run has theirs. Only a server token may send it (403 `forbidden`), for a run whose reader it has checked. A run that is not there, another agent's or another workspace's is 422 at `files_from_run`, one answer for all. While the earlier run has not ended, or its computer is still being saved, 409 `agent_not_runnable`, retryable, with details.reason `earlier_run_busy` or `earlier_run_saving`; one with no whole folder of its own is `earlier_run_no_folder`. Not for a pane, a workflow, a native agent, a media program, a trigger's run, `computer` or a synced project (422). 503 `unavailable` while a runner earlier than 0.1.0-beta.1680 is there.",
+            "x-agentrun-serve": "filesfromrun/1"
           },
           "model_access": {
             "type": "object",
@@ -81270,6 +81282,11 @@
             },
             "description": "A sandbox that exists already, for this run to work on in place of one this server makes. Whoever made it keeps it, pays for it, and starts, pauses and deletes it; this server does none of those. The agent's shell and file tools work in `folder` on its own disk, and the run's own files are in `/tmp/agentrun-<run id>` there. Kept for the run: every turn works there, and no other run has the sandbox until this one ends.\n\nOnly a server token that the operator lists in AGENTRUN_EXISTING_COMPUTER_TOKENS may send it: any other credential is 403 `forbidden` with `details.reason` `listed_token_only`. After the start, only a server token drives the run (messages, resume, a raise of its cap), listed or not. It needs a launch hook, whose host is asked for a sandbox that does not run (`computer_needed`); without one it is 422 `not_allowed`. So is what such a run can't have, on the field that asks for it: a workflow, a harness other than `pi`, an agent whose own computer is a desktop, a phone, a browser or an embedded one, a tool that works on files this server holds (`browser`, `codemode` and others), `repo`, `github`, `egress`, `learning`, `hold`, `pane` and `onepassword_token`. A run made by a trigger, `message_run` included, never has one.\n\nThe sandbox is not opened at the start. A run whose turn can't have it, because it is held by another run, its network is not closed or it did not come back in time, fails with `computer_unavailable`, and a message goes on from there. Check `capabilities.features.existing_computer` before sending it.",
             "x-agentrun-serve": "existingcomputer/1"
+          },
+          "files_from_run": {
+            "type": "string",
+            "description": "An earlier run of this agent, in the same workspace, whose whole folder this one starts with: every file, folder, link and mode of it is copied before the agent's first step, read back and compared, and the earlier run is only read. A copy that can't be finished fails this run in words, its agent never started. Its opening message, its `.learning` folder and this server's own files under `.agentrun` stay behind. What the earlier run's reads cut of its files is cut of them here too. This run's own `file_ids` get the next free name where the earlier run has theirs. Only a server token may send it (403 `forbidden`), for a run whose reader it has checked. A run that is not there, another agent's or another workspace's is 422 at `files_from_run`, one answer for all. While the earlier run has not ended, or its computer is still being saved, 409 `agent_not_runnable`, retryable, with details.reason `earlier_run_busy` or `earlier_run_saving`; one with no whole folder of its own is `earlier_run_no_folder`. Not for a pane, a workflow, a native agent, a media program, a trigger's run, `computer` or a synced project (422). 503 `unavailable` while a runner earlier than 0.1.0-beta.1680 is there.",
+            "x-agentrun-serve": "filesfromrun/1"
           },
           "model_access": {
             "type": "object",

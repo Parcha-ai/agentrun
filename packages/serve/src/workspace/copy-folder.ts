@@ -1,0 +1,276 @@
+// A run's folder copied whole into another run's, on the same disk or another: read as a stream and put in pieces
+// (synced-folder.ts FolderStore), since the disk's file API has no copy of its own. The source is only read. Each file is
+// put again until what the destination reads back has the bytes the source gave (their SHA-256), or the copy fails; links
+// stay links, whatever they point at, and are never followed; empty folders and modes are kept. The copy says nothing
+// of being finished: whoever calls it keeps that mark, written last (runner/earlier-folder.ts).
+import { createHash, randomUUID } from "node:crypto";
+import { constants } from "node:fs";
+import { chmod, lstat, mkdir, open, readdir, readlink, rename, rm, rmdir, symlink } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import type { FolderMeta, Result } from "@parcha/agentrun-computer";
+import type { FolderStore, StoredEntry } from "./synced-folder.js";
+
+/** What the copy may do with the folder it reads. */
+export type FolderSource = Pick<FolderStore, "entries" | "read" | "readMeta">;
+export type FolderTarget = Pick<FolderStore, "entries" | "read" | "readMeta" | "putStream" | "mkdir" | "meta">;
+
+/** What a copy took: files, their bytes, folders and links. */
+export type FolderCopied = { readonly files: number; readonly bytes: number; readonly dirs: number; readonly links: number };
+
+/** A copy that did not come to an end, in words with no path of the disk's. */
+export class FolderNotCopied extends Error {
+  override name = "FolderNotCopied";
+}
+
+export type CopyFolderOptions = {
+  /** Whether a path (and all under it) stays behind. */
+  readonly leave?: (path: string) => boolean;
+  /** What the destination held before any copy began, a folder's path with a "/" after it: never written over. */
+  readonly own?: ReadonlySet<string>;
+  readonly signal?: AbortSignal;
+  /** The pause before a file's next try, by how many it had (a test's); undefined: none. */
+  readonly pauseMs?: (tries: number) => number;
+};
+
+/** A file up to this many bytes is a small one: SMALL_AT_ONCE of them are copied at once, LARGE_AT_ONCE of the others, each
+ *  of which holds at most one piece of SYNC_WINDOW_BYTES. */
+const SMALL_BYTES = 1024 * 1024;
+const SMALL_AT_ONCE = 32;
+const LARGE_AT_ONCE = 4;
+const TRIES = 4;
+
+type Listed = { readonly files: ReadonlyMap<string, number>; readonly dirs: ReadonlySet<string>; readonly meta: FolderMeta };
+
+/** The folder as its store has it: a file the listing has where the kept links name a link is that link. */
+async function listed(store: Pick<FolderSource, "entries" | "readMeta">, leave: (path: string) => boolean, signal?: AbortSignal): Promise<Listed> {
+  const files = new Map<string, number>();
+  const dirs = new Set<string>();
+  for await (const entry of store.entries()) {
+    signal?.throwIfAborted();
+    if (leave(entry.path)) continue;
+    if (entry.type === "dir") dirs.add(entry.path);
+    else files.set(entry.path, entry.size);
+  }
+  const kept = (await store.readMeta(signal)) ?? { modes: {}, links: {} };
+  const links = Object.entries(kept.links).filter(([path]) => !leave(path) && !dirs.has(path));
+  for (const [path] of links) files.delete(path);
+  const modes = Object.entries(kept.modes).filter(([path]) => files.has(path) || dirs.has(path));
+  return { files, dirs, meta: { modes: Object.fromEntries(modes), links: Object.fromEntries(links) } };
+}
+
+const sha256 = async (chunks: AsyncIterable<Uint8Array>): Promise<string> => {
+  const hash = createHash("sha256");
+  for await (const chunk of chunks) hash.update(chunk);
+  return hash.digest("hex");
+};
+
+/** Runs `work` over `items`, `atOnce` at a time; the first failure stops the others before their next, and all have
+ *  settled before it is thrown. */
+async function each<T>(items: readonly T[], atOnce: number, work: (item: T) => Promise<void>): Promise<void> {
+  let next = 0;
+  let failed = false;
+  const settled = await Promise.allSettled(Array.from({ length: Math.min(atOnce, items.length) }, async () => {
+    while (!failed && next < items.length) {
+      try {
+        await work(items[next++]!);
+      } catch (error) {
+        failed = true;
+        throw error;
+      }
+    }
+  }));
+  const first = settled.find((one): one is PromiseRejectedResult => one.status === "rejected");
+  if (first) throw first.reason;
+}
+
+const did = (answer: Result<void>): void => {
+  if (!answer.ok) throw new FolderNotCopied(answer.error.message);
+};
+const same = (a: ReadonlyMap<string, unknown>, b: ReadonlyMap<string, unknown>): boolean => a.size === b.size && [...a].every(([key, value]) => b.get(key) === value);
+const text = (record: Readonly<Record<string, unknown>>): Map<string, unknown> => new Map(Object.entries(record));
+
+/** Copies folder `from` into folder `to` (this module's header). Resolves only once every file reads back as it was read,
+ *  the destination lists all of it, and the source still lists what it did when the copy began. */
+export async function copyFolder(from: FolderSource, to: FolderTarget, { leave = () => false, own = new Set(), signal, pauseMs = (tries) => 500 * 2 ** tries }: CopyFolderOptions = {}): Promise<FolderCopied> {
+  const source = await listed(from, leave, signal);
+  const links = Object.keys(source.meta.links);
+  for (const path of [...source.files.keys(), ...links]) {
+    if (own.has(path) || own.has(`${path}/`)) throw new FolderNotCopied("a file of the earlier run has the name of one this run was started with");
+  }
+  for (const path of source.dirs) if (own.has(path)) throw new FolderNotCopied("a folder of the earlier run has the name of a file this run was started with");
+
+  // A file's put makes the folders above it: only a folder with nothing in it is made on its own.
+  const filled = new Set<string>();
+  for (const path of [...source.files.keys(), ...source.dirs]) for (let at = path.lastIndexOf("/"); at > 0; at = path.lastIndexOf("/", at - 1)) filled.add(path.slice(0, at));
+  let bytes = 0;
+  const again = async (work: () => Promise<void>): Promise<void> => {
+    for (let tries = 1; ; tries++) {
+      signal?.throwIfAborted();
+      try {
+        return await work();
+      } catch (error) {
+        if (signal?.aborted || tries >= TRIES) throw error;
+        await sleep(pauseMs(tries), undefined, signal ? { signal } : {}).catch(() => undefined);
+      }
+    }
+  };
+  const put = ([path, size]: readonly [string, number]): Promise<void> => again(async () => {
+    const hash = createHash("sha256");
+    async function* read(): AsyncGenerator<Uint8Array> {
+      for await (const chunk of from.read(path, size, signal)) {
+        hash.update(chunk);
+        yield chunk;
+      }
+    }
+    did(await to.putStream!(path, size, read()));
+    if ((await sha256(to.read(path, size, signal))) !== hash.digest("hex")) throw new FolderNotCopied("a file did not read back as it was copied");
+    bytes += size;
+  });
+  const files = [...source.files];
+  await each([...source.dirs].filter((path) => !filled.has(path)), SMALL_AT_ONCE, (path) => again(async () => did(await to.mkdir(path))));
+  await each(files.filter(([, size]) => size <= SMALL_BYTES), SMALL_AT_ONCE, put);
+  await each(files.filter(([, size]) => size > SMALL_BYTES), LARGE_AT_ONCE, put);
+  if (links.length || Object.keys(source.meta.modes).length) await again(async () => did(await to.meta(source.meta)));
+
+  const [landed, still] = [await listed(to, leave, signal), await listed(from, leave, signal)];
+  const there = files.every(([path, size]) => landed.files.get(path) === size) && [...source.dirs].every((path) => landed.dirs.has(path));
+  const kept = [...text(source.meta.links)].every(([path, link]) => landed.meta.links[path] === link) && [...text(source.meta.modes)].every(([path, mode]) => landed.meta.modes[path] === mode);
+  if (!there || !kept) throw new FolderNotCopied("not all of the earlier run's folder arrived");
+  if (!same(source.files, still.files) || source.dirs.size !== still.dirs.size || !same(text(source.meta.links), text(still.meta.links)) || !same(text(source.meta.modes), text(still.meta.modes))) {
+    throw new FolderNotCopied("the earlier run's folder changed while it was copied");
+  }
+  return { files: files.length, bytes, dirs: source.dirs.size, links: links.length };
+}
+
+const FILE_MODE = 0o644;
+const DIR_MODE = 0o755;
+
+/** A folder of this machine as a FolderStore: its modes and links are the folder's own. A link is read as the link it is
+ *  and never followed: a file is opened with O_NOFOLLOW. What is neither a file, a folder nor a link is passed by. */
+export function localFolderStore(root: string): FolderSource & FolderTarget {
+  async function* walk(dir: string): AsyncGenerator<{ path: string; type: "file" | "dir" | "link"; size: number; mode: number }> {
+    for (const name of (await readdir(join(root, dir))).sort()) {
+      const path = dir ? `${dir}/${name}` : name;
+      const at = await lstat(join(root, path));
+      const mode = at.mode & 0o777;
+      if (at.isSymbolicLink()) yield { path, type: "link", size: 0, mode };
+      else if (at.isFile()) yield { path, type: "file", size: at.size, mode };
+      else if (at.isDirectory()) {
+        yield { path, type: "dir", size: 0, mode };
+        yield* walk(path);
+      }
+    }
+  }
+  const wrote = async (work: () => Promise<unknown>): Promise<Result<void>> => {
+    try {
+      await work();
+      return { ok: true, value: undefined };
+    } catch (error) {
+      return { ok: false, error: { code: "refused", message: `this machine's disk: ${(error as NodeJS.ErrnoException)?.code ?? "a write failed"}` } };
+    }
+  };
+  return {
+    async *entries(): AsyncGenerator<StoredEntry> {
+      for await (const { path, type, size } of walk("")) if (type !== "link") yield { path, type, size };
+    },
+    async *read(path, size, signal) {
+      const file = await open(join(root, path), constants.O_RDONLY | constants.O_NOFOLLOW);
+      try {
+        if (size > 0) for await (const chunk of file.createReadStream({ start: 0, end: size - 1, autoClose: false, ...(signal ? { signal } : {}) })) yield chunk as Uint8Array;
+      } finally {
+        await file.close();
+      }
+    },
+    async readMeta() {
+      const modes: Record<string, number> = {};
+      const links: Record<string, string> = {};
+      for await (const { path, type, mode } of walk("")) {
+        if (type === "link") links[path] = await readlink(join(root, path));
+        else if (mode !== (type === "dir" ? DIR_MODE : FILE_MODE)) modes[path] = mode;
+      }
+      return { modes, links };
+    },
+    putStream: (path, size, chunks) => wrote(async () => {
+      const at = join(root, path);
+      await mkdir(dirname(at), { recursive: true, mode: DIR_MODE });
+      const part = join(dirname(at), `.agentrun-copy-${randomUUID()}`);
+      try {
+        const file = await open(part, "wx", 0o600);
+        try {
+          let got = 0;
+          for await (const chunk of chunks) {
+            got += chunk.length;
+            await file.writeFile(chunk);
+          }
+          if (got !== size) throw new Error("a file was not the size it was listed with");
+          await file.chmod(FILE_MODE);
+          await file.sync();
+        } finally {
+          await file.close();
+        }
+        await rename(part, at);
+      } catch (error) {
+        await rm(part, { force: true });
+        throw error;
+      }
+    }),
+    mkdir: (path) => wrote(() => mkdir(join(root, path), { recursive: true, mode: DIR_MODE })),
+    // The folders' modes last, the deepest first: one its owner may not write is no hindrance to what goes in it.
+    meta: (meta) => wrote(async () => {
+      for (const [path, target] of Object.entries(meta.links)) {
+        const at = join(root, path);
+        await mkdir(dirname(at), { recursive: true, mode: DIR_MODE });
+        await rm(at, { force: true });
+        await symlink(target, at);
+      }
+      const dirs: string[] = [];
+      for await (const { path, type, mode } of walk("")) {
+        const want = meta.modes[path] ?? (type === "dir" ? DIR_MODE : FILE_MODE);
+        if (type === "link" || mode === want) continue;
+        if (type === "dir") dirs.push(path);
+        else if (meta.modes[path] !== undefined) await chmod(join(root, path), want);
+      }
+      for (const path of dirs.reverse()) await chmod(join(root, path), meta.modes[path] ?? DIR_MODE);
+    }),
+  };
+}
+
+/** Empties `root` of what a copy that ended part way left in it, all but `own` (CopyFolderOptions.own) and the folders
+ *  above it: links are removed, never followed. */
+export async function clearLocalCopy(root: string, own: ReadonlySet<string>): Promise<void> {
+  const clear = async (dir: string): Promise<void> => {
+    for (const name of await readdir(join(root, dir))) {
+      const path = dir ? `${dir}/${name}` : name;
+      const at = join(root, path);
+      if ((await lstat(at)).isDirectory()) {
+        await chmod(at, 0o700);
+        await clear(path);
+        if (own.has(`${path}/`)) await chmod(at, DIR_MODE);
+        else await rmdir(at);
+      } else if (!own.has(path)) await rm(at, { force: true });
+    }
+  };
+  await clear("");
+}
+
+/** Makes `meta`'s links and modes in the folder itself, by commands `run` runs there: for a computer that mounts it, since
+ *  the disk's file API keeps neither and a mount never reads sync.json. `run`: the arguments of one command, answering
+ *  whether it ended well. */
+export async function makeMeta(meta: FolderMeta, run: (argv: string[]) => Promise<boolean>): Promise<void> {
+  const make = async (pairs: readonly (readonly [string, string])[], each: string): Promise<void> => {
+    for (let at = 0; at < pairs.length;) {
+      const args: string[] = [];
+      for (let bytes = 0; at < pairs.length && (args.length === 0 || bytes < ARGS_BYTES); at++) {
+        args.push(...pairs[at]!);
+        bytes += Buffer.byteLength(pairs[at]![0]) + Buffer.byteLength(pairs[at]![1]);
+      }
+      if (!(await run(["sh", "-c", `while [ $# -gt 0 ]; do ${each} || exit 1; shift 2; done`, "sh", ...args]))) throw new FolderNotCopied("its links and modes could not be made in the new folder");
+    }
+  };
+  await make(Object.entries(meta.links).map(([path, target]) => [target, path] as const), 'mkdir -p -- "$(dirname -- "./$2")" && ln -sfn -- "$1" "./$2"');
+  // The deepest first: a folder its owner may not enter hides nothing still to be changed.
+  await make(Object.entries(meta.modes).reverse().map(([path, mode]) => [mode.toString(8), path] as const), 'chmod "$1" "./$2"');
+}
+/** The most bytes of paths one of makeMeta's commands is given, below any system's limit on a command's arguments. */
+const ARGS_BYTES = 48 * 1024;
