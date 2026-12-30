@@ -13,8 +13,8 @@ reviewed" is red and means that nobody has looked at this commit; ask again. The
 ## How it runs
 
 `rereview.yml` runs `rereview.py` as it is on the default branch. It packs the pull request's code as plain text files, starts
-one run of the agent in `agent.json` on AgentRun, and writes the review and the check. The code is never run, and the files
-are deleted when the review ends. The agent has a shell that only reads. If the workspace holds no agent that is word for
+one run of the agent in `agent.json` on AgentRun, and writes the review and the check. The code is never run. The files
+sent are deleted when the review ends; the run keeps its own copy, which goes when the clean-up deletes the run. The agent has a shell that only reads. If the workspace holds no agent that is word for
 word the one in `agent.json`, nothing starts. At most two reviews run at once and the rest wait; at the day's limit of runs
 or dollars the review says so on the pull request.
 
