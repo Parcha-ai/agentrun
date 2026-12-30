@@ -150,6 +150,8 @@ async function copied(deps: KeptSaveDeps, run: RunRow, kept: Kept, provider: Com
   try {
     const { client } = connected.value;
     if (kept.folder === "archil") {
+      // A mount syncs whole, so it can't leave one path as a person has it: nothing of it is sent then.
+      if (left.size > 0) return "changed_on_disk";
       const synced = await client.call("mount.sync", {}, { signal });
       return synced.ok && synced.value.exitCode === 0 ? undefined : signal.aborted ? "time" : "sync_failed";
     }

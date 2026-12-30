@@ -896,8 +896,7 @@ export async function deleteKept(provider: Pick<ComputerProvider, "release">, ke
 }
 
 /** `provider`, told the daemon version the server recorded putting in the computer `id` (Kept.daemon): its attach and
- *  connect of that computer, expect exactly that version. Every other computer is held
- *  to the provider's own. */
+ *  connect of that computer expect exactly that version. Every other computer is held to the provider's own. */
 export function recordedDaemon(provider: ComputerProvider, id: string, daemonVersion: string | undefined): ComputerProvider {
   if (daemonVersion === undefined) return provider;
   const attach: ComputerProvider["attach"] = (target, context) => provider.attach(target, "id" in target && target.id === id ? { ...context, daemonVersion } : context);

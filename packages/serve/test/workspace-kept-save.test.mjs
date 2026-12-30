@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { folderSyncFailedOf } from "../dist/run-view.js";
-import { KEEP_MS, leftToPerson, sweepKept, UNSAVED_TRIES_MS } from "../dist/workspace/computer-kept.js";
+import { KEEP_MS, keptKeyOf, leftToPerson, sweepKept, UNSAVED_TRIES_MS } from "../dist/workspace/computer-kept.js";
 import { archilWorkspace, runKey } from "../dist/workspace/index.js";
 import { saveKeptNow, saveTries } from "../dist/workspace/kept-save.js";
 import { unsavedRun } from "./workspace-unsaved-run.mjs";
@@ -201,4 +201,37 @@ test("a run that kept no computer for its files has none to save", async (t) => 
   await one.end(await one.turn("runner-a"));
   assert.equal(await saveKeptNow({ store: one.store, log: () => {}, providerOf: async () => assert.fail("asked"), folderOf: async () => assert.fail("asked") }, "run-1"), "none");
   assert.equal(await saveKeptNow({ store: one.store, log: () => {}, providerOf: async () => assert.fail("asked"), folderOf: async () => assert.fail("asked") }, "run-none"), "none");
+});
+
+/** keptRun's, its folder a mount of the disk in the computer: `asked` has each sync of that mount, answered `exitCode()`. */
+async function mountedRun(t, exitCode) {
+  const one = await keptRun(t);
+  await one.store.settings.put(keptKeyOf("run-1"), { ...(await one.store.settings.get(keptKeyOf("run-1"))), folder: "archil" });
+  const asked = [];
+  const { provider } = one.account;
+  const connect = provider.connect;
+  provider.connect = async (...args) => {
+    const opened = await connect(...args);
+    if (!opened.ok) return opened;
+    const client = { call: async (method, ...rest) => (method === "mount.sync" ? (asked.push(method), { ok: true, value: { exitCode: exitCode() } }) : opened.value.client.call(method, ...rest)) };
+    return { ok: true, value: { ...opened.value, client } };
+  };
+  return { ...one, asked };
+}
+
+test("a mounted folder is saved by a sync of its mount: one that fails keeps the computer, one that lands ends it", async (t) => {
+  let exitCode = 1;
+  const one = await mountedRun(t, () => exitCode);
+  assert.equal(await one.save(), "not_saved");
+  assert.deepEqual([await one.lost(), (await one.row()).taking, one.account.calls], [true, undefined, [["create", "c1"]]]);
+  exitCode = 0;
+  assert.equal(await one.save(), "saved");
+  assert.deepEqual([one.asked.length, await one.lost(), one.account.calls], [2, false, [["create", "c1"], ["delete", "c1"]]]);
+});
+
+test("a mounted folder a person changed on the disk since is not synced again, as a sync could write over it", async (t) => {
+  const one = await mountedRun(t, () => 0);
+  assert.equal(await leftToPerson(one.store.settings, await one.store.runs.get("run-1"), "run-1", "last.txt"), "free");
+  assert.equal(await one.save(), "not_saved");
+  assert.deepEqual([one.asked, await one.lost(), one.account.calls], [[], true, [["create", "c1"]]]);
 });
