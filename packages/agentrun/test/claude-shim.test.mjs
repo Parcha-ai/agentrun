@@ -1283,7 +1283,7 @@ test("the pinned TUI through the shim, loopback only: history, a turn, live mess
 });
 
 test("the pinned TUI joined while a call runs: the call is drawn at work, and Esc is sent on to the run", { skip: CONTRACT_SKIP, timeout: 60_000 }, () => {
-  const steps = [["wait", "Bash\\(npm test\\)", 30_000], ["sleep", 1500], ["cap", "joined"], ["key", "Escape"], ["sleep", 1500], ["rested"], ["wait", "Bash\\(npm test\\)\\s*\\n\\s*⎿\\s+Interrupted"], ["cap", "stopped"]];
+  const steps = [["wait", "Bash\\(npm test\\)[\\s\\S]*esc to interrupt", 30_000], ["cap", "joined"], ["key", "Escape"], ["wait", "Bash\\(npm test\\)\\s*\\n\\s*⎿\\s+Waiting"], ["rested"], ["wait", "Bash\\(npm test\\)\\s*\\n\\s*⎿\\s+Interrupted"], ["cap", "stopped"]];
   const ran = spawnSync("unshare", ["-rn", process.execPath, fileURLToPath(new URL("./claude-shim-tui.mjs", import.meta.url)), PINNED, scratch(), JSON.stringify(steps), JSON.stringify({ running: true })], { encoding: "utf8", timeout: 55_000, env: { ...process.env, HOME: scratch(), TMPDIR: scratch() } });
   const out = JSON.parse(ran.stdout.trim().split("\n").at(-1) || "{}");
   const interrupts = (out.got ?? []).filter((frame) => frame.event?.type === "control_request" && frame.event.request.subtype === "interrupt");
