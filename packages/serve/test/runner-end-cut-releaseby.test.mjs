@@ -7,8 +7,8 @@
 // (releaseBoundMs) and lets its computer go too. Through the runner (its close is what a SIGTERM runs: main.ts
 // runUntilSignalled), its store and the spec builder pi really uses (adapter-run-spec.ts); the sandboxes are loopback
 // stand-ins for Docker's over the run's folder, and the model a script. At a close the run's tools are ended before the
-// sandbox is let go (spec-holds.ts): that step is cut a little before releaseBy, and a sandbox that did not answer it is
-// asked nothing more, not for a sign of life either, so the last save and the delete still land in the window.
+// sandbox is let go (spec-holds.ts): that step is cut a little before releaseBy, and a sandbox it did not hear from is asked
+// for a sign of life for a short time at most, so the last save and the delete still land in the window.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -278,7 +278,7 @@ async function letGoInside({ server, rows }, docker, { tookMs, windowMs }) {
   assert.ok(intervals.length > 0 && intervals.every((one) => one.ended_at !== null), `the computer's interval ended: ${JSON.stringify(intervals)}`);
   assert.deepEqual(docker.released, ["c1"]);
 }
-const notKnown = (lines) => lines.filter((line) => /whether the run's tools ended is not known/.test(line));
+const notKnown = (lines) => lines.filter((line) => /whether they ended is not known/.test(line));
 /** serve's log lines of this test: the spec's (deps.log) and the console's. */
 function logged(t) {
   const lines = [];
@@ -286,7 +286,7 @@ function logged(t) {
   return lines;
 }
 
-test("a daemon that died before the run's end, which the end asked and was not answered, is not asked again before it is let go at the runner's close", { timeout: 60_000 }, async (t) => {
+test("a daemon that died before the run's end, which the end asked and was not answered, is not asked to end it again before it is let go at the runner's close", { timeout: 60_000 }, async (t) => {
   const docker = sandboxes();
   let dead = false;
   docker.hang = (_one, method) => dead || (method.startsWith("process.") && (dead = true));
@@ -294,10 +294,11 @@ test("a daemon that died before the run's end, which the end asked and was not a
   const run = await oneRun(t, docker, [WRITE, { say: "done" }], 4_000, { lines });
   await until(() => docker.hung.length > 0, "the run's end asks the dead daemon");
   const took = await closed(run.runner, 4_000);
-  assert.deepEqual(docker.hung.map((call) => call.method), ["process.list"], "the end's ask, and none after it, no sign of life either");
+  // The end's ask was cut by the close, which says nothing of the daemon: one short ask for a sign of life follows.
+  assert.deepEqual(docker.hung.map((call) => call.method), ["process.list", "ping"], "the end's ask, then no other of the tools'");
   await letGoInside(run, docker, took);
   assert.equal(notKnown(lines).length, 1, lines.join("\n"));
-  assert.match(notKnown(lines)[0], /left the run's end unanswered, so it is not asked again/);
+  assert.match(notKnown(lines)[0], /the run's end got no answer from its computer, so it is not asked to end the run's tools again/);
 });
 
 test("a daemon that answers slowly: the runner's close still ends inside its window", { timeout: 60_000 }, async (t) => {

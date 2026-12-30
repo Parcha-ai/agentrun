@@ -67,7 +67,7 @@ import { deviceOffer } from "./kind-skills.js";
 import type { ComputerClient, HelloResult, Result } from "@parcha/agentrun-computer";
 import { type Card, createSurface } from "@parcha/agentrun-computer/surface";
 import type { AttachableComputer, AttachCaller, Behind, MountCheck, Processes, ReadBackOptions } from "./attach.js";
-import { claimCutClient } from "../computer-calls.js";
+import { claimCutClient, type Unanswered } from "../computer-calls.js";
 import { portOf, type ShellPolicy } from "./computer-ports.js";
 import { within } from "./computer-reconnect.js";
 import { withoutRunToken } from "../onepassword/run-token.js";
@@ -201,13 +201,13 @@ export type RunHold = (ports: Pick<Hands, "computer">) => Pick<Hands, "computer"
  *  whole window, while its end (RunTools.end) runs past the claim's signal, cut by the end's own (`then`: at the close's
  *  releaseBy), so the claim's release after it lands in the close's window. As it is with no signal, and for a browser,
  *  whose tool holds no computer client. */
-function claimCut(claimed: RunComputer | undefined, signal: AbortSignal | undefined): { readonly computer: RunComputer | undefined; release(then?: AbortSignal): void; unanswered(): boolean } {
-  if (signal === undefined || claimed === undefined || claimed.kind === "browser") return { computer: claimed, release: () => {}, unanswered: () => false };
+function claimCut(claimed: RunComputer | undefined, signal: AbortSignal | undefined): { readonly computer: RunComputer | undefined; release(then?: AbortSignal): void; unanswered(): Unanswered | undefined; waiting(): boolean } {
+  if (signal === undefined || claimed === undefined || claimed.kind === "browser") return { computer: claimed, release: () => {}, unanswered: () => undefined, waiting: () => false };
   const cut = claimCutClient(claimed.computer.client, signal);
   const own = claimed.computer;
   // The mount's read-back (the provider's read of the machine, the attach's check) is cut by it too.
   const readBack = "readBack" in own ? { readBack: (options?: ReadBackOptions) => own.readBack({ ...options, signal: options?.signal ? AbortSignal.any([options.signal, cut.signal]) : cut.signal }) } : {};
-  return { computer: { ...claimed, computer: { ...own, client: cut.client, ...readBack } } as RunComputer, release: cut.release, unanswered: cut.unanswered };
+  return { computer: { ...claimed, computer: { ...own, client: cut.client, ...readBack } } as RunComputer, release: cut.release, unanswered: cut.unanswered, waiting: cut.waiting };
 }
 
 /** The computer the run's folder is attached to, with its check: a sandbox that mounts it, or a desktop whose own hello has files and
@@ -481,9 +481,10 @@ export type RunHands = {
    *  the sweep on a daemon that never answers end then, and the claim's release after them lands in the close's window.
    *  With no `cut`, none is cut. */
   ending(cut?: AbortSignal): void;
-  /** Whether the run's end asked the computer and got no answer (computer-calls.ts claimCutClient). Absent: it asks
-   *  through no such client, as on a machine's own disk. */
-  unanswered?(): boolean;
+  /** What the run's end found of a call the computer did not answer, and whether one is still out (computer-calls.ts
+   *  claimCutClient). Absent: it asks through no such client, as on a machine's own disk. */
+  unanswered?(): Unanswered | undefined;
+  waiting?(): boolean;
 };
 
 /** The run's hands and host executors on `workspace`, attached to `computer` when its kind and provider mount the folder,
@@ -581,6 +582,7 @@ export async function runHands(workspace: Workspace, claimed: RunComputer | unde
     ...((computer?.kind === "desktop" || computer?.kind === "phone") && mounted === undefined ? { apart: computer.kind } : {}),
     ending: cut.release,
     unanswered: cut.unanswered,
+    waiting: cut.waiting,
     async sweep(holds) {
       // Through the Workspace the run wrote them through: the computer's when it mounts the folder, since on Archil the
       // run's own Workspace is the disk's file API, which the mount's write delegation refuses until the computer's
@@ -765,8 +767,9 @@ export type RunTools = {
    *  own disk nothing is asked of the machine: its background processes run on, until its next holder ends them. `cut`:
    *  the caller's own cut of the end's calls, beside endCut. */
   end(options?: { readonly sweep?: () => boolean | Promise<boolean>; readonly cut?: AbortSignal }): Promise<void>;
-  /** Whether the end asked the run's computer and got no answer. */
-  unanswered?(): boolean;
+  /** RunHands.unanswered and waiting, of the end's calls. */
+  unanswered?(): Unanswered | undefined;
+  waiting?(): boolean;
   /** Strict checkpoint stop: cleanup errors or any still-running tracked process refuse publication. Its scratch is swept
    *  as at the end: only where `sweep`, asked once the processes are ended, answers true (a claim lost during their end
    *  may share the run's folder with a later claim). Not given, an answer other than true or a throw: nothing is swept. */
@@ -829,7 +832,8 @@ export async function runTools(workspace: Workspace, computer: RunComputer | und
       await run.sweep(() => stillSaid(settleOptions?.sweep));
       return before.filter(process => process.argv[3] === "agentrun-background" && /^[1-9][0-9]*$/.test(process.argv[4] ?? "")).map(process => `background/${process.argv[4]}/output.log`);
     },
-    unanswered: () => run.unanswered?.() === true,
+    unanswered: () => run.unanswered?.(),
+    waiting: () => run.waiting?.() === true,
     async end(endOptions) {
       // The end's own cut, and the caller's beside it (the step before a computer is let go gives up sooner).
       const cuts = [options.endCut?.(), endOptions?.cut].filter((one) => one !== undefined);

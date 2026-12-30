@@ -100,6 +100,7 @@ import { type RunToolSettings, withRunToolSettings } from "../run-tool-settings.
 import { ClaimRelease, type Reservation } from "./claim-release.js";
 import { loadToolSettings } from "../tool-plane.js";
 import { computerDeniedWords, computerStillOffWords } from "../refusal-words.js";
+import { LET_GO_ASK_MS } from "../runner/loop-contract.js";
 import type { LazySandbox, RunComputer, RunHold } from "./run-tools.js";
 import { logLine } from "../print.js";
 import type { DialHandover } from "../dial-handover.js";
@@ -496,10 +497,16 @@ export interface ClaimComputer {
 
 /** What a park or a leave that keeps nothing runs while the computer still answers, before it is let go: the run's
  *  tools' end and checkout removal (spec-holds.ts), which reject past BEFORE_LET_GO_MS (loop-contract.ts), or a little
- *  before the close's releaseBy, so the folder's last save, the delete and the booking still have their time. True, or a
- *  rejection: the computer left it unanswered or was not asked. Not run where another release is letting the computer go
- *  already, nor where the run's next claim has it. */
-export type BeforeLetGo = () => Promise<boolean | void>;
+ *  before the close's releaseBy, so the folder's last save, the delete and the booking still have their time. It answers
+ *  what it found of the computer (LetGoFound), and a rejection of its own holds that as `found`. Not run where another
+ *  release is letting the computer go already, nor where the run's next claim has it. */
+export type BeforeLetGo = () => Promise<LetGoFound | void>;
+
+/** What that step found of the computer, for the sign of life its release asks it for to book its time (silentFor).
+ *  `silent`: a call of the step, or of the run's end before it, ran out of its own time or found its connection gone, so
+ *  none is asked for and, unless it answered within the last FRESH_MS, its time is booked to its last answer. `askMs`: in
+ *  a close, how long at most that sign of life is waited for. */
+export type LetGoFound = { readonly silent?: boolean; readonly askMs?: number };
 
 /** Where a computer reaches, where that is less than the internet: "none", nowhere; a list, those hosts alone. */
 export type Reach = "none" | { readonly allow: readonly string[] };
@@ -1644,8 +1651,8 @@ type Renewal = {
   renewed(held: ProviderComputer, how: Renewed, ms: number): void;
   /** Told `held` is the claim's current one, and how to ask how long it has been silent (0 while it answers). */
   timed(held: ProviderComputer, silentFor: () => Promise<number>): void;
-  /** Whether the step before the claim's computer was let go left it unanswered: then it is asked for no sign of life. */
-  unheard(): boolean;
+  /** What the step before the claim's computer was let go found of it: nothing before it ran, or where none does. */
+  letGoFound(): LetGoFound;
   /** Told a call of `held`'s has gone unanswered for two asks of the computer, once for all unanswered at the same time,
    *  and whether it answered them, which touch no file (silentFor); then the same call's end, `then`. */
   quiet(held: ProviderComputer, said: Quiet): void;
@@ -1926,14 +1933,17 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
     return cutError();
   };
   /** How long `held` has been silent, in ms: 0 while it answers, asked with a call of its own, so a quiet connection or a
-   *  long command never reads as dead; else since its last answer. Its time is booked up to then and no further. */
+   *  long command never reads as dead; else since its last answer. Its time is booked up to then and no further. After the
+   *  step before the let go (LetGoFound): one found silent is not asked, and in a close the answer is waited for a shorter
+   *  time. */
   const silentFor = async (held: ProviderComputer): Promise<number> => {
     const { line } = held;
     const since = (): number => Math.max(0, Date.now() - line.answeredAt());
     if (letGoAlive.has(held)) return 0;
     if (lost.has(held) || cutOf(held)) return since();
     if (since() < FRESH_MS) return 0;
-    if (renewal.unheard()) return since();
+    const { silent, askMs } = renewal.letGoFound();
+    if (silent) return since();
     const turn = line.turn();
     // One ask serves all who ask at once, or soon after it went unanswered: the run's end asks more than once.
     let sign = signs.get(held);
@@ -1941,6 +1951,8 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
       sign = { at: Date.now(), heard: line.answeredAt(), answer: within(held.client.call("ping", {}).catch(() => undefined), [], renewal.bounds.pingMs) };
       signs.set(held, sign);
     }
+    // A shorter wait after that step in a close, kept with the ask, so no later one waits for it again.
+    if (askMs !== undefined) signs.set(held, (sign = { ...sign, answer: within(sign.answer, [], askMs) }));
     const answered = await sign.answer;
     if (answered?.ok || line.turn() !== turn || since() < FRESH_MS) return 0;
     if (answered && !answered.ok && answered.error.code === "gone" && !kept && !state.released && !state.spent && !superseded(state, held)) recover(held, answered.error);
@@ -2691,9 +2703,8 @@ export async function computerForClaim(
   /** How long each sandbox has been silent (lostAware's silentFor), by provider and id: one with none here is booked up
    *  to now, as any computer is. */
   const signs = new Map<string, () => Promise<number>>();
-  /** The step before this claim's computer was let go got no answer from it, or did not ask it (BeforeLetGo): it is not
-   *  asked for a sign of life after that, which would be waited for past the close's cut. */
-  let unheard = false;
+  /** What the step before this claim's computer was let go found of it (BeforeLetGo). */
+  let letGoFound: LetGoFound = {};
   const signOf = (provider: string, providerId: string): string => `${provider}\u0000${providerId}`;
   /** When each lost one last answered, for a provider that never says a computer's size: no meter prices its time, so its
    *  interval is the one measure of it, and ends there, never at the delete that came after the wait for it. */
@@ -3004,7 +3015,7 @@ export async function computerForClaim(
     renewed: (held, how, ms) => (deps.log ?? stderrLog)(logLine("computer_line_renewed", { run: launch.runId, provider: entry.id, computer: held.ref.name, line: how, ms })),
     quiet: (held, said) => (deps.log ?? stderrLog)(logLine("then" in said ? "computer_silent_over" : "computer_silent", { run: launch.runId, provider: entry.id, computer: held.ref.name, ...said, ...("box" in said && said.box === "silent" ? { level: "warn" } : {}) })),
     timed: (held, silentFor) => void signs.set(signOf(entry.id, held.ref.id), silentFor),
-    unheard: () => unheard,
+    letGoFound: () => letGoFound,
     untimed: async (held) => {
       if (unsized(entry.id)) lastHeard.set(signOf(entry.id, held.ref.id), now() - Math.max(0, Date.now() - held.line.answeredAt()));
       await meter?.stop(entry.id, held.ref.id);
@@ -3772,11 +3783,11 @@ export async function computerForClaim(
       // Here, and no sooner: the computer is this release's to let go, and still answers. A step that fails (one past its
       // limit, a run's process that is gone) never keeps it.
       if (typeof beforeLetGo === "function") {
-        const said = await beforeLetGo().catch((error: unknown) => {
+        letGoFound = (await beforeLetGo().catch((error: unknown) => {
           (deps.log ?? stderrLog)(`run ${launch.runId}'s step before its computer was let go failed: ${error instanceof Error ? error.message : String(error)}`);
-          return true;
-        });
-        if (said === true) unheard = true;
+          // One that failed with no word of the computer (a run's process that is gone): its sign of life says.
+          return (error as { found?: LetGoFound } | undefined)?.found ?? (deps.close?.closing() ? { askMs: LET_GO_ASK_MS } : {});
+        })) ?? {};
       }
       await Promise.all(recordings.map((one) => one.stop(typeof why === "object" ? "parked" : why)));
       await Promise.resolve(view?.close(why)).catch(() => undefined);

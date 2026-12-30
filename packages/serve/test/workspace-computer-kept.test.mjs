@@ -28,6 +28,8 @@ import { VERSION } from "../../computer/test/fake-host.mjs";
 import { startJanitor, sweepKeptComputers, sweepServerComputers } from "../dist/workspace/computer-janitor.js";
 import { syncTally } from "../dist/workspace/sync-tally.js";
 import { SpecHolds } from "../dist/runner/spec-holds.js";
+import { ChannelClosed } from "../dist/runner/run-channel.js";
+import { RECONNECT } from "../dist/workspace/computer-reconnect.js";
 import { ARCHIL_API_KEY_ROW, agentDiskKey, clearArchilSettings, saveArchilSettings } from "../dist/archil-settings.js";
 import { archilMount, MOUNT_TTL_MS } from "../dist/workspace/archil-claim.js";
 import { StoreLaunchMissing } from "../dist/store/index.js";
@@ -5477,3 +5479,105 @@ for (const [name, cause, features] of [["a run with live usage", "cap", { live_u
     assert.deepEqual(deletes(one.account), ["c1"]);
   });
 }
+
+// Up to when a computer let go at a close is booked: to its delete while it answers its sign of life, else to its last
+// answer. The step before the let go skips that sign of life only where it found the computer silent.
+const QUIET_MS = 5 * MINUTE;
+
+/** A computer whose time is metered, its row unwritable so a shutdown lets it go, its last answer five minutes old. From then on `sent` lists the methods asked of
+ *  it; `dead`, none is answered; `hung(method)`, that one is not. `booked()`: the ms of its ended interval. */
+async function quietBox(t, { dead = false, hung = () => false } = {}) {
+  const one = await server();
+  one.store.settings.putIfAbsent = async () => { throw new Error("store down"); };
+  const on = clocks(t, one);
+  const client = one.account.computer.client;
+  const send = client.call.bind(client);
+  const sent = [], lines = [];
+  let quiet = false;
+  client.call = (method, ...rest) => {
+    if (!quiet) return send(method, ...rest);
+    sent.push(method);
+    return dead || hung(method) ? new Promise(() => {}) : send(method, ...rest);
+  };
+  const claimed = await one.claim(3, { spec: SIZED, compute: { ledger: ledgerOf().ledger, env: PRICES, every: ticker().every }, log: (line) => void lines.push(line) }, { holder: RUNNER_A });
+  on(QUIET_MS);
+  quiet = true;
+  const booked = async () => {
+    const [row] = await intervalsOf(one);
+    assert.notEqual(row.endedAt, null, "let go");
+    return row.bookedMs;
+  };
+  return { one, claimed, sent, lines, booked };
+}
+const toItsDelete = (ms) => assert.ok(ms >= QUIET_MS - 3_000 && ms <= QUIET_MS + 3_000, `booked up to its delete: ${ms} ms of ${QUIET_MS}`);
+const toItsLastAnswer = (ms) => assert.ok(ms < 3_000, `booked up to its last answer: ${ms} ms`);
+
+/** A shutdown's release of `box` with its step's cut and the wait for a sign of life after it, as a closing runner's loop
+ *  gives them: `left` false, no time is left before the cut; else it comes right after the tools' end sent its call.
+ *  The ms the release took. */
+async function letGoAtClose(box, { left }) {
+  const cut = new AbortController();
+  if (!left) cut.abort();
+  const holds = new SpecHolds();
+  holds.hold({
+    computer: box.claimed,
+    stillHolds: () => true,
+    letGoCut: () => cut.signal,
+    letGoAskMs: () => 500,
+    tools: { end: () => {
+      const call = box.claimed.computer.computer.client.call("process.list", {});
+      setImmediate(() => cut.abort());
+      return call;
+    } },
+  });
+  const from = Date.now();
+  assert.deepEqual(await holds.release(SHUTDOWN), { kind: "released" });
+  return Date.now() - from;
+}
+
+test("a quiet computer that answers, a close with no time left to ask it: it is asked for its sign of life and booked up to its delete", { timeout: 15_000 }, async (t) => {
+  const box = await quietBox(t);
+  await letGoAtClose(box, { left: false });
+  assert.deepEqual(box.sent, ["ping"]);
+  toItsDelete(await box.booked());
+});
+
+test("a quiet computer that answers, the close's cut right after the tools' end asked it: it is booked up to its delete", { timeout: 15_000 }, async (t) => {
+  const box = await quietBox(t, { hung: (method) => method === "process.list" });
+  await letGoAtClose(box, { left: true });
+  assert.deepEqual(box.sent, ["process.list", "ping"]);
+  toItsDelete(await box.booked());
+});
+
+for (const [why, left, asked] of [["not asked", false, ["ping"]], ["cut off by the close", true, ["process.list", "ping"]]]) {
+  test(`a dead computer the step ${why} is pinged once, for the close's short wait, and booked up to its last answer`, { timeout: 15_000 }, async (t) => {
+    const box = await quietBox(t, { dead: true });
+    const tookMs = await letGoAtClose(box, { left });
+    assert.ok(tookMs < 4_000, `one short ping, not the claim's ${RECONNECT.pingMs} ms: ${tookMs} ms`);
+    assert.deepEqual(box.sent, asked);
+    toItsLastAnswer(await box.booked());
+  });
+}
+
+test("a step that fails on a run's process that is gone says nothing of the computer: one that answers is booked up to its delete", { timeout: 15_000 }, async (t) => {
+  const box = await quietBox(t);
+  assert.equal(await box.claimed.park("shutdown", async () => { throw new ChannelClosed("the run's process is gone"); }), false);
+  assert.equal(box.lines.filter((line) => /step before its computer was let go failed: the run's process is gone/.test(line)).length, 1, box.lines.join("\n"));
+  assert.deepEqual(box.sent, ["ping"]);
+  toItsDelete(await box.booked());
+});
+
+test("a call still out when the step's 5 s run out is the computer's silence: it is not pinged, and it is booked up to its last answer", { timeout: 15_000 }, async (t) => {
+  const box = await quietBox(t, { dead: true });
+  let asked = false, outcome;
+  const holds = new SpecHolds();
+  holds.hold({ computer: box.claimed, stillHolds: () => true, tools: { waiting: () => asked, end: () => ((asked = true), box.claimed.computer.computer.client.call("process.list", {})) } });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  void holds.release(SHUTDOWN).then((answer) => void (outcome = answer));
+  await turned(() => asked, "the tools' end is asked");
+  t.mock.timers.tick(STEP_LIMIT_MS);
+  await turned(() => outcome, "let go");
+  t.mock.timers.reset();
+  assert.deepEqual([outcome, box.sent], [{ kind: "released" }, ["process.list"]]);
+  toItsLastAnswer(await box.booked());
+});

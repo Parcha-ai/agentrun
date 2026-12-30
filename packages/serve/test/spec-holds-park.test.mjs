@@ -94,19 +94,20 @@ for (const [what, how, lost] of [["park", { parked: "shutdown" }, undefined], ["
 }
 
 /** A park that keeps nothing, with a tools' end that says whether the computer answered it, and the close's cut. */
-function letGo({ unanswered = false, cut = new AbortController(), end } = {}) {
+function letGo({ unanswered, cut = new AbortController(), end } = {}) {
   const asked = [], lines = [], said = [];
   const holds = new SpecHolds();
   holds.logTo((line) => void lines.push(line));
   holds.hold({
     tools: { end: end ?? (async () => void asked.push("tools")), unanswered: () => unanswered },
     letGoCut: () => cut.signal,
+    letGoAskMs: () => 500,
     stillHolds: () => true,
     checkout: { end: async () => void asked.push("checkout") },
     computer: {
       keeps: "sandbox",
       park: async (_cause, beforeLetGo) => {
-        said.push(await beforeLetGo().catch((error) => error.message));
+        said.push(await beforeLetGo().catch((error) => error));
         asked.push("let go");
         return false;
       },
@@ -116,15 +117,17 @@ function letGo({ unanswered = false, cut = new AbortController(), end } = {}) {
   return { holds, asked, lines, said, cut };
 }
 
-for (const [why, given, line] of [
-  ["left the run's end unanswered", { unanswered: true }, /left the run's end unanswered, so it is not asked again before it is let go: whether the run's tools ended is not known$/],
-  ["has no time left before the close's cut", { cut: AbortSignal.abort() }, /^no time is left before the close's cut to ask the run's computer before it is let go: whether the run's tools ended is not known$/],
+const NOT_AGAIN = /^the run's end got no answer from its computer, so it is not asked to end the run's tools again: whether they ended is not known$/;
+for (const [why, given, line, found] of [
+  ["whose silence the run's end found", { unanswered: "silent" }, NOT_AGAIN, { silent: true, askMs: 500 }],
+  ["whose answer to the run's end a close cut off", { unanswered: "cut" }, NOT_AGAIN, { askMs: 500 }],
+  ["with no time left before the close's cut", { cut: AbortSignal.abort() }, /^no time is left before the close's cut to end the run's tools on its computer: whether they ended is not known$/, { askMs: 500 }],
 ]) {
-  test(`a computer that ${why} is asked nothing before it is let go, one line says so, and the checkout's removal comes once, after it`, async () => {
+  test(`a computer ${why} is not asked to end the run's tools, one line says so, and the checkout's removal comes once, after it`, async () => {
     const run = letGo(given.cut ? { cut: { signal: given.cut } } : given);
     assert.deepEqual(await run.holds.release({ parked: "shutdown" }), { kind: "released" });
     assert.deepEqual(run.asked, ["let go", "checkout", "release"]);
-    assert.deepEqual(run.said, [true]);
+    assert.deepEqual(run.said, [found]);
     assert.equal(run.lines.length, 1, run.lines.join("\n"));
     assert.match(run.lines[0], line);
   });
@@ -139,7 +142,8 @@ test("a close that cuts the step while it waits gives the tools' end up: its cal
   run.cut.abort();
   assert.deepEqual(await released, { kind: "released" });
   assert.equal(cutSeen, run.cut.signal);
-  assert.match(run.said[0], /did not end before the close's cut$/);
+  assert.match(run.said[0].message, /did not end before the close's cut$/);
+  assert.deepEqual(run.said[0].found, { askMs: 500 }, "a cut of ours is no word of the computer");
   assert.equal(await sweep(), false);
   fail(new Error("the call was aborted"));
   await new Promise((resolve) => setImmediate(resolve));
