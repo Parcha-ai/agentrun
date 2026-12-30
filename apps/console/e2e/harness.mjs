@@ -8,10 +8,11 @@
 // response.
 import { AsyncLocalStorage, AsyncResource } from "node:async_hooks";
 import { spawn, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
 import { constants, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
 
@@ -159,7 +160,7 @@ export async function startServer({ env = {}, faux = "faux-model.mjs", fauxBrows
   };
   try {
     const [, baseUrl] = await line(/^agentrun-serve on (http:\/\/127\.0\.0\.1:\d+\/v2)\b/);
-    const server = { baseUrl, origin: baseUrl.replace(/\/v2$/, ""), line, log: () => lines.map(redact).join("\n"), stop };
+    const server = { baseUrl, origin: baseUrl.replace(/\/v2$/, ""), line, log: () => lines.map(redact).join("\n"), stands: () => redact(standsOf(child.pid, join(dir, "data"))), stop };
     // At a public URL (AGENTRUN_PUBLIC_URL, or on Render its RENDER_EXTERNAL_URL), setup takes the code in the link the
     // server prints; kept in memory, never shown.
     if (env.AGENTRUN_PUBLIC_URL || env.RENDER_EXTERNAL_URL) server.setupCode = async () => (await line(/\/setup#code=([^&\s]+)/))[1];
@@ -168,6 +169,35 @@ export async function startServer({ env = {}, faux = "faux-model.mjs", fauxBrows
     const unstopped = await stop().then(() => "", (e) => `\nand it did not stop: ${e.message}`);
     throw new Error(`${error.message}${unstopped}\n${lines.map(redact).join("\n")}`);
   }
+}
+
+/** Where the runs of the server `pid` over `data` stand, for a flow that failed: each run that has not ended with who holds it
+ *  and which of its commands were taken (no words of any), then what each thread of the server's processes is at (Linux). */
+function standsOf(pid, data) {
+  const said = [];
+  try {
+    const db = new DatabaseSync(join(data, "store.sqlite"), { readOnly: true, timeout: 5_000 });
+    try {
+      const at = (ms) => (ms === null ? "never" : new Date(Number(ms)).toISOString());
+      for (const run of db.prepare("SELECT id, state, epoch, runner, claimed_until, wake_at, backoff_until FROM runs WHERE state NOT IN ('ended', 'failed')").all()) {
+        said.push(`run ${run.id}: ${run.state}, epoch ${run.epoch}, held by ${run.runner ?? "nobody"} until ${at(run.claimed_until)}, wakes ${at(run.wake_at)}, held off until ${at(run.backoff_until)}`);
+        for (const c of db.prepare("SELECT id, kind, created_at, taken_at, refused, tries FROM commands WHERE run_id = ? ORDER BY id").all(run.id)) {
+          said.push(`  command ${c.id} ${c.kind}: made ${at(c.created_at)}, taken ${at(c.taken_at)}, tries ${c.tries}${c.refused === null ? "" : ", refused"}`);
+        }
+      }
+    } finally { db.close(); }
+  } catch (error) { said.push(`its store was not read: ${error.message}`); }
+  const read = (path) => { try { return readFileSync(path, "utf8").trim(); } catch (error) { return error.code; } };
+  const list = (path) => { try { return readdirSync(path); } catch { return []; } };
+  const threads = (process_) => {
+    for (const id of list(`/proc/${process_}/task`)) {
+      const path = `/proc/${process_}/task/${id}`;
+      said.push(`process ${process_}, thread ${id} ${read(`${path}/comm`)}: ${/^State:\s+(.*)$/m.exec(read(`${path}/status`))?.[1]}, in ${read(`${path}/wchan`)}`);
+      for (const child of read(`${path}/children`).split(" ")) if (/^\d+$/.test(child)) threads(child);
+    }
+  };
+  threads(pid);
+  return `now ${new Date().toISOString()}\n${said.join("\n")}`;
 }
 
 /** A server already running at `url` (its origin, e.g. a QA server or one a person started), as a target. `setupCodeFile`:
