@@ -3051,6 +3051,8 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
                 return loopDeps.stopFirst?.();
               case "deliverNow":
                 return loopDeps.deliverNow?.();
+              case "closesUnder":
+                return (await loopDeps.closesUnder?.()) === true;
               case "closeToMessages":
                 // What the run's process asks for is no more than a wake of its own run (serverWakeOf): anything else is dropped.
                 return loopDeps.closeToMessages?.(serverWakeOf(args[0], claim.runId, runGoesOn(deps.env) !== undefined)) ?? true;

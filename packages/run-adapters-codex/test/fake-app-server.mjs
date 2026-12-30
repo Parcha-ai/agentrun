@@ -289,11 +289,20 @@ async function modelTurn(turnId) {
   for (;;) {
     const input = thread.lines.filter((l) => l.type === 'response_item').map((l) => l.payload);
     const tools = thread.dynamicTools.map((t) => ({ type: 'function', name: t.name, description: t.description ?? '', parameters: t.inputSchema ?? { type: 'object', properties: {} } }));
+    // With `FAKE_CODEX_CUT=drop` a `turn/interrupt` mid-answer drops the request, as Codex does: the turn ends there, and no
+    // line of the cut answer is written.
+    const cut = new AbortController();
+    if (active && process.env.FAKE_CODEX_CUT === 'drop') active.cut = () => cut.abort();
     const res = await fetch(`${modelBase()}/responses`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', accept: 'text/event-stream', authorization: `Bearer ${modelKey()}`, originator: 'codex_cli_rs', version: '0.160.0', session_id: thread.id },
       body: JSON.stringify({ model: modelId(), input, tools, stream: true, store: false }),
+      signal: cut.signal,
+    }).catch((error) => {
+      if (cut.signal.aborted) return undefined;
+      throw error;
     });
+    if (!res) return INTERRUPTED;
     if (!res.ok || !res.body) throw new Error(`the model answered ${res.status}`);
     let text = '';
     const calls = [];
@@ -316,6 +325,7 @@ async function modelTurn(turnId) {
     let buffer = '';
     // As Codex does, the answer is done at its completion event: Codex reads no further and goes on (runs its call), while
     // the provider may still hold the stream open.
+    try {
     read: for await (const chunk of res.body) {
       buffer += decoder.decode(chunk, { stream: true });
       for (let at = buffer.indexOf('\n\n'); at >= 0; at = buffer.indexOf('\n\n')) {
@@ -340,6 +350,10 @@ async function modelTurn(turnId) {
         } else if (event.type === 'response.incomplete') incomplete = event.response?.incomplete_details?.reason ?? 'unknown';
       }
     }
+    } catch (error) {
+      if (!cut.signal.aborted) throw error;
+    }
+    if (cut.signal.aborted) return INTERRUPTED;
     if (incomplete || failed !== undefined) {
       // As Codex 0.164 does: an incomplete response is a stream error ("Incomplete response returned, reason: ..."), retried
       // after a backoff up to its stream retries; a turn/interrupt meanwhile ends the turn there, interrupted. The answer's
@@ -843,6 +857,7 @@ async function handle(m) {
     case 'turn/interrupt': {
       if (!active || p.turnId !== active.id) return fail(-32600, 'no active turn to interrupt');
       active.interrupted = true;
+      active.cut?.();
       if (active.proc?.pid) {
         try {
           process.kill(active.proc.pid, 'SIGKILL');

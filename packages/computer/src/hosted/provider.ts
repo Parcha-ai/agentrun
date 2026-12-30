@@ -2299,7 +2299,7 @@ export class HostedProvider implements ComputerProvider {
 			releaseOlder: () => releaseOlder(this, run, epoch, { serverId, leaveStarting: true, leaveParking: mount.view !== true, ...(startedAt === undefined ? {} : { labels: { [RUN_START_LABEL]: startedAt } }), ...(signal ? { signal } : {}) }),
 			timeoutMs: this.#timeouts.mountMs,
 			...(this.#takeOvers.has(computer.name) ? { takeOver: this.#takeOvers.get(computer.name)! } : {}),
-			holders: () => this.#boxesOf(mount, signal),
+			holders: () => this.#boxesOf(mount, computer.id, signal),
 			deleteHolder: (ref, bound) => this.release(ref, "delete", { signal: bound }),
 			goneWaitMs: Math.min(this.#timeouts.goneMs, FOLDER_GONE_WAIT_MS),
 			otherServerHoldsFolder: async () => {
@@ -2320,9 +2320,10 @@ export class HostedProvider implements ComputerProvider {
 	/**
 	 * Every computer of this provider that records a mount of `mount`'s folder, with or without the view at /ws, in
 	 * whatever state: list() answers only the running and the stopped. One made here that the listing doesn't show yet is
-	 * read by its id. A read that fails fails the whole answer.
+	 * read by its id. A read that fails fails the whole answer. Each says whether it was made after `mounting`, where both have
+	 * a time or the same one (oldestFirst); where one has none, it is not said, so it counts as older.
 	 */
-	async #boxesOf(mount: ArchilMount, signal?: AbortSignal): Promise<Result<FolderHolder[]>> {
+	async #boxesOf(mount: ArchilMount, mounting: string, signal?: AbortSignal): Promise<Result<FolderHolder[]>> {
 		const { view: _view, ...bare } = mount;
 		const machines = new Map<string, Machine>();
 		for (const one of [bare, { ...bare, view: true }]) {
@@ -2336,9 +2337,11 @@ export class HostedProvider implements ComputerProvider {
 				if (read.value !== undefined && carries(read.value, labels)) machines.set(id, read.value);
 			}
 		}
+		const own = machines.get(mounting);
 		return ok([...machines.values()].filter((machine) => ours(machine.labels)).map((machine) => {
 			const ref = { id: machine.id, name: machine.labels[NAME_LABEL] as string };
-			if (machine.state !== "gone") return { ref, state: machine.parked ? "paused" : machine.state };
+			const younger = own !== undefined && dated(own) && dated(machine) && oldestFirst([own, machine])(own, machine) < 0;
+			if (machine.state !== "gone") return { ref, state: machine.parked ? "paused" : machine.state, ...(younger ? { younger } : {}) };
 			return machine.deleting || goingAway(machine) ? { ref, state: "being deleted", over: "deleting" } : { ref, state: "ended or failed", over: "ended" };
 		}));
 	}
@@ -3945,15 +3948,19 @@ export async function settle(
 	return "failed" in waited.value ? waited.value.failed : ok(undefined);
 }
 
+/** When the vendor says it made `machine`, in ms; NaN where it says none. */
+const madeAt = (machine: Machine): number => (machine.createdAt instanceof Date ? machine.createdAt.getTime() : Number.NaN);
+const dated = (machine: Machine): boolean => !Number.isNaN(madeAt(machine));
+
 /**
  * The order #converge keeps by: the oldest first, by createdAt when every machine has one, else by id; ties by id. The
  * same machines give the same order on every instance.
  */
 function oldestFirst(machines: Machine[]): (a: Machine, b: Machine) => number {
-	const at = (machine: Machine) => (machine.createdAt instanceof Date ? machine.createdAt.getTime() : Number.NaN);
-	const dated = machines.every((machine) => !Number.isNaN(at(machine)));
+	const at = madeAt;
+	const all = machines.every(dated);
 	const byId = (a: Machine, b: Machine) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
-	return (a, b) => (dated && at(a) !== at(b) ? at(a) - at(b) : byId(a, b));
+	return (a, b) => (all && at(a) !== at(b) ? at(a) - at(b) : byId(a, b));
 }
 
 /** What the read-back inside a computer holds it to, beside its spec: its daemon's user and the isolation declared. */

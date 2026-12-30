@@ -422,7 +422,10 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
     const refuse = (id: unknown, message: string) => void toClient({ id, error: { code: -32600, message: `agentrun: ${message}` } });
     // Streamed text held back across its deltas (streamScreen), each client's own: one may join in the middle of an item.
     const streams = opts.held ? clientStreams(opts.redact, opts.held) : undefined;
+    /** The turn that began last in each thread, as this client was told. */
+    const latest = new Map<unknown, unknown>();
     const attached = opts.session.attach({ send: (message) => {
+      if (message.method === "turn/started") latest.set((message.params as { threadId?: unknown }).threadId, (message.params as { turn?: { id?: unknown } }).turn?.id);
       // Learned from the session's own answers about its thread alone, read before screenOut frees the id: a later one
       // corrects it. A list's entries (hooks/list's are the client's own folders) never set it.
       const answers = message.method === undefined ? asked.get(message.id) : undefined;
@@ -481,10 +484,13 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
           if (asked.size + active.size >= ATTACH_ASKED_MAX) return void refuse(id, `at most ${ATTACH_ASKED_MAX} requests may be unanswered at once`);
           return void userShell(id, (message as RpcMessage).params);
         }
-        const stopping = request && method === "turn/interrupt" ? shells.get(String(((message as RpcMessage).params as { turnId?: unknown } | undefined)?.turnId)) : undefined;
+        const named = ((message as RpcMessage).params ?? {}) as { threadId?: unknown; turnId?: unknown };
+        const stopping = request && method === "turn/interrupt" ? shells.get(String(named.turnId)) : undefined;
         if (stopping) return void (stopping.abort(), toClient({ id, result: {} }));
         // One that stops the main thread alone while sub-agents work reaches no door (codex attach.ts AttachLink.interrupt).
-        if (request && method === "turn/interrupt") void opts.pressed?.();
+        // One that names an earlier turn than its thread's latest came late: it says nothing of this one, and stops nothing.
+        const late = typeof named.turnId === "string" && latest.has(named.threadId) && latest.get(named.threadId) !== named.turnId;
+        if (request && method === "turn/interrupt" && !late) void opts.pressed?.();
         // The session's account, servers and skills are the run's, not the client's: answered here, from nothing of its own.
         const own = request ? FRONT_ANSWERS.get(method as string) : undefined;
         if (own) return void toClient({ id, ...own() });

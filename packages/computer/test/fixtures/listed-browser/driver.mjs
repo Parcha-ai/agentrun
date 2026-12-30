@@ -26,6 +26,15 @@ const send = (method, params = {}, sessionId) =>
 		waiting.set(++next, (message) => (message.error ? failed(new Error(`${method}: ${message.error.message}`)) : done(message.result)));
 		socket.send(JSON.stringify({ id: next, method, params, ...(sessionId ? { sessionId } : {}) }));
 	});
+/** The size of the page a tab shows. */
+async function sizeOf(targetId) {
+	const { sessionId } = await send("Target.attachToTarget", { targetId, flatten: true });
+	return (await send("Runtime.evaluate", { expression: "[innerWidth, innerHeight]", returnByValue: true }, sessionId)).result.value;
+}
+const { targetInfos } = await send("Target.getTargets");
+/** The tabs the browser starts with: one. */
+const started = await Promise.all(targetInfos.filter(({ type }) => type === "page").map(({ targetId }) => sizeOf(targetId)));
+
 /** A new tab on `url`: its session, once the page has loaded or failed to. */
 async function tab(url) {
 	const { targetId } = await send("Target.createTarget", { url: "about:blank" });
@@ -83,8 +92,9 @@ const page = await tab(`https://${listed}/`);
 const hostile = await page.run(`(${HOSTILE})(${JSON.stringify(listed)}, ${JSON.stringify(evil)}, ${JSON.stringify(address)})`);
 for (const [way, came] of Object.entries(hostile.results)) hostile.results[way] = refused.get(came.replace("reached ", "")) ?? came;
 const title = await page.run("document.title");
+const size = await page.run("[innerWidth, innerHeight]");
 const { errorText: away } = await tab(`https://${evil}/navigated`);
 await page.run(`location.href = "https://${evil}/left"; 1`);
 await new Promise((done) => setTimeout(done, 1_000));
-console.log(JSON.stringify({ title, ...hostile, away }));
+console.log(JSON.stringify({ title, sizes: [...started, size], ...hostile, away }));
 process.exit(0);

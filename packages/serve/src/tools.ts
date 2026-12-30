@@ -71,7 +71,7 @@ import type { Claim, Store } from "./store/store.js";
 import { type RunSignIn, runSignIn, verifyRunSignIn } from "./sign-ins-store.js";
 import { held } from "./runner/held.js";
 import { browserNoPerson, NO_PERSON_WORDS } from "./browser-no-person.js";
-import { askParametersWith, fitQuestions, type Offer, prepareAsk, questionsOf, questionText } from "./questions.js";
+import { askedWords, askParametersWith, type Offer, prepareAsk, questionsOf } from "./questions.js";
 
 export const ASK_TOOL = "ask_person";
 /** Under `--faux` only: a module whose default export gives the browser's `{ computer, driver }` for the run's
@@ -99,12 +99,11 @@ const askTool = (kinds: readonly Offer[]) => defineTool({
     // With a wake standing the run sleeps rather than wait: the question is not asked, and as a failed call ends no turn.
     // Where that can't be read just now, it is asked.
     if (await held()?.wakeStands().catch(() => false)) return forModel(ASK_WITH_WAKE, { isError: true });
+    // Fits `questions` too, as the details keep them.
+    const question = askedWords(input, questions)!;
     if (input.questions !== undefined) {
-      fitQuestions(questions);
-      const question = questionText(questions);
       return forModel(asked(questions.map(q => q.question).join(" ")), { details: { question, questions }, control: { terminate: true } });
     }
-    const question = input.question as string;
     return forModel(asked(question), { details: { question }, control: { terminate: true } });
   },
 });

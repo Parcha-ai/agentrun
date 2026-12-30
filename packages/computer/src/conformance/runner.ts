@@ -10,6 +10,7 @@ import { type ComputerClient, type ExecRunParams, type Group, GROUPS, type Hello
 import type { CdpTarget, ComputerConnection, ComputerProvider, ComputerRef, ComputerSpec, CreatedComputer } from "../provider.js";
 import { type ComputerErrorCode, fail, ok, type Result } from "../result.js";
 import { casesFor } from "./cases/index.js";
+import { testedNetwork } from "./cases/util.js";
 import { type CdpSocket, dialCdp } from "./cdp.js";
 import { type StartedFixture, startFixture } from "./fixture.js";
 import { kindCases, kindRunProblem, kindVerdict } from "./kind.js";
@@ -163,8 +164,9 @@ export async function runConformance(provider: ComputerProvider, options: Confor
 	};
 
 	// Network none, never wider, wherever the kind requires it: a provider without it fails Core rather than being tested
-	// on an open network. A phone, whose kind does not require none, is tested on none when it declares it, else open.
-	const network = required.has("network:none") || capabilities.network.includes("none") ? "none" : "open";
+	// on an open network. A phone, whose kind does not require none, is tested on none when it declares it, else open. A
+	// provider that takes a list alone is tested on one.
+	const network = required.has("network:none") ? "none" : testedNetwork(capabilities.network);
 	const spec = (extra: Partial<ComputerSpec> = {}): ComputerSpec => ({
 		image,
 		lifetimeMs: Number.isSafeInteger(capabilities.maxLifetimeMs) && capabilities.maxLifetimeMs > 0 ? Math.min(LIFETIME_MS, capabilities.maxLifetimeMs) : LIFETIME_MS,

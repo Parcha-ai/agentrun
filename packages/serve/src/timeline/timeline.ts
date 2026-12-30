@@ -996,6 +996,17 @@ function diagnosticOf(text: string): string | undefined {
   return first ? (first[2] ?? "") : (inner[0] ?? "");
 }
 
+/** Pi appends its diagnostics after the tool's output. Only unwrap a complete final block backed by the
+ *  journal's diagnostics. A tool can print the same tags itself. Take every displayed word from the redacted text. */
+function piResultPreview(text: string, diagnostics: unknown): string {
+  if (!Array.isArray(diagnostics) || !text.endsWith("\n</harness>")) return text;
+  const start = text.lastIndexOf("<harness>\n");
+  if (start < 0 || (start > 0 && text[start - 1] !== "\n")) return text;
+  const message = diagnosticOf(text.slice(start));
+  if (!message || !diagnostics.some((item) => obj(item)?.message === message)) return text;
+  return text.slice(0, start) + message;
+}
+
 /** A browser call that waited for the person to hand the browser back (pi-browser's `waited_for_person_ms` in its
  *  result's details) says so first, and for how long: its row spans the person's take-over, and without it the call
  *  reads as the agent acting while the person had the browser. "then <what it did>" only for a call that succeeded: one
@@ -1237,12 +1248,18 @@ function createProjector(options: TimelineOptions) {
    *  result's summary and preview) comes from `shown`, its whole text as the host's `redact` makes it (shownOf, once per
    *  result), before any of it is taken or cut, so none keeps a piece of a key. Whether it failed, and why, is read from
    *  the output as it came (`view`), as its status is; only the words the summary shows of that are redacted. */
+<<<<<<< 7499d612f72
   const resultRow = (conv: number, rowId: string, tool: { name: string; callId: string | null; round?: number }, named: string, view: { text: string; isError: boolean; details?: unknown }, shown: { text: string }, parent?: string, cut = false) => {
     // Where the person is now is the model's to read: no reader of the run is shown it (live-place-tool.ts).
     if (labelled(tool.name) === LIVE_TOOL && !view.isError) {
       shown = { text: "Shown to the agent alone." };
       view = { isError: false, text: shown.text };
     }
+||||||| 39d0538fecf
+  const resultRow = (conv: number, rowId: string, tool: { name: string; callId: string | null; round?: number }, named: string, view: { text: string; isError: boolean; details?: unknown }, shown: { text: string }, parent?: string, cut = false) => {
+=======
+  const resultRow = (conv: number, rowId: string, tool: { name: string; callId: string | null; round?: number }, named: string, view: { text: string; isError: boolean; details?: unknown }, shown: { text: string }, parent?: string, cut = false, preview = shown.text) => {
+>>>>>>> 699d563f7ccfe75b5bcc64bd46fa0c39f22cf218
     const outcome = outcomeOf(tool.name, view);
     // The words the summary shows of it, read from the whole output as redacted (`shown`), never from the output as it
     // came: an outcome that takes the output apart (a learned workflow's lines, joined) could split a held value the
@@ -1262,7 +1279,7 @@ function createProjector(options: TimelineOptions) {
     const lengths = resultCut(obj(view.details)?.agentrunResultCut);
     const row = make("tool_result", conv, rowId, {
       summary: interrupted ? `${named} interrupted` : !view.isError && pageChanged(tool.name, view) ? PAGE_CHANGED_ROW : view.isError ? failedSummary() : worded ? `${named}: ${saidOf(worded.text)}` : outcome?.failed ? `${named}: failed` : `${named}: ok`, tool_name: tool.name, tool_use_id: tool.callId,
-      tool_status: unended ? null : failedWith(view, outcome) ? "failed" : "success", tool_result_preview: shown.text ? scrubbedCut(shown.text, caps.preview) : null,
+      tool_status: unended ? null : failedWith(view, outcome) ? "failed" : "success", tool_result_preview: preview ? scrubbedCut(preview, caps.preview) : null,
       tool_result_size_bytes: typeof bytes === "number" ? bytes : utf8Bytes(view.text), round: tool.round, parent_tool_use_id: parent, ...(refused(view) ? { refused: true as const } : {}),
       ...(interrupted ? { interrupted: true as const } : {}),
       ...(lengths ? { tool_result_cut: lengths } : {}),
@@ -1504,7 +1521,9 @@ function createProjector(options: TimelineOptions) {
         call.use.summary = clean(named, caps.summary);
         touch(call.use);
       }
-      const row = resultRow(conv, base, { name, callId: id || null, round: call?.round }, named, view, shown, call?.use.parent_tool_use_id, cutBy(obj(entry.data)?.diagnostics));
+      const diagnostics = obj(entry.data)?.diagnostics;
+      const preview = view.isError && !refused(view) ? piResultPreview(shown.text, diagnostics) : shown.text;
+      const row = resultRow(conv, base, { name, callId: id || null, round: call?.round }, named, view, shown, call?.use.parent_tool_use_id, cutBy(diagnostics), preview);
       if (!call && id) early.set(`${conv}:${id}`, { row, view, shown });
       add(row);
       if (!view.isError) {
