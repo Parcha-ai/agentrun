@@ -5575,9 +5575,9 @@ behind, and the answer names them. The computer has the network the run's launch
 
 The answer is the exit code and the end of the output. The whole log (its first 16 MB) and the `files` asked for, at most
 50 MB, are written into a new folder under `offload/` in the run's folder, as plain files. The computer is let go once the command ends, and at the run's rest,
-end, stop or cap; it lives 60 minutes at most. A run has one at a time, and no next one while the last is not known to be gone. Its time, up to when it is first let go, is on the run's cap and in
-its usage lines beside its own computer's: where the cap has no room for more of both, the second one is let go and the run
-goes on. A command whose computer is lost is said to be lost and never run again.
+end, stop or cap; it lives 60 minutes at most. A run has one at a time, and no next one while the last is not known to be gone. Its time, from its create's answer up to when it is first let go, is on the run's cap and in
+its usage lines beside its own computer's; where the cap has no room for more of both, the second one is let go and the run
+goes on. One that was made and never reached is not billed: all of its time is in `unheld_quantity`. A command whose computer is lost is said to be lost and never run again.
 
 On a server with a launch hook its host is asked before each one is made, signed as the hook's other requests are:
 `{"kind": "computer_check", "event_id", "run_id", "workspace", "caller", "call_id", "provider", "cpus", "memory_mb",
@@ -5585,7 +5585,7 @@ On a server with a launch hook its host is asked before each one is made, signed
 computer within 60 seconds, or `{"verdict": "refuse", "message"}`, whose words the agent is given. Any other answer, or none
 within the hook's time, is no computer. Once the computer is gone the host is told, once:
 `{"kind": "computer_ended", "event_id", "run_id", "workspace", "call_id", "provider", "seconds"}`, `seconds` the time of it
-the run is billed for, left out where that is not final or none was made. A server that was lost tells nothing,
+the run is billed for (0 for one made and never reached), left out where that is not final or none was made. A server that was lost tells nothing,
 so count one as taken until `max_seconds` have passed. The command and the names of files are in neither.
 
 #### Runs that lead a team: `AGENTRUN_RUN_TEAMS=1`

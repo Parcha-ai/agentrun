@@ -1071,7 +1071,7 @@ test("on the fake, the module's own cases, the provider group's Core cases, pers
 	assert.deepEqual([...vendor.records.values()].filter((rec) => rec.status !== "deleted").map((rec) => rec.name), [], "every sandbox made was deleted");
 });
 
-test("server-scoped Archil takeover leaves another server's lower epoch", async () => {
+test("server-scoped Archil takeover leaves another server's lower epoch, and one with no server label", async () => {
 	const { vendor, provider } = await setup({}, QUIET);
 	const here = "0123456789ab";
 	const there = "fedcba987654";
@@ -1080,10 +1080,11 @@ test("server-scoped Archil takeover leaves another server's lower epoch", async 
 	const legacy = made(await create(provider, { ...SPEC, labels: runLabels(RUN, 1) }));
 	const current = made(await create(provider, archilSpec({ labels: runLabels(RUN, 2, here) })));
 	assert.equal(vendor.records.get(local.id).status, "deleted");
-	assert.equal(vendor.records.get(legacy.id).status, "deleted");
+	assert.equal(vendor.records.get(legacy.id).status, "running");
 	assert.equal(vendor.records.get(foreign.id).status, "running");
 	made(await provider.release(current, "delete"));
 	made(await provider.release(foreign, "delete"));
+	made(await provider.release(legacy, "delete"));
 });
 
 for (const foreignEpoch of [1, 3]) {
@@ -1106,6 +1107,19 @@ for (const foreignEpoch of [1, 3]) {
 		made(await provider.release(foreign, "delete"));
 	});
 }
+
+test("Archil leaves a folder held by a computer with no server label: it is not deleted, and its folder is not taken from it", async () => {
+	let mounts = 0;
+	const mount = () => mounts++ === 0 ? { exitCode: 0, output: "" } : { exitCode: 1, output: `mount failed: ${DISK}:/${FOLDER} has an outstanding delegation` };
+	const { vendor, provider } = await setup({}, { host: { ...QUIET.host, archil: { mount } } });
+	const unlabelled = made(await create(provider, archilSpec({ labels: runLabels(RUN, 1) })));
+	const result = await create(provider, archilSpec({ labels: runLabels(RUN, 2, "0123456789ab") }));
+	assert.equal(result.error?.code, "refused");
+	assert.match(result.error.message, /so nothing was revoked/);
+	assert.equal(vendor.records.get(unlabelled.id).status, "running");
+	assert.equal(vendor.fake.rootRuns.filter(({ verb }) => verb === "revoke").length, 0);
+	made(await provider.release(unlabelled, "delete"));
+});
 
 test("a new claim's computer beside an older one that runs: the older one saves and lets the folder go, is deleted and read gone, and only then is the folder mounted; one the vendor does not end stops the mount", async () => {
 	const { vendor, provider } = await setup({ timeouts: { requestMs: 300, pollMs: 10, goneMs: 300 } }, QUIET);
