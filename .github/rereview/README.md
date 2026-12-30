@@ -20,7 +20,7 @@ sent are deleted when the review ends; the run keeps its own copy, which goes wh
 clean-up deletes the run and stays where the clean-up is off. The agent has a shell that only reads. If the workspace holds no
 agent that is word for word the one in `agent.json`, nothing starts. At most two reviews run at once and the rest wait.
 There is no limit for a day; `DAY_RUNS` and `DAY_USD` in the workflow set one, and at it the review says so on the pull request.
-An App gets at most three reviews of one commit, a person as many as they ask for. After a rebase the review goes on from what
+An App gets at most three reviews of one commit, those that failed among them, a person as many as they ask for. After a rebase the review goes on from what
 the reviewer read last, or the other reviewer when GitHub's record says that commit was the branch's head or under it.
 
 `rereview-cleanup.yml` deletes the runs after a day while `REREVIEW_CLEANUP` is `on`. It is for a workspace of the reviewer's

@@ -15,7 +15,7 @@ LABEL = {"made-by": "rereview"}  # on every run: the clean-up takes these alone
 TOOLS = ["bash"]  # all the agent may have, and that with the reading policy: a list of what is allowed
 MESSAGE = 19000  # characters; AgentRun takes 20,000 in one message, what is longer goes along as a file
 PART, FILES, BIG, CODE_LINES = 45 << 20, 20, 1 << 20, 3000  # a file's size and the number of files a run takes; past the lines one reader is not enough
-MOST_FOR_AN_APP = 3  # reviews of one commit; each push begins anew
+MOST_FOR_AN_APP = 3  # reviews of one commit, with those that failed; each push begins anew
 WRITERS = {"admin", "maintain", "write"}
 SECRET = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY|\b(?:sk|rk|pk)[-_](?:live|test|ant|proj|or)?[-_]?[A-Za-z0-9_-]{20,}|\bgh[pousr]_[A-Za-z0-9]{30,}|\bgithub_pat_\w{30,}|\bxox[abeoprs]-[\w-]{10,}|\bAKIA[0-9A-Z]{16}\b|\bAIza[\w-]{35}|\bey[JK][\w-]{10,}\.[\w-]{10,}\.[\w-]{10,}")
 SKIP = re.compile(r"(^|/)(tests?|__tests__|e2e|evals|fixtures|testdata|generated|dist|docs)/|\.(test|spec|gen|stories)\.|(^|/)test_|_test\.|lock(\.json|\.yaml)?$|\.(md|mdx|snap|svg|lock|json)$")
@@ -635,8 +635,11 @@ def main_run():
     checks = [{"id": x["id"], "status": x["status"], "conclusion": x["conclusion"], "external_id": x.get("external_id")} for x in gh.pages(f"/repos/{repo}/commits/{head}/check-runs?filter=all&check_name={urllib.parse.quote(name)}") if x["app"]["id"] == int(conf("BOT_APP_ID"))]
     whole = f"whole:{head}:{onto}:{signed('check', repo, n, head, onto, voices)}"
     if done_already(checks, whole): return print("this commit is read")
-    if sum(bool(o) and o["read"] == head for _, o in L) >= MOST_FOR_AN_APP and _json(env("GITHUB_EVENT_PATH"))["comment"]["user"]["type"] == "Bot":  # two Apps that answer each other would never end
-        return tell(gh, repo, n, f"Commit {head[:12]} has been reviewed {MOST_FOR_AN_APP} times. An App gets no further review of it; a person who can write here does.")
+    ran = lambda i: f"ran:{head}:{signed('ran', repo, n, head, i)}"  # on a check of ours from the moment its run is asked for, until a review stands
+    if _json(env("GITHUB_EVENT_PATH"))["comment"]["user"]["type"] == "Bot" and sum(bool(o) and o["read"] == head for _, o in L) + sum(hmac.compare_digest((x["external_id"] or "").encode(), ran(x["id"]).encode()) for x in checks) >= MOST_FOR_AN_APP:
+        no = f"Commit {head[:12]} has had {MOST_FOR_AN_APP} reviews, those that failed among them. An App gets no further one; a person who can write here does."; print(no)
+        if not any(str(c["user"]["id"]) == me and c["body"] == no for c in gh.pages(f"/repos/{repo}/issues/{n}/comments")): tell(gh, repo, n, no)  # once: two Apps that answer each other would never end
+        return
     k = gh("POST", f"/repos/{repo}/check-runs", {"name": name, "head_sha": head, "status": "in_progress", "external_id": f"asked:{head}:{onto}"})["id"]
     with open(env("GITHUB_OUTPUT", os.devnull), "a") as o: o.write(f"check={k}\n")
     try:
@@ -664,6 +667,7 @@ def main_run():
             agent, revision = reviewer(ar); cap = float(conf("CAP_USD", "6")); minutes = int(conf("MINUTES", "15"))
             code, words = sealed(texts(d, base, last, head, drop, names))
             in_turn(ar, agent, float(conf("DAY_RUNS", "inf")), float(conf("DAY_USD", "inf")), float(conf("COUNT_USD", "1")), int(conf("AT_ONCE", "2")), minutes)
+            gh("PATCH", f"/repos/{repo}/check-runs/{k}", {"external_id": ran(k)})
             a = ask(ar, agent, revision, code, message(repo, pull, base, last, head, len(words), joined, open_, names, by_person), f"rereview-{repo.replace('/', '-')}-{n}-{head}-{k}", cap, minutes, network)
         elif last not in ours: raise Stop("nothing of this pull request itself has changed since the other reviewer read it")  # green without a run only after a reading of our own
         else: a = {"summary": "This push changes nothing of the pull request itself, and nothing was open.", "findings": [], "earlier": [], "read": []}; words = ()

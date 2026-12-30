@@ -65,7 +65,7 @@ class World:
         subprocess.run(["git", "clone", "-q", up, d], check=True, capture_output=True, env={**os.environ, **ENV})
         self.body, self.kind, self.uid, self.perm, self.fork = "@our-bot review", "User", 5, "write", REPO
         self.move = self.dead = False; self.status = "completed"; self.answer = None; self.checks = []; self.log = []; self.sent = {}; self.fail = None; self.reviews = []; self.leave = "secret"
-        self.threads = [self.thread(101, GR, "src/a.py", 10, "**Bug one** is wrong", True)]; self.reads = 0; self.guest = None; self.set_ = {}; self.busy = self.under_way = 0; self.slept = []; self.files = self.refuse = self.refuse_file = self.code = self.named = None; self.edits = None; self.key = "x"; self.before = []
+        self.threads = [self.thread(101, GR, "src/a.py", 10, "**Bug one** is wrong", True)]; self.reads = 0; self.guest = None; self.set_ = {}; self.busy = self.under_way = 0; self.slept = []; self.files = self.refuse = self.refuse_file = self.code = self.named = None; self.edits = None; self.key = "x"; self.before = []; self.comments = None
 
     def thread(self, i, by, path, line, body, resolved=False, closer="claudio-michel[bot]", answers=(), sign=True):
         """As GitHub gives it: whoever resolved it is a "User" there, an App too."""
@@ -87,13 +87,15 @@ class World:
         if q.endswith("/check-runs") and m == "GET": return {"check_runs": self.checks}
         if q.endswith("/check-runs"): return {"id": 900}
         if "/check-runs/" in q: return {"status": "in_progress"}
-        if q.endswith("/issues/3/comments") and m == "GET": raise AssertionError("not read")
+        if q.endswith("/issues/3/comments") and m == "GET":
+            if self.comments is None: raise AssertionError("not read")
+            return self.comments
         if q.endswith("/reviews") and m == "GET": return self.reviews
         if q.endswith("/pulls/3/comments") and len(self.at_files) == self.refuse_file: raise RuntimeError(f"{m} {q}: 422")
         if q.endswith("/reviews") and body["comments"] and self.refuse: raise RuntimeError(f"{m} {q}: {self.refuse}")
         if q.endswith("/events"): return self.events
         if q == "/graphql" and "userContentEdits" in body["query"]: return {"data": {"repository": {"pullRequest": {"comments": {"nodes": [note((1, "someone", line(self.base)), by=1)] + (self.edits if self.edits is not None else [note((1, "other", line(self.named or self.last)))])}}}}}
-        if q == "/graphql" and "FORCE_PUSHED" in body["query"]: return {"data": {"repository": {"pullRequest": {"timelineItems": {"nodes": [{"beforeCommit": s and {"oid": s}} for s in self.before]}}}}}
+        if q == "/graphql" and "FORCE_PUSHED" in body["query"]: return {"data": {"repository": {"pullRequest": {"timelineItems": {"nodes": [{"beforeCommit": s and {"oid": s}} for s in self.before]} if self.before is not None else None}}}}
         if q == "/graphql": return {"data": {"repository": {"pullRequest": {"reviewThreads": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": self.threads}}}}}
         return {}
 
@@ -129,7 +131,7 @@ class World:
                 except Exception as x: self.error = x
             self.out = out.getvalue(); return self
 
-    closed = property(lambda s: [b for m, p, b in s.log if m == "PATCH"])
+    closed = property(lambda s: [b for m, p, b in s.log if m == "PATCH" and "status" in b])
     posted = property(lambda s: [b for m, p, b in s.log if m == "POST" and p.endswith("/reviews")])
     told = property(lambda s: [b["body"] for m, p, b in s.log if m == "POST" and p.endswith("/issues/3/comments")])
     at_files = property(lambda s: [b for m, p, b in s.log if m == "POST" and p.endswith("/pulls/3/comments")])
@@ -231,11 +233,11 @@ class T(unittest.TestCase):
         ours = lambda w, s: [{"user": {"id": ME}, "body": own_review(s), "submitted_at": "2026-03-01T00:00:00Z"}]; none = [note((1, "other", line("e" * 40)))]
         rows = {"ours": (lambda w: (ours(w, w.mid), none, []), "mid"), "the other's": (lambda w: ([], [note((1, "other", line(w.mid)))], [w.mid]), "mid"), "under the replaced head": (lambda w: ([], [note((1, "other", line(w.old)))], [w.mid]), "old"),
                 "nobody says it was replaced": (lambda w: ([], [note((1, "other", line(w.mid)))], []), None), "another head was": (lambda w: ([], [note((1, "other", line(w.mid)))], [w.old]), None), "GitHub no longer has it": (lambda w: ([], [note((1, "other", line(w.mid)))], [None]), None),
-                "the base's own": (lambda w: ([], [note((1, "other", line(w.base)))], [w.mid]), None), "unsigned": (lambda w: ([{**ours(w, w.mid)[0], "body": f"<!-- rereview:review {w.mid} -->"}], none, []), None)}
+                "the base's own": (lambda w: ([], [note((1, "other", line(w.base)))], [w.mid]), None), "GitHub does not say": (lambda w: (ours(w, w.mid), none, None), None), "unsigned": (lambda w: ([{**ours(w, w.mid)[0], "body": f"<!-- rereview:review {w.mid} -->"}], none, []), None)}
         for name, (row, last) in rows.items():
             with self.subTest(name), tempfile.TemporaryDirectory() as t:
                 w = self.rebased(t); w.reviews, w.edits, w.before = row(w); w.last = getattr(w, last or "old"); w.answer = A(earlier=[{**FIXED, "status": "not_fixed"}]); w.go()
-                if not last: self.unread(w); self.assertEqual(w.runs, []); self.assertIn("no earlier review", w.told[0]); continue
+                if not last: self.unread(w); self.assertEqual(w.runs, []); self.assertIn("no earlier review" if w.before is not None else "the review failed", w.told[0]); continue
                 self.assertIsNone(w.error); m = w.runs[0]["input"]["content"]; self.assertIn(f"You reviewed this pull request before, at {w.last}.", m); self.assertIn("this push rewrote the branch", m); names = m.split("Your part now is", 1)[1].split("```")[1]
                 self.assertIn("src/b.py", names); self.assertNotIn("src/new.py", names); self.assertEqual("src/a.py" in names, last == "old"); self.assertEqual(w.closed[0]["conclusion"], "failure"); self.assertIn("1 still open", w.closed[0]["output"]["summary"])
 
@@ -246,11 +248,26 @@ class T(unittest.TestCase):
     def test_who_asks_and_how_often(self):
         """No bot starts a review but the Apps named, never the reviewer itself; and an App gets three of one commit, a person more."""
         for uid in (ME, GR, 77): w = self.none(kind="Bot", uid=uid); self.assertEqual((w.runs, w.posted, w.closed), ([], [], []))
-        for kind, uid, times, key, runs in (("Bot", 33, 2, "x", 1), ("Bot", 33, 3, "x", 0), ("Bot", 33, 3, "y", 1), ("User", 5, 3, "x", 1), ("User", 5, 9, "x", 1)):
-            with self.subTest(kind=kind, times=times, key=key), tempfile.TemporaryDirectory() as t:
-                w = World(t); w.kind, w.uid = kind, uid; w.reviews = [{"user": {"id": ME}, "body": own_review(w.last), "submitted_at": "2026-03-01T00:00:00Z"}] + [{"user": {"id": ME}, "body": own_review(w.head, key=key), "submitted_at": "2026-03-02T00:00:00Z"}] * times
-                w.answer = A(earlier=[FIXED]); w.go(); self.assertIsNone(w.error); self.assertEqual(len(w.runs), runs)
-                if not runs: self.assertIn("An App gets no further review", w.told[0]); self.assertEqual(w.closed, [])  # the check of the last review stays
+        mark = lambda w, i, **k: {"id": i, "status": "completed", "conclusion": "failure", "external_id": f"ran:{w.head}:" + keyed(lambda: R.signed("ran", REPO, k.get("n", 3), w.head, k.get("of", i)), k.get("key", "x")), "app": {"id": APP}}
+        good = lambda w, key="x": {"user": {"id": ME}, "body": own_review(w.head, key=key), "submitted_at": "2026-03-02T00:00:00Z"}
+        rows = {"two": (lambda w: ([good(w)] * 2, []), 1), "three": (lambda w: ([good(w)] * 3, []), 0), "three failed": (lambda w: ([], [mark(w, i) for i in (1, 2, 3)]), 0), "one and two failed": (lambda w: ([good(w)], [mark(w, 1), mark(w, 2)]), 0), "its turn never came": (lambda w: ([], [{**mark(w, i), "external_id": f"asked:{w.head}:main"} for i in (1, 2, 3)]), 1),
+                "another key": (lambda w: ([good(w, "y")] * 3, [mark(w, i, key="y") for i in (1, 2, 3)]), 1), "one mark copied": (lambda w: ([], [mark(w, i, of=1) for i in (1, 2, 3)]), 1), "another pull request": (lambda w: ([], [mark(w, i, n=4) for i in (1, 2, 3)]), 1)}
+        for name, (row, runs) in rows.items():
+            for kind, uid in (("Bot", 33), ("User", 5)):
+                with self.subTest(name, kind=kind), tempfile.TemporaryDirectory() as t:
+                    w = World(t); w.kind, w.uid = kind, uid; R_, w.checks = row(w); w.reviews = [{"user": {"id": ME}, "body": own_review(w.last), "submitted_at": "2026-03-01T00:00:00Z"}] + R_; w.comments = [] if kind == "Bot" and not runs else None
+                    w.answer = A(earlier=[FIXED]); w.go(); self.assertIsNone(w.error); self.assertEqual(len(w.runs), runs if kind == "Bot" else 1)
+                    if w.runs: continue
+                    self.assertIn("An App gets no further one", w.told[0]); w.comments = [{"user": {"id": ME}, "body": w.told[0]}]; w.go(); self.assertEqual((len(w.told), w.runs, w.closed), (1, [], []))  # told once, and the check of the last review stays
+
+    def test_a_failed_run_is_counted(self):
+        """From start to end: three runs that fail, each asked for by an App; the fourth ask starts nothing, a person's does."""
+        w = self.world(); w.kind, w.uid, w.status, w.comments = "Bot", 33, "failed", []
+        for i in range(5):
+            w.log = []; w.go(); self.assertEqual(len(w.runs), int(i < 3)); w.comments += [{"user": {"id": ME}, "body": b} for b in w.told]
+            if i < 3: x, = [b["external_id"] for m, p, b in w.log if m == "PATCH" and "external_id" in b]; w.checks.append({"id": 900, "status": "completed", "conclusion": "failure", "external_id": x, "app": {"id": APP}})
+            else: self.assertEqual(len(w.told), int(i == 3))
+        w.kind, w.uid = "User", 5; w.log = []; w.go(); self.assertEqual(len(w.runs), 1)
 
     def test_how_far_back(self):
         """Every review says from which commit on this reviewer has read, the third one too, and who read what came before."""
