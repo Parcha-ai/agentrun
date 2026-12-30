@@ -731,6 +731,9 @@ export function statusOf(run: RunView, facts: RunFacts): { status: Status; state
  *  deny, a withdrawal when the run was stopped, or a cancel with the run. */
 export type ApprovalDecision = "allow" | "deny" | "withdrawn" | "canceled";
 
+/** A wait of a run for a person: its kind, absent where it has no name here, and its own mark (RunMoment.waitsFor). */
+export type WaitsFor = { readonly kind?: "approval" | "budget" | "browser" | "computer" | "question" | "model_key_spent" | "model_login"; readonly mark: string };
+
 /** A run's live moment, as the run view computes it (statusOf and the predicates above), for the one acceptance decision
  *  each act a run takes (message, stop, raise, approve) makes. The write half (runs-over-store.ts) reads nothing else of
  *  the run's live state; the coarse facts a row holds (its state, its launch cap) it reads from the store itself. The
@@ -760,6 +763,9 @@ export interface RunMoment {
   readonly loginStopped?: true;
   /** The run waits since its own model key's budget was spent (`pending` kind model_key_spent). */
   readonly keySpent?: true;
+  /** What it waits for, in the order the run read picks its card, and the mark of this one wait: the same at every read, a
+   *  new one once a person has answered and it waits again. Absent where it waits for nobody. */
+  readonly waitsFor?: WaitsFor;
   /** The message "working" predicate: the run's turn is in flight (queued, working-working, or its agent waits on the
    *  person in its browser), so a message steers it or follows it, never answers. */
   readonly working: boolean;

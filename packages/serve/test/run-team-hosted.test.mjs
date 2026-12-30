@@ -12,6 +12,7 @@ import { teamWakeId } from "../dist/team-workers.js";
 import { LAUNCH_HOOK_LATE_START_MS } from "../dist/trigger-launch-hook.js";
 import { isMessageRow } from "../dist/timeline/index.js";
 import { mintSecret } from "../dist/standard-webhooks.js";
+import { workerWaitsLine } from "../dist/wake-run.js";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { serverStoreOnTarget } from "./store-target.mjs";
 import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
@@ -100,27 +101,31 @@ test("the host is handed whose worker a start makes and who wrote a message, the
   assert.ok(at.hook.got.map((one) => one.sent).filter((one) => one.made_by_run).every((one) => one.team === undefined));
 });
 
-test("a team's only worker whose key is spent wakes no lead, though its run is over; once it went on with a new key, its end does, once", { timeout: 300_000 }, async (t) => {
+test("a team's only worker whose key is spent wakes its lead once, by its name and why; once it went on with a new key, its end does, once", { timeout: 300_000 }, async (t) => {
   let refusal;
   const gateway = await startFauxGateway({ text: "Answered.", refuse: () => refusal });
   t.after(() => gateway.close());
   const at = await hosted(t, { faux: null, env: { AGENT_MODEL_BASE_URL: gateway.url, AGENT_MODEL: "gpt-6.1-terra", AGENT_MODEL_PRICE: "1,2" }, starts: { model_key: "not-a-secret-spent", on_model_key_spent: "wait" } });
-  const told = () => at.hook.got.map((one) => one.sent).filter((one) => one.made_by_run && one.run_id === at.lead);
+  // Each firing once: this host brings the lead nothing, so one is handed to it again.
+  const told = () => [...new Map(at.hook.got.map((one) => one.sent).filter((one) => one.made_by_run && one.run_id === at.lead).map((one) => [one.firing_id, one])).values()];
   refusal = { status: 400, type: "budget_exceeded", message: "Budget has been exceeded! Current cost: 1.02, Max budget: 1.0" };
   const worker = await at.worker("a");
   const kind = async () => (await at.api("GET", `/runs/${worker}`)).body.pending?.kind;
   await until(async () => (await kind()) === "model_key_spent", 60_000, "it waits for a key");
   assert.notEqual((await at.store.runs.get(worker)).endedAt, null, "its run is over");
+  await until(async () => (await at.tick(), told().length > 0), 60_000, "the lead hears that it waits");
   for (let n = 0; n < 3; n++) (await sleep(1_000), await at.tick());
-  assert.deepEqual(told(), [], "no turn of the lead's");
+  assert.equal(told().length, 1, "once, though it waits on");
+  assert.ok(told()[0].input.content.includes(workerWaitsLine("a", "model_key_spent")), told()[0].input.content);
+  assert.ok(!told()[0].input.content.includes("Budget"), "none of the provider's words");
   assert.equal((await at.listed("a")).state, "waits", "list says it");
   refusal = undefined;
   const sent = await at.api("POST", `/runs/${worker}/messages`, { content: "Go on.", model_key: "not-a-secret-new" });
   assert.equal(sent.status, 202, JSON.stringify(sent.body));
-  await until(async () => (await at.tick(), told().length > 0), 60_000, "the lead hears of its end");
+  await until(async () => (await at.tick(), told().length > 1), 60_000, "the lead hears of its end");
   for (let n = 0; n < 3; n++) (await sleep(1_000), await at.tick());
-  assert.equal(told().length, 1, "once");
-  assert.ok(told()[0].input.content.includes(`Run ${worker} ended: completed.`) && !told()[0].input.content.includes("waits for its person"), told()[0].input.content);
+  assert.equal(told().length, 2, "once");
+  assert.ok(told()[1].input.content.includes(`Run ${worker} ended: completed.`) && !told()[1].input.content.includes("waits for its person"), told()[1].input.content);
 });
 
 test("a worker of a lead whose own start turned sub-agents off is started with none, whatever its agent and its host say", { timeout: 200_000 }, async (t) => {

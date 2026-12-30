@@ -39,7 +39,8 @@ import { automatic } from "../workspace/automatic.js";
 import { foldedName } from "../workspace/folded.js";
 import { storeSecrets } from "./store-secrets.js";
 import { FILE_PART, filePartAnswer, type ListedWorker, listAnswer, readAnswer } from "../team-answer.js";
-import { ensureTeamWake, standing, teamWake, type Worker, workersOf, yetToFire } from "../team-workers.js";
+import { ensureTeamWake, onlyWaiting, standing, teamWake, type Worker, workersOf, yetToFire } from "../team-workers.js";
+import { workerWaitsLine } from "../wake-run.js";
 
 const NAME = /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$/;
 const NOT_YOURS = "that is not one of your workers.";
@@ -486,5 +487,7 @@ export async function teamCall(deps: TeamDeps, run: TeamRun, args: Record<string
   if (!worker) return refuse(NOT_YOURS);
   if (action === "read") return read(deps, worker, args);
   await endWorker(store, run.runId, worker.name, now, deps.sealKey);
-  return json({ stopped: worker.name });
+  // Its end wakes nobody, so what is left of the team is said here.
+  const waiting = await onlyWaiting(store, run.runId, now, worker.name).catch(() => []);
+  return json({ stopped: worker.name, ...(waiting.length ? { waiting: waiting.map(({ name, kind }) => workerWaitsLine(name, kind)) } : {}) });
 }

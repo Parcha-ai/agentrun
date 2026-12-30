@@ -5,12 +5,14 @@ import { join } from "node:path";
 import { writeFile } from "node:fs/promises";
 import { setTimeout as sleep } from "node:timers/promises";
 import { test } from "node:test";
-import { wakeInput } from "../dist/run-wakes.js";
+import { WAKE_WAITS_OVER, wakeInput } from "../dist/run-wakes.js";
+import { waitsForOf } from "../dist/store-view.js";
 import { teamCall } from "../dist/runner/team-rows.js";
 import { ensureTeamWake } from "../dist/team-workers.js";
 import { wakeCall } from "../dist/runner/wake-rows.js";
 import { startRowId } from "../dist/team.js";
-import { NOT_STARTED, runNewsLine, wakesLead } from "../dist/wake-run.js";
+import { openStore } from "../dist/store/index.js";
+import { isWaitsLine, NOT_STARTED, runNewsLine, waitOverLine, wakesLead, workerWaitsLine } from "../dist/wake-run.js";
 import { isMessageRow } from "../dist/timeline/index.js";
 import { serverStoreOnTarget } from "./store-target.mjs";
 import { agent, asOwner, follow, scratch, serve, withEnv } from "./support.mjs";
@@ -29,7 +31,8 @@ async function leading(t, { wake = null, faux = FAUX_WAKE, cap = 1, leadCap = 1,
   withEnv(t, { AGENTRUN_RUN_WAKES: "1", AGENTRUN_RUN_TEAMS: "1" });
   await serverStoreOnTarget();
   const clock = fakeClock(new Date().toISOString());
-  const options = { data: join(await scratch(t), "agents"), triggerClock: clock, faux, childRuns: {}, ...(settings ? { accounts: true, openSetup: true } : {}) };
+  let held;
+  const options = { data: join(await scratch(t), "agents"), triggerClock: clock, faux, childRuns: {}, openStore: async (given) => (held = await openStore(given)), ...(settings ? { accounts: true, openSetup: true } : {}) };
   let server = await serve(t, options);
   const api = (...args) => server.api(...args);
   let made = 0;
@@ -59,6 +62,8 @@ async function leading(t, { wake = null, faux = FAUX_WAKE, cap = 1, leadCap = 1,
   return {
     api, clock, lead, start, done, messages, triggers, firings,
     store: () => server.store,
+    /** The server's own store, for a read of it that fails. */
+    held: () => held,
     owner: (...args) => asOwner(server)(...args),
     /** The team tool, called for the lead. */
     tool: async (args) => {
@@ -72,7 +77,7 @@ async function leading(t, { wake = null, faux = FAUX_WAKE, cap = 1, leadCap = 1,
       const { id, words } = await agentOf(calls, more);
       const row = await server.store.runs.get(lead);
       const name = id;
-      const answer = await teamCall({ store: server.store, env: { ...process.env, AGENTRUN_RUN_WAKES: "1" }, data: options.data, sealKey: undefined }, { runId: lead, agentId: row.agentId }, { action: "start", agent_id: id, name, content: words, max_cost_usd: cap }, undefined, Date.now());
+      const answer = await teamCall({ store: server.store, env: { ...process.env, AGENTRUN_RUN_WAKES: "1" }, data: options.data, sealKey: undefined }, { runId: lead, agentId: row.agentId }, { action: "start", agent_id: id, name, content: words, max_cost_usd: more.cap ?? cap }, undefined, Date.now());
       assert.ok(!answer.isError, answer.output[0].text);
       const fired = await api("POST", `/triggers/${startRowId(lead, name)}/fire`, undefined, { "idempotency-key": name });
       assert.ok(fired.status < 300, JSON.stringify(fired.body));
@@ -210,49 +215,260 @@ test("which waits of a worker wake its lead: its question and a turn that broke 
   for (const [kind, reason] of wakes) assert.equal(wakesLead(kind, reason), true, kind);
   for (const [kind, reason] of silent) assert.equal(wakesLead(kind, reason), false, `${kind} ${reason ?? ""}`);
   assert.equal(runNewsLine("r", "failed", undefined, true), "Run r ended: failed, at its spend cap.");
+  assert.equal(workerWaitsLine("mend 1", "budget"), "mend 1 waits for its person: its spend cap is reached.");
+  assert.equal(workerWaitsLine("mend 1"), "mend 1 waits for its person.");
+  for (const kind of ["approval", "budget", "browser", "computer", "question", "model_key_spent", "model_login"]) assert.match(workerWaitsLine("w", kind), /^w waits for its person: [a-z ]+\.$/, kind);
+  assert.equal(waitOverLine(workerWaitsLine("a waits for its person 2", "budget")), "a waits for its person 2 no longer waits for its person.");
+  assert.ok(isWaitsLine(workerWaitsLine("w")) && !isWaitsLine(runNewsLine("r", "input_required", "question")) && !isWaitsLine(runNewsLine("r", "completed")));
 });
 
-test("a worker at its spend cap wakes nobody: the next news says that it waits, while it does", { timeout: 240_000 }, async (t) => {
+test("the last open worker at its spend cap wakes its lead once, by its name and why; after a raise its end does", { timeout: 240_000 }, async (t) => {
   // The lead has no cap: the priced model would pause it too.
   const one = await leading(t, { faux: FAUX_PRICED, leadCap: 0, cap: 0.05 });
   const capped = await one.worker();
   await follow(one.api, capped, ["input_required"], { deadlineMs: 60_000 });
-  await sleep(1_500);
-  assert.deepEqual(await one.firings(), [], "no turn of the lead's");
+  await one.heard(1);
+  await one.settle();
+  const [, told] = await one.messages(2);
+  assert.ok(told.includes("agent-2 waits for its person: its spend cap is reached.") && !told.includes(SECRET), told);
+  assert.ok((await one.triggers()).every((row) => row.enabled), "its wake stands");
   await one.restart();
   await sleep(1_500);
-  assert.deepEqual(await one.firings(), [], "nor after a restart");
-  assert.ok((await one.triggers()).every((row) => row.enabled), "its wake stands");
+  assert.equal((await one.firings()).length, 1, "not told again after a restart");
   assert.equal((await one.api("POST", `/runs/${capped}/cancel`)).status, 202);
-  await one.heard(1);
-  await one.settle();
-  const [, told] = await one.messages(2);
-  assert.ok(told.includes(`Run ${capped} ended: `) && !told.includes("waits for its person"), told);
-});
-
-test("a worker's three approvals in a row take no turn of the lead; the news of another names it while it waits, its own end does not", { timeout: 300_000 }, async (t) => {
-  const one = await leading(t, { settings: { wake: { permission: "ask" } } });
-  const asks = await one.worker(Array(3).fill(["wake", { action: "list" }]), { tools: ["wake"] });
-  const pending = async (not) => until(async () => { const { pending: card } = await one.read(asks); return card?.kind === "approval" && card.id !== not ? card.id : undefined; }, 60_000, "an approval");
-  let id = await pending();
-  await sleep(1_500);
-  assert.deepEqual(await one.firings(), [], "the first wakes nobody");
-  // Another worker ends meanwhile.
-  const other = await one.worker([], { tools: ["ask_person"] });
-  await one.heard(1);
-  await one.settle();
-  const [, told] = await one.messages(2);
-  assert.ok(told.includes(`Run ${other} ended: completed.`) && told.includes(`Run ${asks} waits for its person.`), told);
-  for (let n = 0; n < 3; n++) {
-    assert.equal((await one.owner("POST", `/runs/${asks}/approvals/${encodeURIComponent(id)}`, { decision: "allow" })).status, 204);
-    if (n < 2) id = await pending(id);
-  }
-  await one.done(asks);
   await one.heard(2);
   await one.settle();
   const [, , last] = await one.messages(3);
+  assert.ok(last.includes(`Run ${capped} ended: `) && !last.includes("waits for its person"), last);
+});
+
+const asking = { settings: { wake: { permission: "ask" } } };
+/** Until run `run` waits for an approval that is not `not`: its id. */
+const pendingOf = (one, run, not) => until(async () => { const { pending: card } = await one.read(run); return card?.kind === "approval" && card.id !== not ? card.id : undefined; }, 60_000, "an approval");
+const allow = async (one, run, id) => assert.equal((await one.owner("POST", `/runs/${run}/approvals/${encodeURIComponent(id)}`, { decision: "allow" })).status, 204);
+const list = ["wake", { action: "list" }];
+
+test("a worker's wait takes no turn of the lead while another is at work; the news of that one names it, and each later wait is told once", { timeout: 300_000 }, async (t) => {
+  const one = await leading(t, asking);
+  const gate = join(await scratch(t), "go");
+  const busy = await one.worker([], { tools: ["ask_person"], hold: gate });
+  const asks = await one.worker([list, list], { tools: ["wake"] });
+  const first = await pendingOf(one, asks);
+  await sleep(1_500);
+  assert.deepEqual(await one.firings(), [], "nobody is woken while one works");
+  await writeFile(gate, "");
+  await one.done(busy);
+  await one.heard(2);
+  await one.settle();
+  const [, told] = await one.messages(2);
+  assert.ok(told.includes(`Run ${busy} ended: completed.`) && told.split("agent-3 waits for its person: a tool call waits for approval.").length === 2, told);
+  await one.restart();
+  await sleep(1_500);
+  assert.equal((await one.firings()).length, 2, "what was told beside other news is not told again");
+  await allow(one, asks, first);
+  await allow(one, asks, await pendingOf(one, asks, first).then(async (second) => {
+    await one.heard(3);
+    await one.settle();
+    const [, , again] = await one.messages(3);
+    assert.ok(again.includes("agent-3 waits for its person: a tool call waits for approval.") && !again.includes(busy), again);
+    return second;
+  }));
+  await one.done(asks);
+  await one.heard(4);
+  await one.settle();
+  const [, , , last] = await one.messages(4);
   assert.ok(last.includes(`Run ${asks} ended: completed.`) && !last.includes("waits for its person"), last);
-  assert.equal((await one.firings()).length, 2, "one for each end, none for an approval");
+  assert.equal((await one.firings()).length, 4);
+});
+
+test("two workers that wait one after the other are one turn of the lead and two lines; one that goes on and ends is told beside the other", { timeout: 300_000 }, async (t) => {
+  const one = await leading(t, asking);
+  const gate = join(await scratch(t), "go");
+  const a = await one.worker([list], { tools: ["wake"] });
+  const first = await pendingOf(one, a);
+  // The second comes to its wait inside the same gathering.
+  const b = await one.worker([list], { tools: ["wake"] });
+  await pendingOf(one, b);
+  await one.heard(2);
+  await one.settle();
+  const [, told, ...more] = await one.messages(2);
+  assert.equal(more.length, 0);
+  for (const name of ["agent-2", "agent-3"]) assert.equal(told.split(`${name} waits for its person: a tool call waits for approval.`).length, 2, told);
+  assert.ok(!told.includes(gate));
+  await allow(one, a, first);
+  await one.done(a);
+  await one.heard(3);
+  await one.settle();
+  const [, , last] = await one.messages(3);
+  assert.ok(last.includes(`Run ${a} ended: completed.`) && last.includes("agent-3 waits for its person"), last);
+  assert.equal((await one.firings()).length, 3, "the other's wait was told");
+});
+
+test("a lead that stops its last worker at work reads in the answer which others wait, and one that was stopped itself is not woken by a wait", { timeout: 300_000 }, async (t) => {
+  const one = await leading(t, asking);
+  const gate = join(await scratch(t), "go");
+  await one.worker([], { tools: ["ask_person"], hold: gate });
+  const asks = await one.worker([list, list], { tools: ["wake"] });
+  const first = await pendingOf(one, asks);
+  assert.deepEqual(await one.tool({ action: "stop", name: "agent-2" }), { stopped: "agent-2", waiting: ["agent-3 waits for its person: a tool call waits for approval."] });
+  await writeFile(gate, "");
+  const wake = (await one.triggers()).find((row) => row.source.kind === "run");
+  assert.equal((await one.api("PATCH", `/triggers/${wake.id}`, { enabled: false })).status, 200);
+  const before = (await one.firings()).length;
+  await allow(one, asks, first);
+  await pendingOf(one, asks, first);
+  await sleep(1_500);
+  assert.equal((await one.firings()).length, before);
+});
+
+test("two workers at their spend caps one after the other wake their lead once, over a restart before it was told; a raise is no news, that worker's end is", { timeout: 300_000 }, async (t) => {
+  const one = await leading(t, { faux: FAUX_PRICED, leadCap: 0, cap: 0.05 });
+  const gate = join(await scratch(t), "go");
+  const works = await one.worker([], { hold: gate, cap: 5 });
+  const capped = await one.worker();
+  await follow(one.api, capped, ["input_required"], { deadlineMs: 60_000 });
+  await follow(one.api, await one.worker(), ["input_required"], { deadlineMs: 60_000 });
+  await sleep(1_500);
+  assert.deepEqual(await one.firings(), [], "one still works");
+  await writeFile(gate, "");
+  await one.done(works);
+  // The server goes at once: whether it had told the end and the waits or not, each is told once.
+  await one.restart();
+  await one.heard(3);
+  await one.settle();
+  const [, told, ...more] = await one.messages(2);
+  assert.equal(more.length, 0);
+  assert.ok(told.includes(`Run ${works} ended: completed.`), told);
+  for (const name of ["agent-3", "agent-4"]) assert.equal(told.split(`${name} waits for its person: its spend cap is reached.`).length, 2, told);
+  assert.equal((await one.api("PATCH", `/runs/${capped}`, { max_cost_usd: 5 })).status, 200);
+  await one.done(capped);
+  await one.heard(4);
+  await one.settle();
+  const [, , last] = await one.messages(3);
+  assert.ok(last.includes(`Run ${capped} ended: completed.`) && last.includes("agent-4 waits for its person"), last);
+  await sleep(1_500);
+  assert.equal((await one.firings()).length, 4, "the raise told nothing, and each wait and the end were told once");
+});
+
+test("a worker that goes on and waits again is told each time, never twice without its person's act, and not once its lead is stopped", { timeout: 300_000 }, async (t) => {
+  const one = await leading(t, asking);
+  const asks = await one.worker([list, list, list, list], { tools: ["wake"] });
+  let card;
+  for (let n = 1; n <= 3; n++) {
+    card = await pendingOf(one, asks, card);
+    await one.heard(n);
+    await one.settle();
+    const words = await one.messages(n + 1);
+    assert.equal(words.length, n + 1);
+    assert.ok(words[n].includes("agent-2 waits for its person: a tool call waits for approval."), words[n]);
+    if (n === 2) await one.restart();
+    await sleep(1_500);
+    assert.equal((await one.firings()).length, n, "one turn for one wait");
+    if (n < 3) await allow(one, asks, card);
+  }
+  assert.ok((await one.api("POST", `/runs/${one.lead}/cancel`)).status < 300);
+  await sleep(1_500);
+  assert.equal((await one.firings()).length, 3, "no news after the person's stop");
+  assert.ok((await one.triggers()).every((row) => !row.enabled), "its wake is at rest");
+});
+
+test("a worker's end told in one message with a wait of it that is over: the lead's turn opens, and tells the end alone", { timeout: 240_000 }, async (t) => {
+  const one = await leading(t, asking);
+  const asks = await one.worker([list], { tools: ["wake"] });
+  const card = await pendingOf(one, asks);
+  await one.heard(1);
+  await allow(one, asks, card);
+  await one.done(asks);
+  await one.heard(2);
+  await one.settle();
+  const [, told, ...more] = await one.messages(2);
+  assert.ok(more.length === 0 && told.includes(`Run ${asks} ended: completed.`) && !told.includes("for its person"), told);
+  assert.ok((await one.firings()).every(({ status }) => status !== "due"), "the wait went with it");
+});
+
+test("every wait of a run for its person has a mark of its own, one whose card can't be read too", () => {
+  const run = { budget: undefined, browserAsk: undefined, computerAsk: undefined, keySpent: undefined, afterMessageId: "msg_1", runRow: { endedAt: 5 } };
+  const waits = { awaitingAnswer: true, waitsOnPerson: true, working: false };
+  const of = (more, moment = {}, login = false) => waitsForOf({ ...run, ...more }, { ...waits, ...moment }, login);
+  assert.deepEqual([
+    of({}, { waitingApprovalId: "tool_1" }), of({ budget: { kind: "budget", cap_usd: 2 } }), of({ browserAsk: { id: "ask_1" } }), of({ computerAsk: { asked_at: "t" } }), of({}, { questionAskedAt: "q" }),
+    of({ keySpent: { at: "k" } }, { awaitingAnswer: false, waitsOnPerson: false }), of({}, { awaitingAnswer: false, waitsOnPerson: false }, true),
+  ].map(({ kind, mark }) => [kind, mark]), [["approval", "tool_1"], ["budget", "2"], ["browser", "ask_1"], ["computer", "t"], ["question", "q"], ["model_key_spent", "k"], ["model_login", "5"]]);
+  assert.deepEqual([of({}), of({}, { awaitingAnswer: false })], [{ mark: "5 msg_1" }, { mark: "5 msg_1" }], "a question withheld, a pause whose row was lost");
+  assert.notEqual(of({ afterMessageId: "msg_2" }).mark, of({}).mark, "another message, another wait");
+  assert.equal(of({}, { awaitingAnswer: false, waitsOnPerson: false }), undefined, "it waits for nobody");
+  assert.equal(of({}, { awaitingAnswer: false, working: true, waitingApprovalId: "tool_1" }), undefined, "its approval is answered: it works");
+  assert.equal(workerWaitsLine("w"), "w waits for its person.");
+});
+
+test("a worker its person stopped is told as that, once; the wait of the last one at work then wakes the lead", { timeout: 300_000 }, async (t) => {
+  const one = await leading(t, asking);
+  const never = join(await scratch(t), "never");
+  const stopped = await one.worker([], { tools: ["ask_person"], hold: never });
+  await until(async () => (await one.read(stopped)).status === "working", 60_000, "it works");
+  assert.ok((await one.owner("POST", `/runs/${stopped}/stop`)).status < 300);
+  await until(async () => (await one.read(stopped)).pending?.kind === "stopped", 60_000, "it waits, stopped");
+  await one.heard(1);
+  await one.settle();
+  const [, first] = await one.messages(2);
+  assert.ok(first.includes(`Run ${stopped} waits: stopped.`) && !first.includes("for its person"), first);
+  await pendingOf(one, await one.worker([list], { tools: ["wake"] }));
+  await one.heard(2);
+  await one.settle();
+  const [, , second, ...more] = await one.messages(3);
+  assert.ok(more.length === 0 && second.includes("agent-3 waits for its person: a tool call waits for approval.") && !second.includes("agent-2"), second);
+  assert.equal((await one.firings()).length, 2, "each once");
+});
+
+test("while one worker can't be read, another's wait is not told; once it can, it is told, once", { timeout: 300_000 }, async (t) => {
+  const one = await leading(t, asking);
+  const unread = await one.worker([list], { tools: ["wake"] });
+  await pendingOf(one, unread);
+  const asks = await one.worker([list, list], { tools: ["wake"] });
+  const card = await pendingOf(one, asks);
+  await one.heard(2);
+  await one.settle();
+  await one.messages(2);
+  const { runs } = one.held();
+  const read = runs.get;
+  let failed = 0;
+  t.after(() => (runs.get = read));
+  runs.get = function (id, ...rest) { return id === unread ? (failed++, Promise.reject(new Error("the store is slow"))) : read.call(this, id, ...rest); };
+  await allow(one, asks, card);
+  await pendingOf(one, asks, card);
+  await until(async () => failed > 0, 60_000, "its wait is looked at");
+  await sleep(3_000);
+  assert.equal((await one.firings()).length, 2, "the unread one may be at work");
+  runs.get = read;
+  await one.heard(3);
+  await one.settle();
+  const [, , told, ...more] = await one.messages(3);
+  assert.equal(more.length, 0);
+  for (const name of ["agent-2", "agent-3"]) assert.equal(told.split(`${name} waits for its person: a tool call waits for approval.`).length, 2, told);
+  await sleep(1_500);
+  assert.equal((await one.firings()).length, 3, "once");
+});
+
+test("a wait its person settles before the lead is woken takes no turn of the lead; that worker's end does", { timeout: 240_000 }, async (t) => {
+  const one = await leading(t, asking);
+  const gate = join(await scratch(t), "go");
+  const asks = await one.worker([list], { tools: ["wake"], hold: gate });
+  const card = await pendingOf(one, asks);
+  await one.heard(1);
+  await allow(one, asks, card);
+  await until(async () => !(await one.read(asks)).pending, 60_000, "it goes on");
+  await one.settle();
+  const [over] = await until(async () => { const all = await one.firings(); return all[0].status === "due" ? undefined : all; }, 60_000, "the wake is settled");
+  assert.deepEqual([over.status, over.reason], ["skipped", WAKE_WAITS_OVER]);
+  assert.equal((await one.messages(1)).length, 1, "no turn");
+  assert.ok((await one.triggers()).every((row) => row.enabled), "its wake stands");
+  assert.equal((await one.read()).wake_missed, undefined, "nothing was missed");
+  await writeFile(gate, "");
+  await one.done(asks);
+  await one.heard(2);
+  await one.settle();
+  const [, told, ...more] = await one.messages(2);
+  assert.ok(more.length === 0 && told.includes(`Run ${asks} ended: completed.`) && !told.includes("for its person"), told);
 });
 
 test("a label a caller wrote wakes nobody, in this workspace and in another", { timeout: 180_000 }, async (t) => {

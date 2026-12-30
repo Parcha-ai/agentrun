@@ -45,6 +45,7 @@ import {
   type RunViewMeta,
   type SignInReader,
   type Status,
+  type WaitsFor,
   approvalOf,
   asksOf,
   answersOf,
@@ -1813,6 +1814,26 @@ export function refusedMessagesOf(commands: readonly Command[], words: (text: st
   return refused;
 }
 
+/** RunMoment.waitsFor: the card `pending` shows (runViewOverStore), by its kind and what stands for this one wait alone. A
+ *  pause is marked by the cap it stands at: only a raise moves it. One whose card can't be read (a question withheld, a pause
+ *  whose row was lost) has no kind, and is marked by its turn's end and the newest message: only another turn moves those. */
+export function waitsForOf(
+  run: Pick<StoreRun, "budget" | "browserAsk" | "computerAsk" | "keySpent" | "afterMessageId"> & { readonly runRow: Pick<StoreRun["runRow"], "endedAt"> },
+  moment: Pick<RunMoment, "awaitingAnswer" | "waitingApprovalId" | "questionAskedAt" | "waitsOnPerson" | "working">, loginStopped: boolean,
+): WaitsFor | undefined {
+  if (moment.awaitingAnswer) {
+    if (moment.waitingApprovalId !== undefined) return { kind: "approval", mark: moment.waitingApprovalId };
+    if (run.budget?.kind === "budget") return { kind: "budget", mark: String(run.budget.cap_usd) };
+    if (run.browserAsk) return { kind: "browser", mark: run.browserAsk.id };
+    if (run.computerAsk) return { kind: "computer", mark: run.computerAsk.asked_at };
+    if (moment.questionAskedAt !== undefined) return { kind: "question", mark: moment.questionAskedAt };
+  }
+  if (run.keySpent) return { kind: "model_key_spent", mark: run.keySpent.at };
+  if (loginStopped) return { kind: "model_login", mark: String(run.runRow.endedAt) };
+  // An approval just answered still reads as parked until its run writes the answer down: that run works.
+  return moment.waitsOnPerson && !moment.working ? { mark: `${run.runRow.endedAt ?? ""} ${run.afterMessageId ?? ""}` } : undefined;
+}
+
 /** A run's live moment from the store (momentOf), for the one acceptance each act a run takes reads. A run no runner holds
  *  (ended, or running with no live claim) reads live false. */
 export async function momentOverStore(store: Store, runId: string, deps: ViewDeps = { origin: "", serverSecrets: () => [], sealKey: undefined }): Promise<RunMoment | undefined> {
@@ -1823,7 +1844,8 @@ export async function momentOverStore(store: Store, runId: string, deps: ViewDep
   const archived = (await store.agents.get(run.row.agent))?.archivedAt ? "agent" : run.row.archivedAt ? "run" : undefined;
   const moment = momentOf(run.view, factsOf(run), run.live, !run.unshown);
   const loginStopped = stoppedTurn(run.view, statusOf(run.view, factsOf(run))) && loginStopOf(run, run.runRow.summary, undefined).reason !== undefined;
-  return { ...moment, ...(loginStopped ? { loginStopped } : {}), ...(run.keySpent ? { keySpent: true as const } : {}), ...(run.paneCeilingUsd !== undefined ? { paneCeilingUsd: run.paneCeilingUsd } : {}), ...(archived ? { archived } : {}) };
+  const waitsFor = waitsForOf(run, moment, loginStopped);
+  return { ...moment, ...(waitsFor ? { waitsFor } : {}), ...(loginStopped ? { loginStopped } : {}), ...(run.keySpent ? { keySpent: true as const } : {}), ...(run.paneCeilingUsd !== undefined ? { paneCeilingUsd: run.paneCeilingUsd } : {}), ...(archived ? { archived } : {}) };
 }
 
 /** A run's timeline rows as the VIEW renders them (storeRunOf's view.rows: withAsks, so a run waiting on a question carries

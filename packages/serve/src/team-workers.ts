@@ -5,6 +5,7 @@ import { momentOverStore } from "./store-view.js";
 import { OFF_BY_PERSON, offReason, WAKE_RESTS, wakeOf, wakeTarget } from "./run-wakes.js";
 import { sleeps } from "./runner/wake-rows.js";
 import { isFinalRunState } from "./store/run-states.js";
+import type { WaitsFor } from "./run-view.js";
 import type { RunRow, Store, TriggerRow } from "./store/index.js";
 import { workerOf } from "./team-proof.js";
 import { teamRows } from "./team-stop.js";
@@ -79,18 +80,39 @@ export async function standing(store: Workers, { row, run, incoming }: Worker, n
   return { state: run.state === "running" && run.runner !== null ? "working" : "waits", open: true };
 }
 
-/** Whether run `id` waits for its person now: one its model login stopped, or whose key is spent, too, whose turn is over. One
- *  that can't be read now is not said to. */
-async function waitsForPerson(store: Workers, id: string): Promise<boolean> {
-  const moment = await momentOverStore(store as Store, id).catch(() => undefined);
-  return !!(moment?.waitsOnPerson || moment?.loginStopped || moment?.keySpent);
+/** What run `id` waits for its person for now: one its model login stopped, or whose key is spent, too, whose turn is over.
+ *  Undefined where it does not wait. */
+const waitOf = async (store: Workers, id: string): Promise<WaitsFor | undefined> => (await momentOverStore(store as Store, id))?.waitsFor;
+
+/** Whether run `id` waits for its person now. One that can't be read now is not said to. */
+const waitsForPerson = async (store: Workers, id: string): Promise<boolean> => (await waitOf(store, id).catch(() => undefined)) !== undefined;
+
+/** A worker that waits for its person: its name, its run, and what for (RunMoment.waitsFor). */
+export type Waiting = { readonly name: string; readonly run: string } & WaitsFor;
+
+/** The workers of run `lead` that wait for their person now. One that can't be read is left out; `sure`: throws for it. */
+export async function waitingWorkers(store: Workers, lead: string, sure = false): Promise<Waiting[]> {
+  const waits = await Promise.all([...(await workersOf(store, lead)).values()].map(async ({ name, run }) => {
+    const wait = run && (!isFinalRunState(run.state) || run.state === "stopped") ? await waitOf(store, run.id).catch((error: unknown) => (sure ? Promise.reject(error) : undefined)) : undefined;
+    return run && wait ? [{ name, run: run.id, ...wait }] : [];
+  }));
+  return waits.flat();
 }
 
-/** The runs of lead `lead`'s workers that wait for their person now. */
-export async function waitingWorkers(store: Workers, lead: string): Promise<string[]> {
-  const runs = [...(await workersOf(store, lead)).values()].flatMap(({ run }) => (run && (!isFinalRunState(run.state) || run.state === "stopped") ? [run.id] : []));
-  const waits = await Promise.all(runs.map((id) => waitsForPerson(store, id)));
-  return runs.filter((_, n) => waits[n]);
+/** The workers of run `lead` that wait for their person, once no other is at work, starting or asleep: none until then.
+ *  `but`: the name of one that is being stopped. Throws where a worker can't be read: it may be at work. */
+export async function onlyWaiting(store: Workers, lead: string, now: number, but?: string): Promise<Waiting[]> {
+  const waiting: Waiting[] = [];
+  for (const worker of (await workersOf(store, lead)).values()) {
+    if (worker.name === but) continue;
+    const { open } = await standing(store, worker, now);
+    const { run } = worker;
+    const wait = run && (!isFinalRunState(run.state) || run.state === "stopped") ? await waitOf(store, run.id) : undefined;
+    // One whose turn is over is open only as it sleeps, or as a message is on its way to it.
+    if (open && (!wait || isFinalRunState(run!.state))) return [];
+    if (wait) waiting.push({ name: worker.name, run: run!.id, ...wait });
+  }
+  return waiting;
 }
 
 /** Whether a worker of run `lead` is still open. `ended`: the run whose end is being told, which counts only for what is
