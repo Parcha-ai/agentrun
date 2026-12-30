@@ -632,6 +632,126 @@ test("an edit is drawn without reading the file it names on this machine: the fi
   assert.doesNotMatch(screen, /local alpha line|sandbox beta line/, "no preview diff from this machine's file");
 });
 
+test("a succeeded edit without details.diff draws old and new lines without line numbers", async (t) => {
+  const hub = await hubOf(t, { history: [user("fix greeting")], open: false });
+  const { term } = await tuiOf(t, hub);
+  await until(async () => (await term.screen()).includes("fix greeting"), "the history");
+  hub.live(
+    { type: "message_end", message: assistant([{ type: "toolCall", id: "toolu_e1", name: "edit", arguments: { path: "/workspace/hello.txt", edits: [{ oldText: "hello world", newText: "hello agentrun" }] } }], "toolUse") },
+    { type: "tool_execution_start", toolCallId: "toolu_e1", toolName: "edit", args: { path: "/workspace/hello.txt", edits: [{ oldText: "hello world", newText: "hello agentrun" }] } },
+    { type: "tool_execution_end", toolCallId: "toolu_e1", toolName: "edit", result: { content: [{ type: "text", text: "Successfully replaced text in /workspace/hello.txt." }] }, isError: false },
+    { type: "message_end", message: assistant([{ type: "text", text: "Done." }]) },
+  );
+  const screen = await until(async () => ((text) => text.includes("Done.") && text)(await term.screen()), "the edit");
+  assert.match(screen, /edit \/workspace\/hello\.txt/);
+  assert.match(screen, /^\s*- hello world\s*$/m);
+  assert.match(screen, /^\s*\+ hello agentrun\s*$/m);
+  assert.doesNotMatch(screen, /[+-]\s*\d+\s+hello (world|agentrun)/, "no line numbers");
+});
+
+test("a succeeded edit draws two replacements in order, lone old_string/new_string, edits as a JSON string, and falls back on other args", async (t) => {
+  const hub = await hubOf(t, { history: [user("several edits")], open: false });
+  const { term } = await tuiOf(t, hub);
+  await until(async () => (await term.screen()).includes("several edits"), "the history");
+
+  const twoArgs = { path: "/workspace/a.txt", edits: [{ oldText: "first old", newText: "first new" }, { oldText: "second old", newText: "second new" }] };
+  const loneArgs = { path: "/workspace/b.txt", old_string: "lone old", new_string: "lone new" };
+  const jsonArgs = { path: "/workspace/c.txt", edits: JSON.stringify([{ oldText: "json old\x1b]0;pwned\x07", newText: "json new" }]) };
+  const badArgs = { path: "/workspace/d.txt", edits: "not-json" };
+
+  hub.live(
+    {
+      type: "message_end",
+      message: assistant([
+        { type: "toolCall", id: "e_two", name: "edit", arguments: twoArgs },
+        { type: "toolCall", id: "e_lone", name: "edit", arguments: loneArgs },
+        { type: "toolCall", id: "e_json", name: "edit", arguments: jsonArgs },
+        { type: "toolCall", id: "e_bad", name: "edit", arguments: badArgs },
+      ], "toolUse"),
+    },
+    { type: "tool_execution_end", toolCallId: "e_two", toolName: "edit", result: { content: [{ type: "text", text: "ok" }] }, isError: false },
+    { type: "tool_execution_end", toolCallId: "e_lone", toolName: "edit", result: { content: [{ type: "text", text: "ok" }] }, isError: false },
+    { type: "tool_execution_end", toolCallId: "e_json", toolName: "edit", result: { content: [{ type: "text", text: "ok" }] }, isError: false },
+    { type: "tool_execution_end", toolCallId: "e_bad", toolName: "edit", result: { content: [{ type: "text", text: "ok" }] }, isError: false },
+    { type: "message_end", message: assistant([{ type: "text", text: "All four done." }]) },
+  );
+  const screen = await until(async () => ((text) => text.includes("All four done.") && text)(await term.screen()), "the edits");
+
+  // Two replacements in order with a blank line between them.
+  assert.match(screen, /- first old\s*\n\s*\+ first new\s*\n\s*\n\s*- second old\s*\n\s*\+ second new\s*/);
+  // Lone old_string/new_string pair.
+  assert.match(screen, /^\s*- lone old\s*$/m);
+  assert.match(screen, /^\s*\+ lone new\s*$/m);
+  // edits as a JSON string, with control sequences kept inert.
+  assert.match(screen, /^\s*- json old\s*$/m);
+  assert.match(screen, /^\s*\+ json new\s*$/m);
+  assert.deepEqual(term.titles, [], "escape sequence inside JSON-string edits stays inert");
+  // Anything else: the one line as today, no error.
+  assert.match(screen, /edit \/workspace\/d\.txt/);
+});
+
+test("a long edit of 100 changed lines is cut to 40 lines with how many more, and Ctrl+O shows all", async (t) => {
+  const oldLines = Array.from({ length: 50 }, (_, i) => `old-item-${i + 1}`).join("\n");
+  const newLines = Array.from({ length: 50 }, (_, i) => `new-item-${i + 1}`).join("\n");
+  const args = { path: "/workspace/big.txt", edits: [{ oldText: oldLines, newText: newLines }] };
+  const hub = await hubOf(t, { history: [user("big edit")], open: false });
+  const { term } = await tuiOf(t, hub);
+  await until(async () => (await term.screen()).includes("big edit"), "the history");
+  hub.live(
+    { type: "message_end", message: assistant([{ type: "toolCall", id: "e_big", name: "edit", arguments: args }], "toolUse") },
+    { type: "tool_execution_end", toolCallId: "e_big", toolName: "edit", result: { content: [{ type: "text", text: "ok" }] }, isError: false },
+    { type: "message_end", message: assistant([{ type: "text", text: "Big edit done." }]) },
+  );
+  const collapsed = await until(async () => ((text) => text.includes("Big edit done.") && text)(await term.screen()), "the big edit");
+  assert.match(collapsed, /- old-item-1\b/);
+  assert.match(collapsed, /- old-item-40\b/);
+  assert.doesNotMatch(collapsed, /- old-item-41\b/);
+  assert.doesNotMatch(collapsed, /\+ new-item-50\b/);
+  assert.match(collapsed, /\.\.\. 60 more lines/);
+
+  await term.type("\x0f");
+  const expanded = await until(async () => ((text) => text.includes("+ new-item-50") && text)(await term.screen()), "expanded edit");
+  assert.match(expanded, /- old-item-50\b/);
+  assert.match(expanded, /\+ new-item-50\b/);
+  assert.doesNotMatch(expanded, /\.\.\. 60 more lines/);
+});
+
+test("edit diffs are drawn the same from the history of an opened run, and details.diff is used when present", async (t) => {
+  const history = [
+    user("review edits"),
+    assistant([
+      { type: "toolCall", id: "h_e1", name: "edit", arguments: { path: "/workspace/hist.txt", edits: [{ oldText: "before hist", newText: "after hist" }] } },
+      { type: "toolCall", id: "h_e2", name: "edit", arguments: { path: "/workspace/server.txt", edits: [{ oldText: "arg old", newText: "arg new" }] } },
+    ], "toolUse"),
+    result("h_e1", "edit", "Successfully replaced text in /workspace/hist.txt."),
+    { ...result("h_e2", "edit", "ok"), details: { diff: "-12 from server old\n+12 from server new" } },
+    assistant([{ type: "text", text: "History loaded." }]),
+  ];
+  const hub = await hubOf(t, { history, open: false });
+  const { term } = await tuiOf(t, hub);
+  const screen = await until(async () => ((text) => text.includes("History loaded.") && text)(await term.screen()), "the history");
+  assert.match(screen, /^\s*- before hist\s*$/m);
+  assert.match(screen, /^\s*\+ after hist\s*$/m);
+  assert.doesNotMatch(screen, /[+-]\s*\d+\s+(before|after) hist/, "no line numbers on synthesized diff");
+  assert.match(screen, /-12 from server old/);
+  assert.match(screen, /\+12 from server new/);
+  assert.doesNotMatch(screen, /arg old|arg new/, "details.diff wins over args");
+});
+
+test("a failed edit shows its error reason and no diff", async (t) => {
+  const hub = await hubOf(t, { history: [user("bad edit")], open: false });
+  const { term } = await tuiOf(t, hub);
+  await until(async () => (await term.screen()).includes("bad edit"), "the history");
+  hub.live(
+    { type: "message_end", message: assistant([{ type: "toolCall", id: "e_fail", name: "edit", arguments: { path: "/workspace/missing.txt", edits: [{ oldText: "never applied old", newText: "never applied new" }] } }], "toolUse") },
+    { type: "tool_execution_end", toolCallId: "e_fail", toolName: "edit", result: { content: [{ type: "text", text: "Could not find oldText in /workspace/missing.txt" }] }, isError: true },
+    { type: "message_end", message: assistant([{ type: "text", text: "Edit failed." }]) },
+  );
+  const screen = await until(async () => ((text) => text.includes("Edit failed.") && text)(await term.screen()), "the failed edit");
+  assert.match(screen, /Could not find oldText in \/workspace\/missing\.txt/);
+  assert.doesNotMatch(screen, /never applied old|never applied new/, "no diff on failed edit");
+});
+
 test("a lost connection (1006) is dialed again and drawn anew from a fresh history, a message waiting on it said maybe taken; any other close (1008) ends the TUI", async (t) => {
   let attaches = 0;
   const hub = await hubOf(t, () => ({ history: [...HISTORY, ...(attaches++ ? [assistant([{ type: "text", text: "Drawn after the redial." }])] : [])], open: false }));
