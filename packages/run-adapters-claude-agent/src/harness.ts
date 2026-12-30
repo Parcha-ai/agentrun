@@ -1337,6 +1337,14 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
           };
         };
 
+        // Owed to the run's record when a message's turn failed, and said only if the run goes on to another message: with
+        // none, the run's own error says it.
+        let unanswered: string | undefined;
+        const sayUnanswered = () => {
+          if (unanswered !== undefined && !ctx.signal.aborted) ctx.live({ type: 'notice', text: unanswered });
+          unanswered = undefined;
+        };
+
         const runTurn = async () => {
           if (turn.signal.aborted) {
             turn = new AbortController();
@@ -1382,10 +1390,15 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
                 transcript.endTurn(end);
                 // A failed turn (a refused or failed model call) says so on the live stream too, not only in the log.
                 if (end.status === 'failed') ctx.live({ type: 'error', message: end.error ?? 'the turn failed' });
+                // A turn the CLI started itself (`unasked`) answered no message.
+                if (end.status === 'failed' && !end.unasked) unanswered = messageNotAnswered(end.error ?? 'the turn failed');
               }
               if (end.consumed) for (const u of end.consumed) outstanding.delete(u);
               else if (!end.unasked) outstanding.clear();
-              if (goesOn || end.queued > 0 || outstanding.size > 0) continue;
+              if (goesOn || end.queued > 0 || outstanding.size > 0) {
+                sayUnanswered();
+                continue;
+              }
               if (working) {
                 await store.flush();
                 const error = new Error(end.error ?? 'the turn failed');
@@ -1395,6 +1408,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
               await stopSteering();
               // A steer placed while the turn was ending starts another turn.
               if (outstanding.size === 0) break;
+              sayUnanswered();
             }
           } finally {
             // The clients outlive this drive: one cut before it knew leaves nothing open for them.
@@ -1438,6 +1452,9 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
           for (;;) {
             await ctx.refresh();
             let [s] = ctx.pending();
+            // One that waits as the last turn failed goes on the record after that; one that comes later did not wait.
+            if (s) sayUnanswered();
+            unanswered = undefined;
             if (!s && options.idleMs) [s] = await waitForSubmissions(ctx, { signal: AbortSignal.any([ctx.signal, AbortSignal.timeout(options.idleMs)]) });
             if (!s) break;
             await send(s.text ?? '', [s]);
@@ -1504,6 +1521,21 @@ export function summaryFailed(why: unknown, over: boolean): string {
   return over
     ? `The conversation is too long to go on and could not be summarised (${reason}), so the turn stopped here.`
     : `The conversation is long and could not be summarised to make room (${reason}). It is tried again at the next step.`;
+}
+
+/** The characters of a line a run's timeline shows whole. */
+const TIMELINE_LINE = 500;
+
+/** The timeline's line for a message whose turn failed while another waits, in the turn's own error (`why`): its first
+ *  line, as the timeline shows a failed run's, cut so that the whole line shows. Cut between words, never inside one: the
+ *  host redacts the line after, and part of a key would pass it by. */
+function messageNotAnswered(why: string): string {
+  const [head, tail] = ['This message was not answered: ', ' The run goes on with the next one.'];
+  const said = why.split('\n').map((line) => line.trim()).find(Boolean) ?? 'the turn failed';
+  const room = TIMELINE_LINE - head.length - tail.length;
+  if (said.length < room) return `${head}${said.replace(/\.+$/, '')}.${tail}`;
+  const words = said.slice(0, room - 2).replace(/\S*$/, '').trimEnd();
+  return `${head}${words}...${tail}`;
 }
 
 /** The CLI's try at which the person is told the model gives no answer (the tries before it take about four seconds
