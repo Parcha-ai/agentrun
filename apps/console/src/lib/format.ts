@@ -8,6 +8,7 @@ import { markCitations } from "./citations";
 import { chipRedactions } from "./redaction";
 import { isTerminalStatus } from "./run-status";
 import type { Cost } from "./v2";
+import { workerOf } from "./worker";
 
 /** The tags DOMPurify keeps: its own allowed-tag config, read once through its uponSanitizeElement hook (the tag list is
  *  not exported). A tag's own name decides, never the tag tried alone: a table's <tr> and <td> are kept in a table, where
@@ -349,10 +350,13 @@ const payloadWords = (tag: string): string => {
  *  and then the request's payload inside `<trigger-payload source="…" … untrusted>` (serve's triggers.ts); its title is the
  *  input's line alone, the payload left to the Timeline. The server clips a title to 80 characters with an ellipsis
  *  (runs.ts), so the wrapper may be cut anywhere, its tag name included: everything from its opening goes. With no input
- *  before the payload, its source's words. A run no trigger started keeps its title as served. */
+ *  before the payload, its source's words. A run no trigger started keeps its title as served. A worker a run started has
+ *  its name in the team: its title names only the trigger that carried its start. */
 export function runTitle(run: { title: string; trigger?: unknown }): string {
   const { title } = run;
   if (!run.trigger) return title;
+  const worker = workerOf(run);
+  if (worker) return worker.name;
   let at = title.search(/<trigger-payload\b/);
   if (at < 0) {
     // Cut inside the tag name: a "<", "<trig", … just before the clip's ellipsis.

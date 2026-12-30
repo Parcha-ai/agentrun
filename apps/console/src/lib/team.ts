@@ -1,28 +1,24 @@
 import type { Client } from "./client";
-import { runTitle, soFar } from "./format";
+import { soFar } from "./format";
 import { appendRuns } from "./idempotency";
 import { asksPerson } from "./needs";
 import { type Step, steps } from "./timeline";
 import type { Run, RunFile, TimelineRow, Trigger } from "./v2";
 import { hiddenFile } from "./viewing";
 import { wakeOf } from "./wake";
+import { teamOf, workerOf } from "./worker";
 
 // A run that leads others (the tool `team`): who its workers are, how each stands, and what the team cost. Who is whose
 // worker is the server's word alone, a run's `team`: the lead's run and the worker's name, only on a run it can prove that
 // lead started. The label below narrows a list to a lead's runs and proves nothing: a caller may have written it.
 const STARTED_BY = "started_by";
-const teamOf = (run: object): { workers?: unknown; lead?: unknown; name?: unknown } => (run as { team?: object | null }).team ?? {};
 
 export type TeamState = "needs_you" | "failed" | "not_started" | "working" | "starting" | "asleep" | "done" | "stopped";
 /** The states in the order the wall shows them: what a person can act on first. */
 export const TEAM_STATES: readonly TeamState[] = ["needs_you", "failed", "not_started", "working", "starting", "asleep", "done", "stopped"];
 export const STATE_WORDS: Record<TeamState, string> = { needs_you: "Needs you", failed: "Failed", not_started: "Did not start", working: "Working", starting: "Starting", asleep: "Asleep", done: "Done", stopped: "Stopped" };
 
-/** Whose worker a run is, and its name there; null for a run no run started. */
-export function workerOf(run: object): { lead: string; name: string } | null {
-  const { lead, name } = teamOf(run);
-  return typeof lead === "string" && lead && typeof name === "string" && name ? { lead, name } : null;
-}
+export { workerOf };
 export const workerName = (run: Run): string => workerOf(run)?.name ?? run.title;
 
 /** How many workers a run started, where the server says so (the run's `team`); 0 for a run that leads nobody. */
@@ -74,8 +70,11 @@ export function keepPlace(next: readonly string[], before: readonly string[], pi
 /** A worker its lead asked for that has no run: about to start, or refused before it had one. */
 export type Start = { id: string; name: string; agent_id: string; state: "starting" | "not_started"; why: string | null };
 
+/** Why a start was turned off, in words for a person: the server's own say how to turn a trigger on again. */
+const OFF_WORDS: Record<string, string> = { agent_archived: "Its agent was archived before it could start.", turned_off_by_person: "A person stopped it before it started." };
+
 /** The starts of run `lead` that never became a run, out of the server's triggers: a team's start is a row of its own there,
- *  with its lead and the worker's name in its target, and what refused it in its last firing. One whose run began is left
+ *  with its lead and the worker's name in its target, and what refused it in its last firing, or what turned it off. One whose run began is left
  *  out, also where this person may not read that run: it did start. */
 export function startsOf(triggers: readonly Trigger[], lead: string): Start[] {
   const out: Start[] = [];
@@ -84,8 +83,9 @@ export function startsOf(triggers: readonly Trigger[], lead: string): Start[] {
     if (kind !== "start_run" || team?.lead !== lead || typeof team.name !== "string" || row.last_run_id !== null) continue;
     const last = row.last_firing as { status?: string; reason?: string | null; error?: { message?: string } | null } | null | undefined;
     const refused = !!last && ["failed", "skipped", "missed"].includes(last.status ?? "");
-    const waits = row.next_at !== null || (!refused && (!!last || !(row as { disabled?: unknown }).disabled));
-    out.push({ id: row.id, name: team.name, agent_id: agent_id ?? "", state: waits ? "starting" : "not_started", why: waits ? null : last?.error?.message ?? last?.reason ?? "It was stopped before it started." });
+    const off = (row as { disabled?: { reason?: string } | null }).disabled;
+    const waits = row.next_at !== null || (!refused && (!!last || !off));
+    out.push({ id: row.id, name: team.name, agent_id: agent_id ?? "", state: waits ? "starting" : "not_started", why: waits ? null : last?.error?.message ?? last?.reason ?? OFF_WORDS[off?.reason ?? ""] ?? "It was stopped before it started." });
   }
   return out;
 }
@@ -146,7 +146,7 @@ export function tasksOf(triggers: readonly Trigger[], lead: string): ReadonlyMap
 /** Whether the rows of `lead`'s starts hold one for the worker `name`. */
 export const hasStart = (triggers: readonly Trigger[], lead: string, name: string): boolean =>
   triggers.some(({ target }) => { const { team } = target as { team?: { lead?: unknown; name?: unknown } }; return team?.lead === lead && team.name === name; });
-export const taskOf = (run: Run, tasks: ReadonlyMap<string, string>): string => tasks.get(workerName(run)) ?? runTitle(run);
+export const taskOf = (run: Run, tasks: ReadonlyMap<string, string>): string => tasks.get(workerName(run)) ?? (run.trigger ? "" : run.title);
 
 /** The most of a text a tile cleans: more than it can show. The cut comes first, as the patterns below slow down with the
  *  square of what they are given. */

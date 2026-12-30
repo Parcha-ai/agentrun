@@ -238,10 +238,10 @@ function sizeOf(request: OfferRequest, entry: ProviderEntry, serving: readonly K
  */
 export function offerOf(request: OfferRequest, entry: ProviderEntry): { setting?: RouteSetting; size?: SizeFit; caller?: true } | { reason: string } {
 	const { kind } = request;
+	const unserved = entry.unserved?.[kind];
+	if (unserved !== undefined) return { reason: `${entry.label} gives no ${kind} computer: ${unserved}` };
 	const serving = entry.capabilities.filter((one) => servingRefusals(one, kind).length === 0);
 	if (serving.length === 0) {
-		const unserved = entry.unserved?.[kind];
-		if (unserved !== undefined) return { reason: `${entry.label} gives no ${kind} computer: ${unserved}` };
 		// The configuration nearest to serving it (fewest refusals) says why, as serve's claim would.
 		const nearest = entry.capabilities.map((one) => servingRefusals(one, kind)).sort((a, b) => a.length - b.length)[0] ?? [];
 		return { reason: `${entry.label}: ${nearest.join("; ")}` };

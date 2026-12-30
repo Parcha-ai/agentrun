@@ -728,7 +728,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
               beforeNever: ({ callId }) => logged(callId),
             }),
             // The built-ins: each call an intent before it runs, its outcome after (the hooks below).
-            builtins: new BuiltinCalls(own, { replay, beforeNever: ({ callId }) => store.barrier(callId, barrierMs, barriers), live: true }),
+            builtins: new BuiltinCalls(own, { replay, beforeNever: ({ callId }) => store.barrier(callId, barrierMs, barriers), live: true, ...(options.crosses ? { crosses: options.crosses } : {}) }),
             /** The WebSearch calls the gate held and a person let run that no search has taken up yet (releasedSearches, read
              *  from the transcript at the resume): the model's next search with one's input is put to the gate under its id. */
             released: [] as { callId: string; key: string }[],

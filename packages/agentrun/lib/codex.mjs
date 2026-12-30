@@ -30,7 +30,7 @@ import { CODEX_VERSION, codexToRun } from "./codex-pin.mjs";
 import { printable } from "./follow.mjs";
 import { CLI_USER_AGENT } from "./own.mjs";
 import { PinError, cacheOf, socketIn } from "./pin.mjs";
-import { AGENT_ID, againCommand, atCap, attachPath, attachRefusal, backgroundLine, call, dial, endOf, END_READ_MS, endRead, goOn, ID, joinRun, notYet, paneUp, PAUSED_WORDS, pausedWait, probe, QUIET, recordPace, REFUSED, refusedMessages, RUN_PAUSED, signalled, silentMsOf, startingSignals, startPaneRun, targetFlags, terminalSafe, waitingOn, WATCH_MS } from "./pane.mjs";
+import { AGENT_ID, againCommand, atCap, attachPath, attachRefusal, backgroundLine, call, dial, endOf, END_READ_MS, endRead, goOn, ID, joinRun, leastCapOf, notYet, paneUp, PAUSED_WORDS, pausedWait, probe, QUIET, recordPace, REFUSED, refusedMessages, RUN_PAUSED, signalled, silentMsOf, spoken, startingSignals, startPaneRun, targetFlags, terminalSafe, waitingOn, WATCH_MS } from "./pane.mjs";
 export { QUIET, signalled, startingSignals };
 
 /** Run `runId`, started with a task, ended (`status`) before its session came up (a fast first turn): its answer on
@@ -501,6 +501,21 @@ function relay(sock, base, path, token, onEnd, onRefused, onHeard, onPaused, gap
   });
 }
 
+/** Dollars as `$0.50`, with as many places as the figure needs. */
+const dollars = (usd) => (Number(usd.toFixed(2)) === usd ? usd.toFixed(2) : String(usd));
+
+/** A start refused for its cap, in the flag's words, from the refusal (call's `refused`): the server's sentence about
+ *  `max_cost_usd` with --max-cost-usd for the field, and the least amount it names apart (`details.least_usd`). Undefined
+ *  for a refusal that is not about the cap. */
+export function capRefusalWords({ message, fields, details }) {
+  const field = Array.isArray(fields) ? fields.find((one) => one?.field === "max_cost_usd") : undefined;
+  const least = Number.isFinite(details?.least_usd) ? details.least_usd : undefined;
+  if (!field && least === undefined && !/\bmax_cost_usd\b/.test(message)) return undefined;
+  const said = spoken(field?.message ?? message).replace(/\bmax_cost_usd\b/g, "--max-cost-usd").replace(/[.!?]?$/, (end) => end || ".");
+  if (least !== undefined) return `${said} Set --max-cost-usd ${dollars(least)} or more.`;
+  return said.includes("--max-cost-usd") ? said : `${said} The cap is set with --max-cost-usd.`;
+}
+
 export const CODEX = {
   command: ["codex"],
   pathParams: [],
@@ -511,14 +526,14 @@ export const CODEX = {
     ["--run RUN_ID", "attach to a run on Codex's harness at its conversation; one that ended goes on with your next message, asked for here"],
     ["--continue", "attach to the run last open in this folder, as --run does"],
     ["--task TEXT", "the run's first message, its first turn (default: none: the run waits for the TUI's first message); with --run or --continue, its next one"],
-    ["--max-cost-usd USD", "the run's cap"],
+    ["--max-cost-usd USD", "the run's cap; the server has a least cap"],
     ["--effort LEVEL", "low, medium or high (default: model_reasoning_effort in your Codex config, else the agent's)"],
     ["--codex PATH", `the Codex CLI to run (default: CODEX_BIN, else codex on PATH when it is the session's version, ${CODEX_VERSION}, else that version's npm package, fetched once into ~/.cache/agentrun/codex/ and checked against its pinned integrity)`],
     ["-- ARGS", "passed to codex after --remote (default -C /workspace unless given). None: the run's conversation (`resume --last`)"],
   ],
   options: { agent: { type: "string" }, run: { type: "string" }, continue: { type: "boolean" }, task: { type: "string" }, "max-cost-usd": { type: "string" }, effort: { type: "string" }, codex: { type: "string" } },
   restArgs: true,
-  async run({ values, args, env, io, cli }) {
+  async run({ values, args, plain, env, io, cli }) {
     if (values.agent !== undefined && values.run !== undefined) throw cli.fail(REFUSED, "agentrun codex takes --agent AGENT_ID (a new run) or --run RUN_ID (one already started), not both.");
     for (const [flag, value, form] of [["--agent", values.agent, AGENT_ID], ["--run", values.run, ID]]) if (value !== undefined && !form.test(value)) throw cli.fail(REFUSED, `${flag} ${value}: not an id.`);
     const cap = values["max-cost-usd"] === undefined ? undefined : Number(values["max-cost-usd"]);
@@ -526,13 +541,33 @@ export const CODEX = {
     if (values.effort !== undefined && !["low", "medium", "high"].includes(values.effort)) throw cli.fail(REFUSED, `--effort ${values.effort}: low, medium or high.`);
     const effort = values.run === undefined && !values.continue ? values.effort ?? ownEffort(ownConfig(env)) : undefined;
     const target = cli.targetOf(values, env);
-    // The TUI's Codex, before anything is asked of the server: one that cannot run starts no run.
+    // What cannot work is refused before anything is fetched or a run is made.
+    const newRun = values.run === undefined && !values.continue;
+    const flags = targetFlags(values);
+    // A new run's Codex would list that run alone to resume or fork. After `--`, the word is the person's own to pass.
+    if (newRun && plain > 0 && ["resume", "fork"].includes(args[0])) throw cli.fail(REFUSED, `agentrun codex: ${args[0]} would start a new run whose list holds only that run, so no run was started; to go back to a run use \`agentrun codex --run RUN_ID${flags}\` (\`agentrun runs list${flags}\` lists yours).`);
+    if (!(io.stdin?.isTTY && io.stdout?.isTTY)) {
+      const without = newRun
+        ? `so no run was started; without one, start a run with \`agentrun runs start ${values.agent ?? "AGENT_ID"}${cap === undefined ? "" : ` --max-cost-usd ${cap}`}${values.effort === undefined ? "" : ` --effort ${values.effort}`} --body '{"input":{"content":"TASK"}}'${flags}\``
+        : `so no run was started and nothing was sent; without one, send the run a message with \`agentrun runs message ${values.run ?? "RUN_ID"} --content TEXT${flags}\``;
+      throw cli.fail(REFUSED, `agentrun codex: a terminal is needed (stdin and stdout), ${without}.`);
+    }
+    // The TUI's Codex, before a run is made or sent anything: one that cannot run starts no run.
     let program;
-    try {
-      program = await codexToRun({ given: values.codex, env, io });
-    } catch (error) {
-      if (error instanceof PinError) throw cli.fail(1, `agentrun codex: ${error.message}`);
-      throw error;
+    const fetchCodex = async () => {
+      try {
+        program = await codexToRun({ given: values.codex, env, io });
+      } catch (error) {
+        if (error instanceof PinError) throw cli.fail(1, `agentrun codex: ${error.message}`);
+        throw error;
+      }
+    };
+    // A new run's is fetched once the server has said what it can of the start: its least cap here, then its agent
+    // (startPaneRun's beforeStart).
+    if (!newRun) await fetchCodex();
+    else if (cap !== undefined) {
+      const least = await leastCapOf({ cli, target, io });
+      if (least !== undefined && cap < least) throw cli.fail(REFUSED, `agentrun codex: --max-cost-usd ${values["max-cost-usd"]} is below this server's least cap of $${dollars(least)}, so no run was started.`);
     }
     const { capLine, sent } = await joinRun({ cli, target, io, env, name: "codex", values, cap, kept: [["--effort", values.effort, "effort"]] });
     let runId = values.run;
@@ -540,7 +575,7 @@ export const CODEX = {
     let agent;
     let ownRun;
     let starting;
-    if (runId === undefined) ({ runId, agent, ownRun, starting } = await startPaneRun({ cli, target, io, values, env, name: "codex", harness: "codex", label: "Codex", variable: "AGENTRUN_CODEX_AGENT", model: ownModel(ownConfig(env)), extra: effort ? { effort } : {} }));
+    if (runId === undefined) ({ runId, agent, ownRun, starting } = await startPaneRun({ cli, target, io, values, env, name: "codex", harness: "codex", label: "Codex", variable: "AGENTRUN_CODEX_AGENT", model: ownModel(ownConfig(env)), extra: effort ? { effort } : {}, beforeStart: fetchCodex, refusedWords: capRefusalWords }));
     const base = new URL(target.base);
     const path = attachPath(target, runId, "codex");
 

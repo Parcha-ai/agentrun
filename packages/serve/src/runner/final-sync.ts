@@ -11,7 +11,7 @@ import { FOLDER_SYNC_FAILED, FOLDER_SYNC_LANDED, unlandedOf } from "../timeline/
 import type { CopyLostNote } from "../store/journal/storage.js";
 import type { ClaimComputer } from "../workspace/computer-for-claim.js";
 import type { ReleaseRoom, SettleHook } from "./loop/release.js";
-import { FINAL_SYNC_MAX_MS, FINAL_SYNC_MS, finalSyncFailedLine, LATE, type LostCopy, MOVED_EVERY_MS } from "../workspace/synced-folder.js";
+import { FINAL_SYNC_MAX_MS, FINAL_SYNC_MS, finalSyncFailedLine, LATE, type LostCopy, lostOf, MOVED_EVERY_MS } from "../workspace/synced-folder.js";
 
 /** How long the final sync may stand still, and the most it waits while it moves (workspace/synced-folder.ts, where a
  *  park's keep reads the first too). */
@@ -31,10 +31,15 @@ const finalSyncFailedWords = (timedOutAfterMs: number | undefined): string =>
     ? "The run's final sync failed, so files written in its computer since the last sync may be missing from the run's folder."
     : `The run's final sync did not finish within ${Math.round(timedOutAfterMs / 1000)} s, so files written in its computer since the last sync may be missing from the run's folder.`;
 
+/** What the run's root says of a last copy of a folder over a cap: how many entries stayed out, never which. The answer of
+ *  the command that left them names their folders. */
+const leftOutWords = (entries: number): string =>
+  `The run's folder holds more than can be saved, so ${entries} ${entries === 1 ? "file or folder of it was" : "files and folders of it were"} not saved. The rest is saved.`;
+
 /** What `lost` says on the run's root (FOLDER_SYNC_FAILED). */
 export function lostNote(lost: LostCopy, provider: string, deadlineMs: number, computer?: string): CopyLostNote {
   const timedOut = lost.late === true;
-  return { words: finalSyncFailedWords(timedOut ? deadlineMs : undefined), code: lost.code, timed_out: timedOut, deadline_ms: deadlineMs, provider, at: Date.now(), ...(computer === undefined ? {} : { computer }) };
+  return { words: lost.left === undefined ? finalSyncFailedWords(timedOut ? deadlineMs : undefined) : leftOutWords(lost.left), code: lost.code, timed_out: timedOut, deadline_ms: deadlineMs, provider, at: Date.now(), ...(computer === undefined ? {} : { computer }) };
 }
 
 /** The entry that takes back what the run's root says of a copy that did not land, where the claim took the same computer
@@ -67,7 +72,7 @@ async function tellLost(lost: LostCopy, final: Pick<FinalSync, "provider" | "com
 async function lostStill(copy: () => Promise<Result<void>>, deadlineMs: number, spare: Spare, moves?: () => number | Promise<number>, room?: ReleaseRoom): Promise<(LostCopy & { readonly waitedMs: number }) | "left" | undefined> {
   const began = performance.now();
   const elapsed = (): number => performance.now() - began;
-  const answered = Promise.resolve().then(copy).then((synced) => (synced.ok ? undefined : { code: String(synced.error.code) }), () => ({ code: "failed" }));
+  const answered = Promise.resolve().then(copy).then((synced) => (synced.ok ? undefined : lostOf(synced.error)), () => ({ code: "failed" }));
   /** `answered`, or "tick" once `ms` passed or `sooner` settled. */
   const orTick = async (ms: number, sooner?: Promise<void>): Promise<LostCopy | "tick" | undefined> => {
     let timer: NodeJS.Timeout | undefined;

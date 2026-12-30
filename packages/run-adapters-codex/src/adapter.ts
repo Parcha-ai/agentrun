@@ -170,7 +170,13 @@ export interface CodexAdapterOptions {
   /** Clients on a session's live app-server (attach.ts, docs/codex-attach.md): each session gets `attach(client, door)`,
    *  and holds app-server between turns while a client is attached, `graceMs` (default ATTACH_GRACE_MS) past the last.
    *  Default off: no session takes a client, and a drive ends with its inbox. */
-  attach?: { graceMs?: number; linkWaitMs?: number };
+  attach?: {
+    graceMs?: number;
+    linkWaitMs?: number;
+    /** The words of an ask_person call's question, from its arguments: a client reads the call back as that message.
+     *  Undefined, or absent: it reads the call. */
+    asked?: (args: unknown) => string | undefined;
+  };
 }
 
 /** A session of an adapter made with `attach`: a client joins its live app-server, its turns going through `door`. */

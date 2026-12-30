@@ -24,22 +24,23 @@ const named = (seconds) => Object.fromEntries(Object.entries(seconds).map(([name
 
 /** A stopgap: each of these has many stores open at once (most of them over 30 connections, by the line "most connections at once"),
  *  and a share's four files at a time then take the database over its limit of 100. scripts/test-pg.mjs runs them one at a time.
- *  Their seconds on Postgres in the merge queue, which measured two pairs together (180 s for the first two below, 703 s for the
- *  last two): the first pair split evenly, the second as the files' times on SQLite (scripts/ci-timings.json). */
-export const ALONE = named({ "answer-at-question": 90, "message-at-stop": 90, "message-at-approval": 192, "question-beside-a-tool": 660, "run-child-pinned-key": 43 });
+ *  Their seconds on Postgres, each measured by itself in the merge queue. */
+export const ALONE = named({ "answer-at-question": 67, "message-at-stop": 104, "message-at-approval": 188, "question-beside-a-tool": 214, "run-child-pinned-key": 8 });
 
-/** The other slow files. No Postgres time of one file is measured for them: these are their seconds on SQLite in the merge
- *  queue (scripts/ci-timings.json, the files of 100 s and more), which keeps them apart. */
+/** The other slow files, those of 100 s and more: the seconds their tests took together on Postgres in the merge queue, four
+ *  files at a time (the tests' own times in the job's log, by name). */
 const SLOW = named({
-  "model-key-spent": 303, "codex-run-attach": 286, "final-sync-early-answer": 206, "pi-run-attach": 194, "run-wake-tool": 150,
-  "run-wake-hosted": 144, "claude-run-attach": 131, "sign-ins": 114, "pi-message-row-late": 110, "host-model-login": 101,
+  "model-key-spent": 624, "codex-run-attach": 539, "goes-on-ends": 400, "own-key-wakes": 381, "pi-run-attach": 353, "claude-run-attach": 290,
+  "run-team": 238, "fal-meter": 233, "run-end-inflight": 188, "run-team-who": 171, "run-wake-hosted": 163, "phone-calls-pg": 154,
+  "workspace-computer-reconnect": 151, "runner-hand-back-pg": 148, "host-model-login": 147, "run-wake-restart": 115, "sign-ins": 114,
+  "server-postgres": 111, "background-end-tells-agent": 105, "run-goal-ends": 101,
 });
 
 /** Every file the seconds are listed for, by `test/<name>`. */
 export const TIMED = { ...ALONE, ...SLOW };
 
-/** What a file with no listed time counts as, in seconds. */
-const OTHER_SECONDS = 20;
+/** What a file with no listed time counts as, in seconds: about the mean of the others in the same run. */
+const OTHER_SECONDS = 10;
 
 /** The time `file` is expected to add to its share: all of it for a file that runs alone, a fourth for one of the four at a time. */
 export const expectedSeconds = (file) => (file in ALONE ? ALONE[file] : (SLOW[file] ?? OTHER_SECONDS) / 4);
