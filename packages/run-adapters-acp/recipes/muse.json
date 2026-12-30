@@ -21,6 +21,7 @@
   "declares": { "load": true, "mcp": "http" },
   "quirks": { "permissionTie": "toolCallId", "tieKinds": { "write": "edit", "edit": "edit", "bash": "execute", "web_fetch": "fetch" }, "workMarker": ".git" },
   "ownTools": "refused",
+  "holdStops": true,
   "work": "fresh",
   "billing": { "kind": "proxy" }
 }

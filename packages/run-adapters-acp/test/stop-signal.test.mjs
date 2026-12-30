@@ -10,6 +10,7 @@ import { test as nodeTest } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { AGY_MODELS, agyAdapter, grokAdapter, museAdapter } from '@parcha/agentrun-harness-acp';
+import { startAgent } from '../dist/host/agent.js';
 import { fakeAnthropic } from './fake-anthropic.mjs';
 import { recoveryNote } from '@parcha/agentrun-kernel/process';
 import { fakeResponses } from './fake-responses.mjs';
@@ -170,6 +171,7 @@ const REAL = {
 };
 for (const [name, [installed, originOf, adapterOf]] of Object.entries(REAL)) {
   const real = { skip: installed ? false : `${name} is not installed here` };
+  if (name === 'Muse') continue; // It holds the stop signals: its rows are below.
 
   test(`${name}: a stop signal to every process of the machine while the model is asked and the host closes: no end written, and the next opening ends the turn, the message asked again once`, real, async (t) => {
     const asked = [];
@@ -204,5 +206,68 @@ for (const [name, [installed, originOf, adapterOf]] of Object.entries(REAL)) {
     assert.match(second.events.filter((e) => e.type === 'text').map((e) => e.delta).join(''), /ALL_OF_IT/);
     await second.session.close();
     await until(() => !below().length, 'nothing of it left', 10_000);
+  });
+}
+
+test('an agent started with the stop signals held runs on through each of them, and kill() ends it; without, the first ends it', { skip: process.platform !== 'linux' && 'the stop signals are held on Linux alone' }, async () => {
+  const start = (holdStops) => startAgent({ command: '/bin/sleep', args: ['60'], cwd: scratch(), env: {}, holdStops, signal: new AbortController().signal, onUpdate() {}, onPermission: async () => ({ outcome: { outcome: 'cancelled' } }) });
+  const [held, plain] = [start(true), start(false)];
+  const runs = (agent) => /sleep/.test(field(agent.pid, 'cmdline')) && alive(agent.pid);
+  await until(() => field(held.pid, 'comm').trim() === 'sleep' && field(plain.pid, 'comm').trim() === 'sleep', 'both to run');
+  for (const signal of STOPS) process.kill(held.pid, signal);
+  process.kill(plain.pid, 'SIGTERM');
+  assert.equal((await plain.exited).signal, 'SIGTERM');
+  await delay(200);
+  assert.ok(runs(held));
+  held.kill();
+  assert.equal((await held.exited).signal, 'SIGKILL');
+});
+
+{
+  const [, originOf, adapterOf] = REAL.Muse;
+  const real = { skip: MUSE ? false : 'Muse is not installed here' };
+  /** Muse at work on a message, its model asked and not answering until `answer()`. */
+  const atWork = async (t, io) => {
+    let asked = 0;
+    let answer;
+    const answered = new Promise((resolve) => (answer = () => resolve({ text: 'ALL_OF_IT' })));
+    const origin = await originOf({ step: async (body) => (JSON.stringify(body).includes('FIRST_MESSAGE') ? (asked++, answered) : { text: 'ASIDE' }) });
+    t.after(() => origin.close());
+    const [store, dir, cwd] = [memorySessionStore(), scratch(), scratch()];
+    const opened = await openSession(t, undefined, { adapter: adapterOf(origin.url, dir), store, cwd, tools: [tool('echo', () => 'ECHOED')], gate: async () => 'allow', io });
+    await opened.session.send('FIRST_MESSAGE');
+    await until(() => asked > 0, 'the model to be asked', 60_000);
+    const all = stopMachine();
+    await delay(500);
+    assert.ok(all.length > 0 && all.every(alive), 'every process of it runs on');
+    return { ...opened, store, answer, asked: () => asked };
+  };
+  const gone = () => until(() => !below().length, 'nothing of it left', 10_000);
+
+  test('Muse: a stop signal to every process of the machine while the model is asked: the turn goes on to its own end, asked once', real, async (t) => {
+    const { session, store, events, answer, asked } = await atWork(t, { hostCloses: async () => true });
+    answer();
+    const end = await ended(session);
+    assert.deepEqual([end.status, asked(), await ends(store)], ['completed', 1, ['completed']]);
+    assert.match(events.filter((e) => e.type === 'text').map((e) => e.delta).join(''), /ALL_OF_IT/);
+    await session.close();
+    await gone();
+  });
+
+  test('Muse: its host closing after such a stop ends it, the turn left open for the next opening', real, async (t) => {
+    const { session, store } = await atWork(t, { hostCloses: async () => true });
+    await session.close();
+    await gone();
+    assert.deepEqual(await ends(store), [], 'no end written');
+    assert.ok(recoveryNote(await stateOf(store)), 'the next opening has a turn to go on with');
+  });
+
+  test("Muse: a person's stop after such a stop ends the turn as ever", real, async (t) => {
+    let host = 0;
+    const { session } = await atWork(t, { hostCloses: async () => (host++, true) });
+    await session.interrupt();
+    assert.deepEqual([(await ended(session)).status, host], ['interrupted', 0]);
+    await session.close();
+    await gone();
   });
 }
