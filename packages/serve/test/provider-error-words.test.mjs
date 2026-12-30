@@ -383,16 +383,17 @@ test("serve's own refusal at the claim passes as it is, never as a provider's 'o
 });
 
 const ARCHIL = { diskId: "dsk-00000000000fa4e0", region: "aws-us-east-1", s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" };
-/** Archil's control API refusing the run's mount credential at a Mode 2 start: the mint, or the token-user listing that
- *  goes before it (an earlier claim's credential is removed first). Each refusal's words carry a host path and a
- *  key-shaped string (cut short to Archil's 300 characters, so both are kept whole). */
+/** Archil's control API refusing a call at a Mode 2 start: the mint of the run's mount credential, which fails the start,
+ *  or the token-user listing, which only the removal of earlier claims' credentials needs, so the start goes on without
+ *  it (`goesOn`). Each refusal's words carry a host path and a key-shaped string (cut short to Archil's 300 characters,
+ *  so both are kept whole). */
 const MOUNT_ROWS = [
   { name: "a refused mint", cls: "key", status: 401, refuses: ({ method, path }) => method === "POST" && path === `/api/disks/${ARCHIL.diskId}/users` },
-  { name: "a refused token-user listing", cls: "down", status: 503, refuses: ({ method, path }) => method === "GET" && path === `/api/disks/${ARCHIL.diskId}` },
+  { name: "a refused token-user listing", goesOn: true, status: 503, refuses: ({ method, path }) => method === "GET" && path === `/api/disks/${ARCHIL.diskId}` },
 ];
 
 for (const [n, row] of MOUNT_ROWS.entries()) {
-  test(`a Mode 2 start whose run's folder mount Archil refuses (${row.name}) fails the run in serve's words, no path or key; Archil's words on one runner log line, the key cut`, async (t) => {
+  test(row.goesOn ? `a Mode 2 start goes on where Archil refuses what only earlier claims' credentials need (${row.name}), and none of its words are said` : `a Mode 2 start whose run's folder mount Archil refuses (${row.name}) fails the run in serve's words, no path or key; Archil's words on one runner log line, the key cut`, async (t) => {
     const lead = `mount-row${n}`;
     let refusing = false;
     const control = await archilControlFake({ answer: (request) => (refusing && row.refuses(request) ? { status: row.status, body: { error: `${lead}: no access for ${PATH}; auth ${KEY}` } } : undefined) });
@@ -427,12 +428,20 @@ for (const [n, row] of MOUNT_ROWS.entries()) {
     const answer = await computerForClaim({ runId: "run-1", epoch: 3, server: await serverIdOf(store), startedAt: 1_764_547_200_000, computer: { kind: "sandbox", provider: "e2b" } }, claimStore, {
       mode: 2, kinds: KINDS, sealKey, providers: { e2b: () => provider },
       spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }),
-      workspace, check: { readBackOf, epoch: 3 }, revokeMount: () => claimed.revoke(),
+      workspace, check: { readBackOf, epoch: 3 }, revokeMount: () => claimed.revoke(), ...(row.goesOn ? { launchRetry: { pausesMs: [], leastMs: 0, totalMs: 0 } } : {}),
       log: saidTo(lines),
     });
     assert.deepEqual(lines, [], "the claim asked Archil for no mount");
     const error = await firstStart(answer);
     assert.ok(error, "the first start fails");
+    if (row.goesOn) {
+      assert.ok(created.length > 0, "the computer is made, with the credential this claim minted");
+      assert.ok(control.requests.some((one) => one.method === "POST" && one.path === `/api/disks/${ARCHIL.diskId}/users`), "minted");
+      assert.deepEqual([...control.users.values()].filter((user) => user.nickname === "agentrun:run-1:3"), [], "and removed once the start failed");
+      // What fails the start is this test's computer, which nothing can connect to.
+      for (const said of [error.message, ...lines]) assert.ok(!said.includes(lead) && !said.includes(PATH) && !said.includes(KEY), said);
+      return;
+    }
     assert.deepEqual(created, [], "no computer was made without its mount");
     assert.equal(error.code, "computer_unavailable", `the claim's own failure, not Archil's: ${error.message}`);
     assert.ok(error.message.startsWith("E2B could not start a sandbox computer: the run's folder can't be mounted in it: "), error.message);

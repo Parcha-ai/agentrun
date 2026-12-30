@@ -90,6 +90,9 @@ export const RUN_TEAMS_ENV = "AGENTRUN_RUN_TEAMS";
  *  it does with this off. */
 export const DIAL_HANDOVER_ENV = "AGENTRUN_DIAL_HANDOVER";
 
+/** The token ids (AGENTRUN_TOKENS) that may start a run on a computer that exists already (existing-computer-start.ts). */
+export const EXISTING_COMPUTER_TOKENS_ENV = "AGENTRUN_EXISTING_COMPUTER_TOKENS";
+
 /** A person pairs their own computer, which then runs only what they start (workspace/owned-computers.ts). On only when every
  *  server and every runner of the store is of a build that knows it: an earlier one knows no such computer and refuses it. */
 export const OWNED_COMPUTERS_ENV = "AGENTRUN_OWNED_COMPUTERS";

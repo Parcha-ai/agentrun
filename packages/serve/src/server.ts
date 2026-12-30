@@ -163,9 +163,9 @@ import { workspaceRoutes } from "./routes/workspace.js";
 import { uploadRoutes } from "./routes/uploads.js";
 import { usageRoute } from "./routes/usage.js";
 import { heldAccess } from "./runner/login-egress.js";
-import { sandboxCapabilities, harnessBehind, loginEgressUnkept, mediaRunnersReady, messageCheckKnown, messageFieldsKnown, messageFilesKnown, MESSAGE_FILES_ENV, modelLoginKnown, modelLoginProvidersKnown, offersRunnersRun, operatorSystemKnown, refuseHarnessSharingUser, refuseLoginEgressUnkept, refuseLoginMoveWhileEarlierRunner, refuseRevisionMoveWhileEarlierRunner, revisionMoveKnown, refuseModelLoginWhileEarlierRunner, refuseModelLoginWhileShared, refuseRunKeyWaitWhileEarlierRunner, refuseRunOnePasswordWhileEarlierRunner, refuseRunToolDeniesWhileEarlierRunner, runnersIsolation, runnersRefused, runOnePasswordKnown, runToolDeniesKnown } from "./runner/presence.js";
+import { existingComputerKnown, noteOwnRunner, sandboxCapabilities, harnessBehind, loginEgressUnkept, mediaRunnersReady, messageCheckKnown, messageFieldsKnown, messageFilesKnown, MESSAGE_FILES_ENV, modelLoginKnown, modelLoginProvidersKnown, offersRunnersRun, operatorSystemKnown, refuseHarnessSharingUser, refuseLoginEgressUnkept, refuseLoginMoveWhileEarlierRunner, refuseRevisionMoveWhileEarlierRunner, revisionMoveKnown, refuseModelLoginWhileEarlierRunner, refuseModelLoginWhileShared, refuseRunKeyWaitWhileEarlierRunner, refuseRunOnePasswordWhileEarlierRunner, refuseRunToolDeniesWhileEarlierRunner, runnersIsolation, runnersRefused, runOnePasswordKnown, runToolDeniesKnown } from "./runner/presence.js";
 import { openRoundsOf } from "./learning-rounds.js";
-import { archiveRun, cancel, cancelStart, heldEgressOf, prepareLaunch, raiseBudgets, raiseCap, openRunStatus, refuseOpenRun, refuseReplayedOpenRun, runExists, type StartDeps, type StartedRun, type StartOptions, startRun } from "./runs-over-store.js";
+import { archiveRun, cancel, cancelStart, type HostDriven, hostDrivenOf, prepareLaunch, raiseBudgets, raiseCap, openRunStatus, refuseOpenRun, refuseReplayedOpenRun, runExists, type StartDeps, type StartedRun, type StartOptions, startRun } from "./runs-over-store.js";
 import { capOfBody, ceilingIssues, type KnownProviders, limitsBody, limitsIssues } from "./run-limits.js";
 import { warnSchemaUnread } from "./store-schema-warning.js";
 import { factsOverStore, lookingBackEnd, momentOverStore, summaryOverStore, timelineOverStore, type ViewDeps, statusOverStore, viewOverStore, withheldOverStore } from "./store-view.js";
@@ -340,6 +340,8 @@ import { recordingsOf, recordingsWorkspace } from "./run-recordings.js";
 import { keptRecordingsReader, recordingsOnBoth } from "./recordings-disk.js";
 import { recordingsFolder, scratchLeftFolder } from "./workspace/paths.js";
 import { holdIssues, runComputerRead } from "./computer-held-routes.js";
+import { EXISTING_PROVIDERS, existingComputerBodyIssues, existingComputerTokensFrom, type NamedMachine, notOpenedHere } from "./existing-computer-start.js";
+import { type ExistingMachine, machineOptions } from "./workspace/existing-for-claim.js";
 import { COMPUTER_ROUTES, computerHoldOf, runComputerKind } from "./computer-routes.js";
 import { entriesOf, runOver } from "./computer-commands.js";
 import { HOST_PHASE } from "./timeline/index.js";
@@ -365,7 +367,7 @@ import { settingOptions } from "./computer-keys.js";
 import { archilAccount, withArchilKey } from "./workspace/archil-key.js";
 import { panePlacementRefusal } from "./workspace/pane-folder.js";
 import { type WorkspaceDisk, workspaceDiskOf } from "./workspace/workspace-disk.js";
-import { ARCHIL_SETTINGS_KEY, agentDiskKey, agentDiskRow, placedDiskRegion, runDiskRegion, agentsOnDisk, ARCHIL_DISK_ID, archilPlacementEnabled, archilProviderSettings, archilRegionsEnabled, archilSettingsFromEnv, forgetRunDisk, inArchilMode, loadArchilSettings, NO_SHELL_WORDS, noExecRegionOf, runDiskKept, workspaceOfDisk } from "./archil-settings.js";
+import { ARCHIL_SETTINGS_KEY, agentDiskKey, agentDiskRow, placedDiskRegion, runDiskRegion, agentsOnDisk, ARCHIL_COMPUTER_REGION_ENV, ARCHIL_DISK_ID, archilPlacementEnabled, archilProviderSettings, archilRegionsEnabled, archilSettingsFromEnv, ArchilSettingsEnvInvalid, existingMachineRegion, forgetRunDisk, inArchilMode, loadArchilSettings, NO_SHELL_WORDS, noExecRegionOf, runDiskKept, workspaceOfDisk } from "./archil-settings.js";
 import { forgetLearningWork } from "./learning-work.js";
 import { computerOfPlace, type ComputerKind, type ComputerSetting, type PlaceView, settingOfDefinition } from "./computer-setting.js";
 import { type ComputerRoutes, createComputerRoutes, folderModeOf, hostCommandRefusals } from "./computers.js";
@@ -384,14 +386,17 @@ import { redacted } from "./key-refusal.js";
 import { serveFile } from "./serve-file.js";
 import { BODY_FIELDS, hasExactFields, RUN_FIELDS } from "./body-fields.js";
 
-/** The routes that drive a run (its agent's next turn, a raise that resumes it, its computer): on a run whose computer has
- *  open egress, a server token's alone (routeOf). An approval's answer is not one: it answers a call the run's agent asked,
- *  and adds none, and it takes the owner's session alone, so the run would wait on it for good. An answer with a
- *  note, words the model would read, is refused on such a run (routes/run-commands.ts answerApproval). */
-/** Why a grade with words is refused on a run whose computer has open egress from any caller but a server token: its
- *  feedback round would reopen the run for another turn on them (runner/feedback-round.ts). */
-const OPEN_RUN_LABEL = "This run's computer has open egress, and a grade's label would reopen it for another turn on the open network, which only this server's token drives. Nothing was graded: grade it again without a label, or send the label from the host.";
+/** Why a grade with words is refused from any caller but a server token on a run that is its host's to drive: its feedback
+ *  round would reopen the run for another turn on them (runner/feedback-round.ts). */
+const HOST_DRIVEN_LABEL: Readonly<Record<HostDriven, string>> = {
+  open_egress: "This run's computer has open egress, and a grade's label would reopen it for another turn on the open network, which only this server's token drives. Nothing was graded: grade it again without a label, or send the label from the host.",
+  existing_computer: "This run works on a computer its host named, and a grade's label would reopen it for another turn there, which only this server's token drives. Nothing was graded: grade it again without a label, or send the label from the host.",
+};
 
+/** The routes that drive a run (its agent's next turn, a raise that resumes it, its computer): on a run that is its host's
+ *  to drive (HostDriven), a server token's alone (routeOf). An approval's answer is not one: it answers a call the run's
+ *  agent asked, and adds none, and it takes the owner's session alone, so the run would wait on it for good. An answer with
+ *  a note, words the model would read, is refused on such a run (routes/run-commands.ts answerApproval). */
 const OPEN_RUN_DRIVES: ReadonlySet<string> = new Set(["sendMessage", "resumeRun", "startRun", "raiseRunCap", "takeOverRunComputer", "createRunComputerViewer", "callRunComputer"]);
 
 export const CONTRACT = "agentrun.v2/0";
@@ -524,6 +529,9 @@ export type ServeOptions = {
   /** AGENTRUN_WORKSPACE_TOKENS (workspace-scope.ts): the ids of the tokens whose every request must carry the
    *  AgentRun-Workspace header; only with apiOnly. */
   workspaceTokens?: readonly string[];
+  /** AGENTRUN_EXISTING_COMPUTER_TOKENS (existing-computer-start.ts): the ids of the tokens that may start a run on a
+   *  computer that exists already (RunCreate `computer`). None, and no caller may. */
+  existingComputerTokens?: readonly string[];
   /** The launch hook (AGENTRUN_LAUNCH_HOOK_URL and _SECRET, trigger-launch-hook.ts): each trigger firing that would start
    *  a run is handed to the host instead, which starts it through the API. None, firings start their runs here. */
   launchHook?: LaunchHook;
@@ -1178,6 +1186,11 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
        *  capabilities route answers it (egressOpenHere); false here, where no server's options are read. A runner from before
        *  it ignores the field and holds the run to the list, which reaches less. */
       egress_open: false as boolean,
+      /** Whether a listed server token's run can work on a computer that exists already here (RunCreate `computer`,
+       *  existingcomputer/1): the operator lists a token for it, the launch hook has a host to ask for one that does not
+       *  run, a provider's key opens one, and every runner knows the field. The capabilities route answers it; false here,
+       *  where no server's options are read. */
+      existing_computer: false as boolean,
       run_mcp_grants: true,
       media_program: false,
       inline_media_program: false,
@@ -1623,6 +1636,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // The runner beside this server, as its run's route of a paired box names it (Serve.beside): a new name and
   // incarnation at each start, so a route an earlier start's runner left names a runner that is gone, and goes stale.
   const beside = { runner: runnerName(), incarnation: randomUUID() };
+  noteOwnRunner(beside);
   // The data root's own lock, once the store is held (so a deploy on Postgres waits at the store's owner lock first): the
   // store's lock holds one store, but the data root also holds what the server writes beside it (its token, its seal key,
   // uploads, harness installs), which two servers on two stores (two Postgres schemas, or SQLite and
@@ -1641,6 +1655,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const token = tokens[0]!.token;
   // Checked as AGENTRUN_WORKSPACE_TOKENS is (workspace-scope.ts): an API-only server's, naming tokens it takes.
   workspaceTokensFrom((options.workspaceTokens ?? []).join(","), tokens.map((entry) => entry.id), options.apiOnly === true);
+  // Nor on a region no sandbox can be in (archil-settings.ts existingMachineRegion).
+  if (existingComputerTokensFrom((options.existingComputerTokens ?? []).join(","), tokens.map((entry) => entry.id)).length) existingMachineRegion(await loadArchilSettings(store, process.env), process.env);
   const workspaceHeldProvider = workspaceHeldProviders(process.env.AGENTRUN_WORKSPACE_HELD_PROVIDERS);
   // Given a token (AGENTRUN_TOKEN or AGENTRUN_TOKENS), a .token an earlier start made holds one this server refuses: it goes, so nothing
   // (a person told the token is there, a CLI that reads it) takes a dead token from it. A later start without one makes a
@@ -2386,6 +2402,41 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const paneReady = await check({ region: paneRegion });
     return "ok" in paneReady ? paneReady : ready;
   };
+  /** Why no computer that exists already could be opened here when it was last asked: said on the log once. */
+  let unopened: string | undefined;
+  /** The region a computer that exists already at `provider` is in (RunCreate `computer`), `kept` where a run's launch says
+   *  it, once it is known that a claim here can open it: by what the claim opens it with (workspace/existing-for-claim.ts
+   *  machineOptions). Undefined where none can, why on the server's log. Nothing is asked of the provider. */
+  const existingRegionAt = async (provider: string, kept?: string): Promise<string | undefined> => {
+    const disks = await loadArchilSettings(store, process.env);
+    const found = await (async () => {
+      const region = kept ?? existingMachineRegion(disks, archilEnv);
+      if (region === undefined) return { ok: false as const, why: `set ${ARCHIL_COMPUTER_REGION_ENV} to the region they are in` };
+      const opened = await machineOptions(provider, region, { kinds: await registryHere(claimRegistry(), runnerKeys()), keyOf: runnerKeys(), disks, env: archilEnv, ...(options.faux ? { keyTable: fauxOf().keyTable } : {}) });
+      return opened.ok ? { ok: true as const, region } : opened;
+    })().catch((error: unknown) => {
+      if (error instanceof ArchilSettingsEnvInvalid) return { ok: false as const, why: error.message };
+      throw error;
+    });
+    if (found.ok) return found.region;
+    if (found.why !== unopened) {
+      const line = logLine("existing_computer_unopened", { why: found.why, level: "warn" });
+      log ? log(line) : void process.stderr.write(`agentrun-serve: ${line}\n`);
+    }
+    unopened = found.why;
+    return undefined;
+  };
+  const existingMachine = async (named: NamedMachine, kept?: string): Promise<ExistingMachine> => {
+    const region = await existingRegionAt(named.provider, kept);
+    if (region === undefined) throw notOpenedHere();
+    return { ...named, region };
+  };
+  /** Whether a run can work on such a computer here now (features.existing_computer). */
+  const existingComputersHere = async (): Promise<boolean> => {
+    if (!existingComputerTokens.size || options.launchHook === undefined || !(await existingComputerKnown(store.runners))) return false;
+    for (const provider of EXISTING_PROVIDERS) if ((await existingRegionAt(provider)) !== undefined) return true;
+    return false;
+  };
   /** Where a run of an agent with computer `setting` has its shell here now (resolve-computer.ts runShellOf, in the
    *  folder mode of now, over the registry the claim reads): what runnable.ts lets a sandbox-only tool on the runner by,
    *  and capabilities show bash by. In Mode 2 a run with no computer has bash on Archil's serverless exec, where the
@@ -2767,6 +2818,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // fallbackPlace is declared later in startHolding. Its wrapper reads it only at request time.
     told,
     runnable,
+    existingMachine,
     // A capped run of a harness that sends each request with room for a least output its model budget cannot pay for
     // once (cap-short.ts shareShortOf: agy's), or a Claude Code pane's that cannot pay for its first prompt: refused at its
     // start, at the place it would run.
@@ -2984,6 +3036,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // of the one that opened a request is kept with it for its log line (tokenUsed), never the secret.
   const bearerOf = bearerCheck(tokens);
   const workspaceTokens = new Set(options.workspaceTokens ?? []);
+  const existingComputerTokens = new Set(options.existingComputerTokens ?? []);
   const tokenUsed = new WeakMap<IncomingMessage, string>();
   const { markRoute, observeRequest, routeLabel } = requestReporting({
     log,
@@ -3715,10 +3768,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
    *  `carried`: the names of the tool keys the run carries (run-keys.ts), each read as one this host holds. `held`: the
    *  run holds its computer (hold: true): kept from running by its model alone, it is not refused, and the refusal is
    *  returned for its launch, its start to answer it (computer-held.ts). `noFolder`: a computer held with no agent (POST
-   *  /v2/computers/held), its computer checked as one that holds no run's folder (computerReady). Answers the tools the
+   *  /v2/computers/held), its computer checked as one that holds no run's folder (computerReady). `existing`: the provider
+   *  of the computer that exists already, which the run works on in place of its agent's own: it opens here
+   *  (existingMachine), so only the rest is asked. Answers the tools the
    *  revision names that its run starts without (`leftOut`, runnable.ts Blocker.leftOut: never a refusal), checked in the
    *  env of every other check here, and a held run's refusal (`refused`). */
-  async function runnable(revision: Revision, place: Place, { capped = false, price = decisionPrice, carried = [], held = false, mediaOnly = false, hostLogin = false, noFolder = false, agent, pane, diskRegion, namedDisk, reading = false }: { reading?: boolean; capped?: boolean; price?: (model: string) => Promise<unknown>; carried?: readonly string[]; held?: boolean; mediaOnly?: boolean; hostLogin?: boolean; noFolder?: boolean; agent?: string; pane?: AttachCli; diskRegion?: string; namedDisk?: string } = {}): Promise<StartCheck | undefined> {
+  async function runnable(revision: Revision, place: Place, { capped = false, price = decisionPrice, carried = [], held = false, mediaOnly = false, hostLogin = false, noFolder = false, agent, pane, diskRegion, namedDisk, existing, reading = false }: { reading?: boolean; existing?: string; capped?: boolean; price?: (model: string) => Promise<unknown>; carried?: readonly string[]; held?: boolean; mediaOnly?: boolean; hostLogin?: boolean; noFolder?: boolean; agent?: string; pane?: AttachCli; diskRegion?: string; namedDisk?: string } = {}): Promise<StartCheck | undefined> {
     if (cliLearningOf(revision.body)) throw new ApiError("agent_not_runnable", "Continue in the original CLI session; this connection records learning without launching its tools.");
     if (sdkOf(revision.body)) throw new ApiError("agent_not_runnable", "This agent runs in its backend SDK. Call its SDK wrapper to start a task; AgentRun does not launch its tools or credentials.");
     const native = nativeOf(revision.body);
@@ -3740,7 +3795,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     if (pane !== undefined) await refuseHarness(paneHarnessOf(pane));
     // Claude Code's login as its folders are now, before the checks read env and the offers made with it.
     await loginNow();
-    const shape = { ...shapeOf(revision), place, ...(revision.body.place ? {} : { unnamed: true as const }) };
+    // On a computer that exists already (`existing`, its provider), whatever computer its agent has.
+    const shape = { ...shapeOf(revision), place, ...(revision.body.place ? {} : { unnamed: true as const }), ...(existing === undefined ? {} : { computer: { kind: "sandbox", provider: existing } }) };
     // A revision's MCP tools are checked as its save pinned them (its pin, never the server's listing now), for
     // a server still saved here; a granted tool its pin does not hold is said first, with how to pin it.
     const pin = ((revision as { mcpPin?: unknown }).mcpPin ?? {}) as McpPin;
@@ -3814,8 +3870,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       }
     }
     const disk = diskRegion ? { region: diskRegion } : defaults;
-    const checkComputer = (setting: RevisionComputer) => computerReady(setting, { noFolder, disk, reading, workspace: workspaceNow() ?? workspace ?? null });
-    const found = await blockersOf(withCarried(envAtPlace(env, shape.place), carried), shape, settings.get(), { capped, boxes: boxOffers, computerReady: checkComputer, shellOf: (setting) => shellOf(setting, disk), noExec: noExecRegionOf(disk), offers, mcp: pinnedTools, mcpUrl: (server: string) => (Object.hasOwn(pin, server) ? pin[server]!.url : undefined), mcpPinned: true, monid, decisionPrice: price, ...(modelHarness ? { modelHarness } : {}) });
+    const checkComputer = async (setting: RevisionComputer) => (existing !== undefined ? { ok: true as const } : await computerReady(setting, { noFolder, disk, reading, workspace: workspaceNow() ?? workspace ?? null }));
+    const found = await blockersOf(withCarried(envAtPlace(env, shape.place), carried), shape, settings.get(), { capped, boxes: boxOffers, computerReady: checkComputer, shellOf: async (setting) => (existing === undefined ? await shellOf(setting, disk) : "computer"), noExec: noExecRegionOf(disk), offers, mcp: pinnedTools, mcpUrl: (server: string) => (Object.hasOwn(pin, server) ? pin[server]!.url : undefined), mcpPinned: true, monid, decisionPrice: price, ...(modelHarness ? { modelHarness } : {}) });
     // A tool the run starts without is no refusal: its launch says why (tools_left_out), each tool once.
     const leftOut = found.flatMap((b) => (b.leftOut ? [b.leftOut] : [])).filter((one, index, all) => all.findIndex((other) => other.tool === one.tool) === index);
     // A pane may have no agent disk yet or a legacy disk with no region. Keep the
@@ -4193,6 +4249,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const { startCreatedRun, startInlineRun } = runCreateRoutes({
     env: base,
     byServerToken,
+    mayNameComputer: (req) => byServerToken(req) && existingComputerTokens.has(tokenUsed.get(req) ?? ""),
     store, runnerApart: options.runnerApart === true, agents, harnesses, log, bodyOf: runStartBody, handedBy, handedLaunchSecrets, startSeal, carriedOf,
     runBodyIssues, saveable, idempotent, refuseTakenRunId, startDepsFor, fetchGroupStart, scopeOf,
     stillOpens: (req) => { const key = keyUsed.get(req); return key === undefined || apiKeys.has(key); },
@@ -4243,7 +4300,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     if (body.media_program !== undefined && !mediaLaunch(body.media_program)) {
       issues.push({ field: "media_program", reason: "wrong_type", message: "Use version 1, language javascript or python, and nonempty code up to 64 KiB." });
     }
-    issues.push(...holdIssues(body), ...paneIssues(body), ...paneNameIssues(body));
+    issues.push(...holdIssues(body), ...paneIssues(body), ...paneNameIssues(body), ...existingComputerBodyIssues(body, options.launchHook !== undefined));
     issues.push(...runIdIssues(body.run_id, Date.now()));
     if (body.repo !== undefined && !(typeof body.repo === "string" && REPO_NAME.test(body.repo))) issues.push({ field: "repo", reason: "wrong_type", message: "repo is a GitHub repository as owner/name, one the agent is bound to" });
     if (body.archil_disk !== undefined) {
@@ -4378,9 +4435,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     refuseOpenLabel: async (req, runId) => {
       await refuseOthersComputer(runId);
       if (byServerToken(req)) return;
-      if ((await heldEgressOf(store.runs, runId, `Run ${runId}'s launch could not be read just now, so whether its computer has open egress is unknown. Nothing was graded: send it again.`)) === RUN_EGRESS_OPEN) {
-        throw new ApiError("not_continuable", OPEN_RUN_LABEL, { details: { reason: "open_egress" } });
-      }
+      const driven = await hostDrivenOf(store.runs, runId, `Run ${runId}'s launch could not be read just now, so whether only its host may send it a turn is unknown. Nothing was graded: send it again.`);
+      if (driven) throw new ApiError("not_continuable", HOST_DRIVEN_LABEL[driven], { details: { reason: driven } });
     },
     saveGrade: (agentId, grade, label) => keepGrade(store, agentId, grade, label, (launch) => !serverKeyMissing(env, { kind: "agentic", model: launch.model, native: Boolean(launch.native) })),
     auditGrade: (row, grade) => {
@@ -4611,6 +4667,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // features.tool_quota_check: whether a tool quota's `check` has a host to ask (the launch hook).
       // features.github_operator: whether a run's `github: "operator"` has a host to ask for its token (the launch hook).
       // features.egress_open: whether a run's `egress: "open"` can open its computer here (egressOpenHere).
+      // features.existing_computer: whether a run can work on a computer that exists already (existingComputersHere).
       // workflows.decisions: openrouter's models, from the catalog this server last read, never waited on.
       // learning_model: narrowed to the kinds of agent this server serves (servesConnectedLearning): on an API-only server,
       // which serves no connected agent's route, its answer is managed agents'.
@@ -4629,7 +4686,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         if (provider === GO_HOST_LOGIN && !runsOpenCode) continue;
         if ((await loginEgressUnkept(store.runners, store.settings, base, provider).catch(() => "unread")) === undefined) loginProviders.push(provider);
       }
-      const doc = { ...answer, sandbox, run_isolation: kept, learning_model: servedLearningModel(answer.learning_model, servesConnectedLearning(options.apiOnly === true)), harnesses, workflows: withListedModels(answer.workflows), learning: { ...answer.learning, ...learningKeptOf(options.apiOnly === true, options.launchHook !== undefined) }, tools: withHeld(answer.tools), ...storeSchema, runner_refused: runnerRefused, features: { ...answer.features, ...readyRunFeatures, ...(deviceAnswers.length ? { device_answers: deviceAnswers } : {}), webhooks: { ...answer.features.webhooks, env: options.envWebhook !== undefined }, push_devices: pushOn, messages: { ...answer.features.messages, ...messageFields, files: messageFiles, revision: revisionMoves, ...(options.apiOnly && messageFields.expect_mode ? { durable_answer: true } : {}) }, computers: { kinds: computerView.kinds.filter((kind) => kind.offered).map((kind) => kind.kind) }, triggers: { ...answer.features.triggers, public_url: Boolean(options.publicUrl) }, claude_login: loginServed, api_keys: { ...answer.features.api_keys, routes: !options.apiOnly }, workspaces: { ...answer.features.workspaces, enforced: options.apiOnly === true, required_for_tokens: (options.workspaceTokens ?? []).length > 0, echoed: options.apiOnly === true, accounts: options.apiOnly === true }, tool_quota_check: options.launchHook !== undefined, github_operator: options.launchHook !== undefined, model_login: loginStarts, model_login_providers: loginProviders, model_login_move: loginTaken, model_login_generation: loginStarts, model_login_store: (await modeNow().catch(() => 1)) === 2, message_check: messageChecks.on && (await messageCheckKnown(store.runners).catch(() => false)), run_tool_denies: runToolDenies, run_onepassword: runOnePassword, media_program: mediaReady, inline_media_program: options.apiOnly === true && mediaReady, operator_system: await operatorSystemKnown(store.runners).catch(() => false), egress_open: egressOpenHere(boxAllow, explicitNetwork, computerView, claimRegistry().PROVIDERS) } };
+      const doc = { ...answer, sandbox, run_isolation: kept, learning_model: servedLearningModel(answer.learning_model, servesConnectedLearning(options.apiOnly === true)), harnesses, workflows: withListedModels(answer.workflows), learning: { ...answer.learning, ...learningKeptOf(options.apiOnly === true, options.launchHook !== undefined) }, tools: withHeld(answer.tools), ...storeSchema, runner_refused: runnerRefused, features: { ...answer.features, ...readyRunFeatures, ...(deviceAnswers.length ? { device_answers: deviceAnswers } : {}), webhooks: { ...answer.features.webhooks, env: options.envWebhook !== undefined }, push_devices: pushOn, messages: { ...answer.features.messages, ...messageFields, files: messageFiles, revision: revisionMoves, ...(options.apiOnly && messageFields.expect_mode ? { durable_answer: true } : {}) }, computers: { kinds: computerView.kinds.filter((kind) => kind.offered).map((kind) => kind.kind) }, triggers: { ...answer.features.triggers, public_url: Boolean(options.publicUrl) }, claude_login: loginServed, api_keys: { ...answer.features.api_keys, routes: !options.apiOnly }, workspaces: { ...answer.features.workspaces, enforced: options.apiOnly === true, required_for_tokens: (options.workspaceTokens ?? []).length > 0, echoed: options.apiOnly === true, accounts: options.apiOnly === true }, tool_quota_check: options.launchHook !== undefined, github_operator: options.launchHook !== undefined, model_login: loginStarts, model_login_providers: loginProviders, model_login_move: loginTaken, model_login_generation: loginStarts, model_login_store: (await modeNow().catch(() => 1)) === 2, message_check: messageChecks.on && (await messageCheckKnown(store.runners).catch(() => false)), run_tool_denies: runToolDenies, run_onepassword: runOnePassword, media_program: mediaReady, inline_media_program: options.apiOnly === true && mediaReady, operator_system: await operatorSystemKnown(store.runners).catch(() => false), egress_open: egressOpenHere(boxAllow, explicitNetwork, computerView, claimRegistry().PROVIDERS), existing_computer: await existingComputersHere().catch(() => false) } };
       // Whom it serves now (serves-others.ts), its API keys as they are counted now among the facts: a key made since its start counts.
       if (readsRemedies({ servesOthers: await servesOthersOf(serverFacts()), writesSecrets: mayHoldSecrets(req) })) return send(res, 200, doc);
       // An unsigned caller reads no variable of the server's by name either; a signed one (an API-only server's backend)

@@ -284,7 +284,9 @@ for (const [why, message, account] of [
 
 test("a starter's DMARC verdict reads only the topmost Authentication-Results, only under the provider's authserv-id (Gmail's mx.google.com, none known elsewhere), and only dmarc=pass for the one From's own domain", () => {
   assert.equal(authservIdOf({ preset: "gmail", imap: { host: "imap.gmail.com", port: 993 } }), "mx.google.com");
-  assert.equal(authservIdOf({ preset: "other", imap: { host: "imap.gmail.com", port: 993 } }), "mx.google.com", "Gmail by its IMAP host too");
+  assert.equal(authservIdOf({ preset: "other", imap: { host: "imap.gmail.com", port: 993 } }), "mx.google.com", "Gmail by its IMAP host");
+  assert.equal(authservIdOf({ preset: "other", imap: { host: "IMAP.Gmail.com", port: 993 } }), "mx.google.com", "a host's case says nothing");
+  for (const host of ["imap.own.example", "mail.gmail.com", "imap.gmail.com.own.example"]) assert.equal(authservIdOf({ preset: "gmail", imap: { host, port: 993 } }), undefined, `the preset names no provider: ${host}`);
   for (const preset of ["fastmail", "icloud", "other"]) assert.equal(authservIdOf({ preset, imap: { host: `imap.${preset}.example`, port: 993 } }), undefined, preset);
   const from = "starter@example.com";
   const unfolded = GMAIL_PASS.replace(/\r\n[ \t]+/g, " ");
