@@ -698,3 +698,46 @@ test('reopened without sub-agents, the system note reports a background or foreg
     await b.close();
   }
 });
+
+function terminal(session) {
+  const frames = [];
+  const client = session.attach({ send: (frame) => void frames.push(frame) }, { submit: async () => {}, interrupt: async () => {} });
+  return { client, frames, notices: () => frames.filter((f) => f.message?.level === 'notice').map((f) => f.message.content) };
+}
+
+for (const background of [true, false]) {
+  test(`a terminal hears an agent finish only in the background (background ${background})`, { skip, timeout: 60_000 }, async (t) => {
+    const w = await world(t, (who, k) => who === MAIN && k === 0 ? { tools: [spawn('a', { run_in_background: background })] } : { text: 'done' });
+    const session = await w.open();
+    const one = terminal(session);
+    await session.send('go');
+    await completed(session);
+    assert.equal(w.children().get('a').failed, false);
+    assert.deepEqual(one.notices(), background ? ['The agent "a" has finished.'] : []);
+  });
+}
+
+test('a terminal stops one background agent with a call open and the main conversation continues', { skip, timeout: 60_000 }, async (t) => {
+  const idle = () => w.children().get('a')?.state === 'idle';
+  const w = await world(t, async (who, k) => {
+    if (who !== MAIN) return { tools: ['one', 'two'].map((q) => lookupBy(q).tool) };
+    if (k === 0) return { tools: [spawn('a', { run_in_background: true })] };
+    await until(idle);
+    return { text: 'main continues' };
+  }, { call: async () => (await until(idle), 'found') });
+  const session = await w.open();
+  const one = terminal(session);
+  await session.send('go');
+  await until(() => w.ran.length > 0);
+  const { id } = w.children().get('a');
+  one.client.receive({ event: { type: 'control_request', request_id: 'stop', request: { subtype: 'stop_task', task_id: id } } });
+  const response = () => one.frames.find((f) => f.message?.response?.request_id === 'stop')?.message.response;
+  await until(response);
+  assert.equal(response().subtype, 'success', JSON.stringify(response()));
+  await completed(session);
+  assert.deepEqual(w.ran, ['one']);
+  assert.equal(w.children().get('a').failed, true);
+  assert.ok(w.events.some((e) => e.conversation === id && e.type === 'tool_end'));
+  assert.ok(w.events.some((e) => !e.conversation && e.delta === 'main continues'));
+  assert.deepEqual(one.notices(), ['The agent "a" was stopped.']);
+});
