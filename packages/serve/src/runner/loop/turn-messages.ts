@@ -149,7 +149,7 @@ export function createTurnMessages(live: {
     followUp(text: string, requestId: string, origin?: MessageOrigin): Promise<void>;
   } | undefined;
   readonly session: AdapterSession | undefined;
-  readonly specNow: { readonly attached?: { held?(now?: number): boolean; readonly woken?: boolean }; readonly hooks?: { afterMessageSent?(): Promise<void>; afterSteerPlaced?(): Promise<void> } } | undefined;
+  readonly specNow: { readonly attached?: { held?(now?: number): boolean; stopped?(id: string): boolean; readonly woken?: boolean }; readonly hooks?: { afterMessageSent?(): Promise<void>; afterSteerPlaced?(): Promise<void> } } | undefined;
   flush(): Promise<void>;
   /** Stops the turn that begins with a client's message, where the client's stop of it came first. What it returns is
    *  called once the message is on the record (adapter-loop.ts). */
@@ -236,10 +236,11 @@ export function createTurnMessages(live: {
   /** The end of the turn that answers a CLI's steer (steerCli): the turn in flight, or the next one its session started for
    *  it. One the turn that ended never took (it ended as the steer was placed) is placed again, which writes nothing twice
    *  and starts the session's next turn. A person's that a stop left unread in an open turn is carried by that turn's
-   *  recovery, with every other still unread. Another stop before the model read them stops them all, and one that came
-   *  before that turn began stops this message alone: on the record and in the session as stopped, never sent again. A
-   *  turn that ends without the model taking it is that end: its row stays untaken. A person's that its session lost
-   *  (AdapterSession.lost: its turn failed before the program wrote it) is sent as a turn of its own. */
+   *  recovery, with every other still unread but those a stop is kept for. Another stop before the model read them stops
+   *  them all, and one that came before that turn began stops its message alone: on the record and in the session as
+   *  stopped, never sent again. A turn that ends without the model taking it is that end: its row stays untaken. A
+   *  person's that its session lost (AdapterSession.lost: its turn failed before the program wrote it) is sent as a turn
+   *  of its own. */
   const cliSteerAnswered = async (theSession: AdapterSession, steerId: string): Promise<TurnEnd> => {
     const steer = cliSteers.get(steerId);
     if (!steer) return theSession.turnEnd();
@@ -259,6 +260,10 @@ export function createTurnMessages(live: {
       await stopping();
     }
     const inTurn = [steerId, ...unreadSteers()];
+    // The recovery sends all that is unread: one behind this that its person stopped is withdrawn first, and on the
+    // record after this one, as they were sent.
+    const behind = leftUnread() ? unreadSteers().filter((id) => live.specNow?.attached?.stopped?.(id)) : [];
+    if (behind.length > 0) await theSession.stopUnread?.(behind);
     if (leftUnread()) await theSession.recover();
     const end = await Promise.race([steer.recorded.then(() => undefined), theSession.turnEnd()]);
     if (end !== undefined && !takenIds.has(steerId)) {
@@ -266,7 +271,11 @@ export function createTurnMessages(live: {
     }
     await steer.recorded;
     cliSteers.delete(steerId);
-    return theSession.turnEnd();
+    await onRecord(behind);
+    const ended = await theSession.turnEnd();
+    // Stopped once its CLI had them and before the model did: those the CLI never kept are the next message's to carry.
+    if (ended.status === "interrupted" && !live.stopped && theSession.state === "open_turn") await theSession.stopUnread?.(inTurn.filter((id) => !behind.includes(id) && takenIds.has(id)));
+    return ended;
   };
 
   /** The messages of `ids`, stopped before the model read them: withdrawn from the session first, so a runner lost before
@@ -274,14 +283,19 @@ export function createTurnMessages(live: {
    *  stop after them. */
   const stoppedUnread = async (theSession: AdapterSession, ids: readonly string[]): Promise<TurnEnd> => {
     await theSession.stopUnread?.(ids);
+    await onRecord(ids);
+    await live.escape();
+    return { status: "interrupted" };
+  };
+
+  /** The withdrawn messages of `ids` on the record, in their order, their rows taken with it. */
+  const onRecord = async (ids: readonly string[]): Promise<void> => {
     tookNow(ids);
     for (const id of ids) {
       await cliSteers.get(id)?.recorded;
       cliSteers.delete(id);
       if (steeredIn.includes(id)) steeredIn.splice(steeredIn.indexOf(id), 1);
     }
-    await live.escape();
-    return { status: "interrupted" };
   };
 
   /** A message queued in pi as a steer of the turn in flight: the turn's end waits on it (steeredIn). */

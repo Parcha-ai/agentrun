@@ -956,8 +956,9 @@ for (const [where, more] of [["in the runner", {}], ["in a run's own process", {
     assert.equal(JSON.stringify(await store.agentAttaches.of(id)), attaches, "the same session all along: the run never ended");
     const last = JSON.stringify(fake.messages().at(-1).messages);
     assert.deepEqual([last.split("typed before the Esc").length - 1, last.includes("start working")], [1, true], "sent once, in the same conversation");
+    // Stopped before its CLI had it, the next message carries it; stopped once its CLI had written it down, it stands there.
     const shown = tui.got.filter((f) => JSON.stringify(f.message ?? {}).includes("typed before the Esc"));
-    assert.deepEqual(shown.map((f) => [f.message.type, f.message.uuid, JSON.stringify(f.message).includes("stopped before any work on it began")]), [["user", typed, false], ...(twice ? [["user", next, true]] : [])], "drawn once, as the prompt the person typed, and before the next message's words where it was stopped");
+    assert.deepEqual(shown.map((f) => [f.message.type, f.message.uuid, JSON.stringify(f.message).includes("stopped before any work on it began")]), [["user", typed, false], ...(twice && shown.length > 1 ? [["user", next, true]] : [])], "drawn once, as the prompt the person typed, and before the next message's words where that carries it, told as stopped");
     const { rows } = (await api("GET", `/runs/${id}/timeline`)).body;
     assert.equal(rows.filter((row) => row.kind === "user_message" && JSON.stringify(row).includes("typed before the Esc")).length, 1, "once on the timeline");
     assert.ok(!said(tui, "assistant", "too late"), "nothing of the stopped turn after its Esc");

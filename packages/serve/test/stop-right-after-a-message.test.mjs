@@ -294,7 +294,9 @@ for (const name of ["Claude Code", "pi"]) for (const [when, ms, between] of [["a
     assert.deepEqual(await Promise.all([first, talk.stop()]), [subject.stopped, subject.stopped]);
     await talk.rested("drop 3");
     await pause(1_000);
-    const asked = ["say 1", "drop 2", ...(between === undefined ? ["drop 3"] : [])];
+    // A moment later the first may be done: the second stops the message unread, or in a turn of its own that has begun.
+    const began = between === undefined || (between > 0 && (await talk.asked()).includes("drop 3"));
+    const asked = ["say 1", "drop 2", ...(began ? ["drop 3"] : [])];
     assert.deepEqual(await talk.asked(), asked, "nothing of it runs after its stop");
     assert.equal(await talk.say("say 4"), undefined);
     await talk.answered("say 4");

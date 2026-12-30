@@ -214,6 +214,43 @@ test("a stop kept for a message before its turn began stops it alone, and asks t
   assert.deepEqual([log, claim.steerAfterStop()], [[["withdrawn", "first"], "first"], "second"]);
 });
 
+// The session withdraws those of them that its CLI never kept: the next message carries them, told as stopped.
+for (const [status, told] of [["interrupted", [["ahead", "typed"]]], ["completed", []]]) {
+  test("a turn of messages the model was to read that ends " + status + " tells its session of them: " + told.length, async () => {
+    const withdrawn = [];
+    const claim = createTurnMessages({ escape: assert.fail });
+    await place(claim, async () => {}, "ahead");
+    await place(claim, async () => {}, "typed");
+    const on = { state: "open_turn", async steer() {}, turnEnd: async () => ({ status }), async recover() { claim.tookNow(["ahead", "typed"]); }, async stopUnread(ids) { withdrawn.push([...ids]); } };
+    assert.equal(claim.steerAfterStop(), "ahead");
+    assert.deepEqual(await claim.cliSteerAnswered(on, "ahead"), { status });
+    assert.deepEqual(withdrawn, told);
+  });
+}
+
+// Its stop came while the message ahead of it, sent without a terminal, was still unread too.
+for (const [name, again, want, end] of [
+  ["the turn that answers the one ahead goes without it, and it comes on the record after that one", false, [["withdrawn", "typed"], "recovered", "ahead", "typed"], { status: "completed" }],
+  ["another stop before the model read the one ahead stops that one as well", true, [["withdrawn", "typed"], "recovered", ["withdrawn", "ahead", "typed"], "ahead", "typed", "stop"], { status: "interrupted" }],
+]) {
+  test("a stop kept for a message behind another: " + name, async () => {
+    const log = [], stopped = new Set(["typed"]);
+    const claim = createTurnMessages({ specNow: { attached: { stopped: (one) => stopped.has(one) } }, begun: (one) => void stopped.delete(one), escape: async () => void log.push("stop") });
+    await place(claim, async () => void log.push("ahead"), "ahead");
+    await place(claim, async () => void log.push("typed"), "typed");
+    const on = {
+      state: "open_turn", async steer() {}, async interrupt() {}, turnEnd: async () => end,
+      async recover() { log.push("recovered"); if (!again) claim.tookNow(["ahead"]); },
+      async stopUnread(ids) { log.push(["withdrawn", ...ids]); },
+    };
+    assert.equal(claim.steerAfterStop(), "ahead");
+    assert.deepEqual(await claim.cliSteerAnswered(on, "ahead"), end);
+    await drain();
+    assert.deepEqual(log, want);
+    assert.deepEqual([claim.steerAfterStop(), [...stopped]], [undefined, []]);
+  });
+}
+
 for (const during of [false, true]) {
   test("the answer waits for the write when receipt comes " + (during ? "as the turn ends" : "before the race"), async () => {
     const claim = createTurnMessages({});
