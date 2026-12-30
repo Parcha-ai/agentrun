@@ -315,3 +315,95 @@ for (const [opened, when] of [["silent", "before the first word of its answer: n
     await at.cancelled(count, opened === "silent" ? [crane] : []);
   });
 }
+
+// Codex saves a batch of rollout lines when the journal step ends. Stop immediately before the write or just
+// after its commit. Count UserMessage receipts, so the two messages with the same words have distinct positions.
+function loseAtMessage(t, when, position) {
+  const commit = RunStorage.prototype.commit;
+  const batchesOf = new Map();
+  let saved = 0;
+  let at;
+  let before;
+  t.mock.method(RunStorage.prototype, "commit", async function (batches, ...rest) {
+    if (before !== undefined) return commit.call(this, batches, ...rest);
+    const entries = batches.flat().map((write) => write.value);
+    for (const entry of entries) {
+      if (entry?.kind !== "kernel.start" || entry.data.name !== "journal") continue;
+      const messages = Object.entries(entry.data.input.streams)
+        .filter(([stream]) => stream.startsWith("rollout:"))
+        .flatMap(([, stream]) => stream.entries)
+        .filter(({ data }) => data && JSON.parse(data).payload?.item?.type === "UserMessage");
+      batchesOf.set(entry.data.stepId, messages.length);
+    }
+    const ends = entries.filter((entry) => entry?.kind === "kernel.end");
+    const added = ends.reduce((sum, entry) => sum + (batchesOf.get(entry.data.stepId) ?? 0), 0);
+    const submitted = entries.some((entry) => entry?.kind === "kernel.submission" && entry.data.kind === "prompt");
+    const lose = at && (when === "submitted" ? submitted : saved + added >= position);
+    if (!lose || when !== "before") {
+      const result = await commit.call(this, batches, ...rest);
+      saved += added;
+      if (!lose) return result;
+    }
+    before = at.posts().length;
+    await at.crashRunner();
+    throw new Error("the runner died");
+  });
+  return {
+    arm: (server) => { at = server; },
+    saved: (n) => until(() => saved >= n, 60_000, `Codex saved message ${n}`),
+    lost: () => until(() => before, 60_000, "the runner lost at the session write"),
+  };
+}
+
+for (const [from, what] of [
+  ["person", "a person's message appears once"],
+  ["team", "a lead's message to a worker appears once"],
+  ["equal", "two equal messages each appear once"],
+  ["wake", "a wake's message appears once"],
+]) {
+  const trigger = from === "team" || from === "wake";
+  const count = from === "equal" ? 2 : 1;
+  const cuts = ["before", "after"];
+  if (from === "wake" || from === "person") cuts.push("submitted");
+  for (const when of cuts) {
+    const point = when === "submitted" ? "before the timeline write" : `${when} Codex saves the message`;
+    test(`codex: ${what} when another runner takes over ${point}`, { timeout: 120_000 }, async (t) => {
+      const loss = loseAtMessage(t, when, count + 1);
+      const at = await running(t, "codex", { first: "answered", rounds: count + 1 });
+      const completed = () => until(async () => (await at.read()).status === "completed" && (await at.store.runs.get(at.id)).runner === null, 60_000, "the answer");
+      await at.request(1);
+      await loss.saved(1);
+      // Both a wake queued behind the turn and a follow-up that reopens the run start their own turn.
+      const reopen = when === "submitted" && from === "person";
+      if (reopen) {
+        at.letGo();
+        await completed();
+      }
+      loss.arm(at);
+      const words = "Also say the word crane.";
+      for (let n = 1; n <= count; n++) {
+        // The command a schedule writes for a team message (mid_turn) or the run's own wake.
+        const message = trigger ? "firing:1" : await at.say(words, reopen ? KEY_ONE : undefined);
+        if (trigger) {
+          const origin = { kind: "trigger", source: "schedule", owner: false, trigger_id: "trg_1" };
+          await at.store.command(at.id, { kind: "steer", body: { text: words, message_id: message, origin, answers: false, ...(from === "team" ? { mid_turn: true } : {}) } });
+        }
+        if (!reopen) {
+          await at.taken(message);
+          at.letGo(n);
+        }
+        if (n < count) {
+          await at.request(n + 1);
+          await loss.saved(n + 1);
+        }
+      }
+      const before = await loss.lost();
+      at.letGo(count + 1);
+      await at.request(before + 1);
+      await completed();
+      const rows = (await at.api("GET", `/runs/${at.id}/timeline`)).body.rows;
+      assert.deepEqual(rows.filter((row) => row.text === words).map((row) => row.origin ?? row.kind), Array(count).fill(trigger ? "trigger" : "user_message"));
+      assert.deepEqual(at.posts().slice(before).map((post) => times(post, words)), [count]);
+    });
+  }
+}
