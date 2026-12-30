@@ -6,7 +6,7 @@ import Foundation
 /// itself a session of its own is in no group of ours any more. macOS still knows which app is responsible for it, as
 /// its privacy prompts name that app. What launchd starts, or an app opened with `open`, is responsible for itself: that
 /// is not found, and nothing here says it is.
-enum Leftovers {
+public enum Leftovers {
 	/// Private, so found at run time; where it is missing nothing is found and nothing is ended.
 	private static let responsible: (@convention(c) (pid_t) -> pid_t)? = {
 		guard let found = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "responsibility_get_pid_responsible_for_pid") else { return nil }
@@ -27,8 +27,8 @@ enum Leftovers {
 		return String(cString: path).contains(".xpc/Contents/MacOS/")
 	}
 
-	/// SIGTERM, then SIGKILL 2 s later, as Exec does.
-	static func end(of app: pid_t = getpid()) async {
+	/// SIGTERM, then SIGKILL 2 s later, as Exec does. Answers after 5 s at most, whatever still runs.
+	public static func end(of app: pid_t = getpid()) async {
 		let from = Date()
 		var asked = Set<pid_t>()
 		while Date().timeIntervalSince(from) < 5 {
