@@ -201,6 +201,9 @@ const abortable = <T>(work: Promise<T>, signal: AbortSignal): Promise<T> =>
   });
 export { signatureOf } from "./standard-webhooks.js";
 
+/** The mark of a run that stands at its stop, ended at `endedAt` by its row: the same however often, and by whom, it is told. */
+export const stopMarkerOf = (endedAt: number): string => `stopped:${new Date(endedAt).toISOString()}`;
+
 /** The mark of the wait a run stands at, its webhook-id's marker: one per ask, however often or whenever the run is read,
  *  so every read of the same ask makes the same webhook-id. A question's is its waiting row (run-view.ts withAsks: the
  *  asked call's result, `:waiting`); an approval's, the call it holds; a budget pause's, its time and its cap; a hand-over's, when it
