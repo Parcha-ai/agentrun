@@ -235,6 +235,15 @@ test("a turn's end repeats its last message as that one reads", async (t) => {
   const more = " and more plain words".repeat(40);
   await append(store, "p1", [says(`It is ${ONE}`), says(`${TWO}${THREE}${more}`), done(`${TWO}${THREE}${more}`)].map((text) => ({ path: "b.jsonl", text })));
   assert.ok((await pagesOf(store, "p1", 1)).text.endsWith(says(`It is ${COVER}`) + says(`${COVER}${more}`) + done(`${COVER}${more}`)));
+  // And where the file holds its messages in one of Codex's two forms, each piece on a page of its own, with a long message
+  // of the other form or none between them.
+  for (const [n, form] of [0, 1, 0, 1].entries()) {
+    const one = (text, of = form) => `${says(text).split("\n")[of]}\n`;
+    const between = n < 2 ? [] : [one("Plain words. ".repeat(100), 1 - form)];
+    const pieces = [one(`It is ${ONE}`), ...between, one(`${TWO}${THREE}${more}`), done(`${TWO}${THREE}${more}`)];
+    await append(store, "p1", pieces.map((text) => ({ path: `c${n}.jsonl`, text })));
+    assert.ok((await pagesOf(store, "p1", 1)).text.endsWith([one(`It is ${COVER}`), ...between, one(`${COVER}${more}`), done(`${COVER}${more}`)].join("")), `file ${n}`);
+  }
 });
 
 test("a page is read with what each of its own speakers said beside it, however much another said in between", async (t) => {

@@ -42,8 +42,11 @@ function lineOf(text: string): Json | undefined {
   }
 }
 
+/** The two forms Codex writes a message in, by what says it: a file has it in both or in one. */
+const FORMS: readonly string[] = ["agent_message", "message main: output_text"];
+
 /** What speaks in `text`, and how many letters each of them must have said before it for what it repeats of itself to be
- *  among them: a turn's end repeats its last message. */
+ *  among them: a turn's end repeats its last message, in either form. */
 export function speakersIn(text: string): Map<string, number> {
   const speakers = new Map<string, number>();
   for (const one of text.split("\n")) {
@@ -51,8 +54,7 @@ export function speakersIn(text: string): Map<string, number> {
     if (!line) continue;
     for (const { of, holder, key, again } of slotsOf(line)) {
       const repeats = again ? (holder[key] as string).length : 0;
-      const speaker = again ? "agent_message" : of;
-      speakers.set(speaker, Math.max(speakers.get(speaker) ?? 0, repeats));
+      for (const speaker of again ? FORMS : [of]) speakers.set(speaker, Math.max(speakers.get(speaker) ?? 0, repeats));
     }
   }
   return speakers;
