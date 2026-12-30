@@ -61,7 +61,10 @@ export interface AttachTap {
    *  carries; `carried`: the ids of all of them). */
   message(message: Frame, submission?: string, carried?: readonly string[]): void;
   /** The turn goes on past a result of the CLI's: its sub-agents still work. */
-  turnStarted(): void;
+  turnGoesOn(): void;
+  /** Whether the turn may go on past the result just sent: a sub-agent works, or the CLI has the answer of one still to
+   *  hand on. The harness says so with the result, and takes it back once it knows. */
+  mayGoOn?: boolean;
   /** A turn was stopped or ended with no result from the CLI: clients get one (ClaudeAttachHub.turnEnded). */
   turnEnded(): void;
   /** Words of the harness's own for the person (a summary that failed): every client is sent them as a notice. */
@@ -303,6 +306,9 @@ const said = (error: unknown): string => {
   return text.startsWith('agentrun:') ? text : `agentrun: ${text}`;
 };
 
+/** The frame that says a turn of the main conversation has begun. A terminal of before passes it over. */
+const STARTS: Frame = { live: { starts: true } };
+
 export class ClaudeAttachHub implements AttachTap {
   context?: (() => Promise<unknown>) | undefined;
   /** Clients sent their history, to whom each live message goes. */
@@ -319,6 +325,10 @@ export class ClaudeAttachHub implements AttachTap {
   /** Where the drive's turn stands for clients: none yet, one running whose result they have not been sent, or its result
    *  sent (after which, for its clients, no turn runs, though the drive may still be winding one down). */
   private last: 'none' | 'turn' | 'result' = 'none';
+  mayGoOn = false;
+  /** Whether the clients have been sent something of the turn that runs which their terminals draw as work: its start, or
+   *  words of its answer. */
+  private atWork = false;
   /** The answer the model is writing now, and the clients that were here when it began: one that joins in its middle is
    *  sent it whole once it ends. */
   private writing: { readonly id: string; readonly clients: readonly AttachClient[] } | undefined;
@@ -338,6 +348,12 @@ export class ClaudeAttachHub implements AttachTap {
 
   constructor(private readonly source: AttachSource) {}
 
+  /** The end of the session's turn is sent and nothing of a next one: for the clients none runs, though the drive may not be
+   *  done with it. Never while the turn may go on with its sub-agents. */
+  get rested(): boolean {
+    return this.last === 'result' && !this.mayGoOn;
+  }
+
   /** How many clients are attached. */
   get size(): number {
     return this.live.size + this.joining.size;
@@ -347,9 +363,12 @@ export class ClaudeAttachHub implements AttachTap {
     const carried = ids.map(sentAs);
     // The CLI stamps its own ids on a turn's first answer alone, and says by this frame when it takes each message.
     if (message.type === 'command_lifecycle') {
-      if (message.state === 'started') this.taken.push(...(this.sent.get(message.command_uuid) ?? []));
+      const ids = this.sent.get(message.command_uuid);
       if (message.state === 'started' || message.state === 'cancelled') this.sent.delete(message.command_uuid);
-      return;
+      if (message.state !== 'started' || !ids) return;
+      this.taken.push(...ids);
+      // One it took once a turn had ended begins the next.
+      return this.begins();
     }
     if (message.type === 'stream_event') return this.streamed(message);
     let shown = liveMessage(message, submission);
@@ -362,6 +381,8 @@ export class ClaudeAttachHub implements AttachTap {
     }
     this.take(shown.uuid);
     this.last = shown.type === 'result' ? 'result' : 'turn';
+    // A message that came in, drawn as a prompt or as a notice (fromRunner), leaves it as it is.
+    if (shown.type === 'assistant' || shown.type === 'result') this.atWork = shown.type === 'assistant';
     // Of an answer a stop or a refusal cut, nothing more is sent.
     if (shown.type === 'result') this.writing = undefined;
     this.sessionId = shown.session_id;
@@ -389,6 +410,7 @@ export class ClaudeAttachHub implements AttachTap {
   private streamed(message: Frame): void {
     if (message.parent_tool_use_id !== undefined && message.parent_tool_use_id !== null) return;
     const event = message.event as { type?: unknown; index?: unknown; message?: { id?: unknown }; delta?: { type?: unknown; text?: unknown } } | undefined;
+    if (event?.type === 'message_start') this.begins();
     if (event?.type === 'message_start') this.writing = typeof event.message?.id === 'string' ? { id: event.message.id, clients: [...this.live] } : undefined;
     if (!this.writing || event?.type !== 'content_block_delta' || event.delta?.type !== 'text_delta') return;
     for (const client of this.writing.clients) if (this.live.has(client)) this.deliver(client, { live: { id: this.writing.id, at: event.index, text: event.delta.text } });
@@ -411,9 +433,25 @@ export class ClaudeAttachHub implements AttachTap {
     for (const client of this.live) this.deliver(client, { message: this.tasks });
   }
 
-  /** The drive started a turn: a joining client reads it as running, before its first message is sent. */
+  /** The drive started a turn: its clients see the run at work, and one that joins reads it as running, before its first
+   *  message is sent. */
   turnStarted(): void {
+    this.begins();
+  }
+
+  /** A client that joins now joins a running turn, though the CLI gave the main conversation's result. That one rests, so
+   *  no terminal is shown at work for it. */
+  turnGoesOn(): void {
     this.last = 'turn';
+  }
+
+  /** A turn of the main conversation begins. A terminal shows work, and sends a stop, only from an answer's first words on:
+   *  its clients are told of the turn before that, once. */
+  private begins(): void {
+    this.last = 'turn';
+    if (this.atWork) return;
+    this.atWork = true;
+    for (const client of this.live) this.deliver(client, STARTS);
   }
 
   /** A late tool result looks like a new turn to the terminal. Restore rest only if no new turn has started. */
@@ -490,6 +528,7 @@ export class ClaudeAttachHub implements AttachTap {
       for (const one of kept) if (!(one.message && had.has((one.message as Frame).uuid))) this.deliver(client, one);
       // After the history, always: the terminal fills its list of background commands from it alone.
       this.deliver(client, { message: this.tasks });
+      if (this.atWork) this.deliver(client, STARTS);
       this.live.add(client);
     });
     return {

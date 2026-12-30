@@ -3,7 +3,7 @@
 // Over a fetch with no port that answers Archil's delegations API and records each call.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ArchilDelegationError, FolderHeld, listDelegations, takeOverFolder } from "../dist/workspace/folder-takeover.js";
+import { ArchilDelegationError, folderHeld, FolderHeld, listDelegations, takeOverFolder } from "../dist/workspace/folder-takeover.js";
 
 const KEY = "fake-archil-account-key-0003";
 const DISK = "dsk-00000000000a7a01";
@@ -38,6 +38,17 @@ test("a folder no one holds is free once the provider says its box is gone: noth
   assert.equal(asked, 1);
   assert.equal(revokes(fake).length, 0, "another pane's folder is never touched");
   assert.equal(fake.calls[0].auth, `Bearer ${KEY}`);
+});
+
+test("folderHeld reads whether any client holds the folder or one in it, and revokes nothing; a refused read is an error, never a free folder", async () => {
+  const at = (path, isOrphaned = false) => ({ clientId: "c1", inodeId: 7, path, isPending: false, isOrphaned });
+  for (const [holds, held] of [[[], false], [[at("runs/r1/work")], true], [[at("runs/r1/work/deep", true)], true], [[at("runs/r1/work2")], false], [[at("runs/r2/work")], false]]) {
+    const asked = [];
+    const control = { key: async () => "k", region: "aws-us-east-1", baseUrl: "http://127.0.0.1:9", fetch: async (url, init) => (asked.push(init.method), Response.json({ data: { delegations: holds } })) };
+    assert.equal(await folderHeld(control, "dsk-1", "/runs/r1/work/"), held);
+    assert.deepEqual(asked, ["GET"]);
+  }
+  await assert.rejects(folderHeld({ key: async () => "k", region: "aws-us-east-1", baseUrl: "http://127.0.0.1:9", fetch: async () => new Response("no", { status: 500 }) }, "dsk-1", "runs/r1/work"), ArchilDelegationError);
 });
 
 test("a live holder keeps its folder, and so does an orphaned one whose box the provider still has; nothing is revoked", async () => {

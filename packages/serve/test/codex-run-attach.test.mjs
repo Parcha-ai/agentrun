@@ -2382,8 +2382,9 @@ for (const late of [false, true]) {
   });
 }
 
-// A run's own process tells its runner whether a client is attached, and only that: a runner's close hands such a run back
-// at once, and drains one with no client as any other.
+// A run's own process tells its runner when it is at rest with a client attached (Loop.heldForClients), and only that: a
+// runner's close hands such a run back at once, drains one with no client as any other, and one whose turn works until it
+// rests.
 for (const [name, client, drainMs] of [
   ["a client attached: handed back at once", "attached", 60_000],
   ["no client yet: drained", "none", 3_000],
@@ -2413,3 +2414,50 @@ for (const [name, client, drainMs] of [
     assert.equal(drained.length, client === "attached" ? 0 : 1, JSON.stringify(events.map((event) => event.type)));
   });
 }
+
+test("a runner closing on a codex run in its own process with a TUI attached, a command of some seconds under way: the command's whole output and the turn's end are kept, the run is handed on then, and the next claim goes on with it", { timeout: 240_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+  const LINES = 8;
+  const asks = (body) => JSON.stringify(body.input ?? "").includes("count slowly") && !JSON.stringify(body.input).includes("function_call_output");
+  const folder = await scratch(t);
+  const data = join(folder, "agents");
+  const [begun, over] = [join(folder, "begun"), join(folder, "over")];
+  const server = await codexServe(t, { data, runner: false }, {}, (body) => (asks(body) ? { name: "bash", arguments: JSON.stringify({ command: `echo > ${begun}; for i in $(seq ${LINES}); do echo counted-$i; sleep 0.5; done; echo > ${over}` }) } : "Codex answered."), { FAKE_CODEX_MODEL: "responses" });
+  const { store, gw, own, serverFacts } = server;
+  await store.agents.create({ id: "counter", name: "counter" }, { id: "rev-counter", kind: "agentic", body: { instructions: "Answer.", harness: "codex", tools: ["bash"] } });
+  const id = "run-counter";
+  await store.runs.create({ id, agentId: "counter", revisionId: "rev-counter" }, { body: launchBody({ input: { content: "" }, title: "t", place: { mode: "runner" }, harness: "codex", model: { provider: "openai", modelId: "gpt-test" }, caller: "token:default" }) });
+  const computerForClaim = async (launch) => streamingSandbox(runFolder(data, launch.agentId, launch.runId));
+  const runner = async () => {
+    const events = [];
+    const close = await startInProcessRunner(server.data, { faux: undefined, mcpOwn: own, serverFacts, childRuns: {}, computerForClaim, runnerTiming: { drainMs: 60_000 }, onEvent: (event) => void events.push(event) });
+    let closed;
+    t.after(() => (closed ??= close()));
+    return { events, close: () => (closed ??= close()) };
+  };
+  const first = await runner();
+  await until(async () => (await store.agentAttaches.of(id)).length > 0, "the session's front handed over", 60_000);
+  const tui = await dial(t, server, id);
+  assert.ok(tui, "the TUI attached");
+  void tui.turn("count slowly").catch(() => undefined);
+  await until(() => existsSync(begun), "the command under way", 60_000);
+  const from = Date.now();
+  assert.ok(!existsSync(over), "it is still under way as the runner closes");
+  await first.close();
+  assert.ok(Date.now() - from < 45_000, "handed on as its turn ended, not at the drain's bound");
+  const outputs = gw.seen.flatMap(({ body }) => (body.input ?? []).filter((item) => item.type === "function_call_output"));
+  assert.equal(outputs.length, 1, "the turn's next request carries the command's result, once");
+  for (let i = 1; i <= LINES; i++) assert.ok(JSON.stringify(outputs[0]).includes(`counted-${i}`), `line ${i} of its output: ${JSON.stringify(outputs[0])}`);
+  assert.equal(completed(tui), 1, "the TUI heard the turn end");
+  const row = await store.runs.get(id);
+  assert.deepEqual([row.state, row.runner], ["running", null], "released still running");
+  assert.deepEqual(first.events.filter((event) => event.type === "drained").map(({ held, left }) => [held, left]), [[1, 0]]);
+
+  await runner();
+  await until(async () => (await store.runs.get(id)).epoch > row.epoch && (await store.runs.get(id)).runner !== null, "claimed again", 60_000);
+  let again;
+  await until(async () => (again = await dial(t, server, id)) !== undefined, "the TUI attached again", 60_000);
+  assert.equal(gw.seen.length, 2, "nothing of the finished turn is asked again");
+  await again.turn("and now");
+  assert.equal(askedWith(gw, "and now"), 1);
+  assert.equal(gw.seen.length, 3);
+});

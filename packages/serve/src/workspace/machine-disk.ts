@@ -38,12 +38,16 @@ export function checkMachineFolders({ folder, files }: MachineFolders): void {
   }
 }
 
+/** The text every background command of the run whose own files are in `files` starts with, which does nothing: how its
+ *  commands are told from another run's on the machine, whose daemon lists every one since it started. */
+export const ownCommands = (files: string): string => `: '${files.replaceAll("'", `'\\''`)}'; `;
+
 /** The run's two folders on `computer`'s own disk, each a Workspace. A background process started through `folder` runs
  *  there, and its log goes in `files`. */
 export function machineDisk(computer: Pick<AttachableComputer, "id" | "client">, folders: MachineFolders): { readonly folder: Workspace; readonly files: Workspace } {
   checkMachineFolders(folders);
   return {
     folder: attachedWorkspace(nothingHere, computer, { root: folders.folder, logs: folders.files }),
-    files: attachedWorkspace(nothingHere, computer, { root: folders.files }),
+    files: { ...attachedWorkspace(nothingHere, computer, { root: folders.files }), at: folders.files },
   };
 }

@@ -1,5 +1,5 @@
 // The provisioner: one per vendor. It makes, finds and ends computers; the daemon inside does the work.
-import type { ArchilTakeOver } from "./mount-archil.js";
+import type { ArchilForce, ArchilTakeOver } from "./mount-archil.js";
 import type { ImageSpec } from "./image-spec.js";
 import { createHash } from "node:crypto";
 import type { MountKind, MountReadBack, MountSpec } from "./mount.js";
@@ -574,6 +574,8 @@ export interface CreateContext extends CallContext {
 	/** EXPERIMENTAL. An agent's workspace on a workspace disk (a mount with view) found held at its mount: the server's
 	 *  takeover of a dead box's hold (mount-archil.ts ArchilTakeOver). None, and such a held folder is refused. */
 	archilTakeOver?: ArchilTakeOver;
+	/** What hears of a mount of the run's Archil folder by force (mount-archil.ts ArchilForce). */
+	archilForce?: ArchilForce;
 	/** Asks create to begin attach's read of the computer it makes, beside its own checks (CreatedComputer.attached). */
 	attachAhead?: true;
 	/**
@@ -622,6 +624,11 @@ export interface AttachContext extends CallContext {
 	claim?: ComputerClaim;
 	/** Told once when the computer is still being paused, before attach waits for the pause to end and resumes it. */
 	onParking?: () => void;
+	/**
+	 * Asked after onParking, once that pause has ended and before anything is sent to the computer: false when the caller
+	 * no longer has it (another claim took it meanwhile). Attach then answers aborted and leaves the computer untouched.
+	 */
+	onWake?: () => Promise<boolean>;
 	/**
 	 * The daemon version the caller itself recorded putting in this computer, when an earlier version of this provider made
 	 * it: hello must report exactly it. Absent: the provider's own version.

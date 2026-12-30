@@ -1,12 +1,13 @@
 // The kinds of answer a person can give from their device, one table: a new kind is one file here and one line below.
+import { contact } from "./contact.js";
 import type { DeviceKindSpec } from "./kind.js";
 import { location } from "./location.js";
 export { LIVE_TOOL } from "./location.js";
 
-const KINDS = { location };
+const KINDS = { location, contact };
 export type DeviceKind = keyof typeof KINDS;
 /** What a question may carry beside `wants`. */
-export type Asks = { exact?: true; live?: true };
+export type Asks = { exact?: true; live?: true; fields?: ("phone" | "email")[] };
 /** That a question may ask for the person's place while the agent works (live-place.ts). It stands beside the kinds, in
  *  what the server and a run's launch offer, and is none of them: nothing `wants` it. */
 export const LIVE = "live_location";
@@ -23,11 +24,25 @@ export const ASKS = DEVICE_KINDS.flatMap((kind) => [...Object.keys(kindSpec(kind
 export const asksOf = (kind: DeviceKind, item: Record<string, unknown>, offers: readonly Offer[]): Asks =>
   ({ ...kindSpec(kind).asks?.read(item), ...(offers.includes(LIVE) && kindSpec(kind).live && item.live === true ? { live: true } : {}) });
 
-/** Whether a run of `messages` (its command rows) was given what stays with it. */
-export const holdsWhatStays = (messages: readonly { readonly body?: unknown }[]): boolean =>
-  messages.some((one) => givesWhatStays((one.body as { answers?: unknown } | null | undefined)?.answers));
+/** The kinds whose answer stays with the run it was given to. */
+export const STAYING: readonly DeviceKind[] = DEVICE_KINDS.filter((kind) => kindSpec(kind).stays !== undefined);
 
-/** Whether an answer among `answers` (as a message keeps them) gave what stays with its run: read by the kind's own field,
- *  as the question it answered is not kept with it. */
-export const givesWhatStays = (answers: unknown): boolean =>
-  Array.isArray(answers) && answers.some((one) => one?.given && DEVICE_KINDS.some((kind) => kindSpec(kind).stays && kindSpec(kind).mark in one.given));
+/** The first kind a run of `messages` (its command rows) was given that stays with it. */
+export function holdsWhatStays(messages: readonly { readonly body?: unknown }[]): DeviceKind | undefined {
+  for (const one of messages) {
+    const kind = givesWhatStays((one.body as { answers?: unknown } | null | undefined)?.answers);
+    if (kind) return kind;
+  }
+  return undefined;
+}
+
+/** The first kind among `answers` (as a message keeps them) that stays with its run: read by the kind's own field, as the
+ *  question it answered is not kept with it. */
+export function givesWhatStays(answers: unknown): DeviceKind | undefined {
+  if (!Array.isArray(answers)) return undefined;
+  for (const one of answers) {
+    const kind = one?.given && STAYING.find((each) => kindSpec(each).mark in one.given);
+    if (kind) return kind;
+  }
+  return undefined;
+}

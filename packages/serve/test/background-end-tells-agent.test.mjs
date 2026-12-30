@@ -1336,8 +1336,9 @@ test("the pinned Codex: two waiting messages of a person's: both are taken and a
     gate.atEnd = () => { placing = inTurn(); };
     return async () => {
       assert.deepEqual(await placing, [{ taken: true }, { taken: true }]);
-      const said = (await run.entries()).filter((entry) => entry.kind === KINDS.message && entry.data?.role === "steer").map((entry) => entry.data.text);
-      assert.deepEqual(said, ["PERSON-ONE", "PERSON-TWO"], "each on the record once");
+      // One that comes after the turn's end is a turn of its own: the person's message, no steer of a turn that is over.
+      const said = (await run.entries()).filter((entry) => entry.kind === KINDS.message && entry.data?.text?.startsWith("PERSON-")).map((entry) => [entry.data.role, entry.data.text]);
+      assert.deepEqual(said, [["person", "PERSON-ONE"], ["person", "PERSON-TWO"]], "each on the record once");
     };
   }, ["PERSON-ONE", "PERSON-TWO"]));
 

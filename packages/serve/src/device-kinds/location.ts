@@ -63,7 +63,7 @@ export const location: DeviceKindSpec<{ exact?: true; live?: true }> = {
       + (given.live === true ? `. They share it while you work, at most an hour, and it ends when somebody else writes: read the newest with ${LIVE_TOOL}`
         : asked.live ? ". It is this one place: they do not share where they go from there" : "");
   },
-  stays: true,
+  stays: "where a person is",
 };
 
 /** Whether a place's numbers are finer than about a kilometre. */

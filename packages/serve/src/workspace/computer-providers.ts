@@ -7,9 +7,12 @@
 // variables it reads (hostEnv) is given the caller's values of those names alone.
 import { type ComputerProvider, PROVIDERS, type ProviderEntry, providerFor, type ProviderSecrets } from "@parcha/agentrun-computer";
 import type { ProviderFactories } from "../computer-keys.js";
+import { logLine } from "../log-line.js";
+import { redactSecrets } from "../redact/secrets.js";
 import { getSealedKey, keepSealedKey } from "../server-keys.js";
 import type { SealedKeys } from "../store/index.js";
 import type { ProviderExtras, ProviderMakers } from "./computer-for-claim.js";
+import { stderrLog } from "./computer-intervals.js";
 
 /** How a provider is built from its id and options: the computer package's providerFor, or a test's stand-in. `claim`:
  *  what the claim that makes it lets its run's computer reach (the launch's box_allow), absent outside a claim; never a
@@ -53,17 +56,21 @@ export function hostEnvOf(env: NodeJS.ProcessEnv, names: readonly string[]): Rec
   return Object.fromEntries(names.flatMap((name) => (env[name] === undefined ? [] : [[name, String(env[name])]])));
 }
 
+/** A provider's notes (its descriptor's `notes`), each a line of the server's log, cut of the provider's `keys` and of
+ *  every secret shape: a note may carry the vendor's own words. */
+const noteOnLog = (id: string, keys: readonly string[]) => ({ computer, note }: { readonly computer: string; readonly note: string }): void => stderrLog(logLine("computer_note", { provider: id, computer, note: redactSecrets(note, keys) }));
+
 /** Every provider in `entries` (the computer package's PROVIDERS, each from its descriptor), made through `load`
  *  (providerFor) from its options, plus the server's ledger as the option its descriptor names, when it declares one, and
  *  `env`'s values of the host variables it declares (hostEnv) as its `env`. Without `env`, no `env` option is added, and
  *  the package gives such a provider none. */
-export function computerProviderMakers({ load = providerFor as unknown as ProviderLoad, entries = PROVIDERS, env, through }: { readonly load?: ProviderLoad; readonly entries?: readonly Pick<ProviderEntry, "id" | "ledger" | "hostEnv" | "calls">[]; readonly env?: NodeJS.ProcessEnv; /** The `fetch` a provider whose descriptor declares `calls` is given where the server makes its calls (phone-calls.ts phoneFetchOf), by its id and the claim that makes it; undefined: it calls its vendor itself. */ readonly through?: (id: string, claim?: ProviderExtras["claim"]) => Promise<typeof fetch | undefined> } = {}): ProviderMakers {
+export function computerProviderMakers({ load = providerFor as unknown as ProviderLoad, entries = PROVIDERS, env, through }: { readonly load?: ProviderLoad; readonly entries?: readonly (Pick<ProviderEntry, "id" | "ledger" | "hostEnv" | "calls" | "notes"> & Partial<Pick<ProviderEntry, "keys">>)[]; readonly env?: NodeJS.ProcessEnv; /** The `fetch` a provider whose descriptor declares `calls` is given where the server makes its calls (phone-calls.ts phoneFetchOf), by its id and the claim that makes it; undefined: it calls its vendor itself. */ readonly through?: (id: string, claim?: ProviderExtras["claim"]) => Promise<typeof fetch | undefined> } = {}): ProviderMakers {
   return Object.fromEntries(
-    entries.map(({ id, ledger, hostEnv, calls }) => [
+    entries.map(({ id, ledger, hostEnv, calls, notes, keys = [] }) => [
       id,
       async (options: Readonly<Record<string, unknown>>, extras: ProviderExtras) => {
         const fetcher = calls && through ? await through(id, extras.claim) : undefined;
-        return load(id, { ...options, ...(fetcher ? { [calls!.option]: fetcher } : {}), ...(ledger === undefined ? {} : { [ledger.option]: extras.ledger }), ...(hostEnv && env ? { env: hostEnvOf(env, hostEnv) } : {}) }, extras.boxAllow === undefined ? {} : { boxAllow: extras.boxAllow });
+        return load(id, { ...options, ...(fetcher ? { [calls!.option]: fetcher } : {}), ...(ledger === undefined ? {} : { [ledger.option]: extras.ledger }), ...(hostEnv && env ? { env: hostEnvOf(env, hostEnv) } : {}), ...(notes ? { [notes.option]: noteOnLog(id, keys.flatMap(({ option }) => (typeof options[option] === "string" ? [options[option]] : []))) } : {}) }, extras.boxAllow === undefined ? {} : { boxAllow: extras.boxAllow });
       },
     ]),
   ) as ProviderMakers;
