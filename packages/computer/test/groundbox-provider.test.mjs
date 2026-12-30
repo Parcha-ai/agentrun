@@ -8,6 +8,7 @@ import { join } from "node:path";
 import test, { after } from "node:test";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
+import { fakeObjects } from "./fake-archil.mjs";
 import { fakeCommands, recorder } from "./fake-groundbox.mjs";
 import { refusesHttp } from "./https-refusal.mjs";
 
@@ -483,6 +484,35 @@ test("the exec passes every check of the exec pre-check, over the command stream
 	t.after(streams.stopAll);
 	const report = await checkExecStream(host, ID, { longMs: 2_000, stepMs: 5_000, largeBytes: 1024 * 1024, largeMs: 30_000, unreadMs: 1_000 });
 	assert.equal(report.pass, true, formatExecStream(report));
+});
+
+test("Groundbox conformance supplies fresh Archil folders only with the opt-in, live switch and disk settings", async () => {
+	const { mountFor } = await import("../dist/conformance/groundbox.js");
+	const objects = fakeObjects();
+	const disk = {
+		COMPUTER_ARCHIL_DISK: ARCHIL_SPEC.mount.disk,
+		COMPUTER_ARCHIL_REGION: ARCHIL_SPEC.mount.region,
+		COMPUTER_ARCHIL_TOKEN: ARCHIL_SPEC.mount.token,
+		COMPUTER_ARCHIL_API_KEY: "fake-test-key",
+		COMPUTER_ARCHIL_S3_URL: "https://s3.test.us-east-1.aws.archil.com",
+	};
+	const options = (env) => ({ env, archil: { objects } });
+	const enabled = { [ENV.live]: "1", [ENV.archilMount]: "1" };
+	assert.equal(await mountFor("archil", options({ ...disk, [ENV.live]: "1" })), undefined);
+	assert.equal(await mountFor("archil", options(enabled)), undefined);
+	assert.equal(await mountFor("bind", options({ ...enabled, ...disk })), undefined);
+	await assert.rejects(mountFor("archil", options({ ...disk, [ENV.archilMount]: "1" })), /AGENTRUN_COMPUTER_LIVE_GROUNDBOX/);
+	const folders = [];
+	for (const kind of ["linux", "desktop"]) {
+		const folder = await mountFor("archil", options({ ...disk, ...enabled, [ENV.kind]: kind }));
+		assert.equal(folder.mount.disk, disk.COMPUTER_ARCHIL_DISK);
+		folders.push(folder.mount.folder);
+		await folder.write("test.txt", Buffer.from("hello"));
+		assert.equal(Buffer.from(await folder.read("test.txt")).toString(), "hello");
+		await folder.close();
+		assert.equal(objects.objects.size, 0);
+	}
+	assert.notEqual(folders[0], folders[1]);
 });
 
 test("the conformance module reads COMPUTER_GROUNDBOX_* alone, after its live switch; the sweep's host needs none and its scope never shows the key", async () => {

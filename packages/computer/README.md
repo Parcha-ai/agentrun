@@ -3855,6 +3855,11 @@ and `COMPUTER_GROUNDBOX_KIND` (`kind`: `linux` by default, or `desktop`), never 
 shared one; its scope is the key's team. `test/groundbox/conformance.groundbox.test.mjs` (`pnpm run test:groundbox`) runs
 the suite one test per case (building the fixture with Go), and skips unless the switch and the key are both set.
 
+For the Archil cases on either a sandbox or a desktop, set `COMPUTER_GROUNDBOX_ARCHIL_MOUNT=1` and supply
+`COMPUTER_ARCHIL_DISK`, `COMPUTER_ARCHIL_REGION`, `COMPUTER_ARCHIL_TOKEN`, `COMPUTER_ARCHIL_API_KEY` and
+`COMPUTER_ARCHIL_S3_URL` together. The CLI and the live test use `mountFor` to give each case a fresh folder.
+Without the opt-in or with all five disk settings absent, the Archil cases skip.
+
 ### Live runs
 
 On 2026-11-19, from the box image at Groundbox's default size (2 CPUs, 4 GB), with a key of a team shared with other

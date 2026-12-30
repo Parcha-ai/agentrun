@@ -5,8 +5,10 @@
 import { boxImageRef } from "../box-image.js";
 import { create, DEFAULT_API_URL, type GroundboxProvider, type GroundboxProviderOptions } from "../groundbox.js";
 import { httpsBase } from "../hosted/rest.js";
+import { archilMountFor } from "./archil.js";
 import { type Env, type HostedModuleOptions, hostedModule, keyPrint, kindFrom, requiredSecret, setOptions } from "./module-kit.js";
 
+export { ARCHIL_ENV } from "./archil.js";
 export { CONFORMANCE_MAX_LIFETIME_MS } from "./module-kit.js";
 
 export const GROUNDBOX_ENV = {
@@ -43,7 +45,7 @@ export const conformanceNotes: string[] = [
 
 export interface GroundboxModuleOptions extends HostedModuleOptions, Pick<GroundboxProviderOptions, "fetch" | "webSocket" | "daemonPath" | "timeouts" | "onNote"> {}
 
-export const { createProvider, createDriftedProvider, createHost, sweepScope } = hostedModule<GroundboxModuleOptions, GroundboxSettings, GroundboxProvider>({
+const groundbox = hostedModule<GroundboxModuleOptions, GroundboxSettings, GroundboxProvider>({
 	live: { name: GROUNDBOX_ENV.live, what: "the Groundbox conformance module makes real sandboxes, which bill until deleted", whose: "your own key" },
 	settingsFromEnv,
 	create,
@@ -52,6 +54,15 @@ export const { createProvider, createDriftedProvider, createHost, sweepScope } =
 	// The key's team, the key named by its sha256 prefix alone.
 	scope: ({ apiKey, apiUrl }) => `the Groundbox team of the key ${keyPrint(apiKey)} at ${httpsBase(apiUrl ?? DEFAULT_API_URL, `the Groundbox API URL (${GROUNDBOX_ENV.apiUrl})`)}`,
 });
+
+export const { createProvider, createDriftedProvider, createHost, sweepScope } = groundbox;
+
+/** Only a run that opted into Archil needs a fresh folder on the conformance disk. */
+const archilMount = archilMountFor(groundbox.live);
+export const mountFor: typeof archilMount = async (kind, options = {}) => {
+	const env = options.env ?? process.env;
+	return env[GROUNDBOX_ENV.archilMount] === "1" ? archilMount(kind, options) : undefined;
+};
 
 /** The image every computer of the run starts from: COMPUTER_GROUNDBOX_IMAGE, else the box image prepareImage() answers. */
 export async function conformanceImage({ env = process.env }: Pick<GroundboxModuleOptions, "env"> = {}): Promise<string> {
