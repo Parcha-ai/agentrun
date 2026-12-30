@@ -282,13 +282,13 @@ describe("the page of a run that leads a team", () => {
     expect(counts().map((b) => b.textContent)).toEqual(["10 all", "4 needs you", "2 working", "4 resting"]);
     await says("broken-one", "The model stopped answering.");
     await says("idle-one", "A message wakes it.");
-    await says("queued-one", "Waits for a free place.");
+    await says("queued-one", "It hasn't begun yet.");
     await press(counts()[1]!);
     expect([...document.querySelectorAll<HTMLElement>("[data-worker]")].map((e) => e.dataset.worker).sort()).toEqual(["run-broken-one", "run-paused-one", "run-refund-copy", "run-tax-rounding"]);
   });
-  it("a large tile says that its worker waits for a place, or was cancelled", async () => {
+  it("a large tile says that its worker hasn't begun, or was cancelled", async () => {
     await page(t.lead, [{ ...t.working, status: "queued", cost: { ...t.working.cost!, usd: null } } as Run, { ...t.failed, status: "cancelled", error: null } as Run]);
-    expect((await tile("cart-totals")).textContent).toContain("Waits for a free place.");
+    expect((await tile("cart-totals")).textContent).toContain("It hasn't begun yet.");
     expect((await tile("cart-totals")).textContent).not.toContain("Unknown");
     expect((await tile("tax-rounding")).textContent).toContain("It was cancelled.");
   });

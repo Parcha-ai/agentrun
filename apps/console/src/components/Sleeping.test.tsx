@@ -138,9 +138,10 @@ it("the run page links the pull request a run waits for, in a new tab; the list,
   expect(links(renderToStaticMarkup(createElement(RunsList, { runs: [waits], agentName: () => "Fixer", onOpen: () => {} })))).toEqual([]);
 });
 
-it.each([["the run page", header], ["the runs list", list]])("%s says that a run was cancelled, or waits for a place, beside its word", (_name, shown) => {
+// The run page knows how the run's computer stands; the list's rows don't.
+it.each([["the run page", header, "Waits for a free place."], ["the runs list", list, "It hasn't begun yet."]])("%s says that a run was cancelled, or hasn't begun, beside its word", (_name, shown, begins) => {
   expect(shown(run({ status: "cancelled" }))).toContain("It was cancelled.");
-  expect(shown(run({ status: "queued", state: "working", ended_at: null }))).toContain("Waits for a free place.");
+  expect(shown(run({ status: "queued", state: "working", ended_at: null })).replaceAll("&#x27;", "'")).toContain(begins);
 });
 
 it.each([["the run page", header], ["the runs list", list]])("%s says how a run goes on whose wake didn't run", (_name, shown) => {
