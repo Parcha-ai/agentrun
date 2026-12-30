@@ -4,7 +4,7 @@
 // answered 403 when asked for.
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { ApiError } from "./errors.js";
-import { attachment, INLINE_TYPES, typeOf } from "./file-types.js";
+import { attachment, DOWNLOAD_TYPE, INLINE_TYPES, typeOf } from "./file-types.js";
 import { type Entry, isWorkspaceError, type Workspace } from "./workspace/index.js";
 
 /** The most files returned in a run, home or workspace disk listing. */
@@ -23,9 +23,10 @@ export const FILE_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src 
  *  is 413. */
 export const RUN_FILE_CUT_MAX = 256 * 1024;
 
-/** A type the cut read (?cut=run) and a run's census (run-census.ts) take as text: one the table names text, JSON or NDJSON, or one it doesn't know (its bytes are
- *  then read as UTF-8, and a file that isn't is 415). */
-export const cutsAsText = (type: string | undefined): boolean => type === undefined || type.startsWith("text/") || type === "application/json" || type === "application/x-ndjson";
+/** The cut read, census and team reader check the bytes of model downloads just as they do for
+ *  unknown extensions. Only UTF-8 text without a NUL passes that check. */
+export const cutsAsText = (type: string | undefined): boolean =>
+  type === undefined || type === DOWNLOAD_TYPE || type.startsWith("text/") || type === "application/json" || type === "application/x-ndjson";
 
 export type FileView = { path: string; size_bytes: number; modified_at: string; content_type: string | null; unreadable?: true };
 

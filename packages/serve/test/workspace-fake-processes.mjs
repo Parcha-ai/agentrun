@@ -1,11 +1,12 @@
 // Real processes behind a fake computer's process calls (workspace-fake-computer.mjs), as computerd answers them: a
 // program started in its own process group, with /workspace/<path> mapped onto the bound host folder (its cwd, and each
 // argument that is such a path); stdout and stderr kept whole and read by offset, a read waiting up to waitMs for bytes
-// or the end; a signal to the program's group; and, as computerd's guard does, every process the program left killed
-// once it ends, so nothing it started outlives it. What the attached Workspace's exec calls: start, write (stdin, for a
-// process started with `stdin`), read, signal, wait. On a computer with its own folders (fakeComputer's
-// `folders`), a process started with a `log` (a background tool's) also writes both its streams there, is read by its
-// "log" stream, and is the only kind process.list lists; on any other, `log` is passed by.
+// or the end; the end itself only once all the program wrote is in its streams and its log; a signal to the program's
+// group; and, as computerd's guard does, every process the program left killed once it ends, so nothing it started
+// outlives it. What the attached Workspace's exec calls: start, write (stdin, for a process started with `stdin`), read,
+// signal, wait. On a computer with its own folders (fakeComputer's `folders`), a process started with a `log` (a
+// background tool's) also writes both its streams there, is read by its "log" stream, and is the only kind process.list
+// lists; on any other, `log` is passed by.
 import { spawn } from "node:child_process";
 import { appendFileSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -17,8 +18,10 @@ const BASE_ENV = { PATH: "/usr/local/bin:/usr/bin:/bin" };
 const fail = (code, message) => Object.assign(new Error(message), { code });
 
 /** `computer`'s process calls answered by real processes on this machine, its /workspace being `root` (or its own
- *  `folders`, fakeComputer's), and its /tmp `tmp` when given (a sandbox's own, apart from this machine's). */
-export function realProcesses(computer, root, { tmp } = {}) {
+ *  `folders`, fakeComputer's), and its /tmp `tmp` when given (a sandbox's own, apart from this machine's).
+ *  `late`, given the child, answers a promise: none of its output is taken before it, so a test has a program's exit
+ *  come before its last bytes. */
+export function realProcesses(computer, root, { tmp, late } = {}) {
   const table = new Map();
   let next = 1;
   const placed = computer.placed ?? ((path) => (path === "/workspace" || path.startsWith("/workspace/") ? join(root, path.slice("/workspace".length)) : undefined));
@@ -44,22 +47,27 @@ export function realProcesses(computer, root, { tmp } = {}) {
     const id = `p${next++}`;
     const entry = { child, argv, startedAt: Date.now(), out: { stdout: [], stderr: [], log: [] }, size: { stdout: 0, stderr: 0, log: 0 }, exit: undefined, closed: false, ...(log === undefined || !computer.placed ? {} : { log: host(log) }) };
     if (entry.log) { mkdirSync(dirname(entry.log), { recursive: true }); appendFileSync(entry.log, ""); }
-    for (const each of ["stdout", "stderr"]) child[each].on("data", (chunk) => {
+    const held = late?.(child);
+    const taken = (step) => (held ? void held.then(step) : step());
+    for (const each of ["stdout", "stderr"]) child[each].on("data", (chunk) => taken(() => {
       const stream = entry.log ? "log" : each;
       if (entry.log) appendFileSync(entry.log, chunk);
       entry.out[stream].push(chunk);
       entry.size[stream] += chunk.length;
       wake();
-    });
+    }));
     child.on("error", (error) => reject(error.code === "ENOENT" ? fail("ENOENT", `${argv[0]}: not found`) : error));
     child.on("spawn", () => { table.set(id, entry); resolve({ id, pid: child.pid }); });
-    child.on("exit", (code, signal) => {
+    child.on("exit", () => {
+      try { process.kill(-child.pid, "SIGKILL"); } catch { /* the group is gone */ }
+    });
+    // The end, as computerd's: once the streams are read to theirs, never at the exit, which may come before the last bytes.
+    child.on("close", (code, signal) => taken(() => {
       entry.exit = { exitCode: code, signal: signal ? signal.replace(/^SIG/, "") : null };
       entry.endedAt = Date.now();
-      try { process.kill(-child.pid, "SIGKILL"); } catch { /* the group is gone */ }
+      entry.closed = true;
       wake();
-    });
-    child.on("close", () => { entry.closed = true; wake(); });
+    }));
   });
 
   computer.overrides["process.read"] = async ({ id, stream, offset, maxBytes = 512 * 1024, waitMs = 0 }) => {

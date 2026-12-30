@@ -1136,7 +1136,7 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
       fetch_budget: { header: FETCH_GROUP_NAME, groups: true },
       /** A run's browser sends (browser-sends.ts): counted on every run, held to the limits a run's start names in
        *  `header` from a server token, the operator's words in `note_header`. */
-      browser_sends: { header: BROWSER_SENDS_NAME, note_header: BROWSER_SENDS_NOTE_NAME },
+      browser_sends: { header: BROWSER_SENDS_NAME, note_header: BROWSER_SENDS_NOTE_NAME, none: true },
       quotes: false,
       usage: { basis: "estimate", meters: ["tokens", "tools", "browser_time", "compute_time", "learning"] },
       efforts: [...EFFORTS],
@@ -1208,6 +1208,8 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
       files_from_run: false as boolean,
       /** `files_from_run` takes an earlier run's folder of any kind (filesfromrun/2). The capabilities route answers it. */
       files_from_run_any_folder: false as boolean,
+      /** The run read says `not_exportable` `files_incomplete` where the run does not have the files it was started with. */
+      run_files_incomplete: true,
       run_mcp_grants: true,
       media_program: false,
       inline_media_program: false,

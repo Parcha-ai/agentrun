@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, posix } from 'node:path';
 import { type CapCut, defersCatalog, type GateAnswer, type GateCall, HOST_CALL_STOP_MS, type HostNotes, LET_GO_TEXT, type CutSpan, letGoAfter } from '@parcha/agentrun-kernel';
 import type { ChildTurns, ResultBudget } from '@parcha/agentrun-kernel/process';
-import { type DriveContext, type Harness, type HostTool, type ReplayPolicy, Restart, type SessionState, type Submission, Unavailable } from './host/kernel.js';
+import { type DriveContext, type Harness, type HostTool, type ReplayPolicy, Restart, type SessionState, type Submission, Unavailable, stoppedUnread } from './host/kernel.js';
 import {
   askGate,
   BuiltinCalls,
@@ -1688,7 +1688,7 @@ export function lostPrompts(state: SessionState, placed: string[], store: Pick<J
   // A prompt a recovery message carried (its cover, by the message's uuid) is recorded once the transcript holds that message.
   const covered = new Set(state.effectOrder.filter((e) => e.name === 'covers' && e.key.startsWith('covers:') && store.hasUser(e.key.split(':')[1]!)).flatMap((e) => (e.input as { ids?: string[] } | undefined)?.ids ?? []));
   return placed.filter((id) => {
-    if (!said.has(id) || covered.has(id)) return false;
+    if (!said.has(id) || covered.has(id) || stoppedUnread(state, id)) return false;
     const placement = state.effectOrder.find((e) => e.name === 'place' && e.key.startsWith('place:') && e.placed.includes(id));
     const first = placement ? placement.key.slice('place:'.length) : id;
     return !store.hasUser(uuidFrom(first)) && !store.hasUser(uuidFrom(`note:${first}`));

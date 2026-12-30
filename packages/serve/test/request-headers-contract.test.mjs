@@ -28,7 +28,7 @@ const groupRoute = "The AgentRun-Fetch-Group header is taken only on a run's sta
 const groupWorkspace = "The AgentRun-Fetch-Group header is taken only on a start that names no workspace: a workspace's runs are counted under the workspace (AgentRun-Workspace). Send one or the other.";
 const sendsAuthority = "The AgentRun-Browser-Sends and AgentRun-Browser-Sends-Note headers are taken only on a request a server token (AGENTRUN_TOKENS) opens: a run's browser send limits are its operator's.";
 const sendsRoute = "The AgentRun-Browser-Sends and AgentRun-Browser-Sends-Note headers are taken only on a run's start (POST /agents/{agent_id}/runs or POST /runs): send this request without them.";
-const sendsSyntax = 'The AgentRun-Browser-Sends header is "run=<n>", "day=<n>" or both ("run=10; day=50"), each a whole number from 1 to 100,000, sent once.';
+const sendsSyntax = 'The AgentRun-Browser-Sends header is "run=<n>", "day=<n>" or both ("run=10; day=50"), each a whole number from 1 to 100,000, or "none" alone, sent once.';
 const noteAlone = "The AgentRun-Browser-Sends-Note header is said after a refusal of the AgentRun-Browser-Sends limits: send it with them.";
 const dayAlone = "A AgentRun-Browser-Sends day limit counts an account's runs together: name the account on the same start (AgentRun-Workspace or AgentRun-Fetch-Group), or send only a run limit.";
 

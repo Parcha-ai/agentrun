@@ -40,7 +40,7 @@ test("list refusals keep the first error and its complete HTTP body", async (t) 
   await refused("runs?status=bad&cursor=eA", cursorError);
   await refused("runs?source=Bad&limit=0", "source is one source's name (claude-code, codex, ...), or live; once");
   await refused("runs?" + light + "&limit=0&limit=1", lightError);
-  await refused("runs?scope=bad&limit=0", "scope is active or review");
+  await refused("runs?scope=bad&limit=0", "scope is active, review or needs_person");
   await refused("runs?scope=active&agent=bad%2Fid&limit=0", "agent is an id");
   await refused("runs?scope=active&cursor=MQ", factoryError);
 });

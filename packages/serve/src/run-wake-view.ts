@@ -34,17 +34,16 @@ export function interrupted({ status, pending }: Pick<Shown, "status" | "pending
 }
 /** Whether the wake `row` has a time or an event to come, or one that came and is not told yet (`due`). */
 export const stands = (row: TriggerRow, due: boolean): boolean => row.disabled === null && (due || (row.enabled && lastOf(wakeOf(row.target)!) > Date.now()));
+const runOf = (row: TriggerRow) => (row.target as { run_id: string }).run_id;
+const over = new Set<unknown>(["completed", "failed", "input_required"]);
 /** `wake` and `wake_missed` of each of `runs` that is completed and has them, by run id. Of an archived run, only the wake
  *  that its agent's archive turned off, and only where nobody archived the run itself. `wake` is said of a
  *  failed or broken-off end too, where that wake opens it; `wake_held` of an interrupted one, where none does. */
 export async function runWakesOf(store: Pick<Store, "triggers" | "commands" | "runs">, runs: readonly Json[], cut: (runId: string) => Promise<RunCut>): Promise<Map<string, WakesShown>> {
-  const over = new Set<unknown>(["completed", "failed", "input_required"]);
-  const completed = new Set((runs as readonly Shown[]).filter((run) => run.status === "completed").map((run) => String(run.run_id)));
   const asleep = new Map((runs as readonly Shown[]).filter((run) => over.has(run.status)).map((run) => [String(run.run_id), String(run.agent_id)]));
   const shelved = new Set((runs as readonly Shown[]).filter((run) => run.archived_at).map((run) => String(run.run_id)));
   if (asleep.size === 0) return new Map();
   const agents = [...new Set(asleep.values())];
-  const runOf = (row: TriggerRow) => (row.target as { run_id: string }).run_id;
   const wakes = (agents.length === 1 ? await store.triggers.list(agents[0]!) : await store.triggers.all())
     .filter((row) => wakeOf(row.target) && !wakeOf(row.target)!.goal && asleep.has(runOf(row)) && (!shelved.has(runOf(row)) || agentArchived(row)));
   // A run reads as archived with its agent: whether a person archived the run itself is on its row alone.
@@ -53,15 +52,48 @@ export async function runWakesOf(store: Pick<Store, "triggers" | "commands" | "r
     if ((await store.runs.get(id))?.archivedAt != null) itself.add(id);
   }));
   if (wakes.length === 0) return new Map();
-  // Still to come too: one a launch hook's host took and has not brought to the run yet.
+  return shownWakes(store, wakes.filter((row) => !itself.has(runOf(row))), runs, await dueWakes(store), cut);
+}
+
+// Still to come too: one a launch hook's host took and has not brought to the run yet.
+async function dueWakes(store: Pick<Store, "triggers">) {
   const [pending, atHost] = await Promise.all([store.triggers.pending(), store.triggers.wakesAtHost()]);
-  const due = [...pending.filter((firing) => firing.status === "due"), ...atHost];
+  return [...pending.filter((firing) => firing.status === "due"), ...atHost];
+}
+
+/** Group the wakes once across all batches of a needs_person page. Check each run independently so an
+ *  unreadable firing or command history leaves the other runs readable. */
+export async function pageWakes(store: Pick<Store, "triggers" | "commands">, cut: (id: string) => Promise<RunCut>) {
+  const byRun = new Map<string, TriggerRow[]>();
+  for (const row of await store.triggers.all('"wake"')) {
+    const wake = wakeOf(row.target);
+    if (!wake || wake.goal) continue;
+    const id = runOf(row);
+    if (!byRun.has(id)) byRun.set(id, []);
+    byRun.get(id)!.push(row);
+  }
+  const due = new Map<string, FiringRow[]>();
+  if (byRun.size) for (const firing of await dueWakes(store)) {
+    if (!due.has(firing.triggerId)) due.set(firing.triggerId, []);
+    due.get(firing.triggerId)!.push(firing);
+  }
+  return async (run: Shown) => {
+    const id = String(run.run_id);
+    const rows = byRun.get(id);
+    if (!rows || !over.has(run.status)) return;
+    const waiting = rows.flatMap((row) => due.get(row.id) ?? []);
+    return (await shownWakes(store, rows, [run], waiting, cut)).get(id);
+  };
+}
+
+async function shownWakes(store: Pick<Store, "triggers" | "commands">, wakes: TriggerRow[], runs: readonly Shown[], due: FiringRow[], cut: (id: string) => Promise<RunCut>) {
+  const completed = new Set(runs.filter((run) => run.status === "completed").map((run) => String(run.run_id)));
   const comes = toCome(due);
-  const open = await Promise.all(wakes.map(async (row) => !itself.has(runOf(row)) && (completed.has(runOf(row)) || (comes(row) && (await store.triggers.opensEnd(row.id, runOf(row)))))));
+  const open = await Promise.all(wakes.map(async (row) => completed.has(runOf(row)) || (comes(row) && await store.triggers.opensEnd(row.id, runOf(row)))));
   const rows = wakes.filter((_, i) => open[i]);
-  const cutShort = new Set((runs as readonly Shown[]).filter(interrupted).map((run) => String(run.run_id)));
+  const cutShort = new Set(runs.filter(interrupted).map((run) => String(run.run_id)));
   const waiting = new Set(due.map((firing) => firing.triggerId));
-  const held = new Set(wakes.filter((row, i) => !open[i] && cutShort.has(runOf(row)) && !itself.has(runOf(row)) && stands(row, waiting.has(row.id))).map(runOf));
+  const held = new Set(wakes.filter((row, i) => !open[i] && cutShort.has(runOf(row)) && stands(row, waiting.has(row.id))).map(runOf));
   const [next, missed] = await Promise.all([nextWakes(rows.filter((row) => row.disabled === null), due, cut), missedWakes(store, rows.filter((row) => completed.has(runOf(row))), due, cut)]);
   return new Map([...new Set([...next.keys(), ...missed.keys(), ...held])].map((id) => [id, { ...(next.has(id) ? { wake: next.get(id)! } : {}), ...(missed.has(id) ? { wake_missed: missed.get(id)! } : {}), ...(held.has(id) ? { wake_held: true as const } : {}) }]));
 }
