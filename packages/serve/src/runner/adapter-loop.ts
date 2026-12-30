@@ -1679,9 +1679,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     const waitingNotice = (): string => {
       const busy = attached.busy?.() === true;
       const stays = attached.pauses === false || heldNow !== undefined || computerNow !== undefined || specNow?.neverWaits !== undefined;
-      if (busy && stays) return "A message that connects a tool server waits. It runs, with everything sent after it, once the running command has ended and this terminal is closed.";
+      const computer = heldNow !== undefined || computerNow !== undefined ? " If someone has taken over the computer, that has to end first." : "";
+      if (busy && stays) return `A message that connects a tool server waits. It runs, with everything sent after it, once the running command has ended and every terminal on this run is closed.${computer}`;
       if (busy) return "A message that connects a tool server waits. It runs, with everything sent after it, once the running command has ended.";
-      return "A message that connects a tool server waits. It runs, with everything sent after it, once this terminal is closed.";
+      return `A message that connects a tool server waits. It runs, with everything sent after it, once every terminal on this run is closed.${computer}`;
     };
     try {
       // Under `holding`: a message placed while this reads or commits is the next turn's.

@@ -74,7 +74,7 @@ test('a kept notice (said with keep) reaches every live and joining client once,
   hub.join(live, door());
   await tick();
   hub.join(joining, door());
-  const first = 'A message that connects a tool server waits. It runs, with everything sent after it, once this terminal is closed.';
+  const first = 'A message that connects a tool server waits. It runs, with everything sent after it, once every terminal on this run is closed.';
   hub.said(first, { keep: true });
   hub.said('A second notice that must not go out.', { keep: true });
   await tick();

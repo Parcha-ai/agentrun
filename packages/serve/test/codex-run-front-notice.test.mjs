@@ -151,7 +151,7 @@ for (const [name, leaves] of [["the first client goes meanwhile: the next one is
 }
 
 test("front.say tells every joined Codex client once, each client that joins later once, and ignores a second call", async (t) => {
-  const WAITS = "A message that connects a tool server waits. It runs, with everything sent after it, once this terminal is closed.";
+  const WAITS = "A message that connects a tool server waits. It runs, with everything sent after it, once every terminal on this run is closed.";
   const opened = await front(t);
   const first = await client(t, opened);
   const second = await client(t, opened);
@@ -169,7 +169,7 @@ test("front.say tells every joined Codex client once, each client that joins lat
 });
 
 test("front.say on a Claude Code front forwards a kept notice to every joined and later-joining client once", async (t) => {
-  const WAITS = "A message that connects a tool server waits. It runs, with everything sent after it, once this terminal is closed.";
+  const WAITS = "A message that connects a tool server waits. It runs, with everything sent after it, once every terminal on this run is closed.";
   const clients = new Set();
   let kept;
   const opened = await startRunFront({

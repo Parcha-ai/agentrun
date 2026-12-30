@@ -696,9 +696,10 @@ for (const [name, options] of [
   });
 }
 
-const WAIT_CLOSED = "A message that connects a tool server waits. It runs, with everything sent after it, once this terminal is closed.";
+const WAIT_CLOSED = "A message that connects a tool server waits. It runs, with everything sent after it, once every terminal on this run is closed.";
 const WAIT_BUSY = "A message that connects a tool server waits. It runs, with everything sent after it, once the running command has ended.";
-const WAIT_BUSY_AND_CLOSED = "A message that connects a tool server waits. It runs, with everything sent after it, once the running command has ended and this terminal is closed.";
+const WAIT_BUSY_AND_CLOSED = "A message that connects a tool server waits. It runs, with everything sent after it, once the running command has ended and every terminal on this run is closed.";
+const WAIT_COMPUTER = `${WAIT_CLOSED} If someone has taken over the computer, that has to end first.`;
 
 const until = async (check, what, ms = 10_000) => {
   const end = Date.now() + ms;
@@ -716,7 +717,7 @@ test("a run that parks for a waiting credential message sends no notice to its t
   assert.deepEqual(said, []);
 });
 
-test("a non-parking run with a running command tells its terminal the message waits until the command ends (and, with a checkout, until the terminal closes)", { timeout: 30_000 }, async (t) => {
+test("a non-parking run with a running command tells its terminal the message waits until the command ends (and, with a checkout, until every terminal on the run closes)", { timeout: 30_000 }, async (t) => {
   for (const [pauses, expected] of [[true, WAIT_BUSY], [false, WAIT_BUSY_AND_CLOSED]]) {
     const said = [];
     const run = await leftOutHold(t, { clientMore: { pauses, busy: () => true, say: (words) => said.push(words) } });
@@ -724,6 +725,17 @@ test("a non-parking run with a running command tells its terminal the message wa
     assert.equal(said[0], expected);
     await run.letGo();
   }
+});
+
+test("a run with a computer adds that any computer takeover has to end first", { timeout: 30_000 }, async (t) => {
+  const said = [];
+  const run = await leftOutHold(t, {
+    more: { computer: { kind: "desktop", hold: { on: () => () => {}, current: () => undefined, epoch: () => 0, state: () => "agent", finish: () => {} } } },
+    clientMore: { say: (words) => said.push(words) },
+  });
+  await until(() => said.length >= 1, "notice for computer run");
+  assert.equal(said[0], WAIT_COMPUTER);
+  await run.letGo();
 });
 
 test("Codex front on a non-parking run: a waiting credential message warns every joined client once, a client joining while it waits once, and a second waiting message sends no extra warning", { timeout: 30_000 }, async (t) => {
