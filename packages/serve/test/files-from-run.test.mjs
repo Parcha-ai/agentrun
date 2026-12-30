@@ -258,6 +258,23 @@ test("while an earlier runner is there the start is 503, nothing is made, and fe
   assert.equal((await api("GET", "/runs")).body.runs.length, 1);
 });
 
+test("a start repeated under its key is answered its run while an earlier runner is there; one refused for that runner starts under the same key once it is gone", async (t) => {
+  const { api, ended, store } = await world(t, { runner: false });
+  const first = await ended();
+  const send = (key) => api("POST", "/agents/one/runs", { input, files_from_run: first }, { "Idempotency-Key": key });
+  const made = await send("made");
+  assert.equal(made.status, 202);
+  await store.runners.put({ runner: "old", incarnation: "old-1", refused: null, host: null, port: null, seenAt: Date.now(), version: "0.1.0-beta.1000", slots: 1 });
+  const again = await send("made");
+  assert.deepEqual([again.status, again.body.run_id], [202, made.body.run_id]);
+  assert.deepEqual(refusal(await send("refused")).slice(0, 2), [503, "unavailable"]);
+  await store.runners.remove("old", "old-1");
+  const later = await send("refused");
+  assert.equal(later.status, 202);
+  assert.notEqual(later.body.run_id, made.body.run_id);
+  assert.equal((await api("GET", "/runs")).body.runs.length, 3);
+});
+
 test("a runner that dies in the middle leaves no mark: the next claim copies again from the start and keeps the start's own files", async (t) => {
   const { start, ended, store, claimed, textOf, data, lines } = await world(t, { runner: false });
   const first = await ended({ "a.txt": "a", "b.txt": "b" });
