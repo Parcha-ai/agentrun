@@ -11,7 +11,7 @@
 // `agentrun claude` (claude.mjs) starts the run, opens the socket and launches the TUI with claudeLaunch's env and args.
 import { createHash, generateKeyPairSync, randomBytes, randomUUID, sign, timingSafeEqual } from "node:crypto";
 import { constants, copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { createServer as createHttp } from "node:http";
+import { STATUS_CODES, createServer as createHttp } from "node:http";
 import { createServer as createHttps } from "node:https";
 import { homedir, tmpdir } from "node:os";
 import { join, parse } from "node:path";
@@ -37,6 +37,14 @@ export const EFFORT_KEPT = "agentrun: not changed: this run keeps the effort it 
  *  Display only: the journal and the console keep the real calls. */
 const filePath = (input) => ({ ...input, file_path: input.file_path ?? input.path });
 const edited = (input, side) => input[`${side}_string`] ?? (Array.isArray(input.edits) ? input.edits.map((edit) => edit?.[`${side}Text`] ?? "").join("\n") : "");
+const searchQuery = (input) => {
+  if (typeof input.query === "string" && input.query) return input.query;
+  if (Array.isArray(input.queries)) {
+    const joined = input.queries.filter((q) => typeof q === "string" && q).join(", ");
+    if (joined) return joined;
+  }
+  return typeof input.objective === "string" ? input.objective : "";
+};
 export const NATIVE_TOOLS = {
   bash: ["Bash"],
   bash_background: ["Bash", ({ command, description }) => ({ command, ...(typeof description === "string" ? { description } : {}), run_in_background: true })],
@@ -46,7 +54,7 @@ export const NATIVE_TOOLS = {
   glob: ["Glob"],
   grep: ["Grep"],
   web_fetch: ["WebFetch", (input) => ({ prompt: "", ...input })],
-  web_search: ["WebSearch"],
+  web_search: ["WebSearch", (input) => ({ ...input, query: searchQuery(input) })],
 };
 const HOST_TOOL = /^mcp__hands__(.+)$/;
 /** A model name the TUI's header may show: a run's message names it, so nothing else (no escape or control byte). */
@@ -186,33 +194,62 @@ function backgroundLine(name, input) {
   }
 }
 
+const firstJson = (content) => {
+  const line = textOf(content).split("\n", 1)[0].trim();
+  if (!line.startsWith("{")) return undefined;
+  try {
+    const parsed = JSON.parse(line);
+    return isObject(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+};
+const errorText = (json) => (typeof json.refused === "string" && json.refused) || (typeof json.error === "string" && json.error) || "failed";
+
 /** `message` as the TUI draws it. A host tool call (`mcp__hands__<tool>`) becomes its native call (NATIVE_TOOLS); one
- *  with no native tool becomes a line of text, the one way the TUI shows it at all (its result
- *  then matches no call, and the TUI passes over it). `tools` remembers each native call by id: a Bash call's result
- *  gets Bash's own `tool_use_result` ({stdout, stderr, interrupted}), which the TUI's result line reads, and an edit's
- *  result that came with the run's hunks gets Edit's own, from which the TUI draws the changed lines. */
+ *  with no native tool becomes a line of text followed by the call under the run's name, so an error result still
+ *  matches a call and is drawn under the line. `tools` remembers each host call by id: results of Bash, Edit, Write,
+ *  WebFetch and WebSearch get their native `tool_use_result`, and any host tool's answer (but Bash's and Read's) whose
+ *  first line is a JSON object with `ok: false` is drawn as an error. */
 export function shownAs(message, tools) {
   if (message.type === "assistant" && Array.isArray(message.message?.content)) {
-    const content = message.message.content.map((block) => {
+    const content = message.message.content.flatMap((block) => {
       const host = block?.type === "tool_use" && typeof block.name === "string" ? HOST_TOOL.exec(block.name) : null;
-      if (!host) return block;
+      if (!host) return [block];
       const input = isObject(block.input) ? block.input : {};
       const native = Object.hasOwn(NATIVE_TOOLS, host[1]) ? NATIVE_TOOLS[host[1]] : undefined;
-      if (!native) return { type: "text", text: backgroundLine(host[1], input) ?? `${host[1]}(${Object.entries(input).map(([key, value]) => `${key}: ${JSON.stringify(value)}`).join(", ").slice(0, 200)})` };
+      if (!native) {
+        const args = Object.entries(input).map(([key, value]) => `${key}: ${JSON.stringify(value)}`).join(", ");
+        const line = { type: "text", text: backgroundLine(host[1], input) ?? `${host[1]}(${args.length > 200 ? `${args.slice(0, 200)}…` : args})` };
+        const call = { ...block, name: host[1] };
+        tools.set(block.id, call);
+        return [line, call];
+      }
       const call = { ...block, name: native[0], input: native[1] ? native[1](input) : input };
       tools.set(block.id, call);
-      return call;
+      return [call];
     });
     return { ...message, message: { ...message.message, content } };
   }
   if (message.type === "user" && toolOutput(message)) {
-    const resultOf = (name) => message.message.content.find((block) => block?.type === "tool_result" && tools.get(block.tool_use_id)?.name === name);
+    let changed = false;
+    const content = message.message.content.map((block) => {
+      if (block?.type !== "tool_result") return block;
+      const call = tools.get(block.tool_use_id);
+      if (!call || call.name === "Bash" || call.name === "Read") return block;
+      const json = firstJson(block.content);
+      if (json?.ok !== false) return block;
+      changed = true;
+      return { ...block, is_error: true, content: errorText(json) };
+    });
+    const next = changed ? { ...message, message: { ...message.message, content } } : message;
+    const resultOf = (name) => next.message.content.find((block) => block?.type === "tool_result" && tools.get(block.tool_use_id)?.name === name);
     const bash = resultOf("Bash");
     const edit = resultOf("Edit");
-    const hunks = edit && !edit.is_error ? hunksOf(message.tool_use_result) : undefined;
+    const hunks = edit && !edit.is_error ? hunksOf(next.tool_use_result) : undefined;
     if (hunks) {
       const { input } = tools.get(edit.tool_use_id);
-      return { ...message, tool_use_result: { filePath: input.file_path, oldString: input.old_string, newString: input.new_string, originalFile: null, structuredPatch: hunks, userModified: false, replaceAll: false } };
+      return { ...next, tool_use_result: { filePath: input.file_path, oldString: input.old_string, newString: input.new_string, originalFile: null, structuredPatch: hunks, userModified: false, replaceAll: false } };
     }
     if (bash) {
       const text = textOf(bash.content);
@@ -220,15 +257,38 @@ export function shownAs(message, tools) {
         // The process limit error suggests other host tools by name.
         if (bash.is_error) {
           const stderr = text.replaceAll("bash_signal", "a signal").replaceAll("bash_list", "the background command list");
-          const content = message.message.content.map((block) => block === bash ? { ...block, content: stderr } : block);
-          return { ...message, message: { ...message.message, content }, tool_use_result: { stdout: "", stderr, interrupted: false } };
+          const mapped = next.message.content.map((block) => (block === bash ? { ...block, content: stderr } : block));
+          return { ...next, message: { ...next.message, content: mapped }, tool_use_result: { stdout: "", stderr, interrupted: false } };
         }
         // The start receipt carries instructions for the model, not stdout from the command.
         const id = /^Started background process (\d+)\b/.exec(text)?.[1];
-        if (id) return { ...message, tool_use_result: { stdout: "", stderr: "", interrupted: false, backgroundTaskId: id } };
+        if (id) return { ...next, tool_use_result: { stdout: "", stderr: "", interrupted: false, backgroundTaskId: id } };
       }
-      return { ...message, tool_use_result: { stdout: bash.is_error ? "" : text, stderr: bash.is_error ? text : "", interrupted: false } };
+      return { ...next, tool_use_result: { stdout: bash.is_error ? "" : text, stderr: bash.is_error ? text : "", interrupted: false } };
     }
+    const results = blocksOf(next, "tool_result");
+    if (results.length === 1 && !results[0].is_error) {
+      const only = results[0];
+      const call = tools.get(only.tool_use_id);
+      if (call?.name === "Write" && typeof call.input.content === "string") {
+        return { ...next, tool_use_result: { type: "create", filePath: call.input.file_path, content: call.input.content, structuredPatch: [], originalFile: null } };
+      }
+      if (call?.name === "WebFetch") {
+        const json = firstJson(only.content);
+        if (json && Number.isSafeInteger(json.status) && json.ok !== false) {
+          const url = typeof json.url === "string" ? json.url : (typeof call.input.url === "string" ? call.input.url : "");
+          return { ...next, tool_use_result: { bytes: Buffer.byteLength(typeof json.text === "string" ? json.text : ""), code: json.status, codeText: STATUS_CODES[json.status] ?? "", result: "", durationMs: 0, url } };
+        }
+      }
+      if (call?.name === "WebSearch") {
+        const json = firstJson(only.content);
+        if (json && Array.isArray(json.results)) {
+          const hits = json.results.filter(isObject).map((hit) => ({ title: typeof hit.title === "string" ? hit.title : "", url: typeof hit.url === "string" ? hit.url : "" }));
+          return { ...next, tool_use_result: { query: typeof call.input.query === "string" ? call.input.query : "", results: [{ tool_use_id: only.tool_use_id, content: hits }], durationSeconds: 0, searchCount: 1 } };
+        }
+      }
+    }
+    return next;
   }
   return message;
 }

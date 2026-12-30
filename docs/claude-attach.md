@@ -19,7 +19,11 @@ stand-in session with the CLI's own recorded output:
   hub says when a turn begins (see `live` below), and the shim gives the TUI the start of an answer: a turn somebody else
   or a wake started, or one of a message sent as the last turn ended, can be stopped from its first moment.
 - It draws a tool call only under a name it knows (`Bash(npm test)`); a call to `mcp__hands__bash` draws nothing. The
-  shim renames the run's tools for display only. The journal and the console keep their real names.
+  shim renames the run's tools for display only. For Write, WebFetch and WebSearch it also builds the native
+  `tool_use_result` so the terminal draws the written lines, the page's size and status, and the search summary. Tools
+  with no native name keep their line of text followed by the call under the run's name, and any host tool's answer
+  (other than Bash and Read) whose first line is a JSON object with `ok: false` is drawn as an error under it. The
+  journal and the console keep their real names.
 - It draws the person's own prompt as they send it and drops a second copy with the same id. So a client's turn is sent
   back under the client's own id, live and in the history.
 - A message with a picture or a file, or too large for the run's connection (1 MiB), is refused in words by the shim
