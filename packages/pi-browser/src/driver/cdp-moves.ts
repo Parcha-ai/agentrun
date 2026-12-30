@@ -14,6 +14,9 @@ const PROBE_MS = 1_000;
 /** A page that loads more as it is scrolled often asks for it a moment later: what counts as quiet after a scroll. */
 const SCROLL_QUIET_MS = 300;
 const SCROLL_SETTLE_MS = 3_000;
+/** How much longer a page that a scroll took to its bottom is watched before it is said not to have grown: it may ask for
+ *  more after the quiet has passed, or draw what it got later than that. */
+const GROWTH_LOOK_MS = 400;
 /** How long a page has to hear of its scroll: one that draws no frames (a tab behind another) never does. */
 const HEARD_MS = 1_000;
 const LOAD_SETTLE_MS = 3_000;
@@ -154,14 +157,31 @@ const SCROLL_JS = `async function(to){${PLACE}
   const heard = new Promise((resolve) => { done = resolve; });
   w.addEventListener('scroll', done, { capture: true, once: true });
   this.scrollTo({ top: top + lo, behavior: 'instant' });
+  let drew = false;
   if (Math.abs(place().top - from.top) >= 1) {
     setTimeout(done, ${HEARD_MS});
-    await heard;
+    drew = (await heard) !== undefined;
     await new Promise((resolve) => setTimeout(resolve, ${SCROLL_QUIET_MS}));
   }
   w.removeEventListener('scroll', done, { capture: true });
   const label = (this.getAttribute('aria-label') || this.id || '').replace(/\\s+/g, ' ').trim().slice(0, 60);
-  return { from, at: place(), panel: root && !w.frameElement ? null : (root ? 'frame' : this.tagName.toLowerCase()) + (label ? ' ' + JSON.stringify(label) : '') };
+  return { from, heard: drew, at: place(), panel: root && !w.frameElement ? null : (root ? 'frame' : this.tagName.toLowerCase()) + (label ? ' ' + JSON.stringify(label) : '') };
+}`;
+/** Ends at the first frame whose content is taller than \`height\`, or after \`ms\`. */
+const GROWTH_JS = `async function([height, ms]){
+  const w = this.ownerDocument.defaultView;
+  await new Promise((resolve) => {
+    let over = false;
+    const end = () => { over = true; resolve(); };
+    const timer = setTimeout(end, ms);
+    const look = () => {
+      if (over) return;
+      if (this.isConnected && this.scrollHeight - height <= 1) return void w.requestAnimationFrame(look);
+      clearTimeout(timer);
+      end();
+    };
+    look();
+  });
 }`;
 type Place = { top: number; height: number; view: number };
 
@@ -172,7 +192,7 @@ const placeWords = ({ top, height, view }: Place): string => {
 };
 
 /** `node`: the backend node id that the action's snapshot id names. */
-export async function scroll({ page, ax }: Driven, { to, id }: { to: (typeof SCROLL_TO)[number]; id?: string }, node: number | undefined): Promise<string> {
+export async function scroll({ page, ax, signal }: Driven, { to, id }: { to: (typeof SCROLL_TO)[number]; id?: string }, node: number | undefined): Promise<string> {
   const held: string[] = [];
   const on = async (objectId: string, fn: string, argument: unknown, returnByValue: boolean) => {
     const answer = await page.cdp("Runtime.callFunctionOn", { objectId, functionDeclaration: fn, arguments: [{ value: argument }], returnByValue, awaitPromise: true });
@@ -196,14 +216,30 @@ export async function scroll({ page, ax }: Driven, { to, id }: { to: (typeof SCR
     // Requests are followed and dialogs answered from here on: what the page starts as it scrolls is seen.
     await ax.settle({ capMs: 0 });
     const since = Date.now();
-    const { from, at, panel } = (await on(scroller, SCROLL_JS, to, true)).value as { from: Place; at: Place; panel: string | null };
-    await ax.settle({ capMs: SCROLL_SETTLE_MS, quietMs: SCROLL_QUIET_MS, since });
+    const { from, at, panel, heard } = (await on(scroller, SCROLL_JS, to, true)).value as { from: Place; at: Place; panel: string | null; heard: boolean };
+    const deadline = Date.now() + SCROLL_SETTLE_MS;
+    const left = () => Math.max(0, deadline - Date.now());
+    const settle = () => ax.settle({ capMs: left(), quietMs: SCROLL_QUIET_MS, since });
+    await settle();
     const what = panel ? "panel" : "page";
     const moved = Math.abs(at.top - from.top) >= 1;
-    const now = await on(scroller, PLACE_JS, undefined, true).then((result) => result.value as Place | null, (error: unknown) => {
+    const measure = () => on(scroller, PLACE_JS, undefined, true).then((result) => result.value as Place | null, (error: unknown) => {
       if (error instanceof CDPConnectionClosedError) throw error;
       return null;
     });
+    let now = await measure();
+    // A tab that draws no frames never heard of the scroll, so nothing in it answers one: it is not watched longer.
+    if (to === "bottom" && !panel && heard && now && now.height - from.height <= 1) {
+      const ms = Math.min(GROWTH_LOOK_MS, left());
+      await soon(on(scroller, GROWTH_JS, [from.height, ms], true), ms, signal);
+      now = await measure();
+      // A page that grew is waited for until it is quiet, and one that still waits for an answer until it has it. A page that
+      // only keeps changing is not: it did not grow.
+      if (now && (now.height - from.height > 1 || (await ax.settle({ capMs: 0 })).pending)) {
+        await soon(settle(), left(), signal);
+        now = await measure();
+      }
+    }
     if (!now) return `[ok] ${said} -> the page replaced what was scrolled: take a snapshot`;
     const grew = Math.round(now.height - from.height);
     return `[ok] ${said} -> the ${what}${panel ? ` (${panel})` : ""} ${moved ? "is now" : "did not move: it is"} ${placeWords(now)}; the ${what} ${grew > 1 ? `grew by ${grew} px` : "did not grow"}`;

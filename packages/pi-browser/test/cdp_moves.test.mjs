@@ -31,6 +31,29 @@ test("scroll needs no snapshot, sends no mouse event, and says where it ended an
   assert.equal(sent("Input.dispatchMouseEvent").length, 0);
 });
 
+for (const [how, late] of [["asks for more", { ask: 450, answer: 50, draw: 0 }], ["draws what it got", { ask: 0, answer: 50, draw: 500 }], ["is answered", { ask: 450, answer: 700, draw: 0 }]]) {
+  test(`bottom says a page grew that ${how} later than the quiet after the scroll`, async (t) => {
+    const { page, run } = await open(t);
+    page.state.scroll.late = { ...late, grows: 1000 };
+    assert.equal(await run({ op: "scroll", to: "bottom" }), "[ok] scroll bottom -> the page is now 2200 px down, 1000 px more below; the page grew by 1000 px");
+  });
+}
+
+test("bottom says soon that a page which does not grow did not, and only bottom looks longer", async (t) => {
+  const { page, run } = await open(t);
+  const timed = async (to) => {
+    page.state.scroll.top = 400;
+    const from = Date.now();
+    const said = await run({ op: "scroll", to });
+    return { said, took: Date.now() - from };
+  };
+  const down = await timed("down");
+  const bottom = await timed("bottom");
+  t.diagnostic(`down ${down.took} ms, bottom ${bottom.took} ms`);
+  assert.match(bottom.said, /the page did not grow$/);
+  assert.ok(bottom.took < down.took + 1_500, `down ${down.took} ms, bottom ${bottom.took} ms`);
+});
+
 test("scroll by id starts from that element and needs it in the latest snapshot", async (t) => {
   const { page, driver, run, sent } = await open(t);
   await assert.rejects(run({ op: "scroll", to: "down", id: "0-11" }), /No hydrated snapshot exists/);

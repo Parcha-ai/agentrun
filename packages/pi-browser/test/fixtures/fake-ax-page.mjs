@@ -49,7 +49,9 @@ export async function fakeAxPage({ url = "https://example.test/form", title = "T
   // `tabs` are more tabs ({ targetId, url, openerId }), listed after the page; `pageOpen` false lists the page as closed.
   // Every session is answered from the one model, whichever tab it is attached to.
   const state = { url, title, doc: 1, n: 0, nodes: form(), added: [], focused: null, selectAll: false, scrolled: new Set(), tabs: [], pageOpen: true,
-    // `grows`: how much taller the page gets once it is scrolled; `panel`: the words of an inner panel, null for the page.
+    // `grows`: how much taller the page gets once it is scrolled; `panel`: the words of an inner panel, null for the page;
+    // `late` ({ ask, answer, draw, grows }): it asks `ask` ms after a scroll, is answered `answer` ms later, and gets
+    // `grows` taller `draw` ms after that.
     scroll: { top: 0, height: 3000, view: 800, grows: 0, panel: null },
     // `commits` false: a move through the history is answered, and its navigation never commits; "index": the history
     // alone names the earlier entry.
@@ -159,13 +161,28 @@ export async function fakeAxPage({ url = "https://example.test/form", title = "T
         if (params.objectId === "scroller") {
           const s = state.scroll;
           const place = () => ({ top: s.top, height: s.height, view: s.view });
+          // The longer look for growth: answered once the page is taller than it was, or after the time it was given.
+          if (fn.includes("requestAnimationFrame")) {
+            const [height, ms] = params.arguments[0].value;
+            const end = Date.now() + ms;
+            const look = () => (s.height - height > 1 || Date.now() >= end ? reply({ result: { value: null } }) : setTimeout(look, 10));
+            return look();
+          }
           if (!fn.includes("scrollTo(")) return reply({ result: { value: place() } });
           const from = place();
           const most = s.height - s.view;
           s.top = Math.min(most, Math.max(0, { down: s.top + 720, up: s.top - 720, top: 0, bottom: most }[params.arguments[0].value]));
           const at = place();
           s.height += s.grows;
-          return reply({ result: { value: { from, at, panel: s.panel } } });
+          const late = s.late;
+          if (late) setTimeout(() => {
+            event("Network.requestWillBeSent", { requestId: "late", type: "Fetch" });
+            setTimeout(() => {
+              event("Network.loadingFinished", { requestId: "late" });
+              setTimeout(() => { s.height += late.grows; }, late.draw);
+            }, late.answer);
+          }, late.ask);
+          return reply({ result: { value: { from, at, panel: s.panel, heard: true } } });
         }
         if (!node) return error("Could not find object with given id");
         if (fn.includes("elementFromPoint")) return reply({ result: { value: { x: node.box.x, y: node.box.y - (node.scrolledBy ?? 0), covered: false } } });
