@@ -2,8 +2,13 @@
 // them alone, one code at a time, good once until it expires; every read and removal names the owner, and no reader of
 // the operator's own computers meets one. On SQLite, and on Postgres when AGENTRUN_TEST_PG_URL is set.
 import assert from "node:assert/strict";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
+import { openSqliteStore } from "../dist/store/index.js";
 import { storeOn } from "./store-helpers.mjs";
+import { sqliteOnly } from "./store-target.mjs";
+import { scratch } from "./support.mjs";
 
 const HELLO = { protocol: "0.2", version: "0.2.0", os: "windows", kind: "desktop", arch: "x64", groups: ["screen"] };
 const computer = (id) => ({ id, name: `${id}'s PC`, hello: HELLO, labels: {}, tokenSha256: `token-${id}` });
@@ -75,6 +80,26 @@ test("a withdrawal removes every computer of that person in that workspace and t
   assert.equal(await owned.pair("unused", ADA, computer("cmp-d")), false);
   assert.deepEqual([await owned.list(ADA), (await owned.list(bo)).length], [[], 1]);
   assert.ok(await owned.codeFor("bo's"));
+});
+
+test("a withdrawal clears what the computers said of themselves from the store's files, of one removed before too", sqliteOnly("a store's files"), async (t) => {
+  const data = await scratch(t);
+  const store = await openSqliteStore({ dataDir: data });
+  t.after(() => store.close());
+  const owned = store.ownedComputers;
+  const clock = { now: Date.now() };
+  const held = (word) => ["store.sqlite", "store.sqlite-wal"].map((name) => join(data, name)).filter((file) => existsSync(file) && readFileSync(file).includes(word));
+  for (const id of ["cmp-earlier", "cmp-kept"]) {
+    await codeFor(store, clock, id);
+    await owned.pair(id, ADA, { ...computer(id), name: `NAME-${id}`, hello: { ...HELLO, device: `DEVICE-${id}` } });
+  }
+  await owned.revoke("cmp-earlier", ADA);
+  await store.ownedComputers.addCode({ id: "unused", codeSha256: "unused", expiresAt: clock.now + 60_000, owner: ADA, account: "ACCOUNT-ada", place: "One" });
+  const words = ["NAME-cmp-earlier", "DEVICE-cmp-earlier", "NAME-cmp-kept", "DEVICE-cmp-kept", "ACCOUNT-ada"];
+  for (const word of words) assert.notDeepEqual(held(word), [], `${word} is there before`);
+  await owned.withdraw(ADA);
+  for (const word of words) assert.deepEqual(held(word), [], word);
+  assert.deepEqual((await owned.get("cmp-earlier")).owner, ADA);
 });
 
 test("the operator's computers and a person's never meet: neither's reads, codes or removals reach the other's", async (t) => {

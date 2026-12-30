@@ -473,6 +473,18 @@ test("AGENTRUN_E2B_TEMPLATE is the image of an E2B sandbox and desktop and of no
 
 const NO_NETWORK_PHONE = "This agent's computer is a Phone harness phone, which needs a network (the vendor's own, or public addresses from this machine), and this server's AGENTRUN_BOX_ALLOW is none (no network): pick a computer that runs with no network in Settings → Computers.";
 
+test("only a capped hosted phone gets a shorter provider lifetime", () => {
+  const spec = computerSpecOf({});
+  const run = { holdSeconds: 180, maxLifetimeMs: 3_600_000 };
+  for (const kind of ["sandbox", "desktop"]) {
+    assert.equal(spec(entryOf("e2b"), kind, run).lifetimeMs, 3_600_000);
+  }
+  const phone = entryOf("phone-harness");
+  assert.equal(spec(phone, "phone", { maxLifetimeMs: 1_800_000 }).lifetimeMs, 1_800_000);
+  assert.equal(spec(phone, "phone", { ...run, maxLifetimeMs: 200_000 }).lifetimeMs, 200_000);
+  assert.equal(spec(phone, "phone", run).lifetimeMs, 240_000);
+});
+
 test("a cloud phone under the default list or with no box_allow, runs on the vendor's own network, and its provider's check takes the spec", async () => {
   const spec = computerSpecOf({});
   const provider = await providerFor("phone-harness", { apiKey: "fake-test-key" });

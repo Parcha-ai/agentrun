@@ -647,7 +647,7 @@ What the dev box image adds to the box image, unmodified, with the license each 
 | --- | --- | --- | --- | --- | --- |
 | Go | 1.27.5 | BSD-3-Clause | https://go.dev/dl/ (release tarball, sha256) | /usr/local/go |  |
 | Node.js | 22.24.0 | MIT | https://nodejs.org/dist/ (release tarball, sha256) | /opt/node22 | its LICENSE file lists the licenses of the code it bundles (OpenSSL Apache-2.0, ICU, V8 BSD-3-Clause and others) |
-| bun | 1.3.14 | MIT | https://github.com/oven-sh/bun/releases (release zip, sha256) | /usr/local/bin/bun | the binary statically links JavaScriptCore (WebKit), LGPL-2.1, whose source bun's repository names |
+| bun | 1.4.5 | MIT | https://github.com/oven-sh/bun/releases (release zip, sha256) | /usr/local/bin/bun | the binary statically links JavaScriptCore (WebKit), LGPL-2.1, whose source bun's repository names |
 | uv | 0.13.17 | MIT OR Apache-2.0 | https://github.com/astral-sh/uv/releases (release tarball, sha256) | /usr/local/bin/uv, uvx |  |
 | pnpm | 12.22.0 | MIT | https://registry.npmjs.org/pnpm (npm tarball, sha512) | /usr/local/lib/node_modules/pnpm |  |
 | PostgreSQL | 17 (Debian 13 postgresql-17) | PostgreSQL | Debian 13 main | /usr/lib/postgresql/17 |  |

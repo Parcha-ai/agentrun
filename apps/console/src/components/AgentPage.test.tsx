@@ -132,6 +132,22 @@ describe("AgentPage overview and run workspace", () => {
     expect(heading.contains(overview.querySelector("[data-agent-details]"))).toBe(false);
   });
 
+  it("says of each run why it stands as its word says, and no cost of one that waits to begin", async () => {
+    const [first] = runsOf("invoice-checker");
+    const none = { usd: 0, basis: "estimate", charge_state: null, cap_usd: null } as Run["cost"];
+    const of = (run_id: string, over: Partial<Run>) => ({ ...first!, run_id, result: null, error: null, review: null, pending: undefined, ...over }) as Run;
+    const page = await open(agentFixture("invoice-checker"), { runs: [
+      of("r-cancelled", { status: "cancelled", state: "idle" }), of("r-queued", { status: "queued", state: "working", ended_at: null, cost: none }),
+      of("r-paused", { kind: "workflow", status: "paused", state: "idle", ended_at: null }), of("r-done", { status: "completed", state: "idle" }),
+    ] });
+    const [cancelled, queued, paused, done] = page.rows().map((row) => row.textContent ?? "");
+    expect(cancelled).toContain("It was cancelled.");
+    expect(queued).toContain("It hasn't begun yet.");
+    expect(queued).not.toContain("$0");
+    expect(paused).toContain("No new step starts until somebody resumes it.");
+    expect(done).not.toContain("It was");
+  });
+
   it("keeps the agent overview beside a scoped runs table, with the run box over it and no transcript", async () => {
     const page = await open(agentFixture("invoice-checker"));
     expect(page.host.querySelector('aside[aria-label="Agent overview"] h1')?.textContent).toBe("Invoice checker");

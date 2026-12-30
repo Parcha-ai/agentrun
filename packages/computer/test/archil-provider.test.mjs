@@ -760,13 +760,32 @@ test("a pause that outlasts its request is read again and counts as parked; atta
 	made(await provider.release(computer, "stop"));
 	assert.equal(vendor.records.get(computer.id).status, "pausing", "the pause goes on past the request");
 	const said = [];
-	const back = provider.attach({ id: computer.id }, { onParking: () => said.push(vendor.records.get(computer.id).status) });
+	const reads = [];
+	const back = provider.attach({ id: computer.id }, { onParking: () => said.push(vendor.records.get(computer.id).status), onParkingRead: (last) => reads.push(last) });
 	await delay(400);
 	assert.deepEqual(vendor.named("resume"), [], "no resume while it is being paused");
+	assert.ok(reads.length > 0 && reads.every((last) => last === "pausing"), `each read that did not end the wait is told: ${reads}`);
 	vendor.endPause(computer.id);
 	assert.equal(made(await back).id, computer.id);
+	assert.equal(reads.at(-1), "paused", "the read that ends the wait is told too");
 	assert.deepEqual(said, ["pausing"]);
 	assert.equal(vendor.records.get(computer.id).status, "running");
+	made(await provider.release(computer, "delete"));
+});
+
+test("a read that fails while a pause goes on is told by its code, and the wait goes on", async () => {
+	const { vendor, provider } = await setup({ timeouts: { requestMs: 300, pollMs: 10 } }, QUIET);
+	const computer = made(await create(provider, archilSpec()));
+	vendor.holdPauses = true;
+	made(await provider.release(computer, "stop"));
+	const reads = [];
+	// The first read finds the pause; the next two fail.
+	vendor.fail("get", { status: 503, times: 2, after: 1 });
+	const back = provider.attach({ id: computer.id }, { onParkingRead: (last) => reads.push(last) });
+	for (const until = Date.now() + 20_000; !reads.includes("pausing") && Date.now() < until; ) await delay(20);
+	vendor.endPause(computer.id);
+	assert.equal(made(await back).id, computer.id);
+	assert.deepEqual([...new Set(reads)], ["limit", "pausing", "paused"], "the failed reads by their code alone, then the pause again, then its end");
 	made(await provider.release(computer, "delete"));
 });
 
@@ -1052,7 +1071,7 @@ test("on the fake, the module's own cases, the provider group's Core cases, pers
 	assert.deepEqual([...vendor.records.values()].filter((rec) => rec.status !== "deleted").map((rec) => rec.name), [], "every sandbox made was deleted");
 });
 
-test("server-scoped Archil takeover leaves another server's lower epoch", async () => {
+test("server-scoped Archil takeover leaves another server's lower epoch, and one with no server label", async () => {
 	const { vendor, provider } = await setup({}, QUIET);
 	const here = "0123456789ab";
 	const there = "fedcba987654";
@@ -1061,10 +1080,11 @@ test("server-scoped Archil takeover leaves another server's lower epoch", async 
 	const legacy = made(await create(provider, { ...SPEC, labels: runLabels(RUN, 1) }));
 	const current = made(await create(provider, archilSpec({ labels: runLabels(RUN, 2, here) })));
 	assert.equal(vendor.records.get(local.id).status, "deleted");
-	assert.equal(vendor.records.get(legacy.id).status, "deleted");
+	assert.equal(vendor.records.get(legacy.id).status, "running");
 	assert.equal(vendor.records.get(foreign.id).status, "running");
 	made(await provider.release(current, "delete"));
 	made(await provider.release(foreign, "delete"));
+	made(await provider.release(legacy, "delete"));
 });
 
 for (const foreignEpoch of [1, 3]) {
@@ -1087,6 +1107,19 @@ for (const foreignEpoch of [1, 3]) {
 		made(await provider.release(foreign, "delete"));
 	});
 }
+
+test("Archil leaves a folder held by a computer with no server label: it is not deleted, and its folder is not taken from it", async () => {
+	let mounts = 0;
+	const mount = () => mounts++ === 0 ? { exitCode: 0, output: "" } : { exitCode: 1, output: `mount failed: ${DISK}:/${FOLDER} has an outstanding delegation` };
+	const { vendor, provider } = await setup({}, { host: { ...QUIET.host, archil: { mount } } });
+	const unlabelled = made(await create(provider, archilSpec({ labels: runLabels(RUN, 1) })));
+	const result = await create(provider, archilSpec({ labels: runLabels(RUN, 2, "0123456789ab") }));
+	assert.equal(result.error?.code, "refused");
+	assert.match(result.error.message, /so nothing was revoked/);
+	assert.equal(vendor.records.get(unlabelled.id).status, "running");
+	assert.equal(vendor.fake.rootRuns.filter(({ verb }) => verb === "revoke").length, 0);
+	made(await provider.release(unlabelled, "delete"));
+});
 
 test("a new claim's computer beside an older one that runs: the older one saves and lets the folder go, is deleted and read gone, and only then is the folder mounted; one the vendor does not end stops the mount", async () => {
 	const { vendor, provider } = await setup({ timeouts: { requestMs: 300, pollMs: 10, goneMs: 300 } }, QUIET);

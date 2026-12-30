@@ -7,7 +7,7 @@ import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { test } from "node:test";
-import { givePlace } from "../dist/given-place.js";
+import { givePlace, holdsPlace } from "../dist/given-place.js";
 import { saidIn, teamCall } from "../dist/runner/team-rows.js";
 import { sendCommand } from "../dist/runner/commands.js";
 import { WAKE_KEPT_PAST_MS, WAKE_KEPT_TOO_LONG, WAKE_RESTS, wakeTarget } from "../dist/run-wakes.js";
@@ -17,12 +17,17 @@ import { teamWakeId } from "../dist/team-workers.js";
 import { saved } from "../dist/team-tool.js";
 import { localWorkspace } from "../dist/workspace/index.js";
 import { isMessageRow } from "../dist/timeline/index.js";
-import { raw, serverStoreOnTarget } from "./store-target.mjs";
+import { agentOf, box } from "./revision-move-support.mjs";
+import { onPostgres, raw, serverStoreOnTarget } from "./store-target.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
 import { runEntries } from "./goes-on-support.mjs";
 import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
 import { mintSecret } from "../dist/standard-webhooks.js";
 import { openStore } from "../dist/store/index.js";
+import { moneyOf } from "../dist/host-cap.js";
+import { readLaunchBody } from "../dist/run-launch.js";
+import { revisionMoveOf } from "../dist/run-revision-move.js";
+import { TurnSince } from "../dist/runs-over-store.js";
 import { Triggers } from "../dist/triggers.js";
 import { stopMarkerOf } from "../dist/webhooks.js";
 import { armed, fakeClock, hookServer, until } from "./trigger-support.mjs";
@@ -76,9 +81,9 @@ async function teamed(t, { env = {}, options: more = {}, agents: own = {} } = {}
     store: () => server.store,
     workers,
     /** The tool, called for run `run` as its runner calls it. */
-    call: async (args, { run = lead, cap, callId = randomBytes(8).toString("hex"), deps = {} } = {}) => {
+    call: async (args, { run = lead, cap, money = { ...(cap ? { most: cap } : {}), rate: 1 }, callId = randomBytes(8).toString("hex"), deps = {} } = {}) => {
       const row = await server.store.runs.get(run);
-      const answer = await teamCall({ store: server.store, env: process.env, data: options.data, sealKey, ...deps }, { runId: run, agentId: row.agentId, labels: row.labels, ...(cap ? { maxCostUsd: cap } : {}) }, args, callId, Math.max(clock.now(), Date.now()));
+      const answer = await teamCall({ store: server.store, env: process.env, data: options.data, sealKey, ...deps }, { runId: run, agentId: row.agentId, labels: row.labels, money }, args, callId, Math.max(clock.now(), Date.now()));
       const text = answer.output.map((part) => part.text).join("");
       return answer.isError ? text : JSON.parse(text);
     },
@@ -115,6 +120,15 @@ async function teamed(t, { env = {}, options: more = {}, agents: own = {} } = {}
   return one;
 }
 
+test("without a launch hook a lead with browser send limits starts nobody", async (t) => {
+  const one = await teamed(t);
+  const { body, status } = await one.api("POST", "/agents/lead/runs", { input: { content: "Hello." } }, { "agentrun-browser-sends": "run=3" });
+  assert.equal(status, 202, JSON.stringify(body));
+  await one.is(body.run_id);
+  assert.match(await one.call({ action: "start", agent_id: "w1", name: "a", content: "x" }, { run: body.run_id }), /holds limits a worker would not/);
+  assert.ok(!(await one.store().triggers.get(startRowId(body.run_id, "a"))));
+});
+
 test("a lead starts a worker, is told of its end and its message by id alone, and reads both", { timeout: 240_000 }, async (t) => {
   const one = await teamed(t);
   const task = `Tag w.\n${calls([team({ action: "list" }), team({ action: "start", agent_id: "w1", name: "deeper", content: "x" }), team({ action: "message", to: "lead", content: "the secret letter" })])}`;
@@ -144,6 +158,28 @@ test("a lead starts a worker, is told of its end and its message by id alone, an
   const [listed] = (await one.call({ action: "list" })).workers;
   assert.deepEqual([listed.name, listed.agent, listed.state, listed.last_words], ["a", "w1", "ended: completed", "Done."]);
   assert.equal(typeof listed.cost_usd, "number");
+});
+
+test("a read of a worker says its state in list's words: at work, ended, stopped by its lead; a file's part says none", { timeout: 240_000 }, async (t) => {
+  const one = await teamed(t);
+  const done = await one.worker("done", calls([["write", { path: "out/notes.txt", content: "notes" }]]), { agentId: "w3" });
+  await one.is(done);
+  const hold = join(one.dir, "never");
+  const held = calls([team({ action: "list" })], `Hold until ${hold}.`);
+  const [busy, halted] = [await one.worker("busy", held), await one.worker("halted", held)];
+  for (const run of [busy, halted]) await follow(one.api, run, ["working"], { deadlineMs: 60_000 });
+  await one.call({ action: "stop", name: "halted" });
+  await one.stands("halted", "ended: stopped");
+  const said = {};
+  for (const name of ["busy", "done", "halted"]) {
+    const read = await one.call({ action: "read", name });
+    said[name] = { fields: Object.keys(read).slice(0, 3), read: read.state, list: await one.state(name) };
+  }
+  const as = (state) => ({ fields: ["name", "run_id", "state"], read: state, list: state });
+  assert.deepEqual(said, { busy: as("working"), done: as("ended: completed"), halted: as("ended: stopped") });
+  const part = await one.call({ action: "read", name: "done", path: "out/notes.txt" });
+  assert.deepEqual([part.text, "state" in part], ["notes", false]);
+  await writeFile(hold, "");
 });
 
 test("a worker whose turn broke off sleeps while a wake of its own is to open it: its lead hears of it once, when that wake is taken away", { timeout: 240_000 }, async (t) => {
@@ -401,6 +437,102 @@ test("five open at once, twenty starts in all, and no worker past what the lead'
   await one.is(third);
   assert.equal((await one.call({ action: "start", agent_id: "w5", name: "own", content: "c" }, { run: third, cap: 1 })).name, "own");
   assert.equal((await one.store().triggers.get(startRowId(third, "own"))).target.max_cost_usd, 0.4);
+});
+
+test("a lead's cap is told and counted in the dollars its person reads, a raise included", { timeout: 300_000 }, async (t) => {
+  const one = await teamed(t);
+  const store = one.store();
+  // As its runner reads it (run-child-host.ts).
+  const money = async (run) => moneyOf(readLaunchBody((await store.runs.launch(run)).body), await store.commands(run, 0));
+  const spend = async (run, usd) => {
+    const db = await raw(process.env.AGENTRUN_STORE_SCHEMA ? `pg:${process.env.AGENTRUN_STORE_SCHEMA}` : join(one.dir, "agents", "store.sqlite"), { timeout: 30_000 });
+    try { await db.run("UPDATE runs SET cost_usd = ? WHERE id = ?", usd, run); } finally { await db.close(); }
+  };
+  const raised = async (run, body) => {
+    // A raise lands on a run that has not ended: its command is written as the server writes it.
+    const db = await raw(process.env.AGENTRUN_STORE_SCHEMA ? `pg:${process.env.AGENTRUN_STORE_SCHEMA}` : join(one.dir, "agents", "store.sqlite"), { timeout: 30_000 });
+    try { await db.run("INSERT INTO commands (run_id, kind, body, created_at) VALUES (?, 'raise', ?, ?)", run, JSON.stringify(body), Date.now()); } finally { await db.close(); }
+  };
+  const leads = async (extra, usd) => {
+    const run = await one.start("lead", "Hello.", extra);
+    await one.is(run);
+    await spend(run, usd);
+    const start = async (name, max) => one.call({ action: "start", agent_id: "w1", name, content: "c", ...(max ? { max_cost_usd: max } : {}) }, { run, money: await money(run) });
+    const raise = (body) => raised(run, body);
+    return { run, start, raise, list: async () => one.call({ action: "list" }, { run, money: await money(run) }) };
+  };
+  // The cap named is 12, the server's own 6; one dollar here is two of the host's.
+  const lead = await leads({ max_cost_usd: 6, host_cap: { usd: 12, rate: 2 } }, 1);
+  assert.equal(await lead.start("a", 10.01), "team: not started: your cap is $12, you are counted as at most $2 spent, open workers may spend $0 and ended ones are counted as at most $0: $10 is left, and this start asks $10.01.");
+  assert.equal((await lead.start("a", 10)).name, "a");
+  assert.match(await lead.start("b", 0.01), /open workers may spend \$10 .*\$0 is left/);
+  // Raised to 20 in the host's dollars. The server's own cap is 11 by then, which is not 20 / 2.
+  await lead.raise({ capUsd: 11, host_cap: { usd: 20, rate: 1.5 } });
+  assert.match(await lead.start("b", 8.01), /your cap is \$20, you are counted as at most \$2 spent.*\$8 is left/);
+  assert.equal((await lead.start("b", 8)).name, "b");
+
+  // A sum of cents that no binary fraction holds: the words' own sum starts, one cent more does not.
+  const odd = await leads({ max_cost_usd: 11.428571, host_cap: { usd: 12, rate: 1.05 } }, 1.904761);
+  assert.match(await odd.start("a", 10.01), /at most \$2 spent.*\$10 is left/);
+  assert.equal((await odd.start("a", 10)).name, "a");
+  const three = await leads({ max_cost_usd: 6, host_cap: { usd: 12, rate: 2 } }, 0.9);
+  for (const name of ["a", "b"]) assert.equal((await three.start(name, 5)).name, name);
+  assert.match(await three.start("c", 5), /\$0\.2 is left/);
+
+  // No cap was named: the server's own is no bound of the lead's, and is not told as one.
+  const free = await leads({ max_cost_usd: 1, host_cap: { usd: "none", rate: 2 } }, 0.5);
+  assert.equal((await free.start("a", 50)).name, "a");
+  assert.equal((await free.start("b")).name, "b");
+  assert.match((await free.list()).your_cap, /^none: /);
+  await free.raise({ capUsd: 3 });
+  assert.equal((await free.start("c", 50)).name, "c");
+
+  // A run whose host says nothing of its dollars: the server's own, its raise counted.
+  const plain = await leads({ max_cost_usd: 1 }, 0.25);
+  assert.match(await plain.start("a", 2), /your cap is \$1, you have spent \$0\.25,.*\$0\.75 is left/);
+  assert.equal((await plain.list()).your_cap, undefined);
+  await plain.raise({ capUsd: 3 });
+  assert.match(await plain.start("a", 2.8), /your cap is \$3,/);
+  assert.equal((await plain.start("a", 2.75)).name, "a");
+
+  // An ended worker counts, and is listed, in the host's dollars; it is opened again under its own named cap.
+  const last = await leads({ max_cost_usd: 6, host_cap: { usd: 12, rate: 2 } }, 1);
+  assert.equal((await last.start("a", 5)).name, "a");
+  const worker = await one.started("a", last.run);
+  await one.is(worker);
+  await spend(worker, 0.501);
+  assert.equal((await last.list()).workers[0].cost_usd, 1.01);
+  assert.match(await last.start("b", 9), /ended ones are counted as at most \$1\.01: \$8\.99 is left/);
+  // An open worker, asleep here, whose last request passed its limit counts what it spent.
+  const past = await leads({ max_cost_usd: 6, host_cap: { usd: 12, rate: 2 } }, 1);
+  const sleeps = calls([["wake", { action: "set", reason: "Look again.", in_s: 36_000 }]]);
+  assert.equal((await one.call({ action: "start", agent_id: "w1", name: "a", content: sleeps, max_cost_usd: 5 }, { run: past.run, money: await money(past.run) })).name, "a");
+  const open = await one.started("a", past.run);
+  await one.is(open);
+  assert.match(await past.start("b", 5.01), /open workers may spend \$5 .*\$5 is left/);
+  await spend(open, 2.6);
+  assert.match(await past.start("b", 5), /open workers may spend \$5\.2 .*\$4\.8 is left/);
+  // Started by this server, a worker is held to the sum its lead named, in the server's own dollars, and counts as that sum.
+  const { maxCostUsd, hostCap } = readLaunchBody((await store.runs.launch(open)).body);
+  assert.deepEqual([maxCostUsd, hostCap, (await money(open)).most], [2.5, { usd: 5, rate: 2 }, 5]);
+  // Raised here with no word of the host's dollars, it counts as what its cap now lets it spend in them.
+  await raised(open, { capUsd: 4 });
+  assert.match(await past.start("b", 2.01), /open workers may spend \$8 .*\$2 is left/);
+  // An agent's own cap is in the server's dollars: its worker is held to that, and counts as twice that.
+  assert.equal((await one.api("POST", "/agents", agent("w5", { tools: [], max_cost_usd: 2 }))).status, 201);
+  assert.equal((await one.api("POST", "/agents", agent("lead5", { tools: ["team", "wake"], tool_settings: { team: { agents: ["w5"] } } }))).status, 201);
+  const five = await one.start("lead5", "Hello.", { max_cost_usd: 6, host_cap: { usd: 7, rate: 2 } });
+  await one.is(five);
+  const own = async (name) => one.call({ action: "start", agent_id: "w5", name, content: "c" }, { run: five, money: await money(five) });
+  assert.equal((await own("own")).name, "own");
+  assert.match(await own("more"), /open workers may spend \$4 .*\$3 is left, and this start asks \$4/);
+  const byAgent = readLaunchBody((await store.runs.launch(await one.started("own", five))).body);
+  assert.deepEqual([byAgent.maxCostUsd, byAgent.hostCap], [2, { usd: 4, rate: 2 }]);
+  assert.equal((await one.call({ action: "start", agent_id: "w1", name: "p", content: "c", max_cost_usd: 1 }, { run: plain.run, money: { rate: 1 } })).name, "p");
+  const same = readLaunchBody((await store.runs.launch(await one.started("p", plain.run))).body);
+  assert.deepEqual([same.maxCostUsd, same.hostCap], [1, undefined]);
+  // The team's words tell no rate.
+  assert.doesNotMatch(JSON.stringify([await last.list(), await last.start("b", 9)]), /rate|host_cap/);
 });
 
 test("a lead's message reaches a sleeping and a working worker, and waits while the worker asks its person", { timeout: 300_000 }, async (t) => {
@@ -1226,4 +1358,74 @@ test("a place given to a worker stays with its team, a worker started later too,
   // A mark that can't be read closes the run as well.
   t.mock.method(one.store().settings, "get", async (key) => { if (key.startsWith("run_holds_place:")) throw new Error("unreadable"); });
   assert.ok((await one.api("GET", `/runs/${later}/export`)).status >= 400);
+});
+
+/** Writes what lead `run`'s launch says it was offered, `undefined` for one from before launches said so. */
+async function offered(one, run, offers) {
+  const db = await raw(onPostgres ? `pg:${process.env.AGENTRUN_STORE_SCHEMA}` : join(one.dir, "agents", "store.sqlite"));
+  const { device_answers: _, ...body } = JSON.parse((await db.get("SELECT body FROM run_launch WHERE run_id = ?", run)).body);
+  await db.run("UPDATE run_launch SET body = ? WHERE run_id = ?", JSON.stringify({ ...body, ...(offers ? { device_answers: offers } : {}) }), run);
+  await db.close();
+}
+
+test("a worker is offered nothing that stays with a run unless its lead was, and nothing of it where its lead's launch does not say", { timeout: 240_000 }, async (t) => {
+  const one = await teamed(t, { options: { deviceAnswers: "location,contact,confirm" } });
+  const offers = async (run) => (await one.store().runs.launch(run)).body.device_answers;
+  await offered(one, one.lead, ["location", "confirm"]);
+  assert.deepEqual(await offers(await one.worker("some", "Hello.", { agentId: "w2" })), ["location", "confirm"]);
+  await offered(one, one.lead, undefined);
+  assert.deepEqual(await offers(await one.worker("none", "Hello.", { agentId: "w3" })), ["confirm"]);
+});
+
+test("a lead offered nothing that stays with it is not moved to a computer that outlasts it once a worker was given a place; one whose team holds nothing moves", { timeout: 240_000 }, async (t) => {
+  const one = await teamed(t, { options: { deviceAnswers: "location,confirm" } });
+  const free = await one.start("lead");
+  await one.is(free);
+  const asks = await one.worker("asks", `Tag a.\n${calls([["ask_person", { questions: [{ question: "Where are you?", wants: "location" }] }]])}`, { agentId: "w2" });
+  await one.is(asks, "input_required");
+  const { pending } = (await one.api("GET", `/runs/${asks}`)).body;
+  assert.equal((await one.api("POST", `/runs/${asks}/messages`, { answers: [{ question: 0, given: { latitude: 52.52, longitude: 13.38, accuracy_m: 1000, at: "2026-12-28T14:03:00Z" } }], question_asked_at: pending.asked_at })).status, 202);
+  await one.is(asks);
+  // As a lead started while the server offered no place has it: its workers were offered one after the setting changed.
+  for (const run of [one.lead, free]) await offered(one, run, ["confirm"]);
+  const { deps, entry, revision } = agentOf({ computer: box });
+  const next = agentOf({ computer: { ...box, volumes: { "/data": "shared" } } }, "r2").revision;
+  const move = async (id, to = next) => {
+    const [row, { body }] = [await one.store().runs.get(id), await one.store().runs.launch(id)];
+    const moved = await revisionMoveOf(deps, entry, row, readLaunchBody(body), revision, { revision: to, version: 2 }, { asked: "r2", content: "Go on.", keys: [], ownModelKey: false, holds: () => holdsPlace(one.store(), id) });
+    return (afterTurn = `${row.epoch}.${row.endedAt}`) => moved.relaunch(body, { messageId: "m", afterTurn, at: Date.now() }).device_answers;
+  };
+  await assert.rejects(move(one.lead), (error) => error.code === "not_continuable" && /keeps files after a run/.test(error.message));
+  const moved = await move(free);
+  assert.deepEqual(moved(), ["confirm"], "what it may ask for is as it was");
+  // A turn since that was read may have given a worker one.
+  assert.throws(() => moved("9999.1"), TurnSince);
+  // To a computer that ends with the run it moves whatever its team holds.
+  assert.deepEqual((await move(one.lead, agentOf({ computer: box, instructions: "Ask again." }, "r2").revision))("9999.1"), ["confirm"]);
+});
+
+test("a worker is never offered a place shared while it works, and takes none", { timeout: 240_000 }, async (t) => {
+  const one = await teamed(t, { options: { deviceAnswers: "location", liveLocation: "1" } });
+  const asks = await one.worker("asks", `Tag a.\n${calls([["ask_person", { questions: [{ question: "Where are you?", wants: "location", live: true }] }]])}`, { agentId: "w2" });
+  await one.is(asks, "input_required");
+  const offers = async (run) => (await one.store().runs.launch(run)).body.device_answers;
+  assert.deepEqual([await offers(one.lead), await offers(asks)], [["location", "live_location"], ["location"]]);
+  const { pending } = (await one.api("GET", `/runs/${asks}`)).body;
+  const given = { latitude: 52.52, longitude: 13.38, accuracy_m: 1000, at: "2026-12-28T14:03:00Z" };
+  const answer = (more) => one.api("POST", `/runs/${asks}/messages`, { answers: [{ question: 0, given: { ...given, ...more } }], question_asked_at: pending.asked_at });
+  const refused = await answer({ live: true });
+  // Its question is one for a single place, for that is all it was offered.
+  assert.deepEqual([refused.status, refused.body.error?.fields?.[0]?.field], [422, "answers[0].given"], JSON.stringify(refused.body));
+  assert.equal((await answer({})).status, 202);
+  await one.is(asks);
+  assert.equal((await one.store().settings.all({ prefix: "run_live_" })).length, 0);
+});
+
+test("model downloads let a lead read a worker's OBJ under the worker's cut", { timeout: 240_000 }, async (t) => {
+  const one = await handedWorker(t);
+  await one.put("mesh.obj", `# ${HANDED}\nv 1 2 3\n`);
+  await one.hand();
+  one.end();
+  await one.ended();
+  assert.equal(await one.read("mesh.obj"), "# [redacted]\nv 1 2 3\n");
 });

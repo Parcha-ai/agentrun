@@ -1,6 +1,7 @@
+import { personDayOf } from "./person-day.js";
 import { turnRatesOf, type TurnRates } from "./turn-rates.js";
-import { deviceKindsOf } from "./device-answers.js";
-import type { DeviceKind } from "./questions.js";
+import { offersOf } from "./device-answers.js";
+import type { Offer } from "./questions.js";
 import { sdkBindingOf, type SdkBinding } from "./sdk/runtimes.js";
 import type { SdkWorkflowTool, SdkWorkflowAdapter } from "./sdk/workflows.js";
 import type { NativeBinding } from "./native/types.js";
@@ -27,6 +28,7 @@ import { readRunToolSettings, type RunToolSettings } from "./run-tool-settings.j
 import type { RunTrigger } from "./triggers.js";
 import { limitsBody, runLimitsOf, type RunLimits } from "./run-limits.js";
 import { hostScopeOf, type HostScope } from "./host-scope.js";
+import { type HostCap, hostCapOf } from "./host-cap.js";
 import { ID, isObject, type Json } from "./validate.js";
 import { type BrowserSendLimits, browserSendsBody, readBrowserSends } from "./browser-sends.js";
 import type { ExistingMachine } from "./workspace/existing-for-claim.js";
@@ -62,9 +64,20 @@ function storedFeatures(value: unknown): value is RunFeatures {
     (name === "tool_admission_v1" || name === "live_usage_v1" || name === "turn_budget_v1") && bit === true);
 }
 
+/** An earlier run as a launch names it (RunLaunch.filesFromRun). `missing`: its last files, or those of the run its own
+ *  came from, may be missing from its folder (earlier-run.ts). */
+export type FilesFromRun = { readonly run: string; readonly epoch: number; readonly missing?: true };
+const filesFromRunOf = (value: unknown): FilesFromRun | undefined => {
+  const { run, epoch, missing } = (typeof value === "object" && value !== null ? value : {}) as { run?: unknown; epoch?: unknown; missing?: unknown };
+  return typeof run === "string" && run !== "" && Number.isSafeInteger(epoch) ? { run, epoch: epoch as number, ...(missing === true ? { missing } : {}) } : undefined;
+};
+
 export interface RunLaunch {
-  /** What the run's questions may want from the person's device (device-answers.ts), as the server had it at the start. */
-  readonly deviceAnswers?: readonly DeviceKind[];
+  /** What the run's questions may want from the person's device (device-answers.ts), as the server had it at the start:
+   *  empty where nothing may be asked for whatever the server offers later, absent where it did not say (offeredTo). */
+  readonly deviceAnswers?: readonly Offer[];
+  /** The day it was for the person who started it, where that is not the run's own (person-day.ts). */
+  readonly personDay?: string;
   /** Pinned for this run. A later startup may have different capabilities. */
   readonly features?: RunFeatures;
   readonly heldUsageDigest?: string;
@@ -136,6 +149,9 @@ export interface RunLaunch {
    *  the wrap-up counts what is left against it (kernel cap capReachOf). A raise's is on its command row (ceilingNowOf).
    *  On a pane this bounds raises of the cap. A raise can tighten the ceiling and omission keeps it. */
   readonly ceilingUsd?: number;
+  /** The cap in its host's dollars (RunCreate `host_cap`), for the team tool's words and sums alone (host-cap.ts moneyOf).
+   *  A raise's is on its command row. */
+  readonly hostCap?: HostCap;
   /** The tool plane as the server resolved it at start (tool-plane.ts). */
   readonly plane?: Plane;
   /** The tools its start granted it by default, beside its definition's (default-tools.ts): every reader of the run's
@@ -165,6 +181,9 @@ export interface RunLaunch {
   /** The machine somebody else made that the run works on, in place of any computer of its agent's
    *  (workspace/existing-for-claim.ts): every claim of the run opens it. A launch whose field can't be read is none. */
   readonly existingComputer?: ExistingMachine;
+  /** The earlier run whose whole folder this one starts with (RunCreate `files_from_run`, earlier-run.ts), and that run's
+   *  epoch as it had ended then. */
+  readonly filesFromRun?: FilesFromRun;
   /** The effective network of this held attempt at launch. Older launches have no snapshot. */
   readonly heldNetwork?: HeldNetwork;
   /** The uploaded file ids the run was started with, in order (the create body's file_ids, already checked ready): the
@@ -375,7 +394,8 @@ export function launchBody(launch: RunLaunch): Json {
   return {
     input: launch.input,
     ...(launch.features ? { features: launch.features } : {}),
-    ...(launch.deviceAnswers?.length ? { device_answers: [...launch.deviceAnswers] } : {}),
+    ...(launch.deviceAnswers ? { device_answers: [...launch.deviceAnswers] } : {}),
+    ...(launch.personDay !== undefined ? { person_day: launch.personDay } : {}),
     ...(launch.heldUsageDigest ? { held_usage_digest: launch.heldUsageDigest } : {}),
     ...(launch.initialTurnId ? { turn_id: launch.initialTurnId } : {}),
     ...(launch.turnRates && { turn_rates: launch.turnRates }),
@@ -407,6 +427,7 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.subagentsDefault ? { subagentsDefault: launch.subagentsDefault } : {}),
     ...(launch.subagentsOffered ? { subagents_offered: true } : {}),
     ...(launch.ceilingUsd !== undefined ? { ceiling_usd: launch.ceilingUsd } : {}),
+    ...(launch.hostCap ? { host_cap: launch.hostCap } : {}),
     ...(launch.plane ? { plane: launch.plane } : {}),
     ...(launch.defaultTools?.length ? { default_tools: [...launch.defaultTools] } : {}),
     ...(launch.toolsLeftOut?.length ? { tools_left_out: launch.toolsLeftOut.map((one) => ({ tool: one.tool, why: one.why })) } : {}),
@@ -417,6 +438,7 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.boxAllowSet ? { box_allow_set: true } : {}),
     ...(launch.egress ? { egress: launch.egress } : launch.unreadEgress !== undefined ? { egress: launch.unreadEgress } : {}),
     ...(launch.existingComputer ? { existing_computer: { ...launch.existingComputer } } : {}),
+    ...(launch.filesFromRun ? { files_from_run: { ...launch.filesFromRun } } : {}),
     ...(launch.files?.length ? { files: launch.files } : {}),
     ...(launch.filesPlaced ? { files_placed: true } : {}),
     ...(launch.sourceProject ? { source_project: launch.sourceProject } : {}),
@@ -493,7 +515,8 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
   if (stored.host_scope !== undefined && !hostScope) return undefined;
   const features = stored.features;
   if (features !== undefined && (!hostScope || !storedFeatures(features))) return undefined;
-  const deviceAnswers = deviceKindsOf(stored.device_answers);
+  const deviceAnswers = stored.device_answers === undefined ? undefined : offersOf(stored.device_answers);
+  const personDay = personDayOf(stored.person_day);
   const mediaProgram = mediaLaunch(stored.media_program);
   if (stored.media_program !== undefined && !mediaProgram) return undefined;
   const sourceProject = sourceProjectOf(stored.source_project);
@@ -507,6 +530,9 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
   // Unread, the run would go on in its agent's own computer, or in none.
   const existingComputer = existingComputerOf(stored.existing_computer);
   if (stored.existing_computer !== undefined && !existingComputer) return undefined;
+  // Unread, the run would start on an empty folder.
+  const filesFromRun = filesFromRunOf(stored.files_from_run);
+  if (stored.files_from_run !== undefined && !filesFromRun) return undefined;
   const boxAllow = readBoxAllow(stored.box_allow);
   const network = stored.held_network;
   const archilDisk = readDisk(stored.archil_disk);
@@ -537,7 +563,8 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(hostScope ? { hostScope } : {}),
     ...(hostScope && typeof stored.turn_id === "string" ? { initialTurnId: stored.turn_id } : {}),
     ...(features ? { features } : {}),
-    ...(deviceAnswers.length ? { deviceAnswers } : {}),
+    ...(deviceAnswers ? { deviceAnswers } : {}),
+    ...(personDay !== undefined ? { personDay } : {}),
     ...(typeof stored.held_usage_digest === "string" ? { heldUsageDigest: stored.held_usage_digest } : {}),
     ...(mediaProgram ? { mediaProgram } : {}),
     ...(isObject(stored.sdk) && sdkBindingOf(stored.sdk) && typeof stored.sdk.instructions === "string" ? {sdk: stored.sdk as unknown as NonNullable<RunLaunch["sdk"]>} : {}),
@@ -564,6 +591,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(subagentsSettingOf(stored.subagentsDefault) ? { subagentsDefault: subagentsSettingOf(stored.subagentsDefault)! } : {}),
     ...(stored.subagents_offered === true ? { subagentsOffered: true as const } : {}),
     ...(typeof stored.ceiling_usd === "number" && Number.isFinite(stored.ceiling_usd) && stored.ceiling_usd > 0 ? { ceilingUsd: stored.ceiling_usd } : {}),
+    ...(hostCapOf(stored.host_cap) ? { hostCap: hostCapOf(stored.host_cap)! } : {}),
     // Jev off for a run on its host's login, whatever plane an earlier start kept (tool-plane.ts planeFor hostLogin).
     ...(isObject(stored.plane) ? { plane: (modelAccess ? { ...stored.plane, jev: "off" } : stored.plane) as Plane } : {}),
     ...(Array.isArray(stored.default_tools) && stored.default_tools.length && stored.default_tools.every((tool) => typeof tool === "string") ? { defaultTools: stored.default_tools as string[] } : {}),
@@ -575,6 +603,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(stored.box_allow_set === true ? { boxAllowSet: true as const } : {}),
     ...(runEgressOf(stored.egress) ? { egress: RUN_EGRESS_OPEN } : egressUnread(stored) ? { unreadEgress: stored.egress as Json | null } : {}),
     ...(existingComputer ? { existingComputer } : {}),
+    ...(filesFromRun ? { filesFromRun } : {}),
     ...(Array.isArray(stored.files) && stored.files.every((id) => typeof id === "string") ? { files: stored.files as string[] } : {}),
     ...(stored.files_placed === true ? { filesPlaced: true as const } : {}),
     ...(sourceProject ? { sourceProject } : {}),

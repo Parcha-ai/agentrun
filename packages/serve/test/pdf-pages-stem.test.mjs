@@ -6,6 +6,7 @@ import { execFileSync } from "node:child_process";
 import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
+import { pdfPrograms, skipIfMissing } from "../../../scripts/test-program.mjs";
 import { imageLoader, pdfPages } from "../dist/pdf-pages.js";
 import { localWorkspace } from "../dist/workspace/index.js";
 import { scratch } from "./support.mjs";
@@ -29,6 +30,7 @@ async function layout(t) {
 const stemOf = (ref) => ref.split("/")[1];
 
 test("two documents of one file name in different folders draw pages of their own, each holding its own document", async (t) => {
+  if (skipIfMissing(pdfPrograms, t)) return;
   const { documents, work, ws } = await layout(t);
   pdf(join(documents, "company-a", "certificate.pdf"), "CERTIFICATE Acme Holdings");
   pdf(join(documents, "company-b", "certificate.pdf"), "CERTIFICATE Bravo Trading");
@@ -50,6 +52,7 @@ test("two documents of one file name in different folders draw pages of their ow
 });
 
 test("the stem is one path-safe name, the same for the same file however it is named, and short for a deep path", async (t) => {
+  if (skipIfMissing(pdfPrograms, t)) return;
   const { documents, work, ws } = await layout(t);
   pdf(join(documents, "company-a", "certificate.pdf"), "CERTIFICATE Acme Holdings");
   const first = await pdfPages({ path: "company-a/certificate.pdf", maxPages: 1, dpi: 50 }, { work: ws, documents });
@@ -73,6 +76,7 @@ test("the stem is one path-safe name, the same for the same file however it is n
 });
 
 test("a document still resolves by its name, and a page drawn under the old pages/<basename>/ name still loads by its ref", async (t) => {
+  if (skipIfMissing(pdfPrograms, t)) return;
   const { documents, work, ws } = await layout(t);
   pdf(join(documents, "certificate.pdf"), "CERTIFICATE Root");
   assert.match((await pdfPages({ path: "certificate.pdf", maxPages: 1, dpi: 50 }, { work: ws, documents })).text, /CERTIFICATE Root/, "the documents' own file, by its name");
@@ -87,6 +91,7 @@ test("a document still resolves by its name, and a page drawn under the old page
 });
 
 test("pdf_pages writes no page once its signal is aborted: a cut or retried read stops drawing into work/", async (t) => {
+  if (skipIfMissing(["gs", "pdfinfo", "pdftoppm"], t)) return;
   const { documents, work, ws } = await layout(t);
   const file = join(documents, "company-a", "three.pdf");
   execFileSync("gs", ["-q", "-dSAFER", "-dBATCH", "-dNOPAUSE", "-sDEVICE=pdfwrite", `-sOutputFile=${file}`, "-"], {
@@ -112,6 +117,7 @@ test("pdf_pages passes no image into work/ once its signal is aborted", async (t
 });
 
 test("an image too large to pass as is, cut while it is scaled, ends as the cut it is, not as an image ffmpeg could not scale", async (t) => {
+  if (skipIfMissing("ffmpeg", t)) return;
   const { documents, ws } = await layout(t);
   // A PNG's signature and IHDR (2000x2000): over the side pdf_pages passes as is, so ffmpeg is asked to scale it.
   const header = Buffer.alloc(33);
@@ -128,6 +134,7 @@ test("an image too large to pass as is, cut while it is scaled, ends as the cut 
 });
 
 test("a PDF cut before poppler has read it ends as the cut it is, not as a file poppler cannot read", async (t) => {
+  if (skipIfMissing("pdfinfo", t)) return;
   const { documents, ws } = await layout(t);
   await writeFile(join(documents, "company-a", "filing.pdf"), "%PDF-1.4 a document poppler is never asked about");
   const controller = new AbortController();

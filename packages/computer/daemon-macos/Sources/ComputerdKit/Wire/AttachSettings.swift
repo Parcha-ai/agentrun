@@ -32,16 +32,21 @@ public enum Attach {
 		public static let idle = 4408
 		/// Sent by the driver: the person at this Mac pressed Stop. The server ends the run that holds it.
 		public static let stopped = 4410
+		/// Sent by the server: it moves the line between itself and the runner of a run, and takes the next dial at once.
+		public static let moved = 4411
 		/// The driver speaks another protocol version: update it.
 		public static let `protocol` = 4426
 	}
 
-	/// What a person must do after a close with this code, or nil when the driver dials again.
+	/// The end of each status after which this Mac has to be added anew.
+	public static let addAgain = "Add it again."
+
+	/// What a person reads after a close with this code, or nil when the driver dials again.
 	public static func stop(_ code: Int) -> String? {
 		switch code {
-		case Close.mismatch: return "the server says this Mac is not what it paired as: pair it again"
-		case Close.unauthorized: return "the server does not know this Mac's token, or it was revoked: pair it again"
-		case Close.protocol: return "the server speaks another protocol version than Computerd \(driverVersion) (\(protocolVersion)): update Computerd"
+		case Close.mismatch: return "This isn't the Mac that was added. \(addAgain)"
+		case Close.unauthorized: return "This Mac isn't added any more. \(addAgain)"
+		case Close.protocol: return "This program and the server don't fit together any more. Update this program."
 		default: return nil
 		}
 	}
@@ -52,6 +57,38 @@ public enum Attach {
 		let doubled = 1000 * Double(1 << max(0, min(attempt, 16)))
 		let base = min(Double(redialMaxMs), doubled)
 		return Int((base * (1 - random / 5)).rounded())
+	}
+
+	/// How long to wait after each end of the socket, by attach.md's rule: redialDelayMs, its count from 0 again after a
+	/// socket that stood steadyMs. A move the server announced (Close.moved) waits the first delay and leaves the count
+	/// as it was. After movesAMinute of those within a minute, a move waits like any other close, until a socket has
+	/// stood steadyMs.
+	public struct RedialWait: Sendable {
+		public static let movesAMinute = 10
+		private var attempt = 0
+		private var moves: [Double] = []
+		private var bounded = false
+
+		public init() {}
+
+		/// The person's own press counts the waits from the first one again.
+		public mutating func restart() { attempt = 0 }
+
+		/// stoodMs: how long the socket was open, 0 for a dial that opened none. moved: the server announced this end and
+		/// the next dial comes at once.
+		public mutating func after(_ code: Int, stoodMs: Double, nowMs: Double, random: Double = Double.random(in: 0..<1)) -> (delayMs: Int, moved: Bool) {
+			if stoodMs >= Double(steadyMs) { (attempt, bounded) = (0, false) }
+			if code == Close.moved, !bounded {
+				moves.removeAll { nowMs - $0 >= 60_000 }
+				if moves.count < Self.movesAMinute {
+					moves.append(nowMs)
+					return (redialDelayMs(0, random: random), true)
+				}
+				bounded = true
+			}
+			defer { attempt = min(attempt + 1, 16) }
+			return (redialDelayMs(attempt, random: random), false)
+		}
 	}
 
 	/// A code as a person typed it, made canonical: upper case, the dash put in. Nil when it is not a pairing code.
@@ -166,14 +203,14 @@ public struct AttachSettings: Sendable, Codable, Equatable {
 	/// A server's base URL, checked: http or https, a host, no query. Plain http only for this machine itself.
 	public static func base(_ text: String) throws -> URL {
 		guard var parts = URLComponents(string: text), let scheme = parts.scheme?.lowercased(), let host = parts.host, !host.isEmpty else {
-			throw RPCError.invalid("\(text) is not a server URL: give it as https://<server>")
+			throw RPCError.invalid("\(text.isEmpty ? "This" : text) isn't an address. One looks like https://\(Attach.ownHost).")
 		}
 		guard scheme == "https" || (scheme == "http" && ["localhost", "127.0.0.1", "::1"].contains(host)) else {
-			throw RPCError.invalid("\(text): a server is reached over https (plain http only on this machine)")
+			throw RPCError.invalid("The address has to begin with https://.")
 		}
-		guard parts.query == nil, parts.fragment == nil else { throw RPCError.invalid("\(text): a server URL has no query") }
+		guard parts.query == nil, parts.fragment == nil else { throw RPCError.invalid("The address can't hold a ? or a #.") }
 		while parts.path.hasSuffix("/") { parts.path.removeLast() }
-		guard let url = parts.url else { throw RPCError.invalid("\(text) is not a URL") }
+		guard let url = parts.url else { throw RPCError.invalid("\(text) isn't an address.") }
 		return url
 	}
 

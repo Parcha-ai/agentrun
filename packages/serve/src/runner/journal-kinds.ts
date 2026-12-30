@@ -276,12 +276,16 @@ export function keyNowOf(entries: readonly { readonly kind: string; readonly dat
   return grown ? (grown.data as RaiseData).keyUsd : undefined;
 }
 
-/** The allowances a run goes on under from its journal: its newest raise's (allowancesOf a KINDS.raise entry above 0),
- *  else none (its launch's hold, from its spec). Read beside capNowOf, from the same raise. */
+/** The allowances a run goes on under from its journal: those of its newest raise that names any (a KINDS.raise entry
+ *  above 0), else none (its launch's hold, from its spec). A raise that names none leaves the run's as they stand. Read
+ *  beside capNowOf, which reads the newest raise's cap. */
 export function allowancesNowOf(entries: readonly { readonly kind: string; readonly data?: unknown }[]): RaiseData["allowances"] {
-  const raised = entries.findLast((entry) => entry.kind === KINDS.raise && typeof (entry.data as { capUsd?: unknown } | undefined)?.capUsd === "number" && (entry.data as RaiseData).capUsd > 0);
-  const given = (raised?.data as RaiseData | undefined)?.allowances;
-  return Array.isArray(given) && given.length > 0 ? given : undefined;
+  const named = (entry: { readonly data?: unknown }): RaiseData["allowances"] => {
+    const given = (entry.data as RaiseData).allowances;
+    return Array.isArray(given) && given.length > 0 ? given : undefined;
+  };
+  const raised = entries.findLast((entry) => raisedEntry(entry) && named(entry) !== undefined);
+  return raised && named(raised);
 }
 
 /** The cap a run is held to now, from its journal: its newest raise's (a KINDS.raise entry above 0), else its launch's;
@@ -297,7 +301,7 @@ export function capNowOf(launchCapUsd: number | undefined, entries: readonly { r
  *  still running, the least the refused request needs, the least cap that sends it and the raise offered, in the run's
  *  money units (dollars). */
 export interface BudgetData {
-  readonly pending: { readonly kind: "budget"; readonly cap_usd: number; readonly spent_usd: number; readonly held_usd: number; readonly needs_usd: number; readonly fresh_needs_usd?: number; readonly least_cap_usd: number; readonly suggested_cap_usd: number; readonly allowance?: { readonly provider: string | null; readonly allowance_left_usd: number | null; readonly pool_left_usd: number }; readonly whole_ask?: true };
+  readonly pending: { readonly kind: "budget"; readonly cap_usd: number; readonly spent_usd: number; readonly held_usd: number; readonly needs_usd: number; readonly fresh_needs_usd?: number; readonly work_needs_usd?: number; readonly least_cap_usd: number; readonly suggested_cap_usd: number; readonly allowance?: { readonly provider: string | null; readonly allowance_left_usd: number | null; readonly pool_left_usd: number }; readonly whole_ask?: true };
   /** The cap's words, as the run row's summary says them. */
   readonly words: string;
   /** A workflow run's: the label of the node whose step waits at the cap, null when it is not known. Absent on an agentic

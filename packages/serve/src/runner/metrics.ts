@@ -9,7 +9,9 @@ import { type DecisionLike, type EntryLike, runMetricsWithDecisions, type RunMet
 import { billedToPlan, chargersOf, costOfParts, type CostParts, type RateOf, ratedRecords, rebooked, RUNNER_RECORDS, type SessionRecord, sessionSpendOf, turnCostOf } from "@parcha/agentrun-kernel";
 import { DECISION_SESSION, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { KINDS, WORKFLOW_SESSION } from "./journal-kinds.js";
-import { servedProviderOfHost } from "../model-charger.js";
+import { servedProviderOfHost, servedProviderOn } from "../model-charger.js";
+import { absorbedProviders } from "../absorbed.js";
+import type { RunLimits } from "../run-limits.js";
 import { COMPUTE_TOOL } from "../cap.js";
 import { computeStretchOf } from "../compute-cost.js";
 import { anthropicModelId } from "../provider.js";
@@ -466,6 +468,59 @@ export function bookedCapSpend(entries: readonly EntryLike[], rateOf?: RateOf, b
     }
   }
   return spent;
+}
+
+/** Who charges the time a session still holds for a computer or a browser: each hold (cap.ts) not given back yet. */
+function heldTimeOf(records: readonly SessionRecord[]): Set<string> {
+  const held = new Map<unknown, string>();
+  for (const record of records) {
+    const data = (record.data ?? {}) as Record<string, unknown>;
+    if (record.kind === RUNNER_RECORDS.turn) held.delete(data.turn);
+    else if (record.kind === RUNNER_RECORDS.request && data.hold === true && typeof data.charged_by === "string") held.set(data.turn, data.charged_by);
+  }
+  return new Set(held.values());
+}
+
+/** What each of a run's allowances has paid so far (`limits`, as it stands now), in its order and in the dollars of
+ *  `limits` (at `rateOf`, its rates), as the run's cap reads it (the kernel's allowanceRoomOf): what the allowance's
+ *  provider charged over every session of the run, its learning turn's among them, and never more than the allowance, since
+ *  what is past it drew the pool. A request still out, or cut, counts at its hold; time held for a computer or a browser
+ *  counts once it is booked. Null, never 0, for one that can't be told: a charge of its provider with no figure, any
+ *  charge with none that names no provider, or a provider the server may pay itself (AGENTRUN_ABSORBED_PROVIDERS), whose
+ *  payer is each claim's to say. `rest`, the run's while it has ended: null too for a provider time is still to be booked
+ *  of, one with such a hold not given back yet, or that `owed` names (the store's ComputerIntervals.owedForRun). */
+export function allowancesUsedOf(limits: RunLimits, entries: readonly EntryLike[], rateOf?: RateOf, env: NodeJS.ProcessEnv = process.env, rest?: { readonly owed: Iterable<string> }): { readonly provider: string; readonly usd: number | null }[] {
+  const servedBy = servedProviderOn(env);
+  const absorbed = absorbedProviders(env);
+  const drawn = new Map<string, number | null>();
+  const unbooked = new Set(rest?.owed);
+  let unnamed = false;
+  const sessions = new Map<number, SessionRecord[]>();
+  for (const e of entries) {
+    if (e.kind === KINDS.sessionKey) continue;
+    const conversation = Number(e.conversationId);
+    const records = sessions.get(conversation) ?? [];
+    if (records.length === 0) sessions.set(conversation, records);
+    records.push({ kind: e.kind, data: (e.data ?? null) as SessionRecord["data"] });
+  }
+  for (const all of sessions.values()) {
+    if (!all.some((r) => r.kind === RUNNER_RECORDS.request || r.kind === RUNNER_RECORDS.turn)) continue;
+    if (rest) for (const by of heldTimeOf(all)) unbooked.add(by);
+    const records = rateOf ? ratedRecords(all, rateOf, servedBy) : all;
+    const chargers = chargersOf(records, servedBy);
+    for (const { turn, usd } of sessionSpendOf(records).figures) {
+      const by = chargers.get(turn);
+      if (by === undefined) unnamed ||= usd === null;
+      else {
+        const before = drawn.get(by);
+        drawn.set(by, usd === null || before === null ? null : (before ?? 0) + usd);
+      }
+    }
+  }
+  return limits.allowances.map(({ provider, usd }) => {
+    const took = drawn.get(provider) ?? (drawn.has(provider) ? null : 0);
+    return { provider, usd: unnamed || took === null || absorbed.has(provider) || unbooked.has(provider) ? null : floatNoiseOff(Math.min(took, usd)) };
+  });
 }
 
 /** What of `entries`' bookings a usage cut's journal proof `proof` covers, as the kernel's admission credits it

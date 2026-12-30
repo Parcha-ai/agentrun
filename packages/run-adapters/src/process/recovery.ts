@@ -2,8 +2,8 @@
 // From github.com/vercel-labs/durable-harness, packages/harness-process/src/recovery.ts at ea8aa4060c (UPSTREAM.json records its blob and sha256).
 // Changed by Parcha, and AgentRun's own since the port from upstream froze on 2026-11-07.
 import { type EffectRecord, pendingSubmissions, type ReplayPolicy, type SessionState, type Submission } from '../kernel/index.js';
-import { NOTE_MESSAGE_BYTES, wholeMessages } from './context-note.js';
-import { type OpenTurn, openTurn } from './records.js';
+import { NOTE_MESSAGE_BYTES, wholeMessages, writerOf } from './context-note.js';
+import { type OpenTurn, openTurn, stoppedOpen } from './records.js';
 import type { CutSpan } from '../types.js';
 import { clip, clipAnswer, withoutHunks } from './tools.js';
 
@@ -49,8 +49,8 @@ export interface RecoveryOptions {
    * the message was in the log).
    */
   prompts?: boolean;
-  /** The most bytes (UTF-8) the note takes in all, but for the messages it carries (`pending`). Its prompts are quoted whole
-   *  within half of it (wholeMessages), then its newest calls; of the older ones, those that ended are counted, not told.
+  /** The most bytes (UTF-8) the note takes in all, but for the messages it carries (`pending`). Its prompts are quoted
+   *  within three quarters of it (promptLines), then its newest calls; of the older ones, those that ended are counted, not told.
    *  Absent: every call is told, and each prompt within `clipChars`. */
   maxBytes?: number;
   /** How much of a tool's output, input or error to quote. Default 1500 characters. */
@@ -70,22 +70,68 @@ export interface RecoveryNote {
   turn: OpenTurn;
 }
 
-/** The note for the open turn, or `undefined` if no turn is open. */
+/** Whether the user wrote every one of `given`. */
+const allTheirs = (given: readonly Submission[]): boolean => given.every((s) => writerOf(s.origin) === 'user');
+/** The line above each of `given`: whose it is, the user's own too, so none reads as the writer's above it. None when all are the user's. */
+const writerLines = (given: readonly Submission[]): string[][] => {
+  const unnamed = allTheirs(given);
+  return given.map((s) => {
+    if (unnamed) return [];
+    const writer = writerOf(s.origin);
+    return [`(${writer === 'user' ? 'from the user' : writer}:)`];
+  });
+};
+
+/** The most bytes of a line that says how many messages are left out in a place (`promptLines`): at most one follows each told. */
+const LEFT_OUT_BYTES = 70;
+
+/** `given` (messages with text) as the note quotes them, each under its writer's line: with `maxBytes`, whole within half of it
+ *  (wholeMessages), then the others in part within a quarter, the user's own first and the newer before the older; how many are
+ *  left out is said in their place. */
+function promptLines(given: readonly Submission[], max: number, options: RecoveryOptions): string[] {
+  const texts = given.map((s) => s.text!);
+  const writers = writerLines(given);
+  const part = (at: number) => [...writers[at]!, quote(clip(texts[at]!, max, options.crosses))];
+  if (options.maxBytes === undefined) return texts.flatMap((_, at) => part(at));
+  const size = (some: readonly string[]) => some.reduce((sum, line) => sum + Buffer.byteLength(line) + 1, 0);
+  const frame = 3 + (texts.length > 1 ? LEFT_OUT_BYTES : 0) + Math.max(0, ...writers.map(size));
+  const whole = wholeMessages(texts, Math.min(NOTE_MESSAGE_BYTES, Math.floor(options.maxBytes / 2)), options.crosses, 2, frame);
+  const told = new Map([...whole].map(([at, text]) => [at, [...writers[at]!, quote(text)]]));
+  let room = Math.floor(options.maxBytes / 4);
+  const rest = [...texts.keys()].reverse().filter((at) => !told.has(at));
+  const own = (at: number) => writerOf(given[at]!.origin) === 'user';
+  for (const at of [...rest.filter(own), ...rest.filter((at) => !own(at))]) {
+    const some = part(at);
+    if ((room -= size(some) + LEFT_OUT_BYTES) < 0) break;
+    told.set(at, some);
+  }
+  const lines: string[] = [];
+  let left = 0;
+  for (const at of texts.keys()) {
+    const some = told.get(at);
+    if (some === undefined) { left += 1; continue; }
+    if (left > 0) lines.push(`(${left} ${left === 1 ? 'message' : 'messages'} of that turn left out here)`);
+    left = 0;
+    lines.push(...some);
+  }
+  return lines;
+}
+
+/** The note for the open turn, or `undefined` if no turn is open. Of one a person stopped (`stoppedOpen`) it says so, and leaves
+ *  what comes next to them: no process was lost, and the agent is not to carry on with it. */
 export function recoveryNote(state: SessionState, options: RecoveryOptions = {}): RecoveryNote | undefined {
   const turn = openTurn(state);
   if (!turn) return undefined;
   const max = options.clipChars ?? 1500;
   const calls = turn.calls.map((e) => recoveryCall(state, e, max, options.crosses));
   const pending = options.pending ?? pendingSubmissions(state);
+  const stopped = stoppedOpen(state) !== undefined;
   const lines: string[] = [
-    '[Recovery] Your previous turn was interrupted: the process running it stopped, and this session was resumed from its durable log.',
+    stopped ? '[Stopped] The user stopped your previous turn.' : '[Recovery] Your previous turn was interrupted: the process running it stopped, and this session was resumed from its durable log.',
   ];
   if (options.prompts) {
-    const texts = turn.placed
-      .map((id) => state.submissions.find((s) => s.id === id)?.text)
-      .filter((t): t is string => !!t);
-    const whole = options.maxBytes === undefined ? undefined : wholeMessages(texts, Math.min(NOTE_MESSAGE_BYTES, Math.floor(options.maxBytes / 2)), options.crosses, 2, 3);
-    if (texts.length) lines.push('', 'The user\'s message in that turn:', ...texts.map((t, at) => quote(whole?.get(at) ?? clip(t, max, options.crosses))));
+    const given = turn.placed.flatMap((id) => state.submissions.find((s) => s.id === id && s.text) ?? []);
+    if (given.length) lines.push('', allTheirs(given) ? 'The user\'s message in that turn:' : 'The messages in that turn:', ...promptLines(given, max, options));
   }
   lines.push('');
   if (calls.length === 0) lines.push(options.ownTools ? 'The log records no tool call in that turn.' : 'No tool call had started in that turn.');
@@ -103,10 +149,13 @@ export function recoveryNote(state: SessionState, options: RecoveryOptions = {})
     for (const [at, some] of told.entries()) if (at >= from || open(calls[at]!)) lines.push(...some);
   }
   if (options.ownTools) lines.push('', 'The log does not hold the calls of your own tools: one you made in that turn may have taken effect.');
-  lines.push('', 'Check the actual state before repeating anything that may have taken effect, then carry on with the task.');
+  lines.push('', stopped
+    ? 'Do not go on with that turn unless the user asks you to. Check the actual state before repeating anything that may have taken effect.'
+    : 'Check the actual state before repeating anything that may have taken effect, then carry on with the task.');
   if (pending.length) {
     lines.push('', 'New messages since then:');
-    for (const s of pending) lines.push(quote(s.text ?? ''));
+    const writers = writerLines(pending);
+    for (const [at, s] of pending.entries()) lines.push(...writers[at]!, quote(s.text ?? ''));
   }
   return { text: lines.join('\n'), calls, pending, turn };
 }
@@ -120,11 +169,14 @@ export function recoveryNote(state: SessionState, options: RecoveryOptions = {})
  * `above`: the other calls whose output the conversation holds, their own or that of the script that made them. The completed
  * ones are counted, not listed: the note stays in the conversation, so each line of it is paid for on every request after.
  * With neither, each call's output is not shown here, as it says.
- * `undefined` when no turn is open.
+ * `undefined` when no turn is open, or a person stopped the open one: no process was lost, its calls are answered as stopped
+ * in the conversation, and the agent is not to carry on with it. `afresh`: the conversation was started after that stop and
+ * holds nothing of the turn, so the note tells the stop and the calls, and leaves the rest to the person's next message.
  */
-export function recoverySystemNote(state: SessionState, shown: ReadonlySet<string> = new Set(), above: ReadonlyMap<string, 'own' | 'script'> = new Map()): string | undefined {
+export function recoverySystemNote(state: SessionState, shown: ReadonlySet<string> = new Set(), above: ReadonlyMap<string, 'own' | 'script'> = new Map(), afresh = false): string | undefined {
   const turn = openTurn(state);
-  if (!turn) return undefined;
+  const stopped = stoppedOpen(state) !== undefined;
+  if (!turn || (stopped && !afresh)) return undefined;
   const calls = turn.calls.map((e) => recoveryCall(state, e, 0));
   const words = (c: RecoveryCall): string | undefined => {
     if (c.status !== 'completed' && c.status !== 'failed') return undefined;
@@ -136,7 +188,9 @@ export function recoverySystemNote(state: SessionState, shown: ReadonlySet<strin
   const listed = calls.filter((c) => !counted.includes(c));
   const lines: string[] = [
     'The harness, not the user, adds this about the turn before this one:',
-    '[Recovery] Your previous turn was interrupted: the process running it stopped, and this session was resumed from its durable log.',
+    stopped
+      ? '[Stopped] The user stopped your previous turn, and this conversation was started after that: it does not hold what you did in that turn.'
+      : '[Recovery] Your previous turn was interrupted: the process running it stopped, and this session was resumed from its durable log.',
     '',
   ];
   if (calls.length === 0) lines.push('No tool call had started in that turn.');
@@ -152,7 +206,9 @@ export function recoverySystemNote(state: SessionState, shown: ReadonlySet<strin
     if (unshown === calls.length) lines.push('', 'The output of those calls is not shown here. Check the actual state before relying on it.');
     else if (unshown > 0) lines.push('', `The output of the ${unshown === listed.length ? 'listed' : 'other'} calls is not shown here. Check the actual state before relying on it.`);
   }
-  lines.push('', 'Check the actual state before repeating anything that may have taken effect, then carry on with the task.');
+  lines.push('', stopped
+    ? 'What you were asked in that turn may stand again before what the user says now. Do not go on with it unless they ask you to. Check the actual state before repeating anything that may have taken effect.'
+    : 'Check the actual state before repeating anything that may have taken effect, then carry on with the task.');
   return lines.join('\n');
 }
 

@@ -184,6 +184,8 @@ export interface ComputerDepsOptions {
   /** The store: its sealed keys (a provider's saved keys), its computer ledger (the phone provider's) and its paired
    *  computers (a test's stand-in may have none). */
   readonly store: Pick<Store, "sealedKeys" | "computerLedger"> & Partial<Pick<Store, "settings">> & { readonly pairedComputers?: Pick<Store["pairedComputers"], "list">; readonly ownedComputers?: Pick<Store["ownedComputers"], "get"> };
+  /** Whether a sandbox is kept for files its run's last save left (env-switch.ts KEEP_UNSAVED_ENV). */
+  readonly keepsUnsaved?: boolean;
   /** Whether a person's own computers are served (env-switch.ts OWNED_COMPUTERS_ENV). */
   readonly ownedComputers?: boolean;
   /** The server's AttachHub, where this runner shares the server's process (runner/beside.ts): a paired computer's
@@ -312,10 +314,14 @@ export function computerSpecOf(env: KeyEnv): ComputerForClaimDeps["spec"] {
     }
     // The setting's configuration's image (Orgo's `windows`), else the kind's; none for a vendor that prepares its own.
     const image = configured ?? imageOf(entry, kind);
+    // Give the runner a minute to release a hosted phone before its provider ends it.
+    const lifetimeMs = kind === "phone" && entry.calls && run.holdSeconds !== undefined
+      ? Math.min(run.holdSeconds + 60, entry.calls.maxSessionSeconds) * 1000
+      : COMPUTER_LIFETIME_MS;
     return {
       ...(image === undefined ? {} : { image }),
       // The leak bound, within the longest the provider makes (E2B's is an hour): a longer one it refuses at create.
-      lifetimeMs: Math.min(COMPUTER_LIFETIME_MS, run.maxLifetimeMs ?? COMPUTER_LIFETIME_MS),
+      lifetimeMs: Math.min(lifetimeMs, run.maxLifetimeMs ?? COMPUTER_LIFETIME_MS),
       network,
       // The size of a computer on this machine's container engine, the operator's (dockerLimitsOf), with an agent's own
       // listed image's size over it (listedImagesOf); a vendor's sizes itself.
@@ -452,9 +458,11 @@ export const claimComputer = async (
 ): Promise<ClaimComputer & { readonly offload?: OffloadComputers }> => {
   // The run's second computer (offload-computer.ts) beside its own: what an earlier claim left of one is let go from here on.
   let second: OffloadComputers | undefined;
+  // The run's own computer alone is made with its hold's duration (below).
+  let claimDeps: ComputerForClaimDeps = deps;
   const beside = async (own: ClaimLaunch) => {
     second = offloadComputers(own, store, deps);
-    return withOffload(await computerForClaim(own, store, besideOffload(deps, () => second)), second);
+    return withOffload(await computerForClaim(own, store, besideOffload(claimDeps, () => second)), second);
   };
   const row = await store.runs.get(launch.runId);
   if (!row) throw new Error(`run ${launch.runId}: its row is gone from the store, so no computer is made for it`);
@@ -474,15 +482,20 @@ export const claimComputer = async (
     return existingForClaim(identified, named.existingComputer, row, store, deps);
   }
   if ((kept as { existing_computer?: unknown } | null)?.existing_computer !== undefined) throw refused(`Run ${launch.runId}'s launch names a computer this server can't read, so no computer is made for it.`);
+  // Use the original duration on every retry of a create, even when its deadline is close.
+  const holdSeconds = named?.hold?.cap?.seconds;
+  if (holdSeconds !== undefined) claimDeps = {
+    ...deps,
+    spec: (entry, kind, run, image) => deps.spec(entry, kind, { ...run, holdSeconds }, image),
+  };
   if (identified.boxAllow !== undefined) return beside(identified);
   // An egress there that this server does not read (a later server's value, or a damaged field: run-egress.ts
   // egressUnread) makes no computer: readLaunchBody reads it as none, and the list in its place is not what the run asked.
   if (egressUnread(kept)) throw refused(`Run ${launch.runId}'s launch names an egress this server does not read, so no computer is made for it: a server that reads it can run it.`);
-  const body = readLaunchBody(kept);
-  const boxAllow = body?.boxAllow;
+  const boxAllow = named?.boxAllow;
   // Its egress is read from the same launch (run-launch.ts egress): "open" only where a server token's start set it.
-  const egress = body?.egress ? { egress: body.egress } : {};
-  return beside(boxAllow === undefined ? { ...identified, ...egress } : { ...identified, boxAllow, ...(body?.boxAllowSet ? { boxAllowSet: true as const } : {}), ...egress });
+  const egress = named?.egress ? { egress: named.egress } : {};
+  return beside(boxAllow === undefined ? { ...identified, ...egress } : { ...identified, boxAllow, ...(named?.boxAllowSet ? { boxAllowSet: true as const } : {}), ...egress });
 };
 
 /** The kind registry a claim composed with `options` resolves a setting against: a test's own, else the computer
@@ -573,6 +586,7 @@ export function computerDepsFrom(options: ComputerDepsOptions): { computerForCla
     check: { readBackOf },
     keyOf: callingKeyOf(keyReader(store, sealKey, env), new Set(calling.flatMap((one) => one.keys.map((key) => key.name))), serverMakes),
     archilCleanup: () => ({ env }),
+    ...(options.keepsUnsaved ? { keepsUnsaved: true } : {}),
     ...(store.settings ? { askComputer: computerAskOf(store.settings, options.data) } : {}),
     // Under --faux, its launch makes a faux provider's computer, its keys beside the package's: any other provider's is
     // made as without it.

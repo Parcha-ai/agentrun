@@ -2,20 +2,23 @@ import type { IncomingMessage } from "node:http";
 import { isDeepStrictEqual } from "node:util";
 import type { RunOrigin } from "../agent-rows.js";
 import { type AgentEntry, externalKey, makeRevision, type SaveStamp } from "../agents-store.js";
+import { BROWSER_SENDS_HEADER } from "../browser-sends.js";
 import { paneIssues } from "../attach-clis.js";
 import { ApiError, type InputIssue, invalid } from "../errors.js";
 import { runRevision } from "../default-tools.js";
 import { cutHanded, handedSecretValues, launchOf } from "../handed-values.js";
+import { missingFilesWarning } from "../earlier-run.js";
 import { opensFiles, unreadFilesWarning } from "../run-manifest.js";
 import { agentlessCall, inlinePath, MEDIA_SOURCE, SERVER_SOURCES } from "../in-process.js";
 import { RUN_LEARNING_NEEDS_CAP, RUN_LEARNING_OFF, triggerLearningIssue } from "../learning-setting.js";
 import { type LearningMode, RUN_LEARNING_USE } from "../learning.js";
 import { capOfBody } from "../run-limits.js";
 import { MODEL_ACCESS_CODES, modelAccessOf } from "../model-access.js";
-import { refuseExistingComputerWhileEarlierRunner, refuseLoginEgressUnkept, refuseModelLoginWhileEarlierRunner, refuseModelLoginWhileShared, refuseOperatorSystemWhileEarlierRunner } from "../runner/presence.js";
+import { refuseExistingComputerWhileEarlierRunner, refuseFilesFromRunWhileEarlierRunner, refuseLoginEgressUnkept, refuseModelLoginWhileEarlierRunner, refuseModelLoginWhileShared, refuseOperatorSystemWhileEarlierRunner } from "../runner/presence.js";
 import { EGRESS_SERVER_ONLY, RUN_EGRESS_OPEN, runEgressIssues, runEgressOf } from "../run-egress.js";
 import { noRunToken, notListed } from "../existing-computer-start.js";
 import { heldEgressOf, idempotencyMismatch as mismatch, inlineAgentOf, type StartDeps, type StartedRun, startInline, type StartOptions } from "../runs-over-store.js";
+import { type Starter, takeZone } from "../person-zone.js";
 import { stepMarks, stepNow } from "../step-marks.js";
 import type { runOfOrigin } from "../store-reads/runs.js";
 import { type ViewDeps, viewOverStore } from "../store-view.js";
@@ -34,7 +37,7 @@ type RecoveredRun = NonNullable<Awaited<ReturnType<typeof runOfOrigin>>>;
 
 /** A run body's fields that a launch hook's host can't set on a firing's run (RunCreate `trigger_firing`): its trigger's
  *  target fixes them, and the server makes the run's id (a trigger keeps its last run by the newest id). */
-const HANDED_FIXED = ["revision", "hold", "hold_minutes", "run_id", "pane", "pane_name", "computer"] as const;
+const HANDED_FIXED = ["revision", "hold", "hold_minutes", "run_id", "pane", "pane_name", "computer", "files_from_run"] as const;
 
 // A scope has to round-trip exactly. Refuse one that would be rewritten in storage.
 function cutStart(body: Json, values: readonly string[]): Json {
@@ -107,11 +110,18 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
     return { ...view, input: isObject(sent) && isDeepStrictEqual(launch?.input, sent) ? sent : null };
   }
 
-  /** A run create's answer (`view`, the run as read): with what its start lacks in `warnings`, where `fileIds` (the body's
-   *  file_ids) names files and the run's revision grants no tool that reads them (run-manifest.ts opensFiles). The run
+  /** A run create's answer (`view`, the run as read): with what its start lacks in `warnings`, where `body`'s
+   *  file_ids names files and the run's revision grants no tool that reads them (run-manifest.ts opensFiles), and where
+   *  the earlier run it takes its files from may miss some (earlier-run.ts missingFilesWarning). The run
    *  starts all the same, its model told the files' names only; a replay under the same key answers the same. */
-  async function withFileWarning(view: View, runId: string, fileIds: unknown): Promise<View> {
-    if (!view || !Array.isArray(fileIds) || fileIds.length === 0) return view;
+  async function withFileWarning(view: View, runId: string, body: { readonly file_ids?: unknown; readonly files_from_run?: unknown }): Promise<View> {
+    const from = view && body.files_from_run !== undefined ? (await launchOf(store, runId))?.filesFromRun : undefined;
+    const warnings = [...(from?.missing ? [missingFilesWarning(from)] : []), ...(await fileWarnings(view, runId, body.file_ids))];
+    return view && warnings.length ? { ...view, warnings } : view;
+  }
+
+  async function fileWarnings(view: View, runId: string, fileIds: unknown): Promise<InputIssue[]> {
+    if (!view || !Array.isArray(fileIds) || fileIds.length === 0) return [];
     const row = await store.runs.get(runId);
     const stored = row ? await store.agents.revision(row.revisionId) : undefined;
     // As the run runs it (default-tools.ts runRevision): its start's defaults and its own denies (RunCreate tool_settings).
@@ -120,8 +130,8 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
     // A reader whose permission in force is deny (the agent's setting, the run's or this server's) reads nothing, as the run's gate refuses it.
     const server = settings.get() as Parameters<typeof permissionFrom>[1];
     const denied = (tool: string) => permissionFrom(tool, server, body?.toolSettings ?? {}).permission === "deny";
-    if (!revision || opensFiles(revision.kind, body?.tools, toolGateFor(body), denied)) return view;
-    return { ...view, warnings: [unreadFilesWarning()] };
+    if (!revision || opensFiles(revision.kind, body?.tools, toolGateFor(body), denied)) return [];
+    return [unreadFilesWarning()];
   }
 
   /** Why a create's request may start no run any more (StartOptions.still), `origin` its Idempotency-Key's: its key was
@@ -140,6 +150,12 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
   function replayHeaders(first: RecoveredRun): Record<string, string> {
     return { location: `/v2/runs/${first.runId}`, "idempotent-replayed": "true" };
   }
+
+  /** A start's body without the zone it names, and the person of that zone. */
+  const starterOf = (sent: Json): { body: Json; person?: Starter } => {
+    const { body, zone } = takeZone(sent);
+    return { body, ...(zone !== undefined ? { person: { zone, at: new Date() } } : {}) };
+  };
 
   async function runBody(req: IncomingMessage, agent: "saved" | "inline"): Promise<Json> {
     const body = await bodyOf(req);
@@ -181,12 +197,22 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
       if (body.onepassword_token !== undefined && body.onepassword_token !== "") throw invalid([noRunToken()]);
       await refuseExistingComputerWhileEarlierRunner(store.runners);
     }
+    // An earlier run's files (RunCreate `files_from_run`, earlier-run.ts): the host answers for whoever asked it, so a
+    // server token alone names one.
+    if (isObject(body) && body.files_from_run !== undefined) {
+      if (!byServerToken(req)) throw new ApiError("forbidden", "Only a server token can set files_from_run.", { details: { reason: "server_token_only", field: "files_from_run" } });
+    }
     return body;
   }
 
+  /** What a new start of `body` waits for, asked only once no run exists under its key: a repeat is answered its run. */
+  const refuseNewStart = async (body: Json): Promise<void> => {
+    if (body.files_from_run !== undefined) await refuseFilesFromRunWhileEarlierRunner(store.runners);
+  };
+
   async function startCreatedRun(req: IncomingMessage, agentId: string, deviceBackend = false) {
     const entry = await needRunnableAgent(agentId);
-    const raw = await runBody(req, "saved");
+    const { body: raw, person } = starterOf(await runBody(req, "saved"));
     // A run that asks to learn with its own settings spends its own key, all its learning work with it, bounded by its own
     // cap and learning's runaway bound past it (learning-work.ts learningCeilingOf):
     // asked with no model_key or no max_cost_usd of its own, nothing starts and nothing is stored. On a server whose
@@ -225,7 +251,9 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
         const seal = startSeal(secrets);
         // What the server writes of the start (its input, which the run's title is read from) is cut of what it hands.
         const cut = cutStart(rest, handedSecretValues(secrets));
-        return targets.start(firing.target, cut.input, firing.trigger, firing.from, firing.title, firing.previous, { body: cut, admittedAt: firing.admittedAt, ...(firing.told !== undefined ? { told: firing.told } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets), ...fetchGroupStart(req) });
+        // Only a handed start distinguishes the operator's explicit "none" from an omitted header. Neither is stored.
+        const limits = { ...fetchGroupStart(req), ...(req.headers[BROWSER_SENDS_HEADER] === "none" ? { browserSends: "none" as const } : {}) };
+        return targets.start(firing.target, cut.input, firing.trigger, firing.from, firing.title, firing.previous, { body: cut, admittedAt: firing.admittedAt, ...(firing.told !== undefined ? { told: firing.told } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets), ...limits });
       }, { deviceBackend });
       if (run.replayed && body.host_scope !== undefined &&
           !isDeepStrictEqual((await launchOf(store, run.run_id))?.hostScope, body.host_scope)) {
@@ -246,19 +274,20 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
       if (first) {
         checkFingerprint(first, origin);
         const headers = replayHeaders(first);
-        return { status: 202, body: await inputAsSent(await withFileWarning(await viewOverStore(store, first.runId, viewDepsFor(linkOrigin(req))), first.runId, body.file_ids), first.runId, body.input), headers };
+        return { status: 202, body: await inputAsSent(await withFileWarning(await viewOverStore(store, first.runId, viewDepsFor(linkOrigin(req))), first.runId, body), first.runId, body.input), headers };
       }
+      await refuseNewStart(body);
       await refuseTakenRunId(body);
       const secrets = await handed(runIn);
       const seal = startSeal(secrets);
       // What the server writes of the start (its input, which the run's title is read from) is cut of what it hands; the
       // idempotency fingerprint stays the body's as sent.
-      const run = await startRunOf(entry, cutStart(body, handedSecretValues(secrets)), { ...(origin ? { origin } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets), ...fetchGroupStart(req), still: stillOf(req, origin), ...(guardLater ? { learningNeedsCap: true as const } : {}), ...(byServerToken(req) ? { serverToken: true as const } : {}) });
+      const run = await startRunOf(entry, cutStart(body, handedSecretValues(secrets)), { ...(person ? { person } : {}), ...(origin ? { origin } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets), ...fetchGroupStart(req), still: stillOf(req, origin), ...(guardLater ? { learningNeedsCap: true as const } : {}), ...(byServerToken(req) ? { serverToken: true as const } : {}) });
       // EXPERIMENTAL: a pane start that found its agent's live pane (an agent has one) answers it, as it is: 200, its view
       // and `existing`. Nothing was started, so nothing of this request's input is in it.
       if (run.existing) return { status: 200, body: { ...(await viewOverStore(store, run.id, viewDepsFor(linkOrigin(req)))), existing: true }, headers: { location: `/v2/runs/${run.id}` } };
       // Its view from the store: the run and its launch were inserted in one transaction, so the view reads it whole.
-      return { status: 202, body: await inputAsSent(await withFileWarning(await viewOverStore(store, run.id, viewDepsFor(linkOrigin(req))), run.id, body.file_ids), run.id, body.input), headers: { location: `/v2/runs/${run.id}` } };
+      return { status: 202, body: await inputAsSent(await withFileWarning(await viewOverStore(store, run.id, viewDepsFor(linkOrigin(req))), run.id, body), run.id, body.input), headers: { location: `/v2/runs/${run.id}` } };
     });
   }
 
@@ -268,7 +297,8 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
    *  Its first run makes the agent, a version's first run its revision; a later run of the version reuses both
    *  (runs-over-store startInline). The answer is POST /agents/{agent_id}/runs' own: 202 and the run. */
   async function startInlineRun(req: IncomingMessage) {
-    const { body, handed } = handedLaunchSecrets(await runBody(req, "inline"), handedBy(req));
+    const { body: given, person } = starterOf(await runBody(req, "inline"));
+    const { body, handed } = handedLaunchSecrets(given, handedBy(req));
     // Its create's step mark (step-marks.ts) holds the body's checks, the inline agent and revision work and the start, as
     // startRunOf's holds a stored agent's.
     const at = stepNow();
@@ -278,16 +308,16 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
     const scope = scopeOf();
     // A scoped POST /runs is served only for an agent given inline by its external reference.
     if (scope.workspace !== undefined && external === undefined) throw new ApiError("forbidden", "A workspace starts an inline run with an external reference.", { details: { reason: "not_scoped" } });
-    const given = { definition, ...(skills !== undefined ? { skills } : {}), ...(note !== undefined ? { note } : {}) };
+    const inlined = { definition, ...(skills !== undefined ? { skills } : {}), ...(note !== undefined ? { note } : {}) };
     const issues: InputIssue[] = [
       ...externalIssues(external),
       ...(pinned !== undefined ? [{ field: "revision", reason: "not_allowed", message: "An inline run pins no revision: it runs the revision of its external version.", fix: "Remove revision." }] : []),
       // An inline run's learning is "use" or absent: only a run of a stored agent asks to learn with its own settings.
       ...(isObject(run.learning) ? [{ field: "learning", reason: "not_an_option", message: `An inline run's learning is "${RUN_LEARNING_USE}" or absent: only a run of a stored agent (POST /agents/{agent_id}/runs) asks to learn with its own settings.`, fix: `Send learning "${RUN_LEARNING_USE}", or none.` }, ...runBodyIssues({ ...run, learning: RUN_LEARNING_USE })] : runBodyIssues(run)),
-      ...inlineDefinitionIssues(given, harnesses),
+      ...inlineDefinitionIssues(inlined, harnesses),
     ];
     if (issues.length) throw invalid(issues);
-    const checked = checkDefinitionBody(given, { harnesses });
+    const checked = checkDefinitionBody(inlined, { harnesses });
     const made = makeRevision(checked.definition, checked.skills ?? {}, checked.note);
     // A version's first run is its save: refused where POST /agents refuses the definition (one this host can never run),
     // its MCP tools pinned as a save pins them (a server down keeps the agent's current pin when this version grants nothing
@@ -323,21 +353,22 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
       if (first) {
         checkFingerprint(first, origin);
         const headers = replayHeaders(first);
-        return { status: 202, body: await inputAsSent(await withFileWarning(await viewOverStore(store, first.runId, viewDepsFor(linkOrigin(req))), first.runId, run.file_ids), first.runId, run.input), headers };
+        return { status: 202, body: await inputAsSent(await withFileWarning(await viewOverStore(store, first.runId, viewDepsFor(linkOrigin(req))), first.runId, run), first.runId, run.input), headers };
       }
+      await refuseNewStart(run);
       await refuseTakenRunId(run);
       // An inline agent already stored is in its own workspace: its runs call that workspace's servers.
       const secrets = await handed(mapped ? ((await store.agents.workspace(mapped.id)) ?? null) : undefined);
       const seal = startSeal(secrets);
       // What the server writes of the start (its input, which the run's title is read from) is cut of what it hands.
-      const started = await startInline(store, startDepsFor(run), inline, cutStart(run, handedSecretValues(secrets)), { ...(origin ? { origin } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets), ...fetchGroupStart(req), still: stillOf(req, origin), ...scope, ...(agentless ? { agentless } : {}) });
+      const started = await startInline(store, startDepsFor(run), inline, cutStart(run, handedSecretValues(secrets)), { ...(person ? { person } : {}), ...(origin ? { origin } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets), ...fetchGroupStart(req), still: stillOf(req, origin), ...scope, ...(agentless ? { agentless } : {}) });
       if (started.state === "queued") {
         const mark = stepMarks(started.id, log);
         mark("run.create", at);
         const queued = stepNow();
         mark("run.queued", queued, {}, queued);
       }
-      return { status: 202, body: await inputAsSent(await withFileWarning(await viewOverStore(store, started.id, viewDepsFor(linkOrigin(req))), started.id, run.file_ids), started.id, run.input), headers: { location: `/v2/runs/${started.id}` } };
+      return { status: 202, body: await inputAsSent(await withFileWarning(await viewOverStore(store, started.id, viewDepsFor(linkOrigin(req))), started.id, run), started.id, run.input), headers: { location: `/v2/runs/${started.id}` } };
     });
   }
 

@@ -74,6 +74,10 @@ export const EXISTING_COMPUTER_TOKENS_ENV = "AGENTRUN_EXISTING_COMPUTER_TOKENS";
  *  server and every runner of the store is of a build that knows it: an earlier one knows no such computer and refuses it. */
 export const OWNED_COMPUTERS_ENV = "AGENTRUN_OWNED_COMPUTERS";
 
+/** A run's sandbox stays for ten minutes past the end of a turn whose last save failed, for its next message
+ *  (workspace/computer-kept.ts noteUnsaved). Off, it goes with the run's end. */
+export const KEEP_UNSAVED_ENV = "AGENTRUN_KEEP_UNSAVED_FILES";
+
 /** What each setting means on, and off where off needs saying: the words a refused value answers. */
 const SWITCHES = {
   AGENTRUN_TOOL_ADMISSION_V1: ["allow tool admission when ready"],
@@ -88,7 +92,8 @@ const SWITCHES = {
   [RUN_WAKES_ENV]: ["a run that completed is woken by its triggers and may set its own wakes; only when every server and runner of the store is new", "wakes stay in the store, none fired and none lost; set it before going back to an earlier build"],
   [RUN_TEAMS_ENV]: ["a run of an agent that lists agents starts and leads runs of them; needs AGENTRUN_RUN_WAKES"],
   [DIAL_HANDOVER_ENV]: ["a run's next runner takes over its computer that dials this server when its runner stops", "the run goes on on a new computer"],
-  [OWNED_COMPUTERS_ENV]: ["a person pairs a computer of their own, for what they start alone; only when every server and runner of the store is new", "none is paired, dials in or runs anything; those paired stay in the store"],
+  [OWNED_COMPUTERS_ENV]: ["a person pairs a computer of their own, for what they start alone; only when every server and runner of the store is new", "none is paired, dials in or runs anything; those paired stay in the store until their backend removes them"],
+  [KEEP_UNSAVED_ENV]: ["a run whose folder's last save failed keeps its sandbox ten minutes for its next message", "that sandbox goes with the run's end"],
   [WORKSPACE_MCP_PUBLIC_HTTPS_ENV]: ["a workspace saves a per_run MCP server at any public https origin", "at the operator's MCP origins alone"],
 } as const satisfies Record<string, readonly [string, string?]>;
 
@@ -159,6 +164,16 @@ export function runTeams(env: NodeJS.ProcessEnv): boolean {
 export function dialHandover(env: NodeJS.ProcessEnv): boolean {
   try {
     return switchFrom(DIAL_HANDOVER_ENV, env);
+  } catch {
+    return false;
+  }
+}
+
+/** Whether a run's sandbox is kept for files its last save left (AGENTRUN_KEEP_UNSAVED_FILES on). The CLI refuses any other
+ *  value at start; one met later reads as off. */
+export function keepsUnsaved(env: NodeJS.ProcessEnv): boolean {
+  try {
+    return switchFrom(KEEP_UNSAVED_ENV, env);
   } catch {
     return false;
   }

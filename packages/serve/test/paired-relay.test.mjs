@@ -140,11 +140,15 @@ test("two processes: a server with --no-runner and a runner apart that relays; a
   assert.match(runner.said.err, new RegExp(`computer_attached.*computer=${computer}`), "the runner's hub took the box");
   assert.doesNotMatch(`${server.said()}${runner.said.out}${runner.said.err}`, PAIRED_TOKEN, "no paired token in either process's output");
 
-  // At the run's end the box comes back to the server, idle and still attached.
+  // At the run's end the box comes back to the server, idle and still attached. Its row is free before its socket moves
+  // back, so the second close is waited for.
   await until(listed, (res) => {
     const row = pairedRow(res.body, computer);
-    return row?.online === true && row.held_by_run === null && row.held_on === null;
+    return driver.closes.length >= 2 && row?.online === true && row.held_by_run === null && row.held_on === null;
   }, "released at the run's end and back on the server, still attached", 30_000);
+  // Both moves were announced, in words that name no run, no computer and no runner.
+  assert.deepEqual(driver.closes, [4411, 4411], "to the runner and back");
+  assert.deepEqual(driver.words, Array(2).fill("the server moved this connection: dial again"));
 });
 
 test("two processes: while a runner apart relays, the pairing code, the pair answer, the box's row and its provider row say nothing of a runner apart; on a server whose runner has no relay they keep the words, which name AGENTRUN_PUBLIC_URL and the one-process fix", { timeout: 240_000 }, async (t) => {

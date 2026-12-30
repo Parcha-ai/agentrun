@@ -283,7 +283,7 @@ for (const [what, endpoint, unit, unitPrice, estimated, exact] of CASES) {
         assert.equal((await run.reports()).length, 0, "fal's result stated nothing that lowers it");
       } else {
         near(turns[0].data.usd, booked, "booked");
-        assert.equal(turns[0].data.awaitingCharge, undefined, "a known figure: no receipt, no second tools charge");
+        assert.equal(turns[0].data.awaitingCharge?.failedOnly, booked ? true : undefined, "a known figure: only the job's failure lowers it, no second tools charge");
       }
       if (!exact) return;
       const named = await builtIn(endpoint, exact, unit, unitPrice, { route: direct ? "direct" : "gateway", cost });

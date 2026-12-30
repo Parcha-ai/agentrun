@@ -12,6 +12,7 @@ import { claudeAgentAdapter, verifyClaudeAgent } from "@parcha/agentrun-harness-
 import { codexAdapter, verifyCodexBinary } from "@parcha/agentrun-harness-codex";
 import { findCodex } from "../../run-adapters-codex/dist/binary.js";
 import { cap, quiet, rootEntries, sleep, specCap, STEADY } from "./adapter-pi-cap-support.mjs";
+import { runsOfLoops } from "./runner-support.mjs";
 
 const { piAdapter } = await import("../dist/runner/adapters/pi.js");
 const { openSqliteStore } = await import("../dist/store/index.js");
@@ -107,14 +108,23 @@ async function sixSteps(t, program, { capUsd, lostAt, during, resultBytes = SIZE
   const store = await openSqliteStore({ dataDir: dir, role: "runner", now });
   const runners = [];
   const sessions = [];
+  const runs = runsOfLoops();
+  /** Lets go each command held at its runner's loss. */
+  const hung = [];
   t.after(async () => {
     for (const session of sessions) await session.close().catch(() => {});
     await Promise.all(runners.map((runner) => runner.close().catch(() => {})));
+    // A killed runner's run ends once the command or request it waits on is gone.
+    for (const letGo of hung) letGo();
     origin.closeAllConnections();
     origin.close();
-    await store.close().catch(() => {});
-    await server.close().catch(() => {});
-    rmSync(dir, { recursive: true, force: true });
+    try {
+      await runs.ended();
+    } finally {
+      await store.close().catch(() => {});
+      await server.close().catch(() => {});
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
   await server.agents.create({ id: "agent-1", name: "Cap" }, { id: "rev-1", kind: "agentic", body: {} });
   await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" });
@@ -125,7 +135,7 @@ async function sixSteps(t, program, { capUsd, lostAt, during, resultBytes = SIZE
       const n = Number(command.split(" ")[1]);
       if (during === "command" && n === lostAt && !lost) {
         reached();
-        await new Promise(() => {});
+        await new Promise((resolve) => hung.push(resolve));
       }
       seen.ran.push(n);
       return { text: `STEP-${n}-IS-DONE\n${`line of step ${n}: 0123456789 abcdef\n`.repeat(Math.ceil(resultBytes(n) / 35))}` };
@@ -145,7 +155,7 @@ async function sixSteps(t, program, { capUsd, lostAt, during, resultBytes = SIZE
       ...(capUsd === undefined ? {} : { cap: specCap(capUsd) }),
       runCap: { capUsd: () => capUsd, modelOf: () => model, judged: (request, answer) => void seen.asked.push({ claim, request, answer }) },
     }));
-    runners.push(startRunner({ store, createLoop, name: `runner-${claim}`, ...STEADY }));
+    runners.push(startRunner({ store, createLoop: runs.of(createLoop), name: `runner-${claim}`, ...STEADY }));
   };
   run();
   const ends = Date.now() + 90_000;

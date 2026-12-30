@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 import { test } from "node:test";
+import { pdfPrograms, skipIfMissing } from "../../../scripts/test-program.mjs";
 import { schemaCheck } from "../dist/answer-json.js";
 import { openapiDocument } from "../dist/openapi.js";
 import { completer } from "../dist/llm.js";
@@ -32,6 +33,7 @@ test("capabilities.tools: pdf_pages and llm serve their input_schema; no other t
 });
 
 test("pdf_pages's input_schema refuses the args pdf_pages refuses, and takes the ones it takes", async (t) => {
+  if (skipIfMissing(pdfPrograms, t)) return;
   const compiled = schemaCheck(byName().pdf_pages.input_schema);
   const dir = await scratch(t);
   execFileSync("gs", ["-q", "-dSAFER", "-dBATCH", "-dNOPAUSE", "-sDEVICE=pdfwrite", `-sOutputFile=${join(dir, "a.pdf")}`, "-"], { input: "%!PS\nshowpage\n" });

@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { after, describe, test } from "node:test";
 import { closeOpenSessions } from "./conformance-pi-adapter.mjs";
 import { model, PROGRAMS, RUN, SECOND, until, WORDS } from "./message-programs.mjs";
-import { release, stores } from "./runner-support.mjs";
+import { release, runsOfLoops, stores } from "./runner-support.mjs";
 import { linkHarnesses } from "./support.mjs";
 
 const { startRunner } = await import("../dist/runner/runner.js");
@@ -31,13 +31,19 @@ async function restPlay(t, harness, { rest, when, lost = false, atOnce = false, 
   const opened = await stores({ runners: 2, t });
   const { server } = opened;
   const runners = [];
+  const runs = runsOfLoops();
+  // Before the clean-up, so that it closes first: a killed runner's run ends once the request it waits on is gone.
+  const llm = await model(t, [rest === "question" ? "ask" : "read"]);
   t.after(async () => {
     for (const runner of runners) await runner.close().catch(() => {});
-    await release(opened);
-    rmSync(dir, { recursive: true, force: true });
+    try {
+      await runs.ended();
+    } finally {
+      await release(opened);
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
   const program = PROGRAMS[harness];
-  const llm = await model(t, [rest === "question" ? "ask" : "read"]);
   if (harness !== "pi") await linkHarnesses(dir);
   await server.settings.put("approvers", { approvers: true });
   await server.agents.create({ id: "agent-2", name: "Agent" }, { id: "rev-2", kind: "agentic", body: { instructions: "Answer briefly.", harness, tools: ["read", "ask_person"], toolSettings: { read: { permission: rest === "approval" ? "ask" : "allow" } } } });
@@ -78,7 +84,7 @@ async function restPlay(t, harness, { rest, when, lost = false, atOnce = false, 
       });
       return loop(given);
     };
-    runners.push(startRunner({ store, name: `runner-${n}`, leaseMs: lost ? 10_000 : 30_000, renewEveryMs: lost ? 1_000 : 5_000, stopMarginMs: lost ? 2_000 : 5_000, createLoop }));
+    runners.push(startRunner({ store, name: `runner-${n}`, leaseMs: lost ? 10_000 : 30_000, renewEveryMs: lost ? 1_000 : 5_000, stopMarginMs: lost ? 2_000 : 5_000, createLoop: runs.of(createLoop) }));
   };
   startOne(0);
   const send = async (text, id) => {

@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { after, describe, test } from "node:test";
 import { closeOpenSessions } from "./conformance-pi-adapter.mjs";
 import { model, PROGRAMS, RUN, until, WORDS } from "./message-programs.mjs";
-import { release, stores } from "./runner-support.mjs";
+import { release, runsOfLoops, stores } from "./runner-support.mjs";
 import { linkHarnesses } from "./support.mjs";
 
 const { structureProblem } = await import("@parcha/agentrun-harness-claude/testing");
@@ -34,13 +34,19 @@ async function open(t, harness, { steps, replaced, leaseMs = 30_000 }) {
   const opened = await stores({ runners: 2, t });
   const { server } = opened;
   const runners = [];
+  const runs = runsOfLoops();
+  // Before the clean-up, so that it closes first: a killed runner's run ends once the request it waits on is gone.
+  const llm = await model(t, steps);
   t.after(async () => {
     for (const runner of runners) await runner.close().catch(() => {});
-    await release(opened);
-    rmSync(dir, { recursive: true, force: true });
+    try {
+      await runs.ended();
+    } finally {
+      await release(opened);
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
   const program = PROGRAMS[harness];
-  const llm = await model(t, steps);
   if (harness !== "pi") await linkHarnesses(dir);
   await server.settings.put("approvers", { approvers: true });
   await server.agents.create({ id: "agent-2", name: "Agent" }, { id: "rev-2", kind: "agentic", body: { instructions: "Answer briefly.", harness, tools: ["read"], toolSettings: { read: { permission: "ask" } } } });
@@ -61,7 +67,7 @@ async function open(t, harness, { steps, replaced, leaseMs = 30_000 }) {
       claims += 1;
       return { ...(await program.spec(given, run, deps, claim)), ...lasting, ...(replaced(claims) ? { computerNote: REPLACED } : {}) };
     }) : undefined) });
-    runners.push(startRunner({ store, name: `runner-${n}`, leaseMs, renewEveryMs: Math.min(5_000, leaseMs / 5), stopMarginMs: leaseMs / 5, createLoop }));
+    runners.push(startRunner({ store, name: `runner-${n}`, leaseMs, renewEveryMs: Math.min(5_000, leaseMs / 5), stopMarginMs: leaseMs / 5, createLoop: runs.of(createLoop) }));
     return runners.at(-1);
   };
   const rests = (state) => until(async () => {

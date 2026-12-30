@@ -11,6 +11,7 @@
 // computer's owner started through the API's call channel (OwnersOptions), which runs on in the kept computer as in a
 // held one.
 import type { CallOptions, ComputerClient, DaemonMethods, ProcessExit, Result } from "@parcha/agentrun-computer";
+import { END_LEFT } from "@parcha/agentrun-computer";
 import { paidCallId } from "../paid-calls.js";
 import { RunnerClosing } from "./archil-claim.js";
 
@@ -55,6 +56,10 @@ export type OpenCommands = {
   /** What became of each of `left`, in their order, within `COMMANDS_END_MS`: one that still runs in this computer is
    *  ended. One that ran in another computer, or that no program here is, is not known, and nothing is sent about it. */
   look(left: readonly LeftCommand[]): Promise<readonly LeftEnd[]>;
+  /** Ends every program in the computer, the ones started to live on and its owner's among them, with all they left
+   *  running, and starts none from then on, whoever asks: true only where the computer said that none is left, within
+   *  twice `COMMANDS_END_MS`. What the computer itself runs (a mount's server) runs on. */
+  quiet(): Promise<boolean>;
 };
 
 type Started = { readonly on: string | undefined; readonly call: string | undefined; readonly id: string; readonly pid: number; readonly argv: readonly string[]; readonly at: number; killed?: true };
@@ -76,6 +81,8 @@ export function openCommands(client: ComputerClient, machine: () => string | und
   const runs = new Set<Run>();
   const starting = new Set<Starting>();
   let ending: Promise<readonly CutCommand[]> | undefined;
+  /** Set by `quiet`: nothing is started any more, by its owner neither. */
+  let shut = false;
   const refused = (method: string): Result<never> => ({ ok: false, error: { code: "aborted", message: `${method} was not sent: the run's runner is stopping` } });
 
   /** Sends a call the daemon ends when it is cancelled, by its caller's signal or by `cancel`. `over` is told what the
@@ -127,8 +134,10 @@ export function openCommands(client: ComputerClient, machine: () => string | und
 
   const call = async (method: string, params: unknown, given?: OwnersOptions): Promise<Result<unknown>> => {
     const { owners, ...options } = given ?? {};
+    const starts = method === "process.start" || method === "exec.run";
+    if (shut && starts) return refused(method);
     if (owners) return await send(method, params, options);
-    if (ending && (method === "process.start" || method === "exec.run")) return refused(method);
+    if (ending && starts) return refused(method);
     if (method === "process.start") {
       const { waitGroup, orphans } = params as DaemonMethods["process.start"]["params"];
       if (!waitGroup && orphans !== "keep" && !options.signal?.aborted) return start(method, params, options);
@@ -155,7 +164,7 @@ export function openCommands(client: ComputerClient, machine: () => string | und
     const cut = gone ? AbortSignal.any([over.signal, gone]) : over.signal;
     const cutOff = new Promise<undefined>((resolve) => { if (cut.aborted) resolve(undefined); else cut.addEventListener("abort", () => resolve(undefined), { once: true }); });
     /** A call past the claim's cut, answered by nothing once the time is over, whatever the client heeds. */
-    const ask = async <M extends "process.signal" | "process.wait" | "process.list">(method: M, params: DaemonMethods[M]["params"]): Promise<DaemonMethods[M]["result"] | undefined> => {
+    const ask = async <M extends "process.signal" | "process.wait" | "process.list" | "exec.run">(method: M, params: DaemonMethods[M]["params"]): Promise<DaemonMethods[M]["result"] | undefined> => {
       if (cut.aborted) return undefined;
       const answer = await Promise.race([send(method, params, { signal: cut }).catch(() => undefined), cutOff]);
       return answer?.ok ? (answer.value as DaemonMethods[M]["result"]) : undefined;
@@ -222,6 +231,28 @@ export function openCommands(client: ComputerClient, machine: () => string | und
     })).finally(close);
   };
 
+  const quiet = async (): Promise<boolean> => {
+    if (gone?.aborted || machine() === undefined) return false;
+    shut = true;
+    if ((await (ending ??= endAll())).some(({ ended }) => ended === undefined)) return false;
+    const { ask, kill, close } = bounded();
+    try {
+      for (let from = 0; ; ) {
+        const page = await ask("process.list", from === 0 ? {} : { from });
+        if (!page) return false;
+        const ends = await Promise.all(page.processes.filter(({ running: runs }) => runs).map(({ id }) => kill(id)));
+        if (ends.some(({ ended }) => ended === undefined)) return false;
+        if (!page.truncated) break;
+        if (page.next <= from) return false;
+        from = page.next;
+      }
+      // What a program that has ended left running (`orphans: "keep"`), and a run under way, are in no list.
+      return (await ask("exec.run", { argv: ["/bin/sh", "-c", END_LEFT], timeoutMs: withinMs }))?.exitCode === 0;
+    } finally {
+      close();
+    }
+  };
+
   return {
     client: { call: call as ComputerClient["call"], close: () => client.close() },
     end: () => {
@@ -230,5 +261,6 @@ export function openCommands(client: ComputerClient, machine: () => string | und
       return (ending = endAll());
     },
     look,
+    quiet,
   };
 }

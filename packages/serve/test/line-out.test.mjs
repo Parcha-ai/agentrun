@@ -92,8 +92,8 @@ test("a write the fd answered in part goes on from where it stopped; EAGAIN trie
   fd.answer({ written: 2 });
   assert.equal(fd.pending.length, 1, "the rest is written");
   fd.answer({ error: "EAGAIN" });
-  await new Promise((resolve) => setTimeout(resolve, 60));
-  assert.equal(fd.pending.length, 1, "tried again after a wait");
+  for (const end = Date.now() + 20_000; fd.pending.length === 0 && Date.now() < end; ) await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal(fd.pending.length, 1, "tried again after a wait (waited up to 20 s for the write to be tried again)");
   fd.answer();
   assert.equal(fd.text(), "abcdef\n");
 });

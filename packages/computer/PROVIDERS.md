@@ -907,7 +907,11 @@ refuses it in those words. A kind they take only where the operator sets one of 
 by that key's name (an optional key): a provider made with that key declares the kind, one made without it refuses it in
 the `unmounted` words, and `mountsOf(descriptor, set)` gives the mounts for the keys set, which a server reads without
 loading your module. On a `MachineHost`, give the host that descriptor (`{ ...DESCRIPTOR, ...mountsOf(DESCRIPTOR, set) }`),
-so `capabilities()` and `check()` read it. Daytona declares `unmounted: { archil: "Archil mounts don't work on
+so `capabilities()` and `check()` read it.
+
+- Groundbox takes a synced folder by default. Its optional `GROUNDBOX_ARCHIL_MOUNT` key sets `archilMount`.
+  Only `"1"` enables Archil alongside sync. Any other supplied value fails when the provider is made.
+- Daytona declares `unmounted: { archil: "Archil mounts don't work on
 Daytona's hosted cloud, ..." }` and `mountsWith: { archil: "DAYTONA_ARCHIL_EGRESS" }`: a self-hosted Daytona target
 whose sandboxes reach Archil through an Archil egress relay takes the mount.
 

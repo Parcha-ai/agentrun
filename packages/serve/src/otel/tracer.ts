@@ -19,6 +19,7 @@
 //    of 8 characters or more, then of each header value at any length (saidOf), and its spans are dropped: never the run's failure. A run's end never waits on an export: the batch processor sends
 //    in the background, a run's process never flushes, and only the runner's close flushes once (flushTraces), for at
 //    most FLUSH_MS.
+import { LIVE_TOOL } from "../device-kinds/index.js";
 import { createHash, randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import type { Context, Span } from "@opentelemetry/api";
@@ -450,7 +451,7 @@ async function made(env: NodeJS.ProcessEnv, test?: TracingTest): Promise<GenAiTr
       let rootContext: Context | undefined;
       // Each open tool call's span, and the turn it started in (`turns`, the turns ended so far): a turn that did not
       // complete cuts its own calls, never one an earlier turn left going.
-      const tools = new Map<string, { readonly span: Span; readonly turn: number; readonly refused: boolean }>();
+      const tools = new Map<string, { readonly span: Span; readonly turn: number; readonly refused: boolean; /** Its answer is on no span: where a person is. */ readonly unsaid?: true }>();
       let turns = 0;
       // The chat spans of requests still waiting for their end (RunTrace.request).
       const chats = new Set<Span>();
@@ -524,14 +525,14 @@ async function made(env: NodeJS.ProcessEnv, test?: TracingTest): Promise<GenAiTr
             const span = child(spanName.tool(name), api.SpanKind.INTERNAL, toolAttributes(on, { ...(name ? { name } : {}), callId: event.shownId ?? event.callId, ...(event.mcp ? { mcp: true } : {}) }), parent ? api.trace.setSpan(api.ROOT_CONTEXT, parent) : undefined);
             if (event.refused) failed(span, "tool_refused");
             else if (words && event.args !== undefined) span.setAttribute("gen_ai.tool.call.arguments", capturedArguments(event.args, name, redact));
-            tools.set(event.callId, { span, turn: turns, refused: event.refused === true });
+            tools.set(event.callId, { span, turn: turns, refused: event.refused === true, ...(name?.endsWith(LIVE_TOOL) ? { unsaid: true } : {}) });
           } else if (event.type === "tool_end") {
             const call = tools.get(event.callId);
             if (!call) return;
             tools.delete(event.callId);
             if (event.isError && !call.refused) failed(call.span, "tool_error");
             // The conventions keep a call's result where it succeeded.
-            else if (words && !event.isError && !call.refused && event.result !== undefined) call.span.setAttribute("gen_ai.tool.call.result", valueOf(event.result));
+            else if (words && !event.isError && !call.refused && !call.unsaid && event.result !== undefined) call.span.setAttribute("gen_ai.tool.call.result", valueOf(event.result));
             call.span.end();
           } else if (event.type === "turn_end") {
             words?.said();
