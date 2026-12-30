@@ -298,6 +298,23 @@ export function commandArgs(argv) {
   return { selected: argv[3], allowAbsent: flags.includes('--allow-absent'), pins, self: pins && flags.includes('--self') };
 }
 
+/** A failed check's words for the run's own page: npm's error lines when an install failed (its last line only names a log file),
+ *  else the first line. No address is in it. */
+export function errorNote(words) {
+  const lines = String(words).split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  const npm = lines.filter(line => /^npm (?:error|ERR!) (?:code|notarget|[45]\d\d)\b/.test(line)).slice(0, 3);
+  const said = (npm.length ? npm.join('; ') : lines[0] ?? 'no words').replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/gi, '[address]').slice(0, 300);
+  return `::error::${said.replaceAll('%', '%25')}`;
+}
+
+/** Ends the program red with `error`'s words, and at GitHub with its note. */
+function failed(error, otherwise) {
+  const words = error instanceof Error ? error.message : otherwise;
+  console.error(words);
+  if (process.env.GITHUB_ACTIONS === 'true') console.error(errorNote(words));
+  process.exitCode = 1;
+}
+
 if (isMain(import.meta)) {
   const { selected, allowAbsent, pins, self } = commandArgs(process.argv);
   const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -306,8 +323,7 @@ if (isMain(import.meta)) {
       const listed = await waitForPins(root, selected, { self });
       console.log(listed.length ? `Registry lists, and serves the verified tarball of, every release package ${selected} ${self ? 'needs, itself included' : 'pins'}: ${listed.join(', ')}.` : `${selected} pins no release package.`);
     } catch (error) {
-      console.error(error instanceof Error ? error.message : 'Registry wait for pins failed');
-      process.exitCode = 1;
+      failed(error, 'Registry wait for pins failed');
     }
   } else try {
     const result = await verifyPublished(root, selected, { allowAbsent });
@@ -316,7 +332,6 @@ if (isMain(import.meta)) {
       process.exitCode = 3;
     } else console.log(`Published ${selected}: exact verified bytes${selected === 'all' ? ' and clean registry installation' : ''} passed.`);
   } catch (error) {
-    console.error(error instanceof Error ? error.message : 'Registry verification failed');
-    process.exitCode = 1;
+    failed(error, 'Registry verification failed');
   }
 }

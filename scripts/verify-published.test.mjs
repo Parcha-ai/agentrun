@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { verifyPublished, waitForPins, waitForRegistryVersions, registryBackoffMs, installRegistryConsumer, registryConsumers, LISTING_POLL_MS, UNSERVED_POLL_MS, UNSERVED_WAIT_MS, PACKUMENT_ACCEPT, commandArgs } from './verify-published.mjs';
+import { verifyPublished, waitForPins, waitForRegistryVersions, registryBackoffMs, installRegistryConsumer, registryConsumers, LISTING_POLL_MS, UNSERVED_POLL_MS, UNSERVED_WAIT_MS, PACKUMENT_ACCEPT, commandArgs, errorNote } from './verify-published.mjs';
 import { ownVersionPackages, releasePackageNames, releasePackages } from './release-preflight.mjs';
 
 const exec = promisify(execFile);
@@ -646,4 +646,21 @@ test("the workflow views install in a registry consumer of their own, with the D
     requested: ['@parcha/agentrun-workflow-ui@0.1.0-beta.9', '@parcha/agentrun-dsl@0.1.0-beta.9', 'react@18.3.1', 'react-dom@18.3.1'] }]);
   assert.deepEqual(registryConsumers(packages.slice(0, 2), lock).views, [], 'no views in the plan, no consumer for them');
   assert.throws(() => registryConsumers(packages, {}), /installs no react and react-dom/);
+});
+
+test("a failed check's note holds npm's error lines, or its first line, and no address", () => {
+  const refused = ['Command failed: npm install --registry=https://registry.npmjs.org/ one@1.0.0', 'npm error code E404', 'npm error 404 Not Found - GET https://user:word@registry.npmjs.org/one/-/one-1.0.0.tgz - Not found',
+    'npm error A complete log of this run can be found in: /home/me/.npm/_logs/debug-0.log'].join('\n');
+  assert.equal(errorNote(refused), '::error::npm error code E404; npm error 404 Not Found - GET [address] - Not found');
+  assert.equal(errorNote('Command failed: npm install --registry=https://registry.npmjs.org/ one@1.0.0\n'), '::error::Command failed: npm install --registry=[address] one@1.0.0');
+  assert.equal(errorNote('100% of it\r\n::warning::two'), '::error::100%25 of it');
+  assert.equal(errorNote('x'.repeat(900)).length, '::error::'.length + 300);
+});
+
+test('a failed check ends red and writes its note at GitHub alone', async () => {
+  const run = GITHUB_ACTIONS => exec(process.execPath, [new URL('./verify-published.mjs', import.meta.url).pathname, '--package', 'nothing-here', '--pins'], { env: { ...process.env, GITHUB_ACTIONS } })
+    .then(() => assert.fail('it ended green'), ({ code, stderr }) => [code, stderr.trim().split('\n')]);
+  const said = '--pins selects one release package, not nothing-here';
+  assert.deepEqual(await run(''), [1, [said]]);
+  assert.deepEqual(await run('true'), [1, [said, `::error::${said}`]]);
 });
