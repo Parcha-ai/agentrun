@@ -19,7 +19,7 @@ const FAUX_TEAM = new URL("./fixtures/faux-team.mjs", import.meta.url).pathname;
 const answers = (status, body) => (res) => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
 
 /** A server whose starts and messages go to a host that takes them, each through the API, unless `host.no` answers.
- *  `starts`: what the host says with every start it makes. */
+ *  `starts`: what the host says with every start it makes. `faux` null: the real models' way, over the env's gateway. */
 async function hosted(t, { env = {}, faux = FAUX_TEAM, tools: its = ["ask_person"], starts = {} } = {}) {
   const dir = await scratch(t);
   const log = join(dir, "log.ndjson");
@@ -42,7 +42,7 @@ async function hosted(t, { env = {}, faux = FAUX_TEAM, tools: its = ["ask_person
   };
   const clock = fakeClock(new Date().toISOString());
   const data = join(dir, "agents");
-  const server = await (up = serve(t, { data, triggerClock: clock, faux, childRuns: {}, apiOnly: true, launchHook: { url: hook.url, secret: mintSecret() }, tokens: [{ id: "host", token }], workspaceTokens: ["host"] }));
+  const server = await (up = serve(t, { data, triggerClock: clock, faux: faux ?? undefined, childRuns: {}, apiOnly: true, launchHook: { url: hook.url, secret: mintSecret() }, tokens: [{ id: "host", token }], workspaceTokens: ["host"] }));
   const api = (method, path, body) => server.api(method, path, body, headers);
   for (const [id, tools, agents] of [["w1", its], ["lead", ["team", "wake", "ask_person"], ["w1"]]]) {
     const made = await api("POST", "/agents", agent(id, { tools, ...(agents ? { tool_settings: { team: { agents } } } : {}) }));
@@ -99,7 +99,7 @@ test("a team's only worker whose key is spent wakes no lead, though its run is o
   let refusal;
   const gateway = await startFauxGateway({ text: "Answered.", refuse: () => refusal });
   t.after(() => gateway.close());
-  const at = await hosted(t, { faux: undefined, env: { AGENT_MODEL_BASE_URL: gateway.url, AGENT_MODEL: "gpt-6.1-terra", AGENT_MODEL_PRICE: "1,2" }, starts: { model_key: "not-a-secret-spent", on_model_key_spent: "wait" } });
+  const at = await hosted(t, { faux: null, env: { AGENT_MODEL_BASE_URL: gateway.url, AGENT_MODEL: "gpt-6.1-terra", AGENT_MODEL_PRICE: "1,2" }, starts: { model_key: "not-a-secret-spent", on_model_key_spent: "wait" } });
   const told = () => at.hook.got.map((one) => one.sent).filter((one) => one.made_by_run && one.run_id === at.lead);
   refusal = { status: 400, type: "budget_exceeded", message: "Budget has been exceeded! Current cost: 1.02, Max budget: 1.0" };
   const worker = await at.worker("a");
@@ -108,6 +108,7 @@ test("a team's only worker whose key is spent wakes no lead, though its run is o
   assert.notEqual((await at.store.runs.get(worker)).endedAt, null, "its run is over");
   for (let n = 0; n < 3; n++) (await sleep(1_000), await at.tick());
   assert.deepEqual(told(), [], "no turn of the lead's");
+  assert.equal((await at.listed("a")).state, "waits", "list says it");
   refusal = undefined;
   const sent = await at.api("POST", `/runs/${worker}/messages`, { content: "Go on.", model_key: "not-a-secret-new" });
   assert.equal(sent.status, 202, JSON.stringify(sent.body));
