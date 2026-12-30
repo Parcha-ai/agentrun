@@ -2004,7 +2004,7 @@ test("a tar.pull stays the daemon's, from its first byte, where the host has no 
 	}
 });
 
-test("a read answered from a downloaded copy is noted as one, a file's and a pull's; what the daemon answered is not", async () => {
+test("a pull's read answered from a downloaded copy is noted as one; what the daemon answered is not, nor is a file's read", async () => {
 	for (const [what, fakeOptions, copied] of [["a copy", { download: true }, true], ["no download", {}, false], ["the copies fail", { download: true, stage: "fail", treePieces: "fail" }, false]]) {
 		const { provider, fake } = setup({}, fakeOptions);
 		const ref = made(await create(provider));
@@ -2012,11 +2012,17 @@ test("a read answered from a downloaded copy is noted as one, a file's and a pul
 		const connection = made(await provider.connect(ref));
 		const { client } = connection;
 		const file = "/work/tree/big.bin";
-		const first = made(await client.call("files.read", { path: file }));
+		// The mark is on the whole answer, so each is looked at as it came, and is one that holds.
+		const asked = async (method, params) => {
+			const answer = await client.call(method, params);
+			made(answer);
+			return answer;
+		};
+		const first = await asked("files.read", { path: file });
 		assert.equal(readFromCopy(first), false, `${what}: the first chunk is the daemon's`);
-		assert.equal(readFromCopy(made(await client.call("files.read", { path: file, offset: Buffer.byteLength(first.data, "base64") }))), copied, `${what}: the file's next`);
+		assert.equal(readFromCopy(await asked("files.read", { path: file, offset: Buffer.byteLength(first.value.data, "base64") })), false, `${what}: the file's next`);
 		const { id } = made(await client.call("tar.pull.begin", { path: "/work/tree" }));
-		assert.equal(readFromCopy(made(await client.call("tar.pull.read", { id }))), copied, `${what}: the pull's`);
+		assert.equal(readFromCopy(await asked("tar.pull.read", { id })), copied, `${what}: the pull's`);
 		made(await client.call("tar.pull.end", { id }));
 		await connection.close();
 	}
