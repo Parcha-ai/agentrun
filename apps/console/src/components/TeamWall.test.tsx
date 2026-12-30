@@ -301,6 +301,25 @@ describe("the page of a run that leads a team", () => {
     expect((await tile("cart-totals")).textContent).not.toContain("Unknown");
     expect((await tile("tax-rounding")).textContent).toContain("It was cancelled.");
   });
+  it.each([["large", 3], ["middle", 5], ["small", 13]] as const)("shows a used-up model login amber, a broken turn and a failed run red, on %s tiles", async (size, n) => {
+    const stop = (name: string, pending: object) => ({ ...t.working, run_id: `run-${name}`, team: { lead: "lead", name }, status: "input_required", state: "idle", pending: { kind: "stopped", ...pending } }) as unknown as Run;
+    const used = stop("used-up", { reason: "plan_limit_reached", message: "The plan's limit is reached." });
+    const broke = stop("broken-one", { broke_off: true, message: "The model stopped answering." });
+    const others = Array.from({ length: n - 3 }, (_, i) => ({ ...t.working, run_id: `run-w${i}`, team: { lead: "lead", name: `w${i}` } }) as Run);
+    await page(t.lead, [used, broke, t.failed, ...others]);
+    const colours = (el: Element) => [...el.classList].filter((c) => /warning|destructive|muted/.test(c));
+    const looks = async (name: string, words: string) => {
+      const at = await tile(name);
+      const sentence = [...at.querySelectorAll("p")].find((p) => p.textContent === words)!;
+      return { border: colours(at), mark: colours(at.querySelector(".caps")!), sentence: colours(sentence) };
+    };
+    const red = { border: ["border-destructive/60"], mark: ["text-destructive-text"], sentence: [size === "large" ? "text-destructive-text" : "text-muted-foreground"] };
+    expect((await tile("used-up")).parentElement!.dataset.size).toBe(size);
+    expect(await looks("used-up", "The plan's limit is reached.")).toEqual({ border: ["border-warning/60"], mark: ["text-warning-text"], sentence: ["text-warning-text"] });
+    expect((await tile("used-up")).outerHTML).not.toContain("destructive");
+    expect(await looks("broken-one", "The model stopped answering.")).toEqual(red);
+    expect(await looks("tax-rounding", "The package registry did not answer.")).toEqual(red);
+  });
   it("gives no time for a worker its lead stopped: when it stopped isn't known", async () => {
     const stopped = { ...t.working, status: "input_required", state: "idle", pending: { kind: "stopped", by_team: true } } as unknown as Run;
     await page(t.lead, [stopped, t.asleep]);
