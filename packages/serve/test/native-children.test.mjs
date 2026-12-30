@@ -120,7 +120,7 @@ async function runOf(t, { gate = () => "allow", hooks = {}, state = "ended", dur
   const createLoop = createAdapterLoop(() => ({
     ...(ending ? { endPatch: async () => ((reading = true), state === "ended" && (await atEnd()), {}) } : {}),
     adapter: toolWithChildren(seen, late, searches, asks, turn),
-    session: { key: "root", label: "root", system: [], tools: turn ? [lookup, { ...lookup, name: ASK_TOOL }] : [lookup], context: "fresh" },
+    session: { key: "root", label: "root", system: [], tools: turn ? [lookup, ...[ASK_TOOL, "wake", "team"].map((name) => ({ ...lookup, name }))] : [lookup], context: "fresh" },
     input: "Find them.",
     runCap: { capUsd: () => undefined, modelOf: () => undefined },
     record: "loop",
@@ -293,6 +293,31 @@ for (const by of [undefined, "child-a"]) {
     assert.equal(timelineOf(piShaped(entries)).findLast((row) => row.kind === "user_message").summary, "You: This one.", "a new turn, never a steer");
   });
 }
+
+test("a child sets, lists and stops no wake, says nothing done and leads no team: each is refused and runs nothing; the main conversation's own wake runs, and its question still asks", async (t) => {
+  const wake = "Not done: only the run's main agent can set a wake; tell it what to wait for.";
+  const team = "Not done: only the run's main agent can lead a team; tell it what another agent should do.";
+  const asked = [["wake", "set", wake], ["wake", "list", wake], ["wake", "remove", wake], ["wake", "done", wake], ["team", "start", team], ["team", "list", team]];
+  const gated = [];
+  const turn = async (io, spec) => {
+    const call = async (tool, callId, action, conversation) => {
+      const answer = await io.gate({ callId, tool, args: { action }, ...(conversation ? { conversation } : {}) });
+      if (answer === "allow") await spec.tools.find(({ name }) => name === tool).call({ q: callId, question: "Which?" }, { callId, signal: io.signal });
+      return answer;
+    };
+    io.onEvent({ type: "child", id: "child-a", callId: "spawn", state: "running" });
+    for (const [tool, action, words] of asked) assert.deepEqual(await call(tool, `${tool}-${action}`, action, "child-a"), { deny: words });
+    assert.deepEqual(await io.gate({ callId: "script/call", tool: "wake", args: { action: "set" }, nested: true, conversation: "child-a" }), { deny: wake }, "nor through a script");
+    io.onEvent({ type: "child", id: "child-a", state: "idle" });
+    assert.equal(await call("wake", "own", "set"), "allow");
+    assert.equal(await call(ASK_TOOL, "ask"), "allow");
+    await io.models.afterRequest({ input: 1, output: 1, usd: 0 }, await io.models.beforeRequest({ model: "m-1" }));
+  };
+  const { ran, of, moment } = await runOf(t, { turn, state: "parked", gate: ({ callId }) => (gated.push(callId), "allow") });
+  assert.deepEqual([ran, gated], [["own", "ask"], ["own", "ask"]], "nobody is asked about a child's");
+  assert.deepEqual(of("child-a"), asked.flatMap(([tool, action]) => [`start ${tool}-${action}`, `refused ${tool}-${action}`]).concat("start script/call", "refused script/call"), "each stands on the child's own conversation");
+  assert.equal(moment.awaitingAnswer, true);
+});
 
 test("an answer to one child's call is kept while the run waits on another's, asked before it on the resume; each runs once", async (t) => {
   const { ran, records } = await runOf(t, {

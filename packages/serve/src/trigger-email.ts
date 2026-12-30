@@ -74,7 +74,7 @@ const kept = (cursor: Cursor) => ({ [CURSOR]: JSON.stringify(cursor) });
  *  keyed by its Message-ID. */
 function eventOf(m: MailMessage, cursor: Cursor, payloadOf: (m: MailMessage) => Record<string, unknown>, authservId: string | undefined): PolledEvent {
   const payload = fittedPayload(payloadOf(m), PAYLOAD_KEPT_BYTES);
-  const dmarc = dmarcPassed(m.authentication.results, m.authentication.from, authservId);
+  const dmarc = dmarcPassed(m.authentication.results, m.from, authservId);
   return {
     key: m.message_id ?? `${cursor.uidvalidity}:${m.uid}`,
     text: JSON.stringify(payload),
@@ -159,7 +159,7 @@ export const email: TriggerAdapter = {
         account: { const: DEFAULT_ACCOUNT, default: DEFAULT_ACCOUNT, description: "The email account it reads (Settings → Email): the server's one, \"default\"." },
         mailbox: { type: "string", minLength: 1, maxLength: 300, default: "INBOX", description: "The mailbox it reads: INBOX, \"Drafts\" or \"Sent\" (the account's own), or a folder's name." },
         every_s: { type: "integer", minimum: MIN_EVERY_S, maximum: MAX_EVERY_S, default: MIN_EVERY_S, description: "How often it reads the mailbox, in seconds, on a grid from the epoch." },
-        accept: { ...ACCEPT_SCHEMA, description: `The messages that start a run: each rule's event is "${EVENT}", its where reads the payload (/from, /to, /subject, /text, ...). None: every message.` },
+        accept: { ...ACCEPT_SCHEMA, description: `The messages that start a run: each rule's event is "${EVENT}", its where reads the payload (/from, /to, /subject, /text, ...). None: every message. A From line that names no single plain address leaves /from empty, and no condition on /from or /from_name holds for it.` },
       },
     ),
   ],
@@ -183,12 +183,15 @@ export const email: TriggerAdapter = {
   concurrent: () => true,
   takes: (source, event) => {
     const rules = source.accept as Rule[] | undefined;
-    return rules ? acceptRefusal(rules, event.event, event.body) : undefined;
+    // An uncertain sender (email/sender.ts: an empty `from`) is no one: a condition on the sender, whatever it asks, never
+    // holds for it.
+    const unknown = (event.body as { from?: unknown } | undefined)?.from === "" ? ["from", "from_name"] : [];
+    return rules ? acceptRefusal(rules, event.event, event.body, unknown) : undefined;
   },
   async poll(source, ctx) {
     const account = (await ctx.credentials()) as OpenedAccount | undefined;
     if (!account) return { check: { ok: false, message: NO_ACCOUNT } };
     return poll(source as EmailSource, account, cursorOf(ctx.setting(CURSOR)), lastFailed(ctx.setting(LAST_CHECK)));
   },
-  title: (attrs) => `${attrs.from ?? ""} — ${attrs.subject ?? ""}`,
+  title: (attrs) => `${attrs.from === "" ? "Uncertain sender" : (attrs.from ?? "")} — ${attrs.subject ?? ""}`,
 };

@@ -1,6 +1,16 @@
 package execrun
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
+
+// SetStartReportWait shortens the guard's time to answer for this test.
+func SetStartReportWait(t *testing.T, wait time.Duration) {
+	was := startReportWait
+	startReportWait = wait
+	t.Cleanup(func() { startReportWait = was })
+}
 
 // SetStartHooks runs admitted in Start once it is let in, and started once its program runs, for the test's duration.
 func SetStartHooks(t *testing.T, admitted, started func(p Program)) {

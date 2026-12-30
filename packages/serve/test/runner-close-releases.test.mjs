@@ -663,7 +663,7 @@ test("a tool host whose beforeRelease never resolves holds close() no longer tha
   assert.equal(cuts.length, 1, `the run says its release was cut, once: ${JSON.stringify(cuts)}`);
   assert.equal(cuts[0].bound_ms, bound);
   assert.ok(cuts[0].after_ms >= bound, `cut at the bound: ${cuts[0].after_ms}`);
-  assert.deepEqual([cuts[0].hooks, cuts[0].finished], [2, 1], "the settle finished, the hung host did not");
+  assert.deepEqual([cuts[0].hooks, cuts[0].finished], [3, 2], "the end of its commands and the settle finished, the hung host did not");
 });
 
 test("a release's cut whose timer comes before Date.now() reads its bound waits out the rest: the cut is never recorded before its bound", { timeout: 60_000 }, async (t) => {

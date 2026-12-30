@@ -1571,7 +1571,7 @@ async function startReplay(deps: PromotionDeps, workflow: LearnedWorkflow, diges
   // owner's session could not have asked for it. So does one reserved before replays named who started them (no
   // `initiator`): whose it was is unknown, and it fails closed. One this server does not read is
   // carried as it was kept (run-launch.ts unreadEgress), whoever asked, so the replay's claim refuses it.
-  const { egress: _claimed, unreadEgress: _claimedUnread, boxAllow: claimedList, boxAllowSet: claimedSet, ...shared } = base;
+  const { egress: _claimed, unreadEgress: _claimedUnread, boxAllow: claimedList, boxAllowSet: claimedSet, existingComputer: _theirs, ...shared } = base;
   const list = from.boxAllow !== undefined ? { boxAllow: from.boxAllow, ...(from.boxAllowSet ? { boxAllowSet: true as const } : {}) } : { ...(claimedList !== undefined ? { boxAllow: claimedList } : {}), ...(claimedSet ? { boxAllowSet: true as const } : {}) };
   const network = { ...list, ...(from.egress && launch.initiator === "server" ? { egress: from.egress } : {}), ...(from.unreadEgress !== undefined ? { unreadEgress: from.unreadEgress } : {}) };
   const replay: RunLaunch = { ...shared, ...network, input: from.input, title: `Replay of ${workflow.name}: ${from.title}`.slice(0, 200), replay: { of, workflow: workflow.name, digest, ...paidBy, deadlineAt: at + LEARNING_CHILD_MS } };

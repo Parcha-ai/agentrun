@@ -47,5 +47,5 @@ export const location: DeviceKindSpec<{ exact?: true }> = {
     const within = Math.round(rounded(latitude) && rounded(longitude) ? Math.max(accuracy_m, ROUNDED_M) : accuracy_m);
     return `where they were at ${at}: latitude ${latitude}, longitude ${longitude}, within about ${within} m`;
   },
-  stays: true,
+  stays: "where a person is",
 };

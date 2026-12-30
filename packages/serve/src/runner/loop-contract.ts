@@ -306,9 +306,11 @@ export interface Loop {
    *  computer-held.ts): the runner then goes on handing it rows (the owner's calls and release) until it ends. Absent:
    *  never. */
   keepsComputer?(reason: StopReason): boolean;
-  /** Whether a client is attached to the run's front (a TUI's, codex-run-front.ts). Such a run ends only when its clients
-   *  let it go, so a runner's close never drains it but stops it at once for its shutdown, its computer kept for the next
-   *  claim. Absent: never. */
+  /** Whether the run is at rest and only its clients hold it: one is attached to its front (a TUI's, codex-run-front.ts)
+   *  and no turn is working, a turn that waits only for the person's answer counted as none. Such a run ends only when
+   *  its clients let it go, so a runner that closes never waits for it: it stops it for its shutdown as soon as this is
+   *  true, at its close or in its drain, the computer kept for the next claim. False while a turn works, whoever is
+   *  attached: the run is drained as any other. LoopDeps.heldForClients tells each change. Absent: never. */
   heldForClients?(): boolean;
   /** Where this run's own processes are, the ones its kill ends (run-child-host.ts: the tree under its process, or every
    *  process of its slot's uid while it holds the slot): what its runner sums for the run's memory (memory-pressure.ts
@@ -379,9 +381,11 @@ export interface LoopDeps {
   claimLost?: () => boolean;
   /** ArchilClaimOptions.claimGone: aborted when the claim is lost, or the runner's close window is over. */
   claimGone?: AbortSignal;
-  /** Whether any client is attached to the run's front, told as that changes: what heldForClients answers. In a run's own
-   *  process it is across the channel; absent in the runner's own process. */
-  clientsAttached?: (attached: boolean) => void;
+  /** Told each time what Loop.heldForClients answers changes: the run came to rest with a client attached (true), or a
+   *  turn began or the last client left (false). In a run's own process it is across the channel, and its runner's host
+   *  answers Loop.heldForClients by it and tells it on. A loop in the runner's own process answers no heldForClients, so
+   *  what it tells changes nothing. */
+  heldForClients?: (held: boolean) => void;
   /** A learning child's (a check's replay run, an audit's shadow run): aborted at its deadline (runner.ts
    *  cancelOverdue), after which its loop sends no model request; the runner's cancel then stops it. Absent for any other
    *  run. */
@@ -434,9 +438,9 @@ export interface LoopDeps {
   passOn?: () => Promise<boolean>;
   /** Whether the run is handed back for its runner's close (runner.ts closesUnder): the runner closes, or begins to within
    *  RUN_GONE_CLOSE_WAIT_MS, and the claim is neither lost nor stopped by any stop but the shutdown's, before that wait or
-   *  in it; if so it is marked stopped for the shutdown, so its release cuts it drain. Asked by a loop whose CLI ended
-   *  with nobody stopping it (a pane's): a machine's stop may signal that CLI and its runner at once, and the CLI's end be
-   *  heard first. Absent: no. */
+   *  in it; if so it is marked stopped for the shutdown, so its release cuts it drain. Asked by a loop whose CLI ended or
+   *  failed with nobody stopping it (a pane's, a hosted run's): a machine's stop may signal that CLI and its runner at
+   *  once, and the CLI's end be heard first. Absent: no. */
   closesUnder?: () => Promise<boolean>;
   /** The incarnation of the runner's word in the store (runner/presence.ts), the claim's runner being the claim's own
    *  `runner`: a park that keeps a computer only this runner can reach again pins it to both (workspace/computer-kept.ts

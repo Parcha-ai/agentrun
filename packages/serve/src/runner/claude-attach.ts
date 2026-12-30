@@ -50,7 +50,7 @@ export function claudePaneBuiltins(subagents?: SubagentPolicy): readonly string[
   return subagents && !subagents.enabled ? CLAUDE_PANE_BUILTINS.filter((tool) => tool !== "Agent") : CLAUDE_PANE_BUILTINS;
 }
 
-/** The pinned CLI's (2.1.355) own bounds on its sub-agents, from the setting: how deep they nest
+/** The pinned CLI's (2.1.358) own bounds on its sub-agents, from the setting: how deep they nest
  *  (CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH, the CLI's default 3; at the bound an Agent call is refused with "Subagent nesting
  *  limit reached") and how many run at once (CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS, its default 20; past it, "Concurrent
  *  subagent limit reached"). None when they are off (no Agent to call) or there is no setting. */
@@ -101,7 +101,7 @@ export function claudeCompactEnv(model: string, cost?: { tiers?: readonly { inpu
  *  has (the session's file server's read, write and edit; the run's web_search and web_fetch), the context it wraps the
  *  words in, and the provider's tool prompt. Measured on CLI 2.1.286 as 45,340 for a working directory of 50 characters,
  *  a pane's being longer, and kept about 1% under that (the date and the system it names differ by machine); the pinned
- *  2.1.355 sends about 1,800 more: a floor of what the cap measures (cap-short.ts shareShortOf; a test on the pinned CLI holds it under the
+ *  2.1.358 sends about 1,800 more: a floor of what the cap measures (cap-short.ts shareShortOf; a test on the pinned CLI holds it under the
  *  measure). */
 export const CLAUDE_PANE_BASE_INPUT_BYTES = 44_900;
 

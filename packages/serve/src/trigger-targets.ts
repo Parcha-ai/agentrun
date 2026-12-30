@@ -209,8 +209,8 @@ function handedCap(bound: number | undefined, host: unknown): unknown {
  *  text. */
 export type MessageHanded = { readonly admittedAt: number; readonly sealed?: LaunchSealed; readonly values: readonly string[]; readonly newKey?: NewKey; readonly says?: { readonly goal?: GoalRow } };
 
-/** A wake's message (TriggerDeps.message `wake`): the other firings it tells of, settled in its write. `opens`: a goal's wake that opens a turn which failed or broke off (run-wakes.ts opensEnd); the store reads that again in the write. */
-export type WakeSend = { readonly opens?: true; readonly told: NonNullable<MessageFiring["told"]> };
+/** A wake's message (TriggerDeps.message `wake`): the other firings it tells of, settled in its write. */
+export type WakeSend = { readonly told: NonNullable<MessageFiring["told"]> };
 
 /** The trigger-facing run policy: the subset of the trigger engine's deps this module owns. The engine's other deps (an
  *  adapter's sealed settings, the failed-firing webhook) stay server-wired. */
@@ -299,7 +299,9 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
       if (state === undefined || isFinalRunState(state)) return state === "stopped";
       return (await store.commands(run.id, 0)).some((row) => row.kind === "stop" && row.takenAt === null && row.refused === null);
     };
-    if (!wake?.opens && (await stopped())) return { skipped: RUN_STOPPED };
+    // But a wake may open a turn that failed or broke off (store.triggers.opensEnd); the write asks again.
+    const opens = wake !== undefined && (await store.triggers.opensEnd(triggerId, run.id));
+    if (!opens && (await stopped())) return { skipped: RUN_STOPPED };
     // Its version is moved between two turns alone. It works on, or ended since it was read: brought again after that turn.
     if (move === null && (!run.terminal || run.terminalKind === "completed")) {
       if (wake) return { skipped: WAKE_BEHIND_TURN, working: true };
@@ -313,7 +315,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
         // The run as this write turn reads it: whether it opens again with the message (`firing`) is read off it too.
         const now = await stillAs(run, expected);
         seen = now;
-        if (wake && !wake.opens && !now.terminal) throw new RunFinal(run.id);
+        if (wake && !opens && !now.terminal) throw new RunFinal(run.id);
         if (move && !now.terminal) throw modeNotExpected(modeOf(now));
         return message(store, now, await deps.cutHeld(run.id, String((input as { content?: unknown }).content), handed?.values), {
         env: deps.env,
@@ -328,7 +330,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
         ...(deps.beforeSubmit ? { beforeSubmit: deps.beforeSubmit } : {}),
         // A completed run opens again with it (`firing`); a run running takes it through `queue`, whichever door it reaches.
         // A steer alone (steerOnly) never opens one again.
-        queue, ...((now.terminal || wake?.opens) && !steerOnly ? { firing } : {}),
+        queue, ...((now.terminal || opens) && !steerOnly ? { firing } : {}),
         ...(steerOnly ? { steerOnly: true } : {}),
       });
       });

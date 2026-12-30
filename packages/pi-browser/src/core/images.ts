@@ -10,6 +10,15 @@ export const SCREENSHOT_MIN_SHORT_EDGE_PX = 600;
 
 export type ImageSize = { type: "png" | "jpeg"; width: number; height: number };
 
+/** The most a picture may be, in pixels and in bytes of its file. */
+export type PictureLimit = { readonly maxWidthPx: number; readonly maxHeightPx: number; readonly maxBytes: number };
+/** What a host lets a browser's pictures be, where it does not trust what answers for the browser (a page that broke out
+ *  of it could answer a capture with bytes of its own). `refused`: none, in the words the model is answered with. A limit:
+ *  each is asked for within it, and what comes back goes on only when its own header says a PNG or JPEG within it, read
+ *  without decoding a pixel. It holds for every capture: the one a model is shown, the ones filed as evidence and the ones
+ *  saved, since a harness that opens a file decodes it too. */
+export type PictureRule = { readonly refused: string } | PictureLimit;
+
 const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
 /** JPEG start-of-frame markers; C4 (DHT), C8 (JPG) and CC (DAC) are not frames. */
 const JPEG_SOF = new Set([0xc0, 0xc1, 0xc2, 0xc3, 0xc5, 0xc6, 0xc7, 0xc9, 0xca, 0xcb, 0xcd, 0xce, 0xcf]);
@@ -86,30 +95,45 @@ export class ScreenshotBudgetError extends Error {
 const MAX_CAPTURES = 12;
 const QUALITIES = [40, 25, 10];
 
+/** What a capture is held to. With no bound on its base64 (Infinity) it is a file to be saved, which no model is sent, so a
+ *  PNG asked for stays a PNG. `pictures`: the host's own limit, held beside the other two, on a file to be saved as well. */
+export type CaptureBudget = { maxEdgePx: number; maxBase64Bytes: number; pictures?: PictureLimit };
+const SHOWN: CaptureBudget = { maxEdgePx: SCREENSHOT_MAX_EDGE_PX, maxBase64Bytes: SCREENSHOT_MAX_BASE64_BYTES };
+/** The widest and highest a picture may be under a long edge and a host's limit. */
+const boxOf = (maxEdgePx: number, limit?: PictureLimit) => ({ width: Math.min(maxEdgePx, limit?.maxWidthPx ?? maxEdgePx), height: Math.min(maxEdgePx, limit?.maxHeightPx ?? maxEdgePx) });
+
 /**
  * A capture as requested, held to the budget. Over the long edge, the same region is retaken scaled to fit it (a full
  * page that would come out narrower than SCREENSHOT_MIN_SHORT_EDGE_PX is the viewport instead, itself scaled to fit);
- * over the byte budget, as a JPEG at quality 40, 25 and 10 (at most the requested quality), then smaller still. A capture
- * whose size cannot be read is retaken once as a viewport JPEG (a PNG, when a PNG was asked for under a budget with no
- * byte bound: a capture saved as a file, which no model is sent). Throws ScreenshotBudgetError only when no capture it can
- * measure is made, or none fits within MAX_CAPTURES.
+ * over the byte budget, as a JPEG at quality 40, 25 and 10 (at most the requested quality), then smaller still (a PNG to
+ * be saved, smaller at once). A capture whose size cannot be read is retaken once as a viewport JPEG (a PNG, when it is a
+ * PNG to be saved). Throws ScreenshotBudgetError only when no capture it can measure is made, or none fits within
+ * MAX_CAPTURES. The size, the type and the bytes are read from what the browser answered, never from what it was asked
+ * for, and the answer is those bytes encoded again, so what goes on is what was measured.
  */
-export async function captureWithinBudget(capture: Capture, requested: ScreenshotOptions, budget = { maxEdgePx: SCREENSHOT_MAX_EDGE_PX, maxBase64Bytes: SCREENSHOT_MAX_BASE64_BYTES }): Promise<BudgetedScreenshot> {
+export async function captureWithinBudget(capture: Capture, requested: ScreenshotOptions, budget: CaptureBudget = SHOWN): Promise<BudgetedScreenshot> {
+  const box = boxOf(budget.maxEdgePx, budget.pictures);
+  const { maxBase64Bytes } = budget;
+  const maxBytes = budget.pictures?.maxBytes ?? Number.POSITIVE_INFINITY;
   const ceiling = requested.type === "png" ? 40 : (requested.quality ?? 40);
   // The clip and the scale asked are kept on every capture; a retake only scales further down.
   const clip = { ...(requested.clip ? { clip: requested.clip } : {}), ...(requested.pageClip ? { pageClip: requested.pageClip } : {}), ...(requested.scale === undefined ? {} : { scale: requested.scale }) };
+  const within = box.width === box.height ? `${box.width} px on its long edge` : `${box.width}x${box.height} px`;
+  const weight = 4 * Math.ceil(maxBytes / 3) <= maxBase64Bytes && Number.isFinite(maxBytes) ? `${maxBytes} bytes` : `${maxBase64Bytes} base64 bytes`;
   let taken = 0;
   const take = async (options: ScreenshotOptions) => {
     taken += 1;
-    const image = await capture(options);
-    const size = imageSize(Buffer.from(image.data, "base64"));
+    const bytes = Buffer.from((await capture(options)).data, "base64");
+    const read = imageSize(bytes);
+    // A JPEG may leave its height at 0 and give it after its first scan: it has not said its size.
+    const size = read && read.width > 0 && read.height > 0 ? read : null;
+    const data = bytes.toString("base64");
     const why = size === null ? "unreadable" as const
-      : Math.max(size.width, size.height) > budget.maxEdgePx ? "long_edge" as const
-      : Buffer.byteLength(image.data, "utf8") > budget.maxBase64Bytes ? "base64_bytes" as const : null;
-    return { image, size, why, options };
+      : size.width > box.width || size.height > box.height ? "long_edge" as const
+      : data.length > maxBase64Bytes || bytes.length > maxBytes ? "base64_bytes" as const : null;
+    return { data, size, why, options, bytes: bytes.length };
   };
-  const fit = (size: ImageSize) => budget.maxEdgePx / Math.max(size.width, size.height);
-  // With no byte bound (a capture saved as a file, never shown to a model), a PNG asked for stays a PNG.
+  const fit = (size: ImageSize) => Math.min(box.width / size.width, box.height / size.height);
   const keepPng = requested.type === "png" && !Number.isFinite(budget.maxBase64Bytes);
   const viewport = (options: ScreenshotOptions): ScreenshotOptions => (keepPng ? { fullPage: false, type: "png", ...clip }
     : { fullPage: false, type: "jpeg", quality: Math.min(ceiling, options.type === "jpeg" ? options.quality ?? 40 : 40), ...clip });
@@ -123,7 +147,7 @@ export async function captureWithinBudget(capture: Capture, requested: Screensho
   }
   while (shot.why !== null) {
     if (shot.why === "unreadable" || !shot.size) throw new ScreenshotBudgetError("The browser's capture is not a PNG or JPEG whose size can be read, and a viewport JPEG retake is not either.");
-    if (taken >= MAX_CAPTURES) throw new ScreenshotBudgetError(`No capture fits ${budget.maxEdgePx} px on its long edge and ${budget.maxBase64Bytes} base64 bytes after ${taken} captures; the last was ${shot.size.width}x${shot.size.height}.`);
+    if (taken >= MAX_CAPTURES) throw new ScreenshotBudgetError(`No capture fits ${within} and ${weight} after ${taken} captures; the last was ${shot.size.width}x${shot.size.height}.`);
     const { options, size } = shot;
     const scale = options.scale ?? 1;
     let next: ScreenshotOptions;
@@ -131,20 +155,20 @@ export async function captureWithinBudget(capture: Capture, requested: Screensho
       next = { ...options, scale: scale * fit(size) };
     } else {
       const quality = options.type === "png" ? undefined : options.quality ?? 40;
-      const lower = QUALITIES.map((q) => Math.min(ceiling, q)).find((q) => quality === undefined || q < quality);
+      const lower = keepPng ? undefined : QUALITIES.map((q) => Math.min(ceiling, q)).find((q) => quality === undefined || q < quality);
       // Its bytes go roughly with its area: a scale that takes them to nine tenths of the budget.
-      const smaller = scale * Math.min(0.9, 0.9 * Math.sqrt(budget.maxBase64Bytes / Buffer.byteLength(shot.image.data, "utf8")));
+      const smaller = scale * Math.min(0.9, 0.9 * Math.sqrt(Math.min(maxBase64Bytes / shot.data.length, maxBytes / shot.bytes)));
       next = lower !== undefined ? { ...options, type: "jpeg", quality: lower } : { ...options, scale: smaller };
     }
     shot = await take(next);
     // A driver that does not take the scale asked (Stagehand's, past one image pixel per CSS pixel): a full page is the
     // viewport instead, and anything else is as small as this browser makes it.
     if ((next.scale ?? 1) < scale && shot.size && Math.max(shot.size.width, shot.size.height) >= Math.max(size.width, size.height)) {
-      if (!options.fullPage) throw new ScreenshotBudgetError(`The browser does not take this capture smaller than ${shot.size.width}x${shot.size.height}, which is over ${budget.maxEdgePx} px on its long edge or ${budget.maxBase64Bytes} base64 bytes.`);
+      if (!options.fullPage) throw new ScreenshotBudgetError(`The browser does not take this capture smaller than ${shot.size.width}x${shot.size.height}, which is over ${within} or ${weight}.`);
       shot = await take(viewport(options));
     }
   }
-  return { data: shot.image.data, mimeType: shot.image.mimeType, size: shot.size!, options: shot.options, adjusted };
+  return { data: shot.data, mimeType: `image/${shot.size!.type}`, size: shot.size!, options: shot.options, adjusted };
 }
 
 /** The most tiles one full-page screenshot is captured as. At two device pixels per CSS pixel a tile of a page 1,288 CSS px
@@ -160,20 +184,22 @@ export type PageSize = { width: number; height: number; scale: number };
 export type TilePlan = { tiles: Clip[]; scale: number | undefined; step: number; page: PageSize; cutAt: number | null };
 
 /**
- * The tiles a full page of `page` is captured as, when its capture would be over `maxEdgePx` on its long edge; null when
- * the whole page fits (or its size does not read). Each tile is as wide as the page, scaled down only when the page's
- * width is over the edge, and as high as fits the edge at that scale, so each tile's image is within `maxEdgePx` on both
- * edges. At most `maxTiles` of them, from the top.
+ * The tiles a full page of `page` is captured as, when its capture would be over `maxEdgePx` on its long edge (or over a
+ * host's `limit`); null when the whole page fits (or its size does not read). Each tile is as wide as the page, scaled
+ * down only when the page's width is over what a picture may be, and as high as fits at that scale, so each tile's image
+ * is within it on both edges. At most `maxTiles` of them, from the top.
  */
-export function tilesOf(page: PageSize, maxEdgePx = SCREENSHOT_MAX_EDGE_PX, maxTiles = SCREENSHOT_MAX_TILES): TilePlan | null {
+export function tilesOf(page: PageSize, maxEdgePx = SCREENSHOT_MAX_EDGE_PX, maxTiles = SCREENSHOT_MAX_TILES, limit?: PictureLimit): TilePlan | null {
+  const box = boxOf(maxEdgePx, limit);
   const width = Math.ceil(page.width);
   const height = Math.ceil(page.height);
   const device = Number.isFinite(page.scale) && page.scale > 0 ? page.scale : 1;
   if (!(width > 0 && height > 0) || !Number.isFinite(width) || !Number.isFinite(height)) return null;
-  if (Math.max(width, height) * device <= maxEdgePx) return null;
-  const scale = width * device > maxEdgePx ? maxEdgePx / (width * device) : undefined;
-  // Scaled to the edge by its width, a tile as high as it is wide fits; at the browser's own pixels, the edge's CSS height.
-  const step = scale === undefined ? Math.max(1, Math.floor(maxEdgePx / device)) : width;
+  if (width * device <= box.width && height * device <= box.height) return null;
+  const scale = width * device > box.width ? box.width / (width * device) : undefined;
+  // Scaled to fit by its width, a tile of the box's own shape fits (as high as it is wide, under a long edge alone); at the
+  // browser's own pixels, the box's CSS height.
+  const step = Math.max(1, Math.floor(scale === undefined ? box.height / device : width * box.height / box.width));
   const tiles: Clip[] = [];
   for (let y = 0; y < height && tiles.length < maxTiles; y += step) tiles.push({ x: 0, y, width, height: Math.min(step, height - y) });
   const last = tiles[tiles.length - 1]!;

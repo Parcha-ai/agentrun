@@ -27,7 +27,7 @@ const START = "https://example.test/start";
 const ARTICLE = { url: START, title: "Filing", text: "Menu Home Acme Corp file number 7741234 Footer", html: "<html><body><nav>Menu Home</nav><article><h1>Acme Corp</h1><p>File number <b>7741234</b></p></article><footer>Footer</footer></body></html>" };
 const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
-async function session(t, calls, { backend = new FakeBackend({ start: START, pages: { [START]: ARTICLE } }), between, decisions, provider, policy = {}, reconcileWith = (h) => h, prices, settle = false, tools, onSession, crossing, bodyPaths = true, driver, gates, workspace, handoff, sends, openSendWatch, onObserver, executeSnapshot } = {}) {
+async function session(t, calls, { backend = new FakeBackend({ start: START, pages: { [START]: ARTICLE } }), between, decisions, provider, policy = {}, reconcileWith = (h) => h, prices, settle = false, tools, onSession, crossing, bodyPaths = true, driver, gates, workspace, handoff, sends, openSendWatch, onObserver, executeSnapshot, pictures } = {}) {
   const filed = [];
   const browser = createBrowserExtension({
     provider: () => (typeof provider === "function" ? provider() : provider ?? backend.provider), driver: driver ?? fakeDriver(backend),
@@ -44,6 +44,7 @@ async function session(t, calls, { backend = new FakeBackend({ start: START, pag
     ...(sends ? { sends } : {}),
     ...(openSendWatch ? { openSendWatch } : {}),
     ...(onObserver ? { onObserver } : {}),
+    ...(pictures ? { pictures } : {}),
   });
   const model = fauxProvider({ models: [{ id: "faux-1" }] });
   model.setResponses(Array.from({ length: calls.length + 1 }, (_, turn) => async () => {
@@ -2499,6 +2500,68 @@ test("screenshot save_as of a PNG over the size budget of a shown image saves th
   assert.match(run.texts[0], /\nshown: the saved file is over the size budget of an image you are shown, so the image here is the same capture taken again as a 1288x711 JPEG\nsaved: home\.png$/);
   assert.deepEqual(run.filed.map((f) => f.record.ext), ["png", "jpg"], "both the saved PNG and the JPEG shown are filed");
   assert.equal(run.seen[0].details.sha256, sha(Buffer.from(run.seen[0].content[1].data, "base64")), "the details describe the image shown");
+});
+
+test("screenshot on a host that refuses pictures is answered with its words before any browser call; nothing is captured, filed or saved, and the page is still read", async (t) => {
+  const { workspace } = saveRig(t);
+  const why = "This run's browser reaches only the sites it was given, and a picture of it is not opened here.";
+  const run = await session(t, [["screenshot", {}], ["screenshot", { fullPage: true, save_as: "home.png" }], ["browser_read"]], { workspace, pictures: { refused: why } });
+  for (const i of [0, 1]) {
+    assert.deepEqual([failure(run.texts[i]).code, failure(run.texts[i]).message, run.seen[i].isError], ["refused", why, true]);
+    assert.deepEqual(run.seen[i].content.map((part) => part.type), ["text"]);
+  }
+  assert.equal(run.backend.dispatched.some((row) => row.op === "screenshot"), false);
+  assert.deepEqual([tree(workspace), run.filed.map((f) => f.record.tool)], [[], ["browser_read"]]);
+  assert.match(run.texts[2], /Acme Corp/);
+  const tool = run.browser.tools.find((one) => one.name === "screenshot");
+  assert.ok(tool.description.includes(why), tool.description);
+  const section = run.browser.section(run.browser.tools.map((one) => one.name));
+  assert.ok(section.includes(`- screenshot: refused in this browser. ${why}`));
+  assert.doesNotMatch(section, /screenshot it|save_as|for a screenshot|never ask the user for a screenshot/i, "nothing else sends the model to take one");
+});
+
+const PICTURES = { maxWidthPx: 1280, maxHeightPx: 720, maxBytes: 3_000_000 };
+const fits = (bytes) => { const size = imageSize(bytes); return size !== null && size.width <= 1280 && size.height <= 720; };
+
+test("screenshot under a host's limit: the image shown, the evidence and every saved file are within it, and the words say it", async (t) => {
+  const { workspace } = saveRig(t);
+  const backend = new FakeBackend({ start: START, pages: { [START]: ARTICLE }, deviceScale: 2 });
+  const run = await session(t, [["screenshot", {}], ["screenshot", { fullPage: true, save_as: "page.png" }], ["screenshot", { clip: { x: 0, y: 0, width: 300, height: 700 } }]], { backend, workspace, pictures: PICTURES });
+  for (const [i, seen] of run.seen.entries()) assert.ok(fits(Buffer.from(seen.content[1].data, "base64")), `the image shown by call ${i + 1}`);
+  assert.equal(run.filed.length, 14, "the viewport, 12 tiles of 1288x8319 CSS px and the clip");
+  assert.equal(run.filed.every((f) => fits(f.record.body)), true);
+  const files = tree(workspace);
+  assert.equal(files.length, 12);
+  assert.equal(files.every((name) => fits(fs.readFileSync(path.join(workspace, name)))), true);
+  assert.match(run.texts[0], /was over the 1280x720 px a picture may be here; this is the viewport at 1280x707, scaled down/);
+  assert.match(run.texts[1], /is over the 1280x720 px a picture may be here, so it was captured from the top as 12 tiles/);
+  const tool = run.browser.tools.find((one) => one.name === "screenshot");
+  assert.match(JSON.stringify(tool), /1280x720 px/);
+  assert.doesNotMatch(JSON.stringify(tool), /2,000 px/);
+});
+
+test("screenshot under a host's limit: a browser that answers with a picture of its own is refused; nothing of it is shown, filed or saved", async (t) => {
+  const { workspace } = saveRig(t);
+  // A PNG whose header says 20,000 by 20,000 px.
+  const huge = Buffer.concat([Buffer.from("89504e470d0a1a0a0000000d", "hex"), Buffer.from("IHDR"), Buffer.from("00004e2000004e200806000000", "hex")]);
+  assert.deepEqual(imageSize(huge), { type: "png", width: 20_000, height: 20_000 });
+  for (const bytes of [huge, Buffer.from("GIF89a\x0a\x00\x0a\x00")]) {
+    const backend = new FakeBackend({ start: START, pages: { [START]: ARTICLE } });
+    const honest = fakeDriver(backend);
+    const driver = async (...given) => ({ ...(await honest(...given)), screenshot: async () => ({ data: bytes.toString("base64"), mimeType: "image/png" }) });
+    const run = await session(t, [["screenshot", {}], ["screenshot", { type: "png", save_as: "home.png" }]], { backend, driver, workspace, pictures: PICTURES });
+    for (const seen of run.seen) assert.deepEqual([seen.isError, seen.content.map((part) => part.type)], [true, ["text"]]);
+    assert.deepEqual([run.filed, tree(workspace)], [[], []]);
+  }
+});
+
+test("a rule on pictures is not given beside a screenshot of the host's own, which nothing would hold to it", () => {
+  const backend = new FakeBackend();
+  const options = { provider: () => backend.provider, driver: fakeDriver(backend), evidence: { file: async () => null } };
+  const own = { screenshot: async () => ({ content: [{ type: "text", text: "mine" }] }) };
+  for (const pictures of [PICTURES, { refused: "No pictures here." }]) assert.throws(() => createBrowserExtension({ ...options, pictures, tools: own }), /pictures .* can't be given with tools\.screenshot/);
+  createBrowserExtension({ ...options, tools: own });
+  createBrowserExtension({ ...options, pictures: PICTURES, tools: { browser_read: own.screenshot } });
 });
 
 test("screenshot save_as with a backslash is refused before any browser call, so a folder the run's gate reads by '/' cannot be reached another way", async (t) => {

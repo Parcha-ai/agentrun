@@ -141,6 +141,9 @@ export function createPersonWait(live: {
   steersTaken(ms: number): Promise<void>;
   /** The question the turn stands at, and what of its round has no result yet (turnStandsAtAsk). */
   standsAtAsk(): Promise<{ readonly open?: "call" | "script"; readonly calls?: readonly string[] } | undefined>;
+  /** Whether the run now waits in its claim on the person's answer alone, told as that changes: not once an answer is being
+   *  placed. */
+  waitsOnPerson?(on: boolean): void;
   /** Calls stopped with their turn, whose end the program never says: ended on the record, interrupted. */
   endCut(calls: readonly string[]): Promise<void>;
   readonly stopping: boolean;
@@ -157,6 +160,7 @@ export function createPersonWait(live: {
     if (live.reopen === live.waitTurn) live.reopen = undefined;
     live.waitTurn = undefined;
     live.endWaitNow = undefined;
+    live.waitsOnPerson?.(false);
     for (const hold of waitHolds.splice(0)) {
       try {
         hold.drop();
@@ -337,9 +341,11 @@ export function createPersonWait(live: {
         const late = done || mine.sent ? undefined : answerHeld(on, conversation);
         if (late) finish(late());
       });
+      if (!done && !mine.sent) live.waitsOnPerson?.(true);
       void (async () => {
         for (;;) {
           await placing;
+          live.waitsOnPerson?.(false);
           try {
             await mine.sent;
             return finish(theSession.turnEnd());
@@ -348,6 +354,7 @@ export function createPersonWait(live: {
             mine.sent = undefined;
             placing = waitForPlacement(mine);
             if (lapsed || cut) return finish("lapsed");
+            if (!done) live.waitsOnPerson?.(true);
           }
         }
       })().catch(reject);

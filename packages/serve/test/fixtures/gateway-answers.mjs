@@ -45,7 +45,7 @@ export function responsesCall(res, body, call, usage, stream) {
   // `custom`: a freeform tool's call (Codex's code mode `exec`), its input as it is.
   const item = call.custom
     ? { type: "custom_tool_call", id: `ctc_${call.id ?? "faux_1"}`, call_id: call.id ?? "call_faux_1", name: call.name, input: call.input, status: "completed" }
-    : { type: "function_call", id: `fc_${call.id ?? "faux_1"}`, call_id: call.id ?? "call_faux_1", name: call.name, arguments: args, status: "completed" };
+    : { type: "function_call", id: `fc_${call.id ?? "faux_1"}`, call_id: call.id ?? "call_faux_1", ...(call.namespace ? { namespace: call.namespace } : {}), name: call.name, arguments: args, status: "completed" };
   const response = { id: "resp_faux_1", object: "response", status: "completed", model: body?.model, output: [item], usage: { input_tokens: usage.input, output_tokens: usage.output, total_tokens: usage.input + usage.output, input_tokens_details: { cached_tokens: 0 }, output_tokens_details: { reasoning_tokens: 0 } } };
   if (!stream) return json(res, response);
   sse(res, [

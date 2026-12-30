@@ -131,7 +131,7 @@ export function acpFakeEntries(script) {
             check: checked.check.bind(checked),
             open: (spec, io) => {
               const config = join(io.dir, "fake-agent.json");
-              const steps = module.script(spec).map((step) => ("call" in step ? { call: step.call, args: step.args ?? {} } : { say: step.say ?? "" }));
+              const steps = module.script(spec, io.dir).map((step) => ("hang" in step ? { hang: true } : "call" in step ? { call: step.call, args: step.args ?? {} } : { say: step.say ?? "" }));
               writeFileSync(config, JSON.stringify({ script: steps, load: own.declares.load, http: own.declares.mcp === "http", style: id }));
               return made(config).open(answersKept(spec), io);
             },

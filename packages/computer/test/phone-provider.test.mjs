@@ -232,6 +232,19 @@ test("two servers can create a phone for the same run and epoch on one account",
 	assert.equal(fake.sessions.size, 2);
 });
 
+test("gone says a released phone is gone only once its own GET is a 404: closing is not gone, and a service that fails is no answer", async () => {
+	const { provider, fake } = await setup({ endLag: 3 });
+	const { value: ref } = await provider.create(SPEC, { requestId: "phone-gone" });
+	assert.deepEqual(await provider.gone(ref), { ok: true, value: false }, "a phone that is up");
+	assert.equal((await provider.release(ref, "delete")).ok, true);
+	assert.deepEqual((await provider.list({})).value, [], "the listing leaves it out at once");
+	assert.deepEqual(await provider.gone(ref), { ok: true, value: false }, "still closing");
+	for (let more = 0; more < 5 && fake.sessions.has(ref.id); more++) await provider.gone(ref);
+	assert.deepEqual(await provider.gone(ref), { ok: true, value: true });
+	assert.equal((await provider.gone(ref, { signal: AbortSignal.abort() })).ok, false);
+	assert.equal(fake.requests().filter((one) => one.method === "DELETE").length, 1, "asking ends nothing");
+});
+
 test("a pending phone request keeps its recorded identity after a server upgrade", async () => {
 	for (const posted of [true, false]) {
 		const { provider, fake, ledger } = await setup();

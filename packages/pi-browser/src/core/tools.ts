@@ -8,7 +8,7 @@ import type { WorkspaceFiles } from "./host.js";
 import { workspacePathRefusal } from "./files.js";
 import { createRepeatGuard, type RepeatGuard } from "./guard.js";
 import { regionOf, type Locate } from "./clip.js";
-import { captureWithinBudget, SCREENSHOT_MAX_BASE64_BYTES, SCREENSHOT_MAX_EDGE_PX, tilesOf, type BudgetedScreenshot, type Capture, type ScreenshotOptions } from "./images.js";
+import { captureWithinBudget, SCREENSHOT_MAX_BASE64_BYTES, SCREENSHOT_MAX_EDGE_PX, tilesOf, type BudgetedScreenshot, type Capture, type PictureRule, type ScreenshotOptions } from "./images.js";
 import { decodeEntities } from "./entities.js";
 import { FrameScan } from "./page-scan.js";
 import { dropOnLoop, htmlMarkdown, READ_DEADLINE_MS, READ_MAX_CHARS, shownOnLoop, thousands } from "./read-page.js";
@@ -332,14 +332,17 @@ async function markdown(html: string, fallback: string, signal: AbortSignal | un
   return { body: read.text + cut, extractor: "readability-md", ext: "md" };
 }
 
-export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: timings = RECONNECT, readDeadlineMs = READ_DEADLINE_MS }: {
+export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: timings = RECONNECT, readDeadlineMs = READ_DEADLINE_MS, pictures }: {
   /** Each conversation's repeat guard; a host that owns the conversation's lifecycle passes it to evict one. */
   guards?: Map<number, RepeatGuard>;
   /** The reconnect timings, for tests; hosts keep the defaults. */
   reconnect?: ReconnectTimings;
   /** How long browser_read's markdown has before the browser's own text stands in (default READ_DEADLINE_MS), for tests. */
   readDeadlineMs?: number;
+  /** What the host lets a screenshot be: none, in the words the model is answered with, or each within a limit. */
+  pictures?: PictureRule;
 } = {}): Pick<BrowserToolImpls<PageDriver>, "snapshot" | "run" | "screenshot" | "browser_read" | "browser_upload" | "browser_downloads"> {
+  const limit = pictures && "maxBytes" in pictures ? pictures : undefined;
   const guardOf = ({ conversationId, redact, actionsOnly }: ToolCall) => guards.get(conversationId) ?? guards.set(conversationId, createRepeatGuard(redact, actionsOnly)).get(conversationId)!;
 
   async function failureOf(error: unknown, effectful: boolean, port: CustodyPort<PageDriver>, call: ToolCall, action?: string): Promise<BrowserFailure> {
@@ -582,6 +585,7 @@ export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: 
     },
 
     screenshot: (args, port, call) => {
+      if (pictures && "refused" in pictures) return Promise.resolve(text(browserFailure("refused", pictures.refused), true));
       const { ask: asked, clip: wantedClip, id: wantedId, selector: wantedSelector, save_as: saveAs, ...asks } = args ?? {};
       const ask = typeof asked === "string" && asked.trim() ? asked.trim() : undefined;
       // A save_as is checked before any browser call, so a refused one captures and files nothing.
@@ -597,14 +601,16 @@ export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: 
         // A full page over the long edge is captured as tiles, on a driver that says how big the page is (and so takes a
         // pageClip); on any other, it is shrunk as captureWithinBudget shrinks it.
         const size = !region && requested.fullPage && s.driver.locate ? (await s.driver.locate()).page : undefined;
-        const tiles = size ? tilesOf(size) : null;
+        const tiles = size ? tilesOf(size, undefined, undefined, limit) : null;
+        const most = limit ? `${limit.maxWidthPx}x${limit.maxHeightPx} px a picture may be here` : "2,000 px long edge budget";
         const { fullPage: _whole, ...look } = requested;
         const parts: Array<{ options: ScreenshotOptions; args: Record<string, unknown> }> = tiles
           ? tiles.tiles.map((tile, i) => ({ options: { ...look, pageClip: tile, ...(tiles.scale === undefined ? {} : { scale: tiles.scale }) }, args: { ...requested, tile: { n: i + 1, of: tiles.tiles.length, y: tile.y, height: tile.height } } }))
           : [{ options: region ? { ...requested, fullPage: false, clip: region.clip } : requested, args: region ? { ...requested, clip: region.clip, ...region.of } : requested }];
-        // A file saved into the workspace is never sent to a model, so it is held to the long edge alone: a .png name keeps
-        // its PNG. What the model sees is held to the size budget too (below).
-        const budget = plan ? { maxEdgePx: SCREENSHOT_MAX_EDGE_PX, maxBase64Bytes: Number.POSITIVE_INFINITY } : undefined;
+        // A file saved into the workspace is never sent to a model, so it is held to the long edge alone (and to the host's
+        // limit): a .png name keeps its PNG. What the model sees is held to the size budget too (below).
+        const shownBudget = { maxEdgePx: SCREENSHOT_MAX_EDGE_PX, maxBase64Bytes: SCREENSHOT_MAX_BASE64_BYTES, ...(limit ? { pictures: limit } : {}) };
+        const budget = plan ? { ...shownBudget, maxBase64Bytes: Number.POSITIVE_INFINITY } : shownBudget;
         let url: string | undefined;
         const taken: Array<{ shot: BudgetedScreenshot; receipt: Receipt; saved?: SaveOutcome }> = [];
         // A tile after the first that cannot be taken (the call was cancelled, or its capture, filing or save failed on the
@@ -635,7 +641,7 @@ export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: 
         let shown = taken[0]!;
         if (Buffer.byteLength(shown.shot.data, "utf8") > SCREENSHOT_MAX_BASE64_BYTES) {
           try {
-            const shot = await captureWithinBudget(capture, { ...parts[0]!.options, type: "jpeg", quality: 40 });
+            const shot = await captureWithinBudget(capture, { ...parts[0]!.options, type: "jpeg", quality: 40 }, shownBudget);
             const receipt = await file(s, call, { tool: "screenshot", args: { ...parts[0]!.args, shown: true }, status: "ok", facts: { final_url: url! }, body: Buffer.from(shot.data, "base64"), ext: shot.size.type === "png" ? "png" : "jpg" });
             shown = { shot, receipt };
           } catch (error) {
@@ -651,12 +657,12 @@ export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: 
           const n = taken.length;
           const device = (edge: number) => Math.round(edge * tiles.page.scale);
           const first = taken[0]!.shot.size;
-          lines.push(`tiles: the full page (${device(tiles.page.width)}x${device(tiles.page.height)}) is over the 2,000 px long edge budget, so it was captured from the top as ${n} tile${n === 1 ? "" : "s"}, each the page's full width and up to ${tiles.step} CSS px of its height (tile 1 is ${first.width}x${first.height}); the image here is tile 1 (y 0 to ${tiles.tiles[0]!.height})`);
+          lines.push(`tiles: the full page (${device(tiles.page.width)}x${device(tiles.page.height)}) is over the ${most}, so it was captured from the top as ${n} tile${n === 1 ? "" : "s"}, each the page's full width and up to ${tiles.step} CSS px of its height (tile 1 is ${first.width}x${first.height}); the image here is tile 1 (y 0 to ${tiles.tiles[0]!.height})`);
           if (stopped) lines.push(`stopped: tile ${stopped.n} of ${tiles.tiles.length} was not taken (${stopped.why}), so only the ${n} tile${n === 1 ? "" : "s"} above ${n === 1 ? "was" : "were"} captured, down to y ${tiles.tiles[n - 1]!.y + tiles.tiles[n - 1]!.height}.`);
           else if (tiles.cutAt !== null) lines.push(`cut off: the page is ${tiles.page.height} CSS px high, and only its first ${n} tiles were captured, down to y ${tiles.cutAt}. For the rest, scroll down past y ${tiles.cutAt} with run and take another screenshot.`);
         } else {
           const first = shot.adjusted?.first;
-          const over = shot.adjusted?.why === "long_edge" ? "was over the 2,000 px long edge budget" : shot.adjusted?.why === "base64_bytes" ? "was over the size budget" : "could not be measured";
+          const over = shot.adjusted?.why === "long_edge" ? `was over the ${most}` : shot.adjusted?.why === "base64_bytes" ? "was over the size budget" : "could not be measured";
           const what = shot.options.clip ? "the clip" : shot.options.fullPage ? "the full page" : "the viewport";
           const scaled = shot.options.scale !== undefined && shot.options.scale < 1 ? ", scaled down" : "";
           lines.push(shot.adjusted && `adjusted: the first capture${first ? ` (${first.width}x${first.height})` : ""} ${over}; this is ${what} at ${shot.size.width}x${shot.size.height}${scaled}`);

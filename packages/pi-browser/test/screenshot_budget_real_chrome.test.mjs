@@ -88,4 +88,21 @@ test("on a display of two device pixels per CSS pixel, a long page's screenshots
   assert.match(textOf(whole), /captured from the top as [2-9] tiles/);
   assert.doesNotMatch(textOf(whole), /cut off/);
   assert.match(textOf(whole), /\nNot saved to your files: pass save_as to save it\.$/);
+
+  // A host's own limit on pictures (PictureRule), on the same dense display: Chrome's scaled captures fit it at once.
+  const PICTURES = { maxWidthPx: 1280, maxHeightPx: 720, maxBytes: 3_000_000 };
+  const limited = pageTools({ pictures: PICTURES });
+  written.clear();
+  for (const args of [{}, { fullPage: true, save_as: "limited.png" }, { clip: { x: 0, y: 0, width: 400, height: 500 }, type: "png" }]) {
+    const out = await limited.screenshot(args, port, call());
+    assert.notEqual(out.isError, true, `${JSON.stringify(args)}: ${textOf(out)}`);
+    const { size } = imageOf(out);
+    assert.ok(size.width <= 1280 && size.height <= 720, `${JSON.stringify(args)}: ${size.width}x${size.height}`);
+  }
+  assert.ok(written.size >= 2, `${written.size} tiles`);
+  for (const [name, bytes] of written) {
+    const size = imageSize(bytes);
+    assert.ok(size?.type === "png" && size.width <= 1280 && size.height <= 720 && bytes.length <= PICTURES.maxBytes, `${name}: ${JSON.stringify(size)}, ${bytes.length} bytes`);
+    assert.ok(size.width >= 1270, `${name}: the page's full width, scaled to the limit: ${size.width}`);
+  }
 });

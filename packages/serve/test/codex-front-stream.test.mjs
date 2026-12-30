@@ -3,6 +3,8 @@
 // stream costs linear time and bounded memory; a client sees pieces only of items it saw start; each client has its own.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 import { WebSocket } from "ws";
 import { clientStreams, startRunFront, STREAM_MAX, STREAM_WINDOW, streamScreen, WITHHELD_ANSWER } from "../dist/runner/codex-run-front.js";
 import { heldRedactor, secretRedactor } from "../dist/runner/redact.js";
@@ -70,8 +72,13 @@ test("a 10 MiB stream in 8 KiB pieces with no end costs linear time and bounded 
   const { redact, held } = redactorOf([`${"Lk".repeat(100)}`, S1, `K${"é€Ω"}-ü✓-Zq9Pw`]);
   const screen = streamScreen(redact, held);
   const chunk = "output line 0123456789 abcdefghij\n".repeat(241).slice(0, 8192);
-  global.gc?.();
-  const heap = process.memoryUsage().heapUsed;
+  setFlagsFromString("--expose-gc");
+  const gc = runInNewContext("gc");
+  /** What the process holds, less what is garbage already: how much of that lies about is the collector's affair. */
+  const holds = () => (gc(), process.memoryUsage().heapUsed / 1048576);
+  // One made before the stream, so what the redactor makes once is not counted.
+  streamScreen(redact, held)(delta(chunk, "c0", "item/commandExecution/outputDelta"));
+  const heap = holds();
   const started = Date.now();
   let sent = 0;
   for (let k = 0; k < 1280; k++) {
@@ -79,10 +86,18 @@ test("a 10 MiB stream in 8 KiB pieces with no end costs linear time and bounded 
     if (Date.now() - started > 30_000) assert.fail(`past 30 s after ${k} pieces of 8 KiB`);
   }
   const ms = Date.now() - started;
-  const grown = (process.memoryUsage().heapUsed - heap) / 1048576;
+  const grown = holds() - heap;
   assert.ok(ms < 30_000, `10 MiB took ${ms} ms`);
-  assert.ok(grown < 64, `the heap grew ${grown.toFixed(0)} MiB`);
+  // The whole stream is 10 MiB: half of it is far over what a stream may keep, and under one kept whole.
+  assert.ok(grown < 5, `the heap grew ${grown.toFixed(1)} MiB`);
   assert.ok(sent > 10 * 1048576 - 64 * 1024, `the stream was sent as it came, less its tail: ${sent}`);
+  // The stream still stands: its end sends the rest of it, so the reading above was of a live one.
+  assert.equal(screen({ method: "item/completed", params: { threadId: "th", turnId: "tu", item: { id: "c1", type: "commandExecution" } } }).length, 2);
+  // And the reading sees a stream that is kept: the same pieces, held, are over that limit.
+  const before = holds();
+  const kept = Array.from({ length: 1280 }, () => Buffer.from(chunk).toString("latin1"));
+  const seen = holds() - before;
+  assert.ok(seen > 5, `${kept.length} pieces kept read as ${seen.toFixed(1)} MiB`);
 });
 
 test("a client that joins in the middle of an item is sent none of its pieces, only its end, redacted whole", () => {
