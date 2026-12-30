@@ -165,10 +165,10 @@ test("a contact with more than the question asked for is refused, and what is no
   assert.ok((await store.commands(run.id, 0))[0].body.text.includes('a contact they chose, phone "1\\n2\\u202e3"'), (await store.commands(run.id, 0))[0].body.text);
 });
 
-test("the served document says of a run what it can hold: a place alone as before, and each kind there is", () => {
+test("the served document names every kind a run can hold, whichever is on now", () => {
   const held = (...kinds) => openapiDocument(() => undefined, undefined, kinds).components.schemas.Run.properties.not_exportable;
-  assert.equal(held("location").const, "location");
-  assert.deepEqual([held("contact").enum, held("location", "contact").enum], [["contact"], ["location", "contact"]]);
+  for (const on of [["location"], ["contact"], ["location", "contact"]]) assert.deepEqual(held(...on).enum, ["location", "contact"]);
+  assert.equal(held(), undefined);
 });
 
 test("no sign of a contact that is not drawn reaches the agent as it is, and a plain name does", () => {
