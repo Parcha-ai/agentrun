@@ -29,8 +29,8 @@ import { codexGaps } from "./codex-gap.mjs";
 import { CODEX_VERSION, codexToRun } from "./codex-pin.mjs";
 import { printable } from "./follow.mjs";
 import { CLI_USER_AGENT } from "./own.mjs";
-import { PinError, cacheOf, socketIn } from "./pin.mjs";
-import { AGENT_ID, againCommand, atCap, attachPath, attachRefusal, backgroundLine, call, dial, endOf, END_READ_MS, endRead, goOn, ID, joinRun, leastCapOf, notYet, paneUp, PAUSED_WORDS, pausedWait, probe, QUIET, recordPace, REFUSED, refusedMessages, RUN_PAUSED, signalled, silentMsOf, spoken, startingSignals, startPaneRun, targetFlags, terminalSafe, waitingOn, WATCH_MS } from "./pane.mjs";
+import { PinError, cacheOf, roomIn, socketIn } from "./pin.mjs";
+import { AGENT_ID, againCommand, atCap, attachPath, attachRefusal, backgroundLine, call, ctrlC, dial, endOf, END_READ_MS, endRead, goOn, ID, joinRun, leastCapOf, notYet, paneUp, PAUSED_WORDS, pausedWait, probe, QUIET, recordPace, REFUSED, refusedMessages, RUN_PAUSED, signalled, silentMsOf, spoken, startingSignals, startPaneRun, targetFlags, terminalSafe, unopened, waitingOn, WATCH_MS } from "./pane.mjs";
 export { QUIET, signalled, startingSignals };
 
 /** Run `runId`, started with a task, ended (`status`) before its session came up (a fast first turn): its answer on
@@ -552,6 +552,12 @@ export const CODEX = {
         : `so no run was started and nothing was sent; without one, send the run a message with \`agentrun runs message ${values.run ?? "RUN_ID"} --content TEXT${flags}\``;
       throw cli.fail(REFUSED, `agentrun codex: a terminal is needed (stdin and stdout), ${without}.`);
     }
+    try {
+      roomIn(cacheOf(env), "XDG_CACHE_HOME");
+    } catch (error) {
+      if (error instanceof PinError) throw cli.fail(1, `agentrun codex: ${error.message}`);
+      throw error;
+    }
     // The TUI's Codex, before a run is made or sent anything: one that cannot run starts no run.
     let program;
     const fetchCodex = async () => {
@@ -746,6 +752,12 @@ export const CODEX = {
       return signalled(signals.by);
     }
     if (signal && !paused) terminal?.restore();
+    // Ended by itself with nobody having seen the run (no terminal to draw on, another version); a Ctrl-C is the person's own.
+    if (code !== 0 && !ctrlC(signal ?? code) && !heardOnce && !paused && !ended && refusedWith === undefined) {
+      io.stderr.write(`agentrun codex: ${unopened("Codex", signal ?? code, io)}\n`);
+      await (ownRun ? ownRun("its terminal never started") : io.stderr.write(`  To attach again: ${againCommand("agentrun codex", values, runId, agent)}\n`));
+      return 1;
+    }
     if (left) {
       if (left !== "SIGHUP") sayLeft();
       if (left !== "SIGHUP") io.stderr.write(`agentrun codex: run ${runId} stays paused; a message wakes it. To attach again: ${againCommand("agentrun codex", values, runId, agent)}\n`);
