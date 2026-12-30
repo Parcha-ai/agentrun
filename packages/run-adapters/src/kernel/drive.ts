@@ -90,9 +90,10 @@ export const stoppedLine = (count: number): string =>
 
 /** The carry, as the fold meets each submission: a prompt or follow-up after withdraws with `carry` of prompts and
  *  follow-ups (those since the one before it, in order, with whatever each of them carried, so several stops before a
- *  message all reach it) holds their texts first, then `stoppedLine`, then its own. A steer neither carries nor is
- *  carried. It is the submission's text in the session's state, so every reader of it, pending or placed (the
- *  harness's send, and a crash's recovery of a placed message its CLI never recorded), has the stopped words. */
+ *  message all reach it) holds their texts first, then `stoppedLine`, then its own. A steer carries nothing, and is
+ *  carried only where a client's stop withdrew it (process/settle.ts withdrawStopped). It is the submission's text in the
+ *  session's state, so every reader of it, pending or placed (the harness's send, and a crash's recovery of a placed
+ *  message its CLI never recorded), has the stopped words. */
 function carrying(): (state: SessionState, data: SubmissionData) => string | undefined {
   // Each prompt's and follow-up's own words, and the words it carried.
   const own = new Map<string, { kind: Submission["kind"]; text?: string }>();
@@ -103,7 +104,7 @@ function carrying(): (state: SessionState, data: SubmissionData) => string | und
       // A withdraw that landed (its target unplaced), or one of a placed target its CLI was never sent (`unsent`).
       const landed = data.target !== undefined && (state.withdrawn.has(data.target) || (data.unsent === true && state.placed.has(data.target)));
       const target = data.carry && landed ? own.get(data.target!) : undefined;
-      if (target && (target.kind === "prompt" || target.kind === "followUp")) {
+      if (target) {
         waiting.push(...(carried.get(data.target!) ?? []), ...(target.text ? [target.text] : []));
         carried.delete(data.target!);
       }
@@ -127,6 +128,10 @@ export function pendingSubmissions(state: SessionState): Submission[] {
 
 /** Whether the session holds the submission of this id, placed or still to be placed, and not withdrawn before it was. */
 export const holdsSubmission = (state: SessionState, id: string): boolean => !state.withdrawn.has(id) && state.submissions.some((s) => s.id === id);
+
+/** Whether a stop withdrew the submission of this id before the harness had it, its words carried into the next prompt:
+ *  nothing sends it again. Without an id, whether that is the last thing that came: the turn before it was stopped too. */
+export const stoppedUnread = (state: SessionState, id?: string): boolean => (id === undefined ? state.submissions.slice(-1) : state.submissions).some((s) => s.kind === "withdraw" && s.carry === true && (id === undefined || s.target === id));
 
 export function hostToolIO(io: EffectIO, ctx: DriveContext, overrides: { signal?: AbortSignal; progress?: (chunk: unknown) => void } = {}): HostToolIO {
   return { signal: overrides.signal ?? io.signal, progress: overrides.progress ?? io.progress, ctx, stepId: io.stepId };

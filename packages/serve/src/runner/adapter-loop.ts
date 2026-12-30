@@ -1258,6 +1258,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     get stopped() { return loopStop.snapshot.reason !== undefined || deps.signal.aborted; },
     flush: () => deps.flush(),
     stopIfStopped: (id) => stopIfStopped(id),
+    begun: (id) => void specNow?.attached?.begun?.(id),
+    // Said again where it was said before the messages came on the record: a person's later message clears it.
+    escape: () => ((pressedIn = undefined), escape()),
   });
   /** Set once the claim's last turn has ended and nothing more is sent: a message after it waits for the run's end, as one
    *  during the end-of-run turn does. */
@@ -1971,6 +1974,15 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     }
     // Who wrote it, when the person did not (a trigger's message): carried on its input, as the Timeline shows it.
     const origin = originOf((command.body as { origin?: unknown } | null)?.origin);
+    // A client stopped it before the model read it, and the runner was lost before its record said so: written now, its row
+    // taken with it, and no turn of its own. The next message carries its words.
+    if (cliRecord && session.stoppedUnread?.(given ?? requestId)) {
+      const written = gate.expect(writesCliMessage(origin, requestId), { take: [command.id] });
+      written.catch(() => undefined);
+      await cliRecord.steered(text, requestId, origin);
+      tookNow([given ?? requestId]);
+      return { taken: true };
+    }
     // A harness that takes no message mid-turn, a trigger's message (it answers nothing) while a turn is open, or a CLI's
     // message that is no steer of the turn in flight (a trigger's, or the person's answer to the question its last turn
     // ended on, whose session is idle): the API answered it `follow_up` (it waits for the turn's end), so it is the run's
@@ -2014,8 +2026,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         return steerFailure(theGate, error);
       }
       // The turn's end waits for this message, including an answer to a question (answerHeld).
-      if (!askedLast || !followUp) steeredPi({ commandId: command.id, text, requestId, ...(origin ? { origin } : {}) });
-      await stopIfStopped(given)?.();
+      if (!askedLast || !followUp) steeredPi({ commandId: command.id, text, requestId, ...(given ? { client: given } : {}), ...(origin ? { origin } : {}) });
+      // Its stop, until pi placed it, is the message's (takeWithdrawn).
+      if (given !== undefined) void taken.then(() => specNow?.attached?.begun?.(given), () => undefined);
       if (askedLast) await taken.catch(() => {});
       // Queued by an earlier claim, it may have been placed before its row came to this one.
       else if (harness && root) there = await isPlaced(harness, root, requestId).catch(() => false);
@@ -4103,7 +4116,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // its model is not asked again. One that completed and still reads open holds a message no turn placed: recovered.
         const endOnRecord = () => {
           const found = spec.record === "loop" ? recordedTurnEnd(foundEntries, isUsagePause as never) : undefined;
-          return found && (session!.state === "idle" || (session!.state === "open_turn" && found.status !== "completed")) ? found : undefined;
+          if (found && (session!.state === "idle" || (session!.state === "open_turn" && found.status !== "completed"))) return found;
+          // A client's stop of a message that waited behind the turn comes after its stop of the turn, whose end was not yet
+          // on the record.
+          return session!.state === "open_turn" && session!.stoppedUnread?.() ? { status: "interrupted" as const } : undefined;
         };
         // The question a run told to wrap up is asked once (below), its CLI's turn cut before any answer: over too, settled
         // and never recovered, so its request is not sent again and the run ends as one that said nothing. One the cap

@@ -920,7 +920,7 @@ for (const [where, more] of [["in the runner", {}], ["in a run's own process", {
 
   // A message typed while a turn runs waits in the CLI until its next step. An Esc before that stops the turn, not the
   // message: it is the next turn, on the same open run, so what the run holds (its background commands) lives on.
-  for (const twice of [false, true]) test(`${where}: a message typed mid-turn and not read yet when the TUI's Esc comes${twice ? ", and a second Esc before it is read," : ""} is the run's next turn, once, and the run never ends`, { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+  for (const twice of [false, true]) test(`${where}: a message typed mid-turn and not read yet when the TUI's Esc comes${twice ? ", and a second Esc before it is read: it stands stopped, never sent, and the next message carries it" : " is the run's next turn, once"}, and the run never ends`, { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
     let release;
     const held = new Promise((resolve) => (release = resolve));
     const fake = await fakeAnthropic({ reply: (request) => (request.text.includes("typed before the Esc") ? { text: "Claude read it." } : { hold: held, then: { text: "too late" } }) });
@@ -934,7 +934,7 @@ for (const [where, more] of [["in the runner", {}], ["in a run's own process", {
     await until(() => tui.got.some((f) => Array.isArray(f.history)), "its history first");
     tui.send({ event: { type: "user", uuid: randomUUID(), message: { role: "user", content: "start working" } }, ack: "a1" });
     await until(() => fake.messages().length > 0, "the turn's first request, held", 120_000);
-    const typed = randomUUID();
+    const [typed, next] = [randomUUID(), randomUUID()];
     tui.send({ event: { type: "user", uuid: typed, message: { role: "user", content: "typed before the Esc" } }, ack: "a2" });
     await until(() => tui.got.some((f) => f.ack === "a2"), "the message taken by the run", 60_000);
     // Taken is stored; the runner places it in the turn in flight a moment later. Only then is it what this test is about.
@@ -947,6 +947,9 @@ for (const [where, more] of [["in the runner", {}], ["in a run's own process", {
       await until(() => results(tui) >= 1, "the stopped turn's end", 60_000);
       await until(() => written(({ kind, data }) => kind === "kernel.start" && data.name === "covers" && data.input.ids.includes(typed)), "the message's turn starting", 60_000);
       tui.send({ event: { type: "control_request", request_id: "esc-2", request: { subtype: "interrupt" } } });
+      await until(async () => (await api("GET", `/runs/${id}`)).body.state === "idle" && (await api("GET", `/runs/${id}/timeline`)).body.rows.some((row) => row.kind === "user_message" && JSON.stringify(row).includes("typed before the Esc")), "the message on the run's record, the run between turns", 60_000);
+      assert.ok(!fake.messages().some((asked) => JSON.stringify(asked.messages).includes("typed before the Esc")), "its model is never asked for it");
+      tui.send({ event: { type: "user", uuid: next, message: { role: "user", content: "and now this" } }, ack: "a3" });
     }
     await until(() => said(tui, "assistant", "Claude read it.") && results(tui) >= 2, "the message's own turn", 120_000);
     await until(async () => (await api("GET", `/runs/${id}`)).body.state === "idle", "the run between turns", 60_000);
@@ -954,7 +957,7 @@ for (const [where, more] of [["in the runner", {}], ["in a run's own process", {
     const last = JSON.stringify(fake.messages().at(-1).messages);
     assert.deepEqual([last.split("typed before the Esc").length - 1, last.includes("start working")], [1, true], "sent once, in the same conversation");
     const shown = tui.got.filter((f) => JSON.stringify(f.message ?? {}).includes("typed before the Esc"));
-    assert.deepEqual(shown.map((f) => [f.message.type, f.message.uuid]), [["user", typed]], "drawn once, as the prompt the person typed");
+    assert.deepEqual(shown.map((f) => [f.message.type, f.message.uuid, JSON.stringify(f.message).includes("stopped before any work on it began")]), [["user", typed, false], ...(twice ? [["user", next, true]] : [])], "drawn once, as the prompt the person typed, and before the next message's words where it was stopped");
     const { rows } = (await api("GET", `/runs/${id}/timeline`)).body;
     assert.equal(rows.filter((row) => row.kind === "user_message" && JSON.stringify(row).includes("typed before the Esc")).length, 1, "once on the timeline");
     assert.ok(!said(tui, "assistant", "too late"), "nothing of the stopped turn after its Esc");

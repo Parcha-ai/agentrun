@@ -1566,6 +1566,34 @@ test("a message steered into a turn and not read yet when an attached TUI's Esc 
   await tui.close();
 });
 
+// A stop of Codex names its turn: it ends that turn or nothing, however many come. The message behind it has a turn of its
+// own, and only a stop that names that one stops it.
+test("a message behind a turn that two stops name runs next; a stop that names its own turn ends it, and it is never run again", { timeout: 240_000 }, async (t) => {
+  const { api, url, token, store, gw } = await codexServe(t, {}, {}, undefined, { FAKE_CODEX_STEER: "reject" });
+  const id = (await api("POST", "/agents/coder/runs", { input: { content: "" } })).body.run_id;
+  await until(async () => (await store.agentAttaches.of(id)).some((row) => row.cli === "codex"), "the session's front handed over", 60_000);
+  const tui = await attachWhenUp(t, url, token, id);
+  await tui.ask("initialize", { clientInfo: { name: "codex-tui" } });
+  const thread = (await tui.ask("thread/resume", { threadId: "any" })).result.thread.id;
+  const turnId = (await tui.ask("turn/start", { threadId: thread, clientUserMessageId: "tui-1", input: [{ type: "text", text: "idle" }] })).result.turn.id;
+  await until(() => gw.seen.length >= 1, "the turn's model request", 60_000);
+  assert.equal((await api("POST", `/runs/${id}/messages`, { content: "idle", expect_mode: "steer" })).status, 202);
+  await new Promise((r) => setTimeout(r, 1_500));
+  await Promise.all([tui.ask("turn/interrupt", { threadId: thread, turnId }), tui.ask("turn/interrupt", { threadId: thread, turnId })]);
+  await until(() => gw.seen.length >= 2, "the message's own turn", 60_000);
+  const own = () => tui.got.findLast((m) => m.method === "turn/started" && m.params?.turn?.id !== turnId)?.params.turn.id;
+  await until(own, "the TUI hears it start", 60_000);
+  await tui.ask("turn/interrupt", { threadId: thread, turnId: own() });
+  await until(async () => (await api("GET", `/runs/${id}`)).body.state === "idle", "the run between turns", 60_000);
+  await new Promise((r) => setTimeout(r, 2_000));
+  assert.equal(gw.seen.length, 2, "never run again");
+  await tui.ask("turn/start", { threadId: thread, clientUserMessageId: "tui-2", input: [{ type: "text", text: "go on" }] });
+  await until(() => askedWith(gw, "go on") === 1, "the next message's turn", 60_000);
+  await until(async () => (await api("GET", `/runs/${id}`)).body.state === "idle", "the run between turns again", 60_000);
+  assert.equal(gw.seen.length, 3, "one request for it");
+  await tui.close();
+});
+
 test("a run whose turn an attached TUI's Esc ended pauses once idle, never ended, and a message wakes it", { timeout: 240_000 }, async (t) => {
   const server = await codexServe(t, {}, { attachIdleMs: IDLE });
   const { api, url, token, store, gw } = server;
