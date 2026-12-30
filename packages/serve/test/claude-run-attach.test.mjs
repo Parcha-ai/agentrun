@@ -26,7 +26,8 @@ import { putAgentAttach, readAgentAttach } from "../dist/agent-attach.js";
 import { launchBody } from "../dist/run-launch.js";
 import { callerProof } from "../dist/run-caller.js";
 import { mintSecret } from "../dist/standard-webhooks.js";
-import { ATTACH_ASKED_MAX, attachCheck, attachMessage, CHECK_FAILED, DOOR_FAILED, heldDoor, startRunFront, STOP_FAILED, WITHHELD_ANSWER } from "../dist/runner/codex-run-front.js";
+import { ATTACH_ASKED_MAX, attachCheck, attachMessage, CHECK_FAILED, DOOR_FAILED, heldDoor, RUN_OVER, startRunFront, STOP_FAILED, WITHHELD_ANSWER } from "../dist/runner/codex-run-front.js";
+import { RUN_ENDED } from "../dist/runner/codex-front.js";
 import { ChannelBroken, ChannelClosed, ChannelRefused } from "../dist/runner/run-channel.js";
 import { CLAUDE_FRAME_MAX, claudeClient, claudeFrameIn, claudeFrameOut, HISTORY_WITHHELD, withheldMessage } from "../dist/runner/claude-run-screen.js";
 import { KINDS } from "../dist/runner/journal-kinds.js";
@@ -283,6 +284,25 @@ async function dialClaude(t, front, headers = {}) {
   await until(() => got.some((frame) => Array.isArray(frame.history)), "its history first");
   return { ws, got, send: (frame) => ws.send(JSON.stringify(frame)) };
 }
+
+test("a message the door has as the run ends is answered before its client's line closes, for a moment at most", async (t) => {
+  for (const [answers, waits] of [[true, 100], [false, 1_000]]) {
+    let answer;
+    const { front, turns } = await claudeFront(t, { submit: () => new Promise((_, reject) => (answer = () => reject(Object.assign(new Error(RUN_OVER), { envelope: { error: { code: "precondition_failed" } } })))) });
+    const client = await dialClaude(t, front);
+    const closed = once(client.ws, "close");
+    client.send({ event: { type: "user", uuid: randomUUID(), message: { role: "user", content: "go on" } }, ack: "a1" });
+    await until(() => turns.length === 1, "at the door, held there");
+    const from = Date.now();
+    const over = front.close(RUN_ENDED);
+    if (answers) setTimeout(answer, 100);
+    assert.deepEqual([(await closed)[0], String((await closed)[1])], [RUN_ENDED.code, RUN_ENDED.reason]);
+    await over;
+    assert.ok(Date.now() - from >= waits - 20, `closed after ${Date.now() - from} ms`);
+    assert.deepEqual(client.got.filter((frame) => frame.ack === "a1").map((frame) => [frame.error?.message, frame.error?.data]), answers ? [[RUN_OVER, { error: { code: "precondition_failed" } }]] : []);
+    answer();
+  }
+});
 
 test("an Esc while the door holds a Claude client's turn goes again once the door fails that turn in words that say it may have reached the run; never after a refusal", async (t) => {
   for (const [failure, again] of [[new Error(DOOR_FAILED), true], [new Error("agentrun: the run was cancelled"), false]]) {
@@ -563,15 +583,16 @@ test("a run's `pane` still takes Codex's alone: a Claude pane is refused at crea
 // `again`, through Claude's screen, the hub and the door to the store.
 
 /** A run claimed and working on a server with no runner, and terminals on it: `dial(caller)` attaches one, whose
- *  `say(id, words, again)` answers with that turn's ack. `store` is the door's: a test may step in between its calls. */
-async function terminals(t, { wrap = (store) => store } = {}) {
+ *  `say(id, words, again)` answers with that turn's ack. `store` is the door's: a test may step in between its calls.
+ *  `ownKey`: the run spends on a model key its caller handed it. */
+async function terminals(t, { wrap = (store) => store, ownKey } = {}) {
   const { made, store, key } = await routeServer(t);
   const claim = await made("run-again", "claude");
   const door = wrap(store);
   const hub = new ClaudeAttachHub({ history: async () => ({ lines: [], submissionOf: () => undefined }), open: () => false, used: () => false });
   const front = await startRunFront({
     session: { attach: (client, one) => hub.join(client, one) },
-    door: { submit: (words, id, caller, again) => attachMessage(door, key, "run-again", words, id, async () => {}, caller, undefined, undefined, again), interrupt: async () => {} },
+    door: { submit: (words, id, caller, again) => attachMessage(door, key, "run-again", words, id, async () => {}, caller, undefined, undefined, again, ownKey), interrupt: async () => {} },
     listen: { bind: "127.0.0.1" },
     redact,
     screen: "claude",
@@ -624,6 +645,61 @@ test("a message sent as the connection closes is sent once more after it is back
   assert.deepEqual([await at.written(), await at.state()], [[], "ended"]);
   assert.equal((await tui.say(randomUUID(), "go on")).error, undefined);
   assert.notEqual(await at.state(), "ended", "a first sending opens it");
+});
+
+/** A turn's answer on a run that is over: its words, and the refusal a POST of it as a steer would get. */
+const overAs = ({ error }) => [error?.message, error?.data?.error?.code, error?.data?.error?.details];
+const OVER = [RUN_OVER, "precondition_failed", { reason: "mode_not_expected", mode: "follow_up" }];
+
+test("a run on a model key of its caller's: a terminal's message never opens it once it has ended", async (t) => {
+  let end = false;
+  const at = await terminals(t, { ownKey: true, wrap: (store) => stepped(store, "command", (command) => async (...args) => {
+    if (end) await at.store.runs.update(at.claim, { state: "ended" });
+    return command(...args);
+  }) });
+  const tui = await at.dial();
+  const taken = randomUUID();
+  assert.equal((await tui.say(taken, "while it works")).error, undefined);
+  await at.store.take(at.claim, (await at.store.commands("run-again", 0)).at(-1).id);
+  end = true; // The run ends as the message's row is about to be written.
+  assert.deepEqual(overAs(await tui.say(randomUUID(), "as it ends")), OVER);
+  end = false;
+  assert.deepEqual(overAs(await tui.say(randomUUID(), "after its end")), OVER);
+  assert.deepEqual([await at.written(), await at.state()], [[[taken, "while it works"]], "ended"]);
+});
+
+test("a run on a model key of its caller's: a terminal's message never opens it once a stop is asked", async (t) => {
+  let stop = false;
+  const at = await terminals(t, { ownKey: true, wrap: (store) => stepped(store, "command", (command) => async (...args) => {
+    if (stop) await at.store.command("run-again", { kind: "stop" });
+    stop = false;
+    return command(...args);
+  }) });
+  const tui = await at.dial();
+  const waiting = randomUUID();
+  assert.equal((await tui.say(waiting, "before the stop")).error, undefined);
+  stop = true; // The stop is asked as the message's row is about to be written, and stands untaken.
+  assert.deepEqual(overAs(await tui.say(randomUUID(), "as it is stopped")), OVER);
+  assert.deepEqual(overAs(await tui.say(randomUUID(), "while it stops")), OVER);
+  assert.deepEqual([await at.written(), await at.state()], [[[waiting, "before the stop"]], "running"]);
+  // The one no turn took before the stop does not open the run again either: it is refused, and its sender told.
+  await at.store.runs.update(at.claim, { state: "stopped", outcome: "stopped" });
+  assert.equal(await at.state(), "stopped");
+  assert.deepEqual((await at.store.refusedMessages("run-again")).map((row) => [row.body.message_id, row.refused]), [[waiting, "the run was stopped before this message was taken, so it did not run: send it again"]]);
+});
+
+test("a message sent as a steer again under its key after a stop is asked: the first one's answer if that was written, else a refusal, nothing written", async (t) => {
+  const { made, store, server } = await routeServer(t);
+  await made("run-keyed", "claude");
+  const send = (key) => server.api("POST", "/runs/run-keyed/messages", { content: "And this.", expect_mode: "steer" }, { "AgentRun-Workspace": team, "Idempotency-Key": key });
+  const first = await send("k-1");
+  assert.equal(first.status, 202, JSON.stringify(first.body));
+  await store.command("run-keyed", { kind: "stop" });
+  const again = await send("k-1");
+  assert.deepEqual([again.status, again.body], [202, first.body]);
+  const other = await send("k-2");
+  assert.deepEqual([other.status, other.body.error?.details], [412, { reason: "mode_not_expected", mode: "follow_up" }], JSON.stringify(other.body));
+  assert.deepEqual((await store.commands("run-keyed", 0)).map((row) => [row.kind, row.body?.text]), [["steer", "And this."], ["stop", undefined]]);
 });
 
 test("a message sent as the connection closes is sent once more after it is back (3)", async (t) => {

@@ -110,6 +110,8 @@ app-server.
 - **The door.** A client's turn is the run's next message, written the way the console writes one (the same checks and
   the same row), under the client's id, so the hub answers its `turn/start`. It passes a message's guards
   (`message-guards.ts`): its harness offered, written in its agent's delete turn, and cut of what the run holds.
+  On a run with a model key of its own, a turn sent once the run has ended, or a stop of it is asked, is refused and
+  nothing is written: the next message, sent to the run with its key, goes on with it.
 - **The hold.** A regular run ends after its turn. While a client is attached, the run holds between turns instead, and
   takes the next message as its next turn, with no cap on how long, as on a laptop. The front pings each client and
   drops one it has not heard from for 60 s (a laptop shut mid-session), as the computer's attach does, and one that
