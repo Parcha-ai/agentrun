@@ -264,6 +264,52 @@ for (const [mode, name] of [
   });
 }
 
+/** A journal with one batch at the store and one queued behind it, both there as the drive is halted. */
+async function haltedMidWrite() {
+  const raw = await memorySessionStore().open('s');
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  let first = true;
+  const writer = { ...raw, async append(rows) {
+    if (first) {
+      first = false;
+      entered.resolve();
+      await release.promise;
+    }
+    await raw.append(rows);
+  } };
+  const drive = await openDrive({ writer, signal: new AbortController().signal });
+  const journal = new NativeJournal(drive);
+  journal.append('history', 'at the store');
+  await entered.promise;
+  journal.append('history', 'queued behind it');
+  const waits = assert.rejects(journal.flush(), { message: 'stopped' });
+  drive.halt(new Error('stopped'));
+  release.resolve();
+  await waits;
+  const kept = async () => (await new NativeJournal(await openDrive({ writer: raw, signal: new AbortController().signal })).read('history')).map((row) => row.data);
+  return { journal, kept };
+}
+
+test('what a halt finds queued behind a write is kept by the close checkpoint, with what comes after it, in order, once', async () => {
+  const { journal, kept } = await haltedMidWrite();
+  journal.append('history', 'after the halt');
+  await assert.rejects(journal.flush(), { message: 'stopped' });
+  journal.checkpointOnClose({ signal: new AbortController().signal, deadline: Date.now() + 3_000 });
+  assert.equal(journal.poisoned, undefined);
+  journal.append('history', 'the last line');
+  await journal.flush();
+  assert.deepEqual(await kept(), ['at the store', 'queued behind it', 'after the halt', 'the last line']);
+});
+
+test('with no close checkpoint, what a halt finds queued stays unwritten and every flush says the halt', async () => {
+  const { journal, kept } = await haltedMidWrite();
+  assert.equal(journal.poisoned?.message, 'stopped');
+  journal.append('history', 'after the halt');
+  await assert.rejects(journal.flush(), { message: 'stopped' });
+  assert.deepEqual(await kept(), ['at the store']);
+});
+
 test('a new writer fences a close checkpoint', async () => {
   const sessions = memorySessionStore();
   const writer = await sessions.open('s');
