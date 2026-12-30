@@ -85,13 +85,6 @@ export function requestsOf({ entries, submissions }: Pick<JournalRecords, "entri
   return requests;
 }
 
-/** The entries whose words are the run's host's own: the messages that came under one of `host`, request ids, and with
- *  `input` the run's first (wake-rows.ts GoalAside). */
-export function hostsEntries(records: Parameters<typeof requestsOf>[0], { host, input }: { readonly host: readonly string[]; readonly input: boolean }): Set<number> {
-  const first = input ? records.entries.find(({ kind }) => kind === "pi.user" || kind === KINDS.input || kind === KINDS.message) : undefined;
-  return new Set([...(first ? [Number(first.id)] : []), ...(host.length ? [...requestsOf(records)].flatMap(([entry, request]) => (host.includes(request) ? [entry] : [])) : [])]);
-}
-
 /** Every submission of the run, oldest first, no entry or task read: where its end-of-run turns began (end-of-run.ts
  *  reflectRanges), for a reader that has its entries already. */
 export async function journalSubmissions(journal: JournalReads, context: Context): Promise<SubmissionRecord[]> {

@@ -171,10 +171,6 @@ export const KINDS = {
    *  `inClaim: true` with `at` (ms): the run waits for the answer in its claim instead (adapter-loop waitInClaim), from
    *  `at`, its commit carrying the row's ASK_PERSON_WAITING summary; `answered: true` clears that summary. */
   personAsked: "agentrun.person.asked",
-  /** What the server made of a turn that ended with no wake set, for a run it keeps going (going-on.ts GoingOnData):
-   *  written on the root before the run closes, so a later claim asks no reader again. Neither a call nor a message, and
-   *  never on the Timeline. */
-  goingOn: "agentrun.going_on",
   /** A claim's tool hosts did not finish letting the run go (their beforeRelease) within its bound (loop-contract.ts
    *  releaseBoundMs), on the root: `bound_ms`, `after_ms`, how many hooks there were and how many finished. What they had
    *  booked by then stands; what they had not is left to the next claim (a browser session's reserve stays held, and its
@@ -618,10 +614,8 @@ export interface EndData {
   /** How the run ended beside its state (the store's RunOutcome): an escalation's 'escalated'; a stopped end's 'stopped'
    *  (a person's stop: the turn is over, not the run) or 'cancelled' (stopEnd). */
   readonly outcome?: "completed" | "escalated" | "stopped" | "cancelled";
-  /** On a stop that is the host's own and no person's (goal-says.ts by_host): the run's goal stays (going-on.ts). */
-  readonly byHost?: true;
   /** On a stopped end: the turn broke off by itself, or reached its model login's plan limit, seen by the claim that ran it,
-   *  and nobody stopped it: a wake the run set on itself may open it (store/goal-row.ts opensAt). Absent: not known, so none. */
+   *  and nobody stopped it: a wake the run set on itself may open it (store/own-wake.ts opensAt). Absent: not known, so none. */
   readonly brokeOff?: true;
   /** On a stopped end: the turn broke off by itself, seen by the claim that ran it, and nobody stopped it, whether or not a wake
    *  may open it (`brokeOff`): what the run's read says (store-view.ts). Absent: not known. */
