@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { test } from 'node:test';
-import { skipIfMissing } from './test-program.mjs';
+import { missingProgram, skipIfMissing } from './test-program.mjs';
 
 function isolatedPath(t) {
   const bin = mkdtempSync(join(tmpdir(), 'test-program-'));
@@ -51,4 +51,12 @@ test('only the first missing program reaches the test as a skip reason', (t) => 
   process.env.CI = '1';
   assert.throws(() => skipIfMissing('jq', context), { message: 'needs jq on PATH' });
   assert.deepEqual(reasons, ['needs pdfinfo on PATH']);
+});
+
+test('a test with a stand-in is told of a missing program in CI too, without failing', (t) => {
+  const bin = isolatedPath(t);
+  writeFileSync(join(bin, 'pdfinfo'), '', { mode: 0o755 });
+  process.env.CI = '1';
+  assert.equal(missingProgram(['pdfinfo', 'pdftoppm']), 'pdftoppm');
+  assert.equal(missingProgram('pdfinfo'), undefined);
 });

@@ -8,7 +8,7 @@ import { appendFileSync, readFileSync, renameSync, rmSync, statSync, truncateSyn
 import { delimiter, join } from "node:path";
 import { duplexPair } from "node:stream";
 import { test } from "node:test";
-import { popplerPrograms, skipIfMissing } from "../../../scripts/test-program.mjs";
+import { missingProgram, popplerPrograms } from "../../../scripts/test-program.mjs";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { pdfPages } from "../dist/pdf-pages.js";
 import { ANSWER_BYTES, PIECE_BYTES, runBigWrites } from "../dist/runner/big-writes.js";
@@ -101,7 +101,7 @@ for (const attached of [false, true]) {
   test(`a PDF just over 32 MiB in a run's own process is drawn${where}`, async (t) => {
     const { work, at, put, reads } = await heldFiles(t, { attached });
     const pdf = put("big.pdf", pdfOf(MAX_FRAME + 1));
-    const given = skipIfMissing(popplerPrograms) ? await popplerStandIns(t) : undefined;
+    const given = missingProgram(popplerPrograms) ? await popplerStandIns(t) : undefined;
     const drawn = await pdfPages({ path: "big.pdf" }, { work });
     assert.equal(drawn.pageCount, 1);
     assert.equal(drawn.pages.length, 1);

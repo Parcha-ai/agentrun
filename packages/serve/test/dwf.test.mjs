@@ -25,7 +25,7 @@ function pdf(file, title) {
 }
 
 test("pdf_pages draws a document's first pages into the run's work directory, with its text; a PNG passes through", async (t) => {
-  if (skipIfMissing(pdfPrograms, t)) return;
+  if (skipIfMissing([...pdfPrograms, "ffmpeg"], t)) return;
   const dir = await scratch(t);
   const [docs, work] = [join(dir, "docs"), join(dir, "work")];
   await mkdir(docs);
