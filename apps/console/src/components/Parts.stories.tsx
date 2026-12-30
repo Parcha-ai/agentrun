@@ -39,7 +39,7 @@ export const RunsFiltered: Story = { render: () => <Shell active="runs"><RunsLis
 export const RunsArchivedEmpty: Story = { render: () => <Shell active="runs"><RunsList runs={[]} agentName={(id) => id} onOpen={noop} filter={{ archived: true }} onFilter={noop} /></Shell> };
 export const HeaderStopping: Story = { render: () => { const f = runFixture("run.working.working.1"); return <RunHeader run={f.run} agentName={f.agentName} actions={{ onStop: noop, onCancel: noop, busy: "stop" }} />; } };
 export const InputRequiredQuestion: Story = { render: () => { const f = runFixture("run.input_required.waiting.1"); return pad(<NeedsYou waiting={f.page.rows.findLast((r) => r.kind === "waiting") ?? null} state={{ label: "Needs you", tone: "warning", cause: "asks" }} why={null} />); } };
-export const StoppedNote: Story = { render: () => pad(<NeedsYou waiting={null} state={{ label: "Resting", tone: "muted", cause: "stopped" }} why="It was stopped. A message goes on." />) };
+export const StoppedNote: Story = { render: () => pad(<NeedsYou waiting={null} state={{ label: "Resting", tone: "muted", cause: "stopped" }} why="It was stopped. Write to it to go on." />) };
 export const ComposerModes: Story = { render: () => pad(<><Composer mode="answer" onSend={noop} /><Composer mode="follow_up" onSend={noop} /><Composer mode="steer" onSend={noop} /><Composer mode="follow_up" onSend={noop} sent /></>) };
 export const Errors: Story = {
   render: () => pad(<>

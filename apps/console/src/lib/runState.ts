@@ -113,7 +113,7 @@ export function stateWords(run: Pick<Run, "status" | "state" | "kind" | "pending
   if (cause === "broke_off") return stop?.message?.trim() || "Its turn broke off, and gave no reason.";
   if (cause === "login") return stop?.message?.trim() || "Its model login could not go on.";
   // The server names a lead's stop and no person's: a stop it says no more of may be a turn another runner took up.
-  if (cause === "stopped") return `${stop?.by_team ? "Stopped by its lead" : "It was stopped"}. A message goes on.`;
+  if (cause === "stopped") return `${stop?.by_team ? "Stopped by its lead" : "It was stopped"}. Write to it to go on.`;
   if (run.pending?.kind === "model_key_spent") return `${run.pending.said} The next message goes on, with a new model key.`;
   if (cause === "between" && run.idle_paused) return "A message wakes it.";
   return wake && sleepWords(wake);
