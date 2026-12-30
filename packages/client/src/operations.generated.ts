@@ -11108,8 +11108,8 @@ export function resources(call: Call) {
       export: (runId: string, params?: GetRunExportParams, options?: RequestOptions): Promise<GetRunExportResponse> => call("getRunExport", [runId], undefined, params, options),
       /** The files the run wrote (GET /runs/{run_id}/files). */
       files: (runId: string, params?: ListRunFilesParams, options?: RequestOptions): Promise<ListRunFilesResponse> => call("listRunFiles", [runId], undefined, params, options),
-      /** One run (GET /runs/{run_id}). */
-      get: (runId: string, params?: GetRunParams, options?: RequestOptions): Promise<GetRunResponse> => call("getRun", [runId], undefined, params, options),
+      /** One run (GET /runs/{run_id}). Its second argument may be the options, as it was before it took parameters. */
+      get: (runId: string, params?: GetRunParams | RequestOptions, options?: RequestOptions): Promise<GetRunResponse> => call("getRun", [runId], undefined, ...paramsOrOptions(params, options, ["claims"])),
       /** Grade an ended run's answer: right or wrong, and the fields a right answer holds (PUT /runs/{run_id}/grade). */
       gradeRun: (runId: string, body: GradeRunBody, options?: RequestOptions): Promise<GradeRunResponse> => call("gradeRun", [runId], body, undefined, options),
       /** A workflow run's graph, live (GET /runs/{run_id}/graph). */

@@ -1753,6 +1753,7 @@
             }
           }
         ],
+        "x-agentrun-options-second": "It shipped as (run_id, options) before it took `claims`: a call written that way still passes its options.",
         "x-agentrun-serve-changed": {
           "claims": "claimhistory/1",
           "responses": "purge/1"

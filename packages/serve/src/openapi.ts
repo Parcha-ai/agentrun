@@ -7753,6 +7753,7 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   changed.push("GET /runs/{run_id}/timeline");
   const getRun = (doc.paths["/runs/{run_id}"] as Json).get as Json;
   getRun.parameters = [...((getRun.parameters as Json[] | undefined) ?? []), { name: "claims", in: "query", required: false, description: "`whole`: a run that ended or was stopped says each claim that held it (`claim_history`). Absent, the answer names none.", schema: { type: "string", enum: ["whole"] } }];
+  getRun["x-agentrun-options-second"] = "It shipped as (run_id, options) before it took `claims`: a call written that way still passes its options.";
   getRun["x-agentrun-serve-changed"] = { ...(getRun["x-agentrun-serve-changed"] as Json | undefined), claims: "claimhistory/1" };
   if (!changed.includes("GET /runs/{run_id}")) changed.push("GET /runs/{run_id}");
   // GET /agents also takes `archived`, as GET /runs already does (http-list-params.ts archivedParam, shared by both routes):
