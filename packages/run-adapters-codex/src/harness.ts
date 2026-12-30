@@ -1089,6 +1089,9 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         try {
           await bound(tail!.sync());
           mirror(true);
+          // In one batch with those lines, on the same checkpoint: a write of its own beside the stop would be cut off by it.
+          const ended = options.attach?.stoppedTurn?.();
+          if (ended) journal.append(QUESTION_STREAM, ended);
           await bound(children?.syncAll() ?? Promise.resolve());
           await bound(journal.flush());
           // A host call whose line Codex wrote before the stop, never asked of the host (no intent in the log): the person

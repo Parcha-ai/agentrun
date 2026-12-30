@@ -60,7 +60,7 @@ export interface AttachLink {
    *  the run's turn. */
   interrupt?(): Promise<boolean>;
   request(method: string, params: unknown): Promise<unknown>;
-  /** Kept in the run's log: the turn was cut by the host at its question, or stopped by anything else. */
+  /** Kept in the run's log now: the host is about to cut the turn at its question. */
   keepQuestionTurn?(record: QuestionTurn): Promise<void>;
 }
 
@@ -80,6 +80,8 @@ export interface AttachPoint {
   turnOver(): void;
   /** The drive started the Codex turn of submission `id` (app-server's answer to its turn/start), or it ended unstarted. */
   started(id: string, answer: unknown): void;
+  /** How the turn just stopped ended, once: a halted drive keeps it with its last lines. */
+  stoppedTurn?(): QuestionTurn | undefined;
 }
 
 /** The message ids the runner and the harness give their own words (a recovery note, "agentrun:continue", a background
@@ -290,6 +292,8 @@ export class CodexAttachHub implements AttachPoint {
   /** The turns the host cut at their question, and those stopped otherwise. */
   private readonly cuts = new Set<string>();
   private readonly stops = new Set<string>();
+  /** The last stop, until the halted drive has it for the log. */
+  private stoppedNow: QuestionTurn | undefined;
   /** The running turn's newest question that was asked. */
   private question: { turn: unknown; item: Fields } | undefined;
   /** The turn that ended at its question, and the clients that heard it end and have not read the thread since: the
@@ -436,12 +440,19 @@ export class CodexAttachHub implements AttachPoint {
     await this.keep({ turn });
   }
 
-  /** The session is about to be interrupted: unless that is the question's cut, the running turn was stopped. */
-  async stopping(): Promise<void> {
+  /** The session is about to be interrupted: unless that is the question's cut, the running turn was stopped. Nothing is
+   *  written here: a write the stop cuts off would end the drive's log before its last lines are kept. */
+  stopping(): void {
     const turn = this.turnId;
     if (turn === undefined || this.cuts.has(turn)) return;
     this.stops.add(turn);
-    await this.keep({ turn, stopped: true });
+    this.stoppedNow = { turn, stopped: true };
+  }
+
+  stoppedTurn(): QuestionTurn | undefined {
+    const record = this.stoppedNow;
+    this.stoppedNow = undefined;
+    return record;
   }
 
   private async keep(record: QuestionTurn): Promise<void> {

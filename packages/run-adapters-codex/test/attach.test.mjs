@@ -1503,6 +1503,12 @@ test("a cut turn reads completed to a later hub from the run's log; a stopped on
     const live = await q.join();
     q.asksAndRuns();
     await q.hub[end]();
+    // A stop writes nothing beside itself: the halted drive takes it, once, for its last write.
+    assert.deepEqual(q.kept, end === 'stopping' ? [] : [{ turn: 't1' }]);
+    const stopped = q.hub.stoppedTurn();
+    assert.deepEqual(stopped, end === 'stopping' ? { turn: 't1', stopped: true } : undefined);
+    assert.equal(q.hub.stoppedTurn(), undefined);
+    if (stopped) q.kept.push(stopped);
     q.interrupted();
     assert.deepEqual(live.ended(), [status], end);
     const later = await questionHub(q.kept).join();

@@ -1595,12 +1595,12 @@ function codexMessages(data) {
 }
 
 /** The lines of Codex's rollout that the run's session holds in its mirror, read from the run's journal. */
-async function mirroredLines(store, runId) {
+async function mirroredLines(store, runId, of = "rollout:") {
   const lines = [];
   for await (const entries of rawConversations(store.readJournal(runId), BACKGROUND_CONTEXT)) {
     for (const { kind, data } of entries) {
       if (kind !== "kernel.start" || data?.name !== "journal") continue;
-      for (const [name, stream] of Object.entries(data.input?.streams ?? {})) if (name.startsWith("rollout:")) lines.push(...stream.entries);
+      for (const [name, stream] of Object.entries(data.input?.streams ?? {})) if (name.startsWith(of)) lines.push(...stream.entries);
     }
   }
   return lines;
@@ -1641,6 +1641,9 @@ test("an attached TUI's Esc early in a run's first turn keeps its thread: the ne
   assert.equal((await tui.ask("thread/resume", { threadId: "any" })).result?.thread?.id, thread, "the same thread, resumed");
   // The mirror's reader above sees lines where there are some: the 0 before the stop was no blind look.
   assert.ok((await mirroredLines(store, id)).length > 0, "the mirror, after the stop");
+  const stops = await mirroredLines(store, id, "codex.question");
+  assert.equal(stops.length, 1, "the stop is in the run's log, once");
+  assert.ok(JSON.stringify(stops[0]).includes(turnId) && JSON.stringify(stops[0]).includes('"stopped":true'), JSON.stringify(stops[0]));
   await tui.close();
 });
 
