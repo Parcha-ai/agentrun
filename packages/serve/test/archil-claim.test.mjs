@@ -13,6 +13,8 @@ import { ARCHIL_API_KEY_ROW, ArchilClaimRefused, archilClaim, openRunWorkspace, 
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 
 const { ARCHIL_API_KEY_ROW: SETTINGS_API_ROW, DEFAULT_ARCHIL_EXEC_IMAGE, loadArchilSettings, saveArchilSettings } = archilSettings;
+import { removeRunMountTokens } from "../dist/workspace/archil-mount-credential.js";
+import { sweepMountRevokes } from "../dist/workspace/mount-revoke-left.js";
 import { agentDiskStore, archilControlFake } from "./archil-control-fake.mjs";
 import { storeOn } from "./store-helpers.mjs";
 /** A redactor that holds no value: what the Mode 2 Workspace writes goes as it is (held-files.ts). */
@@ -49,24 +51,32 @@ const PINNED = `docker.io/library/debian@sha256:${"9e".repeat(32)}`;
 const rowsOf = (key = KEY, values = { [ARCHIL_API_KEY_ROW]: API }) =>
   new Map(Object.entries(values).map(([name, value]) => [name, sealColumn(key, sealedAt.sealedKey(name), value)]));
 
+/** The store's clock in these tests, and the settings rows a claim leaves for the janitor. */
+const CLOCK = 1_000_000;
+const settingsOn = (rows) => ({
+  all: async ({ prefix }) => [...rows].filter(([key]) => key.startsWith(prefix)).map(([key, value]) => ({ key, value })),
+  putIfAbsent: async (key, value) => { if (!rows.has(key)) rows.set(key, value); return rows.get(key); },
+  removeIf: async (key, was) => rows.get(key) === was && rows.delete(key),
+});
+
 /** A claim over `rows`, with the disk it makes captured instead of made (no call leaves the process). The claim reads its
  *  disk at the control plane once (run-disk.ts); that read is checked here and left out of the fake's record, so a test
  *  counts the mount credential's requests alone. */
-async function claimOf({ rows = rowsOf(), settings = SETTINGS, sealKey = KEY, signal = new AbortController().signal, mount, env, disk, claimGone, leftAtLoss, olderMs } = {}) {
+async function claimOf({ rows = rowsOf(), settings = SETTINGS, sealKey = KEY, signal = new AbortController().signal, mount, env, disk, claimGone, leftAtLoss, olderMs, settingsRows = new Map() } = {}) {
   const asked = [];
   const made = [];
   const { fake = await shared(), ...run } = mount ?? {};
   const from = fake.requests.length;
   const claim = await archilClaim({
     settings,
-    keys: { get: async (name) => { asked.push(name); return rows.get(name); } },
+    keys: { get: async (name) => { asked.push(name); return rows.get(name); }, clock: async () => CLOCK },
     sealKey,
     signal,
     ...(claimGone ? { claimGone } : {}),
     ...(leftAtLoss ? { leftAtLoss } : {}),
     ...(olderMs ? { olderMs } : {}),
     makeDisk: (options) => { made.push(options); return disk ?? { id: options.disk, made: true }; },
-    run: RUN,
+    run: { ...RUN, store: { settings: { ...RUN.store.settings, ...settingsOn(settingsRows) } } },
     control: { baseUrl: fake.baseUrl },
     ...(mount ? { mount: run } : {}),
     ...(env ? { env } : {}),
@@ -266,6 +276,58 @@ test("archil claim: two claims one after the other leave exactly one credential,
   assert.deepEqual(nicknames(fake), ["agentrun:run-1:3"]);
   await claims.at(-1).revoke();
   assert.equal(fake.users.size, 0, "the run's end leaves none");
+});
+
+/** The janitor's pass over the removes left in `rows`, at `now` on the store's clock. */
+const janitorAt = (rows, fake, now) => sweepMountRevokes({ settings: settingsOn(rows), start: {}, now,
+  revoke: (runId, left) => removeRunMountTokens({ baseUrl: fake.baseUrl, region: "aws-us-east-1", key: () => API, disk: left.disk }, runId, left.epoch) });
+
+test("archil claim: a runner gone in the middle of the wait, with no later claim: the janitor removes the older credential once the wait is over, not before", async (t) => {
+  const { fake, mount } = await controlOn(t, { existing: [{ identifier: "tok-old", nickname: "agentrun:run-1:2" }] });
+  const settingsRows = new Map();
+  const { claim } = await claimOf({ mount, olderMs: 60_000, settingsRows });
+  await claim.token();
+  await until(() => settingsRows.size === 1, "the wait was not written down");
+  // The runner is gone here: neither the claim's end nor its timer comes.
+  assert.deepEqual((await janitorAt(settingsRows, fake, CLOCK + 59_000)).failed, []);
+  assert.deepEqual(nicknames(fake), ["agentrun:run-1:2", "agentrun:run-1:3"], "the older computer may still save under it");
+  assert.deepEqual((await janitorAt(settingsRows, fake, CLOCK + 60_000)).failed, []);
+  assert.deepEqual(nicknames(fake), ["agentrun:run-1:3"]);
+  assert.equal(settingsRows.size, 0);
+});
+
+test("archil claim: a mount takes the written wait away, and so does a lost claim's revoke", async (t) => {
+  const { fake, mount } = await controlOn(t, { existing: [{ identifier: "tok-old", nickname: "agentrun:run-1:2" }] });
+  const settingsRows = new Map();
+  const controller = new AbortController();
+  const { claim } = await claimOf({ mount, signal: controller.signal, settingsRows });
+  const token = await claim.token();
+  await until(() => settingsRows.size === 1, "the wait was not written down");
+  claim.mounted();
+  await until(() => settingsRows.size === 0, "the row stayed after the mount");
+  controller.abort(new RunnerClosing());
+  await until(() => settingsRows.size === 1, "the lost claim's own wait was not written down");
+  assert.ok(claim.secrets.has(token), "the credential stays in the redaction set while it works");
+  await claim.revoke();
+  assert.ok(!claim.secrets.has(token));
+  await until(() => settingsRows.size === 0, "the row stayed after the revoke");
+  assert.equal(fake.users.size, 0);
+});
+
+test("archil claim: Archil refuses the remove at the mount once: the wait's end removes the older credential", async (t) => {
+  let refusals = 1;
+  const { fake, mount } = await controlOn(t, { existing: [{ identifier: "tok-old", nickname: "agentrun:run-1:2" }], answer: ({ method }) => (method === "DELETE" && refusals-- > 0 ? { status: 500, body: { error: "Archil is down" } } : undefined) });
+  const settingsRows = new Map();
+  const { claim } = await claimOf({ mount, olderMs: 500, settingsRows });
+  await claim.token();
+  claim.mounted();
+  await until(() => refusals === 0, "the mount asked for no remove");
+  assert.deepEqual(nicknames(fake), ["agentrun:run-1:2", "agentrun:run-1:3"]);
+  const kept = setInterval(() => {}, 1000);
+  t.after(() => clearInterval(kept));
+  await until(() => fake.users.size === 1, "the wait's end removed nothing");
+  assert.deepEqual(nicknames(fake), ["agentrun:run-1:3"]);
+  await until(() => settingsRows.size === 0, "the row stayed");
 });
 
 test("archil claim: a sandbox made again keeps the lost one's credential until the new one is mounted", async (t) => {

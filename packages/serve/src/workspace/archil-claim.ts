@@ -24,7 +24,7 @@ import { ARCHIL_API_KEY_ROW, ArchilClaimRefused, archilPlacementEnabled, archilR
 import type { KeyEnv } from "../key-meta.js";
 import type { SealedKeys } from "../store/store.js";
 import { folderHeld, type FolderTakeover, takeOverFolder } from "./folder-takeover.js";
-import { leaveMountRevoke } from "./mount-revoke-left.js";
+import { leaveMountRevoke, leaveMountRevokeAfter } from "./mount-revoke-left.js";
 import { stderrLog } from "./computer-intervals.js";
 import { archilAccount } from "./archil-key.js";
 import { type ArchilDisk, type ArchilDiskOptions, type ArchilImage, archilDisk, pinnedImage } from "./archil-disk.js";
@@ -256,7 +256,6 @@ export async function archilClaim(options: ArchilClaimOptions): Promise<ArchilCl
     timer.unref?.();
     return timer;
   };
-  const words = (error: unknown): string => (error instanceof Error ? error.message : String(error));
   const removeReplaced = async (): Promise<void> => {
     for (const one of [...replaced]) {
       await removeMountToken(credentialOptions, one.identifier, { token: one.token });
@@ -269,24 +268,37 @@ export async function archilClaim(options: ArchilClaimOptions): Promise<ArchilCl
     await removeReplaced();
     if (options.mount) await removeOlderMountTokens(credentialOptions, options.mount.runId, options.mount.epoch);
   };
+  /** The credentials up to `epoch` left for the janitor to remove once olderMs is over, should this runner be gone by
+   *  then: written now, beside the claim, and taken away by what it answers. */
+  const leaveAfter = (epoch: number): (() => void) => {
+    const mount = options.mount;
+    if (mount === undefined || epoch < 1) return () => undefined;
+    const written = options.keys.clock().then((now) => leaveMountRevokeAfter(options.run.store.settings, mount.runId, { epoch, disk: chosen.diskId, ...(regional ? { region: settings.region } : {}), until: now + olderMs }));
+    written.catch((error: unknown) => (options.log ?? stderrLog)(`run ${mount.runId}'s older Archil mount credentials could not be left for the janitor, so they lapse at their ttl if this runner ends first: ${error instanceof Error ? error.message : String(error)}`));
+    return () => void written.then((take) => take()).catch(() => undefined);
+  };
+  let takeOlder: (() => void) | undefined;
+  let takeOwn: (() => void) | undefined;
+  const olderGone = (): void => {
+    takeOlder?.();
+    takeOlder = undefined;
+  };
   /** The older credentials' longest wait is over: removed now, whatever the computers they are for have done. One Archil
-   *  refuses is left for the janitor. */
+   *  refuses is the janitor's, by the row left as the wait began. */
   const olderOver = (): void => {
     olderStand = false;
     olderTimer = undefined;
-    const mount = options.mount;
-    void removeOlder().catch(async (error: unknown) => {
-      if (mount === undefined || mount.epoch <= 1) throw error;
-      await leaveMountRevoke(options.run.store.settings, mount.runId, { epoch: mount.epoch - 1, disk: chosen.diskId, ...(regional ? { region: settings.region } : {}), until: await options.keys.clock() });
-    }).catch((error: unknown) => (options.log ?? stderrLog)(`run ${mount?.runId}'s older Archil mount credentials could not be removed, so they lapse at their ttl: ${words(error)}`));
+    void removeOlder().then(olderGone, () => undefined);
   };
   const noOlderWait = (): void => {
     if (olderStand) return;
     clearTimeout(olderTimer);
     olderTimer = undefined;
+    olderGone();
   };
   const olderWait = (): void => {
     olderStand = true;
+    takeOlder ??= leaveAfter((options.mount?.epoch ?? 1) - 1);
     olderTimer ??= after(olderMs, olderOver);
   };
   /** The view's read-only credential: its mint, and the credential until it is removed. */
@@ -329,6 +341,8 @@ export async function archilClaim(options: ArchilClaimOptions): Promise<ArchilCl
     try {
       await removeOwn();
       owed = false;
+      takeOwn?.();
+      takeOwn = undefined;
       noOlderWait();
     } catch (error) {
       owed = true;
@@ -393,8 +407,10 @@ export async function archilClaim(options: ArchilClaimOptions): Promise<ArchilCl
     if (left && options.signal.reason instanceof RunnerClosing && gone && !gone.aborted) gone.addEventListener("abort", release, { once: true });
     else release();
     if (left) return;
-    if (mountedOwn || inherited) after(olderMs, () => void revoke().catch(() => undefined));
-    else void revoke().catch(() => undefined);
+    if (!mountedOwn && !inherited) return void revoke().catch(() => undefined);
+    for (const one of [live, liveView]) if (one) held.add(one.token);
+    takeOwn = leaveAfter(options.mount?.epoch ?? 0);
+    after(olderMs, () => void revoke().catch(() => undefined));
   };
   options.signal.addEventListener("abort", lost, { once: true });
   if (options.signal.aborted) lost();
