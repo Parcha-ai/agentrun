@@ -52,6 +52,7 @@ import { type ArchilAccount, archilAccount } from "./workspace/archil-key.js";
 import type { ArchilControlOptions } from "./workspace/archil-mount-credential.js";
 import { archilWorkspace } from "./workspace/archil.js";
 import { agentDirName, runKey } from "./workspace/paths.js";
+import { serverRunWorkspace } from "./workspace/server-run-workspace.js";
 import { type RunDisk, runDiskOf } from "./workspace/run-disk.js";
 import { isWorkspaceError, type Workspace, WorkspaceError } from "./workspace/index.js";
 import {
@@ -751,7 +752,9 @@ export function archilUploads(options: ArchilUploadsOptions) {
         });
       };
       try {
-        await copyFilesInto(archilWorkspace(runDisk, runKey(agentId, runId), { tell }), files, (file) => uploads.bytes(file), { concurrency: PLACE_CONCURRENCY, turn, signal, again: { after: copyAgain, deadlineAt }, ready });
+        // An earlier run's files come into the folder at its claim (runner/earlier-folder.ts): their names are taken.
+        const taken = launch.filesFromRun ? await serverRunWorkspace(store, launch.filesFromRun.run, { data: "", sealKey, env, ...(options.control?.makeDisk ? { makeDisk: options.control.makeDisk } : {}) }) : null;
+        await copyFilesInto(archilWorkspace(runDisk, runKey(agentId, runId), { tell }), files, (file) => uploads.bytes(file), { concurrency: PLACE_CONCURRENCY, turn, signal, again: { after: copyAgain, deadlineAt }, ready, ...(taken ? { taken } : {}) });
       } finally {
         // Settled before the placing is, so no folder lands after an undo.
         await ready.catch(() => undefined);

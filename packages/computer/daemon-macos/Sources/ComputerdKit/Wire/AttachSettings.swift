@@ -36,12 +36,15 @@ public enum Attach {
 		public static let `protocol` = 4426
 	}
 
-	/// What a person must do after a close with this code, or nil when the driver dials again.
+	/// The end of each status after which this Mac has to be added anew.
+	public static let addAgain = "Add it again."
+
+	/// What a person reads after a close with this code, or nil when the driver dials again.
 	public static func stop(_ code: Int) -> String? {
 		switch code {
-		case Close.mismatch: return "the server says this Mac is not what it paired as: pair it again"
-		case Close.unauthorized: return "the server does not know this Mac's token, or it was revoked: pair it again"
-		case Close.protocol: return "the server speaks another protocol version than Computerd \(driverVersion) (\(protocolVersion)): update Computerd"
+		case Close.mismatch: return "This isn't the Mac that was added. \(addAgain)"
+		case Close.unauthorized: return "This Mac isn't added any more. \(addAgain)"
+		case Close.protocol: return "This program and the server don't fit together any more. Update this program."
 		default: return nil
 		}
 	}
@@ -166,14 +169,14 @@ public struct AttachSettings: Sendable, Codable, Equatable {
 	/// A server's base URL, checked: http or https, a host, no query. Plain http only for this machine itself.
 	public static func base(_ text: String) throws -> URL {
 		guard var parts = URLComponents(string: text), let scheme = parts.scheme?.lowercased(), let host = parts.host, !host.isEmpty else {
-			throw RPCError.invalid("\(text) is not a server URL: give it as https://<server>")
+			throw RPCError.invalid("\(text.isEmpty ? "This" : text) isn't an address. One looks like https://\(Attach.ownHost).")
 		}
 		guard scheme == "https" || (scheme == "http" && ["localhost", "127.0.0.1", "::1"].contains(host)) else {
-			throw RPCError.invalid("\(text): a server is reached over https (plain http only on this machine)")
+			throw RPCError.invalid("The address has to begin with https://.")
 		}
-		guard parts.query == nil, parts.fragment == nil else { throw RPCError.invalid("\(text): a server URL has no query") }
+		guard parts.query == nil, parts.fragment == nil else { throw RPCError.invalid("The address can't hold a ? or a #.") }
 		while parts.path.hasSuffix("/") { parts.path.removeLast() }
-		guard let url = parts.url else { throw RPCError.invalid("\(text) is not a URL") }
+		guard let url = parts.url else { throw RPCError.invalid("\(text) isn't an address.") }
 		return url
 	}
 

@@ -2281,6 +2281,10 @@ original format, the janitor skips unused disk cleanup, and deleting a run that 
 its agent's legacy learning files there. With a rule or a regional key, deleting a run on a workspace disk
 removes only that run's folder. Use the same configuration on all servers and runners sharing a store.
 
+Deleting an agent leaves its folder, `agents/<agent>`, on its workspace's disk, and the log names both
+(`workspace_disk_agent_folder_kept`). Set `AGENTRUN_WORKSPACE_DISK_DELETE_AGENT_FOLDERS=1` on the server to delete the folder
+with the agent; while a computer still holds it, or the disk can't be reached, the delete then answers 503 and is sent again.
+
 Removing a rule changes where new disks are created. Serve still uses the recorded region of each existing
 disk. Keep its regional key available for access and for the janitor to finish outstanding disk deletions.
 
@@ -5499,7 +5503,7 @@ A sleeping run holds no computer of its own: its folder is there when it wakes, 
 left running may not be, unless the computer is one the agent keeps (`computer.persistent`).
 
 While it sleeps, the run reads `completed`, with `wake: {trigger_id, why, at}` beside it (and `pull_requests`, those it waits for), and makes no model call. The
-console shows it as Sleeping, with why and until when, and a person can remove the wake there. Each wake is a turn of
+console shows it as Resting, with why and until when, and a person can remove the wake there. Each wake is a turn of
 the run: a spend cap a person set on it holds over all of them, and pauses the run when it is reached. A run with no cap
 can wake itself too.
 
@@ -5548,6 +5552,40 @@ For whoever runs the server:
   ahead at most, and the run is told when it comes. An older server turns such a wake off.
 - **What the run reads** is a sentence of the server's. Its own reason and the names in an event stand in a block marked
   untrusted, so they never pass for a person's words.
+
+#### One heavy command on a second computer: `AGENTRUN_OFFLOAD=1`
+
+Off by default. Set it on the server and on each runner, and the runs of an agent that has the tool `offload` may take a
+second computer for one heavy command. The server needs a Modal key and Modal's prices,
+`AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_MODAL` and `AGENTRUN_COMPUTE_USD_PER_GIB_SECOND_MODAL`: with no price the call is
+refused. It is refused too where the run's own computer is a person's own, paired with the server, and where the run may
+not use `bash`, or `bash` asks for approval or has a `policy`. Which other runs may, and how many at once, is for the
+launch hook's host to say, below. The agent calls it so:
+
+```json
+{ "command": "pnpm install && pnpm test", "size": 16, "files": ["reports/junit.xml"] }
+```
+
+`size` is 4, 8 or 16 processors, with 4 GiB of memory each. The git repository the run's folder is in is copied to the
+computer: the files git tracks and the new ones it does not ignore, at most 300 MB and 50,000 files.
+Where it fits, git's history goes along, with whatever was ever committed. Git's settings and hooks, files whose names say they hold secrets (`.env*`, `*.pem`, `id_*`, `.npmrc`,
+`.netrc` and the like), files that hold a value the server keeps secret, and links that lead out of the repository stay
+behind, and the answer names them. The computer has the network the run's launch holds, or none, and none of the run's keys.
+
+The answer is the exit code and the end of the output. The whole log (its first 16 MB) and the `files` asked for, at most
+50 MB, are written into a new folder under `offload/` in the run's folder, as plain files. The computer is let go once the command ends, and at the run's rest,
+end, stop or cap; it lives 60 minutes at most. A run has one at a time, and no next one while the last is not known to be gone. Its time, up to when it is first let go, is on the run's cap and in
+its usage lines beside its own computer's: where the cap has no room for more of both, the second one is let go and the run
+goes on. A command whose computer is lost is said to be lost and never run again.
+
+On a server with a launch hook its host is asked before each one is made, signed as the hook's other requests are:
+`{"kind": "computer_check", "event_id", "run_id", "workspace", "caller", "call_id", "provider", "cpus", "memory_mb",
+"max_seconds"}`, what the server doesn't know left out. It answers 200 with `{"verdict": "allow"}`, a yes for that one
+computer within 60 seconds, or `{"verdict": "refuse", "message"}`, whose words the agent is given. Any other answer, or none
+within the hook's time, is no computer. Once the computer is gone the host is told, once:
+`{"kind": "computer_ended", "event_id", "run_id", "workspace", "call_id", "provider", "seconds"}`, `seconds` the time of it
+the run is billed for, left out where that is not final or none was made. A server that was lost tells nothing,
+so count one as taken until `max_seconds` have passed. The command and the names of files are in neither.
 
 #### Runs that lead a team: `AGENTRUN_RUN_TEAMS=1`
 
@@ -7850,6 +7888,13 @@ its title and times, reaches no person: the agent's call fails and says what is 
 title and place are covered as a question's words are: with a covered title the question is one to answer in words, and a
 covered place is left out.
 
+With `confirm` in it a question can ask for a yes to what it says (experimental): `wants: "confirm"` and no options. A client
+answers after the device's own lock let the person through: `"given": {"yes": true, "at": "2027-01-04T09:00:00Z"}`; a no is an
+answer in words. The server can't see that check and takes the word of the caller who answers. The yes is no proof of who
+gave it and approves no tool call: one that waits for an approval still waits. A yes is asked for only where the person sees
+the whole question, unchanged and alone: one with a covered word in it, one longer than 2,000 characters, and a fourth
+question that a fifth was added to, are to be answered in words.
+
 A run names up to `limits.max_files_per_run`, 20, ready files in `file_ids`: an unknown, pending or repeated one is
 `422` at `file_ids` before anything starts. Each is copied, never linked, into the run's `work/inputs/` at its `path`,
 folders kept, before the run's process starts, whatever its harness; a name already taken gets a suffix (`notes-2.txt`,
@@ -9855,7 +9900,17 @@ refused request was not sent, so the cap holds, and a higher cap would send it. 
 its cap, what the cap counted as taken (spent, and held for requests still answering) and the least the refused request
 needs (a cap above their sum sends it), what a new run that carries the same input needs for it (`fresh_needs_usd`, never
 below `needs_usd`; absent when it is not known), the least cap that sends it, the raise it is offered, the refusal's words above,
-and when it came. `least_cap_usd` is the very figure the words name ("Raise the cap to at least $X"), in whole
+and when it came.
+
+To resume with room for a tool call, add `work_needs_usd` to `spent_usd` and `held_usd`. Also allow for any computer
+hold renewed on wake, and for the extra input of the raise message at three times its uncached cost, since the request,
+a typical step and the answer kept back each count it. The figure assumes the same uncached input and minimum output as
+`fresh_needs_usd`. At that cost, the request goes without a wrap-up note and its first tool call passes the wrap-up gate
+whether the answer is booked before or after the call. A more expensive answer can raise the typical cost further, so
+the gate may still refuse the call. A paid tool also needs room for its own charge. The figure is never below
+`fresh_needs_usd` and is absent when unknown, for a paid call's refusal and on a plan.
+
+`least_cap_usd` is the very figure the words name ("Raise the cap to at least $X"), in whole
 cents and above the cap, carried from the refusal that wrote them, so a client shows it without parsing the sentence. The
 offered raise, `suggested_cap_usd`, is `spent_usd` + 10 × `needs_usd` rounded up to a whole dollar, and always above the
 cap, so a `PATCH` with it (below) resumes the run; it is absent with the other figures. The figures come from the refusal's own start mark, so a

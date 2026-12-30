@@ -538,6 +538,9 @@ export type UpdatedRun = RunRow & { readonly save?: boolean };
 export interface RunLaunchInput {
   readonly body: unknown;
   readonly sealed?: Uint8Array | null;
+  /** The census the row begins with (RunLaunchRow.census): what cuts the files a run is started with (earlier-run.ts).
+   *  Absent: none. */
+  readonly census?: string;
 }
 
 /** The census an end that erased a launch's sealed bytes writes when it has none made under them (RunLaunchRow.census): what
@@ -1317,8 +1320,9 @@ export interface Agents {
   hasExternalVersion(agentId: string, version: string): Promise<boolean>;
   /** The revision that maps `version` of its owning system, or undefined before that version's first run. */
   externalRevision(agentId: string, version: string): Promise<RevisionRow | undefined>;
-  /** The agents, by `archived` (default false). A purged agent (Agents.purge) only with `purged`: what a total counts. */
-  list(options?: { archived?: boolean; purged?: boolean; workspace?: string }): Promise<AgentRow[]>;
+  /** The agents, by `archived` (default false; `any`: both, in one read, so one archived or unarchived meanwhile is never
+   *  missed). A purged agent (Agents.purge) only with `purged`: what a total counts. */
+  list(options?: { archived?: boolean | "any"; purged?: boolean; workspace?: string }): Promise<AgentRow[]>;
   /** The agent's workspace (null: none, made unscoped), or undefined when there is no such agent. `workspace` given to
    *  `list`: only the agents in it. */
   workspace(id: string): Promise<string | null | undefined>;
@@ -2232,6 +2236,12 @@ export interface ComputerIntervals {
   /** The computer's row, made: a second call for the same provider and id changes nothing (a retried create answers the
    *  computer it made). */
   opened(row: Omit<ComputerIntervalRow, "kept" | "endedAt" | "bookedMs" | "connectedAt">): Promise<void>;
+  /** The row opened as `placeholder`, before a create whose computer had no id yet, is that of the computer it made:
+   *  `providerId`, with the figures its provider gave. Null: nothing was made, and the row goes. Only an open row with
+   *  nothing booked is changed; false where there is none. */
+  made?(provider: string, placeholder: string, providerId: string | null, figures?: Pick<ComputerIntervalRow, "gpuType" | "gpuCount" | "cpus" | "memoryMb" | "diskGb">): Promise<boolean>;
+  /** Every run's computers of `kind` with no end yet, by when each was made. */
+  openOf?(kind: string): Promise<ComputerIntervalRow[]>;
   /** A claim's connection to the computer stood at `at`: written only while none is, so a later one never moves it. A
    *  computer with no row, or with one of a build that did not keep it, is left as it is. */
   connected?(provider: string, providerId: string, at: number): Promise<void>;

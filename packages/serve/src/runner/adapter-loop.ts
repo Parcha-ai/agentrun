@@ -154,7 +154,7 @@ import type { ParkCause } from "../workspace/computer-kept.js";
 import type { LeftCommand, LeftEnd } from "../workspace/open-commands.js";
 import type { ScriptComputer } from "../workspace/run-tools.js";
 import { journalSessions } from "./sessions.js";
-import { allowanceRefusal, allowanceRoomOf, CAP_TOLERANCE, capReachOf, centsMoney, DECISION_SESSION, EndReports, FIT_TOLERANCE, freeLimitNearest, freeRequestsIn, freeWrapUpDue, freeWrapUpWords, localRequestsIn, noteFor, OVER_CAP_END, overCapEnd, overCapOf, paidRefusal, type PricedRequest, requestFigures, roomLeftUsd, runCap, SPEND_CAP_REACHED, typicalCost, wrapUpWords, type RunCap, type RunCapOptions, type RunDecisions, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
+import { allowanceRefusal, allowanceRoomOf, CAP_TOLERANCE, capReachOf, centsMoney, DECISION_SESSION, EndReports, FIT_TOLERANCE, freeLimitNearest, freeRequestsIn, freeWrapUpDue, freeWrapUpWords, localRequestsIn, noteFor, OVER_CAP_END, overCapEnd, overCapOf, paidRefusal, type PricedRequest, requestFigures, roomLeftUsd, runCap, SPEND_CAP_REACHED, typicalCost, typicalForWork, workNeedsFor, wrapUpWords, type RunCap, type RunCapOptions, type RunDecisions, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { everWoke, goesOnAfter, mayOpenAgain, pauseTakesWakes, startsTurn, wokenInVain } from "../going-on.js";
 import { PORT_PROVIDER, portModels, type PortModels, refusedForItsWindow, tierProvider } from "../port-models.js";
 
@@ -2639,6 +2639,20 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           try {
             const answer = await theCap().before(request);
             staleReads = 0;
+            if (answer && "refuse" in answer && answer.figures?.freshStep0Usd !== undefined && answer.figures.freshNeedsUsd !== undefined) {
+              // A new claim reads the journal again. A late report or a stopped request can make its
+              // priced answers differ from the live events. Cover both readings of the same request.
+              const { freshStep0Usd: step0Usd, freshNeedsUsd: leastUsd, spentUsd, heldUsd = 0 } = answer.figures;
+              const { workNeedsUsd: _initial, ...figures } = answer.figures;
+              // The figure is only there to be read. When this second read fails, the refusal stands as it came, without
+              // it: the first reading alone may name too little.
+              const recovered = await capSessions.read(spec.session.key).then(pricedAnswers, () => undefined);
+              if (recovered === undefined) return { ...answer, figures };
+              const fresh = { leastUsd, step0Usd };
+              const typical = Math.max(typicalForWork(capNote.costs, fresh), typicalForWork(recovered, fresh));
+              const work = workNeedsFor(fresh, typical, spentUsd, heldUsd);
+              return { ...answer, figures: work === undefined ? figures : { ...figures, workNeedsUsd: work } };
+            }
             return answer;
           } catch (error) {
             if (spec.runCap.turnBudget && error instanceof FalCostLost) {
@@ -2836,13 +2850,14 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // its booking's capRate), as the reserve's other figures (requestFigures) are.
         const claimRateOf = specNow?.runCap?.rateOf;
         const costRecords = claimRateOf ? ratedRecords(claimRecords, claimRateOf, specNow?.runCap?.servedBy) : claimRecords;
+        const pricedAnswers = (records: readonly SessionRecord[]) => records.flatMap((record) => {
+          if (record.kind !== RUNNER_RECORDS.turn) return [];
+          const data = (record.data ?? {}) as { turn?: number; usd?: unknown; cut?: unknown; unsent?: unknown; givenBack?: unknown; estimated?: unknown; stopped?: unknown; rule?: unknown };
+          const own = typeof data.usd === "number" && data.usd > 0 && !data.cut && !data.unsent && !data.givenBack && !data.stopped && data.rule !== "owed";
+          return own && (data.turn === undefined || !notOwn.has(data.turn)) ? [data.usd as number] : [];
+        });
         const capNote: { costs: number[]; restUsd: number | null; live?: true; lastFigures?: RequestFigures; lastModel?: string; lastEffort?: string; lastRate?: number } = {
-          costs: costRecords.flatMap((record) => {
-            if (record.kind !== RUNNER_RECORDS.turn) return [];
-            const data = (record.data ?? {}) as { turn?: number; usd?: unknown; cut?: unknown; unsent?: unknown; givenBack?: unknown; estimated?: unknown; stopped?: unknown; rule?: unknown };
-            const own = typeof data.usd === "number" && data.usd > 0 && !data.cut && !data.unsent && !data.givenBack && !data.stopped && data.rule !== "owed";
-            return own && (data.turn === undefined || !notOwn.has(data.turn)) ? [data.usd as number] : [];
-          }),
+          costs: pricedAnswers(costRecords),
           restUsd: await restOf(),
         };
         /** A main-model request as the run's cap prices it at admission (RunCap.asked: its model, its input as the cap
@@ -3759,6 +3774,12 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         knownOfCut = cutWordsOf(rootEntries ?? []);
         const { jobKept, pending: pendingLookBack } = lookBackAtOpen(lookingBackOpen, rootEntries);
         claimPhase.move({ type: "recovery", pending: pendingLookBack });
+        // pi's: the answer a person's stop just cut is put in its conversation then, where its next request reads it.
+        const [journalNow, commitTo] = [gate.journal, harness];
+        const tellPiStopped = async (conversation: Conversation, entries?: readonly EntryRecord[]) => {
+          const note = piStoppedAnswer(entries ?? await entriesOf(journalNow, conversation.id, context), deps.redact);
+          if (note) await commitTo.commit((tx) => tx.appendEntry(conversation.id, piComputerNote(note, now()) as never), context);
+        };
         // A turn an earlier claim left open goes on from here: pi's as its session opens, a CLI's at recover(). A stop or
         // cancel written while the run had no runner comes first, so none of that turn's calls or requests starts after
         // it. Not known (the store did not answer) is never read as none: the claim is handed back, for a later one to
@@ -3789,6 +3810,12 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               const end = await interrupted("the turn its stop ends could not be cut");
               return deps.signal.aborted ? end : { state: "interrupted", uncut: true };
             }
+            // The old runner may have written pi's cut answer but lost its claim before the note. The untaken
+            // stop says who stopped it. Never reach back to an earlier answer if this request left none.
+            if (!record && !cut.cancel && rootEntries) {
+              const start = rootEntries.findLastIndex(({ kind }) => kind === REQUEST_STARTED || kind === "pi.user" || kind === KINDS.input || kind === KINDS.end);
+              await tellPiStopped(stopped, rootEntries.slice(start + 1));
+            }
             return await writeEnd(harness, stopped, gate, stopEnd(cut.cancel), [cut.commandId], await cutRows(claim, spec, "stopped"));
           }
           // A shutdown or a lost claim goes on to the open, as with no stop to read: once pi has its models, the release's
@@ -3817,12 +3844,6 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // pi takes the loss of a command into its turn in flight (tellBackground), and may have none to say it beside.
         const lostHere = record && spec.computerNote !== undefined ? (backgroundIn(rootEntries ?? [], true).lost ?? []) : [];
         computerNotes = [...dueComputerNotes(spec, rootEntries ?? []), ...lostHere.map((one) => lostNote({ key: lostKey(one), command: one.command }, deps.redact)), ...stoppedAnswerIn(rootEntries ?? [])];
-        // pi's: the answer a person's stop just cut is put in its conversation then, where its next request reads it.
-        const [journalNow, commitTo] = [gate.journal, harness];
-        const tellPiStopped = async (conversation: Conversation) => {
-          const note = piStoppedAnswer(await entriesOf(journalNow, conversation.id, context), deps.redact);
-          if (note) await commitTo.commit((tx) => tx.appendEntry(conversation.id, piComputerNote(note, now()) as never), context);
-        };
         // pi goes on with an open turn as its session opens, so its notes stand in the conversation before that. A pass that
         // runs no turn of the job's says none.
         const notesPlaced = new Set<number>();

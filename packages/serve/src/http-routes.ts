@@ -179,6 +179,7 @@ export const ROUTES: readonly Route[] = [
   { method: "POST", pattern: /^\/workspace\/archil\/test$/, name: "testWorkspaceArchil" },
   { method: "GET", pattern: /^\/workspace\/disk$/, name: "getWorkspaceDisk" },
   { method: "POST", pattern: /^\/workspace\/disk$/, name: "ensureWorkspaceDisk" },
+  { method: "DELETE", pattern: /^\/workspace\/disk$/, name: "deleteWorkspaceDisk" },
   { method: "GET", pattern: /^\/workspace\/disk\/files$/, name: "listWorkspaceDiskFiles" },
   { method: "GET", pattern: /^\/workspace\/disk\/files\/(.+)$/, name: "readWorkspaceDiskFile" },
   { method: "PUT", pattern: /^\/workspace\/disk\/files\/(.+)$/, name: "writeWorkspaceDiskFile" },

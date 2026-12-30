@@ -30,10 +30,11 @@ test("on a run with allowances, the budget card says what the refused step could
 
 test("the budget card says what the refused step needs by itself, where the park recorded it, and offers the same raise", () => {
   const figures = { spent_usd: 0.01, needs_usd: 0.06, least_cap_usd: 0.08 };
-  const card = budgetOf([park({ ...figures, fresh_needs_usd: 0.1234567 })], run);
+  const card = budgetOf([park({ ...figures, fresh_needs_usd: 0.1234567, work_needs_usd: 0.4 })], run);
   const without = budgetOf([park(figures)], run);
-  assert.deepEqual(card, { ...without, fresh_needs_usd: 0.123457 });
+  assert.deepEqual(card, { ...without, fresh_needs_usd: 0.123457, work_needs_usd: 0.4 });
   assert.equal("fresh_needs_usd" in without, false);
+  assert.equal("work_needs_usd" in without, false);
 });
 
 test("a park under a ceiling for the cap that sends a cut request whole offers a raise at least that cap", () => {

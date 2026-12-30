@@ -25,7 +25,7 @@ import { randomUUID } from "node:crypto";
 import { advanceUsageControl, consumeUsageEndCut, readUsageCut, readUsageHead } from "../usage-snapshots.js";
 import { JournalPositionChanged, RevisionMovedOn, TurnConflict } from "../store.js";
 import { AGENT_CREATES, claimCreate, commitReceipt, messageScope, turnScope, type MutationKey, readReceipt, reserveReceipt } from "../mutation-receipt.js";
-import { CLOSING, isClosing, messageWaits, neverReopens } from "../closing.js";
+import { CLOSING, isClosing, messageWaits, neverReopens, stopWaits } from "../closing.js";
 import { claimFence, storeNow, type StoreNow } from "../fence.js";
 import { endMarks, opensAt, pauseOpens, wakeNeedsKey } from "../own-wake.js";
 import { JOURNAL_FIRST_ID, type JournalLanding, newLanding, RunStorage, writeCopyLostAfterEnd } from "../journal/storage.js";
@@ -1534,7 +1534,7 @@ class SqliteStore implements Store, LeaseStore {
         return row && revisionOf(row);
       },
       list: async ({ archived = false, purged = false, workspace } = {}) =>
-        (await db.all<AgentRecord>(`SELECT ${AGENT_COLUMNS} FROM agents WHERE archived_at IS ${archived ? "NOT NULL" : "NULL"}${purged ? "" : " AND purged_at IS NULL"}${workspace === undefined ? "" : " AND workspace = ?"} ORDER BY created_at, id`, ...(workspace === undefined ? [] : [workspace]))).map(agentOf),
+        (await db.all<AgentRecord>(`SELECT ${AGENT_COLUMNS} FROM agents WHERE ${archived === "any" ? "1 = 1" : `archived_at IS ${archived ? "NOT NULL" : "NULL"}`}${purged ? "" : " AND purged_at IS NULL"}${workspace === undefined ? "" : " AND workspace = ?"} ORDER BY created_at, id`, ...(workspace === undefined ? [] : [workspace]))).map(agentOf),
       workspace: async (id) => {
         const row = await db.get<{ workspace: string | null }>("SELECT workspace FROM agents WHERE id = ?", id);
         return row && row.workspace;
@@ -3734,6 +3734,25 @@ class SqliteStore implements Store, LeaseStore {
           params: [row.provider, row.providerId, row.runId, row.kind, row.gpuType, row.gpuCount, row.cpus, row.memoryMb, row.diskGb, row.startedAt],
         }]);
       },
+      made: async (provider, placeholder, providerId, figures) => {
+        if (providerId !== null) {
+          const set = figures ? ", gpu_type = ?, gpu_count = ?, cpus = ?, memory_mb = ?, disk_gb = ?" : "";
+          const [made] = await db.write([{
+            sql: `UPDATE computer_intervals SET provider_id = ?${set} WHERE provider = ? AND provider_id = ? AND ended_at IS NULL AND booked_ms = 0`,
+            params: [providerId, ...(figures ? [figures.gpuType, figures.gpuCount, figures.cpus, figures.memoryMb, figures.diskGb] : []), provider, placeholder],
+          }]);
+          return (made?.changes ?? 0) === 1;
+        }
+        const gone = await db.transaction(async tx => {
+          const row = await tx.get<{ run_id: string }>("DELETE FROM computer_intervals WHERE provider = ? AND provider_id = ? AND ended_at IS NULL AND booked_ms = 0 RETURNING run_id", provider, placeholder);
+          if (row) await requireTimeSample(tx, d, row.run_id, "compute_time", now());
+          return row;
+        }, { full: true });
+        if (gone) await this.#sampleReleased(gone.run_id);
+        return gone !== undefined;
+      },
+      openOf: async (kind) =>
+        (await db.all<ComputerIntervalRecord>("SELECT run_id, provider, provider_id, kind, gpu_type, gpu_count, cpus, memory_mb, disk_gb, started_at, kept, ended_at, booked_ms, connected_at FROM computer_intervals WHERE ended_at IS NULL AND kind = ? ORDER BY started_at, provider, provider_id", kind)).map(intervalOf),
       connected: async (provider, providerId, at) => {
         await db.write([{ sql: "UPDATE computer_intervals SET connected_at = ? WHERE provider = ? AND provider_id = ? AND connected_at = 0", params: [at, provider, providerId] }]);
       },
@@ -4716,7 +4735,7 @@ class SqliteStore implements Store, LeaseStore {
     const result = await this.#db.transaction(async (tx) => {
       await lockCommandsOf(tx, runId);
       if (slot) await reserveReceipt(tx, slot, this.#now);
-      if (neverReopens(kind, body) && (await isClosing(tx, runId))) throw new RunFinal(runId);
+      if (neverReopens(kind, body) && ((await isClosing(tx, runId)) || (await stopWaits(tx, runId)))) throw new RunFinal(runId);
       if (questionMark !== undefined) {
         // Journal commits, claims, cancellation and every command move list_mark in their
         // own transaction. Lock the version through insert, including across API processes.

@@ -913,7 +913,7 @@ export function edgesIn(values: readonly string[]): (before: string, after: stri
 
 /** Whose words a record's message is, for messageRecords: a sub-agent's (its transcript names it, the SDK's message the
  *  call it was started by), the run's own transcript (`said:`, JournalSessionStore), or the main conversation's. */
-const speakerOf = (record: Record<string, unknown>, id: unknown): string => {
+export const speakerOf = (record: Record<string, unknown>, id: unknown): string => {
   const child = [record.agentId, record.parent_tool_use_id].find((one) => typeof one === "string" && one !== "");
   return `${typeof id === "string" && id.startsWith("said:") ? "said" : "main"}:${child ?? ""}`;
 };

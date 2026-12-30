@@ -234,17 +234,103 @@ export function webSearchLines(answerText, expanded, theme) {
   return [head, ...preview(lines, 5, expanded, theme, (line) => line)];
 }
 
+const EDIT_DIFF_LINES = 40;
+const EDIT_DIFF_INPUT_LINES = 1000;
+const EDIT_PAIR_KEYS = [["oldText", "newText"], ["old_string", "new_string"], ["old_text", "new_text"]];
+
+function editPair(entry) {
+  if (!entry || typeof entry !== "object") return undefined;
+  for (const [oldKey, newKey] of EDIT_PAIR_KEYS) {
+    if (typeof entry[oldKey] === "string" && typeof entry[newKey] === "string") {
+      return { oldText: entry[oldKey], newText: entry[newKey] };
+    }
+  }
+  return undefined;
+}
+
+function editPairs(args) {
+  if (!args || typeof args !== "object") return [];
+  let list = args.edits === undefined ? [] : args.edits;
+  if (typeof list === "string") {
+    try {
+      list = inert(JSON.parse(list));
+    } catch {
+      return [];
+    }
+  }
+  // Pi accepts one object as a list of one and applies a top-level pair last.
+  const pairs = (Array.isArray(list) ? list : [list]).map(editPair);
+  const last = editPair(args);
+  if (last) pairs.push(last);
+  return pairs.every(Boolean) ? pairs : [];
+}
+
+function replacementLines(text) {
+  const lines = text.split("\n");
+  if (lines.at(-1) === "") lines.pop();
+  return lines;
+}
+
+/** The call gives no file positions. Let pi colour the lines without numbers, expanding tabs before pi can mistake
+ *  them for padding in the number column. Count all replacements and their separators against one preview limit. */
+function editArgsDiff(args, expanded) {
+  const lines = [];
+  let total = 0;
+  const append = (rows, prefix = "") => {
+    const count = expanded ? rows.length : Math.min(rows.length, EDIT_DIFF_LINES - lines.length);
+    for (let i = 0; i < count; i++) lines.push(prefix + rows[i].replaceAll("\t", "   "));
+    total += rows.length;
+  };
+
+  // Diffing unrelated blocks takes quadratic time on every redraw. Count both sides of the whole call
+  // before diffing any pair so a batch of smaller replacements cannot exceed the 1,000-line limit.
+  const replacements = editPairs(args).map(({ oldText, newText }) => {
+    const before = oldText.replace(/\r\n?/g, "\n");
+    const after = newText.replace(/\r\n?/g, "\n");
+    return { before, after, removed: replacementLines(before), added: replacementLines(after) };
+  });
+  const inputLines = replacements.reduce((sum, pair) => sum + pair.removed.length + pair.added.length, 0);
+  for (const { before, after, removed, added } of replacements) {
+    if (before === after) continue;
+    if (inputLines > EDIT_DIFF_INPUT_LINES) {
+      if (total) append([""]);
+      append(removed, "- ");
+      append(added, "+ ");
+    } else {
+      // A replacement can end mid-line: end the side that does, so a shared last line stays context. Where only the line
+      // breaks at the end differ they are the whole change, so each one shows as an empty line.
+      const sides = [before, after];
+      const breaksOnly = sides.map((text) => text.replace(/\n+$/, "")).every((text, _, [first]) => text === first);
+      const [was, now] = sides.map((text) => breaksOnly || (text && !text.endsWith("\n")) ? `${text}\n` : text);
+      const { diff } = P.generateDiffString(was, now);
+      if (!diff) continue;
+      if (total) append([""]);
+      append(diff.split("\n").map((line) => line.replace(/^([+-\s])\s*\d*\s/, "$1 ")));
+    }
+  }
+  if (total > lines.length) lines.push(`... ${total - lines.length} more lines`);
+  return lines.join("\n") || undefined;
+}
+
 /** The tools drawn here as pi's own are: pi's read, write, edit, bash and grep (AgentRun's are pi's, by the same names),
  *  and AgentRun's web tools. The edit tool's call is drawn without its preview, which reads the file on this machine:
- *  the file is in the run's sandbox. AgentRun's grep caps its matches with `maxMatches`, which pi's renderer reads as
- *  `limit`. Any other tool is drawn as pi draws a tool it has no renderer for: its name, arguments and text. */
+ *  the file is in the run's sandbox. When an edit succeeds without `details.diff`, its change is drawn from the call's
+ *  own arguments. AgentRun's grep caps its matches with `maxMatches`, which pi's renderer reads as `limit`. Any other
+ *  tool is drawn as pi draws a tool it has no renderer for: its name, arguments and text. */
 function toolDefinitions() {
   const edit = P.createEditToolDefinition(CWD);
   const grep = P.createGrepToolDefinition(CWD);
   return new Map([
     ["read", P.createReadToolDefinition(CWD)],
     ["write", P.createWriteToolDefinition(CWD)],
-    ["edit", { ...edit, renderCall: (args, theme, context) => edit.renderCall(args, theme, { ...context, argsComplete: false }) }],
+    ["edit", {
+      ...edit,
+      renderCall: (args, theme, context) => edit.renderCall(args, theme, { ...context, argsComplete: false }),
+      renderResult: (result, options, theme, context) => {
+        const diff = !context.isError && !options?.isPartial && !result?.details?.diff ? editArgsDiff(context.args, options?.expanded) : undefined;
+        return edit.renderResult(diff ? { ...result, details: { ...result?.details, diff } } : result, options, theme, context);
+      },
+    }],
     ["bash", P.createBashToolDefinition(CWD)],
     ["grep", { ...grep, renderCall: (args, theme, context) => grep.renderCall({ ...args, limit: args?.limit ?? args?.maxMatches }, theme, context) }],
     ["web_fetch", webFetch],
