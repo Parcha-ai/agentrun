@@ -423,7 +423,7 @@ test("a runner closes while the provider never answers the second one's delete: 
   await turns(() => over);
 });
 
-test("one listing is no proof: a row whose computer is missing from it is deleted by its id, and only that answer closes the row", async (t) => {
+test("one listing is no proof: a row whose computer is missing from it is deleted by its id where its labels fit, and only that answer closes the row", async (t) => {
   const answers = [];
   const one = await setUp(t, { on: { list: async () => ({ ok: true, value: [] }), release: async (ref, machines) => answers.shift() ?? (machines.delete(ref.id) ? { ok: true, value: undefined } : { ok: false, error: { code: "not_found", message: "none" } }) } });
   const down = { ok: false, error: { code: "unreachable", message: "down" } };
@@ -441,14 +441,19 @@ test("one listing is no proof: a row whose computer is missing from it is delete
   assert.equal(one.account.machines.size, 0, "deleted by the id its row holds");
   assert.notEqual((await one.rows())[0].endedAt, null);
 
-  const other = await setUp(t, { on: { list: async () => ({ ok: true, value: [] }), release: async () => answers.shift() ?? { ok: false, error: { code: "not_found", message: "none" } } } });
-  answers.push(down);
-  const second = await other.claim();
-  await taken(second);
-  await second.release();
+  // A row that holds the id of the run's own computer: refused, that computer left alone, the row open and said.
+  const other = await setUp(t);
+  other.account.machines.set("own-1", { id: "own-1", labels: runLabels("run-1", 1) });
+  await other.store.computerIntervals.opened({ runId: "run-1", provider: "modal", providerId: "own-1", kind: "offload", cpus: 4, memoryMb: 16384, gpuType: null, gpuCount: null, diskGb: null, startedAt: T0 });
   other.holds["run-1"] = { epoch: 1, runner: null };
   await sweepOffload(other.left());
-  assert.notEqual((await other.rows())[0].endedAt, null, "not found is the proof");
+  assert.deepEqual([[...other.account.machines.keys()], (await other.rows())[0].endedAt], [["own-1"], null]);
+  assert.match(other.lines.join("\n"), /own-1 is in no list and could not be let go/);
+  const [, id, asked] = other.account.calls.find(([name]) => name === "releaseById");
+  assert.deepEqual([id, asked["agentrun.run"], asked[ROLE], asked["agentrun.run.server"]], ["own-1", "run-1", "offload", await serverIdOf(other.store)]);
+  other.account.machines.delete("own-1");
+  await sweepOffload(other.left());
+  assert.notEqual((await other.rows())[0].endedAt, null, "none found is the proof");
 });
 
 /** GET /runs/{id}/usage's compute lines, over the run's rows and what its ledger booked. */

@@ -150,14 +150,14 @@ export async function letGoLeft(deps: LeftDeps, of: LeftOf): Promise<number> {
       if (!over(row)) {
         if (kept.has(row.providerId)) continue;
         // Not in the list: one being made may still land until OFFLOAD_LAND_MS, and of one with an id one listing is no
-        // proof: it is deleted by its id, and only a delete that worked or found none says it is gone.
+        // proof: it is deleted by its id, where its own labels say it is this one, and only an ok says it is gone.
         if (waiting(row)) {
           if (now() - row.startedAt < OFFLOAD_LAND_MS) continue;
         } else {
           if (!(await of.may())) return open.length;
-          const released = await within(OFFLOAD_LET_GO_MS, made.provider.release({ id: row.providerId, name: row.providerId }, "delete"));
-          if (!goneBy(released)) {
-            log(`run ${runId}'s second computer ${row.providerId} is in no list and could not be let go: ${redactedProviderText(released.ok ? "" : released.error, secrets)}`);
+          const released = await within(OFFLOAD_LET_GO_MS, made.provider.releaseById?.(row.providerId, labels) ?? Promise.resolve(fail("unsupported", "its provider deletes none by its id")));
+          if (!released.ok) {
+            log(`run ${runId}'s second computer ${row.providerId} is in no list and could not be let go: ${redactedProviderText(released.error, secrets)}`);
             continue;
           }
         }

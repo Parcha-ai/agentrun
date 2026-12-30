@@ -51,6 +51,13 @@ export function vendor(on = {}, client = { call: async () => ok({}), close() {} 
       return machines.delete(ref.id) ? ok(undefined) : { ok: false, error: { code: "not_found", message: "no such machine" } };
     },
   };
+  provider.releaseById = async (id, labels) => {
+    calls.push(["releaseById", id, labels]);
+    if (on.releaseById) return on.releaseById(id, machines);
+    const one = machines.get(id);
+    if (one && Object.entries(labels).some(([name, value]) => one.labels[name] !== value)) return { ok: false, error: { code: "refused", message: "not the computer expected" } };
+    return one ? provider.release({ id, name: id }, "delete") : ok(undefined);
+  };
   return { provider, machines, calls, names: () => calls.map(([name]) => name), specs: () => calls.filter(([name]) => name === "create").map(([, spec]) => spec) };
 }
 

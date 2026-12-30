@@ -45,6 +45,7 @@ such as a refusal, a computer that is gone or a vendor that said no, is a result
 | `network(ref, policy?)` | Reads the network back; with a policy, sets it, or refuses in words. Never wider than asked. A remote computer's network is fixed at create: a change is refused `refused`, and asking for the network it has answers ok. |
 | `connect(ref)` | A connection to the computer, after `hello`. It refuses a `hello` whose protocol, version, kind or groups differ from what it declared. |
 | `release(ref, how)` | `delete`, `stop` where declared, or `detach` (an agent's computer, kept with its state) where `persistence` is declared. An undeclared `stop` or `detach` is refused in words, with the computer left as it was. Idempotent: a computer already gone is ok. A deleted computer stays gone: no later call, a read included, brings it back. |
+| `releaseById?` | Deletes a run's computer whose id alone is known, once its own labels are the ones the caller expects; any other machine is refused and left as it is. |
 | `extend?` | Moves the deadline later, never earlier, and never past the provider's cap counted from create. |
 | `stream?` | A URL that shows the screen live, the vendor's own. A vendor with none leaves it out: `watch` is the live view. |
 | `watch?` | The computer's live view: frames, and input on what it answers. A computer with a screen gives it. |

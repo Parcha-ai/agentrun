@@ -3476,14 +3476,6 @@ export class HostedProvider implements ComputerProvider {
 	 * computer and detach keeps an agent's own.
 	 */
 	async release(ref: ComputerRef, how: ReleaseHow, { signal, claim }: ReleaseContext = {}): Promise<Result<void>> {
-		// Its id alone is known, given as its name too: the machine says its own. One not made here is no proof of a delete.
-		if (how === "delete" && ref?.name === ref?.id && typeof ref?.id === "string" && MACHINE_ID.test(ref.id)) {
-			const found = await this.#get(ref.id, signal);
-			if (!found.ok) return found;
-			if (found.value === undefined) return ok(undefined);
-			if (!ours(found.value.labels)) return this.#fail("refused", `the ${this.#label} machine ${ref.id} is not this provider's, so it is left as it is`);
-			return this.release({ id: ref.id, name: found.value.labels[NAME_LABEL]! }, how, { ...(signal ? { signal } : {}), ...(claim ? { claim } : {}) });
-		}
 		const problem = this.#refProblem(ref);
 		if (problem) return this.#fail("invalid", problem);
 		if (this.#ledger && (how === "detach" || how === "stop")) {
@@ -3528,6 +3520,25 @@ export class HostedProvider implements ComputerProvider {
 		const done = await this.#delete(ref, found.value, signal);
 		if (done.ok && this.#ledger && found.value.labels[OWNER_LABEL] !== undefined) await this.#forget(ref);
 		return done;
+	}
+
+	async releaseById(id: string, labels: Record<string, string>, { signal }: CallContext = {}): Promise<Result<void>> {
+		if (typeof id !== "string" || !MACHINE_ID.test(id)) return this.#fail("invalid", `${String(id)} is not ${a(this.#label)} machine id`);
+		if (!labels[RUN_LABEL]) return this.#fail("invalid", `a delete by id says whose computer it expects: the label ${RUN_LABEL}`);
+		const none = (machine: Machine | undefined) => machine === undefined || machine.state === "gone";
+		const found = await this.#get(id, signal);
+		if (!found.ok) return found;
+		if (none(found.value)) {
+			await pause(this.#timeouts.pollMs, signal);
+			const again = await this.#get(id, signal);
+			if (!again.ok) return again;
+			return none(again.value) ? ok(undefined) : this.#fail("not_ready", `the ${this.#label} machine ${id} was not found once, and then was`);
+		}
+		const own = found.value!.labels;
+		if (!ours(own) || Object.entries(labels).some(([key, value]) => own[key] !== value)) return this.#fail("refused", `the ${this.#label} machine ${id} is not the computer expected, so it is left as it is`);
+		const ref = { id, name: own[NAME_LABEL]! };
+		const done = await this.release(ref, "delete", signal ? { signal } : {});
+		return done.ok ? this.#settle(ref, signal) : done;
 	}
 
 	async #delete(ref: ComputerRef, machine: Machine, signal?: AbortSignal): Promise<Result<void>> {
