@@ -1203,6 +1203,23 @@ test("a folder that can't be read and held nothing saved rules out the archives 
 	assert.equal(written(sink).length, 6);
 });
 
+test("a folder that held nothing saved and whose own listing fails another way fails the sync with that code, before anything is read, written or removed", async () => {
+	for (const code of ["timeout", "unreachable"]) {
+		const { state, sink, client, sync } = overCap(sorted([dir("was"), file("was/a"), file("old")]));
+		assert.equal((await sync.baseline()).ok, true);
+		const { call } = client;
+		let fails = true;
+		client.call = (method, params) => (method === "files.list" && params.path === "/workspace/n/own" ? (fails ? { ok: false, error: { code, message: "no answer" } } : { ok: true, value: { entries: [], truncated: false } }) : call(method, params));
+		state.entries = sorted([dir("n"), dir("n/own", 0o700), ...many("n/src", 6), file("was")]);
+		const { error } = await sync.sync();
+		assert.deepEqual([error.code, error.message], [code, "files.list of /workspace/n/own: no answer"]);
+		assert.deepEqual([sink.calls, state.reads, state.tars], [[], [], []]);
+		fails = false;
+		assert.equal((await sync.sync()).ok, true);
+		assert.equal(written(sink).length, 7);
+	}
+});
+
 test("a folder that can't be read at the depth a listing ends at is left out alone too, though its own listing is refused", async () => {
 	const deep = Array.from({ length: 16 }, (_, i) => `d${i}`).join("/");
 	const parents = Array.from({ length: 16 }, (_, i) => dir(deep.split("/").slice(0, i + 1).join("/")));

@@ -825,6 +825,20 @@ export class FolderSync {
 		const heavy = got.value.unkept.reduce((sum, { bytes }) => sum + bytes, 0) > SYNC_WINDOW_BYTES ? got.value.unkept.flatMap(({ path }) => ancestorsOf(path)) : [];
 		/** The directories no archive takes whole, downloaded or not; `cut` below has those over a file being written too. */
 		const never = new Set([...(over?.cut ?? NO_PATHS), ...shut, ...heavy]);
+		/** Whether a file is listed as another than the one saved, and whether one listed as saved is due its second read. */
+		const differs = (path: string, entry: FileEntry) => {
+			const known = manifest.get(path);
+			return known?.type !== "file" || known.size !== entry.size || known.mtimeMs !== entry.mtimeMs;
+		};
+		const due = (path: string) => manifest.get(path)?.settled === false && at - (this.#racy.get(path) ?? Number.POSITIVE_INFINITY) >= RACY_MS;
+		// One that can't be read ends such an archive too where nothing of it was saved, so it is looked for beside what is
+		// read, before anything is written. Only one whose mode shuts someone out is asked for: any other can be read.
+		const beside = new Set<string>();
+		for (const [path, entry] of listing) if (entry.type === "file" && (differs(path, entry) || due(path))) for (const dir of ancestorsOf(path)) beside.add(dir);
+		const hidden = [...listing].filter(([path, entry]) => entry.type === "dir" && !holdsNow.has(path) && !heldBefore.has(path) && (closed.has(path) || (entry.mode & 0o555) !== 0o555) && ancestorsOf(path).some((dir) => beside.has(dir))).map(([path]) => path);
+		const alsoShut = await this.#unreadable(hidden, closed, signal);
+		if (!alsoShut.ok) return alsoShut;
+		for (const path of alsoShut.value) for (const dir of [path, ...ancestorsOf(path)]) never.add(dir);
 
 		// What changed: a type that differs is removed first, with what the manifest holds under it.
 		// Each test below walks a path's ancestors against a set, never a list of directories against every path: a sync runs
@@ -852,14 +866,12 @@ export class FolderSync {
 		const open = (path: string) => stuck.size === 0 || !atOrUnder(path, stuck);
 
 		const newDirs = new Set([...listing].filter(([path, entry]) => entry.type === "dir" && manifest.get(path)?.type !== "dir" && open(path)).map(([path]) => path));
-		const due = (path: string) => manifest.get(path)?.settled === false && at - (this.#racy.get(path) ?? Number.POSITIVE_INFINITY) >= RACY_MS;
 		let files: [string, FileEntry][] = [];
 		// Those the listing shows as they were saved, due their second read alone.
 		let again: [string, FileEntry][] = [];
 		for (const [path, entry] of listing) {
 			if (entry.type !== "file" || !open(path) || unsaved.has(path) || moving.has(path)) continue;
-			const known = manifest.get(path);
-			if (known?.type !== "file" || known.size !== entry.size || known.mtimeMs !== entry.mtimeMs) files.push([path, entry]);
+			if (differs(path, entry)) files.push([path, entry]);
 			else if (due(path)) again.push([path, entry]);
 		}
 		// Few bytes are read with the rest. More are summed in the computer while the rest is read, and only one whose sum is
@@ -867,15 +879,6 @@ export class FolderSync {
 		if (again.reduce((sum, [, entry]) => sum + entry.size, 0) < SUMMED_BYTES) {
 			files.push(...again);
 			again = [];
-		}
-		// One that can't be read ends such an archive too where nothing of it was saved, so it is looked for beside what is
-		// read. Only one whose mode shuts someone out is asked for: any other can be read.
-		const beside = new Set([...files, ...again].flatMap(([path]) => ancestorsOf(path)));
-		const hidden = [...listing].filter(([path, entry]) => entry.type === "dir" && !holdsNow.has(path) && !heldBefore.has(path) && (closed.has(path) || (entry.mode & 0o555) !== 0o555) && ancestorsOf(path).some((dir) => beside.has(dir))).map(([path]) => path);
-		if (hidden.length > 0) {
-			const found = await this.#unreadable(hidden, closed, signal);
-			// Not told, an archive above one stops at it, and what it did not reach is read file by file.
-			if (found.ok) for (const path of found.value) for (const dir of [path, ...ancestorsOf(path)]) never.add(dir);
 		}
 		const cut: ReadonlySet<string> = above.size > 0 ? new Set([...never, ...above]) : never;
 		// A new directory whose parent is no new one is pulled whole, as one tar, where it holds a file: each file is filed
@@ -1221,8 +1224,9 @@ export class FolderSync {
 	}
 
 	/** Of `dirs`, the ones a files.list of their own refuses: unreadable, so what the listing left out of them is unknown.
-	 *  One of `closed` refused already, in the listing. One gone since the listing (not_found, not_dir) holds nothing, and is not one. A call that failed any other way (the
-	 *  computer away, the signal aborted) says nothing of its directory, and is the answer. */
+	 *  One of `closed` refused already, in the listing. One gone since the listing (not_found, not_dir) holds nothing, and
+	 *  is not one. A call that failed any other way (the computer away, the signal aborted) says nothing of its directory,
+	 *  and is the answer. */
 	async #unreadable(dirs: readonly string[], closed: ReadonlySet<string>, signal?: AbortSignal): Promise<Result<string[]>> {
 		const slots = new Slots(IN_FLIGHT);
 		const listed = await Promise.all(
