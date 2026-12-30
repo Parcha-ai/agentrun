@@ -951,15 +951,15 @@ export function streamScreen(redact: (text: string) => string, held: () => reado
  *  covered in it (redact.ts coveredEdges). */
 const wentOn = (before: string, text: string, values: readonly string[]): string => coveredEdges([before, text], values.filter((one) => one.length >= MIN_SECRET), true)?.[1] ?? text;
 
-/** What a client asked of a thread's history: which thread, whether its list comes newest first, and whether it is asked
- *  from its end (no cursor). */
-export type PageAsked = { readonly threadId: unknown; readonly newestFirst: boolean; readonly fromEnd: boolean };
+/** What a client asked of a thread's history: which thread, whether its list comes newest first, whether it is asked from
+ *  its end (no cursor), and whether it is of one turn alone (`turnId`), whose end is no end of the thread. */
+export type PageAsked = { readonly threadId: unknown; readonly newestFirst: boolean; readonly fromEnd: boolean; readonly oneTurn: boolean };
 /** The history `params` asks for with `method` (app-server's defaults: items oldest first, turns newest first). */
 export function pageAsked(method: unknown, params: unknown): PageAsked | undefined {
   if (method !== "thread/items/list" && method !== "thread/turns/list" && method !== "thread/resume") return undefined;
   const { threadId, initialTurnsPage, ...rest } = (params ?? {}) as Record<string, unknown>;
   const page = (method === "thread/resume" ? (initialTurnsPage ?? {}) : rest) as { sortDirection?: unknown; cursor?: unknown };
-  return { threadId, newestFirst: method === "thread/items/list" ? page.sortDirection === "desc" : page.sortDirection !== "asc", fromEnd: (page.cursor ?? null) === null };
+  return { threadId, newestFirst: method === "thread/items/list" ? page.sortDirection === "desc" : page.sortDirection !== "asc", fromEnd: (page.cursor ?? null) === null, oneTurn: method === "thread/items/list" && (rest.turnId ?? null) !== null };
 }
 
 type Said = { type?: unknown; text?: unknown };
@@ -1014,7 +1014,7 @@ function threadSeams(held: () => readonly string[]): { covered(message: RpcMessa
       if (list !== result.thread.turns) out = { ...out, thread: { ...result.thread, turns: list } };
     }
     if (!asked) return out === result ? message : { ...message, result: out };
-    const { threadId, newestFirst, fromEnd } = asked;
+    const { threadId, newestFirst, fromEnd, oneTurn } = asked;
     if (Array.isArray(result.initialTurnsPage?.data)) {
       const { list, said } = read(result.initialTurnsPage.data as Entry[], { newestFirst, part: true });
       if (said && newestFirst && fromEnd) keep(threadId, said);
@@ -1022,7 +1022,7 @@ function threadSeams(held: () => readonly string[]): { covered(message: RpcMessa
     }
     if (Array.isArray(result.data)) {
       const { list, said } = read(result.data as Entry[], { newestFirst, part: true });
-      if (said && (newestFirst ? fromEnd : (result.nextCursor ?? null) === null)) keep(threadId, said);
+      if (said && !oneTurn && (newestFirst ? fromEnd : (result.nextCursor ?? null) === null)) keep(threadId, said);
       if (list !== result.data) out = { ...out, data: list };
     }
     return out === result ? message : { ...message, result: out };

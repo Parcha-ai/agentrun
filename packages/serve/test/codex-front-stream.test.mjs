@@ -466,6 +466,15 @@ test("a thread read as a page of items goes on from its end", () => {
   assert.deepEqual(live("turn/completed", turn([said(`${THREE} as said.`, "3"), said("Done.", "4")])).at(-1).params.turn.items.map(({ text }) => text), [`${COVERED} as said.`, "Done."]);
 });
 
+for (const sortDirection of ["asc", "desc"]) {
+  test(`the items of one older turn, ${sortDirection}, leave the thread's own end as it was`, () => {
+    const { screen } = historyOf("thread/items/list", { sortDirection: "desc" }, { data: entries(TWO, `It is ${ONE}`), nextCursor: null });
+    screen({ id: 2, result: { data: entries("An older turn."), nextCursor: null } }, pageAsked("thread/items/list", { threadId: "t", turnId: "old", sortDirection }));
+    const [started] = screen({ method: "item/started", params: { threadId: "t", turnId: "tu", item: said(`${THREE} as said.`, "3") } });
+    assert.equal(started.params.item.text, `${COVERED} as said.`);
+  });
+}
+
 test("a history with nothing to cover is the one given", () => {
   const data = entries("Plain words.", "And more.");
   assert.equal(historyOf("thread/items/list", { sortDirection: "desc" }, { data, nextCursor: null }).result.data, data);
