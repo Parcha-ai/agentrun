@@ -31,6 +31,7 @@ const { runTimeline } = await import("../dist/store-reads/journal.js");
 const { endedReason, STOPPED_WHILE_SENDING, UNANSWERED_AT_CANCEL, WITHDRAWN_BY_STOP } = await import("../dist/store/store.js");
 const { Fenced } = await import("../dist/store/index.js");
 const { BACKGROUND_CONTEXT: ctx } = await import("@earendil-works/chord/context");
+const { unbegunMessages } = await import("../dist/runner/unbegun-messages.js");
 after(closeOpenSessions);
 
 const RUN = "run-1";
@@ -551,6 +552,58 @@ for (const [harness, title, placed, receipt] of [
     }
   });
 }
+
+test("codex: a message stopped while the resend notice is being flushed stays stopped and a later message is answered once", { timeout: 120_000 }, async (t) => {
+  const w = await world(t, "codex", { lose: true });
+  const runnerA = w.start("runner-a");
+  const first = await w.settled("the first turn's end");
+  await runnerA.close();
+  loseCodexSend(w, true, false);
+  w.state.losing = true;
+  const waiting = unbegunMessages();
+  await waiting.took("m1", () => w.server.runs.reopen(RUN, { kind: "steer", body: { text: "Say it again.", message_id: "m1" } }));
+  await w.server.flush();
+  w.start("runner-b", 2_000);
+  await until(() => w.state.lost === 1, "the take is lost with the runner");
+  const before = w.tool.requests();
+  assert.equal(w.tool.asked().at(-1).split("Say it again.").length - 1, 1);
+
+  // The attached client's stop reaches both the live loop and the waiting command row.
+  const spec = w.tool.spec;
+  w.tool.spec = async (...args) => {
+    const run = await spec(...args);
+    Object.assign(run.attached, { stopped: waiting.stopped, begun: waiting.begun });
+    return run;
+  };
+  const flush = w.store.flush.bind(w.store);
+  const release = Promise.withResolvers();
+  let held;
+  t.mock.method(w.store, "flush", async (claim) => {
+    if (claim && !held && (await runTimeline(w.server, RUN, ctx)).some((one) => one.summary?.includes(SENT_AGAIN))) {
+      held = claim;
+      await release.promise;
+    }
+    return flush(claim);
+  });
+  w.start("runner-c");
+  try {
+    await until(() => held, "the flush of the resend notice");
+    assert.deepEqual(w.state.saved, { placed: true, receipt: false });
+    const stop = waiting.stopNext();
+    assert.equal(stop.id, "m1");
+    assert.equal(await w.server.stopWaiting(held, stop.id), true);
+  } finally {
+    release.resolve();
+  }
+  const stopped = await w.settled("the stopped message's end", first.endedAt);
+  assert.equal(w.tool.requests(), before, "no request for the stopped message after takeover");
+  assert.deepEqual([stopped.state, stopped.outcome], ["stopped", "stopped"]);
+  assert.equal((await runTimeline(w.server, RUN, ctx)).filter((one) => one.summary?.includes(SENT_AGAIN)).length, 1);
+  await answeredOnce(w, stopped, before, false);
+  assert.equal(w.tool.asked().at(-1).split("This one.").length - 1, 1);
+  const answers = (await runTimeline(w.server, RUN, ctx)).filter((one) => one.kind === "final_answer");
+  assert.equal(answers.length, 2, "only the first and the later message were answered");
+});
 
 for (const harness of ["claude-agent", "codex"]) {
   // The Stop in that window, on the field path: the runner lost after the mark, the next claim's start cut by the Stop.

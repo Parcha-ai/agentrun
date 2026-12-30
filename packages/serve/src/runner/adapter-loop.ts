@@ -1906,17 +1906,20 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     const clearSummary = (reopen !== undefined && reopen === waitTurn) || endedOnAsk || specNow?.attached?.woken;
     const followUpTake = { take: [command.id], ...(clearSummary ? { run: { summary: null } } : {}) };
     // A client's stop of it that the session's own record doesn't hold: nothing drives its turn yet, so it ends as one that does.
-    if (takeoverPrompt?.command === command.id && given !== undefined && stopKept(given)) takeoverPrompt = { ...takeoverPrompt, stopped: true };
-    if (cliRecord && command.id === takeoverPrompt?.command && !takeoverPrompt.stopped && !session.stoppedUnread?.(given ?? requestId)) {
-      const origin = originOf((command.body as { origin?: unknown } | null)?.origin);
-      // Recovery waits for this take. Flush the warning before it can carry the prompt again.
-      if (takeoverPrompt.again) {
+    if (cliRecord && command.id === takeoverPrompt?.command) {
+      const stopped = () => takeoverPrompt?.stopped || (given !== undefined && stopKept(given)) || session?.stoppedUnread?.(given ?? requestId);
+      // Recovery waits for this take. A stop can arrive while the warning is being flushed.
+      if (takeoverPrompt.again && !stopped()) {
         await cliRecord.sending(command.id);
         await deps.flush();
       }
-      gate.expect(writesCliMessage(origin, requestId), followUpTake).catch(() => undefined);
-      await cliRecord.followUp(text, requestId, origin);
-      return { taken: true };
+      if (stopped()) takeoverPrompt = { ...takeoverPrompt, stopped: true };
+      else {
+        const origin = originOf((command.body as { origin?: unknown } | null)?.origin);
+        gate.expect(writesCliMessage(origin, requestId), followUpTake).catch(() => undefined);
+        await cliRecord.followUp(text, requestId, origin);
+        return { taken: true };
+      }
     }
     const followUp = answersNothing && !(team && !anyAsk && session.state === "open_turn");
     // A message that may not answer a person (a trigger's), delivered once the run waits on its person (in its claim, or
