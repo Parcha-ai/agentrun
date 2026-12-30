@@ -82,6 +82,7 @@ const stoppedAt = (over: object = {}) => ({ status: "input_required", state: "id
 const KEY_ONLY: [string, object, string, string | null, string | null][] = [
   ["its turn ended", { status: "completed", state: "idle" }, "Resting", null, ONLY_BY_KEY],
   ["between its turns", { status: "working", state: "idle" }, "Resting", null, ONLY_BY_KEY],
+  ["put away with nothing to do", { status: "working", state: "idle", idle_paused: true }, "Resting", BY_KEY, ONLY_BY_KEY],
   ["its model key is spent", { status: "input_required", state: "idle", pending: SPENT }, "Needs you", `The key's budget is spent. ${BY_KEY}`, ONLY_BY_KEY],
   ["it was stopped", stoppedAt(), "Resting", `It was stopped. ${BY_KEY}`, ONLY_BY_KEY],
   ["its lead stopped it", stoppedAt({ pending: { kind: "stopped", by_team: true } }), "Resting", `Stopped by its lead. ${BY_KEY}`, ONLY_BY_KEY],
@@ -89,11 +90,11 @@ const KEY_ONLY: [string, object, string, string | null, string | null][] = [
   ["it rests until a wake", { status: "completed", state: "idle", wake: WAKE }, "Resting", "look again", ONLY_BY_KEY],
   ["its wake was missed", { status: "completed", state: "idle", wake_missed: { at: "2026-11-18T09:00:00Z", reason: "wakes_off" } }, "Needs you", BY_KEY, ONLY_BY_KEY],
   ["at work", { status: "working", state: "working" }, "Working", null, null],
-  ["in line", { status: "queued", state: "working" }, "Queued", null, null],
+  ["in line", { status: "queued", state: "working" }, "Working", "Waits for a free place.", null],
   ["asks", at({ kind: "question", question: "Which?", asked_at: "2026-11-18T10:39:00Z" }), "Needs you", null, null],
   ["waits for an approval", at({ kind: "approval", id: "a", tool: "bash" }), "Needs you", null, null],
   ["it failed", { status: "failed", state: "idle", error: { code: "harness_error", message: "The model refused the key." } }, "Needs you", "The model refused the key.", null],
-  ["cancelled", { status: "cancelled", state: "idle" }, "Cancelled", null, null],
+  ["cancelled", { status: "cancelled", state: "idle" }, "Resting", "It was cancelled.", null],
 ];
 
 describe("how a run that spends only its caller's model keys stands", () => {
