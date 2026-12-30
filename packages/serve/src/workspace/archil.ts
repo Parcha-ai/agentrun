@@ -28,7 +28,7 @@
 //
 // Links, as a live run on a dev disk showed. The file API cannot make a symbolic link, but an exec can, and the API
 // never follows one: it lists a link as a file (it cannot tell them apart, so this backend lists it as one, and the
-// port says so), a read of it answers 501 (UNAVAILABLE here), a read through a linked folder 404, a write through one
+// port says so), a read of it answers 501 (ESCAPE here), a read through a linked folder 404, a write through one
 // 409 "an existing object blocks the path" (EXISTS here), and nothing is listed under one. A remove takes the link
 // itself, never what it points at, and a recursive remove never walks into one. exec refuses a link on the way to its
 // cwd (ESCAPE).
@@ -174,6 +174,7 @@ const NO_TELL: ProviderTell = { runId: "(unknown)", log: stderrLog };
 const sortedAs = new WeakMap<WorkspaceError, ProviderErrorClass>();
 
 /** What a write or an append to a link an exec made fails with, naming no path. */
+const LINK_NOT_READ = "it is a symbolic link, and a read follows none: read the file it points to";
 const LINK_IN_THE_WAY = "a symbolic link an exec made is in the way: Archil's file API neither writes one nor writes through it";
 
 /** A call Archil refused 409 for the whole of the workspace's wait (queueMs): another client held the folder, a
@@ -443,7 +444,7 @@ class ArchilWorkspace implements Workspace {
         : undefined;
       if (kind === "dir") throw new WorkspaceError("REFUSED", `${show(rel)} is a directory`, { path: rel, cause: error });
       if (statusOf(error) === 501) {
-        throw new WorkspaceError("UNAVAILABLE", `${show(rel)} is a symbolic link (an exec made it): Archil's file API does not read one`, { path: rel, cause: error });
+        throw new WorkspaceError("ESCAPE", `${show(rel)} is a symbolic link (an exec made it): Archil's file API does not read one`, { path: rel, cause: error, words: LINK_NOT_READ });
       }
       throw this.#failed(error, rel, "read");
     }
