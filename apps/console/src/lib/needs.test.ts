@@ -18,6 +18,8 @@ describe("needsPerson", () => {
     expect(open({ kind: "stopped", broke_off: true }, { wake })).toBe(false);
     expect(open({ kind: "stopped" })).toBe(false);
     expect(open({ kind: "stopped", by_team: true })).toBe(false);
+    expect(open(null, { status: "paused", kind: "workflow" })).toBe(true);
+    expect(open(null, { status: "queued", state: "working" })).toBe(false);
   });
 });
 
@@ -100,13 +102,14 @@ describe("mergeNeeds", () => {
   const ok = <T,>(value: T) => ({ status: "fulfilled" as const, value });
   const no = (message: string) => ({ status: "rejected" as const, reason: new Error(message) });
   it("takes each read that landed, keeps the last answer of one that failed, and names what could not be read", () => {
-    const prev = { asking: [run("q")], failed: [run("f")], live: [run("w")] };
-    const next = mergeNeeds(prev, [ok([run("q2")]), no("Failed to fetch"), ok([])]);
+    const prev = { asking: [run("q")], failed: [run("f")], live: [run("w")], paused: [run("p")] };
+    const next = mergeNeeds(prev, [ok([run("q2")]), no("Failed to fetch"), ok([]), no("Failed to fetch")]);
     expect(next.needs.asking.map((r) => r.run_id)).toEqual(["q2"]);
     expect(next.needs.failed.map((r) => r.run_id)).toEqual(["f"]);
     expect(next.needs.live).toEqual([]);
-    expect(next.problem).toBe("The failed runs could not be read: Failed to fetch");
-    expect(mergeNeeds(null, [ok([]), ok([]), ok([])]).problem).toBeNull();
+    expect(next.needs.paused.map((r) => r.run_id)).toEqual(["p"]);
+    expect(next.problem).toBe("The failed runs could not be read: Failed to fetch · The paused runs could not be read: Failed to fetch");
+    expect(mergeNeeds(null, [ok([]), ok([]), ok([]), ok([])]).problem).toBeNull();
   });
 });
 

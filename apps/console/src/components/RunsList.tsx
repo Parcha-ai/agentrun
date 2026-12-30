@@ -7,7 +7,7 @@ import { RunKind } from "@/components/RunKind";
 import { ScheduleChip } from "@/components/ScheduleChip";
 import { ListSkeleton } from "@/components/Skeleton";
 import { StatusBadge } from "@/components/StatusBadge";
-import { stateWords } from "@/lib/runState";
+import { listedWords } from "@/lib/runState";
 import { missedWakeOf } from "@/lib/wake";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Banner } from "@/components/ui/banner";
@@ -25,7 +25,7 @@ import { cn } from "@/lib/utils";
 /** The statuses GET /v2/runs filters by, in the order a run moves through them. */
 export const RUN_STATUSES: readonly RunStatus[] = STATUSES;
 /** The filter picks by the server's status, which tells apart what one word on a row does not: none of these is that word. */
-const STATUS_LABEL: Record<RunStatus, string> = { queued: "Queued", working: "Working", paused: "Paused", input_required: "Asks, or was stopped", completed: "Turn ended", failed: "Failed", cancelled: "Cancelled" };
+const STATUS_LABEL: Record<RunStatus, string> = { queued: "Waits for a place", working: "At work", paused: "Was paused", input_required: "Asks, or was stopped", completed: "Turn ended", failed: "Failed", cancelled: "Was cancelled" };
 
 /** The window's button: its ends in this browser's time, to the minute. */
 const runsWindowLabel = ({ from, to }: RunsFilter): string => {
@@ -111,14 +111,14 @@ function RunsTable({ runs, agentName, onOpen }: { runs: Run[]; agentName: (id: s
                 <span className="line-clamp-2">{runTitle(r)}</span><ArrowUpRight className="mt-0.5 size-3 shrink-0 text-muted-foreground" aria-hidden />
               </button>
               {workersCount(r) > 0 && <span className="mt-1 block text-small text-muted-foreground">Leads {workersWords(workersCount(r))}</span>}
-              {stateWords(r) && <span className={cn("mt-1 line-clamp-2 break-words text-small", r.review || missedWakeOf(r) ? "text-warning-text" : "text-muted-foreground")}>{stateWords(r)}</span>}
+              {listedWords(r) && <span className={cn("mt-1 line-clamp-2 break-words text-small", r.review || missedWakeOf(r) ? "text-warning-text" : "text-muted-foreground")}>{listedWords(r)}</span>}
               {r.trigger && <span className="mt-1 flex"><ScheduleChip run={r} /></span>}
               <span className="mt-1 block font-mono text-label text-muted-foreground md:hidden">{agentName(r.agent_id)} · {when(r.created_at)}</span>
             </td>
             <td className="hidden px-3 py-2.5 align-top md:table-cell">{agentName(r.agent_id)}</td>
             <td className="hidden px-3 py-2.5 align-top font-mono text-small text-muted-foreground md:table-cell"><RunKind run={r} /></td>
             <td className="hidden px-3 py-2.5 align-top font-mono text-small text-muted-foreground md:table-cell">{when(r.created_at)}</td>
-            <td className="hidden px-3 py-2.5 align-top font-mono text-small text-muted-foreground md:table-cell">{cost(r.cost, { ended: runEnded(r.status) })}</td>
+            <td className="hidden px-3 py-2.5 align-top font-mono text-small text-muted-foreground md:table-cell">{cost(r.cost, { ended: runEnded(r.status), queued: r.status === "queued" })}</td>
           </tr>
         ))}
       </tbody>
