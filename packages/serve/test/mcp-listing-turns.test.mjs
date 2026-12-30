@@ -174,21 +174,25 @@ test("a check that ran short of its time because it waited is refused as one to 
 
 test("a check the worker takes a little late, short of a tenth of its time, names the ceiling in force, not what the wait left of it", async (t) => {
   // Ahead: a check whose listing has 50 ms, stopped then. Behind it: one whose listing has the whole 2 s ceiling, taken
-  // about 50 ms late, so it runs about 1,950 ms, and is stopped then on any host: twice the ceiling row's listing, its
-  // estimate past 90 times the ceiling (the 1 MiB one's, about 30 times what a fast host takes).
+  // 60 ms late by the row's own clock, so it runs 1,940 ms, and is stopped then on any host: twice the ceiling row's
+  // listing, its estimate past 90 times the ceiling (the 1 MiB one's, about 30 times what a fast host takes).
   const { long } = pastAnyCeiling();
   const big = escapedListing(2 * 2 ** 20, 16);
   const ceiling = 2_000;
   assert.ok(checkEstimateOf(big, long) > 90 * ceiling);
   listingCheck.ms = ceiling;
   t.after(() => (listingCheck.ms = LISTING_CHECK_MS));
+  // The clock stands while both start to wait, the one ahead taken at once, and moves on before the other is taken.
+  let now = performance.now();
+  t.mock.method(performance, "now", () => now);
   const ahead = outcome(() => inWorkspace("ws-n1", () => unechoedOff(big, long, undefined, 50)));
-  const behind = await outcome(() => inWorkspace("ws-n2", () => unechoedOff(big, long, undefined, ceiling)));
+  const waits = outcome(() => inWorkspace("ws-n2", () => unechoedOff(big, long, undefined, ceiling)));
+  now += 60;
+  const behind = await waits;
   const words = (ms) => `The MCP server's listing could not be checked: the check of the listing did not finish within ${ms} ms. Grant this server's tools by name (mcp:<server>/<tool>), so only those are checked, or try again.`;
   assert.equal((await ahead).message, words(50));
-  assert.ok((await ahead).ms >= 50, "the check behind waited for the one ahead");
   assert.equal(behind.code, "upstream_failed");
-  assert.equal(behind.message, words(ceiling), `refused at ${behind.ms.toFixed(0)} ms`);
+  assert.equal(behind.message, words(ceiling));
 });
 
 test("neither refusal for a wait says how long the check waited", async (t) => {
