@@ -409,6 +409,8 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
     };
     // The mirror before admission tells a summary apart even in a session with no tools.
     let summary = false;
+    // A reader belongs to one request. Later steps and turns never inherit its refusal.
+    let answer: { refusal?: string } = {};
     // One of the row's calls named an unavailable tool. Keep its distinct refusal across recovery.
     let unrun = false;
     // The last answer ended cleanly with no words and no call. OpenCode ends its turn on it, and the turn completes with
@@ -418,7 +420,7 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
       api: openCodeSteps(() => summary, (kind) => {
         if (kind === "unrun") unrun = true;
         steps.call(kind === "whole");
-      }, () => { blank = true; }),
+      }, () => answer, () => { blank = true; }),
       told: {
         asked() {},
         waiting() {},
@@ -451,6 +453,7 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
           throw new Error("the turn ends at its summary: nothing more is asked before the next message");
         }
         const last = mirrored.findLast((event) => isPlain(event.data.info) && event.data.info.role === "assistant");
+        answer = {};
         summary = isPlain(last?.data.info) && last.data.info.summary === true;
         const words = steps.refused({ model: request.model });
         if (words !== undefined) {
@@ -511,7 +514,19 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
       throw error;
     }
 
-    const turns = turnRouting((delta) => ctx.live({ type: "text", delta }));
+    const say = (delta: string) => ctx.live({ type: "text", delta });
+    // Live deltas cannot be taken back. Hold only trailing whitespace until the next
+    // words or tool, in case a refusal needs to replace it with a paragraph break.
+    let trailing = "";
+    const flushText = (words = "") => {
+      if (trailing || words) say(trailing + words);
+      trailing = "";
+    };
+    const turns = turnRouting((delta) => {
+      const words = delta.trimEnd();
+      if (words) flushText(words);
+      trailing += delta.slice(words.length);
+    });
     const partKinds = new Map<string, string>();
     const roles = new Map<string, string>();
     /** OpenCode's summaries of the conversation, by message id. */
@@ -604,7 +619,10 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
         if (turn && p.part.type === "text" && typeof p.part.text === "string" && answers(p.part.messageID)) {
           turns.dispatch(turn.token, { kind: "text", part: { id: p.part.id, text: p.part.text } });
         }
-        if (turn && p.part.type === "tool") turns.dispatch(turn.token, { kind: "tool" });
+        if (turn && p.part.type === "tool") {
+          flushText();
+          turns.dispatch(turn.token, { kind: "tool" });
+        }
         return;
       }
       if (event.type === "message.part.delta" && turn && p.field === "text" && typeof p.delta === "string" && typeof p.partID === "string") {
@@ -908,6 +926,7 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
         await journal.flush();
         steps.begin(covers ? kept : undefined);
         summary = false;
+        answer = {};
         unrun = !!covers && kept?.unrun === true;
         const current = turns.open(id);
         refusal = undefined;
@@ -950,6 +969,10 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
         const outcome: Outcome = failure ? { status: "failed", error: failure } : ended;
         signal.removeEventListener("abort", stop);
         turns.dispatch(current.token, { kind: "release" });
+        const record = !failure && !refusal && !current.refused;
+        const declined = record && outcome.status === "completed" && !outcome.stopReason && !summary
+          && answer.refusal && !current.finalText.endsWith(answer.refusal) ? answer.refusal : undefined;
+        if (!declined) flushText();
         if (signal.aborted) throw signal.reason;
         if (promptFailure) throw promptFailure.error;
         // Interrupted, by a person's stop or the server's own: no end is written, as codex's interrupt writes none. The
@@ -961,7 +984,19 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
           return outcome;
         }
         if (!current.refused && !current.abortMirrored) await barrier();
-        if (!failure && !refusal && !current.refused && current.finalText) journal.message({ type: "message", role: "assistant", text: current.finalText });
+        if (record) {
+          let text = current.finalText;
+          // OpenCode drops refusal parts. Wait for its last text (including any reconnect read)
+          // before filling the gap, and deliver the words together even when a secret spans deltas.
+          if (declined) {
+            trailing = "";
+            text = text.trimEnd();
+            const delta = text ? "\n\n" + declined : declined;
+            say(delta);
+            text += delta;
+          }
+          if (text) journal.message({ type: "message", role: "assistant", text });
+        }
         journal.message({ type: "turn", ...outcome } satisfies TranscriptEntry);
         await journal.flush();
         return outcome;
