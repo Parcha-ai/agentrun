@@ -494,7 +494,7 @@ test("a computer its person removes while a run types on it hears nothing more, 
   assert.equal((await hers("POST", "/agents", definition("hers", computer))).status, 201);
   const run = await hers("POST", "/agents/hers/runs", { input: { content: "Type." } });
   assert.equal(run.status, 202, JSON.stringify(run.body));
-  await Promise.race([typing, sleep(60_000).then(() => assert.fail("the run never typed"))]);
+  await Promise.race([typing, sleep(60_000, undefined, { ref: false }).then(() => assert.fail("the run never typed"))]);
   const heard = driver.calls.length;
 
   assert.equal((await hers("DELETE", `/owned-computers/${computer}`)).status, 204);
