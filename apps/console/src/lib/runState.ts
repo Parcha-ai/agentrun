@@ -130,7 +130,7 @@ export function stateWords(run: Pick<Run, "status" | "state" | "kind" | "pending
   if (cause === "stopped" && run.wake_held) return "This run was interrupted, so it won't wake by itself. Write to it to go on.";
   // The server names a lead's stop and no person's: a stop it says no more of may be a turn another runner took up.
   if (cause === "stopped") return `${stop?.by_team ? "Stopped by its lead" : "It was stopped"}. Write to it to go on.`;
-  if (run.pending?.kind === "model_key_spent") return `${run.pending.said} The next message goes on, with a new model key.`;
+  if (run.pending?.kind === "model_key_spent") return `${run.pending.said} It goes on once a message brings a new model key.`;
   if (cause === "between" && run.idle_paused) return "A message wakes it.";
   if (cause === "team_waits") return run.team!.waiting === 1 ? "One of its workers waits for you." : `${run.team!.waiting} of its workers wait for you.`;
   const missed = missedWakeOf(run);

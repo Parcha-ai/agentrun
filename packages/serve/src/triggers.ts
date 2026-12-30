@@ -57,7 +57,7 @@ import { newestRootEntryOf } from "./runner/journal-reader.js";
 import { type EndData, KINDS } from "./runner/journal-kinds.js";
 import { sleeps, wakeStands } from "./runner/wake-rows.js";
 import { type RunNotice, stopMarkerOf } from "./webhooks.js";
-import { fromAgent, LEAD, startRowId, type Team, TEAM_STOPPED, teamOf, WORKER_STOPPED } from "./team.js";
+import { fromAgent, LEAD, startRowId, type Team, TEAM_STOPPED, teamOf, WorkerLimitsRefused, WORKER_STOPPED } from "./team.js";
 import { workerOf } from "./team-proof.js";
 import { anyOpen, teamWake, teamWakeGoesOn, teamWakeId, waitingWorkers } from "./team-workers.js";
 import { WAITS_ON_A_PERSON } from "./runs-over-store.js";
@@ -557,8 +557,11 @@ export class Triggers {
   /** Each run's wakes, told one message after another on this server (another server's wait on the run's turn in the
    *  store): the time between two is read, and the message written, with no other wake of the run in between. */
   private readonly waking = new Map<string, Promise<void>>();
-  /** The due firings another server had in hand when this one looked, by key: when this one looks again, at the soonest. */
-  private readonly elsewhere = new Map<string, number>();
+  /** Work with no time of its own that this server passed over, by the firing's key (a due firing with no retry time or
+   *  in another server's hand, a failure whose trigger.failed is not queued, a wake at its host): when it looks again, at
+   *  the soonest, BACKOFF_MS[0] after it passed it over. `as` is what it was then (a wake's: its startBy): work that is
+   *  something else by now is passed over anew. Forgotten once the firing is driven or over. */
+  private readonly passed = new Map<string, { as: "due" | "failed" | number; at: number }>();
   /** The due firings that wait for a place among those this server drives (DRIVEN_AT_ONCE), oldest first, by key: the
    *  trigger of each. */
   private readonly line = new Map<string, string>();
@@ -1384,8 +1387,11 @@ export class Triggers {
       for (const firing of pending) {
         if (asleep.has(firing.triggerId)) continue;
         const { state } = firing;
-        if (state.kind === "failed") await this.notifyFailed(firing.triggerId, firing.key);
-        else if (state.kind === "due" && state.waitsOn === null && (state.retryAt === null || state.retryAt <= now)) this.lineUp(firing.triggerId, firing.key);
+        // One passed over waits out its time (arm), whatever else brought this tick.
+        if (state.kind === "failed" && !this.tooSoon(firing.key, "failed", now)) {
+          this.passOver(firing.key, "failed");
+          await this.notifyFailed(firing.triggerId, firing.key);
+        } else if (state.kind === "due" && state.waitsOn === null && (state.retryAt === null || state.retryAt <= now) && !this.tooSoon(firing.key, "due", now)) this.lineUp(firing.triggerId, firing.key);
       }
       const waiting = (await this.store.triggers.waiting(now)).filter((f) => !asleep.has(f.triggerId));
       this.waiting = waiting.some((f) => !f.parked);
@@ -1450,6 +1456,25 @@ export class Triggers {
     };
   }
 
+  /** Firing `key`, `as` it is, passed over now: looked at again BACKOFF_MS[0] from now (passed). When that is. */
+  private passOver(key: string, as: "due" | "failed" | number): number {
+    const at = this.clock.now() + BACKOFF_MS[0];
+    this.passed.set(key, { as, at });
+    return at;
+  }
+
+  /** When firing `key`, `as` it is, is looked at again: the time kept since it was first passed over, else from now. */
+  private lookAt(key: string, as: "due" | "failed" | number): number {
+    const kept = this.passed.get(key);
+    return kept?.as === as ? kept.at : this.passOver(key, as);
+  }
+
+  /** Whether firing `key`, `as` it is, was passed over and its time to be looked at again has not come at `now`. */
+  private tooSoon(key: string, as: "due" | "failed", now: number): boolean {
+    const kept = this.passed.get(key);
+    return kept?.as === as && kept.at > now;
+  }
+
   /** `key`'s firing driven once this server has a place for it (DRIVEN_AT_ONCE), unless it is in hand already. */
   private lineUp(triggerId: string, key: string): void {
     if (!this.driving.has(key)) this.line.set(key, triggerId);
@@ -1474,6 +1499,7 @@ export class Triggers {
     if (known) return known;
     const turn = (this.turns.get(triggerId) ?? Promise.resolve()).then(() => outsideWorkspace(() => this.drive(triggerId, key)));
     this.line.delete(key);
+    this.passed.delete(key);
     this.turns.set(triggerId, turn);
     this.driving.set(key, turn);
     void turn.finally(() => {
@@ -1715,7 +1741,7 @@ export class Triggers {
     try {
       const drive = (taken = await this.take(triggerId, key, "drive"));
       // Another server has it: that one's until it settles it, or goes down (the timer comes back to a firing still due).
-      if (drive.others.some((other) => other.key === key)) return void this.elsewhere.set(key, this.clock.now() + BACKOFF_MS[0]);
+      if (drive.others.some((other) => other.key === key)) return void this.passOver(key, "due");
       const firing = await this.store.triggers.firing(triggerId, key);
       if (!firing || firing.status !== "due") return;
       // Its run already started (the store has its key) is its run, whatever runs now.
@@ -1782,7 +1808,7 @@ export class Triggers {
           const now = await this.store.triggers.firing(triggerId, key);
           if (!now || now.status !== "due" || this.starting.has(key)) return { gone: true as const };
           if (room.others.some((other) => other.key === key)) {
-            this.elsewhere.set(key, this.clock.now() + BACKOFF_MS[0]);
+            this.passOver(key, "due");
             return { gone: true as const };
           }
           const busy = await this.busy(trigger, now, room.others);
@@ -2325,6 +2351,15 @@ export class Triggers {
           // The run's write found the firing moved since its room was checked (its host released it): nothing was
           // written, and the start is refused in words that say what it is now.
           if (error instanceof FiringMoved) throw await this.movedRefusal(triggerId, key, error.refusal, room.pushed?.from);
+          if (error instanceof WorkerLimitsRefused) {
+            // The host can bring the start before its hook answers. If the answer moved it from due to sent
+            // during the check, fail that receipt instead. Never overwrite a run or a release that won the race.
+            const why = { code: error.code, message: error.message };
+            if (room.firing.state.kind !== "due" || !(await this.failed(triggerId, key, why, {}))) {
+              const receipt = (await this.store.triggers.firing(triggerId, key))?.state;
+              if (receipt?.kind === "awaiting_host_start") await this.failed(triggerId, key, why, { receipt });
+            }
+          }
           throw error;
         }
         room.ran(run);
@@ -2795,31 +2830,43 @@ export class Triggers {
     } else this.seenFull.delete(trigger.id);
   }
 
-  /** The timer, at the soonest next time of an enabled trigger or next try of a due firing not being driven; a failure
-   *  whose trigger.failed is not queued yet is tried again after the table's first wait. Never later than LOOK_MS. */
+  /** The timer, at the soonest next time of an enabled trigger or next try of a due firing not being driven. Work with no
+   *  time of its own is looked at the table's first wait after it was first passed over (passed), a wake at its host no
+   *  sooner than its startBy. Never later than LOOK_MS. */
   private async arm(): Promise<void> {
     if (this.ticking) return;
     const turn = ++this.arming;
     let soonest = Infinity;
+    // The times kept before the reads below: one kept since may be of a firing they did not see.
+    const kept = [...this.passed.keys()];
     try {
       soonest = (await this.store.triggers.soonest()) ?? Infinity;
       // On a server that wakes no run, what has come may be a wake it leaves.
       if (!this.deps.wakes && soonest <= this.clock.now()) soonest = (await this.dueBy(DATE_MAX_MS, 1))[0]?.nextAt ?? Infinity;
-      const atHost = (await this.wakesAtHost())[0]?.startBy;
-      if (atHost != null) soonest = Math.min(soonest, Math.max(atHost + 1, this.clock.now() + BACKOFF_MS[0]));
+      const atHost = await this.wakesAtHost();
       const pending = await this.store.triggers.pending();
       const asleep = await this.asleep(pending);
-      for (const [key, at] of this.elsewhere) if (at <= this.clock.now()) this.elsewhere.delete(key);
+      // Read while a tick was at work, or before a later arm: no time is kept or forgotten by what may be old.
+      if (turn !== this.arming || this.ticking) return;
+      const open = new Set<string>();
+      for (const f of atHost) {
+        open.add(f.key);
+        soonest = Math.min(soonest, Math.max(f.startBy! + 1, this.lookAt(f.key, f.startBy!)));
+      }
       for (const f of pending) {
         if (asleep.has(f.triggerId)) continue;
+        open.add(f.key);
         const { state } = f;
-        if (state.kind === "failed") soonest = Math.min(soonest, this.clock.now() + BACKOFF_MS[0]);
+        if (state.kind === "failed") soonest = Math.min(soonest, this.lookAt(f.key, "failed"));
         // A due firing not being driven: at its next try; one with none (its last write did not land, so it holds no retry
-        // time) after the table's first wait, never left with no time to drive it. A waiting one is the poll's.
-        // One its host's start is writing is that start's until it ends (startHold arms again then). One another server has
-        // in hand is looked at again after the table's first wait, however long its next try has been due.
-        else if (state.kind === "due" && !this.driving.has(f.key) && !this.line.has(f.key) && !this.starting.has(f.key) && state.waitsOn === null) soonest = Math.min(soonest, Math.max(state.retryAt ?? this.clock.now() + BACKOFF_MS[0], this.elsewhere.get(f.key) ?? 0));
+        // time) the table's first wait after it was passed over, never left with no time to drive it. A waiting one is the
+        // poll's. One its host's start is writing is that start's until it ends (startHold arms again then). One another
+        // server has in hand is looked at again no sooner than its kept time, however long its next try has been due.
+        else if (state.kind === "due" && !this.driving.has(f.key) && !this.line.has(f.key) && !this.starting.has(f.key) && state.waitsOn === null) {
+          soonest = Math.min(soonest, state.retryAt === null ? this.lookAt(f.key, "due") : Math.max(state.retryAt, this.passed.get(f.key)?.at ?? 0));
+        }
       }
+      for (const key of kept) if (!open.has(key)) this.passed.delete(key);
       // Asked last, and only where it brings the look forward: it reads the enabled triggers with no next time.
       if (this.deps.wakes && soonest > this.clock.now() + TEAM_LOOK_MS && (await this.store.triggers.awaited())) soonest = this.clock.now() + TEAM_LOOK_MS;
     } catch {

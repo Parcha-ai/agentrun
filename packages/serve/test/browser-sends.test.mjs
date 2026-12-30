@@ -35,6 +35,21 @@ test("the header's form and its refusals: a run's start alone, from a server tok
   assert.match(refusal({ [BROWSER_SENDS_HEADER]: "run=10", [BROWSER_SENDS_NOTE_HEADER]: "x".repeat(301) }), /1 to 300 printable ASCII/);
 });
 
+test("none is a server token's explicit start without browser send limits, alone and never with a note", async (t) => {
+  const { api, baseUrl, store } = await serve(t);
+  const none = { [BROWSER_SENDS_HEADER]: "none" };
+  const anonymous = await client(baseUrl, undefined)("POST", "/runs", inline("hi"), none);
+  assert.equal(anonymous.status, 400);
+  assert.match(anonymous.body.error.message, /server token/);
+  assert.equal((await api("GET", "/capabilities", undefined, none)).status, 400);
+  for (const headers of [{ ...none, [BROWSER_SENDS_NOTE_HEADER]: "Ask." }, { [BROWSER_SENDS_HEADER]: "none; day=1" }, { [BROWSER_SENDS_HEADER]: "run=1; none" }]) {
+    assert.equal((await api("POST", "/runs", inline("hi"), headers)).status, 400);
+  }
+  const started = await api("POST", "/runs", inline("hi"), none);
+  assert.equal(started.status, 202, JSON.stringify(started.body));
+  assert.equal(Object.hasOwn((await store.runs.launch(started.body.run_id)).body, "browser_sends"), false);
+});
+
 test("past the run's limit a send is refused in the limit's words and the meter goes on answering; the run's earlier claims' sends count; with no limit nothing is refused", async () => {
   const entries = [];
   const { meter, counts } = meterOf({ limits: { per_run: 2 } }, entries);
@@ -139,7 +154,7 @@ test("the day's limit is one count per account and UTC day across its runs and r
 test("only a server token's start sets the limits: a caller without one is refused, a definition cannot carry them, and a start without them keeps none; the usage read counts the run's sends", { timeout: 120_000 }, async (t) => {
   const server = await serve(t);
   const { api, store } = server;
-  assert.deepEqual((await api("GET", "/capabilities")).body.features.browser_sends, { header: "AgentRun-Browser-Sends", note_header: "AgentRun-Browser-Sends-Note" });
+  assert.deepEqual((await api("GET", "/capabilities")).body.features.browser_sends, { header: "AgentRun-Browser-Sends", note_header: "AgentRun-Browser-Sends-Note", none: true });
   assert.equal((await api("POST", "/agents", { definition: { id: "reader", name: "reader", instructions: "Read.", tools: [] } })).status, 201);
   // No server token: 400, and nothing starts.
   const before = (await api("GET", "/agents/reader/runs")).body.runs.length;

@@ -1,12 +1,13 @@
 // Files for one media program. Only immutable handles cross the VM boundary. Persist paths and
 // digests under the run claim. The URL cache belongs to this attempt alone.
 import { createHash, randomUUID } from "node:crypto";
+import { extname } from "node:path";
 import type { JsonValue } from "@parcha/agentrun-kernel";
 import { canonicalArgs } from "../approval-card.js";
 import { FAL_REQUEST_MS, type FalAnswer, type FalJobDeps } from "../fal-gateway.js";
 import { onFalMedia } from "../fal-price.js";
 import { FETCH_USER_AGENT } from "../fetch-user-agent.js";
-import { extensionOf } from "../file-types.js";
+import { DOWNLOAD_TYPE, extensionOf } from "../file-types.js";
 import { gatewayBase } from "../provider.js";
 import { saveOnce } from "../save-once.js";
 import { SAVE_MAX_BYTES, SAVE_TIMEOUT_MS, SERVER_SLOTS, savePath, typeFor } from "../web-save.js";
@@ -331,6 +332,7 @@ export function mediaAssets(deps: Dependencies) {
   async function prepare(file: MediaSource | MediaPin) {
     return limited(async () => {
       const pin = typeof file !== "string" && "ref" in file ? file : await snapshot(file);
+      if (pin.mime === DOWNLOAD_TYPE) throw badFile("type");
       await recheck(pin);
       if (pin.bytes > INPUT_MAX) throw badFile("too_large");
       let url = urls.get(pin.sha256);
@@ -371,7 +373,7 @@ export function mediaAssets(deps: Dependencies) {
             throw new OutputUnread(error instanceof Error ? error.message : String(error), { cause: error });
           });
           const type = typeFor(bytes, file.content_type, file.path);
-          if ("refused" in type || !/^(image|video|audio|model)\//.test(type.type)) throw new Error("Invalid media output.");
+          if ("refused" in type || (type.type !== DOWNLOAD_TYPE && !/^(image|video|audio|model)\//.test(type.type))) throw new Error("Invalid media output.");
           return existing ?? register({ ref: randomUUID(), path: file.path, sha256: hash(bytes), bytes: file.bytes, mime: type.type });
         });
         files.push(handle(pin));
@@ -389,6 +391,8 @@ export function mediaAssets(deps: Dependencies) {
           throw new MediaProblem({ kind: "save_path" });
         }
         const bytes = await read(pin.path, pin.bytes, pin.sha256);
+        // All model downloads share one MIME type, so preserve their extension too.
+        if (pin.mime === DOWNLOAD_TYPE && extname(at).toLowerCase() !== extname(pin.path).toLowerCase()) throw new MediaProblem({ kind: "save_extension" });
         const checked = typeFor(bytes, pin.mime, at);
         if ("refused" in checked || checked.type !== pin.mime) throw new MediaProblem({ kind: "save_extension" });
         signal.throwIfAborted();

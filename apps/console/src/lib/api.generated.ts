@@ -886,6 +886,7 @@ export interface components {
     egress_open?: boolean;
     files_from_run?: boolean;
     existing_computer?: boolean;
+    run_files_incomplete?: boolean;
     run_mcp_grants?: boolean;
     media_program?: boolean;
     inline_media_program?: boolean;
@@ -956,6 +957,7 @@ export interface components {
     };
     browser_sends?: {
       header: "AgentRun-Browser-Sends";
+      none?: true;
       note_header: "AgentRun-Browser-Sends-Note";
     };
     api_keys?: {
@@ -1440,6 +1442,7 @@ export interface components {
     }[];
     input?: Record<string, unknown> | null;
     file_ids?: string[];
+    not_exportable?: string;
     warnings?: components["InputIssue"][];
     claim?: {
       runner: string;
@@ -1972,7 +1975,8 @@ export interface components {
   RunList: {
     runs: components["RunSummary"][];
     next_cursor: string | null;
-    scope?: "active" | "review";
+    wake_unreadable?: components["Id"][];
+    scope?: "active" | "review" | "needs_person";
     observed_at?: string;
     working?: {
       run_id: string;

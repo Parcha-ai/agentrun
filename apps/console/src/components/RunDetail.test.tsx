@@ -203,7 +203,7 @@ it("shows CLI evidence limits and keeps follow-ups in the source session", () =>
 describe("RunDetail, a run that needs somebody", () => {
   const stopped = runFixture("run.input_required.idle.1");
   it.each([
-    ["its model key is spent", { pending: { kind: "model_key_spent", said: "The key has no budget left.", at: "2026-11-04T20:08:05Z" } }, "The key has no budget left. The next message goes on, with a new model key."],
+    ["its model key is spent", { pending: { kind: "model_key_spent", said: "The key has no budget left.", at: "2026-11-04T20:08:05Z" } }, "The key has no budget left. It goes on once a message brings a new model key."],
     ["its model login reached its plan's limit", { pending: { kind: "stopped", reason: "plan_limit_reached", message: "The plan is used up." } }, "The plan is used up."],
     ["its turn broke off", { pending: { kind: "stopped", broke_off: true, message: "The model stopped answering." } }, "The model stopped answering."],
   ])("says why, and not that it was stopped: %s", (_, over, why) => {
