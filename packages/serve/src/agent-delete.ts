@@ -31,6 +31,7 @@ import { learningChildrenOf } from "./learning-work.js";
 import { sendCommand } from "./runner/commands.js";
 import { FINAL_STATES, type PurgeKept, RunFinal, type RunState, RunsMadeFromLeft, type Store, StoreConstraint, TriggersLeft } from "./store/index.js";
 import { forgetServed } from "./store-view.js";
+import { folderGoingKey } from "./workspace/earlier-folder-row.js";
 import { requireSourceIOIdle } from "./source-sync/io.js";
 
 /** The delete of an agent's learning: the server's is the learning module's deleteLearning over the store's learning
@@ -125,6 +126,8 @@ export async function deleteExternalAgent(host: AgentDeleteHost, agentId: string
   for (const run of await host.store.runs.every(agentId)) {
     await host.forgetRun(agentId, run.id, false);
     await forgetPlace(host.store, run.id);
+    // The mark a DELETE of the run alone left when it stopped part way.
+    await host.store.settings.remove(folderGoingKey(run.id));
     await host.store.runs.remove(run.id);
     forgetServed(host.store, run.id);
     if (first) await host.at?.("in_step_3", agentId);

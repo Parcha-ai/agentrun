@@ -6,6 +6,7 @@ import { type RevisionChange, RevisionMovedOn, TurnConflict } from "./store/stor
 import { UsageCutUnavailable } from "./store/usage-snapshots.js";
 import { staleTurn, turnBudget, usageUnavailable } from "./turn-budget.js";
 import { boxAllowBoth } from "./box-settings.js";
+import type { EarlierRuns } from "./earlier-run.js";
 import { existingMachineOf, type NamedMachine, refuseForExisting } from "./existing-computer-start.js";
 import type { ExistingMachine } from "./workspace/existing-for-claim.js";
 import { egressUnread, RUN_EGRESS_OPEN, type RunEgress, runEgressOf } from "./run-egress.js";
@@ -64,7 +65,7 @@ import { keyTargetOf, type ModelKeyTarget, modelKeyRequired, serverKeyMissing } 
 import { type ApprovalDecision, raiseFollowUpId, type RunMoment } from "./run-view.js";
 import { sendCommand } from "./runner/commands.js";
 import { refuseRunKeyWaitWhileEarlierRunner, type BesideRunner, PRESENCE_RENEW_MS, refuseExpectModeWhileEarlierRunner, refuseHarnessSharingUser, refuseHarnessWhileEarlierRunner, refuseLearnWhileEarlierRunner, refuseTurnWhileEarlierRunner, refuseLowerCapWhileEarlierRunner, refuseMessageFilesWhileEarlierRunner, refuseSaidWhileEarlierRunner, refuseWhileNoRunner } from "./runner/presence.js";
-import { RevisionMoved, PaneLimit, PaneLive, PaneStopping, FINAL_STATES, AgentDeleting, AgentPurged, AgentArchived, AnswerTaken, CapFenced, RunKeyNeeded, lastMessageId as newestMessageId, CommandRaced, ExternalBodyConflict, ExternalWorkspaceConflict, FiringMoved, type LaunchSealed, type MessageFiring, type NewRevision, type RevisionRow, RunFinal, type RunOrigin, type Relaunch, type RunRow, type Store, StoreConstraint, StoreLaunchMissing } from "./store/index.js";
+import { type RunLaunchInput, RevisionMoved, PaneLimit, PaneLive, PaneStopping, FINAL_STATES, AgentDeleting, AgentPurged, AgentArchived, AnswerTaken, CapFenced, RunKeyNeeded, lastMessageId as newestMessageId, CommandRaced, ExternalBodyConflict, ExternalWorkspaceConflict, FiringMoved, type LaunchSealed, type MessageFiring, type NewRevision, type RevisionRow, RunFinal, type RunOrigin, type Relaunch, type RunRow, type Store, StoreConstraint, StoreLaunchMissing } from "./store/index.js";
 import { canonical } from "./store/agent-body.js";
 import type { CommandReceipt } from "./store/mutation-receipt.js";
 import type { FiringStart } from "./store/store.js";
@@ -856,6 +857,8 @@ type StartBody = { readonly maxCostUsd?: number; readonly place?: unknown; reado
  *  the per-server run choices (approvers, documents, box reach). The switch wires the server's own to each; a start calls
  *  them in the old order, with the old words. */
 export interface StartDeps {
+  /** What a start with `files_from_run` asks and takes of the run it names (earlier-run.ts). */
+  readonly earlierRuns?: EarlierRuns;
   readonly runFeatures?: RunLaunch["features"];
   readonly deviceAnswers?: RunLaunch["deviceAnswers"];
   /** The server's sub-agents default (subagents-setting.ts serverSubagents), written on each run's launch. */
@@ -1421,7 +1424,7 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
   const paneMax = paneMaxOf(deps.planeEnv());
   try {
     const labels = own ? { ...labelsOf(body.labels), ...own } : labelsOf(body.labels);
-    return await withHeldFiles(store, copyingWith(deps, reserved, still), runId, entry.agent.id, revision, launch, (launch) => store.runs.create({ id: runId, agentId: entry.agent.id, revisionId: revision.id, expectedCurrent: entry.agent.currentRevision, ...(origin ? { origin } : {}), ...(labels ? { labels } : {}), ...(firing ? { firing } : {}), ...(launch.pane ? { pane: { ...(launch.paneName ? { name: launch.paneName } : {}), max: paneMax } } : {}), ...(fetchGroup !== undefined ? { fetchGroup } : {}) }, { body: launchBody(launch), ...(sealed ? { sealed: sealed(runId, launch, target) } : {}) }));
+    return await withHeldFiles(store, copyingWith(deps, reserved, still), runId, entry.agent.id, revision, launch, async (launch) => store.runs.create({ id: runId, agentId: entry.agent.id, revisionId: revision.id, expectedCurrent: entry.agent.currentRevision, ...(origin ? { origin } : {}), ...(labels ? { labels } : {}), ...(firing ? { firing } : {}), ...(launch.pane ? { pane: { ...(launch.paneName ? { name: launch.paneName } : {}), max: paneMax } } : {}), ...(fetchGroup !== undefined ? { fetchGroup } : {}) }, await launchRowFor(deps, runId, launch, sealed ? { sealed: sealed(runId, launch, target) } : {})));
   } catch (error) {
     // A used origin key never makes a second run: the store refuses it (StoreConstraint) and writes nothing, so an
     // origin retry lands here too. Its name is taken back only when no run of this id was made (an answer lost after its
@@ -1479,6 +1482,13 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
   } finally {
     await reserved?.release();
   }
+}
+
+/** Run `runId`'s launch row: its body and what its start sealed, with what cuts the files of the run it starts with
+ *  (earlier-run.ts carried), so its reads cut them from its first. */
+async function launchRowFor(deps: Pick<StartDeps, "earlierRuns">, runId: string, launch: RunLaunch, { sealed }: { readonly sealed?: Uint8Array | null }): Promise<RunLaunchInput> {
+  const row = { body: launchBody(launch), ...(sealed ? { sealed } : {}) };
+  return launch.filesFromRun ? { ...row, ...(await deps.earlierRuns!.carried(runId, launch.filesFromRun, sealed)) } : row;
 }
 
 /** A start with no launch secrets (`sealed`: a trigger's firing, a learning batch's row) whose route goes to the model
@@ -1676,11 +1686,11 @@ async function startInlineOnce(store: Pick<Store, "runs" | "runOfOrigin" | "agen
   if (reserved && "row" in reserved) return reserved.row;
   const labels = labelsOf(body.labels);
   try {
-    return await withHeldFiles(store, copyingWith(deps, reserved, still), runId, entry.agent.id, revision, launch, (launch) => store.runs.createInline({
+    return await withHeldFiles(store, copyingWith(deps, reserved, still), runId, entry.agent.id, revision, launch, async (launch) => store.runs.createInline({
       agent: { id: entry.agent.id, name: inline.name, description: inline.description, ref, ...(agentWorkspace !== undefined ? { workspace: agentWorkspace } : {}) },
       revision: { id: revision.id, version: external.version, kind: revision.kind, body: revision.body, skills: revision.skills, ...(revision.note !== undefined ? { note: revision.note } : {}), ...(revision.mcpPin !== undefined ? { mcpPin: revision.mcpPin } : {}), ...(revision.monidPin !== undefined ? { monidPin: revision.monidPin } : {}) },
       run: { id: runId, ...(origin ? { origin } : {}), ...(labels ? { labels } : {}), ...(fetchGroup !== undefined ? { fetchGroup } : {}), ...(workspace !== undefined ? { workspace } : {}) },
-      launch: { body: launchBody(launch), ...(sealed ? { sealed: sealed(runId, launch, target) } : {}) },
+      launch: await launchRowFor(deps, runId, launch, sealed ? { sealed: sealed(runId, launch, target) } : {}),
     }));
   } catch (error) {
     if (error instanceof ExternalWorkspaceConflict) throw missingInlineAgent();
@@ -1838,6 +1848,13 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   const pane = paneOf(body, setting.kind);
   if (pane !== undefined && typeof pane !== "string") throw invalid([pane]);
   if (pane !== undefined && revision.kind === "workflow") throw invalid([{ field: "pane", reason: "not_an_option", message: "pane is for an agent's run: a workflow run is no CLI session." }]);
+  // An earlier run's whole folder to start with (RunCreate `files_from_run`, earlier-run.ts): for an agent's run in a folder
+  // of its own, which its claim puts it in.
+  const ownFolder = revision.kind === "agentic" && !native && !internal && !mediaProgram && !trigger && !existing && pane === undefined && !sourceSyncOf(revision.body);
+  if (body.files_from_run !== undefined && (!ownFolder || !deps.earlierRuns)) {
+    throw invalid([{ field: "files_from_run", reason: "not_allowed", message: "An earlier run's files go to an agent's run in a folder of its own: not a pane's, a workflow's, a native agent's, a media program's, a trigger's, one on a computer that exists already, nor a synced project's.", fix: "Remove files_from_run." }]);
+  }
+  const filesFromRun = body.files_from_run !== undefined ? await deps.earlierRuns!.named(entry.agent.id, body.files_from_run as string) : undefined;
   const paneMcpPin = pane && body.mcp_grants !== undefined ? await deps.pinPaneMcp(revision, entry.agent.id, body.mcp_grants) : undefined;
   const runToolsGiven = { ...(runSettings ? { toolSettings: runSettings } : {}), ...(paneMcpPin ? { paneMcpPin } : {}) };
   const asRun = (one: Revision): Revision => runRevision(one, runToolsGiven);
@@ -2007,6 +2024,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
     // route's check), and a trigger's run only when the launch hook's host sent it on the firing's start.
     ...(runEgressOf(body.egress) ? { egress: RUN_EGRESS_OPEN } : {}),
     ...(existing ? { existingComputer: existing } : {}),
+    ...(filesFromRun ? { filesFromRun } : {}),
     ...(fileIds.length ? { files: fileIds } : {}),
     ...(learning ? { learning } : {}),
     ...(body.workflow_first === false ? { workflowFirst: false as const } : {}),
