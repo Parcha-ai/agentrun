@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { appendFile, mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { test } from "node:test";
 import { raw } from "./store-target.mjs";
 import { follow, runDir, serve, startRun } from "./support.mjs";
@@ -24,7 +24,8 @@ const box = (type, body = Buffer.alloc(0)) => {
 /** A finished file's trailer is its mfra box; one still being written has none. */
 const video = (finished) => Buffer.concat([box("ftyp", Buffer.from("isom")), box("moov"), ...(finished ? [box("mfra")] : [])]);
 const record = async (data, run, name, finished = true) => {
-  const folder = join(runDir(data, run), "recordings");
+  // Where the runner records it (workspace/paths.ts recordingsFolder), its agent's folder name as runDir finds it.
+  const folder = join(data, "recordings", basename(dirname(dirname(runDir(data, run)))), run);
   await mkdir(folder, { recursive: true });
   await writeFile(join(folder, name), video(finished));
   return join(folder, name);
