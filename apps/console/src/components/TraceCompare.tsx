@@ -6,6 +6,7 @@ import { pageBodyClass, pageClass, pageTitleClass, pageToolbarClass } from "@/co
 import type { Client } from "@/lib/client";
 import { runTitle } from "@/lib/format";
 import { problem } from "@/lib/problem";
+import { stateWords } from "@/lib/runState";
 import { duration, usd } from "@/lib/trace";
 import { compareFigures, compareModels, compareTools, differenceWords, MIN_COMPARED, partial, type Side, sideOf } from "@/lib/traceCompare";
 import { cn } from "@/lib/utils";
@@ -53,14 +54,19 @@ export function TraceCompare({ v2, ids, now: fixed }: { v2: Pick<Client, "getRun
   /** How the page names a run: by its place. */
   const nameOf = (i: number) => (pair ? (i === 0 ? "The first run" : "The second run") : `Run ${i + 1}`);
   const NOT_SAID = <><span aria-hidden>–</span><span className="sr-only">Not said</span></>;
-  /** A run's column heading: where it stands in the comparison, its title (a link to its page) and how it ended. */
-  const heads = sides.map((side, i) => (
-    <th key={side.run.run_id} scope="col" className={cn(TH, "min-w-40 max-w-64 align-bottom")}>
-      <span className="block text-muted-foreground">{pair ? (i === 0 ? "First" : "Second") : `Run ${i + 1}`}</span>
-      <a href={`#/runs/${encodeURIComponent(side.run.run_id)}`} className="mt-1 block truncate font-mono text-small font-semibold normal-case tracking-normal text-foreground underline underline-offset-2" title={runTitle(side.run)}>{runTitle(side.run)}</a>
-      <span className="mt-1 flex justify-end normal-case tracking-normal"><StatusBadge run={side.run} /></span>
-    </th>
-  ));
+  /** A run's column heading: where it stands in the comparison, its title (a link to its page), how it ended and why. */
+  const heads = sides.map((side, i) => {
+    const why = stateWords(side.run);
+    return (
+      <th key={side.run.run_id} scope="col" className={cn(TH, "min-w-40 max-w-64 align-bottom")}>
+        <span className="block text-muted-foreground">{pair ? (i === 0 ? "First" : "Second") : `Run ${i + 1}`}</span>
+        <a href={`#/runs/${encodeURIComponent(side.run.run_id)}`} className="mt-1 block truncate font-mono text-small font-semibold normal-case tracking-normal text-foreground underline underline-offset-2" title={runTitle(side.run)}>{runTitle(side.run)}</a>
+        <span className="mt-1 flex justify-end normal-case tracking-normal"><StatusBadge run={side.run} /></span>
+        {/* No width of its own (w-0 min-w-full): the sentence wraps in the column as it is, never widens it. */}
+        {why && <span data-run-why="" className="mt-1 line-clamp-2 w-0 min-w-full whitespace-normal break-words text-small normal-case tracking-normal text-muted-foreground">{why}</span>}
+      </th>
+    );
+  });
   const scroll = (label: string) => ({ className: "overflow-x-auto border bg-card", tabIndex: 0, role: "region", "aria-label": label }) as const;
   return (
     <div className={pageClass}>

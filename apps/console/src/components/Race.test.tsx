@@ -261,7 +261,7 @@ describe("Race: the runs one race:<label> label groups, side by side", () => {
   });
 
   it("a lane whose run failed says the run's own error in its head, once", async () => {
-    const failed = { ...run("r1", { race: "bench", lane: "1" }, "failed"), error: { code: "tool_failed", message: "The sandbox ran out of disk." } } as Run;
+    const failed = { ...run("r1", { race: "bench", lane: "1" }, "failed"), error: { code: "run_failed", message: "The sandbox ran out of disk.", retryable: false } } as Run;
     const host = await render(server([failed]).v2);
     const head = host.querySelector("[data-race-lane='r1'] header")!;
     expect(head.textContent!.split("The sandbox ran out of disk.")).toHaveLength(2);

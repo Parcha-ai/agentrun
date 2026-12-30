@@ -176,7 +176,7 @@ describe("RaceJudges", () => {
   });
 
   const ERROR = "The judge's model refused the request.";
-  const failed = (id: string, labels: Record<string, string>) => run(id, labels, { status: "failed", result: null, error: { code: "model_error", message: ERROR } });
+  const failed = (id: string, labels: Record<string, string>) => run(id, labels, { status: "failed", result: null, error: { code: "run_failed", message: ERROR, retryable: false } });
   /** The judges, shown over ended lanes with `judge` already started; `api` adds what the judge's own lane reads. */
   async function shown(judge: Run) {
     const { v2, whole } = server(lanes);
