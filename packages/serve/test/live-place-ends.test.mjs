@@ -182,6 +182,8 @@ test("a pause with nothing to do ends the shared place, and a wake the run set i
   assert.ok(shared, "one that waits behind the turn ends nothing");
   await run.idle();
   assert.deepEqual([await run.left(), await run.why()], [undefined, "other"]);
+  // Shared again, as a new sharing is written: without the word on why the last one ended.
+  await server.settings.remove(liveOverKey("run-wake"));
   await server.settings.put(liveKey("run-wake"), shared);
   assert.equal((await send()).sent, true);
   assert.deepEqual([await run.left(), await run.why()], [undefined, "other"]);
