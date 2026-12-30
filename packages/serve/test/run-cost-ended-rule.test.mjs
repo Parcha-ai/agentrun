@@ -17,9 +17,10 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
+import { serverStoreOnTarget } from "./store-target.mjs";
 import { client, FAUX, startServe, withEnv } from "./support.mjs";
 
-const { openSqliteStore } = await import("../dist/store/index.js");
+const { openStore } = await import("../dist/store/index.js");
 const { endCostOf, runCostOf } = await import("../dist/runner/metrics.js");
 const { runEntries, runTimeline } = await import("../dist/store-reads/journal.js");
 const { viewOverStore } = await import("../dist/store-view.js");
@@ -79,7 +80,9 @@ async function endedRun(t, steps, { endRead = "read", stored, read: reads = true
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "run-cost-ended-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const data = join(dir, "agents");
-  const store = await openSqliteStore({ dataDir: data, role: "server" });
+  // The store the server opens too: on Postgres, a schema of the test's own.
+  await serverStoreOnTarget();
+  const store = await openStore({ dataDir: data, role: "server" });
   await store.agents.create({ id: "agent-1", name: "Classifier" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", harness: "pi" } });
   await store.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "Classify this merchant." }, title: "t", place: { mode: "runner" }, maxCostUsd: 5, ...(job !== undefined ? { learning: { given: [], seed: "a".repeat(40), section: "", seedNotes: 0 } } : {}) } });
   const claim = await store.claim("run-1", "runner-a", { leaseMs: 60_000 });
