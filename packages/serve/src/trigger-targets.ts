@@ -373,8 +373,8 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
         ...(deps.beforeSubmit ? { beforeSubmit: deps.beforeSubmit } : {}),
         // A completed run opens again with it, and one its host paused with its conversation's event (`firing`); a run
         // running takes it through `queue`, whichever door it reaches.
-        // A steer alone (steerOnly) never opens one again.
-        queue, ...((now.terminal || opens || now.pausedFor !== undefined) && !steerOnly ? { firing } : {}),
+        // A steer alone (steerOnly) never opens one again, but it answers the question a run is paused at.
+        queue, ...(((now.terminal || opens) && !steerOnly) || now.pausedFor !== undefined ? { firing } : {}),
         ...(steerOnly ? { steerOnly: true } : {}),
       });
       });
@@ -384,6 +384,8 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
       if (error instanceof ApiError && error.message === WITHHELD_MESSAGE) return { skipped: WITHHELD_MESSAGE };
       const since = error instanceof RunFinal || (error instanceof ApiError && error.code === "not_continuable") ? await shut() : undefined;
       if (since) return { skipped: since };
+      // Somebody stopped the run its host had paused, before its conversation's event was written.
+      if (seen.pausedFor !== undefined && (error instanceof RunFinal || (error instanceof ApiError && error.code === "not_continuable")) && (await store.runs.get(run.id))?.state === "stopped" && !(await deps.momentOf(run.id))?.terminal) return { skipped: RUN_STOPPED };
       if (wake && (error instanceof RunFinal || (error instanceof ApiError && error.code === "not_continuable")) && !(await deps.momentOf(run.id))?.terminal) return { skipped: WAKE_BEHIND_TURN, working: true };
       // A run that waits for its caller's own key is none of the install's firings' to open: skipped, once, in the refusal's
       // words. A host's delivery (`handed`) without a key keeps its 422.

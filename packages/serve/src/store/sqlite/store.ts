@@ -2925,6 +2925,8 @@ class SqliteStore implements Store, LeaseStore {
           // Read under the run's lock: a person's stop that landed since the caller read the run stands.
           // But a wake of the run's own opens a turn that broke off.
           if (firing?.completedOnly && !(await opensAt(tx, firing.triggerId, runId)) && !await tx.get("SELECT 1 FROM runs WHERE id = ? AND state = 'ended'", runId)) throw new RunFinal(runId);
+          // A conversation's event answers for its person at their host's pause alone: a stop that landed since stands too.
+          if (firing?.conversation !== undefined && await tx.get("SELECT 1 FROM runs WHERE id = ? AND state = 'stopped'", runId) && !(await pausedNow(tx, runId))) throw new RunFinal(runId);
           if (revision) {
             const now = await tx.get<{ revision_id: string; agent_id: string }>("SELECT revision_id, agent_id FROM runs WHERE id = ? AND state = 'ended'", runId);
             if (!now) throw new RunFinal(runId);

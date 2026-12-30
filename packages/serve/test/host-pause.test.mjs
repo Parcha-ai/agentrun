@@ -7,15 +7,17 @@ import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { test } from "node:test";
 import { heldUntil, PAUSES, pausedFor } from "../dist/host-pause.js";
+import { liveRows } from "../dist/live-place.js";
 import { teamCall } from "../dist/runner/team-rows.js";
 import { WAITS_ON_A_PERSON } from "../dist/runs-over-store.js";
+import { liveKey } from "../dist/store/live-place-keys.js";
 import { stoppedByTeam } from "../dist/team.js";
 import { teamWakeId } from "../dist/team-workers.js";
-import { WAKE_CANCELLED, wakeTarget } from "../dist/run-wakes.js";
+import { RUN_STOPPED, WAKE_CANCELLED, wakeTarget } from "../dist/run-wakes.js";
 import { isMessageRow } from "../dist/timeline/index.js";
 import { serverStoreOnTarget } from "./store-target.mjs";
 import { agent, call, cookieOf, follow, scratch, serve, withEnv } from "./support.mjs";
-import { armed, fakeClock, until } from "./trigger-support.mjs";
+import { armed, fakeClock, hookServer, until } from "./trigger-support.mjs";
 
 const { Webhook } = createRequire(import.meta.url)("standardwebhooks");
 const FAUX_TEAM = new URL("./fixtures/faux-team.mjs", import.meta.url).pathname;
@@ -308,30 +310,95 @@ test("a message meant for a newer state is refused: a pause that names an older 
   assert.equal((await at.read(run)).pending.kind, "question");
 });
 
+/** A trigger on `server` that starts `w1` for each conversation and brings its next events to that run. */
+async function threadOn({ api }) {
+  const thread = await api("POST", "/triggers", { name: "thread", source: { kind: "webhook", conversation: true }, target: { kind: "start_run", agent_id: "w1", input: { content: ASK }, max_cost_usd: 0.5 } });
+  assert.equal(thread.status, 201, JSON.stringify(thread.body));
+  return thread.body;
+}
+/** An event of trigger `id`, sent to `server` as its sender signs it: its firing, once it is settled. */
+async function event({ api, baseUrl }, { id, signing_secret: secret }, body) {
+  const [text, now, message] = [JSON.stringify(body), Math.floor(Date.now() / 1000), `msg_${randomBytes(8).toString("hex")}`];
+  const sent = await fetch(`${baseUrl}/hooks/${id}`, { method: "POST", body: text, headers: { "content-type": "application/json", "webhook-id": message, "webhook-timestamp": String(now), "webhook-signature": new Webhook(secret).sign(message, new Date(now * 1000), text) } });
+  const { key } = await sent.json();
+  return until(async () => {
+    const { body: firing } = await api("GET", `/triggers/${id}/firings/${key}`);
+    return firing.status !== "due" && { ...firing, key };
+  }, MIN, "the event is settled");
+}
+
 test("an event of the conversation that is the run's person answers a paused question; another trigger's message does not", { timeout: 240_000 }, async (t) => {
   const at = await hosting(t);
-  const thread = await at.api("POST", "/triggers", { name: "thread", source: { kind: "webhook", conversation: true }, target: { kind: "start_run", agent_id: "w1", input: { content: ASK }, max_cost_usd: 0.5 } });
-  assert.equal(thread.status, 201, JSON.stringify(thread.body));
-  const post = async ({ id, signing_secret: secret }, body) => {
-    const [text, now, message] = [JSON.stringify(body), Math.floor(Date.now() / 1000), `msg_${randomBytes(8).toString("hex")}`];
-    const sent = await fetch(`${at.server.baseUrl}/hooks/${id}`, { method: "POST", body: text, headers: { "content-type": "application/json", "webhook-id": message, "webhook-timestamp": String(now), "webhook-signature": new Webhook(secret).sign(message, new Date(now * 1000), text) } });
-    const { key } = await sent.json();
-    return until(async () => {
-      const { body: firing } = await at.api("GET", `/triggers/${id}/firings/${key}`);
-      return firing.status !== "due" && firing;
-    }, MIN, "the event is settled");
-  };
-  const { run_id: run } = await post(thread.body, { conversation: "C1", text: ASK });
+  const thread = await threadOn(at);
+  const { run_id: run } = await event(at.server, thread, { conversation: "C1", text: ASK });
   await at.is(run, "input_required");
   const pending = await at.pause(run);
   const other = await at.api("POST", "/triggers", { name: "other", source: { kind: "webhook" }, target: { kind: "message_run", run_id: run, input: { content: "From another." } } });
   assert.equal(other.status, 201, JSON.stringify(other.body));
-  assert.deepEqual(await post(other.body, { text: "Green." }).then(({ status, reason }) => [status, reason]), ["skipped", WAITS_ON_A_PERSON]);
+  const { status, reason } = await event(at.server, other.body, { text: "Green." });
+  assert.deepEqual([status, reason], ["skipped", WAITS_ON_A_PERSON]);
   assert.deepEqual((await at.read(run)).pending, pending);
-  assert.equal((await post(thread.body, { conversation: "C1", text: "Blue." })).status, "sent");
+  assert.equal((await event(at.server, thread, { conversation: "C1", text: "Blue." })).status, "sent");
   await at.is(run);
   const told = await at.told(run);
   assert.ok(told.length === 2 && told[1].includes("Blue."), JSON.stringify(told));
+});
+
+for (const [verb, words] of [["stop", RUN_STOPPED], ["cancel", "This run was cancelled. Start a new run of the agent."]]) test(`a ${verb} that lands under a conversation's event to a paused run stands: the event opens nothing`, { timeout: 240_000 }, async (t) => {
+  let between;
+  const at = await hosting(t, { beforeSubmit: async () => {
+    const run = between;
+    between = undefined;
+    await run?.();
+  } });
+  const thread = await threadOn(at);
+  const { run_id: run } = await event(at.server, thread, { conversation: "C1", text: ASK });
+  await at.is(run, "input_required");
+  await at.pause(run);
+  let ended;
+  between = async () => { ended = await at.api("POST", `/runs/${run}/${verb}`); };
+  const { status, reason } = await event(at.server, thread, { conversation: "C1", text: "Blue." });
+  assert.ok(ended?.status < 300, JSON.stringify(ended?.body));
+  assert.deepEqual([status, reason], ["skipped", words]);
+  assert.deepEqual([(await at.row(run)).state, (await at.told(run)).filter((text) => text.includes("Blue."))], ["stopped", []]);
+  assert.deepEqual((await at.store.commands(run, 0)).filter(({ kind }) => kind === "steer"), [], "its message is not kept either");
+  const { status: now, pending } = await at.read(run);
+  assert.deepEqual([now, pending ?? undefined], verb === "stop" ? ["input_required", { kind: "stopped" }] : ["cancelled", undefined]);
+});
+
+test("an event its host delivers as the answer to a paused run is that run's next turn once, its firing sent in the same write", { timeout: 240_000 }, async (t) => {
+  const at = await hosting(t);
+  const thread = await threadOn(at);
+  const { run_id: run } = await event(at.server, thread, { conversation: "C1", text: ASK });
+  await at.is(run, "input_required");
+  await at.pause(run);
+  await at.server.stop();
+  const hook = await hookServer(t);
+  const { api, baseUrl, store } = await serve(t, { data: at.data, runner: false, launchHook: { url: hook.url, secret: `whsec_${randomBytes(24).toString("base64")}` } });
+  const { key } = await event({ api, baseUrl }, thread, { conversation: "C1", text: "Blue." });
+  const { sent } = hook.got.at(-1);
+  assert.deepEqual([sent.kind, sent.run_id, sent.firing_id], ["message", run, key]);
+  const deliver = () => api("POST", `/runs/${run}/messages`, { content: sent.input.content, expect_mode: "answer", trigger_firing: { trigger_id: thread.id, firing_id: key } });
+  for (const replayed of [null, "true"]) {
+    const answer = await deliver();
+    assert.deepEqual([answer.status, answer.body.message_id, answer.headers.get("idempotent-replayed")], [202, key, replayed], JSON.stringify(answer.body));
+  }
+  assert.equal((await store.commands(run, 0)).filter(({ kind }) => kind === "steer").length, 1);
+});
+
+test("a place one person shares is over with the pause: another's answer does not go on with it", { timeout: 240_000 }, async (t) => {
+  const at = await hosting(t);
+  const run = await at.start("w1", ASK);
+  await at.is(run, "input_required");
+  const time = Date.now();
+  const given = { latitude: 52.52, longitude: 13.38, accuracy_m: 1000, at: new Date(time).toISOString(), live: true };
+  for (const [key, value] of Object.entries(await liveRows(at.store, run, "ada", given, time))) if (value) await at.store.settings.put(key, value);
+  assert.ok(await at.store.settings.get(liveKey(run)));
+  await at.pause(run);
+  assert.equal(await at.store.settings.get(liveKey(run)), undefined);
+  await at.say(run, "Blue.");
+  assert.equal(await at.store.settings.get(liveKey(run)), undefined);
+  await at.is(run);
 });
 
 for (const [verb, end] of [["stop", (at, run) => at.api("POST", `/runs/${run}/stop`)], ["cancel", (at, run) => at.api("POST", `/runs/${run}/cancel`)]]) {

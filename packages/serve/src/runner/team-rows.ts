@@ -448,7 +448,7 @@ async function tellLead(store: Store, lead: string, runId: string, callId: strin
 }
 
 /** Whether run `runId` was stopped and its person has not written to it since. A stop that found its turn over already counts
- *  (sqlite/store.ts stopKeyWait), a host's pause (host-pause.ts) does not: that run waits for its person. */
+ *  (store/sqlite/store.ts stopKeyWait), a host's pause (host-pause.ts) does not: that run waits for its person. */
 async function stoppedSince(store: Store, runId: string): Promise<boolean> {
   let stopped = false;
   for (const row of await store.commands(runId, 0)) {
