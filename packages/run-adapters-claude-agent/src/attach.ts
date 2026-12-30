@@ -11,7 +11,8 @@
 //   it began, so a TUI draws it as it comes, as it does with a local loop. The whole message follows in their place.
 // - A client's `user` event is the run's next message, through the host's door (the console's own way in), under the
 //   client's id. Its `interrupt` is the host's stop of the run's turn. Its `stop_task` is the host's stop of one
-//   background command, where the door has one. `get_context_usage` and `list_models` are answered
+//   background command, where the door has one. Its `file_suggestions` (what follows `@`) is answered with names of the
+//   run's files, where the door lists them. `get_context_usage` and `list_models` are answered
 //   (the context by the run's program, the run's one model). Every other control request is refused in words.
 // The host applies the run's redactor to every frame it sends a client: the CLI's messages come as it wrote them, and
 // only the host holds the run's secrets. The frames are the ones docs/claude-attach.md lists.
@@ -43,6 +44,9 @@ export interface AttachDoor {
   /** A client's stop of one background command, by the id the terminal's list names it by. Resolves once it has ended;
    *  a rejection is the client's answer. Absent: a client is told to ask the agent. */
   stopTask?(id: string): Promise<void>;
+  /** The names of the run's files that answer what a client typed after `@`: paths from the run's folder (`cwd`), a
+   *  folder's ending in `/`. Absent: a client is told the run does not offer it. */
+  files?(query: string): Promise<{ readonly suggestions: readonly { readonly path: string }[]; readonly cwd: string }>;
 }
 
 /** A client joined: the host hands it each frame the client sent, and closes it when the client goes. */
@@ -136,9 +140,16 @@ function notice(uuid: unknown, content: unknown, sessionId: unknown, level: 'inf
   return { type: 'system', subtype: 'informational', level, content: text, uuid, session_id: sessionId };
 }
 
+/** The id a person's message was first sent under, for one sent again after its turn failed (`ID:UUID`, adapter.ts send).
+ *  The runner's own keep theirs: each of those is a notice of its own. */
+const sentAs = (submission: string): string => (RUNNER_ID.test(submission) ? submission : submission.replace(/:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i, ''));
 /** A user message's id on the wire: its submission's id when that is a client's (a UUID, as a TUI makes), so the TUI
- *  that typed it finds its own prompt by it, live and on rejoining; else the transcript's own. */
-const wireId = (uuid: unknown, submission: string | undefined): unknown => (submission && UUID.test(submission) ? submission : uuid);
+ *  that typed it finds its own prompt by it, live and on rejoining; else the transcript's own, for one sent again the one it
+ *  had the first time. */
+const wireId = (uuid: unknown, submission: string | undefined): unknown => {
+  const first = submission && sentAs(submission);
+  return !first ? uuid : UUID.test(first) ? first : first === submission ? uuid : uuidFrom(first);
+};
 
 const STOPPED_RESULT = new Set<unknown>([STOPPED_CALL, STOPPED_BEGUN_CALL]);
 const INTERRUPTED_RESULT = '[Request interrupted by user for tool use]';
@@ -156,20 +167,23 @@ function interruptedCall(message: unknown): { message: Frame; tool_result_meta: 
   return { message: { ...inner, content: [{ ...block, content: INTERRUPTED_RESULT }] }, tool_result_meta: [{ id: block.tool_use_id, non_execution_kind: 'cancelled' }] };
 }
 
+const timestampOf = (value: unknown): { timestamp: string } | Record<string, never> => (typeof value === 'string' && Number.isFinite(Date.parse(value)) ? { timestamp: value } : {});
+
 /** A transcript line as the SDK's message, or undefined for a line no client is shown: only the main thread's user and
  *  assistant lines (no sidechain, no meta line, no other attachment, queue, cost or summary line). A message taken
  *  mid-turn is a `queued_command` attachment naming the user message it was: it is shown as that message. */
 export function lineMessage(line: TranscriptLine, submissionOf: (uuid: string) => string | undefined): Frame | undefined {
-  const l = line as TranscriptLine & { isSidechain?: unknown; isMeta?: unknown; message?: unknown; sessionId?: unknown; toolUseResult?: unknown; mcpMeta?: { _meta?: Frame }; attachment?: { type?: unknown; prompt?: unknown; source_uuid?: unknown; isMeta?: unknown } };
+  const l = line as TranscriptLine & { isSidechain?: unknown; isMeta?: unknown; message?: unknown; sessionId?: unknown; timestamp?: unknown; toolUseResult?: unknown; mcpMeta?: { _meta?: Frame }; attachment?: { type?: unknown; prompt?: unknown; source_uuid?: unknown; isMeta?: unknown } };
   if (l.isSidechain === true || l.isMeta === true) return undefined;
+  const at = timestampOf(l.timestamp);
   const queued = l.type === 'attachment' ? l.attachment : undefined;
   if (queued?.type === 'queued_command' && queued.isMeta !== true && typeof queued.source_uuid === 'string' && (typeof queued.prompt === 'string' || Array.isArray(queued.prompt))) {
-    if (fromRunner(submissionOf(queued.source_uuid))) return notice(queued.source_uuid, queued.prompt, l.sessionId);
-    return { type: 'user', message: { role: 'user', content: queued.prompt }, uuid: wireId(queued.source_uuid, submissionOf(queued.source_uuid)), session_id: l.sessionId, parent_tool_use_id: null };
+    if (fromRunner(submissionOf(queued.source_uuid))) return { ...notice(queued.source_uuid, queued.prompt, l.sessionId), ...at };
+    return { type: 'user', message: { role: 'user', content: queued.prompt }, uuid: wireId(queued.source_uuid, submissionOf(queued.source_uuid)), session_id: l.sessionId, parent_tool_use_id: null, ...at };
   }
   if ((l.type !== 'user' && l.type !== 'assistant') || !l.message || typeof l.uuid !== 'string') return undefined;
   const content = withoutHostNotes((l.message as { content?: unknown }).content);
-  if (l.type === 'user' && l.toolUseResult === undefined && fromRunner(submissionOf(l.uuid))) return notice(l.uuid, content, l.sessionId);
+  if (l.type === 'user' && l.toolUseResult === undefined && fromRunner(submissionOf(l.uuid))) return { ...notice(l.uuid, content, l.sessionId), ...at };
   const stopped = l.type === 'user' ? interruptedCall(l.message) : undefined;
   // As the CLI says it live. Nothing else of `mcpMeta` goes to a client.
   const hunks = l.mcpMeta?._meta?.[EDIT_HUNKS_META];
@@ -180,6 +194,7 @@ export function lineMessage(line: TranscriptLine, submissionOf: (uuid: string) =
     uuid: l.type === 'user' ? wireId(l.uuid, submissionOf(l.uuid)) : l.uuid,
     session_id: l.sessionId,
     parent_tool_use_id: null,
+    ...at,
     ...(result === undefined ? {} : { tool_use_result: result }),
     ...(stopped ? { tool_result_meta: stopped.tool_result_meta } : {}),
   };
@@ -344,7 +359,8 @@ export class ClaudeAttachHub implements AttachTap {
     return this.live.size + this.joining.size;
   }
 
-  message(message: Frame, submission?: string, carried: readonly string[] = []): void {
+  message(message: Frame, submission?: string, ids: readonly string[] = []): void {
+    const carried = ids.map(sentAs);
     // The CLI stamps its own ids on a turn's first answer alone, and says by this frame when it takes each message.
     if (message.type === 'command_lifecycle') {
       const ids = this.sent.get(message.command_uuid);
@@ -610,6 +626,15 @@ export class ClaudeAttachHub implements AttachTap {
         void (this.context?.() ?? Promise.reject(new Error('no program to ask')))
           .then((usage) => reply(undefined, fullness(usage, this.source.model)), () => reply(CONTEXT_LATER))
           .catch(() => reply(NOT_OFFERED)).then(done);
+        return false;
+      }
+      if (subtype === 'file_suggestions' && door.files) {
+        const query = (request as { query?: unknown }).query;
+        // Not waited for, as above. A list that fails is an empty one: the terminal draws no error for it.
+        void Promise.resolve()
+          .then(() => door.files!(typeof query === 'string' ? query : ''))
+          .then((found) => reply(undefined, found), () => reply(undefined, { suggestions: [] }))
+          .then(() => done());
         return false;
       }
       if (subtype === 'list_models' && this.source.model) return (reply(undefined, { models: [{ value: this.source.model, displayName: this.source.model, description: "The run's model. For another one, start another run" }] }), done(), false);

@@ -5,7 +5,8 @@
 // neither. Each claim's sandbox starts at its first tool call that uses it, so each script opens with one. A park keeps
 // the sandbox 10 minutes (computer-kept.ts): a resume within them goes on on the same one, what
 // it holds outside the run's folder still there, never called new; one after them is told as after a stop. Through the runner, its store and the spec builder pi really uses (adapter-run-spec.ts); the
-// sandbox is a loopback stand-in for Docker's (the kind registry is workspace-kinds-fixture.mjs), and the model a script.
+// sandbox is a loopback stand-in for Docker's (the kind registry is workspace-kinds-fixture.mjs), and the model a script. The store is
+// the test run's (store-target.mjs).
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -15,10 +16,11 @@ import { readBackOf } from "@parcha/agentrun-computer";
 import { archilControlFetch } from "./archil-control-fake.mjs";
 import { closeOpenSessions, scriptedOrigin } from "./conformance-pi-adapter.mjs";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
+import { dropSchema, freshSchema, onPostgres, PG_URL } from "./store-target.mjs";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { KINDS } from "./workspace-kinds-fixture.mjs";
 
-const { openSqliteStore } = await import("../dist/store/index.js");
+const { openPostgresStore, openSqliteStore } = await import("../dist/store/index.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
@@ -38,11 +40,12 @@ const SEAL_KEY = Buffer.alloc(32, 7);
 const TIMING = { leaseMs: 60_000, renewEveryMs: 1_000, stopMarginMs: 5_000, pollMs: 20, commandPollMs: 30, interruptBackoffMs: 20 };
 after(closeOpenSessions);
 
-/** The sandbox's note, exactly, by what is known of the run's folder: Docker's binds it from this machine, so it is kept; a
- *  synced one is a copy of what was last saved; nothing is said of it where the claim did not find it. */
+/** The sandbox's note, exactly, by what is known of the run's folder: Docker's binds it from this machine, so it is kept, and
+ *  found here it may be older than work done on another machine since, so its files are to be checked; a synced one is a
+ *  copy of what was last saved; nothing is said of it where the claim did not find it. */
 const GONE = "our computer was replaced. The earlier one is gone, with its files and processes.";
 const LEFT = {
-  kept: "The run folder is kept; anything outside it is gone.",
+  kept: "The run folder is kept; anything outside it is gone. Check its files again before relying on them.",
   saved: "The new one starts with the run folder as it was last saved; anything outside it is gone.",
   unknown: "Check its files again before relying on them.",
 };
@@ -127,12 +130,16 @@ async function opened(t, body = {}, { synced = false } = {}) {
   // The keep's end is stamped and judged on the store's clock, so the test moves the stores' clock and the runner's together.
   const clock = { offset: 0 };
   const now = () => Date.now() + clock.offset;
-  const server = await openSqliteStore({ dataDir: dir, role: "server", now });
+  const schema = onPostgres ? await freshSchema(t) : undefined;
+  /** A connection of its own to the test's one store. */
+  const openStore = (role) => (schema ? openPostgresStore({ url: PG_URL, schema, role, testClock: now }) : openSqliteStore({ dataDir: dir, role, now }));
+  const server = await openStore("server");
   const stores = [server];
   const runners = [];
   t.after(async () => {
     for (const runner of runners) await runner.close().catch(() => {});
     for (const store of stores.reverse()) await store.close().catch(() => {});
+    if (schema) await dropSchema(schema);
     rmSync(dir, { recursive: true, force: true });
     if (synced) for (const root of docker.roots.values()) rmSync(root, { recursive: true, force: true });
   });
@@ -158,7 +165,7 @@ async function opened(t, body = {}, { synced = false } = {}) {
   /** A runner named `name` on its own store connection, its model `fetch`. `data`: its own data directory (another
    *  machine's), in place of the one the runners share. */
   const start = async (name, fetch, data = dir) => {
-    const store = await openSqliteStore({ dataDir: dir, role: "runner", now });
+    const store = await openStore("runner");
     stores.push(store);
     const route = { model: "claude-sonnet-5.5", provider: { api: "anthropic-messages", origin: "https://route.invalid", credential: () => "not-a-secret" }, fetch };
     const deps = { ...onDisk, env: {}, data, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim: claimComputer, computerDeps };
@@ -426,7 +433,7 @@ async function cutAfter(run, call) {
   };
 }
 
-test("a wake the server sets for a goal still open, at a run whose sandbox went with its turn: its message and the note on the new sandbox reach the model in one request, and both say the run's folder is kept", { timeout: 120_000 }, async (t) => {
+test("a wake the server sets for a goal still open, at a run whose sandbox went with its turn: its message and the note on the new sandbox reach the model in one request, and both say the run's folder is kept, the note to check its files", { timeout: 120_000 }, async (t) => {
   const run = await opened(t, TOOLS);
   const first = await run.start("runner-a", scriptedOrigin([WRITE, { say: "done" }]));
   assert.equal((await run.settled(["ended"])).state, "ended");
@@ -444,7 +451,6 @@ test("a wake the server sets for a goal still open, at a run whose sandbox went 
   const woken = (await runTimeline(run.server, RUN, ctx)).filter((row) => row.origin === "trigger");
   assert.equal(woken.length, 1, "the message came as the trigger's, no person's");
   keepsItsPlace(after, "the woken turn");
-  assert.ok(!last.includes("Check its files again"), "nothing says otherwise");
   assert.match(answersOf(after), /written before the change/, "the file is there");
 });
 

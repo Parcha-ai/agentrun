@@ -32,6 +32,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, createHmac } from "node:crypto";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { type Definition, settingOfDefinition } from "./computer-setting.js";
+import { ASK_TOOL } from "./tools.js";
 import { heldWait } from "./held-waits.js";
 import { harnessTable } from "./harness-table.js";
 import { runKeyOf } from "./key-refusal.js";
@@ -261,7 +262,7 @@ export function createLister(
   const movingFolders = new Set<string>();
 
   /** The build of each run under way, with the mark it builds at. */
-  type Built = { listing: RunListing | undefined; written: boolean; deferred?: Promise<void> };
+  type Built = { listing: Awaited<ReturnType<typeof listingOverStore>>; written: boolean; deferred?: Promise<void> };
   const building = new Map<string, { mark: number; done: Promise<Built> }>();
   /** Lister.build: a list's build of a run's listing, or a pass's. A build asked for at the mark of the one under way is
    *  that build, so a list and a pass never build one run at once, each holding the loop as long; one at another mark
@@ -291,7 +292,7 @@ export function createLister(
     const result = await buildOnce(id, mark, deps);
     built.delete(id);
     if (held && result.listing) {
-      built.set(id, { at: now(), ms: now() - start, listing: result.listing, keep, tip });
+      built.set(id, { at: now(), ms: now() - start, listing: result.listing, keep: result.listing.questionInFlight ? undefined : keep, tip });
       if (built.size > KEPT_RUNS) built.delete(built.keys().next().value!);
     }
     return result;
@@ -310,7 +311,14 @@ export function createLister(
     if (commands.some((command) => command.refused === null && (command.kind === "cancel" || (command.kind === "stop" && command.takenAt === null)))) return undefined;
     // Its status can change in its journal alone (STATUS_KINDS). More written since than one page is built again.
     const since = await rootEntriesSince(store.readJournal(row.id, LIGHT_JOURNAL), last.tip, BACKGROUND_CONTEXT).catch(() => undefined);
-    if (!since || since.some((entry) => STATUS_KINDS.has(entry.kind))) return undefined;
+    if (!since) return undefined;
+    for (const entry of since) {
+      if (STATUS_KINDS.has(entry.kind)) return undefined;
+      // A pi turn can settle on a question before the runner writes personAsked. A result already present
+      // at build time prevented reuse above. A new one invalidates the working listing here.
+      const result = entry.kind === "pi.tool-result" ? entry.model?.[0] : undefined;
+      if (result?.role === "toolResult" && result.toolName === ASK_TOOL && !result.isError) return undefined;
+    }
     return (await options.keepOf(row, deps).catch(() => undefined)) === last.keep ? last.listing : undefined;
   }
 

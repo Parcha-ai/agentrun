@@ -314,6 +314,17 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
   const told = new Set();
   const tools = new Map();
   const waiting = new Set(); // the calls drawn with no result yet, by id
+  // When each message no answer has named yet was typed or sent, by its id; when the turn now answered began for the
+  // person, and the messages it took; and when the turn before it ended.
+  const typedAt = new Map();
+  let turnBegan;
+  const turnTook = new Set();
+  let lastTurnEnd;
+  const timestampMs = (value) => {
+    if (typeof value !== "string") return undefined;
+    const ms = Date.parse(value);
+    return Number.isFinite(ms) ? ms : undefined;
+  };
   let answer; // the model's answer they are part of
   const streams = new Set();
   const acks = new Map();
@@ -428,7 +439,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     streamed({ type: "content_block_delta", index: at, delta: { type: "text_delta", text } });
   };
   // One of the run's messages, once: a uuid already served is dropped (a reconnect's history repeats them).
-  const serve = (message) => {
+  const serve = (message, isLive = false) => {
     if (!isObject(message) || typeof message.type !== "string" || message.type === "stream_event") return;
     // Of the system messages, the list of background commands goes to the header and a notice from the run (its own words,
     // never the person's) is drawn as one. No other is.
@@ -446,9 +457,33 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     // One typed here is known since it was sent.
     if (text && !typed.has(message.uuid)) known.push({ type: message.type, text: words });
     const drawn = text ? here.findIndex((one) => one.type === message.type && isTextOf(one.text, words)) : -1;
-    if (drawn >= 0) return void here.splice(drawn, 1);
+    if (drawn >= 0) {
+      // Sent as an answer or to an ended run, it comes back under the run's own id.
+      const [mine] = here.splice(drawn, 1);
+      if (typedAt.has(mine.uuid) && typeof message.uuid === "string") typedAt.set(message.uuid, typedAt.get(mine.uuid));
+      return;
+    }
     if (text && message.type === "assistant") said = text;
-    const shown = shownAs(message, tools);
+    let shown = shownAs(message, tools);
+    if (isLive) {
+      if (shown.type === "user" && !toolOutput(shown) && typeof shown.uuid === "string" && !typedAt.has(shown.uuid)) typedAt.set(shown.uuid, timestampMs(shown.timestamp));
+      // An answer names the messages it took: the first of them began the turn. One passed over is never named later.
+      const named = shown.type === "assistant" && Array.isArray(shown.user_message_uuids) ? shown.user_message_uuids.filter((id) => typedAt.has(id)) : [];
+      if (named.length > 0) {
+        turnBegan ??= typedAt.get([...typedAt.keys()].find((id) => named.includes(id)));
+        const last = [...typedAt.keys()].findLastIndex((id) => named.includes(id));
+        for (const id of [...typedAt.keys()].slice(0, last + 1)) typedAt.delete(id);
+        for (const id of named) turnTook.add(id);
+      }
+      if (shown.type === "result") {
+        const now = Date.now();
+        const waited = turnBegan === undefined ? 0 : now - Math.max(turnBegan, lastTurnEnd ?? 0);
+        if (shown.duration_ms > 0 && waited > shown.duration_ms) shown = { ...shown, duration_ms: waited };
+        lastTurnEnd = now;
+        turnBegan = undefined;
+        turnTook.clear();
+      }
+    }
     if (shown.type === "assistant" && typeof shown.message?.model === "string" && MODEL_NAME.test(shown.message.model)) {
       model = shown.message.model;
       nameModel();
@@ -483,8 +518,10 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       // The TUI keeps a person's message back until an answer names it, or its turn ends: one answered while the line was
       // cut, typed here or not, would be drawn under that answer.
       let taken = [];
+      let lastUser;
       for (const message of frame.history) {
         const text = message?.type === "user" && !toolOutput(message);
+        if (text) lastUser = message;
         if (text && started && typeof message.uuid === "string") taken.push(message.uuid);
         const names = message?.type === "assistant" && taken.length > 0;
         serve(names ? { ...message, user_message_uuid: taken.at(-1), user_message_uuids: taken } : message);
@@ -493,6 +530,12 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       // Of an answer cut with the line no more pieces come: it is in the history, or comes whole.
       written();
       if (frame.open === false && last !== "result") idle();
+      // Still in the turn it was in when the connection was lost: that one began when it did.
+      const same = frame.open === true && turnBegan !== undefined && (!lastUser || turnTook.has(lastUser.uuid));
+      if (!same) {
+        turnBegan = frame.open === true ? (typedAt.get(lastUser?.uuid) ?? timestampMs(lastUser?.timestamp)) : undefined;
+        turnTook.clear();
+      }
       started = true;
       paused = false;
       atCap = away = unsure = undefined;
@@ -502,7 +545,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     if (isObject(frame.message)) {
       // Before the result: a stream's event after it would set the spinner going again.
       if (frame.message.type === "result") written();
-      serve(frame.message);
+      serve(frame.message, true);
       if (writing && frame.message.message?.id === writing.id) written();
       return;
     }
@@ -691,6 +734,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     if (Array.isArray(payload.message?.content) && payload.message.content.some((block) => block?.type !== "text")) return TEXT_ONLY;
     if (Buffer.byteLength(JSON.stringify(payload)) > MAX_EVENT) return "agentrun: too large to send";
     const mine = (typings += 1);
+    if (typeof payload.uuid === "string") typedAt.set(payload.uuid, Date.now());
     const by = Date.now() + holdMs;
     return keeping ? answeredBy(behind(payload, mine, by), by) : turn(payload, mine, by);
   };
@@ -804,7 +848,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     }
     if (id) typed.set(id, firstWords(payload.message?.content));
     known.push({ type: "user", text: text.trim() });
-    here.push({ type: "user", text: text.trim() });
+    here.push({ type: "user", text: text.trim(), uuid: payload.uuid });
     wake?.(false);
     return undefined;
   };

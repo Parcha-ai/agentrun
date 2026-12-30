@@ -95,6 +95,8 @@ export type PaneJailed = {
   readonly listens?: number;
   /** More of the jail's flags for it, as they are (its limits). */
   readonly flags?: readonly string[];
+  /** A fourth stdio, this process's `ipc`: the descriptor `--serve 3` names (harness-opencode/host/egress.ts). */
+  readonly door?: boolean;
 };
 
 /** The install a CLI's binary is part of: an npm package's vendored binary (`vendor/<target triple>/`) runs files beside
@@ -151,7 +153,7 @@ export function spawnPaneJailed(cli: PaneJailed, jail = PANE_JAIL, networkOnly =
 // runas execs the program in place, preserving the jail's parent and the runner's pipes.
 // Even on a kernel that only supports the network rules, keep the same account.
 function startProgram(cli: PaneJailed, file: string, args: readonly string[]): ChildProcess {
-  const opts = { cwd: cli.cwd, env: { ...cli.env }, stdio: "pipe" as const };
+  const opts = { cwd: cli.cwd, env: { ...cli.env }, stdio: cli.door ? ["pipe" as const, "pipe" as const, "pipe" as const, "ipc" as const] : "pipe" as const };
   if (!cli.account) return spawn(file, args, opts);
   const { helper, slot } = cli.account;
   return spawn(helper, ["run", String(slot), "--", file, ...args], opts);
@@ -229,7 +231,7 @@ function probeJail(jail: string, probe: PaneProbe, networkOnly: boolean): Promis
 
 /** What a probe asks the jail to run: the CLI's own binary, asked its version, with its install to read and the PATH it
  *  starts with. */
-type PaneProbe = Pick<PaneJailed, "requireLoopback" | "account" | "terminalSession" | "program" | "args" | "cwd" | "read" | "listens" | "flags"> & { readonly env?: PaneJailed["env"] };
+type PaneProbe = Pick<PaneJailed, "requireLoopback" | "account" | "terminalSession" | "program" | "args" | "cwd" | "read" | "listens" | "flags" | "door"> & { readonly env?: PaneJailed["env"] };
 
 const lastWords = (said: string) => said.trim().split("\n").at(-1)?.slice(0, 300) ?? "";
 

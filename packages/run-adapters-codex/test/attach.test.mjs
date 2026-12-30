@@ -137,6 +137,55 @@ test("the runner's own text sent as a turn between turns keeps an id that says i
   assert.match(again, /^agentrun:continue:[0-9a-f-]{36}$/);
 });
 
+for (const how of ['by itself', 'its app-server lost as it starts', 'to a client that joined meanwhile']) test(`a client's message sent again as a turn of its own, ${how}: told once, under the id its client gave it`, { timeout: 30_000 }, async (t) => {
+  const s = await attachedSession(t, { env: (dir) => ({ FAKE_CODEX_DIE_ON: `turn/start ${join(dir, 'died')}` }) });
+  writeFileSync(join(s.dir, 'died'), '');
+  const joined = async () => {
+    const tui = client(s.session, s.door);
+    await tui.ask('initialize', { clientInfo: { name: 'codex-tui' } });
+    await tui.ask('thread/resume', { threadId: 'any' });
+    return tui;
+  };
+  let tui = await joined();
+  const told = () => tui.got.filter((m) => m.method === 'item/completed' && m.params.item.type === 'userMessage').map((m) => [m.params.item.clientId, m.params.item.content[0].text]);
+  await s.session.send('one more thing', { id: 'tui-7' });
+  assert.equal((await s.session.turnEnd()).status, 'completed');
+  await until(() => told().length === 1);
+  if (how.startsWith('to a client')) {
+    tui.close();
+    tui = await joined();
+  } else tui.got.length = 0;
+  if (how.startsWith('its app-server')) rmSync(join(s.dir, 'died'));
+  await s.session.send('one more thing', { id: 'tui-7' });
+  assert.equal((await s.session.turnEnd()).status, 'completed');
+  assert.equal(existsSync(join(s.dir, 'died')), true);
+  const [first, again] = (await s.folded()).submissions.map((x) => x.id);
+  assert.equal(first, 'tui-7');
+  assert.match(again, /^tui-7:[0-9a-f-]{36}$/, 'a submission of its own');
+  await until(() => tui.got.some((m) => m.method === 'turn/completed' && m.params.turn.status === 'completed'));
+  assert.deepEqual(told(), [['tui-7', 'one more thing']]);
+  assert.equal(tui.got.some((m) => m.method === 'warning'), false);
+  tui.close();
+});
+
+test("a client's message sent again whose id would read as the runner's own is still told as a person's", { timeout: 30_000 }, async (t) => {
+  const s = await attachedSession(t);
+  const tui = client(s.session, s.door);
+  await tui.ask('initialize', { clientInfo: { name: 'codex-tui' } });
+  await tui.ask('thread/resume', { threadId: 'any' });
+  const ids = ['agentrun', 'recover', 'harness'];
+  for (const id of ids.flatMap((one) => [one, one])) {
+    await s.session.send('typed by a person', { id });
+    assert.equal((await s.session.turnEnd()).status, 'completed');
+  }
+  const told = () => tui.got.filter((m) => m.method === 'item/completed' && m.params.item.type === 'userMessage').map((m) => m.params.item.clientId);
+  await until(() => tui.got.filter((m) => m.method === 'turn/completed').length === 6);
+  assert.equal(tui.got.some((m) => m.method === 'warning'), false);
+  assert.deepEqual(told().filter((_, i) => i % 2 === 0), ids);
+  for (const again of told().filter((_, i) => i % 2 === 1)) assert.match(again, /^[0-9a-f-]{36}$/);
+  tui.close();
+});
+
 test("an attached session's first turn, a client's, reaches the model on the drive's own key; its app-server runs on the harness's one config, with the shared shell policy, which a client cannot change", { timeout: 30_000 }, async (t) => {
   const s = await attachedSession(t, { script: ['shell env'], env: { SESSION_LOOPBACK_TOKEN: 'loopback-secret' } });
   const tui = client(s.session, s.door);

@@ -101,9 +101,28 @@ func TestALaterHolderEndsEveryProgramOfTheEarlierOneAndNoOther(t *testing.T) {
 	pids["left by a run that ended"] = pidsIn(t, a.readUntil(left.ID, "\n"), 1)[0]
 	apart := a.start("sh", "-c", `(setsid sh -c 'echo $$; exec sleep 405' &) ; sleep 406`)
 	pids["in a session of its own"] = pidsIn(t, a.readUntil(apart.ID, "\n"), 1)[0]
-	stopped := a.start("sh", "-c", `echo $PPID; kill -STOP $PPID; exec sleep 407`)
+	// The program waits for the test before it stops its guard.
+	stop := filepath.Join(t.TempDir(), "stop")
+	stopped := a.start("sh", "-c", `while [ ! -f "$0" ]; do sleep 0.01; done; echo $PPID; kill -STOP $PPID; exec sleep 407`, stop)
+	if err := os.WriteFile(stop, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
 	pids["under a stopped guard"] = stopped.Pid
-	pids["the stopped guard"] = pidsIn(t, a.readUntil(stopped.ID, "\n"), 1)[0]
+	guard := pidsIn(t, a.readUntil(stopped.ID, "\n"), 1)[0]
+	pids["the stopped guard"] = guard
+	status := fmt.Sprintf("/proc/%d/status", guard)
+	for deadline := time.Now().Add(patience); ; time.Sleep(time.Millisecond) {
+		data, err := os.ReadFile(status)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Contains(data, []byte("\nState:\tT ")) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("guard %d did not stop", guard)
+		}
+	}
 	file := filepath.Join(t.TempDir(), "pid")
 	running := a.send("exec.run", map[string]any{"argv": []string{"sh", "-c", `echo $$ > "$0.part"; mv "$0.part" "$0"; exec sleep 408`, file}, "timeoutMs": 600_000})
 	pids["exec.run in flight"] = pidIn(t, file)

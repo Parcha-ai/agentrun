@@ -66,6 +66,10 @@ export const KEEP_MS = 10 * 60_000;
 /** KEEP_MS in words. */
 export const KEEP_WORDS = `${KEEP_MS / 60_000} minutes`;
 
+/** How long a claim that takes back a computer whose provider may still be pausing it (Archil) holds its row: the wait for
+ *  the pause's end (the provider's parkedMs, 30 minutes) and a minute to reach the machine. */
+export const TAKE_PAUSED_MS = 31 * 60_000;
+
 /** How long a computer that dials waits for the run's next claim after its runner stopped (dial-handover.ts): 2 minutes,
  *  since nothing but that claim may use it, and any runner's janitor ends it then. */
 export const HANDOVER_KEEP_MS = 2 * 60_000;
@@ -456,9 +460,10 @@ async function tried<T>(work: () => Promise<T>): Promise<T> {
 /** Marks `kept` taking on its row for the claim at `epoch` that resumes in time (Kept.taking), under `claim` (the store's
  *  fence: a claim that lost the run takes nothing): the row as marked when this call took it, undefined when its end (or
  *  another claim) had it first. The row stays while the claim reaches the machine: it holds it once keptTaken takes the
- *  mark off, and goes on without it through restoreKept. */
-export async function takeKept(settings: Pick<KeptSettings, "replaceIf">, runId: string, kept: Kept, epoch: number, claim?: Claim): Promise<Kept | undefined> {
-  const taking = rowOf(keptEvents.take(kept, epoch));
+ *  mark off, and goes on without it through restoreKept. `until`: the row's end while it is taken, where that is later
+ *  than its own, so nobody ends the machine while the claim waits for it. */
+export async function takeKept(settings: Pick<KeptSettings, "replaceIf">, runId: string, kept: Kept, epoch: number, claim?: Claim, until: number = kept.until): Promise<Kept | undefined> {
+  const taking = rowOf(keptEvents.take({ ...kept, until: Math.max(kept.until, until) }, epoch));
   return (await settings.replaceIf(keptKeyOf(runId), rowOf(kept), taking, claim)) ? taking : undefined;
 }
 
@@ -474,9 +479,9 @@ export async function takeHandedOver(handover: Pick<DialHandover, "holder" | "ta
 /** The claim that marked `taking` (takeKept) was cut before it reached its machine: the mark taken off, only while the
  *  row still reads so, so the run's next claim takes the machine back. Under `claim` (the store's fence): a claim that
  *  lost the run leaves the row marked, since the next claim may have read it so and gone on on a new machine, and the old
- *  one then ends at its time. */
-export async function untakeKept(settings: Pick<KeptSettings, "replaceIf">, runId: string, taking: Kept, claim: Claim): Promise<boolean> {
-  return tried(() => settings.replaceIf(keptKeyOf(runId), taking, rowOf({ ...taking, taking: undefined } as unknown as Kept), claim));
+ *  one then ends at its time. `until`: the row's own end, put back where takeKept moved it. */
+export async function untakeKept(settings: Pick<KeptSettings, "replaceIf">, runId: string, taking: Kept, claim: Claim, until: number = taking.until): Promise<boolean> {
+  return tried(() => settings.replaceIf(keptKeyOf(runId), taking, rowOf({ ...taking, until, taking: undefined } as unknown as Kept), claim));
 }
 
 /** The claim that marked `taking` (takeKept) reached its machine: the row taken off, only while it still reads so. True

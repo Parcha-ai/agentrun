@@ -87,7 +87,7 @@ test('the pinned Claude Agent SDK and CLI are present where they are required', 
   assert.equal(problem, undefined, problem);
 });
 
-/** The tools the pinned CLI (2.1.355) has with its whole preset, as its system/init message lists them. */
+/** The tools the pinned CLI (2.1.358) has with its whole preset, as its system/init message lists them. */
 const PINNED_CLI_TOOLS = ['Bash', 'CronCreate', 'CronDelete', 'CronList', 'Edit', 'EnterWorktree', 'ExitWorktree', 'ListAgents', 'Monitor', 'NotebookEdit', 'Read', 'ReportFindings', 'ScheduleWakeup', 'SendMessage', 'Skill', 'Task', 'TaskStop', 'ToolSearch', 'WebFetch', 'WebSearch', 'Workflow', 'Write'];
 
 test("the pinned CLI's tool set is the one the harness's lists decide: each of its tools is allowlisted or off, and the allowlist names only tools it has", { skip, timeout: 60_000 }, async (t) => {

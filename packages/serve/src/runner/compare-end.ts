@@ -9,6 +9,7 @@
 import type { Api, Model } from "@earendil-works/pi-ai";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { answersPair, type Compared, type ComparedGrade, comparedGrade, correctionCounts, type GraderReply, gradeAnswers, gradesOf, knownAnswerText, sameAnswer } from "../learn/promote.js";
+import { holdsPlace } from "../given-place.js";
 import type { PortModels } from "../port-models.js";
 import type { RunLaunch } from "../run-launch.js";
 import type { Store } from "../store/store.js";
@@ -43,6 +44,9 @@ const inputText = (input: unknown): string => (typeof input === "string" ? input
  *  cut as the run's other texts are), which its verdict keeps too. A shadow's agent answer is its own; the workflow's is
  *  the served run's answer it audits (its open ledger line's turn). Null: nothing to compare. */
 async function pairOf(launch: RunLaunch, deps: CompareEndDeps, runId: string): Promise<{ agent: string; workflow: string; graded?: ComparedGrade | null; corrected?: string } | null> {
+  // The run whose answer the grader would read was given where a person is, maybe after this one was started: not asked.
+  const of = launch.replay?.of ?? launch.audit?.of;
+  if (of !== undefined && (await holdsPlace(deps.store, of))) return null;
   if (launch.replay) {
     const path = await runPathOverStore(deps.store, runId, launch.learning, deps.redact);
     if (path.path !== "workflow" || path.workflow !== launch.replay.workflow) return null;

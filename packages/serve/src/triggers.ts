@@ -15,7 +15,7 @@
 // start), and so is one mid-hand on this server: its hook not answered yet, or its host's start being written.
 // One retry policy, kept in the store: a failed try (a full server, a thrown error, a store that could not read) keeps
 // the firing due with its next try in retry_at, after the wait BACKOFF_MS gives for its attempts; past the table it fails.
-// Each failed firing counts once toward the trigger's streak, however many tries it took, and FAILURES_TO_PAUSE in a row
+// A failed firing counts once unless the launch hook last answered 429. FAILURES_TO_PAUSE counted failures in a row
 // turn the trigger off. A firing past its trigger's max_active_runs is no failure: it waits (waits_on, no try counted) and
 // is driven again once a run of the trigger ends, read from the store by one query per tick for every waiting firing (the runner is another process: the
 // store is all the two share). One timer, at the soonest next time of an enabled trigger, next try of a due firing, or
@@ -30,6 +30,7 @@
 // the next firing without waiting out start_by.
 // A message firing (a message_run's, a conversation's later event) is handed to the host too, as kind "message", and is
 // never delivered here: the host delivers it through the API (handedMessage), and the firing is sent when it takes it.
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { overCapMessage } from "@parcha/agentrun-kernel/kernel/cap";
 import { createHash, randomBytes } from "node:crypto";
 import { type MessageOrigin, originOf, TRIGGER_LABELS, type TriggerSource } from "./timeline/index.js";
@@ -52,13 +53,15 @@ import { earlierFirings, hostKeptUntil, spentBefore, WAKE_AT_HOST, WAKE_HOST_KEP
 import { CONNECTION_GATHER_MS, connection, type ConnectionEvent, connectionOf, connectionTold, gatherMs, heard } from "./wake-connection.js";
 import { type HandedEvent, handedNews, newsTold, samePull, type WatchedPull } from "./wake-pull-request.js";
 import { NOT_DELIVERED, NOT_STARTED, RUN, runNewsLine } from "./wake-run.js";
-import { wakeStands } from "./runner/wake-rows.js";
-import type { RunNotice } from "./webhooks.js";
+import { newestRootEntryOf } from "./runner/journal-reader.js";
+import { type EndData, KINDS } from "./runner/journal-kinds.js";
+import { sleeps, wakeStands } from "./runner/wake-rows.js";
+import { type RunNotice, stopMarkerOf } from "./webhooks.js";
 import { fromAgent, LEAD, startRowId, type Team, TEAM_STOPPED, teamOf, WORKER_STOPPED } from "./team.js";
 import { workerOf } from "./team-proof.js";
 import { anyOpen, teamWake } from "./team-workers.js";
 import { WAITS_ON_A_PERSON } from "./runs-over-store.js";
-import { goalTarget, lastOf, OFF_BY_PERSON, offReason, opensEnd, REMOVED_BY_PERSON, removedWake, RUN_STOPPED, type Wake, WAKE_ARCHIVED, WAKE_BEHIND_TURN, WAKE_CANCELLED, WAKE_GATHERS, WAKE_KEPT_PAST_MS, WAKE_KEPT_TOO_LONG, WAKE_MOVED, WAKE_REMOVED, WAKE_RESTS, WAKE_SETTLE_MS, WAKE_TURNED_OFF, defused, wakeInput, wakeOf, type WakeTold, wakeToldWith } from "./run-wakes.js";
+import { goalTarget, lastOf, OFF_BY_PERSON, offReason, REMOVED_BY_PERSON, removedWake, RUN_STOPPED, type Wake, WAKE_ARCHIVED, WAKE_BEHIND_TURN, WAKE_CANCELLED, WAKE_GATHERS, WAKE_KEPT_PAST_MS, WAKE_KEPT_TOO_LONG, WAKE_MOVED, WAKE_REMOVED, WAKE_RESTS, WAKE_SETTLE_MS, WAKE_TURNED_OFF, defused, wakeInput, wakeOf, type WakeTold, wakeToldWith } from "./run-wakes.js";
 import type { GoalTold } from "./goal-told.js";
 import { goalRowId } from "./store/goal-row.js";
 import { isFinalRunState } from "./store/run-states.js";
@@ -114,7 +117,7 @@ export const RELEASE_WORDS_MAX = 500;
 /** The most of a webhook's payload a firing passes on: the rest is cut, at a character's start (trigger-adapter.ts). */
 /** How late a missed time may be and still fire once, by default: an hour. */
 export const CATCHUP_WINDOW_S = 3600;
-/** The failed tries in a row that turn a trigger off. */
+/** The counted failed firings in a row that turn a trigger off. */
 export const FAILURES_TO_PAUSE = 5;
 /** The one backoff table: the wait before a due firing's next try, by its failed tries so far. Past it, the firing fails. */
 export const BACKOFF_MS = [5_000, 15_000, 60_000, 300_000] as const;
@@ -274,7 +277,7 @@ export type TriggerDeps = {
    *  ordered on this server alone. */
   onStore?: StoreTurn;
   /** Where the triggers and their firings live, and the agents they run as (an archived agent's turn off with it). */
-  store: Pick<Store, "triggers" | "runs" | "agents" | "commands" | "runOfOrigin"> & Partial<Pick<Store, "pairedComputers">>;
+  store: Pick<Store, "triggers" | "runs" | "agents" | "commands" | "runOfOrigin" | "readJournal"> & Partial<Pick<Store, "pairedComputers">>;
   /** The refusal of `agentId`'s trigger of source `kind` made or turned on here, when it cannot be (the connection it
    *  needs is not there, or not that agent's: GitHub not connected). Undefined, or no such dep, when it can. */
   unavailable?(kind: string, agentId: string): ApiError | undefined | Promise<ApiError | undefined>;
@@ -965,6 +968,16 @@ export class Triggers {
   async ranNews(news: RunNotice, marker: string, waits?: string): Promise<void> {
     const wake = await this.starterWake(news.run_id);
     if (!wake) return;
+    // One whose last turn broke off is told as a wait (held-waits.ts), and waits for nobody while a wake of its own is to
+    // open it.
+    const run = await this.store.runs.get(news.run_id);
+    if (waits === "stopped" || run?.state === "stopped") {
+      // Nor is a stop told that is over by now: that wake, or a message, opened the run since, or as this was read. Its next
+      // end is, under that end's own mark.
+      if (run?.state !== "stopped" || (waits === "stopped" && (run.endedAt === null || stopMarkerOf(run.endedAt) !== marker)) || (await sleeps(this.store, run, this.clock.now()))) return;
+      const still = await this.store.runs.get(news.run_id);
+      if (still?.state !== "stopped" || still.endedAt !== run.endedAt) return;
+    }
     if (waits === undefined) {
       // An end the run goes on from is none.
       if (news.goes_on) return;
@@ -1239,9 +1252,13 @@ export class Triggers {
    *  waits for it is told, since no change of the run will. */
   private async sleptOut(agentId: string, runId: string): Promise<void> {
     const run = await this.store.runs.get(runId);
-    if (run?.state !== "ended") return;
-    // Now's time as the marker: this end is news however long ago the run's turn ended.
-    await this.ranNews({ run_id: runId, agent_id: agentId, agent_name: "", status: run.outcome ?? "completed", title: "" }, new Date().toISOString())
+    // One whose turn broke off waits for its person now. A cancelled one has ended, and is told as that.
+    const brokeOff = run?.state === "stopped" && run.outcome === "stopped" && ((await newestRootEntryOf(this.store.readJournal(runId), [KINDS.end], BACKGROUND_CONTEXT))?.data as EndData | undefined)?.brokeOff === true;
+    if (!run || (run.state !== "ended" && !brokeOff)) return;
+    // Now's time as the marker: this end is news however long ago the run's turn ended. One that broke off is told under the
+    // mark every other telling of it has (held-waits.ts), one after a restart too: the lead hears of it once.
+    const marker = brokeOff && run.endedAt !== null ? stopMarkerOf(run.endedAt) : new Date().toISOString();
+    await this.ranNews({ run_id: runId, agent_id: agentId, agent_name: "", status: brokeOff ? "input_required" : (run.outcome ?? "completed"), title: "" }, marker, brokeOff ? "stopped" : undefined)
       .catch((error: Error) => this.deps.say({ condition: "triggers_unwritable", run: runId, error: error.message, level: "warn" }));
   }
 
@@ -1938,14 +1955,18 @@ export class Triggers {
     if (!isFinalRunState(run.state)) return behind();
     if (run.outcome === "cancelled") return rest(WAKE_CANCELLED);
     if (run.state !== "ended") {
-      // A goal's wake alone opens a turn that failed or broke off, the one it was set at.
+      // A goal's wake opens the failed or broken-off turn it was set at, one of the run's own a turn that broke off.
       const why = run.state === "stopped" ? RUN_STOPPED : "The run failed: no wake goes on with it.";
-      const opener = due.find((f) => opensEnd(wakeOf(rows.get(f.triggerId)!.target), run));
-      if (!opener) return rest(why);
-      const resting = due.filter((f) => f.triggerId !== opener.triggerId);
+      const opening = new Set<string>();
+      for (const id of new Set(due.map((f) => f.triggerId))) if (await this.store.triggers.opensEnd(id, runId)) opening.add(id);
+      const opener = due.find((f) => opening.has(f.triggerId));
+      const resting = due.filter((f) => !opening.has(f.triggerId));
       if (resting.length) {
+        // A message may have opened the run since it was read: then none of them opens it now, and nobody stopped it.
+        const now = await this.store.runs.get(runId);
+        if (now?.state !== run.state || now.epoch !== run.epoch) return behind();
         await rest(why, resting);
-        return this.wakeRun(runId, opener.key);
+        return opener && this.wakeRun(runId, opener.key);
       }
     }
     if (run.archivedAt !== null) return rest(WAKE_ARCHIVED);
@@ -2024,7 +2045,7 @@ export class Triggers {
     }
     let answer: void | { skipped: string; working?: true };
     try {
-      answer = await this.deps.message(target, input, lead.key, this.originOf(trigger), this.boundOf(lead), { wake: { ...(run.state === "ended" ? {} : { opens: true as const }), told: others.map((f) => ({ triggerId: f.triggerId, key: f.key, reason: with_ })) } });
+      answer = await this.deps.message(target, input, lead.key, this.originOf(trigger), this.boundOf(lead), { wake: { told: others.map((f) => ({ triggerId: f.triggerId, key: f.key, reason: with_ })) } });
     } catch (error) {
       // Another server settled the firing meanwhile: nothing was written.
       if (this.closed || error instanceof FiringMoved) return;
@@ -2033,7 +2054,11 @@ export class Triggers {
     }
     if (this.closed) return;
     if (answer?.working) return behind();
-    if (answer) return skip(due, answer.skipped);
+    if (answer) {
+      await skip(due, answer.skipped);
+      // Its last wake may be over with that: the run that waits for it is told.
+      await this.sleptOut(trigger.agentId, runId);
+    }
   }
 
   /** An event of conversation `key`, its message to `runId`, the run the conversation reaches (send, `conversation`). The
@@ -2155,8 +2180,8 @@ export class Triggers {
   }
 
   /** A failed try: kept due with its next try after the backoff table's wait (an answer's own Retry-After when longer), or,
-   *  past the table, failed. A try is no failure in the trigger's streak: its firing is one, once it fails, however many
-   *  tries it took. A throw that is not a target's answer (a store or a run's status that did not read, a programming
+   *  past the table, failed. Only the last answer decides whether the failure counts toward the streak.
+   *  A throw that is not a target's answer (a store or a run's status that did not read, a programming
    *  error) is a failed try like a busy server's. */
   private async failedTry(triggerId: string, key: string, error: unknown): Promise<void> {
     try {
@@ -2168,7 +2193,10 @@ export class Triggers {
         await this.store.triggers.settle(triggerId, key, { attempts, retryAt: this.clock.now() + wait, error: errorOf(error), reason: errorOf(error).message, waitsOn: null });
         return;
       }
-      await this.failed(triggerId, key, errorOf(error), undefined, failedReason(error));
+      await this.failed(triggerId, key, errorOf(error), {
+        reason: failedReason(error),
+        hostBusy: error instanceof HookFailed && error.failure === 429,
+      });
     } catch (failure) {
       // The store could not keep the failure: said, and the timer tries again after the table's first wait.
       this.deps.say({ condition: "trigger_firing_failed", trigger: triggerId, firing: key, error: String((failure as Error)?.message ?? failure), level: "error" });
@@ -2178,10 +2206,10 @@ export class Triggers {
 
   /** A target refused the firing: a busy server's answer, or a launch hook that did not answer (a retryable HookFailed),
    *  is a failed try under the table; any other (a refusal, a hook's other answer, a thrown error) fails the firing at
-   *  once. The firing counts toward the streak once it fails. */
+   *  once. */
   private async answered(triggerId: string, key: string, error: unknown, runId?: string): Promise<void> {
     if ((error instanceof ApiError && RETRYABLE.has(error.code)) || (error instanceof HookFailed && error.retryable)) return this.failedTry(triggerId, key, error);
-    await this.failed(triggerId, key, errorOf(error), runId, failedReason(error));
+    await this.failed(triggerId, key, errorOf(error), { runId, reason: failedReason(error) });
   }
 
   /** A start_run firing handed to the host by the launch hook, never started here. The run the host started for it
@@ -2211,7 +2239,7 @@ export class Triggers {
     if (this.closed) return;
     if (linked) return void (await this.handedRan(trigger.id, firing.key, linked.run_id));
     // A host's final no to a lead's start, in its own words: no try is left, and the lead reads them.
-    if (team && handed instanceof HookFailed && !handed.retryable) return void (await this.failed(trigger.id, firing.key, { code: handed.hostCode ?? handed.code, message: hostSaid(handed) }, undefined, hostSaid(handed)));
+    if (team && handed instanceof HookFailed && !handed.retryable) return void (await this.failed(trigger.id, firing.key, { code: handed.hostCode ?? handed.code, message: hostSaid(handed) }, { reason: hostSaid(handed) }));
     if (handed instanceof HookFailed) return void (await this.answered(trigger.id, firing.key, handed));
     // Sent only while it is due: a host start between the read above and this write left it started with its run.
     await this.store.triggers.settle(trigger.id, firing.key, { status: "sent", reason: HANDED_NO_RUN, startBy: this.clock.now() + LAUNCH_HOOK_LATE_START_MS }, { reset: true });
@@ -2431,7 +2459,7 @@ export class Triggers {
       return this.restWakes(row.agentId, runId, detail);
     }
     if (conversation !== undefined || typeof why === "string") await this.store.triggers.settle(triggerId, firing.key, { status: "skipped", reason: typeof why === "string" ? why : why.message, receipt });
-    else await this.failed(triggerId, firing.key, errorOf(why), runId, undefined, receipt);
+    else await this.failed(triggerId, firing.key, errorOf(why), { runId, receipt });
   }
 
   /** Firing `key`'s startBy, which a host start pushed out from `pushed.from` to `pushed.to` and then wrote no run, put
@@ -2598,7 +2626,7 @@ export class Triggers {
       const receipt = { kind: "awaiting_host_start", startBy: found.startBy } as const;
       const ended = why === "cancelled"
         ? (await this.store.triggers.settle(triggerId, key, { status: "skipped", reason: HOST_CANCELLED_REASON, error: { code: HOST_CANCELLED, message }, receipt }))?.firing
-        : await this.failed(triggerId, key, { code: HOST_RELEASED, message }, undefined, HOST_RELEASED_REASON, receipt);
+        : await this.failed(triggerId, key, { code: HOST_RELEASED, message }, { reason: HOST_RELEASED_REASON, receipt });
       if (!ended) continue;
       this.deps.say({ condition: "trigger_firing_released", trigger: triggerId, firing: key });
       // Its room is free now: a firing waiting on it is driven on the next tick, not at start_by.
@@ -2651,13 +2679,19 @@ export class Triggers {
     return true;
   }
 
-  /** A failed firing: one more in its trigger's streak, the trigger turned off at FAILURES_TO_PAUSE, and trigger.failed
+  /** A failed firing leaves the streak alone when its host was busy. Either way, trigger.failed is
    *  queued (after the firing is written: a start finds one not yet queued and queues it, under the same webhook-id).
    *  Failed only while it is due or still holds the host receipt that was read:
    *  one its host's run started meanwhile is left started, with no failure and no message. The firing as written, or
    *  undefined when nothing was. */
-  private async failed(triggerId: string, key: string, error: { code: string; message: string }, runId?: string, reason?: string, receipt?: Extract<FiringChange, { status: "failed" }>["receipt"]): Promise<FiringRow | undefined> {
-    const settled = await this.store.triggers.settle(triggerId, key, { status: "failed", error, ...(runId ? { runId } : {}), ...(reason ? { reason } : {}), receipt }, { failure: true, pauseAt: FAILURES_TO_PAUSE });
+  private async failed(triggerId: string, key: string, error: { code: string; message: string }, options: {
+    runId?: string | undefined;
+    reason?: string | undefined;
+    receipt?: Extract<FiringChange, { status: "failed" }>["receipt"];
+    hostBusy?: boolean;
+  }): Promise<FiringRow | undefined> {
+    const { runId, reason, receipt, hostBusy } = options;
+    const settled = await this.store.triggers.settle(triggerId, key, { status: "failed", error, ...(runId ? { runId } : {}), ...(reason ? { reason } : {}), receipt }, hostBusy ? undefined : { failure: true, pauseAt: FAILURES_TO_PAUSE });
     if (!settled) return undefined;
     await this.notifyFailed(triggerId, key);
     const of = await this.store.triggers.get(triggerId);

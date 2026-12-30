@@ -23,7 +23,7 @@ const BIG = 'x'.repeat(1024 * 1024 - Buffer.byteLength(SKILL_MD));
 const SCHEMA = { type: 'object', required: ['answer'], properties: { answer: { type: 'string' } } };
 
 /** The end the host heard of `name`'s one call: the text the CLI got, and whether it was cut. */
-async function reached({ tools = [], skills, call, contextWindow }) {
+async function reached({ tools = [], skills, call, contextWindow, finder }) {
   process.env.AGENTRUN_CLAUDE_AGENT_STANDIN = '1';
   const provider = await fakeAnthropic({ reply: () => ({ text: 'ok' }) });
   try {
@@ -31,7 +31,8 @@ async function reached({ tools = [], skills, call, contextWindow }) {
     const adapter = claudeAgentAdapter({ model: 'claude-test', provider: { origin: provider.url, credential: () => 'k' }, sessionsDir: join(dir, 's'), standIn: { command: process.execPath }, ...(skills ? { skills } : {}), ...(contextWindow ? { contextWindow } : {}), sdk: fakeSdk({ script: [call, 'call submit {"value":{"answer":"ok"}}'] }) });
     const events = [];
     const store = memorySessionStore();
-    const runNode = kernel.createHarnessRunner(adapter, { store, tools, onEvent: (e) => events.push(e) });
+    const found = finder ? { ...adapter, open: (spec, io) => adapter.open(spec, { ...io, crosses: finder }) } : adapter;
+    const runNode = kernel.createHarnessRunner(found, { store, tools, onEvent: (e) => events.push(e) });
     assert.deepEqual(await runNode({ kind: 'agent', label: 'bound', system: [], user: 'Go.', schema: SCHEMA, tools: tools.map((t) => t.name) }), { answer: 'ok' });
     const name = /^call (\S+)/.exec(call)[1];
     const ended = events.filter((e) => e.type === 'tool_end' && e.name === name);
@@ -69,4 +70,12 @@ test("a model with a 16k window: a 50k result reaches the CLI cut to the per-mod
   assert.match(ended.result, /\n\[kept \d+ of 50000 characters: the result was cut to fit this model's context window\./);
   assert.equal(ended.result.slice(0, 1_000), SMALL_MD.slice(0, 1_000), 'its start kept');
   assert.equal(ended.truncated, true);
+});
+
+/** A finder naming one span across every bound: the cut comes back to its start, 100. */
+const crosses = (_text, at) => (at > 100 && at < 45_000 ? [100, 45_000] : undefined);
+
+test("the host's finder (SessionIO.crosses) reaches the CLI's tool bridge: the cut stands where it says", async () => {
+  const ended = await reached({ finder: crosses, contextWindow: 16_384, skills: [{ name: 'research', files: { 'SKILL.md': SKILL_MD, 'big.md': SMALL_MD } }], call: 'call read_skill_file {"skill":"research","path":"big.md"}' });
+  assert.ok(ended.result.startsWith(`${SMALL_MD.slice(0, 100)}\n[kept 100 of 50000`), ended.result.slice(0, 300));
 });

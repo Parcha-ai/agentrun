@@ -87,6 +87,10 @@ export const ATTACH_GRACE_MS = 30_000;
 export const LINK_WAIT_MS = 120_000;
 /** A client's message id kept as the submission's id when it is one of these; else the hub makes one. */
 export const CLIENT_ID = /^[A-Za-z0-9_-]{1,64}$/;
+/** The submission's id of a client's message sent again as a turn of its own (adapter.ts): the client's id, then a new one. */
+const SENT_AGAIN = /^([A-Za-z0-9_-]{1,64}):[0-9a-f-]{36}$/;
+/** The id a client gave the message of submission `id`: a TUI takes a message off its waiting list by it. */
+const givenId = (id: string) => SENT_AGAIN.exec(id)?.[1] ?? id;
 /** The words a new conversation is refused with. */
 /** A stop or a correction naming a turn that is not the one running. */
 export const NOT_RUNNING = 'agentrun: that turn is not running';
@@ -302,7 +306,8 @@ export class CodexAttachHub implements AttachPoint {
     if (method === 'warning') return [];
     const params = notification.params as { threadId?: unknown; item?: { type?: unknown; id?: string; clientId?: unknown; content?: unknown } } | undefined;
     const item = params?.item;
-    if ((method !== 'item/started' && method !== 'item/completed') || item?.type !== 'userMessage' || typeof item.clientId !== 'string' || !RUNNER_ID.test(item.clientId)) return [{ method, ...(notification.params === undefined ? {} : { params: notification.params }) }];
+    if ((method !== 'item/started' && method !== 'item/completed') || item?.type !== 'userMessage' || typeof item.clientId !== 'string') return [{ method, ...(notification.params === undefined ? {} : { params: notification.params }) }];
+    if (!RUNNER_ID.test(item.clientId)) return [{ method, params: { ...params, item: { ...item, clientId: givenId(item.clientId) } } }];
 
     const content = Array.isArray(item.content) ? (item.content as { type?: unknown; text?: unknown }[]) : [];
     const warning = (message: string) => method === 'item/started' ? [] : [{ method: 'warning', params: { threadId: params?.threadId, message } }];
@@ -319,7 +324,7 @@ export class CodexAttachHub implements AttachPoint {
           const text = words[i]!;
           if (RUNNER_ID.test(clientId)) return warning(text);
           const id = i === 0 ? item.id : `${item.id}:${i}`;
-          return [{ method, params: { ...params, item: { ...item, id, clientId, content: [{ ...content[0], text }] } } }];
+          return [{ method, params: { ...params, item: { ...item, id, clientId: givenId(clientId), content: [{ ...content[0], text }] } } }];
         });
       }
     }

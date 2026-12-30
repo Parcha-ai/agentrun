@@ -4,7 +4,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { dirname } from 'node:path';
-import { type CapCut, type GateAnswer, type GateCall, HOST_CALL_STOP_MS, type HostNotes, type OwnCalls, startsOver, withdrawnSince } from '@parcha/agentrun-kernel';
+import { type CapCut, type GateAnswer, type GateCall, HOST_CALL_STOP_MS, type HostNotes, type OwnCalls, type CutSpan, startsOver, withdrawnSince } from '@parcha/agentrun-kernel';
 import { type DriveContext, EffectFailure, type EffectRecord, type Harness, type HostTool, type ReplayPolicy, Restart, type SessionState, type Submission, Unavailable, UNAVAILABLE_STEP } from './host/kernel.js';
 import {
   type AcquireMachine,
@@ -129,6 +129,8 @@ export interface CodexHarnessOptions {
    * words, nothing written and nothing run; a park holds it. Default none.
    */
   gate?: (call: GateCall) => Promise<GateAnswer>;
+  /** The host's finder of spans no cut of a tool result may stand inside (SessionIO.crosses). */
+  crosses?: CutSpan;
   /**
    * The host's record of a code-mode `exec` (SessionIO.ownCalls): its row
    * from its rollout lines, and each host tool call its script makes named
@@ -934,7 +936,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       // own effect under its own key, which the kernel runs beside others; one cut short by a stop runs again on resume).
       // A call's images and value are taken from either (code-mode.ts `take`).
       let rpc!: AppServer;
-      const { serial: bridge, fan: fanBridge } = toolBridges(ctx, tools, { beforeNever: () => journal.flush(), ...(options.gate ? { gate: options.gate } : {}), ...(options.resultBudget ? { budget: options.resultBudget } : {}), outsideTurn: (callId) => NESTED_CALL.test(callId) });
+      const { serial: bridge, fan: fanBridge } = toolBridges(ctx, tools, { beforeNever: () => journal.flush(), ...(options.gate ? { gate: options.gate } : {}), ...(options.resultBudget ? { budget: options.resultBudget } : {}), ...(options.crosses ? { crosses: options.crosses } : {}), outsideTurn: (callId) => NESTED_CALL.test(callId) });
       /** The calls whose `function_call` (or `custom_tool_call`) line is in the log: what the barrier looks for. */
       const logged = new Set<string>();
       for (const line of lines) {
@@ -949,6 +951,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         tools,
         ...(options.gate ? { gate: options.gate } : {}),
         ...(options.resultBudget ? { budget: options.resultBudget } : {}),
+        ...(options.crosses ? { crosses: options.crosses } : {}),
         homes: () => homes,
         rpc: () => rpc,
         guard: (p) => guard(p),
