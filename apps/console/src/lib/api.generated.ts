@@ -58,6 +58,7 @@ export interface components {
           held_usd?: number;
           needs_usd?: number;
           fresh_needs_usd?: number;
+          work_needs_usd?: number;
           least_cap_usd?: number;
           suggested_cap_usd?: number;
           allowance?: {
@@ -259,6 +260,7 @@ export interface components {
       limits: boolean;
       ceiling?: boolean;
       pane_ceiling?: boolean;
+      allowances_used?: boolean;
       rates?: boolean;
       cap_pricing?: boolean;
       raises?: boolean;
@@ -467,6 +469,10 @@ export interface components {
       }[];
       rates?: Record<string, number>;
     };
+    allowances_used?: {
+      provider: string;
+      usd: number | null;
+    }[];
     unknown?: "booking_unread" | "job_unsplit";
     repair?: "pending" | "gave_up";
     cut_at_end?: number;
@@ -659,6 +665,9 @@ export interface components {
       team?: {
         permission?: "allow" | "ask" | "deny";
         agents?: string[];
+      };
+      offload?: {
+        permission?: "allow" | "ask" | "deny";
       };
       browser?: {
         provider?: "auto" | "browserbase" | "kernel" | "chrome";
@@ -858,7 +867,6 @@ export interface components {
     learning?: "on" | "off";
     caller?: boolean;
     caller_revoke?: boolean;
-    run_goes_on?: boolean;
     model_key_spent_wait?: boolean;
     replay_only?: boolean;
     tool_quotas?: boolean;
@@ -875,6 +883,7 @@ export interface components {
     model_login_store?: boolean;
     operator_system?: boolean;
     egress_open?: boolean;
+    files_from_run?: boolean;
     existing_computer?: boolean;
     run_mcp_grants?: boolean;
     media_program?: boolean;
@@ -1104,10 +1113,6 @@ export interface components {
     max_cost_usd?: number;
     after_message_id?: string | null;
     question_asked_at?: string;
-    goal?: {
-      host_key?: boolean;
-      by_host?: boolean;
-    };
     follow_up_after?: string;
     resolve_only?: true;
     expect_mode?: "steer" | "answer" | "follow_up";
@@ -1392,11 +1397,11 @@ export interface components {
         number: number;
       }[];
     };
-    goes_on?: true;
     wake_missed?: {
       at: string;
       reason: string;
     };
+    wake_held?: true;
     team?: {
       workers?: number;
       lead?: string;
@@ -1527,6 +1532,7 @@ export interface components {
       held_usd?: number;
       needs_usd?: number;
       fresh_needs_usd?: number;
+      work_needs_usd?: number;
       least_cap_usd?: number;
       suggested_cap_usd?: number;
       allowance?: {
@@ -1740,15 +1746,12 @@ export interface components {
       existing: string;
       folder: string;
     };
+    files_from_run?: string;
     model_access?: {
       kind: "host_login";
       provider: "claude" | "chatgpt" | "opencode";
       connection_id: string;
       generation: number;
-    };
-    goal?: {
-      host_key?: boolean;
-      by_host?: boolean;
     };
     cap_pricing?: "expected";
     ceiling_usd?: number;
@@ -1855,15 +1858,12 @@ export interface components {
       existing: string;
       folder: string;
     };
+    files_from_run?: string;
     model_access?: {
       kind: "host_login";
       provider: "claude" | "chatgpt" | "opencode";
       connection_id: string;
       generation: number;
-    };
-    goal?: {
-      host_key?: boolean;
-      by_host?: boolean;
     };
     cap_pricing?: "expected";
     ceiling_usd?: number;
@@ -2052,11 +2052,11 @@ export interface components {
         number: number;
       }[];
     };
-    goes_on?: true;
     wake_missed?: {
       at: string;
       reason: string;
     };
+    wake_held?: true;
     team?: {
       workers?: number;
       lead?: string;
@@ -2257,6 +2257,7 @@ export interface components {
       held_usd?: number;
       needs_usd?: number;
       fresh_needs_usd?: number;
+      work_needs_usd?: number;
       least_cap_usd?: number;
       suggested_cap_usd?: number;
       allowance?: {
@@ -2504,6 +2505,7 @@ export interface components {
     };
     computer_calls_dropped?: number;
     tool_input?: Record<string, unknown>;
+    tool_input_described?: true;
     tool_result_cut?: {
       kept: number;
       whole: number;
@@ -3425,6 +3427,15 @@ export interface operations {
         at: string;
         reason: "sign_in_refused";
         detail: string;
+      } | {
+        at: string;
+        reason: "team_stopped";
+        detail: string;
+        before?: {
+          at: string;
+          reason: string;
+          detail?: string;
+        };
       } | null;
       next_at: string | null;
       last_run_id: string | null;
@@ -3449,6 +3460,7 @@ export interface operations {
         start_by?: string;
         catch_up?: true;
       } | null;
+      wake_held?: true;
       last_check?: {
         at: string;
         ok: boolean;
@@ -3608,6 +3620,16 @@ export interface operations {
       s3Url?: string;
       s3UrlFrom?: "region" | "given";
       image?: string;
+    };
+  };
+  deleteWorkspaceDisk: {
+    body: never;
+    answer: {
+      on: boolean;
+      workspace_disk: null;
+      removed: {
+        disk_id: string;
+      } | null;
     };
   };
   deleteWorkspaceDiskFile: {
@@ -5941,6 +5963,15 @@ export interface operations {
         at: string;
         reason: "sign_in_refused";
         detail: string;
+      } | {
+        at: string;
+        reason: "team_stopped";
+        detail: string;
+        before?: {
+          at: string;
+          reason: string;
+          detail?: string;
+        };
       } | null;
       next_at: string | null;
       last_run_id: string | null;
@@ -5965,6 +5996,7 @@ export interface operations {
         start_by?: string;
         catch_up?: true;
       } | null;
+      wake_held?: true;
       last_check?: {
         at: string;
         ok: boolean;
@@ -8224,6 +8256,15 @@ export interface operations {
           at: string;
           reason: "sign_in_refused";
           detail: string;
+        } | {
+          at: string;
+          reason: "team_stopped";
+          detail: string;
+          before?: {
+            at: string;
+            reason: string;
+            detail?: string;
+          };
         } | null;
         next_at: string | null;
         last_run_id: string | null;
@@ -8248,6 +8289,7 @@ export interface operations {
           start_by?: string;
           catch_up?: true;
         } | null;
+        wake_held?: true;
         last_check?: {
           at: string;
           ok: boolean;
@@ -8661,6 +8703,9 @@ export interface operations {
         permission?: "allow" | "ask" | "deny";
       };
       team?: {
+        permission?: "allow" | "ask" | "deny";
+      };
+      offload?: {
         permission?: "allow" | "ask" | "deny";
       };
       browser?: {
@@ -10938,6 +10983,15 @@ export interface operations {
         at: string;
         reason: "sign_in_refused";
         detail: string;
+      } | {
+        at: string;
+        reason: "team_stopped";
+        detail: string;
+        before?: {
+          at: string;
+          reason: string;
+          detail?: string;
+        };
       } | null;
       next_at: string | null;
       last_run_id: string | null;
@@ -10962,6 +11016,7 @@ export interface operations {
         start_by?: string;
         catch_up?: true;
       } | null;
+      wake_held?: true;
       last_check?: {
         at: string;
         ok: boolean;

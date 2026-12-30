@@ -10,9 +10,10 @@
 // - The text of an answer still being written goes ahead of it in pieces (`live`), to the clients that were there when
 //   it began, so a TUI draws it as it comes, as it does with a local loop. The whole message follows in their place.
 // - A client's `user` event is the run's next message, through the host's door (the console's own way in), under the
-//   client's id. Its `interrupt` is the host's stop of the run's turn. Its `stop_task` is the host's stop of one
-//   background command, where the door has one. Its `file_suggestions` (what follows `@`) is answered with names of the
-//   run's files, where the door lists them. `get_context_usage` and `list_models` are answered
+//   client's id. Its `interrupt` is the host's stop of the run's turn. Its `stop_task` stops a listed sub-agent through the SDK
+//   or a background command through the host's door. Its `file_suggestions` (what follows `@`) is answered with names of the
+//   run's files, where the door lists them, and `get_workspace_diff` with its read of the changes.
+//   `get_context_usage` and `list_models` are answered
 //   (the context by the run's program, the run's one model). Every other control request is refused in words.
 // The host applies the run's redactor to every frame it sends a client: the CLI's messages come as it wrote them, and
 // only the host holds the run's secrets. The frames are the ones docs/claude-attach.md lists.
@@ -47,6 +48,9 @@ export interface AttachDoor {
   /** The names of the run's files that answer what a client typed after `@`: paths from the run's folder (`cwd`), a
    *  folder's ending in `/`. Absent: a client is told the run does not offer it. */
   files?(query: string): Promise<{ readonly suggestions: readonly { readonly path: string }[]; readonly cwd: string }>;
+  /** The run's checkout changes for /diff, already redacted. Undefined when there is no checkout to read; it rejects when
+   *  the read of one failed. */
+  diff?(): Promise<Frame | undefined>;
 }
 
 /** A client joined: the host hands it each frame the client sent, and closes it when the client goes. */
@@ -57,6 +61,8 @@ export interface Attached {
 
 /** What the harness tells the hub while it drives (ClaudeCodeHarnessOptions.attach). */
 export interface AttachTap {
+  /** Stop one listed sub-agent through the current drive's CLI. */
+  stopAgent?: ((id: string) => Promise<void>) | undefined;
   /** A message of the drive's CLI, or a user message the drive sent it (`submission`: the id of the first submission it
    *  carries; `carried`: the ids of all of them). */
   message(message: Frame, submission?: string, carried?: readonly string[]): void;
@@ -309,7 +315,14 @@ const said = (error: unknown): string => {
 /** The frame that says a turn of the main conversation has begun. A terminal of before passes it over. */
 const STARTS: Frame = { live: { starts: true } };
 
+/** A model's title, on one line in a terminal notice. */
+export function agentTitle(id: string, title?: string): string {
+  const line = title?.replace(/[\s\x00-\x1f\x7f-\x9f]+/gu, ' ').trim() || id;
+  return '"' + Array.from(line).slice(0, 80).join('') + '"';
+}
+
 export class ClaudeAttachHub implements AttachTap {
+  stopAgent?: AttachTap['stopAgent'];
   context?: (() => Promise<unknown>) | undefined;
   /** Clients sent their history, to whom each live message goes. */
   private readonly live = new Set<AttachClient>();
@@ -341,10 +354,12 @@ export class ClaudeAttachHub implements AttachTap {
   /** The background commands and the sub-agents at work now, as the terminal's list of tasks is filled (always sent, an
    *  empty list too). */
   private commands: Frame[] = [];
-  private readonly agents = new Map<string, Frame>();
+  private readonly agents = new Map<string, { task_id: string; task_type: string; description: string }>();
   private get tasks(): Frame {
     return { type: 'system', subtype: 'background_tasks_changed', tasks: [...this.commands, ...this.agents.values()] };
   }
+  /** A notice kept for the rest of this session (said with `keep`): sent once to each client that joins later, too. */
+  private heldNotice: Frame | undefined;
 
   constructor(private readonly source: AttachSource) {}
 
@@ -469,16 +484,24 @@ export class ClaudeAttachHub implements AttachTap {
    *  error text of the host's. */
   turnEnded(): void {
     // None works past the session's turn: one a stop cut never said its end.
-    if (this.agents.size > 0) {
+    const count = this.agents.size;
+    const names = [...this.agents.values()].slice(0, 5).map((agent) => agentTitle(agent.task_id, agent.description));
+    if (count > 0) {
       this.agents.clear();
       this.told();
     }
-    if (this.last !== 'turn') return;
-    this.message({ type: 'result', subtype: 'error_during_execution', is_error: true, duration_ms: 0, duration_api_ms: 0, num_turns: 0, stop_reason: null, total_cost_usd: 0, usage: { input_tokens: 0, output_tokens: 0 }, permission_denials: [], errors: [], uuid: randomUUID(), session_id: this.sessionId, parent_tool_use_id: null });
+    if (this.last === 'turn') this.message({ type: 'result', subtype: 'error_during_execution', is_error: true, duration_ms: 0, duration_api_ms: 0, num_turns: 0, stop_reason: null, total_cost_usd: 0, usage: { input_tokens: 0, output_tokens: 0 }, permission_denials: [], errors: [], uuid: randomUUID(), session_id: this.sessionId, parent_tool_use_id: null });
+    if (count === 1) this.said(`The agent ${names[0]} was stopped with the turn. Ask for it to go on if you still want it.`);
+    if (count > 1) {
+      const more = count > names.length ? ` and ${count - names.length} more` : '';
+      this.said(`These agents were stopped with the turn: ${names.join(', ')}${more}. Ask for them to go on if you still want them.`);
+    }
   }
 
-  said(words: string): void {
+  said(words: string, options?: { readonly keep?: boolean }): void {
+    if (options?.keep && this.heldNotice) return;
     const message = notice(randomUUID(), words, this.sessionId, 'notice');
+    if (options?.keep) this.heldNotice = message;
     for (const kept of this.joining.values()) kept.push({ message });
     for (const client of this.live) this.deliver(client, { message });
   }
@@ -528,6 +551,7 @@ export class ClaudeAttachHub implements AttachTap {
       for (const one of kept) if (!(one.message && had.has((one.message as Frame).uuid))) this.deliver(client, one);
       // After the history, always: the terminal fills its list of background commands from it alone.
       this.deliver(client, { message: this.tasks });
+      if (this.heldNotice && !kept.some((one) => one.message === this.heldNotice)) this.deliver(client, { message: this.heldNotice });
       if (this.atWork) this.deliver(client, STARTS);
       this.live.add(client);
     });
@@ -629,6 +653,16 @@ export class ClaudeAttachHub implements AttachTap {
           .catch(() => reply(NOT_OFFERED)).then(done);
         return false;
       }
+      if (subtype === 'get_workspace_diff') {
+        // Like suggestions, this never queues a turn or delays an interrupt. Let the terminal explain an absent checkout
+        // or a failed read, after which it asks again.
+        void Promise.resolve()
+          .then(() => door.diff?.())
+          .then((diff) => (diff ? { diff } : { diff: null, noDiffReason: 'no-repository' }), () => ({ diff: null, noDiffReason: 'diff-failed' }))
+          .then((answer) => reply(undefined, answer))
+          .then(() => done());
+        return false;
+      }
       if (subtype === 'file_suggestions' && door.files) {
         const query = (request as { query?: unknown }).query;
         // Not waited for, as above. A list that fails is an empty one: the terminal draws no error for it.
@@ -640,13 +674,19 @@ export class ClaudeAttachHub implements AttachTap {
       }
       if (subtype === 'list_models' && this.source.model) return (reply(undefined, { models: [{ value: this.source.model, displayName: this.source.model, description: "The run's model. For another one, start another run" }] }), done(), false);
       if (subtype === 'set_model') return (reply(MODEL_KEPT), done(), false);
-      if (subtype === 'stop_task' && !door.stopTask) return (reply(STOP_TASK_REFUSED), done(), false);
       if (subtype !== 'interrupt' && subtype !== 'stop_task') return (reply(NOT_OFFERED), done(), false);
       const task = (request as { task_id?: unknown }).task_id;
-      // A command's id is a number; a sub-agent's, in the same list, is not.
-      if (subtype === 'stop_task' && !(typeof task === 'string' && /^[1-9][0-9]{0,8}$/.test(task))) return (reply(NO_SUCH_COMMAND), done(), false);
       try {
-        const found = await (subtype === 'interrupt' ? door.interrupt() : door.stopTask!(task as string));
+        let found;
+        if (subtype === 'interrupt') found = await door.interrupt();
+        else if (typeof task === 'string' && this.agents.has(task)) {
+          if (!this.stopAgent) return (reply(STOP_TASK_REFUSED), done(), false);
+          await this.stopAgent(task);
+        } else {
+          if (!door.stopTask) return (reply(STOP_TASK_REFUSED), done(), false);
+          if (typeof task !== 'string' || !/^[1-9][0-9]{0,8}$/.test(task)) return (reply(NO_SUCH_COMMAND), done(), false);
+          await door.stopTask(task);
+        }
         reply();
         done();
         return found === true;

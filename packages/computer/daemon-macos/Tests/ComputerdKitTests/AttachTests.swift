@@ -16,9 +16,9 @@ final class AttachTests: XCTestCase {
 
 	func testOnlyTheFourCodesThatNeedAPersonStop() {
 		for code in [1000, 1001, 1003, 1006, 1009, 4408, 4409, 4999] { XCTAssertNil(Attach.stop(code), "\(code)") }
-		XCTAssertTrue(Attach.stop(4400)!.contains("pair it again"))
-		XCTAssertTrue(Attach.stop(4401)!.contains("pair it again"))
-		XCTAssertTrue(Attach.stop(4426)!.contains("update Computerd"))
+		XCTAssertTrue(Attach.stop(4400)!.hasSuffix(Attach.addAgain))
+		XCTAssertTrue(Attach.stop(4401)!.hasSuffix(Attach.addAgain))
+		XCTAssertTrue(Attach.stop(4426)!.contains("Update this program"))
 	}
 
 	func testTheSubprotocolNamesTheVersion() {
@@ -62,7 +62,7 @@ final class AttachTests: XCTestCase {
 		stop.keep()
 		stop = PersonStop(path: path)
 		XCTAssertTrue(stop.stopped && stop.untold)
-		XCTAssertEqual(stop.words, "Stopped by you: the server can't use this Mac")
+		XCTAssertEqual(stop.words, "Stopped by you: a.example can't use this Mac")
 		// Allowed again before the server heard: it is still to be told, over a restart too.
 		stop.allow()
 		stop.keep()

@@ -10,10 +10,10 @@ import { tmpdir } from "node:os";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { mock, test } from "node:test";
+import { WebSocket } from "ws";
 import { FAL_LENGTH_RULES } from "../dist/fal-length-rule.js";
 import { attachMessage } from "../dist/runner/codex-run-front.js";
 import { mintSecret } from "../dist/standard-webhooks.js";
-import { goalRowId } from "../dist/store/goal-row.js";
 import { openStore } from "../dist/store/index.js";
 import { StoreBusy } from "../dist/store/store.js";
 import { ended, entriesOf } from "./learn-support.mjs";
@@ -108,18 +108,17 @@ for (const harness of ["pi", "claude-agent", "codex", "opencode"]) {
 }
 
 for (const harness of ["pi", "claude-agent", "codex"]) {
-  test(`${harness}: without the option, a spent budget at 429 ends the run in the gateway's words, asked once, and a run the server keeps going gets no wake`, { timeout: 400_000, skip: harness !== "pi" && noSetpriv }, async (t) => {
-    withEnv(t, { AGENTRUN_RUN_WAKES: "1", AGENTRUN_RUN_GOES_ON: "granted" });
+  test(`${harness}: without the option, a spent budget at 429 ends the run in the gateway's words, asked once`, { timeout: 400_000, skip: harness !== "pi" && noSetpriv }, async (t) => {
+    withEnv(t, { AGENTRUN_RUN_WAKES: "1" });
     const at = await behindGateway(t, harness, { definition: { tools: ["wake"] } });
     at.state.refusal = { ...SPENT, status: 429 };
     const runId = await at.start();
     const run = await at.settle(runId);
-    assert.deepEqual([run.status, run.pending, run.goes_on], ["failed", null, undefined], JSON.stringify(run));
+    assert.deepEqual([run.status, run.pending], ["failed", null], JSON.stringify(run));
     assert.match(run.error?.message, /Budget has been exceeded! Current cost: 1\.02, Max budget: 1\.0/);
     assert.equal(at.posts().length, 1, "the refused request is not asked again");
     assert.equal(run.cost?.usd ?? 0, 0, "the refused request cost nothing");
     await until(async () => (await at.store.runs.get(runId)).endedAt !== null, 60_000, "the run's end");
-    assert.equal(await at.store.triggers.get(goalRowId(runId)) ?? undefined, undefined, "no wake");
   });
 }
 
@@ -211,6 +210,73 @@ test("an attached client's message never opens a run started to wait on the serv
   assert.equal((await at.store.commands(runId, 0)).length, before, "nothing is written");
   assert.deepEqual([(await at.api("GET", `/runs/${runId}`)).body.status, at.posts().length], ["completed", 1]);
 });
+
+/** Claude Code's terminal on run `runId` of `at`: what it is sent, a message `say(id, words)` answered by its ack, and its line. */
+async function terminalOn(t, at, runId) {
+  const got = [];
+  for (const end = Date.now() + 60_000; Date.now() < end; await new Promise((resolve) => setTimeout(resolve, 100))) {
+    const ws = new WebSocket(`${at.url.replace(/^http/, "ws")}/v2/runs/${runId}/attach/claude`, { headers: { authorization: `Bearer ${at.token}` } });
+    t.after(() => ws.terminate());
+    ws.on("message", (data) => got.push(JSON.parse(String(data))));
+    if (!(await new Promise((resolve) => (ws.once("open", () => resolve(true)), ws.once("error", () => resolve(false)))))) continue;
+    await until(() => got.some((frame) => Array.isArray(frame.history)), 30_000, "its history");
+    const say = async (id, content) => {
+      ws.send(JSON.stringify({ event: { type: "user", uuid: id, message: { role: "user", content } }, ack: id }));
+      await until(() => got.some((frame) => frame.ack === id) || ws.readyState === WebSocket.CLOSED, 30_000, `an answer to ${content}`);
+      return got.find((frame) => frame.ack === id); // none: the line closed before the words reached the door
+    };
+    return { ws, got, say, results: () => got.filter((frame) => frame.message?.type === "result").length };
+  }
+  assert.fail("the run took no terminal");
+}
+const sentWith = (post, key) => [post.headers.authorization, post.headers["x-api-key"]].some((sent) => sent?.includes(key));
+
+for (const [where, more] of [["in the runner", {}], ["in a run's own process", { childRuns: {} }]]) {
+  test(`${where}: a message typed in a terminal on a run on its own key, at rest between its turns, is the next turn in the same terminal, on the same key`, { timeout: 200_000, skip: noSetpriv }, async (t) => {
+    withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") });
+    let release;
+    const first = new Promise((resolve) => (release = resolve));
+    const at = await behindGateway(t, "claude-agent", { gateway: { wait: () => first }, server: more });
+    const runId = await at.start();
+    await until(() => at.posts().length > 0, 60_000, "its first request");
+    const tui = await terminalOn(t, at, runId);
+    release();
+    await until(() => tui.results() === 1, 60_000, "its first turn's end");
+    for (const [turn, id] of [[2, "0a0a0a0a-1111-4222-8333-444444444451"], [3, "0a0a0a0a-1111-4222-8333-444444444452"]]) {
+      await until(async () => (await at.api("GET", `/runs/${runId}`)).body.state === "idle", 30_000, "it rests");
+      const before = at.posts().length;
+      assert.equal((await tui.say(id, "Go on.")).error, undefined);
+      await until(() => tui.results() === turn, 60_000, `turn ${turn}'s end`);
+      assert.ok(at.posts().length > before);
+    }
+    assert.ok(at.posts().every((post) => sentWith(post, KEY_ONE)), "every request on the key it began with");
+    assert.equal(tui.ws.readyState, WebSocket.OPEN, "the same line");
+    assert.deepEqual((await at.store.commands(runId, 0)).map((row) => [row.kind, row.refused]), [["steer", null], ["steer", null]]);
+  });
+
+  test(`${where}: a message typed in an attached terminal as a run on its own key is stopped is refused, and the run stays stopped; sent to the run with a key, it goes on`, { timeout: 200_000, skip: noSetpriv }, async (t) => {
+    withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") });
+    const at = await behindGateway(t, "claude-agent", { gateway: { hang: (request) => JSON.stringify(request.body).includes("heron") && !JSON.stringify(request.body).includes("Go on.") }, server: more });
+    const runId = await at.start();
+    await until(() => at.posts().length > 0, 60_000);
+    const tui = await terminalOn(t, at, runId);
+    const asked = at.posts().length;
+    const stopped = await at.api("POST", `/runs/${runId}/stop`);
+    assert.ok(stopped.status < 300, JSON.stringify(stopped.body));
+    // The run may have closed its line already: then nothing answers, and as after a refusal nothing of it is written.
+    const refused = await tui.say("0a0a0a0a-1111-4222-8333-444444444444", "Go on.");
+    if (refused) assert.deepEqual(refused.error?.data?.error?.details, { reason: "mode_not_expected", mode: "follow_up" });
+    await until(async () => (await at.store.runs.get(runId)).state === "stopped");
+    await new Promise((resolve) => setTimeout(resolve, 1_500));
+    assert.equal((await at.store.runs.get(runId)).state, "stopped", "it opened no turn");
+    assert.deepEqual((await at.store.commands(runId, 0)).map((row) => row.kind), ["stop"], "nothing of it is written");
+    assert.equal(at.posts().length, asked, "no model request went out for it");
+    const next = await at.api("POST", `/runs/${runId}/messages`, { content: "Go on.", model_key: KEY_TWO });
+    assert.equal(next.status, 202, JSON.stringify(next.body));
+    assert.equal((await at.settle(runId)).status, "completed");
+    assert.ok(sentWith(at.posts().at(-1), KEY_TWO), "on the key it was sent with");
+  });
+}
 
 test("a conversation trigger's next event never opens a run started to wait on the server's key: skipped once, in words", { timeout: 200_000 }, async (t) => {
   let api;

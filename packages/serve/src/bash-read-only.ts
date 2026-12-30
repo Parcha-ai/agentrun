@@ -7,11 +7,15 @@
 //
 // The rule, for one command line:
 // - Shape: a shell-style tokenizer (single quotes, double quotes, backslash escapes; a quoted or escaped `;` is part of
-//   its word). Commands are joined by `;` or `&&`; a line with a `cd` joins them by `&&` only, so a cd that fails stops
-//   what follows. Refused outright: `||`, a lone `&` (backgrounding), `$` (variables, `$(...)`), backticks, subshells and
+//   its word). Commands are joined by `;` or `&&`. Refused outright: `||`, a lone `&` (backgrounding), `$` (variables, `$(...)`), backticks, subshells and
 //   braces, `!`, newlines and carriage returns, NUL, and `~` or `#` at a word's start. A command may pipe into a filter
 //   (PIPE_TARGETS), each segment checked as a command. The only redirections are the exact words `2>/dev/null` and
 //   `2>&1`; any other `>` or `<` is refused.
+// - cd: a command of its own, with one directory inside the folder. In a line joined by `&&` only, a cd that fails stops
+//   what follows, so later commands are read from where it went. In a line with a `;`, a cd may have failed and the
+//   next command run all the same: the policy keeps every folder the shell may stand in (the start, and each cd's
+//   directory read from each of them; none is ever dropped, `&&` or not), and each cd and later command must hold from
+//   all of them. More than CD_FOLDERS_MAX folders are refused.
 // - Programs: PROGRAMS only (git's read subcommands, grep, sed -n, cat, head, tail, wc, ls, find and the like). Every
 //   other program, a shell, an interpreter, a package manager, xargs, env, awk, tee, is refused.
 // - Paths: for every program, `--` ends the options; every positional (and every `--opt=value` value) must stay inside
@@ -23,11 +27,15 @@
 // - Globs: a word holding `*`, `?`, `[` or `]` is refused unless all of them are quoted or escaped (the shell never
 //   expands it: an expanded glob is the folder's file names, any of which may read as an option), and it is a grep/rg
 //   pattern, a `--include=`/`--exclude=`/`--exclude-dir=` value (grep, egrep, fgrep, rg) or find's `-name`/`-iname`
-//   value, that value holding no `/`.
+//   value, that value holding no `/`; or a path pattern: find's `-path` value, or a word after `--` of a git subcommand
+//   that takes path patterns (GIT_PATH_PATTERNS). A path pattern holds no `..` part and no backslash, and git's starts
+//   with neither `:` (magic such as `:/` reaches the repository's top) nor `-`. The path rule above reads it as written,
+//   never-open list included, not as what it may match.
 // - git: `--no-pager` and `-C <dir>` (a directory inside the folder; later paths are read from it, as git reads them)
 //   may precede a read subcommand (GIT_READS); options that read or write a file, run a program, page, or point git at
 //   another repository are refused, their abbreviations too (git takes those).
-// - sed: `-n` with one `N,Mp` range script (`$` for the last line), nothing else. find: no -exec, -execdir, -ok,
+// - sed: `-n` with a script that is one `N,Mp` range (`$` for the last line), or several `N,Mp`, `Np` or `N,$p` joined by
+//   `;` with no space, nothing else. find: no -exec, -execdir, -ok,
 //   -okdir, -delete, -fprint*, -fls, -L, -follow or -H. sort: no -o or -T. tail: no -f. diff: no -r. grep and rg: no
 //   -R, --pre, --follow; rg no -L, -z or --hostname-bin. `--files0-from` is refused for every program. Each refused
 //   long option is refused with every prefix too (`sort --out=f`), as GNU getopt takes an unambiguous prefix.
@@ -135,13 +143,17 @@ export const PROGRAMS: ReadonlySet<string> = new Set(["git", "grep", "egrep", "f
 export const PIPE_TARGETS: ReadonlySet<string> = new Set(["head", "tail", "sed", "wc", "sort", "uniq", "grep", "egrep", "fgrep", "rg", "cut", "tr", "nl"]);
 /** git's read subcommands. */
 export const GIT_READS: ReadonlySet<string> = new Set(["diff", "show", "log", "blame", "grep", "ls-files", "ls-tree", "rev-parse", "cat-file", "merge-base", "status", "shortlog", "rev-list", "diff-tree", "name-rev", "describe"]);
+/** git's read subcommands whose paths after `--` may be quoted glob patterns. */
+const GIT_PATH_PATTERNS: ReadonlySet<string> = new Set(["diff", "show", "log", "grep", "ls-files", "status", "shortlog", "rev-list", "diff-tree"]);
+/** The most folders a line with cd and `;` may stand in. */
+const CD_FOLDERS_MAX = 8;
 /** The only redirections: stderr dropped, or joined to stdout. */
 const REDIRECTIONS = ["2>/dev/null", "2>&1"];
 /** The shell tools that only watch or end a process the run started: nothing for a read-only shell to refuse. */
 const WATCHERS: ReadonlySet<string> = new Set(["bash_output", "bash_list", "bash_signal"]);
 
 /** What a refusal adds, so the model knows what it may run instead. */
-export const READ_ONLY_HINT = "Use read commands only: git diff, show, log, grep, ls-files, merge-base or rev-parse; grep -n; sed -n 'N,Mp' FILE; cat, head, tail, wc, ls; find without -exec. Pipe only into head, tail, sed -n, grep, wc, sort, uniq, cut, tr or nl, with no redirection but 2>/dev/null or 2>&1, no $ or backticks, and quote glob patterns.";
+export const READ_ONLY_HINT = "Use read commands only: git diff, show, log, grep, ls-files, merge-base or rev-parse; grep -n; sed -n 'N,Mp' FILE (or 'N,Mp;Np;N,$p', no spaces); cat, head, tail, wc, ls; find without -exec. Pipe only into head, tail, sed -n, grep, wc, sort, uniq, cut, tr or nl, with no redirection but 2>/dev/null or 2>&1, no $ or backticks. Quote glob patterns: path patterns only after -- in git (no leading :, no ..) or after find -path (no ..). After a cd, join with && (with ;, every later command must work from every folder the line could be in).";
 
 /** The refusal of a call under the read-only policy, as the model reads it: the reason, that it did not run, and what may. */
 export const readOnlyText = (tool: string, reason: string, notRun: string): string => `${tool}${READ_ONLY_REFUSED}${reason}. ${notRun} ${READ_ONLY_HINT}`;
@@ -432,6 +444,12 @@ const CLUSTER_BAN: Readonly<Record<string, RegExp>> = { rg: /[zL]/, sort: /[oT]/
 const GIT_CLUSTER_BAN: Readonly<Record<string, RegExp>> = { grep: /[Of]/, blame: /S/, "ls-files": /X/, diff: /O/, log: /O/, show: /O/, "diff-tree": /O/ };
 const shortCluster = (a: string): boolean => a.length > 2 && a[0] === "-" && a[1] !== "-";
 const SED_RANGE = /^(\d+|\$)(,(\d+|\$|\+\d+))?p$/;
+/** One part of a sed script of several: `N,Mp`, `Np` or `N,$p`. */
+const SED_PART = /^\d+(,(\d+|\$))?p$/;
+const sedScript = (script: string): boolean => SED_RANGE.test(script) || script.split(";").every((part) => SED_PART.test(part));
+const SED_REFUSAL = "sed's script must be one N,Mp range, or several N,Mp, Np or N,$p joined by ; with no space";
+/** A quoted glob that may stand for paths: no `..` part, and no backslash that could spell one. */
+const pathPattern = (word: string): boolean => !word.includes("\\") && !word.split("/").includes("..");
 
 /** One pipeline segment, run from the folder-relative directory `start`. */
 function checkSegment(folder: Folder, start: string, words: string[]) {
@@ -452,6 +470,7 @@ function checkSegment(folder: Folder, start: string, words: string[]) {
   const firstDashes = rest.indexOf("--");
   const dashed = firstDashes < 0 ? undefined : rest.slice(firstDashes + 1).find((word) => word.startsWith("-"));
   if (dashed !== undefined) throw new Error(`${dashed} after -- is not allowed: no word there may start with - (a grep pattern: give it with -e; a file: ./${dashed})`);
+  let patternsFrom = -1; // git: the words past this `--` may be quoted path patterns
   // The words an option takes as its value (grep's `-e --pre`, sed's `-e`): text, never an option of their own.
   const values = optionValues(program, rest, dd);
   for (let idx = 0; idx < rest.length; idx++) {
@@ -482,6 +501,8 @@ function checkSegment(folder: Folder, start: string, words: string[]) {
       const sub = rest[k];
       if (sub === undefined || !GIT_READS.has(sub)) throw new Error(`git ${sub ?? ""} is not allowed: only --no-pager and -C <dir> may precede a read subcommand (${[...GIT_READS].join(", ")})`);
       exempt.add(k);
+      // The `--` after the subcommand: one before it is -C's directory.
+      if (GIT_PATH_PATTERNS.has(sub)) patternsFrom = rest.indexOf("--", k + 1);
       for (let idx = k + 1; idx < rest.length; idx++) {
         const a = rest[idx]!;
         // git's own path words (`:(top)`, `:/`, `:!`, `:^`) are no plain paths; past `--`, none that begins with `:`.
@@ -507,11 +528,11 @@ function checkSegment(folder: Folder, start: string, words: string[]) {
           if (x === "-n") { hasN = true; exempt.add(k); }
           else if (x === "-E" || x === "-r") exempt.add(k);
           else if (x === "-e") {
-            if (!SED_RANGE.test(rest[k + 1] ?? "")) throw new Error("sed's script must be one N,Mp range");
+            if (!sedScript(rest[k + 1] ?? "")) throw new Error(SED_REFUSAL);
             exempt.add(k); exempt.add(k + 1); k++;
           } else throw new Error(`sed ${x} is not allowed (only -n with an N,Mp range)`);
         } else if (!sawScript) {
-          if (!SED_RANGE.test(x)) throw new Error("sed's script must be one N,Mp range");
+          if (!sedScript(x)) throw new Error(SED_REFUSAL);
           exempt.add(k); sawScript = true;
         }
       }
@@ -590,7 +611,7 @@ function checkSegment(folder: Folder, start: string, words: string[]) {
     }
   }
   // Globs: quoted, and only in a grep/rg pattern, --include=/--exclude=/--exclude-dir= values (grep family, rg) and find
-  // -name/-iname, without '/'.
+  // -name/-iname, without '/'; or in a path pattern (git after `--`, find -path), which the path rule below reads too.
   for (let idx = 0; idx < rest.length; idx++) {
     const a = rest[idx]!;
     if (!/[*?[\]]/.test(a)) continue;
@@ -601,7 +622,9 @@ function checkSegment(folder: Folder, start: string, words: string[]) {
     const okGrep = GREP_LIKE.includes(program) && m !== null && !m[2]!.includes("/") && quotedGlob;
     const okFind = program === "find" && idx > 0 && (rest[idx - 1] === "-name" || rest[idx - 1] === "-iname") && !a.includes("/") && quotedGlob;
     const okPattern = patterns.has(idx) && quotedGlob;
-    if (!okGrep && !okFind && !okPattern) throw new Error(`the glob ${a} is not allowed here (quote it: only in a quoted grep/rg pattern, an --include=, --exclude= or --exclude-dir= value, or find -name/-iname, without '/')`);
+    const okFindPath = program === "find" && idx > 0 && rest[idx - 1] === "-path" && pathPattern(a) && quotedGlob;
+    const okGitPath = patternsFrom >= 0 && idx > patternsFrom && !a.startsWith(":") && !a.startsWith("-") && pathPattern(a) && quotedGlob;
+    if (!okGrep && !okFind && !okPattern && !okFindPath && !okGitPath) throw new Error(`the glob ${a} is not allowed here (quote it: only in a quoted grep/rg pattern; an --include=, --exclude= or --exclude-dir= value or find -name/-iname, without '/'; or a path pattern after find -path or after git's --, without .. or \\, git's not starting with : or -)`);
   }
   for (let idx = 0; idx < rest.length; idx++) {
     const a = rest[idx]!;
@@ -617,10 +640,19 @@ function checkSegment(folder: Folder, start: string, words: string[]) {
  *  folder: `start`, "" for the folder itself). */
 export function checkReadOnly(command: string, folder: Folder, start = ""): void {
   const { commands, joins } = parse(command);
-  let here = start;
-  const hasCd = commands.some((pipeline) => pipeline.some((segment) => unmark(segment.find((w) => !w.startsWith("\u0000")) ?? "") === "cd"));
-  // A cd that fails leaves the shell where it was: joined by && only, nothing after it runs then.
-  if (hasCd && joins.some((join) => join !== "&&")) throw new Error("a command line with cd joins its commands with && only, so nothing runs where cd did not go");
+  // The folders the shell may stand in. Joined by && only, nothing runs after a cd that fails, so there is one; with a `;`
+  // a command may run where a cd did not go, so each cd adds its directories and none is dropped.
+  const chained = joins.every((join) => join === "&&");
+  let folders: readonly string[] = [start];
+  // A refusal in one of several folders says which the line could be in.
+  const fromEvery = (check: (here: string) => string | void) => folders.map((here) => {
+    try {
+      return check(here);
+    } catch (error) {
+      if (folders.length === 1) throw error;
+      throw new Error(`${(error as Error).message} (read from ${here === "" ? "the run's folder" : here}: after a cd and a ;, a command must hold from every folder the line could be in; join with && instead)`);
+    }
+  });
   for (const pipeline of commands) {
     const first = pipeline[0]!.filter((w) => !w.startsWith("\u0000")).map(unmark);
     if (first[0] === "cd") {
@@ -628,14 +660,16 @@ export function checkReadOnly(command: string, folder: Folder, start = ""): void
       if (first.length !== 2) throw new Error("cd needs exactly one directory");
       // An option-shaped word (`-`, `--`, `-P`) is cd's option, never a directory: with none left, cd goes to $HOME.
       if (first[1]!.startsWith("-") || /[*?[\]]/.test(first[1]!)) throw new Error(`cd ${first[1]} is not allowed: give cd one directory inside the run's folder`);
-      here = checkPath(folder, here, first[1]!, "cd");
+      const to = fromEvery((here) => checkPath(folder, here, first[1]!, "cd")) as string[];
+      folders = [...new Set(chained ? to : [...folders, ...to])];
+      if (folders.length > CD_FOLDERS_MAX) throw new Error(`too many folders the line could be in after its cds and ; (at most ${CD_FOLDERS_MAX}): join with &&, or use fewer cds`);
       continue;
     }
     pipeline.forEach((segment, k) => {
       const words = segment.filter((w) => !w.startsWith("\u0000")).map(unmark);
       if (words[0] === "cd") throw new Error("cd must be a command of its own");
       if (k > 0 && words[0] !== undefined && !PIPE_TARGETS.has(words[0])) throw new Error(`${words[0]} cannot take piped input (pipe only into ${[...PIPE_TARGETS].join(", ")})`);
-      checkSegment(folder, here, segment);
+      fromEvery((here) => checkSegment(folder, here, segment));
     });
   }
 }

@@ -51,6 +51,18 @@ public final class AttachClient: NSObject, URLSessionWebSocketDelegate, @uncheck
 		task?.cancel(with: .goingAway, reason: nil)
 	}
 
+	/// The person quits the program: what an agent does here ends as at a Stop, with what it left behind. The server is told
+	/// nothing, its line goes. Answers once all of it has ended.
+	public func quit() async {
+		let (work, task) = lock.withLock { () -> (AsyncStream<Line>.Continuation?, URLSessionWebSocketTask?) in
+			stopped = true
+			return (self.work, current)
+		}
+		work?.finish()
+		task?.cancel(with: .goingAway, reason: nil)
+		await Leftovers.end()
+	}
+
 	/// The person pressed Stop: every step and command under way ends at once, and nothing more is taken or answered. The
 	/// server is told meanwhile on a socket of its own (TellStopped), and only then the silent one goes: were it the first
 	/// to go, the run would read of a lost line and could take another step before the Stop comes.
@@ -77,8 +89,8 @@ public final class AttachClient: NSObject, URLSessionWebSocketDelegate, @uncheck
 		return started
 	}
 
-	/// Whether the server is not to be answered: stopped, or a Stop is still to be told.
-	private var silent: Bool { lock.withLock { paused || untold } }
+	/// Whether the server is not to be answered: stopped, or a Stop is still to be told, or this line is given up.
+	private var silent: Bool { lock.withLock { paused || untold || stopped } }
 
 	var isStopped: Bool {
 		lock.lock()
@@ -122,14 +134,14 @@ public final class AttachClient: NSObject, URLSessionWebSocketDelegate, @uncheck
 			}
 			if let why = Attach.stop(code) {
 				log("attach: stopped (\(code)): \(why)")
-				onStatus("Stopped: \(why)")
+				onStatus(why)
 				return
 			}
 			if Date().timeIntervalSince(started) * 1000 >= Double(Attach.steadyMs) { attempt = 0 }
 			let delay = Attach.redialDelayMs(attempt)
 			attempt += 1
 			log("attach: closed (\(code)), dialing again in \(delay) ms")
-			onStatus("Offline: dialing \(settings.server) again in \(max(1, delay / 1000)) s")
+			onStatus("Not connected. Trying again…")
 			let sleep = Task { _ = try? await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000) }
 			// A Stop pressed since the dial ended does not wait.
 			if lock.withLock({ () -> Bool in nap = sleep; return hurry }) { sleep.cancel() }
@@ -239,7 +251,7 @@ public final class AttachClient: NSObject, URLSessionWebSocketDelegate, @uncheck
 		}
 		if silent { return webSocketTask.cancel(with: .goingAway, reason: nil) }
 		log("attach: up to \(settings.server) as computer \(settings.computer)")
-		onStatus("Attached to \(settings.server)")
+		onStatus("Connected")
 	}
 
 	public func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didCloseWith closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {

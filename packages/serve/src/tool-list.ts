@@ -39,6 +39,7 @@ export const TOOL_LIST: Readonly<Record<string, ToolRow>> = Object.freeze({
   calendar_events: { machine: "refused", table: true, askable: true, replay: "safe", host: true, blurb: "Read the calendar's events" },
   wake: { machine: "refused", table: true, askable: true, replay: "safe", host: true, blurb: "Wake itself later, once its turn is over" },
   team: { machine: "refused", table: true, askable: true, replay: "safe", host: true, blurb: "Start other agents and read what they did" },
+  offload: { machine: "refused", table: true, askable: true, replay: "never", host: true, blurb: "Run a heavy command on a second, bigger computer" },
   browser: { machine: "refused", table: true, blurb: "Browse websites in a hosted browser" },
   subagent: { machine: "apart", table: true, blurb: "Run a task in a fresh helper conversation" },
   pdf_pages: { machine: "refused", table: true, blurb: "Turn a PDF's pages into images" },
@@ -49,6 +50,8 @@ export const TOOL_LIST: Readonly<Record<string, ToolRow>> = Object.freeze({
   bash_signal: { machine: "acts", replay: "never", blurb: "Stop a background command" },
   bash_list: { machine: "acts", replay: "safe", blurb: "List the background commands" },
   learned_workflow: { machine: "refused", askable: true, replay: "never", blurb: "Run a workflow this agent learned" },
+  // Given with ask_person where a place may be shared while the agent works (live-place-tool.ts), never granted by name.
+  person_location: { machine: "apart", replay: "safe" },
   // The host tools over a run's own tools (runner/meta-tools.ts): no table entry and never granted, a settings key each.
   tools_search: { machine: "apart", blurb: "Find a tool by what it does, in a long list" },
   tools_call: { machine: "apart", blurb: "Call a tool the run does not list" },

@@ -8,7 +8,6 @@ import { runWakes } from "./env-switch.js";
 import { ApiError, type InputIssue, unsupported } from "./errors.js";
 import { namesPaired } from "./workspace/attached-computers.js";
 import { OWNED_TRIGGER_WORDS } from "./workspace/owned-computers.js";
-import type { GoalRow } from "./goal-says.js";
 import { type HostDriven, hostDrivenOf, message, type MessageMode, modeNotExpected, type NewKey, modeOf, type RunMoment, takesAs, type RunsStore, startRun, type StartDeps, type StartOptions, type SteerCommand, stop, WAITS_ON_A_PERSON } from "./runs-over-store.js";
 import { runOfOrigin } from "./store-reads/runs.js";
 import { WITHHELD_MESSAGE } from "./handed-values.js";
@@ -70,6 +69,8 @@ export interface TriggerTargetDeps {
   cutHeld(runId: string, text: string, handed?: readonly string[]): Promise<string>;
   /** A run's v2 status, or null for an unknown run (the run view): the trigger engine's overlap and active-run checks. */
   runStatus(runId: string): Promise<string | null>;
+  /** Whether the turn the run waits after was interrupted (run-wake-view.ts). */
+  interrupted(runId: string): Promise<boolean>;
   /** A completed run's result.output as GET /runs/{id} serves it (cut of the secrets it holds; null when it has none), and
    *  when it ended; undefined for a run that is unknown or did not complete (the run view). `carried`: the top-level
    *  fields the output schema it was checked against (its pinned revision's, never the agent's current one) names in
@@ -207,7 +208,7 @@ function handedCap(bound: number | undefined, host: unknown): unknown {
 /** The launch secrets a launch hook's host hands with a message it delivers for a firing (POST /runs/{id}/messages
  *  `trigger_firing`): `sealed` for the run (the turn a reopen starts takes them), and the values they hand, cut from its
  *  text. */
-export type MessageHanded = { readonly admittedAt: number; readonly sealed?: LaunchSealed; readonly values: readonly string[]; readonly newKey?: NewKey; readonly says?: { readonly goal?: GoalRow } };
+export type MessageHanded = { readonly admittedAt: number; readonly sealed?: LaunchSealed; readonly values: readonly string[]; readonly newKey?: NewKey };
 
 /** A wake's message (TriggerDeps.message `wake`): the other firings it tells of, settled in its write. */
 export type WakeSend = { readonly told: NonNullable<MessageFiring["told"]> };
@@ -220,6 +221,7 @@ export type TriggerTargets = {
   start(target: Extract<Target, { kind: "start_run" }>, input: unknown, origin: RunTrigger, from: MessageOrigin, title: string | undefined, previous: boolean, host?: HostStart): Promise<{ run_id: string }>;
   message(target: Extract<Target, { kind: "message_run" }>, input: Json, key: string, from: MessageOrigin, bound: { max: number; reason: string }, options?: { conversation?: string; handed?: MessageHanded; expectMode?: MessageMode; wake?: WakeSend; /** The delivery names the version its turn runs on: the run's move there, or null where the run was not at rest when it was read. */ move?: RevisionMove | null }): Promise<void | { skipped: string; working?: true }>;
   statusOf(runId: string): Promise<string | null>;
+  interrupted(runId: string): Promise<boolean>;
   runOf(key: string): Promise<{ run_id: string } | null>;
 };
 
@@ -308,7 +310,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
       if (state === undefined || isFinalRunState(state)) return state === "stopped";
       return (await store.commands(run.id, 0)).some((row) => row.kind === "stop" && row.takenAt === null && row.refused === null);
     };
-    // But a wake may open a turn that failed or broke off, and a run paused idle (store.triggers.opensEnd); the write asks again.
+    // But a wake of the run's own may open a turn that broke off, and a run paused idle (store.triggers.opensEnd); the write asks again.
     const opens = wake !== undefined && (await store.triggers.opensEnd(triggerId, run.id));
     if (!opens && (await stopped())) return { skipped: RUN_STOPPED };
     // Its version is moved between two turns alone. It works on, or ended since it was read: brought again after that turn.
@@ -334,7 +336,6 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
         requestId: key,
         ...(handed?.sealed ? { launchSealed: handed.sealed } : {}),
         ...(handed?.newKey ? { newKey: handed.newKey } : {}),
-        ...(handed?.says ? { says: handed.says } : {}),
         ...(move ? { relaunch: move.relaunch, revision: move.revision } : {}),
         ...(deps.beforeSubmit ? { beforeSubmit: deps.beforeSubmit } : {}),
         // A completed run opens again with it (`firing`); a run running takes it through `queue`, whichever door it reaches.
@@ -502,7 +503,6 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
           origin: from,
           requestId: key,
           ...(options?.handed?.newKey ? { newKey: options.handed.newKey } : {}),
-          ...(options?.handed?.says ? { says: options.handed.says } : {}),
           ...(deps.beforeSubmit ? { beforeSubmit: deps.beforeSubmit } : {}),
           // A delivery sent as a steer never opens a run that ended before its write.
           ...(expected === "steer" || expected === "answer" ? { steerOnly: true } : {}),
@@ -524,6 +524,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
     statusOf(runId) {
       return deps.runStatus(runId);
     },
+    interrupted: (runId) => deps.interrupted(runId),
     async runOf(key) {
       const found = await runOfOrigin(store, key);
       if (!found) return null;

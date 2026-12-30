@@ -54,6 +54,17 @@ export const OWNED_RUN_DRIVES: ReadonlySet<string> = new Set([
   "createRunComputerViewer", "handBackRunBrowser",
 ]);
 
+/** The header a backend names the computer's owner in on its own request, which names no caller: that what it sends into the
+ *  run is that person's. It answers the one question of mayDrive and nothing else: the request stays the backend's, with
+ *  what a backend may say beside it, and nothing is written of it. */
+export const OWNER_NAME = "AgentRun-Owner";
+export const OWNER_HEADER = "agentrun-owner";
+/** The routes that take it: what a backend sends on for a person by itself. */
+export const OWNER_ROUTES: ReadonlySet<string> = new Set(["sendMessage", "raiseRunCap", "resumeRun"]);
+
+/** Why such a run stays on the version of its agent it started on. */
+export const OWNED_MOVE_WORDS = "This run works on a computer that belongs to a person, so it stays on the version of its agent it is on: start a new run for another.";
+
 /** Why such a run takes nothing from anybody else. */
 export const OWNED_RUN_WORDS = "This run works on a computer that belongs to a person, and only that person can send it on, answer it or drive its computer. It can still be stopped.";
 

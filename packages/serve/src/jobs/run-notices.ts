@@ -14,7 +14,7 @@ import { isStopCandidate } from "../store/run-life.js";
 import { FINAL_STATES } from "../store/store.js";
 import { type RunNotice, waitMarkerOf, type Webhooks } from "../webhooks.js";
 
-type NoticeDeps = Pick<WaitsDeps, "view" | "timeline" | "rereadMs" | "goesOn"> & {
+type NoticeDeps = Pick<WaitsDeps, "view" | "timeline" | "rereadMs"> & {
   store: Pick<Store, "runs" | "agents" | "readJournal" | "commands">;
   webhooks: Pick<Webhooks, "emit" | "emitComputer" | "hears">;
   slack: Pick<SlackPosts, "emit" | "hears">;
@@ -70,7 +70,7 @@ export function createRunNotices(deps: NoticeDeps) {
         if (await webhooks.emitComputer("computer.released", end.released, at) === "unsaved") throw new Error("its computer.released is not saved yet");
       }
     }
-    return { ...endOf(row), notice: { run_id: id, agent_id: row.agentId, agent_name: await agentNameOf(row.agentId), status, title: typeof summary.title === "string" ? summary.title : "", ...(final(row) && (await deps.goesOn?.({ run_id: id, agent_id: row.agentId, status })) ? { goes_on: true as const } : {}) } };
+    return { ...endOf(row), notice: { run_id: id, agent_id: row.agentId, agent_name: await agentNameOf(row.agentId), status, title: typeof summary.title === "string" ? summary.title : "" } };
   });
   const toldEnds = new Map<string, string>();
   /** Who hears of each run's end and each wait the follower reads (runNotices): the outbound webhook first. Each is called
@@ -125,7 +125,6 @@ export function createRunNotices(deps: NoticeDeps) {
     view: deps.view,
     timeline: deps.timeline,
     agentName: agentNameOf,
-    ...(deps.goesOn ? { goesOn: deps.goesOn } : {}),
     subscribers: waitSubscribers,
     toldAll: (id, calls) => toldAll(id, calls),
     shadow: isShadowRun,

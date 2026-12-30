@@ -36,6 +36,9 @@ export const EPOCH_LABEL = "agentrun.epoch";
  *  in decimal, beside RUN_LABEL and RUN_SERVER_LABEL: a run id freed and made again is a run of another start. Letters,
  *  digits and dots alone, so every provider's label keys take it (Browserbase's take no other). */
 export const RUN_START_LABEL = "agentrun.run.start";
+/** What a run's computer is for, where it is not the run's own: a second computer beside it ("offload"). None on the
+ *  run's own, so whoever lists a run's computers by its labels can tell the two apart. */
+export const RUN_ROLE_LABEL = "agentrun.run.role";
 /** The run label's hash (runHashOf: with the server and start labels, where the computer carries them), listed in place
  *  of RUN_LABEL by a provider that keeps only the hash and is listed with no run label to match. */
 export const RUN_HASH_LABEL = "agentrun.run.hash";

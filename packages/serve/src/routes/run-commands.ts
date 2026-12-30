@@ -1,8 +1,11 @@
+import { callerNow } from "../run-caller.js";
+import { readLaunchBody } from "../run-launch.js";
+import { liveRows, takesLive } from "../live-place.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { givesWhatStays } from "../device-kinds/index.js";
 import { decodeRouteParam } from "../http-request.js";
 import type { RunOrigin } from "../agent-rows.js";
-import { BODY_FIELDS, MESSAGE_FIELDS } from "../body-fields.js";
+import { BODY_FIELDS, MESSAGE_FIELDS, PASSED_OVER } from "../body-fields.js";
 import { ApiError, type InputIssue, invalid, unsupported } from "../errors.js";
 import { cutHanded, handedSecretValues } from "../handed-values.js";
 import { furtherCut, messageRefusal, UNCHECKED_TEXT } from "../message-check.js";
@@ -25,9 +28,8 @@ import type { Revision } from "../agent-rows.js";
 import type { TriggerTargets } from "../trigger-targets.js";
 import type { Triggers } from "../triggers.js";
 import { endTeam } from "../team-stop.js";
-import { goalHostOnly, goalIssues, goalRow } from "../goal-says.js";
-import { GOAL_OPENS, RUN_STOPPED, WAKE_ARCHIVED, WAKE_CANCELLED, WAKE_WORDS, wakeOf } from "../run-wakes.js";
-import { runGoesOn, runWakes } from "../env-switch.js";
+import { RUN_STOPPED, WAKE_ARCHIVED, WAKE_CANCELLED, WAKE_WORDS, wakeOf } from "../run-wakes.js";
+import { runWakes } from "../env-switch.js";
 import { givePlace } from "../given-place.js";
 import { ID, isObject, type Json, unknownFields } from "../validate.js";
 import { workspaceNow } from "../workspace-scope.js";
@@ -51,7 +53,7 @@ interface RunCommandDeps<Handed> extends MessageGuards {
   serverSecrets(): readonly string[];
   readonly keyedMessage: ReturnType<typeof createIdempotency>["keyedMessage"];
   apiOnly(): boolean | undefined;
-  readonly triggers: Pick<Triggers, "handedMessage" | "restWakes" | "stoppedAsleep">;
+  readonly triggers: Pick<Triggers, "handedMessage" | "restWakes">;
   readonly targets: Pick<TriggerTargets, "message">;
   bodyOf(req: IncomingMessage): Promise<Json>;
   byHost(req: IncomingMessage): boolean;
@@ -123,13 +125,10 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
   async function endOnce(req: IncomingMessage, res: ServerResponse, url: URL, run: RunMoment, kind: "stop" | "cancel", end: (request: EndRequest) => Promise<Answer & { replayed?: { readonly sentAt: number } }>) {
     const lastMessageId = url.searchParams.get("last_message_id") ?? undefined;
     if (lastMessageId === "") throw invalid([{ field: "last_message_id", reason: "empty", message: "last_message_id is a message's id, or none for a run that has taken no message since its start" }]);
-    // The host's own stop, no person's: the run's goal stays (going-on.ts).
-    const said = kind === "stop" ? url.searchParams.get("by_host") : null;
-    if (said !== null && said !== "true" && said !== "false") throw invalid([{ field: "by_host", reason: "wrong_type", message: "by_host is true or false" }]);
-    if (said !== null && !byHost(req)) throw goalHostOnly();
-    const target = { ...(lastMessageId === undefined ? {} : { last_message_id: lastMessageId }), ...(said === "true" ? { by_host: true } : {}) };
+    // `by_host`, which an earlier version took, changes nothing: named here for a repeat of a stop that had it.
+    const target = { ...(lastMessageId === undefined ? {} : { last_message_id: lastMessageId }), ...(kind === "stop" && url.searchParams.get("by_host") === "true" ? { by_host: true } : {}) };
     const answer = await idempotent(req, `/runs/${run.id}/${kind}`, target, async (origin) => {
-      const { replayed, ...ended } = await end({ ...(origin ? { key: origin.key } : {}), ...(lastMessageId !== undefined ? { lastMessageId } : {}), ...(said === "true" ? { byHost: true as const } : {}) });
+      const { replayed, ...ended } = await end({ ...(origin ? { key: origin.key } : {}), ...(lastMessageId !== undefined ? { lastMessageId } : {}) });
       return { ...ended, ...(replayed ? { headers: { "idempotent-replayed": "true" } } : {}) };
     });
     return send(res, answer.status, answer.body, answer.headers);
@@ -147,7 +146,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     if (messageId === undefined || origin?.kind !== "trigger" || origin.trigger_id === undefined) return undefined;
     // The turn it opened may have taken the wake away since (runner/wake-rows.ts): then a trigger's message in the server's own words is one.
     const trigger = await store.triggers.get(origin.trigger_id);
-    if (!(trigger ? wakeOf(trigger.target) : typeof text === "string" && (text.startsWith(WAKE_WORDS) || text.startsWith(GOAL_OPENS)))) return undefined;
+    if (!(trigger ? wakeOf(trigger.target) : typeof text === "string" && text.startsWith(WAKE_WORDS))) return undefined;
     if (request.lastMessageId !== undefined) return end(now, request);
     try {
       return await end(now, { ...request, lastMessageId: messageId });
@@ -157,13 +156,12 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     }
   }
 
-  /** Ends `run`'s turn and its wakes, for the person who asked, or its host (`request.byHost`). */
+  /** Ends `run`'s turn and its wakes, for the person who asked. */
   async function stopRun(run: RunMoment, request: EndRequest) {
-    let { stopped, replayed, atRest } = await stopRunOverStore(store, run, request);
+    let { stopped, replayed } = await stopRunOverStore(store, run, request);
     // The run may be asleep, completed until a wake of its own: a person's stop ends those too. Sent again, it ends the
     // ones a try that broke off left, and none set since.
     await triggers.restWakes(run.agentId, run.id, RUN_STOPPED, replayed?.sentAt);
-    if ((!stopped || atRest) && !request.byHost && run.importedSource === undefined && runGoesOn(env)) await triggers.stoppedAsleep(run.agentId, run.id);
     // A lead's workers end with it (team-stop.ts).
     await endTeam(store, run.id, Date.now(), sealKey, replayed?.sentAt);
     if (!stopped) ({ stopped, replayed } = (await endWoken(run, request, (now, asked) => stopRunOverStore(store, now, asked))) ?? { stopped, replayed });
@@ -261,15 +259,11 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     if (hostFiring && req.headers["idempotency-key"] !== undefined) throw invalid([{ field: "trigger_firing", reason: "not_allowed", message: "A message for a trigger firing is keyed by the firing, and a second delivery answers its message: send it without Idempotency-Key." }]);
     // Resolution may fence an absent key without entering the write callback. Check the
     // message shape first, leaving turn eligibility and launch secrets to a fresh write.
-    const extra = [...unknownFields(body, [...MESSAGE_FIELDS, "trigger_firing", ...(byHost(req) ? ["expected_turn_id"] : [])]), ...(hostFiring ? (["said", "learn"] as const).filter((field) => body[field] !== undefined).map((field) => ({ field, reason: "not_allowed", message: `A message for a trigger firing is the trigger's, and learning keeps it as the trigger's: send it without ${field}.` })) : [])];
+    const extra = [...unknownFields(body, [...MESSAGE_FIELDS, ...PASSED_OVER, "trigger_firing", ...(byHost(req) ? ["expected_turn_id"] : [])]), ...(hostFiring ? (["said", "learn"] as const).filter((field) => body[field] !== undefined).map((field) => ({ field, reason: "not_allowed", message: `A message for a trigger firing is the trigger's, and learning keeps it as the trigger's: send it without ${field}.` })) : [])];
     if (extra.length) throw invalid(extra);
     // `revision`: the run goes on with that version of its agent, the host's decision alone.
     const versioned = body.revision !== undefined;
     if ((versioned || body.effort !== undefined) && !byHost(req)) throw new ApiError("forbidden", HOST_REVISION_ONLY, { fields: [{ field: versioned ? "revision" : "effort", reason: "forbidden", message: HOST_REVISION_ONLY }] });
-    if (body.goal !== undefined && !byHost(req)) throw goalHostOnly();
-    const goalSaid = goalIssues(body.goal, sent.model_key !== undefined);
-    if (goalSaid.length) throw invalid(goalSaid);
-    const says = goalRow(body.goal, sent.model_key !== undefined);
     const versionIssues = revisionBodyIssues(body);
     if (versionIssues.length) throw invalid(versionIssues);
     // `model_access`: the run leaves its host's model login for the key this message hands, or goes on at a newer sign-in
@@ -359,7 +353,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
           const now = versioned ? await needRun(run.id) : run;
           const to = versioned ? (now.terminalKind === "completed" ? await toVersion(now) : null) : undefined;
           const sealed = to ? await messageSeal(now, secrets, to.target, to.on) : seal;
-          return targets.message({ kind: "message_run", run_id: run.id, input: {}, ...(firing.team ? { team: firing.team } : {}) }, { content: given }, firing.key, firing.from, firing.bound, { ...(firing.conversation !== undefined ? { conversation: firing.conversation } : {}), ...(firing.wake !== undefined ? { wake: firing.wake } : {}), handed: { admittedAt: firing.admittedAt, ...(sealed ? { sealed } : {}), values: handedSecretValues(secrets), ...(secrets.model !== undefined ? { newKey: { beside } } : {}), says }, ...(expected !== undefined ? { expectMode: expected as MessageMode } : {}), ...(to !== undefined ? { move: to } : {}) });
+          return targets.message({ kind: "message_run", run_id: run.id, input: {}, ...(firing.team ? { team: firing.team } : {}) }, { content: given }, firing.key, firing.from, firing.bound, { ...(firing.conversation !== undefined ? { conversation: firing.conversation } : {}), ...(firing.wake !== undefined ? { wake: firing.wake } : {}), handed: { admittedAt: firing.admittedAt, ...(sealed ? { sealed } : {}), values: handedSecretValues(secrets), ...(secrets.model !== undefined ? { newKey: { beside } } : {}) }, ...(expected !== undefined ? { expectMode: expected as MessageMode } : {}), ...(to !== undefined ? { move: to } : {}) });
         });
         const { status, state } = await runStatusState(run.id);
         return { status: 202, body: { ...messageBody(run.id, key, mode, status, state), ...(versioned ? { agent_version: (await readView(req, run.id))?.agent_version } : {}) }, ...(replayed ? { headers: { "idempotent-replayed": "true" } } : {}) };
@@ -395,6 +389,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
       const before = key && !snapshot ? await runStatusState(run.id) : undefined;
       const acknowledge = (mode: MessageMode, messageId: string, view: { status: Status; state: State }) =>
         ({ status: 202, body: { ...messageBody(run.id, messageId, mode, view.status, view.state), ...(lowerTo !== undefined ? { max_cost_usd: lowerTo } : {}), ...(version ? { agent_version: version.version } : {}) } });
+      const liveBy = callerNow();
       const write = (attempt: number): ReturnType<typeof message> => runWrite(run.agentId, run.id, async () => {
         // Capture the view version before reading the question. A second replica can
         // enter its own runWrite while this one is preparing the command.
@@ -420,6 +415,9 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
           validateAnswers(now, asked, kept);
           const own = answerWords(kept);
           if (cutHanded(own, values) !== own || (hostText !== undefined && !furtherCut(own, hostText))) throw messageRefusal(UNCHECKED_TEXT)!;
+          const shares = kept.some((one) => one.given?.live);
+          const wrong = shares && (liveBy === undefined || !(await takesLive(store, run.id))) ? kept.findIndex((one) => one.given?.live) : -1;
+          if (wrong >= 0) throw invalid([{ field: `answers[${wrong}].given.live`, reason: "not_allowed", message: "This run reads no place as it changes: give the place once, without live." }]);
           if (!own || [...own].length > SAID_MAX || givesWhatStays(kept)) forget = true;
           if (!forget) said = own;
           content = cutHanded(answerText(questions, kept), values);
@@ -435,13 +433,19 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
           const row = (await store.runs.get(run.id))!;
           lower = await lowerCapOf(store, row, await readView(req, run.id) as Record<string, any>, lowerTo as number);
         }
+        // The place shared from now on (live-place.ts), in the message's own write. Such an answer always has its question's
+        // mark: readAnswers and validateAnswers refuse one that names no open question.
+        const shared = kept?.find((one) => one.given?.live)?.given;
+        const settings = shared && liveBy !== undefined ? await liveRows(store, run.id, liveBy, shared, Date.now()) : undefined;
+        const alone = kept?.map((one) => (one.given?.live ? { ...one, given: Object.fromEntries(Object.entries(one.given).filter(([name]) => name !== "live")) } : one));
+        const unshared = settings && { content: cutHanded(answerText(questions!, alone!), [...cutFor, ...(await heldNow())]), answers: alone! };
         const sent = () => message(store, now, content, {
-          env,
+          env, by: liveBy,
           ...(lower ? { lower, beside } : {}),
           ...(files ? { files, beside } : {}),
-          ...(secrets.model !== undefined ? { newKey: { beside } } : {}), says,
+          ...(secrets.model !== undefined ? { newKey: { beside } } : {}),
           ...(after !== undefined ? { afterMessageId: after as string | null } : {}),
-          ...(mark !== undefined && now.questionAskedAt ? { questionMark: mark, beside } : {}),
+          ...(mark !== undefined && now.questionAskedAt ? { questionMark: mark, beside, ...(settings ? { settings, unshared } : {}) } : {}),
           ...(target ? { completed: { epoch: target[0]!, endedAt: target[1]!, expectedTurnId: turn } } : {}),
           ...(move ? { relaunch: move.relaunch } : {}), ...(version ? { revision: version.revision } : {}),
           ...(key && snapshot ? { receipt: (mode: MessageMode, messageId: string) => ({ ...key, answer: acknowledge(mode, messageId, snapshot) }) } : {}),
@@ -484,7 +488,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     // cannot be read just now to say is a retryable 503 (hostDrivenOf), nothing written. An answer with no note reads none.
     const driven = note === undefined ? undefined : await hostDrivenOf(store.runs, run.id, `Run ${run.id}'s launch could not be read just now, so whether its agent may read a note is unknown. Nothing was answered: send it again.`);
     if (driven && !(driven === "existing_computer" && byServerToken(req))) throw new ApiError("not_continuable", NOTE_REFUSED[driven], { details: { reason: driven } });
-    await runWrite(run.agentId, run.id, async () => approve(store, run, decodeRouteParam(second!, "answerApproval"), body.decision as "allow" | "deny", note === undefined ? undefined : await cutHeld(run.id, note), body.confirm_destructive === true));
+    await runWrite(run.agentId, run.id, async () => approve(store, run, decodeRouteParam(second!, "answerApproval"), body.decision as "allow" | "deny", note === undefined ? undefined : await cutHeld(run.id, note), body.confirm_destructive === true, callerNow()));
     return empty(res);
   }
 

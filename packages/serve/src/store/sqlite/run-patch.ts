@@ -3,7 +3,8 @@
 // runs.update and for the journal's commit (store/journal), which stages the patch and calls this inside its own
 // transaction: the run's end and its outbox rows commit with the journal's last entry, or none of them do. The fence is
 // the first statement: `WHERE id = ? AND epoch = ?` changing no row throws Fenced, and the caller's transaction rolls back.
-import { CapFenced, CENSUS_UNSCANNED, endedReason, Fenced, lastMessageId, NEVER_DELIVERED, RUNNER_STALE_MS, STOPPED_WHILE_SENDING, UNANSWERED_AT_CANCEL, GOAL_WAKE_OPENS, WAKE_OPENS, WITHDRAWN_BY_STOP, type AlsoRow, type Claim, type ImportedFrom, type RunOutcome, type RunLabels, type RunPatch, type RunRow, type RunState } from "../store.js";
+import { endsLive, forgetsRead } from "../live-place-keys.js";
+import { CapFenced, CENSUS_UNSCANNED, endedReason, Fenced, lastMessageId, NEVER_DELIVERED, RUNNER_STALE_MS, STOPPED_WHILE_SENDING, UNANSWERED_AT_CANCEL, WAKE_OPENS, WITHDRAWN_BY_STOP, type AlsoRow, type Claim, type ImportedFrom, type RunOutcome, type RunLabels, type RunPatch, type RunRow, type RunState } from "../store.js";
 import { machineFailed, NOT_A_LEARNING_RUN, reopenableRun } from "../run-life-sql.js";
 import { FINAL_SQL, isFinalRunState } from "../run-states.js";
 import { type Dialect, settledBody, SQLITE } from "../dialect.js";
@@ -100,6 +101,8 @@ export async function applyRunPatch(tx: Pick<SqliteExecutor, "run" | "get" | "al
   // Released, the run holds nothing a runner showed: its run_live row goes in the same transaction, so a run read ended
   // never shows a running tool or a partial answer beside it.
   if (ending) await tx.run("DELETE FROM run_live WHERE run_id = ?", claim.runId);
+  // And the place its person shared while it worked (live-place.ts), which a park ends too, unless it says otherwise.
+  if (ending || (patch.state === "parked" && !patch.sharesOn)) await tx.run(...endsLive(claim.runId, ending ? "done" : "other"));
   // And its computer sessions' viewer hand-overs, every kind: a run read ended never names a viewer.
   if (ending) await tx.run("DELETE FROM computer_viewers WHERE run_id = ?", claim.runId);
   // And its agent sessions' hand-overs (agent-attach.ts): a run read ended takes no attach.
@@ -301,13 +304,12 @@ export async function refuseMovedOn(tx: Pick<SqliteExecutor, "all">, runId: stri
  *  with no runner (released: a runner claims it at once), its end's own fields cleared, its epoch, journal, cost and
  *  metrics kept. `where` holds only for an agentic run that ended completed or that a person stopped (state 'stopped',
  *  outcome 'stopped': its turn ended, never the run, as main's stop leaves one), not imported and not a learning run. A
- *  cancelled run, a failed one and a workflow run are over for good; runs.reopen alone takes two failed ones too (`orFailed`). */
+ *  cancelled run, a failed one and a workflow run are over for good; runs.reopen alone takes a failed one too (`orFailed`). */
 export const REOPEN_SET = "state = 'running', runner = NULL, claimed_until = NULL, wake_at = NULL, backoff_until = NULL, ended_at = NULL, summary = NULL, outcome = NULL";
-/** `orFailed`: of a run that failed, runs.reopen takes one whose machine could not be had (machineFailed), and `failedAt`,
- *  the failed turn the wake of a goal still open names (goal-row.ts opensAt). Never the end itself: a message that waited
- *  while the run waited for its machine would start that wait again, for ever. */
-export const reopenableWhere = (d: Dialect, orFailed?: { readonly failedAt?: number | undefined }): string =>
-  reopenableRun(d.jsonText(readableJson(d, "run_launch.body"), ["harness"]), orFailed === undefined ? "" : ` OR ${machineFailed}${orFailed.failedAt === undefined ? "" : ` OR (state = 'failed' AND epoch = ${Number(orFailed.failedAt)})`}`);
+/** `orFailed`: of a run that failed, runs.reopen takes one whose machine could not be had (machineFailed). Never the end
+ *  itself: a message that waited while the run waited for its machine would start that wait again, for ever. */
+export const reopenableWhere = (d: Dialect, orFailed = false): string =>
+  reopenableRun(d.jsonText(readableJson(d, "run_launch.body"), ["harness"]), orFailed ? ` OR ${machineFailed}` : "");
 
 /** The pauses before a run is opened again for a message its last end left untaken too: the first such end opens it at once
  *  (the message came as the run was ending), and the end after the last pause refuses the message. */
@@ -383,6 +385,7 @@ export async function refuseLeftovers(tx: Pick<SqliteExecutor, "run" | "get" | "
       await tx.run("UPDATE commands SET taken_at = ? WHERE run_id = ? AND taken_at IS NULL AND refused IS NULL AND kind = 'cancel'", now, runId);
       await nameUntaken(tx, runId, now);
       await tx.run("UPDATE commands SET taken_at = ?, refused = ? WHERE run_id = ? AND taken_at IS NULL", now, endedReason("stopped"), runId);
+      await tx.run(...forgetsRead(runId));
       await eraseLaunchSecrets(tx, runId, census);
       return "cancelled";
     }
@@ -410,7 +413,14 @@ export async function refuseLeftovers(tx: Pick<SqliteExecutor, "run" | "get" | "
       return;
     }
   }
+  // A message that opens no run again (`reopens: false`) and that the stop left unread is said as one a stop withdrew.
+  if (state === "stopped") {
+    const body = readableJson(dialect, "commands.body");
+    await tx.run(`UPDATE commands SET taken_at = ?, refused = ?, ${settledBody(dialect)} WHERE run_id = ? AND taken_at IS NULL AND kind = 'steer'
+      AND NOT (${dialect.jsonNotFalse(body, ["reopens"])}) AND ${dialect.jsonText(body, ["origin"])} IS NULL AND ${dialect.jsonText(body, ["feedback"])} IS NULL`, now, WITHDRAWN_BY_STOP, runId);
+  }
   await tx.run(`UPDATE commands SET taken_at = ?, refused = ?, ${settledBody(dialect)} WHERE run_id = ? AND taken_at IS NULL`, now, endedReason(state), runId);
+  await tx.run(...forgetsRead(runId));
   // The run is over: the secrets its launch held for its life go with this same commit. A message that opens it again
   // hands its own (runs.reopen).
   await eraseLaunchSecrets(tx, runId, census);
@@ -464,7 +474,7 @@ async function withdrawBeforeTurn(tx: Pick<SqliteExecutor, "run" | "get" | "all"
   const trigger = dialect.jsonText(body, ["origin", "trigger_id"]);
   await tx.run(`UPDATE commands SET taken_at = ?, refused = ?, ${settledBody(dialect)} WHERE run_id = ? AND taken_at IS NULL AND refused IS NULL AND kind = 'steer'
     AND (EXISTS (SELECT 1 FROM triggers WHERE triggers.id = ${trigger} AND (${dialect.jsonText("triggers.target", ["wake", "by"])} = 'run' OR ${dialect.jsonText("triggers.target", ["team", "lead"])} IS NOT NULL))
-      OR (${trigger} IS NOT NULL AND NOT EXISTS (SELECT 1 FROM triggers WHERE triggers.id = ${trigger}) AND (${[WAKE_OPENS, GOAL_WAKE_OPENS].map((opens) => `substr(${dialect.jsonText(body, ["text"])}, 1, ${opens.length}) = ?`).join(" OR ")})))`, now, endedReason("stopped"), runId, WAKE_OPENS, GOAL_WAKE_OPENS);
+      OR (${trigger} IS NOT NULL AND NOT EXISTS (SELECT 1 FROM triggers WHERE triggers.id = ${trigger}) AND substr(${dialect.jsonText(body, ["text"])}, 1, ${WAKE_OPENS.length}) = ?))`, now, endedReason("stopped"), runId, WAKE_OPENS);
   // A person's untaken message before the stop: a steer naming no origin and no feedback. An answer to a question (`reopens:
   // false`) is one too, but only a marked send refuses it here; the others are the end's usual handling.
   const person = `commands.run_id = ? AND commands.id < ? AND commands.taken_at IS NULL AND commands.refused IS NULL AND commands.kind = 'steer'

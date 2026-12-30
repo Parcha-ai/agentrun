@@ -15,6 +15,10 @@ export async function isClosing(tx: Tx, runId: string): Promise<boolean> {
   return run !== undefined && Number(run.epoch) === (JSON.parse(mark.body) as { epoch: number }).epoch;
 }
 
+/** Whether a stop of the run is asked and not taken yet: its end follows. The caller holds the run's commands lock. */
+export const stopWaits = async (tx: Tx, runId: string): Promise<boolean> =>
+  (await tx.get("SELECT 1 AS waits FROM commands WHERE run_id = ? AND kind = 'stop' AND taken_at IS NULL AND refused IS NULL LIMIT 1", runId)) !== undefined;
+
 /** Whether a message that never opens the run again waits for its loop. The caller holds the run's commands lock. */
 export async function messageWaits(tx: Tx, runId: string): Promise<boolean> {
   const rows = await tx.all<{ body: string }>("SELECT body FROM commands WHERE run_id = ? AND kind = 'steer' AND taken_at IS NULL AND refused IS NULL", runId);

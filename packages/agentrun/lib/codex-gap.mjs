@@ -202,6 +202,9 @@ export function codexGaps({ dialSession, post, over, atEnd = () => undefined, ra
     // only counts in its footer.
     let threadId;
     let openedAt;
+    // Whether the session showed this TUI the question the run waits on (attach.ts `agentrunAsked`), and which wait that was.
+    let shown = false;
+    let shownAt;
     const note = (step, message) => tell({ method: `modelProvider/authRecovery${step}`, params: { threadId, turnId: "agentrun", provider: "agentrun", message } });
     // Codex draws "Completed" with a check mark, so a line that is no good news goes as "Started", a plain one.
     const say = (message) => {
@@ -232,7 +235,9 @@ export function codexGaps({ dialSession, post, over, atEnd = () => undefined, ra
         if (found === "up") return void ((waits = sent = undefined), local.destroy());
         if (found === "away") sayAway();
         else if (found.words !== waits?.words && !posting) {
-          note("Started", found.words);
+          const at = found.takes?.at;
+          if (shown && at) (shownAt = at), (shown = false);
+          note("Started", at && at === shownAt ? found.short : found.words);
           away = true;
         }
         if (!posting) waits = found === "away" ? undefined : found;
@@ -270,6 +275,9 @@ export function codexGaps({ dialSession, post, over, atEnd = () => undefined, ra
     };
     const serverText = messages((text) => {
       const message = parsed(text);
+      // A turn under way is past any question shown before it.
+      if (message?.method === "turn/started") shown = false;
+      else if (text.includes('"agentrunAsked":true')) shown = true;
       if (!message || message.method !== undefined || message.id === undefined) return;
       const request = asked.get(JSON.stringify(message.id));
       asked.delete(JSON.stringify(message.id));
