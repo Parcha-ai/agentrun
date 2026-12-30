@@ -149,6 +149,7 @@ __all__ = [
     "ConnectNativeResponseNativeSelector",
     "ConnectorsResource",
     "Cost",
+    "CostAllowancesUsedItem",
     "CostLearningSpend",
     "CostLearningSpendLinesItem",
     "CostLimits",
@@ -4427,6 +4428,7 @@ class Cost(_CostRequired, total=False):
     credits_charged: int
     credits_held: int
     limits: CostLimits
+    allowances_used: list[CostAllowancesUsedItem]
     unknown: Literal["booking_unread", "job_unsplit"]
     repair: Literal["pending", "gave_up"]
     cut_at_end: int
@@ -4457,6 +4459,11 @@ class CostLimits(_CostLimitsRequired, total=False):
 class CostLimitsAllowancesItem(TypedDict):
     provider: str
     usd: float
+
+
+class CostAllowancesUsedItem(TypedDict):
+    provider: str
+    usd: float | None
 
 
 class _CostTokensRequired(TypedDict):
@@ -12861,6 +12868,7 @@ class _CapabilitiesBudgetsRequired(TypedDict):
 class CapabilitiesBudgets(_CapabilitiesBudgetsRequired, total=False):
     ceiling: bool
     pane_ceiling: bool
+    allowances_used: bool
     rates: bool
     cap_pricing: bool
     raises: bool

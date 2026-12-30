@@ -313,10 +313,14 @@ export function computerSpecOf(env: KeyEnv): ComputerForClaimDeps["spec"] {
     }
     // The setting's configuration's image (Orgo's `windows`), else the kind's; none for a vendor that prepares its own.
     const image = configured ?? imageOf(entry, kind);
+    // Give the runner a minute to release a hosted phone before its provider ends it.
+    const lifetimeMs = kind === "phone" && entry.calls && run.holdSeconds !== undefined
+      ? Math.min(run.holdSeconds + 60, entry.calls.maxSessionSeconds) * 1000
+      : COMPUTER_LIFETIME_MS;
     return {
       ...(image === undefined ? {} : { image }),
       // The leak bound, within the longest the provider makes (E2B's is an hour): a longer one it refuses at create.
-      lifetimeMs: Math.min(COMPUTER_LIFETIME_MS, run.maxLifetimeMs ?? COMPUTER_LIFETIME_MS),
+      lifetimeMs: Math.min(lifetimeMs, run.maxLifetimeMs ?? COMPUTER_LIFETIME_MS),
       network,
       // The size of a computer on this machine's container engine, the operator's (dockerLimitsOf), with an agent's own
       // listed image's size over it (listedImagesOf); a vendor's sizes itself.
@@ -460,9 +464,11 @@ export const claimComputer = async (
 ): Promise<ClaimComputer & { readonly offload?: OffloadComputers }> => {
   // The run's second computer (offload-computer.ts) beside its own: what an earlier claim left of one is let go from here on.
   let second: OffloadComputers | undefined;
+  // The run's own computer alone is made with its hold's duration (below).
+  let claimDeps: ComputerForClaimDeps = deps;
   const beside = async (own: ClaimLaunch) => {
     second = offloadComputers(own, store, deps);
-    return withOffload(await computerForClaim(own, store, besideOffload(deps, () => second)), second);
+    return withOffload(await computerForClaim(own, store, besideOffload(claimDeps, () => second)), second);
   };
   const row = await store.runs.get(launch.runId);
   if (!row) throw new Error(`run ${launch.runId}: its row is gone from the store, so no computer is made for it`);
@@ -485,6 +491,12 @@ export const claimComputer = async (
     return existingForClaim(identified, named.existingComputer, row, store, deps);
   }
   if ((kept as { existing_computer?: unknown } | null)?.existing_computer !== undefined) throw refused(`Run ${launch.runId}'s launch names a computer this server can't read, so no computer is made for it.`);
+  // Use the original duration on every retry of a create, even when its deadline is close.
+  const holdSeconds = named?.hold?.cap?.seconds;
+  if (holdSeconds !== undefined) claimDeps = {
+    ...deps,
+    spec: (entry, kind, run, image) => deps.spec(entry, kind, { ...run, holdSeconds }, image),
+  };
   // Its egress is read from the launch (run-launch.ts egress), whatever the claim says of its list: "open" only where a
   // server token's start set it. With it, the harness the launch names, which a run with no network is judged by.
   const egress = named?.egress ? { egress: named.egress, ...(named.harness === undefined ? {} : { harness: named.harness }) } : {};

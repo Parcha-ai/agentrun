@@ -5522,7 +5522,7 @@ A sleeping run holds no computer of its own: its folder is there when it wakes, 
 left running may not be, unless the computer is one the agent keeps (`computer.persistent`).
 
 While it sleeps, the run reads `completed`, with `wake: {trigger_id, why, at}` beside it (and `pull_requests`, those it waits for), and makes no model call. The
-console shows it as Sleeping, with why and until when, and a person can remove the wake there. Each wake is a turn of
+console shows it as Resting, with why and until when, and a person can remove the wake there. Each wake is a turn of
 the run: a spend cap a person set on it holds over all of them, and pauses the run when it is reached. A run with no cap
 can wake itself too.
 

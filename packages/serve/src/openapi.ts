@@ -1157,7 +1157,7 @@ const TOOL_SETTINGS = {
 /** bash's policy in an agent's own tool settings (bash-read-only.ts). */
 const BASH_POLICY = {
   enum: [...BASH_POLICIES],
-  description: "An agent's own setting on bash only, never the server's. read-only: the tool gate reads each shell call's command before it runs or anyone is asked, and refuses, in words the model reads, one that could write, run code or read outside the run's folder: a program outside its read list (git's read subcommands, grep, sed -n with one N,Mp range, cat, head, tail, wc, ls, find without -exec and the like), redirection other than 2>/dev/null and 2>&1, $ and backticks, subshells, ||, a lone &, a pipe into anything but a filter, an unquoted glob, or a path outside the folder or on the never-open list. bash_background and bash_input are refused under it. A policy adds to bash's permission and is never one: approvals `never` lifts none of it, and an approved call is decided again before it runs.",
+  description: "An agent's own setting on bash only, never the server's. read-only: the tool gate reads each shell call's command before it runs or anyone is asked, and refuses, in words the model reads, one that could write, run code or read outside the run's folder: a program outside its read list (git's read subcommands, grep, sed -n with line ranges (N,Mp, Np, N,$p, several joined by ;), cat, head, tail, wc, ls, find without -exec and the like), redirection other than 2>/dev/null and 2>&1, $ and backticks, subshells, ||, a lone &, a pipe into anything but a filter, a glob that is unquoted or not where a pattern is read (a grep pattern or --include/--exclude value, find -name/-iname/-path, git's paths after --), or a path outside the folder or on the never-open list. After a cd, a line joined by ; must hold from every folder it could be in. bash_background and bash_input are refused under it. A policy adds to bash's permission and is never one: approvals `never` lifts none of it, and an approved call is decided again before it runs.",
 };
 /** An email read tool's scope in an agent's own tool settings (email/tools.ts). */
 const EMAIL_SCOPE = {
@@ -6087,7 +6087,19 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
   Cost: {
     ...SO_FAR,
     ...CREDIT_FIELDS,
-    limits: { ...RUN_LIMITS, description: "The budgets `cap_usd` is split into, as the run's start named them and its newest raise its runner took left them (`allowances` always sent, `[]` for none). Absent on a run started without them. What each has used is not said here. Each provider's allowance is enforced beside `cap_usd`; the split of the rest between `time_usd` and `other_usd` is not (`capabilities.budgets.allowances` true, `capabilities.budgets.limits` false)." },
+    limits: { ...RUN_LIMITS, description: "The budgets `cap_usd` is split into, as the run's start named them and its newest raise its runner took left them (`allowances` always sent, `[]` for none). Absent on a run started without them. What each allowance has paid is `allowances_used`. Each provider's allowance is enforced beside `cap_usd`; the split of the rest between `time_usd` and `other_usd` is not (`capabilities.budgets.allowances` true, `capabilities.budgets.limits` false)." },
+    allowances_used: {
+      type: "array",
+      items: {
+        type: "object", additionalProperties: false, required: ["provider", "usd"],
+        properties: {
+          provider: { type: "string", description: "The allowance's provider, as `limits.allowances` names it." },
+          usd: { type: ["number", "null"], minimum: 0, description: "What the allowance has paid so far, in the dollars of `limits` (each charge at its provider's rate where the run has `rates`), never more than the allowance: what its provider charged past it drew the rest of the cap. Null while it is not known, never 0 for that." },
+        },
+      },
+      description: "What each of `limits.allowances` has paid so far, one entry for each, in their order: every charge of the run counts as `cap_usd` counts it, its learning turn's among them, so it can be more than the job's `usd` and the run's usage lines give. While the run works, a request still out counts at the most it may cost, and a computer's or browser's time once it is booked; once the run has ended, an allowance such time is still to be booked of is null until it is. Sent with `limits`: absent on a run without them, and on an earlier server (`capabilities.budgets.allowances_used`).",
+      "x-agentrun-serve": "allowancesused/1",
+    },
     // costunknown/2: why an ended run's cost is unknown when no charge it counts says so (/2: `job_unsplit`).
     unknown: { type: "string", enum: ["booking_unread", "job_unsplit"], description: "Set only on a run that has ended, beside a null `usd` that neither `unpriced` nor `upper_bound` explains: why its cost is unknown. `booking_unread`: its end could not read the run's booking within its bound and stored the cost unknown, and this read found no booked request to read it from. `job_unsplit`: the run learns, and its whole cost (the job and its compile turn together) is known, but its end could not tell the job's part from learning's (one of the job's requests was booked only after the compile turn read the job's cost), so `usd` and the learning figures beside it are unknown. A reader that bills holds the run, as on any null. Absent whenever the booking reads: an end that stored its cost unknown while the booking is priced reads the booking's figure (and `unpriced` with `so_far_usd` beside a null for a charge of no known cost).", "x-agentrun-serve": "costunknown/2" },
     // costrepair/1: whether a stored cost an end wrote unknown for want of an answer is still being read again.
@@ -6871,6 +6883,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
         limits: { type: "boolean", description: "Whether this server enforces each of a run's budgets (`limits` on a run create, a trigger's target and PATCH /runs/{run_id}), the split of the pool between `time_usd` and `other_usd` included. False: it takes, keeps, shows and raises them, and enforces each provider's allowance (`allowances`) and the cap they add up to, never the split of the pool." },
         ceiling: { type: "boolean", description: "Whether POST /agents/{agent_id}/runs, POST /runs and PATCH /runs/{run_id} take `ceiling_usd` (RunCreate `ceiling_usd`): how far a run's host may raise its cap, which its wrap-up counts to. Absent on an earlier server, which refuses the field (422)." },
         pane_ceiling: { type: "boolean", description: "Whether a pane can start with `ceiling_usd` beside `max_cost_usd` and take raises up to that ceiling. Earlier servers can advertise `budgets.ceiling` for other runs while refusing the field on panes. The pane experiment must also be enabled.", "x-agentrun-serve": "pane-ceiling/1" },
+        allowances_used: { type: "boolean", description: "Whether a run's read says what each of its allowances has paid so far (`cost.allowances_used`). Absent on an earlier server, whose read never says it.", "x-agentrun-serve": "allowancesused/1" },
         rates: { type: "boolean", description: "Whether a run's start (POST /agents/{agent_id}/runs, POST /runs, a trigger's target) takes `limits.rates`: the host's multiplier for each provider's charges, so the run's cap and allowances are the host's dollars and every charge draws them at its provider's rate. Absent on a server that does not; send `limits.rates` only to one whose value is true.", "x-agentrun-serve": "rates/1" },
         cap_pricing: { type: "boolean", description: "Whether POST /agents/{agent_id}/runs and POST /runs take `cap_pricing: \"expected\"` (RunCreate `cap_pricing`): a run whose model requests are priced at what their cache is expected to make them cost, whose booked spend can pass its cap by what a cache miss cost. Absent on an earlier server, which refuses the field (422)." },
         raises: { type: "boolean", description: "Whether POST /agents/{agent_id}/runs and POST /runs take `raises: \"never\"` (RunCreate `raises`): a run its host never raises while it is paused at its cap, whose paid tool calls refused for room are answered to the agent instead of pausing the run. Absent on an earlier server, which refuses the field (422)." },
@@ -7471,6 +7484,8 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   if (deviceAnswers.length) fields.push(...withDeviceAnswers(schemas, deviceAnswers));
   // pane-ceiling/1 is nested inside the budgets capability.
   fields.push("Capabilities.budgets.pane_ceiling");
+  // allowancesused/1: what each allowance has paid, on Cost, and the capability that says so.
+  fields.push("Capabilities.budgets.allowances_used");
   // rates/1: a run's rates, inside its budgets (RUN_LIMITS, on RunCreate and Cost), and the capability that says so.
   fields.push("Capabilities.budgets.rates", "Cost.limits.rates", "RunCreate.limits.rates");
   // runwake/2: the pull requests a sleeping run waits for, inside its next wake (RUN_WAKE).

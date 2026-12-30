@@ -14,6 +14,9 @@ export const CAP_REFUSAL_CODE = `${SPEND_CAP_REACHED} (out of budget): `;
  *  isRetryableAssistantError: "out of budget" outranks a 503, "timed out" or "connection" in the same text). A stop for good
  *  (serve's stopRun: a computer that could not start) is refused in its provider's words, which hold those as often as not. */
 export const CAP_FINAL = ` (${SPEND_CAP_REACHED}: the run is out of budget, so this request is not asked again)`;
+/** How a refusal for room of the run's model key ends on a run whose host grows the key with a raise (port.ts keyJudged):
+ *  the run waits for that raise, though its words hold no code of the cap's. */
+export const KEY_RAISE_AWAITED = "It goes on once its host raises the run's budgets.";
 /** How many of the refused request's least a run parked at its cap is offered on top of what was taken. */
 export const SUGGESTED_RAISE_FACTOR = 10;
 

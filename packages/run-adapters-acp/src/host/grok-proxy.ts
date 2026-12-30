@@ -27,7 +27,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { mkdir, rm } from "node:fs/promises";
 import { messagesBrokenRow, messagesCachedAfter, outputBeganIn, peerModeOf, ProxyRefusal, startModelProxy, type ModelProxyOptions, type ProviderPolicy, type ProxyUsage, wordsErrorOf } from "@parcha/agentrun-kernel/host";
-import { cutPlace } from "@parcha/agentrun-kernel/process";
+import { wholeMessages } from "@parcha/agentrun-kernel/process";
 import type { CutSpan } from "@parcha/agentrun-kernel";
 import { MCP_SERVER } from "../calls.js";
 import type { AcpProxy } from "../adapter.js";
@@ -623,32 +623,19 @@ export function grokToolCheck(calls: GrokCalls, refused: (call: GrokRefusedCall)
 /** The most bytes (UTF-8) of the messages a summary carries (grokSpoken), the first and the newest kept before the others:
  *  past about 100,000 in one message, Grok shows its model only the ends (NOTE_BYTES). */
 export const GROK_SPOKEN_BYTES = 60_000;
+/** The most bytes a message takes there beside its text: its tags, and a line after it that says how many are left out. */
+const SPOKEN_FRAME_BYTES = 90;
 const SPOKEN_HEAD = "## The messages you were given in this conversation, word for word, oldest first";
 const SPOKEN_FILES = "They are given here because the files this conversation names under the agent's own home (its transcript, a prompt moved to a file) are not on the computer your tools work on: don't look for them there.";
 
 /** What Grok's summary gets at its end: the messages it was given (`said`, oldest first), whole. Grok keeps its summary in
  *  place of the conversation, and points at a transcript of its own, which no tool of the session reads: a word of them
- *  its model left out would be gone. Where they pass GROK_SPOKEN_BYTES together, the first and the newest are kept, then
- *  the newer before the older; one that alone has no room keeps its start, cut
- *  where no held value stands (`crosses`), and each says what it lacks. */
+ *  its model left out would be gone. Past GROK_SPOKEN_BYTES together, wholeMessages says which
+ *  are kept, and what is left out is said. */
 export function grokSpoken(said: readonly string[], crosses?: CutSpan): string {
   const texts = said.filter((each) => each.trim() !== "");
   if (texts.length === 0) return "";
-  const bytes = (text: string) => Buffer.byteLength(text, "utf8");
-  const shown = new Map<number, string>();
-  let room = GROK_SPOKEN_BYTES;
-  const newest = texts.length - 1;
-  for (const at of new Set([0, ...texts.map((_, i) => newest - i)])) {
-    const text = texts[at]!;
-    // The first leaves the newest its share, at most half.
-    const most = at === 0 && newest > 0 ? room - Math.min(bytes(texts[newest]!), room / 2) : room;
-    if (bytes(text) <= most) shown.set(at, text);
-    else if (at === 0 || at === newest) {
-      const start = text.slice(0, cutPlace(text, new TextDecoder().decode(Buffer.from(text, "utf8").subarray(0, most), { stream: true }).length, crosses));
-      shown.set(at, `${start}… [${text.length - start.length} more characters]`);
-    } else continue;
-    room = Math.max(0, room - Math.min(bytes(text), most));
-  }
+  const shown = wholeMessages(texts, GROK_SPOKEN_BYTES, crosses, 0, SPOKEN_FRAME_BYTES);
   const lines: string[] = [];
   let left = 0;
   const gap = () => {

@@ -165,6 +165,8 @@ export interface ClaimLaunch extends ClaimIdentity {
  *  operator set that; and what the provider declares it makes (its capabilities()): its networks and its longest
  *  lifetime. Absent, the spec asks as the run allows. */
 export interface ComputerRun {
+  /** The held start's stored lifetime cap, including a server default. */
+  readonly holdSeconds?: number;
   readonly boxAllow?: readonly string[] | "none";
   readonly boxAllowSet?: true;
   readonly egress?: RunEgress;
