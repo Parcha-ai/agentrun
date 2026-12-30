@@ -71,6 +71,15 @@ describe("the page of a run that leads a team", () => {
     await press(button("Name the items", asks)!);
     expect(asks.querySelector('[role="alert"]')?.textContent).toBe("Not sent: You may not answer this run.");
   });
+  it("says on a tile, and over the wall for the lead, how a run whose model key is spent goes on", async () => {
+    const spent = (run: Run) => ({ ...run, status: "input_required", state: "idle", pending: { kind: "model_key_spent", said: "The key's budget is spent.", at: "2026-11-18T10:39:00Z" } }) as Run;
+    const why = "The key's budget is spent. It goes on once a message brings a new model key.";
+    await page(spent(t.lead), [spent(t.asks)]);
+    const worker = await tile("refund-copy");
+    expect(worker.textContent).toContain("Needs you");
+    expect(worker.textContent).toContain(why);
+    expect(document.querySelector('[aria-label="The lead needs you"]')?.textContent).toContain(why);
+  });
   it("shows no run as a worker by its labels alone, on the wall or on its own page", async () => {
     const forged = { ...t.asks, run_id: "run-forged", labels: { started_by: "lead", worker: "cart-totals" }, team: undefined } as Run;
     const getRun = vi.fn(async (id: string) => (id === "lead" ? t.lead : forged));
@@ -291,6 +300,19 @@ describe("the page of a run that leads a team", () => {
     await says("cart-totals", "Stopped by its lead");
     expect(about.textContent).toBe("coder · $1.84 reported");
     expect((await tile("currency-switch")).lastElementChild!.textContent).toContain("48 min");
+  });
+  it("says that a resting lead needs you while a worker waits for you and no other works", async () => {
+    history.replaceState(null, "", "#/runs/lead");
+    const waits = { ...t.asks, pending: { kind: "approval", id: "ap1", tool: "bash", args_preview: "{}", requested_at: new Date().toISOString() } } as unknown as Run;
+    const header = () => document.querySelector("[data-title-block]")!.textContent!;
+    await page(t.lead, [waits, t.done]);
+    await until(() => header().includes("One of its workers waits for you."));
+    expect(header()).toContain("Needs you");
+    act(() => root?.unmount());
+    await page(t.lead, [waits, t.working]);
+    await tile("cart-totals");
+    expect(header()).toContain("Resting");
+    expect(header()).not.toContain("Needs you");
   });
   it("asks for an approval with its buttons before the field for a reason", async () => {
     const pending = { kind: "approval", id: "ap1", tool: "bash", args_preview: '{"command":"npm test"}', requested_at: new Date().toISOString() };

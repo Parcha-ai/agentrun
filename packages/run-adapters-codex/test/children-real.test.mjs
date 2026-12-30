@@ -343,16 +343,24 @@ test('a message that comes while the main thread rests reaches it, and the turn 
   const w = world(t, CLASSIC, async (who, k, body) => {
     if (who !== ROOT) return await work, [words('child done')];
     if (k === 0) return [spawn('child_a')];
-    if (JSON.stringify(body.input.at(-1)).includes('hurry')) return finish(), [words('told it')];
+    if (JSON.stringify(body.input.at(-1)).includes('hurry')) return [words('told it')];
     return [words(JSON.stringify(body.input).includes('child done') ? 'all in' : 'waiting')];
   });
   const a = await w.open_();
+  const main = () => w.events.filter((e) => e.type === 'text' && e.conversation === undefined).map((e) => e.delta);
   await a.send('go');
-  await until(() => w.events.some((e) => e.type === 'text' && e.delta === 'waiting'));
-  await new Promise((r) => setTimeout(r, 300));
-  await a.steer('hurry');
+  try {
+    // The main thread emits text_end when its turn completes while a sub-agent still works.
+    await until(function mainThreadRests() {
+      return main().includes('waiting') && w.events.some((e) => e.type === 'text_end' && e.conversation === undefined);
+    });
+    await a.steer('hurry');
+    await until(function mainThreadReadHurry() { return main().includes('told it'); });
+  } finally {
+    finish();
+  }
   assert.equal((await a.turnEnd()).status, 'completed');
-  assert.deepEqual(w.events.filter((e) => e.type === 'text' && e.conversation === undefined).map((e) => e.delta), ['waiting', 'told it', 'all in']);
+  assert.deepEqual(main(), ['waiting', 'told it', 'all in']);
   assert.equal(w.events.filter((e) => e.type === 'turn_end').length, 1);
   assert.equal(w.events.at(-1).type, 'turn_end');
   await a.close();

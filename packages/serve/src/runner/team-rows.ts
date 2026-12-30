@@ -365,7 +365,7 @@ function savePathWrong(to: string): string | undefined {
   return undefined;
 }
 
-async function read(deps: TeamDeps, worker: Worker, args: Record<string, unknown>): Promise<ToolExecutionResult> {
+async function read(deps: TeamDeps, worker: Worker, args: Record<string, unknown>, now: number): Promise<ToolExecutionResult> {
   const { store, data, sealKey, env } = deps;
   const run = worker.run;
   if (!run) return refuse("it has not started yet.");
@@ -373,12 +373,14 @@ async function read(deps: TeamDeps, worker: Worker, args: Record<string, unknown
   const { path, from = 0, save } = args;
   if (save != null && (typeof save !== "boolean" || path == null)) return refuse("save is true, with path: the file is copied into your own folder.");
   if (path == null) {
+    // Read before its words: a worker said to have ended has its last ones here.
+    const { state } = await standing(store, worker, now);
     const cut = await cutOf(deps, run.id);
     const { words, question: asked, letters } = await saidBy(store, run.id);
     // The question it waits on now, never one its person has answered.
     const question = (await momentOverStore(store, run.id))?.awaitingAnswer ? asked : undefined;
     const files = workspace ? (await listFiles(workspace, FILE_LIST_CAP, { owned: (name) => name === RECORDINGS })).files.map((file) => cut(file.path)).sort() : [];
-    return checked(deps, readAnswer({ name: worker.name, runId: run.id, words: cut(words), ...(question === undefined ? {} : { question: cut(question) }), letters: letters.map(cut), files }), args);
+    return checked(deps, readAnswer({ name: worker.name, runId: run.id, state, words: cut(words), ...(question === undefined ? {} : { question: cut(question) }), letters: letters.map(cut), files }), args);
   }
   if (typeof path !== "string" || typeof from !== "number" || !Number.isSafeInteger(from) || from < 0) return refuse("path is one of its files, and from a place in it, 0 or more.");
   let rel: string;
@@ -516,7 +518,7 @@ export async function teamCall(deps: TeamDeps, run: TeamRun, args: Record<string
   if (action === "message") return inTurn(store, lead ?? run.runId, () => message(deps, run, me, args, callId ?? String(now), now));
   const worker = typeof args.name === "string" ? (await workersOf(store, run.runId)).get(args.name) : undefined;
   if (!worker) return refuse(NOT_YOURS);
-  if (action === "read") return read(deps, worker, args);
+  if (action === "read") return read(deps, worker, args, now);
   await endWorker(store, run.runId, worker.name, now, deps.sealKey);
   // Its end wakes nobody, so what is left of the team is said here.
   const waiting = await onlyWaiting(store, run.runId, now, worker.name).catch(() => []);

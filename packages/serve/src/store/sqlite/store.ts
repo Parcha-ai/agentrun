@@ -1767,8 +1767,8 @@ class SqliteStore implements Store, LeaseStore {
         // A compare-and-set (options.ifUpdatedAt): no row is changed once the trigger was updated or deleted since that read.
         // Its source too (options.ifSource, compared as the JSON text the store wrote): one millisecond's writes share an
         // updated_at, never a source. Its agent too (options.ifAgent): none is changed once the trigger was moved to another.
-        const unchanged = `${options?.ifUpdatedAt === undefined ? "" : " AND updated_at = ?"}${options?.ifSource === undefined ? "" : " AND source = ?"}${options?.ifAgent === undefined ? "" : " AND agent_id = ?"}${options?.ifNextAt === undefined ? "" : " AND next_at = ?"}`;
-        const since = [...(options?.ifUpdatedAt === undefined ? [] : [options.ifUpdatedAt]), ...(options?.ifSource === undefined ? [] : [json(options.ifSource)]), ...(options?.ifAgent === undefined ? [] : [options.ifAgent]), ...(options?.ifNextAt === undefined ? [] : [options.ifNextAt])];
+        const unchanged = `${options?.ifUpdatedAt === undefined ? "" : " AND updated_at = ?"}${options?.ifSource === undefined ? "" : " AND source = ?"}${options?.ifAgent === undefined ? "" : " AND agent_id = ?"}${options?.ifNextAt === undefined ? "" : " AND next_at = ?"}${options?.ifDisabled === undefined ? "" : ` AND ${d.nullSafeEquals("disabled")}`}`;
+        const since = [...(options?.ifUpdatedAt === undefined ? [] : [options.ifUpdatedAt]), ...(options?.ifSource === undefined ? [] : [json(options.ifSource)]), ...(options?.ifAgent === undefined ? [] : [options.ifAgent]), ...(options?.ifNextAt === undefined ? [] : [options.ifNextAt]), ...(options?.ifDisabled === undefined ? [] : [options.ifDisabled === null ? null : json(options.ifDisabled)])];
         const row = await db.transaction(async (tx) => {
           // Moved to another agent (its target re-aimed): one the store holds, refused in words otherwise.
           if (patch.agentId !== undefined && !(await tx.get<{ id: string }>("SELECT id FROM agents WHERE id = ?", patch.agentId))) throw new StoreConstraint(`no agent ${patch.agentId}: a trigger belongs to an agent the store holds`);
@@ -3972,13 +3972,17 @@ class SqliteStore implements Store, LeaseStore {
         return (result?.changes ?? 0) === 1;
       },
       // The code first: a pairing under way holds it, so its computer is there to be removed once the delete returns.
-      withdraw: (owner) =>
-        db.transaction(async (tx) => {
-          await tx.run("DELETE FROM owned_pairing_codes WHERE workspace = ? AND person = ?", owner.workspace, owner.person);
-          const rows = await tx.all<{ id: string; name: string }>("SELECT id, name FROM owned_computers WHERE workspace = ? AND person = ? AND revoked_at IS NULL", owner.workspace, owner.person);
-          await tx.run("UPDATE owned_computers SET revoked_at = ? WHERE workspace = ? AND person = ? AND revoked_at IS NULL", now(), owner.workspace, owner.person);
-          return rows;
-        }),
+      // A purge: what it clears stays in no file of the store either.
+      withdraw: async (owner) => {
+        let rows: { id: string; name: string }[] = [];
+        await this.#purging(() => db.transaction(async (tx) => {
+          const codes = await tx.runCounted("DELETE FROM owned_pairing_codes WHERE workspace = ? AND person = ?", owner.workspace, owner.person);
+          rows = await tx.all<{ id: string; name: string }>("SELECT id, name FROM owned_computers WHERE workspace = ? AND person = ? AND revoked_at IS NULL", owner.workspace, owner.person);
+          const cleared = await tx.runCounted("UPDATE owned_computers SET revoked_at = COALESCE(revoked_at, ?), name = '', hello = '{}', driver = '', labels = '{}' WHERE workspace = ? AND person = ?", now(), owner.workspace, owner.person);
+          return codes + cleared > 0;
+        }));
+        return rows;
+      },
     };
 
     const MINTED = "SELECT machine, kind, os, arch, expires_at, revoked_at, created_at, runner, incarnation, run, refused FROM minted_tokens";

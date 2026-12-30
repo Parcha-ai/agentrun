@@ -173,7 +173,7 @@ const BOOT_SCRIPT = [
 ].join("\n");
 
 /**
- * Where read-stage and tree-stage leave their copies: a directory in /run, owned by root and writable by root alone,
+ * Where read-stage and tree-pieces leave their copies: a directory in /run, owned by root and writable by root alone,
  * that any user may pass through but none but root may list (0711). Each stage makes it so before it writes.
  */
 export const READ_COPIES = `${SOCKET_DIR}-read`;
@@ -186,7 +186,7 @@ export const READ_COPIES = `${SOCKET_DIR}-read`;
  * expects, however large the file has grown since. A copy that fails at any step is removed, and the script fails:
  * where setpriv is missing or takes no --reuid, every copy fails, and the daemon reads the file.
  *
- * Who may read a copy (read-stage's and tree-stage's alike), and why. The copy is downloaded through the vendor's file
+ * Who may read a copy (read-stage's and tree-pieces' alike), and why. The copy is downloaded through the vendor's file
  * API (Daytona's toolbox), which opens it as the user the vendor's exec runs as: the calling user, root or one with
  * passwordless sudo (ROOT). So a stage gives the finished copy to that user, mode 0400, and to no other user but root:
  *  - The calling user's uid and gid are read with `id -u` and `id -g` before sudo, by the shell the vendor's exec
@@ -223,51 +223,133 @@ export const readStage = (uid: string, gid: string, path: string, copy: string, 
 export const readUnstage = (copy: string): string[] => argvOf(READ_UNSTAGE_SCRIPT, [copy]);
 
 /**
- * tree-stage: [uid, gid, path, copy, blocks]. Writes to copy the tar computerd's tar.pull gives of path, made as uid:gid
- * with no supplementary groups (setpriv), so it holds only what the daemon's user can read: a directory's entries named
- * relative to it (a directory's name ending in "/"), a file one entry named for it; a hard link as a file of its own, a
- * symlink as a link, and sockets, devices and pipes left out (find's types f, d and l). A name past ustar's 100 bytes
- * goes in a pax header. find's names go to tar through a pipe, and root writes the copy alone, under umask 077 in
- * READ_COPIES: the copy is the one file the script writes, so removing it (read-unstage) leaves nothing of a stage that
- * was killed part way. Once whole, it is the calling user's, 0400, as read-stage's is, for the reasons read-stage's
- * comment gives: the calling user's uid and gid, read before sudo, are the inner script's $5 and $6, and one that is the
- * daemon's user ($0) fails the stage. The tar's file-size limit is `blocks` 512-byte blocks (ulimit -f in a POSIX sh:
- * dash, busybox, and bash run as sh), so a tree past it fails rather than filling the machine's /run. find's own status
- * comes back on fd 4, since a POSIX sh's pipeline answers only tar's. Any failure (a directory the user can't read, a
- * path whose resolved name is not its own, find or tar missing, the chmod or chown) removes the copy and fails the
- * script, and the daemon's pull is read instead.
+ * tree-pieces: [uid, gid, path, dir, bytes, idle]. Makes the tar computerd's tar.pull gives of path, once, and cuts it as
+ * it comes into pieces of `bytes` bytes: dir/1, dir/2 and on, the last one shorter. So a tree of any size takes no more
+ * of the machine than two pieces, one that waits to be taken and the next, being cut. The tar is made as uid:gid with no
+ * supplementary groups (setpriv), so it holds only what the daemon's user can read: a directory's entries named relative
+ * to it (a directory's name ending in "/"), a file one entry named for it; a hard link as a file of its own, a symlink as
+ * a link, and sockets, devices and pipes left out (find's types f, d and l). A name past ustar's 100 bytes goes in a pax
+ * header. The cutting runs on behind the command, in a session of its own (setsid, as start's init), and the command then
+ * answers as tree-next does for the first piece: a tree of one piece takes one command.
  *
- * A file may change while tar reads it, as one a command is still writing does: tar then exits 1 with that one line, and
- * its archive holds the file at the size it had when tar opened it, and what comes after it whole, which is what the
- * daemon's pull gives too. That copy is kept. Any other words fail the stage: a file that shrank is padded with zeros.
- * Of a directory, whose files may change by the hundred, tar is asked not to say it (--warning=no-file-changed): there
- * an exit of 1 with no word at all is that alone, and a tar that does not know the option fails the stage.
+ * dir is a new one in READ_COPIES, root's and 0711, and so is all in it but a whole piece, which is the calling user's
+ * alone, 0400, as read-stage's copy is, for the reasons its comment gives; a calling user who is the daemon's fails.
+ *
+ * A piece gets its name only once it is whole and tar has said no word: tar says that a file shrank before it writes the
+ * zeros in its place, so no piece with such zeros is ever named. The last piece is named only once tar and find have
+ * ended well. A file may change while tar reads it, as one a command is still writing does: its archive holds the file at
+ * the size it had when tar opened it, and what comes after it whole, which is what the daemon's pull gives too. tar is
+ * asked not to say it (--warning=no-file-changed), so an exit of 1 with no word at all is that alone; a tar that does
+ * not know the option fails. A file or directory that went since find or tar listed it is left out, and ends nothing:
+ * tar's and find's words for that alone, each a whole line in the C locale (broke), are passed over, while path itself is
+ * there, and only where each came to its own end (find's 1, tar's 2 with its last line, ENDED): one killed is no whole tar.
+ * A line not ended yet is not judged: tar ends its line before it writes what comes after.
+ *
+ * `end` says how it ended: "whole" and the last piece's number, or "failed". The cutting ends and takes dir with it when
+ * dir is taken away (tree-unstage), or once `idle` seconds pass with no tree-next, as after a runner that is gone.
  */
-const TREE_STAGE_SCRIPT = [
-	"# agentrun-computer: tree-stage",
+const TREE_CUT_SCRIPT = `u=$1 n=$2 r=$3 d=$4 b=$5 idle=$6 o=$7 g=$8
+export LC_ALL=C
+ENDED="tar: Exiting with failure status due to previous errors"
+nap() { sleep 0.05 2>/dev/null || sleep 1; }
+as() { setpriv --reuid="$u" --regid="$n" --clear-groups -- "$@"; }
+word() { [ -e "$d/word" ] || printf "%s\\n" "$1" >"$d/word"; }
+left() { while IFS= read -r l; do case "$l" in "$1: "*": No such file or directory" | "$1: "*": File removed before we read it") return 0 ;; esac; done <"$d/err"; return 1; }
+broke() {
+	while IFS= read -r l; do
+		case "$l" in
+		"tar: "*": Cannot stat: No such file or directory" | "tar: "*": Cannot open: No such file or directory" | "tar: "*": File removed before we read it") ;;
+		"$ENDED" | "find: "*": No such file or directory") ;;
+		*) word "$l"; return 0 ;;
+		esac
+	done <"$d/err"
+	return 1
+}
+whole() {
+	broke && return 1
+	[ -e "$r" ] || [ -L "$r" ] || { word "$r: No such file or directory"; return 1; }
+	case "$(cat "$d/found")" in 0) ;; 1) left find || return 1 ;; *) return 1 ;; esac
+	case "$(cat "$d/status")" in 0 | 1) ;; 2) left tar && grep -qxF "$ENDED" "$d/err" ;; *) return 1 ;; esac
+}
+ends() { echo "$*" >"$d/ending" && mv "$d/ending" "$d/end"; }
+pack() {
+	if [ -d "$r" ]; then
+		{ as find "$r" -mindepth 1 \\( -type f -o -type d -o -type l \\) -printf "%P\\0"; echo $? >"$d/found"; } |
+			as tar -C "$r" --null --no-recursion -T - --hard-dereference --warning=no-file-changed --format=pax -cf -
+	else
+		echo 0 >"$d/found"
+		printf "%s\\0" "\${r##*/}" | as tar -C "\${r%/*}" --null --no-recursion -T - --warning=no-file-changed --format=pax -cf -
+	fi 2>"$d/err"
+	echo $? >"$d/status.new" && mv "$d/status.new" "$d/status"
+}
+cut() {
+	k=1
+	while head -c "$b" >"$d/part"; do
+		s=$(stat -c %s "$d/part") || return
+		if [ "$s" -lt "$b" ]; then
+			until [ -e "$d/status" ]; do [ -d "$d" ] || return; nap; done
+			whole || { ends failed; return; }
+			if [ "$s" -gt 0 ]; then ends whole "$k"; else ends whole "$((k - 1))"; return; fi
+		elif broke; then ends failed; return
+		fi
+		chmod 0400 "$d/part" && chown "$o:$g" "$d/part" && mv "$d/part" "$d/$k" || return
+		[ "$s" -eq "$b" ] || return
+		while [ -e "$d/$((k - 1))" ]; do nap; done
+		k=$((k + 1))
+	done
+	word "no space left for a piece of it"
+	ends failed
+}
+pack | cut &
+while [ -d "$d" ] && [ $(($(date +%s) - $(stat -c %Y "$d/asked" 2>/dev/null || echo 0))) -le "$idle" ]; do sleep 1; done
+rm -rf -- "$d"
+kill -9 0`;
+
+/** How long tree-pieces and tree-next wait for a piece before they answer "wait", in rounds of 0.05 s. */
+const PIECE_ROUNDS = 600;
+
+/** Waits for piece $k of $d and says which it is on stdout: "more" (others follow it), "last", "none" (the one before it was
+ *  the last), or "wait" (not there yet: ask again). tar's words on stderr, and a failure, where the cutting failed. */
+const PIECE_WAIT = `i=0
+while [ ! -e "$d/$k" ] && [ ! -e "$d/end" ] && [ -d "$d" ] && [ "$i" -lt ${PIECE_ROUNDS} ]; do sleep 0.05 2>/dev/null || { sleep 1; i=$((i + 19)); }; i=$((i + 1)); done
+e=$(cat "$d/end" 2>/dev/null)
+case "$e" in "whole "*) [ "$k" -le "\${e#whole }" ] || { echo none; exit 0; }; until [ -e "$d/$k" ] || [ ! -d "$d" ]; do sleep 0.05 2>/dev/null || sleep 1; done ;; esac
+if [ -e "$d/$k" ]; then [ "$e" = "whole $k" ] && echo last || echo more
+elif [ "$e" = failed ]; then cat "$d/word" >&2 2>/dev/null || cat "$d/err" >&2; exit 1
+elif [ -d "$d" ]; then echo wait
+else echo "the tar was taken away" >&2; exit 1; fi`;
+
+const TREE_PIECES_SCRIPT = [
+	"# agentrun-computer: tree-pieces",
 	ROOT,
-	`exec $p sh -c 'umask 077; [ "$5" != "$0" ] && cd / && mkdir -p "\${3%/*}" && chown 0:0 "\${3%/*}" && chmod 0711 "\${3%/*}" && r=$(realpath -e -- "$2") || exit 1
-if [ -d "$r" ]; then
-  f=$( { { setpriv --reuid="$0" --regid="$1" --clear-groups -- find "$r" -mindepth 1 \\( -type f -o -type d -o -type l \\) -printf "%P\\0"; echo $? >&4; } |
-    { e=$( ( ulimit -f "$4" && exec setpriv --reuid="$0" --regid="$1" --clear-groups -- tar -C "$r" --null --no-recursion -T - --hard-dereference --warning=no-file-changed --format=pax -cf - ) 2>&1 >"$3" )
-      s=$?
-      [ -z "$e" ] || printf "%s\\n" "$e" >&2
-      [ "$s" = 0 ] || { [ "$s" = 1 ] && [ -z "$e" ]; }; }; } 4>&1 ) &&
-  [ "$f" = 0 ]
-else
-  [ -f "$r" ] && [ "\${r##*/}" = "\${2##*/}" ] || exit 1
-  e=$( { printf "%s\\0" "\${r##*/}" |
-    ( ulimit -f "$4" && exec setpriv --reuid="$0" --regid="$1" --clear-groups -- tar -C "\${r%/*}" --null --no-recursion -T - --format=pax -cf - ) >"$3"; } 2>&1 )
-  s=$?
-  [ -z "$e" ] || printf "%s\\n" "$e" >&2
-  [ "$s" = 1 ] && [ "$(printf "%s\\n" "$e" | wc -l)" -eq 1 ] && case "$e" in *": file changed as we read it") s=0 ;; esac
-  [ "$s" = 0 ]
-fi
-[ "$?" = 0 ] && chmod 0400 "$3" && chown "$5:$6" "$3" || { rm -f -- "$3"; exit 1; }' "$@" "$(id -u)" "$(id -g)"`,
+	`exec $p sh -c 'umask 077; u=$1 n=$2 f=$3 d=$4 b=$5 idle=$6 cut=$7 o=$8 g=$9 k=1
+[ "$o" != "$u" ] && cd / && mkdir -p "\${d%/*}" && chown 0:0 "\${d%/*}" && chmod 0711 "\${d%/*}" && r=$(realpath -e -- "$f") || exit 1
+[ -d "$r" ] || { [ -f "$r" ] && [ "\${r##*/}" = "\${f##*/}" ]; } || exit 1
+mkdir "$d" && chmod 0711 "$d" && : >"$d/asked" || exit 1
+setsid sh -c "$cut" sh "$u" "$n" "$r" "$d" "$b" "$idle" "$o" "$g" >/dev/null 2>&1 </dev/null &
+${PIECE_WAIT}' sh "$@" "$(id -u)" "$(id -g)"`,
 ].join("\n");
 
-/** The tree-stage argv: the tar of path written to copy, made as uid:gid, at most `blocks` 512-byte blocks long. */
-export const treeStage = (uid: string, gid: string, path: string, copy: string, blocks: number): string[] => argvOf(TREE_STAGE_SCRIPT, [uid, gid, path, copy, String(blocks)]);
+/** tree-next: [dir, k]. Piece k-1 taken away, then piece k waited for, as tree-pieces waits for the first. */
+const TREE_NEXT_SCRIPT = [
+	"# agentrun-computer: tree-next",
+	ROOT,
+	`exec $p sh -c 'd=$1 k=$2
+[ -d "$d" ] && touch "$d/asked" && rm -f -- "$d/$((k - 1))" || { echo "the tar was taken away" >&2; exit 1; }
+${PIECE_WAIT}' sh "$@"`,
+].join("\n");
+
+/** tree-unstage: [dir]. Removes what tree-pieces made, and ends its cutting. */
+const TREE_UNSTAGE_SCRIPT = ["# agentrun-computer: tree-unstage", ROOT, 'exec $p rm -rf -- "$1"'].join("\n");
+
+/** The tree-pieces argv: the tar of path, made as uid:gid, cut into pieces of `bytes` in dir, kept `idle` seconds unasked. */
+export const treePieces = (uid: string, gid: string, path: string, dir: string, bytes: number, idle: number): string[] => argvOf(TREE_PIECES_SCRIPT, [uid, gid, path, dir, String(bytes), String(idle), TREE_CUT_SCRIPT]);
+
+/** The tree-next argv: piece k of dir, the one before it taken away. */
+export const treeNext = (dir: string, k: number): string[] => argvOf(TREE_NEXT_SCRIPT, [dir, String(k)]);
+
+/** The tree-unstage argv: dir removed. */
+export const treeUnstage = (dir: string): string[] => argvOf(TREE_UNSTAGE_SCRIPT, [dir]);
 
 /**
  * The session buses a vendor's own processes leave in /tmp (Daytona's D-Bus, /tmp/dbus-Y8OW6E3FDx), which no network

@@ -42,8 +42,27 @@ describe("factory session projection", () => {
     ], name);
     expect(cards.map((c) => [c.lane, c.stateLabel, c.reason])).toEqual([
       ["attention", "Needs you", "The plan's limit is reached."],
-      ["attention", "Needs you", "The key's budget is spent. The next message goes on, with a new model key."],
+      ["attention", "Needs you", "The key's budget is spent. It goes on once a message brings a new model key."],
     ]);
+  });
+
+  it("asks nobody to look at a run whose turn broke off while a wake of its own opens it again", () => {
+    const wake = { trigger_id: "t", why: "look again", at: "2099-01-01T09:00:00Z" };
+    const broke = { status: "input_required", state: "idle", pending: { kind: "stopped", broke_off: true, message: "The model stopped answering." } } as const;
+    const cards = factoryCards([run("wakes", { ...broke, wake }), run("stays", broke)], name);
+    expect(cards.map((c) => [c.lane, c.stateLabel])).toEqual([["waiting", "Resting"], ["attention", "Needs you"]]);
+    const failed = { status: "failed", state: "idle", ended_at: "2026-11-21T10:00:00Z" } as const;
+    expect(factoryCards([run("wakes", { ...failed, wake }), run("stays", failed)], name, true).map((c) => c.stateLabel)).toEqual(["Needs you"]);
+  });
+
+  it("keeps a failed run that its own wake opens again among the open ones, resting, with what went wrong and when it goes on", () => {
+    const error = { code: "run_failed", message: "The registry did not answer.", retryable: false } as const;
+    const failed = { status: "failed", state: "idle", ended_at: "2026-11-21T10:00:00Z", error } as const;
+    const read = reconcileFactoryRuns([], [run("wakes", { ...failed, wake: { trigger_id: "t", why: "look again", at: "2099-01-01T09:00:00Z" } }), run("stays", failed)]);
+    expect(read.review.map((r) => r.run_id)).toEqual(["stays"]);
+    const cards = factoryCards(read.active, name);
+    expect(cards.map((c) => [c.id, c.lane, c.stateLabel])).toEqual([["wakes", "waiting", "Resting"]]);
+    expect(cards[0]!.reason).toMatch(/^Its last turn failed: The registry did not answer\. Wakes .*: look again$/);
   });
 
   it("says nothing of connection freshness for a run no runner holds: a queued run, and one that waits for its person", () => {
