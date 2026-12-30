@@ -207,8 +207,8 @@ for (const harness of Object.keys(PROGRAMS)) describe(`${harness}: a parked run 
     assert.ok(still.wakes <= 3, `each message wakes once at most, and the lost claim once more: ${JSON.stringify(still)}`);
     assert.deepEqual([then.end, then.ran, then.words, then.second, then.booked, then.held, then.rows], ["ended", 1, 1, 1, then.sent, 0, ["taken", "taken"]]);
   });
-  test("approval, two messages wait: the call runs once, both are asked once, in order", { timeout: 120_000 }, async (t) => {
-    const { still, then } = await restPlay(t, harness, { rest: "approval", when: "after", second: "rested" });
+  for (const second of ["rested", "at once"]) test(`approval, two messages wait${second === "rested" ? "" : ", the second sent right behind the first"}: the call runs once, both are asked once, in order`, { timeout: 120_000 }, async (t) => {
+    const { still, then } = await restPlay(t, harness, { rest: "approval", when: "after", second });
     assert.deepEqual(waits(still), ["parked", 1, 1, 0, 0, ["waiting", "waiting"]]);
     assert.ok(still.wakes <= 2, `each message wakes once at most: ${JSON.stringify(still)}`);
     assert.deepEqual([then.end, then.ran, then.words, then.second, then.order, then.booked, then.held], ["ended", 1, 1, 1, true, then.sent, 0]);
