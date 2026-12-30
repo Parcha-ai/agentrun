@@ -475,6 +475,43 @@ for (const sortDirection of ["asc", "desc"]) {
   });
 }
 
+// A page may hold less than was said live: only its newest message, one that came after, or some of each.
+const PARTS = [0, 8, 16, 24].map((at) => SPLIT.slice(at, at + 8));
+const asTurns = (texts) => [{ id: "tu", items: texts.map((text) => said(text)) }];
+for (const [what, method, params, result] of [
+  ["items, newest first", "thread/items/list", { sortDirection: "desc", limit: 1 }, (texts) => ({ data: entries(...texts).reverse(), nextCursor: "n" })],
+  ["items, oldest first", "thread/items/list", { sortDirection: "asc", cursor: "c" }, (texts) => ({ data: entries(...texts), nextCursor: null })],
+  ["turns", "thread/turns/list", { limit: 1 }, (texts) => ({ data: asTurns(texts), nextCursor: "n" })],
+  ["a resume's turns", "thread/resume", { excludeTurns: true, initialTurnsPage: { limit: 1 } }, (texts) => ({ thread: { id: "t", turns: [] }, initialTurnsPage: { data: asTurns(texts), nextCursor: "n" } })],
+  ["the thread's own turns", "thread/resume", {}, (texts) => ({ thread: { id: "t", turns: asTurns(texts) } })],
+]) {
+  for (const [holds, live, page, next] of [
+    ["the newest message alone", 3, [2], 3],
+    ["the newest message and one that came after it", 2, [1, 2], 3],
+    ["one message that came after", 2, [2], 3],
+    ["no message", 3, [], 3],
+    ["an older part of the thread", 3, [0, 1], 3],
+  ]) {
+    test(`a page that holds ${holds} keeps what was said live before it (${what})`, () => {
+      const { redact, held } = redactorOf([SPLIT]);
+      const screen = clientStreams(redact, held);
+      for (const [n, part] of PARTS.slice(0, live).entries()) saidIn(screen, redact, "t", `i${n}`, n ? part : `It is ${part}`, 3);
+      screen({ id: 1, result: result(page.map((n) => PARTS[n])) }, pageAsked(method, { threadId: "t", ...params }));
+      assert.deepEqual(saidIn(screen, redact, "t", "last", `${PARTS[next]} as said.`, 3), [`${COVERED} as said.`, `${COVERED} as said.`]);
+    });
+  }
+}
+
+test("pages answered in the wrong order, and one that ends inside a message, keep the thread's end", () => {
+  const { redact, held } = redactorOf([SPLIT]);
+  const screen = clientStreams(redact, held);
+  const page = (...texts) => screen({ id: 1, result: { data: entries(...texts).reverse(), nextCursor: null } }, pageAsked("thread/items/list", { threadId: "t", sortDirection: "desc" }));
+  page("Hello.", `It is ${PARTS[0]}`, PARTS[1], PARTS[2]);
+  page("Hello.", `It is ${PARTS[0]}`, PARTS[1]);
+  page(PARTS[1], PARTS[2].slice(0, 3));
+  assert.deepEqual(saidIn(screen, redact, "t", "last", `${PARTS[3]} as said.`, 3), [`${COVERED} as said.`, `${COVERED} as said.`]);
+});
+
 test("a history with nothing to cover is the one given", () => {
   const data = entries("Plain words.", "And more.");
   assert.equal(historyOf("thread/items/list", { sortDirection: "desc" }, { data, nextCursor: null }).result.data, data);

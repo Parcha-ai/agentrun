@@ -962,6 +962,18 @@ export function pageAsked(method: unknown, params: unknown): PageAsked | undefin
   return { threadId, newestFirst: method === "thread/items/list" ? page.sortDirection === "desc" : page.sortDirection !== "asc", fromEnd: (page.cursor ?? null) === null, oneTurn: method === "thread/items/list" && (rest.turnId ?? null) !== null };
 }
 
+/** The end of a thread's text, known by `known` and by `page`, a page of its history: the two joined where they overlap,
+ *  so a page that says less, or an older one, never shortens it. With no overlap the page comes after. */
+function joinedEnd(known: string, page: string): string {
+  if (known.includes(page)) return known;
+  if (page.includes(known)) return page;
+  for (let n = Math.min(known.length, page.length) - 1; n > 0; n--) {
+    if (known.endsWith(page.slice(0, n))) return known + page.slice(n);
+    if (page.endsWith(known.slice(0, n))) return page + known.slice(n);
+  }
+  return known + page;
+}
+
 type Said = { type?: unknown; text?: unknown };
 const says = (item: unknown): item is Said & { text: string } => (item as Said | null)?.type === "agentMessage" && typeof (item as Said).text === "string";
 /** An entry of a thread's history: a turn with its items, or one item (thread/items/list). */
@@ -985,6 +997,8 @@ function threadSeams(held: () => readonly string[]): { covered(message: RpcMessa
     if (longest > 1) ends.set(threadId, { end: said.slice(1 - longest), turn });
     if (ends.size > THREADS_KEPT) ends.delete(ends.keys().next().value);
   };
+  /** The end kept as a page that says `said` leaves it. */
+  const paged = (threadId: unknown, said: string): void => keep(threadId, joinedEnd(end(threadId), said));
   /** `list`, entries of a thread's history, covered, and what they say, oldest first. `before`: what was said before
    *  them. `part`: more was said before or after them than they show, so a piece of a value a text begins or ends with,
    *  or is, is covered by itself too. */
@@ -1010,19 +1024,19 @@ function threadSeams(held: () => readonly string[]): { covered(message: RpcMessa
     let out: Record<string, unknown> = result;
     if (Array.isArray(result.thread?.turns)) {
       const { list, said } = read(result.thread.turns as Entry[], {});
-      if (said) keep(result.thread.id, said);
+      if (said) paged(result.thread.id, said);
       if (list !== result.thread.turns) out = { ...out, thread: { ...result.thread, turns: list } };
     }
     if (!asked) return out === result ? message : { ...message, result: out };
     const { threadId, newestFirst, fromEnd, oneTurn } = asked;
     if (Array.isArray(result.initialTurnsPage?.data)) {
       const { list, said } = read(result.initialTurnsPage.data as Entry[], { newestFirst, part: true });
-      if (said && newestFirst && fromEnd) keep(threadId, said);
+      if (said && newestFirst && fromEnd) paged(threadId, said);
       if (list !== result.initialTurnsPage.data) out = { ...out, initialTurnsPage: { ...result.initialTurnsPage, data: list } };
     }
     if (Array.isArray(result.data)) {
       const { list, said } = read(result.data as Entry[], { newestFirst, part: true });
-      if (said && !oneTurn && (newestFirst ? fromEnd : (result.nextCursor ?? null) === null)) keep(threadId, said);
+      if (said && !oneTurn && (newestFirst ? fromEnd : (result.nextCursor ?? null) === null)) paged(threadId, said);
       if (list !== result.data) out = { ...out, data: list };
     }
     return out === result ? message : { ...message, result: out };
