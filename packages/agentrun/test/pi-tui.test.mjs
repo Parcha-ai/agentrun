@@ -1439,6 +1439,7 @@ test("trigger and server inputs are dim notices, and only the person's own echo 
   const boxes = () => screen.chat.children.filter((child) => child instanceof UserMessageComponent);
   assert.equal(boxes().length, 1);
   assert.equal(screen.mine.has(words), false);
+  assert.equal(screen.mine.has(`agentrun: this came in through a trigger:\n${words}`), false, "nor for a person's draft that repeats the notice");
   screen.editor.setText(words);
   screen.lost = { text: words, had: 0 };
   const echo = (message) => screen.frame(inert({ message: { type: "message_end", message } }));

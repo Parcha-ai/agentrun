@@ -1080,7 +1080,8 @@ export class PiScreen {
         this.finishQuestion();
         const notice = originNotice(message);
         // Counted under its notice too, so an Esc in its turn finds that turn again after a cut, and no person's message does.
-        const key = notice ? `${notice}\n${text.trim()}` : text.trim();
+        // No text drawn or typed here holds a NUL.
+        const key = notice ? `${notice}\0${text.trim()}` : text.trim();
         this.lastUser = key;
         this.mine.set(key, (this.mine.get(key) ?? 0) + 1);
         if (notice) return this.say(`${notice}\n${text}`, "info", inert);
