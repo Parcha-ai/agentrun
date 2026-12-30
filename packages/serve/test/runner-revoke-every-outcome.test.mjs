@@ -92,6 +92,7 @@ async function revokeRun(t, { script, extra = () => ({}), holdRelease = () => un
       mount: { runId: claim.runId, epoch: claim.epoch, ttlMs: 60_000 }, control: { baseUrl: control.baseUrl, fetch: control.fetch },
     });
     await archil.token();
+    archil.mounted();
     minted.push(claim.epoch);
     return {
       ...base, agentId: "agent-1", ...extra(claim, base),
@@ -223,7 +224,7 @@ test("a lost claim: a runner whose renews fail loses its claim, and its loop let
 // run): the row reads ended and released before the release's revoke has gone through, so the requests are read only
 // once that release has settled.
 for (const held of [false, true]) {
-  test(`a crash: a killed runner leaves its token; the next claim removes it before it mints its own, and the run's end removes that${held ? " (its end landing after the row reads ended)" : ""}`, async (t) => {
+  test(`a crash: a killed runner leaves its token; the next claim removes it once its own is mounted, and the run's end removes that${held ? " (its end landing after the row reads ended)" : ""}`, async (t) => {
     let letGo = () => {};
     const gate = held ? new Promise((resolve) => (letGo = resolve)) : undefined;
     // The dead runner's call holds for good (its process is gone); the next claim's runs at once.
@@ -246,10 +247,10 @@ for (const held of [false, true]) {
     // The run's end: its claim's release, whose revoke removes tok-2 and then looks for the run's earlier epochs.
     await w.released(w.minted.at(-1), "tok-2 was never removed at the run's end");
     const calls = w.control.requests.map((one) => `${one.method}${one.query?.identifier ? ` ${one.query.identifier}` : ""}${one.body?.nickname ? ` ${one.body.nickname}` : ""}`);
-    // The dead claim's token (agentrun:run-1:1), removed by the next claim (epoch 2) before it mints its own; then the
+    // The dead claim's token (agentrun:run-1:1), removed by the next claim (epoch 2) once its own is mounted; then the
     // run's end removes that one, and its revoke reads the list for an earlier epoch's left.
-    // Each claim reads its disk first (run-disk.ts), then sweeps and mints.
-    assert.deepEqual(calls, ["GET", "GET", "POST agentrun:run-1:1", "GET", "GET", `DELETE ${left}`, "POST agentrun:run-1:2", "DELETE tok-2", "GET"], "the next claim's removal of the dead one's token comes before its own mint, and the run's end removes its own");
+    // Each claim reads its disk first (run-disk.ts), then mints, and sweeps at its mount.
+    assert.deepEqual(calls, ["GET", "POST agentrun:run-1:1", "GET", "GET", "POST agentrun:run-1:2", "GET", `DELETE ${left}`, "DELETE tok-2", "GET"], "the next claim's removal of the dead one's token comes after its own mint, and the run's end removes its own");
     assert.equal(w.control.users.size, 0, "no token left with the control plane");
   });
 }
@@ -326,8 +327,8 @@ test("a run held when the runner closes keeps its mount credential through the d
   assert.equal(w.control.users.size, 1, "the run holds its token while it runs");
   const deletes = () => w.control.requests.filter((one) => one.method === "DELETE");
   const calls = () => w.control.requests.map((one) => `${one.method}${one.query?.identifier ? ` ${one.query.identifier}` : ""}${one.body?.nickname ? ` ${one.body.nickname}` : ""}`);
-  /** The control plane's calls up to the close: the claim's read of its disk, its sweep and its mint. */
-  const minting = ["GET", "GET", "POST agentrun:run-1:1"];
+  /** The control plane's calls up to the close: the claim's read of its disk, its mint and its sweep at the mount. */
+  const minting = ["GET", "POST agentrun:run-1:1", "GET"];
   assert.deepEqual(calls(), minting);
 
   const bound = holdTimerOf(DRAIN_MS);

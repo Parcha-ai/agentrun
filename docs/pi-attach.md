@@ -29,9 +29,14 @@ conversation's user, assistant and tool result messages from the journal. Then, 
 `agent_start`, `message_end`, `tool_execution_start`, `tool_execution_end`, `queue_update` and `agent_settled`; and
 `background`, the run's background commands (below). A turn from another terminal, the console, the API or a trigger
 looks the same as one's own. While a pi assistant answer is being written (`pi.live`), its text blocks stream ahead as
-`{live: {id, at, text}}` deltas to the clients present when the answer began (never thinking or tool input), cleared
+`{live: {id, at, text}}` deltas (never thinking or tool input), cleared
 with `{live: {id, clear: true}}` on retry, reset, or settle without a final message, and replaced by the whole redacted
-message at `message_end`. A client that joins mid-answer waits for `message_end`. Record-backed runs (Grok, Muse) send
+message at `message_end`. A client that joins mid-answer is sent, right after its
+`history`, each text block's text so far as one piece, then the same pieces as every other client; the front screens
+them from the start of each block. If the answer ends before that history is read, the client is sent the whole message
+alone. A client whose waiting frames pass the hub's bound while its history is read is told the conversation could not be
+read, and is sent no more pieces of the answer being written. An answer already under way when the hub starts (a run
+another runner took up) is not streamed. Record-backed runs (Grok, Muse) send
 no `{live}` frames.
 
 ## The door
@@ -93,6 +98,7 @@ A sandbox pi run with nothing to do for 10 minutes, a terminal open or not yet l
 - `agentrun pi` stays open and says "paused, press Enter to wake it". Enter wakes the run with the same conversation.
   Text typed there is sent once the run is back.
 - A message from the console, the API or a trigger wakes it too.
+- So does a wake the run set on itself, while its read says `takes_wakes: true` (its last turn completed).
 - A terminal that reconnects by itself does not wake it. Only a person's action does.
 - A turn stopped with Esc before the pause does not come back. pi's session reads such a turn as still open on each
   later claim, so the run remembers that it has paused once (`attached.pausedOnce`) and settles that turn.

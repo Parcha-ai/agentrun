@@ -15,6 +15,8 @@ import { wireName } from "../catalog.js";
 import { TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { Hearing } from "../heard.js";
 import { heldNumber, redactedAnswer, redactionWindow } from "../key-refusal.js";
+import { coveredEdges, edgesIn } from "../runner/redact.js";
+import { MIN_SECRET } from "../redact/secrets.js";
 import { type HeldApart, heldApart, type MadeAt } from "../token-made.js";
 import { askedWhether, readChars, type RowCutAsk, rowCutRead } from "../row-cut.js";
 import { cutRowsOffLoop, inlineRoom, ROW_CUT_INLINE_CHARS } from "../row-cut-pool.js";
@@ -354,7 +356,7 @@ export function inFlightEntries(entries: readonly EntryLike[], cut: boolean) {
  *  once. The end-of-run turn's rows are labelled as the server labels them (reflect-range.ts labelled). Its journal is
  *  read once: `given`, the run's records as its caller read them (a view that says more of the same entries, its cost's
  *  `plan` among them, so both are of one read), else here. */
-export async function runTimeline(store: Store, runId: string, context: Context, options: TimelineOptions = {}, given?: Records): Promise<TimelineEvent[]> {
+export async function runTimeline(store: Store, runId: string, context: Context, options: TimelineOptions = {}, given?: Records, held = valuesOf(options)): Promise<TimelineEvent[]> {
   const records = given ?? (await journalRecords(store.readJournal(runId, SERVED_JOURNAL), context));
   const entries = inLogOrder(records.entries);
   // A pane's run shows the conversation its CLI wrote, read from the transcript (or agy's stores) mirrored into its
@@ -396,7 +398,7 @@ export async function runTimeline(store: Store, runId: string, context: Context,
       // Read here, once a render, so the rows kept carry them: what they're read from (the journal, its meters and its end)
       // and the cut their model goes through are the memo's key, and a read that takes kept rows reads no job again.
       const jobs = mediaJobsOf(shown);
-      const said = withTooLongWords(withPaidCosts(withFeedback(joinedAnswers(piShaped(mediaShaped(shown, jobs))))));
+      const said = withTooLongWords(withPaidCosts(withFeedback(joinedAnswers(piShaped(mediaShaped(coveredSeams(shown, held, !asked.settled), jobs))))));
       return cutsSettled(asked, async (cut) => withMediaJobs(feedbackMarked(await timelineOfYielding(said, cut), entries), shown, jobs, cut.redact));
     };
     if (!slot || at === undefined) return make();
@@ -787,6 +789,78 @@ export function callCutsOnce(store: Store, runId: string, cut: RowCut, since: nu
   return cuttersOnce(store, runId, cut, since);
 }
 
+/** The held values `options`' rows are cut of (cuttersOnce); none for any other redactor, whose caller names them. */
+const valuesOf = (options: TimelineOptions): readonly string[] => (options.redact && cutOfRedactor.get(options.redact)?.values) ?? [];
+type Said = { readonly role: string; readonly content: readonly ({ readonly type?: string; readonly [field: string]: unknown } | null)[] };
+const isAnswer = (message: unknown): message is Said => (message as Said | null)?.role === "assistant" && Array.isArray((message as Said).content);
+
+/** `entry` with each text an agent says in it (`field`: spoken words or thinking) as `each` gives it: a CLI record's
+ *  message, or the blocks of the assistant messages pi keeps. */
+function mapSaid<T extends EntryLike>(entry: T, field: "text" | "thinking", each: (text: string) => string): T {
+  if (entry.kind === KINDS.message) {
+    const { role, text } = (entry.data ?? {}) as { role?: unknown; text?: unknown };
+    return field === "text" && role === "model" && typeof text === "string" ? { ...entry, data: { ...(entry.data as object), text: each(text) } } : entry;
+  }
+  if (!Array.isArray(entry.model) || !entry.model.some(isAnswer)) return entry;
+  const model = (entry.model as unknown[]).map((message) =>
+    isAnswer(message) ? { ...message, content: message.content.map((one) => (one?.type === field && typeof one[field] === "string" ? { ...one, [field]: each(one[field]) } : one)) } : message);
+  return { ...entry, model };
+}
+
+/** coveredEdges, read only where a value can run over an edge (`runsOver`, edgesIn): a long conversation has thousands of
+ *  texts, and next to none of them end inside a word of a held value. `more`: the last of them may be gone on with. */
+function coveredRuns(texts: readonly string[], held: readonly string[], runsOver: (before: string, after: string) => boolean, more: boolean): string[] | undefined {
+  let out: string[] | undefined;
+  let run: number[] = [];
+  const read = (last = false): void => {
+    const covered = run.length > 1 ? coveredEdges(run.map((at) => texts[at]!), held, last) : undefined;
+    if (covered) for (const [n, at] of run.entries()) (out ??= [...texts])[at] = covered[n]!;
+  };
+  for (const [at, text] of texts.entries()) {
+    // Nothing is said in an empty one: a value runs over it as if it were not there.
+    if (!text) continue;
+    if (run.length && !runsOver(texts[run.at(-1)!]!, text)) read(), (run = []);
+    run.push(at);
+  }
+  read(more);
+  return out;
+}
+
+/** `entries` with the texts an agent says in one conversation read as one for each of `values` (coveredEdges), each
+ *  conversation by itself, and spoken words and thinking each by themselves. `more`: the run is not over, so a value its
+ *  texts end in the beginning of may be gone on with (coveredEdges). An entry nothing is covered in is the very one given. */
+export function coveredSeams<T extends EntryLike>(entries: readonly T[], values: readonly string[], more = false): readonly T[] {
+  const held = values.filter((value) => value.length >= MIN_SECRET);
+  if (!held.length) return entries;
+  const runsOver = edgesIn(held);
+  let out: T[] | undefined;
+  for (const field of ["text", "thinking"] as const) {
+    const conversations = new Map<number, { at: number; texts: string[] }[]>();
+    entries.forEach((entry, at) => {
+      const texts: string[] = [];
+      mapSaid(entry, field, (text) => (texts.push(text), text));
+      if (!texts.length) return;
+      const id = entry.conversationId ?? 0;
+      const own = conversations.get(id);
+      if (own) own.push({ at, texts });
+      else conversations.set(id, [{ at, texts }]);
+    });
+    for (const own of conversations.values()) {
+      const covered = coveredRuns(own.flatMap(({ texts }) => texts), held, runsOver, more);
+      if (!covered) continue;
+      let next = 0;
+      for (const { at, texts } of own) {
+        const now = covered.slice(next, (next += texts.length));
+        if (now.every((text, n) => text === texts[n])) continue;
+        let n = 0;
+        out ??= [...entries];
+        out[at] = mapSaid(out[at]!, field, () => now[n++]!);
+      }
+    }
+  }
+  return out ?? entries;
+}
+
 /** A run's redactors as TimelineOptions takes them. */
 type Cutters = Required<Pick<TimelineOptions, "redact" | "holds" | "webHolds" | "held" | "calls">>;
 
@@ -1140,14 +1214,16 @@ export class Whole {
 /** How a view renders its run's Whole, once per rendering asked (settled or not, text caps): `wholeOf(options)` renders it
  *  over `records` (the records the view read, so the journal is read once) the first time those options are asked for,
  *  and gives the same Whole after. Nothing is rendered until a reader asks. */
-export type WholeOf = (options: Pick<TimelineOptions, "settled" | "caps">) => Promise<Whole>;
+export type WholeOf = (options: Pick<TimelineOptions, "settled" | "caps" | "redact">) => Promise<Whole>;
 export function wholeOfRecords(store: Store, runId: string, context: Context, records?: Records): WholeOf {
   const made = new Map<string, Promise<Whole>>();
   return (options) => {
     const read = { settled: options.settled, caps: { ...options.caps, text: Number.POSITIVE_INFINITY } };
-    const key = JSON.stringify([options.settled ?? "unset", read.caps]);
+    // By the held values its texts are covered for (coveredSeams): with none, every reader's is the same one.
+    const held = valuesOf(options);
+    const key = JSON.stringify([options.settled ?? "unset", read.caps, held.length ? cutOfRedactor.get(options.redact!)!.set : ""]);
     let whole = made.get(key);
-    if (!whole) made.set(key, (whole = runTimeline(store, runId, context, read, records).then((rows) => new Whole(rows))));
+    if (!whole) made.set(key, (whole = runTimeline(store, runId, context, read, records, held).then((rows) => new Whole(rows))));
     return whole;
   };
 }
@@ -1162,6 +1238,9 @@ function answerOnce(origin: Store, key: string, cut: () => Promise<string>): Pro
   if (!made) under.set(key, (made = cut().finally(() => under.delete(key))));
   return made;
 }
+
+/** The rows an agent's spoken words are read in. */
+const SPOKEN: ReadonlySet<string> = new Set(["text_block", "final_answer"]);
 
 /** `rows` (runTimeline's, rendered with `options`) with each final answer whole, as main served a run's answer: the renderer
  *  cuts a row's text at CAPS.text, and its redactor (`options.redact`, key-refusal.ts redacted) reads only the head a row
@@ -1179,24 +1258,31 @@ export async function wholeAnswers(store: Store, runId: string, context: Context
   // Kept by the store a snapshot was taken of: each snapshot's own store is a new object, and would never hit.
   let kept = answersServed.get(store.origin);
   if (!kept) answersServed.set(store.origin, (kept = new ByteLru<string>(() => answerBudget.bytes, (key, served) => CUT_ENTRY + 2 * (key.length + served.length))));
-  const keyOf = (row: TimelineEvent) => `${runId}\0${row.id}\0${whole.key}`;
+  const keyOf = (row: TimelineEvent) => `${runId}\0${row.id}\0${whole.key}${options.settled ? "" : "\0working"}`;
+  // An answer's words never change, but what its conversation says next may go on with its end (coveredSeams): one kept
+  // before that was said is read again.
+  const runsOver = edgesIn(valuesOf(options));
+  const wentOn = (at: number, served: string): boolean => {
+    const next = rows.find((row, n) => n > at && SPOKEN.has(row.kind) && row.conversation_id === rows[at]!.conversation_id && row.text)?.text;
+    return next !== undefined && next !== null && !served.endsWith("[redacted]") && (next.startsWith("[redacted]") || runsOver(served, next));
+  };
   let uncut: Whole | undefined;
   const out: TimelineEvent[] = [];
-  for (const row of rows) {
+  for (const [at, row] of rows.entries()) {
     if (!cut(row)) {
       out.push(row);
       continue;
     }
     const key = keyOf(row);
     let served = kept.get(key);
-    if (served === undefined) {
+    if (served === undefined || wentOn(at, served)) {
       uncut ??= await wholeOf(options);
       const text = uncut.textOf(row.id);
       if (text === undefined || text === null) {
         out.push(row);
         continue;
       }
-      served = whole.serveLong ? await answerOnce(store.origin, `${since}\0${key}`, () => whole.serveLong!(text)) : whole.serve(text);
+      served = whole.serveLong ? await answerOnce(store.origin, `${since}\0${key}\0${createHash("sha256").update(text, "utf16le").digest("base64")}`, () => whole.serveLong!(text)) : whole.serve(text);
       if (servedSince(store) === since) kept.set(key, served);
     }
     out.push({ ...row, text: served });

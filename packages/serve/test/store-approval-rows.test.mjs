@@ -291,3 +291,71 @@ test("a denied call's result row alone is marked refused: the approval, the pers
   for (const id of ["c1", "c2"]) for (const row of readFor(rows, id).after) assert.equal(row.refused, undefined, JSON.stringify(row));
   assert.equal(rows.find((row) => row.summary === `You: ${said}`)?.refused, undefined, "the person's message row");
 });
+
+/** The details a host marks a cut call's result with: the process running it ended, or the run's end closed it. */
+const CUT = [["failed", { "agentrun.interrupted": true }], [null, { "agentrun.ended-with-run": true }]];
+const ALLOWS = [[{ approved: true }, "ran once you allowed it"], [{ approved: true, by: "setting" }, "ran, as its setting allows it"]];
+
+test("an allowed call that was interrupted says so on its outcome row and in the text a person opens, never that it failed or that its result went to the agent", async (t) => {
+  for (const [status, details] of CUT) {
+    for (const [answer, ran] of ALLOWS) {
+      for (const text of ["partial output", ""]) {
+        const store = await runWith(t, [fetchCall("c1", answer, { text, isError: true, details })]);
+        const rows = await timelineOverStore(store, "run-1", deps);
+        const result = rows.find((row) => row.kind === "tool_result" && row.tool_use_id === "c1");
+        assert.deepEqual([result?.tool_status, result?.interrupted], [status, true]);
+        const outcome = readFor(rows, "c1").after[1];
+        assert.equal(outcome?.summary, `AgentRun: web_fetch ${ran}, and was interrupted`);
+        assert.equal(outcome?.text, `web_fetch ${ran}, and was interrupted.${text ? ` Its result:\n${text}` : ""}`);
+      }
+    }
+  }
+});
+
+test("only a call's own tool_result row is marked interrupted, not the approval or outcome rows made from it, even with no call row", () => {
+  const use = { id: "1:a", kind: "tool_use", tool_use_id: "c1", tool_name: "bash", summary: "Ran a command", text: "" };
+  const result = { id: "1:b", kind: "tool_result", tool_use_id: "c1", tool_name: "bash", summary: "Ran a command interrupted", text: "", tool_status: "failed", interrupted: true };
+  const asks = new Map([["c1", { id: "c1", call_id: "c1", tool: "bash", args_json: '{"command":"hostname"}', requested_at: "" }]]);
+  const same = (text) => text;
+  // The message that declines a call is made from its result too.
+  for (const answer of [{ decision: "allow" }, { decision: "deny", by: "message", note: "no" }]) {
+    for (const given of [[use, result], [result]]) {
+      const answers = { c1: { answered_at: "", ...answer } };
+      const rows = withApprovalRows(given, asks, answers, same);
+      const shown = JSON.stringify(rows);
+      assert.deepEqual(rows.filter((row) => "interrupted" in row).map((row) => row.kind), ["tool_result"], shown);
+      assert.ok(rows.some((row) => row.kind === "tool_approval_requested") && rows.some((row) => row.kind === "phase"), shown);
+      assert.deepEqual(withApprovalRows(rows, asks, answers, same), rows, "a second pass");
+    }
+  }
+});
+
+test("an allowed call that failed by itself still reads failed", async (t) => {
+  for (const [answer, ran] of ALLOWS) {
+    const store = await runWith(t, [fetchCall("c1", answer, { text: "boom", isError: true })]);
+    const outcome = readFor(await timelineOverStore(store, "run-1", deps), "c1").after[1];
+    assert.equal(outcome?.summary, `AgentRun: web_fetch ${ran}, and failed`);
+    assert.equal(outcome?.text, `web_fetch ${ran}, and failed. Its result:\nboom`);
+  }
+});
+
+test("an allowed call that a person's stop or cancel cut reads as cut, never that it was not run; one the stop came before reads not run", () => {
+  const use = { id: "1:a", kind: "tool_use", tool_use_id: "c1", tool_name: "bash", summary: "Ran a command", text: "", tool_status: null };
+  const cut = { id: "1:b", kind: "tool_result", tool_use_id: "c1", tool_name: "bash", summary: "Ran a command interrupted", text: "", tool_status: "failed", interrupted: true };
+  const { interrupted: _interrupted, ...ended } = cut;
+  const never = { ...ended, summary: "Refused: a command", refused: true };
+  const asks = new Map([["c1", { id: "c1", call_id: "c1", tool: "bash", args_json: '{"command":"hostname"}', requested_at: "" }]]);
+  const same = (text) => text;
+  const own = (rows) => rows.filter((row) => row.kind === "tool_use" || row.kind === "tool_result");
+  for (const [decision, head, notRun] of [["withdrawn", "Withdrawn when the run was stopped", "Not run: the run was stopped while it waited"], ["canceled", "Withdrawn when the run was cancelled", "Not run: the run was cancelled while it waited"]]) {
+    const over = { c1: { decision, answered_at: "", superseded: { decision: "allow", answered_at: "" } } };
+    const rows = withApprovalRows([use, cut], asks, over, same);
+    assert.deepEqual(own(rows), [use, cut], JSON.stringify(rows));
+    assert.ok(rows.find((row) => row.kind === "tool_approval_requested")?.summary.startsWith(`${head}: bash`), JSON.stringify(rows));
+    assert.deepEqual(withApprovalRows(rows, asks, over, same), rows, "a second pass");
+    // The allow came, the call never began: its result is the refusal.
+    assert.deepEqual(own(withApprovalRows([use, never], asks, over, same)).map((row) => row.summary), [notRun, notRun]);
+    // No allow was given.
+    assert.deepEqual(own(withApprovalRows([use, cut], asks, { c1: { decision, answered_at: "" } }, same)).map((row) => row.summary), [notRun, notRun]);
+  }
+});

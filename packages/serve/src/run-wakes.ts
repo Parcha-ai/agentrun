@@ -192,12 +192,14 @@ export const AGENT_ARCHIVED = "agent_archived";
 export const WAKE_GOAL_SETTLED = "The run's goal was looked at again since.";
 export const WAKE_REMOVED = "A person removed this wake.";
 export const WAKE_TURNED_OFF = "A person turned this wake off.";
+/** Why a worker didn't start whose start was due as a person turned it off. */
+export const START_TURNED_OFF = "A person turned it off before it started.";
 /** `disabled.reason` of a wake the server put to rest: the run can't be woken, `detail` says why. */
 export const WAKE_RESTS = "wake_rests";
 /** `disabled.reason` of a wake a person removed: kept in the store, so the run can't set it again behind that person's
  *  back, served as gone, and deleted with its run. */
 export const REMOVED_BY_PERSON = "removed_by_person";
-/** `disabled.reason` of a wake a person turned off. */
+/** `disabled.reason` of a wake, or of a team's start, a person turned off. */
 export const OFF_BY_PERSON = "turned_off_by_person";
 /** `disabled.reason`, or undefined. */
 export const offReason = (disabled: unknown): unknown => (isObject(disabled) ? disabled.reason : undefined);

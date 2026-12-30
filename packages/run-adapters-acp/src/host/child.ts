@@ -7,6 +7,8 @@
 //  - It runs in its own process group, which a kill ends whole, and dies with this process: started with a watch on its
 //    parent (the kernel host's parentWatched), inside the host's confinement.
 
+import { spawnSync } from "node:child_process";
+
 /** The variables a child takes from this process, when they are set. */
 export const INHERITED_ENV = Object.freeze(["PATH", "LANG", "TZ"] as const);
 
@@ -41,4 +43,16 @@ export function childEnv(from: Readonly<Record<string, string | undefined>>, ext
     if (typeof value === "string") env[name] = value;
   }
   return { ...env, ...extra };
+}
+
+/** In front of an agent, inside its watch and confinement: env blocks the stop signals a platform sends every process of
+ *  a container it stops (TERM, INT, HUP) and execs the agent in place, the same pid. */
+const HOLD_STOPS = ["/usr/bin/env", "--block-signal=TERM,INT,HUP"] as const;
+let canHold: boolean | undefined;
+
+/** `child` started with the platform's stop signals blocked, where this machine can (GNU env on Linux); else as it is.
+ *  Only for a program that keeps the block and starts none that clears it (AcpRecipe.holdStops). */
+export function stopsHeld(child: ChildCommand): ChildCommand {
+  canHold ??= process.platform === "linux" && spawnSync(HOLD_STOPS[0], [HOLD_STOPS[1], "true"], { env: {} }).status === 0;
+  return canHold ? { command: HOLD_STOPS[0], args: [HOLD_STOPS[1], child.command, ...child.args] } : child;
 }

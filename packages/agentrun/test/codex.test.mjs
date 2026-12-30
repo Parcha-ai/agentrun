@@ -13,6 +13,7 @@ import { dirname, join, relative } from "node:path";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { stranger } from "../../serve/test/fixtures/stranger.mjs";
+import { terminalEnds } from "./pane-support.mjs";
 import { cli, longCache, onTerminal, scratch as scratchOf } from "./support.mjs";
 import { messagePost, startingSignals } from "../lib/codex.mjs";
 import { CLI_USER_AGENT } from "../lib/own.mjs";
@@ -169,6 +170,9 @@ async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", starting
     if (req.method === "GET" && req.url === "/v2/runs/run-7" && limitedOnce !== undefined) {
       if (seen.limitedAt === undefined) return (seen.limitedAt = Date.now()), res.writeHead(429, { "content-type": "application/json", "retry-after": limitedOnce }).end(JSON.stringify({ error: { code: "rate_limited", message: "Too many reads of this run." } }));
       seen.readAgainAt ??= Date.now();
+    }
+    if (req.method === "GET" && req.url === "/v2/runs/run-7" && seen.endFrames && seen.afterEnd !== undefined) {
+      return res.writeHead(seen.afterEnd ? 200 : 503, { "content-type": "application/json" }).end(JSON.stringify(seen.afterEnd ?? { error: { message: "read refused" } }));
     }
     // A run that answered and ended before its session came up (`finished`, its read).
     if (req.method === "GET" && req.url === "/v2/runs/run-7" && finished) return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(finished));
@@ -1001,6 +1005,16 @@ test("a run's effort from the person's Codex config: minimal is low and xhigh hi
   };
   for (const [own, model] of Object.entries(read)) assert.equal(ownModel(own), model, own);
   assert.equal(ownEffort('instructions = """\nmodel_reasoning_effort = "low"\n"""\n"model_reasoning_effort" = "xhigh"\n'), "high");
+});
+
+terminalEnds("codex", "Codex", async (t, run, watch) => {
+  const { dir, env } = scratch("codex-last");
+  const { seen, base } = await standIn(t, { readyAfter: 0, ...(watch ? { finished: run } : { runEndedAfterMs: 300 }) });
+  seen.afterEnd = run;
+  const codex = join(dir, "codex");
+  writeFileSync(codex, FAKE_CODEX + "\nsetTimeout(() => process.exit(9), 30000);\n", { mode: 0o755 });
+  const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json"), FAKE_CODEX_STAY_MS: "30000" }, ["codex", "--run", "run-7", "--base-url", base, "--codex", codex], { cwd: dir });
+  return { ...out, base };
 });
 
 test("the run's end while the TUI is attached closes the TUI, which would only try to reconnect, and says why", { timeout: 60_000 }, async (t) => {

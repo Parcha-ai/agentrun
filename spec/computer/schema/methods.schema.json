@@ -2074,6 +2074,11 @@
             "message"
           ],
           "title": "failed"
+        },
+        "note": {
+          "description": "What to check after the batch, in words. A Linux desktop's keyboard has few free keys for characters it has no key\nfor: when typing gave a key pressed in the last 10 s to a new character, a program slow to read its keys can show\nanother character than was typed.",
+          "type": "string",
+          "title": "note"
         }
       },
       "required": [

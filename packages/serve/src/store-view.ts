@@ -8,6 +8,7 @@ import {cliPolicyOf} from "./sdk/runs.js";
 import { type DeviceKind, kindSpec } from "./device-kinds/index.js";
 import { showsPlace } from "./given-place.js";
 import { ASK_TOOL } from "./tools.js";
+import { pauseTakesWakes } from "./going-on.js";
 import { idlePaused } from "./idle-pause.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { budgetStopOf, cutTurnRowOf, keptFailureCause, loginStopOf, planLimitBody, recordedCapRow, rootModelError, showsCapAnswer, type StopEvidence, stopEvidenceOf, wentOnFrom, withFailureReason } from "./end-evidence.js";
@@ -791,6 +792,7 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
     ...(capUsd !== undefined ? { max_cost_usd: capUsd } : {}),
     ...(limits ? { limits } : {}),
     ...(Object.keys(answers).length ? { approvals: answers } : {}),
+    ...(stoppedByPerson(runRow, row.kind) ? { stop_ended: true as const } : {}),
     ...(stoppedByPerson(runRow, row.kind) || asked ? { stopped_after: usersOf(rows), ...(stoppedByTeam(commands) ? { stopped_by_team: true as const } : {}) } : {}),
   };
   // The budget card the run shows while it stands parked at its cap, from its journal's agentrun.budget park (none once a
@@ -844,6 +846,7 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
     agentId: row.agent,
     harness,
     ...(launch?.modelAccess || launch?.modelAccessMoves ? { modelLogin: (launch.modelAccess ?? launch.modelAccessMoves!.login).provider } : {}),
+    ...(launch?.existingComputer ? { existingComputer: true as const } : {}),
     ...(row.importedFrom ? { imported: { source: row.importedFrom.source, session: row.importedFrom.session } } : {}),
     kind: row.kind,
     ...(outcome ? { outcome } : {}),
@@ -864,7 +867,8 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
     ...(budget?.kind === "budget" && runRow.state !== "stopped" ? { pausedWords: budget.said } : {}),
     // The park's own id: a raise's answer names the follow-up the runner sends for this pause (raiseFollowUpId).
     ...(budget?.kind === "budget" && budgetPause !== undefined && runRow.state !== "stopped" ? { pause: budgetPause } : {}),
-    ...(idlePaused(stored) ? { idlePaused: true } : {}),
+    // The pause and the turns after it are the root's: a subagent's own messages, listed after them, are none.
+    ...(idlePaused(stored) ? { idlePaused: true, ...(pauseTakesWakes(records.entries.filter(({ conversationId }) => conversationId === ROOT_CONVERSATION_ID)) ? { takesWakes: true } : {}) } : {}),
     ...(launch?.pane ? { pane: stored.state === "parked" ? ("parked" as const) : live ? ("live" as const) : ("waiting" as const) } : {}),
     // A live pane's turn, as its loop told it last (PANE_TURN): busy, it works; idle or untold, it is between turns.
     ...(launch?.pane && live && (records.entries.findLast((entry) => entry.kind === PANE_TURN)?.data as { busy?: unknown } | undefined)?.busy === true ? { paneBusy: true } : {}),
@@ -1348,15 +1352,14 @@ export async function viewOverStore(store: Store, runId: string, deps: ViewDeps,
   return run && viewOfRun(store, runId, deps, run);
 }
 
-/** A run's status alone, for GET /v2/stats: what viewOverStore's `status` reads for the same run. An agentic run not ended
- *  (or stopped by a person, which a message continues), with nothing in its journal and no command row, reads queued
- *  without its view being built. Every other run is its view's:
+/** A run's status alone, for GET /v2/stats: what viewOverStore's `status` reads for the same run. An agentic run not ended,
+ *  with nothing in its journal and no command row, reads queued without its view being built. Every other run is its view's:
  *  one with a cancel asked before its first claim reads cancelled from the cancel's 202 on, with its journal still empty. */
 export async function statusOverStore(store: Store, runId: string, deps: ViewDeps): Promise<Status | undefined> {
   const stored = await store.runs.get(runId);
   if (!stored) return undefined;
   const kind = (await store.agents.revision(stored.revisionId))?.kind === "workflow" ? "workflow" : "agentic";
-  if (kind === "agentic" && (!FINAL_STATES.includes(stored.state) || stoppedByPerson(stored, kind))) {
+  if (kind === "agentic" && !FINAL_STATES.includes(stored.state)) {
     const [launch, empty, commands] = await Promise.all([
       launchOf(store, runId),
       journalEmpty(store.readJournal(runId, SERVED_JOURNAL), BACKGROUND_CONTEXT),
@@ -1429,7 +1432,7 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
     : undefined;
   let capAnswer = capRow?.text ?? null;
   if (capRow?.kind === "text_block" && capAnswer !== null && (capAnswer.length >= CAPS.text || capAnswer.endsWith("...") || capAnswer === "[redacted]")) {
-    const whole = (await runTimeline(store, runId, BACKGROUND_CONTEXT, { settled: true, caps: { text: Number.POSITIVE_INFINITY } })).find((r) => r.id === capRow.id)?.text;
+    const whole = (await runTimeline(store, runId, BACKGROUND_CONTEXT, { settled: true, caps: { text: Number.POSITIVE_INFINITY } }, undefined, values)).find((r) => r.id === capRow.id)?.text;
     if (typeof whole === "string") capAnswer = wholeAnswerFor(values).serve(whole);
   }
   // Why a completed agentic run with an output schema has no output (its answer still missed the schema after the runner's
@@ -1513,7 +1516,7 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
     // claim, carried on every write the runner makes), and when the claim runs out. Null when no runner holds the run, so a
     // reclaim shows a new runner and a higher epoch. Additive on the Run (openapi claim/1).
     claim: run.live ? { runner: runRow.runner!, epoch: runRow.epoch, until: iso(runRow.claimedUntil!) } : null,
-    ...(run.view.idlePaused && status === "working" && state === "idle" ? { idle_paused: true } : {}),
+    ...(run.view.idlePaused && status === "working" && state === "idle" ? { idle_paused: true, ...(run.view.takesWakes ? { takes_wakes: true } : {}) } : {}),
     ...(launch?.effort ? { effort: launch.effort } : {}),
     // The CLI a pane run is a session of (its launch's `pane`), so a client offers what a pane takes: its messages go in
     // that CLI, never POST /runs/{id}/messages (409 not_continuable, paneMessageRefusal). Absent on any other run.
@@ -1692,23 +1695,24 @@ export async function listingOverStore(store: Store, runId: string, deps: ViewDe
     live: run.live,
     until: expiries.length ? Math.min(...expiries) : null,
     flags,
-    factory: { activity, observed: factoryObserved(run.launch) } satisfies Record<keyof KeptFactory, unknown>,
+    factory: { activity, observed: factoryObserved(run.launch), existingComputer: run.launch?.existingComputer !== undefined } satisfies Record<keyof KeptFactory, unknown>,
   };
 }
 
 /** What a listing keeps for the Agent Factory (RunListing.factory): the run's factory projection as the build's view gave
  *  it (`activity`: its watermark of that build's snapshot, its source, controls, last activity, GitHub work and children,
  *  all of which move only with a write that moves the run's mark), and who the run is observed through (`observed`), which
- *  a scoped list reads at each request (factory-activity.ts observationOf): a lease renewed writes nothing to the run. */
-export type KeptFactory = { readonly activity: Omit<FactoryActivity, "observation">; readonly observed: FactoryObserved };
+ *  a scoped list reads at each request (factory-activity.ts observationOf): a lease renewed writes nothing to the run.
+ *  `existingComputer`: whether its start named its computer (RunCreate `computer`), so that list reads no other run's launch. */
+export type KeptFactory = { readonly activity: Omit<FactoryActivity, "observation">; readonly observed: FactoryObserved; readonly existingComputer: boolean };
 
 /** What `listing` keeps for the Agent Factory, cut again of the server's secrets as `listedItem` cuts its item when they
  *  moved since its build; undefined for a listing built before one was kept, which a scoped list builds again, once. */
 export function keptFactory(listing: KeptListing, serverSecrets: readonly string[], passing: readonly string[] = []): KeptFactory | undefined {
   const kept = listing.factory;
   if (!isObject(kept) || !isObject(kept.activity) || !isObject(kept.observed)) return undefined;
-  const { activity, observed } = kept as unknown as KeptFactory;
-  return { activity: cutAtServe(listing, activity, serverSecrets, passing) as KeptFactory["activity"], observed };
+  const { activity, observed, existingComputer } = kept as unknown as KeptFactory;
+  return { activity: cutAtServe(listing, activity, serverSecrets, passing) as KeptFactory["activity"], observed, existingComputer: existingComputer === true };
 }
 
 /** What a listing was cut of: the server's secrets but for the `passing` ones among them (ViewDeps.passingSecrets). A

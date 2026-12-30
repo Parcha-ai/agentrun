@@ -788,11 +788,12 @@ export async function runTools(workspace: Workspace, computer: RunComputer | und
   const run = await runHands(workspace, computer, options);
   // grep searches the run's folder on its disk, so a run on a machine's own disk has none: bash searches there.
   const grep = run.machine === undefined && grepOn(options.mode, options.noExec, options.agentless);
-  const registry = createRegistry({
+  const registryOptions = {
     maxExecS: run.maxExecS, shell: run.shell, grep, kinds: run.kinds, groups: run.groups, executors: run.executors,
     ...(run.machine && { folders: { work: run.machine.folder, files: run.machine.files } }),
     ...(computer?.kind === "embedded" && { wasm: deviceOffer(computer) }),
-  });
+  };
+  const registry = createRegistry(registryOptions);
   const kindTools = registry.list().map((def) => def.name).filter((name) => COMPUTER_BINDINGS.has(name));
   let endedBackground = 0;
   return {
@@ -810,7 +811,8 @@ export async function runTools(workspace: Workspace, computer: RunComputer | und
     ...(run.apart ? { apart: { kind: run.apart, screenshot: kindTools.includes("computer_screenshot") } } : {}),
     hostTools(names, options) {
       const search = grep && names.includes("read") && !names.includes("grep");
-      return bindTools(run, registry, search ? [...names, "grep"] : names, options);
+      const granted = search ? [...names, "grep"] : names;
+      return bindTools(run, createRegistry(registryOptions, granted), granted, options);
     },
     backgroundEnded: () => endedBackground,
     async settleProject(settleOptions) {

@@ -4,8 +4,9 @@
 // alone says whether a turn came nearer to the goal, is runner/goal-reader.ts; the wake's row is written as the run closes (Store.closeToMessages).
 import { refusalOf } from "./key-refusals.js";
 import { stoppedByPerson } from "./runner/loop-contract.js";
+import { IDLE_PAUSED_WORDS } from "./idle-pause.js";
 import { type EndData, KINDS, toolCalls } from "./runner/journal-kinds.js";
-import { isUserEntry, originMatcher } from "./timeline/index.js";
+import { HOST_PHASE, isUserEntry, originMatcher } from "./timeline/index.js";
 import type { EntryLike } from "./timeline/timeline.js";
 import { WAKE_TOOL } from "./wake-names.js";
 import { isObject } from "./validate.js";
@@ -142,7 +143,7 @@ const answerOf = (entry: Row): GoingOnData | undefined => {
   return data && (GOING_ON_ANSWERS as readonly unknown[]).includes(data.answer) && Number.isFinite(data.at) ? data : undefined;
 };
 /** A user-role message, whoever wrote it: what a turn starts on. */
-const startsTurn = (entry: Row): boolean =>
+export const startsTurn = (entry: Row): boolean =>
   entry.kind === "pi.user" || entry.kind === KINDS.input || (entry.kind === KINDS.message && ["person", "steer"].includes(String((entry.data as { role?: unknown } | undefined)?.role)));
 
 /** The reader's answers since the person's newest word, oldest first. */
@@ -207,6 +208,12 @@ export const everWoke = (entries: readonly Row[]): boolean => [...toolCalls(entr
 const USED_UP = /\b(?:budget|credits?|quota|billing|insufficient[_ ](?:funds|balance|quota)|spend(?:ing)? limit|usage limit)\b/i;
 /** Never "connection refused": the network's words. */
 const REFUSED = /\b(?:refusal|(?<!connection )refused|safety|content[_ ]?(?:filter|policy)|usage polic|flagged|invalid_prompt|moderat)/i;
+
+/** Whether the run's newest idle pause says that its own wakes may open it (`takesWakes`), and nothing was asked since. */
+export function pauseTakesWakes(entries: readonly Row[]): boolean {
+  const at = entries.findLastIndex(({ kind, data }) => kind === HOST_PHASE && (data as { summary?: unknown }).summary === IDLE_PAUSED_WORDS);
+  return at >= 0 && (entries[at]!.data as { takesWakes?: unknown }).takesWakes === true && !entries.slice(at + 1).some(startsTurn);
+}
 
 /** How often in a row the run's own wakes may open it again with no answer. */
 const OPENED_IN_VAIN_MAX = 3;

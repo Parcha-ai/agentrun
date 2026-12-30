@@ -85,7 +85,7 @@ async function mountedRun(t, { existing = [] } = {}) {
   const answer = await computerForClaim({ runId: "run-1", epoch: 3, server: await serverIdOf(store), startedAt: 1_764_547_200_000, computer: { kind: "sandbox", provider: "e2b" } }, claimStore, {
     mode: 2, kinds: KINDS, sealKey, providers: { e2b: () => provider },
     spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }),
-    workspace, check: { readBackOf, epoch: 3 }, revokeMount: () => claim.revoke(),
+    workspace, check: { readBackOf, epoch: 3 }, revokeMount: () => claim.revoke(), folderMounted: () => claim.mounted(),
   });
   assert.equal(answer.computer?.kind, "sandbox");
   assert.deepEqual(created, [], "the claim made no sandbox: it starts at the run's first tool call that uses it");
@@ -113,18 +113,20 @@ test("after a mint, a mount and the release, the credential is removed and no fi
   noFileHolds(places);
 });
 
-test("a lost claim removes the credential at once, and no file holds it", async (t) => {
-  const { controller, control, places } = await mountedRun(t);
+test("a lost claim removes the credential with its computer, and no file holds it", async (t) => {
+  const { answer, controller, control, places } = await mountedRun(t);
   controller.abort(new Error("the claim was fenced"));
-  assert.equal(await usersAt(control, 0), 0, "removed when the claim was lost, not left for its ttl");
+  await answer.release();
+  assert.equal(await usersAt(control, 0), 0, "removed at the lost claim's release, not left for its ttl");
   noFileHolds(places);
 });
 
-test("a reclaim removes an earlier claim's credential before it mints its own, and no file holds either", async (t) => {
+test("a reclaim removes an earlier claim's credential once its own is mounted, and no file holds either", async (t) => {
   const { answer, control, places } = await mountedRun(t, { existing: [{ identifier: "tok-epoch-2", nickname: "agentrun:run-1:2" }] });
-  assert.ok(!control.users.has("tok-epoch-2"), "epoch 2's credential removed before epoch 3's was minted");
+  assert.equal(await usersAt(control, 1), 1);
+  assert.ok(!control.users.has("tok-epoch-2"), "epoch 2's credential removed once epoch 3's was mounted");
   const order = control.requests.map((one) => one.method);
-  assert.ok(order.indexOf("DELETE") < order.indexOf("POST"), `removed before the mint: ${order.join(", ")}`);
+  assert.ok(order.indexOf("POST") < order.indexOf("DELETE"), `minted, then removed: ${order.join(", ")}`);
   await answer.release();
   assert.equal(control.users.size, 0);
   noFileHolds(places);

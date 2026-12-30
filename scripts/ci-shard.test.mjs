@@ -129,9 +129,49 @@ test("AGENTRUN_TEST_RESULTS keeps each node --test suite's results by name, and 
   assert.doesNotMatch(text, /planted/);
 });
 
+test('a test file still open after its last test is ended and fails by its name, with what it started; the files beside it and the suite after it run', { timeout: 90_000 }, async (t) => {
+  const root = repo('left-open', {
+    'test/open.test.mjs': `
+      import { spawn } from 'node:child_process';
+      import { createServer } from 'node:net';
+      import test from 'node:test';
+      test('leaves a server and a child that holds its output', () => { createServer().listen(0, '127.0.0.1'); spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60_000)'], { stdio: 'inherit' }); });
+    `,
+    'test/worker.test.mjs': `
+      import { once } from 'node:events';
+      import test from 'node:test';
+      import { Worker } from 'node:worker_threads';
+      test('a worker leaves a child that holds its output', async () => { await once(new Worker("const { spawn } = require('node:child_process'); spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60_000)'], { stdio: ['ignore', 1, 2] }); setInterval(() => {}, 1000); require('node:worker_threads').parentPort.postMessage('up');", { eval: true }), 'message'); });
+    `,
+    'test/failed.test.mjs': `
+      import { createServer } from 'node:net';
+      import test from 'node:test';
+      test('its clean-up fails before the server closes', (t) => { createServer().listen(0, '127.0.0.1'); t.after(() => { throw new Error('planted: the folder is not empty'); }); });
+      test('the test after it', () => new Promise((resolve) => setTimeout(resolve, 1500)));
+    `,
+    'test/broken.test.mjs': `
+      import { createServer } from 'node:net';
+      import test, { after } from 'node:test';
+      after(() => { throw new Error('planted: the clean-up failed'); });
+      test('leaves a server', () => { createServer().listen(0, '127.0.0.1'); });
+    `,
+    'test/cleans.test.mjs': "import test, { after } from 'node:test'; after(() => new Promise((resolve) => setTimeout(resolve, 2000))); test('cleans up for longer than the bound', () => {});",
+    'test/slow.test.mjs': "import test from 'node:test'; test('takes longer than the bound', () => new Promise((resolve) => setTimeout(resolve, 2500)));",
+  });
+  const { status, output, seconds } = await shard(t, root, 'any-1', { CI_SHARD_TEST_TIMEOUT_MS: '60000', CI_SHARD_TIMEOUT_MS: '60000', CI_SHARD_LEFT_OPEN_MS: '1000', AGENTRUN_TEST_RESULTS: join(scratch, 'left-open-results') });
+  assert.equal(status, 1, output);
+  for (const name of ['open', 'failed', 'worker']) assert.match(output, new RegExp(`^test-run: LEFT OPEN .*${name}\\.test\\.mjs was still there 1 s after its last test and its clean-up`, 'm'), output);
+  assert.match(output, /^test-run: LEFT OPEN .*broken\.test\.mjs was still there 3 s after its last test, its clean-up not over/m, output);
+  for (const name of ['open', 'worker']) assert.match(output, new RegExp(`LEFT OPEN .*${name}\\.test\\.mjs .*1 processes it started`), output);
+  assert.doesNotMatch(output, /LEFT OPEN .*(?:slow|cleans)\.test\.mjs/, 'a test or a clean-up longer than the bound is left alone');
+  for (const name of ['the test after it', 'takes longer than the bound']) assert.match(output, new RegExp(`✔ ${name}`), output);
+  assert.match(output, /^test-run: 1 of 1 files ended; 1 tests, 1 passed/m, 'the suite after it ran');
+  assert.ok(seconds < 25, `${seconds} s`);
+});
+
 test("a suite that runs as a whole gets a folder of its own for its results: pi-browser's script keeps them there, and fails for a file that exits with 0 before its last test", { timeout: 90_000 }, async (t) => {
   const kept = join(scratch, 'whole-results');
-  const run = async (name, files) => {
+  const run = async (name, files, env = {}) => {
     // pi-browser's own script in a package of its own, beside this repository's runner.
     const root = repo(name, files, 'node scripts/run-tests.mjs');
     write(join(root, 'scripts/ci-shards.json'), { rootSuites: ['test:release'], whole: { stall: 'node scripts/run-tests.mjs' }, pools: { any: { shards: 1 } } });
@@ -139,7 +179,7 @@ test("a suite that runs as a whole gets a folder of its own for its results: pi-
     cpSync(join(dirname(script), '../packages/pi-browser/scripts/run-tests.mjs'), join(root, 'packages/stall/scripts/run-tests.mjs'));
     mkdirSync(join(root, 'packages/serve'));
     symlinkSync(join(dirname(script), '../packages/serve/scripts'), join(root, 'packages/serve/scripts'));
-    return shard(t, root, 'any-1', { CI_SHARD_TIMEOUT_MS: '30000', AGENTRUN_TEST_RESULTS: join(kept, name) });
+    return shard(t, root, 'any-1', { CI_SHARD_TIMEOUT_MS: '30000', AGENTRUN_TEST_RESULTS: join(kept, name), ...env });
   };
   const whole = "import test from 'node:test'; test('is whole', () => { console.log('planted-line'); }); test('has no folder of its own', () => { if (process.env.AGENTRUN_TEST_RESULTS) throw new Error('it has'); });";
   const good = await run('whole-good', { 'test/deep/whole.test.mjs': whole });
@@ -149,6 +189,17 @@ test("a suite that runs as a whole gets a folder of its own for its results: pi-
   const text = readFileSync(join(kept, 'whole-good/any-1.stall/results.ndjson'), 'utf8');
   assert.match(text, /"type":"pass","name":"is whole"/);
   assert.doesNotMatch(text, /planted/);
+  const open = await run('whole-open', { 'test/open.test.mjs': "import { createServer } from 'node:net'; import test from 'node:test'; test('leaves a server', () => { createServer().listen(0, '127.0.0.1'); });" }, { CI_SHARD_LEFT_OPEN_MS: '1000' });
+  assert.equal(open.status, 1, open.output);
+  assert.match(open.output, /^test-run: LEFT OPEN .*open\.test\.mjs was still there 1 s after its last test/m, open.output);
+  assert.ok(open.seconds < 25, `${open.seconds} s`);
+  // The suite's own preload checks what a file left, and node runs no root hook after one that throws.
+  const checked = await run('whole-checked', {
+    'test/preload.mjs': "import { after } from 'node:test'; after(() => { throw new Error('planted: left behind'); });",
+    'test/open.test.mjs': "import { createServer } from 'node:net'; import test from 'node:test'; test('leaves a server', () => { createServer().listen(0, '127.0.0.1'); });",
+  }, { CI_SHARD_LEFT_OPEN_MS: '1000' });
+  assert.equal(checked.status, 1, checked.output);
+  assert.match(checked.output, /^test-run: LEFT OPEN .*open\.test\.mjs was still there 3 s after its last test, its clean-up not over/m, checked.output);
   const cut = await run('whole-cut', {
     'test/cut.test.mjs': "import test from 'node:test'; test('leaves', async () => { await new Promise((r) => setTimeout(r, 50)); process.exit(0); }); test('never ran', () => {});",
     'test/whole.test.mjs': whole,

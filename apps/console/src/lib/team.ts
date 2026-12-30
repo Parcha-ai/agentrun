@@ -83,9 +83,13 @@ export function startsOf(triggers: readonly Trigger[], lead: string): Start[] {
     if (kind !== "start_run" || team?.lead !== lead || typeof team.name !== "string" || row.last_run_id !== null) continue;
     const last = row.last_firing as { status?: string; reason?: string | null; error?: { message?: string } | null } | null | undefined;
     const refused = !!last && ["failed", "skipped", "missed"].includes(last.status ?? "");
-    const off = (row as { disabled?: { reason?: string } | null }).disabled;
+    const off = row.disabled;
+    const before = off?.reason === "team_stopped" ? off.before : undefined;
     const waits = row.next_at !== null || (!refused && (!!last || !off));
-    out.push({ id: row.id, name: team.name, agent_id: agent_id ?? "", state: waits ? "starting" : "not_started", why: waits ? null : last?.error?.message ?? last?.reason ?? OFF_WORDS[off?.reason ?? ""] ?? "It was stopped before it started." });
+    // A stop skips a firing still due with a reason of its own, so what turned the start off first goes before it.
+    const why = waits ? null : last?.error?.message ?? OFF_WORDS[before?.reason ?? ""] ?? last?.reason
+      ?? OFF_WORDS[off?.reason ?? ""] ?? "It was stopped before it started.";
+    out.push({ id: row.id, name: team.name, agent_id: agent_id ?? "", state: waits ? "starting" : "not_started", why });
   }
   return out;
 }
