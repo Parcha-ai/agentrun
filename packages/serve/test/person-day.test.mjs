@@ -40,6 +40,17 @@ async function sent(api, id, send) {
 }
 const write = (api, id, body, rows, headers) => sent(api, id, Object.assign(() => api("POST", `/runs/${id}/messages`, body, headers), { rows }));
 
+/** No reader of the run has the sentence, the day beside the words or a zone: its rows, those with the calls whole,
+ *  itself, its trace, its export (the document a public link shows, its files with it), the list. Answers the rows. */
+async function unseen(api, id, ...more) {
+  const reads = await Promise.all(["/timeline", "/timeline?calls=whole", "", "/trace", "/export"].map((path) => api("GET", `/runs/${id}${path}`)));
+  assert.deepEqual(reads.map((read) => read.status), [200, 200, 200, 200, 200], JSON.stringify(reads.at(-1).body).slice(0, 300));
+  const shown = JSON.stringify([...reads, await api("GET", "/runs")].map((read) => read.body));
+  for (const not of [SENTENCE, "person_day", ...more]) assert.ok(!shown.includes(not), `${not}: ${shown.slice(Math.max(0, shown.indexOf(not) - 300), shown.indexOf(not) + 100)}`);
+  assert.ok(reads.at(-1).body.files.some((file) => file.path === "inputs/message.md"), "the export has the opening message's file");
+  return reads[1].body.rows;
+}
+
 for (const harness of ["pi", "claude-agent", "codex"]) for (const [server, person, where] of [[FIRST, LAST, "behind"], [LAST, FIRST, "ahead of"]]) {
   test(`${harness}: a person a day ${where} the server's has their day read with their words, and no reader sees it`, { timeout: 120_000 }, async (t) => {
     withEnv(t, { TZ: server });
@@ -54,10 +65,11 @@ for (const harness of ["pi", "claude-agent", "codex"]) for (const [server, perso
     assert.deepEqual(await read(store, id), [`Am I free tomorrow?${line(theirs)}`, `And the day after?${line(theirs)}`, `And I?${line(ours)}`, "Thanks."]);
     const rows = (await follow(api, id, ["completed"])).rows;
     assert.deepEqual(rows.filter((row) => row.kind === "user_message").map((row) => row.text), ["Am I free tomorrow?", "And the day after?", "And I?", "Thanks."]);
-    const exported = await api("GET", `/runs/${id}/export`);
-    assert.equal(exported.status, 200, JSON.stringify(exported.body).slice(0, 300));
-    const shown = JSON.stringify([rows, (await api("GET", `/runs/${id}`)).body, (await api("GET", "/runs")).body, exported.body]);
-    for (const not of [SENTENCE, "person_day", person]) assert.ok(!shown.includes(not), not);
+    await unseen(api, id, person);
+    // Nor a reader of a run that starts with this one's files.
+    const { run_id: next } = await sent(api, undefined, () => api("POST", "/agents/day/runs", { input: { content: "Go on." }, files_from_run: id }));
+    assert.deepEqual(await read(store, next), ["Go on."]);
+    await unseen(api, next, person);
     const kept = JSON.stringify([(await store.runs.launch(id)).body, await store.commands(id, 0), await journalEntries(store.readJournal(id), BACKGROUND_CONTEXT)]);
     assert.ok(kept.includes(theirs) && !kept.includes(person) && !kept.includes("time_zone"));
   });
@@ -95,6 +107,26 @@ test("an answer to the agent's question has the day read with it, in words and w
     assert.ok(row.text.includes("Tomorrow.") && !row.text.includes(SENTENCE), row.text);
   }
 });
+
+for (const harness of ["pi", "claude-agent", "codex"]) for (const [what, tool, args, waits] of [["an answer in words", "ask_person", { question: "Which day?" }, "question"], ["a message that declines a call", "read", { path: "plan.md" }, "approval"]]) {
+  test(`${harness}: ${what} has the day read with it, and no reader sees it`, { timeout: 120_000 }, async (t) => {
+    withEnv(t, { TZ: FIRST });
+    const { api, store } = await serve(t, { faux: GOES_ON, harnessTable: fauxTable(GOES_ON), accounts: true, openSetup: true });
+    const calls = `Calls ${JSON.stringify([[tool, args]])}`;
+    const made = await api("POST", "/agents", agent("asks", { harness, instructions: calls, tools: [tool], ...(waits === "approval" ? { tool_settings: { read: { permission: "ask" } } } : {}) }));
+    assert.equal(made.status, 201, JSON.stringify(made.body));
+    const started = await api("POST", "/agents/asks/runs", { input: { content: `Go.\n${calls}` } });
+    assert.equal(started.status, 202, JSON.stringify(started.body));
+    const id = started.body.run_id;
+    await follow(api, id, ["input_required"], { deadlineMs: 60_000 });
+    assert.equal((await api("GET", `/runs/${id}`)).body.pending.kind, waits);
+    await write(api, id, { content: "No, tomorrow.", time_zone: LAST }, 2);
+    assert.ok(JSON.stringify(await journalEntries(store.readJournal(id), BACKGROUND_CONTEXT)).includes(JSON.stringify(`No, tomorrow.${line(today(LAST))}`).slice(1, -1)), "the agent read it");
+    const rows = await unseen(api, id, today(LAST), LAST);
+    assert.equal(rows.filter((row) => row.kind === "user_message" && row.text === "No, tomorrow.").length, 1);
+    if (waits === "approval") assert.match(JSON.stringify(rows.filter((row) => row.kind === "tool_result")), /denied this read call.*Reason: No, tomorrow\./);
+  });
+}
 
 test("a repeat under its key is the same start and the same message, whatever zone the person is in by then", { timeout: 120_000 }, async (t) => {
   withEnv(t, { TZ: FIRST });

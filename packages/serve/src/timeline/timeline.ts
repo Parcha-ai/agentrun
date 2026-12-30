@@ -1,4 +1,5 @@
 import { withoutPersonDay } from "../person-day.js";
+import { USER_DENIED_OPENING } from "../refusal-words.js";
 import { LIVE_TOOL } from "../device-kinds/index.js";
 import { type Answer, type Offer, type Question, asCalled, questionsOf, withoutServerLines } from "../questions.js";
 import { sandboxEvent, type SandboxEvent } from "./sandbox.js";
@@ -1267,6 +1268,11 @@ function createProjector(options: TimelineOptions) {
       shown = { text: "Shown to the agent alone." };
       preview = shown.text;
       view = { isError: false, text: shown.text };
+    }
+    // A refusal repeats what the person wrote with their "no", with the day the agent alone is told (person-day.ts). A
+    // call's own output is never touched: its words are not the person's.
+    if (refused(view) || (view.isError && view.text.startsWith(USER_DENIED_OPENING))) {
+      [view, shown, preview] = [{ ...view, text: withoutPersonDay(view.text) }, { text: withoutPersonDay(shown.text) }, withoutPersonDay(preview)];
     }
     const outcome = outcomeOf(tool.name, view);
     // The words the summary shows of it, read from the whole output as redacted (`shown`), never from the output as it
