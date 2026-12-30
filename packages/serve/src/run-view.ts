@@ -18,7 +18,7 @@ import type { HostLoginProvider } from "./model-access.js";
 import { isTerminalStatus, type RunStatus, type TerminalStatus } from "./run-status.js";
 import type { PendingAsk } from "./browser-person.js";
 import { APPROVAL_ROW, type ApprovalPrice, type PendingApproval, previewOf } from "./tool-gate.js";
-import { type Question, fitQuestions, questionText } from "./questions.js";
+import { type Question, asCalled, copyQuestions, fitQuestions, questionText } from "./questions.js";
 import { ASK_TOOL, toolOf } from "./tools.js";
 import { LEARNING_LABEL } from "./learning.js";
 import { builtinHarness } from "./harness-table.js";
@@ -64,7 +64,7 @@ export function paidCallsRefusedOf(entries: readonly { readonly kind?: string; r
 }
 
 /** A final copy of the run's folder that did not land (FOLDER_SYNC_FAILED), as the run's view serves it. */
-export type FolderSyncFailed = { readonly reason: "timeout" | "computer_gone" | "failed"; readonly message: string; readonly at: string | null };
+export type FolderSyncFailed = { readonly reason: "timeout" | "computer_gone" | "failed"; readonly message: string; readonly at: string | null; readonly left_out?: number };
 
 /** The newest final copy of the run's folder that did not land (FOLDER_SYNC_FAILED root entries), why and in the words
  *  its root says; undefined when every one landed. A later copy that lands takes none back, since the computer that held
@@ -72,11 +72,11 @@ export type FolderSyncFailed = { readonly reason: "timeout" | "computer_gone" | 
  *  An entry in the end-of-run turn's range counts too: that range runs to the run's end, where the last copy is made, and
  *  the folder is the run's. A copy is made before that turn too, so a run read as ended while it looks back names one that
  *  failed (final-sync.ts registerComputerRelease). `at`: when, so a host whose follow-up reopened the run can tell this turn's from an earlier one's; null on a note written before
- *  notes said it. The view's `folder_sync_failed`; the run's own outcome is unchanged by it. */
+ *  notes said it. `left_out`: how many entries that copy left out, where it saved every other one. The view's `folder_sync_failed`; the run's own outcome is unchanged by it. */
 export function folderSyncFailedOf(entries: readonly { readonly kind?: string; readonly data?: unknown }[]): FolderSyncFailed | undefined {
-  const data = unlandedOf(entries).at(-1) as { code?: unknown; timed_out?: unknown; words?: unknown; at?: unknown } | undefined;
+  const data = unlandedOf(entries).at(-1) as { code?: unknown; timed_out?: unknown; words?: unknown; at?: unknown; left_out?: unknown } | undefined;
   if (typeof data?.words !== "string") return undefined;
-  return { reason: data.code === "timeout" && data.timed_out !== false ? "timeout" : data.code === "gone" ? "computer_gone" : "failed", message: data.words, at: typeof data.at === "number" ? new Date(data.at).toISOString() : null };
+  return { reason: data.code === "timeout" && data.timed_out !== false ? "timeout" : data.code === "gone" ? "computer_gone" : "failed", message: data.words, at: typeof data.at === "number" ? new Date(data.at).toISOString() : null, ...(typeof data.left_out === "number" ? { left_out: data.left_out } : {}) };
 }
 
 /** The run's newest usage row, which carries its cost. */
@@ -207,7 +207,7 @@ export function withAsks(rows: readonly TimelineEvent[]): TimelineEvent[] {
     // The renderer caches its rows. Fit fresh copies so a later read can have a different cut.
     const parts = group.map(row => {
       const qs = calls.get(row)?.questions;
-      return qs?.length ? structuredClone(qs) : [{ question: row.text!, multiSelect: false }];
+      return qs?.length ? copyQuestions(qs) : [{ question: row.text!, multiSelect: false }];
     });
     const all = parts.flat();
     fitQuestions(all);
@@ -218,7 +218,7 @@ export function withAsks(rows: readonly TimelineEvent[]): TimelineEvent[] {
       Object.assign(row, { questions, first, of: all.length, text, summary: `Waiting for you: ${clip(text, 480)}` });
       first += questions.length;
       const use = calls.get(row);
-      if (use?.questions) updated.set(use, { ...use, questions, ...(use.tool_input ? { tool_input: { questions } } : {}) });
+      if (use?.questions) updated.set(use, { ...use, questions, ...(use.tool_input ? { tool_input: { questions: asCalled(questions) } } : {}) });
     }
   }
   return after.size === 0 ? [...rows] : rows.flatMap((row, at) => [updated.get(row) ?? row, ...(after.get(at) ?? [])]);
@@ -784,6 +784,8 @@ export interface RunMoment {
   /** When the question it waits on was asked (`pending.asked_at`, kind question), while that question is what it waits
    *  on (no approval, cap or hand-back before it): what a message's `question_asked_at` is checked against. */
   readonly questionAskedAt?: string;
+  /** That question's words, as `pending` says them. */
+  readonly questionWords?: string;
   readonly questions?: Question[];
   readonly ambiguousQuestion?: true;
   /** The run's harness takes a message mid-turn (pi and every workflow run): else a message to a working run follows the
@@ -864,7 +866,7 @@ export function momentOf(run: RunView, facts: RunFacts, live: boolean, canReadQu
     working: status === "queued" || (status === "working" && state === "working") || facts.browserAsk() !== undefined || facts.computerAsk?.() !== undefined,
     heldIdle: run.kind === "agentic" && !run.pane && (live || run.idlePaused === true) && status === "working" && state === "idle" && !facts.holdFinishing?.(),
     awaitingAnswer: (status === "input_required" && state === "waiting") || pausedAsking,
-    ...(question?.kind === "question" ? { questionAskedAt: question.asked_at } : {}),
+    ...(question?.kind === "question" ? { questionAskedAt: question.asked_at, questionWords: question.question } : {}),
     ...(question?.kind === "question" && question.questions ? { questions: question.questions } : {}),
     ...(question?.kind === "question" && run.rows.filter((event) => event.kind === "waiting" && event.timestamp === question.asked_at
       && (!lastAsk || event === lastAsk || !sameRound(event, lastAsk))).length > 1

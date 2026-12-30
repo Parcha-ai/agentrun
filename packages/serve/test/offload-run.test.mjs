@@ -3,16 +3,18 @@
 // machine with real programs; none is rented, and no key or network is used.
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { duplexPair } from "node:stream";
 import { test } from "node:test";
+import { gunzipSync } from "node:zlib";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { realProcesses } from "./workspace-fake-processes.mjs";
 import { queued, storeOn } from "./store-helpers.mjs";
 
-const { offloadAsk, offloadRun, secretName } = await import("../dist/workspace/offload-run.js");
+const { CopyRoom, OFFLOAD_HELD_BYTES, offloadAsk, offloadRun, secretName } = await import("../dist/workspace/offload-run.js");
 const { heldRedactor, secretRedactor } = await import("../dist/runner/redact.js");
 const { heldFor } = await import("../dist/runner/run-child-host.js");
 const { Channel } = await import("../dist/runner/run-channel.js");
@@ -37,11 +39,24 @@ const put = (dir, files) => {
 /** A computer whose disk is `dir`, every program real, its TMPDIR there. */
 function machine(dir, more) {
   const computer = fakeComputer(dir, { folders: { [dir]: dir, "/work": join(dir, "work") }, exec: ({ argv, cwd = dir }) => {
-    const ran = spawnSync(argv[0], argv.slice(1), { cwd, env: { PATH: process.env.PATH, TMPDIR: join(dir, "tmp") }, maxBuffer: 64 * 1024 * 1024 });
+    const ran = spawnSync(argv[0], argv.slice(1).map((arg) => (arg.startsWith("/work/") ? join(dir, arg) : arg)), { cwd, env: { PATH: process.env.PATH, TMPDIR: join(dir, "tmp") }, maxBuffer: 64 * 1024 * 1024 });
     return { exitCode: ran.status, stdout: ran.stdout, stderr: ran.stderr, timedOut: false, truncated: false };
   } });
   mkdirSync(join(dir, "tmp"), { recursive: true });
   realProcesses(computer, dir, more);
+  // One file pulled: a tar of it alone, a piece a read, as computerd answers.
+  const pulls = new Map();
+  computer.overrides["tar.pull.begin"] = ({ path }) => {
+    const id = `pull-${pulls.size + 1}`;
+    pulls.set(id, { at: 0, bytes: execFileSync("tar", ["-C", dirname(path), "--format=pax", "-cf", "-", basename(path)], { maxBuffer: 64 * 1024 * 1024 }) });
+    return { id };
+  };
+  computer.overrides["tar.pull.read"] = ({ id, maxBytes = 512 * 1024 }) => {
+    const pull = pulls.get(id);
+    const data = pull.bytes.subarray(pull.at, (pull.at += maxBytes));
+    return { data: data.toString("base64"), eof: data.length < maxBytes };
+  };
+  computer.overrides["tar.pull.end"] = () => ({});
   // A program's output is on its own stream beside its log, as computerd keeps it.
   const read = computer.overrides["process.read"];
   computer.overrides["process.read"] = (params) => read({ ...params, stream: params.stream === "stdout" ? "log" : params.stream });
@@ -74,6 +89,26 @@ function world(t, files = { "a.txt": "a\n" }, more) {
   const run = (ask, more = {}) => offloadRun({ own: own.client, root, second: computers, redact: heldRedactor(secretRedactor([HELD])), there: join(far, "work", "repo"), ...more }, { size: 4, files: [], ...ask });
   return { base, root, own, second, state, computers, run, copy: join(far, "work", "repo"), tmp: join(base, "own", "tmp") };
 }
+
+/** What was sent to the second computer before its command, unpacked. */
+const sentTo = (one) => {
+  const writes = one.second.calls.filter(([method, { path }]) => method === "files.write" && path.endsWith(".tar.gz")).map(([, params]) => params);
+  return gunzipSync(Buffer.concat(writes.sort((a, b) => (a.offset ?? 0) - (b.offset ?? 0)).map(({ data }) => Buffer.from(data, "base64"))));
+};
+/** The calls a run's own computer had of the archives there, each [method, file]. */
+const archiveReads = (one) => one.own.calls.filter(([method, params]) => /^(files\.read|tar\.pull\.begin)$/.test(method) && params.path.endsWith(".gz") && !params.offset).map(([method, { path }]) => [method, basename(path)]);
+/** A tar's header of one file of `size` bytes. */
+const tarHead = (name, size, type = "0") => {
+  const head = Buffer.alloc(512);
+  head.write(name);
+  head.write("0000644\0", 100);
+  head.write(`${size.toString(8).padStart(11, "0")}\0`, 124);
+  head.write(`        ${type}ustar\u000000`, 148);
+  head.write(`${head.reduce((sum, byte) => sum + byte, 0).toString(8).padStart(6, "0")}\0 `, 148);
+  return head;
+};
+/** Files of `count` times 600,000 bytes that no gzip makes smaller. */
+const large = (count) => Object.fromEntries(Array.from({ length: count }, (_, n) => [`large-${n}`, randomBytes(600_000)]));
 
 test("the copy has the tracked and the new files and git's history; settings, secrets, held values and links out stay behind, each named, never the value", async (t) => {
   const one = world(t, { "a.txt": "a\n", "src/b.sh": "echo b\n", "went.txt": "x", ".env.local": "KEY=1", "certs/site.pem": "x", "home/id_rsa": "x", ".npmrc": "x", ".netrc": "x", "notes.txt": `${"x".repeat(700_000)}${HELD}`, ".gitignore": "node_modules\n" });
@@ -108,9 +143,202 @@ test("the copy has the tracked and the new files and git's history; settings, se
   assert.match(said.text, /leads out of the repository: .*out/);
   assert.match(said.text, /reached through a link: docs\/x\.txt/);
   assert.equal(said.text.includes(HELD), false);
-  assert.equal(JSON.stringify(one.second.calls).includes("a-key"), false, "no byte of the settings was sent");
+  const went = sentTo(one);
+  assert.ok(went.includes("changed\n"), "what was sent is read here as it was");
+  for (const never of ["a-key", HELD, "KEY=1"]) assert.equal(went.includes(never), false, `${never.slice(0, 5)} was never sent`);
   assert.deepEqual(readdirSync(one.tmp), [], "nothing is left on the run's own computer");
   assert.equal(one.state.letGo, 1);
+});
+
+test("the files are read once, and checked whole before a computer is ordered; the log has each part's time and no name", async (t) => {
+  const one = world(t, { ...large(2), "last.txt": `${"x".repeat(700_000)}${HELD}` });
+  const lines = [];
+  const take = one.computers.take;
+  let before;
+  one.computers.take = (...args) => ((before = archiveReads(one)), take(...args));
+  const said = await one.run({ command: "cksum large-0 large-1" }, { log: (line) => lines.push(line) });
+  assert.match(said.text, /^Exit code 0/);
+  assert.match(said.text, /it holds a value this server keeps secret: last\.txt/);
+  assert.deepEqual(before, [["tar.pull.begin", "tree.gz"]], "the files were read before the order");
+  assert.deepEqual(archiveReads(one), [["tar.pull.begin", "tree.gz"], ["tar.pull.begin", "history.gz"]], "and never again");
+  const line = lines.find((each) => each.startsWith("a second computer's copy:"));
+  assert.match(line, /list_ms=\d+ pack_ms=\d+ read_ms=\d+ check_ms=\d+ order_ms=\d+ send_ms=\d+ unpack_ms=\d+ files=2 .*read=once$/);
+  assert.doesNotMatch(lines.join("\n"), /large-|last\.txt/);
+});
+
+test("pieces on their way at once land where they belong, whichever comes first; one refused is a copy that failed, and the command is not started", async (t) => {
+  const one = world(t, large(12));
+  const write = one.second.client.call;
+  let now = 0;
+  let most = 0;
+  const landed = [];
+  let refused = false;
+  one.second.client.call = async (method, params, options) => {
+    if (method !== "files.write" || !params.path.endsWith(".tar.gz")) return write(method, params, options);
+    most = Math.max(most, (now += 1));
+    // Held until as many are out as may be, a second at most; then the later of two lands first.
+    for (let n = 0; params.offset && most < 8 && n < 50; n++) await new Promise((resolve) => setTimeout(resolve, 20));
+    await new Promise((resolve) => setTimeout(resolve, params.offset ? 60 - 7 * ((params.offset / (512 * 1024)) % 8) : 0));
+    now -= 1;
+    if (refused && params.offset) return { ok: false, error: { code: "io", message: "no space left" } };
+    landed.push(params.offset ?? 0);
+    return write(method, params, options);
+  };
+  const said = await one.run({ command: "true" });
+  assert.match(said.text, /^Exit code 0/);
+  for (let n = 0; n < 12; n++) assert.ok(readFileSync(join(one.copy, `large-${n}`)).equals(readFileSync(join(one.root, `large-${n}`))), `large-${n}`);
+  assert.equal(most, 8);
+  assert.notDeepEqual(landed, [...landed].sort((a, b) => a - b), "they did not land in order");
+  refused = true;
+  const starts = () => one.second.methods().filter((method) => method === "process.start").length;
+  const had = starts();
+  const not = await one.run({ command: "true" });
+  assert.match(not.text, /^Not run: the repository could not be copied: no space left\./);
+  assert.deepEqual([starts(), now, one.state.letGo], [had, 0, 2]);
+});
+
+test("a copy that comes in part is not unpacked and the command is not started", async (t) => {
+  const one = world(t, large(3));
+  const write = one.second.client.call;
+  one.second.client.call = async (method, params, options) => (method === "files.write" && params.offset > 1024 * 1024 ? { ok: true, value: { size: 0 } } : write(method, params, options));
+  const said = await one.run({ command: "true" });
+  assert.match(said.text, /^Not run: the repository could not be copied: it did not come whole\./);
+  assert.equal(one.second.methods().includes("process.start"), false);
+});
+
+test("where the pull fails, or the archives are more than may be held, they are read a piece at a time, checked all the same", async (t) => {
+  for (const [broken, more] of [[true, {}], [false, { room: new CopyRoom(1000) }]]) {
+    const one = world(t, { ...large(1), "last.txt": HELD });
+    const lines = [];
+    if (broken) one.own.overrides["tar.pull.read"] = () => { throw new Error("no pull here"); };
+    const room = more.room ?? new CopyRoom(OFFLOAD_HELD_BYTES);
+    const said = await one.run({ command: "git log --oneline | wc -l; cksum < large-0" }, { room, log: (line) => lines.push(line) });
+    assert.match(said.text, /^Exit code 0/);
+    assert.match(said.text, /it holds a value this server keeps secret: last\.txt/);
+    assert.equal(sentTo(one).includes(HELD), false);
+    assert.deepEqual(archiveReads(one).filter(([method]) => method === "files.read"), [["files.read", "tree.gz"], ["files.read", "tree.gz"], ["files.read", "history.gz"]]);
+    assert.match(lines.join("\n"), /read=twice/);
+    assert.equal(room.held, 0);
+  }
+});
+
+test("an archive changed between its check and its sending is not unpacked, and the command is not started", async (t) => {
+  const one = world(t, { ...large(1), "a.txt": "a\n" });
+  const take = one.computers.take;
+  one.computers.take = (...args) => {
+    const [tmp] = readdirSync(one.tmp).map((name) => join(one.tmp, name));
+    put(one.base, { "other/a.txt": HELD });
+    execFileSync("tar", ["-C", join(one.base, "other"), "-czf", join(tmp, "tree.gz"), "./a.txt"]);
+    return take(...args);
+  };
+  const said = await one.run({ command: "true" }, { room: new CopyRoom(1000) });
+  assert.match(said.text, /^Not run: the repository's copy changed after it was checked\./);
+  assert.deepEqual([existsSync(one.copy), one.second.methods().includes("process.start"), one.state.letGo], [false, false, 1]);
+});
+
+test("an archive larger than the computer said is not brought here: the pull ends at the size said, and nothing is ordered", async (t) => {
+  const one = world(t);
+  const GIB = 1024 * 1024 * 1024;
+  const size = { said: 0, answered: 0, ended: 0 };
+  // A tar of one file of 1 GiB, made as it is read: nothing of that size is on this disk.
+  const run = one.own.overrides["tar.pull.begin"];
+  one.own.overrides["tar.pull.begin"] = (params) => ((size.said = lstatSync(params.path).size), run(params));
+  for (const lie of ["the size said, and more after it", "its true size", "an extended header of that size"]) {
+    Object.assign(size, { answered: 0, ended: 0 });
+    one.own.overrides["tar.pull.read"] = ({ maxBytes = 512 * 1024 }) => {
+      const data = Buffer.alloc(maxBytes);
+      if (size.answered === 0) (lie.startsWith("the") ? tarHead("tree.gz", size.said) : tarHead("tree.gz", GIB, lie.startsWith("an") ? "x" : "0")).copy(data);
+      size.answered += maxBytes;
+      // Its end, far past what may be read: where nothing stops the pull, the row fails by its count, not by its time.
+      return { data: data.toString("base64"), eof: size.answered > 16 * 1024 * 1024 };
+    };
+    one.own.overrides["tar.pull.end"] = () => ((size.ended += 1), {});
+    const said = await one.run({ command: "true" });
+    assert.equal(said.isError, true);
+    assert.match(said.text, lie.startsWith("the") ? /^Not run: / : /^Not run: a file grew while it was read\./, lie);
+    assert.ok(size.answered <= size.said + 2 * 512 * 1024, `${size.answered} bytes came of the ${size.said} said`);
+    assert.ok(size.ended > 0, "the pull was ended");
+  }
+  assert.deepEqual(one.state.sizes, []);
+});
+
+test("each number the computer says of an archive is digits alone, or the copy is refused: a negative size gives no room, and a missing exit code is no 0", async (t) => {
+  // Without tar's exit code, whether the archive is whole is not known. git's line, where there is one, is held to the same.
+  const trees = ["-5 10 0", "10 -5000000 0", "10 1.5 0", "0x10 10 0", "", "10 10", "10 10 \n10 10 0"];
+  const gits = ["10 -5000000 0", "-5 10 0", "10 10", "10 10 ", "no such file"].map((line) => `10 10 0\n${line}`);
+  for (const lie of [...trees, ...gits]) {
+    const one = world(t);
+    const room = new CopyRoom(OFFLOAD_HELD_BYTES);
+    const exec = one.own.client.call;
+    one.own.client.call = async (method, params, options) => {
+      const ran = await exec(method, params, options);
+      return method === "exec.run" && params.argv[2].includes("tree.names.gz") ? { ok: true, value: { ...ran.value, stdout: Buffer.from(`${lie}\n`).toString("base64") } } : ran;
+    };
+    const said = await one.run({ command: "true" }, { room });
+    assert.match(said.text, /^Not run: the files could not be packed/, lie);
+    assert.deepEqual([room.held, one.state.sizes, one.second.calls], [0, [], []], lie);
+  }
+  assert.equal(await new CopyRoom(10).take(-1, 0), undefined);
+});
+
+// tar ends with 1 where a file was written, grew or shrank as it read it (the copy may hold a mix, or zeros at its end), and
+// where only its inode was touched (its mode, its owner, one more hard link): what it holds is whole then, and the file did
+// change. A socket it skips ends with 0. Folders are not among the names, but for that of a repository inside this one: 1 too
+// where something was made or removed in it meanwhile.
+test("files that changed while they were packed are said, and the command runs all the same", async (t) => {
+  for (const code of [0, 1, 2]) {
+    const one = world(t);
+    const exec = one.own.client.call;
+    one.own.client.call = async (method, params, options) => {
+      const ran = await exec(method, params, options);
+      if (method !== "exec.run" || !params.argv[2].includes("tree.names.gz")) return ran;
+      const [tree, ...rest] = Buffer.from(ran.value.stdout, "base64").toString().split("\n");
+      return { ok: true, value: { ...ran.value, stdout: Buffer.from([tree.replace(/\d+$/, String(code)), ...rest].join("\n")).toString("base64") } };
+    };
+    const said = await one.run({ command: "echo it ran" });
+    assert.match(said.text, /it ran/);
+    assert.equal(said.text.includes("Some files changed or went while they were copied."), code > 0, `tar's code ${code}: ${said.text}`);
+  }
+});
+
+test("what the runner holds of every call's copy has one limit: a call with no room waits for it, and gives it back before its command runs", async (t) => {
+  assert.equal(OFFLOAD_HELD_BYTES, 256 * 1024 * 1024);
+  const room = new CopyRoom(100);
+  const first = await room.take(60, 10_000);
+  assert.equal(await room.take(101, 10_000), undefined, "never so much");
+  const order = [];
+  const second = room.take(60, 10_000).then((back) => (order.push("second"), back));
+  const third = room.take(10, 10_000).then((back) => (order.push("third"), back));
+  assert.equal(await room.take(10, 20), undefined, "none in time");
+  const stop = new AbortController();
+  const stopped = room.take(10, 10_000, stop.signal);
+  stop.abort();
+  assert.equal(await stopped, undefined);
+  assert.deepEqual([room.held, room.waiting, order], [60, 2, []], "the small one waits behind the large one");
+  first();
+  first();
+  const [b, c] = await Promise.all([second, third]);
+  assert.deepEqual([room.held, order], [70, ["second", "third"]]);
+  b();
+  c();
+  assert.equal(room.held, 0);
+
+  const shared = new CopyRoom(1_000_000);
+  const one = world(t, large(1));
+  const two = world(t, large(1));
+  const held = await shared.take(900_000, 0);
+  const runs = [one, two].map((each) => each.run({ command: "echo by now it holds nothing; sleep 1" }, { room: shared }));
+  while (shared.waiting < 2) await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.deepEqual([archiveReads(one), archiveReads(two)], [[], []], "neither reads while it waits");
+  held();
+  const start = one.second.overrides["process.start"];
+  let atStart;
+  one.second.overrides["process.start"] = (params) => (two.second.methods().includes("process.start") && (atStart = shared.held), start(params));
+  const startTwo = two.second.overrides["process.start"];
+  two.second.overrides["process.start"] = (params) => (one.second.methods().includes("process.start") && (atStart = shared.held), startTwo(params));
+  for (const said of await Promise.all(runs)) assert.match(said.text, /^Exit code 0/);
+  assert.equal(atStart, 0, "the last of them started its command with nothing held");
+  assert.deepEqual([one, two].map((each) => archiveReads(each).map(([method]) => method)), Array(2).fill(["tar.pull.begin", "tar.pull.begin"]));
 });
 
 test("the whole log and the files asked for come back into offload/ as plain files, nothing executable, no link; the folder is kept out of the next copy", async (t) => {
@@ -166,7 +394,7 @@ test("offload/ itself a link is refused, before anything is rented and again whe
 test("a computer lost under the command is said to be lost with why, and the command is never started again", async (t) => {
   for (const [lose, why] of [
     [(one) => (one.second.overrides["process.wait"] = { result: { ok: false, error: { code: "unreachable", message: "the connection closed" } } }) && (one.second.client.call = ((call) => async (method, params) => method === "process.wait" ? { ok: false, error: { code: "unreachable", message: "the connection closed" } } : call(method, params))(one.second.client.call)), /the connection closed/],
-    [(one) => setTimeout(() => one.state.gone.abort(new Error("the run's spend cap has no room for more of its time")), 300), /the run's spend cap has no room/],
+    [(one) => (one.second.overrides["process.start"] = ((start) => async (params) => (setTimeout(() => one.state.gone.abort(new Error("the run's spend cap has no room for more of its time")), 100), start(params)))(one.second.overrides["process.start"])), /the run's spend cap has no room/],
   ]) {
     const one = world(t);
     const wait = one.second.overrides["process.wait"];

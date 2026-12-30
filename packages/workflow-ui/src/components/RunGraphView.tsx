@@ -5,7 +5,7 @@ import { NodeDrawer } from "./NodeDrawer";
 import { GraphLegend, WorkflowGraph } from "./WorkflowGraph";
 import { Button } from "../ui/button";
 import { Chip } from "../ui/chip";
-import { costOf, elapsed, elapsedNow, isFinal, itemCounts, type RunGraph, runMarks, type Selection, usd } from "../lib/runGraph";
+import { costOf, costsNothingYet, elapsed, elapsedNow, isFinal, itemCounts, type RunGraph, runMarks, type Selection, usd } from "../lib/runGraph";
 import { cn } from "../lib/cn";
 import type { GraphActions, LoadRunGraph, ReadRunFile } from "../client";
 
@@ -114,10 +114,10 @@ function Totals({ data, readAt, now, actions, stale }: { data: RunGraph; readAt:
   const words = useLabels();
   const map = data.graph.nodes.find((n) => n.kind === "map" && data.nodes[n.path]?.items?.length);
   const c = map ? itemCounts(data.nodes[map.path].items) : null;
-  const { usd: cost, unknown } = costOf(data);
+  const spent = costOf(data), { usd: cost, unknown } = spent;
   const cells: [string, React.ReactNode, string?][] = [
     [words.elapsed, elapsed(elapsedNow(data, readAt, now))],
-    [words.cost, <>{usd(cost)}{unknown > 0 && <span className="text-label font-normal text-muted-foreground"> + {unknown} {words.unknown}</span>}</>, words.costHint],
+    ...(costsNothingYet(data.run.status, spent) ? [] : [[words.cost, <>{usd(cost)}{unknown > 0 && <span className="text-label font-normal text-muted-foreground"> + {unknown} {words.unknown}</span>}</>, words.costHint] as [string, React.ReactNode, string]]),
     [words.decisions, data.totals.decisions],
     [words.toolCalls, data.totals.effects],
     [words.agents, agentsRun(data), words.agentsHint],

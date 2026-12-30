@@ -905,6 +905,7 @@ export interface components {
     operator_system?: boolean;
     egress_open?: boolean;
     files_from_run?: boolean;
+    files_from_run_any_folder?: boolean;
     existing_computer?: boolean;
     run_files_incomplete?: boolean;
     run_mcp_grants?: boolean;
@@ -1445,6 +1446,7 @@ export interface components {
       reason: "timeout" | "computer_gone" | "failed";
       message: string;
       at: string | null;
+      left_out?: number;
     };
     refused_messages?: {
       message_id: string;
@@ -1469,6 +1471,12 @@ export interface components {
       epoch: number;
       until: string;
     } | null;
+    claim_history?: {
+      runner: string;
+      epoch: number;
+      from: string;
+      until: string | null;
+    }[];
     place: {
       mode: "runner";
     } | {
@@ -3843,6 +3851,14 @@ export interface operations {
           usage: boolean;
         };
       }[];
+    };
+  };
+  endRunKeys: {
+    body: {
+      sha256: string[];
+    };
+    answer: {
+      run_id: string;
     };
   };
   enrollCliLearning: {

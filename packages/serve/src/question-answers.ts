@@ -1,6 +1,6 @@
 import { ApiError, invalid } from "./errors.js";
 import { ANY_GIVEN_MAX, givenMax, kindSpec } from "./device-kinds/index.js";
-import type { Answer, Question } from "./questions.js";
+import { type Answer, ANSWERED, type Question, serverLine } from "./questions.js";
 import type { RunMoment } from "./run-view.js";
 import { visibleQuestionPlaces } from "./timeline/question-places.js";
 
@@ -101,7 +101,7 @@ export function answerText(questions: Question[], answers: Answer[]): string {
   // A client can answer the earlier plain copy. The next drawn copy it stands for is then not reported as unanswered.
   const answeredPlain = new Set<string>();
   let number = 0;
-  const lines = ["The person answered the agent's questions:"];
+  const lines = [ANSWERED];
   for (const [i, q] of questions.entries()) {
     const a = byPlace.get(i);
     if (!visible.has(i)) {
@@ -109,6 +109,8 @@ export function answerText(questions: Question[], answers: Answer[]): string {
       answeredPlain.add(q.question.trim());
     } else if (answeredPlain.delete(q.question.trim()) && !a) continue;
     lines.push(`Question ${++number}: ${quote(q.question)}`);
+    const server = serverLine(q);
+    if (server) lines.push(server);
     if (!a) {
       lines.push("not answered");
       continue;

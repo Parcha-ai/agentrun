@@ -64,8 +64,10 @@ export const HELD_JOIN_WORDS = "would hold a value the runner keeps secret, spli
 const TAIL_MAX = 64 * 1024;
 const tailOf = (redact: Redact): number => {
   const values = redact.heldValues?.();
-  return values === undefined ? TAIL_MAX : Math.min(TAIL_MAX, Math.max(0, ...values.map((value) => Buffer.byteLength(value) * 9 + 16)));
+  return values === undefined ? TAIL_MAX : heldTail(values);
 };
+/** tailOf for `values`: how many of the bytes before it a piece of a file is searched for them with. */
+export const heldTail = (values: readonly string[]): number => Math.min(TAIL_MAX, Math.max(0, ...values.map((value) => Buffer.byteLength(value) * 9 + 16)));
 /** How many files' last bytes are kept, the oldest let go first (an append to one let go reads them from the file). */
 const TAILS_KEPT = 1024;
 /** What a run's folder's Workspace and those attached from it share: each file's kept last bytes, and its last call. */
@@ -110,8 +112,8 @@ export const heldCutsPooled = { data: 0, holds: 0 };
 
 /** Each member of `T` without its `id` (Omit over a union keeps only the keys they share). */
 type WithoutId<T> = T extends unknown ? Omit<T, "id"> : never;
-type HeldCutAsk = WithoutId<HeldCutJob>;
-type HeldCutAnswer = WithoutId<HeldCutReply>;
+export type HeldCutAsk = WithoutId<HeldCutJob>;
+export type HeldCutAnswer = WithoutId<HeldCutReply>;
 let pool: WorkerPool<HeldCutAsk, HeldCutAnswer> | undefined;
 const poolOf = () =>
   (pool ??= new WorkerPool<HeldCutAsk, HeldCutAnswer>(serveFile("dist/workspace/held-cut-worker.js"), {
@@ -125,7 +127,7 @@ const poolOf = () =>
   }));
 
 /** `reply` when it is a whole answer to an ask of `kind`, else undefined: anything less is never read as "none found". */
-function wholeAnswer(kind: HeldCutAsk["kind"], reply: unknown): HeldCutAnswer | undefined {
+export function wholeAnswer(kind: HeldCutAsk["kind"], reply: unknown): HeldCutAnswer | undefined {
   if (typeof reply !== "object" || reply === null) return undefined;
   const got = reply as Record<string, unknown>;
   if (typeof got.failed === "string") return { failed: got.failed };

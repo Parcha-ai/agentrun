@@ -141,6 +141,13 @@ export function runReadRoutes({
     return waiting ? { ...run, waiting } : run;
   }
 
+  /** The claims that held an ended or stopped run (`claim_history`), read afresh; undefined with no rows to say. */
+  const claimsNow = async (run: Record<string, unknown>) => {
+    const claims = await readSources.store.runAttempts.held(String(run.run_id));
+    const at = (ms: number) => new Date(ms).toISOString();
+    return claims.length ? { claim_history: claims.map((one) => ({ runner: one.runner, epoch: one.epoch, from: at(one.claimedAt), until: one.leftAt === null ? null : at(one.leftAt) })) } : undefined;
+  };
+
   /** The wake a completed run has still to come, and the one it missed (run-wake-view.ts), added to this read alone, as withWaiting's. */
   const wakeNow = async (run: Record<string, unknown>) => (await runWakesOf(readSources.store, [run], runCut)).get(String(run.run_id));
 
@@ -148,7 +155,14 @@ export function runReadRoutes({
    *  and a shared run's bundle, built from the view, never does. */
   const teamNow = async (run: Record<string, unknown>) => (teams ? (await teamsOf(readSources.store, [run])).get(String(run.run_id)) : undefined);
 
-  async function getRun(res: ServerResponse, id: string, origin: string, ended: boolean, trusted: boolean) {
+  /** Whether the read `run` shows it ended or stopped (a stopped run's `pending` says so, or that its model key was spent). */
+  const atRest = (run: Record<string, unknown>) => run.poll_after_ms === 0 || ["stopped", "model_key_spent"].includes(String((run.pending as { kind?: unknown } | null | undefined)?.kind));
+
+  async function getRun(res: ServerResponse, url: URL, id: string, origin: string, ended: boolean, trusted: boolean) {
+    const shape = url.searchParams.get("claims");
+    if (shape !== null && shape !== "whole") throw new ApiError("bad_request", "claims is whole, or absent");
+    // The run may have ended or stopped since `ended` was read; one at work pays no read for its claims.
+    const claimsAsked = async (run: Record<string, unknown>) => (shape === "whole" && (ended || atRest(run)) ? await claimsNow(run) : undefined);
     let host_scope: HostScope | undefined;
     if (trusted) {
       const row = await readSources.store.runs.launch(id).catch(error => {
@@ -179,7 +193,7 @@ export function runReadRoutes({
               } }
             : turnBudget(current, cost.cap_usd ?? undefined, runLimitsOf(cost.limits));
           if ((await usage.head(id))?.sequence !== head.sequence) throw usageUnavailable();
-          return send(res, 200, { ...(await withWaiting(run)), ...budget, ...privateBudget(run.pending), ...(await teamNow(run)) });
+          return send(res, 200, { ...(await withWaiting(run)), ...budget, ...privateBudget(run.pending), ...(await teamNow(run)), ...(await claimsAsked(run)) });
         }
       } catch (error) {
         if (error instanceof UsageCutUnavailable) throw usageUnavailable();
@@ -195,12 +209,13 @@ export function runReadRoutes({
       // The kept bytes are shared with delegated callers. Add scope only to this response.
       const wake = wakes && (await wakeNow(JSON.parse(kept.toString()) as Record<string, unknown>));
       const team = teams ? await teamNow(JSON.parse(kept.toString()) as Record<string, unknown>) : undefined;
-      return host_scope || wake || team ? send(res, 200, { ...JSON.parse(kept.toString()), ...(host_scope ? { host_scope } : {}), ...(wake || {}), ...team }) : sendJson(res, 200, kept);
+      const claims = shape === "whole" ? await claimsAsked(JSON.parse(kept.toString()) as Record<string, unknown>) : undefined;
+      return host_scope || wake || team || claims ? send(res, 200, { ...JSON.parse(kept.toString()), ...(host_scope ? { host_scope } : {}), ...(wake || {}), ...team, ...claims }) : sendJson(res, 200, kept);
     }
     const read = await runRead(id, origin);
     if (!read) throw new ApiError("not_found", `no run ${id}`);
     const wake = wakes && (await wakeNow(read));
-    const run = { ...(await withWaiting(read)), ...(wake || {}), ...(await teamNow(read)) };
+    const run = { ...(await withWaiting(read)), ...(wake || {}), ...(await teamNow(read)), ...(await claimsAsked(read)) };
     return send(res, 200, host_scope ? { ...run, host_scope } : run);
   }
 

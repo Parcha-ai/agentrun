@@ -119,7 +119,6 @@ async function pair(t, a = {}, b = {}) {
   return [one, two];
 }
 const TRIGGER = "trg-due-00000";
-const settled = (one) => until(async () => (await one.store.triggers.firings(TRIGGER))[0]?.status === "started", 10_000, "the firing started");
 /** The time a server's hand on a firing lasts once it has gone (triggers.ts HOLD_MS), and a look more. */
 const HELD_MS = 120_000 + LOOK_MS;
 /** `one`'s clock moved look by look until `done()`, at most `ms` of it. */
@@ -128,6 +127,13 @@ async function looks(one, ms, done) {
     await until(() => one.clock.timer !== null, 5_000, "armed");
     one.clock.to(at(Math.min(end, Math.max(one.clock.t, one.clock.timer.at))));
   }
+}
+/** TRIGGER's newest firing started by `one`: at once, or at its next look, when it found the other server's hand on it only
+ *  after its clock's last move (the store's answers come in real time) and left it for that look. */
+async function settled(one) {
+  const started = async () => (await one.store.triggers.firings(TRIGGER))[0]?.status === "started";
+  if (!(await until(started, 500))) await looks(one, LOOK_MS, started);
+  await until(started, 10_000, "the firing started");
 }
 /** TRIGGER's newest firing started by one of two servers that look at once: at once, or, when each found the other's hand on
  *  it and left it, at a next look. */

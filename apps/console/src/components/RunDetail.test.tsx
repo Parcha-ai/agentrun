@@ -147,7 +147,7 @@ describe("RunDetail's Report tab before an answer", () => {
     const f = runFixture("run.cancelled.idle.1");
     const shown = report({ ...f.run, status: "paused", state: "idle", result: null }, f.page.rows);
     expect(shown).not.toContain(WRITING);
-    expect(shown).toContain("Paused");
+    expect(shown).toContain("Waiting to be resumed");
     expect(shown).toContain("No new step starts until it's resumed. The answer appears here when it finishes.");
   });
 

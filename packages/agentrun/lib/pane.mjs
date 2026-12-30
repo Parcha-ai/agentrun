@@ -12,7 +12,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as sleep } from "node:timers/promises";
 import { retryAfterMs } from "./device.mjs";
-import { capPause, fundsLine, printable } from "./follow.mjs";
+import { capPause, fundsLine, printable, questionOf } from "./follow.mjs";
 import { tlsTo } from "./https-proxy.mjs";
 import { refusalExit } from "./login.mjs";
 import { CLI_USER_AGENT } from "./own.mjs";
@@ -71,8 +71,8 @@ export function recordPace(now = () => performance.now()) {
 export const ENDED = new Set(["completed", "failed", "cancelled", "expired"]);
 /** How run `answer` (GET /runs/{id}) ended, or undefined while it goes on: an end's status, or "stopped" for a run that
  *  stopped (input_required, waiting on a message, its pending a stop's: a person's, or a first client's wait that lapsed):
- *  its session is gone with it. */
-export const endOf = (answer) => (ENDED.has(answer?.status) ? answer.status : answer?.status === "input_required" && answer?.pending?.kind === "stopped" ? "stopped" : undefined);
+ *  its session is gone with it. One its host paused at a question has not ended (questionOf). */
+export const endOf = (answer) => (ENDED.has(answer?.status) ? answer.status : answer?.status === "input_required" && answer?.pending?.kind === "stopped" && !questionOf(answer) ? "stopped" : undefined);
 /** The server's close of a session whose run paused with nothing to do: a person's Enter or turn, or a message to the
  *  run, wakes it. */
 export const RUN_PAUSED = { code: 1000, reason: "the run is paused" };
@@ -1537,7 +1537,7 @@ export async function paneUp({ cli, target, io, env, joined = false, sent, runId
       if (waits) throw cli.fail(1, `Run ${runId} ${waits}.`);
       // A question's line is not cut as a whole, or a long question would take the command that answers it.
       const waitsOn = waitingOn(run.pending, spoken);
-      asked = run.pending?.kind === "question" ? `the run asks: ${spoken(run.pending.question)} To answer: agentrun runs message ${runId} --content TEXT${flags}` : waitsOn ? `the run ${waitsOn}` : "";
+      asked = questionOf(run) ? `the run asks: ${spoken(run.pending.question)} To answer: agentrun runs message ${runId} --content TEXT${flags}` : waitsOn ? `the run ${waitsOn}` : "";
       if (progress && !asked) {
         said = "";
         progress.show(run);

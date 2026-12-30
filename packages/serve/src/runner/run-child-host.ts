@@ -82,6 +82,7 @@ import { shadowRunId } from "../learn/audit.js";
 import { agreeOnOf } from "../learning-setting.js";
 import { childLearningOf } from "./child-learning.js";
 import { linkBelow, refuseLinkedFolders } from "../workspace/folder-links.js";
+import { folderMarks, markAgentFolder } from "../workspace/folder-mounted.js";
 import { mountRefused, openedAtUse, openRunWorkspace } from "../workspace/run-workspace.js";
 import { type ArchilClaim, archilClaim, archilMount, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
 import { agentDirName, COMPUTER_ROOT, recordingsFolder, runFolder, scratchFolder } from "../workspace/paths.js";
@@ -105,7 +106,7 @@ import { isObject } from "../validate.js";
 import { LOOPBACK as LIVE_LOOPBACK, liveForRun, runnerLiveOf } from "../live-reach.js";
 import { putAgentAttach } from "../agent-attach.js";
 import { attachSlot, runAttachCliOf } from "../attach-clis.js";
-import { ATTACH_FD_ENV, attachCheck, attachMessage, attachWrote } from "./codex-run-front.js";
+import { ATTACH_FD_ENV, attachCheck, attachMessage, attachQuestion, attachWrote } from "./codex-run-front.js";
 import { type LearnedWorkflow, secretsShown } from "../learning.js";
 import { learningStartOf, seedFailed } from "../run-launch.js";
 import { messageText } from "../run-manifest.js";
@@ -1136,9 +1137,13 @@ function archilClaimFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, cl
     stepMarks(claim.runId, log)("claim.archil.settings", at);
     if (settings === undefined) return undefined;
     const minted = stepNow();
-    const made = await archilClaim({ settings, keys: deps.store.sealedKeys, sealKey: deps.sealKey, signal: early?.signal ?? new AbortController().signal, ...(early ? { beforeDiskUse: early.beforeDiskUse } : {}), env: deps.env, mount: { runId: claim.runId, epoch: claim.epoch, ttlMs: MOUNT_TTL_MS }, ...(deps.mountControl ? { control: deps.mountControl } : {}), run: { claim, agentId, ...(launch.archilDisk ? { launch: launch.archilDisk } : {}), store: deps.store }, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) });
+    const marks = folderMarks(deps.store.settings, claim.runId, claim.epoch);
+    const beforeMount = launch.pane ? () => markAgentFolder(deps.store.settings, agentId) : marks.computer;
+    const made = await archilClaim({ settings, beforeMount, ...(launch.pane ? {} : { beforeExec: marks.exec }), keys: deps.store.sealedKeys, sealKey: deps.sealKey, signal: early?.signal ?? new AbortController().signal, ...(early ? { beforeDiskUse: early.beforeDiskUse } : {}), env: deps.env, mount: { runId: claim.runId, epoch: claim.epoch, ttlMs: MOUNT_TTL_MS }, ...(deps.mountControl ? { control: deps.mountControl } : {}), run: { claim, agentId, ...(launch.archilDisk ? { launch: launch.archilDisk } : {}), store: deps.store }, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) });
     // The disk's check (made where the run has none); its mount credential is minted at its first use.
     stepMarks(claim.runId, log)("claim.archil", minted);
+    // Nothing waits for it: a run it was not written for reads as one that may be mounted.
+    void marks.opened().catch((error: unknown) => log(`run ${claim.runId}'s folder was not marked: ${(error as Error)?.message ?? error}`));
     return made;
   })();
 }
@@ -1797,9 +1802,11 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
     // The claim's own run: the message's checks and row are the console's (attachMessage).
     // The person the process hands on is taken only with the server's proof for this claim's run (attachMessage,
     // run-caller.ts provenCaller): the process never names one of its own.
-    codexAttachMessage: (text, id, caller, again, ownKey) => attachMessage(store, sealKey, claim.runId, text, id, (harness) => refuseHarnessOff(deps, harness), caller, deps.data, deps.env, again === true, ownKey === true),
+    codexAttachMessage: (text, id, caller, again, ownKey, asked) => attachMessage(store, sealKey, claim.runId, text, id, (harness) => refuseHarnessOff(deps, harness), caller, deps.data, deps.env, again === true, ownKey === true, typeof asked === "string" || asked === null ? asked : undefined),
+    codexAttachQuestion: () => attachQuestion(store, sealKey, claim.runId),
     // A `!command`'s person too, as the process hands it on: taken only where the server's proof holds (attachCheck).
     codexAttachCheck: (text, caller) => attachCheck(store, sealKey, claim.runId, text, (harness) => refuseHarnessOff(deps, harness), caller, deps.data),
+    codexAttachStop: (id) => store.stopWaiting(claim, id),
     codexAttachWrote: (caller) => attachWrote(store, sealKey, claim.runId, caller),
     // The claim's own run, whatever the process names: its view on this runner hears the change.
     computerHold: async (change) => heardComputerHold(claim.runId, change, cut),
@@ -1932,7 +1939,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
         { runId: claim.runId, epoch: claim.epoch, claim, agentId: run.agentId, revisionId: run.revisionId, ...(launch.toolSettings ? { toolSettings: launch.toolSettings } : {}), place: launch.place, ...(reads.incarnation ? { holder: { runner: claim.runner, incarnation: reads.incarnation } } : {}) } as never,
         store,
         {
-          ...deps.computerDeps, mode, noExec, settings: withArchilRegion(deps.computerDeps?.settings, made ?? (agentless ? await archilSettingsOf() : undefined), claimArchilEnv(deps.env)), workspace, sealKey,
+          ...deps.computerDeps, mode, noExec, settings: withArchilRegion(deps.computerDeps?.settings, made ?? (agentless ? await archilSettingsOf() : undefined), claimArchilEnv(deps.env)), workspace, sealKey, redact: cut,
           recordings: { folder: recordingsFolder(deps.data, run.agentId, claim.runId), say: (words: string) => say?.(cut(words)), ...(made ? { keep: diskRecordings(() => made.disk, run.agentId, claim.runId) } : {}) },
           hadComputer: async () => (await ask.hadComputer()) === true,
           // The claim's computers' time metered by this runner's settings: on the runner's own ledger of the claim, and
@@ -1982,6 +1989,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
         return { ...exposed, ...(exposed.computer ? { computer: projectGate.capability(exposed.computer) } : {}),
           release: (...args: Parameters<ClaimComputer["release"]>) => cleanProject(() => exposed.release(...args)),
           ...(exposed.park ? { park: (...args: Parameters<NonNullable<ClaimComputer["park"]>>) => cleanProject(() => exposed.park!(...args)) } : {}),
+          ...(exposed.parkUnsaved ? { parkUnsaved: () => cleanProject(() => exposed.parkUnsaved!()) } : {}),
           // The park's keep written ahead of it lands the folder's delta first, so it waits for the project's work as the
           // park does.
           ...(exposed.keepRow ? { keepRow: (deadline?: number) => cleanProject(() => exposed.keepRow!(deadline)) } : {}) };

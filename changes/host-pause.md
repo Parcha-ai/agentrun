@@ -8,4 +8,5 @@ and come after the answer, however long it takes, a lead's workers work on, and 
 says `pending.pause` with the question, and a message answers it as an open one, with `question_asked_at` and
 `answers` too. The keys and sign-ins its launch handed it end with the turn, so that message hands them again, as a
 follow-up does. Any other stop still ends all of it. `runs.host_pause` in the capabilities lists what a run may be
-paused for.
+paused for. `agentrun claude`, `agentrun codex` and `agentrun pi` show such a run's question as an open one's, and
+the next message typed there is its answer.

@@ -11,7 +11,7 @@ import type { Claim } from "../store/store.js";
 import { HOST_PHASE } from "../timeline/index.js";
 import type { AdapterSpecDeps } from "./adapter-run-spec.js";
 import { claimLiveAt } from "./adapter-run-spec.js";
-import { ATTACH_FIRST_MS, type AttachableSession, type AttachDoor, attachCheck, attachMessage, attachWrote, CHECK_FAILED, DOOR_FAILED, handedAttachFd, heldDoor, type RunFront, type RunFrontOptions, startRunFront } from "./codex-run-front.js";
+import { ATTACH_FIRST_MS, type AttachableSession, type AttachDoor, attachCheck, attachMessage, attachQuestion, attachWrote, CHECK_FAILED, DOOR_FAILED, handedAttachFd, heldDoor, type RunFront, type RunFrontOptions, startRunFront } from "./codex-run-front.js";
 import { RUN_ENDED, RUN_PAUSED, SESSION_GONE } from "./codex-front.js";
 import { heldOrThrow } from "./held.js";
 import { HOLD_TURN, KINDS } from "./journal-kinds.js";
@@ -75,12 +75,15 @@ export async function openRunFront(session: AttachableSession, interrupt: () => 
     door: {
       // A client's words are cut of what the run holds, as a console message's are, before they are written.
       // The person the server named at the client's attach (caller) is whom the turn is checked for (message-check.ts).
-      submit: (text, id, caller, again) => (sealKey ? attachMessage(deps.store, sealKey, claim.runId, redact(text), id, refuseHarnessOff, caller, deps.data, deps.env, again === true, open.ownKey()) : heldDoor(() => heldOrThrow("a Codex client's turn").codexAttachMessage(redact(text), id, caller, again === true, open.ownKey()), DOOR_FAILED)),
+      submit: (text, id, caller, again, asked) => (sealKey ? attachMessage(deps.store, sealKey, claim.runId, redact(text), id, refuseHarnessOff, caller, deps.data, deps.env, again === true, open.ownKey(), asked) : heldDoor(() => heldOrThrow("a Codex client's turn").codexAttachMessage(redact(text), id, caller, again === true, open.ownKey(), asked), DOOR_FAILED)),
+      // The question a Claude client is told while its session is held on it (a Codex hub says its own).
+      question: () => (sealKey ? attachQuestion(deps.store, sealKey, claim.runId) : heldOrThrow("a session's question").codexAttachQuestion()),
       // A person's `!command`, held to the checks a turn of theirs is (the message check for the person named at its
       // attach among them), cut as its words would be, before it runs.
       check: (text, caller) => (sealKey ? attachCheck(deps.store, sealKey, claim.runId, redact(text), refuseHarnessOff, caller, deps.data) : heldDoor(() => heldOrThrow("a Codex client's command").codexAttachCheck(redact(text), caller), CHECK_FAILED)),
       wrote: (caller) => (sealKey ? attachWrote(deps.store, sealKey, claim.runId, caller) : heldOrThrow("a Codex client's command").codexAttachWrote(caller)),
       interrupt,
+      stopWaiting: (id) => (sealKey ? deps.store.stopWaiting(claim, id) : heldOrThrow("a client's stop of its message").codexAttachStop(id)),
       ...(open.stopTask ? { stopTask: open.stopTask } : {}),
       ...(open.files ? { files: open.files } : {}),
       ...(open.diff ? { diff: open.diff } : {}),

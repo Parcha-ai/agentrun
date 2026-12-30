@@ -76,3 +76,27 @@ test("a failed spec build reports the computer release outcome and throws its or
   assert.equal(lines.length, 1);
   assert.match(lines[0], /event=claim_computer_release_failed .*vendor did not confirm/);
 });
+
+test("at the run's end a computer kept for files its last save left stays, its mount credential with it; else it is let go as at any end", async () => {
+  for (const [keeps, kind, after] of [[true, "kept", []], [false, "released", ["revoke"]]]) {
+    const asked = [];
+    const holds = new SpecHolds();
+    holds.hold({
+      computer: { keeps: "sandbox", park: async () => (asked.push("park"), true), parkUnsaved: async () => (asked.push("parkUnsaved"), keeps), release: async () => void asked.push("release") },
+      archil: { revoke: async () => void asked.push("revoke") },
+    });
+    assert.deepEqual(await holds.release(), { kind });
+    assert.deepEqual(asked, ["parkUnsaved", "release", ...after]);
+  }
+});
+
+test("a computer that could not be kept at the run's end is let go, and the log says so", async () => {
+  const lines = [];
+  const asked = [];
+  const holds = new SpecHolds();
+  holds.logTo((line) => lines.push(line));
+  holds.hold({ computer: { keeps: "sandbox", parkUnsaved: async () => { throw new Error("no answer"); }, release: async () => void asked.push("release") } });
+  assert.deepEqual(await holds.release(), { kind: "released" });
+  assert.deepEqual(asked, ["release"]);
+  assert.match(lines.join("\n"), /could not be kept for its files: no answer/);
+});

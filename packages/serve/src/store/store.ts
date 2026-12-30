@@ -145,6 +145,16 @@ export interface RunAttemptRow {
   readonly claimedAt: number;
 }
 
+/** A claim of an ended or stopped run, as the run read says who held it (RunAttempts.held). */
+export interface HeldClaim {
+  readonly runner: string;
+  readonly epoch: number;
+  readonly claimedAt: number;
+  /** When the claim's own commit ended or stopped the run (runs.left_running_at, which a later cancel of a stopped run
+   *  leaves as it is); null for every other claim, whose end this read does not give. */
+  readonly leftAt: number | null;
+}
+
 /** Each claim of a run, its turn and attempt (RunAttemptRow): written in the claim's own transaction, its `cut` in its
  *  release's. The source-project recovery read also uses the actual claim identity and journal boundary to report a
  *  terminal attempt with no checkpoint; it never infers a completed capture or retries work from these rows. */
@@ -155,6 +165,8 @@ export interface RunAttempts {
   lapsed(runId: string, epoch: number): Promise<void>;
   /** The run's claims, by epoch. */
   forRun(runId: string): Promise<RunAttemptRow[]>;
+  /** An ended or stopped run's claims, by epoch; [] for any other run, and for claims that kept no row. */
+  held(runId: string): Promise<HeldClaim[]>;
   /** Several runs' claims, each run's by epoch, in one read (a runner's batch of claims, runner.ts lostRunnersOf): every
    *  run asked for is in the map, one with no claims as []. */
   forRuns(runIds: readonly string[]): Promise<Map<string, RunAttemptRow[]>>;
@@ -493,6 +505,9 @@ export function tombstoneMetrics(metrics: unknown, kept: PurgeKept): Record<stri
   return out;
 }
 
+/** A census as an end writes it (RunPatch.census), and what its launch held when it was made. */
+export type CensusWrite = { readonly json: string } & ({ readonly sealed: Uint8Array } | { readonly sealed: null; readonly before: string });
+
 /** What a runner may change on its run's row, under its claim. A final state with no `endedAt` is stamped now. */
 export interface RunPatch {
   readonly state?: RunState;
@@ -517,8 +532,9 @@ export interface RunPatch {
   readonly keepsEnd?: boolean;
   /** A final patch's census (run-census.ts): where in the run's files the secrets its launch holds sit, made under the
    *  launch's `sealed` bytes as they were then. The end that erases them writes it as the launch's census when its sealed
-   *  bytes are still those, else the marker "unscanned" (refuseLeftovers), as it does for an end with none. */
-  readonly census?: { readonly json: string; readonly sealed: Uint8Array };
+   *  bytes are still those, else the marker "unscanned" (refuseLeftovers), as it does for an end with none. `sealed` null:
+   *  one made for a launch that held none, written while it holds none and its census is still `before`. */
+  readonly census?: CensusWrite;
   /** A final patch whose end could not read its cost or metrics in time (written unknown: loop.ts END_PATCH_UNKNOWN): its
    *  repair's mark (store/end-repair-mark.ts), pending, written in this same commit under endRepairKey at the ended row's
    *  epoch, from the store's clock to `forMs` on. So no reader sees the end without it, and a runner gone before its
@@ -1396,6 +1412,8 @@ export interface Templates {
 export interface Triggers {
   get(id: string): Promise<TriggerRow | undefined>;
   list(agentId: string): Promise<TriggerRow[]>;
+  /** The triggers of these agents (no more than a page of runs has), oldest first. */
+  ofAgents(agentIds: readonly string[]): Promise<TriggerRow[]>;
   /** Every trigger, oldest first; with `about`, those whose target may hold that text: a run's id, or a word of the
    *  server's own, never a person's text. An id's `_` is any one letter to LIKE, so it reads a row too many at most,
    *  never one too few: the caller reads each one's target itself. */
@@ -1629,8 +1647,10 @@ export interface Runs {
    *  in one statement: only while the launch's census is still exactly `over.json` and it holds no sealed secrets.
    *  "written"; "waiting" when nothing was written and the launch still holds `over.sealed` (the end that writes the
    *  marker has not landed yet), or that end landed as this looked, so another try writes; "moved" otherwise (a message
-   *  sealed secrets again, a later end or another count wrote the census, the run is gone): a count made for one marker never replaces another census. */
-  recensus(runId: string, census: string, over: { readonly json: string; readonly sealed?: Uint8Array }): Promise<"written" | "waiting" | "moved">;
+   *  sealed secrets again, a later end or another count wrote the census, the run is gone): a count made for one marker never replaces another census.
+   *  `follows`: `census` is `over.json`, itself a census, with more files counted for the values that end erased, so it is
+   *  written whatever the launch holds sealed since. */
+  recensus(runId: string, census: string, over: { readonly json: string; readonly follows?: true } & (CensusWrite | { readonly sealed?: undefined })): Promise<"written" | "waiting" | "moved">;
   /** The learning deadlines (ms) of those of `runIds` that are learning children (a check's replay run, an audit's shadow
    *  run): its launch's replay or audit `deadline_at` (run-launch.ts Replay.deadlineAt). One read for every id, projecting
    *  the deadline and collecting the IDs that opted into live time samples in the same batch. A run that is no
@@ -3016,6 +3036,10 @@ export interface Store {
   /** Counts a failed resume on the untaken command that woke the run, under the claim, and answers its tries; the command
    *  stays untaken. Fenced on a stale claim; StoreConstraint when the command is taken or not the run's. */
   retry(claim: Claim, commandId: number): Promise<number>;
+  /** Marks the run's untaken message of `messageId` as stopped by its client before its turn began (its body's `stopped`),
+   *  under the claim: the runner that places it, this one or a later, withdraws it. Of two under one id, the
+   *  older. False when none waits. */
+  stopWaiting(claim: Claim, messageId: string): Promise<boolean>;
   /** Waits for every write asked for before it, then closes (and lets the owner lock go). A call after it is refused
    *  (StoreClosed). */
   close(): Promise<void>;

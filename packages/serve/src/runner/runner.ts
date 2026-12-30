@@ -40,7 +40,8 @@ import type { EndableRun, StartingRun } from "./memory-pressure.js";
 import { startTimeSampler, watchReleasedTime } from "../usage-sampler.js";
 import { isFenced, type RunnerStore } from "./store-port.js";
 import { KEPT_PREFIX, NEVER_DELIVERED, RunFinal, StoreLaunchMissing, type RunAttemptRow, type RunPatch, type RunState } from "../store/store.js";
-import type { CensusTally, CensusWatch } from "../run-census.js";
+import type { CensusMore, CensusResume, CensusTally, CensusWatch } from "../run-census.js";
+import { dropCount, keepCount, type LeftCount, leftCounts, takeCount } from "../run-count-left.js";
 import { Unanswered } from "../store/postgres/connection.js";
 import { isFinalRunState } from "../store/run-states.js";
 import { markStoreFault, storeFault, type StoreFaultKind } from "../store/fault.js";
@@ -229,6 +230,10 @@ export const CENSUS_MS = 60_000;
 /** The most the one census retry after an end that made none takes (censusRetry), when it is longer than censusMs: 5
  *  min. No end waits for it, so it gets the time a run of many files on a slow disk needs, which an end's wait can't. */
 export const CENSUS_RETRY_MS = 300_000;
+/** RunnerOptions.countSweepMs. */
+export const COUNT_SWEEP_MS = 20_000;
+/** The most counts at once with which a runner still takes up one another left. */
+const COUNTS_AT_ONCE = 4;
 
 /** How many times in a row a run's turn may lose its runner before the next claim ends it failed (RunnerOptions
  *  maxLostRunners). Three: one lost runner is a crash, two a coincidence; a third on the same turn is the turn. */
@@ -356,7 +361,10 @@ export interface RunnerOptions {
    *  `watch` (run-census.ts CensusWatch) is filled as it goes: its tally (each census line's counts), the recoverable
    *  marker the end writes in place of the bare one when none comes in time, and `retry`, which the runner runs once in
    *  the background after that end (censusRetry). */
-  census?: (runId: string, watch: CensusWatch) => Promise<RunPatch["census"] | undefined>;
+  census?: ((runId: string, watch: CensusWatch) => Promise<RunPatch["census"] | undefined>) & { readonly resume?: CensusResume };
+  /** How often this runner looks for a count another left unfinished (run-count-left.ts), and says it still makes its own;
+   *  one not said for three times as long is left. Default COUNT_SWEEP_MS. */
+  countSweepMs?: number;
   /** The most a run's end waits for its census. Default CENSUS_MS. */
   censusMs?: number;
   /** The most the one retry after an end that made no census takes (censusRetry). Default the longer of CENSUS_RETRY_MS
@@ -536,6 +544,9 @@ interface Fence {
   state: ClaimState;
 }
 
+/** The commands that answer what a parked run waits on: a person's message, an approval's answer, a raise. */
+const ANSWERS_A_PAUSE: ReadonlySet<string> = new Set(["steer", "approve", "deny", "raise"]);
+
 /** Install the next snapshot before any caller effects. An ignored loss leaves the old one in place. */
 function advance(fence: Fence, event: ClaimEvent): boolean {
   const next = move(fence.state, event);
@@ -581,6 +592,8 @@ interface Held {
   gone: AbortController;
   /** Rows above this id have not been read for this claim. */
   cursor: number;
+  /** The rows handed to its loop that answer a pause (ANSWERS_A_PAUSE), by id (resumeFailed). */
+  answers: Set<number>;
   /** A hand-back under way (LoopDeps.handBack): its read of the run's untaken stop rows, then its stop. */
   handingBack?: Promise<void>;
   /** Its hand-back is for a runner of another daemon (LoopDeps.passOn): its release says so. */
@@ -670,6 +683,7 @@ export function startRunner(options: RunnerOptions): Runner {
     census,
     censusMs = CENSUS_MS,
     censusRetryMs = Math.max(CENSUS_RETRY_MS, censusMs),
+    countSweepMs = COUNT_SWEEP_MS,
     endRetryBackoffMs = END_RETRY_BACKOFF_MS,
     endRetryCapMs = END_RETRY_CAP_MS,
     endRetryAtCap = END_RETRY_AT_CAP,
@@ -858,6 +872,12 @@ export function startRunner(options: RunnerOptions): Runner {
     const ms = Math.round(performance.now() - began);
     if (made && !watch.refused) {
       emit({ type: "census", runId, ms, files: watch.files, bytes: watch.bytes, capped: watch.capped });
+      // A mounted run's other files, counted beside the end and after it: kept first, so the count outlives this runner.
+      if (watch.more) {
+        const { keep } = watch;
+        const kept = keep && store.settings && await keepCount(store.settings, runId, keep).then(() => keep, (error: unknown) => void emit({ type: "error", runId, step: "census", message: `the count of its other files is not kept: ${causeOf(error)}` }));
+        censusFollow(runId, made, watch.more, kept);
+      }
       return { census: made };
     }
     // No count could be made (run-census.ts countBase): an earlier end left the bare marker, or a marker of values this
@@ -868,11 +888,11 @@ export function startRunner(options: RunnerOptions): Runner {
     emit({ type: "census-failed", runId, cause: watch.refused ?? cause ?? "unknown", ms, files: watch.files, bytes: watch.bytes });
     if (watch.refused !== undefined) return made ? { census: made } : {};
     if (!watch.marker) return {};
-    if (cause === "timeout") censusRetry(runId, watch.marker, () => counting, watch);
+    if (cause === "timeout") censusRetry(runId, watch.marker, () => counting, watch, watch);
     else if (watch.retry) {
       const tally: CensusTally = { files: 0, bytes: 0, capped: false };
       const again = watch.retry;
-      censusRetry(runId, watch.marker, () => again(tally), tally);
+      censusRetry(runId, watch.marker, () => again(tally), tally, watch);
     }
     return { census: watch.marker };
   };
@@ -890,6 +910,93 @@ export function startRunner(options: RunnerOptions): Runner {
     return Promise.race([counting.then((made) => ({ made }), (error: unknown) => ({ cause: causeOf(error) })), late]).finally(() => stop());
   };
 
+  /** The counts that follow an end's under way, which the close waits for within its window. */
+  const following = new Map<Promise<void>, string>();
+  /** The timers that say those counts are still being made. */
+  const saying = new Set<NodeJS.Timeout>();
+
+  /** A mounted run's other files counted after `first`, the census run `runId`'s end writes (run-census.ts CensusMore):
+   *  each count's census written in the one before it's place, within censusRetryMs in all, the end's write waited for as
+   *  a retry's is. Said as a census line (`retry`), or as census-retry-failed. `kept`: its row, held while it is made and
+   *  dropped once it is done; one that failed on the way is left for a sweep to take up. */
+  const censusFollow = (runId: string, first: NonNullable<RunPatch["census"]>, more: CensusMore, kept?: LeftCount): void => {
+    if (!store.runs.recensus) return;
+    const settings = store.settings;
+    const recensus = store.runs.recensus;
+    const began = performance.now();
+    const deadline = began + (kept ? Math.min(censusRetryMs, Math.max(0, kept.until - Date.now())) : censusRetryMs);
+    let row = kept;
+    let said: Promise<unknown> = Promise.resolve();
+    const say = kept && setInterval(() => {
+      said = said.then(async () => { if (row && settings) row = await takeCount(settings, runId, row); }).catch(() => {});
+    }, countSweepMs);
+    say?.unref();
+    if (say) saying.add(say);
+    let done = false;
+    /** The count under way's. */
+    let tally: CensusTally = { files: 0, bytes: 0, capped: false };
+    const failed = (cause: string) => emit({ type: "census-retry-failed", runId, cause, ms: Math.round(performance.now() - began), files: tally.files, bytes: tally.bytes });
+    const follow = (async () => {
+      let over = first;
+      for (let next: CensusMore | undefined = more; next; ) {
+        // A tenth of the time is kept for the write, so what was counted by then is kept too.
+        tally = { files: 0, bytes: 0, capped: false };
+        const left = Math.max(0, deadline - performance.now());
+        const { made: got, cause }: { made?: Awaited<ReturnType<CensusMore>>; cause?: string } = await within(next(tally, left * 0.9), left, { background: true });
+        if (!got) return failed(cause ?? "empty");
+        for (;;) {
+          const wrote = await recensus(runId, got.made.json, { ...over, follows: true });
+          if (wrote === "written") break;
+          if (wrote === "moved") {
+            done = true;
+            return failed("moved");
+          }
+          if (performance.now() + 200 > deadline) return failed("timeout");
+          await new Promise((resolve) => setTimeout(resolve, 200).unref());
+        }
+        emit({ type: "census", runId, ms: Math.round(performance.now() - began), files: tally.files, bytes: tally.bytes, capped: tally.capped, retry: true });
+        over = got.made;
+        next = got.more;
+      }
+      done = true;
+    })().catch((error: unknown) => failed(causeOf(error))).finally(async () => {
+      clearInterval(say);
+      if (say) saying.delete(say);
+      await said;
+      if (row && settings && (done || Date.now() >= row.until)) await dropCount(settings, runId, row).catch(() => {});
+    });
+    following.set(follow, runId);
+    void follow.finally(() => following.delete(follow));
+  };
+
+  /** Takes up the counts other runners left (run-count-left.ts), and drops those past their time. */
+  const resumeCount = census?.resume;
+  let sweeping = false;
+  const countSweep = async (): Promise<void> => {
+    const settings = store.settings;
+    if (!resumeCount || !settings || sweeping || shutdown.closed) return;
+    sweeping = true;
+    try {
+      for (const { runId, count } of await leftCounts(settings, 3 * countSweepMs)) {
+        if (shutdown.closed || following.size >= COUNTS_AT_ONCE) return;
+        if ([...following.values()].includes(runId)) continue;
+        const mine = await takeCount(settings, runId, count);
+        if (!mine) continue;
+        // One that can't be taken up now (its disk does not answer) is tried again once it is quiet for as long.
+        const got = await resumeCount(runId, mine).catch((error: unknown) => {
+          emit({ type: "error", runId, step: "census", message: `a count left was not taken up: ${causeOf(error)}` });
+          return "waiting" as const;
+        });
+        if (got === undefined) await dropCount(settings, runId, mine);
+        else if (got !== "waiting") censusFollow(runId, got.over, got.more, mine);
+      }
+    } catch (error) {
+      emit({ type: "error", step: "census", message: `the counts left were not taken up: ${causeOf(error)}` });
+    } finally {
+      sweeping = false;
+    }
+  };
+
   /** The runs whose one census retry is under way: never two for a run. */
   const censusRetries = new Set<string>();
 
@@ -902,7 +1009,7 @@ export function startRunner(options: RunnerOptions): Runner {
    * secrets again, or any later census, leaves it nothing to write. Said as a census line (`retry`), or as
    * census-retry-failed. The values it counts with are in this process alone, opened before the end erased them.
    */
-  const censusRetry = (runId: string, marker: NonNullable<RunPatch["census"]>, count: () => Promise<RunPatch["census"] | undefined>, tally: CensusTally): void => {
+  const censusRetry = (runId: string, marker: NonNullable<RunPatch["census"]>, count: () => Promise<RunPatch["census"] | undefined>, tally: CensusTally, watch: CensusWatch): void => {
     if (!store.runs.recensus || censusRetries.has(runId) || shutdown.closed) return;
     const recensus = store.runs.recensus;
     censusRetries.add(runId);
@@ -917,6 +1024,7 @@ export function startRunner(options: RunnerOptions): Runner {
         const wrote = await recensus(runId, made.json, marker);
         if (wrote === "written") {
           emit({ type: "census", runId, ms: Math.round(performance.now() - began), files: tally.files, bytes: tally.bytes, capped: tally.capped, retry: true });
+          if (watch.more) censusFollow(runId, made, watch.more);
           return;
         }
         if (wrote === "moved") return failed("moved");
@@ -1337,6 +1445,8 @@ export function startRunner(options: RunnerOptions): Runner {
     }
   };
   const renewTimer = setInterval(() => void renewAll(), renewEveryMs);
+  const countTimer = resumeCount && store.settings && setInterval(() => void countSweep(), countSweepMs);
+  countTimer?.unref();
   const usageClock = { now, ...REAL_TIMER };
   const stopSampling = new AbortController();
   const releasedTimer = options.releasedTimeTimer ?? REAL_TIMER;
@@ -1374,6 +1484,7 @@ export function startRunner(options: RunnerOptions): Runner {
   const handed = async (held: Held, row: Command): Promise<Awaited<ReturnType<Held["loop"]["command"]>>> => {
     const opened = openedCall(held.claim.runId, row, options.sealKey);
     if ("refused" in opened && !("id" in opened)) return { refused: opened.refused };
+    if (ANSWERS_A_PAUSE.has(row.kind)) held.answers.add(row.id);
     const command = opened as Command;
     if (options.livePlaces?.() !== false || !store.settings) return held.loop.command(command);
     return held.loop.command(await (await import("../live-place.js")).asOnePlace({ settings: store.settings }, held.claim.runId, command));
@@ -1886,7 +1997,8 @@ export function startRunner(options: RunnerOptions): Runner {
    *  resume from its journal (an intent with no outcome is never run again), RUN_STORE_FAULT_RESUMES times a turn across
    *  every runner (Claim.storeFaults); the next ends the run failed in words that name the store and the count. A fault
    *  no retry mends ends the run at once, in the store's words. A parked run brought back whose loop threw on a fault a
-   *  retry can mend stays parked, as any failed resume does (resumeFailed: its waking row's tries bound it). */
+   *  retry can mend is a failed resume's (resumeFailed: parked again, its waking row's tries bounding it, or running once the
+   *  loop took what answers the pause). */
   const storeFaulted = (held: Held, end: LoopEnd, threw: boolean): { end: LoopEnd; threw: boolean } => {
     const { claim } = held;
     const seen = held.faults.seen;
@@ -2124,21 +2236,34 @@ export function startRunner(options: RunnerOptions): Runner {
   const parkedWake = (held: Held, wakeAt: number | undefined): number | undefined =>
     held.learningDeadline === undefined ? wakeAt : wakeAt === undefined ? held.learningDeadline : Math.min(wakeAt, held.learningDeadline);
 
-  /** A parked run's resume that threw: one more try on the row that woke it, released parked with a backoff; after
+  /** A parked run's resume that threw. Once its loop took a row that answers the pause (ANSWERS_A_PAUSE), the run is no
+   *  longer waiting on anyone, and nothing untaken is left to wake it: it is released running, cut retry with a backoff, for
+   *  the next claim to go on from its journal as after any claim that was lost. That claim's own fault is a running run's
+   *  (storeFaulted, finish), so the tries end. Before a take: one more try on the row that woke it, released parked with a backoff; after
    *  `resumeTries`, that row refused with why and the run released parked with nothing to wake it but a learning child's
    *  deadline (parkedWake). */
   const resumeFailed = async (held: Held, why: string) => {
     const { claim } = held;
     const wake = parkedWake(held, undefined);
     const wakeAt = wake === undefined ? {} : { wakeAt: wake };
-    const untaken = (await store.commands(claim.runId, 0)).filter((row) => row.takenAt === null);
+    const rows = await store.commands(claim.runId, 0);
+    const untaken = rows.filter((row) => row.takenAt === null);
     const stop = endingRow(untaken);
     const woke = untaken[0];
+    const taken = rows.some((row) => held.answers.has(row.id) && row.takenAt !== null && row.refused === null);
     if (stop) {
       // A stop never waits on a loop that cannot start: the run ends stopped here, its stop row taken, and every other
       // untaken row refused as a stopped run's.
       // One write: the run ends stopped with its stop row taken, or neither (a final run never keeps its stop untaken).
       if (await endStopped(claim, stop, () => advance(held.fence, { type: "land" }), await readEndCost(claim, "failure"))) await releaseStopped(claim, stop);
+      return;
+    }
+    if (taken) {
+      emit({ type: "error", runId: claim.runId, step: "resume", message: `handed back to go on from its journal: ${why}` });
+      await store.flush();
+      await release(claim, { state: "running", backoffUntil: now() + resumeBackoffMs, cut: "retry", ...(held.faults.seen ? { fault: "store" as const } : {}) });
+      emit({ type: "released", runId: claim.runId, epoch: claim.epoch, end: "interrupted" });
+      emit({ type: "handed-back", runId: claim.runId, epoch: claim.epoch, cause: "interrupted" });
       return;
     }
     if (woke) {
@@ -2274,7 +2399,7 @@ export function startRunner(options: RunnerOptions): Runner {
     const held: Held = {
       passed: new Set(),
       get claim() { return fence.state.claim; },
-      loop, fence, faults, abort, gone, cursor: 0, opened: false, delivering: false, deliverAgain: false,
+      loop, fence, faults, abort, gone, cursor: 0, answers: new Set(), opened: false, delivering: false, deliverAgain: false,
       mib, asked: () => asked,
       ...(learningDeadline !== undefined && pastDeadline ? { learningDeadline, pastDeadline } : {}),
     };
@@ -2597,7 +2722,7 @@ export function startRunner(options: RunnerOptions): Runner {
       //   the run's end marks the row ending (run-end-computers.ts endingKept) before it deletes what its provider lists,
       //   so no follow-up claim takes that machine back; that runner's own timer at its time, or its janitor, ends the row.
       // - a run parked at its cap stopped by a person: a loop would take its kept computer back and let it go at its end.
-      //   Ended here, the computer stays for the raise (run-end-computers.ts, computer-kept.ts keptForRaise).
+      //   Ended here, the computer stays for the raise (run-end-computers.ts, computer-kept.ts keptPastEnd).
       // One read of those claims' rows, made only when the batch has a queued or a released run.
       const reread = claims.filter((claim) => claim.from === "queued" || claim.from === "running" || claim.from === "parked");
       const rows = reread.length ? await store.commandsOf(reread.map((claim) => ({ runId: claim.runId, after: 0 }))) : new Map<string, Command[]>();
@@ -3002,6 +3127,8 @@ export function startRunner(options: RunnerOptions): Runner {
     clearTimeout(commandTimer);
     unwatchCommands?.();
     clearInterval(renewTimer);
+    clearInterval(countTimer);
+    for (const timer of saying) clearInterval(timer);
     stopTimeWatch();
     stopSampling.abort();
     for (const held of runs.values()) clock.clearTimeout(held.deadline);
@@ -3204,7 +3331,8 @@ export function startRunner(options: RunnerOptions): Runner {
       // every wait of theirs (a pause, a read, a write, a mark's write) lets go at the stop, and the close waits for them
       // no later than the end of its window (stopBy).
       repairs.stop();
-      await stopWithin(repairs.idle());
+      // The counts that follow the ends it wrote are waited for within the same window.
+      await stopWithin(Promise.all([repairs.idle(), ...following.keys()]));
       // The live view's last tick, once every loop has ended or been given up: a draining run kept its live view to the
       // end of its loop.
       await ticker?.close();

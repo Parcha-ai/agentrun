@@ -373,6 +373,14 @@ test("the contract's operations are as vendored; this server's own are added and
       assert.ok(isDeepStrictEqual(same, vendoredSame), "sendMessage is the contract's but for its description and its 412");
       continue;
     }
+    if (op.operationId === "getRun") {
+      // claimhistory/1: a read that asks for the claims has them; one that does not is the contract's.
+      assert.deepEqual(changes, { claims: "claimhistory/1" });
+      assert.deepEqual(op.parameters.map(({ description, ...p }) => p), [{ name: "claims", in: "query", required: false, schema: { type: "string", enum: ["whole"] } }]);
+      const { parameters: _p, "x-agentrun-options-second": _o, ...same } = rest;
+      assert.ok(isDeepStrictEqual(same, original), "getRun is the contract's but for claims");
+      continue;
+    }
     if (op.operationId === "cancelRun" || op.operationId === "stopRun") {
       // What a cancel's 202 reads here and what a stopped run's pending reads: the contract's description, then this
       // server's own reading of it.

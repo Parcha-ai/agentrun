@@ -10,7 +10,7 @@ import { check } from "../harness.mjs";
 const NAME = "Invoice check";
 const INSTRUCTIONS = "Check the invoice's total against its lines, and put what you found in `answer`.";
 /** The run states a run ends in, as the run page labels them (lib/runState.ts). */
-const ENDED = /^(Resting|Needs you|Cancelled)$/;
+const ENDED = /^(Resting|Needs you)$/;
 
 const workflowsSection = {
   name: "workflows-section",
