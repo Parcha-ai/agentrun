@@ -74,6 +74,8 @@ export interface CliRecord {
    *  commit is the one the steer's command row is taken in. It opens a turn on the record only when none is open (a steer
    *  placed as the turn ended, which its adapter sent as the next turn). */
   steered(text: string, requestId: string, origin?: MessageOrigin): Promise<void>;
+  /** The model takes a message in its turn now: what it said before stands as a message of its own, above that one. */
+  joins(): void;
   /** A message taken mid-turn is about to be sent as a turn of its own (sendAfterTurn): its intent mark (KINDS
    *  messageSending, by its command row's id), in its own commit, for the flush before the send. A row that already has
    *  one was sent by a runner lost before its row was taken, so this send is a second turn the model may read twice: a
@@ -445,10 +447,11 @@ export async function openCliRecord(harness: Harness, journal: Gate["journal"], 
         followUps.add(requestId);
         personWritten = true;
       }),
-    steered: (input, requestId, origin) => {
-      // Said before the model took the message: its row stands before the message's.
+    joins: () => {
       if (answer === undefined && text.trim() !== "") void flushText(undefined, true).catch(() => undefined);
-      return inTurn(async () => {
+    },
+    steered: (input, requestId, origin) =>
+      inTurn(async () => {
         if (followUps.has(requestId)) return;
         const entry = origin
           ? { entry: { kind: KINDS.input, data: { origin, requestId, at: now() } as unknown as JsonValue, model: [{ role: "user", content: input, timestamp: now() }] } }
@@ -457,8 +460,7 @@ export async function openCliRecord(harness: Harness, journal: Gate["journal"], 
         else if ("entry" in entry) await harness.commit((tx) => tx.appendEntry(root.id, entry.entry as never), context);
         else await append(entry.kind, entry.data);
         followUps.add(requestId);
-      });
-    },
+      }),
     message: (input, origin, commandId, requestId) =>
       inTurn(async () => {
         if (origin) await startsTurn({ entry: { kind: KINDS.input, data: { origin, ...(requestId ? { requestId } : {}) } as unknown as JsonValue, model: [{ role: "user", content: input, timestamp: now() }] } });

@@ -698,8 +698,9 @@ export type AdapterEvent =
   | { type: "turn_end"; status: TurnStatus; stopReason?: "length"; outputTokens?: number; capCut?: CapCut; planLimit?: PlanLimit }
   /** The model was given these submissions (the ids `send` or `steer` placed them under): a steer placed mid-turn reaches
    *  it at the turn's next step, after the tool calls in flight. An adapter that records nothing of its own says it, so
-   *  its host records the message where the model read it. */
-  | { type: "message_taken"; ids: readonly string[] }
+   *  its host records the message where the model read it. `inOrder`: said among the model's words where it took them, so
+   *  every word before it was said before the message. */
+  | { type: "message_taken"; ids: readonly string[]; inOrder?: true }
   /** Something of the adapter's own the person should read on the run, in its words (the ACP mirror past its budget): a
    *  host shows it as a step of the run, never as the model's text. `error`: the words are an error the harness reported
    *  on a turn cut before it could end in it, which a host that ends the run on that cut shows as the run's error. */

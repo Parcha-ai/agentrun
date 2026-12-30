@@ -3790,7 +3790,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           observation.event(event);
           if (!record) return;
           // The model took a steer: its record entry, and its row, follow (steerCli).
-          if (event.type === "message_taken") return tookNow(event.ids);
+          if (event.type === "message_taken") return tookNow(event.ids, event.inOrder);
           const ofMain = !("conversation" in event) || event.conversation === undefined;
           if (notesHanded && ofMain && (event.type === "text" || event.type === "tool_start")) notesAnswered = true;
           if (askCut.armed && ofMain && event.type === "text") return;
