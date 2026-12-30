@@ -50,9 +50,9 @@ async function hosted(t, { env = {}, faux = FAUX_TEAM, tools: its = ["ask_person
   const lead = run.body.run_id;
   await follow(api, lead, ["completed"], { deadlineMs: 60_000 });
   const store = server.store;
-  const call = async (args, of = lead, cap = undefined) => {
+  const call = async (args, of = lead, cap = undefined, rate = 1) => {
     const row = await store.runs.get(of);
-    const answer = await teamCall({ store, env: process.env, data, sealKey }, { runId: of, agentId: row.agentId, labels: row.labels, money: { ...(cap ? { most: cap } : {}), rate: 1 } }, args, randomBytes(8).toString("hex"), Math.max(clock.now(), Date.now()));
+    const answer = await teamCall({ store, env: process.env, data, sealKey }, { runId: of, agentId: row.agentId, labels: row.labels, money: { ...(cap ? { most: cap } : {}), rate } }, args, randomBytes(8).toString("hex"), Math.max(clock.now(), Date.now()));
     const text = answer.output.map((part) => part.text).join("");
     return answer.isError ? text : JSON.parse(text);
   };
@@ -217,4 +217,19 @@ test("a worker its host starts and hands its lead's message to has no goal by th
   await turns(2);
   const say = async (content, to) => assert.equal((await at.api("POST", `/runs/${to}/messages`, { content })).status, 202);
   await goals.check({ store: at.store, run, wrote: ["Count the jars.", "Count the lids."], say });
+});
+
+test("a start the host makes carries its agent's own cap as the host set it, and counts as that", { timeout: 200_000 }, async (t) => {
+  const at = await hosted(t);
+  at.host.hold = true;
+  for (const [id, body] of [["w5", { tools: [], max_cost_usd: 5 }], ["lead5", { tools: ["team", "wake"], tool_settings: { team: { agents: ["w5"] } } }]]) assert.equal((await at.api("POST", "/agents", agent(id, body))).status, 201);
+  const lead = (await at.api("POST", "/agents/lead5/runs", { input: { content: "Calls []" } })).body.run_id;
+  await follow(at.api, lead, ["completed"], { deadlineMs: 60_000 });
+  // One dollar here is two of the host's, and the lead may spend 12 of those.
+  const start = (name, more = {}) => at.call({ action: "start", agent_id: "w5", name, content: "x", ...more }, lead, 12, 2);
+  assert.equal((await start("own")).name, "own");
+  assert.match(await start("more", { max_cost_usd: 7.01 }), /open workers may spend \$5 .*\$7 is left/);
+  assert.equal((await start("beside", { max_cost_usd: 6 })).name, "beside");
+  await until(async () => (await at.tick(), at.sent(undefined).length === 2), 60_000, "both handed");
+  assert.deepEqual(Object.fromEntries(at.sent(undefined).map((one) => [one.team.name, one.max_cost_usd])), { own: 5, beside: 6 });
 });

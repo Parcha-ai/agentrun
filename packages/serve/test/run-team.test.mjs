@@ -420,16 +420,17 @@ test("a lead's cap is told and counted in the dollars its person reads, a raise 
     const db = await raw(process.env.AGENTRUN_STORE_SCHEMA ? `pg:${process.env.AGENTRUN_STORE_SCHEMA}` : join(one.dir, "agents", "store.sqlite"), { timeout: 30_000 });
     try { await db.run("UPDATE runs SET cost_usd = ? WHERE id = ?", usd, run); } finally { await db.close(); }
   };
+  const raised = async (run, body) => {
+    // A raise lands on a run that has not ended: its command is written as the server writes it.
+    const db = await raw(process.env.AGENTRUN_STORE_SCHEMA ? `pg:${process.env.AGENTRUN_STORE_SCHEMA}` : join(one.dir, "agents", "store.sqlite"), { timeout: 30_000 });
+    try { await db.run("INSERT INTO commands (run_id, kind, body, created_at) VALUES (?, 'raise', ?, ?)", run, JSON.stringify(body), Date.now()); } finally { await db.close(); }
+  };
   const leads = async (extra, usd) => {
     const run = await one.start("lead", "Hello.", extra);
     await one.is(run);
     await spend(run, usd);
     const start = async (name, max) => one.call({ action: "start", agent_id: "w1", name, content: "c", ...(max ? { max_cost_usd: max } : {}) }, { run, money: await money(run) });
-    const raise = async (body) => {
-      // A raise lands on a run that has not ended: its command is written as the server writes it.
-      const db = await raw(process.env.AGENTRUN_STORE_SCHEMA ? `pg:${process.env.AGENTRUN_STORE_SCHEMA}` : join(one.dir, "agents", "store.sqlite"), { timeout: 30_000 });
-      try { await db.run("INSERT INTO commands (run_id, kind, body, created_at) VALUES (?, 'raise', ?, ?)", run, JSON.stringify(body), Date.now()); } finally { await db.close(); }
-    };
+    const raise = (body) => raised(run, body);
     return { run, start, raise, list: async () => one.call({ action: "list" }, { run, money: await money(run) }) };
   };
   // The cap named is 12, the server's own 6; one dollar here is two of the host's.
@@ -486,6 +487,19 @@ test("a lead's cap is told and counted in the dollars its person reads, a raise 
   // Started by this server, a worker is held to the sum its lead named, in the server's own dollars, and counts as that sum.
   const { maxCostUsd, hostCap } = readLaunchBody((await store.runs.launch(open)).body);
   assert.deepEqual([maxCostUsd, hostCap, (await money(open)).most], [2.5, { usd: 5, rate: 2 }, 5]);
+  // Raised here with no word of the host's dollars, it counts as what its cap now lets it spend in them.
+  await raised(open, { capUsd: 4 });
+  assert.match(await past.start("b", 2.01), /open workers may spend \$8 .*\$2 is left/);
+  // An agent's own cap is in the server's dollars: its worker is held to that, and counts as twice that.
+  assert.equal((await one.api("POST", "/agents", agent("w5", { tools: [], max_cost_usd: 2 }))).status, 201);
+  assert.equal((await one.api("POST", "/agents", agent("lead5", { tools: ["team", "wake"], tool_settings: { team: { agents: ["w5"] } } }))).status, 201);
+  const five = await one.start("lead5", "Hello.", { max_cost_usd: 6, host_cap: { usd: 7, rate: 2 } });
+  await one.is(five);
+  const own = async (name) => one.call({ action: "start", agent_id: "w5", name, content: "c" }, { run: five, money: await money(five) });
+  assert.equal((await own("own")).name, "own");
+  assert.match(await own("more"), /open workers may spend \$4 .*\$3 is left, and this start asks \$4/);
+  const byAgent = readLaunchBody((await store.runs.launch(await one.started("own", five))).body);
+  assert.deepEqual([byAgent.maxCostUsd, byAgent.hostCap], [2, { usd: 4, rate: 2 }]);
   assert.equal((await one.call({ action: "start", agent_id: "w1", name: "p", content: "c", max_cost_usd: 1 }, { run: plain.run, money: { rate: 1 } })).name, "p");
   const same = readLaunchBody((await store.runs.launch(await one.started("p", plain.run))).body);
   assert.deepEqual([same.maxCostUsd, same.hostCap], [1, undefined]);

@@ -31,8 +31,9 @@ export function hostCapIssues(value: unknown, capUsd: number | undefined, limits
 }
 
 /** What a run may spend and how its spending is counted, in the dollars its person reads. `most`: none without a cap.
- *  `rate`: what one dollar of booked cost counts as. `host`: its host said so (host_cap). */
-export type RunMoney = { readonly most?: number; readonly rate: number; readonly host?: true };
+ *  `rate`: what one dollar of booked cost counts as. `host`: its host said so (host_cap). `may`: once a raise came without
+ *  host_cap, what the run's cap here lets it spend, counted so; more than `most` where that was not raised with it. */
+export type RunMoney = { readonly most?: number; readonly rate: number; readonly host?: true; readonly may?: number };
 
 /** A run's money as it stands: its launch's, then each raise and each lower cap a message set, in the order written. A
  *  raise without host_cap leaves the host's last one standing, and the rate never falls, so what was spent before a
@@ -45,16 +46,19 @@ export function moneyOf(
   let host = launch?.hostCap;
   let rate = host?.rate ?? 1;
   let lowered: number | undefined;
+  let unsaid = false;
   for (const { kind, body: given, refused } of commands) {
     const body = (given ?? {}) as Json;
     if (kind === "raise" && !refused && typeof body.capUsd === "number") {
       cap = body.capUsd;
       lowered = undefined;
-      host = hostCapOf(body.host_cap) ?? host;
+      const said = hostCapOf(body.host_cap);
+      unsaid = said === undefined;
+      host = said ?? host;
       rate = Math.max(rate, host?.rate ?? 1);
     } else if (kind === "steer" && body.cap_fence === true && typeof body.max_cost_usd === "number") cap = lowered = body.max_cost_usd;
   }
-  if (host) return { ...(host.usd === "none" ? {} : { most: lowered === undefined ? host.usd : Math.min(host.usd, lowered * rate) }), rate, host: true };
+  if (host) return { ...(host.usd === "none" ? {} : { most: lowered === undefined ? host.usd : Math.min(host.usd, lowered * rate) }), rate, host: true, ...(unsaid && cap !== undefined ? { may: cap * rate } : {}) };
   // Under limits.rates the cap is the host's dollars, so what was spent is counted in them too, at the highest rate.
   const rates = Object.values(launch?.limits?.rates ?? {});
   return { ...(cap === undefined ? {} : { most: cap }), rate: rates.length ? Math.max(...rates) : 1 };

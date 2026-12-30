@@ -15,14 +15,16 @@ test("the cap and the rate that stand: the newest cap named, the highest rate se
   const launch = { maxCostUsd: 6, hostCap: { usd: 12, rate: 2 } };
   assert.deepEqual(moneyOf(launch, []), { most: 12, rate: 2, host: true });
   assert.deepEqual(moneyOf(launch, [raise(11, { usd: 20, rate: 1.5 })]), { most: 20, rate: 2, host: true }, "the rate never falls");
-  assert.deepEqual(moneyOf(launch, [raise(9, { usd: 20, rate: 3 }), raise(10)]), { most: 20, rate: 3, host: true }, "one without it leaves the last");
+  assert.deepEqual(moneyOf(launch, [raise(9, { usd: 20, rate: 3 }), raise(10)]), { most: 20, rate: 3, host: true, may: 30 }, "one without it leaves the last, and says what the run's own cap comes to");
+  assert.deepEqual(moneyOf(launch, [raise(10), raise(11, { usd: 21, rate: 2 })]), { most: 21, rate: 2, host: true });
   assert.deepEqual(moneyOf(launch, [raise(9, { usd: 20, rate: 3 }, "refused")]), { most: 12, rate: 2, host: true });
-  assert.deepEqual(moneyOf({ maxCostUsd: 1, hostCap: { usd: "none", rate: 2 } }, [raise(3)]), { rate: 2, host: true }, "a cap that grows is not told as one");
+  assert.deepEqual(moneyOf({ maxCostUsd: 1, hostCap: { usd: "none", rate: 2 } }, [raise(3)]), { rate: 2, host: true, may: 6 }, "a cap that grows is not told as one");
   assert.deepEqual(moneyOf({ maxCostUsd: 1 }, []), { most: 1, rate: 1 });
   assert.deepEqual(moneyOf({ maxCostUsd: 1 }, [raise(3)]), { most: 3, rate: 1 });
   const lower = { kind: "steer", body: { cap_fence: true, max_cost_usd: 2 }, refused: null };
   assert.deepEqual(moneyOf({ maxCostUsd: 5 }, [lower]), { most: 2, rate: 1 }, "a message lowered it");
   assert.deepEqual(moneyOf(launch, [lower]), { most: 4, rate: 2, host: true });
+  assert.deepEqual(moneyOf(launch, [raise(10), lower]), { most: 4, rate: 2, host: true, may: 4 });
   assert.deepEqual(moneyOf({ maxCostUsd: 12, limits: { timeUsd: 0, otherUsd: 12, allowances: [], rates: { anthropic: 2, fal: 1.5 } } }, []), { most: 12, rate: 2 }, "limits.rates: spending counts in the cap's dollars");
   assert.deepEqual(moneyOf(undefined, []), { rate: 1 });
 });
