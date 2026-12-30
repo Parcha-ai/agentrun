@@ -29,6 +29,7 @@ export const CWD = "/workspace";
 export const NOT_OFFERED = "agentrun: the run decides this itself. From this terminal you can send it messages, and stop it with Esc";
 const TALK_CUT = "agentrun: older parts of this conversation are left out";
 const TALK_UNREAD = "agentrun: the conversation before this question was not read";
+const NOT_SENT = "agentrun: your message was not sent: the run asks you something first. It is back in the editor.";
 const COMPLETED_NOTICE = "agentrun: the run ended while this terminal was away. Its conversation is kept, and your next message here goes on with it.";
 
 /** What parks the TUI instead of dialing or ending: idle pause, a completed run, or a pending question. */
@@ -325,6 +326,10 @@ export class PiScreen {
     this.typed = [];
     /** A question waits to be shown below the conversation (runPiTui): nothing typed before it is sent. */
     this.asking = false;
+    /** The chat's line that says a waiting message goes in later, and whether a history gave that message back for a
+     *  question about to be shown. */
+    this.promise = [];
+    this.gaveBack = false;
     /** Whether the conversation was drawn from the run's timeline. */
     this.talked = false;
     this.n = 0;
@@ -437,6 +442,12 @@ export class PiScreen {
     this.ui.requestRender();
   }
 
+  /** A line saying a waiting message goes in later, taken back if a question keeps the message here (pause). */
+  promised(line) {
+    this.say(line);
+    this.promise = this.chat.children.slice(-2);
+  }
+
   /** Why a message sent by POST did not go in, or is not known to have. */
   notSent(said, kind = "error") { this.say(said, kind), (this.saidOf = inertPlain(String(said))); }
 
@@ -530,12 +541,18 @@ export class PiScreen {
     this.sending = undefined;
     this.unbegun = [];
     this.pending.clear();
+    const unsent = mode === "question" && (this.queued !== undefined || this.gaveBack);
+    this.gaveBack = false;
     if (this.queued) this.restore(this.queued.text);
     this.queued = undefined;
     this.background = 0;
     this.detached(mode === "paused" ? PAUSED_LINK : mode === "completed" ? "ended, send a message to continue" : "waiting for your answer");
     // A question is the run's own words: its joiners stay, as in a message.
     if (!same && notice) this.say(notice, "info", inert);
+    if (unsent) {
+      for (const line of this.promise) this.chat.removeChild(line);
+      this.say(NOT_SENT, "warning");
+    }
     this.drawStatus();
   }
 
@@ -546,7 +563,7 @@ export class PiScreen {
       if (asked) {
         this.remember(text);
         this.queued = { text, followUp };
-        this.say("Waking the run: your message is sent once it is back.");
+        this.promised("Waking the run: your message is sent once it is back.");
       }
       return this.wake(true);
     }
@@ -564,7 +581,7 @@ export class PiScreen {
     // Before the first attach or while reconnecting: one line waits and goes in once the history is drawn.
     if (!this.synced && !this.queued && !this.blocked && !this.sending) {
       this.queued = { text, followUp };
-      return this.say(this.link === "reconnecting" ? "Reconnecting: your message is sent once the run is back." : "Attaching: your message is sent once the run is there.");
+      return this.promised(this.link === "reconnecting" ? "Reconnecting: your message is sent once the run is back." : "Attaching: your message is sent once the run is there.");
     }
     if (!this.synced) {
       this.editor.setText(text);
@@ -684,7 +701,9 @@ export class PiScreen {
     const queued = this.queued;
     this.queued = undefined;
     // A question is about to be shown below: what was typed before it is no answer to it.
-    if (queued) this.asking ? this.restore(queued.text) : this.submit(queued.text, queued.followUp);
+    this.gaveBack = this.asking && queued !== undefined;
+    if (this.gaveBack) this.restore(queued.text);
+    else if (queued) this.submit(queued.text, queued.followUp);
   }
 
   /** One of this terminal's own messages came back: in a turn that runs already, or its own turn begins now. One the run

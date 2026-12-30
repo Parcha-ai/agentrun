@@ -1357,10 +1357,13 @@ test("a timeline that answers an error or never answers: the question is there w
   }
 });
 
+/** Every dial answered after `ms`, the first too (standIn's `dialMs` slows only the ones after it). */
+const slowDial = (ms) => () => sleep(ms);
+
 test("a run with a pending question and a session shows its history, then the question, however soon the run's read comes; no timeline line is drawn", { timeout: 60_000 }, async (t) => {
   // The TUI's dial is slow: the run's read says question long before the history comes.
-  const stand = await standIn(t, { status: "input_required", pending: PORT, dialMs: 800, timeline: pageOf(ROWS) });
-  const run = joined(t, stand);
+  const stand = await standIn(t, { status: "input_required", pending: PORT, answers: slowDial(800), timeline: pageOf(ROWS) });
+  const run = joined(t, stand, { watchMs: 5_000 });
   await shows(run, "Which port?");
   const screen = await onOneLine(run);
   assert.ok(screen.indexOf("hello from the history") >= 0 && screen.indexOf("hello from the history") < screen.indexOf("Which port?"), screen);
@@ -1385,4 +1388,22 @@ test("up arrow gives the person's messages newest first, what was typed here new
   run.term.type(UP);
   await sleep(200);
   assert.equal(await inEditor(run), "first words", "nothing twice");
+});
+
+test("a line sent before the question shows goes back to the editor, and one line says it was not sent in place of the promise to send it", { timeout: 60_000 }, async (t) => {
+  const NOT_SENT = "agentrun: your message was not sent: the run asks you something first. It is back in the editor.";
+  // With no session the timeline is slow to answer; with one the dial is slow to open.
+  const slow = (after, answer) => void setTimeout(() => pageOf(ROWS)(after, answer), 1_500);
+  for (const stand of [await askingRun(t, { timeline: slow }), await standIn(t, { status: "input_required", pending: PORT, answers: slowDial(1_500) })]) {
+    const run = joined(t, stand, { watchMs: 5_000 });
+    await shows(run, "pi on AgentRun");
+    say(run, "too soon");
+    await shows(run, "Attaching: your message is sent once the run is there.");
+    await shows(run, "Which port?");
+    const screen = await onOneLine(run);
+    assert.equal(screen.split(NOT_SENT).length - 1, 1, screen);
+    assert.doesNotMatch(screen, /is sent once/, screen);
+    assert.equal(await inEditor(run), "too soon");
+    assert.deepEqual([stand.seen.messages, stand.seen.ws], [[], []], "nothing sent");
+  }
 });
