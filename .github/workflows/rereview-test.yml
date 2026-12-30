@@ -13,4 +13,5 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      - run: bash .github/rereview/test_setup.sh
       - run: python3 -W ignore .github/rereview/test_rereview.py & python3 .github/rereview/test_jobs.py; a=$?; wait $!; b=$?; exit $((a | b))

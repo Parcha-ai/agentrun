@@ -25,7 +25,8 @@ or dollars the review says so on the pull request.
 
 1. A GitHub App: contents read, pull requests write, checks write, nothing else, installed on this repository.
 2. An AgentRun workspace of its own, with money paid in and no automatic top-up. Its balance is the last limit.
-3. Three environments, each for the default branch alone:
+3. `bash setup.sh <App ID> <the App's .pem file>`, as an admin of the repository. It asks for the keys, shows none of them,
+   makes the three environments for the default branch alone, makes the agent and asks whether to switch the reviewer on:
 
 | Environment | Secrets | The key's rights |
 |---|---|---|
@@ -33,7 +34,6 @@ or dollars the review says so on the pull request.
 | `rereview-cleanup` | `REREVIEW_CLEANUP_KEY` | `agents:write`, `runs:read`; its owner is an admin |
 | `rereview-setup`, a person approves each use | `REREVIEW_SETUP_KEY` | `agentrun:deploy`; deleted after its one use |
 
-4. Repository variables: `REREVIEW_APP_ID`, `REREVIEW_ON` = `on`, `REREVIEW_CLEANUP` = `on`.
-5. Run "Re-review set-up" once.
+It sets the variables `REREVIEW_APP_ID`, `REREVIEW_ON` and `REREVIEW_CLEANUP`.
 
 To switch it off, set `REREVIEW_ON` to anything else.
