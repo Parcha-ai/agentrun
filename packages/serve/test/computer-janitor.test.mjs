@@ -1488,6 +1488,38 @@ test("a sweep says a provider's prepaid credit in one line, a failed read in one
   }
 });
 
+test("a sweep says in one line how many listed computers name a run but no server and how many of them are past their deadline, and nothing when there is none", async () => {
+  const noServer = { "agentrun.run": "run-secret", "agentrun.epoch": "1" };
+  const unlabelled = [
+    { name: "box-ahead", labels: noServer, deadline: AHEAD },
+    { name: "box-late", labels: noServer, deadline: PAST },
+    { name: "box-unread", labels: noServer, deadline: undefined },
+  ];
+  // Each has a server its labels prove, or names no run: none of them is counted.
+  const others = () => [
+    ...theThree(),
+    { name: "by-hash", labels: { "agentrun.run.hash": hashOf("run-live"), "agentrun.epoch": "3" }, deadline: PAST },
+    { name: "owned", labels: { ...noServer, ...ownerLabels({ agent: "agent-1", server: SERVER }) }, deadline: PAST },
+    { name: "no-run", labels: {}, deadline: PAST },
+  ];
+  for (const lifetime of ["janitor", "vendor"]) {
+    for (const [listed, line] of [[[...others(), ...unlabelled], "computers_without_server provider=orgo computers=3 past_deadline=1"], [others(), undefined]]) {
+      const orgo = provider("orgo", listed, { lifetime, listing: lifetime === "vendor" ? "bulk" : undefined });
+      const { list } = orgo.made;
+      let lists = 0;
+      orgo.made.list = async (...asked) => { lists += 1; return list(...asked); };
+      const lines = [];
+      const swept = await sweepServerComputers({ store: store(), computers: computers([orgo], { ORGO_KEY: "k" }), now: () => NOW, log: (said) => lines.push(said) });
+      assert.equal(swept[0].swept.ok, true, JSON.stringify(swept));
+      assert.equal(lists, 1);
+      const said = lines.filter((one) => one.includes("computers_without_server"));
+      assert.equal(said.length, line === undefined ? 0 : 1, said.join());
+      if (line !== undefined) assert.ok(said[0].endsWith(line), said[0]);
+      assert.ok(!said.join().includes("run-secret") && !said.join().includes("box-"));
+    }
+  }
+});
+
 test("no credit is read where nobody reads the log, nor of a provider with no key here", async () => {
   let asked = 0;
   const orgo = provider("orgo", theThree());
