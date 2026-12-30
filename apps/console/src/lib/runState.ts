@@ -134,7 +134,7 @@ export function stateWords(run: Pick<Run, "status" | "state" | "kind" | "pending
   if (cause === "between" && run.idle_paused) return "A message wakes it.";
   if (cause === "team_waits") return run.team!.waiting === 1 ? "One of its workers waits for you." : `${run.team!.waiting} of its workers wait for you.`;
   const missed = missedWakeOf(run);
-  if (cause === "not_woken") return `${missedWords(missed!)} Write to it to go on.`;
+  if (cause === "not_woken") return missedWords(missed!, "Write to it to go on.");
   // Beside one that was missed, a wake whose time is past as well says nothing more.
   if (missed) return wake && !isPast(wake) ? `${missedWords(missed)} ${sleepWords(wake)}` : missedWords(missed);
   return wake && sleepWords(wake);

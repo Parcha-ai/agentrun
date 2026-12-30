@@ -19,8 +19,12 @@ export const wakeReason = (reason: string) => (isCode(reason) ? "It couldn't be 
 export const missedWakeOf = (run: Pick<Run, "status"> & { wake_missed?: MissedWake | null }): MissedWake | null =>
   run.status === "completed" ? run.wake_missed ?? null : null;
 
-/** A code is a refusal: that wake didn't run. A sentence speaks for itself: it can say that nobody knows. */
-export const missedWords = ({ at, reason }: MissedWake) => `Its wake at ${when(at)}${isCode(reason) ? " didn't run." : ":"} ${wakeReason(reason)}`;
+/** The server's reason where nobody knows whether the run heard its wake (serve's run-wakes-host.ts). */
+const MAYBE_MISSED = "Nobody can say whether the run heard this: the wake may have been missed.";
+
+/** That it wasn't woken, what a person can do about it (`next`), and then the server's reason, where it is a sentence. */
+export const missedWords = ({ at, reason }: MissedWake, next?: string) =>
+  [`It ${reason === MAYBE_MISSED ? "may not have been" : "couldn't be"} woken at ${when(at)}.`, next, isCode(reason) ? null : reason].filter(Boolean).join(" ");
 
 /** What says whether a run goes on without a person. */
 export type Sleeper = Pick<Run, "status"> & { error?: { code: string } | null; review?: unknown; pending?: Run["pending"]; wake?: Wake | null };
