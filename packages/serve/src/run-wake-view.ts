@@ -14,7 +14,7 @@ import { type WatchedPull, watchedPull } from "./wake-pull-request.js";
 
 export type NextWake = { trigger_id: string; why: string; /** When it comes; null for one that waits on an event. */ at: string | null; /** Every pull request its live wakes wait for, the next one's or not. */ pull_requests?: WatchedPull[] };
 /** `at`: when the wake was due, or, for one its agent's archive turned off that had no one time, that archive. `reason`: why it did not wake the run, as its firing keeps it: a sentence, or its host's code. */
-export type MissedWake = { at: string; reason: string };
+export type MissedWake = { at: string; reason: string; /** The workers whose news it was to bring. */ workers?: string[] };
 /** What a wake's reason reads as while this server can't read back what to cut from it. */
 const WHY_WITHHELD = "Its reason is withheld: this server can't read now what has to be cut from it.";
 
@@ -135,7 +135,11 @@ function waitedOut(row: TriggerRow, now: number): boolean {
 /** Whether none of `firings` is news of the pull request. */
 const unheard = (firings: readonly FiringRow[]): boolean => firings.every((one) => one.status === "skipped" && one.reason === WAKE_MOVED);
 
-type Came = { row: TriggerRow; at: number; firing?: FiringRow; /** When it ended, where that is not `at`. */ endedAt?: number; reason?: string };
+/** The workers whose news the firings `of` keep, each once, in the order it came. */
+const namesIn = (of: readonly FiringRow[]): string[] =>
+  [...new Set([...of].sort((a, b) => a.nominalAt - b.nominalAt).flatMap(({ attrs }) => { const name = (attrs as { worker?: unknown } | null)?.worker; return typeof name === "string" ? [name] : []; }))];
+
+type Came = { row: TriggerRow; at: number; firing?: FiringRow; /** Of a team's wake: whose news it held, with those told with it. */ workers?: string[]; /** When it ended, where that is not `at`. */ endedAt?: number; reason?: string };
 /** Whether `one` came after `other`. An archived agent's wake came with the archive, whatever time it was set for; of
  *  two of those, the one set for later. */
 function newer(one: Came, other: Came | undefined): boolean {
@@ -157,11 +161,11 @@ async function missedWakes(store: Pick<Store, "triggers" | "commands">, rows: re
     const out = waitedOut(row, now);
     const came: Came[] = out && unheard(firings) ? [{ row, at: lastOf(wakeOf(row.target)!), reason: WAKE_UNHEARD }]
       : agentArchived(row) && !out ? [{ row, at: archivedDue(row), endedAt: wakeEndedAt(row), reason: WAKE_AGENT_ARCHIVED }]
-      : firings.filter((firing) => !elsewhere(firing)).map((firing) => ({ row, at: firing.nominalAt, firing }));
+      : firings.filter((firing) => !elsewhere(firing)).map((firing) => ({ row, at: firing.nominalAt, firing, workers: namesIn(firings.filter((one) => one === firing || one.reason === wakeToldWith(firing.key))) }));
     for (const one of came) if (newer(one, newest.get(runId))) newest.set(runId, one);
   }));
   const missed = new Map<string, MissedWake>();
-  await Promise.all([...newest].map(async ([runId, { row, at, firing, endedAt = at, reason = "" }]) => {
+  await Promise.all([...newest].map(async ([runId, { row, at, firing, workers, endedAt = at, reason = "" }]) => {
     if (firing) {
       if (firing.status !== "skipped" && firing.status !== "failed") return;
       // No row keeps when it ended: its trigger says when it was put to rest, its own bound when it was given up.
@@ -172,7 +176,7 @@ async function missedWakes(store: Pick<Store, "triggers" | "commands">, rows: re
       reason = firing.reason ?? firing.error?.message ?? "";
     }
     if ((await store.commands(runId, 0)).some((one) => typeof (one.body as { message_id?: unknown } | null)?.message_id === "string" && one.refused === null && one.createdAt > endedAt)) return;
-    missed.set(runId, { at: new Date(at).toISOString(), reason: await shownReason(reason, runId, cut) });
+    missed.set(runId, { at: new Date(at).toISOString(), reason: await shownReason(reason, runId, cut), ...(workers?.length ? { workers } : {}) });
   }));
   return missed;
 }

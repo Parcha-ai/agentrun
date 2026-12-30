@@ -1393,6 +1393,9 @@ export interface Triggers {
    *  none. Proven as team-proof.ts workerOf proves one: by the start row the server wrote for that lead and name, which
    *  started that run in the lead's workspace. Never by the lead's wake: its tidying or the run itself may remove that. */
   workersOf(leads: readonly string[]): Promise<Map<string, number>>;
+  /** Those of the runs `leads` with a worker that may wait for its person: its turn was stopped, or it is listed as waiting,
+   *  or has moved since it was listed. One too many at most, never one too few: the caller reads those itself. */
+  mayWait(leads: readonly string[]): Promise<Set<string>>;
   /** Whose worker each of `runs` is and its name there, by its id, by the same proof: `starts` are the ids of the start
    *  rows their labels name. None for a run no such row started, and for one whose lead was purged. */
   leadsOf(runs: readonly string[], starts: readonly string[]): Promise<Map<string, { readonly lead: string; readonly name: string }>>;

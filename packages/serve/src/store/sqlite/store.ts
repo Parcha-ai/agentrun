@@ -1711,6 +1711,12 @@ class SqliteStore implements Store, LeaseStore {
         const rows = await db.all<{ lead: string; workers: number | string }>(`SELECT ${startLead} AS lead, COUNT(DISTINCT t.id) AS workers ${startedRuns} AND ${startLead} IN (${marks(leads)}) GROUP BY ${startLead}`, ...leads);
         return new Map(rows.map((row) => [row.lead, Number(row.workers)]));
       },
+      mayWait: async (leads) => {
+        if (leads.length === 0) return new Set();
+        const rows = await db.all<{ lead: string }>(`SELECT DISTINCT ${startLead} AS lead ${startedRuns} AND ${startLead} IN (${marks(leads)})
+          AND (w.state = 'stopped' OR (w.state NOT IN (${FINAL_SQL}) AND COALESCE(w.list_status, 'input_required') = 'input_required'))`, ...leads);
+        return new Set(rows.map((row) => row.lead));
+      },
       leadsOf: async (runs, starts) => {
         if (starts.length === 0) return new Map();
         const rows = await db.all<{ id: string; lead: string; name: string }>(`SELECT w.id AS id, ${startLead} AS lead, ${inTeam(["team", "name"])} AS name ${startedRuns} AND l.purged_at IS NULL AND t.id IN (${marks(starts)}) AND w.id IN (${marks(runs)})`, ...starts, ...runs);

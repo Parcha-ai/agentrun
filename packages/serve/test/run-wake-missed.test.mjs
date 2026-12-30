@@ -56,6 +56,13 @@ test("the newest wake whose time came speaks for the run", async () => {
   assert.equal(await missed([refused, wake("x", [["sent", DUE + HOUR]])], [DUE + HOUR + 1]), undefined, "one that was told");
 });
 
+test("a team's wake names the workers whose news it held, each once, with those told with it", async () => {
+  const team = wake("w", [["skipped", DUE + 2, wakeToldWith("w-1")], ["skipped", DUE + 3, NO], ["skipped", DUE, wakeToldWith("w-1")], ["skipped", DUE + 1, wakeToldWith("w-1")], ["skipped", DUE - DAY, wakeToldWith("another")]], rests(DUE + 4, NO));
+  for (const [n, worker] of ["b", "c", "a", "a", "before"].entries()) team.firings[n].attrs = { worker };
+  assert.deepEqual(await missed([team]), { at: iso(DUE + 3), reason: NO, workers: ["a", "b", "c"] });
+  assert.equal(await missed([team], [DUE + 5]), undefined, "gone once the lead goes on");
+});
+
 test("what ended for another reason than its own is passed over", async () => {
   const refused = wake("w", [["skipped", DUE, NO]], rests(DUE, NO));
   for (const [what, one] of [
