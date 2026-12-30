@@ -465,9 +465,10 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
       {sdk && <p className="border-t px-5 py-4 text-small text-muted-foreground md:px-8">{backendSdkLabel(sdk)} runs in your backend. Start, stop and follow up through that application's controls. AgentRun records the result and checked learning.</p>}
       {/* While a call waits on an approval, a message declines it, as its reason: the box says so. */}
       {/* It answers nothing, so the lead's page shows it too; an archived run takes no message, with a key or without. */}
-      {keyOnly && !run.archived_at && !(tab === "team" && team?.opened) && <p className="border-t px-5 py-4 text-small text-muted-foreground md:px-8">{keyOnly}</p>}
-      {view.canMessage && boxHere && (
-        <div className="border-t px-5 py-4 md:px-8"><div className="mx-auto max-w-4xl"><Composer mode={view.messageMode!} asks={waitsOn} onSend={onMessage && ((text) => onMessage(text, run.pending?.kind === "question" ? run.pending.asked_at : undefined))} purpose={tab === "team" && team ? TO_THE_LEAD[view.messageMode!] : approval ? DECLINES : ask && askMode ? NOT_THE_ASK[askMode] : undefined} /></div></div>
+      {keyOnly && !run.archived_at && !boxHere && !team?.opened && <p className="border-t px-5 py-4 text-small text-muted-foreground md:px-8">{keyOnly}</p>}
+      {/* One box whether it takes a message now or not, so a draft outlives the end of the turn it was written in. */}
+      {offered.canMessage && boxHere && !(keyOnly && run.archived_at) && (
+        <div className="border-t px-5 py-4 md:px-8"><Composer closed={keyOnly ?? undefined} mode={offered.messageMode!} asks={waitsOn} onSend={onMessage && ((text) => onMessage(text, run.pending?.kind === "question" ? run.pending.asked_at : undefined))} purpose={tab === "team" && team ? TO_THE_LEAD[offered.messageMode!] : approval ? DECLINES : ask && askMode ? NOT_THE_ASK[askMode] : undefined} /></div>
       )}
       {open && <ArtifactViewer file={open.file} text={open.text} notice={open.notice} onClose={close} files={files} onOpen={show} src={fileUrl?.(open.file.path)} reads={frameReads} />}
     </div>

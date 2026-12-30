@@ -1,4 +1,5 @@
-import { createElement } from "react";
+import { act, createElement } from "react";
+import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { RunDetail } from "./RunDetail";
@@ -305,6 +306,39 @@ describe("RunDetail, a run that spends only its caller's model keys", () => {
     const shown = html(keyed(completed, { archived_at: "2026-11-05T09:00:00Z" }));
     expect(words(shown)).not.toContain(ONLY_BY_KEY);
     expect(boxed(shown)).toBe(false);
+  });
+
+  it("keeps what was written when the turn ends, to read and not to send, and gives the box back with the next turn", () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    const host = document.body.appendChild(document.createElement("div")), root = createRoot(host);
+    const sent: string[] = [];
+    const show = (run: Run) => act(() => root.render(createElement(RunDetail, { run, agentName: "invoice-checker", messages: messageFeatures, harnessSteers: true, rows: [], files: [], actions: {}, onMessage: (text: string) => { sent.push(text); } })));
+    const box = () => host.querySelector<HTMLTextAreaElement>("#composer");
+    const send = () => [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Send");
+    const write = (text: string) => act(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(box(), text);
+      box()!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const working = keyed({ ...completed, status: "working", state: "working", ended_at: null } as Run);
+    try {
+      show(working);
+      write("Also check the March invoice.");
+      for (const ended of [keyed(completed), keyed({ ...stopped.run, run_id: completed.run_id })]) {
+        show(ended);
+        expect([box()?.value, box()?.readOnly, send()]).toEqual(["Also check the March invoice.", true, undefined]);
+        expect(times(host.textContent ?? "", ONLY_BY_KEY)).toBe(1);
+        act(() => { box()!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); });
+        expect(sent).toEqual([]);
+      }
+      show(working);
+      expect([box()?.value, box()?.readOnly, send()?.disabled]).toEqual(["Also check the March invoice.", false, false]);
+      expect(host.textContent).not.toContain(ONLY_BY_KEY);
+      // Nothing written: the sentence alone.
+      write("");
+      show(keyed(completed));
+      expect(box()).toBeNull();
+      expect(times(host.textContent ?? "", ONLY_BY_KEY)).toBe(1);
+    } finally { act(() => root.unmount()); host.remove(); }
   });
 
   it("says it beside the wake a resting run sleeps for", () => {
