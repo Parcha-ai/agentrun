@@ -1339,6 +1339,22 @@ test("off, the tools, the routes, the capabilities and the document are as witho
   assert.deepEqual(fields(["location", "live_location"]).wants, fields(["location"]).wants);
 });
 
+test("a fifth question run into a fourth that asks to follow the person: it is asked in words, and nothing is shared", { timeout: 60_000 }, async (t) => {
+  const { api, start, store } = await setup(t);
+  const plain = ["Which day?", "Which hour?", "How many?"].map((question) => ({ question }));
+  const alone = await start(...plain, live);
+  await follow(api, alone.id, ["input_required"]);
+  assert.deepEqual((await alone.view()).pending.questions[3], { question: live.question, multiSelect: false, wants: "location", live: true });
+  const run = await start(...plain, live, { question: "And with whom?" });
+  await follow(api, run.id, ["input_required"]);
+  const { questions } = (await run.view()).pending;
+  assert.deepEqual([questions.length, questions[3]], [4, { question: `${live.question}\nAnd with whom?`, multiSelect: false }]);
+  const words = [0, 1, 2].map((question) => ({ question, text: "Any." }));
+  refused(await run.post([...words, { question: 3, given: { ...gate(), live: true } }]), "answers[3].given", "not_allowed");
+  await nothing(store, run);
+  assert.equal((await run.put({ at: at(10) })).status, 404);
+});
+
 test("a question that names the live place as what it wants is asked in words", async () => {
   const tool = askPersonWith(["location", "live_location"]);
   const input = tool.prepareArguments({ questions: [{ ...live, wants: "live_location" }, live] });
