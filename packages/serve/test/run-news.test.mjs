@@ -79,8 +79,8 @@ async function leading(t, { wake = null, faux = FAUX_WAKE, cap = 1, leadCap = 1,
       assert.equal((await api("PATCH", `/triggers/${startRowId(lead, name)}`, { enabled: false })).status, 200);
       return until(async () => (await server.store.runs.list({ labels: { started_by: lead, worker: name } }))[0]?.id, 60_000, `run of ${name}`);
     },
-    /** Until the lead's wakes hold `n` firings. */
-    heard: (n) => until(async () => (await firings()).length >= n, 60_000, `${n} firings`),
+    /** Until the lead's wakes hold `n` firings, each that waits with the time it is told at: the server writes that after it. */
+    heard: (n) => until(async () => (await firings()).length >= n && (await Promise.all((await triggers()).map((one) => server.store.triggers.pending(one.id)))).flat().every((firing) => firing.retryAt !== null), 60_000, `${n} firings`),
     /** The clock moved on by `ms`, once the timer is armed for then or sooner. */
     after: async (ms) => {
       const at = clock.now() + ms;
