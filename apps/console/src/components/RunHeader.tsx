@@ -27,9 +27,10 @@ import { backendSdkLabel, backendSdkOf } from "@/lib/backendSdk";
  *  run that has not ended, here and beside a budget pause's banner. */
 export type RunActions = { onStop?: () => void; onCancel?: () => void; onArchive?: () => void; onRaiseCap?: (usd: number) => Promise<RaiseAnswer>; onRemoveWake?: (triggerId: string) => void; busy?: "stop" | "cancel" | "archive" | "wake" | null };
 
-/** A run that leads a team, as its header says it: what it said last (`said`, where the page shows the team), and whether a
- *  stop would still end anything of it (`open`): a worker, or the wake of a lead that sleeps and could start more. */
-export type LeadsTeam = { said?: string | null; open: boolean };
+/** A run that leads a team, as its header says it: what it said last (`said`) and whether a worker `asks`, both where the
+ *  page shows the team (`shown`: a phone's header then leaves the run's facts to the other tabs, so the tiles are seen), and
+ *  whether a stop would still end anything of it (`open`): a worker, or the wake of a lead that sleeps and could start more. */
+export type LeadsTeam = { said?: string | null; open: boolean; shown?: boolean; asks?: boolean };
 /** The run that started this one, as the way back to it, and this one's name in its team. */
 export type LedBy = { run_id: string; title: string; name: string };
 
@@ -79,6 +80,7 @@ export function RunHeader({ run, agentName, embedded = false, actions = {}, cost
   const [raising, setRaising] = useState(false);
   const budget = run.pending?.kind === "budget" ? run.pending : null;
   const Title = embedded ? "h2" : "h1";
+  const fact = cn("font-mono", team?.shown && "max-sm:hidden");
   const onPlan = !!planOf(run.cost);
   // ChatGPT's usage page is for a ChatGPT plan's run only.
   const chatGPTPlan = onPlan && !["claude_code", "opencode_go"].includes(planOf(run.cost)?.on ?? "");
@@ -116,23 +118,23 @@ export function RunHeader({ run, agentName, embedded = false, actions = {}, cost
             <StatusBadge run={run} />
             {archived && <Chip tone="muted">Archived</Chip>}
             {run.approvals === "never" && <Chip tone="warning" title="This run's agent never asks: no call of it waits for you.">Unattended</Chip>}
-            <span className="font-mono"><RunKind run={run} named /> · rev {run.agent_version}{ranIn && ` · ${ranIn}`}</span>
-            {model && <span className="font-mono" data-run-model title={modelLabel(model, null).title}>{modelLabel(model, null).text}</span>}
+            <span className={fact}><RunKind run={run} named /> · rev {run.agent_version}{ranIn && ` · ${ranIn}`}</span>
+            {model && <span className={fact} data-run-model title={modelLabel(model, null).title}>{modelLabel(model, null).text}</span>}
             {cli && <span className="font-mono">{cliRunLabel(cli.runtime)} · {cli.model ?? "Model not reported"}</span>}
             {sdk && <span className="font-mono">{backendSdkLabel(sdk)} · {run.sdk?.model ?? "Model not reported"}</span>}
-            <span className="font-mono">{when(run.created_at)}</span>
+            <span className={fact}>{when(run.created_at)}</span>
             {/* A workflow run's cost is its graph's totals (`costText`), the same the totals bar shows. Beside it, the run's
                 spend cap when it has one, as the run is read now (a raise reads the run again, so the new cap shows). */}
             {/* A run on the ChatGPT plan says so, with where its usage is managed: ChatGPT's settings, in a new tab. The
                 graph's totals are dollars alone, so a workflow on the plan reads its run's cost (tokens, the plan). */}
             {costText !== undefined && !onPlan ? <span className="font-mono" title="The run's decisions and model calls, as the providers priced them">{costOfCap(run.cost, cap, { text: costText })}</span>
-              : <span className="font-mono" title={costTitle(run.cost, runEnded(run.status))}>{costOfCap(run.cost, cap, { ended: runEnded(run.status) })}{chatGPTPlan && <> · <ManageUsage /></>}</span>}
+              : <span className={fact} title={costTitle(run.cost, runEnded(run.status))}>{costOfCap(run.cost, cap, { ended: runEnded(run.status) })}{chatGPTPlan && <> · <ManageUsage /></>}</span>}
             {/* Its model requests' tokens (costbasis/1 `cost.tokens`), beside what they cost. */}
-            {tokensWords(run.cost) && <span className="font-mono" data-run-tokens title={TOKENS_TITLE}>{tokensWords(run.cost)}</span>}
+            {tokensWords(run.cost) && <span className={fact} data-run-tokens title={TOKENS_TITLE}>{tokensWords(run.cost)}</span>}
             <LearningChips run={run} link />
             <ScheduleChip run={run} />
           </div>
-          {team?.said && <p className="mt-2 line-clamp-2 max-w-prose break-words text-lead max-sm:mt-0 max-sm:basis-full" title={team.said}>{team.said}</p>}
+          {team?.said && <p className={cn("mt-2 line-clamp-2 max-w-prose break-words text-lead max-sm:mt-0 max-sm:basis-full", team.asks && "max-sm:hidden")} title={team.said}>{team.said}</p>}
           {run.review && <p className="mt-2 text-body text-warning-text max-sm:mt-0 max-sm:basis-full">{run.status === "completed" && "Needs review: "}{run.review.reason}</p>}
           {wake && (
             <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-2 text-body text-muted-foreground max-sm:mt-0 max-sm:basis-full">
