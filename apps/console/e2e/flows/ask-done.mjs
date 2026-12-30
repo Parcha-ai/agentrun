@@ -23,10 +23,11 @@ export default {
     check(started.status === 202, `starting the run answered ${started.status}`);
     const runId = started.body.run_id;
     const runPath = `/v2/runs/${encodeURIComponent(runId)}`;
-    const runRead = (kind) => page.waitForResponse(async (r) => {
+    const readAs = (is) => page.waitForResponse(async (r) => {
       if (r.request().method() !== "GET" || new URL(r.url()).pathname !== runPath || !r.ok()) return false;
-      return (await r.json().catch(() => null))?.pending?.kind === kind;
+      return is(await r.json().catch(() => null));
     });
+    const runRead = (kind) => readAs((run) => run?.pending?.kind === kind);
 
     const asked = runRead("browser");
     await page.goto(`${base}/#/runs/${encodeURIComponent(runId)}`);
@@ -59,8 +60,9 @@ export default {
     await box.press("Enter");
     await page.getByRole("alert").getByText("Not sent: what the run waits on changed while you wrote.").waitFor();
     check(messages.length === 0 && await box.inputValue() === "Sign in with the second account", `the first Enter must send nothing and keep the words: ${JSON.stringify(messages)}`);
+    const ended = readAs((run) => run?.status === "completed");
     await box.press("Enter");
-    await page.getByText("Thanks.").first().waitFor();
+    await ended;
     check(messages.length === 1 && messages[0].content === "Sign in with the second account" && messages[0].question_asked_at === next.asked_at, `the second Enter must answer the question asked at ${next.asked_at}, once: ${JSON.stringify(messages)}`);
   },
 };
