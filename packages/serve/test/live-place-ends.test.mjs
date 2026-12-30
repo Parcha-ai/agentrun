@@ -2,6 +2,9 @@
 // leaves none: each pair in both orders, by a server's store and a runner's. A message that opens no turn leaves it. Every
 // place here is the Brandenburg Gate's.
 import assert from "node:assert/strict";
+import { mkdtemp, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
@@ -11,9 +14,10 @@ import { IDLE_PAUSED_WORDS } from "../dist/idle-pause.js";
 import { HOLD_TURN, KINDS } from "../dist/runner/journal-kinds.js";
 import { wakeTarget } from "../dist/run-wakes.js";
 import { HOST_PHASE } from "../dist/timeline/index.js";
-import { CommandRaced, RunFinal } from "../dist/store/index.js";
+import { CommandRaced, openStore, RunFinal } from "../dist/store/index.js";
 import { queued, storeOn, T0 } from "./store-helpers.mjs";
-import { client, onPostgres, raw, schemaOf } from "./store-target.mjs";
+import { client, onPostgres, raw, schemaOf, serverStoreOnTarget } from "./store-target.mjs";
+import { agent, answered, follow, serve } from "./support.mjs";
 
 const given = { latitude: 52.52, longitude: 13.38, accuracy_m: 1000, at: new Date(T0).toISOString(), live: true };
 
@@ -203,6 +207,44 @@ test("the write that ends a shared place finds it by its key and touches no row 
   const [again, ...bound] = endsLive("run-shares", "other");
   assert.equal((await direct.run(again, ...bound)).changes, 1, "where one is shared, that row alone");
   assert.deepEqual([await shares.left(), await shares.why()], [undefined, "other"]);
+});
+
+test("shared, ended and shared again by the server's own routes, then parked by a release: the release lands, with one word on the end and no place", { timeout: 120_000 }, async (t) => {
+  await serverStoreOnTarget();
+  const { api, store, data } = await serve(t, { faux: new URL("./fixtures/faux-live-place.mjs", import.meta.url).pathname, deviceAnswers: "location", liveLocation: "1" });
+  const runner = await openStore({ dataDir: data, role: "runner" });
+  try {
+    await answered(api("POST", "/agents", agent("guide", { tools: ["ask_person"] })), 201);
+    const steps = await mkdtemp(join(tmpdir(), "live-place-"));
+    const questions = [{ question: "Where are you?", wants: "location", live: true }];
+    const id = (await answered(api("POST", "/agents/guide/runs", { input: { content: JSON.stringify({ steps, questions }) } }), 202)).body.run_id;
+    const place = { latitude: 52.52, longitude: 13.38, accuracy_m: 1000, at: new Date(Date.now() - 60_000).toISOString() };
+    const share = async () => {
+      await follow(api, id, ["input_required", "failed"]);
+      const { pending } = (await api("GET", `/runs/${id}`)).body;
+      await answered(api("POST", `/runs/${id}/messages`, { answers: [{ question: 0, given: { ...place, live: true } }], question_asked_at: pending.asked_at }), 202);
+      // Taken up again: a runner has the run.
+      for (const end = Date.now() + 30_000; ; await new Promise((resolve) => setTimeout(resolve, 20))) {
+        const row = await store.runs.get(id);
+        if (row.state === "running" && row.runner !== null) return row;
+        assert.ok(Date.now() < end, `the run works again: ${row.state}`);
+      }
+    };
+    const rows = () => Promise.all([liveKey(id), liveOverKey(id)].map((key) => store.settings.get(key)));
+    await share();
+    assert.equal((await api("DELETE", `/runs/${id}/location`)).status, 204);
+    assert.deepEqual(await rows(), [undefined, "stop"]);
+    await writeFile(`${steps}/1`, "ask live");
+    const { runner: name, epoch } = await share();
+    const [shared, why] = await rows();
+    assert.deepEqual([shared.point.latitude, why], [52.52, undefined], "a new sharing takes the word on the last one's end away");
+
+    await runner.release({ runId: id, runner: name, epoch }, { state: "parked" });
+    assert.equal((await store.runs.get(id)).state, "parked");
+    assert.deepEqual(await rows(), [undefined, "other"]);
+  } finally {
+    await runner.close();
+  }
 });
 
 test("a pause with nothing to do ends the shared place, and a wake the run set itself, which opens it then, any that is there, each in its own write", { timeout: 60_000 }, async (t) => {
