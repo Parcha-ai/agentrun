@@ -1575,6 +1575,11 @@ export type RunFileList = {
   files: Array<RunFile>;
   complete: boolean;
   truncated: boolean;
+  folder_sync_failed?: {
+    reason: "timeout" | "computer_gone" | "failed";
+    message: string;
+    at: string | null;
+  };
 };
 
 export type RunFile = {

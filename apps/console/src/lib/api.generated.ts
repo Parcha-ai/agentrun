@@ -1948,6 +1948,11 @@ export interface components {
     files: components["RunFile"][];
     complete: boolean;
     truncated: boolean;
+    folder_sync_failed?: {
+      reason: "timeout" | "computer_gone" | "failed";
+      message: string;
+      at: string | null;
+    };
   };
   RunList: {
     runs: components["RunSummary"][];
