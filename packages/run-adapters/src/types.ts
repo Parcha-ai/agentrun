@@ -763,6 +763,9 @@ export interface AdapterSession {
   /** Whether the turn last sent was told to stop here (interrupt), so a host that parks on one of its calls can tell that
    *  the call goes with the turn. Absent: the harness's calls never park beside others that still run. */
   readonly stopped?: boolean;
+  /** Whether a client stopped the open turn, by the session's own record and in whichever process: a host that takes the run
+   *  over leaves that turn stopped. Absent: its record doesn't say. */
+  readonly stoppedOnRecord?: boolean;
   /** Resolves when the turn in flight ends. `reason`: its engine's own word for a failed end, for the host's log alone:
    *  it is no error of the turn's, so the run's end never reads it. */
   turnEnd(): Promise<{ status: TurnStatus; error?: string; reason?: string }>;
@@ -795,6 +798,9 @@ export interface AdapterSession {
    *  have it (it was handed to the program, which ended before it wrote it). `steer` under the same id places nothing, so
    *  only a new turn delivers it. False while a turn runs or is open. */
   lost?(id: string): Promise<boolean>;
+  /** Whether recovering the open turn will carry a previously placed message again. A pending message
+   *  awaits its first delivery. Absent when the session cannot tell. */
+  resendsOnRecovery?(id: string): Promise<boolean>;
   /** The session's own model route, for a request the host sends beside the harness's own (a learned workflow's model
    *  node): its model proxy's address with a side key minted for `label` (ModelProxy.sideKey), the model its policy
    *  takes and the API it speaks. Undefined while no proxy is up (no turn has attached one yet). Every model request of
@@ -833,6 +839,9 @@ export interface AdapterFacts {
   /** An answer a stop cuts while it is written is not in its conversation afterwards: a host tells the model what it had
    *  written. Absent: it keeps the cut answer, or nothing says it drops it. */
   readonly dropsCutAnswer?: true;
+  /** A message handed to it before its runner was lost is looked for in its saved session by the next one, which sends it no
+   *  second time. Absent: the host goes by its own record alone. */
+  readonly promptFromSession?: true;
   /** Its own sub-agents, which the host counts, checks, saves and shows. Absent: it has none, and the host offers none. */
   readonly subagents?: SubagentFacts;
   /** How many times the harness resumes an answer its model's output limit cut, itself, inside one turn (a CLI's own

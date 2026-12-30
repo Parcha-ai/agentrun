@@ -21,6 +21,7 @@ import { type RunCut, underCut } from "./run-cut.js";
 import { graphPaused } from "./run-pause-state.js";
 import { CANCEL_PHASE_ID, usageWordsOf, WITHHELD_SIGN_IN } from "./run-view.js";
 import { ChangeClock, type Page, RowLog } from "./rows.js";
+import { logLine } from "./log-line.js";
 import { cutsAsText, fileEntry, FILE_LIST_CAP, fileListOf, listFiles, RUN_FILE_CUT_MAX, sendFile, type FileView } from "./run-files.js";
 import { typeOf } from "./file-types.js";
 import { readLaunchBody } from "./run-launch.js";
@@ -72,6 +73,8 @@ export interface RunReadsDeps {
   /** What makes a cut read's cut: the server's cut worker (cutInWorker) unless a test names another, to see that the read
    *  answers the worker's text and refuses what the worker refuses. */
   readonly cut?: typeof cutInWorker;
+  /** The server's log: each list of a run's files says what it cost there. */
+  readonly log?: (line: string) => void;
 }
 
 /** A run's files, through its Workspace (listRunFiles): every file, path-sorted, cut at the cap. A run with no folder lists
@@ -89,7 +92,14 @@ export async function listRunFiles(store: RunReadsStore, runId: string, deps: Ru
   const { files, deep } = await unlessPurged(store, runId, deps, async () => {
     const workspace = await deps.runWorkspace(store, runId);
     // A folder the run made named recordings is not listed: the route's recordings/ is the run's recordings.
-    return workspace ? await listFiles(workspace, FILE_LIST_CAP, { owned: (name) => name === RECORDINGS }) : { files: [] as FileView[], deep: false };
+    if (!workspace) {
+      deps.log?.(logLine("run_files_list", { run: runId, pages: 0, ms: 0 }));
+      return { files: [] as FileView[], deep: false };
+    }
+    const began = performance.now();
+    const found = await listFiles(workspace, FILE_LIST_CAP, { owned: (name) => name === RECORDINGS });
+    deps.log?.(logLine("run_files_list", { run: runId, pages: found.pages, ms: Math.round(performance.now() - began) }));
+    return found;
   });
   files.sort((a, b) => a.path.localeCompare(b.path));
   const { files: listed, complete, truncated } = fileListOf(files, deep);
