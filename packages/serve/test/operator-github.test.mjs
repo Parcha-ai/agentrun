@@ -285,7 +285,52 @@ test("revokeInstallationToken revokes at GitHub's API with `Authorization: token
   await revokeInstallationToken(minted.token, github.url);
   assert.equal(await reads(), 401, "revoked");
   assert.equal((await (await fetch(`${github.url}/_faux/revoked`)).json()).revoked, 1);
-  await revokeInstallationToken(minted.token, "http://127.0.0.1:9");
+  assert.match(await revokeInstallationToken(minted.token, "http://127.0.0.1:9", { againMs: 1 }), /^no answer$/);
+});
+
+/** A GitHub that answers each revoke with the next of `statuses`, the last one for good; `null` answers nothing. */
+async function revoking(t, ...statuses) {
+  const seen = [];
+  const server = createServer((req, res) => {
+    seen.push([req.method, req.url]);
+    const status = statuses.length > 1 ? statuses.shift() : statuses[0];
+    if (status !== null) res.writeHead(status).end();
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => (server.close(resolve), server.closeAllConnections())));
+  return { url: `http://127.0.0.1:${server.address().port}`, seen };
+}
+
+for (const [what, statuses, tries, why] of [
+  ["a 204", [204], 1, undefined],
+  ["a 503, then a 204", [503, 204], 2, undefined],
+  ["a 429, then a 204", [429, 204], 2, undefined],
+  ["no answer, then a 401: the first try reached it", [null, 401], 2, undefined],
+  ["a 404: gone already", [404], 1, undefined],
+  ["two 503s", [503], 2, "HTTP 503"],
+  ["no answer twice", [null], 2, "no answer"],
+  ["a 403, which a second try can't change", [403], 1, "HTTP 403"],
+]) test(`a revoke GitHub answers with ${what}: ${tries === 1 ? "one try" : "two tries"}, ${why ? "not confirmed" : "revoked"}`, async (t) => {
+  const github = await revoking(t, ...statuses);
+  assert.equal(await revokeInstallationToken(TOKEN, github.url, { tryMs: 300, againMs: 1 }), why);
+  assert.deepEqual(github.seen, Array(tries).fill(["DELETE", "/installation/token"]));
+});
+
+test("a release says in one line how many tokens GitHub did not confirm revoked, without a token, and ends", async (t) => {
+  const said = t.mock.method(console, "warn", () => undefined);
+  const lines = () => said.mock.calls.map((call) => call.arguments.join(" "));
+  const answers = () => ["one", "two", "three"].map((name, n) => ({ token: `${TOKEN}-${name}`, expiresAt: 1_000_000 + (n + 1) * 60 * MINUTE }));
+  const spent = async (revoke) => {
+    const run = tokensOver(answers(), { run: "run_1", revoke });
+    for (let n = 0; n < 3; n++) (await run.tokens.current(), run.move(46 * MINUTE));
+    await run.tokens.release();
+  };
+  await spent(async () => undefined);
+  assert.deepEqual(lines(), [], "all revoked: nothing said");
+  await spent(async (token) => { if (token.endsWith("two")) return "HTTP 503"; if (token.endsWith("three")) throw new Error(`no ${token}`); });
+  assert.equal(lines().length, 1);
+  assert.match(lines()[0], /run run_1: GitHub did not confirm that 2 of the run's 3 GitHub tokens are revoked \(HTTP 503; the revoke failed\)/);
+  assert.ok(!lines()[0].includes(TOKEN));
 });
 
 /** A run's hands over `workspace` (and a computer when given), each command handed `token` by a claim's tokens. */
