@@ -983,7 +983,8 @@ export class PiScreen {
     this.ui.requestRender();
     const sent = { text: inert(asked.send.message).trim(), preview };
     sent.before = this.unread ? Infinity : this.mine.get(sent.text) ?? 0;
-    this.out = this.out.filter((one) => one.text !== sent.text || !(one.lost || (one.answered && this.holds(one))));
+    // An answered message that is drawn is done with, whatever its words: a long connection keeps none of them.
+    this.out = this.out.filter((one) => !((one.lost && one.text === sent.text) || (one.answered && this.holds(one))));
     sent.ahead = this.out.filter((one) => one.text === sent.text && !this.holds(one)).length;
     this.out.push(sent);
     this.unbegun.push(sent);

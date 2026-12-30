@@ -2575,6 +2575,17 @@ test("a conversation drawn before the lost answer is told says the run has the m
   assert.deepEqual([count(chatText(screen), MAYBE), count(chatText(screen), HAS_IT)], [0, 1]);
 });
 
+test("a long connection keeps none of the messages the run took and drew", async () => {
+  const screen = new PiScreen({ terminal: terminal(), runId: "run-1", send: async () => ({}) });
+  screen.frame({ history: [] });
+  for (const text of ["one", "two", "three", "two"]) {
+    screen.submit(text);
+    await settle(0);
+    assert.deepEqual(screen.out.map((one) => one.text), [text], "the ones before it are done with");
+    screen.frame({ message: { type: "message_end", message: { role: "user", content: [{ type: "text", text }] } } });
+  }
+});
+
 const lose = { disconnected: true, lostAck: true, error: { message: MAYBE } };
 const refuse = { error: { message: "agentrun: refused" } };
 const old = { history: [goOn] };
