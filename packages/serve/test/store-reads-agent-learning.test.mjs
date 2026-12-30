@@ -12,6 +12,7 @@ import { storeOn, T0 } from "./store-helpers.mjs";
 const reads = await import("../dist/store-reads/learning.js");
 const fn = (module, name) => (typeof module[name] === "function" ? module[name] : () => assert.fail(`${name} is not there`));
 const agentLearningOverStore = (...args) => fn(reads, "agentLearningOverStore")(...args);
+const { agentCostOverStore, runAllInOverStore } = reads;
 
 const ROOT = 1;
 const iso = (ms) => new Date(ms).toISOString();
@@ -30,15 +31,15 @@ const END = { kind: "agentrun.end", data: { state: "ended" } };
 
 /** Run `id` of agent-1, started at `start` (ms), ended `seconds` later at `usd` (with `bound`, stored as the most it can
  *  have cost, a request cut at its hold counted in it). `learning`: its launch's learning start, its claim laying the
- *  learned workflows it names (KINDS.learningLaid); `kept`: its kept learning row's proposal. */
-async function run(store, clock, { id, start, seconds, usd, bound = false, learning, kept }) {
+ *  learned workflows it names (KINDS.learningLaid); `kept`: its kept learning row's proposal; `metrics`: its row's. */
+async function run(store, clock, { id, start, seconds, usd, bound = false, learning, kept, metrics }) {
   clock.now = start;
   await store.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "Go." }, title: id, place: { mode: "runner" }, ...(learning ? { learning } : {}) } });
   const claim = await store.claim(id, "runner-a", { leaseMs: 60_000 });
   const laid = learning?.workflows?.length ? [{ kind: "agentrun.learning.laid", data: { workflows: learning.workflows } }] : [];
   await wrote(store, claim, [...laid, message("Go."), END], true);
   const also = kept ? [{ table: "learning_proposals", row: { turn: {}, proposal: kept } }] : [];
-  await store.runs.update(claim, { state: "ended", costUsd: usd, ...(bound ? { costUpperBound: true } : {}), endedAt: start + seconds * 1000 }, { also });
+  await store.runs.update(claim, { state: "ended", costUsd: usd, ...(bound ? { costUpperBound: true } : {}), ...(metrics ? { metrics } : {}), endedAt: start + seconds * 1000 }, { also });
 }
 
 /** A drop with nothing to keep, after a look back: the job answered `seconds` in at `job`, looking back cost `back`. */
@@ -202,3 +203,76 @@ for (const [name, later, counts] of [
     assert.deepEqual(impact, { before: { runs: 2, median_duration_s: 55 }, after: counts ? { runs: 4, median_duration_s: 62.5 } : { runs: 2, median_duration_s: 55 } });
   });
 }
+
+/** Ended run `id` opened again by a message, that follow-up ended at `at` with the run's cost `usd`, keeping no round of its
+ *  own. `row`: a learning row its end hands the store with no round, which round 1 keeps out (a reset's: learning-end.ts). */
+async function followedUp(store, clock, { id, at, usd, row, state = "ended" }) {
+  const rounds = (await store.learning.proposal(id))?.round;
+  clock.now = at - 5_000;
+  const steer = await store.runs.reopen(id, { kind: "steer", body: { text: "And in short?" } });
+  const claim = await store.claim(id, "runner-a", { leaseMs: 60_000 });
+  await store.take(claim, steer.id);
+  await wrote(store, claim, [message("And in short?"), ...(state === "running" ? [] : [END])]);
+  const also = row ? [{ table: "learning_proposals", row: { turn: null, proposal: row } }] : [];
+  if (state !== "running") await store.runs.update(claim, { state, ...(state === "stopped" ? { outcome: "stopped" } : {}), costUsd: usd, endedAt: at }, { also });
+  assert.equal((await store.learning.proposal(id))?.round, rounds, `${id}'s follow-up kept no round`);
+}
+
+// A follow-up that keeps no round of its own is a follow-up all the same: neither the first answer's time (60 s) nor the
+// wait for the message (1800 s) is the run's. Each side holds two runs of 10 and 100 seconds beside it.
+const LEARNS = { learning: FROM_WORKFLOW, kept: (start) => lookedBack(start, 60, 0.2, 0.05) };
+const RESET = { state: "dropped", reason: "reset", detail: "Its learning was reset." };
+for (const [name, side, { learning, kept }, how] of [
+  ["whose end-of-run step kept nothing", "after", LEARNS, {}],
+  ["that ended after its agent's learning was reset", "after", LEARNS, { row: RESET }],
+  ["of a run that only uses what was learned", "after", { learning: { ...FROM_WORKFLOW, use: true } }, {}],
+  ["of a run with learning off", "before", {}, {}],
+  ["a person stopped", "after", LEARNS, { state: "stopped" }],
+  ["that failed with no answer", "after", LEARNS, { state: "failed" }],
+  ["still at work", "after", LEARNS, { state: "running" }],
+]) {
+  test(`a follow-up ${name} leaves its run out of the impact`, async (t) => {
+    const { store, clock } = await storeOn(t);
+    await store.agents.create({ id: "agent-1", name: "Agent" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", tools: ["read"], learning: true } });
+    for (const [at, given] of [undefined, undefined, FROM_WORKFLOW, FROM_WORKFLOW].entries()) {
+      const [start, seconds] = [T0 + at * 5_000_000, at % 2 ? 100 : 10];
+      await run(store, clock, { id: `once-${at}`, start, seconds, usd: 0.3, learning: given, kept: given && lookedBack(start, seconds, 0.2, 0.05) });
+    }
+    const start = T0 + (side === "before" ? 200_000 : 20_000_000);
+    await run(store, clock, { id: "again", start, seconds: 65, usd: 0.25, learning, kept: kept?.(start) });
+    await followedUp(store, clock, { id: "again", at: start + 1_800_000, usd: 0.75, ...how });
+    const { impact } = await agentLearningOverStore(store, "agent-1");
+    const two = { runs: 2, median_duration_s: 55 };
+    assert.deepEqual(impact, { before: two, after: two });
+    // Its cost, once it ended: the follow-up's spend is in it.
+    if (how.state !== "running") assert.equal((await runAllInOverStore(store, "again")).usd, kept ? 0.7 : 0.75);
+  });
+}
+
+test("a run claimed again before it answered, with no follow-up, keeps its time in the impact", async (t) => {
+  const { store, clock } = await storeOn(t);
+  await store.agents.create({ id: "agent-1", name: "Agent" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", tools: ["read"], learning: true } });
+  for (const [at, learning] of [undefined, undefined, FROM_WORKFLOW].entries()) await run(store, clock, { id: `r${at}`, start: T0 + at * 100_000, seconds: 10, usd: 0.3, learning });
+  const start = (clock.now = T0 + 1_000_000);
+  await store.runs.create({ id: "resumed", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "Go." }, title: "resumed", place: { mode: "runner" }, learning: { ...FROM_WORKFLOW } } });
+  const first = await store.claim("resumed", "runner-a", { leaseMs: 60_000 });
+  await wrote(store, first, [{ kind: "agentrun.learning.laid", data: { workflows: ["answer"] } }, message("Go.")], true);
+  await store.release(first);
+  const second = await store.claim("resumed", "runner-a", { leaseMs: 60_000 });
+  await wrote(store, second, [END]);
+  await store.runs.update(second, { state: "ended", costUsd: 0.3, endedAt: start + 40_000 }, { also: [{ table: "learning_proposals", row: { turn: null, proposal: lookedBack(start, 30, 0.2, 0.05) } }] });
+  await run(store, clock, { id: "r3", start: T0 + 2_000_000, seconds: 10, usd: 0.3, learning: FROM_WORKFLOW, kept: lookedBack(T0 + 2_000_000, 10, 0.2, 0.05) });
+  assert.deepEqual((await agentLearningOverStore(store, "agent-1")).impact?.after, { runs: 2, median_duration_s: 20 });
+});
+
+test("a run whose look-back's cost was still pending as a follow-up opened it again never costs its first answer alone", async (t) => {
+  const { store, clock } = await storeOn(t);
+  await store.agents.create({ id: "agent-1", name: "Agent" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", tools: ["read"], learning: true } });
+  await run(store, clock, { id: "r1", start: T0, seconds: 65, usd: null, metrics: { path: "agent" }, learning: { seed: null, section: "" }, kept: { ...lookedBack(T0, 60, 0.2, null), look_back_pending: true } });
+  assert.equal((await runAllInOverStore(store, "r1")).usd, 0.2, "answered once: what its job had cost");
+  await followedUp(store, clock, { id: "r1", at: T0 + 1_800_000, usd: 0.75 });
+  // $0.75 holds the job, its look-back and the follow-up: the job's part is unknown.
+  assert.equal((await runAllInOverStore(store, "r1")).usd, null);
+  const { runs, summary } = await agentCostOverStore(store, "agent-1");
+  assert.deepEqual([runs[0].cost_usd, summary.before], [null, null]);
+});
