@@ -213,6 +213,36 @@ test("a wake that came due days before the answer to a paused question is kept, 
   assert.deepEqual((await at.told(run)).slice(0, 2), [ASK, "Blue."], "after the answer");
 });
 
+test("the keys a launch handed a run are gone after the pause, as after a stop, and the message that goes on hands them again", { timeout: 300_000 }, async (t) => {
+  withEnv(t, {}, ["PARALLEL_API_KEY"]);
+  const at = await hosting(t, { runKeys: true });
+  const made = await at.api("POST", "/agents", agent("w2", { tools: ["ask_person", "web_search"] }));
+  assert.equal(made.status, 201, JSON.stringify(made.body));
+  const keys = { PARALLEL_API_KEY: `key-${randomBytes(12).toString("hex")}` };
+  const held = async (run) => Boolean((await at.store.runs.launch(run)).sealed);
+  const stopped = async (run) => {
+    assert.equal((await at.api("POST", `/runs/${run}/stop`)).body.stopped, true);
+    await until(async () => (await at.row(run)).state === "stopped", MIN, `${run} has stopped`);
+  };
+  for (const [how, end] of [["pause", at.pause], ["stop", stopped]]) {
+    const started = await at.api("POST", "/agents/w2/runs", { input: { content: ASK }, keys });
+    assert.equal(started.status, 202, JSON.stringify(started.body));
+    const run = started.body.run_id;
+    await at.is(run, "input_required");
+    assert.equal(await held(run), true, "kept while its question is open");
+    await end(run);
+    assert.equal(await held(run), false, `gone after the ${how}`);
+    const sent = await at.api("POST", `/runs/${run}/messages`, { content: ASK, keys });
+    assert.equal(sent.status, 202, JSON.stringify(sent.body));
+    await until(async () => (await at.told(run)).length === 2 && (await at.read(run)).pending?.kind === "question", MIN, "it asks again");
+    assert.equal(await held(run), true, `handed again after the ${how}`);
+    await end(run);
+    await at.say(run, "Blue.");
+    await at.is(run);
+    assert.equal(await held(run), false, `a message without them brings none back after the ${how}`);
+  }
+});
+
 test("a paused run's question is answered as an open one: by its time and from its choices; an older question's answer is refused", { timeout: 300_000 }, async (t) => {
   const at = await hosting(t);
   const choose = calls([["ask_person", { questions: [{ question: "Which size?", options: [{ label: "Small" }, { label: "Large" }] }] }]]);

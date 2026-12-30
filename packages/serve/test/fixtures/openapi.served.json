@@ -71356,7 +71356,7 @@
                               },
                               "pause": {
                                 "type": "string",
-                                "description": "The run's host ended the turn and waits for this: `question`, its person's answer, which a message gives as at the open question (`question_asked_at`, `answers`). Nobody stopped the run: its wakes stand, and a lead's workers work on. An open set. Absent once somebody stops it.",
+                                "description": "The run's host ended the turn and waits for this: `question`, its person's answer, which a message gives as at the open question (`question_asked_at`, `answers`). Nobody stopped the run: its wakes stand, and a lead's workers work on. Its turn has ended, so the keys and sign-ins its launch handed it are gone: the message hands them again, as a follow-up does. An open set. Absent once somebody stops it.",
                                 "x-agentrun-serve": "hostpause/1"
                               },
                               "question": {
@@ -76127,7 +76127,7 @@
                   },
                   "pause": {
                     "type": "string",
-                    "description": "The run's host ended the turn and waits for this: `question`, its person's answer, which a message gives as at the open question (`question_asked_at`, `answers`). Nobody stopped the run: its wakes stand, and a lead's workers work on. An open set. Absent once somebody stops it.",
+                    "description": "The run's host ended the turn and waits for this: `question`, its person's answer, which a message gives as at the open question (`question_asked_at`, `answers`). Nobody stopped the run: its wakes stand, and a lead's workers work on. Its turn has ended, so the keys and sign-ins its launch handed it are gone: the message hands them again, as a follow-up does. An open set. Absent once somebody stops it.",
                     "x-agentrun-serve": "hostpause/1"
                   },
                   "question": {
@@ -79042,7 +79042,7 @@
                   },
                   "pause": {
                     "type": "string",
-                    "description": "The run's host ended the turn and waits for this: `question`, its person's answer, which a message gives as at the open question (`question_asked_at`, `answers`). Nobody stopped the run: its wakes stand, and a lead's workers work on. An open set. Absent once somebody stops it.",
+                    "description": "The run's host ended the turn and waits for this: `question`, its person's answer, which a message gives as at the open question (`question_asked_at`, `answers`). Nobody stopped the run: its wakes stand, and a lead's workers work on. Its turn has ended, so the keys and sign-ins its launch handed it are gone: the message hands them again, as a follow-up does. An open set. Absent once somebody stops it.",
                     "x-agentrun-serve": "hostpause/1"
                   },
                   "question": {

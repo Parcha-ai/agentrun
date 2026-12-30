@@ -5963,7 +5963,7 @@ const pendingSchema = (listed: boolean): Json => ({
         message: { type: "string", description: "With `reason`: what happened, in words that start with it. Absent on a run whose words are withheld." },
         plan_limit: { ...PLAN_LIMIT, description: `With \`reason\` \`${MODEL_LOGIN_FAILURES.planLimit}\`: the limit that was reached, and when it resets.` },
         by_team: { const: true, description: "The run is a worker of another run, and that run stopped it or was stopped itself. Absent when a person stopped the worker too, and when its turn ended by itself." },
-        pause: { type: "string", description: "The run's host ended the turn and waits for this: `question`, its person's answer, which a message gives as at the open question (`question_asked_at`, `answers`). Nobody stopped the run: its wakes stand, and a lead's workers work on. An open set. Absent once somebody stops it.", "x-agentrun-serve": "hostpause/1" },
+        pause: { type: "string", description: "The run's host ended the turn and waits for this: `question`, its person's answer, which a message gives as at the open question (`question_asked_at`, `answers`). Nobody stopped the run: its wakes stand, and a lead's workers work on. Its turn has ended, so the keys and sign-ins its launch handed it are gone: the message hands them again, as a follow-up does. An open set. Absent once somebody stops it.", "x-agentrun-serve": "hostpause/1" },
         question: { type: "string", description: "With `pause` `question`: what the run asked, as `pending` kind `question` says it. Absent on a run whose words are withheld.", "x-agentrun-serve": "hostpause/1" },
         questions: { ...QUESTIONS, "x-agentrun-serve": "hostpause/1" },
         ...(listed ? {
