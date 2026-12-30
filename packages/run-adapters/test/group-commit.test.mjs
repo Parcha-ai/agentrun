@@ -265,8 +265,9 @@ for (const [mode, name] of [
 }
 
 /** A journal with one batch at the store and one queued behind it, both there as the drive is halted. */
-async function haltedMidWrite() {
-  const raw = await memorySessionStore().open('s');
+async function haltedMidWrite(options) {
+  const sessions = memorySessionStore();
+  const raw = await sessions.open('s');
   const entered = Promise.withResolvers();
   const release = Promise.withResolvers();
   let first = true;
@@ -279,7 +280,7 @@ async function haltedMidWrite() {
     await raw.append(rows);
   } };
   const drive = await openDrive({ writer, signal: new AbortController().signal });
-  const journal = new NativeJournal(drive);
+  const journal = new NativeJournal(drive, options);
   journal.append('history', 'at the store');
   await entered.promise;
   journal.append('history', 'queued behind it');
@@ -287,8 +288,11 @@ async function haltedMidWrite() {
   drive.halt(new Error('stopped'));
   release.resolve();
   await waits;
-  const kept = async () => (await new NativeJournal(await openDrive({ writer: raw, signal: new AbortController().signal })).read('history')).map((row) => row.data);
-  return { journal, kept };
+  const kept = async () => {
+    const reader = await openDrive({ writer: { ...raw, append: async () => assert.fail('a read writes nothing') }, signal: new AbortController().signal });
+    return (await new NativeJournal(reader).read('history')).map((row) => row.data);
+  };
+  return { sessions, journal, kept };
 }
 
 test('what a halt finds queued behind a write is kept by the close checkpoint, with what comes after it, in order, once', async () => {
@@ -301,6 +305,26 @@ test('what a halt finds queued behind a write is kept by the close checkpoint, w
   await journal.flush();
   assert.deepEqual(await kept(), ['at the store', 'queued behind it', 'after the halt', 'the last line']);
 });
+
+test('what a halt finds queued is cut as every record is, though it is written late', async () => {
+  const { journal, kept } = await haltedMidWrite({ cut: (data) => data.replace('behind', '[cut]') });
+  journal.checkpointOnClose({ signal: new AbortController().signal, deadline: Date.now() + 3_000 });
+  await journal.flush();
+  assert.deepEqual(await kept(), ['at the store', 'queued [cut] it']);
+});
+
+for (const [name, close, refusal] of [
+  ['the session has a newer owner', async ({ sessions, journal }) => (await sessions.open('s'), journal.checkpointOnClose({ signal: new AbortController().signal, deadline: Date.now() + 3_000 })), { name: 'Restart' }],
+  ['the close checkpoint is over', async ({ journal }) => journal.checkpointOnClose({ signal: new AbortController().signal, deadline: Date.now() }), /checkpoint expired/],
+]) {
+  test(`what a halt finds queued is never written once ${name}`, async () => {
+    const halted = await haltedMidWrite();
+    await close(halted);
+    await assert.rejects(halted.journal.flush(), refusal);
+    assert.equal(halted.journal.append('history', 'after the refusal'), false);
+    assert.deepEqual(await halted.kept(), ['at the store']);
+  });
+}
 
 test('with no close checkpoint, what a halt finds queued stays unwritten and every flush says the halt', async () => {
   const { journal, kept } = await haltedMidWrite();
