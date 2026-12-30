@@ -159,7 +159,7 @@ test("no name a machine gives puts a file anywhere but under outputs/", async ()
   assert.deepEqual(readdirSync(dir).sort(), ["machine", "repo", "server"]);
 });
 
-test("a file over the bound is not read; one that says it is small and never ends is cut there", async () => {
+test("a file over the bound is not read; one that says it is small and never ends is dropped each time it goes past its size", async () => {
   const { server, outputs, asked } = setUp({ made: { "outputs/big": "x".repeat(5000), "outputs/small": "y" } });
   assert.deepEqual(await outputs({ fileBytes: 1024 * 1024 * 2, bytes: 4000 })(), { copied: ["outputs/small"], left: [{ path: "outputs/big", why: "does not fit in the 0 MB a run keeps" }] });
   assert.deepEqual(asked("files.read").map(({ path }) => path), [`${FILES}/outputs/small`]);
@@ -172,9 +172,8 @@ test("a file over the bound is not read; one that says it is small and never end
     sent += params.length;
     return { ok: true, value: { data: Buffer.alloc(params.length).toString("base64"), eof: false, size: 1 } };
   };
-  const bound = 3 * 1024 * 1024;
-  assert.deepEqual(await endless.outputs({ fileBytes: bound })(), { copied: ["outputs/then"], left: [{ path: "outputs/endless", why: "is larger than 3 MB" }] });
-  assert.equal(sent, bound + 1);
+  assert.deepEqual(await endless.outputs()(), { copied: ["outputs/then"], left: [{ path: "outputs/endless", why: "kept changing while it was read" }] });
+  assert.ok(sent <= 2 * 1024 * 1024, `${sent} bytes of a file that says it holds one`);
   assert.deepEqual([held(server), held(endless.server)], [{ "outputs/small": "y" }, { "outputs/then": "t" }]);
 });
 
@@ -184,12 +183,12 @@ test("the bounds on files and bytes are the run's, over its turns and its claims
   assert.deepEqual((await outputs(bounds)()).copied, ["outputs/a", "outputs/b"]);
   rmSync(join(machine, "outputs"), { recursive: true });
   lay(machine, { "outputs/a": "AAAAAA", "outputs/c": "cc", "outputs/d": "d" });
-  // Another claim: a grows by 2 in its own place, c fits as the third file, d is a fourth.
+  // Another claim: d is the smallest and fits as the third file, c is a fourth, a grows by 2 in its own place.
   const later = outputs(bounds);
-  assert.deepEqual(await later(), { copied: ["outputs/a", "outputs/c"], left: [{ path: "outputs/d", why: "is one more than the 3 files a run keeps" }] });
-  writeFileSync(join(machine, "outputs/c"), "ccc");
-  assert.deepEqual((await later()).left, [{ path: "outputs/c", why: "does not fit in the 0 MB a run keeps" }, { path: "outputs/d", why: "is one more than the 3 files a run keeps" }]);
-  assert.deepEqual(held(server), { "outputs/a": "AAAAAA", "outputs/b": "bbbb", "outputs/c": "cc" });
+  assert.deepEqual(await later(), { copied: ["outputs/d", "outputs/a"], left: [{ path: "outputs/c", why: "is one more than the 3 files a run keeps" }] });
+  writeFileSync(join(machine, "outputs/d"), "ddd");
+  assert.deepEqual((await later()).left, [{ path: "outputs/c", why: "is one more than the 3 files a run keeps" }, { path: "outputs/d", why: "does not fit in the 0 MB a run keeps" }]);
+  assert.deepEqual(held(server), { "outputs/a": "AAAAAA", "outputs/b": "bbbb", "outputs/d": "d" });
 });
 
 test("a listing that never ends does", async () => {
@@ -219,8 +218,39 @@ test("a machine that stops answering holds the turn no longer than the bound, an
   assert.deepEqual(held(server), { "outputs/a": "a" });
 });
 
+test("the smallest files are copied first, so one that takes all the time leaves out none that is smaller, whatever its name", async (t) => {
+  const { computer, outputs, server } = setUp({ made: { "outputs/a.bin": "x".repeat(2 * 1024 * 1024), "outputs/report.md": "the report", "outputs/data/rows.csv": "1,2", "outputs/b.csv": "3,4" } });
+  t.after(stayAlive());
+  const real = computer.client.call;
+  // The first half of the big one comes, and then no more of it.
+  computer.client.call = (method, params) => (method === "files.read" && params.path.endsWith("/a.bin") && params.offset > 0 ? new Promise(() => {}) : real(method, params));
+  const copy = outputs({ ms: 300 });
+  assert.deepEqual(await copy(), { copied: ["outputs/b.csv", "outputs/data/rows.csv", "outputs/report.md"], left: [{ path: "outputs/a.bin", why: "was not copied in time" }] });
+  assert.deepEqual(held(server), { "outputs/b.csv": "3,4", "outputs/data/rows.csv": "1,2", "outputs/report.md": "the report" });
+});
+
+test("a file that grows as it is read is left once more of it came than it said, and is read again only after every other file", async () => {
+  const chunk = 512 * 1024;
+  const { machine, server, computer, outputs } = setUp({ made: { "outputs/a.log": "a", "outputs/film.bin": "f".repeat(3 * chunk) } });
+  const read = [];
+  const real = computer.client.call;
+  computer.client.call = (method, params) => {
+    if (method === "files.read") {
+      read.push(params.path.slice(`${FILES}/outputs/`.length));
+      // It grows by more than one read takes, before each: its end is never reached.
+      if (read.at(-1) === "a.log") appendFileSync(join(machine, "outputs/a.log"), "a".repeat(2 * chunk));
+    }
+    return real(method, params);
+  };
+  assert.deepEqual(await outputs()(), { copied: ["outputs/film.bin"], left: [{ path: "outputs/a.log", why: "kept changing while it was read" }] });
+  assert.deepEqual(Object.keys(held(server)), ["outputs/film.bin"]);
+  assert.deepEqual(read.slice(0, 4), ["a.log", "film.bin", "film.bin", "film.bin"]);
+  // Three times, each as far as it said it goes and one read more: 1, 3 and 9 reads.
+  assert.equal(read.filter((name) => name === "a.log").length, 13);
+});
+
 test("a save that hangs holds the turn no longer than the bound, nor a claim that is let go; the next copy begins once it has landed", async (t) => {
-  const { machine, server, run, outputs } = setUp({ made: { "outputs/a": "a", "outputs/b": "old", "outputs/c": "c" } });
+  const { machine, server, run, outputs } = setUp({ made: { "outputs/a": "a", "outputs/b": "old", "outputs/c": "the largest" } });
   t.after(stayAlive());
   const [real, begun] = [run.write.bind(run), []];
   let land;
@@ -235,7 +265,7 @@ test("a save that hangs holds the turn no longer than the bound, nor a claim tha
   assert.deepEqual(begun, ["outputs/a", "outputs/b"]);
   land();
   assert.deepEqual(await copy(), { copied: ["outputs/b", "outputs/c"], left: [] });
-  assert.deepEqual(held(server), { "outputs/a": "a", "outputs/b": "newer", "outputs/c": "c" });
+  assert.deepEqual(held(server), { "outputs/a": "a", "outputs/b": "newer", "outputs/c": "the largest" });
 });
 
 test("a machine that answers in another shape is one that can't be read; the run goes on", async () => {

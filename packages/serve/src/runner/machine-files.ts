@@ -23,7 +23,7 @@ export type OutputBounds = { readonly files: number; readonly fileBytes: number;
 export const OUTPUT_BOUNDS: OutputBounds = { files: 200, fileBytes: READ_MAX, bytes: 256 * 1024 * 1024, ms: 120_000 };
 /** The most entries of outputs/ one copy looks at (files, folders, links), so a listing that never ends does. */
 const LOOKED_AT = 5_000;
-/** How many times a file that changes while it is read is read. */
+/** How many times a file that changes while it is read is read: once, then again after every other file, and once more. */
 const READ_TRIES = 3;
 
 /** Files up to this size are copied in SMALL_AT_ONCE at a time; a bigger one alone, so a copy holds one of those at most. */
@@ -99,10 +99,11 @@ const megabytes = (bytes: number): string => `${Math.floor(bytes / (1024 * 1024)
 /**
  * The outputs/ of one claim of a run, copied from `machine` (its client, and `files`, the folder of the run's own files on
  * it) into the run's folder `run`: call it after each turn, one call at a time. It copies what is new or changed since this
- * claim's last copy. A file once copied stays in the run's folder, whatever becomes of it on the machine, and counts to the
- * run's bounds. An abort of `signal`, the claim's, ends the copy with its reason. Else it throws only where the run's own
- * folder can't be listed. It answers by its bound, a save that hangs included: no file is begun after it or after an
- * abort, and one being saved then may still land.
+ * claim's last copy, the smallest first, so a file that takes all the time leaves out none that is smaller. A file once
+ * copied stays in the run's folder, whatever becomes of it on the machine, and counts to the run's bounds. An abort of
+ * `signal`, the claim's, ends the copy with its reason. Else it throws only where the run's own folder can't be listed. It
+ * answers by its bound, a save that hangs included: no file is begun after it or after an abort, and one being saved then
+ * may still land.
  */
 export function outputsOf(machine: { readonly client: Pick<ComputerClient, "call">; readonly files: string }, run: Workspace, bounds: OutputBounds = OUTPUT_BOUNDS): (signal?: AbortSignal) => Promise<OutputsCopied> {
   const root = `${machine.files}/${OUTPUTS_DIR}`;
@@ -139,31 +140,29 @@ export function outputsOf(machine: { readonly client: Pick<ComputerClient, "call
       return await inTime(machine.client.call(method, params).catch(() => undefined));
     };
 
-    /** Regular file `abs`'s bytes, `most` of them at most, as one version of it: `seen` is what its listing said. */
-    const read = async (abs: string, seen: FileEntry, most: number, tooBig: string): Promise<{ bytes: Buffer; stamp: string } | { why: string }> => {
-      let before: Pick<FileEntry, "type" | "size" | "mtimeMs"> = seen;
-      for (let tries = 1; ; tries++) {
-        const parts: Buffer[] = [];
-        let got = 0;
-        for (let eof = false; !eof;) {
-          const chunk = await ask("files.read", { path: abs, offset: got, length: Math.min(COMPUTER_CHUNK, most + 1 - got) });
-          if (chunk === undefined) return { why: LATE };
-          if (!chunk.ok) return { why: "could not be read" };
-          const data = Buffer.from(chunk.value.data, "base64");
-          got += data.length;
-          if (got > most) return { why: tooBig };
-          parts.push(data);
-          eof = chunk.value.eof || data.length === 0;
-        }
-        // One read is one version of a file. One of several is, where nothing changed the file on the way.
-        if (parts.length === 1) return { bytes: parts[0]!, stamp: stampOf(before) };
-        const after = await ask("files.stat", { path: abs, follow: false });
-        if (after === undefined) return { why: LATE };
-        if (!after.ok || after.value.type !== "file") return { why: "could not be read" };
-        if (stampOf(after.value) === stampOf(before) && got === after.value.size) return { bytes: Buffer.concat(parts), stamp: stampOf(before) };
-        if (tries === READ_TRIES) return { why: "kept changing while it was read" };
-        before = after.value;
+    /** Regular file `seen`'s bytes, `most` of them at most, as one version of it; or the file as it is now, where it
+     *  changed on the way. It is read no further than `seen` says it goes, and one read more, so one that grows as fast as
+     *  it is read does not take the others' time. */
+    const read = async (seen: FileEntry, most: number, tooBig: string): Promise<{ bytes: Buffer } | { now: FileEntry } | { why: string }> => {
+      const parts: Buffer[] = [];
+      let got = 0;
+      for (let eof = false; !eof && got <= seen.size;) {
+        const chunk = await ask("files.read", { path: seen.path, offset: got, length: Math.min(COMPUTER_CHUNK, most + 1 - got) });
+        if (chunk === undefined) return { why: LATE };
+        if (!chunk.ok) return { why: "could not be read" };
+        const data = Buffer.from(chunk.value.data, "base64");
+        got += data.length;
+        if (got > most) return { why: tooBig };
+        parts.push(data);
+        eof = chunk.value.eof || data.length === 0;
+        // One read to its end is one version of a file. Several are, where nothing changed the file on the way.
+        if (eof && parts.length === 1) return { bytes: data };
       }
+      const after = await ask("files.stat", { path: seen.path, follow: false });
+      if (after === undefined) return { why: LATE };
+      if (!after.ok || after.value.type !== "file") return { why: "could not be read" };
+      if (stampOf(after.value) === stampOf(seen) && got === after.value.size) return { bytes: Buffer.concat(parts) };
+      return { now: { ...seen, size: after.value.size, mtimeMs: after.value.mtimeMs } };
     };
 
     /** The regular files of outputs/ on the machine, by their paths in the run's folder; what else is there is left out. */
@@ -209,7 +208,9 @@ export function outputsOf(machine: { readonly client: Pick<ComputerClient, "call
       leave(OUTPUTS_DIR, "could not be read");
       return [];
     });
-    for (const { path, entry } of files) {
+    // The smallest first, by name where two are as big. One that changed while it was read goes to the end of the line.
+    const line = files.sort((a, b) => a.entry.size - b.entry.size || (a.path < b.path ? -1 : 1)).map((file) => ({ ...file, tries: 1 }));
+    for (const { path, entry, tries } of line) {
       if (copiedAs.get(path) === stampOf(entry)) continue;
       const mine = held.get(path);
       if (mine === undefined && held.size >= bounds.files) {
@@ -223,12 +224,17 @@ export function outputsOf(machine: { readonly client: Pick<ComputerClient, "call
         leave(path, tooBig);
         continue;
       }
-      const got = await read(entry.path, entry, most, tooBig).catch((): { why: string } => {
+      const got = await read(entry, most, tooBig).catch((): { why: string } => {
         signal?.throwIfAborted();
         return { why: "could not be read" };
       });
       if ("why" in got) {
         leave(path, got.why);
+        continue;
+      }
+      if ("now" in got) {
+        if (tries === READ_TRIES) leave(path, "kept changing while it was read");
+        else line.push({ path, entry: got.now, tries: tries + 1 });
         continue;
       }
       saving = run.write(path, got.bytes).then(() => true, () => false);
@@ -244,7 +250,7 @@ export function outputsOf(machine: { readonly client: Pick<ComputerClient, "call
         leave(path, LATE);
         continue;
       }
-      copiedAs.set(path, got.stamp);
+      copiedAs.set(path, stampOf(entry));
       copied.push(path);
     }
     return { copied, left };
