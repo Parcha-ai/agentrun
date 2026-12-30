@@ -37,6 +37,7 @@ const (
 	CloseMismatch     = 4400
 	CloseUnauthorized = 4401
 	CloseIdle         = 4408
+	CloseMoved        = 4411
 	CloseVersion      = 4426
 )
 
