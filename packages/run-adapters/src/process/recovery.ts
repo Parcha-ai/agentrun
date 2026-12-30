@@ -86,7 +86,7 @@ export function recoveryNote(state: SessionState, options: RecoveryOptions = {})
   if (options.prompts) {
     const given = turn.placed.flatMap((id) => state.submissions.find((s) => s.id === id && s.text) ?? []);
     const texts = given.map((s) => s.text!);
-    const whole = options.maxBytes === undefined ? undefined : wholeMessages(texts, Math.min(NOTE_MESSAGE_BYTES, Math.floor(options.maxBytes / 2)), options.crosses, 2);
+    const whole = options.maxBytes === undefined ? undefined : wholeMessages(texts, Math.min(NOTE_MESSAGE_BYTES, Math.floor(options.maxBytes / 2)), options.crosses, 2, 3);
     if (texts.length) lines.push('', given.some((s) => writerOf(s.origin) !== 'user') ? 'The messages in that turn:' : 'The user\'s message in that turn:', ...texts.flatMap((t, at) => [...notTheirs(given[at]!), quote(whole?.get(at) ?? clip(t, max, options.crosses))]));
   }
   lines.push('');

@@ -297,6 +297,8 @@ test('a whole summary gets, once and at its end, the messages the session was gi
 test("a summary's messages keep the first and the newest within the bound, say what is left out, and are never cut inside a held value", () => {
   assert.equal(grokSpoken([]), '');
   assert.equal(grokSpoken([' ', '']), '');
+  const short = grokSpoken(Array.from({ length: 10_000 }, (_, i) => `short ${i}.`));
+  assert.ok(Buffer.byteLength(short) <= GROK_SPOKEN_BYTES + 1_000 && short.includes('>\nshort 0.\n<') && short.includes('>\nshort 9999.\n<'), `many short ones stay within the bound: ${Buffer.byteLength(short)}`);
   assert.ok(grokSpoken(['    if (red) {\n    }\n  ', 'then']).includes('<message number="1">\n    if (red) {\n    }\n  \n</message>'), 'its spaces and line ends stay');
   const size = (text) => Buffer.byteLength(text, 'utf8');
   const many = Array.from({ length: 40 }, (_, n) => `START_${n} ${'x'.repeat(4_000)} END_${n}`);
@@ -312,7 +314,7 @@ test("a summary's messages keep the first and the newest within the bound, say w
   assert.ok(size(both) < GROK_SPOKEN_BYTES + 1_000);
   assert.ok(grokSpoken([long, 'the newest']).includes('\nthe newest\n'), 'a short newest stays whole beside a long first');
   // A value the run was handed stands across the place of the cut.
-  const at = GROK_SPOKEN_BYTES - 4;
+  const at = GROK_SPOKEN_BYTES - 90 - 4; // 90: what a message takes beside its text
   const secret = `${'a'.repeat(at)}HELD_VALUE${'b'.repeat(100)}`;
   const crosses = (text, place) => (text.startsWith('a') && place > at && place < at + 10 ? [at, at + 10] : undefined);
   assert.ok(grokSpoken([secret]).includes('aHELD…'), 'the cut would stand inside it');

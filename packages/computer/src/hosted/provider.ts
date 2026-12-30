@@ -3533,6 +3533,25 @@ export class HostedProvider implements ComputerProvider {
 		return done;
 	}
 
+	async releaseById(id: string, labels: Record<string, string>, { signal }: CallContext = {}): Promise<Result<void>> {
+		if (typeof id !== "string" || !MACHINE_ID.test(id)) return this.#fail("invalid", `${String(id)} is not ${a(this.#label)} machine id`);
+		if (!labels[RUN_LABEL]) return this.#fail("invalid", `a delete by id says whose computer it expects: the label ${RUN_LABEL}`);
+		const none = (machine: Machine | undefined) => machine === undefined || machine.state === "gone";
+		const found = await this.#get(id, signal);
+		if (!found.ok) return found;
+		if (none(found.value)) {
+			await pause(this.#timeouts.pollMs, signal);
+			const again = await this.#get(id, signal);
+			if (!again.ok) return again;
+			return none(again.value) ? ok(undefined) : this.#fail("not_ready", `the ${this.#label} machine ${id} was not found once, and then was`);
+		}
+		const own = found.value!.labels;
+		if (!ours(own) || Object.entries(labels).some(([key, value]) => own[key] !== value)) return this.#fail("refused", `the ${this.#label} machine ${id} is not the computer expected, so it is left as it is`);
+		const ref = { id, name: own[NAME_LABEL]! };
+		const done = await this.release(ref, "delete", signal ? { signal } : {});
+		return done.ok ? this.#settle(ref, signal) : done;
+	}
+
 	async #delete(ref: ComputerRef, machine: Machine, signal?: AbortSignal): Promise<Result<void>> {
 		this.#end(ref.name);
 		const { letGo, gone: done } = await this.#remove(ref, machine, signal);

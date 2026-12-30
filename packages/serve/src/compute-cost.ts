@@ -227,7 +227,10 @@ const microUsd = (usd: number) => Math.ceil(Math.round(usd * 1e12) / 1e6) / 1e6;
  *  own ledger beside a run's process whose cap cannot judge yet (its spec still built), whose own meter holds nothing
  *  ahead then either. The computer is made, its first stretch held owed once it is (madeFirstStretch), and the run
  *  pauses at its cap rather than failing. */
-export type ComputeLedger = { readonly paid?: PaidBooking; readonly pause?: (refusal: Refusal) => Promise<void>; readonly judges?: () => boolean; readonly judged?: () => Promise<void>; readonly holdsAhead?: () => boolean };
+export type ComputeLedger = { readonly paid?: PaidBooking; readonly pause?: (refusal: Refusal) => Promise<void>; readonly judges?: () => boolean; readonly judged?: () => Promise<void>; readonly holdsAhead?: () => boolean;
+  /** Asked once when the cap refuses a hold: lets go of what stands beside the computer metered here (a run's second
+   *  computer) and answers whether there was any, so the run's own next stretch goes before it. */
+  readonly makeRoom?: () => Promise<boolean> };
 
 /** A hold-only step on the ledger, given back by `drop` (answered once the ledger has it back). */
 type Hold = { drop(): Promise<void> };
@@ -235,6 +238,10 @@ type Hold = { drop(): Promise<void> };
 /** A computer the claim refused to create: the cap had no room for its first stretch. Its words are the cap's. */
 export class ComputeRefused extends Error {
   readonly code = "spend_cap_reached";
+  /** What was missing, for a refusal for room. */
+  constructor(message: string, readonly figures?: Refusal["figures"]) {
+    super(message);
+  }
 }
 
 export interface ComputeMeter {
@@ -272,6 +279,9 @@ export type ComputeMeterOptions = {
   /** How long a computer has been silent, in ms (0 or undefined: it answers): its time is booked up to its last answer.
    *  What is not booked is no one's until the computer answers again, and is booked then, once. */
   readonly silentFor?: (provider: string, providerId: string) => Promise<number | undefined>;
+  /** The time no computer of this meter is billed past (a second computer's longest life, from its row's start): what runs
+   *  after it is booked and held by nothing. Absent: there is none. */
+  readonly until?: () => number;
   /** Runs `tick` every `ms` until the answer is called; default setInterval, unref'd. */
   readonly every?: (tick: () => void, ms: number) => () => void;
   readonly log?: (line: string) => void;
@@ -295,6 +305,10 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
   /** A hold of `usd` for `provider`'s next stretch: admitted (refused in the cap's words, with its refusal); `owed`, time
    *  its provider is already owed (a computer already made), never refused. */
   const holdOf = async (provider: string, usd: number, basis: string, given: { readonly owed?: true } = {}): Promise<{ hold: Hold } | { refused: string; refusal?: Refusal }> => {
+    const asked = await holdOnce(provider, usd, basis, given);
+    return "refused" in asked && asked.refusal && (await ledger.makeRoom?.().catch(() => false)) ? holdOnce(provider, usd, basis, given) : asked;
+  };
+  const holdOnce = async (provider: string, usd: number, basis: string, given: { readonly owed?: true }): Promise<{ hold: Hold } | { refused: string; refusal?: Refusal }> => {
     const paid = ledger.paid;
     // Nothing to hold: no ledger, or a stretch of resources whose operator set them at $0.
     if (!paid || usd === 0) return { hold: { drop: async () => {} } };
@@ -312,10 +326,11 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
   };
   /** Whether the run's cap can judge a step now: false while the run's spec, whose cap it is, is built. */
   const judging = () => ledger.judges?.() !== false;
-  /** Up to when `one`'s time may be booked now (ComputeMeterOptions.silentFor), never before its last booking. */
+  const until = options.until ?? (() => Infinity);
+  /** Up to when `one`'s time may be booked now (ComputeMeterOptions.silentFor, until), never before its last booking. */
   const upToOf = async (one: { readonly provider: string; readonly providerId: string; readonly from: number }): Promise<number> => {
     const silent = (await options.silentFor?.(one.provider, one.providerId).catch(() => undefined)) ?? 0;
-    return Math.max(one.from, now() - silent);
+    return Math.max(one.from, Math.min(now() - silent, until()));
   };
   const stretchUsd = (priced: readonly Priced[]) => microUsd(priced.reduce((sum, one) => sum + one.usdPerSecond, 0) * COMPUTE_STRETCH_S);
   const basisOf = (provider: string, priced: readonly Priced[]) =>
@@ -358,7 +373,7 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
     const last = one.hold;
     one.hold = undefined;
     await last?.drop();
-    if (endingNow) return;
+    if (endingNow || one.from >= until()) return;
     // Time that ran and could not be booked (its computer has not answered since) still counts against the run's cap: it
     // is held beside the next stretch, and booked or given back once it is known.
     const waiting = Math.max(0, now() - one.from) / (COMPUTE_STRETCH_S * 1000);
@@ -417,7 +432,7 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
       // the computer's first stretch is held, owed, once it can (start), before the run's first request is judged.
       if (!ledger.paid || usd === 0 || ledger.judges?.() === false || ledger.holdsAhead?.() === false) return undefined;
       const held = await holdOf(provider, usd, basisOf(provider, priced));
-      if ("refused" in held) throw new ComputeRefused(held.refused);
+      if ("refused" in held) throw new ComputeRefused(held.refused, held.refusal?.figures);
       return held.hold;
     },
     start(provider, providerId, figures, ahead) {
