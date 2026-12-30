@@ -155,3 +155,103 @@ test("a piece holding a short value (8 bytes, shorter than the mark) keeps the r
   const page = await runRollouts(deps([secret]), store, "p1", url("/runs/p1/rollouts"), ctx);
   assert.equal(page.rollouts[0].text, '{"output":"before [redacted] after"}\n');
 });
+
+// A made-up value in three parts, as an agent says it over three messages, in the lines each CLI writes.
+const SPLIT = `Qz7Lk2Wm${"9Xp4Rt8Vb3NcHd6Jy1Ts5Gf0"}`;
+const [ONE, TWO, THREE] = [SPLIT.slice(0, 11), SPLIT.slice(11, 22), SPLIT.slice(22)];
+const COVER = "[redacted]";
+const line = (value) => `${JSON.stringify(value)}\n`;
+const LINES = {
+  pi: { says: (text) => line({ type: "message", message: { role: "assistant", content: [{ type: "text", text }] } }), ran: line({ type: "message", message: { role: "toolResult", toolCallId: "c", content: [{ type: "text", text: "ran" }] } }) },
+  "claude-code": { says: (text) => line({ type: "assistant", isSidechain: false, message: { id: text, role: "assistant", content: [{ type: "text", text }] } }), ran: line({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "c", content: "ran" }] } }) },
+  codex: { says: (text) => line({ type: "event_msg", payload: { type: "agent_message", message: text } }) + line({ type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text }] } }), ran: line({ type: "response_item", payload: { type: "function_call_output", call_id: "c", output: "ran" } }) },
+};
+/** Every page of run `runId`'s pieces, `limit` to a page. */
+async function pagesOf(store, runId, limit, after) {
+  const texts = [];
+  for (let more = true; more;) {
+    const page = await runRollouts(deps([SPLIT]), store, runId, url(`/runs/${runId}/rollouts`, { ...(limit ? { limit: String(limit) } : {}), ...(after ? { after } : {}) }), ctx);
+    texts.push(...page.rollouts.map((piece) => piece.text));
+    ({ cursor: after, has_more: more } = page);
+  }
+  return { text: texts.join(""), cursor: after };
+}
+
+for (const [cli, { says, ran }] of Object.entries(LINES)) {
+  const told = [says(`It is ${ONE}`), ran, says(TWO), ran, says(`${THREE} as said.`)];
+  const shown = [says(`It is ${COVER}`), ran, says(COVER), ran, says(`${COVER} as said.`)].join("");
+  const same = (text) => (cli === "claude-code" ? text.replaceAll(/"id":"[^"]*"/g, '"id":""') : text);
+  test(`${cli}: a file's messages read as one text, in one piece, in pieces and page by page`, async (t) => {
+    const { store } = await storeOn(t);
+    await agentWithRevision(store);
+    for (const [runId, pieces] of [["whole", [told.join("")]], ["pieces", told]]) {
+      await pane(store, runId, { harness: cli });
+      await append(store, runId, pieces.map((text) => ({ path: "a.jsonl", text })));
+      for (const limit of [undefined, 1, 2]) assert.equal(same((await pagesOf(store, runId, limit)).text), same(shown), `${runId}, ${limit} to a page`);
+      await end(store, runId);
+      assert.equal(same((await pagesOf(store, runId, 1)).text), same(shown), `${runId}, over`);
+    }
+  });
+}
+
+test("a reader that follows a pane reads each new piece with what its file said before", async (t) => {
+  const { store } = await storeOn(t);
+  await agentWithRevision(store);
+  await pane(store, "p1");
+  const { says } = LINES.codex;
+  await append(store, "p1", [{ path: "a.jsonl", text: says("Hello.") }, { path: "a.jsonl", text: says(`It is ${ONE}`) }]);
+  let { cursor } = await pagesOf(store, "p1");
+  const got = [];
+  for (const words of [TWO, `${THREE} as said.`]) {
+    await append(store, "p1", [{ path: "b.jsonl", text: says("Another file.") }, { path: "a.jsonl", text: says(words) }]);
+    const page = await pagesOf(store, "p1", undefined, cursor);
+    ({ cursor } = page);
+    got.push(page.text);
+  }
+  assert.deepEqual(got, [says("Another file.") + says(COVER), says("Another file.") + says(`${COVER} as said.`)]);
+});
+
+test("each file, and each of what is said in it, is read by itself, and a line nothing is covered in stays as it was written", async (t) => {
+  const { store } = await storeOn(t);
+  await agentWithRevision(store);
+  await pane(store, "p1", { harness: "pi" });
+  const { says } = LINES.pi;
+  const spaced = `{ "type": "message",  "message": { "role": "assistant", "content": [ { "type": "text", "text": "Plain \\u00e9 words." } ] } }\n`;
+  const thinks = line({ type: "message", message: { role: "assistant", content: [{ type: "thinking", thinking: `${TWO}${THREE}` }] } });
+  const texts = [spaced, says(`It is ${ONE}`), thinks, "not json\n"];
+  await append(store, "p1", [...texts.map((text) => ({ path: "a.jsonl", text })), { path: "b.jsonl", text: says(`${TWO}${THREE}`) }]);
+  assert.equal((await pagesOf(store, "p1")).text, [...texts, says(`${TWO}${THREE}`)].join(""));
+});
+
+test("a turn's end repeats its last message as that one reads", async (t) => {
+  const { store } = await storeOn(t);
+  await agentWithRevision(store);
+  await pane(store, "p1");
+  const { says } = LINES.codex;
+  const done = (text) => line({ type: "event_msg", payload: { type: "task_complete", last_agent_message: text } });
+  await append(store, "p1", [says(`It is ${ONE}`), says(`${TWO}${THREE}`) + done(`${TWO}${THREE}`)].map((text) => ({ path: "a.jsonl", text })));
+  assert.equal((await pagesOf(store, "p1")).text, says(`It is ${COVER}`) + says(COVER) + done(COVER));
+  // On a page of its own too, after a long message.
+  const more = " and more plain words".repeat(40);
+  await append(store, "p1", [says(`It is ${ONE}`), says(`${TWO}${THREE}${more}`), done(`${TWO}${THREE}${more}`)].map((text) => ({ path: "b.jsonl", text })));
+  assert.ok((await pagesOf(store, "p1", 1)).text.endsWith(says(`It is ${COVER}`) + says(`${COVER}${more}`) + done(`${COVER}${more}`)));
+});
+
+test("a page is read with what each of its own speakers said beside it, however much another said in between", async (t) => {
+  const { store } = await storeOn(t);
+  await agentWithRevision(store);
+  await pane(store, "p1");
+  const thinks = (text) => line({ type: "response_item", payload: { type: "reasoning", summary: [{ type: "summary_text", text }] } });
+  const between = LINES.codex.says("Plain words. ".repeat(20));
+  const pieces = [thinks(`It is ${ONE}`), between, thinks(TWO), between, thinks(`${THREE} as said.`)];
+  await append(store, "p1", pieces.map((text) => ({ path: "a.jsonl", text })));
+  await end(store, "p1");
+  const got = [];
+  for (let after = "0"; got.length < pieces.length;) {
+    const page = await runRollouts(deps([SPLIT]), store, "p1", url("/runs/p1/rollouts", { limit: "1", after }), ctx);
+    got.push(page.rollouts[0].text);
+    after = page.cursor;
+  }
+  // Backwards the last one, forwards the first, both ways the middle one.
+  assert.deepEqual(got, [thinks(`It is ${COVER}`), between, thinks(COVER), between, thinks(`${COVER} as said.`)]);
+});
