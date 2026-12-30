@@ -736,8 +736,8 @@ test("Codex's own folder on the runner is named /workspace/.codex, the work fold
   const { real, home, frames, item, said } = await namedFolders(t, (text) => text);
   const { thread } = frames.find((f) => f.result?.thread).result;
   assert.deepEqual([thread.cwd, thread.path], ["/workspace", "/workspace/.codex/sessions/th-1.jsonl"]);
-  item("i-1", `cd ${real} && ls ${home}, ${home}/a ${real}/b in ${real}. ${home}-old ${real}.bak /var${home}/c\n${home}/d\t${real}`);
-  assert.equal(await said("i-1"), `cd /workspace && ls /workspace/.codex, /workspace/.codex/a /workspace/b in /workspace. /workspace/.own/codex-home-old ${real}.bak /var${home}/c\n/workspace/.codex/d\t/workspace`);
+  item("i-1", `cd ${real} && ls ${home}, ${home}/a ${real}/b in ${real}. ${home}-old ${real}.bak ${real}@2 ${real}+x ${real}é /var${home}/c\n${home}/d\t${real}`);
+  assert.equal(await said("i-1"), `cd /workspace && ls /workspace/.codex, /workspace/.codex/a /workspace/b in /workspace. /workspace/.own/codex-home-old ${real}.bak ${real}@2 ${real}+x ${real}é /var${home}/c\n/workspace/.codex/d\t/workspace`);
 });
 
 for (const where of ["home", "real"]) for (const pieces of [false, true]) {

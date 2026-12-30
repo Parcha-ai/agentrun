@@ -862,7 +862,7 @@ export function asRunFolderText(text: string, folder: string | undefined, others
   // (the folder itself, or a path under it, never a longer name it begins). A line's start or a tab before it is an
   // escape in this text, its letter no part of a path.
   const paths = said.map((path) => path.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
-  return text.replace(new RegExp(`(?:(?<![A-Za-z0-9._~/-])|(?<=\\\\[nrt]))(?:${paths})(?![A-Za-z0-9_~-]|\\.[A-Za-z0-9_])`, "g"), (path) => names.get(path)!);
+  return text.replace(new RegExp(`(?:(?<![A-Za-z0-9._~/-])|(?<=\\\\[nrt]))(?:${paths})(?![\\p{L}\\p{N}_~+@%=#-]|\\.[\\p{L}\\p{N}_])`, "gu"), (path) => names.get(path)!);
 }
 
 /** `message` as a client is shown it (asRunFolderText). */
