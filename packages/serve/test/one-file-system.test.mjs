@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { readBackOf } from "@parcha/agentrun-computer";
@@ -166,6 +166,7 @@ test("the launch keeps what the start gave the run to mount, and another word re
   const base = { input: { content: "hi" }, title: "t", place: { mode: "runner" } };
   const kept = (oneFileSystem) => readLaunchBody(launchBody({ ...base, oneFileSystem })).oneFileSystem;
   assert.deepEqual([kept("agent"), kept("workspace"), kept(undefined), readLaunchBody({ ...launchBody(base), one_file_system: true }).oneFileSystem], ["agent", "workspace", undefined, undefined]);
+  assert.deepEqual([launchBody(base), { ...launchBody(base), one_file_system: "another" }].map((body) => readLaunchBody(body).oneFileSystemUnread), [undefined, true]);
   assert.deepEqual([mountsOf({ oneFileSystem: "agent" }, false), mountsOf({}, false), mountsOf({ oneFileSystem: "agent" }, true)], [{ mounts: "agent" }, {}, {}], "an Archil box mounts one run's folder alone");
 });
 
@@ -178,6 +179,8 @@ for (const on of [undefined, "1"]) {
     assert.equal(started.status, 202, JSON.stringify(started.body));
     const body = (await store.runs.launch(started.body.run_id)).body;
     assert.equal(body.one_file_system, on ? "agent" : undefined);
+    const read = (await api("GET", `/runs/${started.body.run_id}`)).body;
+    assert.deepEqual([Object.hasOwn(read, "one_file_system"), read.one_file_system], [on !== undefined, on ? "agent" : undefined], "the run's own view says it, only where it is so");
     if (on) {
       // A host's own caller may be no member of the workspace: this server can't tell, so that run mounts its folder alone.
       const hosted = await api("POST", "/agents/helper/runs", { input: { content: "hi" }, host_scope: { source: "example", kind: "session", id: "scope-42", version: "1" } });
@@ -188,6 +191,13 @@ for (const on of [undefined, "1"]) {
       mkdirSync(sourceSnapshotsFolder(data, "synced"), { recursive: true });
       const synced = await api("POST", "/agents/synced/runs", { input: { content: "hi" } });
       assert.equal((await store.runs.launch(synced.body.run_id)).body.one_file_system, undefined);
+      // Whether they are there can't be told: as if they were.
+      assert.equal((await whenFree(() => api("POST", "/agents", agent("unsure")))).status, 201);
+      const copies = sourceSnapshotsFolder(data, "unsure");
+      mkdirSync(dirname(dirname(copies)), { recursive: true });
+      writeFileSync(dirname(copies), "");
+      const unsure = await api("POST", "/agents/unsure/runs", { input: { content: "hi" } });
+      assert.equal((await store.runs.launch(unsure.body.run_id)).body.one_file_system, undefined);
       // A trigger's run is a run as any other.
       for (const source of [{ kind: "schedule", every_s: 86_400 }, { kind: "webhook" }]) {
         const made = await api("POST", "/triggers", { source, target: { kind: "start_run", agent_id: "helper", input: { content: "hi" }, max_cost_usd: 0.5 } });

@@ -145,6 +145,8 @@ export interface RunLaunch {
   /** The run works on its agent's one folder (workspace/run-places.ts), and what a computer mounts for it, as the server had
    *  it when the run started: for the run's life, whatever the server is set to since. */
   readonly oneFileSystem?: Mounts;
+  /** The launch says something of it that this version doesn't know: the run keeps to its own folder here. */
+  readonly oneFileSystemUnread?: true;
   /** How far its host may raise the run's cap without asking anyone (RunCreate `ceiling_usd`), at or above `maxCostUsd`:
    *  the wrap-up counts what is left against it (kernel cap capReachOf). A raise's is on its command row (ceilingNowOf).
    *  On a pane this bounds raises of the cap. A raise can tighten the ceiling and omission keeps it. */
@@ -588,7 +590,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(subagentsSettingOf(stored.subagents) ? { subagents: subagentsSettingOf(stored.subagents)! } : {}),
     ...(subagentsSettingOf(stored.subagentsDefault) ? { subagentsDefault: subagentsSettingOf(stored.subagentsDefault)! } : {}),
     ...(stored.subagents_offered === true ? { subagentsOffered: true as const } : {}),
-    ...(isMounts(stored.one_file_system) ? { oneFileSystem: stored.one_file_system } : {}),
+    ...(isMounts(stored.one_file_system) ? { oneFileSystem: stored.one_file_system } : stored.one_file_system === undefined ? {} : { oneFileSystemUnread: true as const }),
     ...(typeof stored.ceiling_usd === "number" && Number.isFinite(stored.ceiling_usd) && stored.ceiling_usd > 0 ? { ceilingUsd: stored.ceiling_usd } : {}),
     ...(hostCapOf(stored.host_cap) ? { hostCap: hostCapOf(stored.host_cap)! } : {}),
     // Jev off for a run on its host's login, whatever plane an earlier start kept (tool-plane.ts planeFor hostLogin).

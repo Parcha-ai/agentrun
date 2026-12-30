@@ -2828,8 +2828,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     deviceAnswers: deviceOffers,
     subagentsDefault: serverSubagents(env),
     subagentsOffered: (harness) => harnessSubagents(env, harness, factsOf(env, harness)),
-    // Not where each run has a uid of its own and its folder is on this machine: the agent's folder is no slot's to write.
-    ...(oneFileSystemOn(env) ? { oneFileSystem: async (agentId: string) => ((isolation === "uid" && !(await loadArchilSettings(store, env))) || (await lstat(sourceSnapshotsFolder(data, agentId)).then(() => true, () => false)) ? undefined : "agent" as const) } : {}),
+    oneFileSystem: {
+      ...(oneFileSystemOn(env) ? { gives: "agent" as const } : {}),
+      // Not where each run has a uid of its own and its folder is on this machine: the agent's folder is no slot's to
+      // write. Nor where the folder may still hold the copies of a project it was synced with: only one that is not there does not.
+      takes: async (agentId) => !(isolation === "uid" && !(await loadArchilSettings(store, env))) && (await lstat(sourceSnapshotsFolder(data, agentId)).then(() => false, (error: NodeJS.ErrnoException) => error.code === "ENOENT")),
+    },
     project: { ...sourceProjects, place: async given => {
       try { return await sourceProjects.place(given); }
       catch (error) { if (error instanceof SnapshotError) throw new ApiError("agent_not_runnable", error.message); throw error; }

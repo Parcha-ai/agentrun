@@ -16,6 +16,7 @@ import { startRowId, TEAM_STOPPED, stoppedByTeam } from "../dist/team.js";
 import { teamWakeId } from "../dist/team-workers.js";
 import { saved } from "../dist/team-tool.js";
 import { localWorkspace } from "../dist/workspace/index.js";
+import { sourceSnapshotsFolder } from "../dist/workspace/paths.js";
 import { isMessageRow } from "../dist/timeline/index.js";
 import { raw, serverStoreOnTarget } from "./store-target.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
@@ -567,7 +568,10 @@ test("a worker works on its agent's one folder as its lead does, whatever the se
     process.env.AGENTRUN_ONE_FILE_SYSTEM = then;
     await one.restart();
     const on = async (run) => readLaunchBody((await one.store().runs.launch(run)).body).oneFileSystem === "agent";
+    // An agent that had a synced project once: the copies still lie in its folder, so its runs keep to their own, a worker's too.
+    mkdirSync(sourceSnapshotsFolder(join(one.dir, "agents"), "w2"), { recursive: true });
     assert.deepEqual([await on(one.lead), await on(await one.worker("a")), await on(await one.start("other"))], [first === "1", first === "1", then === "1"]);
+    assert.equal(await on(await one.worker("synced", "Hello.", { agentId: "w2" })), false);
   }
 });
 

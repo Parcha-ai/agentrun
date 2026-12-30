@@ -11,7 +11,7 @@ import { OWNED_TRIGGER_WORDS } from "./workspace/owned-computers.js";
 import { type HostDriven, hostDrivenOf, message, type MessageMode, modeNotExpected, type NewKey, modeOf, type RunMoment, takesAs, type RunsStore, startRun, type StartDeps, type StartOptions, type SteerCommand, stop, WAITS_ON_A_PERSON } from "./runs-over-store.js";
 import { runOfOrigin } from "./store-reads/runs.js";
 import { readLaunchBody } from "./run-launch.js";
-import { WITHHELD_MESSAGE } from "./handed-values.js";
+import { launchOf, WITHHELD_MESSAGE } from "./handed-values.js";
 import { RunKeyNeeded, type FiringHooked, type LaunchSealed, type MessageFiring, RunFinal, type Store } from "./store/index.js";
 import { isFinalRunState } from "./store/run-states.js";
 import type { AgentEntry } from "./agents-store.js";
@@ -452,7 +452,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
       // A team's start runs the revision whose rights were compared with its lead's, whatever its agent is by now.
       const team = teamOf(target);
       if (team && team.revision_id === undefined) throw new ApiError("not_continuable", "Not started: this start names no compared revision, so its rights are not known to be within its lead's.");
-      const leadLaunch = team ? readLaunchBody((await store.runs.launch(team.lead)).body) : undefined;
+      const leadLaunch = team ? await launchOf(store, team.lead) : undefined;
       const browserSends = await browserSendsForStart(store, team?.lead, target.agent_id, host);
       const body = { ...overlay, ...(input !== undefined ? { input } : {}), ...(team ? { revision: team.revision_id! } : {}), ...(team?.raises ? { raises: team.raises } : {}), ...(team?.subagents === "off" ? { subagents: { enabled: false } } : {}) };
       const told = host?.told;
