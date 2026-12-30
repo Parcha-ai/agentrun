@@ -98,7 +98,7 @@ func TestOnTheFakeTheRemapNeverTakesBackAKeycodeAnotherProgramRebound(t *testing
 		t.Errorf("the refused type pressed keycodes %v", keys)
 	}
 	// Past the settle, and past Close: nothing puts the remap's binding back over the other program's.
-	time.Sleep(300 * time.Millisecond)
+	time.Sleep(1100 * time.Millisecond)
 	d.Close()
 	if got := f.Keys(200); !slices.Equal(got, []uint32{theirs, 0}) {
 		t.Errorf("keycode 200, which another program rebound, now gives %#x; want %#x", got, []uint32{theirs, 0})
