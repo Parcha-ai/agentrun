@@ -269,6 +269,14 @@ func (e *Engine) nodes(view *View, full bool) ([]Node, bool) {
 		element := &view.Elements[i]
 		if !full && element.Inner {
 			truncated = true
+			// What holds it stays, as one element.
+			above := byKey[element.Parent]
+			for above != nil && above.Inner {
+				above = byKey[above.Parent]
+			}
+			for ; above != nil && !kept[above.Key]; above = byKey[above.Parent] {
+				kept[above.Key] = true
+			}
 			continue
 		}
 		if !full && element.Name == "" && valueOf(element) == nil && element.Desc == "" && len(element.Actions) == 0 && !actionable[element.Role] {
