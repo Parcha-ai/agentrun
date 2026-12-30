@@ -748,6 +748,8 @@ export interface RunMoment {
   readonly terminalKind?: TerminalStatus;
   /** The run stands at a turn its model login stopped (end-evidence.ts loginStopOf), which a follow-up may name. */
   readonly loginStopped?: true;
+  /** The run waits since its own model key's budget was spent (`pending` kind model_key_spent). */
+  readonly keySpent?: true;
   /** The message "working" predicate: the run's turn is in flight (queued, working-working, or its agent waits on the
    *  person in its browser), so a message steers it or follows it, never answers. */
   readonly working: boolean;
