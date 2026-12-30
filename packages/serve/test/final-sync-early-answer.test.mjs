@@ -156,7 +156,8 @@ const results = (body) => (body?.messages ?? []).flatMap((message) => (Array.isA
 
 /** run-1 in a synced sandbox: `commands` commands, each writing `files` files and cut at its limit of a second, then the
  *  model's answer, or its question to the person (`park`), at once. Each write of one of those files to the run's disk
- *  takes `putMs`, and none but the first `landing` ever lands. `soon`: the commands end by themselves, within their limit.
+ *  starts with a delay of `putMs` (adjustable through `puts.delayMs`), and none but the first `landing` ever lands.
+ *  `soon`: the commands end by themselves, within their limit.
  *  `output`: what each command says. `cap`: the run's cost cap has room for its computer's first hold and for no request
  *  beside it. `idle`: clients are attached to the run's session, and none of them has anything left to say after its first
  *  turn.
@@ -165,7 +166,7 @@ async function started(t, { where = "runner", files, putMs, commands = 1, park =
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "early-answer-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
-  const puts = { begun: 0, done: new Set(), last: 0 };
+  const puts = { delayMs: putMs, skipRepeatDelay: false, begun: 0, done: new Set(), last: 0 };
   /** What the store was last sent of each file of whole output: a run that rests removes that folder. */
   const outputs = new Map();
   /** Each request to the model, as text. */
@@ -216,7 +217,7 @@ async function started(t, { where = "runner", files, putMs, commands = 1, park =
         return wrote;
       }
       const stuck = ++puts.begun > landing;
-      if (!over) await sleep(putMs);
+      if (!over && (!puts.done.has(name) || !puts.skipRepeatDelay)) await sleep(puts.delayMs);
       while (stuck && !over) await sleep(50);
       const wrote = await write(key, body);
       puts.done.add(name);
@@ -232,7 +233,18 @@ async function started(t, { where = "runner", files, putMs, commands = 1, park =
   const log = (line) => void lines.push(String(line));
   const env = { PATH: process.env.PATH, TMPDIR: dir, ANTHROPIC_BASE_URL: gw.url, NODE_TEST_CONTEXT: process.env.NODE_TEST_CONTEXT ?? "1", ...PRICES };
   const computerDeps = { kinds: KINDS, providers: { daytona: () => box.provider }, spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 600_000, network: "none", cpus: 2, memoryMb: 4096 }), check: { readBackOf }, log, ...more };
-  const deps = { env, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf, computerForClaim: claimComputer, computerDeps, makeArchilDisk: () => disk, mountControl: { baseUrl: control.baseUrl, fetch: control.fetch }, log };
+  // A child calls the host's finalSync.open across its channel. Observe the same wait
+  // here that the local loop reports through its beforeEnd hook.
+  const computerForClaim = async (...args) => {
+    const claimed = await claimComputer(...args);
+    const sync = claimed?.finalSync;
+    if (where !== "process" || !sync?.open) return claimed;
+    return { ...claimed, finalSync: { ...sync, open: () => {
+      beforeEnd.at ??= Date.now();
+      return sync.open();
+    } } };
+  };
+  const deps = { env, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf, computerForClaim, computerDeps, makeArchilDisk: () => disk, mountControl: { baseUrl: control.baseUrl, fetch: control.fetch }, log };
   const createLoop = where === "process"
     ? childLoops({ deps, isolation: { kind: "process", why: "a test's runner" }, log })
     : createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (name, given) => (name === "pi" ? createAdapterLoop(async (claim, run) => {
@@ -255,8 +267,7 @@ async function started(t, { where = "runner", files, putMs, commands = 1, park =
   };
   /** Once the model's last word is in and the run waits for the files. */
   const waiting = async () => {
-    await until(() => answer.at, "the last command is answered", 150_000);
-    await sleep(1_500);
+    await until(() => answer.at && beforeEnd.at, "the run waits for the files after the last answer", 150_000);
     assert.equal(box.seen.gone, undefined, "the computer is still there");
     assert.ok(puts.done.size < files * commands, "files are still on their way");
   };
@@ -298,7 +309,7 @@ function answeredEarly(run, putMs) {
   assert.match(run.answer.words, /has not confirmed that/);
 }
 
-describe("a run's end behind a command's early answer", { concurrency: true }, () => {
+function runEndCases() {
   test("an ordinary end right after the answer, the sync behind it moving for longer than the last one may: every file is in the store", { timeout: 200_000 }, async (t) => {
     const run = await started(t, { files: 400, putMs: 400 });
     const { said } = await run.rested("ended");
@@ -340,7 +351,8 @@ describe("a run's end behind a command's early answer", { concurrency: true }, (
     assert.deepEqual(said, []);
   });
 
-  for (const where of ["runner", "process"]) {
+  // Start the longer child cases first so the local ones fit beside their last copies.
+  for (const where of ["process", "runner"]) {
     for (const park of [false, true]) {
       test(`a person's stop while ${park ? "a park" : "the end"} waits, ${where === "runner" ? "on the runner's own loop" : "in a process of its own"}: the run ends stopped under the same claim, once the last copy had its limit`, { timeout: 300_000 }, async (t) => {
         const run = await started(t, { where, files: 800, putMs: 1_000, park });
@@ -399,19 +411,21 @@ describe("a run's end behind a command's early answer", { concurrency: true }, (
     assert.ok(restedAt - run.answer.at < 5_000, `ended ${restedAt - run.answer.at} ms after the answer`);
     assert.deepEqual(said, []);
   });
-});
+}
 
 /** The file of the whole output the last command's answer names, in the run's folder. */
 const outputFile = (run) => /\.agentrun\/output\/[0-9a-f]+\.log/.exec(run.answer.words)?.[0];
 const LONG = Array.from({ length: 20_000 }, (_, n) => `line ${n}\n`).join("");
 
 describe("what comes after a command's early answer", { concurrency: 4 }, () => {
-  for (const where of ["runner", "process"]) {
+  function longOutput(where) {
     test(`a command with a long output is answered as early as one with a short output, its whole output is there to read, and in the store as the run first reads as parked (${where})`, { timeout: 300_000 }, async (t) => {
       const run = await started(t, { where, files: 400, putMs: 600, output: LONG, park: true });
       await until(() => run.answer.at, "the command is answered", 150_000);
       const file = outputFile(run);
       const atAnswer = file && readFileSync(join(run.seen.root, file), "utf8");
+      // Keep the slow disk through the answer, then let the outstanding writes finish faster.
+      run.puts.delayMs = 80;
       const tookMs = run.answer.at - run.seen.ran[0].startedAt;
       t.diagnostic(`answered ${tookMs} ms after its start, ${run.answer.held} of ${run.all} files held`);
       assert.ok(tookMs < 12_000, `answered ${tookMs} ms after its start, ${run.answer.held} of ${run.all} files held`);
@@ -423,9 +437,33 @@ describe("what comes after a command's early answer", { concurrency: 4 }, () => 
     });
   }
 
+  // Keep child launches out of the local command's answer window.
+  longOutput("runner");
+
+  const PARKS = { "a question": { park: true }, "idle clients": { idle: true }, "the cost cap": { cap: true } };
+  for (const [why, how] of Object.entries(PARKS)) {
+    test(`a park on ${why}: at the first moment the run reads as parked, every file is in the store`, { timeout: 300_000 }, async (t) => {
+      // Fifty batches still leave more than the last copy's limit at the answer (checked below).
+      const putMs = 260;
+      const run = await started(t, { files: 400, putMs, ...how });
+      const first = await run.parkedFirst();
+      // The cap parks the run before the model is sent the answer.
+      if (why !== "the cost cap") answeredEarly(run, putMs);
+      t.diagnostic(`${first.held} of ${run.all} files held as the run first read as parked`);
+      assert.equal(first.held, run.all, `${first.held} of ${run.all} files held as the run first read as parked`);
+      await run.rested("parked");
+      assert.equal(saved(run), run.all);
+      assert.ok(await run.store.settings.get(keptKeyOf(RUN)), "the computer is kept");
+    });
+  }
+
+  longOutput("process");
   for (const where of ["runner", "process"]) {
     test(`the command after an early answer is stopped at its own limit, counted from its start, and its files are saved (${where})`, { timeout: 300_000 }, async (t) => {
       const run = await started(t, { where, files: 200, putMs: 600, commands: 2 });
+      // Leave the first copy slow until the second command has actually been stopped.
+      await until(() => run.seen.ran[1]?.endedAt, "the second command is stopped", 150_000);
+      run.puts.delayMs = 80;
       const { said } = await run.rested("ended");
       const ranMs = run.seen.ran.map((one) => one.endedAt - one.startedAt);
       t.diagnostic(`limit 1000 ms, ran ${ranMs.join(" and ")} ms`);
@@ -436,20 +474,7 @@ describe("what comes after a command's early answer", { concurrency: 4 }, () => 
     });
   }
 
-  const PARKS = { "a question": { park: true }, "idle clients": { idle: true }, "the cost cap": { cap: true } };
   for (const [why, how] of Object.entries(PARKS)) {
-    test(`a park on ${why}: at the first moment the run reads as parked, every file is in the store`, { timeout: 300_000 }, async (t) => {
-      const run = await started(t, { files: 400, putMs: 400, ...how });
-      const first = await run.parkedFirst();
-      // The cap parks the run before the model is sent the answer.
-      if (why !== "the cost cap") answeredEarly(run, 400);
-      t.diagnostic(`${first.held} of ${run.all} files held as the run first read as parked`);
-      assert.equal(first.held, run.all, `${first.held} of ${run.all} files held as the run first read as parked`);
-      await run.rested("parked");
-      assert.equal(saved(run), run.all);
-      assert.ok(await run.store.settings.get(keptKeyOf(RUN)), "the computer is kept");
-    });
-
     /** The run in the wait before this park, and every state it reads in from then on. */
     const inWait = async (t) => {
       const run = await started(t, { files: 400, putMs: 400, ...how });
@@ -483,6 +508,10 @@ describe("what comes after a command's early answer", { concurrency: 4 }, () => 
       if (why === "the cost cap") {
         await sendCommand(run.server, RUN, { kind: "raise", body: { capUsd: 50 } });
       }
+      // The message is queued with the slow copy still in flight. Keep several seconds
+      // of writes ahead of the first park, without also slowing the resumed turn.
+      run.puts.delayMs = 160;
+      run.puts.skipRepeatDelay = true;
       const holding = () => run.asked.filter((body) => body.includes("A word meanwhile."));
       const first = await until(() => holding().length > 0 && saved(run), "the model is sent the message", 100_000);
       await run.rested("parked", "ended");
@@ -523,6 +552,9 @@ describe("what comes after a command's early answer", { concurrency: 4 }, () => 
     });
   }
 });
+
+// Run the timing-sensitive output checks before the batch that launches four children.
+describe("a run's end behind a command's early answer", { concurrency: 7 }, runEndCases);
 
 describe("the wait for what an early answer left open", () => {
   const ok = { ok: true, value: undefined };
