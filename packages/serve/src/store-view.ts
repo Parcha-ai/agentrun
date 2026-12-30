@@ -791,6 +791,7 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
     ...(capUsd !== undefined ? { max_cost_usd: capUsd } : {}),
     ...(limits ? { limits } : {}),
     ...(Object.keys(answers).length ? { approvals: answers } : {}),
+    ...(stoppedByPerson(runRow, row.kind) ? { stop_ended: true as const } : {}),
     ...(stoppedByPerson(runRow, row.kind) || asked ? { stopped_after: usersOf(rows), ...(stoppedByTeam(commands) ? { stopped_by_team: true as const } : {}) } : {}),
   };
   // The budget card the run shows while it stands parked at its cap, from its journal's agentrun.budget park (none once a
@@ -1348,15 +1349,14 @@ export async function viewOverStore(store: Store, runId: string, deps: ViewDeps,
   return run && viewOfRun(store, runId, deps, run);
 }
 
-/** A run's status alone, for GET /v2/stats: what viewOverStore's `status` reads for the same run. An agentic run not ended
- *  (or stopped by a person, which a message continues), with nothing in its journal and no command row, reads queued
- *  without its view being built. Every other run is its view's:
+/** A run's status alone, for GET /v2/stats: what viewOverStore's `status` reads for the same run. An agentic run not ended,
+ *  with nothing in its journal and no command row, reads queued without its view being built. Every other run is its view's:
  *  one with a cancel asked before its first claim reads cancelled from the cancel's 202 on, with its journal still empty. */
 export async function statusOverStore(store: Store, runId: string, deps: ViewDeps): Promise<Status | undefined> {
   const stored = await store.runs.get(runId);
   if (!stored) return undefined;
   const kind = (await store.agents.revision(stored.revisionId))?.kind === "workflow" ? "workflow" : "agentic";
-  if (kind === "agentic" && (!FINAL_STATES.includes(stored.state) || stoppedByPerson(stored, kind))) {
+  if (kind === "agentic" && !FINAL_STATES.includes(stored.state)) {
     const [launch, empty, commands] = await Promise.all([
       launchOf(store, runId),
       journalEmpty(store.readJournal(runId, SERVED_JOURNAL), BACKGROUND_CONTEXT),

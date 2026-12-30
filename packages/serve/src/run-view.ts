@@ -461,6 +461,8 @@ export type RunViewMeta = {
   limits?: RunLimits;
   approvals?: Record<string, ApprovalAnswer>;
   stopped_after?: number;
+  /** The stop's end is written: no runner has it left to take. */
+  stop_ended?: true;
   /** What stopped it is its team alone (team.ts stoppedByTeam). */
   stopped_by_team?: true;
   /** Its turn broke off by itself (EndData.byItself), and nobody has stopped the run since. */
@@ -690,9 +692,9 @@ export function statusOf(run: RunView, facts: RunFacts): { status: Status; state
   if (run.idlePaused && run.submitted === 0) return stopped(run) ? { status: "input_required", state: "idle" } : { status: "working", state: "idle" };
   const users = usersOf(run.rows);
   if (run.submitted > 0) return { status: users ? "working" : "queued", state: "working" };
-  // No rows is a run not shown yet (adopted, before its first snapshot), whatever an old stop says. Rows with no
+  // No rows is a run not shown yet (adopted, before its first snapshot), or one stopped before its first turn. Rows with no
   // message of the person's are a compaction's (it shows its summary), which can summarize every message of a stop.
-  if (!run.rows.length) return { status: "queued", state: "working" };
+  if (!run.rows.length && !run.meta.stop_ended) return { status: "queued", state: "working" };
   if (stopped(run)) return { status: "input_required", state: "idle" };
   if (!users) return { status: "queued", state: "working" };
   // A tool call parked for approval (tool-gate.ts) waits for the person; once answered, its process acts on it.

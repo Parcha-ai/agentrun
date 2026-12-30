@@ -518,6 +518,20 @@ test("a worker its team stopped says so, from the stop's answer on; one its pers
   await writeFile(hold, "");
 });
 
+test("a worker its lead stopped before its first turn says so once a runner took the stop, and its lead is not woken by it", { timeout: 200_000 }, async (t) => {
+  const one = await teamed(t);
+  await one.restart({ runner: false });
+  const early = await one.worker("early");
+  await one.call({ action: "stop", name: "early" });
+  await one.restart({ runner: true });
+  await stoppedOf(one, early);
+  const { status, state, pending } = (await one.api("GET", `/runs/${early}`)).body;
+  assert.deepEqual([status, state, pending], ["input_required", "idle", { kind: "stopped", by_team: true }]);
+  assert.equal(await one.state("early"), "ended: stopped");
+  for (let n = 0; n < 3; n++) await one.tick();
+  assert.equal((await one.store().triggers.firings(teamWakeId(one.lead))).length, 0);
+});
+
 const TEAMS = ["stop", { by_team: true }];
 const LATE = [...TEAMS, "the run ended before it was taken"];
 for (const [what, says, ...commands] of [
