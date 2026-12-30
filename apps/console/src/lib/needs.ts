@@ -82,9 +82,12 @@ export function pollSettled(read: () => Promise<unknown>, every: number): () => 
   return () => { stopped = true; clearTimeout(timer); };
 }
 
-/** `more`: more runs need a person than are listed. `partial`: a count of the lists may not be all, for that or because
- *  the server couldn't check a run that isn't listed. */
-export type Needs = { asking: Run[]; failed: Run[]; live: Run[]; paused: Run[]; more?: boolean; partial?: boolean };
+/** Why more may need a person than is listed: a run that would be listed was left out, or else the server has older runs
+ *  that weren't read, which may hold none that would be. */
+export type Unlisted = "left_out" | "older";
+/** `more`: set where not all may be listed. `partial`: a count of the lists may not be all, for that or because the server
+ *  couldn't check a run that isn't listed. */
+export type Needs = { asking: Run[]; failed: Run[]; live: Run[]; paused: Run[]; more?: Unlisted; partial?: boolean };
 /** Whether a run asks a person for something: its served `pending` names what it waits on (any kind the server sends
  *  counts but a stop's, none is named here). A run the person stopped (input_required, idle, pending kind stopped) asks
  *  nothing. */
@@ -111,9 +114,9 @@ const NEEDS_PAGES_MOST = 5;
 /** A page of GET /v2/runs?scope=needs_person, its runs as every runs list answers them. */
 export type NeedsPage = Pick<FactoryRunPage, "next_cursor" | "scope" | "wake_unreadable"> & { runs: Run[] };
 
-/** What a round reads of the scope: the rows Needs you lists, newest start first; whether there are more; the runs the
+/** What a round reads of the scope: the rows Needs you lists, newest start first; whether there may be more; the runs the
  *  server couldn't check (`wake_unreadable`); and every failed run on the pages read, listed or not. */
-export type Needed = { runs: Run[]; more: boolean; unreadable: string[]; failures: string[] };
+export type Needed = { runs: Run[]; more?: Unlisted; unreadable: string[]; failures: string[] };
 
 /** Reads GET /v2/runs?scope=needs_person on by its `next_cursor`, also past a short or an empty page. The server's list
  *  holds failures of any age, so only rows Needs you lists count towards NEEDS_MOST. Null from a server of an earlier
@@ -140,7 +143,7 @@ export async function readNeeded(page: (cursor: string | null) => Promise<NeedsP
     cursor = read.next_cursor;
     if (!cursor || over) break;
   }
-  return { runs: [...runs.values()], more: over || !!cursor, unreadable: [...unreadable], failures: [...failures] };
+  return { runs: [...runs.values()], more: over ? "left_out" : cursor ? "older" : undefined, unreadable: [...unreadable], failures: [...failures] };
 }
 const SECTIONS = [["asking", "The runs asking a question"], ["failed", "The failed runs"], ["live", "The running runs"], ["paused", "The paused runs"]] as const;
 
@@ -166,7 +169,7 @@ export function mergeNeeded(prev: Needs | null, needed: PromiseSettledResult<Nee
   const held = prev ? [...prev.asking, ...prev.failed, ...prev.paused] : [];
   const problems: string[] = [];
   const first = new Set<string>();
-  let rows = held, more = prev?.more ?? false, partial = prev?.partial ?? false;
+  let rows = held, more = prev?.more, partial = prev?.partial ?? false;
   if (needed.status === "rejected") problems.push(said("The runs that need you", needed));
   else {
     const { runs, unreadable } = needed.value;
@@ -175,7 +178,7 @@ export function mergeNeeded(prev: Needs | null, needed: PromiseSettledResult<Nee
     for (const r of kept) first.add(r.run_id);
     rows = kept.length ? [...runs, ...kept].sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at)) : runs;
     more = needed.value.more;
-    partial = more || unreadable.some((id) => !listed.has(id) && !kept.some((r) => r.run_id === id));
+    partial = !!more || unreadable.some((id) => !listed.has(id) && !kept.some((r) => r.run_id === id));
   }
   if (questions) {
     if (questions.status === "rejected") problems.push(said("The runs asking a question", questions));
@@ -187,7 +190,7 @@ export function mergeNeeded(prev: Needs | null, needed: PromiseSettledResult<Nee
   if (live.status === "rejected") problems.push(said("The running runs", live));
   const listable = rows.filter((r) => sectionOf(r, now));
   const room = new Set([...listable.filter((r) => first.has(r.run_id)), ...listable.filter((r) => !first.has(r.run_id))].slice(0, NEEDS_MOST).map((r) => r.run_id));
-  if (listable.length > room.size) more = partial = true;
+  if (listable.length > room.size) { more = "left_out"; partial = true; }
   const sections: Record<"asking" | "failed" | "paused", Run[]> = { asking: [], failed: [], paused: [] };
   for (const run of listable) if (room.has(run.run_id)) sections[sectionOf(run, now)!].push(run);
   return { needs: { ...sections, live: live.status === "fulfilled" ? live.value : prev?.live ?? [], more, partial }, problem: problems.length ? problems.join(" · ") : null };

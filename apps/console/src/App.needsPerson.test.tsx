@@ -97,7 +97,11 @@ const cards = (host: HTMLElement) => [...host.querySelectorAll<HTMLElement>("[da
 const failedHead = (host: HTMLElement) => [...(strip(host)?.querySelectorAll("p > span:first-child") ?? [])].find((s) => /^Failed/.test(s.textContent ?? ""))?.textContent;
 const tileOf = (host: HTMLElement, label: string) => [...host.querySelectorAll("li")].find((li) => li.querySelector("p")?.textContent === label);
 const tile = (host: HTMLElement, label: string) => tileOf(host, label)?.querySelectorAll("p")[1]?.textContent;
-const moreLine = (host: HTMLElement) => [...(strip(host)?.querySelectorAll("p") ?? [])].find((p) => p.textContent?.startsWith("More runs need you than are listed here."));
+const lineOf = (host: HTMLElement, start: string) => [...(strip(host)?.querySelectorAll("p") ?? [])].find((p) => p.textContent?.startsWith(start));
+/** A run that would be listed was left out. */
+const moreLine = (host: HTMLElement) => lineOf(host, "More runs need you than are listed here.");
+/** The server has more than was read, and nothing read was left out. */
+const olderLine = (host: HTMLElement) => lineOf(host, "Older runs may need you too. They weren't checked.");
 const scopeAsks = (server: Server) => server.asked.filter((q) => q.has("scope"));
 const statusAsks = (server: Server, status: string) => server.asked.filter((q) => q.get("status") === status);
 
@@ -172,6 +176,7 @@ describe("Mission Control's Needs you, from the server's needs_person scope", ()
     const host = open(server);
     await wait(() => !!moreLine(host), "the line saying there is more");
     expect(moreLine(host)!.querySelector("a")!.getAttribute("href")).toBe("#/runs");
+    expect(olderLine(host)).toBeUndefined();
     expect(failedHead(host)).toBe("Failed in the last 24 h · 100+");
     expect(heading(host)).toBe("Needs you · 100+");
     expect(tile(host, "Failed · last 24 h")).toBe("100+");
@@ -189,13 +194,39 @@ describe("Mission Control's Needs you, from the server's needs_person scope", ()
     expect(tile(host, "Failed · last 24 h")).toBe("100");
   });
 
-  it("reads five pages a round at most, says there is more, and still lists a question behind them", async () => {
+  it("reads five pages a round at most, says older runs weren't checked, and still lists a question behind them", async () => {
     const server: Server = { runs: [...failures(600, 7 * DAY, "old"), question("q", 9 * DAY)], asked: [] };
     const host = open(server);
-    await wait(() => !!moreLine(host) && cards(host).includes("q"), "the line and the question");
+    await wait(() => !!olderLine(host) && cards(host).includes("q"), "the line and the question");
+    expect(olderLine(host)!.querySelector("a")!.getAttribute("href")).toBe("#/runs");
+    expect(moreLine(host)).toBeUndefined();
+    expect(statusAsks(server, "input_required").length).toBeGreaterThan(0);
     expect(scopeAsks(server).map((q) => q.get("cursor"))).toEqual([null, "100", "200", "300", "400"]);
     expect(tile(host, "Needs input")).toBe("1+");
     expect(tile(host, "Failed · last 24 h")).toBe("–");
+  });
+
+  it("says a run was left out, not that older ones weren't checked, where both hold", async () => {
+    const server: Server = { runs: [...failures(100, HOUR, "f"), ...failures(500, 7 * DAY, "old"), question("q", 9 * DAY)], asked: [] };
+    const host = open(server);
+    // The question takes its place among the 100 rows, so one of today's failures is left out.
+    await wait(() => cards(host).includes("q") && !!moreLine(host), "the question and the line");
+    expect(olderLine(host)).toBeUndefined();
+    expect(failedHead(host)).toBe("Failed in the last 24 h · 99+");
+  });
+
+  it("keeps the last sentence when a later read fails", async () => {
+    fakeTimers();
+    let broken = false;
+    const lost = missed("lost", HOUR);
+    const server: Server = { runs: [], asked: [], scope: (cursor) => (broken ? json(500, { error: { code: "internal", message: "The store could not be read.", retryable: false } }) : { runs: cursor ? [] : [lost], next_cursor: "on" }) };
+    const host = open(server);
+    await wait(() => cards(host).includes("lost") && !!olderLine(host), "the run and the line");
+    broken = true;
+    await tick(11_000);
+    expect(strip(host)!.querySelector('[role="alert"]')).not.toBeNull();
+    expect(olderLine(host)).toBeDefined();
+    expect(moreLine(host)).toBeUndefined();
   });
 
   it("keeps a run listed while the server can't check it", async () => {

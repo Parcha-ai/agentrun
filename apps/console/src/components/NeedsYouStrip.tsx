@@ -6,7 +6,7 @@ import { Button } from "@/components/ui/button";
 import { cost, planOf, soFar, runTitle } from "@/lib/format";
 import { backendSdkLabel, backendSdkOf } from "@/lib/backendSdk";
 import { waitingWords } from "@/lib/learning";
-import { ago, choicesOf, failureCount, failureGroups } from "@/lib/needs";
+import { ago, choicesOf, failureCount, failureGroups, type Unlisted } from "@/lib/needs";
 import { elapsed } from "@/workflow-ui/lib/runGraph";
 import { NO_MESSAGES, runState, stateWords } from "@/lib/runState";
 import { useStill } from "@/lib/still";
@@ -23,8 +23,8 @@ export type NeedsYouProps = {
   asking: readonly Run[];
   /** The failed runs of the last 24 h; imported history is left out, and identical failures are said once. */
   failed: readonly Run[];
-  /** More runs need a person than are listed: said, with the way to the runs list. */
-  more?: boolean;
+  /** Not all may be listed (lib/needs `Unlisted`): said, with the way to the runs list. */
+  more?: Unlisted;
   /** The counts may not be all (lib/needs `Needs.partial`): each is said as at least that many. */
   partial?: boolean;
   /** How many runs failed in all (GET /v2/stats `runs.failed`), for the link to every one of them. */
@@ -126,7 +126,7 @@ export function NeedsYouStrip({ asking, failed, more, partial, failedAll, live, 
           <ul>{groups.map((g) => <Failure key={g.message} message={g.message} runs={g.runs} agentName={agentName} at={at} onRunAgain={onRunAgain} />)}{backendFailures.map((run) => <BackendRun key={run.run_id} run={run} agentName={agentName(run.agent_id)} />)}</ul>
         </div>
       )}
-      {more && <p className="text-small text-muted-foreground">More runs need you than are listed here. <a href="#/runs" className="underline underline-offset-4 hover:text-foreground">All runs →</a></p>}
+      {more && <p className="text-small text-muted-foreground">{more === "older" ? "Older runs may need you too. They weren't checked." : "More runs need you than are listed here."} <a href="#/runs" className="underline underline-offset-4 hover:text-foreground">All runs →</a></p>}
       {waiting.length > 0 && (
         <div className="border">
           <p className="caps border-b px-4 py-2.5 text-label text-muted-foreground">Learned, waiting for your OK · {learned}</p>

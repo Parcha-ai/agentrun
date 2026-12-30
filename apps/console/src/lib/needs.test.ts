@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { choicesOf, failureGroups, hasOwnRun, mergeNeeds, needsPerson, pollSettled, rerunBody } from "./needs";
+import { choicesOf, failureGroups, hasOwnRun, mergeNeeded, mergeNeeds, type NeedsPage, needsPerson, pollSettled, readNeeded, rerunBody } from "./needs";
 import type { Run } from "./v2";
 
 const run = (id: string, over: Partial<Run> = {}): Run => ({ sha: null, updated_at: "2026-11-04T00:00:00Z", poll_after_ms: 0, place: { mode: "runner" }, learning_work: { state: "none", runs: [], ended_at: null, deadline_at: null },
@@ -20,6 +20,34 @@ describe("needsPerson", () => {
     expect(open({ kind: "stopped", by_team: true })).toBe(false);
     expect(open(null, { status: "paused", kind: "workflow" })).toBe(true);
     expect(open(null, { status: "queued", state: "working" })).toBe(false);
+  });
+});
+
+// Which of the two the strip says where not all is listed: a run it would list was left out, or older ones weren't read.
+describe("readNeeded and mergeNeeded, where not all is listed", () => {
+  const now = Date.parse("2026-11-03T17:00:00Z");
+  const many = (n: number) => Array.from({ length: n }, (_, i) => failed(`f${i}`, "boom"));
+  /** A scope whose pages are `pages`, then empty ones for as long as they are asked; `ends` says the last is the last. */
+  const scope = (pages: Run[][], ends: boolean) => async (cursor: string | null): Promise<NeedsPage> => {
+    const at = Number(cursor ?? 0);
+    return { scope: "needs_person", runs: pages[at] ?? [], next_cursor: ends && at >= pages.length - 1 ? null : String(at + 1) };
+  };
+
+  it("tells a listed run left out from older runs not read, and says the first where both hold", async () => {
+    expect((await readNeeded(scope([many(101)], true), now))!.more).toBe("left_out");
+    expect((await readNeeded(scope([many(100)], false), now))!.more).toBe("older");
+    expect((await readNeeded(scope([many(101)], false), now))!.more).toBe("left_out");
+    expect((await readNeeded(scope([many(100)], true), now))!.more).toBeUndefined();
+  });
+
+  it("says a run was left out where the questions take a listed run's place", async () => {
+    const needed = (await readNeeded(scope([many(100)], false), now))!;
+    const question = run("q", { status: "input_required", state: "waiting", ended_at: null, pending: { kind: "question", question: "Which?", asked_at: "2026-11-03T16:08:00Z" } } as unknown as Partial<Run>);
+    const none: PromiseSettledResult<Run[]> = { status: "fulfilled", value: [] };
+    const { needs } = mergeNeeded(null, { status: "fulfilled", value: needed }, { status: "fulfilled", value: [question] }, none, now);
+    expect(needs.asking.map((r) => r.run_id)).toEqual(["q"]);
+    expect(needs.failed).toHaveLength(99);
+    expect(needs.more).toBe("left_out");
   });
 });
 
