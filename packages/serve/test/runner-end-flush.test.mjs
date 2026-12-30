@@ -105,12 +105,12 @@ test("the loop's own end commit makes its run ending at once, its teardown inclu
   assert.deepEqual([run.state, run.runner], ["ended", null]);
 });
 
-for (const kind of ["stop", "cancel"]) test(`a ${kind} finds a message and a raise waiting: ${kind === "cancel" ? "the message is refused in the cancel's words, the raise in the end's" : "both are refused in the end's words"}`, async (t) => {
+for (const kind of ["stop", "cancel"]) test(`a ${kind} finds a message and a raise waiting: the message is refused in the ${kind}'s words, the raise in the end's`, async (t) => {
   const faux = fauxLoops({ turns: 1, turnMs: 10 });
   const createLoop = (deps) => ({ ...faux.createLoop(deps), start: async () => { throw new Error("the harness could not start"); } });
   const { server, runners: [store] } = await stores({ runners: 1 });
   await queue(server, "run-1");
-  // Sent for its turn alone, so the stop's end refuses it too.
+  // Sent for its turn alone, so the stop's end refuses it too: a person's message, told that it did not run and to send it again.
   const message = await sendCommand(server, "run-1", { kind: "steer", body: { text: "Go on.", message_id: "m1", reopens: false } });
   const raise = await sendCommand(server, "run-1", { kind: "raise", body: { capUsd: 5 } });
   const end = await sendCommand(server, "run-1", { kind });
@@ -118,5 +118,5 @@ for (const kind of ["stop", "cancel"]) test(`a ${kind} finds a message and a rai
   t.after(() => runner.close());
   await until(async () => (await server.runs.get("run-1")).endedAt !== null, "the end");
   const stopped = "the run was stopped before this command was taken";
-  assert.deepEqual(await Promise.all([message, raise, end].map(async (one) => (await commandRow(server, "run-1", one.id)).refused)), [kind === "cancel" ? UNANSWERED_AT_CANCEL : stopped, stopped, null]);
+  assert.deepEqual(await Promise.all([message, raise, end].map(async (one) => (await commandRow(server, "run-1", one.id)).refused)), [kind === "cancel" ? UNANSWERED_AT_CANCEL : WITHDRAWN_BY_STOP, stopped, null]);
 });

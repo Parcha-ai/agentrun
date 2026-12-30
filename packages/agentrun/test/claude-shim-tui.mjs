@@ -22,6 +22,7 @@ execFileSync("ip", ["link", "set", "lo", "up"]);
 const fixture = (name) => readFileSync(new URL(`./fixtures/claude-shim/${name}`, import.meta.url), "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
 const history = fixture("history.jsonl");
 const live = fixture("live.jsonl");
+const [asked, answered] = history.slice(-3, -1);
 // Before the recorded last words, a file edit as the run's box tool takes it: the recorded bash call and result, renamed.
 history.splice(-1, 0, ...history.slice(-3, -1).map((recorded) => {
   const message = structuredClone(recorded);
@@ -34,6 +35,20 @@ history.splice(-1, 0, ...history.slice(-3, -1).map((recorded) => {
   }
   return message;
 }));
+// Then a search and a download that was refused, as the run's web tools answer them.
+for (const [id, name, input, answer] of [
+  ["toolu_search1", "mcp__hands__web_search", { objective: "where the king lives", queries: ["capital of Norway"] }, { results: [{ title: "Oslo", url: "https://a.test/oslo", snippet: "a city" }] }],
+  ["toolu_save1", "mcp__hands__web_save", { url: "https://a.test/a.png" }, { ok: false, refused: "no room for it" }],
+]) {
+  const [call, result] = [structuredClone(asked), structuredClone(answered)];
+  call.uuid = randomUUID();
+  call.message.id = `msg_${id}`;
+  Object.assign(call.message.content[0], { id, name, input });
+  result.uuid = randomUUID();
+  Object.assign(result.message.content[0], { tool_use_id: id, content: [{ type: "text", text: JSON.stringify(answer) }] });
+  result.tool_use_result = result.message.content[0].content;
+  history.splice(-1, 0, call, result);
+}
 const got = [];
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 

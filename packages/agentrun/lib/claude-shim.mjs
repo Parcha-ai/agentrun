@@ -11,7 +11,7 @@
 // `agentrun claude` (claude.mjs) starts the run, opens the socket and launches the TUI with claudeLaunch's env and args.
 import { createHash, generateKeyPairSync, randomBytes, randomUUID, sign, timingSafeEqual } from "node:crypto";
 import { constants, copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { createServer as createHttp } from "node:http";
+import { STATUS_CODES, createServer as createHttp } from "node:http";
 import { createServer as createHttps } from "node:https";
 import { homedir, tmpdir } from "node:os";
 import { join, parse } from "node:path";
@@ -32,11 +32,20 @@ const CLEARS = /^\/(clear|new|reset)(\s|$)/;
 export const EFFORT_KEPT = "agentrun: not changed: this run keeps the effort it was started with";
 
 /** A host tool's call as the TUI draws it natively: its native name, and the input fields that native tool's line reads
- *  (it draws nothing for a call it can't read: an Edit with no old_string or with a field it doesn't know, a WebFetch
- *  with no prompt). A host tool reaches the TUI as `mcp__hands__<tool>`, which it draws as nothing at all in cloud mode.
+ *  (it draws nothing for a call it can't read: an Edit with no old_string, an Edit or a WebSearch with a field it doesn't
+ *  know, a WebFetch with no prompt). A host tool reaches the TUI as `mcp__hands__<tool>`, which it draws as nothing at all
+ *  in cloud mode.
  *  Display only: the journal and the console keep the real calls. */
 const filePath = (input) => ({ ...input, file_path: input.file_path ?? input.path });
 const edited = (input, side) => input[`${side}_string`] ?? (Array.isArray(input.edits) ? input.edits.map((edit) => edit?.[`${side}Text`] ?? "").join("\n") : "");
+const searchQuery = (input) => {
+  if (typeof input.query === "string" && input.query) return input.query;
+  if (Array.isArray(input.queries)) {
+    const joined = input.queries.filter((q) => typeof q === "string" && q).join(", ");
+    if (joined) return joined;
+  }
+  return typeof input.objective === "string" ? input.objective : "";
+};
 export const NATIVE_TOOLS = {
   bash: ["Bash"],
   bash_background: ["Bash", ({ command, description }) => ({ command, ...(typeof description === "string" ? { description } : {}), run_in_background: true })],
@@ -46,7 +55,7 @@ export const NATIVE_TOOLS = {
   glob: ["Glob"],
   grep: ["Grep"],
   web_fetch: ["WebFetch", (input) => ({ prompt: "", ...input })],
-  web_search: ["WebSearch"],
+  web_search: ["WebSearch", (input) => ({ query: searchQuery(input) })],
 };
 const HOST_TOOL = /^mcp__hands__(.+)$/;
 /** A model name the TUI's header may show: a run's message names it, so nothing else (no escape or control byte). */
@@ -186,33 +195,68 @@ function backgroundLine(name, input) {
   }
 }
 
+const firstJson = (content) => {
+  const line = textOf(content).split("\n", 1)[0].trim();
+  if (!line.startsWith("{")) return undefined;
+  try {
+    const parsed = JSON.parse(line);
+    return isObject(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+};
+const errorText = (json) => (typeof json.refused === "string" && json.refused) || (typeof json.error === "string" && json.error) || "failed";
+const OMITTED = /^\[\d+ characters, not shown again here: read them in the console\]$/;
+const fetchBytes = (json) => {
+  if (typeof json.text === "string") return Buffer.byteLength(json.text);
+  if (Array.isArray(json.found)) return json.found.reduce((sum, chunk) => sum + (typeof chunk?.text === "string" ? Buffer.byteLength(chunk.text) : 0), 0);
+  return 0;
+};
+
 /** `message` as the TUI draws it. A host tool call (`mcp__hands__<tool>`) becomes its native call (NATIVE_TOOLS); one
- *  with no native tool becomes a line of text, the one way the TUI shows it at all (its result
- *  then matches no call, and the TUI passes over it). `tools` remembers each native call by id: a Bash call's result
- *  gets Bash's own `tool_use_result` ({stdout, stderr, interrupted}), which the TUI's result line reads, and an edit's
- *  result that came with the run's hunks gets Edit's own, from which the TUI draws the changed lines. */
+ *  with no native tool becomes a line of text followed by the call under the run's name, so an error result still
+ *  matches a call and is drawn under the line. `tools` remembers each host call by id: results of Bash, Edit, Write,
+ *  WebFetch and WebSearch get their native `tool_use_result`, and any host tool's answer (but Bash's and Read's) whose
+ *  first line is a JSON object with `ok: false` is drawn as an error. */
 export function shownAs(message, tools) {
   if (message.type === "assistant" && Array.isArray(message.message?.content)) {
-    const content = message.message.content.map((block) => {
+    const content = message.message.content.flatMap((block) => {
       const host = block?.type === "tool_use" && typeof block.name === "string" ? HOST_TOOL.exec(block.name) : null;
-      if (!host) return block;
+      if (!host) return [block];
       const input = isObject(block.input) ? block.input : {};
       const native = Object.hasOwn(NATIVE_TOOLS, host[1]) ? NATIVE_TOOLS[host[1]] : undefined;
-      if (!native) return { type: "text", text: backgroundLine(host[1], input) ?? `${host[1]}(${Object.entries(input).map(([key, value]) => `${key}: ${JSON.stringify(value)}`).join(", ").slice(0, 200)})` };
+      if (!native) {
+        const args = Object.entries(input).map(([key, value]) => `${key}: ${JSON.stringify(value)}`).join(", ");
+        const line = { type: "text", text: backgroundLine(host[1], input) ?? `${host[1]}(${args.length > 200 ? `${args.slice(0, 200)}…` : args})` };
+        const call = { ...block, name: host[1] };
+        tools.set(block.id, call);
+        return [line, call];
+      }
       const call = { ...block, name: native[0], input: native[1] ? native[1](input) : input };
       tools.set(block.id, call);
-      return call;
+      return [call];
     });
     return { ...message, message: { ...message.message, content } };
   }
   if (message.type === "user" && toolOutput(message)) {
-    const resultOf = (name) => message.message.content.find((block) => block?.type === "tool_result" && tools.get(block.tool_use_id)?.name === name);
+    let changed = false;
+    const content = message.message.content.map((block) => {
+      if (block?.type !== "tool_result") return block;
+      const call = tools.get(block.tool_use_id);
+      if (!call || call.name === "Bash" || call.name === "Read") return block;
+      const json = firstJson(block.content);
+      if (json?.ok !== false) return block;
+      changed = true;
+      return { ...block, is_error: true, content: errorText(json) };
+    });
+    const next = changed ? { ...message, message: { ...message.message, content } } : message;
+    const resultOf = (name) => next.message.content.find((block) => block?.type === "tool_result" && tools.get(block.tool_use_id)?.name === name);
     const bash = resultOf("Bash");
     const edit = resultOf("Edit");
-    const hunks = edit && !edit.is_error ? hunksOf(message.tool_use_result) : undefined;
+    const hunks = edit && !edit.is_error ? hunksOf(next.tool_use_result) : undefined;
     if (hunks) {
       const { input } = tools.get(edit.tool_use_id);
-      return { ...message, tool_use_result: { filePath: input.file_path, oldString: input.old_string, newString: input.new_string, originalFile: null, structuredPatch: hunks, userModified: false, replaceAll: false } };
+      return { ...next, tool_use_result: { filePath: input.file_path, oldString: input.old_string, newString: input.new_string, originalFile: null, structuredPatch: hunks, userModified: false, replaceAll: false } };
     }
     if (bash) {
       const text = textOf(bash.content);
@@ -220,15 +264,38 @@ export function shownAs(message, tools) {
         // The process limit error suggests other host tools by name.
         if (bash.is_error) {
           const stderr = text.replaceAll("bash_signal", "a signal").replaceAll("bash_list", "the background command list");
-          const content = message.message.content.map((block) => block === bash ? { ...block, content: stderr } : block);
-          return { ...message, message: { ...message.message, content }, tool_use_result: { stdout: "", stderr, interrupted: false } };
+          const mapped = next.message.content.map((block) => (block === bash ? { ...block, content: stderr } : block));
+          return { ...next, message: { ...next.message, content: mapped }, tool_use_result: { stdout: "", stderr, interrupted: false } };
         }
         // The start receipt carries instructions for the model, not stdout from the command.
         const id = /^Started background process (\d+)\b/.exec(text)?.[1];
-        if (id) return { ...message, tool_use_result: { stdout: "", stderr: "", interrupted: false, backgroundTaskId: id } };
+        if (id) return { ...next, tool_use_result: { stdout: "", stderr: "", interrupted: false, backgroundTaskId: id } };
       }
-      return { ...message, tool_use_result: { stdout: bash.is_error ? "" : text, stderr: bash.is_error ? text : "", interrupted: false } };
+      return { ...next, tool_use_result: { stdout: bash.is_error ? "" : text, stderr: bash.is_error ? text : "", interrupted: false } };
     }
+    const results = blocksOf(next, "tool_result");
+    if (results.length === 1 && !results[0].is_error) {
+      const only = results[0];
+      const call = tools.get(only.tool_use_id);
+      if (call?.name === "Write" && typeof call.input.content === "string" && !OMITTED.test(call.input.content)) {
+        return { ...next, tool_use_result: { type: "create", filePath: call.input.file_path, content: call.input.content, structuredPatch: [], originalFile: null } };
+      }
+      if (call?.name === "WebFetch") {
+        const json = firstJson(only.content);
+        if (json && Number.isSafeInteger(json.status) && json.ok !== false) {
+          const url = typeof json.url === "string" ? json.url : (typeof call.input.url === "string" ? call.input.url : "");
+          return { ...next, tool_use_result: { bytes: fetchBytes(json), code: json.status, codeText: STATUS_CODES[json.status] ?? "", result: "", durationMs: 0, url } };
+        }
+      }
+      if (call?.name === "WebSearch") {
+        const json = firstJson(only.content);
+        if (json && Array.isArray(json.results)) {
+          const hits = json.results.filter(isObject).map((hit) => ({ title: typeof hit.title === "string" ? hit.title : "", url: typeof hit.url === "string" ? hit.url : "" }));
+          return { ...next, tool_use_result: { query: typeof call.input.query === "string" ? call.input.query : "", results: [{ tool_use_id: only.tool_use_id, content: hits }], durationSeconds: 0, searchCount: 1 } };
+        }
+      }
+    }
+    return next;
   }
   return message;
 }
@@ -302,7 +369,7 @@ const WORK_MS = 2_000;
  * message (`words`: what the server did say), or with pane.mjs notYet's fields when it is refused for now: with `ms`, the
  * message is kept that long and sent once more. The same key twice is one message.
  */
-export async function startClaudeShim({ runId, attach, started: startedOn, log = () => {}, keepaliveMs = 15_000, ackMs = 25_000, redialMs = 1_000, quietMs = 5_000, folderMs = 1_000, firstMs = 60_000, holdMs = 20_000, silentMs = silentMsOf(), awayMs = 2_000, state = async () => ({}), post }) {
+export async function startClaudeShim({ runId, attach, started: startedOn, log = () => {}, keepaliveMs = 15_000, ackMs = 25_000, redialMs = 1_000, quietMs = 5_000, folderMs = 1_000, firstMs = 60_000, holdMs = 20_000, silentMs = silentMsOf(), awayMs = 2_000, endingMs = 8_000, state = async () => ({}), post }) {
   const sessionId = sessionIdOf(runId);
   const ca = localCa();
   const secret = randomBytes(24).toString("base64url");
@@ -345,13 +412,17 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
   let live = [];
   // The turns that wait for it, by their first words: for the one who closes the terminal first.
   const held = new Map();
+  // The turns the run refused because it is ending, and the line that still stood `endingMs` after such a refusal: a turn
+  // refused on it waits for its close no more.
+  const ending = new WeakSet();
+  let stands;
   const untilWoken = () => new Promise((resolve) => (wake = (asked) => ((wake = undefined), resolve(asked))));
   // What the run was last read as while it has no session (`state`), with what was said of it; undefined while it has one.
   let away;
   let answered; // the question answered here, by its id: a read from before the answer names it once more
   let keeping; // while a message is kept for the server's wait: resolves once it went in or was given back
   let doubted; // a kept message's first words, when an earlier send of it got no answer: the run may have it
-  let givenBack = 0; // `typings` when a kept message was last given back: what was typed up to then does not go in
+  let givenBack = 0; // `typings` when a message sent with no session up was last given back: what was typed up to then does not go in
   let unsure; // the last message `post` got no answer for: the same words typed again go under its key, so they are one message
   // Said here with no session: the run's own copy comes in the next history under another uuid, on a new day with a line
   // that names the day above it (DAY_LINE), and is not shown again.
@@ -792,7 +863,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
   // A turn typed while a message is kept goes in after it, or not at all.
   const behind = async (payload, mine, by) => {
     held.set(payload, firstWords(payload.message?.content));
-    await keeping;
+    while (keeping) await keeping;
     if (shut) return "agentrun: closed";
     held.delete(payload);
     return mine <= givenBack ? BEHIND_WORDS : turn(payload, mine, by);
@@ -811,13 +882,14 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     if (away?.words) return answeredBy(sayAway(payload), by);
     const now = !live.length && !paused && socket?.readyState === 1;
     const sent = now ? await hand(payload) : undefined;
-    if (now && !sent?.lost) return sent;
+    if (now && !sent?.lost && !sent?.next) return sent;
     // A woken run, or one whose line was cut, can take longer to come back than the TUI waits for this answer: after 30 s
     // it says that the message was not delivered. So past `holdMs` the turn is answered, goes in once the run is back, and
     // a refusal is said as a notice, with the TUI's wait for a reply ended.
-    const handed = goesIn(payload, mine, now);
+    if (sent?.next) ending.add(payload);
+    const handed = goesIn(payload, mine, now && !sent.next);
     if (paused) wake?.(true);
-    return answeredBy(handed, by, () => held.has(payload) && !keeping && note(`agentrun: the run is still ${paused ? "waking" : "out of reach"}: your message goes in as soon as it is back. Keep this terminal open until then.`));
+    return answeredBy(handed, by, () => held.has(payload) && !keeping && note(`agentrun: ${ending.has(payload) ? "the run is ending: your message goes to it as its next one" : `the run is still ${paused ? "waking" : "out of reach"}: your message goes in as soon as it is back`}. Keep this terminal open until then.`));
   };
   // A turn that waits until the run is back, or is read as ended, asking or at its cap. `again`: it was sent and a closing
   // connection took the answer, so it goes once more under its id, and only if nothing was typed since `mine`.
@@ -828,22 +900,60 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       held.set(payload, again ? undefined : firstWords(payload.message?.content));
       if (busy !== undefined) await new Promise((resolve) => setTimeout(resolve, Math.min(Math.max(busy, redialMs * 2 ** tries++), 60_000)).unref());
       // `takesAgain` false: the line closed during that wait, and the next history says whether it may still go.
-      if (busy === undefined || !takesAgain) {
-        do await new Promise((resolve) => live.push(resolve));
+      const late = () => ending.has(payload) && stands !== undefined && stands === socket && !paused && !away;
+      if ((busy === undefined || !takesAgain) && !late()) {
+        do await new Promise((resolve) => {
+          live.push(resolve);
+          // An end can take its time (a last save, a computer its owner still holds), the line up meanwhile.
+          if (ending.has(payload)) setTimeout(() => {
+            if (!live.includes(resolve) || paused || away || socket?.readyState !== 1) return;
+            stands = socket;
+            for (const one of live.splice(0)) one();
+          }, endingMs).unref();
+        });
         while (!shut && !paused && away && !away.words);
       }
-      if (keeping) await keeping;
+      while (keeping) await keeping;
       if (shut) return "agentrun: closed";
+      // One typed before it is on its way to the ended run: what comes of that decides where this one goes.
+      if (away && !away.words && !away.ended) continue;
       held.delete(payload);
       if (again && (paused || away || !takesAgain || typings !== mine)) return LOST_WORDS;
       if (mine <= givenBack) return BEHIND_WORDS;
       if (paused) return `agentrun: the run ${atCap}`;
       if (away) return sayAway(payload, true);
+      if (late()) return sayEnding(payload);
       const answer = await hand(payload, again);
       if (answer?.lost) (again = true), (busy = undefined);
+      else if (answer?.next) ending.add(payload), (busy = undefined);
       else if (answer?.busy !== undefined) busy = answer.busy;
       else return answer;
     }
+  };
+  // A turn a run that is ending refused, its line still up `endingMs` later: sent to the run as its next message, once, and
+  // what came of it is said. The run may take it and go on with it only after its end. One at a time, in the order they
+  // were typed: those behind one that does not go in do not go either.
+  const sayEnding = async (payload) => {
+    const text = textOf(payload.message?.content);
+    const again = unsure?.text === text && unsure.to === undefined;
+    const key = again ? unsure.key : payload.uuid;
+    held.set(payload, again ? undefined : firstWords(payload.message?.content));
+    let settle;
+    keeping = new Promise((resolve) => (settle = () => ((keeping = undefined), resolve())));
+    const { id, moved, refused, unsure: lostAnswer } = await post(text, key, {});
+    held.delete(payload);
+    if (moved || refused) givenBack = typings;
+    // Its line closed meanwhile and the end was read: the run goes on with this message, and what was typed after it waits
+    // for that session.
+    else if (away?.ended) (away = { end: away.end }), wake?.(false);
+    setImmediate(settle); // once this one's words are said
+    if (!moved) unsure = lostAnswer ? { text, key, to: undefined } : undefined;
+    if (moved || refused) return `agentrun: ${refused ?? "your message was not sent: the run has gone on meanwhile. See where it is now, then send it again"}`;
+    if (id) typed.set(id, firstWords(payload.message?.content));
+    known.push({ type: "user", text: text.trim() });
+    here.push({ type: "user", text: text.trim(), uuid: payload.uuid });
+    if (socket?.readyState === 1 && !away) note("agentrun: the run is still ending. Your message is in, and goes on once the run has stopped; a computer that is held has to be released first.");
+    return undefined;
   };
   // A turn typed while the run has no session: its answer to the run's question (never one typed `before` it was shown), or
   // the message an ended run goes on with.
@@ -882,11 +992,8 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     }
     const { id, moved, unsure: lostAnswer } = sent;
     const refused = (settle && sent.words) || sent.refused;
-    if (settle) {
-      if (moved || refused) givenBack = typings;
-      keeping = undefined;
-      settle();
-    }
+    if (moved || refused) givenBack = typings;
+    if (settle) (keeping = undefined), settle();
     // One sent again keeps its key past a refusal for now (`about`), which says nothing of the first try.
     if (!moved) unsure = lostAnswer || (again && sent.about) ? { text, key, to: was.id } : undefined;
     if (moved || refused) {
@@ -903,8 +1010,8 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     wake?.(false);
     return undefined;
   };
-  // A turn handed to the run: undefined once its door took it; `{ lost }` when it may go once more; `{ busy }` when this
-  // second sending is to wait that long; else why not.
+  // A turn handed to the run: undefined once its door took it; `{ lost }` when it may go once more; `{ next }` when the run
+  // ended before it; `{ busy }` when this second sending is to wait that long; else why not.
   const hand = async (payload, again = false) => {
     const ack = ACK_ID();
     // The server it goes to must know it by its id too: else a second sending could be written twice.
@@ -919,6 +1026,8 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     });
     acks.delete(ack);
     if (answer.lost && takes) return { lost: true };
+    // Not written: the run ended first, and only its host starts its next turn. Once the line has closed it goes that way.
+    if (!again && answer.error?.data?.error?.details?.reason === "mode_not_expected") return { next: true };
     if (answer.error && again) return BUSY.has(answer.error.data?.error?.code) ? { busy: answer.error.data.error.retry_after_ms ?? 0 } : LOST_WORDS;
     if (answer.error) return typeof answer.error.message === "string" && answer.error.message ? answer.error.message : "agentrun: the run refused the message";
     if (typeof payload.uuid === "string") uuids.add(payload.uuid);

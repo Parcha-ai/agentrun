@@ -108,6 +108,7 @@
     "deleteFile": ["files", "delete"],
     "getWorkspaceDisk": ["fs", "disk"],
     "ensureWorkspaceDisk": ["fs", "setup"],
+    "deleteWorkspaceDisk": ["fs", "delete-disk"],
     "listWorkspaceDiskFiles": ["fs", "ls"],
     "readWorkspaceDiskFile": ["fs", "cat"],
     "writeWorkspaceDiskFile": ["fs", "write"],

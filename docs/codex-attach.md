@@ -45,7 +45,14 @@ app-server.
    passes. Every other method is refused.
    **A question to the person** (`ask_person`) ends the turn by the harness's own interrupt. A turn that ended at
    one is told to clients as completed, live and read back, and a read-back gives the call as the agent's message with
-   the question and its choices. Live, `agentrun codex` says the question in its own line.
+   the question and its choices. That holds whichever call of the turn came last: the host says which turns it cut at
+   their question, and the run's log keeps that, and keeps a stop, which reads as interrupted.
+   **Live**, a run that parks on the question closes its session, and `agentrun codex` says the question in its own
+   line. A run that holds its session on it (a browser is open) closes nothing, so the hub tells the question as the
+   agent's message, to the clients that heard the turn end, less those a read's answer has given it since, and to any
+   still resuming. A client whose read is still under way is told too, so it can get it twice under one id. That message is marked
+   (`agentrunAsked`): should the session close later, `agentrun codex` asks for the answer without saying the question
+   again.
 4. **Notifications fan out; requests stay with the harness.** Every app-server notification goes to every client
    that has resumed the run's thread or started a turn, as app-server sends a connection only the threads it
    subscribed to, so the TUI streams each turn, whoever sent it. App-server's own requests (dynamic tool calls,
@@ -110,6 +117,8 @@ app-server.
 - **The door.** A client's turn is the run's next message, written the way the console writes one (the same checks and
   the same row), under the client's id, so the hub answers its `turn/start`. It passes a message's guards
   (`message-guards.ts`): its harness offered, written in its agent's delete turn, and cut of what the run holds.
+  On a run with a model key of its own, a turn sent once the run has ended, or a stop of it is asked, is refused and
+  nothing is written: the next message, sent to the run with its key, goes on with it.
 - **The hold.** A regular run ends after its turn. While a client is attached, the run holds between turns instead, and
   takes the next message as its next turn, with no cap on how long, as on a laptop. The front pings each client and
   drops one it has not heard from for 60 s (a laptop shut mid-session), as the computer's attach does, and one that
