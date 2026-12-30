@@ -1483,6 +1483,8 @@ export interface Triggers {
   ahead(triggerId: string, key: string): Promise<string | undefined>;
   /** The soonest next time of an enabled trigger, or null. */
   soonest(): Promise<number | null>;
+  /** Whether a run waits for one it started: an enabled trigger of a run source. */
+  awaited(): Promise<boolean>;
   /** What holds the trigger's room at `now` (the triggers' clock), in no order, each once (RoomTaker): every run in
    *  progress (not final) that one of its firings started or was sent to (a conversation's follow-up that opened it
    *  again), or that one of its conversations reaches; every firing its launch hook's host took with no run yet, up to
