@@ -229,6 +229,8 @@ func TestParamsAreCheckedWholeBeforeAnyStep(t *testing.T) {
 		{`{"steps":[{"press":"@e1","set":"@e1"}]}`, rpc.KindInvalid, "press and set"},
 		{`{"steps":[{"press":"e1"}]}`, rpc.KindInvalid, "not a ref"},
 		{`{"steps":[{"press":"@e1","x":1}]}`, rpc.KindInvalid, `has no field "x"`},
+		{`{"steps":[{"press":"@e1","":1,"x":1}]}`, rpc.KindInvalid, `has no field ""`},
+		{`{"steps":[],"":1,"stats":"s1"}`, rpc.KindInvalid, `no param ""`},
 		{`{"steps":[{"click":"@e1","button":"middle"}]}`, rpc.KindInvalid, `"left" or "right"`},
 		{`{"steps":[{"click":"@e1","count":4}]}`, rpc.KindInvalid, "1, 2 or 3"},
 		{`{"steps":[{"click":[1.5,2]}]}`, rpc.KindInvalid, "a point [x, y]"},

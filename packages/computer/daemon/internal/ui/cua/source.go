@@ -55,6 +55,7 @@ type Source struct {
 	dialogs  map[uint64]bool
 	apps     map[string]bool
 	twins    map[string]int
+	named    map[string]map[string]bool
 	readings int
 }
 
@@ -73,7 +74,7 @@ func New(r io.Reader, w io.Writer, options Options) *Source {
 	}
 	s := &Source{
 		w: w, options: options, lines: make(chan received, 1), dead: make(chan struct{}),
-		dialogs: map[uint64]bool{}, apps: map[string]bool{}, twins: map[string]int{},
+		dialogs: map[uint64]bool{}, apps: map[string]bool{}, twins: map[string]int{}, named: map[string]map[string]bool{},
 	}
 	go s.read(r)
 	return s
@@ -341,7 +342,7 @@ func (s *Source) Image(ctx context.Context, view *ui.View, maxEdge int) (*ui.Ima
 	}
 	for edge := maxEdge; ; edge = max(ui.MinImageEdge, edge*3/4) {
 		read, out, err := s.windowState(ctx, window{ID: native.window, PID: native.pid}, map[string]any{
-			"include_accessibility_tree": false, "include_screenshot": true, "max_image_dimension": edge,
+			"timeout_ms": s.options.Read.Milliseconds(), "include_accessibility_tree": false, "include_screenshot": true, "max_image_dimension": edge,
 		}, s.options.Read+s.options.Call)
 		if err != nil {
 			return nil, err

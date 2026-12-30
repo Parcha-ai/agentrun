@@ -195,10 +195,9 @@ func element(r *row, window rect) ui.Element {
 	return e
 }
 
-// identity names a row under its parent: never by its value, which changes while it is the same element.
-func identity(r *row, parent string) string {
-	named := name(r)
-	if r.Label == r.AutomationID {
+// identity is a row called named under its parent: never by its value, which changes while it is the same element.
+func identity(r *row, parent, named string) string {
+	if named == r.AutomationID {
 		named = ""
 	}
 	return parent + "/" + strconv.Quote(r.Role) + strconv.Quote(r.AutomationID) + strconv.Quote(named) + strconv.Itoa(r.Depth)
@@ -250,17 +249,26 @@ func (s *Source) elements(windowID string, read state, window rect, native *read
 
 	top = cover(top, false)
 
-	// Each element's identity, and how often each is there.
+	// Each element's identity, and how often each is there. A label that is also the value may be the name all the same: it
+	// is where the reading before had an element of that name in that place, and none with no name.
 	count := map[string]int{}
+	before, now := s.named[windowID], map[string]bool{}
 	var identify func(nodes []*branch, parent string)
 	identify = func(nodes []*branch, parent string) {
 		for _, n := range nodes {
-			n.identity = identity(n.row, parent)
+			n.identity = identity(n.row, parent, name(n.row))
+			if n.row.Value != nil && n.row.Label == *n.row.Value {
+				if labelled := identity(n.row, parent, n.row.Label); before[labelled] && !before[n.identity] {
+					n.identity = labelled
+				}
+			}
+			now[n.identity] = true
 			count[n.identity]++
 			identify(n.children, n.identity)
 		}
 	}
 	identify(top, "")
+	s.named[windowID] = now
 
 	var out []ui.Element
 	ordinal := map[string]int{}

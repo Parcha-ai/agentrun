@@ -45,8 +45,8 @@ func show(value any) string {
 	return strings.TrimSuffix(out.String(), "\n")
 }
 
-// extra is the first field of object, by name, that allowed does not hold, or "".
-func extra(object map[string]any, allowed ...string) string {
+// extra is the first field of object, by name, that allowed does not hold, and whether there is one.
+func extra(object map[string]any, allowed ...string) (string, bool) {
 	var found []string
 	for field := range object {
 		if !slices.Contains(allowed, field) {
@@ -54,9 +54,9 @@ func extra(object map[string]any, allowed ...string) string {
 		}
 	}
 	if len(found) == 0 {
-		return ""
+		return "", false
 	}
-	return slices.Min(found)
+	return slices.Min(found), true
 }
 
 // whole is a JSON number with no fraction, held within what an int32 holds.
@@ -128,7 +128,7 @@ func checkStep(value any, at string) (Step, string) {
 		return step, at + " names " + what + ": a step is exactly one of " + strings.Join(stepNames, ", ")
 	}
 	step.Kind = names[0]
-	if field := extra(s, stepFields[step.Kind]...); field != "" {
+	if field, has := extra(s, stepFields[step.Kind]...); has {
 		return step, at + ": a " + step.Kind + " step has no field " + show(field)
 	}
 	ref := func(field string) string {
@@ -251,7 +251,7 @@ func checkTarget(value any) (*Target, string, error) {
 	if !ok {
 		return nil, "target is not an object", nil
 	}
-	if field := extra(target, "app", "window"); field != "" {
+	if field, has := extra(target, "app", "window"); has {
 		return nil, "target has no field " + show(field) + ": it is { app?, window? }", nil
 	}
 	out := &Target{}
@@ -280,7 +280,7 @@ func checkExpect(value any) (*Expect, string) {
 	if !ok {
 		return nil, "expect is not an object"
 	}
-	if field := extra(expect, "text", "ref", "window", "gone", "timeoutMs"); field != "" {
+	if field, has := extra(expect, "text", "ref", "window", "gone", "timeoutMs"); has {
 		return nil, "expect has no field " + show(field)
 	}
 	out := &Expect{}
@@ -294,7 +294,7 @@ func checkExpect(value any) (*Expect, string) {
 		if !ok {
 			return nil, "expect.window is not an object: it is { title?, role? }"
 		}
-		if field := extra(window, "title", "role"); field != "" {
+		if field, has := extra(window, "title", "role"); has {
 			return nil, "expect.window has no field " + show(field) + ": it is { title?, role? }"
 		}
 		title, hasTitle := window["title"]
@@ -385,7 +385,7 @@ func CheckObserve(params json.RawMessage) (ObserveParams, error) {
 	if err != nil {
 		return out, err
 	}
-	if field := extra(p, "target", "full", "image", "since"); field != "" {
+	if field, has := extra(p, "target", "full", "image", "since"); has {
 		return out, invalid("ui.observe has no param %s", show(field))
 	}
 	if v, has := p["target"]; has {
@@ -420,7 +420,7 @@ func CheckObserve(params json.RawMessage) (ObserveParams, error) {
 			}
 		case map[string]any:
 			edge, ok := whole(image["maxEdge"])
-			if !ok || extra(image, "maxEdge") != "" {
+			if _, has := extra(image, "maxEdge"); !ok || has {
 				return out, invalid("ui.observe: image is true, false or { maxEdge }")
 			}
 			if edge < MinImageEdge || edge > MaxImageEdge {
@@ -444,7 +444,7 @@ func CheckAct(params json.RawMessage) (ActParams, error) {
 	if err != nil {
 		return out, err
 	}
-	if field := extra(p, "target", "state", "steps", "expect", "foreground"); field != "" {
+	if field, has := extra(p, "target", "state", "steps", "expect", "foreground"); has {
 		return out, invalid("ui.act has no param %s", show(field))
 	}
 	if v, has := p["target"]; has {

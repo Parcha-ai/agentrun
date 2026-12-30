@@ -440,6 +440,58 @@ func TestADisabledElementTakesNoStep(t *testing.T) {
 	}
 }
 
+// A field set to its own name is the same field: the ref holds and the write reads back. A field with no name, whose
+// label is its value, is never taken for one that had that name.
+func TestAFieldSetToItsOwnNameIsTheSameField(t *testing.T) {
+	r := newRig(t)
+	ref := r.ref("Formula Bar")
+	set := func(value string) {
+		r.fake.locked(func() {
+			r.fake.hook = func(f *fake, name string, args obj) obj {
+				if name == "set_value" {
+					f.trees[1001].elements[2]["value"] = args["value"]
+				}
+				return nil
+			}
+		})
+		step(t, r.on(`{"set":"`+ref+`","value":"`+value+`"}`), "semantic", true)
+	}
+	set("Formula Bar")
+	set("Formula Bar")
+	set("forty")
+	if again := r.ref("Formula Bar"); again != ref {
+		t.Fatalf("the field was %s and is %s", ref, again)
+	}
+	// A field with no name was there beside it, and has its name as its value once it is gone: it is another field.
+	beside := func(role, label string, more obj) {
+		r.fake.locked(func() {
+			fields := r.fake.trees[1001]
+			fields.elements[2]["role"], fields.elements[2]["label"] = role, "Formula Bar"
+			fields.elements = append(fields.elements[:9], el("Edit", label, 10, 140, []string{"set_value", "text"}, more))
+		})
+	}
+	unnamed := func(value string) obj {
+		return obj{"value": value, "is_password": false, "automation_id": "FormulaBar"}
+	}
+	beside("Edit", "other", unnamed("other"))
+	r.ref("Formula Bar")
+	beside("Text", "Formula Bar", unnamed("Formula Bar"))
+	stepRefused(t, r.on(`{"set":"`+ref+`","value":"x"}`), ui.KindStale, "gone")
+}
+
+// A field with no name that takes a named one's place is another field, whatever its value is.
+func TestAFieldWithNoNameIsNotTheOneItReplaced(t *testing.T) {
+	r := newRig(t)
+	ref := r.ref("Formula Bar")
+	for _, value := range []string{"other", "Formula Bar"} {
+		r.fake.locked(func() {
+			field := r.fake.trees[1001].elements[2]
+			field["label"], field["value"] = value, value
+		})
+		stepRefused(t, r.on(`{"set":"`+ref+`","value":"x"}`), ui.KindStale, "gone")
+	}
+}
+
 func TestAnImage(t *testing.T) {
 	r := newRig(t)
 	seen := r.observe(`{"image":{"maxEdge":1000}}`)
