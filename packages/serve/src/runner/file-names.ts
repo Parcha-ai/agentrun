@@ -117,6 +117,8 @@ export interface FileNamesOptions {
   readonly there: () => boolean | Promise<boolean>;
   /** The run's redactor. */
   readonly redact: (text: string) => string;
+  /** The values it covers. */
+  readonly held?: () => readonly string[];
   /** A test's clock and bound. */
   readonly now?: () => number;
   readonly listMs?: number;

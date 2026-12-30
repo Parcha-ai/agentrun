@@ -1521,13 +1521,14 @@ test('get_workspace_diff answers only its client and never holds up a stop', asy
   assert.deepEqual(responses(other), []);
 });
 
-test('get_workspace_diff returns the CLI no-repository answer when unavailable', async () => {
-  for (const diff of [undefined, async () => undefined, async () => { throw new Error('failed'); }]) {
+test('get_workspace_diff tells a run with no checkout from a read that failed', async () => {
+  const failed = async () => { throw new Error('failed'); };
+  for (const [diff, noDiffReason] of [[undefined, 'no-repository'], [async () => undefined, 'no-repository'], [failed, 'diff-failed']]) {
     const one = client();
     const attached = hubOn().join(one, { ...door(), diff });
     await tick();
     asks(attached, 'd1', { subtype: 'get_workspace_diff' });
     await tick();
-    assert.deepEqual(responses(one), [{ subtype: 'success', request_id: 'd1', response: { diff: null, noDiffReason: 'no-repository' } }]);
+    assert.deepEqual(responses(one), [{ subtype: 'success', request_id: 'd1', response: { diff: null, noDiffReason } }]);
   }
 });

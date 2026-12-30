@@ -139,12 +139,14 @@ as a first one is, and it does not open a run that has ended.
   It compares staged and unstaged edits with HEAD and includes new files Git does not ignore. When the tree is clean,
   it shows changes committed since the saved `repo/head` or `pr/head`, if present. This uses the same computer and
   redactor as file suggestions. It starts, wakes and extends no computer, sends no message and adds no timeline entry.
-  Concurrent requests share one read. Without a checkout or a computer, or if the command fails or exceeds ten seconds,
-  the terminal gets `{"diff":null,"noDiffReason":"no-repository"}`.
+  Concurrent requests share one read. Without a checkout or a computer the terminal gets
+  `{"diff":null,"noDiffReason":"no-repository"}`; if the command fails, takes over ten seconds or prints too much, the
+  reason is `"diff-failed"`, and the terminal asks again.
   At most 200 files and 2,000 lines per file are shown, with 512 KiB for lines in all. The response counts omitted
   files and names files with capped lines or patches too large to show. The runner checks each side of a file's diff
-  as a whole before trimming it. A private key block or a redaction spanning lines leaves only the name and counts
-  in the list, with the file marked as restricted.
+  as a whole before trimming it. A private key or a covered value over several lines, whole or
+  in part, leaves only the name and counts in the list, with the file marked as restricted; so does anything covered in
+  a file with more than 2,000 lines to show. A control character other than a tab is shown as a sign.
 - **The route.** `GET /v2/runs/{run_id}/attach/claude` takes a regular `claude-agent` run, with the checks of Codex's
   route and no experiment flag. A run of any other harness is answered there as a missing run, and a `claude-agent`
   run at Codex's route. A run's `pane` still takes `codex` alone: the CLIs a run's TUI attaches to

@@ -8,8 +8,17 @@ const FILES = 200;
 const LINES = 2_000;
 const BYTES = 512 << 10;
 const TIME_MS = 10_000;
+/** What the command exits with where there is no checkout. */
+const NO_CHECKOUT = 3;
 // Room for Git's headers and context. Even after a very large patch, keep counting later files.
 const PATCH_BYTES = 2 << 20;
+/** The shortest line of a held value of several lines that is looked for by itself. */
+const HELD_LINE_MIN = 16;
+/** What a terminal would act on instead of drawing: every control character but the tab, and the signs that turn the
+ *  writing direction. */
+const STEERS = /[\u0000-\u0008\u000a-\u001f\u007f-\u009f\u2028-\u202e\u2066-\u2069]/g;
+/** Each of them as a sign to see: a carriage return as ␍, one with no picture as U+FFFD. */
+const seen = (line: string): string => line.replace(STEERS, (sign) => (sign < " " ? String.fromCharCode(0x2400 + sign.charCodeAt(0)) : "\ufffd"));
 
 /** The run may work at the root or in the server's repo/ checkout (pr-checkout.ts). Read names NUL-delimited,
  *  then one numstat and patch per file. Literal pathspecs keep a name from selecting another file. A no-index
@@ -18,17 +27,18 @@ const COMMAND = `
 set -eo pipefail
 export LC_ALL=C GIT_OPTIONAL_LOCKS=0 GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ATTR_NOSYSTEM=1
-unset GIT_EXTERNAL_DIFF GIT_DIFF_OPTS
-if [ ! -e .git ]; then [ ! -L repo ] && cd repo || exit 1; fi
-[ -e .git ] || exit 1
-filters=()
+unset GIT_EXTERNAL_DIFF GIT_DIFF_OPTS GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS
+if [ ! -e .git ]; then [ ! -L repo ] && [ -d repo ] && cd repo || exit ${NO_CHECKOUT}; fi
+[ -e .git ] || exit ${NO_CHECKOUT}
+filters=0
 g() {
   git --no-pager -c core.attributesFile=/dev/null -c core.hooksPath=/dev/null -c core.fsmonitor=false -c protocol.allow=never \\
-    -c diff.autoRefreshIndex=false -c core.quotePath=true -c diff.submodule=short -c diff.context=3 "\${filters[@]}" "$@"
+    -c diff.autoRefreshIndex=false -c core.quotePath=true -c diff.submodule=short -c diff.context=3 "$@"
 }
 [ "$(g rev-parse --is-inside-work-tree)" = true ] || exit 1
-# --no-textconv does not disable clean filters on working tree files.
-while IFS= read -r -d '' key; do filters+=(-c "$key="); done < <(g config -z --name-only --get-regexp '^filter\\..*\\.(clean|process|required)$')
+# --no-textconv does not disable clean filters on working tree files. By environment: a key there may hold any character.
+while IFS= read -r -d '' key; do export "GIT_CONFIG_KEY_$filters=$key" "GIT_CONFIG_VALUE_$filters="; filters=$((filters+1)); done < <(g config -z --name-only --get-regexp '^filter\\..*\\.(clean|process|required)$')
+export GIT_CONFIG_COUNT=$filters
 head=$(g rev-parse --verify -q HEAD) || head=
 tip=$head
 if [ -z "$tip" ]; then tip=$(g hash-object -t tree --stdin </dev/null); fi
@@ -96,8 +106,11 @@ export interface Hunk {
 type Redact = FileNamesOptions["redact"];
 
 /** Check both versions with context and without the diff markers, across all hunks, before cutting any lines.
- *  If a redaction spans lines we cannot put the result back on individual lines safely. */
-function hunksOf(raw: string, redact: Redact) {
+ *  If a redaction spans lines we cannot put the result back on individual lines safely. The hunks may show only part of
+ *  a private key or of a held value of several lines (`heldLines`): that is not shown either. Nor is a file over LINES
+ *  in which anything is covered, whose every line would be read again. A key the run holds no copy of, changed in its
+ *  middle alone, is shown there: nothing in those lines says what they are. */
+function hunksOf(raw: string, redact: Redact, heldLines: readonly string[]) {
   const hunks: Hunk[] = [];
   for (const line of raw.split("\n")) {
     const header = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
@@ -113,18 +126,20 @@ function hunksOf(raw: string, redact: Redact) {
   for (const side of ["-", "+"]) {
     const text = lines.filter((line) => line[0] === " " || line[0] === side).map((line) => line.slice(1)).join("\n");
     for (const match of text.matchAll(/-----BEGIN/g)) if (privateKeyEnd(text, match.index) >= 0) return undefined;
+    if (/-----END [^\n-]*PRIVATE KEY/.test(text) || heldLines.some((line) => text.includes(line))) return undefined;
     const cut = redact(text);
-    if (cut !== text && cut !== text.split("\n").map((line) => redact(line)).join("\n")) return undefined;
+    if (cut !== text && (lines.length > LINES || cut !== text.split("\n").map((line) => redact(line)).join("\n"))) return undefined;
   }
   let left = LINES;
   for (const hunk of hunks) {
-    hunk.lines = hunk.lines.slice(0, left).map((line) => line[0] + redact(line.slice(1)));
+    hunk.lines = hunk.lines.slice(0, left).map((line) => line[0] + seen(redact(line.slice(1))));
     left -= hunk.lines.length;
   }
   return { hunks: hunks.filter((hunk) => hunk.lines.length), capped: lines.length > LINES };
 }
 
-async function parseDiff(output: string, redact: Redact, signal: AbortSignal) {
+async function parseDiff(output: string, redact: Redact, held: readonly string[], signal: AbortSignal) {
+  const heldLines = held.flatMap((value) => (value.includes("\n") ? value.split(/\r?\n/).filter((line) => line.length >= HELD_LINE_MIN) : []));
   const fields = output.split("\0");
   const head = fields.shift()!;
   const headCommits = head ? [head] : [];
@@ -168,7 +183,7 @@ async function parseDiff(output: string, redact: Redact, signal: AbortSignal) {
       skippedLarge.push(path);
       continue;
     }
-    const pieces = hunksOf(raw, redact);
+    const pieces = hunksOf(raw, redact, heldLines);
     if (!pieces) {
       restricted.push(path);
       continue;
@@ -188,10 +203,12 @@ async function parseDiff(output: string, redact: Redact, signal: AbortSignal) {
   return { stats, perFileStats, omitted, hunks, lineCapped, skippedLarge, restricted, source, headCommits, rootId: "checkout" };
 }
 
-/** One fresh read per request, shared by clients asking at the same time. A stuck command cannot start a second. */
-export function workspaceDiff({ hands, there, redact, diffMs = TIME_MS }: FileNamesOptions & { readonly diffMs?: number }) {
+/** One fresh read per request, shared by clients asking at the same time. A stuck command cannot start a second.
+ *  Undefined with no computer or no checkout there; it rejects when the read fails or takes too long. */
+export function workspaceDiff({ hands, there, redact, held, diffMs = TIME_MS }: FileNamesOptions & { readonly diffMs?: number }) {
   const read = async (signal: AbortSignal) => {
-    if (!(await there()) || signal.aborted) return undefined;
+    if (!(await there())) return { diff: undefined };
+    signal.throwIfAborted();
     let output = "";
     let overflow = false;
     const ran = await hands.exec(COMMAND, {
@@ -202,14 +219,21 @@ export function workspaceDiff({ hands, there, redact, diffMs = TIME_MS }: FileNa
         output += data;
       },
     }, signal);
-    if (overflow || signal.aborted || ran.timedOut || ran.exitCode !== 0) return undefined;
-    return parseDiff(output, redact, signal);
+    if (ran.exitCode === NO_CHECKOUT && !ran.timedOut) return { diff: undefined };
+    const diff = overflow || signal.aborted || ran.timedOut || ran.exitCode !== 0 ? undefined : await parseDiff(output, redact, held?.() ?? [], signal);
+    if (!diff) throw new Error("The run's changes could not be read.");
+    return { diff };
   };
-  let active: ReturnType<typeof read> | undefined;
+  type Diff = Awaited<ReturnType<typeof read>>["diff"];
+  let active: Promise<Diff> | undefined;
   return () => {
     if (active) return active;
     const stop = new AbortController();
-    const result = read(stop.signal).catch(() => undefined).finally(() => { active = undefined; });
-    return active = within(result, [], diffMs).finally(() => stop.abort());
+    const result = read(stop.signal).finally(() => { active = undefined; });
+    const answer = within(result, [], diffMs).finally(() => stop.abort()).then((ended) => {
+      if (!ended) throw new Error("The run's changes took too long to read.");
+      return ended.diff;
+    });
+    return (active = answer);
   };
 }

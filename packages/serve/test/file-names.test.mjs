@@ -256,6 +256,45 @@ test("the diff cuts held values over both sides before capping, and withholds a 
   assert.deepEqual(diff.hunks.find((row) => row.path === "single").hunks[0].lines, ["+safe [redacted]"]);
 });
 
+test("a filter whose name holds an equals sign is not run either", async (t) => {
+  const { git, put, cwd, ask } = await checkout(t, { ".gitattributes": "*.ts filter=a=b\n", "alpha.ts": "one\n" });
+  git("config", "filter.a=b.clean", "touch ran; cat");
+  git("config", "filter.a=b.required", "true");
+  await put("alpha.ts", "two\n");
+  assert.deepEqual((await ask()).hunks[0].hunks[0].lines, ["-one", "+two"]);
+  assert.equal(existsSync(join(cwd, "ran")), false);
+});
+
+test("a part of a private key or of a held value of several lines is not shown, whichever end was edited", async (t) => {
+  const middle = Array.from({ length: 12 }, (_, i) => `held middle line number ${i}`);
+  const value = ["held first line of many", ...middle, "held last line of many"].join("\n");
+  const key = ["-----BEGIN " + "PRIVATE KEY-----", ...middle.map((line) => line.replaceAll(" ", "")), "-----END " + "PRIVATE KEY-----"].join("\n");
+  const files = { "key-end": `${key}\nafter\n`, "value-start": `before\n${value}\n`, "value-end": `${value}\nafter\n`, plain: "one\n" };
+  const { put, cwd } = await checkout(t, files);
+  for (const [name, text] of Object.entries(files)) await put(name, text.replace(/before|after|one/, "changed"));
+  const redact = secretRedactor([value]);
+  const diff = await diffOf(shell(cwd), { redact, held: () => redact.heldValues() })();
+  assert.deepEqual(diff.restricted.toSorted(), ["key-end", "value-end", "value-start"]);
+  assert.deepEqual(diff.hunks.map((row) => row.path), ["plain"]);
+  assert.doesNotMatch(JSON.stringify(diff), /held|PRIVATE/);
+});
+
+test("a line's control characters and direction signs are shown as signs, a tab as it is", async (t) => {
+  const { put, ask } = await checkout(t);
+  await put("signs", "a\tb\u001b[31mred\u0007 \u202eback \u009bc\r\n");
+  assert.deepEqual((await ask()).hunks[0].hunks[0].lines, ["+a\tb␛[31mred␇ \ufffdback \ufffdc␍"]);
+});
+
+test("a file with more than 2,000 lines in which something is covered is not shown, and its lines are not read one by one", async (t) => {
+  const { put, cwd } = await checkout(t);
+  await put("long", "x held-value\n".repeat(5_000));
+  let reads = 0;
+  const cut = secretRedactor(["held-value"]);
+  const diff = await diffOf(shell(cwd), { redact: (text) => (reads++, cut(text)) })();
+  assert.deepEqual([diff.restricted, diff.hunks, diff.perFileStats[0].added], [["long"], [], 5_000]);
+  assert.ok(reads < 10, `${reads} reads`);
+});
+
 test("the diff accounts for files beyond 200", async (t) => {
   const { put, ask } = await checkout(t);
   for (let i = 0; i < 203; i++) await put("file" + i, "new\n");
@@ -276,15 +315,20 @@ test("the diff caps lines per file and counts UTF-8 bytes across files", async (
   assert.deepEqual(diff.hunks.map((row) => row.path), ["a", "b"]);
 });
 
-test("no diff outside a checkout, with no computer, or after a failed or timed out command", async (t) => {
+test("no diff outside a checkout or with no computer; a command that fails, is cut, takes too long or prints what is no diff is an error", async (t) => {
   const hands = shell(await scratch(t));
   assert.equal(await diffOf(hands, { there: () => false })(), undefined);
   assert.equal(hands.ran.length, 0);
   assert.equal(await diffOf(hands)(), undefined);
   let timeout, stopped;
-  assert.equal(await diffOf({ exec: async (_, options) => { timeout = options.timeoutS; return { exitCode: 1 }; } })(), undefined);
+  await assert.rejects(diffOf({ exec: async (_, options) => { timeout = options.timeoutS; return { exitCode: 1 }; } })());
   assert.equal(timeout, 10);
+  await assert.rejects(diffOf({ exec: async () => ({ exitCode: 3, timedOut: true }) })());
+  await assert.rejects(diffOf({ exec: async () => { throw new Error("gone"); } })());
+  for (const data of ["no diff", "x".repeat((8 << 20) + 1)]) {
+    await assert.rejects(diffOf({ exec: async (_, options) => { options.onOutput({ stream: "stdout", data }); return { exitCode: 0 }; } })());
+  }
   const ask = diffOf({ exec: (_, options, signal) => ((stopped = signal), new Promise(() => {})) }, { diffMs: 20 });
-  assert.equal(await ask(), undefined);
+  await assert.rejects(ask());
   assert.ok(stopped.aborted);
 });

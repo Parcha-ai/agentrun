@@ -48,7 +48,8 @@ export interface AttachDoor {
   /** The names of the run's files that answer what a client typed after `@`: paths from the run's folder (`cwd`), a
    *  folder's ending in `/`. Absent: a client is told the run does not offer it. */
   files?(query: string): Promise<{ readonly suggestions: readonly { readonly path: string }[]; readonly cwd: string }>;
-  /** The run's checkout changes for /diff, already redacted. Undefined when there is no checkout to read. */
+  /** The run's checkout changes for /diff, already redacted. Undefined when there is no checkout to read; it rejects when
+   *  the read of one failed. */
   diff?(): Promise<Frame | undefined>;
 }
 
@@ -594,11 +595,12 @@ export class ClaudeAttachHub implements AttachTap {
         return false;
       }
       if (subtype === 'get_workspace_diff') {
-        // Like suggestions, this never queues a turn or delays an interrupt. Let the terminal explain an absent checkout.
+        // Like suggestions, this never queues a turn or delays an interrupt. Let the terminal explain an absent checkout
+        // or a failed read, after which it asks again.
         void Promise.resolve()
           .then(() => door.diff?.())
-          .catch(() => undefined)
-          .then((diff) => reply(undefined, diff ? { diff } : { diff: null, noDiffReason: 'no-repository' }))
+          .then((diff) => (diff ? { diff } : { diff: null, noDiffReason: 'no-repository' }), () => ({ diff: null, noDiffReason: 'diff-failed' }))
+          .then((answer) => reply(undefined, answer))
           .then(() => done());
         return false;
       }
