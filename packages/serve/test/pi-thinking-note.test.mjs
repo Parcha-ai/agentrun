@@ -289,6 +289,15 @@ test("an earlier result that changed: dropped, and the line warns of neither", {
   assert.deepEqual(ran.said, [{ model: MODEL, dropped: 1, why: "neither", level: "warn" }]);
 });
 
+test("a note two answers back explains no later drop: its own line says note, the changed result's says neither and warns", { timeout: 60_000 }, async (t) => {
+  const { provider } = await thinker(t, calls(4));
+  // The cap's note is in the first request alone. From the fourth on, the first result's word is another one.
+  const ran = await piRun(t, provider, { read: (n) => (n === 1 ? "read it in the morning" : "hello"), sent: (body, n) => (n < 4 ? body : body.replace("morning", "evening")) });
+  assert.deepEqual([ran.state, ran.errors], ["ended", []]);
+  assert.deepEqual(ran.sent.map(noted).slice(0, 4), [true, false, false, false]);
+  assert.deepEqual(ran.said, [{ model: MODEL, dropped: 1, why: "note" }, { model: MODEL, dropped: 3, why: "neither", level: "warn" }]);
+});
+
 /** A second runner takes the run up with its second request open. */
 const handover = (words) => {
   let asked;

@@ -616,9 +616,9 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
   // A line when the provider dropped older thinking from a request (droppingOldThinking), with no text of the
   // conversation: once for a conversation, and again only when more blocks are dropped than any line of it has said
   // (DroppedThinkingDoc, so a next runner knows too), since a block that does not match stays so in every later request.
-  // Why, from the conversation's newest entry that explains it, read only for a line: the run's note (in its request and
-  // no later one) or a summary (in place of the messages before the thinking it kept). Neither is a history changed by
-  // something else, a fault to find.
+  // Why, from the conversation's newest entries, read only for a line: a summary since the last answer (in place of the
+  // messages before the thinking it kept), or the run's note in the request of that answer (and in no later one). An
+  // older one explains no new drop. Neither is a history changed by something else, a fault to find.
   const log = harnessLog(DEFAULT_HARNESS, process.env, undefined, options.redact);
   const sayDropped = async (message: unknown, conversationId: unknown, context: Context): Promise<void> => {
     const { model: answeredBy, diagnostics } = message as { model?: string; diagnostics?: readonly { type?: string; details?: { transformations?: readonly { type?: string; reason?: string }[] } }[] };
@@ -634,10 +634,17 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
       const said = await run.harness.snapshot(DroppedThinkingDoc, conversation.id, context);
       if (dropped <= (said?.dropped ?? 0)) return;
       await run.harness.commit(async (tx) => void ((await tx.doc(DroppedThinkingDoc, conversation.id)).dropped = dropped), context);
-      for (let cursor: Cursor | undefined, more = true; more && why === "neither"; more = cursor !== undefined) {
+      // The answer this reads is not stored yet (afterResponse), so the first one met is the last answer. A note's row is
+      // written once its request is booked, just before or after that request's answer.
+      let answers = 0;
+      for (let cursor: Cursor | undefined, more = true; more && why === "neither" && answers < 2; more = cursor !== undefined) {
         const page = await conversation.entries({ order: "descending" }, TURN_PAGE, cursor, context);
-        const found = page.items.find((entry) => entry.kind === CAP_WRAPUP || entry.kind === CompactionEntry.kind);
-        if (found) why = found.kind === CAP_WRAPUP ? "note" : "summary";
+        for (const entry of page.items) {
+          if (answers === 0 && entry.kind === CompactionEntry.kind) why = "summary";
+          else if (entry.kind === CAP_WRAPUP) why = "note";
+          else if (entry.kind === AssistantEntry.kind && entry.model?.some((one) => one.role === "assistant" && one.stopReason !== "error" && one.stopReason !== "aborted")) answers += 1;
+          if (why !== "neither" || answers === 2) break;
+        }
         cursor = page.next as Cursor | undefined;
       }
     } catch {
