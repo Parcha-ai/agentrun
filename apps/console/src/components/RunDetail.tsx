@@ -382,7 +382,7 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
     // On a short screen (a phone on its side) the page scrolls as a whole, in <main>: the header, the tabs and the composer
     // keep their own heights and the tab body takes what it needs, instead of what is left of 390 px (nothing).
     <div className="relative flex h-full min-h-0 flex-col short:h-auto">
-      <RunHeader team={team && { open: team.open, ...(tab === "team" ? { said: team.said } : {}) }} ledBy={ledBy} run={run} agentName={agentName} embedded={embedded} actions={actions} costText={costText} raiseBelow={bannerRaise ? toBannerRaise : undefined} readUsage={readUsage} />
+      <RunHeader team={team && { open: team.open, ...(tab === "team" ? { shown: true, said: team.said, asks: team.asks } : {}) }} ledBy={ledBy} run={run} agentName={agentName} embedded={embedded} actions={actions} costText={costText} raiseBelow={bannerRaise ? toBannerRaise : undefined} readUsage={readUsage} />
       {/* What it waits on now, each with how long: under the header, whatever tab is open. */}
       <InFlight items={inFlight} decisionAt={decisionAt} />
       <Tabs id={views} label="Run views" value={tab} onChange={(value) => setTab(value as Tab)} tabs={tabs.map(([id, label]) => ({ id, label }))} />

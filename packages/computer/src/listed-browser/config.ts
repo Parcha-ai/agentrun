@@ -12,13 +12,13 @@ export interface ListedBrowserConfig {
 	secret: string;
 	/** When it ends, an ISO time within a day. */
 	deadline: string;
-	/** The window Chrome opens with, in pixels. */
+	/** The page's size, in pixels: Chrome's window is higher, by its own bar (gate.ts sizePage). */
 	window: { width: number; height: number };
 }
 
 const FIELDS = new Set(["only", "secret", "deadline", "window"]);
-const MAX_HOSTS = 64;
-const MAX_ADDRESSES = 16;
+export const MAX_HOSTS = 64;
+export const MAX_ADDRESSES = 16;
 const MAX_LIFETIME_MS = 24 * 60 * 60_000;
 const MAX_SIDE = 10_000;
 const WINDOW = { width: 1280, height: 800 };

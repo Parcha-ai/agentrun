@@ -406,7 +406,7 @@ test("a port opens with a token of its own on a running machine alone, and close
 	const { vendor, lasting } = setup();
 	const { id } = vendor.seed({});
 	const open = await lasting.openPort(id, 3000, 90_000, CTX);
-	assert.equal(open.url, `https://3000-${id}.sandboxes.example.com`);
+	assert.equal(open.url, `https://3000-${id}.aws-us-east-1.archil.app`);
 	assert.deepEqual([open.auth.type, open.auth.header], ["provider_token", "X-Archil-Token"]);
 	assert.match(open.auth.value, /^port-secret-/);
 	assert.deepEqual(vendor.named("createPortToken")[0].slice(2), [3000, { ttl: "90s" }]);

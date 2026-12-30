@@ -13,7 +13,8 @@ export type ApprovalCardProps = {
    *  passes it reads the run again either way. `confirmed`: an allow of a destructive call, after its second click
    *  (the server's `confirm_destructive`). */
   onAnswer: (decision: "allow" | "deny", note?: string, confirmed?: true) => Promise<string | null>;
-  /** Mission Control's strip: a shorter arguments block, and `heading` (the agent, the run, when it asked) on top. */
+  /** A card among others (Mission Control's strip, a team's tile): a shorter arguments block, Allow and Deny before the
+   *  note so they are seen without scrolling, and `heading` (the agent, the run, when it asked) on top. */
   compact?: boolean;
   heading?: ReactNode;
 };
@@ -57,6 +58,14 @@ export function ApprovalCard({ pending, onAnswer, compact = false, heading }: Ap
     setBusy(false);
     if (refused) setProblem(refused); else setSaid(decision);
   };
+  const buttons = <>
+    <div className="flex flex-wrap items-center gap-2">
+      <Button ref={opener} type="button" variant="solid" size="sm" disabled={busy || confirming} onClick={() => (destructive ? setConfirming(true) : void answer("allow"))}>Allow once</Button>
+      <Button type="button" size="sm" disabled={busy} onClick={() => void answer("deny")}>Deny</Button>
+      {busy && <span className="font-mono text-small text-muted-foreground">Sending…</span>}
+    </div>
+    {confirming && <ConfirmDestructive tool={pending.tool} onAllow={() => void answer("allow", true)} onBack={() => { backToOpener.current = true; setConfirming(false); }} />}
+  </>;
   return (
     <section aria-label="Approval required" className={cn("min-w-0 border border-warning/50 bg-warning/5", compact ? "p-4" : "p-4 md:p-5")}>
       {heading}
@@ -70,17 +79,13 @@ export function ApprovalCard({ pending, onAnswer, compact = false, heading }: Ap
         <p className="mt-3 font-mono text-body text-success-text" role="status">{said === "allow" ? "Allowed. The run goes on." : "Denied. The agent reads why and goes on."}</p>
       ) : (
         <div className="mt-3 space-y-2">
+          {compact && buttons}
           <label className="block">
             <span className="text-small text-muted-foreground">Tell the agent why (optional, sent with Deny)</span>
             <Textarea value={note} onChange={(e) => setNote(e.target.value)} maxLength={NOTE_MAX} rows={compact ? 1 : 2} disabled={busy}
               className="mt-1 block resize-y py-2 font-sans text-lead" />
           </label>
-          <div className="flex flex-wrap items-center gap-2">
-            <Button ref={opener} type="button" variant="solid" size="sm" disabled={busy || confirming} onClick={() => (destructive ? setConfirming(true) : void answer("allow"))}>Allow once</Button>
-            <Button type="button" size="sm" disabled={busy} onClick={() => void answer("deny")}>Deny</Button>
-            {busy && <span className="font-mono text-small text-muted-foreground">Sending…</span>}
-          </div>
-          {confirming && <ConfirmDestructive tool={pending.tool} onAllow={() => void answer("allow", true)} onBack={() => { backToOpener.current = true; setConfirming(false); }} />}
+          {!compact && buttons}
           {!compact && <p className="text-small text-muted-foreground">or type what to do instead; sending it declines this call</p>}
           {problem && <p className="font-mono text-small text-destructive-text" role="alert">{problem}</p>}
         </div>

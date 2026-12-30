@@ -26,7 +26,7 @@ import { JournalPositionChanged, RevisionMovedOn, type ServerWake, TurnConflict 
 import { AGENT_CREATES, claimCreate, commitReceipt, messageScope, turnScope, type MutationKey, readReceipt, reserveReceipt } from "../mutation-receipt.js";
 import { CLOSING, isClosing, messageWaits, neverReopens } from "../closing.js";
 import { claimFence, storeNow, type StoreNow } from "../fence.js";
-import { holdGoalRow, opensAt, wakeNeedsKey, writeGoalRow } from "../goal-row.js";
+import { brokeOff, holdGoalRow, opensAt, wakeNeedsKey, writeGoalRow } from "../goal-row.js";
 import { JOURNAL_FIRST_ID, type JournalLanding, newLanding, RunStorage, writeCopyLostAfterEnd } from "../journal/storage.js";
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
 import { recordCustody, requireTimeSample, dropTimeEvidence } from "../time-evidence.js";
@@ -1882,6 +1882,7 @@ class SqliteStore implements Store, LeaseStore {
           `SELECT ${FIRING_COLUMNS} FROM trigger_firings WHERE ${triggerId === undefined ? "" : "trigger_id = ? AND "}(status = 'due' OR (status = 'failed' AND (notified IS NULL OR notified = 0))) ORDER BY at, ${d.firingOrder}`,
           ...(triggerId === undefined ? [] : [triggerId]),
         )).map(firingOf),
+      opensEnd: async (id, runId) => (await opensAt(db, id, runId)) !== undefined,
       wakesAtHost: async (runId) =>
         (await db.all<FiringRecord>(
           `SELECT ${FIRING_COLUMNS} FROM trigger_firings WHERE status = 'sent' AND retry_at IS NOT NULL AND run_id ${runId === undefined ? "IS NOT NULL" : "= ?"}
@@ -2920,9 +2921,10 @@ class SqliteStore implements Store, LeaseStore {
         return await db.transaction(async (tx) => {
           // Under the command lock a reopen takes, so a message's opening is wholly before this or after it.
           await lockCommandsOf(tx, runId);
-          // The run under way again reads as moved; any other that waits on no key has nothing to keep a stop on.
+          // The run under way again reads as moved; any other that waits on no key, and that no wake of its own may open, has
+          // nothing to keep a stop on.
           if (!(await tx.get(`SELECT 1 FROM runs WHERE id = ? AND ${idleStoppedTurn}`, runId))) return (await tx.get("SELECT 1 FROM runs WHERE id = ? AND state IN ('queued', 'running', 'parked')", runId)) ? undefined : false;
-          if (!(await waitsOnKey(tx, d, runId))) return false;
+          if (!(await waitsOnKey(tx, d, runId)) && !(await brokeOff(tx, runId))) return false;
           if (await tx.get("SELECT 1 FROM commands WHERE run_id = ? AND kind = 'steer' AND id > ?", runId, after)) return undefined;
           if (await stopHeld(tx, runId)) return true;
           const written = now();

@@ -611,7 +611,9 @@ test("a browser provider's descriptor declares its profiles exactly where its bu
 	const browsers = DESCRIPTORS.filter((descriptor) => descriptor.capabilities.some((one) => one.kind === "browser") && descriptor.keys.some((key) => key.required));
 	assert.ok(browsers.length > 0);
 	for (const descriptor of browsers) {
-		const provider = await providerFor(descriptor.id, { apiKey: "fake-test-key" });
+		// Its key, and a region where its descriptor requires one.
+		const region = descriptor.settings?.some(({ option, required }) => option === "region" && required) ? { region: "aws-us-east-1" } : {};
+		const provider = await providerFor(descriptor.id, { apiKey: "fake-test-key", ...region });
 		assert.equal(typeof provider.profiles?.create === "function", descriptor.profiles !== undefined, `${descriptor.id}: profiles kept where declared`);
 		assert.deepEqual(provider.capabilities().browser.profiles, descriptor.profiles, `${descriptor.id}: the settle window is the descriptor's`);
 	}

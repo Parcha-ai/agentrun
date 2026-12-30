@@ -11,7 +11,7 @@ import { lastOf, OFF_BY_PERSON, offReason, REMOVED_BY_PERSON, WAKE_MIN_S, WAKE_R
 import { originOf } from "../timeline/index.js";
 import { AgentArchived, AgentDeleting, type RunRow, type Store, StoreConstraint, type TriggerRow } from "../store/index.js";
 import type { Source } from "../trigger-adapter.js";
-import { goesOn } from "../run-wake-view.js";
+import { wakesOfRun } from "../run-wake-view.js";
 import { goalRowId } from "../store/goal-row.js";
 import { commandRequest } from "./loop.js";
 import { schedule } from "../trigger-schedule.js";
@@ -107,11 +107,12 @@ async function wakesOf(store: Workers & { readonly triggers: Pick<Store["trigger
 export const wakeStands = async (store: Parameters<typeof wakesOf>[0], run: Pick<WakeRun, "runId" | "agentId">, now: number): Promise<boolean> => (await wakesOf(store, run, now)).live.length > 0;
 
 /** Whether `run`, whose turn is over, goes on by itself: a wake of its own stands, or the server's, its goal still open
- *  (run-wake-view.ts goesOn), which opens a failed or broken-off end too. */
+ *  (run-wake-view.ts). Of a failed or broken-off end, one that opens it. */
 export async function sleeps(store: Pick<Store, "triggers" | "commands" | "runs" | "runOfOrigin">, run: Pick<RunRow, "id" | "agentId" | "state" | "outcome">, now: number): Promise<boolean> {
   if (run.state === "ended" && (await wakeStands(store, { runId: run.id, agentId: run.agentId }, now))) return true;
   const status = run.state === "ended" ? "completed" : run.state === "stopped" && run.outcome === "stopped" ? "input_required" : run.state;
-  return goesOn(store, { run_id: run.id, agent_id: run.agentId, status });
+  const shown = await wakesOfRun(store, { run_id: run.id, agent_id: run.agentId, status });
+  return shown?.goes_on === true || (run.state !== "ended" && shown?.wake !== undefined);
 }
 
 /** What run `runId`'s journal does not say of its goal (going-on.ts Aside). `stopped`: when a person last stopped it as it
