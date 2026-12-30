@@ -69,6 +69,8 @@ export interface TriggerTargetDeps {
   cutHeld(runId: string, text: string, handed?: readonly string[]): Promise<string>;
   /** A run's v2 status, or null for an unknown run (the run view): the trigger engine's overlap and active-run checks. */
   runStatus(runId: string): Promise<string | null>;
+  /** Whether the turn the run waits after was interrupted (run-wake-view.ts). */
+  interrupted(runId: string): Promise<boolean>;
   /** A completed run's result.output as GET /runs/{id} serves it (cut of the secrets it holds; null when it has none), and
    *  when it ended; undefined for a run that is unknown or did not complete (the run view). `carried`: the top-level
    *  fields the output schema it was checked against (its pinned revision's, never the agent's current one) names in
@@ -219,6 +221,7 @@ export type TriggerTargets = {
   start(target: Extract<Target, { kind: "start_run" }>, input: unknown, origin: RunTrigger, from: MessageOrigin, title: string | undefined, previous: boolean, host?: HostStart): Promise<{ run_id: string }>;
   message(target: Extract<Target, { kind: "message_run" }>, input: Json, key: string, from: MessageOrigin, bound: { max: number; reason: string }, options?: { conversation?: string; handed?: MessageHanded; expectMode?: MessageMode; wake?: WakeSend; /** The delivery names the version its turn runs on: the run's move there, or null where the run was not at rest when it was read. */ move?: RevisionMove | null }): Promise<void | { skipped: string; working?: true }>;
   statusOf(runId: string): Promise<string | null>;
+  interrupted(runId: string): Promise<boolean>;
   runOf(key: string): Promise<{ run_id: string } | null>;
 };
 
@@ -521,6 +524,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
     statusOf(runId) {
       return deps.runStatus(runId);
     },
+    interrupted: (runId) => deps.interrupted(runId),
     async runOf(key) {
       const found = await runOfOrigin(store, key);
       if (!found) return null;

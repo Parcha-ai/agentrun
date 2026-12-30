@@ -11,6 +11,7 @@ import { IDLE_PAUSED_WORDS } from "../dist/idle-pause.js";
 import { HOST_PHASE } from "../dist/timeline/index.js";
 import { RunFinal } from "../dist/store/store.js";
 import { viewOverStore } from "../dist/store-view.js";
+import { Triggers } from "../dist/triggers.js";
 import { queued, storeOn, T0 } from "./store-helpers.mjs";
 
 const RUN = "run-1";
@@ -194,4 +195,21 @@ for (const kind of ["stop", "cancel", "steer"]) test(`a run paused idle with a $
   const { store, sends } = await pausedIdle(t, true);
   await store.command(RUN, { kind, body: kind === "steer" ? { text: "And now?" } : {} });
   assert.equal(await sends(), false);
+});
+
+test("a wake's row says that its interrupted run holds it, and a run that can't be read hides no row of the list", async (t) => {
+  const { store, end } = await turnOver(t);
+  await end(BROKE_OFF);
+  const { agentId } = await store.runs.get(RUN);
+  const nextAt = Date.now() + 3_600_000;
+  const source = { kind: "schedule", at: new Date(nextAt).toISOString() };
+  await store.triggers.create({ id: "own", agentId, name: "own", enabled: true, source, target: wakeTarget(RUN, { by: "run", reason: "Look again." }), nextAt, catchupWindowS: 3_600 });
+  await store.triggers.create({ id: "plain", agentId, name: "plain", enabled: true, source, target: { kind: "message_run", run_id: RUN, input: { content: "Hello." } }, nextAt, catchupWindowS: 3_600 });
+  let read = async () => true;
+  const triggers = new Triggers({ store, wakes: true, settings: () => undefined, targetIssues: async () => [], say: () => {}, interrupted: (run) => read(run) });
+  t.after(() => triggers.close());
+  const rows = async () => (await triggers.list()).triggers.map((row) => [row.id, row.wake_held]).sort();
+  assert.deepEqual(await rows(), [["own", true], ["plain", undefined]]);
+  read = () => Promise.reject(new Error("the run can't be read"));
+  assert.deepEqual(await rows(), [["own", undefined], ["plain", undefined]]);
 });
