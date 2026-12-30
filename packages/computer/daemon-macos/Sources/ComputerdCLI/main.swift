@@ -96,12 +96,10 @@ switch args.first {
 case nil, "stdio": relay()
 case "hello": hello()
 case "pair":
-	let yes = args.contains("--yes")
-	let given = args.filter { $0 != "--yes" }
-	guard given.count == 3 || given.count == 4 else { fail("usage: computerd pair [--yes] https://<server> <code from its console> [a name for this Mac]") }
+	guard let typed = PairByLine.typed(Array(args.dropFirst())) else { fail("usage: computerd pair [--yes] https://<server> <code from its console> [a name for this Mac]") }
 	let reply: JSON
 	do {
-		reply = try PairByLine.run(PairParams(server: given[1], code: given[2], name: given.count == 4 ? given[3] : nil), yes: yes, read: isatty(0) == 1 ? { readLine() } : nil, say: { FileHandle.standardError.write(Data(($0 + "\n").utf8)) }) { control($0, try Coders.json($1)) }
+		reply = try PairByLine.run(typed.params, yes: typed.yes, read: isatty(0) == 1 ? { readLine() } : nil, say: { FileHandle.standardError.write(Data(($0 + "\n").utf8)) }) { control($0, try Coders.json($1)) }
 	} catch { fail((error as? RPCError)?.message ?? "\(error)") }
 	print("paired with \(reply["server"]?.stringValue ?? "?") as computer \(reply["computer"]?.stringValue ?? "?")")
 	exit(0)

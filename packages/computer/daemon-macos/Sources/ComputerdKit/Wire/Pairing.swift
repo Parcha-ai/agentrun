@@ -118,6 +118,14 @@ public struct Pairer: Sendable {
 /// `computerd pair`: the window's two steps in a terminal. The line may have been sent to somebody to paste, so a server
 /// that isn't AgentRun's own is named and asked about too, also where it says nobody's name.
 public enum PairByLine {
+	/// What follows `pair`: [--yes] SERVER CODE [NAME]. `--yes` counts before the server alone: behind it, it is a name.
+	public static func typed(_ words: [String]) -> (params: PairParams, yes: Bool)? {
+		let yes = words.first == "--yes"
+		let given = Array(words.dropFirst(yes ? 1 : 0))
+		guard given.count == 2 || given.count == 3 else { return nil }
+		return (PairParams(server: given[0], code: given[1], name: given.count == 3 ? given[2] : nil), yes)
+	}
+
 	/// yes: `--yes`, for who sets up a server of their own by script; at AgentRun's own a person is asked all the same.
 	/// read: the answer typed, nil without a terminal. call: a control call on the app's socket.
 	public static func run(_ typed: PairParams, yes: Bool, read: (() -> String?)?, say: (String) -> Void, call: (String, PairParams) throws -> JSON) throws -> JSON {

@@ -177,7 +177,7 @@ final class Onboarding: NSObject, NSWindowDelegate {
 	let alertButton = NSButton(title: "Raise it now", target: nil, action: nil)
 	let agentState = NSTextField(labelWithString: "")
 	let agentButton = NSButton(title: "Remove", target: nil, action: nil)
-	let pairState = NSTextField(labelWithString: "")
+	let pairState = NSTextField(wrappingLabelWithString: "")
 	let serverField = NSTextField(string: "")
 	let codeField = NSTextField(string: "")
 	let pairButton = NSButton(title: "Continue", target: nil, action: nil)

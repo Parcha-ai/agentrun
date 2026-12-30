@@ -141,6 +141,17 @@ final class PairingTests: XCTestCase {
 		XCTAssertTrue(script.said.contains("agents.example.com"), "still said")
 	}
 
+	func testYesCountsBeforeTheServerAlone() {
+		let script = PairByLine.typed(["--yes", "https://agents.example.com", "K7PD-W3QX", "studio"])
+		XCTAssertEqual(script?.yes, true)
+		XCTAssertEqual(script?.params.server, "https://agents.example.com")
+		XCTAssertEqual(script?.params.name, "studio")
+		let named = PairByLine.typed(["https://agents.example.com", "K7PD-W3QX", "--yes"])
+		XCTAssertEqual(named?.yes, false, "a name is no answer")
+		XCTAssertEqual(named?.params.name, "--yes")
+		XCTAssertNil(PairByLine.typed(["--yes", "https://agents.example.com"])?.params)
+	}
+
 	func testYesOnTheLineIsNoAnswerAtAgentRunsOwn() {
 		let ours = PairOwner(server: "https://api.agentrun.ai", owner: "own_1", account: "ada@example.com", place: "Personal")
 		XCTAssertEqual(line(ours, yes: true, types: nil).calls, [Control.owner])
