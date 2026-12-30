@@ -9,6 +9,7 @@ import { ClientError } from "@/lib/client";
 import { when } from "@/lib/format";
 import type { Run, TimelinePage } from "@/lib/v2";
 import type { Wake } from "@/lib/wake";
+import wakesHost from "../../../../packages/serve/src/run-wakes-host.ts?raw";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 let root: ReturnType<typeof createRoot> | undefined;
@@ -97,6 +98,11 @@ describe.each([["the run page", header], ["the runs list", list]])("where %s say
     expect(text).toContain("Needs you");
     expect(text).not.toContain("Resting");
     expect(text).toContain(`It couldn't be woken at ${when(MISSED)}. Write to it to go on. The run failed: no wake goes on with it.`);
+  });
+  it("knows the server's own sentence for a wake nobody can speak for", () => {
+    const reason = /WAKE_MAYBE_MISSED = "([^"]+)"/.exec(wakesHost)?.[1];
+    expect(reason).toBeTruthy();
+    expect(shown(run({ wake_missed: { at: MISSED, reason: reason! } }))).toContain("It may not have been woken at");
   });
   it("one that nobody can speak for is never said not to have run", () => {
     const text = shown(run({ wake_missed: { at: MISSED, reason: "Nobody can say whether the run heard this: the wake may have been missed." } }));
