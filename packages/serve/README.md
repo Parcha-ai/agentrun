@@ -7090,6 +7090,13 @@ with 409 `not_continuable`, `details.reason` `run_working`, no failure is counte
 `firing_id` once that turn is over. On a server without `AGENTRUN_RUN_WAKES` it is refused with `wakes_off` and stays
 as it was: the same firing goes in once the setting is on, while its time lasts.
 
+A lead's wake that tells of its workers has `news` beside its `input`, one entry for each thing that woke it, so a host
+needn't read the text: `{"run_id": "...", "ended": "completed"}` (or `failed`, `cancelled`), with `"capped": true` when the
+worker's spend cap stopped it; `{"run_id": "...", "waits": "question"}` or `"stopped"`; `{"team": "not_started"}` or
+`"not_delivered"`, for a start or a message of the team that came to nothing. A worker that only waits for its
+person woke nobody: the text alone names it. The list is whole or absent: it is left out when the wake tells of no worker,
+or holds news an earlier version of the server wrote. A kind the host doesn't know is to be kept as news. `GET /v2/capabilities` says `features.launch_hook_news: true` on a server that sends it.
+
 A conversation's events reach the host in order: its next event is handed only once the one before it was answered,
 2xx or final. While an earlier event waits on its retry (the host answered 429 or 5xx), the next one waits behind it,
 `due` with a reason that says so, and goes once the earlier one is `sent` or `skipped`; a restart keeps that order.
@@ -7897,6 +7904,13 @@ A message to a run can bring files too (`file_ids` in `POST /v2/runs/{id}/messag
 before the agent reads it. Off unless the server starts with `AGENTRUN_MESSAGE_FILES=1` (`features.messages.files` in
 `GET /v2/capabilities`): such a message is then `501 unsupported_here`, and nothing is written.
 
+A start and a message can say in which time zone the person writes (`time_zone`, `America/New_York`;
+`features.messages.time_zone`). When it is another day there than the day the run's agent is told, the agent reads their
+words with one sentence after them that names their day, and from then on with each later message of the run that names a
+zone, so "tomorrow" is theirs. The server keeps the day, never the zone. No timeline row, share or export has the
+sentence, and nothing is learned from it. The day is reckoned as the request arrives. A zone the server does not know is
+passed over.
+
 A question can ask where the person is instead of words (experimental). With `AGENTRUN_DEVICE_ANSWERS=location` the
 agent's question tool takes `wants: "location"` on a question without options, and `features.device_answers` lists the
 kinds. The question's row and the run's `pending` carry `wants`, and `exact` where the question needs the exact spot. A
@@ -7905,8 +7919,17 @@ client that has the person's yes answers with `answers: [{"question": 0, "given"
 two decimals, about a kilometre; it refuses `given` where the question did not ask for it, and a time to come. Words
 alone still answer such a question. The agent repeats a place in its searches and its answer, so a run that was given one
 is not exported (`409 not_exportable`), nor is any run of its team: each says `not_exportable: "location"`, for a client
-that shares a run in another way, and nothing is learned from them. An agent that keeps files between its runs can write
-the place there: that is not checked. Unset, the tool, the routes and the served document are as they were.
+that shares a run in another way, and nothing is learned from them. Unset, the tool, the routes and the served document are as
+they were.
+
+A place, a contact and free times (below) are asked for only where what the run writes ends with the run. A terminal, a
+computer the agent keeps between its runs, a board, a sandbox with named volumes, a computer that was there already
+(`computer` in the start) and a computer setting that does not read are not offered them: there the agent asks in words. A
+worker of a team is offered them only where its lead is, and a run that is offered them, or whose team was given one,
+does not move to a version whose computer keeps files. Two things stay with the operator. What the agent sends to a tool
+or a connected server is kept there by its own rules. And where `GET /v2/capabilities` says `run_isolation: "process"`,
+a run can read what the server's own user can, other runs' folders and the data directory included: offer these there to
+nobody but the server's owner.
 
 Such a question can also ask to follow the person while the agent works (experimental). `AGENTRUN_LIVE_LOCATION=1` beside
 `AGENTRUN_DEVICE_ANSWERS=location` turns it on (`features.live_location`); without `location` the server does not start. All
@@ -7935,8 +7958,12 @@ trigger, a wake, a worker's news, a sender not known) and before the agent reads
 `DELETE`), `hour`, `done` or `other`. Nor does a sharing begin while a message that answers no question waits for the
 agent (a trigger's, a wake's), or before the agent has read its next message after another person's command in an
 attached terminal: the answer then gives its one place, the agent is told that no more is shared, and the first `PUT`
-answers `"over"`. To tell, the server keeps who ran such a command until then, in no read of the run. The text that a
-command the agent left in the background has ended is the run's own and ends nothing. Only the credential that gave the
+answers `"over"`. Behind a backend words are the person's own by their name too: `AgentRun-Caller` names the same person
+(`user:` and a name) under another of the server's tokens. Any other name, or none, is never taken for the same one under
+another token. A name is thus one person under every token that reaches the run: a backend that numbers its people for
+itself gives them names no other backend on the server uses (`user:shop-17`, not `user:17`). A message that is refused
+reaches no agent and ends nothing. To tell whose a command in an attached terminal was, the server keeps who ran it until
+the agent has read of it, in no read of the run. The text that a command the agent left in the background has ended is the run's own and ends nothing. Only the credential that gave the
 answer sends or ends it (behind a backend, with the same `AgentRun-Caller`): to any other the run is `404`. The store
 holds the newest point alone, until the end. No timeline row, run read, list, notification or log line has one, and a
 worker of a team is never offered this. Nor is a run whose harness calls its tools from scripts of its own (Codex on a model

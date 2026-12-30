@@ -108,8 +108,8 @@ export function RaiseCap({ cap, suggested, least = null, paused, onRaise }: { ca
 }
 
 /** What a run shows above the composer while no turn is under way: the agent's question, or why it needs somebody or
- *  rests (`why`: lib/runState stateWords). */
-export function NeedsYou({ waiting, state, why }: { waiting: Pick<TimelineRow, "text" | "summary"> | null; state: Pick<RunView, "label" | "tone" | "cause">; why: string | null }) {
+ *  rests (`why`: lib/runState stateWords). `unwritable`: the page offers no box to write to it in. */
+export function NeedsYou({ waiting, state, why, unwritable = false }: { waiting: Pick<TimelineRow, "text" | "summary"> | null; state: Pick<RunView, "label" | "tone" | "cause">; why: string | null; unwritable?: boolean }) {
   if (waiting) {
     const question = (waiting.text ?? waiting.summary ?? "").replace(/^Waiting for you:\s*/, "");
     return (
@@ -123,7 +123,7 @@ export function NeedsYou({ waiting, state, why }: { waiting: Pick<TimelineRow, "
   return (
     <section className={cn("border p-4", red ? "border-destructive/50" : needs ? "border-warning/50 bg-warning/5" : "border-border-strong/60")} aria-label={state.label}>
       <p className={cn("caps flex items-center gap-2 text-label", red ? "text-destructive-text" : needs ? "text-warning-text" : "text-muted-foreground")}><Icon className="size-3.5" aria-hidden /> {state.label}</p>
-      <p className={cn("mt-2 break-words text-lead", !needs && "text-muted-foreground")}>{why ?? "It waits for you."}{state.cause === "broke_off" && <span className="text-muted-foreground"> Send a message to go on.</span>}</p>
+      <p className={cn("mt-2 break-words text-lead", !needs && "text-muted-foreground")}>{why ?? "It waits for you."}{state.cause === "broke_off" && !unwritable && <span className="text-muted-foreground"> Send a message to go on.</span>}</p>
     </section>
   );
 }

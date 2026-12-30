@@ -36,6 +36,9 @@ export const asksOf = (kind: DeviceKind, item: Record<string, unknown>, offers: 
 /** The kinds whose answer stays with the run it was given to. */
 export const STAYING: readonly DeviceKind[] = DEVICE_KINDS.filter((kind) => kindSpec(kind).stays !== undefined);
 
+/** Whether what is given to a question that `offer` allows stays with the run: a place shared while it works does too. */
+export const stays = (offer: Offer): boolean => offer === LIVE || STAYING.includes(offer);
+
 /** The first kind a run of `messages` (its command rows) was given that stays with it. */
 export function holdsWhatStays(messages: readonly { readonly body?: unknown }[]): DeviceKind | undefined {
   for (const one of messages) {
