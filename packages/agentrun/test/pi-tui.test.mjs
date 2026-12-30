@@ -1473,3 +1473,17 @@ test("a new user message allows Esc again without an intervening agent_settled",
   await term.type("\x1b");
   assert.deepEqual(hub.got.map(({ event }) => event.type), ["abort", "abort"]);
 });
+
+for (const [name, hidden] of [["a zero-width space", "fix\u200b the readme"], ["a left-to-right mark at the end", "fix the readme\u200e"]]) test(`the Sending preview of a pasted message with ${name} goes once the run sends it back`, async (t) => {
+  const hub = await hubOf(t);
+  const { term } = await tuiOf(t, hub);
+  await until(async () => (await term.screen()).includes("Fixed add"), "attached");
+  await term.type(`\x1b[200~${hidden}\x1b[201~`);
+  await term.type("\r");
+  await until(() => hub.got.length === 1, "sent");
+  hub.live({ type: "message_end", message: user(hub.got[0].event.message) });
+  await settle();
+  const screen = await term.screen();
+  assert.doesNotMatch(screen, /Sending:/);
+  assert.equal(count(screen, "fix the readme"), 1);
+});

@@ -656,7 +656,7 @@ export class PiScreen {
     const preview = new DimLine(`Sending: ${inertPlain(asked.send.message).replace(/\s+/g, " ")}`);
     this.previews.addChild(preview);
     this.ui.requestRender();
-    const sent = { text: asked.send.message, preview };
+    const sent = { text: inert(asked.send.message).trim(), preview };
     this.unbegun.push(sent);
     this.send(asked.send).then((answer) => {
       // Acceptance can precede both the echo and the queue update.
