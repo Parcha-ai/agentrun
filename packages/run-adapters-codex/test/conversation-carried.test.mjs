@@ -176,6 +176,37 @@ test('a turn cut off before the new thread started: the note tells the turns bef
   assert.deepEqual([times(request, 'Count the open invoices.'), times(request, KEPT)], [1, 0], request.slice(0, 1500));
 });
 
+test('a turn a person stopped, then a new thread in its place: the new one is told of the stop and of the call that ran, never to carry on; the same thread is told nothing', async (t) => {
+  for (const restarted of [true, false]) {
+    let asked;
+    const reached = new Promise((resolve) => (asked = resolve));
+    const held = new Promise((resolve) => t.after(resolve));
+    const call = [{ type: 'response.output_item.done', item: { type: 'function_call', name: 'count', call_id: 'call_count', arguments: '{}' } }];
+    const count = { name: 'count', description: 'Counts.', inputSchema: { type: 'object', properties: {} }, replay: 'never', call: async () => ({ text: 'seven open invoices' }) };
+    const w = world(t, { tools: [count], answer: async (_body, n) => (n === 1 ? call : n === 2 ? (asked(), await held, 'late') : 'ok') });
+    const { session } = await w.open(true);
+    try {
+      await session.send('Count the open invoices.');
+      await reached;
+      await session.interrupt();
+      assert.equal((await session.turnEnd()).status, 'interrupted');
+      await session.stopCalls();
+      assert.equal(session.state, 'open_turn', 'the turn waits for the next message');
+    } finally {
+      await session.close();
+    }
+    const next = await w.turn('What is the weather?', !restarted);
+    assert.deepEqual(next.notices, restarted ? [CONVERSATION_RESTARTED] : []);
+    const texts = JSON.parse(next.asked[0]).flatMap((item) => (item.content ?? []).map((part) => ({ role: item.role, text: part.text ?? '' })));
+    const told = texts.filter(({ text }) => text.includes('[Stopped]'));
+    assert.deepEqual(told.map(({ role }) => role), restarted ? ['developer'] : []);
+    if (restarted) assert.match(told[0].text, /The user stopped your previous turn[^]*- count, call call_count: completed[^]*Do not go on with it unless they ask you to/);
+    for (const { text } of texts) assert.ok(!text.includes('[Recovery]') && !text.includes('carry on with the task'), text);
+    assert.ok(texts.at(-1).text.endsWith('What is the weather?'), texts.at(-1).text);
+    assert.equal(times(next.asked[0], 'Count the open invoices.'), 1);
+  }
+});
+
 test('a long conversation: the note keeps its first message and its newest within its bound', async (t) => {
   const w = world(t);
   const { session } = await w.open(true);

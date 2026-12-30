@@ -14,7 +14,7 @@
 // harness's own built-in), never answered "unknown tool". A call that is never replayed and was cut off
 // (an end the records mark interrupted), and one a stop cut (its turn ended interrupted), are the CLI's own recovery as
 // before: never run again here. A gate that parks again rejects out of here with nothing written and nothing settled.
-import type { DriveContext } from '../kernel/index.js';
+import type { DriveContext, SessionState } from '../kernel/index.js';
 import { openTurn } from './records.js';
 import { type ToolBridge, toolKey } from './tools.js';
 import type { EditHunk } from '../types.js';
@@ -108,10 +108,33 @@ export const STOPPED_BEGUN_CALL = 'agentrun: stopped: this call had begun when t
 
 /**
  * The answers to the calls a turn a person stopped left dangling, so that no later turn runs one: a call that never
- * reached its intent was not run, and one that had begun may have run. A call whose end the records hold is left out: the
+ * reached its intent was not run, and one that had begun may have run. One that made calls of its own had begun, though it
+ * has no intent (a tool that `nests`), and its answer names what became of them. A call whose end the records hold is left out: the
  * next turn reads that end back (resumeUnstartedCalls), and nothing of it runs. Nothing is run or asked here.
  */
 export function stoppedCalls(ctx: Pick<DriveContext, 'state'>, dangling: readonly DanglingCall[]): { call: DanglingCall; outcome: CallOutcome }[] {
   const [unstarted, ended] = [new Set(unstartedCalls(ctx, dangling)), new Set(endedCalls(ctx, dangling))];
-  return dangling.filter((call) => !ended.has(call)).map((call) => ({ call, outcome: { text: unstarted.has(call) ? STOPPED_CALL : STOPPED_BEGUN_CALL, isError: true } }));
+  const text = (call: DanglingCall): string => {
+    const own = unstarted.has(call) ? ownCalls(ctx.state(), call.callId) : undefined;
+    return own ? `${STOPPED_BEGUN_CALL}${OWN_CALLS}${own}` : unstarted.has(call) ? STOPPED_CALL : STOPPED_BEGUN_CALL;
+  };
+  return dangling.filter((call) => !ended.has(call)).map((call) => ({ call, outcome: { text: text(call), isError: true } }));
 }
+
+const OWN_CALLS = '\nIts own calls: ';
+
+/** What became of the calls that call `callId` made, by tool, each with how many: `mail completed (2), search may have run`. */
+function ownCalls(state: SessionState, callId: string): string | undefined {
+  const made = new Map<string, number>();
+  for (const e of state.effects.values()) {
+    if (!e.key.startsWith(`${toolKey(callId)}/`) || !e.name.startsWith('tool.')) continue;
+    const how = e.status === 'completed' ? 'completed' : e.status === 'failed' && (e.error?.interrupted !== true || e.error.known === true) ? 'failed' : 'may have run';
+    const what = `${e.name.slice('tool.'.length)} ${how}`;
+    made.set(what, (made.get(what) ?? 0) + 1);
+  }
+  return made.size ? [...made].map(([what, n]) => (n > 1 ? `${what} (${n})` : what)).join(', ') : undefined;
+}
+
+/** Whether `text` is an answer stoppedCalls gives. */
+export const isStoppedAnswer = (text: unknown): boolean =>
+  text === STOPPED_CALL || text === STOPPED_BEGUN_CALL || (typeof text === 'string' && text.startsWith(`${STOPPED_BEGUN_CALL}${OWN_CALLS}`));

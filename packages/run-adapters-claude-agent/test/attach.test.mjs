@@ -1429,7 +1429,7 @@ const ASKED = [
 ];
 
 test('a stopped call result line is handed to the terminal as interrupted, leaving the transcript line unchanged', () => {
-  for (const text of [STOPPED_CALL, STOPPED_BEGUN_CALL]) {
+  for (const text of [STOPPED_CALL, STOPPED_BEGUN_CALL, `${STOPPED_BEGUN_CALL}\nIts own calls: mail completed`]) {
     const line = resultLine(ASKED, CALL, { text, isError: true });
     const before = structuredClone(line);
     const shown = lineMessage(line, () => undefined);

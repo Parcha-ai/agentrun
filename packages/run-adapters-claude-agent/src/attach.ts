@@ -18,7 +18,7 @@
 // The host applies the run's redactor to every frame it sends a client: the CLI's messages come as it wrote them, and
 // only the host holds the run's secrets. The frames are the ones docs/claude-attach.md lists.
 import { randomUUID } from 'node:crypto';
-import { STOPPED_BEGUN_CALL, STOPPED_CALL, withoutHostNotes } from '@parcha/agentrun-kernel/process';
+import { isStoppedAnswer, withoutHostNotes } from '@parcha/agentrun-kernel/process';
 import { joinedUuids, type TranscriptLine } from './store.js';
 import { uuidFrom } from './ids.js';
 import { NO_SUCH_COMMAND } from '@parcha/agentrun-kernel/kernel';
@@ -157,7 +157,6 @@ const wireId = (uuid: unknown, submission: string | undefined): unknown => {
   return !first ? uuid : UUID.test(first) ? first : first === submission ? uuid : uuidFrom(first);
 };
 
-const STOPPED_RESULT = new Set<unknown>([STOPPED_CALL, STOPPED_BEGUN_CALL]);
 const INTERRUPTED_RESULT = '[Request interrupted by user for tool use]';
 
 /** A user line whose one tool_result carries our stop text (resume.ts resultLine): in the terminal's own form for an
@@ -169,7 +168,7 @@ function interruptedCall(message: unknown): { message: Frame; tool_result_meta: 
   if (block?.type !== 'tool_result' || typeof block.tool_use_id !== 'string') return undefined;
   const body = block.content;
   const text = typeof body === 'string' ? body : Array.isArray(body) && body.length === 1 && (body[0] as Frame)?.type === 'text' ? (body[0] as Frame).text : undefined;
-  if (!STOPPED_RESULT.has(text)) return undefined;
+  if (!isStoppedAnswer(text)) return undefined;
   return { message: { ...inner, content: [{ ...block, content: INTERRUPTED_RESULT }] }, tool_result_meta: [{ id: block.tool_use_id, non_execution_kind: 'cancelled' }] };
 }
 

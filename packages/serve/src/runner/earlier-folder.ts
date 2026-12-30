@@ -17,6 +17,7 @@ import { noExecRegionOf } from "../archil-settings.js";
 import { logLine } from "../print.js";
 import { withSecrets } from "../secrets.js";
 import type { Claim, Store } from "../store/index.js";
+import { holdsPlace, holdsToo } from "../given-place.js";
 import { stepMarks, stepNow } from "../step-marks.js";
 import { copyRunFiles, filesToCopy } from "../uploads.js";
 import type { ArchilClaim } from "../workspace/archil-claim.js";
@@ -43,7 +44,7 @@ const rowOf = (value: unknown): Row | undefined => {
 };
 
 export type EarlierFolderDeps = {
-  readonly store: Pick<Store, "runs" | "settings" | "sealedKeys">;
+  readonly store: Pick<Store, "runs" | "settings" | "sealedKeys" | "triggers" | "runOfOrigin" | "commands">;
   readonly data: string;
   readonly sealKey: Buffer | undefined;
   readonly env?: NodeJS.ProcessEnv | undefined;
@@ -64,10 +65,16 @@ export async function takeEarlierFolder(deps: EarlierFolderDeps, claim: Claim, a
   const log = deps.log ?? (() => undefined);
   const at = stepNow();
   const not = (why: string, cause?: unknown): Error => new Error(`This run starts with the files of run ${from.run}, and they could not all be copied: ${why}. Its agent was not started.`, ...(cause === undefined ? [] : [{ cause }]));
-  /** The earlier run is there, at rest, and as it was when this run was started. */
+  /** The earlier run is there, at rest, as it was when this run was started, and one that can be started from. */
   const stands = async (): Promise<void> => {
     const run = await store.runs.get(from.run);
     if (!run || (await folderGone(store, run))) throw not("that run was deleted");
+    // Some of its files may be here already: this run can't be exported either.
+    const kind = await holdsPlace(store, from.run);
+    if (kind) {
+      await holdsToo(store, claim.runId, kind);
+      throw not("that run can't be exported, so no run can be started from it");
+    }
     if (run.epoch !== from.epoch || (await notAtRest(store, run)) !== undefined) throw not("that run went on after this one was started");
   };
   await stands();

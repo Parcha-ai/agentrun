@@ -1,6 +1,7 @@
 // AgentRun's own (not copied): how a process harness settles a turn its session left open.
 import { abortedOutcome, type Drive, pendingSubmissions, SessionHalt } from "../kernel/index.js";
 import { NativeJournal } from "./journal.js";
+import { openTurn, stoppedOpen } from "./records.js";
 
 /** How a settle treats the open turn's prompts beyond those still pending. */
 export interface SettleOptions {
@@ -65,13 +66,22 @@ export async function withdrawStopped(drive: Drive, ids: readonly string[], unse
 /**
  * Settles the turn a person stopped before its harness had their message, in a session that goes on: nothing of it is to
  * be resumed, so what comes next must not send the message as a turn. Its words are carried into the next prompt, as
- * `settleTurn` carries them. False, and nothing written, for a turn whose message the harness had, or that lost a steer
- * its CLI was handed (`unsent`): that turn stays open, for the next message to go on in.
+ * `settleTurn` carries them. False, and nothing of it settled, for a turn whose message the harness had, or that lost a steer
+ * its CLI was handed (`unsent`): that turn stays open, for the next message to go on in, and its log says a person
+ * stopped it (`stoppedOpen`).
  */
 export async function settleUnread(drive: Drive, unsent: readonly string[]): Promise<boolean> {
   const state = drive.state();
   const steer = (id: string) => state.submissions.find((s) => s.id === id)?.kind === "steer";
-  if (unsent.some(steer) || ![...unsent, ...pendingSubmissions(state).map((s) => s.id)].some((id) => !steer(id))) return false;
+  if (unsent.some(steer) || ![...unsent, ...pendingSubmissions(state).map((s) => s.id)].some((id) => !steer(id))) {
+    // With no turn open (a steer alone waits) there is none to mark: the entry would open an empty one.
+    if (openTurn(state) && stoppedOpen(state) === undefined) {
+      const journal = new NativeJournal(drive);
+      journal.message({ type: "stopped" });
+      await journal.flush();
+    }
+    return false;
+  }
   await settleTurn(drive, { unsent, keepSteers: true });
   return true;
 }
