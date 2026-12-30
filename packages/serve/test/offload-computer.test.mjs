@@ -15,7 +15,7 @@ const { intervalWrites } = await import("../dist/workspace/computer-intervals.js
 const { runEndComputers } = await import("../dist/workspace/run-end-computers.js");
 const { computeLinesOf, runUsageOverStore, usageLinesOf } = await import("../dist/run-usage.js");
 const { archilWorkspace, serverIdOf } = await import("../dist/workspace/index.js");
-const { releaseOlder, runLabels } = await import("@parcha/agentrun-computer");
+const { boxDevImageRef, releaseOlder, runLabels } = await import("@parcha/agentrun-computer");
 
 const { toolsView } = await import("../dist/tools.js");
 
@@ -258,6 +258,77 @@ test("a refused create leaves no row, no hold and no computer; one whose answer 
   assert.deepEqual([await one.rows(), one.run.held()], [[], 0]);
   assert.equal((await claim.offload.take(4)).ok, false);
   assert.deepEqual([(await one.rows()).length, one.run.held()], [1, 0]);
+});
+
+test("it starts from the dev box image of this version", async (t) => {
+  const one = await setUp(t);
+  const claim = await one.claim();
+  await taken(claim, 4);
+  assert.equal(one.account.specs()[0].image, boxDevImageRef());
+  await claim.release();
+});
+
+const NO_IMAGE = { ok: false, error: { code: "vendor", message: "the image could not be made", noImage: true } };
+
+test("the dev box image can't be had: it starts from the provider's plain one, in the same row and with the same hold, and its answer says what is missing", async (t) => {
+  const answers = [NO_IMAGE];
+  const seen = [];
+  const one = await setUp(t, { on: { create: async (make) => (seen.push([(await one.rows()).length, one.run.held()]), answers.shift() ?? make()) } });
+  const claim = await one.claim();
+  const computer = await taken(claim, 4);
+  assert.match(computer.note, /started from the plain one: .* no compilers, Go, pnpm/);
+  assert.deepEqual(one.account.specs().map((spec) => spec.image), [boxDevImageRef(), "agentrun/computer:prepared"]);
+  const [first, second] = one.account.calls.filter(([name]) => name === "create").map(([, , context]) => context.requestId);
+  assert.equal(first, second);
+  assert.equal(seen[0][0], 1);
+  assert.ok(seen[0][1] > 0);
+  assert.deepEqual(seen[1], seen[0]);
+  assert.deepEqual((await one.rows()).map((row) => [row.providerId, row.endedAt]), [["sb-1", null]]);
+  await claim.release();
+  assert.deepEqual([one.account.machines.size, one.run.held()], [0, 0]);
+  const next = await one.claim();
+  assert.equal((await taken(next, 4)).note, undefined);
+  await next.release();
+});
+
+test("the run is stopped, or its host's yes is too old, once the dev box image could not be had: no second try", async (t) => {
+  for (const [then, words] of [["stopped", /^The run was stopped/], ["late", /^The provider could not get the image/]]) {
+    const stop = new AbortController();
+    const one = await setUp(t, { on: { create: async () => (then === "stopped" ? stop.abort() : (one.clock.at += MINUTE), NO_IMAGE) } });
+    const claim = await one.claim();
+    assert.match((await claim.offload.take(4, stop.signal)).words, words);
+    assert.deepEqual([one.account.specs().length, await one.rows(), one.run.held()], [1, [], 0]);
+    await claim.release();
+  }
+});
+
+test("the run is stopped while the provider never answers what its plain image is: refused in words at once, with no second try and nothing held", async (t) => {
+  const stop = new AbortController();
+  const one = await setUp(t, { on: { create: async () => NO_IMAGE } });
+  let heldThen;
+  one.account.provider.prepareImage = () => {
+    heldThen = one.run.held();
+    setImmediate(() => stop.abort());
+    return new Promise(() => {});
+  };
+  const claim = await one.claim();
+  let late;
+  const said = await Promise.race([claim.offload.take(4, stop.signal), new Promise((resolve) => (late = setTimeout(resolve, 10_000, "still waiting")))]);
+  clearTimeout(late);
+  assert.deepEqual(said, { ok: false, words: "The run was stopped before its second computer was made." });
+  assert.ok(heldThen > 0);
+  assert.deepEqual([one.account.specs().length, await one.rows(), one.run.held()], [1, [], 0]);
+  await claim.release();
+});
+
+test("no image can be had: refused in words of its own, with no row, no hold and nothing in the way of the next try", async (t) => {
+  const answers = [NO_IMAGE, NO_IMAGE];
+  const one = await setUp(t, { on: { create: async (make) => answers.shift() ?? make() } });
+  const claim = await one.claim();
+  assert.deepEqual(await claim.offload.take(4), { ok: false, words: "The provider could not get the image a second computer starts from, so none was made." });
+  assert.deepEqual([await one.rows(), one.run.held()], [[], 0]);
+  assert.equal((await claim.offload.take(4)).ok, true, "the next try goes through at once");
+  await claim.release();
 });
 
 /** A claim whose runner is gone in the middle of its create: the machine lands, its answer never comes. */

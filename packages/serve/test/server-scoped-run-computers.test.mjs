@@ -28,8 +28,8 @@ const START = "agentrun.run.start";
 const T0 = 1_800_000_000_000;
 const LIFETIME_MS = 60 * 60_000;
 const SEAL_KEY = Buffer.alloc(32, 7);
-/** How far past its deadline another server's computer, or one with no server label, is left before a janitor ends it
- *  (computer-janitor.ts DEADLINE_SKEW_MS): its deadline is on its maker's clock, the sweep reads its own. */
+/** How far past its deadline a computer of a run its server no longer has is left before that server's janitor ends it
+ *  (computer-janitor.ts DEADLINE_SKEW_MS). */
 const SKEW_MS = 15 * 60_000;
 
 /** One vendor account (a Docker host shared by two servers): the computers it holds by name, each with its labels and
@@ -113,7 +113,7 @@ async function server(t, clock, vendor, computer = { kind: "sandbox", provider: 
   };
 }
 
-test("two servers' runs of one id on one vendor account, started at the same store time: neither claim gets the other's computer, and neither server's takeover, run end or janitor ends the other's; any server's janitor ends one past its deadline", async (t) => {
+test("two servers' runs of one id on one vendor account, started at the same store time: neither claim gets the other's computer, and neither server's takeover, run end or janitor ends the other's, however late; its own server's janitor ends it past its deadline", async (t) => {
   const clock = { now: T0 };
   const vendor = account(clock);
   const [a, b, c] = [await server(t, clock, vendor), await server(t, clock, vendor), await server(t, clock, vendor)];
@@ -146,18 +146,17 @@ test("two servers' runs of one id on one vendor account, started at the same sto
   await a.runEnd(second);
   assert.deepEqual(vendor.live(), [madeB.id], `A's run's end let go of A's computers alone: ${JSON.stringify(a.said)}`);
 
-  // A's janitor: A's run is over, and B's computer of that run id is B's to end until its deadline.
+  // A's janitor: A's run is over, and B's computer of that run id is B's to end.
   const swept = await a.sweep();
   assert.deepEqual(swept, [{ provider: "docker", swept: { ok: true, value: { deleted: [], kept: 0 } } }]);
   assert.deepEqual(vendor.live(), [madeB.id], "A's janitor leaves B's computer before its deadline");
 
-  // Past its deadline by more than the clocks' skew, any server's janitor ends it: C's, whose store has no run of that id
-  // at all. Within the skew, C's clock may be ahead of B's: it leaves it.
-  clock.now = vendor.deadlines().get(madeB.id) + 1;
-  assert.deepEqual(await c.sweep(), [{ provider: "docker", swept: { ok: true, value: { deleted: [], kept: 0 } } }], "just past its deadline, within the skew, another server's janitor leaves it");
-  clock.now = vendor.deadlines().get(madeB.id) + SKEW_MS;
-  const late = await c.sweep();
-  assert.deepEqual(late, [{ provider: "docker", swept: { ok: true, value: { deleted: [madeB.name], kept: 0 } } }]);
+  // However long past its deadline, no other server's janitor ends it: not A's, nor C's, whose store has no run of that
+  // id at all. B's own does, once B's claim has run out.
+  clock.now = vendor.deadlines().get(madeB.id) + 10 * SKEW_MS;
+  for (const other of [a, c]) assert.deepEqual(await other.sweep(), [{ provider: "docker", swept: { ok: true, value: { deleted: [], kept: 0 } } }], "another server's janitor leaves it");
+  assert.deepEqual(vendor.live(), [madeB.id]);
+  assert.deepEqual(await b.sweep(), [{ provider: "docker", swept: { ok: true, value: { deleted: [madeB.name], kept: 0 } } }]);
   assert.deepEqual(vendor.live(), []);
   for (const answer of [a1, a2, b1]) await answer.release().catch(() => {});
 });

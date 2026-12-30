@@ -133,7 +133,7 @@ async function nextWakes(rows: readonly TriggerRow[], waiting: readonly FiringRo
 /** What a person did to a wake: one ended so is not missed. */
 const BY_PERSON: ReadonlySet<unknown> = new Set([WAKE_REMOVED, WAKE_TURNED_OFF, RUN_STOPPED, WAKE_CANCELLED, WAKE_ARCHIVED]);
 const TOLD_WITH = wakeToldWith("").slice(0, -1);
-const endedByPerson = (row: TriggerRow): boolean => {
+export const endedByPerson = (row: TriggerRow): boolean => {
   const why = offReason(row.disabled);
   return why === REMOVED_BY_PERSON || why === OFF_BY_PERSON || BY_PERSON.has((row.disabled as { detail?: unknown } | null)?.detail);
 };

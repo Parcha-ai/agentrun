@@ -76,7 +76,7 @@ export interface RunLaunch {
   /** What the run's questions may want from the person's device (device-answers.ts), as the server had it at the start:
    *  empty where nothing may be asked for whatever the server offers later, absent where it did not say (offeredTo). */
   readonly deviceAnswers?: readonly Offer[];
-  /** The day it was for the person who started it, where that is not the run's own (person-day.ts). */
+  /** The day it was for the person who started it, where the start named their zone (person-day.ts). */
   readonly personDay?: string;
   /** Pinned for this run. A later startup may have different capabilities. */
   readonly features?: RunFeatures;
@@ -149,7 +149,7 @@ export interface RunLaunch {
    *  the wrap-up counts what is left against it (kernel cap capReachOf). A raise's is on its command row (ceilingNowOf).
    *  On a pane this bounds raises of the cap. A raise can tighten the ceiling and omission keeps it. */
   readonly ceilingUsd?: number;
-  /** The cap in its host's dollars (RunCreate `host_cap`), for the team tool's words and sums alone (host-cap.ts moneyOf).
+  /** The cap in its host's dollars (RunCreate `host_cap`), for the team tool and cap refusals (host-cap.ts moneyOf).
    *  A raise's is on its command row. */
   readonly hostCap?: HostCap;
   /** The tool plane as the server resolved it at start (tool-plane.ts). */

@@ -138,8 +138,15 @@ describe("factory lifecycle transitions", () => {
 
   it("keeps a cancelling session visible until its execution has settled", () => {
     const cancelling = run("cancel", { status: "cancelled", ended_at: null });
-    expect(factoryCards([cancelling], name)[0]).toMatchObject({ id: "cancel", lane: "waiting", stateLabel: "Cancelling" });
+    expect(factoryCards([cancelling], name)[0]).toMatchObject({ id: "cancel", lane: "waiting", stateLabel: "Resting", reason: "It is being cancelled." });
     expect(factoryCards([{ ...cancelling, ended_at: "2026-11-21T10:00:00Z" }], name)).toEqual([]);
+  });
+
+  it("says a run is being cancelled before the last state of a source that is offline", () => {
+    const factory = { ...FACTORY, observation: { basis: "connector", status: "offline", last_seen_at: null } } satisfies NonNullable<Run["factory"]>;
+    expect(factoryCards([run("cancel", { status: "cancelled", ended_at: null, factory })], name)[0]).toMatchObject({
+      lane: "unknown", stateLabel: "Activity unknown", reason: "It is being cancelled. Source offline; last reported state: resting.",
+    });
   });
 
   it("shows ordinary failures as ended attention, never active work", () => {

@@ -16,18 +16,32 @@ reviewed" is red and means that nobody has looked at this commit; ask again. The
 
 `rereview.yml` runs `rereview.py` as it is on the default branch. It packs the pull request's code as plain text files, starts
 one run of the agent in `agent.json` on AgentRun, and writes the review and the check. The code is never run. The files
-sent are deleted when the review ends; the run keeps its own copy, which goes when the clean-up deletes the run. The agent has a shell that only reads. If the workspace holds no agent that is word for
-word the one in `agent.json`, nothing starts. At most two reviews run at once and the rest wait.
+sent are deleted when the review ends; the run keeps its own copy, which goes when the
+clean-up deletes the run and stays where the clean-up is off. The agent has a shell that only reads. If the workspace holds no
+agent that is word for word the one in `agent.json`, nothing starts. At most two reviews run at once and the rest wait.
 There is no limit for a day; `DAY_RUNS` and `DAY_USD` in the workflow set one, and at it the review says so on the pull request.
 
-`rereview-cleanup.yml` deletes the runs after a day. Runs that failed, and those named in `REREVIEW_KEEP`, stay seven days.
+`rereview-cleanup.yml` deletes the runs after a day while `REREVIEW_CLEANUP` is `on`. It is for a workspace of the reviewer's
+own: at the first run that is not the reviewer's it stops and deletes nothing. Runs that failed, and those named
+in `REREVIEW_KEEP`, stay seven days.
 `rereview-setup.yml` makes the agent, by hand, once.
 
 ## Setting it up
 
-1. An AgentRun workspace of its own, with money paid in and no automatic top-up. Its balance is the last limit.
-2. `bash setup.sh`, as an admin of the repository. It asks for the keys, shows none of them,
-   makes the three environments for the default branch alone, makes the agent and asks whether to switch the reviewer on:
+The key opens the whole workspace, not the reviewer's agent alone. So the workspace holds nothing private, is connected to no
+repository, and adds nothing to its agents: no instructions, skills, connections, memory or shared disk.
+
+**In a workspace shared with other work**, one key is enough, `REREVIEW_AGENTRUN_KEY` in the environment `rereview`. Make
+the agent once with a key of your own that has `agentrun:deploy`: put it in the variable `AGENTRUN_API_KEY`, set
+`AGENTRUN_BASE_URL=https://api.agentrun.ai/v2`, and run `python3 -I .github/rereview/setup_agent.py`. Open the environment to
+the default branch alone before the reviewer's key goes in, leave `REREVIEW_CLEANUP` off, and set `REREVIEW_ON` to `on`. The
+clean-up key could delete the others' runs, so it is not made. If the workspace tops itself up, its balance is no limit. What
+holds is the most for one review. Two at once is a rule each review checks before it starts, so reviews that look in the same
+moment can pass it together; `DAY_USD` limits a day in the same way.
+
+**In a workspace of its own**, with money paid in and no automatic top-up, its balance is the last limit. Run `bash setup.sh` as
+an admin of the repository. It asks for the keys, shows none of them, makes the three environments for the default branch alone,
+makes the agent and asks whether to switch the reviewer on:
 
 | Environment | Secrets | The key's rights |
 |---|---|---|

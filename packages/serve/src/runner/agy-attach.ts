@@ -34,7 +34,7 @@
 import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import type { CapRefusalSaid, ProviderPolicy } from "@parcha/agentrun-kernel/host";
-import { CAP_REFUSAL_CODE, money, SPEND_CAP_REACHED } from "@parcha/agentrun-kernel/kernel/cap";
+import { CAP_REFUSAL_CODE, NO_SUM_REFUSAL, money, SPEND_CAP_REACHED } from "@parcha/agentrun-kernel/kernel/cap";
 import { AGY_CLI } from "../attach-clis.js";
 import { claudeBinOf, PANE_SH, RUNNER_CWD_ENV } from "./claude-attach.js";
 import { linkScript } from "../workspace/folder-link.js";
@@ -154,11 +154,11 @@ export function agyServersOf(files: { readonly name: string; readonly url: strin
 
 /** What an agy pane's person reads in place of the model's answer when the run's spend cap refuses their prompt: the
  *  cap's own words (what the run spent of its cap, what the step needs, the cap that sends it) without their code, and,
- *  when a raise sends it, the command that raises the cap to that figure. agy shows any error only inside its own frame
+ *  when it names a raise in server dollars, the command that raises the cap to that figure. agy shows any error only inside its own frame
  *  ("Error 400, Message: …, Status: …, Details: []"). */
 export function agyCapWords(runId: string, refusal: CapRefusalSaid): string {
   const words = refusal.message.startsWith(CAP_REFUSAL_CODE) ? refusal.message.slice(CAP_REFUSAL_CODE.length) : refusal.message.startsWith(`${SPEND_CAP_REACHED}: `) ? refusal.message.slice(SPEND_CAP_REACHED.length + 2) : refusal.message;
-  const raise = refusal.figures ? `\n\nTo raise it, run \`agentrun runs raise-cap ${runId} --max-cost-usd ${refusal.figures.leastCapUsd.toFixed(2)}\`, then send your prompt again.` : "";
+  const raise = refusal.figures && !refusal.hostAmounts && words !== NO_SUM_REFUSAL ? `\n\nTo raise it, run \`agentrun runs raise-cap ${runId} --max-cost-usd ${refusal.figures.leastCapUsd.toFixed(2)}\`, then send your prompt again.` : "";
   return `agentrun: ${words}${raise}`;
 }
 

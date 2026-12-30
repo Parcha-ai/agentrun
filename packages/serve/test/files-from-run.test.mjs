@@ -135,6 +135,8 @@ test("an earlier run whose last files may be missing is taken, and the start's a
   const { epoch } = await store.runs.get(first);
   assert.equal(await store.runs.copyLostAfterEnd({ runId: first, epoch: epoch - 1 }, { words, code: "failed", timed_out: false, deadline_ms: 1, provider: "e2b", at: Date.now() }), true);
   assert.equal((await api("GET", `/runs/${first}`)).body.folder_sync_failed.message, words);
+  const list = async (id) => { const { complete, folder_sync_failed: lost } = (await api("GET", `/runs/${id}/files`)).body; return [complete, lost?.message]; };
+  assert.deepEqual([await list(first), await list(whole)], [[false, words], [true, undefined]], "and so its list of files says it too");
   const said = (answer) => (assert.equal(answer.status, 202, JSON.stringify(answer.body)), (answer.body.warnings ?? []).map(({ field, reason }) => [field, reason]));
   const missing = [["files_from_run", "files_may_be_missing"]];
   const send = () => api("POST", "/agents/one/runs", { input, files_from_run: first }, { "idempotency-key": "again-1" });

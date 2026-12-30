@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"time"
 
@@ -119,21 +120,56 @@ func atMost(wait, longest time.Duration) time.Duration {
 	return longest - rand.N(longest/5)
 }
 
+// movesAMinute is how many moves within a minute are dialed again after at once.
+const movesAMinute = 10
+
+// redialWait is attach.md's rule for the wait after each end of a socket, as RedialWait is in src/attach.ts: the delay's
+// count starts again after a socket that stood for steady. A move the server announced (CloseMoved) waits the first
+// delay and leaves the count as it was; after movesAMinute of those within a minute, a move waits like any other close,
+// until a socket has stood for steady.
+type redialWait struct {
+	delay   func(attempt int) time.Duration
+	steady  time.Duration
+	attempt int
+	moves   []time.Time
+	bounded bool
+}
+
+// after is the wait after an end at now: code is the close's, 0 for a dial that opened no socket, and up how long the
+// socket was open.
+func (w *redialWait) after(code int, up time.Duration, now time.Time) time.Duration {
+	if up >= w.steady {
+		w.attempt, w.bounded = 0, false
+	}
+	if code == CloseMoved && !w.bounded {
+		w.moves = slices.DeleteFunc(w.moves, func(at time.Time) bool { return now.Sub(at) >= time.Minute })
+		if len(w.moves) < movesAMinute {
+			w.moves = append(w.moves, now)
+			return w.delay(0)
+		}
+		w.bounded = true
+	}
+	w.attempt++
+	return w.delay(w.attempt - 1)
+}
+
 // Run dials until the server says stop, ctx ends or init is gone, and gives the exit code. The token goes in the
 // upgrade alone: no line logger writes holds it.
 func Run(ctx context.Context, cfg Config, logger *log.Logger) int {
 	// The longest wait the last upgrade answer named: it holds while the server is away.
 	var longest time.Duration
-	for attempt := 0; ; attempt++ {
-		code, why, up := once(ctx, cfg, logger, &longest)
+	waits := redialWait{delay: cfg.Delay, steady: cfg.Steady}
+	for {
+		code, ended, up := once(ctx, cfg, logger, &longest)
 		if code >= 0 {
 			return code
 		}
-		if up >= cfg.Steady {
-			attempt = 0
+		closed := 0
+		if c := (*Closed)(nil); errors.As(ended, &c) && c.ByServer {
+			closed = c.Code
 		}
-		wait := atMost(cfg.Delay(attempt), longest)
-		logger.Printf("attach: %s; dialing %s again in %s", why, via(cfg), wait.Round(time.Millisecond))
+		wait := atMost(waits.after(closed, up, time.Now()), longest)
+		logger.Printf("attach: %s; dialing %s again in %s", ended, via(cfg), wait.Round(time.Millisecond))
 		select {
 		case <-ctx.Done():
 			return ExitStopped
@@ -149,13 +185,13 @@ const (
 
 // once connects to init, dials one socket and carries it to init until either ends. It gives an exit code when attach
 // ends here; else -1, why the socket ended or never opened, and how long it was up. A socket that opens sets longest.
-func once(ctx context.Context, cfg Config, logger *log.Logger, longest *time.Duration) (int, string, time.Duration) {
+func once(ctx context.Context, cfg Config, logger *log.Logger, longest *time.Duration) (int, error, time.Duration) {
 	// init first, each time: once init has ended (at its deadline) the machine stops dialing and ends with it, whether
 	// the server answers or not.
 	initConn, err := daemon.Dial(cfg.Socket)
 	if err != nil {
 		logger.Printf("attach: no daemon listens at %s (%v): init has ended or never started, so the machine stops dialing", cfg.Socket, err)
-		return ExitInitGone, "", 0
+		return ExitInitGone, nil, 0
 	}
 	defer initConn.Close()
 	o := cfg.Options
@@ -168,13 +204,13 @@ func once(ctx context.Context, cfg Config, logger *log.Logger, longest *time.Dur
 		if conn != nil {
 			conn.Close(CloseGoingAway, stopping)
 		}
-		return ExitStopped, "", 0
+		return ExitStopped, nil, 0
 	case errors.As(err, &refused) && refused.Status == 401:
-		return stop(logger, ExitUnauthorized, err.Error(), unauthorized(cfg)), "", 0
+		return stop(logger, ExitUnauthorized, err.Error(), unauthorized(cfg)), nil, 0
 	case errors.As(err, &refused) && refused.Status == 426:
-		return stop(logger, ExitVersion, err.Error(), "it speaks another protocol version"), "", 0
+		return stop(logger, ExitVersion, err.Error(), "it speaks another protocol version"), nil, 0
 	case err != nil:
-		return -1, err.Error(), 0
+		return -1, err, 0
 	}
 	logger.Printf("attach: attached to %s", via(cfg))
 	up := time.Now()
@@ -185,19 +221,19 @@ func once(ctx context.Context, cfg Config, logger *log.Logger, longest *time.Dur
 	closed := conn.Ended()
 	switch {
 	case ctx.Err() != nil:
-		return ExitStopped, "", 0
+		return ExitStopped, nil, 0
 	case closed == nil:
 		conn.Close(CloseInternal, "the machine's daemon is gone")
 		logger.Printf("attach: the daemon at %s closed the connection, so the machine stops dialing", cfg.Socket)
-		return ExitInitGone, "", 0
+		return ExitInitGone, nil, 0
 	case closed.Code == CloseUnauthorized:
-		return stop(logger, ExitUnauthorized, closed.Error(), unauthorized(cfg)), "", 0
+		return stop(logger, ExitUnauthorized, closed.Error(), unauthorized(cfg)), nil, 0
 	case closed.Code == CloseMismatch:
-		return stop(logger, ExitMismatch, closed.Error(), "its hello is not the kind, os or arch its token was minted for"), "", 0
+		return stop(logger, ExitMismatch, closed.Error(), "its hello is not the kind, os or arch its token was minted for"), nil, 0
 	case closed.Code == CloseVersion:
-		return stop(logger, ExitVersion, closed.Error(), "it speaks another protocol version, or lacks a group its kind needs"), "", 0
+		return stop(logger, ExitVersion, closed.Error(), "it speaks another protocol version, or lacks a group its kind needs"), nil, 0
 	}
-	return -1, closed.Error(), time.Since(up)
+	return -1, closed, time.Since(up)
 }
 
 // unauthorized is what a refused token means: a paired machine's (read from its token file) was removed or revoked,
