@@ -1,6 +1,6 @@
 import { ApiError, invalid } from "./errors.js";
 import { ANY_GIVEN_MAX, givenMax, IN_FILES, kindSpec } from "./device-kinds/index.js";
-import { type Answer, ANSWERED, type Question, serverLine, wantedOf } from "./questions.js";
+import { type Answer, ANSWERED, otherwiseOf, type Question, serverLine, wantedOf } from "./questions.js";
 import type { RunMoment } from "./run-view.js";
 import { visibleQuestionPlaces } from "./timeline/question-places.js";
 
@@ -104,6 +104,12 @@ const quote = (text: string) => JSON.stringify(text).replace(/[\p{Zl}\p{Zp}\p{Cf
  *  after another start. */
 const GIVEN = "Given: ";
 
+/** What goes to the agent after a message in plain words that answers these questions: the same line as under an answer of theirs. */
+export const plainOtherwise = (questions: readonly Question[] | undefined): string => {
+  const lines = new Set((questions ?? []).flatMap((q) => otherwiseOf(q) ?? []));
+  return [...lines].map((line) => `\n\n${line}`).join("");
+};
+
 export function answerText(questions: Question[], answers: Answer[]): string {
   const visible = new Set(visibleQuestionPlaces(questions));
   const byPlace = new Map(answers.filter(a => picks(a).length || words(a).length || a.given).map(a => [a.question, a]));
@@ -129,6 +135,8 @@ export function answerText(questions: Question[], answers: Answer[]): string {
     if (a.given) lines.push(GIVEN + kindSpec(wantedOf(q)!).line(a.given, q));
     if (a.text?.trim()) lines.push("Text: " + quote(a.text));
     if (a.note?.trim()) lines.push("Note: " + quote(a.note));
+    const otherwise = a.given ? undefined : otherwiseOf(q);
+    if (otherwise) lines.push(otherwise);
   }
   return lines.join("\n");
 }

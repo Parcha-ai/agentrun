@@ -613,7 +613,9 @@ async function viewReadsAhead(store: Store, runId: string, deps: ViewDeps, cut: 
   await paneReadsAhead(store, runId, records.entries);
   // Its command rows: a running run's look back and asks read them, and so do a launch's limits and a hand-over's answers
   // in any state, so they are read for every run (one indexed read).
-  await store.commands(runId, 0);
+  const rows = await store.commands(runId, 0);
+  // With a stop waiting, what its end will open the run for.
+  if (!FINAL_STATES.includes(stored.state) && rows.some((row) => row.kind === "stop" && row.takenAt === null && row.refused === null)) await store.opensAfterStop(runId);
   if (withPauseRequest) await store.pauseRequest(runId);
   if (withRefused) await store.refusedMessages(runId);
   // The at-work non-billable read (nonBillableOfRecords): its claims' attempts and the operator's decisions.
@@ -838,14 +840,18 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   // A run opened again since a turn of it was stopped or broke off asks nobody, so there a trigger's message counts too: it
   // is the one that opened it. Not once it parked since, for what no message answers. A subagent's entries, which come after
   // the root's, say nothing here.
+  // While a stop is asked for and its end isn't written, that end decides instead of the above: a message counts exactly
+  // when the end will open the run for it (opensAfterStop), one whose turn stands on a person included.
+  const opens = asked ? new Set(await store.opensAfterStop(runId)) : undefined;
   const lastOfRoot = records.entries.findLast(({ kind, conversationId }) => conversationId === ROOT_CONVERSATION_ID && (kind === KINDS.end || startsTurn(kind)));
   const openedAgain = stored.state === "running" && lastOfRoot?.kind === KINDS.end && (lastOfRoot.data as { state?: unknown } | undefined)?.state === "stopped";
-  const pending = (command: { kind: string; takenAt: number | null; refused: string | null; body: unknown }) => {
+  const pending = (command: { id: number; kind: string; takenAt: number | null; refused: string | null; body: unknown }) => {
+    if (opens) return opens.has(command.id);
     const body = command.body as { answers?: unknown; wakes?: unknown } | null;
     return command.takenAt === null && command.refused === null &&
     ((command.kind === "steer" && budget?.kind !== "budget" && (idlePaused(stored) || ((openedAgain || body?.answers !== false) && body?.wakes !== false))) || (command.kind === "raise" && budget?.kind === "budget"));
   };
-  const submitted = terminal || row.kind !== "agentic" || working ? 0 : (await commandsNow()).filter(pending).length;
+  const submitted = terminal || row.kind !== "agentic" || (working && !opens) ? 0 : (await commandsNow()).filter(pending).length;
   const outcome = terminal ? STATUS_OF[row.state as Exclude<RunReadState, "running">] : undefined;
   // A cancel the person asked for reads cancelled from the 202 on, while the runner is still cutting the turn: its command
   // row (not refused) is the request, so a poll never reads working or completed between the request and the end.
@@ -1783,11 +1789,11 @@ export async function factsOverStore(store: Store, runId: string, deps: ViewDeps
   if (!run) return undefined;
   const { status } = statusOf(run.view, factsOf(run));
   const endedAtMs = isTerminalStatus(status) && run.row.state !== "running" ? (run.runRow.endedAt ?? run.runRow.startedAt) : null;
-  return { kind: run.row.kind, revision: run.row.revision, agentId: run.row.agent, status, pause: pauseState(run.pause.requested, run.pause.applied, isTerminalStatus(status)), createdAt: iso(run.runRow.startedAt), endedAt: endedAtMs === null ? null : iso(endedAtMs), unshown: run.unshown };
+  return { kind: run.row.kind, revision: run.row.revision, agentId: run.row.agent, status, pause: pauseState(run.pause.requested, run.pause.applied, isTerminalStatus(status)), createdAt: iso(run.runRow.startedAt), endedAt: endedAtMs === null ? null : iso(endedAtMs), unshown: run.unshown, folderSyncFailed: run.folderSyncFailed };
 }
 
 /** A run's facts as its view states them (factsOverStore): no word of it, so nothing in it is redacted. */
-export type RunStated = { readonly kind: string; readonly revision: string; readonly agentId: string; readonly status: string; readonly pause: PauseState; readonly createdAt: string; readonly endedAt: string | null; readonly unshown: boolean };
+export type RunStated = { readonly kind: string; readonly revision: string; readonly agentId: string; readonly status: string; readonly pause: PauseState; readonly createdAt: string; readonly endedAt: string | null; readonly unshown: boolean; readonly folderSyncFailed?: ReturnType<typeof folderSyncFailedOf> };
 
 /** A message the run refused after its 202 (refused_messages): the id that 202 answered, why it was refused, and when. */
 export interface RefusedMessage {

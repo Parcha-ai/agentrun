@@ -19,7 +19,7 @@ const runNode = createHarnessRunner(
 );
 ```
 
-OpenCode is the host's install, pinned exactly: `npm install --save-exact opencode-ai@1.19.5` (an optional peer of the
+OpenCode is the host's install, pinned exactly: `npm install --save-exact opencode-ai@1.19.6` (an optional peer of the
 server). npm installs the platform's binary as that package's own optional dependency. The adapter checks the
 binary it would run when it is made: the platform package's version, the binary's sha256 for the Linux x64 builds, and
 the version it reports. A mismatch is `OpenCodePinMismatch`, a missing binary `OpenCodeNotInstalled`, each naming the

@@ -118,15 +118,17 @@ const SERVER_LINES: ReadonlySet<string> = new Set(ranked.map(reason => SERVER + 
 export const ANSWERED = "The person answered the agent's questions:";
 
 /** A message as a person's row shows it: an answer to questions without the server's lines to the agent. */
-export const withoutServerLines = (text: string) => text.startsWith(ANSWERED) && text.includes("\n" + SERVER)
-  ? text.split("\n").filter(part => !SERVER_LINES.has(part)).join("\n") : text;
+export const withoutServerLines = (text: string) => text.startsWith(ANSWERED)
+  ? withoutOtherwise(text.split("\n").filter(part => !SERVER_LINES.has(part)).join("\n")) : text;
 
 /** The questions that lost a `wants`. Kept beside them and never on them, so no document or row says it. `whole`: what
  *  was wanted is of a kind that is `whole`, so cutting the question short is a reason too. */
-const lost = new WeakMap<Question, { reason: Reason; whole: boolean }>();
+const lost = new WeakMap<Question, { reason: Reason; whole: boolean; otherwise?: string }>();
 function lose(q: Question, reason: Reason, kind?: DeviceKind) {
   const before = lost.get(q);
+  const otherwise = before?.otherwise ?? (kind && kindSpec(kind).otherwise);
   lost.set(q, {
+    ...(otherwise && { otherwise }),
     reason: before && ranked.indexOf(before.reason) < ranked.indexOf(reason) ? before.reason : reason,
     whole: !!before?.whole || (!!kind && !!kindSpec(kind).whole),
   });
@@ -137,6 +139,23 @@ export function serverLine(q: Question): string | undefined {
   const why = lost.get(q);
   return why && SERVER + REASONS[why.reason];
 }
+
+/** What the agent reads under an answer to `q` in words, where words don't count for what it asked for: also where that
+ *  was dropped, as the person then has no other way to answer. */
+export const otherwiseOf = (q: Question): string | undefined => (q.wants ? kindSpec(q.wants).otherwise : undefined) ?? lost.get(q)?.otherwise;
+
+/** How the names of a message's files begin, after its words (runner/message-files.ts). */
+const FILES_AFTER = /^\n\nFiles (?:for this message|attached to this run)/;
+
+/** A message as its writer wrote it: without those lines of the server's. Only where the server writes one: a line of its own in the
+ *  text that hands on answers, whose words are all quoted there, and else once, as the last paragraph before the names of files. */
+export const withoutOtherwise = (text: string): string => DEVICE_KINDS.reduce((left, kind) => {
+  const { otherwise } = kindSpec(kind);
+  if (!otherwise) return left;
+  if (left.startsWith(ANSWERED)) return left.split("\n").filter(part => part !== otherwise).join("\n");
+  const at = left.lastIndexOf(`\n\n${otherwise}`), after = left.slice(at + 2 + otherwise.length);
+  return at >= 0 && (after === "" || FILES_AFTER.test(after)) ? left.slice(0, at) + after : left;
+}, text);
 
 /** Copies for a later fit to cut, each still knowing what it lost. */
 export const copyQuestions = (questions: readonly Question[]) => questions.map(q => {

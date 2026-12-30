@@ -1,6 +1,6 @@
 // OpenCode's working directory for one drive: a folder of the drive's own, OpenCode's project root. Written for AgentRun.
 //
-// OpenCode 1.19.5 discovers project configuration, plugins, instructions and skills between its working directory and
+// OpenCode 1.19.6 discovers project configuration, plugins, instructions and skills between its working directory and
 // the Git root. OPENCODE_DISABLE_PROJECT_CONFIG alone leaves these searches in place. Without a Git root, the search can
 // reach the filesystem root.
 //

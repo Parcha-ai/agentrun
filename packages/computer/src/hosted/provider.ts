@@ -1509,7 +1509,7 @@ export class HostedProvider implements ComputerProvider {
 				this.#end(name);
 				return this.#fail(code, `${message}; a machine it makes after this is deleted as it lands, and ${this.#label} ends it by ${deadline} either way`);
 			}
-			if (!mayHaveMade(code)) return created;
+			if (!mayHaveMade(code) || created.error.noImage) return created;
 			this.#end(name);
 			const swept = await this.#deleteNamed(name, nameAsk(this.host, spec));
 			return this.#failAs({ ...created.error, ...(swept.left ? { left: true as const } : {}) }, `${this.#label} did not create the machine: ${message}${swept.words}`);

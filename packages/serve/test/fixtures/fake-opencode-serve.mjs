@@ -377,7 +377,7 @@ const server = createServer(async (req, res) => {
   }
   if (req.method === "POST" && path === "/session") {
     const sid = id("ses");
-    const info = { id: sid, slug: sid, projectID: "global", directory: process.cwd(), title: body?.title ?? "New session", version: "1.19.5", time: { created: Date.now(), updated: Date.now() } };
+    const info = { id: sid, slug: sid, projectID: "global", directory: process.cwd(), title: body?.title ?? "New session", version: "1.19.6", time: { created: Date.now(), updated: Date.now() } };
     record(sid, "session.created", { sessionID: sid, info });
     return json(res, 200, info);
   }

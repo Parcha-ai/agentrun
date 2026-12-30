@@ -4,7 +4,7 @@
 // tool the model sees is refused when it is built.
 import assert from "node:assert/strict";
 import { existsSync, readFileSync, symlinkSync, unlinkSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { constants, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
@@ -199,9 +199,9 @@ test("an exec ended by a signal reads as 128 + n; one with a code reads as its c
   assert.equal(exitCodeOf({ exitCode: null, signal: "SIGKILL", timedOut: false }), 137);
   assert.equal(exitCodeOf({ exitCode: null, signal: "TERM", timedOut: true }), 143);
   assert.equal(exitCodeOf({ exitCode: 3, signal: null, timedOut: false }), 3);
-  // Every signal the system names, not only the common eight: SIGSEGV is 11, SIGUSR1 10 (Linux).
+  // Cover signals beyond the common eight. SIGUSR1's number varies by platform.
   assert.equal(exitCodeOf({ exitCode: null, signal: "SIGSEGV", timedOut: false }), 139);
-  assert.equal(exitCodeOf({ exitCode: null, signal: "USR1", timedOut: false }), 138);
+  assert.equal(exitCodeOf({ exitCode: null, signal: "USR1", timedOut: false }), 128 + constants.signals.SIGUSR1);
   assert.equal(exitCodeOf({ exitCode: null, signal: "NOSUCHSIGNAL", timedOut: false }), undefined);
 });
 

@@ -1,0 +1,114 @@
+// A person's stop or cancel while a command runs: the call's stored result says "Stopped before it finished.", never the
+// runner's inner words for its loop (runner/loop.ts Interrupted). Each harness on the adapter contract that takes the
+// host's bash, through the runner, the command a real process behind a fake computer.
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, test } from "node:test";
+import { readBackOf } from "@parcha/agentrun-computer";
+import { acpSpec, closeOpenSessions as closeAcp } from "./conformance-acp.mjs";
+import { claudeAgentSpec, closeOpenSessions as closeClaude } from "./conformance-claude-agent.mjs";
+import { codexSpec, closeOpenSessions as closeCodex } from "./conformance-codex.mjs";
+import { closeOpenSessions as closePi, piAdapterSpec } from "./conformance-pi-adapter.mjs";
+import { queue, STEADY_LEASE, stores, until } from "./runner-support.mjs";
+import { fakeComputer } from "./workspace-fake-computer.mjs";
+import { realProcesses } from "./workspace-fake-processes.mjs";
+
+const { startRunner } = await import("../dist/runner/runner.js");
+const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
+const { sendCommand } = await import("../dist/runner/commands.js");
+const { runTimeline } = await import("../dist/store-reads/journal.js");
+const { localWorkspace, runTools } = await import("../dist/workspace/index.js");
+const { BACKGROUND_CONTEXT: ctx } = await import("@earendil-works/chord/context");
+
+const dirs = [];
+after(async () => {
+  for (const close of [closeAcp, closeClaude, closeCodex, closePi]) await close();
+  for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
+});
+
+const PLAIN = "Stopped before it finished.";
+const HARNESSES = {
+  acp: (setup) => acpSpec(setup, { load: true, http: true, style: "goose", askMcp: true }),
+  "claude-agent": (setup) => claudeAgentSpec(setup),
+  codex: (setup) => codexSpec(setup),
+  pi: (setup) => piAdapterSpec(setup),
+};
+
+/** A run of `harness` whose one call is `call`, begun: `tools` gives its session's host tools from the run's folder. */
+async function running(t, harness, call, tools) {
+  const root = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "stopped-call-words-"));
+  dirs.push(root);
+  const opened = await stores({ runners: 1 });
+  await queue(opened.server, "run-1");
+  const session = await tools(root);
+  const suite = { [call.call]: { name: call.call, replaySafe: false, ask: false, run: async () => "" } };
+  const made = HARNESSES[harness]({ script: [call, { say: "done" }], tools: suite, hooks: { beforeIntent: async () => {}, beforeResult: async () => {} } });
+  const spec = async (claim, run) => {
+    const own = await made(claim, run);
+    return { ...own, session: { ...own.session, tools: session.tools } };
+  };
+  const runner = startRunner({ store: opened.runners[0], createLoop: createAdapterLoop(spec), name: "runner-a", ...STEADY_LEASE, pollMs: 20, commandPollMs: 30 });
+  t.after(() => runner.close().catch(() => {}));
+  await until(() => session.began(root), "the call at work", 30_000);
+  const results = async () => (await runTimeline(opened.server, "run-1", ctx)).filter((row) => row.kind === "tool_result").map((row) => row.tool_result_preview);
+  const stop = async (kind) => {
+    await sendCommand(opened.server, "run-1", { kind });
+    await until(async () => (await opened.server.runs.get("run-1")).state === "stopped", "the run stopped", 30_000);
+    return results();
+  };
+  return { runner, stop, results };
+}
+
+/** The run's own bash, on a sandbox whose processes are this machine's. */
+const bash = async (root) => {
+  const computer = realProcesses(fakeComputer(root), root);
+  const made = await runTools(localWorkspace(root), { kind: "sandbox", computer, check: { readBackOf } }, { mode: 1, context: ctx, signal: new AbortController().signal });
+  return { tools: made.hostTools(["bash"]), began: () => existsSync(join(root, "began")) };
+};
+const COMMAND = { call: "bash", args: { command: "echo out-before; touch began; sleep 30" } };
+
+/** A tool that printed, then failed in the words of its stop, as a host tool answers one (host-tools.ts hostToolOf). */
+const printed = async (root) => ({
+  began: () => existsSync(join(root, "began")),
+  tools: [{
+    name: "bash", description: "d", inputSchema: { type: "object" }, replay: "never",
+    call: async (_args, { signal }) => {
+      writeFileSync(join(root, "began"), "");
+      await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
+      return { text: `out-before\n\n${signal.reason.message}`, isError: true };
+    },
+  }],
+});
+
+for (const harness of ["acp", "claude-agent", "codex"]) {
+  for (const kind of ["stop", "cancel"]) {
+    test(`${harness}: a ${kind} while a bash command runs stores the call's result as stopped, in plain words`, { timeout: 90_000 }, async (t) => {
+      const run = await running(t, harness, COMMAND, bash);
+      assert.deepEqual(await run.stop(kind), [PLAIN]);
+    });
+  }
+
+  test(`${harness}: what a call had printed before the stop stays, the sentence after it`, { timeout: 90_000 }, async (t) => {
+    const run = await running(t, harness, COMMAND, printed);
+    assert.deepEqual(await run.stop("stop"), [`out-before\n\n${PLAIN}`]);
+  });
+
+  test(`${harness}: a command a script runs, cut by a stop, stores the same words`, { timeout: 90_000 }, async (t) => {
+    const script = { call: "codemode", args: { script: "text(await tools.bash({ command: 'touch began; sleep 30' }))" } };
+    const run = await running(t, harness, script, bash);
+    assert.equal((await run.stop("stop"))[0], PLAIN);
+  });
+
+  test(`${harness}: a runner's shutdown in a command stores no result: the call is the next runner's`, { timeout: 90_000 }, async (t) => {
+    const run = await running(t, harness, COMMAND, bash);
+    await run.runner.close();
+    assert.deepEqual(await run.results(), []);
+  });
+}
+
+test("pi: a stop while a bash command runs keeps the output and pi's own words, never the loop's", { timeout: 90_000 }, async (t) => {
+  const run = await running(t, "pi", COMMAND, bash);
+  assert.deepEqual(await run.stop("stop"), ["out-before\n\nTool bash was aborted"]);
+});

@@ -13,6 +13,7 @@ import { runEnded } from "@/lib/format";
 import { uuid } from "@/lib/idempotency";
 import { firstRevision, type LaneChoice } from "@/lib/race";
 import { blinded, deepJudgeStart, type JudgeHarness, judgePick, judgesOf, laneRecord, modelsOf, quickJudgeStart, unblind } from "@/lib/raceJudges";
+import { listedWords } from "@/lib/runState";
 import { fromDecisions, fromEvaluation } from "@/lib/scorecard";
 import { uploadFile } from "@/lib/uploads";
 import type { Run } from "@/lib/v2";
@@ -28,6 +29,7 @@ export function RaceJudges({ v2, label, lanes, judges, harnesses, now, onStarted
 }) {
   const { quick: listed, deep } = judgesOf(judges);
   const quick = useRunRead(v2, listed);
+  const quickWhy = quick ? listedWords(quick) : null;
   const ended = lanes.length >= 2 && lanes.every((r) => runEnded(r.status));
   const name = (judge: Run) => {
     const map = unblind(judge, lanes);
@@ -105,7 +107,12 @@ export function RaceJudges({ v2, label, lanes, judges, harnesses, now, onStarted
             <Banner tone="error" actions={<Button size="xs" onClick={() => void startQuick()}>Try again</Button>}>The quick judge did not start: {quickError}</Banner>
           ) : !quick ? (
             <p role="status" className="text-body text-muted-foreground">{ended ? <span className="inline-flex items-center gap-2"><Spinner />Starting the quick judge</span> : "It starts when every lane has ended."}</p>
-          ) : <QuickResult run={quick} name={name(quick)} />}
+          ) : (
+            <>
+              <QuickResult run={quick} name={name(quick)} />
+              {quickWhy && <p data-run-why="" className="mt-1 line-clamp-2 break-words text-small text-muted-foreground">{quickWhy}</p>}
+            </>
+          )}
         </div>
       </div>
 

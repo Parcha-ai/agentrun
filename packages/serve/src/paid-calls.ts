@@ -82,7 +82,10 @@ const pauseOn = async (error: unknown, pause: Ledger["pause"] = ledgers.getStore
  *  which name no step), which is told and pauses as ever. */
 export const unraisedOf = (error: unknown): string | undefined => {
   const figures = roomOf(error)?.figures;
-  return figures?.step ? unraisedRefusal({ ...figures, step: figures.step }) : undefined;
+  if (!figures?.step) return undefined;
+  // A host-priced refusal carries both sentences. Its numeric fields are still in admission units.
+  const { unraised } = error as { unraised?: unknown };
+  return typeof unraised === "string" ? unraised : unraisedRefusal({ ...figures, step: figures.step });
 };
 /** What a paid call refused for room on a run no raise will come to lacked (PaidCallRefused), from its refusal's
  *  figures: under call `call`, charged by `by` unless its allowance names its provider. */
