@@ -657,7 +657,9 @@ async function pausedArchilAccount(t, placed, persisted, timeouts) {
   const defaults = placed ? { region: "gcp-us-central1", s3Url: "https://s3.default.example" }
     : { region, s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" };
   const env = placed ? { AGENTRUN_ARCHIL_PLACEMENT: "agent=aws-us-east-1", ARCHIL_API_KEY_AWS_US_EAST_1: key } : {};
-  const control = archilControlFetch({ region, strict: true, disks: [{ id: DISK }] });
+  const control = archilControlFetch({ region, strict: true, disks: [{ id: DISK }],
+    // The paused box's own hold on the run's folder, as Archil lists it.
+    answer: ({ method, path }) => (method === "GET" && path === `/api/disks/${DISK}/delegations` ? { status: 200, body: { data: { delegations: [{ clientId: "c-paused", inodeId: 7, path: runKey("agent-1", "run-1"), isPending: false, isOrphaned: false }] } } } : undefined) });
   const account = fakeArchil({ region, host: { box: { reached: [] } } });
   t.after(() => account.cleanup());
   const daemonPath = join(scratch(), "computerd");
@@ -824,15 +826,37 @@ test("a pause that never ends: after 30 minutes the claim goes on on a new box, 
   const { account, one, claim, kept, janitor } = await pausingBox(t);
   const on = clocks(t, one);
   const lines = [];
-  const next = claim(5, { log: (line) => void lines.push(line) });
+  const ready = [];
+  const next = claim(5, { log: (line) => void lines.push(line), onConnected: ({ replaced }) => void ready.push(replaced) });
   await soon();
   on(30 * MINUTE + 1_000);
-  assert.deepEqual((await next).replaced, { kind: "sandbox", folder: "archil" }, "the agent is told its sandbox is new");
+  const told = { kind: "sandbox", folder: "archil", unsaved: true };
+  assert.deepEqual((await next).replaced, told, "the agent is told its sandbox is new, and that the old one's newest changes may be missing");
+  assert.deepEqual(ready, [told], "and so is the person");
+  const forced = lines.filter((line) => line.includes("event=archil_forced_mount"));
+  assert.equal(forced.length, 1);
+  for (const field of ["run=run-1", "provider=archil", `pausing=${kept.name}`, "released=none", "held=yes", "mounted=yes"]) assert.ok(forced[0].includes(field), `${field}: ${forced[0]}`);
   assert.equal(account.named("create").length, 2);
   assert.deepEqual(waitsOf(lines), ["paused_computer_wait", "paused_computer_waited new"]);
   assert.match(lines.find((line) => line.includes("paused_computer_waited")), / level=warn/);
   account.endPause(kept.id);
   assert.deepEqual((await janitor()).ended, [kept.name]);
+});
+
+test("a computer made at the run's first call, beside an older one the claim's first look didn't show: the ready line says what may be missing", async t => {
+  const { account, deps, claim, kept } = await pausingBox(t);
+  await deps.store.settings.remove(keptKeyOf("run-1"));
+  // Listed only from the new one's start on, still being paused then.
+  const old = account.records.get(kept.id);
+  account.records.delete(kept.id);
+  const lines = [];
+  const ready = [];
+  const box = await claim(5, { startNow: false, hadComputer: async () => false, log: (line) => void lines.push(line),
+    onStarting: () => void account.records.set(kept.id, old), onConnected: ({ replaced }) => void ready.push(replaced) });
+  assert.equal(box.replaced, undefined, "the claim saw none");
+  await bookedIn({ call: "toolu_0", pause: async () => {} }, () => box.computer.lazy.make()).catch(() => undefined);
+  assert.deepEqual(ready, [{ kind: "sandbox", folder: "archil", unsaved: true }]);
+  assert.equal(lines.filter((line) => line.includes("event=archil_forced_mount") && line.includes(`pausing=${kept.name}`)).length, 1);
 });
 
 test("a stop during the wait for a pause ends it at once and puts the row's own end back", async t => {
@@ -877,7 +901,7 @@ test("a kept box that is gone is replaced at once, with no wait", async t => {
 test("a claim of a box still being paused past the wait spends none of the turn's tries: it goes on on a new box, and the janitor deletes the old one once it can", async t => {
   const { account, one, claim, kept, janitor } = await pausingBox(t, { parkedMs: 200 });
   const next = await claim(5);
-  assert.deepEqual(next.replaced, { kind: "sandbox", folder: "archil" }, "the agent is told its sandbox is new");
+  assert.deepEqual(next.replaced, { kind: "sandbox", folder: "archil", unsaved: true }, "the agent is told its sandbox is new");
   assert.equal(account.named("create").length, 2);
   assert.equal(account.records.get(kept.id).status, "pausing", "left as it is");
   assert.deepEqual(account.fake.rootRuns.filter(({ verb }) => verb === "revoke").length, 1, "the new box forces the old one's hold on the folder off");
