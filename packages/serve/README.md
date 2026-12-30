@@ -6848,6 +6848,7 @@ the workspace or their account ends. A removal ends the token for good and close
 runner of the store. Another person, or the same person in another workspace, gets the answer for an unknown id.
 Removing them all also works with the switch off, for computers paired before, and leaves nothing a computer said of
 itself in the store, its name included, also for ones removed earlier.
+A run whose own computer is removed from its account is stopped.
 
 A run has the computer only when it, its agent and the computer are in one workspace, and the computer's owner started it.
 This is read again at every claim. A trigger, a key, another run or a request that names nobody has no such computer, and
@@ -7950,7 +7951,8 @@ gave it and approves no tool call: one that waits for an approval still waits. A
 the whole question, unchanged and alone: one with a covered word in it and one longer than 2,000 characters are to be
 answered in words.
 
-A fourth question that a fifth was added to is two questions, and is to be answered in words, whatever either wanted.
+A fourth question that a fifth was added to is two questions, and is to be answered in words, whatever either wanted or
+offered.
 
 A run names up to `limits.max_files_per_run`, 20, ready files in `file_ids`: an unknown, pending or repeated one is
 `422` at `file_ids` before anything starts. Each is copied, never linked, into the run's `work/inputs/` at its `path`,
