@@ -699,7 +699,8 @@ test("a runner that died while it reached its second computer: the next claim de
   one.clock.at += 2 * MINUTE;
   one.holds["run-1"] = { epoch: 2, runner: "runner-2" };
   await one.claim();
-  await until(async () => (await one.rows())[0].endedAt !== null, "its row is closed");
+  // Said after its row is closed: the line is what to wait for.
+  await until(() => unreached(one).length > 0, "its line is said");
   assert.deepEqual([one.account.machines.size, one.run.spent(), one.run.booked.length], [0, 0, 0]);
   assert.deepEqual((await one.rows()).map((row) => [row.bookedMs, row.endedAt]), [[0, T0 + 2 * MINUTE]]);
   assert.equal(await lookAt(one, 3), 0);
