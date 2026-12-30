@@ -3992,6 +3992,30 @@ test("the time a computer is kept past its run's end for files that end could no
   assert.deepEqual([await records(), deletes(one.account)], [[["c1", T0, T0 + 510_000, 150_000]], ["c1"]], "30 s of the first turn and the 2 minutes of the second");
 });
 
+for (const [how, last] of [["the run ends", true], ["the run parks", false]])
+  test(`a sandbox that mounts the folder, kept for files the last save left and taken back by the next message, answers that the folder is saved only where a save was made: ${how}`, async (t) => {
+    const { withArchilRegion } = await import("../dist/archil-settings.js");
+    const { runnerCloseOf } = await import("../dist/workspace/open-commands.js");
+    const { one, computer, claim, workspace, providers } = await regionalBox(t);
+    await computer.release();
+    const { client } = one.account.computer;
+    const call = client.call;
+    let [away, saves] = [true, 0];
+    client.call = (method, ...rest) => (method === "mount.sync" ? (saves++, Promise.resolve({ ok: true, value: { exitCode: away ? 1 : 0 } })) : call.call(client, method, ...rest));
+    const turn = (epoch) => one.claim(epoch, { providers, workspace, startNow: true, hadComputer: async () => epoch > 5, keepsUnsaved: true, close: runnerCloseOf(new AbortController().signal), settings: withArchilRegion({}, claim), ...archilMount(claim) }, { agentId: "agent-1" });
+    const a = await turn(5);
+    assert.equal(a.savedBeside, undefined);
+    assert.equal((await a.finalSync.sync({ last: true })).ok, false);
+    assert.equal(await a.finalSync.keepUnsaved(), true);
+    assert.equal(await a.parkUnsaved(), true);
+    await a.release();
+    [away, saves] = [false, 0];
+    const b = await turn(7);
+    assert.deepEqual([creates(one.account).at(-1), b.savedBeside, b.savedWhole], ["c2", "c2", undefined], "the same one, its note standing until a save landed");
+    assert.deepEqual([await b.finalSync.sync(last ? { last: true } : undefined), saves], last ? [{ ok: true, value: undefined }, 1] : [undefined, 0]);
+    await b.release();
+  });
+
 for (const how of ["release", "leave"]) test(`a runner whose computer the run's next claim took back meanwhile lets nothing go at its ${how}: the next claim works on in it`, async () => {
   const { one, a } = await closingFirst();
   const b = await one.claim(5, { hadComputer: async () => true }, { holder: RUNNER_B });
