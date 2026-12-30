@@ -1,6 +1,0 @@
----
-packages: @parcha/agentrun-serve, @parcha/agentrun-kernel
-kind: feature
----
-Email hook: with `AGENTRUN_EMAIL_HOOK_URL` and `AGENTRUN_EMAIL_HOOK_SECRET` set, each `email_send` call is POSTed to the host instead of sent over the server's account, signed as Standard Webhooks under the hook's own secret (`{kind: "email_send", event_id, run_id, agent_id, to, cc, subject, text, in_reply_to}`, its `webhook-id` the call's `<run_id>:<call id>`), and the host sends it from its own sender to the recipients it allows. A 2xx `{message_id}` is sent; a 4xx `{code, message, fix?}` is refused for good, and the run ends `failed` in the host's words and fix (`run_failed`, `details.reason: "refused"`); a 5xx or no answer within 15 s is tried once more under the same id, then the run ends `failed` (`details.reason: "platform"`). A run whose mail did not go never reads `completed`. With the hook, `email_send` needs no account and asks no one, the mailbox tools (`email_search`, `email_read`, `email_draft`, `email_file`) are unavailable, saying why, and `capabilities.features.email.mode` is `host` (`account` without it).
-- A host tool can now stop its run as the platform's failure rather than the run's: `Refusal.ends: "platform"` on a refusal for good, read by the adapter loop as the run's failure cause.
