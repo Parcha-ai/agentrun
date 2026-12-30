@@ -354,6 +354,7 @@
         "Cost.credits_charged",
         "Cost.credits_held",
         "Cost.limits",
+        "Cost.allowances_used",
         "Cost.unknown",
         "Cost.repair",
         "Cost.cut_at_end",
@@ -667,6 +668,7 @@
         "Features.messages.expect_mode",
         "Features.timeline.live_workflow_rows",
         "Capabilities.budgets.pane_ceiling",
+        "Capabilities.budgets.allowances_used",
         "Capabilities.budgets.rates",
         "Cost.limits.rates",
         "RunCreate.limits.rates",
@@ -66403,6 +66405,11 @@
                 "description": "Whether a pane can start with `ceiling_usd` beside `max_cost_usd` and take raises up to that ceiling. Earlier servers can advertise `budgets.ceiling` for other runs while refusing the field on panes. The pane experiment must also be enabled.",
                 "x-agentrun-serve": "pane-ceiling/1"
               },
+              "allowances_used": {
+                "type": "boolean",
+                "description": "Whether a run's read says what each of its allowances has paid so far (`cost.allowances_used`). Absent on an earlier server, whose read never says it.",
+                "x-agentrun-serve": "allowancesused/1"
+              },
               "rates": {
                 "type": "boolean",
                 "description": "Whether a run's start (POST /agents/{agent_id}/runs, POST /runs, a trigger's target) takes `limits.rates`: the host's multiplier for each provider's charges, so the run's cap and allowances are the host's dollars and every charge draws them at its provider's rate. Absent on a server that does not; send `limits.rates` only to one whose value is true.",
@@ -72992,8 +72999,35 @@
                 "x-agentrun-serve": "rates/1"
               }
             },
-            "description": "The budgets `cap_usd` is split into, as the run's start named them and its newest raise its runner took left them (`allowances` always sent, `[]` for none). Absent on a run started without them. What each has used is not said here. Each provider's allowance is enforced beside `cap_usd`; the split of the rest between `time_usd` and `other_usd` is not (`capabilities.budgets.allowances` true, `capabilities.budgets.limits` false).",
+            "description": "The budgets `cap_usd` is split into, as the run's start named them and its newest raise its runner took left them (`allowances` always sent, `[]` for none). Absent on a run started without them. What each allowance has paid is `allowances_used`. Each provider's allowance is enforced beside `cap_usd`; the split of the rest between `time_usd` and `other_usd` is not (`capabilities.budgets.allowances` true, `capabilities.budgets.limits` false).",
             "x-agentrun-serve": "budgets/1"
+          },
+          "allowances_used": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "provider",
+                "usd"
+              ],
+              "properties": {
+                "provider": {
+                  "type": "string",
+                  "description": "The allowance's provider, as `limits.allowances` names it."
+                },
+                "usd": {
+                  "type": [
+                    "number",
+                    "null"
+                  ],
+                  "minimum": 0,
+                  "description": "What the allowance has paid so far, in the dollars of `limits` (each charge at its provider's rate where the run has `rates`), never more than the allowance: what its provider charged past it drew the rest of the cap. Null while it is not known, never 0 for that."
+                }
+              }
+            },
+            "description": "What each of `limits.allowances` has paid so far, one entry for each, in their order: every charge of the run counts as `cap_usd` counts it, its learning turn's among them, so it can be more than the job's `usd` and the run's usage lines give. While the run works, a request still out counts at the most it may cost, and a computer's or browser's time once it is booked. Sent with `limits`: absent on a run without them, and on an earlier server (`capabilities.budgets.allowances_used`).",
+            "x-agentrun-serve": "allowancesused/1"
           },
           "unknown": {
             "type": "string",
