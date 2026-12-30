@@ -452,8 +452,9 @@ export interface AdapterRunSpec {
     /** The run's background commands alive now, for its terminal's list. */
     tasks?(tasks: readonly { task_id: string; description: string }[]): boolean | void;
   };
-  /** The run's hands (a CLI's, record "loop", and pi's on a run that takes a terminal): the runner looks at the run's
-   *  background processes through them while one may run, and tells the model when one ends (loop/background-ended.ts). Absent: it looks at none. */
+  /** The run's hands (a CLI's, record "loop", and pi's on a run that takes a terminal or works on a machine's own disk):
+   *  the runner looks at the run's background processes through them while one may run, and tells the model when one ends
+   *  (loop/background-ended.ts). Absent: it looks at none. */
   readonly hands?: Hands;
   /** For tests: how often that look is made (default BACKGROUND_LOOK_MS). */
   readonly backgroundLookMs?: number;

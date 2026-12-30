@@ -40,7 +40,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { AwaitingCharge } from "@parcha/agentrun-kernel";
 import { setTimeout as delay } from "node:timers/promises";
-import { type Workspace, workspaceErrorWords } from "./workspace/index.js";
+import { toldPath, type Workspace, workspaceErrorWords } from "./workspace/index.js";
 import { wireName } from "./catalog.js";
 import { BUILT_IN_WEB_REASON, builtInWebWords, formatToolName, monidNameOf, parseToolName, sameWireWords, type ToolName } from "./tool-names.js";
 import { redacted } from "./key-refusal.js";
@@ -436,7 +436,7 @@ export async function monidText(answer: MonidAnswer, work: Workspace, label: str
     // The Workspace's code and the port's line for it, never the error's message, which names paths.
     return `${cut}the whole answer could not be saved (${workspaceErrorWords(error) ?? (error as { code?: string })?.code ?? "write failed"})]`;
   }
-  return `${cut}the whole answer is in the run's files at evidence/monid/${name}]`;
+  return `${cut}the whole answer is in the run's files at ${toldPath(work, `evidence/monid/${name}`)}]`;
 }
 
 /** The fixed USD price of one call priced `price` (monid's listing): a per-call amount, and its flat fee when it has

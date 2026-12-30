@@ -401,8 +401,8 @@ const CRASHED_RUNS_END_MS = 60_000;
  *  `serverFacts`: what it knows of whom its server serves (AdapterSpecDeps.serverFacts; serve() passes its server's own,
  *  Serve.serverFacts); none given, a runner beside a test's server on loopback, which serves its owner alone. `envWith`:
  *  variables laid over the runner's own environment, which is this process's otherwise (a runner's AGENTRUN_SERVE_HARNESSES
- *  apart from its server's). */
-export async function startInProcessRunner(data, { faux, githubApi, githubWeb, githubMcpOrigin, composioMcpOrigin, gradeTimeoutMs, computerForClaim, computers: own, mcpOwn, harnessLocks, runnerTiming, modelRetry = FAST_MODEL_RETRY, log, failRunsUpdate, failAgentsGet, failJournalCommit, fauxVendorApi, evalFakes, childRuns, census, archil, ownData, onEvent, runTracing, serverFacts = () => ({ runner: { placement: "beside" } }), envWith = {}, ...switches } = {}) {
+ *  apart from its server's). `runLog`: hears every line its runs' loops log, their step marks among them. */
+export async function startInProcessRunner(data, { faux, githubApi, githubWeb, githubMcpOrigin, composioMcpOrigin, gradeTimeoutMs, computerForClaim, computers: own, mcpOwn, harnessLocks, runnerTiming, modelRetry = FAST_MODEL_RETRY, log, runLog, failRunsUpdate, failAgentsGet, failJournalCommit, fauxVendorApi, evalFakes, childRuns, census, archil, ownData, onEvent, runTracing, serverFacts = () => ({ runner: { placement: "beside" } }), envWith = {}, ...switches } = {}) {
   const opened = await openStore({ dataDir: data, role: "runner" });
   switches.watchRunnerStore?.(opened);
   // A runner commits to this store from this thread as a server does: the store is a live one from here until the runner
@@ -500,7 +500,7 @@ export async function startInProcessRunner(data, { faux, githubApi, githubWeb, g
   let runner;
   let beats = 0;
   try {
-    const deps = { env, data: ownData ?? data, journal: (claim) => store.journal(claim), store, sealKey, routeOf, computerForClaim: computerForClaim ?? computers.computerForClaim, computerDeps: computers.computerDeps, mcpLoopback: true, serverFacts, ...(mcpOwn ? { mcpOwn } : {}), ...(githubApi ? { githubApi } : {}), ...(githubWeb ? { githubWeb } : {}), ...(githubMcpOrigin ? { githubMcpOrigin } : {}), ...(composioMcpOrigin ? { composioMcpOrigin } : {}), ...(harnessLocks ? { harnessLocks } : {}), ...(evalFakes ? { evalFakes } : {}), ...(archil ? { makeArchilDisk: archil.makeDisk, mountControl: archil.control } : {}), modelRetry, ...(gradeTimeoutMs ? { gradeBound: () => AbortSignal.timeout(gradeTimeoutMs) } : {}),
+    const deps = { env, data: ownData ?? data, ...(runLog ? { log: runLog } : {}), journal: (claim) => store.journal(claim), store, sealKey, routeOf, computerForClaim: computerForClaim ?? computers.computerForClaim, computerDeps: computers.computerDeps, mcpLoopback: true, serverFacts, ...(mcpOwn ? { mcpOwn } : {}), ...(githubApi ? { githubApi } : {}), ...(githubWeb ? { githubWeb } : {}), ...(githubMcpOrigin ? { githubMcpOrigin } : {}), ...(composioMcpOrigin ? { composioMcpOrigin } : {}), ...(harnessLocks ? { harnessLocks } : {}), ...(evalFakes ? { evalFakes } : {}), ...(archil ? { makeArchilDisk: archil.makeDisk, mountControl: archil.control } : {}), modelRetry, ...(gradeTimeoutMs ? { gradeBound: () => AbortSignal.timeout(gradeTimeoutMs) } : {}),
       ...(switches.paneCodex ? { paneCodex: switches.paneCodex } : {}),
       // As the runner beside a server (beside.ts): what a run's provider says of the server's own model key, kept for Settings.
       keyHeardFor: (runId) => keyRefusalsWriter(store, env, runId, () => {}),

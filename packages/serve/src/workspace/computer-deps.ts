@@ -42,6 +42,9 @@ import { computerHeldWords, computerLostWords, computerRefusedWords, KEEP_WORDS,
 import { storeLedger } from "./computer-ledger.js";
 import { PHONE_KEY_PLACEHOLDER, phoneFetchOf, readPhoneCalls } from "../phone-calls.js";
 import { existingForClaim } from "./existing-for-claim.js";
+import { ownWords } from "./provider-error-words.js";
+import { existingComputerIssues } from "../existing-computer-rules.js";
+import { machineEnd, NOT_FOR_RUN } from "../existing-computer-words.js";
 import { computerProviderFactories, computerProviderMakers, type ProviderLoad, providerSecretsOf } from "./computer-providers.js";
 import { filesKeepWords } from "./own-disk.js";
 import { servesOthers, type ServesOthersFacts } from "../serves-others.js";
@@ -445,8 +448,17 @@ export const claimComputer = async (
   const kept = (await store.runs.launch(launch.runId)).body;
   // A machine somebody else made, in place of the agent's own setting. A launch that names one this server can't read
   // gets no computer: never another in its place.
-  const existing = readLaunchBody(kept)?.existingComputer;
-  if (existing) return existingForClaim(identified, existing, row, store, deps);
+  const named = readLaunchBody(kept);
+  if (named?.existingComputer) {
+    const revision = await store.agents.revision(row.revisionId);
+    if (!revision) throw new Error(`run ${launch.runId}: its revision is gone from the store, so its computer is not opened`);
+    // Its start refuses these first: a launch outlives the server that wrote it. Loaded here, since default-tools reads the
+    // tool table, which loads this module.
+    const { runRevision } = await import("../default-tools.js");
+    const [issue] = existingComputerIssues(runRevision(revision, named), named);
+    if (issue) throw Object.assign(ownWords(machineEnd(`${NOT_FOR_RUN}${issue.message}`)), { code: "computer_unavailable" });
+    return existingForClaim(identified, named.existingComputer, row, store, deps);
+  }
   if ((kept as { existing_computer?: unknown } | null)?.existing_computer !== undefined) throw refused(`Run ${launch.runId}'s launch names a computer this server can't read, so no computer is made for it.`);
   if (identified.boxAllow !== undefined) return computerForClaim(identified, store, deps);
   // An egress there that this server does not read (a later server's value, or a damaged field: run-egress.ts
