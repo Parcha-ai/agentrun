@@ -222,17 +222,15 @@ test("the owner's release of a kept computer, saved before the stop the close fi
   assert.equal((await server.runs.get("run-1")).state, "stopped");
 });
 
-// What the loop is told of a stop its runner's own read finds, not a delivery: whose it is comes with it (goal-says.ts).
-for (const [who, body, word] of [["host", { goal: { by_host: true } }, { byHost: true }], ["person", {}, {}]]) {
-  for (const when of ["asked for by its loop first", "found as a run held for clients is handed back", "found once the drain ran out"]) {
-    test(`a stop of a run's ${who}, ${when}, reaches its loop as the ${who}'s`, async (t) => {
-      const { server, runner, loop } = await holding(t, when.endsWith("ran out") ? 200 : 600_000, { clients: when.includes("clients"), timing: { commandPollMs: 600_000 }, watched: false });
-      const row = await sendCommand(server, "run-1", { kind: "stop", body });
-      if (when.startsWith("asked")) assert.equal(await loop.deps.stopFirst(), true);
-      await within(runner.close(), 20_000, "the close resolved once the stopped run ended");
-      assert.deepEqual(loop.stopCalls, [{ kind: "command", commandId: row.id, ...word }]);
-    });
-  }
+// What the loop is told of a stop its runner's own read finds, not a delivery.
+for (const when of ["asked for by its loop first", "found as a run held for clients is handed back", "found once the drain ran out"]) {
+  test(`a stop ${when} reaches its loop`, async (t) => {
+    const { server, runner, loop } = await holding(t, when.endsWith("ran out") ? 200 : 600_000, { clients: when.includes("clients"), timing: { commandPollMs: 600_000 }, watched: false });
+    const row = await sendCommand(server, "run-1", { kind: "stop" });
+    if (when.startsWith("asked")) assert.equal(await loop.deps.stopFirst(), true);
+    await within(runner.close(), 20_000, "the close resolved once the stopped run ended");
+    assert.deepEqual(loop.stopCalls, [{ kind: "command", commandId: row.id }]);
+  });
 }
 
 for (const kind of ["stop", "cancel"]) {

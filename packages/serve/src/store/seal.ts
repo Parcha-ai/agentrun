@@ -119,8 +119,9 @@ export type RunToolKeys = Readonly<Record<string, string>>;
 /** What a run's launch holds sealed: its handed MCP credentials, its own model key, its own tool keys and its own
  *  1Password service account token (onepassword/run-token.ts), each when it has one. `retired`: each value an earlier seal of the launch held that a message replaced since its turn began (a
  *  host that hands a fresh key with each message), kept only to be cut (the runner's cut, a served read's, its end's
- *  census) and never used, erased with the rest at the run's end. `lost`: a message sealed over bytes that did not open
- *  here, so what they held is not known: every cut of the run is unreadable until its end, which writes no census. */
+ *  census) and never used, erased with the rest at the run's end; a value the run was handed while it works
+ *  (runner/kept-values.ts) is kept so too. `lost`: a message sealed over bytes that did not open here, or more values than
+ *  `retired` keeps, so what the run held is not known: every cut of the run is unreadable until its end, which writes no census. */
 export type RunLaunchSecrets = { readonly mcp?: RunMcpAuth; readonly model?: RunModelKey; readonly keys?: RunToolKeys; readonly onepassword?: string; readonly retired?: readonly string[]; readonly lost?: true };
 
 /** Seals a run's launch secrets as its launch's sealed column (AAD run_launch|<run_id>|sealed); null when it holds none. */

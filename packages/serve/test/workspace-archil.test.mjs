@@ -55,7 +55,7 @@ suite("ArchilWorkspace over a fake disk", async () => {
 }, {
   skip: {
     symlinks: "the suite plants links with this machine's filesystem, which is not the disk; links an exec makes are tested below as Archil's file API showed them live: never followed (get 501, 404 through a linked folder, a put through one 409), exec's cwd through one ESCAPE",
-    linksListed: "Archil's file API cannot tell a link from a file: it lists a link an exec made as a file, and reading it fails UNAVAILABLE (tested below)",
+    linksListed: "Archil's file API cannot tell a link from a file: it lists a link an exec made as a file, and reading it fails ESCAPE (tested below)",
     abortKills: "Archil's serverless exec cannot be stopped once sent: an abort answers at once, and the command runs on to its own deadline (tested below)",
     noStreaming: "Archil's serverless exec answers once, when the command has ended: onOutput gets each stream once, whole (tested below)",
   },
@@ -723,14 +723,14 @@ test("archil: a workspace made without a region and a disk token refuses mountSp
   assert.deepEqual(disk.calls, []);
 });
 
-test("archil: links an exec makes, as Archil's file API showed them live: listed as files, a read UNAVAILABLE (501), a write through a linked folder EXISTS (409), never followed", async () => {
+test("archil: links an exec makes, as Archil's file API showed them live: listed as files, a read ESCAPE (501), a write through a linked folder EXISTS (409), never followed", async () => {
   const { disk, workspace } = fresh();
   await workspace.write("a/data.bin", "the target\n");
   await workspace.exec(["bash", "-c", "ln -s data.bin a/lf && ln -s a ld"], { env: ENV, timeoutMs: 10_000 });
   assert.deepEqual((await workspace.list("a")).map((e) => [e.name, e.kind]), [["data.bin", "file"], ["lf", "file"]], "a link lists as a file");
   assert.deepEqual((await workspace.list("")).map((e) => [e.name, e.kind]), [["a", "dir"], ["ld", "file"]]);
   await assert.rejects(workspace.read("a/lf"), (error) => {
-    assert.equal(error.code, "UNAVAILABLE");
+    assert.equal(error.code, "ESCAPE");
     assert.match(error.message, /symbolic link/);
     return true;
   });

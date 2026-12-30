@@ -24,6 +24,7 @@ import { type EndData, KINDS, withdrawnAnswers } from "./journal-kinds.js";
 import { unansweredMessages } from "./loop/unanswered.js";
 import { TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { journalEntries, newestRootEntryOf } from "./journal-reader.js";
+import { keptValuesSettled } from "./kept-values.js";
 import { cliModelWorked, type EndCost, endCostOf, runCostOf } from "./metrics.js";
 import { inLogOrder, isCliRecord } from "../store-reads/journal.js";
 import { bookCutRequests, bookOwedComputers, bookToolReceipts } from "./book-cut.js";
@@ -38,7 +39,7 @@ import { FrameTooLarge, TurnTooLarge } from "./run-channel.js";
 import type { EndableRun, StartingRun } from "./memory-pressure.js";
 import { startTimeSampler, watchReleasedTime } from "../usage-sampler.js";
 import { isFenced, type RunnerStore } from "./store-port.js";
-import { type ServerWake, KEPT_PREFIX, NEVER_DELIVERED, RunFinal, StoreLaunchMissing, type RunAttemptRow, type RunPatch, type RunState } from "../store/store.js";
+import { KEPT_PREFIX, NEVER_DELIVERED, RunFinal, StoreLaunchMissing, type RunAttemptRow, type RunPatch, type RunState } from "../store/store.js";
 import type { CensusTally, CensusWatch } from "../run-census.js";
 import { Unanswered } from "../store/postgres/connection.js";
 import { isFinalRunState } from "../store/run-states.js";
@@ -52,7 +53,6 @@ import { stoppedOnItsWay } from "../team-stop.js";
 import { BY_TEAM } from "../team.js";
 import type { Store } from "../store/index.js";
 import { RunnerClosing } from "../workspace/archil-claim.js";
-import { saidByHost } from "../goal-says.js";
 import { keptBy, keptOf, parkedAtCap, readKept } from "../workspace/computer-kept.js";
 import { causeOfEnd, type FailureCause, isFailureCause } from "./failure-cause.js";
 import { lostTooOftenWords } from "./lost-too-often.js";
@@ -116,9 +116,6 @@ export const RUNNER_RENEWAL_BOUND_MS = RUNNER_RENEWALS_SERVED_MS + RUNNER_LEASE_
 export const RUNNER_RENEW_EVERY_MS = 10_000;
 /** How often a free runner asks the store for claimable runs, on average, unless told (RunnerOptions.pollMs). */
 export const RUNNER_POLL_MS = 1_000;
-/** How often a close that sets a wake is tried where the store fails it, and how long after (closeToMessages). */
-const CLOSE_WITH_WAKE_TRIES = 3;
-const CLOSE_AGAIN_MS = 1_000;
 /** What a woken runner waits per share of its capacity held (wakeWait): with 4 loops, 50 ms a run. */
 export const RUNNER_WAKE_SPREAD_MS = 200;
 /** The random part of a woken runner's wait (wakeWait): a loop's share of the spread at 4 loops, well above the few ms
@@ -186,8 +183,8 @@ const FOR_GOOD: ReadonlySet<string> = new Set([CLAIM_REFUSED, TOO_LARGE, TURN_TO
 
 /** The untaken row a run ends on when no loop can: a cancel before a stop (it ends the run for good, in its words). */
 const endingRow = (untaken: readonly Command[]): Command | undefined => untaken.find((row) => row.kind === "cancel") ?? untaken.find((row) => row.kind === "stop");
-/** What `row`, a run's stop or cancel, tells its loop: whose it is comes with it (goal-says.ts). */
-const stopOf = (row: Command): StopReason => ({ kind: "command", commandId: row.id, ...(row.kind === "cancel" ? { cancel: true as const } : saidByHost(row.body) ? { byHost: true as const } : {}) });
+/** What `row`, a run's stop or cancel, tells its loop. */
+const stopOf = (row: Command): StopReason => ({ kind: "command", commandId: row.id, ...(row.kind === "cancel" ? { cancel: true as const } : {}) });
 /** LoopDeps.stopFirst's bounds: how often the read is tried, how long each try may take, and the wait after the first that
  *  failed (longer after each). Past them the claim is handed back. */
 const STOP_FIRST_TRIES = 3;
@@ -828,17 +825,14 @@ export function startRunner(options: RunnerOptions): Runner {
   let unwatchCommands: (() => void) | undefined;
   let polling = false;
 
-  /** Store.closeToMessages, never rejecting: a run that cannot be closed ends as it would have. One whose close sets a wake
-   *  is tried again first: ended without it, nothing would open the run. */
-  const closeToMessages = async (claim: Pick<Claim, "runId" | "epoch">, options?: { readonly now?: true; readonly wake?: ServerWake }, tries = options?.wake ? CLOSE_WITH_WAKE_TRIES : 1): Promise<boolean> => {
+  /** Store.closeToMessages, never rejecting: a run that cannot be closed ends as it would have. */
+  const closeToMessages = async (claim: Pick<Claim, "runId" | "epoch">, options?: { readonly now?: true }): Promise<boolean> => {
     try {
       return (await store.closeToMessages?.(claim, options)) ?? true;
     } catch (error) {
       if (isFenced(error)) return true;
       emit({ type: "error", runId: claim.runId, step: "close to messages", message: message(error) });
-      if (tries <= 1) return true;
-      await new Promise((resolve) => setTimeout(resolve, CLOSE_AGAIN_MS));
-      return closeToMessages(claim, options, tries - 1);
+      return true;
     }
   };
 
@@ -851,6 +845,8 @@ export function startRunner(options: RunnerOptions): Runner {
     // First: a message taken from here on would have its values left out of the count, and be refused by the end.
     await closeToMessages(claim, { now: true });
     if (!census) return {};
+    // And a value a command is being handed (kept-values.ts) lands first, or it would change the launch under the count.
+    await keptValuesSettled(runId);
     const watch: CensusWatch = { files: 0, bytes: 0, capped: false };
     const began = performance.now();
     const counting = census(runId, watch);
@@ -1546,7 +1542,7 @@ export function startRunner(options: RunnerOptions): Runner {
    * in its journal, a reopen would find no turn to follow (its next claim would read the run as never started), so it
    * reads as a stop that is over (cancelled), as it read before a stop and a cancel were told apart.
    */
-  const endRun = async (claim: Claim, given: { state: "stopped" | "failed"; summary: string; outcome?: "stopped" | "cancelled"; cause?: FailureCause; runnerLost?: true; byHost?: true }, take: readonly number[], withdrawnAs: "withdrawn" | "canceled" = "withdrawn", landed: () => void = () => {}, cost?: EndCost) => {
+  const endRun = async (claim: Claim, given: { state: "stopped" | "failed"; summary: string; outcome?: "stopped" | "cancelled"; cause?: FailureCause; runnerLost?: true }, take: readonly number[], withdrawnAs: "withdrawn" | "canceled" = "withdrawn", landed: () => void = () => {}, cost?: EndCost) => {
     // Why the run ended, as its end and its row say it: cut of every secret the runner holds (an error's text may echo one).
     // A failed end always keeps a class: the one given, else internal, the class its run_ended line says for it
     // (announceEnd), so its served error names one (details.reason) as that line does.
@@ -1600,8 +1596,7 @@ export function startRunner(options: RunnerOptions): Runner {
    *  call and the journal would not take it or could not be read: the refusal is then the run's (endRefused). */
   const endStopped = async (claim: Claim, stop: Command, landed: () => void, cost: EndCost): Promise<boolean> => {
     try {
-      const end = { ...stopEnd(stop.kind === "cancel"), ...(stop.kind === "stop" && saidByHost(stop.body) ? { byHost: true as const } : {}) };
-      await endRun(claim, end, [stop.id], stop.kind === "cancel" ? "canceled" : "withdrawn", landed, cost);
+      await endRun(claim, stopEnd(stop.kind === "cancel"), [stop.id], stop.kind === "cancel" ? "canceled" : "withdrawn", landed, cost);
       return true;
     } catch (error) {
       if (!(error instanceof EndNotWithdrawn)) throw error;
@@ -2232,7 +2227,7 @@ export function startRunner(options: RunnerOptions): Runner {
         await heldNow.inFlight?.catch(() => undefined);
         await deliver(heldNow);
       },
-      closeToMessages: (wake) => closeToMessages(claim, wake === undefined ? undefined : { wake }),
+      closeToMessages: () => closeToMessages(claim),
       refuse: (commandId, reason) => settle(commandId, reason),
       take: (commandId) => settle(commandId),
       redact,

@@ -234,8 +234,12 @@ export const readUnstage = (copy: string): string[] => argvOf(READ_UNSTAGE_SCRIP
  * daemon's user ($0) fails the stage. The tar's file-size limit is `blocks` 512-byte blocks (ulimit -f in a POSIX sh:
  * dash, busybox, and bash run as sh), so a tree past it fails rather than filling the machine's /run. find's own status
  * comes back on fd 4, since a POSIX sh's pipeline answers only tar's. Any failure (a directory the user can't read, a
- * file changed while it was read, a path whose resolved name is not its own, find or tar missing, the chmod or chown)
- * removes the copy and fails the script, and the daemon's pull is read instead.
+ * file of a directory changed while it was read, a path whose resolved name is not its own, find or tar missing, the
+ * chmod or chown) removes the copy and fails the script, and the daemon's pull is read instead.
+ *
+ * One file pulled by itself may change while tar reads it, as one a command is still writing does: tar then exits 1
+ * with that one line, and its archive holds the file at the size it had when tar opened it, which is what the daemon's
+ * pull gives too. That copy is kept. Any other words fail the stage: a file that shrank is padded with zeros.
  */
 const TREE_STAGE_SCRIPT = [
 	"# agentrun-computer: tree-stage",
@@ -246,8 +250,13 @@ if [ -d "$r" ]; then
     ( ulimit -f "$4" && exec setpriv --reuid="$0" --regid="$1" --clear-groups -- tar -C "$r" --null --no-recursion -T - --hard-dereference --format=pax -cf - ) >"$3"; } 4>&1 ) &&
   [ "$f" = 0 ]
 else
-  [ -f "$r" ] && [ "\${r##*/}" = "\${2##*/}" ] && printf "%s\\0" "\${r##*/}" |
-  ( ulimit -f "$4" && exec setpriv --reuid="$0" --regid="$1" --clear-groups -- tar -C "\${r%/*}" --null --no-recursion -T - --format=pax -cf - ) >"$3"
+  [ -f "$r" ] && [ "\${r##*/}" = "\${2##*/}" ] || exit 1
+  e=$( { printf "%s\\0" "\${r##*/}" |
+    ( ulimit -f "$4" && exec setpriv --reuid="$0" --regid="$1" --clear-groups -- tar -C "\${r%/*}" --null --no-recursion -T - --format=pax -cf - ) >"$3"; } 2>&1 )
+  s=$?
+  [ -z "$e" ] || printf "%s\\n" "$e" >&2
+  [ "$s" = 1 ] && [ "$(printf "%s\\n" "$e" | wc -l)" -eq 1 ] && case "$e" in *": file changed as we read it") s=0 ;; esac
+  [ "$s" = 0 ]
 fi
 [ "$?" = 0 ] && chmod 0400 "$3" && chown "$5:$6" "$3" || { rm -f -- "$3"; exit 1; }' "$@" "$(id -u)" "$(id -g)"`,
 ].join("\n");

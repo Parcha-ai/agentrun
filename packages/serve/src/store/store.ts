@@ -48,16 +48,9 @@ export function stopHolds(commands: readonly { readonly kind: string; readonly r
  *  and the person may send it again. */
 export const WITHDRAWN_BY_STOP = "the run was stopped before this message was taken, so it did not run: send it again";
 
-/** The wake the server sets on a run whose goal is still open. */
-export type GoalWake = { readonly target: ReturnType<typeof import("../run-wakes.js").wakeTarget>; readonly nextAt: number };
-/** What a run's close does with the wake the server sets on it (closeToMessages `wake`): the one row, set or moved, or
- *  taken away (goal-row.ts). `nextAt`: ms, the same for the same answer, whichever claim writes it. `stays`: taken away
- *  alone, the run left open. */
-export type ServerWake = { readonly set: GoalWake } | { readonly clear: true; readonly stays?: true };
-/** How the server's message for a wake opens, the run's own and the server's (Wake.goal): the first sentences of run-wakes.ts
- *  WAKE_WORDS and GOAL_OPENS, which a run's process can't import here. */
+/** How the server's message for a wake opens: the first sentence of run-wakes.ts WAKE_WORDS, which a run's process can't
+ *  import here. */
 export const WAKE_OPENS = "You are awake again because of a wake you set yourself. ";
-export const GOAL_WAKE_OPENS = "The server woke you because the goal you were given is still open. ";
 
 /** Why a person's message is refused by a stop that came as the message was being sent (its intent mark is on the root, its
  *  row still untaken): the tool may already have it, so it is never run a second time. */
@@ -877,9 +870,6 @@ export interface Staged {
   readonly also?: readonly AlsoRow[];
   readonly effect?: number;
   readonly take?: readonly StagedTake[];
-  /** With `run`, a final patch: the wake that opens this end again, written once everything else of the commit has settled
-   *  the run, and only where it still stands failed or stopped by itself (goal-row.ts writeEndWake). */
-  readonly wake?: GoalWake;
 }
 
 /** A run's journal: pi-durable's Storage for the one run, every commit fenced by the claim, and stage() for what its next
@@ -1461,7 +1451,7 @@ export interface Triggers {
   /** The firings of runs' own wakes (of run `runId`, when given) a launch hook's host took and has not delivered, its window
    *  open or past, the soonest to close first. */
   wakesAtHost(runId?: string): Promise<FiringRow[]>;
-  /** Whether the wake `id` may open run `runId` at its failed or broken-off end, or as it is paused idle (goal-row.ts opensAt): the opening write asks again. */
+  /** Whether the wake `id` may open run `runId` at an end that broke off, or as it is paused idle (own-wake.ts opensAt): the opening write asks again. */
   opensEnd(id: string, runId: string): Promise<boolean>;
   /** Those whose window ended before `now`, due again under their own key, in one write: their host is asked again, and may
    *  still deliver them. */
@@ -1613,6 +1603,11 @@ export interface Runs {
    *  written only while the run's epoch is still `epoch` and its lease has not run out, else nothing (false: the claim
    *  was lost or lapsed). StoreLaunchMissing when the run has no launch. */
   reseedLearning(runId: string, learning: unknown, epoch: number): Promise<boolean>;
+  /** Writes `next`'s answer over run `runId`'s sealed launch secrets, given the bytes they hold now (null for none), read
+   *  and written in one transaction with the launch's row held: a value the run is handed while it works, kept with what
+   *  its launch handed it (runner/kept-values.ts). Fenced by the claim as reseedLearning is. False, and nothing written,
+   *  when the claim no longer holds the run or `next` answers undefined. */
+  keepSealed(runId: string, next: (held: Uint8Array | null) => Uint8Array | null | undefined, epoch: number): Promise<boolean>;
   /** Writes `census` as run `runId`'s launch census in the place of a marker an end wrote (run-census.ts CensusMarker),
    *  in one statement: only while the launch's census is still exactly `over.json` and it holds no sealed secrets.
    *  "written"; "waiting" when nothing was written and the launch still holds `over.sealed` (the end that writes the
@@ -2955,10 +2950,9 @@ export interface Store {
   fenceMessage(runId: string, key: MutationKey): Promise<MutationResult | undefined>;
   /** Closes the run to messages that never open it again, under its claim, from its last turn to its end: `command` answers
    *  one with RunFinal from here on, so none is taken and then refused by the end. False, nothing written, when one waits
-   *  already: the loop takes it first. `now`: closed whatever waits (the end is being written). `wake`: settled in the same
-   *  write, on a run closed before too; one that `stays` closes nothing.
-   *  Fenced on a lost claim. */
-  closeToMessages(claim: Pick<Claim, "runId" | "epoch">, options?: { readonly now?: true; readonly wake?: ServerWake }): Promise<boolean>;
+   *  already: the loop takes it first. `now`: closed whatever waits (the end is being written). Fenced on a
+   *  lost claim. */
+  closeToMessages(claim: Pick<Claim, "runId" | "epoch">, options?: { readonly now?: true }): Promise<boolean>;
   mutationReceipt(key: MutationKey): Promise<MutationResult | undefined>;
   /** The run's commands with an id above `after`, in id order. */
   commands(runId: string, after: number): Promise<Command[]>;

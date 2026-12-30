@@ -179,9 +179,6 @@ import { createLister, listerTimesOf, listingKeepOf } from "./run-listing.js";
 import { heldWaitRereadMsOf } from "./held-waits.js";
 import { createRunChangeFeed } from "./jobs/run-change-feed.js";
 import { createRunNotices } from "./jobs/run-notices.js";
-import { goalHostOnly, goalIssues } from "./goal-says.js";
-import { goalTold } from "./goal-told.js";
-import { goesOn } from "./run-wake-view.js";
 import { startAttachTicks } from "./jobs/attach-ticks.js";
 import { startLocalSync } from "./jobs/local-sync.js";
 import { startRefusedSweep } from "./jobs/refused-sweep.js";
@@ -351,7 +348,7 @@ import { AttachHub, type CallerImage, containerSigns, type HostedDial, PROVIDERS
 import { dockerDaemonOf } from "@parcha/agentrun-computer/docker";
 import { embeddedGrantsFrom, grantedDevice, grantsEmbedded, reservedPairing, retiredReservation } from "./workspace/embedded-grant.js";
 import { type AttachTiming, ATTACH_TOKEN_PREFIX, bearerOf as deviceBearer, createAttachRoutes, liveRelays, noOwnedComputer, ownedView, pairedView, sha256Hex } from "./computer-attach.js";
-import { mayDrive, OWNED_RUN_DRIVES, OWNED_RUN_WORDS, ownedFor, personOf } from "./workspace/owned-computers.js";
+import { mayDrive, OWNED_MOVE_WORDS, OWNED_RUN_DRIVES, OWNED_RUN_WORDS, ownedFor, OWNER_HEADER, personOf } from "./workspace/owned-computers.js";
 import { namesPaired, pairedRefusal, scopedPairedWords, withPaired } from "./workspace/attached-computers.js";
 import { PairedPresence } from "./workspace/paired-presence.js";
 import { readRoute } from "./workspace/paired-route.js";
@@ -384,7 +381,7 @@ import { agentComputerOf, agentComputerView, agentDirName, agentFolder, claimKin
 import { keyReader } from "./key-meta.js";
 import { redacted } from "./key-refusal.js";
 import { serveFile } from "./serve-file.js";
-import { BODY_FIELDS, hasExactFields, RUN_FIELDS } from "./body-fields.js";
+import { BODY_FIELDS, hasExactFields, PASSED_OVER, RUN_FIELDS } from "./body-fields.js";
 
 /** Why a grade with words is refused from any caller but a server token on a run that is its host's to drive: its feedback
  *  round would reopen the run for another turn on them (runner/feedback-round.ts). */
@@ -1248,8 +1245,6 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
       /** A run's start takes `on_model_key_spent: "wait"` (RunCreate): such a run waits, `pending` kind model_key_spent,
        *  when the model gateway refuses its own key for a spent budget. */
       model_key_spent_wait: true,
-      /** A run's start and a message take `goal`, and a stop `by_host` (goal-says.ts): whose the model key and the words are. */
-      run_goes_on: true,
       /** /settings/webhook: one URL POSTed, signed by the Standard Webhooks spec, when a run needs its person and when it
        *  ends (webhooks.ts); its secret kept sealed under the same seal key. */
       // Always sealed: the server starts with its seal key (seal-key.ts bootSealKey), so nothing is kept in the clear.
@@ -2351,12 +2346,15 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   };
   /** Whether run `id` works on a person's computer and this is not that person, in its workspace: its messages, its answers
    *  and its computer are theirs alone, whatever the run's readers may see. */
-  const othersComputer = async (id: string, workspace: string | undefined, caller: string | undefined): Promise<boolean> => {
+  const othersComputer = async (id: string, workspace: string | undefined, person: string | undefined): Promise<boolean> => {
     const setting = servesOwned ? await runSetting(id) : undefined;
-    return setting !== undefined && namesPaired(setting) && !(await mayDrive(store.ownedComputers, setting.provider, { workspace, person: personOf(caller) }));
+    return setting !== undefined && namesPaired(setting) && !(await mayDrive(store.ownedComputers, setting.provider, { workspace, person }));
   };
-  const refuseOthersComputer = async (id: string): Promise<void> => {
-    if (await othersComputer(id, workspaceNow(), callerNow())) throw new ApiError("forbidden", OWNED_RUN_WORDS);
+  /** `req` names the person as its caller, or, on the backend's own request, as the owner it speaks for (OWNER_HEADER,
+   *  checked in request-headers.ts). */
+  const refuseOthersComputer = async (id: string, req: IncomingMessage): Promise<void> => {
+    const owner = req.headers[OWNER_HEADER];
+    if (await othersComputer(id, workspaceNow(), personOf(callerNow()) ?? (typeof owner === "string" ? owner : undefined))) throw new ApiError("forbidden", OWNED_RUN_WORDS);
   };
   const pairedAllowed = async (workspace: string | null | undefined, setting: { kind: string; provider: string }) =>
     (grantsEmbedded(embeddedGrant, workspace, setting) && !!grantedDevice(embeddedGrant, await store.pairedComputers.get(setting.provider))) || (await ownedNow(setting.provider, workspace)) !== undefined;
@@ -3295,7 +3293,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // (startServe's `store`).
     store: options.store ?? store,
     clock: options.triggerClock,
-    goalOf: (runId) => goalTold(store, runId, BACKGROUND_CONTEXT),
     onStore: turnOn("trigger", "the trigger"),
     ...(options.publicUrl ? { publicUrl: options.publicUrl.replace(/\/+$/, "") } : {}),
     adapters,
@@ -4246,7 +4243,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     if (body.turn_rates !== undefined && !byHost(req)) {
       throw new ApiError("forbidden", "Only a server token without AgentRun-Caller can set turn_rates.");
     }
-    if (body.goal !== undefined && !byHost(req)) throw goalHostOnly();
     if (body.host_scope !== undefined) {
       if (!byHost(req)) throw new ApiError("forbidden", "Only a server token without AgentRun-Caller can set host_scope.");
       if (!Object.values(runSwitches).some(Boolean)) {
@@ -4306,7 +4302,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
 
   /** A run create's body as POST /agents/{id}/runs checks it before it reads the agent: each field issue. */
   function runBodyIssues(body: Json): InputIssue[] {
-    const issues = unknownFields(body, RUN_FIELDS);
+    const issues = unknownFields(body, [...RUN_FIELDS, ...PASSED_OVER]);
     if (body.media_program !== undefined && !mediaLaunch(body.media_program)) {
       issues.push({ field: "media_program", reason: "wrong_type", message: "Use version 1, language javascript or python, and nonempty code up to 64 KiB." });
     }
@@ -4337,8 +4333,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // Its computer's egress (run-egress.ts): "none" or "open"; who may send which is the route's check (run-create.ts).
     issues.push(...runEgressIssues(body.egress));
     // Whether the run's harness may start sub-agents, over its revision's and the server's (subagents-setting.ts).
-    // Whose its cap and its model key are; who may say it is the route's check (runStartBody).
-    issues.push(...goalIssues(body.goal, true));
     if (body.subagents !== undefined) issues.push(...subagentsIssues(body.subagents, "subagents"));
     if (body.raises !== undefined && body.raises !== "never") issues.push({ field: "raises", reason: "not_an_option", message: `raises is "never": the run's host never raises its budget while it is paused at its cap, so a paid tool call its cap refuses answers the agent and the run goes on. Absent: such a call pauses the run for a raise.` });
     if (body.on_model_key_spent !== undefined && body.on_model_key_spent !== "wait" && body.on_model_key_spent !== "fail") issues.push({ field: "on_model_key_spent", reason: "not_an_option", message: `on_model_key_spent is "wait" or "fail" (the default): what the run does when the model gateway refuses its own model_key for a spent budget.` });
@@ -4443,7 +4437,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     bodyOf, runWrite,
     lookingBack: (row) => lookingBackEnd(store, row),
     refuseOpenLabel: async (req, runId) => {
-      await refuseOthersComputer(runId);
+      await refuseOthersComputer(runId, req);
       if (byServerToken(req)) return;
       const driven = await hostDrivenOf(store.runs, runId, `Run ${runId}'s launch could not be read just now, so whether only its host may send it a turn is unknown. Nothing was graded: send it again.`);
       if (driven) throw new ApiError("not_continuable", HOST_DRIVEN_LABEL[driven], { details: { reason: driven } });
@@ -4464,6 +4458,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       const row = await store.runs.get(run.id);
       const from = row && (await store.agents.revision(row.revisionId));
       if (!from) throw new ApiError("not_found", `no run ${run.id}`);
+      if (await othersComputer(run.id, undefined, undefined)) throw new ApiError("not_continuable", OWNED_MOVE_WORDS, { details: { reason: REVISION_CODES.computer } });
       // A lead's worker was compared with its lead at one version (runner/team-rows.ts start): it stays on it, whoever asks.
       if (await workerOf(store, row.id, row.labels)) throw new ApiError("not_continuable", "This run stays on the version it is on: it is a lead's worker, and its rights were compared with its lead's at that version. Start a new run on the new version.", { details: { reason: REVISION_CODES.kind, kind: "worker" } });
       const to = await agents.revision(run.agentId, asked);
@@ -4898,7 +4893,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // and join are (runs-over-store.ts refuseOpenRun). Reading it, answering its approvals, stopping it and releasing its
     // computer are not.
     if (OPEN_RUN_DRIVES.has(found.name) && id && ID.test(id) && !byServerToken(req)) await refuseOpenRun(store.runs, id);
-    if (OWNED_RUN_DRIVES.has(found.name) && id && ID.test(id)) await refuseOthersComputer(id);
+    if (OWNED_RUN_DRIVES.has(found.name) && id && ID.test(id)) await refuseOthersComputer(id, req);
     // The live read uses the retained cut even after purge. Never share a cached answer.
     if (found.name === "getLiveRunUsage") {
       const usage = ID.test(id) && await servedLiveUsage({ serverSecrets, signIns, sealKey }, store, id);
@@ -5790,7 +5785,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     },
     othersComputer: (req, runId) => {
       const workspace = req.headers[WORKSPACE_HEADER];
-      return othersComputer(runId, typeof workspace === "string" ? workspace : undefined, callerOf(req));
+      return othersComputer(runId, typeof workspace === "string" ? workspace : undefined, personOf(callerOf(req)));
     },
     member: (req) => options.launchHook !== undefined && memberAttach(req.headers, byServerToken(req)),
     messageGate: async (req) => {
@@ -5811,7 +5806,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   });
 
   const { onRequest, onUpgrade } = httpListener({
-    callerOf, observeRequest, markRoute, routeLabel, fixedOperations, moved, serverTokenOrLog, workspaceRequired,
+    callerOf, observeRequest, markRoute, routeLabel, fixedOperations, moved, serverTokenOrLog, workspaceRequired, servesOwned,
     fileContent, route, shareRoute, mcp, liveRoute, upgrades, upgradeViewer,
     get names() { return names; },
     get apiOnly() { return options.apiOnly; },
@@ -5949,7 +5944,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     timeline: (id) => timelineOverStore(store, id, viewDepsFor(ownOriginOf()), true),
     computer: (id, summary) => runComputerRead(store, id, summary),
     endComputer: (run) => computerEnd(heldComputers, run),
-    ...(runWakes(env) ? { goesOn: (run) => goesOn(store, run) } : {}),
     rereadMs: heldWaitRereadMsOf(process.env),
   });
   const usageFeed = options.usageAdapters && !options.shareHost

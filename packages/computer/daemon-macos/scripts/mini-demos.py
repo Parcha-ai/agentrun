@@ -1424,7 +1424,7 @@ class Serve:
         status, made = self.api("POST", "/computers/pairings", {})
         if status != 201:
             raise Failed(f"POST /computers/pairings: {status} {made}")
-        done = subprocess.run([helper, "pair", self.url, made["code"], f"agentrun-demo-{RUN}"], env=dict(os.environ, COMPUTERD_HOME=home),
+        done = subprocess.run([helper, "pair", "--yes", self.url, made["code"], f"agentrun-demo-{RUN}"], env=dict(os.environ, COMPUTERD_HOME=home),
                               capture_output=True, text=True, timeout=60)
         if done.returncode != 0:
             raise Failed(f"computerd pair: {(done.stderr or done.stdout).strip()}")
