@@ -1620,6 +1620,11 @@ export interface Runs {
    *  written only while the run's epoch is still `epoch` and its lease has not run out, else nothing (false: the claim
    *  was lost or lapsed). StoreLaunchMissing when the run has no launch. */
   reseedLearning(runId: string, learning: unknown, epoch: number): Promise<boolean>;
+  /** Writes `next`'s answer over run `runId`'s sealed launch secrets, given the bytes they hold now (null for none), read
+   *  and written in one transaction with the launch's row held: a value the run is handed while it works, kept with what
+   *  its launch handed it (runner/kept-values.ts). Fenced by the claim as reseedLearning is. False, and nothing written,
+   *  when the claim no longer holds the run or `next` answers undefined. */
+  keepSealed(runId: string, next: (held: Uint8Array | null) => Uint8Array | null | undefined, epoch: number): Promise<boolean>;
   /** Writes `census` as run `runId`'s launch census in the place of a marker an end wrote (run-census.ts CensusMarker),
    *  in one statement: only while the launch's census is still exactly `over.json` and it holds no sealed secrets.
    *  "written"; "waiting" when nothing was written and the launch still holds `over.sealed` (the end that writes the

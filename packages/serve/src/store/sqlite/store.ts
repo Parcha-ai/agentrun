@@ -81,7 +81,7 @@ import { createRunIn } from "../run-create.js";
 import { NEW_RUNNER_PREFIX, newRunnerWait, newRunnerWaitsOver, passedOnKey, passOnToNewRunner, waitForNewRunner } from "../new-runner-wait.js";
 import { activeRun, costAgentic, costPersonStop, followableTurn, idleStoppedTurn, liveRun, NOT_A_LEARNING_RUN, NOT_A_SHADOW_RUN } from "../run-life-sql.js";
 import { applyRunPatch, BY_HAND_BEFORE, EXACT_COST_USD, ledgerPasses, nameUnanswered, recordLedger, refuseLeftovers, refuseMovedOn, RUN_COLUMNS, runOf, SIGN_IN_HANDED_LOCK, type RunRecord, waitAtPark } from "./run-patch.js";
-import { readableJson, readLaunch, readLaunchWithCensus, readLaunchWithCensusDigest, readLearningStarts, readSeededBefore, readUsageMetadata, rewriteLaunch, writeLaunch, writeLaunchLearning, writeRecensus, writeLaunchSealed } from "./run-launch.js";
+import { readableJson, readLaunch, readLaunchWithCensus, readLaunchWithCensusDigest, readLearningStarts, readSeededBefore, readUsageMetadata, rewriteLaunch, writeLaunch, writeKeptSealed, writeLaunchLearning, writeRecensus, writeLaunchSealed } from "./run-launch.js";
 import { canonical } from "../agent-body.js";
 import { fenced, transitionRunIn } from "../run-transition.js";
 import { mcpRecordKeys } from "../mcp-record-keys.js";
@@ -1960,7 +1960,7 @@ class SqliteStore implements Store, LeaseStore {
           if (!row) throw new RunFinal(runId);
           await this.#waitForNewRunner(tx, runId, { kind: command.kind, body: command.body });
           // A host's delivery's launch secrets, in the message's own write, as command() writes a message's.
-          if (launchSealed) await writeLaunchSealed(tx, runId, launchSealed);
+          if (launchSealed) await writeLaunchSealed(tx, runId, launchSealed, d.claimOneLock);
           await writeDelivery(tx, firing, runId, admittedAt);
           await skipTold(tx, firing);
           await tx.run("UPDATE triggers SET failures_in_a_row = 0, updated_at = ? WHERE id = ?", at, triggerId);
@@ -2320,6 +2320,7 @@ class SqliteStore implements Store, LeaseStore {
       livePane: async (agentId) => (await panesOf(db, agentId)).find((one) => !one.stopping)?.runId,
       livePanes: async (agentId) => (await panesOf(db, agentId)).map(({ legacy: _, ...one }) => one),
       reseedLearning: (runId, learning, epoch) => db.transaction((tx) => writeLaunchLearning(tx, runId, learning, epoch, d.shareLock, clock())),
+      keepSealed: (runId, next, epoch) => db.transaction((tx) => writeKeptSealed(tx, runId, next, epoch, { share: d.shareLock, row: d.claimOneLock }, clock())),
       recensus: (runId, census, over) => db.transaction((tx) => writeRecensus(tx, runId, census, over)),
       learningDeadlines: async (runIds, liveUsage) => {
         const out = new Map<string, number>();
@@ -2914,7 +2915,7 @@ class SqliteStore implements Store, LeaseStore {
           if (revision && revision.to !== revision.from) await tx.run("UPDATE runs SET revision_id = ? WHERE id = ?", revision.to, runId);
           if (relaunch && end) await rewriteLaunch(tx, runId, (launch) => relaunch(launch, { epoch: Number(end.epoch), endedAt: Number(end.ended_at), now: now() }));
           // The message's launch secrets, with it: the claim that runs its turn reads them.
-          if (launchSealed) await writeLaunchSealed(tx, runId, launchSealed);
+          if (launchSealed) await writeLaunchSealed(tx, runId, launchSealed, d.claimOneLock);
           const written = now();
           const row = await tx.get<CommandRecord>(`INSERT INTO commands (run_id, kind, body, created_at) VALUES (?, ?, ?, ?) RETURNING ${COMMAND_COLUMNS}`, runId, kind, json(body), written);
           await this.#waitForNewRunner(tx, runId, { kind, body });
@@ -4808,7 +4809,7 @@ class SqliteStore implements Store, LeaseStore {
       });
       await this.#waitForNewRunner(tx, runId, { kind, body });
       // The message's launch secrets, in the command's own write: written only when the command is (a final run refuses both).
-      if (launchSealed) await writeLaunchSealed(tx, runId, launchSealed);
+      if (launchSealed) await writeLaunchSealed(tx, runId, launchSealed, this.#db.dialect.claimOneLock);
       for (const [key, value] of Object.entries(settings)) {
         if (value === undefined) await tx.run("DELETE FROM settings WHERE key = ?", key);
         else await tx.run(PUT_SETTING, key, json(value), nativeCommandOwner(key, json(value)), this.#now());
