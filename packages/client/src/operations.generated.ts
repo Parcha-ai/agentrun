@@ -360,6 +360,9 @@ export type DefinitionInput = {
       permission?: "allow" | "ask" | "deny";
       agents?: Array<string>;
     };
+    offload?: {
+      permission?: "allow" | "ask" | "deny";
+    };
     browser?: {
       provider?: "auto" | "browserbase" | "kernel" | "chrome";
       permission?: "allow" | "deny";
@@ -543,7 +546,6 @@ export type RunSummary = {
       number: number;
     }>;
   };
-  goes_on?: true;
   wake_missed?: {
     at: string;
     reason: string;
@@ -1130,7 +1132,6 @@ export type Run = {
       number: number;
     }>;
   };
-  goes_on?: true;
   wake_missed?: {
     at: string;
     reason: string;
@@ -1522,10 +1523,6 @@ export type RunCreateInline = {
     connection_id: string;
     generation: number;
   };
-  goal?: {
-    host_key?: boolean;
-    by_host?: boolean;
-  };
   cap_pricing?: "expected";
   ceiling_usd?: number;
   on_model_key_spent?: "wait" | "fail";
@@ -1595,10 +1592,6 @@ export type MessageCreate = {
   max_cost_usd?: number;
   after_message_id?: string | null;
   question_asked_at?: string;
-  goal?: {
-    host_key?: boolean;
-    by_host?: boolean;
-  };
   follow_up_after?: string;
   resolve_only?: true;
   expect_mode?: "steer" | "answer" | "follow_up";
@@ -1638,10 +1631,6 @@ export type QuestionAnswerCreate = {
   max_cost_usd?: number;
   after_message_id?: string | null;
   question_asked_at: string;
-  goal?: {
-    host_key?: boolean;
-    by_host?: boolean;
-  };
   follow_up_after?: string;
   resolve_only?: true;
   expect_mode?: "answer";
@@ -1728,10 +1717,6 @@ export type RunCreate = {
     provider: "claude" | "chatgpt" | "opencode";
     connection_id: string;
     generation: number;
-  };
-  goal?: {
-    host_key?: boolean;
-    by_host?: boolean;
   };
   cap_pricing?: "expected";
   ceiling_usd?: number;
@@ -2274,7 +2259,6 @@ export type Features = {
   learning?: "on" | "off";
   caller?: boolean;
   caller_revoke?: boolean;
-  run_goes_on?: boolean;
   model_key_spent_wait?: boolean;
   replay_only?: boolean;
   tool_quotas?: boolean;
@@ -7672,7 +7656,6 @@ export type StartRunResponse = {
 /** End the current turn (POST /runs/{run_id}/stop). */
 export interface StopRunParams {
   last_message_id?: string;
-  by_host?: boolean;
   "Idempotency-Key"?: string;
 }
 export type StopRunResponse = StopResult;
@@ -8807,6 +8790,9 @@ export type PutToolSettingsBody = {
   team?: {
     permission?: "allow" | "ask" | "deny";
   };
+  offload?: {
+    permission?: "allow" | "ask" | "deny";
+  };
   browser?: {
     provider?: "auto" | "browserbase" | "kernel" | "chrome";
     permission?: "allow" | "deny";
@@ -9200,6 +9186,15 @@ export type CreateTriggerResponse = {
     at: string;
     reason: "sign_in_refused";
     detail: string;
+  } | {
+    at: string;
+    reason: "team_stopped";
+    detail: string;
+    before?: {
+      at: string;
+      reason: string;
+      detail?: string;
+    };
   } | null;
   next_at: string | null;
   last_run_id: string | null;
@@ -9484,6 +9479,15 @@ export type GetTriggerResponse = {
     at: string;
     reason: "sign_in_refused";
     detail: string;
+  } | {
+    at: string;
+    reason: "team_stopped";
+    detail: string;
+    before?: {
+      at: string;
+      reason: string;
+      detail?: string;
+    };
   } | null;
   next_at: string | null;
   last_run_id: string | null;
@@ -9711,6 +9715,15 @@ export type ListTriggersResponse = {
       at: string;
       reason: "sign_in_refused";
       detail: string;
+    } | {
+      at: string;
+      reason: "team_stopped";
+      detail: string;
+      before?: {
+        at: string;
+        reason: string;
+        detail?: string;
+      };
     } | null;
     next_at: string | null;
     last_run_id: string | null;
@@ -10126,6 +10139,15 @@ export type UpdateTriggerResponse = {
     at: string;
     reason: "sign_in_refused";
     detail: string;
+  } | {
+    at: string;
+    reason: "team_stopped";
+    detail: string;
+    before?: {
+      at: string;
+      reason: string;
+      detail?: string;
+    };
   } | null;
   next_at: string | null;
   last_run_id: string | null;
@@ -10586,7 +10608,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   listRunRollouts: {"method":"GET","path":"/runs/{run_id}/rollouts","pathParams":["run_id"],"multiSegment":[],"query":["after","limit"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   createRun: {"method":"POST","path":"/agents/{agent_id}/runs","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":["Idempotency-Key","AgentRun-Replay-Only","AgentRun-Fetch-Group","AgentRun-Browser-Sends","AgentRun-Browser-Sends-Note"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   startRun: {"method":"POST","path":"/runs/{run_id}/start","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":false,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
-  stopRun: {"method":"POST","path":"/runs/{run_id}/stop","pathParams":["run_id"],"multiSegment":[],"query":["last_message_id","by_host"],"headers":["Idempotency-Key"],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  stopRun: {"method":"POST","path":"/runs/{run_id}/stop","pathParams":["run_id"],"multiSegment":[],"query":["last_message_id"],"headers":["Idempotency-Key"],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   takeOverRunComputer: {"method":"POST","path":"/runs/{run_id}/computer/take-over","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":false,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getTimeline: {"method":"GET","path":"/runs/{run_id}/timeline","pathParams":["run_id"],"multiSegment":[],"query":["after","wait_ms","limit","calls"],"headers":["Last-Event-ID"],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getRunTrace: {"method":"GET","path":"/runs/{run_id}/trace","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -11067,7 +11089,7 @@ export function resources(call: Call) {
       /** Start a held run's agent (POST /runs/{run_id}/start). */
       startHeld: (runId: string, body?: StartRunBody, options?: RequestOptions): Promise<StartRunResponse> => call("startRun", [runId], body, undefined, options),
       /** End the current turn (POST /runs/{run_id}/stop). Its second argument may be the options, as it was before it took parameters. */
-      stop: (runId: string, params?: StopRunParams | RequestOptions, options?: RequestOptions): Promise<StopRunResponse> => call("stopRun", [runId], undefined, ...paramsOrOptions(params, options, ["last_message_id","by_host","Idempotency-Key"])),
+      stop: (runId: string, params?: StopRunParams | RequestOptions, options?: RequestOptions): Promise<StopRunResponse> => call("stopRun", [runId], undefined, ...paramsOrOptions(params, options, ["last_message_id","Idempotency-Key"])),
       /** Take over the run's desktop or phone (POST /runs/{run_id}/computer/take-over). */
       takeOverRunComputer: (runId: string, body?: TakeOverRunComputerBody, options?: RequestOptions): Promise<TakeOverRunComputerResponse> => call("takeOverRunComputer", [runId], body, undefined, options),
       /** The run's timeline, as a page or a stream (GET /runs/{run_id}/timeline). */

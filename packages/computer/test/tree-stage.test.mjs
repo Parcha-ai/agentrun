@@ -142,6 +142,50 @@ test("tree-stage's tar of a file is one entry named for it", { skip: SKIP }, asy
 	assert.deepEqual(listed(dir), ["copy"]);
 });
 
+test("tree-stage's tar of a file still being written holds it as it was when tar opened it: a file that only grew fails no copy", { skip: SKIP }, async () => {
+	const file = join(work, `growing-${++n}.bin`);
+	const before = 64 * 1024 * 1024;
+	writeFileSync(file, Buffer.alloc(before, 7));
+	// Grows without a pause from before the stage starts until after it ends, so tar always sees it change.
+	const writer = spawn("sh", ["-c", 'while :; do printf more >> "$1"; done', "sh", file], { stdio: "ignore" });
+	const ended = new Promise((done) => writer.on("close", done));
+	const dir = copies();
+	const copy = join(dir, "copy");
+	try {
+		while (statSync(file).size === before) await new Promise((done) => setTimeout(done, 5));
+		const { code, err } = await run(treeStage(uid, gid, file, copy, 256 * 1024 * 2));
+		assert.equal(code, 0, err);
+		assert.match(err, /file changed as we read it/, "the file did change while tar read it");
+	} finally {
+		writer.kill("SIGKILL");
+		await ended;
+	}
+	const [, , size] = asRoot(["tar", "-tvf", copy], { encoding: "utf8" }).trim().split(/\s+/);
+	assert.ok(Number(size) > before && Number(size) <= statSync(file).size, `the tar holds ${size} bytes of it`);
+	const held = asRoot(["sh", "-c", 'tar -xOf "$1" | cmp -n "$2" - "$3" && tar -xOf "$1" | wc -c', "sh", copy, size, file], { encoding: "utf8" });
+	assert.equal(held.trim(), size, "every byte its header names is there, as the file has it");
+	assert.deepEqual(listed(dir), ["copy"]);
+});
+
+test("tree-stage fails, and leaves nothing, where tar says anything else of a file: one that shrank is padded with zeros", { skip: SKIP }, async () => {
+	const file = join(work, `shrank-${++n}.bin`);
+	writeFileSync(file, "s\n");
+	const changed = "tar: x: file changed as we read it";
+	const shrank = "tar: x: File shrank by 5 bytes; padding with zeros";
+	for (const [said, status] of [[[shrank], 1], [[shrank, changed], 1], [[changed], 2], [[], 1]]) {
+		const bin = join(work, `bin-${++n}`);
+		mkdirSync(bin);
+		writeFileSync(join(bin, "tar"), `#!/bin/sh\necho tar\n${said.map((line) => `echo "${line}" >&2\n`).join("")}exit ${status}\n`, { mode: 0o755 });
+		const dir = copies();
+		const argv = treeStage(uid, gid, file, join(dir, "copy"), 1024);
+		const env = ["env", `PATH=${bin}:/usr/sbin:/usr/bin:/sbin:/bin`];
+		const { code, err } = await run(root ? [...env, ...argv] : ["sudo", "-n", ...env, ...argv]);
+		assert.notEqual(code, 0, `exit ${status}: ${said.join(" / ")}`);
+		for (const line of said) assert.ok(err.includes(line), "tar's own words come through");
+		assert.deepEqual(listed(dir), [], "nothing left");
+	}
+});
+
 test("tree-stage fails, and leaves nothing, for a tar past its blocks and for a tree with a directory the user can't read", { skip: SKIP }, async () => {
 	const big = join(work, `big-${++n}`);
 	mkdirSync(big);

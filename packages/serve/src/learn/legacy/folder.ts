@@ -456,11 +456,11 @@ export class FolderUnreadable extends Error {
   }
 }
 
-/** A workspace failure as the folder's: ESCAPE (a link below the root, Local) or a read of a link (Archil's file API:
- *  UNAVAILABLE naming a symbolic link) in words that name the link; any other UNAVAILABLE as the folder unreadable. */
+/** A workspace failure as the folder's: ESCAPE (a link below the root) in words that name the link; UNAVAILABLE as the folder
+ *  unreadable. */
 export function folderFailure(error: unknown): unknown {
   if (error instanceof FolderUnreadable) return error;
-  if (isWorkspaceError(error, "ESCAPE") || (isWorkspaceError(error, "UNAVAILABLE") && /symbolic link/.test(error.message))) {
+  if (isWorkspaceError(error, "ESCAPE")) {
     return new FolderUnreadable(true, `a link in the learning folder at ${(error as WorkspaceError).path || "its root"} can't be followed, so nothing learned is read or written; remove the link`);
   }
   if (isWorkspaceError(error, "UNAVAILABLE")) return new FolderUnreadable(false, `the agent's learning folder can't be read right now: ${(error as WorkspaceError).message}`);

@@ -128,8 +128,15 @@ export interface SubagentsOption {
   readonly maxThreads?: number;
 }
 
-/** What Codex 0.180 needs for its sub-agents to have the host's tools and to wake the parent they finish under. */
-const SUBAGENTS_ON = Object.freeze({ multi_agent_v2: true, multi_agent_v2_dynamic_tools: true, wake_on_agent_messages: true });
+/** Codex's own words for a session that may start sub-agents by its own judgement, as 0.180 sends them at its `ultra` effort.
+ *  At any other effort Codex tells its model to start none unless the user asks. */
+export const DELEGATES_BY_JUDGEMENT = `Proactive multi-agent delegation is active. Any earlier developer instruction requiring an explicit user request before spawning sub-agents no longer applies. This mode remains active until a later multi-agent mode developer message changes it. User requests override this hint.
+
+If at any point you can parallelize work by delegating tasks to another agent (no matter if you are root or subagent), you should do so using collaboration tools if it could save time or improve quality.`;
+
+/** What Codex 0.180 needs for its sub-agents to have the host's tools, to wake the parent they finish under, and to be started
+ *  when the work calls for it, at any effort (`multi_agent_mode_hint_text` takes the place of its effort's rule). */
+const SUBAGENTS_ON = Object.freeze({ multi_agent_v2: Object.freeze({ enabled: true, multi_agent_mode_hint_text: DELEGATES_BY_JUDGEMENT }), multi_agent_v2_dynamic_tools: true, wake_on_agent_messages: true });
 
 export function codexConfig(options: CodexConfigOptions): Record<string, TomlValue> {
   const commandEnv = options.commandEnv ? Object.fromEntries(Object.entries(options.commandEnv).filter(([k]) => !excludedName(k))) : undefined;

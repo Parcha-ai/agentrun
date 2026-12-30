@@ -26,6 +26,7 @@ public enum Pairing {
 	/// as. changed: after a pair or an unpair, so the agent dials its new server or stops dialing.
 	public static func controls(hello: @escaping @Sendable () -> HelloResult, changed: @escaping @Sendable () -> Void) -> @Sendable (inout Router) -> Void {
 		{ router in
+			router.on(Control.owner, PairParams.self) { p in try await pairer().owner(p) }
 			router.on(Control.pair, PairParams.self) { p in
 				let settings = try await pairer().pair(p, name: Host.current().localizedName ?? "Mac", hello: hello())
 				log("paired with \(settings.server) as computer \(settings.computer)")
