@@ -174,7 +174,7 @@ export function factoryCards(runs: readonly FactoryRun[], agentName: (id: string
       controlLabel: factory.control === "managed" ? "Managed" : "Observed",
       ...github(run), activityAt: factory.last_activity_at,
       reason: [reason, observation].filter(Boolean).join(" ") || null,
-      costLabel: cost(run.cost, { ended }),
+      costLabel: cost(run.cost, { ended, queued: run.status === "queued" }),
       // An ended run waits on nobody; what it left to look at is in its panel.
       ...(!review && nextStep(run) ? { action: nextStep(run) } : {}),
     };

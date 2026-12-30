@@ -150,7 +150,7 @@ function Tile({ v2, run, task, size, agent, open, wide, now, mayAnswer, onOpen, 
   const seen = useSeen(box);
   const rows = useSteps(v2, run, seen && size !== "small" && !needs);
   const files = useHandedIn(v2, run, seen && size === "large" && state === "done");
-  const about = [agent, cost(run.cost, { ended: runEnded(run.status) }), took(run, state, now)].filter(Boolean).join(" · ");
+  const about = [agent, cost(run.cost, { ended: runEnded(run.status), queued: run.status === "queued" }), took(run, state, now)].filter(Boolean).join(" · ");
   return (
     <li ref={box} data-worker={run.run_id} data-state={state} data-still={aim(run)}
       className={cn("relative flex min-w-0 flex-col border", size === "small" ? "gap-2 p-2 md:p-3" : "gap-3 p-4",

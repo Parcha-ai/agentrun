@@ -118,7 +118,7 @@ function RunsTable({ runs, agentName, onOpen }: { runs: Run[]; agentName: (id: s
             <td className="hidden px-3 py-2.5 align-top md:table-cell">{agentName(r.agent_id)}</td>
             <td className="hidden px-3 py-2.5 align-top font-mono text-small text-muted-foreground md:table-cell"><RunKind run={r} /></td>
             <td className="hidden px-3 py-2.5 align-top font-mono text-small text-muted-foreground md:table-cell">{when(r.created_at)}</td>
-            <td className="hidden px-3 py-2.5 align-top font-mono text-small text-muted-foreground md:table-cell">{cost(r.cost, { ended: runEnded(r.status) })}</td>
+            <td className="hidden px-3 py-2.5 align-top font-mono text-small text-muted-foreground md:table-cell">{cost(r.cost, { ended: runEnded(r.status), queued: r.status === "queued" })}</td>
           </tr>
         ))}
       </tbody>

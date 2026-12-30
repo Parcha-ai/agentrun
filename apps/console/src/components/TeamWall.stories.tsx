@@ -55,7 +55,7 @@ export const OneGoesOnByItself: Story = { render: () => {
 /** One waits for a free place, and one was cancelled. */
 export const OneWaitsForAPlace: Story = { render: () => {
   const t = team();
-  return show(t.lead, [t.working, { ...t.asleep, status: "queued", state: "working", wake: undefined, ended_at: null } as Run, { ...t.failed, status: "cancelled", error: null }]);
+  return show(t.lead, [t.working, { ...t.asleep, status: "queued", state: "working", wake: undefined, ended_at: null, cost: { ...t.asleep.cost!, usd: null } } as Run, { ...t.failed, status: "cancelled", error: null }]);
 } };
 /** The lead itself asks: it is answered in its strip. */
 export const LeadAsks: Story = { render: () => {

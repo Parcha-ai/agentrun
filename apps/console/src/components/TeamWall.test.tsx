@@ -287,8 +287,9 @@ describe("the page of a run that leads a team", () => {
     expect([...document.querySelectorAll<HTMLElement>("[data-worker]")].map((e) => e.dataset.worker).sort()).toEqual(["run-broken-one", "run-paused-one", "run-refund-copy", "run-tax-rounding"]);
   });
   it("a large tile says that its worker waits for a place, or was cancelled", async () => {
-    await page(t.lead, [{ ...t.working, status: "queued" } as Run, { ...t.failed, status: "cancelled", error: null } as Run]);
+    await page(t.lead, [{ ...t.working, status: "queued", cost: { ...t.working.cost!, usd: null } } as Run, { ...t.failed, status: "cancelled", error: null } as Run]);
     expect((await tile("cart-totals")).textContent).toContain("Waits for a free place.");
+    expect((await tile("cart-totals")).textContent).not.toContain("Unknown");
     expect((await tile("tax-rounding")).textContent).toContain("It was cancelled.");
   });
   it("gives no time for a worker its lead stopped: when it stopped isn't known", async () => {
