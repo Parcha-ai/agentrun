@@ -214,3 +214,47 @@ test("the wrap-up note is asked for on the billed bound, and the noted request i
   const withNote = { ...second, messages: [...second.messages, { role: 'user', content: NOTE }] };
   assert.equal(asked[1].inputTokensMax, after + bytes(withNote) - bytes(second), 'the billed bound and the bytes the note adds');
 });
+
+const thinking = { type: 'thinking', thinking: 'Vérifier.', signature: 's'.repeat(120) };
+const hidden = { type: 'redacted_thinking', data: 'd'.repeat(240) };
+const loop = (block, id, output) => [
+  { ...call, content: [block, { ...call.content[0], id }] },
+  { ...output, content: [{ ...output.content[0], tool_use_id: id }] },
+];
+
+for (const [name, blocks] of [['thinking', [thinking]], ['redacted thinking', [hidden]], ['two loops', [thinking, hidden]]]) {
+  test(`after a note, shared ${name} counts at its full bytes while the large tool result stays covered`, () => {
+    const messages = [ask, ...blocks.flatMap((block, i) => loop(block, String(i), i ? result : large))];
+    const clientBody = { ...first, messages };
+    const last = messages.at(-1);
+    const body = { ...first, messages: [...messages.slice(0, -1), { ...last, content: [...last.content, { type: 'text', text: 'Finish.' }] }] };
+    const more = loop(thinking, 'next', result);
+    const later = { ...first, messages: [...messages, ...more] };
+    const base = 200_000 + bytes(more);
+    assert.equal(messagesInputAfter({ body: clientBody, inputTokens: 200_000 }, later), base);
+    const bound = messagesInputAfter({ body, clientBody, inputTokens: 200_000 }, later);
+    assert.equal(bound, base + blocks.map(bytes).reduce((sum, n) => sum + n));
+    assert.ok(bound < bytes(later));
+  });
+}
+
+test('a separate note still leaves thinking to count when both prefixes are equally long', () => {
+  const clientBody = { ...first, messages: [ask, ...loop(thinking, 'a', large)] };
+  const body = { ...first, messages: [...clientBody.messages, { role: 'user', content: 'Finish.' }] };
+  const more = loop(hidden, 'b', result);
+  const later = { ...first, messages: [...clientBody.messages, ...more] };
+  assert.equal(messagesInputAfter({ body, clientBody, inputTokens: 200_000 }, later), 200_000 + bytes(thinking) + bytes(more));
+});
+
+test('a Responses note leaves shared reasoning to count, including summaries and encrypted content', () => {
+  const reasoning = { type: 'reasoning', summary: [{ type: 'summary_text', text: 'Résumé' }], encrypted_content: 'x'.repeat(480) };
+  const clientBody = { model: 'test', input: [{ type: 'message', ...ask }, reasoning] };
+  const body = addResponsesNote(clientBody, 'Finish.');
+  const more = [{ ...reasoning, encrypted_content: 'new' }];
+  const base = 900 + bytes(more) + LOCAL_COUNT_MARGIN.perItem + LOCAL_COUNT_MARGIN.perRequest;
+  for (const prefix of [clientBody, body]) {
+    const later = { ...prefix, input: [...prefix.input, ...more] };
+    assert.equal(responsesInputAfter({ body: prefix, inputTokens: 900 }, later), base);
+    assert.equal(responsesInputAfter({ body, clientBody, inputTokens: 900 }, later), base + bytes(reasoning));
+  }
+});

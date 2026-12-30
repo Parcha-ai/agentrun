@@ -77,7 +77,7 @@ for (const [name, api] of Object.entries(APIS)) {
 
 /** One process over `store`'s journal: a model proxy on a gateway that counts nothing, booked in the run's records, its
  *  policy the Messages one. `billed`: what the next answers bill as input. */
-async function processOn(t, store, { billed = 900, policy: more = {}, room = Infinity } = {}) {
+async function processOn(t, store, { billed = 900, policy: more = {}, room = Infinity, note } = {}) {
   const asked = [];
   const lines = [];
   const booking = await modelPortFor(await store.open('chat:c'), {
@@ -92,7 +92,7 @@ async function processOn(t, store, { billed = 900, policy: more = {}, room = Inf
     usageOf: () => ({ input: 4, output: 10, cacheRead: billed - 4 }),
     inputAfter: messagesInputAfter, inputMark: (body) => messagesInputMark(body), inputAfterMark: messagesInputAfterMark, ...more,
   };
-  const p = await startModelProxy({ policy, model: 'm', origin: 'https://gateway.example/api', credential: () => 'provider-secret', hooks: booking.models, price: () => 0.001, log: (message, fields) => lines.push({ message, ...fields }), fetch: async () => new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } }) }, KEY);
+  const p = await startModelProxy({ policy, model: 'm', origin: 'https://gateway.example/api', credential: () => 'provider-secret', hooks: { ...booking.models, note }, price: () => 0.001, log: (message, fields) => lines.push({ message, ...fields }), fetch: async () => new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } }) }, KEY);
   t.after(() => p.close());
   const send = async (body) => {
     const answer = await fetch(new URL('/v1/messages', p.url), { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${KEY}` }, body: JSON.stringify(body) });
@@ -145,3 +145,28 @@ test("a request the cap refuses writes its input bound's line too", async (t) =>
   assert.notEqual(await later.send(second), 200);
   assert.deepEqual(later.bounds().map(({ bound, by, refused }) => ({ bound, by, refused })), [{ bound: 900 + bytes(adds.slice(0, 1)), by: 'recorded', refused: true }]);
 });
+
+// The marks of APIS.first written before records distinguished requests with a note.
+const oldHashes = {
+  Messages: 'oloxxcVFGYTxZrR2qFJhzn9eohG21/Bi97kWdZCvb74=',
+  Responses: 'D4wpa13o9QDW68NSZu1LoXwhs+pbUF6CrkqHHaZJCPs=',
+};
+for (const [name, api] of Object.entries(APIS)) {
+  const policy = {
+    inputAfter: api.after, inputMark: api.mark, inputAfterMark: api.afterMark,
+    addNote: (body, text) => ({ ...body, [api.list]: [...body[api.list], says('developer', text)] }),
+  };
+  for (const kind of ['noted', 'legacy', 'plain']) {
+    test(`${name}: a new process reads a ${kind} request safely`, async (t) => {
+      const store = await sentBefore(t, {
+        body: api.first, note: kind === 'noted' ? () => 'Finish.' : undefined,
+        policy: kind === 'legacy' ? { ...policy, inputMark: () => ({ items: 2, hash: oldHashes[name] }) } : policy,
+      });
+      const later = await processOn(t, store, { policy });
+      const body = grown(api, api.adds.slice(0, 1));
+      assert.equal(await later.send(body), 200);
+      assert.equal(later.asked[0].inputTokensMax, kind === 'plain' ? api.after({ body: api.first, inputTokens: 900 }, body) : bytes(body));
+      assert.equal(later.bounds()[0].by, kind === 'plain' ? 'recorded' : 'bytes');
+    });
+  }
+}
