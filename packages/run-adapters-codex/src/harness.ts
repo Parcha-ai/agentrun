@@ -1514,6 +1514,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       const over = (t: ActiveTurn, end: NonNullable<ActiveTurn['resting']>) => {
         t.resting = undefined;
         t.over = true;
+        options.attach?.turnOver();
         t.done(end);
       };
       /** The steers sent to Codex that no turn of it has taken yet. */
@@ -1816,7 +1817,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
           heardNote(n);
           onNotification(n);
           children?.started(n);
-          options.attach?.notify(n);
+          options.attach?.notify(n, false, active?.resting !== undefined);
         },
         // A request of Codex's to the harness is work out (a tool call, an approval) until it is answered.
         onRequest: async (r) => {

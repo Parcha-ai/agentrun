@@ -770,6 +770,27 @@ test("a pause that outlasts its request is read again and counts as parked; atta
 	made(await provider.release(computer, "delete"));
 });
 
+test("attach that waited for a pause asks before it touches the sandbox: one another claim took meanwhile is sent nothing", async () => {
+	const { vendor, provider } = await setup({ timeouts: { requestMs: 300, pollMs: 10 } }, QUIET);
+	const computer = made(await create(provider, archilSpec()));
+	vendor.holdPauses = true;
+	made(await provider.release(computer, "stop"));
+	const asked = [];
+	const back = provider.attach({ id: computer.id }, { onWake: async () => (asked.push(vendor.records.get(computer.id).status), false) });
+	await delay(100);
+	assert.deepEqual(asked, [], "not asked while it is being paused");
+	const opened = vendor.rootRuns?.length;
+	vendor.endPause(computer.id);
+	const answer = await back;
+	assert.deepEqual([answer.ok, answer.error?.code], [false, "aborted"]);
+	assert.deepEqual(asked, ["paused"]);
+	assert.deepEqual([vendor.named("resume"), vendor.rootRuns?.length, vendor.records.get(computer.id).status], [[], opened, "paused"]);
+	// One already paused is resumed at once: there was no wait, so nothing is asked.
+	assert.equal(made(await provider.attach({ id: computer.id }, { onWake: async () => (asked.push("again"), false) })).id, computer.id);
+	assert.equal(asked.length, 1);
+	made(await provider.release(computer, "delete"));
+});
+
 test("a sandbox still being paused is neither stopped nor deleted: the delete fails as parking, and takes once the pause ends", async () => {
 	const { vendor, provider } = await setup({ timeouts: { requestMs: 300, pollMs: 10 } }, QUIET);
 	const computer = made(await create(provider, archilSpec()));

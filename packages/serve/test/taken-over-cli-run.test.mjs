@@ -14,7 +14,7 @@ const { findCodex } = await import("../../run-adapters-codex/dist/binary.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { journalRecords } = await import("../dist/runner/journal-reader.js");
-const { runViewOverStore } = await import("../dist/store-view.js");
+const { runViewOverStore, timelineOverStore } = await import("../dist/store-view.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
 const { HOLD_TURN, KINDS } = await import("../dist/runner/journal-kinds.js");
 const { CONTINUE_WORDS } = await import("../dist/runner/loop-contract.js");
@@ -434,7 +434,8 @@ async function steeredRun(t, program, replies, spec, lost = 0) {
   const over = await play(t, [], { spec: spec ? spec(own) : own, lost, opened: (opened) => running.resolve(opened), after: (opened) => running.resolve(opened) });
   const message = (await store.commands("run-1", 0)).find((one) => one.kind === "steer");
   // How often each request holds the message.
-  return { ...over, message, held: asked.map((body) => body.split(WORDS).length - 1) };
+  const rows = () => timelineOverStore(store, "run-1", { origin: "", serverSecrets: () => [], sealKey: undefined });
+  return { ...over, message, rows, held: asked.map((body) => body.split(WORDS).length - 1) };
 }
 const halfFiltered = { claude: messages("Half", "refusal"), codex: filtered };
 const good2 = { claude: messages("Five.", "end_turn"), codex: responses };
@@ -502,3 +503,17 @@ for (const [program, answered] of [["claude", "Five."], ["codex", "Four."]]) {
     assert.match(over.summary, /cap/);
   });
 }
+
+test("claude: the timeline says which message a refused request left unanswered, before the next one's answer", { skip: SKIP.claude, timeout: 200_000 }, async (t) => {
+  // Claude Code asks a refused request again by itself: the turn fails once its fourth try is refused too.
+  const refused = refusal(400, "invalid_request_error");
+  const over = await steeredRun(t, "claude", [refused, refused, refused, refused, good2.claude]);
+  assert.deepEqual([over.state, over.answer, over.sent.length], ["ended", "Five.", 5]);
+  const rows = await over.rows();
+  const said = rows.map((row) => row.text ?? row.summary ?? "");
+  const lines = said.filter((words) => words.startsWith("This message was not answered"));
+  assert.equal(lines.length, 1, JSON.stringify(said));
+  assert.match(lines[0], /^This message was not answered: API Error: 400 .*refused by the test.* The run goes on with the next one\.$/);
+  const at = (words) => said.findIndex((one) => one.includes(words));
+  assert.ok(at("Say hello.") < at(lines[0]) && at(lines[0]) < at("Five.") && at(WORDS) < at("Five."), JSON.stringify(said));
+});

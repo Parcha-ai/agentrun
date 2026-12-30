@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
 import { closeOpenSessions } from "./conformance-pi-adapter.mjs";
+import { recordKept } from "./fixtures/record-kept.mjs";
 import { model, PROGRAMS, RUN, SECOND, until, WORDS } from "./message-programs.mjs";
 import { release, stores } from "./runner-support.mjs";
 import { linkHarnesses } from "./support.mjs";
@@ -22,6 +23,14 @@ const { runTimeline } = await import("../dist/store-reads/journal.js");
 const { journalRecords } = await import("../dist/runner/journal-reader.js");
 const { BACKGROUND_CONTEXT: ctx } = await import("@earendil-works/chord/context");
 after(closeOpenSessions);
+
+/** The runner's waits, short: a run queued or a row written is picked up within a few hundred ms, and its end waits a
+ *  second, not five, for the message the row holds. */
+const PACE = { pollMs: 200, commandPollMs: 100, endWaitMs: 1_000 };
+/** How long a run that is over stays so before a row reads it, and how long after the held message is let go: several of
+ *  the runner's polls each, which is what would take up a run opened again. */
+const QUIET_MS = 500;
+const LATE_MS = 1_000;
 
 /** A run whose first request is never answered, or one at rest: parked at a call that needs an approval or at its cap, or
  *  ended (`rest`; "allow" and "deny": at the approval, and what wakes it is a message, its tool's setting changed to that meanwhile;
@@ -77,6 +86,7 @@ async function open(t, harness, { placed, rest }) {
   }) : undefined) });
   let shut = true;
   let handed = 0;
+  let answered = false;
   let sentAtStop;
   const createLoop = (given) => {
     const loop = dispatch(given);
@@ -90,12 +100,13 @@ async function open(t, harness, { placed, rest }) {
       if (!(["approve", "raise"].includes(row.kind) || row.body?.text === WORDS) || handed++ > 0) return command(row);
       if (!placed) return gone.then(() => command(row));
       const outcome = await command(row);
+      answered = true;
       await gone;
       return outcome;
     };
     return loop;
   };
-  runner = startRunner({ store, name: "runner-a", leaseMs: 30_000, renewEveryMs: 5_000, stopMarginMs: 5_000, createLoop });
+  runner = startRunner({ store, name: "runner-a", leaseMs: 30_000, renewEveryMs: 5_000, stopMarginMs: 5_000, ...PACE, createLoop });
   await until(() => llm.seen.length >= 1, "the first request");
   if (rest) {
     llm.go();
@@ -116,7 +127,7 @@ async function open(t, harness, { placed, rest }) {
       now = await server.runs.get(RUN);
       const over = now.runner === null && ["ended", "failed", "stopped", "canceled", "cancelled"].includes(now.state);
       quiet = over ? quiet || Date.now() : 0;
-      return over && Date.now() - quiet > 1_500 && now;
+      return over && Date.now() - quiet > QUIET_MS && now;
     }, () => `the run rests: ${JSON.stringify([now?.state, now?.runner, llm.seen.length])}`, ms);
   };
   const look = async () => {
@@ -131,7 +142,9 @@ async function open(t, harness, { placed, rest }) {
       rows: (await server.commands(RUN, 0)).filter((one) => ["steer", "approve", "raise"].includes(one.kind)).map((one) => (one.refused ? "refused" : one.takenAt === null ? "untaken" : "taken")),
     };
   };
-  return { server, llm, letGo, answer, rests, look, handed: () => handed, sentAtStop: () => sentAtStop, send: (text, id, more = {}) => sendCommand(server, RUN, { kind: "steer", body: { text, message_id: id, ...more } }) };
+  /** The loop answered for the message it was handed, and the record holds all it will of it. */
+  const placedOnRecord = () => until(async () => answered && recordKept((await journalRecords(server.readJournal(RUN), ctx)).entries).steered(harness, "m-1", WORDS), "the message placed");
+  return { server, llm, letGo, answer, rests, look, placedOnRecord, handed: () => handed, sentAtStop: () => sentAtStop, send: (text, id, more = {}) => sendCommand(server, RUN, { kind: "steer", body: { text, message_id: id, ...more } }) };
 }
 
 for (const harness of Object.keys(PROGRAMS)) describe(`${harness}: the loop still has a message`, { concurrency: 2 }, () => {
@@ -148,7 +161,7 @@ for (const harness of Object.keys(PROGRAMS)) describe(`${harness}: the loop stil
       const took = Date.now() - at;
       const end = await run.look();
       run.letGo();
-      await new Promise((resolve) => setTimeout(resolve, 2_500));
+      await new Promise((resolve) => setTimeout(resolve, LATE_MS));
       const later = await run.look();
       t.diagnostic(`${harness} ${JSON.stringify({ kind, placed, behind, took, ...end, later: later.rows })}`);
       assert.deepEqual([end.sent, end.ends, end.computer.released, end.computer.time.length], [1, 1, end.computer.made, end.computer.made]);
@@ -165,7 +178,7 @@ for (const harness of Object.keys(PROGRAMS)) describe(`${harness}: the loop stil
       await run.rests(30_000);
       const end = await run.look();
       run.letGo();
-      await new Promise((resolve) => setTimeout(resolve, 2_500));
+      await new Promise((resolve) => setTimeout(resolve, LATE_MS));
       const later = await run.look();
       t.diagnostic(`${harness} ${JSON.stringify({ rest, placed, ...end, later: later.rows })}`);
       // A message that opened the run again may have its turn's first request out before the loop is told of the stop.
@@ -181,13 +194,13 @@ for (const harness of Object.keys(PROGRAMS)) describe(`${harness}: the loop stil
     const run = await open(t, harness, { placed: true });
     await run.send(WORDS, "m-1");
     await until(() => run.handed() === 1, "the loop has the message");
-    await new Promise((resolve) => setTimeout(resolve, 500));
+    await run.placedOnRecord();
     run.llm.answerAll();
     await sendCommand(run.server, RUN, { kind: "stop" });
     if (behind) await run.send(SECOND, "m-2");
     await run.rests(30_000);
     run.letGo();
-    await new Promise((resolve) => setTimeout(resolve, 2_500));
+    await new Promise((resolve) => setTimeout(resolve, LATE_MS));
     await run.rests(30_000);
     await run.server.runs.reopen(RUN, { kind: "steer", body: { text: "Go on.", message_id: "m-next" } });
     await until(() => run.llm.seen.at(-1).includes("Go on."), "the next message's request");
