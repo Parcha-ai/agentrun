@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
+import { LIVE } from "./device-kinds/index.js";
 import { turnRatesOf } from "./turn-rates.js";
 import { subagentsSettingOf, type SubagentsSetting } from "./subagents-setting.js";
 import { turnLaunchCap } from "./turn-limits.js";
-import { type RevisionChange, RevisionMovedOn, TurnConflict } from "./store/store.js";
+import { type CommandWrite, type RevisionChange, RevisionMovedOn, TurnConflict } from "./store/store.js";
 import { UsageCutUnavailable } from "./store/usage-snapshots.js";
 import { staleTurn, turnBudget, usageUnavailable } from "./turn-budget.js";
 import { boxAllowBoth } from "./box-settings.js";
@@ -33,6 +34,7 @@ import type { McpPin } from "./mcp-gateway.js";
 import type { MessageOrigin } from "./timeline/index.js";
 import { type AgentEntry, type ExternalRef, externalKey, getAgent, ownedElsewhere } from "./agents-store.js";
 import { CAP_TOLERANCE, money } from "./cap.js";
+import { type HostCap, hostCapOf } from "./host-cap.js";
 import { capOfBody, ceilingIssues, type KnownProviders, limitsAfterRaisesOf, limitsBody, paneRaiseIssue, raisedLimits, rateOfLimits, runLimitsOf, type RunLimits } from "./run-limits.js";
 import { toolQuotasOf } from "./tool-quotas.js";
 import { deniesNotHeld, paneDeniesRefusal, runToolSettingsOf } from "./run-tool-settings.js";
@@ -368,7 +370,7 @@ export async function message(
   store: RunsStore & Pick<Store, "agents" | "runners" | "settings">,
   moment: RunMoment,
   content: string,
-  { requestId, answers = true, midTurn, questionAnswers, origin, said, learn, files, queue, launchSealed, beforeSubmit, firing, steerOnly, receipt, anyMode, completed, lower, questionMark, beside, endsHere, newKey, afterMessageId, relaunch, revision, env }: { /** With `answers: false`: read at the run's next step, not at its turn's end (a team's message; adapter-loop.ts steer). */ midTurn?: true; /** The message hands a new model key (and the runner beside this server, if any). */ newKey?: NewKey; /** The run moves with this message from the model login it is on (model-access-move.ts): its launch as the message leaves it. */ relaunch?: AccessMove["relaunch"]; /** With `relaunch`: the run moves to another version of its agent (run-revision-move.ts), and only once it completed. */ revision?: RevisionChange; /** What the message names as `after_message_id`, checked in its write. */ afterMessageId?: string | null; /** A lower cap (lowerCapOf), written with the steer as the run opens again from the stop it was read at. */ lower?: LowerCap; beside?: BesideRunner; questionMark?: number; completed?: { epoch: number; endedAt: number; expectedTurnId?: string }; receipt?: (mode: MessageMode, messageId: string) => CommandReceipt; /** With `receipt`: the sender named no mode, so the message is sent as whatever the run takes. */ anyMode?: boolean; requestId?: string; answers?: boolean | "question"; questionAnswers?: import("./questions.js").Answer[]; origin?: unknown; said?: string; learn?: false; /** Its uploads, checked ready (`file_ids`): their ids go on its row, and the runner puts them in the run's inputs/ before it delivers it (runner/message-files.ts). `keep` keeps them from retention, asked once nothing but the write itself can refuse the message. */ files?: MessageUploads; queue?: (command: SteerCommand) => Promise<{ skipped: string } | void>; launchSealed?: LaunchSealed; beforeSubmit?: (runId: string, content: string) => Promise<void> | void; firing?: MessageFiring; steerOnly?: boolean; /** With `steerOnly`: the caller is the runner that holds the run, whose own end refuses the message, so no other runner's build is asked. One of a build before EXPECT_MODE_FLOOR that takes the run over before the message is read treats it as any message. */ endsHere?: boolean; /** The server's: whose harness table says what a run weighs (refuseNeverFits). */ env?: NodeJS.ProcessEnv } = {},
+  { by, unshared, requestId, answers = true, midTurn, questionAnswers, origin, said, learn, files, queue, launchSealed, beforeSubmit, firing, steerOnly, receipt, anyMode, completed, lower, questionMark, settings, beside, endsHere, newKey, afterMessageId, relaunch, revision, env }: { /** The person who sent it, as run-caller.ts names a caller. None: a trigger's, or not known. */ by?: string; /** The answer as it is told where the place it gives can't be shared (CommandWrite.unshared). */ unshared?: { readonly content: string; readonly answers: readonly import("./questions.js").Answer[] }; /** With `answers: false`: read at the run's next step, not at its turn's end (a team's message; adapter-loop.ts steer). */ midTurn?: true; /** The message hands a new model key (and the runner beside this server, if any). */ newKey?: NewKey; /** The run moves with this message from the model login it is on (model-access-move.ts): its launch as the message leaves it. */ relaunch?: AccessMove["relaunch"]; /** With `relaunch`: the run moves to another version of its agent (run-revision-move.ts), and only once it completed. */ revision?: RevisionChange; /** What the message names as `after_message_id`, checked in its write. */ afterMessageId?: string | null; /** A lower cap (lowerCapOf), written with the steer as the run opens again from the stop it was read at. */ lower?: LowerCap; beside?: BesideRunner; questionMark?: number; /** With questionMark: CommandWrite.settings. */ settings?: CommandWrite["settings"]; completed?: { epoch: number; endedAt: number; expectedTurnId?: string }; receipt?: (mode: MessageMode, messageId: string) => CommandReceipt; /** With `receipt`: the sender named no mode, so the message is sent as whatever the run takes. */ anyMode?: boolean; requestId?: string; answers?: boolean | "question"; questionAnswers?: import("./questions.js").Answer[]; origin?: unknown; said?: string; learn?: false; /** Its uploads, checked ready (`file_ids`): their ids go on its row, and the runner puts them in the run's inputs/ before it delivers it (runner/message-files.ts). `keep` keeps them from retention, asked once nothing but the write itself can refuse the message. */ files?: MessageUploads; queue?: (command: SteerCommand) => Promise<{ skipped: string } | void>; launchSealed?: LaunchSealed; beforeSubmit?: (runId: string, content: string) => Promise<void> | void; firing?: MessageFiring; steerOnly?: boolean; /** With `steerOnly`: the caller is the runner that holds the run, whose own end refuses the message, so no other runner's build is asked. One of a build before EXPECT_MODE_FLOOR that takes the run over before the message is read treats it as any message. */ endsHere?: boolean; /** The server's: whose harness table says what a run weighs (refuseNeverFits). */ env?: NodeJS.ProcessEnv } = {},
 ): Promise<{ mode: MessageMode; messageId: string; skipped?: string; acknowledgement?: CommandReceipt["answer"] }> {
   await refuseWhileNoRunner(store.runners);
   // Before anything is written: a runner of an earlier build would keep what learn: false keeps nothing of.
@@ -418,7 +420,7 @@ export async function message(
     const messageId = newMessageId();
     await files?.keep();
     // Its id kept on its row as a steer's is: a cancel that wins the run refuses the deny, and the run read lists it.
-    const declined = await sendCommand(store, moment.id, { kind: "deny", body: { approval: moment.waitingApprovalId, note: content, by: "message", message_id: messageId, ...(newKey ? KEY_BROUGHT : {}), ...fileIds, ...(said !== undefined ? { said } : {}), ...(learn === false ? { learn } : {}) } }, receipt ? { receipt: receipt("answer", messageId), wakesParked: true, ...(launchSealed ? { launchSealed } : {}), ...(afterMessageId === undefined ? {} : { afterMessageId }) } : { ...(launchSealed ? { launchSealed } : {}), ...(afterMessageId === undefined ? {} : { afterMessageId }) }).then(
+    const declined = await sendCommand(store, moment.id, { kind: "deny", body: { approval: moment.waitingApprovalId, note: content, by: "message", message_id: messageId, ...(newKey ? KEY_BROUGHT : {}), ...fileIds, ...(said !== undefined ? { said } : {}), ...(learn === false ? { learn } : {}) } }, receipt ? { by, receipt: receipt("answer", messageId), wakesParked: true, ...(launchSealed ? { launchSealed } : {}), ...(afterMessageId === undefined ? {} : { afterMessageId }) } : { by, ...(launchSealed ? { launchSealed } : {}), ...(afterMessageId === undefined ? {} : { afterMessageId }) }).then(
       () => true,
       (error: unknown) => {
         if (error instanceof AnswerTaken) return false;
@@ -528,7 +530,7 @@ export async function message(
     return { mode, messageId, ...(queued ? { skipped: queued.skipped } : {}) };
   }
   // Answered as what happened: a steer whose run had ended since `moment` was read opened it again, a follow-up.
-  const { skipped, reopened } = await steerOrReopen(store, moment, { kind: "steer", body }, launchSealed, firing, queue, steerOnly, receipt && ((as) => receipt(as ?? mode, messageId)), questionMark, anyMode, afterMessageId, env, refuseReopen);
+  const { skipped, reopened } = await steerOrReopen(store, moment, { kind: "steer", body }, launchSealed, firing, queue, steerOnly, receipt && ((as) => receipt(as ?? mode, messageId)), questionMark, anyMode, afterMessageId, env, refuseReopen, settings, by, unshared && { ...body, text: unshared.content, answers: unshared.answers });
   return { mode: reopened ? "follow_up" : mode, messageId, ...(skipped !== undefined ? { skipped } : {}) };
 }
 
@@ -601,13 +603,13 @@ export type SteerCommand = { kind: "steer"; body: Record<string, unknown> };
  *  ended, in sendCommand's place (a conversation's: store.triggers.message, which may skip it, in words: answered).
  *  `receipt`: a keyed message's receipt, for the mode it is written as (none: the moment's; follow_up where the reopen
  *  took it). Answers whether the reopen took it (`reopened`). */
-async function steerOrReopen(store: RunsStore, moment: RunMoment, command: SteerCommand, launchSealed?: LaunchSealed, firing?: MessageFiring, queue?: (command: SteerCommand) => Promise<{ skipped: string } | void>, steerOnly = false, receipt?: (mode?: MessageMode) => CommandReceipt, questionMark?: number, anyMode = false, afterMessageId?: string | null, env?: NodeJS.ProcessEnv, refuseReopen?: () => Promise<void>): Promise<{ skipped?: string; reopened?: true }> {
+async function steerOrReopen(store: RunsStore, moment: RunMoment, command: SteerCommand, launchSealed?: LaunchSealed, firing?: MessageFiring, queue?: (command: SteerCommand) => Promise<{ skipped: string } | void>, steerOnly = false, receipt?: (mode?: MessageMode) => CommandReceipt, questionMark?: number, anyMode = false, afterMessageId?: string | null, env?: NodeJS.ProcessEnv, refuseReopen?: () => Promise<void>, settings?: CommandWrite["settings"], by?: string, unshared?: Record<string, unknown>): Promise<{ skipped?: string; reopened?: true }> {
   // The message's launch secrets (its mcp_auth and model_key, sealed) ride in the same write as its steer, whichever door takes it.
   const named = afterMessageId === undefined ? {} : { afterMessageId };
   const sealedAs = (mode?: MessageMode) => (receipt ? { receipt: receipt(mode), ...(launchSealed ? { launchSealed } : {}), ...named } : launchSealed || afterMessageId !== undefined ? { ...(launchSealed ? { launchSealed } : {}), ...named } : undefined);
   const sealed = receipt && anyMode ? { ...sealedAs(), wakesParked: true as const } : sealedAs();
   const sent = async (): Promise<{ skipped?: string }> => {
-    const skipped = queue ? (await queue(command))?.skipped : void (await sendCommand(store, moment.id, command, questionMark === undefined ? sealed : { ...sealed, questionMark }));
+    const skipped = queue ? (await queue(command))?.skipped : void (await sendCommand(store, moment.id, command, questionMark === undefined ? { ...sealed, by } : { ...sealed, by, questionMark, ...(settings ? { settings, unshared } : {}) }));
     return skipped === undefined ? {} : { skipped };
   };
   try {
@@ -676,7 +678,7 @@ async function raiseState(store: RunsStore, moment: RunMoment) {
  *  paused at its cap and sends its continuation, or (for a run working now) holds the raised cap from the run's next
  *  step. The answer reports whether the run resumed; the runner owns the resume itself. `after`: the id of the newest raise
  *  row `limits` or a pane's ceiling were built on (0: none). Write only while it is still the newest (CommandRaced). */
-export async function raiseCap(store: RunsStore & Pick<Store, "runners">, moment: RunMoment, cap: number, limits?: RunLimits, after?: number, ceilingUsd?: number, afterMessageId?: string | null): Promise<{ resumed: boolean; messageId?: string; note?: string }> {
+export async function raiseCap(store: RunsStore & Pick<Store, "runners">, moment: RunMoment, cap: number, limits?: RunLimits, after?: number, ceilingUsd?: number, afterMessageId?: string | null, hostCap?: HostCap): Promise<{ resumed: boolean; messageId?: string; note?: string }> {
   if (moment.importedSource !== undefined) throw importedRefusal(moment);
   if (moment.cancelled || moment.terminal) throw finished(moment);
   // Before the retry check below, which answers an older raise of the same figure as done. The store checks again in the write.
@@ -713,7 +715,7 @@ export async function raiseCap(store: RunsStore & Pick<Store, "runners">, moment
   await refuseTurnWhileEarlierRunner(store.runners, moment);
   try {
     // A pane with a ceiling carries it on every raise, even when the caller omitted it.
-    await sendCommand(store, moment.id, { kind: "raise", body: { capUsd: cap, ...(limits ? { limits: limitsBody(limits) } : {}), ...(ceilingUsd !== undefined ? { ceilingUsd } : {}), ...(afterMessageId !== undefined ? { after_message_id: afterMessageId } : {}) } }, after === undefined ? undefined : { after: { kind: "raise", id: after } });
+    await sendCommand(store, moment.id, { kind: "raise", body: { capUsd: cap, ...(limits ? { limits: limitsBody(limits) } : {}), ...(ceilingUsd !== undefined ? { ceilingUsd } : {}), ...(hostCap ? { host_cap: hostCap } : {}), ...(afterMessageId !== undefined ? { after_message_id: afterMessageId } : {}) } }, after === undefined ? undefined : { after: { kind: "raise", id: after } });
   } catch (error) {
     if (error instanceof CommandRaced && boundUsd !== undefined) throw new ApiError("precondition_failed", "Another raise changed the pane's budget. Read the run and retry the raise.");
     // A run a person stopped reads waiting on its next message (its moment is not terminal), but its row takes no command
@@ -739,7 +741,7 @@ const RAISE_TRIES = 3;
  *  written, taken or not (limitsAfterRaisesOf), and written only while that raise is still the newest, so a raise its
  *  runner has not taken yet, or one written at the same moment, is never lost. A run started without budgets gains none.
  *  `known`: the providers an allowance may name. `afterMessageId`: as raiseCap takes it. */
-export async function raiseBudgets(store: RunsStore & Pick<Store, "runners">, moment: RunMoment, body: { readonly limits?: unknown; readonly max_cost_usd?: unknown; readonly ceiling_usd?: unknown }, known: KnownProviders, afterMessageId?: string | null): Promise<{ resumed: boolean; messageId?: string; note?: string; capUsd: number; limits: RunLimits }> {
+export async function raiseBudgets(store: RunsStore & Pick<Store, "runners">, moment: RunMoment, body: { readonly limits?: unknown; readonly max_cost_usd?: unknown; readonly ceiling_usd?: unknown; readonly host_cap?: unknown }, known: KnownProviders, afterMessageId?: string | null): Promise<{ resumed: boolean; messageId?: string; note?: string; capUsd: number; limits: RunLimits }> {
   if (moment.importedSource !== undefined) throw importedRefusal(moment);
   if (moment.cancelled || moment.terminal) throw finished(moment);
   if (moment.limits === undefined) throw invalid([{ field: "limits", reason: "not_allowed", message: "This run was started without budgets: a raise names none.", fix: moment.maxCostUsd === undefined ? "Remove limits." : "Send max_cost_usd alone, the cap to raise." }]);
@@ -752,7 +754,7 @@ export async function raiseBudgets(store: RunsStore & Pick<Store, "runners">, mo
     const ceilingIssued = ceilingIssues(body, raised.capUsd);
     if (ceilingIssued.length) throw invalid(ceilingIssued);
     try {
-      return { ...(await raiseCap(store, moment, raised.capUsd, raised.limits, newest, typeof body.ceiling_usd === "number" ? body.ceiling_usd : undefined, afterMessageId)), capUsd: raised.capUsd, limits: raised.limits };
+      return { ...(await raiseCap(store, moment, raised.capUsd, raised.limits, newest, typeof body.ceiling_usd === "number" ? body.ceiling_usd : undefined, afterMessageId, hostCapOf(body.host_cap))), capUsd: raised.capUsd, limits: raised.limits };
     } catch (error) {
       if (!(error instanceof CommandRaced)) throw error;
       if (tries >= RAISE_TRIES) throw new ApiError("precondition_failed", "Other raises of this run kept landing while this one was written, so it was not: read the run's limits and send it again.");
@@ -792,7 +794,7 @@ async function endBefore(store: RunsStore, runId: string, { before = Number.POSI
  *  again changes nothing, another is 409 already-answered — and a run with no such waiting call is 404. Two answers at once
  *  each write or lose to the store's one-answer index, and the one that loses reads the one that won. The note is the
  *  person's words, carried on the command for the run's gate. */
-export async function approve(store: RunsStore & Pick<Store, "runners">, moment: RunMoment, id: string, decision: "allow" | "deny", note?: string, confirmed = false): Promise<void> {
+export async function approve(store: RunsStore & Pick<Store, "runners">, moment: RunMoment, id: string, decision: "allow" | "deny", note?: string, confirmed = false, by?: string): Promise<void> {
   const settle = (given: { decision: ApprovalDecision; ended?: true }): void => {
     if (given.decision !== decision) throw alreadyAnswered(id, given.decision, given.ended === true);
   };
@@ -819,7 +821,7 @@ export async function approve(store: RunsStore & Pick<Store, "runners">, moment:
   await refuseTurnWhileEarlierRunner(store.runners, moment);
   let sent: { id: number };
   try {
-    sent = await sendCommand(store, moment.id, { kind: decision === "allow" ? "approve" : "deny", body });
+    sent = await sendCommand(store, moment.id, { kind: decision === "allow" ? "approve" : "deny", body }, { by });
   } catch (error) {
     // The run went final since it was read (its runner took a stop or a cancel, or it ended): its calls were answered by
     // that end, so the answer is told how, never a 500.
@@ -1981,6 +1983,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   const namedRepo = typeof body.repo === "string" ? body.repo : undefined;
   if (trigger && namedRepo !== undefined) throw invalid([{ field: "repo", reason: "not_allowed", message: "A run a trigger starts takes its repository from the event that fired it.", fix: "Remove repo." }]);
   const agentRepo = (entry.revision?.body as { repo?: unknown } | undefined)?.repo;
+  // A worker reads no place as it changes (live-place.ts): it is never offered one below.
   // A lead's worker (`ownRepo`) is held to its revision's repository, never one read from its lead's words.
   const bound: { repo?: string; refused?: string } = ownRepo && typeof (revision.body as { repo?: unknown }).repo === "string" ? { repo: (revision.body as { repo: string }).repo } : {};
   const picked = trigger ? bound : repoOf(await (deps.boundRepos?.(entry.agent.id, typeof agentRepo === "string" ? agentRepo : undefined) ?? { repos: [], open: false }), namedRepo, githubTargetOf(typeof input.content === "string" ? input.content : undefined) !== undefined);
@@ -2005,7 +2008,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
     ...(heldUsage ? { features: { live_usage_v1: true as const }, heldUsageDigest: heldUsage.digest }
       : hostScope && deps.runFeatures && Object.keys(deps.runFeatures).length ? { features: deps.runFeatures } : {}),
     ...(mediaProgram ? { mediaProgram } : {}),
-    ...(deps.deviceAnswers?.length && revision.kind === "agentic" ? { deviceAnswers: deps.deviceAnswers } : {}),
+    ...(deps.deviceAnswers?.length && revision.kind === "agentic" ? { deviceAnswers: ownRepo ? deps.deviceAnswers.filter((offer) => offer !== LIVE) : deps.deviceAnswers } : {}),
     input,
     ...(picked.repo !== undefined ? { repo: picked.repo } : {}),
     title: clip(redacted(title.trim().replace(/\s+/g, " "), deps.serverSecrets()), RUN_TITLE_CHARS),
@@ -2034,6 +2037,8 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
     ...(pane === undefined && deps.subagentsOffered?.(harnessOfBody(revision.body)) ? { subagentsOffered: true as const } : {}),
     // How far its host may raise its cap (RunCreate `ceiling_usd`, checked with the body's fields: at or above the cap).
     ...(typeof body.ceiling_usd === "number" ? { ceilingUsd: body.ceiling_usd } : {}),
+    // The cap in its host's dollars (RunCreate `host_cap`, checked with the body's fields).
+    ...(hostCapOf(body.host_cap) ? { hostCap: hostCapOf(body.host_cap)! } : {}),
     ...(Object.keys(plane).length ? { plane } : {}),
     ...(defaults?.granted.length ? { defaultTools: defaults.granted } : {}),
     ...(leftOut.length ? { toolsLeftOut: leftOut } : {}),

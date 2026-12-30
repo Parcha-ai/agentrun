@@ -592,6 +592,44 @@ test("a codex run on auto is handed agentrun's own web_search in its session's t
   assert.equal(search[0].description, WEB_SEARCH_DESCRIPTION, "agentrun's own web_search, its description the web package's, not the model provider's search");
 });
 
+test("a place that changes is read by the model's own call alone: in Codex's own code mode, beside sub-agents and on Cursor there is no tool for it, and a question that asks for it is not asked", async (t) => {
+  const openai = (modelId) => ({ provider: "openai", modelId });
+  // Cursor's entry and facts, its adapter a stand-in: nothing is installed or started.
+  const table = join(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-cli-spec-table-")), "table.mjs");
+  t.after(() => rmSync(dirname(table), { recursive: true, force: true }));
+  writeFileSync(table, 'export const entries = () => ({ cursor: { adapter: async () => ({ id: "cursor", check: () => [] }) } });');
+  for (const [what, harness, model, follows, more] of [
+    ["alone", "codex", openai("gpt-5.4-mini"), true],
+    ["in its code mode", "codex", openai("gpt-6-sol"), false],
+    ["beside sub-agents", "codex", openai("gpt-5.4-mini"), false, { subagentsOffered: true }],
+    ["past the server", "cursor", { provider: "cursor", modelId: "default" }, false],
+  ]) await t.test(what, async (t) => {
+    const { spec: built } = await specOn(t, harness, {
+      model, env: { AGENTRUN_SUBAGENTS_HARNESSES: "codex", AGENTRUN_HARNESS_TABLE: table, NODE_TEST_CONTEXT: "child-v8" }, body: { tools: ["ask_person"] },
+      launch: { deviceAnswers: ["location", "live_location"], ...more }, prepare: (data) => linkHarnesses(data), deps: { serverFacts: OWN_MACHINE },
+    });
+    const [ask, place] = ["ask_person", "person_location"].map((name) => built.session.tools.find((tool) => tool.name === name));
+    const { wants, live } = ask.inputSchema.properties.questions.items.properties;
+    assert.deepEqual([place !== undefined, live !== undefined, wants.enum], [follows, follows, ["location"]]);
+    const asks = (more) => ask.call({ questions: [{ question: "Where are you?", wants: "location", ...more }] }, { callId: `ask-${Object.keys(more)}`, signal: new AbortController().signal });
+    const followed = await asks({ live: true });
+    assert.equal(followed.isError === true, !follows, followed.text);
+    assert.match(followed.text, follows ? /^Asked the person/ : /^Nobody was asked: .* Ask again without live, for one place\.$/);
+    assert.match((await asks({})).text, /^Asked the person/);
+  });
+});
+
+test("a run started while its server offered it reads a place only where its runner is told that the server offers it now", async (t) => {
+  const { held } = await import("../dist/runner/held.js");
+  const { liveRows } = await import("../dist/live-place.js");
+  for (const livePlaces of [true, false, undefined]) await t.test(`livePlaces ${livePlaces}`, async (t) => {
+    const { store } = await specOn(t, "codex", { ownProcess: true, model: { provider: "openai", modelId: "gpt-5.4-mini" }, body: { tools: ["ask_person"] }, launch: { deviceAnswers: ["location", "live_location"] }, prepare: (data) => linkHarnesses(data), deps: { serverFacts: () => ({ livePlaces }) } });
+    const given = { latitude: 52.52, longitude: 13.38, accuracy_m: 1000, at: new Date().toISOString(), live: true };
+    for (const [key, value] of Object.entries(await liveRows(store, RUN, "token:a", given, Date.now()))) if (value !== undefined) await store.settings.put(key, value);
+    assert.match(await held().personLocation(), livePlaces ? /latitude 52\.52/ : /^The person no longer shares where they are/);
+  });
+});
+
 test("a claude-agent run whose answer misses its output schema is asked once more in the same session, in the server's words, and ends on the corrected answer", { timeout: 180_000 }, async (t) => {
   const asked = [];
   const fake = await fakeAnthropic({

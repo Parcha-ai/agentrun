@@ -10,6 +10,7 @@ import { Connection } from "../dist/store/sqlite/connection.js";
 import { storeOver } from "../dist/store/sqlite/store.js";
 import { agentWithRevision, storeOn, T0 } from "./store-helpers.mjs";
 import { PG_URL, raw, schemaOf } from "./store-target.mjs";
+import { forgetsRead } from "../dist/store/live-place-keys.js";
 
 const runId = "run-1";
 const message = { kind: "steer", body: { text: "one more" } };
@@ -157,7 +158,11 @@ for (const [dialect, expected] of [
     ]);
     const launches = calls.filter(([, sql]) => typeof sql === "string" && /^SELECT run_id, body, sealed\b.* FROM run_launch/.test(sql)).map(([, sql]) => sql);
     assert.ok(launches.length > 0 && launches.every((sql) => sql === LAUNCH_READ), JSON.stringify(launches));
-    const before = calls.map((call) => call.map((part) => (typeof part === "string" ? part.replace(FOLLOWABLE, "state = 'ended'").replace(MACHINE_FAILED, "").replace(LAUNCH_READ, LAUNCH_READ_FIRST) : part)));
+    // A run that ends before any runner has it forgets who sent what waits for it (store/live-place-keys.ts), in that
+    // commit: one keyed write, asserted apart, too where no sender is kept.
+    const forgets = calls.flatMap((call, i) => (typeof call[1] === "string" && call[1].startsWith("DELETE FROM settings") ? [i] : []));
+    assert.deepEqual(forgets.map((i) => calls[i].slice(1)), [forgetsRead(runId)]);
+    const before = calls.filter((_, i) => !forgets.includes(i)).map((call) => call.map((part) => (typeof part === "string" ? part.replace(FOLLOWABLE, "state = 'ended'").replace(MACHINE_FAILED, "").replace(LAUNCH_READ, LAUNCH_READ_FIRST) : part)));
     assert.equal(digest(before), expected, JSON.stringify(calls, null, 2));
   });
 }

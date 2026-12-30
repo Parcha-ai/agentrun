@@ -55,6 +55,8 @@ export interface AttachableSession {
   readonly turning?: boolean;
   /** A Claude session's background commands alive now (the hub's `background`): each list replaces the last. */
   background?(tasks: readonly { task_id: string; description: string }[]): void;
+  /** A Claude session's own notice to every client (the hub's `said`): `keep` also sends it once to each client that joins later. */
+  said?(words: string, options?: { readonly keep?: boolean }): void;
 }
 
 /** The run's ways in for a client: its message (the run's next turn, under the client's id, from the person the server
@@ -73,6 +75,8 @@ export interface AttachDoor {
   files?(query: string): Promise<FileSuggestions>;
   diff?(): Promise<Record<string, unknown> | undefined>;
   check?(text: string, caller?: AttachCaller): Promise<string>;
+  /** The record of `caller`'s `!command` goes to the model next (attachWrote). */
+  wrote?(caller?: AttachCaller): Promise<void>;
 }
 
 /** The run's shell in its computer, for a person's `!command`: the run's folder there (`cwd`), and a command run in it
@@ -127,6 +131,9 @@ export interface RunFront {
   busy(): boolean;
   /** The notice (RunFrontOptions.notice), read now and sent to a client whose thread was answered, if one is attached. */
   tell(): void;
+  /** A notice that holds for the rest of this front: sent once to every client attached now and to each that joins later.
+   *  Calling it again once set does nothing. */
+  say(words: string): void;
   /** Whether a client's stop is kept for the message of this id, whose turn has not begun (unbegun-messages.ts). */
   stopped(id: string): boolean;
   /** The turn of a client's message has begun, or none will. True when a stop was kept for it: the turn is stopped at once. */
@@ -224,6 +231,8 @@ export const ATTACH_SEND_MAX = 8 << 20;
 export const NO_COMPUTER = "agentrun: this run has no computer with bash granted, so a ! command has nowhere to run: give its agent a computer (a sandbox) and the bash tool";
 /** The most `!command`s one client runs at once: one past it is refused in words until one ends. */
 export const USER_SHELLS_MAX = 4;
+/** What the client of a person's `!command` is told when its record did not reach the model. */
+export const SHELL_NOT_READ = "agentrun: the agent was not given this command or its output. Tell it what it needs to know.";
 /** What a person's client is told once, the first time a `!command` of theirs is on the run's timeline: a line Codex's TUI
  *  shows as a warning (app-server's `warning` notification, `{ threadId, message }`). It is the client's alone: never in
  *  the thread's record, the timeline or the run's messages, and no turn. */
@@ -297,7 +306,7 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
     void sent.catch(() => undefined).then(() => atDoor.delete(sent));
     return sent;
   };
-  opts = { ...opts, door: { submit: (text, id, caller, again) => answering(again ? unsure(given.submit(text, id, caller, again)) : unbegun.took(id, () => unsure(given.submit(text, id, caller)))), interrupt, ...(given.stopTask ? { stopTask: (id) => given.stopTask!(id) } : {}), ...(given.files ? { files: (query) => given.files!(query) } : {}), ...(given.diff ? { diff: () => given.diff!() } : {}), ...(given.check ? { check: (text, caller) => given.check!(text, caller) } : {}) } };
+  opts = { ...opts, door: { submit: (text, id, caller, again) => answering(again ? unsure(given.submit(text, id, caller, again)) : unbegun.took(id, () => unsure(given.submit(text, id, caller)))), interrupt, ...(given.stopTask ? { stopTask: (id) => given.stopTask!(id) } : {}), ...(given.files ? { files: (query) => given.files!(query) } : {}), ...(given.diff ? { diff: () => given.diff!() } : {}), ...(given.check ? { check: (text, caller) => given.check!(text, caller) } : {}), ...(given.wrote ? { wrote: (caller) => given.wrote!(caller) } : {}) } };
   const graceMs = opts.graceMs ?? ATTACH_HOLD_GRACE_MS;
   const idleMs = opts.idleMs ?? Infinity;
   const { heartbeatMs, silentMs, sendMax = ATTACH_SEND_MAX } = opts.liveness ?? { heartbeatMs: ATTACH_HEARTBEAT_MS, silentMs: ATTACH_IDLE_MS };
@@ -337,6 +346,15 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
     if (telling !== ws) return;
     telling = undefined;
     tellNotice();
+  };
+  /** A notice that holds for the rest of this front (RunFront.say): sent once to every joined client and to each that
+   *  joins later. */
+  let heldWords: string | undefined;
+  const toldHeld = new WeakSet<WebSocket>();
+  const tellHeld = (ws: WebSocket, sendOne: (words: string, sent: () => void) => boolean): void => {
+    if (heldWords === undefined || toldHeld.has(ws)) return;
+    toldHeld.add(ws);
+    sendOne(heldWords, () => {});
   };
   const openedAt = Date.now();
   let joined = false;
@@ -457,8 +475,10 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
       // Its thread answered: the notice goes on that thread, after the answer.
       const threadId = answers === "thread/start" || answers === "thread/resume" ? (message.result as { thread?: { id?: unknown } } | undefined)?.thread?.id : undefined;
       if (typeof threadId === "string") {
-        noticed.set(ws, (words, sent) => toClient({ method: "warning", params: { threadId, message: words }, emittedAtMs: Date.now() }, sent));
+        const tellOne = (words: string, sent: () => void) => toClient({ method: "warning", params: { threadId, message: words }, emittedAtMs: Date.now() }, sent);
+        noticed.set(ws, tellOne);
         tellNotice();
+        tellHeld(ws, tellOne);
       }
     } }, caller === undefined ? opts.door : { submit: (text, id) => opts.door.submit(text, id, caller), interrupt: (named) => opts.door.interrupt(named) });
     let gone = false;
@@ -603,7 +623,14 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
         // Cut by the run's redactor before the record keeps its first RECORD_CHARS, so no held value is cut in two there.
         const shown = opts.redact(output);
         const ms = completedAt - startedAt;
-        if (opts.session.record) await opts.session.record(opts.redact(userShellRecord(toRun, exitCode, ms, shown))).catch((error: unknown) => opts.log?.(`codex-run-front: a person's command's record did not reach the thread: ${error instanceof Error ? error.name : "failure"}`));
+        // The thread is the harness's own, not the store's: what the record ends is written just before it, or it is not given.
+        if (opts.session.record) await (async () => {
+          await opts.door.wrote?.(caller);
+          await opts.session.record!(opts.redact(userShellRecord(toRun, exitCode, ms, shown)));
+        })().catch((error: unknown) => {
+          opts.log?.(`codex-run-front: a person's command's record did not reach the thread: ${error instanceof Error ? error.name : "failure"}`);
+          toClient({ method: "warning", params: { threadId, message: SHELL_NOT_READ }, emittedAtMs: Date.now() });
+        });
         // The row takes the record's own parts, cut as the record is: never the output as it came.
         const onTimeline = opts.shellRow
           ? await opts.shellRow({ command: opts.redact(toRun), exitCode, durationMs: ms, output: opts.redact(recordOutput(shown)) }).then(() => true, (error: unknown) => (opts.log?.(`codex-run-front: a person's command's row did not reach the run's timeline: ${error instanceof Error ? error.name : "failure"}`), false))
@@ -691,6 +718,15 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
     promised: () => void (promised = true),
     idle: (now = Date.now()) => idleMs !== Infinity && shells.size === 0 && !working() && (opts.woken === true && !joined ? !waited(now) || now - usedAt >= idleMs : now - usedAt >= idleMs && present(now)),
     tell: tellNotice,
+    say: (words: string) => {
+      if (heldWords !== undefined) return;
+      heldWords = words;
+      if (opts.screen) {
+        opts.session.said?.(words, { keep: true });
+        return;
+      }
+      for (const [ws, tellOne] of noticed) tellHeld(ws, tellOne);
+    },
     stopped: unbegun.stopped,
     begun: unbegun.begun,
     close: async (end = SESSION_GONE) => {
@@ -1297,7 +1333,7 @@ async function turnOf(store: Store, sealKey: Buffer, runId: string, text: unknow
     // `anyMode`: the client names no mode. `steerOnly`, a second sending's, and any on a run whose caller hands its key
     // (`ownKey`): its write never opens a run that has ended. `endsHere`: the claim is this runner's, whose build knows
     // it. A first sending under an id that has a receipt is written as any is, with none of its own.
-    const write = (keyed: boolean) => message(store, now, written, { requestId: id, env, anyMode: true, steerOnly: again || ownKey, endsHere: !again, ...(keyed ? { receipt: (_mode, messageId) => ({ ...slot, answer: { status: 202, body: { messageId, ...(again ? { again } : {}) } } }) } : {}) });
+    const write = (keyed: boolean) => message(store, now, written, { by: caller, requestId: id, env, anyMode: true, steerOnly: again || ownKey, endsHere: !again, ...(keyed ? { receipt: (_mode, messageId) => ({ ...slot, answer: { status: 202, body: { messageId, ...(again ? { again } : {}) } } }) } : {}) });
     // Two first sendings under one id at once are two messages: the one the receipt refuses is written with none.
     return write(!first).catch((error: unknown) => {
       if (!again && error instanceof AlreadyCommitted) return overtaken(error.result) ? answered(error.result) : write(false);
@@ -1320,7 +1356,8 @@ async function turnOf(store: Store, sealKey: Buffer, runId: string, text: unknow
  *  (refuseCancelled), its harness offered, and the message check's host asked about its
  *  text as an attach turn's is (message-check.ts). Resolves with the text to run and record: the text cut once of what
  *  the run holds, the text the host read, never cut afresh after. Refused, unanswered, or naming a person the server did
- *  not name, it rejects in words, and the command never runs. Nothing is written: the command is no message. */
+ *  not name, it rejects in words, and the command never runs. Nothing is written but the end of a place another person
+ *  shares: the command is no message. */
 export async function attachCheck(store: Store, sealKey: Buffer, runId: string, text: unknown, refuseHarness: (harness: string) => Promise<void>, said?: unknown, data?: string): Promise<string> {
   try {
     return await checkOf(store, sealKey, runId, text, refuseHarness, said, data);
@@ -1344,5 +1381,11 @@ async function checkOf(store: Store, sealKey: Buffer, runId: string, text: unkno
   await guards.refuseHarness(moment.harness ?? DEFAULT_HARNESS);
   const checked = await guards.cutHeld(runId, text);
   await refuseUnlessAllowed(messageCheckOf(store.settings, sealKey, data), async () => ({ agent_id: moment.agentId, run_id: runId, workspace: (await store.runs.workspace(runId)) ?? null, caller: caller ?? null, labels: { ...(await store.runs.get(runId))?.labels }, source: "attach", text: checked }));
+  // Its record is read by the run's model as a message is (live-place.ts).
+  await (await import("../live-place.js")).otherWrote(store, runId, caller);
   return checked;
 }
+
+/** Before the record of a person's `!command` goes to the model: a place somebody else shares with the run by then is
+ *  shared no longer (live-place.ts otherWrote), though it was not when the command began. */
+export const attachWrote = async (store: Store, sealKey: Buffer, runId: string, said?: unknown): Promise<void> => (await import("../live-place.js")).otherWrote(store, runId, provenCaller(sealKey, runId, said), true);

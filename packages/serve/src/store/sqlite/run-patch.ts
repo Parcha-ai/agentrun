@@ -3,6 +3,7 @@
 // runs.update and for the journal's commit (store/journal), which stages the patch and calls this inside its own
 // transaction: the run's end and its outbox rows commit with the journal's last entry, or none of them do. The fence is
 // the first statement: `WHERE id = ? AND epoch = ?` changing no row throws Fenced, and the caller's transaction rolls back.
+import { endsLive, forgetsRead } from "../live-place-keys.js";
 import { CapFenced, CENSUS_UNSCANNED, endedReason, Fenced, lastMessageId, NEVER_DELIVERED, RUNNER_STALE_MS, STOPPED_WHILE_SENDING, UNANSWERED_AT_CANCEL, WAKE_OPENS, WITHDRAWN_BY_STOP, type AlsoRow, type Claim, type ImportedFrom, type RunOutcome, type RunLabels, type RunPatch, type RunRow, type RunState } from "../store.js";
 import { machineFailed, NOT_A_LEARNING_RUN, reopenableRun } from "../run-life-sql.js";
 import { FINAL_SQL, isFinalRunState } from "../run-states.js";
@@ -100,6 +101,8 @@ export async function applyRunPatch(tx: Pick<SqliteExecutor, "run" | "get" | "al
   // Released, the run holds nothing a runner showed: its run_live row goes in the same transaction, so a run read ended
   // never shows a running tool or a partial answer beside it.
   if (ending) await tx.run("DELETE FROM run_live WHERE run_id = ?", claim.runId);
+  // And the place its person shared while it worked (live-place.ts), which a park ends too, unless it says otherwise.
+  if (ending || (patch.state === "parked" && !patch.sharesOn)) await tx.run(...endsLive(claim.runId, ending ? "done" : "other"));
   // And its computer sessions' viewer hand-overs, every kind: a run read ended never names a viewer.
   if (ending) await tx.run("DELETE FROM computer_viewers WHERE run_id = ?", claim.runId);
   // And its agent sessions' hand-overs (agent-attach.ts): a run read ended takes no attach.
@@ -382,6 +385,7 @@ export async function refuseLeftovers(tx: Pick<SqliteExecutor, "run" | "get" | "
       await tx.run("UPDATE commands SET taken_at = ? WHERE run_id = ? AND taken_at IS NULL AND refused IS NULL AND kind = 'cancel'", now, runId);
       await nameUntaken(tx, runId, now);
       await tx.run("UPDATE commands SET taken_at = ?, refused = ? WHERE run_id = ? AND taken_at IS NULL", now, endedReason("stopped"), runId);
+      await tx.run(...forgetsRead(runId));
       await eraseLaunchSecrets(tx, runId, census);
       return "cancelled";
     }
@@ -416,6 +420,7 @@ export async function refuseLeftovers(tx: Pick<SqliteExecutor, "run" | "get" | "
       AND NOT (${dialect.jsonNotFalse(body, ["reopens"])}) AND ${dialect.jsonText(body, ["origin"])} IS NULL AND ${dialect.jsonText(body, ["feedback"])} IS NULL`, now, WITHDRAWN_BY_STOP, runId);
   }
   await tx.run(`UPDATE commands SET taken_at = ?, refused = ?, ${settledBody(dialect)} WHERE run_id = ? AND taken_at IS NULL`, now, endedReason(state), runId);
+  await tx.run(...forgetsRead(runId));
   // The run is over: the secrets its launch held for its life go with this same commit. A message that opens it again
   // hands its own (runs.reopen).
   await eraseLaunchSecrets(tx, runId, census);
