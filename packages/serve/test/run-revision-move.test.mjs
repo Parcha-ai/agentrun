@@ -225,15 +225,18 @@ test("on pi a person's follow-up names a version beside the turn it follows and 
   assert.deepEqual(kept, [["Go on.", undefined], [undefined, false]]);
 });
 
-/** Agent `mover`, `runs` runs of it after a turn each, and its version `kept`, whose computer keeps files. `on.write` is called before a message is written, `on.asked` as a move asks what a run's team was
- *  given; `written` has the texts of the messages that tried to open a run again. */
+/** Agent `mover`, `runs` runs of it after a turn each, and its version `kept`, whose computer keeps files. `on.write` is called before a message is written, `on.go` right before each try to open a run again
+ *  with "Go on."; `written` has the texts of the messages that tried to open a run again. */
 async function toKept(t, runs) {
   const on = {}, written = [];
   const opened = async (...args) => {
     const store = await openStore(...args);
-    const [get, reopen] = [store.settings.get, store.runs.reopen];
-    t.mock.method(store.settings, "get", async function (key) { if (key.startsWith("run_holds_place:")) await on.asked?.(); return get.call(this, key); });
-    t.mock.method(store.runs, "reopen", function (run, command, ...more) { written.push(command.body.text); return reopen.call(this, run, command, ...more); });
+    const { reopen } = store.runs;
+    t.mock.method(store.runs, "reopen", async function (run, command, ...more) {
+      written.push(command.body.text);
+      if (command.body.text === "Go on.") await on.go?.();
+      return reopen.call(this, run, command, ...more);
+    });
     return store;
   };
   const { api, data, store, edit, start, send } = await server(t, { runner: false, openStore: opened, beforeSubmit: () => on.write?.() });
@@ -286,13 +289,13 @@ test("another's turn that ends while a move to a computer that keeps files is wr
 test("a move to a computer that keeps files with a turn ended at each of three tries writes nothing and says to send it again, which it takes under the same key", { timeout: 120_000 }, async (t) => {
   const { store, send, on, written, ids: [run], kept, other, said } = await toKept(t, 1);
   const { revisionId } = await store.runs.get(run);
-  on.asked = () => other(run);
+  on.go = () => other(run);
   const move = () => send(run, { content: "Go on.", revision: kept }, { "idempotency-key": "move-1" });
   const { status, body: { error } } = await move();
   assert.deepEqual([status, error.code, error.message], [503, "unavailable", "The run moved on while this message was written, so nothing was: send it again."]);
   assert.equal(written.length, 3);
   assert.deepEqual([(await store.runs.get(run)).revisionId, (await said(run)).includes("Go on.")], [revisionId, false]);
-  delete on.asked;
+  delete on.go;
   assert.equal((await move()).status, 202);
   assert.deepEqual([(await store.runs.get(run)).revisionId, (await said(run)).filter((text) => text === "Go on.").length], [kept, 1]);
 });
