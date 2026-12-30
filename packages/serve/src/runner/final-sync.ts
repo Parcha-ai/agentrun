@@ -13,7 +13,7 @@ import type { ClaimComputer } from "../workspace/computer-for-claim.js";
 import { type StepMarks, stepNow } from "../step-marks.js";
 import { keepCutCommands } from "./loop/cut-commands.js";
 import type { ReleaseRoom, SettleHook } from "./loop/release.js";
-import { FINAL_SYNC_MAX_MS, FINAL_SYNC_MS, finalSyncFailedLine, LATE, type LostCopy, lostOf, MOVED_EVERY_MS } from "../workspace/synced-folder.js";
+import { FINAL_SYNC_MAX_MS, FINAL_SYNC_MS, finalSyncFailedLine, LATE, type LostCopy, lostOf, MOVED_EVERY_MS, unkeptWords } from "../workspace/synced-folder.js";
 import { leftOutLine, type outputsOf } from "./machine-files.js";
 
 /** How long the final sync may stand still, and the most it waits while it moves (workspace/synced-folder.ts, where a
@@ -41,12 +41,13 @@ const leftOutWords = (entries: number): string =>
   `The run's folder holds more than can be saved, so ${entries} ${entries === 1 ? "file or folder of it was" : "files and folders of it were"} not saved. The rest is saved.`;
 
 /** What `lost` says on the run's root (FOLDER_SYNC_FAILED). Entries that can't be kept are named, with why and what to do,
- *  through the run's `redact`: a name is the agent's own text. */
+ *  through the run's `redact` (unkeptWords): a name is a program's own text. `left_out`: how many entries are missing,
+ *  where all the rest is saved. */
 export function lostNote(lost: LostCopy, provider: string, deadlineMs: number, redact: (text: string) => string, computer?: string): CopyLostNote {
   const timedOut = lost.late === true;
   const over = lost.left === undefined ? undefined : leftOutWords(lost.left);
-  const words = lost.unkept === undefined ? (over ?? finalSyncFailedWords(timedOut ? deadlineMs : undefined)) : `${over === undefined ? "" : `${over} `}Not saved in the run's folder: ${redact(lost.unkept)}.${over === undefined ? " The rest is saved." : ""}`;
-  return { words, code: lost.code, timed_out: timedOut, deadline_ms: deadlineMs, provider, at: Date.now(), ...(computer === undefined ? {} : { computer }) };
+  const words = lost.unkept === undefined ? (over ?? finalSyncFailedWords(timedOut ? deadlineMs : undefined)) : `${over === undefined ? "" : `${over} `}Not saved in the run's folder: ${unkeptWords(lost.unkept, redact)}.${over === undefined && lost.leftOut !== undefined ? " The rest is saved." : ""}`;
+  return { words, code: lost.code, timed_out: timedOut, deadline_ms: deadlineMs, provider, at: Date.now(), ...(lost.leftOut === undefined ? {} : { left_out: lost.leftOut }), ...(computer === undefined ? {} : { computer }) };
 }
 
 /** The entry that takes back what the run's root says of a copy that did not land, where the claim took the same computer
@@ -65,7 +66,7 @@ async function sayLost(lost: LostCopy, final: Pick<FinalSync, "provider" | "comp
 
 /** `lost` said where both its readers look: one alertable line on the runner's log, then the run's root. */
 async function tellLost(lost: LostCopy, final: Pick<FinalSync, "provider" | "computer">, deadlineMs: number, told: Told, harness: Pick<Harness, "commit">): Promise<void> {
-  told.log(finalSyncFailedLine({ run: told.runId, provider: final.provider, code: lost.code, deadlineMs }));
+  told.log(finalSyncFailedLine({ run: told.runId, provider: final.provider, code: lost.code, deadlineMs, ...(lost.leftOut === undefined ? {} : { leftOut: lost.leftOut }) }));
   await sayLost(lost, final, deadlineMs, told.redact, harness);
 }
 

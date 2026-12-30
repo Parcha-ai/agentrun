@@ -347,26 +347,31 @@ test("a copy read over the run's channel that still moves at its deadline is let
   assert.ok(room.ms > 0);
 });
 
-test("a copy that left out an entry it can't keep names it on the run's root, across the run's channel and at a park's keep too, cut of the run's secrets and never on the log; over a cap as well, both are said", async (t) => {
-  const unkept = "made-up-secret\\b (its name holds a backslash: rename or remove it)";
+test("a copy that left out entries names them on the run's root, across the run's channel and at a park's keep too, cut of the run's secrets, and how many there and on the log, never which; one that left more unsaved gives no number", async (t) => {
+  const unkept = { named: [{ path: "made-up-secret\\b", dir: false, reason: "name" }], count: 1, entries: 3 };
   const cut = (text) => text.replaceAll("made-up-secret", "[redacted]");
-  const shown = cut(unkept);
-  const answer = (code, more) => ({ ok: false, error: { code, message: `not saved: ${unkept}`, unsaved: { paths: [], left: () => true, unkept, ...more } } });
-  for (const [final, words] of [
-    [answer("refused", {}), `Not saved in the run's folder: ${shown}. The rest is saved.`],
-    [answer("limit", { leftEntries: 7 }), `The run's folder holds more than can be saved, so 7 files and folders of it were not saved. The rest is saved. Not saved in the run's folder: ${shown}.`],
+  const shown = 'Not saved in the run\'s folder: "[redacted]\\\\b" (its name holds a backslash: rename or remove it).';
+  const over = "The run's folder holds more than can be saved, so 7 files and folders of it were not saved. The rest is saved.";
+  const answer = (code, more) => ({ ok: false, error: { code, message: "not saved", unsaved: { paths: [], left: () => true, ...more } } });
+  for (const [final, words, leftOut] of [
+    [answer("refused", { unkept }), `${shown} The rest is saved.`, 3],
+    [answer("limit", { leftEntries: 7 }), over, 7],
+    [answer("limit", { leftEntries: 7, unkept }), `${over} ${shown}`, 10],
+    [answer("refused", { unkept, paths: ["slow.bin"] }), shown, undefined],
+    [{ ok: false, error: { code: "unreachable", message: "the computer is away" } }, "The run's final sync failed, so files written in its computer since the last sync may be missing from the run's folder.", undefined],
   ]) {
     const root = await runRoot(t);
     const lines = [];
     await finalSyncRelease(await overChannel(t, { provider: "daytona", sync: async () => final, copy: async () => undefined, moves: () => 1 }), { ...told(lines), redact: cut })(root.harness, roomOf());
-    assert.deepEqual((await root.said()).map(({ data }) => data.words), [words]);
+    assert.deepEqual((await root.said()).map(({ data }) => [data.words, data.left_out, "left_out" in data]), [[words, leftOut, leftOut !== undefined]]);
     assert.equal(lines.length, 1);
+    assert.equal(/ left_out=(\d+)/.exec(lines[0])?.[1], leftOut?.toString());
     assert.doesNotMatch(lines[0], /backslash|made-up/);
   }
   const root = await runRoot(t);
-  const keep = keepOf({ keeps: "sandbox", keepRow: async () => false, finalSync: { provider: "daytona", lostAtKeep: async () => ({ code: "refused", unkept }) } }, cut);
+  const keep = keepOf({ keeps: "sandbox", keepRow: async () => false, finalSync: { provider: "daytona", lostAtKeep: async () => ({ code: "refused", unkept, leftOut: 3 }) } }, cut);
   assert.equal(await keep(undefined, root.harness), false);
-  assert.deepEqual((await root.said()).map(({ data }) => data.words), [`Not saved in the run's folder: ${shown}. The rest is saved.`]);
+  assert.deepEqual((await root.said()).map(({ data }) => [data.words, data.left_out]), [[`${shown} The rest is saved.`, 3]]);
 });
 
 test("a wait on a copy holds no process open once its release has left it", async () => {

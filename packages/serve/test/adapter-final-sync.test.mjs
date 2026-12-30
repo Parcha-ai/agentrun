@@ -60,6 +60,7 @@ test("a final sync that fails is said once on the run's root, before the end, an
   const failed = await ended(t, () => ({ ok: false, error: { code: "unavailable", message: "the disk is away" } }));
   assert.equal(failed.said.length, 1, "said once");
   assert.equal(failed.said[0].data.code, "unavailable");
+  assert.ok(!("left_out" in failed.said[0].data) && !("left_out" in failed.view.folder_sync_failed), "what is missing is not known");
   assert.deepEqual(failed.order, [["sync", "running"], ["settle"]]);
   assert.deepEqual(outcomeOf(failed.row), outcomeOf(clean.row), "the run's outcome is its own");
 });
@@ -69,6 +70,7 @@ test("a final sync of a folder over a cap, what fits saved: the run says how man
   const words = "the run's folder holds 30002 entries, more than 20000, the most a synced folder holds, so this is not saved: deps/ (30001 entries, 212 MiB). The rest is saved";
   const over = await ended(t, () => ({ ok: false, error: { code: "limit", message: words, unsaved: { paths: [], left: () => false, leftEntries: 30001 } } }));
   assert.deepEqual(over.said.map((entry) => [entry.data.code, entry.data.timed_out, entry.data.words]), [["limit", false, "The run's folder holds more than can be saved, so 30001 files and folders of it were not saved. The rest is saved."]]);
+  assert.deepEqual([over.said[0].data.left_out, over.view.folder_sync_failed.left_out], [30001, 30001]);
   assert.deepEqual(outcomeOf(over.row), outcomeOf(clean.row));
 });
 
@@ -84,6 +86,7 @@ async function lastCopy(before, now, shut) {
     async call(method, { path }) {
       if (method === "files.list" && shut !== undefined && path === at(shut)) return { ok: false, error: { code: "denied", message: "permission denied" } };
       if (method === "files.list") return { ok: true, value: { entries: state.entries, truncated: false } };
+      if (method === "files.stat") return { ok: true, value: { ...state.entries.find((one) => one.path === path), mode: 0o700 } };
       if (method === "files.read") return { ok: true, value: { data: "eA==", size: 1, eof: true } };
       return { ok: false, error: { code: "unsupported", message: method } };
     },
@@ -106,7 +109,7 @@ test("the last copy of a folder with a name that can't be stored, or a folder it
   assert.deepEqual([...named.files].sort(), ["old", ...fresh].sort());
   const words = "Not saved in the run's folder: \"[redacted]\\\\b\\nc\" (its name holds a backslash: rename or remove it). The rest is saved.";
   assert.deepEqual(one.said.map((entry) => [entry.data.code, entry.data.timed_out, entry.data.words]), [["refused", false, words]]);
-  assert.deepEqual([one.view.folder_sync_failed.reason, one.view.folder_sync_failed.message], ["failed", words]);
+  assert.deepEqual([one.view.folder_sync_failed.reason, one.view.folder_sync_failed.message, one.view.folder_sync_failed.left_out], ["failed", words, 1]);
   assert.deepEqual(outcomeOf(one.row), outcomeOf(clean.row));
 
   const shut = await lastCopy(["d/", "d/a", "d/b", "old"], ["d/", ...fresh], "d");
