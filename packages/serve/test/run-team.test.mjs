@@ -474,16 +474,15 @@ test("a lead's cap is told and counted in the dollars its person reads, a raise 
   await spend(worker, 0.501);
   assert.equal((await last.list()).workers[0].cost_usd, 1.01);
   assert.match(await last.start("b", 9), /ended ones are counted as at most \$1\.01: \$8\.99 is left/);
-  // An open worker whose last request passed its limit counts what it spent.
-  const hold = join(one.dir, "never");
+  // An open worker, asleep here, whose last request passed its limit counts what it spent.
   const past = await leads({ max_cost_usd: 6, host_cap: { usd: 12, rate: 2 } }, 1);
-  assert.equal((await one.call({ action: "start", agent_id: "w1", name: "a", content: calls([team({ action: "list" })], `Hold until ${hold}.`), max_cost_usd: 5 }, { run: past.run, money: await money(past.run) })).name, "a");
+  const sleeps = calls([["wake", { action: "set", reason: "Look again.", in_s: 36_000 }]]);
+  assert.equal((await one.call({ action: "start", agent_id: "w1", name: "a", content: sleeps, max_cost_usd: 5 }, { run: past.run, money: await money(past.run) })).name, "a");
   const open = await one.started("a", past.run);
-  await follow(one.api, open, ["working"], { deadlineMs: 60_000 });
+  await one.is(open);
   assert.match(await past.start("b", 5.01), /open workers may spend \$5 .*\$5 is left/);
   await spend(open, 2.6);
   assert.match(await past.start("b", 5), /open workers may spend \$5\.2 .*\$4\.8 is left/);
-  await one.stop(open);
   // The team's words tell no rate.
   assert.doesNotMatch(JSON.stringify([await last.list(), await last.start("b", 9)]), /rate|host_cap/);
 });

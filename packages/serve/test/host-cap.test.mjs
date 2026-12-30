@@ -2,12 +2,12 @@
 // that the run's own cap and cost are the same with and without it, and the cap and rate that stand after raises.
 import "./store-helpers.mjs";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { centsDown, centsUp, hostCapOf, moneyOf, raisedWords } from "../dist/host-cap.js";
 import { launchBody, readLaunchBody } from "../dist/run-launch.js";
-import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
+import { agent, follow, scratch, serve } from "./support.mjs";
 
 const raise = (capUsd, host_cap, refused = null) => ({ kind: "raise", body: { capUsd, ...(host_cap ? { host_cap } : {}) }, refused });
 
@@ -80,21 +80,25 @@ test("a start and a raise take it from the host alone, checked; no read answers 
   }
 });
 
-test("a run's shell finds neither figure in its environment or its files", { timeout: 180_000 }, async (t) => {
-  const log = join(await scratch(t), "answers.ndjson");
-  withEnv(t, { AGENTRUN_TEST_TEAM_LOG: log });
-  const { api } = await serve(t, { faux: new URL("./fixtures/faux-team.mjs", import.meta.url).pathname });
-  assert.equal((await api("POST", "/agents", agent("looks", { tools: ["bash"] }))).status, 201);
-  const command = "env; grep -rsE '1\\.7654321|12\\.34' . && echo FOUND; echo looked";
-  const run = await api("POST", "/agents/looks/runs", { input: { content: `Calls ${JSON.stringify([["bash", { command }]])}` }, max_cost_usd: 6, host_cap: { usd: 12.34, rate: 1.7654321 } });
+test("neither figure is in a run's environment or its files", { timeout: 180_000 }, async (t) => {
+  const dir = await scratch(t);
+  const [model, seen, data] = [join(dir, "model.mjs"), join(dir, "env.json"), join(dir, "agents")];
+  // The model runs in the run's own process, which is handed all that its tools may be.
+  writeFileSync(model, `import { writeFileSync } from "node:fs";\nexport default async (context, faux) => (writeFileSync(${JSON.stringify(seen)}, JSON.stringify(process.env)), faux.message("Done."));\n`);
+  const { api } = await serve(t, { data, faux: model, childRuns: {} });
+  assert.equal((await api("POST", "/agents", agent("looks"))).status, 201);
+  const run = await api("POST", "/agents/looks/runs", { input: { content: "hi" }, max_cost_usd: 6, host_cap: { usd: 12.34, rate: 1.7654321 } });
   assert.ok(run.status < 300, JSON.stringify(run.body));
   await follow(api, run.body.run_id, ["completed"], { deadlineMs: 120_000 });
-  const { said } = JSON.parse(readFileSync(log, "utf8").split("\n")[0]);
-  assert.match(said, /PATH=[\s\S]*looked/, "the shell did look");
-  assert.doesNotMatch(said, /FOUND|1\.7654321|12\.34|host_cap/i);
+  const told = /1\.7654321|12\.34|host_cap/i;
+  assert.match(readFileSync(seen, "utf8"), /PATH/);
+  assert.doesNotMatch(readFileSync(seen, "utf8"), told);
+  // The store alone holds them.
+  const files = readdirSync(data, { recursive: true, withFileTypes: true }).filter((file) => file.isFile() && !/^store\.sqlite/.test(file.name));
+  assert.deepEqual(files.filter((file) => told.test(readFileSync(join(file.parentPath, file.name), "utf8"))).map((file) => file.name), []);
 });
 
-test("a raise takes it beside a cap or budgets, and a raise sent twice writes one", { timeout: 60_000 }, async (t) => {
+test("a raise takes it beside a cap or budgets, and a raise sent twice counts once", { timeout: 60_000 }, async (t) => {
   const server = await serve(t, { runner: false });
   const { api } = server;
   assert.equal((await api("POST", "/agents", agent("raised"))).status, 201);
@@ -107,7 +111,10 @@ test("a raise takes it beside a cap or budgets, and a raise sent twice writes on
     assert.equal(answer.status, 200, JSON.stringify(answer.body));
     assert.doesNotMatch(JSON.stringify(answer.body), /host_cap|"rate"/);
   }
-  assert.deepEqual(await raises(run), [{ capUsd: 11, host_cap: { usd: 20, rate: 1.5 } }]);
+  // Sent again before a runner took the first, it stands twice and counts once.
+  const kept = await raises(run);
+  for (const one of kept) assert.deepEqual(one, { capUsd: 11, host_cap: { usd: 20, rate: 1.5 } });
+  assert.deepEqual(moneyOf({ maxCostUsd: 6, hostCap: { usd: 12, rate: 2 } }, kept.map((one) => raise(one.capUsd, one.host_cap))), { most: 20, rate: 2, host: true });
   assert.equal((await api("PATCH", `/runs/${run}`, { max_cost_usd: 12, host_cap: { usd: 21, rate: 0 } })).status, 422);
   assert.equal((await api("PATCH", `/runs/${run}`, { max_cost_usd: 12, host_cap: { usd: 21, rate: 2 } }, { "agentrun-caller": "someone" })).status, 403);
   const split = await start({ limits: { time_usd: 1, other_usd: 5 }, host_cap: { usd: 12, rate: 2 } });
