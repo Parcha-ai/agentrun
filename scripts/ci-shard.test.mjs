@@ -129,6 +129,32 @@ test("AGENTRUN_TEST_RESULTS keeps each node --test suite's results by name, and 
   assert.doesNotMatch(text, /planted/);
 });
 
+test('a test file still open after its last test is ended and fails by its name, with what it started; the files beside it and the suite after it run', { timeout: 90_000 }, async (t) => {
+  const root = repo('left-open', {
+    'test/open.test.mjs': `
+      import { spawn } from 'node:child_process';
+      import { createServer } from 'node:net';
+      import test from 'node:test';
+      test('leaves a server and a child that holds its output', () => { createServer().listen(0, '127.0.0.1'); spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60_000)'], { stdio: 'inherit' }); });
+    `,
+    'test/failed.test.mjs': `
+      import { createServer } from 'node:net';
+      import test from 'node:test';
+      test('its clean-up fails before the server closes', (t) => { createServer().listen(0, '127.0.0.1'); t.after(() => { throw new Error('planted: the folder is not empty'); }); });
+      test('the test after it', () => new Promise((resolve) => setTimeout(resolve, 1500)));
+    `,
+    'test/slow.test.mjs': "import test from 'node:test'; test('takes longer than the bound', () => new Promise((resolve) => setTimeout(resolve, 2500)));",
+  });
+  const { status, output, seconds } = await shard(t, root, 'any-1', { CI_SHARD_TEST_TIMEOUT_MS: '60000', CI_SHARD_TIMEOUT_MS: '60000', CI_SHARD_LEFT_OPEN_MS: '1000', AGENTRUN_TEST_RESULTS: join(scratch, 'left-open-results') });
+  assert.equal(status, 1, output);
+  for (const name of ['open', 'failed']) assert.match(output, new RegExp(`^test-run: LEFT OPEN .*${name}\\.test\\.mjs was still there 1 s after its last test`, 'm'), output);
+  assert.match(output, /LEFT OPEN .*open\.test\.mjs .*1 processes it started/, output);
+  assert.doesNotMatch(output, /LEFT OPEN .*slow\.test\.mjs/, 'a test longer than the bound is left alone');
+  for (const name of ['the test after it', 'takes longer than the bound']) assert.match(output, new RegExp(`✔ ${name}`), output);
+  assert.match(output, /^test-run: 1 of 1 files ended; 1 tests, 1 passed/m, 'the suite after it ran');
+  assert.ok(seconds < 25, `${seconds} s`);
+});
+
 test("a suite that runs as a whole gets a folder of its own for its results: pi-browser's script keeps them there, and fails for a file that exits with 0 before its last test", { timeout: 90_000 }, async (t) => {
   const kept = join(scratch, 'whole-results');
   const run = async (name, files) => {
