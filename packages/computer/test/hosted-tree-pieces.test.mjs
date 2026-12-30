@@ -210,6 +210,7 @@ async function folder(connection, files, { copied = true, more = [], shut = [], 
 			const answer = shut.includes(params.path) ? { ok: false, error: { code: "denied", message: `${params.path}: permission denied` } } : { ok: true, value: { entries, truncated: false } };
 			return Promise.resolve(copied ? byCopies(answer) : answer);
 		}
+		if (method === "files.stat" && shut.includes(params.path)) return Promise.resolve({ ok: true, value: { type: "dir", size: 0, mode: 0o700, mtimeMs: 1 } });
 		if (method === "files.stat" && stat) return Promise.resolve({ ok: true, value: stat(params.path) });
 		if (method === "files.read" && params.path.startsWith("/work/")) reads.push(params.path);
 		if (method === "tar.pull.begin") asked.push(params.path);
@@ -599,7 +600,7 @@ test("a folder that can't be read rules out every downloaded tar above it, saved
 	const hidden = "/work/tree/p020/private";
 	const { connection } = await world(t, all);
 	const { sync, asked, reads, puts } = await folder(connection, all, { shut: [hidden], more: [{ path: hidden, type: "dir", size: 0, mode: 0o700, mtimeMs: 1 }] });
-	assert.equal((await sync.sync()).ok, true);
+	assert.deepEqual((await sync.sync()).error.unsaved.unkept, { named: [{ path: "tree/p020/private", dir: true, reason: "unreadable" }], count: 1, entries: 1 });
 	assert.deepEqual(asked.filter((path) => path === "/work/tree" || path === "/work/tree/p020" || path === hidden), []);
 	assert.ok(asked.length >= 39);
 	assert.deepEqual(puts().sort(), names(all));
@@ -619,9 +620,28 @@ test("a folder whose saved files can't be read any more rules out every download
 	list({ ...spread(0, 40), "/work/tree/private/x": Buffer.from("") }, () => 1, ["/work/tree/private/x"]);
 	const told = await sync.sync();
 	assert.equal(told.error?.code, "refused");
-	assert.match(told.error.unsaved.unkept, /"tree\/private\/"/);
+	assert.deepEqual(told.error.unsaved.unkept.named, [{ path: "tree/private", dir: true, reason: "unreadable" }]);
 	assert.ok(!asked.includes("/work/tree"));
 	assert.deepEqual(puts().slice(before).sort(), names(spread(1, 40)));
+	assert.deepEqual(sink.calls.filter(([call]) => call === "remove"), []);
+});
+
+test("a folder that can't be read in one saved while it was filled: no tar above it, and all the rest is saved", async (t) => {
+	const all = evenly(0, 1500);
+	const { connection } = await world(t, all);
+	const shut = [];
+	const more = [];
+	const { sync, sink, asked, puts, list } = await folder(connection, evenly(0, 930), { shut, more });
+	assert.equal((await sync.sync()).ok, true);
+	const before = puts().length;
+	asked.length = 0;
+	const hidden = `${Object.keys(all)[0].slice(0, Object.keys(all)[0].lastIndexOf("/"))}/private`;
+	shut.push(hidden);
+	more.push({ path: hidden, type: "dir", size: 0, mode: 0o700, mtimeMs: 1 });
+	list(all);
+	assert.deepEqual((await sync.sync()).error.unsaved.unkept.named, [{ path: hidden.slice("/work/".length), dir: true, reason: "unreadable" }]);
+	assert.deepEqual(asked.filter((path) => `${hidden}/`.startsWith(`${path}/`)), []);
+	assert.deepEqual(puts().slice(before).sort(), names(evenly(930, 1500)));
 	assert.deepEqual(sink.calls.filter(([call]) => call === "remove"), []);
 });
 
@@ -632,7 +652,7 @@ test("a name that can't be stored rules out no downloaded tar above it: the fold
 	const { sync, asked, reads, puts } = await folder(connection, all, { more: [{ path: "/work/tree/p020/a\\b", type: "file", size: 2, mode: 0o644, mtimeMs: 1 }] });
 	const told = await sync.sync();
 	assert.equal(told.error?.code, "refused");
-	assert.match(told.error.unsaved.unkept, /its name holds a backslash/);
+	assert.deepEqual(told.error.unsaved.unkept.named, [{ path: "tree/p020/a\\b", dir: false, reason: "name" }]);
 	assert.deepEqual([asked, reads], [["/work/tree"], []]);
 	assert.deepEqual(puts().sort(), names(all));
 });
