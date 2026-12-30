@@ -153,6 +153,8 @@ async function play(t, harness, { handed, alone, kind = "stop", second = false, 
   const { server } = opened;
   const runners = [];
   const runs = runsOfLoops();
+  // Before the clean-up, so that it closes first: a killed runner's run ends once the request it waits on is gone.
+  const llm = await model(t, failed ? ["fail"] : handed ? ["read", "hold"] : ["silent"]);
   t.after(async () => {
     for (const runner of runners) await runner.close().catch(() => {});
     try {
@@ -163,7 +165,6 @@ async function play(t, harness, { handed, alone, kind = "stop", second = false, 
     }
   });
   const program = PROGRAMS[harness];
-  const llm = await model(t, failed ? ["fail"] : handed ? ["read", "hold"] : ["silent"]);
   if (harness !== "pi") await linkHarnesses(dir);
   await server.agents.create({ id: "agent-2", name: "Agent" }, { id: "rev-2", kind: "agentic", body: { instructions: "Answer briefly.", harness, tools: ["read"] } });
   await server.runs.create({ id: RUN, agentId: "agent-2", revisionId: "rev-2" }, { body: { input: { content: "Say hello." }, title: "t", place: { mode: "runner" }, harness, model: program.model, ...(capped ? { max_cost_usd: 0.15 } : harness === "pi" ? { max_cost_usd: 5 } : {}) } });
@@ -328,6 +329,8 @@ async function cutPlay(t, { ends, cut, message, behind = false, gap = false, mor
   const { server } = opened;
   const runners = [];
   const runs = runsOfLoops();
+  // Before the clean-up, so that it closes first: a killed runner's run ends once the request it waits on is gone.
+  const llm = await model(t, ends === "failed" ? Array(FAILS[harness] ?? 1).fill("fail") : [ends === "answered" ? "text" : "silent"]);
   t.after(async () => {
     for (const runner of runners) await runner.close().catch(() => {});
     try {
@@ -337,7 +340,6 @@ async function cutPlay(t, { ends, cut, message, behind = false, gap = false, mor
       rmSync(dir, { recursive: true, force: true });
     }
   });
-  const llm = await model(t, ends === "failed" ? Array(FAILS[harness] ?? 1).fill("fail") : [ends === "answered" ? "text" : "silent"]);
   if (harness !== "pi") await linkHarnesses(dir);
   let released = 0;
   let made = 0;
@@ -511,6 +513,8 @@ async function wokenPlay(t, { lost, fails }) {
   const { server } = opened;
   const runners = [];
   const runs = runsOfLoops();
+  // Before the clean-up, so that it closes first: a killed runner's run ends once the request it waits on is gone.
+  const llm = await model(t, [fails]);
   t.after(async () => {
     for (const runner of runners) await runner.close().catch(() => {});
     try {
@@ -520,7 +524,6 @@ async function wokenPlay(t, { lost, fails }) {
       rmSync(dir, { recursive: true, force: true });
     }
   });
-  const llm = await model(t, [fails]);
   if (!fails) llm.go();
   await server.agents.create({ id: "agent-2", name: "Agent" }, { id: "rev-2", kind: "agentic", body: { instructions: "Answer briefly.", harness: "pi", tools: ["read"] } });
   await server.runs.create({ id: RUN, agentId: "agent-2", revisionId: "rev-2" }, { body: { input: { content: "Say hello." }, title: "t", place: { mode: "runner" }, harness: "pi", model: PROGRAMS.pi.model, max_cost_usd: 5 } });
