@@ -1,5 +1,5 @@
 // A person's zone, from a request to the one day it is needed for (person-day.ts).
-import { dayIn } from "./environment.js";
+import { dayIn, runZone } from "./environment.js";
 import { readLaunchBody, type RunLaunch } from "./run-launch.js";
 import type { Store } from "./store/index.js";
 import { personDayOf } from "./person-day.js";
@@ -18,12 +18,15 @@ export function takeZone(sent: Json): { readonly body: Json; readonly zone?: str
 }
 
 /** What a message's row keeps of the day at `at` for a person in `zone`: the day, and whether the person's words before it
- *  in run `id` had another. Where none before it says its day, the one the run began on is taken: its agent may go on with
- *  what it was told then. */
-export async function dayWithMessage(store: Pick<Store, "runs" | "commands">, id: string, zone: string, at: Date): Promise<{ readonly day: string; readonly changed: boolean }> {
+ *  in run `id` had another. Where none before it says its day, the day its agent was told at the start is taken (runZone):
+ *  it may go on with that. */
+export async function dayWithMessage(store: Pick<Store, "runs" | "commands" | "triggers">, id: string, zone: string, at: Date): Promise<{ readonly day: string; readonly changed: boolean }> {
   const day = dayIn(at, zone);
-  const before = (await store.commands(id, 0)).map((command) => personDayOf((command.body as { person_day?: unknown } | null)?.person_day)).findLast((one) => one !== undefined)
-    ?? readLaunchBody((await store.runs.launch(id)).body)?.personDay ?? dayIn(new Date((await store.runs.get(id))!.startedAt), zone);
+  let before = (await store.commands(id, 0)).map((command) => personDayOf((command.body as { person_day?: unknown } | null)?.person_day)).findLast((one) => one !== undefined);
+  if (before === undefined) {
+    const launch = readLaunchBody((await store.runs.launch(id)).body);
+    before = launch?.personDay ?? dayIn(new Date((await store.runs.get(id))!.startedAt), await runZone(store, launch?.inputOrigin));
+  }
   return { day, changed: before !== day };
 }
 

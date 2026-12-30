@@ -183,7 +183,8 @@ for (const harness of ["pi", "codex"]) test(`${harness}: words written before mi
   assert.deepEqual((await read(store, id)).slice(2), [`And now?${line(today("UTC"))}`, "And then?"]);
 });
 
-test("a day is said where the agent would take another one for it", async () => {
+test("a day is said where the agent would take another one for it", async (t) => {
+  withEnv(t, { TZ: "UTC" });
   const saturday = "Saturday 2 January 2027", sunday = "Sunday 3 January 2027";
   assert.equal(dayToSay(undefined, undefined), undefined);
   assert.equal(dayToSay(saturday, undefined), saturday);
@@ -192,12 +193,32 @@ test("a day is said where the agent would take another one for it", async () => 
   for (const runs of [[sunday, sunday], [saturday, sunday], [sunday, saturday]]) assert.equal(dayToSay(saturday, runs), saturday);
   assert.equal(dayToSay(saturday, [saturday], true), saturday);
 
-  const commands = [], began = new Date("2027-01-02T20:00:00Z"), store = { runs: { launch: async () => ({ body: { input: {} } }), get: async () => ({ startedAt: began.getTime() }) }, commands: async () => commands };
+  const commands = [], launch = { input: { content: "Go on" }, place: { mode: "runner" } };
+  let began = new Date("2027-01-02T20:00:00Z");
+  const store = {
+    runs: { launch: async () => ({ body: launch }), get: async () => ({ startedAt: began.getTime() }) }, commands: async () => commands,
+    triggers: { get: async () => ({ source: { kind: "schedule", cron: "0 20 * * *", timezone: "America/New_York" } }) },
+  };
   const at = (iso) => dayWithMessage(store, "run", "America/New_York", new Date(iso));
   const evening = await at("2027-01-03T04:30:00Z");
   assert.deepEqual(evening, { day: saturday, changed: false });
   // The first to name a zone in a run that began the day before: its agent may still go by that day.
   assert.deepEqual(await at("2027-01-03T13:00:00Z"), { day: sunday, changed: true });
+  // It is the day the agent was told, not the one it was for the person then: begun on Sunday by the server's clock.
+  began = new Date("2027-01-03T01:00:00Z");
+  assert.deepEqual(await at("2027-01-03T15:00:00Z"), { day: sunday, changed: false });
+  assert.deepEqual(await at("2027-01-03T04:30:00Z"), { day: saturday, changed: true });
+  // Nor the other way round: told Saturday while it was Sunday already in Berlin, its agent may still go by Saturday.
+  began = new Date("2027-01-02T23:30:00Z");
+  assert.deepEqual(await dayWithMessage(store, "run", "Europe/Berlin", new Date("2027-01-03T10:00:00Z")), { day: sunday, changed: true });
+  began = new Date("2027-01-03T01:00:00Z");
+  // A schedule's run was told the day of the schedule's zone.
+  Object.assign(launch, { trigger: { id: "tr-1", firing_key: "one" }, input_origin: { kind: "trigger", trigger_id: "tr-1", source: "schedule", owner: true } });
+  assert.deepEqual(await at("2027-01-03T15:00:00Z"), { day: sunday, changed: true });
+  assert.deepEqual(await at("2027-01-03T04:30:00Z"), { day: saturday, changed: false });
+  delete launch.trigger;
+  delete launch.input_origin;
+  began = new Date("2027-01-02T20:00:00Z");
   commands.push({ body: { text: "And tomorrow?", person_day: evening.day } }, { body: { text: "Said without a zone" } });
   assert.deepEqual(await at("2027-01-03T04:50:00Z"), { day: saturday, changed: false });
   assert.deepEqual(await at("2027-01-03T13:00:00Z"), { day: sunday, changed: true });
