@@ -37,11 +37,11 @@ export const OFFLOAD_LEFT_MS = OFFLOAD_LIFE_MS + OFFLOAD_LAND_MS;
 export const OFFLOAD_LET_GO_MS = 15_000;
 /** How often a claim looks again for one it or an earlier claim left. */
 const LOOK_AGAIN_MS = 60_000;
-/** The least time between the two lists in a row that must miss a computer whose create was never answered. */
+/** The least time between asking for the two lists in a row that must miss a computer whose create was never answered. */
 const MISSED_TWICE_MS = 10_000;
-/** When each such row was first missed since it was last seen, by its store's rows and its name: this process's alone, so
- *  another one starts again from its own first list. */
-const missed = new WeakMap<object, Map<string, number>>();
+/** Of each such row, by its store's rows and its name: when the last list that saw its computer was asked for, and when the
+ *  first that missed it since. This process's alone, so another one starts again from its own first list. */
+const looked = new WeakMap<object, Map<string, { readonly seen?: number; readonly missed?: number }>>();
 
 /** Whether a row is still under the name it was opened with, before its computer has an id. */
 const waiting = (row: Pick<ComputerIntervalRow, "providerId">): boolean => row.providerId.startsWith(OFFLOAD_MAKING);
@@ -123,8 +123,8 @@ export async function letGoLeft(deps: LeftDeps, of: LeftOf): Promise<number> {
   const secrets: string[] = [];
   let open: ComputerIntervalRow[] = [];
   if (!intervals?.made) return 0;
-  const misses = missed.get(intervals) ?? new Map<string, number>();
-  missed.set(intervals, misses);
+  const looks = looked.get(intervals) ?? new Map<string, { readonly seen?: number; readonly missed?: number }>();
+  looked.set(intervals, looks);
   try {
     // A row being made says its claim in its name; one that has its id is read off its computer's label below.
     open = (await intervals.forRun(runId)).filter((row) => row.kind === OFFLOAD && row.endedAt === null);
@@ -139,11 +139,13 @@ export async function letGoLeft(deps: LeftDeps, of: LeftOf): Promise<number> {
     const close = async (row: ComputerIntervalRow): Promise<void> => {
       if (waiting(row)) await intervals.made!(row.provider, row.providerId, null);
       else await ended(row, row.providerId);
-      misses.delete(row.providerId);
+      looks.delete(row.providerId);
       open = open.filter((one) => one !== row);
     };
     const made = await offloadProvider(deps, secrets).catch((error: unknown) => (error instanceof Error ? error.message : String(error)));
     const labels = { [RUN_LABEL]: runId, [RUN_ROLE_LABEL]: OFFLOAD, [RUN_SERVER_LABEL]: await serverIdOf(deps.store), ...(of.startedAt === undefined ? {} : { [RUN_START_LABEL]: String(of.startedAt) }) };
+    // What a list says is of when it was asked for, however late it comes: two asked for at one moment are one miss.
+    const asked = now();
     const listed = typeof made === "string" ? fail("refused", made) : await within(OFFLOAD_LET_GO_MS, made.provider.list(labels, { starting: true }));
     if (!listed.ok || typeof made === "string") {
       log(`run ${runId}'s second computer could not be asked for: ${redactedProviderText(listed.ok ? "" : listed.error, secrets)}`);
@@ -155,7 +157,7 @@ export async function letGoLeft(deps: LeftDeps, of: LeftOf): Promise<number> {
       const epoch = epochOf(one.labels);
       if (Object.entries(labels).some(([key, value]) => one.labels[key] !== value)) continue;
       const row = open.find((row) => row.providerId === one.ref.id) ?? (epoch.ok ? open.find((row) => waiting(row) && row.providerId.includes(`#${epoch.value}#`)) : undefined);
-      if (row) misses.delete(row.providerId);
+      if (row) looks.set(row.providerId, { seen: Math.max(asked, looks.get(row.providerId)?.seen ?? asked) });
       if (!epoch.ok || epoch.value >= of.below) {
         if (row) kept.add(row.providerId);
         continue;
@@ -171,6 +173,7 @@ export async function letGoLeft(deps: LeftDeps, of: LeftOf): Promise<number> {
       if (!row) continue;
       if (waiting(row)) await intervals.made(row.provider, row.providerId, one.ref.id);
       await ended(row, one.ref.id);
+      looks.delete(row.providerId);
       open = open.filter((left) => left !== row);
     }
     for (const row of open) {
@@ -180,10 +183,12 @@ export async function letGoLeft(deps: LeftDeps, of: LeftOf): Promise<number> {
         // miss it, as it has no id to be deleted by. Of one with an id one listing is no proof either: it is deleted by
         // its id, where its own labels say it is this one, and only an ok says it is gone.
         if (waiting(row)) {
-          if (now() - row.startedAt < OFFLOAD_LAND_MS) continue;
-          const first = misses.get(row.providerId);
-          if (first === undefined) misses.set(row.providerId, now());
-          if (first === undefined || now() - first < MISSED_TWICE_MS) continue;
+          if (asked - row.startedAt < OFFLOAD_LAND_MS) continue;
+          const { seen, missed } = looks.get(row.providerId) ?? {};
+          // Asked for before one that saw it: it says nothing of the time since.
+          if (seen !== undefined && asked <= seen) continue;
+          if (missed === undefined) looks.set(row.providerId, { ...(seen === undefined ? {} : { seen }), missed: asked });
+          if (missed === undefined || asked - missed < MISSED_TWICE_MS) continue;
         } else {
           if (!(await of.may())) return open.length;
           const released = await deleted(made.provider, row.providerId, labels);
