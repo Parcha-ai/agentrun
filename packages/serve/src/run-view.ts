@@ -479,6 +479,8 @@ export interface RunView {
   harness: string;
   /** The provider of the model login its host supplies (its launch's `model_access`); absent for a run on a key. */
   modelLogin?: HostLoginProvider;
+  /** It works on a computer that exists already, which its launch names (RunCreate `computer`). */
+  existingComputer?: true;
   /** Imported history (`agentrun-serve import`): the source it ran in; absent for a run started here. */
   imported?: { source: string; session: string };
   kind: RevisionKind;
@@ -740,8 +742,10 @@ export interface RunMoment {
    *  (trigger-targets.ts). Absent only where a caller builds a moment by hand. */
   readonly harness?: string;
   /** The provider of the model login its host supplies (run.modelLogin): what brings the run back to a claim waits while a
-   *  runner that can't read its launch is there (runner/presence.ts refuseLoginTurnWhileEarlierRunner). */
+   *  runner that can't read its launch is there (runner/presence.ts refuseTurnWhileEarlierRunner). */
   readonly modelLogin?: HostLoginProvider;
+  /** It works on a computer that exists already (run.existingComputer): waits for the same. */
+  readonly existingComputer?: true;
   /** Where an imported run came from (run.imported?.source); absent for a run started here. An imported run takes no act. */
   readonly importedSource?: string;
   /** A cancel is in flight (run.cancel), whether or not its end is written yet. */
@@ -839,6 +843,7 @@ export function momentOf(run: RunView, facts: RunFacts, live: boolean, canReadQu
     kind: run.kind,
     harness: run.harness,
     ...(run.modelLogin ? { modelLogin: run.modelLogin } : {}),
+    ...(run.existingComputer ? { existingComputer: true as const } : {}),
     ...(run.imported ? { importedSource: run.imported.source } : {}),
     cancelled: run.cancel,
     terminal,

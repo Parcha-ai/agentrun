@@ -1346,10 +1346,12 @@ __all__ = [
     "RunComputerImage",
     "RunCreate",
     "RunCreateArchilDisk",
+    "RunCreateComputer",
     "RunCreateGoal",
     "RunCreateHostScope",
     "RunCreateInline",
     "RunCreateInlineArchilDisk",
+    "RunCreateInlineComputer",
     "RunCreateInlineGoal",
     "RunCreateInlineHostScope",
     "RunCreateInlineLimits",
@@ -4507,6 +4509,9 @@ class _RunSummaryComputerRequired(TypedDict):
 
 
 class RunSummaryComputer(_RunSummaryComputerRequired, total=False):
+    existing: Literal[True]
+    in_use: bool
+    answered_at: str
     image: str | RunSummaryComputerImage
     gpu: RunSummaryComputerGpu
     cpus: float
@@ -8754,6 +8759,9 @@ class _RunComputerRequired(TypedDict):
 
 
 class RunComputer(_RunComputerRequired, total=False):
+    existing: Literal[True]
+    in_use: bool
+    answered_at: str
     image: str | RunComputerImage
     gpu: RunComputerGpu
     cpus: float
@@ -10889,6 +10897,7 @@ class RunCreateInline(_RunCreateInlineRequired, total=False):
     subagents: RunCreateInlineSubagents
     github: Literal["operator"]
     egress: Literal["open"]
+    computer: RunCreateInlineComputer
     model_access: RunCreateInlineModelAccess
     goal: RunCreateInlineGoal
     cap_pricing: Literal["expected"]
@@ -10952,6 +10961,13 @@ class RunCreateInlineSubagents(TypedDict, total=False):
     enabled: bool
     max_depth: int
     max_threads: int
+
+
+class RunCreateInlineComputer(TypedDict):
+    kind: Literal["sandbox"]
+    provider: Literal["archil"]
+    existing: str
+    folder: str
 
 
 class RunCreateInlineModelAccess(TypedDict):
@@ -11696,6 +11712,7 @@ class RunCreate(_RunCreateRequired, total=False):
     subagents: RunCreateSubagents
     github: Literal["operator"]
     egress: Literal["open"]
+    computer: RunCreateComputer
     model_access: RunCreateModelAccess
     goal: RunCreateGoal
     cap_pricing: Literal["expected"]
@@ -11754,6 +11771,13 @@ class RunCreateSubagents(TypedDict, total=False):
     enabled: bool
     max_depth: int
     max_threads: int
+
+
+class RunCreateComputer(TypedDict):
+    kind: Literal["sandbox"]
+    provider: Literal["archil"]
+    existing: str
+    folder: str
 
 
 class RunCreateModelAccess(TypedDict):
@@ -12556,6 +12580,7 @@ class Features(_FeaturesRequired, total=False):
     model_login_store: bool
     operator_system: bool
     egress_open: bool
+    existing_computer: bool
     run_mcp_grants: bool
     media_program: bool
     inline_media_program: bool

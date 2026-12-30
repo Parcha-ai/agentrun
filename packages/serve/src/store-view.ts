@@ -846,6 +846,7 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
     agentId: row.agent,
     harness,
     ...(launch?.modelAccess || launch?.modelAccessMoves ? { modelLogin: (launch.modelAccess ?? launch.modelAccessMoves!.login).provider } : {}),
+    ...(launch?.existingComputer ? { existingComputer: true as const } : {}),
     ...(row.importedFrom ? { imported: { source: row.importedFrom.source, session: row.importedFrom.session } } : {}),
     kind: row.kind,
     ...(outcome ? { outcome } : {}),
@@ -1694,23 +1695,24 @@ export async function listingOverStore(store: Store, runId: string, deps: ViewDe
     live: run.live,
     until: expiries.length ? Math.min(...expiries) : null,
     flags,
-    factory: { activity, observed: factoryObserved(run.launch) } satisfies Record<keyof KeptFactory, unknown>,
+    factory: { activity, observed: factoryObserved(run.launch), existingComputer: run.launch?.existingComputer !== undefined } satisfies Record<keyof KeptFactory, unknown>,
   };
 }
 
 /** What a listing keeps for the Agent Factory (RunListing.factory): the run's factory projection as the build's view gave
  *  it (`activity`: its watermark of that build's snapshot, its source, controls, last activity, GitHub work and children,
  *  all of which move only with a write that moves the run's mark), and who the run is observed through (`observed`), which
- *  a scoped list reads at each request (factory-activity.ts observationOf): a lease renewed writes nothing to the run. */
-export type KeptFactory = { readonly activity: Omit<FactoryActivity, "observation">; readonly observed: FactoryObserved };
+ *  a scoped list reads at each request (factory-activity.ts observationOf): a lease renewed writes nothing to the run.
+ *  `existingComputer`: whether its start named its computer (RunCreate `computer`), so that list reads no other run's launch. */
+export type KeptFactory = { readonly activity: Omit<FactoryActivity, "observation">; readonly observed: FactoryObserved; readonly existingComputer: boolean };
 
 /** What `listing` keeps for the Agent Factory, cut again of the server's secrets as `listedItem` cuts its item when they
  *  moved since its build; undefined for a listing built before one was kept, which a scoped list builds again, once. */
 export function keptFactory(listing: KeptListing, serverSecrets: readonly string[], passing: readonly string[] = []): KeptFactory | undefined {
   const kept = listing.factory;
   if (!isObject(kept) || !isObject(kept.activity) || !isObject(kept.observed)) return undefined;
-  const { activity, observed } = kept as unknown as KeptFactory;
-  return { activity: cutAtServe(listing, activity, serverSecrets, passing) as KeptFactory["activity"], observed };
+  const { activity, observed, existingComputer } = kept as unknown as KeptFactory;
+  return { activity: cutAtServe(listing, activity, serverSecrets, passing) as KeptFactory["activity"], observed, existingComputer: existingComputer === true };
 }
 
 /** What a listing was cut of: the server's secrets but for the `passing` ones among them (ViewDeps.passingSecrets). A
