@@ -28,6 +28,8 @@ export const WAKE_KEPT_PAST_MS = 86_400_000;
 /** How long after an event a run is woken with it, so that checks which end together, or a review and what follows it, are
  *  one message. */
 export const WAKE_SETTLE_MS = 30_000;
+/** That time for a worker's message to its lead: it may wait for the answer. */
+export const LETTER_SETTLE_MS = 5_000;
 
 /** The wake `target` is, or undefined for any other trigger's. */
 export function wakeOf(target: unknown): Wake | undefined {
