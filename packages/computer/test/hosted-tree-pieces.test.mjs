@@ -257,6 +257,37 @@ test("a copy that breaks off part way is made anew for what it did not bring, tw
 	}
 });
 
+test("a piece whose call lost its answer is asked for again, twice at most, and the tar goes on from it; a tar whose first call lost it is begun anew, twice at most, before the daemon's line is taken", async (t) => {
+	for (const [what, lose, tars, line = false] of [
+		["one call", (k, n) => k === 3 && n === 1, 1],
+		["two in a row", (k, n) => k === 3 && n <= 2, 1],
+		["three in a row", (k, n) => k === 3 && n <= 3, 2],
+		["the call that starts the tar", (k, n) => k === 1 && n === 1, 2],
+		["that call twice", (k, n) => k === 1 && n <= 2, 3],
+		["that call each time", (k) => k === 1, 3, true],
+	]) {
+		const files = many();
+		const { fake, m, connection, notes, slow } = await world(t, files);
+		const exec = fake.host.exec.bind(fake.host);
+		const asked = new Map();
+		fake.host.exec = async (id, argv, ctx) => {
+			const kind = /# agentrun-computer: (tree-pieces|tree-next)/.exec(argv.join("\n"))?.[1];
+			if (kind === undefined) return exec(id, argv, ctx);
+			const k = kind === "tree-pieces" ? 1 : Number(argv.at(-1));
+			asked.set(k, (asked.get(k) ?? 0) + 1);
+			const proc = await exec(id, argv, ctx);
+			if (lose(k, asked.get(k))) throw new Error("socket hang up");
+			return proc;
+		};
+		const { sync, puts, reads } = await folder(connection, files);
+		assert.equal((await sync.sync()).ok, true, what);
+		assert.deepEqual(puts().sort(), names(files), what);
+		assert.equal(fake.trees.length, tars, what);
+		assert.deepEqual([reads, slow() > 0, notes.length], [[], line, line || what === "three in a row" ? 1 : 0], `${what}: ${notes}`);
+		assert.deepEqual(await left(m), [], what);
+	}
+});
+
 test("a copy anew counts each file's bytes once against what a sync reads", async (t) => {
 	const files = many();
 	const { connection } = await world(t, files, { treePieces: (n) => (n < 3 ? { failsAt: n + 1 } : "ok") });
