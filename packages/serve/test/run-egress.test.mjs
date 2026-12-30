@@ -873,6 +873,20 @@ test("a pane start joins a live pane only when both have the same egress \"none\
   assert.deepEqual([await runsOf("listed-pane"), await runsOf("offline-pane")], [1, 1], "nothing more was made");
 });
 
+test("a start that names no egress never joins a live pane whose egress can't be read, the server token's neither: a retryable 503 and nothing made", { timeout: 120_000 }, async (t) => {
+  const { api, made, runsOf, data } = await paneServer(t);
+  assert.equal((await made("offline-pane")).status, 201);
+  const pane = (extra = {}) => api("POST", "/agents/offline-pane/runs", { input: { content: "" }, pane: "codex", ...extra });
+  const offline = await pane(NONE);
+  assert.equal(offline.status, 202, JSON.stringify(offline.body));
+  await editLaunch(data, offline.body.run_id, (body) => ({ ...body, egress: "none-v2" }));
+  for (const extra of [{}, { labels: { team: "one" } }]) {
+    const answer = await pane(extra);
+    assert.deepEqual([answer.status, answer.body.error?.code, answer.body.error?.retryable], [503, "unavailable", true], JSON.stringify(answer.body));
+  }
+  assert.equal(await runsOf("offline-pane"), 1, "nothing more was made");
+});
+
 test("a kept launch with a word nobody knows makes no computer, as a runner from before egress \"none\" meets it", { timeout: 120_000 }, async (t) => {
   const { api, store, made, data } = await paneServer(t);
   assert.equal((await made("boxed")).status, 201);

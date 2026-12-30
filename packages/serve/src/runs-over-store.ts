@@ -1348,10 +1348,10 @@ const hostDrivenRefusal: Readonly<Record<HostDriven, (runId: string) => string>>
 };
 
 /** A live pane whose computer has no network (egress "none") is joined only by a start that asks the same: every other
- *  start of it is refused, the server token's too. A launch that doesn't read is left to the checks beside this one. */
+ *  start of it is refused, the server token's too. A launch that doesn't read is a retryable 503 (heldEgressOf), never
+ *  taken for a pane with a network. */
 async function refuseUnaskedOfflinePane(runs: Pick<Store["runs"], "launch">, runId: string): Promise<void> {
-  const held = await runs.launch(runId).catch(() => undefined);
-  if (readLaunchBody(held?.body)?.egress !== RUN_EGRESS_NONE) return;
+  if ((await heldEgressOf(runs, runId, `The live pane's launch (run ${runId}) could not be read just now to check its egress: start again.`)) !== RUN_EGRESS_NONE) return;
   throw new ApiError("agent_not_runnable", `The live pane's computer has no network (egress "none"), and this start does not ask for that. Start it with egress "none", or end the pane (run ${runId}) first.`);
 }
 
