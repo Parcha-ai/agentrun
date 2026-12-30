@@ -1081,6 +1081,8 @@ interface ClaimReads {
   readonly passOn?: () => Promise<boolean>;
   /** ComputerForClaimDeps.onPauseWait, for the run's own computer. */
   readonly onPauseWait?: (waiting: boolean) => void;
+  /** ComputerForClaimDeps.onComputerSilent, for the run's own computer. */
+  readonly onComputerSilent?: (since: number | undefined) => void;
   /** The Claude login the claim read for this run (staysInRunner), handed down as it was read: none, and a turn-on after
    *  its claim never moves it onto a login its claim did not check; one, and the runner reads the setting again at the
    *  run's start (claudeLogin), handing it only when both reads name the same folder. */
@@ -1943,6 +1945,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
           ...(typeof ask.stopRun === "function" ? { stopRun: async (words: string) => void (await ask.stopRun!(String(words))) } : {}),
           ...(reads.passOn ? { passOn: reads.passOn } : {}),
           ...(reads.onPauseWait ? { onPauseWait: reads.onPauseWait } : {}),
+          ...(reads.onComputerSilent ? { onComputerSilent: reads.onComputerSilent } : {}),
           ...(typeof ask.turnedOff === "string" ? { turnedOff: ask.turnedOff } : {}),
           ...(ask.signal instanceof AbortSignal ? { signal: ask.signal } : {}),
           // The runner's own read of its close: the signal above is the run's process's, its reason words by now.
@@ -2584,6 +2587,16 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
   let waitsForPause = false;
   const handable = (): boolean => heldByClients || waitsForPause;
   let latest: HeldState | undefined;
+  /** Since when the claim's computer gives no sign of life (ComputerForClaimDeps.onComputerSilent). */
+  let silentSince: number | undefined;
+  /** When the run's process last posted its state, once the runner has said something of the computer since. */
+  let latestAt = Date.now();
+  let toldAt: number | undefined;
+  /** What the run's live row says: its process's own state, and the runner's word on its computer, whatever it posted. */
+  const heldNow = (): HeldState | undefined => {
+    if (toldAt === undefined && silentSince === undefined) return latest;
+    return { tools: latest?.tools ?? [], ...(latest?.partial ? { partial: latest.partial } : {}), ...(silentSince === undefined ? {} : { computerSilentSince: silentSince }), ...(toldAt === undefined ? {} : { toldAt }) };
+  };
   let started: Promise<LoopEnd> | undefined;
   /** Resolved once the run's process has its channel (or its start failed first): a command or a stop handed over
    *  before then waits for it, as the dispatch buffers what comes before its inner loop is chosen. */
@@ -2932,7 +2945,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         // run on a sandbox), the same way (fd 6): the one address its hand-over names.
         const front = runAttachCliOf(launch.harness ?? harnessOfBody(revision.body as { harness?: string }), revision.body, launch.place, launch.existingComputer !== undefined) ? await openRunViewer(deps, claim.runId, log, "attach front") : undefined;
         mark("runner.viewer", at);
-        const heldSide = isolatedHeldFor({ ...deps, env: claimEnv, resultCheck, claimedPlane: capped.plane }, { claim, run: runRow, launch, revision, claimed: gatewayKey ? withGatewayKey(claimed, gatewayKey) : claimed, signal: loopDeps.signal, ...(loopDeps.claimGone ? { claimGone: loopDeps.claimGone } : {}), stopped: AbortSignal.any([loopDeps.signal, personStop.signal]), mailStop, login, ...(onepasswordRead ? { onepassword: onepasswordRead } : {}), ...(loopDeps.incarnation ? { incarnation: loopDeps.incarnation } : {}), ...(loopDeps.handBack ? { handBack: loopDeps.handBack } : {}), ...(loopDeps.passOn ? { passOn: loopDeps.passOn } : {}), onPauseWait: (waiting) => { waitsForPause = waiting; loopDeps.heldForClients?.(handable()); }, ...(viewer ? { viewer: viewer.at } : {}), ...(front ? { front: front.at } : {}), ...(isolation.kind === "uid" && slot !== undefined ? { slotUid: slotId(slot) } : {}), archil: archilBegun, ...claimFlushBounds(loopDeps) }, cut, log, bigs);
+        const heldSide = isolatedHeldFor({ ...deps, env: claimEnv, resultCheck, claimedPlane: capped.plane }, { claim, run: runRow, launch, revision, claimed: gatewayKey ? withGatewayKey(claimed, gatewayKey) : claimed, signal: loopDeps.signal, ...(loopDeps.claimGone ? { claimGone: loopDeps.claimGone } : {}), stopped: AbortSignal.any([loopDeps.signal, personStop.signal]), mailStop, login, ...(onepasswordRead ? { onepassword: onepasswordRead } : {}), ...(loopDeps.incarnation ? { incarnation: loopDeps.incarnation } : {}), ...(loopDeps.handBack ? { handBack: loopDeps.handBack } : {}), ...(loopDeps.passOn ? { passOn: loopDeps.passOn } : {}), onPauseWait: (waiting) => { waitsForPause = waiting; loopDeps.heldForClients?.(handable()); }, onComputerSilent: (since) => { silentSince = since; toldAt = latestAt; loopDeps.live?.(heldNow); }, ...(viewer ? { viewer: viewer.at } : {}), ...(front ? { front: front.at } : {}), ...(isolation.kind === "uid" && slot !== undefined ? { slotUid: slotId(slot) } : {}), archil: archilBegun, ...claimFlushBounds(loopDeps) }, cut, log, bigs);
         // A run's end asks for this claim's ledger writes before it reads its late stop (LoopDeps.ledgerSettled), and its
         // end commit asks again (journalTarget): the two waits share one release margin (endLedgerWaits), so a write that
         // outlasted the first gets no second whole margin, and the end's reads between them take none of it.
@@ -3122,6 +3135,8 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
                 return void loopDeps.modelAsked?.();
               case "live":
                 latest = (args[0] ?? undefined) as HeldState | undefined;
+                latestAt = Date.now();
+                toldAt = undefined;
                 keeps = args[1] === true;
                 return undefined;
               case "log":
@@ -3164,7 +3179,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
                 throw new ClaimRefused(`the runner has no ${method} for a run`);
             }
           });
-          loopDeps.live?.(() => latest);
+          loopDeps.live?.(heldNow);
           at = stepNow();
           const reach = await mcpReachOf(deps);
           const init = {

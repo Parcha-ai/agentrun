@@ -870,6 +870,7 @@ export interface components {
     learning?: "on" | "off";
     caller?: boolean;
     caller_revoke?: boolean;
+    computer_silent?: boolean;
     model_key_spent_wait?: boolean;
     replay_only?: boolean;
     tool_quotas?: boolean;
@@ -1436,6 +1437,9 @@ export interface components {
       reason: string;
       refused_at: string;
     }[];
+    computer_silent?: {
+      since: string;
+    };
     approvals?: "ask" | "never";
     last_progress_at?: string | null;
     recordings?: {

@@ -478,6 +478,12 @@ export interface LoopDeps {
 export interface HeldState {
   readonly tools: readonly { readonly callId: string; readonly name: string; readonly args?: unknown; readonly output?: string }[];
   readonly partial?: { readonly text: string };
+  /** The last sign of life of the claim's computer, in ms, while it gives none and is tried again
+   *  (ComputerForClaimDeps.onComputerSilent). Said by the runner alone, never a loop. */
+  readonly computerSilentSince?: number;
+  /** When the loop itself last said its state, in ms, on a row written for the runner's word alone: that word is no progress
+   *  of the run's turn (store-view.ts lastProgressAt). */
+  readonly toldAt?: number;
 }
 
 export type LoopFactory = (deps: LoopDeps) => Loop;
