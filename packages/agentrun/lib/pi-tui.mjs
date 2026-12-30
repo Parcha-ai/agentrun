@@ -616,6 +616,15 @@ export class PiScreen {
   keep(line, lost) { this.kept = line === undefined ? undefined : lost ? "unsure" : "unsent"; if (line) this.say(line, "warning"); }
   restore(text) { if (text) this.editor.setText([text, this.editor.getText()].filter(Boolean).join("\n")), this.ui.requestRender(); }
 
+  /** A refused message's words go back above what was typed meanwhile, and below those refused just before it. */
+  giveBack(text) {
+    const now = this.editor.getText();
+    const above = this.refused && (now === this.refused || now.startsWith(`${this.refused}\n`)) ? this.refused : "";
+    this.refused = above ? `${above}\n${text}` : text;
+    this.editor.setText(above ? this.refused + now.slice(above.length) : [text, now].filter(Boolean).join("\n"));
+    this.ui.requestRender();
+  }
+
   /** What a POST sends. The words of a message whose answer was lost go again as they went, under its key, so they are
    *  still one message. */
   outgoing(raw, { mode, id, at } = {}) {
@@ -765,7 +774,7 @@ export class PiScreen {
       if (!answer.disconnected) {
         this.unbegun = this.unbegun.filter((one) => one !== sent);
         if (this.stopRequest?.next === sent) this.stopRequest = undefined;
-        this.restore(text);
+        this.giveBack(text);
       }
       this.refusal(answer.error, asked.send.type);
     });

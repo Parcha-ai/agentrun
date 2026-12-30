@@ -1897,6 +1897,26 @@ for (const [kind, working, submitKey] of [["prompt", false, "\r"], ["steer", tru
   assert.deepEqual(hub.got[1].event, { type: working ? "steer" : "prompt", message: "first message\ntyped meanwhile" });
 });
 
+test("two messages sent one after the other and both refused come back in the order they were sent, above words typed meanwhile", async (t) => {
+  const hub = await hubOf(t, { history: HISTORY, open: true });
+  hub.acks = false;
+  const { term } = await tuiOf(t, hub);
+  await until(async () => (await term.screen()).includes("Working."), "attached");
+  for (const [n, words] of ["first words", "second words"].entries()) {
+    await term.type(words);
+    await term.type("\r");
+    await until(() => hub.got.length === n + 1, `${words} sent`);
+  }
+  await term.type("draft");
+  for (const { ack } of [...hub.got]) hub.send({ ack, error: { message: `agentrun: refused ${ack}` } });
+  await until(async () => (await term.screen()).includes(`refused ${hub.got[1].ack}`), "both refused");
+  await settle();
+  assert.equal(hub.got.length, 2, "nothing is sent again by itself");
+  await term.type("\r");
+  await until(() => hub.got.length === 3, "sent with Enter");
+  assert.deepEqual(hub.got[2].event, { type: "steer", message: "first words\nsecond words\ndraft" });
+});
+
 test("locally refused commands and a refused Esc do not restore text into the editor", async (t) => {
   const hub = await hubOf(t, { history: HISTORY, open: true });
   hub.acks = false;
