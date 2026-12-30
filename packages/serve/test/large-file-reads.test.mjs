@@ -4,10 +4,11 @@
 // the errors of one read, and never joins two versions of a file.
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
-import { appendFileSync, existsSync, readFileSync, renameSync, rmSync, statSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, readFileSync, renameSync, rmSync, statSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import { duplexPair } from "node:stream";
 import { test } from "node:test";
+import { popplerPrograms, skipIfMissing } from "../../../scripts/test-program.mjs";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { pdfPages } from "../dist/pdf-pages.js";
 import { ANSWER_BYTES, PIECE_BYTES, runBigWrites } from "../dist/runner/big-writes.js";
@@ -93,7 +94,6 @@ async function popplerStandIns(t) {
   process.env.PATH = `${bin}${delimiter}${saved}`;
   return () => readFileSync(given, "utf8").trim();
 }
-const poppler = ["pdfinfo", "pdftoppm", "pdftotext"].every((name) => process.env.PATH.split(delimiter).some((dir) => existsSync(join(dir, name))));
 
 for (const attached of [false, true]) {
   const where = attached ? ", its folder attached to a computer" : "";
@@ -101,7 +101,7 @@ for (const attached of [false, true]) {
   test(`a PDF just over 32 MiB in a run's own process is drawn${where}`, async (t) => {
     const { work, at, put, reads } = await heldFiles(t, { attached });
     const pdf = put("big.pdf", pdfOf(MAX_FRAME + 1));
-    const given = poppler ? undefined : await popplerStandIns(t);
+    const given = skipIfMissing(popplerPrograms) ? await popplerStandIns(t) : undefined;
     const drawn = await pdfPages({ path: "big.pdf" }, { work });
     assert.equal(drawn.pageCount, 1);
     assert.equal(drawn.pages.length, 1);

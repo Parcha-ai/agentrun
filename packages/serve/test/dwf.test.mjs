@@ -6,6 +6,7 @@ import { existsSync } from "node:fs";
 import { mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
+import { pdfPrograms, skipIfMissing } from "../../../scripts/test-program.mjs";
 import { parsePointerWarning } from "@parcha/agentrun-dsl";
 import { completer } from "../dist/llm.js";
 import { MAX_PAGE_PX, pagesStem, pdfPages } from "../dist/pdf-pages.js";
@@ -24,6 +25,7 @@ function pdf(file, title) {
 }
 
 test("pdf_pages draws a document's first pages into the run's work directory, with its text; a PNG passes through", async (t) => {
+  if (skipIfMissing(pdfPrograms, t)) return;
   const dir = await scratch(t);
   const [docs, work] = [join(dir, "docs"), join(dir, "work")];
   await mkdir(docs);
@@ -115,6 +117,7 @@ const FAUX_DECISIONS = new URL("../scripts/dwf-smoke/faux-decisions.mjs", import
 // flight: those finish and keep their receipts, nothing new starts while paused, and the resume completes the map. The
 // graph answers live throughout.
 test("a run's graph reads while it goes and while it is paused mid-map at maxConcurrency 4, live and never waiting on a busy store", async (t) => {
+  if (skipIfMissing(pdfPrograms, t)) return;
   const dir = await scratch(t);
   const docs = join(dir, "docs");
   await mkdir(docs);
@@ -411,6 +414,7 @@ test("a finished run's graph never says paused: not after a pause that raced its
 });
 
 test("a tool that fails in a map item fails that item only when the map collects: the others run, the run completes", async (t) => {
+  if (skipIfMissing(pdfPrograms, t)) return;
   const dir = await scratch(t);
   const docs = join(dir, "docs");
   await mkdir(docs);
