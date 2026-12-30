@@ -32,6 +32,9 @@ const press = (el: Element) => act(async () => (el as HTMLElement).click());
 const tile = (name: string) => until(() => document.querySelector(`[data-worker="run-${name}"]`));
 const says = async (name: string, words: string) => { const at = await tile(name); await until(() => at.textContent?.includes(words)); };
 
+/** Closing a worker takes a step back that lands later: waited for, or it lands in the next test. */
+const wentBack = () => until(() => !(history.state as { worker?: unknown } | null)?.worker);
+
 describe("the page of a run that leads a team", () => {
   it("opens on the team, with a tile for each worker and what the team cost", async () => {
     await page(t.lead, [t.working, t.asleep, t.done]);
@@ -226,6 +229,7 @@ describe("the page of a run that leads a team", () => {
     const worker = await until(() => document.querySelector('aside[aria-label="Worker"]'));
     await press(button("Team", worker)!);
     expect(document.querySelector('aside[aria-label="Worker"]')).toBeNull();
+    await wentBack();
   });
   it("closes the open worker on the browser's Back, and stays on the lead's page", async () => {
     history.replaceState(null, "", "#/runs/lead");
@@ -248,7 +252,7 @@ describe("the page of a run that leads a team", () => {
     await act(async () => { team.click(); team.click(); });
     expect(back).toHaveBeenCalledTimes(1);
     back.mockRestore();
-    await until(() => !(history.state as { worker?: unknown } | null)?.worker);
+    await wentBack();
     expect(beside()).toBeNull();
   });
   it("heads a worker's page with its name, and shows no trigger as what started it", async () => {
