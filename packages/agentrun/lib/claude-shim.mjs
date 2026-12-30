@@ -567,7 +567,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     push({ type: "user", message: { role: "user", content: [{ type: "text", text: STOPPED }] }, parent_tool_use_id: null, uuid: randomUUID() });
   };
   const write = ({ id, at, text }) => {
-    if (typeof id !== "string" || !Number.isSafeInteger(at) || typeof text !== "string") return;
+    if (typeof id !== "string" || !Number.isSafeInteger(at) || typeof text !== "string" || id === stoppedAt?.id) return;
     if (writing?.id !== id || writing.at !== at) {
       written();
       streamed({ type: "message_start", message: begun(id, []) });
@@ -578,17 +578,21 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     streamed({ type: "content_block_delta", index: at, delta: { type: "text_delta", text } });
   };
   // The next Esc is of the message that waits behind the turn just stopped. The TUI sends none on until it has seen that
-  // turn end, which the run says only once it is over: it is told so at once, and that work goes on. An answer that was
-  // being written stands again as it was, until the run says how it ended.
+  // turn end, which the run says only once it is over: it is told so at once, and that work goes on. At that end it draws
+  // the message that waits. So an answer that is being written is drawn as stopped before it, and no more pieces of it are.
+  let stoppedAt; // that answer, its text so far
   const stopsNext = () => {
-    const cut = writing;
-    if (cut) cut.cut = false;
+    stoppedAt = writing ?? stoppedAt;
     written();
     idle();
-    if (!cut) return starts();
-    write(cut);
-    writing.cut = true;
-    last = "starts";
+    works ? starts() : awaitsNext();
+  };
+  /** What is drawn of `shown`: all, but of that answer, where it ended whole all the same, the rest, or nothing. */
+  const restOf = (shown) => {
+    if (shown.type !== "assistant" || shown.message?.id !== stoppedAt?.id || !Array.isArray(shown.message.content)) return shown;
+    const had = stoppedAt.text;
+    const content = shown.message.content.map((block) => (block.type === "text" && block.text.startsWith(had) ? { ...block, text: block.text.slice(had.length) } : block)).filter((block) => block.type !== "text" || block.text.trim());
+    return content.length ? { ...shown, message: { ...shown.message, content } } : undefined;
   };
   // The stopped turn has ended, and that message's has not begun: the sign of work stays between the two, for `nextMs`.
   const awaitsNext = () => {
@@ -669,7 +673,8 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       for (const block of blocksOf(shown, "tool_use")) waiting.add(block.id);
     }
     if (shown.type === "user") for (const block of blocksOf(shown, "tool_result")) waiting.delete(block.tool_use_id);
-    push(shown, shown.type === "user" && !toolOutput(shown) ? "client" : "worker");
+    const rest = isLive && stoppedAt ? restOf(shown) : shown;
+    if (rest) push(rest, shown.type === "user" && !toolOutput(shown) ? "client" : "worker");
   };
 
   const onFrame = (data) => {
@@ -972,7 +977,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
         if (writing) writing.cut = true;
         // A server that never says when a turn begins says nothing of what waits behind one either.
         stopped ||= works;
-        if (stopped && unbegun.size > 0) works ? stopsNext() : (idle(), awaitsNext());
+        if (stopped && unbegun.size > 0) stopsNext();
       }
       if (payload.request?.subtype === "get_session_cost") {
         push({ type: "control_response", response: { subtype: "error", request_id: payload.request_id, error: `agentrun: see the run's cost with \`agentrun runs get ${runId}\`` } });

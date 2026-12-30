@@ -52,9 +52,9 @@ for (const [id, name, input, answer] of [
 }
 const got = [];
 // `effort`, the run's, is the launch's; `running` has the history end at a call still running; `endsMs` is how long a
-// stopped turn takes to end; `asks`, the questions the run waits on from the step ["ask"] on, its session gone; the rest
+// stopped turn takes to end, and `writes` what it writes instead of its call; `asks`, the questions the run waits on from the step ["ask"] on, its session gone; the rest
 // the shim's.
-const { effort, running, endsMs, asks, ...options } = JSON.parse(optionsJson ?? "{}");
+const { effort, running, endsMs, writes, asks, ...options } = JSON.parse(optionsJson ?? "{}");
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** One WebSocket frame from the server: unmasked, whole. */
@@ -122,6 +122,7 @@ front.on("upgrade", (req, sock) => {
     const stays = JSON.stringify(event.message?.content).includes("cut short");
     if (stays && endsMs) send({ live: { starts: true } });
     if (stays) cut = () => ((cut = undefined), send({ message: { ...messages.at(-1), subtype: "error_during_execution", is_error: true, result: undefined } }));
+    if (stays && writes) return send({ live: { id: `msg_${randomUUID()}`, at: 0, text: writes } });
     for (const message of stays || holds ? messages.slice(0, 2) : messages) {
       await sleep(150);
       send({ message });

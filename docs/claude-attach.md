@@ -20,7 +20,8 @@ stand-in session with the CLI's own recorded output:
   or a wake started, or one of a message sent as the last turn ended, can be stopped from its first moment.
 - After an Esc it sends no other on until it has seen that turn end, and the run says so only once the turn is over. So when
   a message typed there waits behind the turn, the shim tells the TUI at once that the turn ended and gives it the start of
-  an answer again: the next Esc is that message's. A message that has no turn 2 seconds after the stopped one ended is
+  an answer again: the next Esc is that message's. The TUI draws the waiting message at that end, so an answer that is being
+  written is drawn as stopped before it; of one that ends whole all the same the rest follows. A message that has no turn 2 seconds after the stopped one ended is
   shown at work no longer.
 - It draws a call that a page of the session leaves with no result as lost, shows no work, and sends no Esc on. So while a
   turn runs, the shim ends the page before the first call still running, and before one that ran beside it and is done.

@@ -568,16 +568,27 @@ test("Esc in the middle of an answer: what was drawn of it stays, said to be int
   await until(() => text.includes('"u-3"'));
   assert.deepEqual(drawn("m-3").slice(-2), ["assistant: Nearly done.", "u-3"]);
   assert.equal(drawn("m-3").filter((one) => one.startsWith("assistant")).length, 1);
-  // With a message waiting the terminal is told of an end at once, and the answer stands again as it was.
+  // With a message waiting it is drawn as stopped at once, before the end that has the program draw that message: no more
+  // pieces of it are, and of one that ends all the same the rest.
   await pieces("m-4", "Half of ");
   await typeOne({ hub, post }, "waits-4");
   await post({ ...esc, request_id: "esc-4" });
-  await until(() => text.split('"Half of "').length === 3);
-  assert.equal(drawn("m-4").some((one) => one.startsWith("assistant") || one.includes("interrupted by user]") && one !== "user: [Request interrupted by user]"), false);
+  await until(() => drawn("m-4").at(-2) === "user: [Request interrupted by user]");
+  assert.equal(drawn("m-4").at(-3), "assistant: Half of ");
   const before = drawn("m-4").length;
+  hub.send({ live: { id: "m-4", at: 0, text: "an answer" } });
   ended("u-4");
   await until(() => text.includes('"u-4"'));
-  assert.deepEqual(drawn("m-4").slice(before), ["assistant: Half of ", "user: [Request interrupted by user]", "u-4"]);
+  assert.deepEqual(drawn("m-4").slice(before), ["u-4"]);
+  assert.equal(text.includes("an answer"), false);
+  await pieces("m-5", "Nearly ");
+  await typeOne({ hub, post }, "waits-5");
+  await post({ ...esc, request_id: "esc-5" });
+  hub.send({ message: { type: "assistant", uuid: "u-whole-5", message: { id: "m-5", role: "assistant", content: [{ type: "text", text: "Nearly done." }] } } });
+  ended("u-5");
+  await until(() => text.includes('"u-5"'));
+  assert.deepEqual(drawn("m-5").slice(-2), ["assistant: done.", "u-5"]);
+  assert.deepEqual(drawn("m-5").filter((one) => one.startsWith("assistant")), ["assistant: Nearly ", "assistant: done."]);
 });
 
 test("the TUI's header: the box's folder in a system/init of the shim's own on its first stream, once the TUI has had time to take the folder a plain name, then the run's model; a run with no reply yet names its model at the first", async (t) => {
@@ -1415,34 +1426,40 @@ test("the pinned TUI joined while a call runs: the call is drawn at work, and Es
   assert.equal(out.caps.joined.match(/Bash\(npm test\)/g).length, 1, "the call once");
 });
 
-test("the pinned TUI, Esc twice while the stopped turn is still ending and a message waits behind it: both reach the run", { skip: CONTRACT_SKIP, timeout: 60_000 }, () => {
-  const steps = [
-    ["wait", "please run the tests", 40_000],
-    ["sleep", 1500],
-    ["type", "one to cut short"],
-    ["key", "Enter"],
-    ["wait", "one to cut short[\\s\\S]*Bash\\(npm test\\)"],
-    ["sleep", 500],
-    ["type", "the one behind it"],
-    ["key", "Enter"],
-    ["sleep", 1000],
-    ["key", "Escape"],
-    ["sleep", 400],
-    ["key", "Escape"],
-    ["sleep", 3000],
-    ["cap", "end"],
-    ["key", "C-c"],
-    ["sleep", 300],
-    ["key", "C-c"],
-    ["sleep", 1000],
-  ];
-  const ran = spawnSync("unshare", ["-rn", process.execPath, fileURLToPath(new URL("./claude-shim-tui.mjs", import.meta.url)), PINNED, scratch(), JSON.stringify(steps), JSON.stringify({ endsMs: 2_000 })], { encoding: "utf8", timeout: 55_000, env: { ...process.env, HOME: scratch(), TMPDIR: scratch() } });
-  const out = JSON.parse(ran.stdout.trim().split("\n").at(-1) || "{}");
-  assert.equal(out.failed, undefined, `${out.failed}\n${out.caps?.failed ?? ran.stderr}`);
-  const sent = out.got.flatMap(({ event }) => (event?.type === "user" ? [event.message.content] : event?.request?.subtype === "interrupt" ? ["Esc"] : []));
-  assert.deepEqual(sent, ["one to cut short", "the one behind it", "Esc", "Esc"], out.caps.end);
-  assert.equal(out.caps.end.match(/❯ the one behind it/g)?.length, 1, `once\n${out.caps.end}`);
-  assert.doesNotMatch(out.caps.end, /esc to interrupt/, "at rest once both have ended");
+test("the pinned TUI, Esc twice while the stopped turn is still ending and a message waits behind it: both reach the run, and the message is drawn under what was stopped", { skip: CONTRACT_SKIP, timeout: 120_000 }, async (t) => {
+  for (const writes of [undefined, "Half of an answer.\n\nThe other"]) await t.test(writes ? "in the middle of an answer" : "at a call", () => {
+    const steps = [
+      ["wait", "please run the tests", 40_000],
+      ["sleep", 1500],
+      ["type", "one to cut short"],
+      ["key", "Enter"],
+      ["wait", `one to cut short[\\s\\S]*${writes ? "Half of an answer" : "Bash\\(npm test\\)"}`],
+      ["sleep", 500],
+      ["type", "the one behind it"],
+      ["key", "Enter"],
+      ["sleep", 1000],
+      ["key", "Escape"],
+      ["sleep", 400],
+      ["key", "Escape"],
+      ["sleep", 3000],
+      ["rested"],
+      ["wait", "Interrupted"],
+      ["sleep", 500],
+      ["cap", "end"],
+      ["key", "C-c"],
+      ["sleep", 300],
+      ["key", "C-c"],
+      ["sleep", 1000],
+    ];
+    const ran = spawnSync("unshare", ["-rn", process.execPath, fileURLToPath(new URL("./claude-shim-tui.mjs", import.meta.url)), PINNED, scratch(), JSON.stringify(steps), JSON.stringify({ endsMs: 2_000, writes })], { encoding: "utf8", timeout: 55_000, env: { ...process.env, HOME: scratch(), TMPDIR: scratch() } });
+    const out = JSON.parse(ran.stdout.trim().split("\n").at(-1) || "{}");
+    assert.equal(out.failed, undefined, `${out.failed}\n${out.caps?.failed ?? ran.stderr}`);
+    const sent = out.got.flatMap(({ event }) => (event?.type === "user" ? [event.message.content] : event?.request?.subtype === "interrupt" ? ["Esc"] : []));
+    assert.deepEqual(sent, ["one to cut short", "the one behind it", "Esc", "Esc"], out.caps.end);
+    assert.equal(out.caps.end.match(/❯ the one behind it/g)?.length, 1, `once\n${out.caps.end}`);
+    assert.doesNotMatch(out.caps.end, /esc to interrupt/, "at rest once both have ended");
+    assert.match(out.caps.end, writes ? /❯ one to cut short\s+● Half of an answer\.\s+The other\s+\S+\s+Interrupted[^\n]*\s+❯ the one behind it/ : /Bash\(npm test\)\s+⎿\s+Interrupted[^\n]*\s+❯ the one behind it/, out.caps.end);
+  });
 });
 
 test("the pinned TUI at a question with several choices: its own picker takes the picks and words of the person's own, and they reach the run as its answer, each whole", { skip: CONTRACT_SKIP, timeout: 60_000 }, () => {
