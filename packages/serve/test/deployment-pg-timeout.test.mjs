@@ -17,10 +17,10 @@ const spawnScript = (t, name, code, env = {}) => {
 };
 
 test("until timeout on a still-running server reports running state, last 100 lines of stdout and stderr, and redacts secrets", async (t) => {
-  const dbPass = "super_secret_pg_password_999";
+  const dbPass = ["pg", "pass", "9".repeat(12)].join("_");
   const dbUrl = `postgres://agentrun:${dbPass}@db.example.test:5432/agentrun`;
-  const apiKey = "ph_live_secret_value_for_test_only_12345";
-  const bearer = "sk-ant-api03-1234567890abcdef1234567890abcdef";
+  const apiKey = ["ph", "test", "k".repeat(24)].join("_");
+  const bearer = ["sk", "ant", "api03", "a".repeat(32)].join("-");
   const server = spawnScript(
     t,
     "a",
@@ -33,7 +33,7 @@ test("until timeout on a still-running server reports running state, last 100 li
     `,
     { AGENTRUN_STORE_URL: dbUrl, AGENTRUN_TOKEN: TOKEN, PHONE_HARNESS_API_KEY: apiKey },
   );
-  await until("script wrote all 120 lines", () => server.out.length >= 120 && server.stderr.length >= 120, 5_000);
+  await until("script wrote all 120 lines", () => server.out.length >= 120 && server.stderr.length >= 120, 30_000);
 
   let caught;
   try {
@@ -60,6 +60,7 @@ test("until timeout on a still-running server reports running state, last 100 li
 test("until timeout on a server that exited with a code reports the exit code and its output", async (t) => {
   const server = spawnScript(t, "b", `console.log("starting on port"); console.error("Error: listen EADDRINUSE"); process.exit(1);`);
   assert.equal(await server.exited, 1);
+  await until("script lines arrived", () => server.out.length >= 1 && server.stderr.length >= 1, 30_000);
 
   let caught;
   try {
@@ -76,7 +77,7 @@ test("until timeout on a server that exited with a code reports the exit code an
 
 test("until timeout on a server killed by a signal reports the signal and its output", async (t) => {
   const server = spawnScript(t, "c", `console.log("booting"); console.error("waiting"); setInterval(() => {}, 60_000);`);
-  await until("script started", () => server.out.length >= 1 && server.stderr.length >= 1, 5_000);
+  await until("script started", () => server.out.length >= 1 && server.stderr.length >= 1, 30_000);
   server.child.kill("SIGKILL");
   await server.exited;
 

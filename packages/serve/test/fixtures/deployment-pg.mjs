@@ -88,13 +88,13 @@ export function watchProcess(name, child, port, spawnEnv = {}, extraSecrets = []
   return { name, port, child, err, out, stderr, exited, said: (pattern) => err.some((line) => pattern.test(line)), report };
 }
 
-/** Waits until `check()` is true, asked every 50 ms, for at most `ms`; fails naming `what`, and when `server` is given
- *  (a watched process or list of them), includes whether each process is still running or how it exited and the last
- *  100 lines of its stdout and stderr, redacted. */
-export async function until(what, check, msOrOptions = 60_000, server) {
-  const opts = typeof msOrOptions === "number" ? { ms: msOrOptions, server } : (msOrOptions ?? {});
+/** Waits until `check()` is true, asked every 50 ms, for at most `ms` (a number or `{ ms, server }`); fails naming
+ *  `what`, and when `server` is given (a watched process or list of them), includes whether each process is still
+ *  running or how it exited and the last 100 lines of its stdout and stderr, redacted. */
+export async function until(what, check, msOrOptions = 60_000) {
+  const opts = typeof msOrOptions === "number" ? { ms: msOrOptions } : (msOrOptions ?? {});
   const ms = opts.ms ?? 60_000;
-  const target = opts.server ?? server;
+  const target = opts.server;
   for (const end = Date.now() + ms; Date.now() < end; await sleep(50)) if (await check()) return;
   const list = target ? (Array.isArray(target) ? target : [target]) : [];
   const details = list.map((one) => one.report()).join("\n");
