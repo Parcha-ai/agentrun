@@ -270,6 +270,10 @@ export interface RunnerOptions {
    *  Without it such a call is refused in words. */
   sealKey?: Buffer;
   createLoop: LoopFactory;
+  /** Whether this runner is told that its server offers a place shared while the agent works (AdapterSpecDeps.serverFacts).
+   *  False: a sharing that is on ends as this runner claims its run, and an answer that shares one gives the run its one
+   *  place alone (live-place.ts endUnread, asOnePlace). */
+  livePlaces?: boolean;
   /** The runs' live view (live-ticker.ts): each loop's held state written to the store once a tick, by this runner's one
    *  ticker, until close() has let every loop end. On by default where the store has a live view; its options (the tick),
    *  or false for a test that wraps its loops in a ticker of its own or wants none. */
@@ -1370,7 +1374,9 @@ export function startRunner(options: RunnerOptions): Runner {
   const handed = async (held: Held, row: Command): Promise<Awaited<ReturnType<Held["loop"]["command"]>>> => {
     const opened = openedCall(held.claim.runId, row, options.sealKey);
     if ("refused" in opened && !("id" in opened)) return { refused: opened.refused };
-    return held.loop.command(opened as Command);
+    const command = opened as Command;
+    if (options.livePlaces !== false || !store.settings) return held.loop.command(command);
+    return held.loop.command(await (await import("../live-place.js")).asOnePlace({ settings: store.settings }, held.claim.runId, command));
   };
 
   /** Hands on a row that goes past one its loop can't take or has not answered (PASSES_A_BLOCKED_ROW), once (held.passed),
@@ -2285,6 +2291,11 @@ export function startRunner(options: RunnerOptions): Runner {
     armLearningDeadline(held);
     emit({ type: "claimed", claim });
     void announceStart(claim);
+    if (options.livePlaces === false && store.settings) {
+      const { settings } = store;
+      void import("../live-place.js").then(({ endUnread }) => endUnread({ settings }, claim.runId))
+        .catch((error) => emit({ type: "error", runId: claim.runId, step: "shared place", message: message(error) }));
+    }
     const settled = after?.then(() => undefined, () => undefined);
     held.done = (async () => {
       if (settled) await settled;

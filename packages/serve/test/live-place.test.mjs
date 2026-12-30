@@ -27,7 +27,7 @@ import { momentOverStore } from "../dist/store-view.js";
 import { CommandRaced, openStore } from "../dist/store/index.js";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { PROGRAMS } from "./message-programs.mjs";
-import { agent, answered, asOwner, call, follow, serve, withEnv } from "./support.mjs";
+import { agent, answered, asOwner, call, follow, serve, startInProcessRunner, withEnv } from "./support.mjs";
 import { serverStoreOnTarget } from "./store-target.mjs";
 import * as stored from "./timeline-lib-support.mjs";
 
@@ -871,6 +871,63 @@ test("a runner started apart asks for a place as it changes, and reads one, only
     await nothing(store, run);
   });
   assert.throws(() => runnerLoop({}, "/nowhere", { AGENTRUN_LIVE_LOCATION: "1" }, Buffer.alloc(32)), /AGENTRUN_LIVE_LOCATION=1 needs location in AGENTRUN_DEVICE_ANSWERS/);
+});
+
+test("an answer that shares, taken by a runner not told that its server offers that, gives its one place and ends the sharing", { timeout: 120_000 }, async (t) => {
+  const { api, data, start, store, closeRunner } = await setup(t);
+  const run = await start(live);
+  await follow(api, run.id, ["input_required"]);
+  await closeRunner();
+  await run.share();
+  assert.ok(await run.kept());
+  await apart(t, { data, store }, {});
+  await until(async () => !(await run.kept()));
+  await over(run.put({ latitude: 52.51, at: at(10) }), "other");
+  await run.step("heard");
+  await follow(api, run.id, ["completed"]);
+  assert.equal((await run.view()).result.final_answer, "One place.");
+});
+
+test("a read of the place that a runner's end cut off is no read at the next one, which is not told that its server offers it", { timeout: 120_000 }, async (t) => {
+  const { api, beside, data, own, serverFacts, start, store } = await setup(t, { ...ON, runner: false });
+  let reading;
+  const cut = new Promise((resolve) => (reading = resolve));
+  // The place's read never comes back, and the runner dies in it.
+  const watchRunnerStore = ({ settings }) => {
+    const get = settings.get.bind(settings);
+    settings.get = (key) => (key.startsWith(liveKey("")) ? new Promise(() => reading()) : get(key));
+  };
+  const first = await startInProcessRunner(data, { faux, mcpOwn: own, serverFacts, childRuns: {}, watchRunnerStore, runnerTiming: { name: beside.runner, incarnation: beside.incarnation, leaseMs: 1_500, renewEveryMs: 300, stopMarginMs: 300, pollMs: 20, commandPollMs: 30 } });
+  t.after(() => first());
+  const run = await start(live);
+  await run.share();
+  await run.step("look");
+  await cut;
+  first.kill();
+  await apart(t, { data, store }, {});
+  await run.step("Bye.");
+  await follow(api, run.id, ["completed", "failed"]);
+  assert.equal((await run.view()).result?.final_answer, "Bye.");
+  const { rows } = (await api("GET", `/runs/${run.id}/timeline?calls=whole`)).body;
+  assert.doesNotMatch(JSON.stringify(rows.filter((row) => row.kind === "tool_result")), NUMBERS);
+  assert.equal(await run.kept(), undefined);
+});
+
+test("a sharing begun under a runner told that its server offers it ends as one that is not told claims the run", { timeout: 120_000 }, async (t) => {
+  const { api, data, start, store, closeRunner } = await setup(t, READS);
+  const run = await start(live);
+  await run.share();
+  await on(run.put({ latitude: 52.51, at: at(10) }));
+  // Once the agent has looked, the answer is taken: no message comes with the next claim.
+  await run.step("look");
+  await until(async () => (await run.rows()).rows.some((row) => row.kind === "tool_result" && row.tool_name === "person_location"));
+  await closeRunner();
+  assert.ok(await run.kept());
+  await apart(t, { data, store }, {});
+  await until(async () => !(await run.kept()));
+  await over(run.put({ latitude: 52.5, at: at(60_000) }), "other");
+  await run.step("Bye.");
+  await follow(api, run.id, ["completed"]);
 });
 
 test("a runner still told so, beside a server that has it off: the question reaches the person as one for a single place, and nothing begins", { timeout: 120_000 }, async (t) => {
