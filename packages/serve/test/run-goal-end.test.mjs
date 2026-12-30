@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { heldRedactor } from "../dist/runner/redact.js";
 import { journalTarget } from "../dist/runner/run-child-host.js";
 import { Gate, writesEntry } from "../dist/runner/loop.js";
@@ -13,6 +14,7 @@ import { IDLE_PAUSED_WORDS } from "../dist/idle-pause.js";
 import { WAKE_BEHIND_TURN } from "../dist/run-wakes.js";
 import { HOST_PHASE } from "../dist/timeline/index.js";
 import { RunFinal } from "../dist/store/store.js";
+import { viewOverStore } from "../dist/store-view.js";
 import { queued, storeOn, T0 } from "./store-helpers.mjs";
 
 const RUN = "run-1";
@@ -296,8 +298,9 @@ test("a person's stop of a run at rest is kept where its turn broke off by itsel
 
 /** A run paused idle, its pause saying `takesWakes`. `sends`: whether the wake `id`, due now, is written as its next turn:
  *  as the read says, and as the write does. */
-async function pausedIdle(t, takesWakes) {
+async function pausedIdle(t, takesWakes, before = async () => {}) {
   const { store, claim } = await turnOver(t);
+  await before(store.journal(claim));
   const pause = async (by, mark) => {
     const gate = new Gate(store.journal(by));
     const id = await gate.journal.mintId();
@@ -339,6 +342,15 @@ test("a run paused idle that its own wakes may open takes one as its next turn, 
   assert.equal(await sends("third"), false, "a turn under way");
   await pause(claim, undefined);
   assert.equal(await sends("fourth"), false, "the newest pause decides");
+});
+
+for (const mark of [true, undefined]) test(`a run that had a subagent before it paused idle says ${mark ? "that its own wakes may open the pause" : "nothing of its wakes where the pause doesn't"}`, async (t) => {
+  const { store, sends } = await pausedIdle(t, mark, async (journal) => {
+    const [child, id] = [await journal.mintId(), await journal.mintId()];
+    await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }, { type: "conversation", value: { id: child } }, { type: "entry", value: { id, conversationId: child, kind: "pi.user", model: [{ role: "user", content: "Read the logs." }] } }], BACKGROUND_CONTEXT);
+  });
+  const view = await viewOverStore(store, RUN, { origin: "http://127.0.0.1", serverSecrets: () => [], now: () => T0 });
+  assert.deepEqual([view.idle_paused, view.takes_wakes, await sends()], [true, mark, mark === true], "the read says what the store does");
 });
 
 for (const mark of [undefined, false, "yes"]) test(`a run paused idle whose pause says ${JSON.stringify(mark) ?? "nothing"} of its wakes takes none`, async (t) => {

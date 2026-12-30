@@ -865,7 +865,8 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
     ...(budget?.kind === "budget" && runRow.state !== "stopped" ? { pausedWords: budget.said } : {}),
     // The park's own id: a raise's answer names the follow-up the runner sends for this pause (raiseFollowUpId).
     ...(budget?.kind === "budget" && budgetPause !== undefined && runRow.state !== "stopped" ? { pause: budgetPause } : {}),
-    ...(idlePaused(stored) ? { idlePaused: true, ...(pauseTakesWakes(records.entries) ? { takesWakes: true } : {}) } : {}),
+    // The pause and the turns after it are the root's: a subagent's own messages, listed after them, are none.
+    ...(idlePaused(stored) ? { idlePaused: true, ...(pauseTakesWakes(records.entries.filter(({ conversationId }) => conversationId === ROOT_CONVERSATION_ID)) ? { takesWakes: true } : {}) } : {}),
     ...(launch?.pane ? { pane: stored.state === "parked" ? ("parked" as const) : live ? ("live" as const) : ("waiting" as const) } : {}),
     // A live pane's turn, as its loop told it last (PANE_TURN): busy, it works; idle or untold, it is between turns.
     ...(launch?.pane && live && (records.entries.findLast((entry) => entry.kind === PANE_TURN)?.data as { busy?: unknown } | undefined)?.busy === true ? { paneBusy: true } : {}),
