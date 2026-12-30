@@ -16,7 +16,7 @@ import { journalRecords } from "../dist/runner/journal-reader.js";
 
 /** A claim in which no message was stopped (createTurnMessages' stopIfStopped). */
 const createTurnMessages = (live) => {
-  for (const [name, one] of Object.entries({ stopIfStopped: () => undefined, begun() {}, escape: async () => {} })) live[name] ??= one;
+  for (const [name, one] of Object.entries({ stopIfStopped: () => undefined, stopKept: () => false, begun() {}, escape: async () => {} })) live[name] ??= one;
   return turnMessages(live);
 };
 
@@ -235,7 +235,7 @@ for (const [name, again, want, end] of [
 ]) {
   test("a stop kept for a message behind another: " + name, async () => {
     const log = [], stopped = new Set(["typed"]);
-    const claim = createTurnMessages({ specNow: { attached: { stopped: (one) => stopped.has(one) } }, begun: (one) => void stopped.delete(one), escape: async () => void log.push("stop") });
+    const claim = createTurnMessages({ stopKept: (one) => stopped.has(one), begun: (one) => void stopped.delete(one), escape: async () => void log.push("stop") });
     await place(claim, async () => void log.push("ahead"), "ahead");
     await place(claim, async () => void log.push("typed"), "typed");
     const on = {

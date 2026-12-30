@@ -896,16 +896,21 @@ for (const [where, ownProcesses] of [["in its runner", false], ["in a process of
 });
 
 test("a capped pane whose cap has no room for its sandbox's next stretch lets that sandbox go, in the cap's words, as a headless run parks at its cap; the time it ran is booked", { timeout: 120_000 }, async (t) => {
-  // The meter's stretches are the test's: one tick, by hand.
-  const ticks = [];
-  const every = (tick) => (ticks.push(tick), () => {});
+  // The meter's stretches are the test's: one tick, by hand. A timer the meter cancels is gone: it sets its first one anew
+  // when its clock moved on while it started.
+  const ticks = new Set();
+  const every = (tick) => {
+    const timer = () => tick();
+    ticks.add(timer);
+    return () => ticks.delete(timer);
+  };
   // $1 a vCPU-second: one 300 s stretch of 2 vCPUs is $600, past a $1 cap, while the stretch it ran is a few dollars.
   const { server, sandbox, logged } = await paneRun(t, { intervals: true, metered: true, every, launched: { max_cost_usd: 1 }, hostEnv: { AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_ARCHIL: "1" } });
   const said = () => logged.join("\n");
   assert.ok(await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), `the session handed over: ${said()}`));
-  await until(() => sandbox.made.count === 1 && ticks.length === 1, `the session's sandbox made and metered: ${said()}`);
+  await until(() => sandbox.made.count === 1 && ticks.size === 1, `the session's sandbox made and metered: ${said()}`);
   await new Promise((resolve) => setTimeout(resolve, 200));
-  ticks[0]();
+  [...ticks][0]();
   await until(() => sandbox.made.released === 1, `the refused stretch lets the sandbox go: ${said()}`);
   assert.match(said(), /its sandbox goes, its cap has no room for its next stretch/);
   assert.equal((await server.runs.get(RUN)).state, "running", "the pane itself goes on: its next sandbox is the cap's to refuse");

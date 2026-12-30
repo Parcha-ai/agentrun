@@ -382,6 +382,27 @@ describe("LiveRun, a working run's cost", () => {
     expect(header()).toContain(cost(priced as Run["cost"]));
     expect(header()).not.toContain(cost(zero as Run["cost"]));
   });
+  it("says no cost of a queued workflow, though its graph is read and adds up to $0", async () => {
+    const zero = { usd: 0, basis: "estimate", charge_state: null, cap_usd: 2 };
+    const queued = { ...at("working", false), kind: "workflow" as const, status: "queued" as const, cost: zero };
+    const v2 = {
+      getRun: async () => queued,
+      listFiles: async () => ({ run_id: "r1", files: [], complete: true, truncated: false }),
+      getRunGraph: async () => ({ ...escalated.body, nodes: [], edges: [], decisions: [], totals: { cost_usd: 0, decisions: 0, effects: 0, elapsed_ms: 0 }, run: { ...escalated.body.run, status: "queued", paused: false, endedAt: null } }),
+      getTimeline: (_id: string, o: { signal?: AbortSignal }) => new Promise<TimelinePage>((_, reject) => o.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true })),
+      listRevisions: async () => ({ revisions: [], next_cursor: null }),
+    };
+    const host = document.body.appendChild(document.createElement("div"));
+    root = createRoot(host);
+    act(() => root!.render(createElement(LiveRun, { v2: v2 as never, runId: "r1", caps: null, agentName: () => "Calc" })));
+    for (let i = 0; i < 10; i++) await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+    const header = host.querySelector("header")?.textContent ?? "";
+    expect(header).toContain("Waits for a free place.");
+    expect(header).toContain("cap $2.00");
+    // The graph's own bar, on the tab that opens first, says none either.
+    expect(host.textContent).toContain("Elapsed");
+    expect(host.textContent).not.toContain("$0");
+  });
   it("follows each later page's cost while the run works, then the run's own read once it ends", async () => {
     // Fake timers: the follow loop's pause between reads is stepped through, never waited for.
     vi.useFakeTimers();
@@ -638,7 +659,7 @@ describe("LiveRun, a take-over while the run is slow to read", () => {
 // A workflow's pause lands at its next step, after the calls in flight end: the run's status stays working until then,
 // while the graph says paused at once. A resume is the same the other way. The header says what the graph says.
 describe("LiveRun, a workflow's pause and resume", () => {
-  it("the header reads Paused as soon as the pause is answered, and Working as soon as the resume is, as the graph does", async () => {
+  it("the header says that it was paused as soon as the pause is answered, and Working as soon as the resume is, as the graph does", async () => {
     let graphRun = { status: "working", paused: false };
     const runStatus = { now: "working" as Run["status"] };
     const v2 = {
@@ -663,7 +684,7 @@ describe("LiveRun, a workflow's pause and resume", () => {
     await settle();
     // The run's own read still says working: the header follows the graph's pause.
     expect(button("Resume"), "the graph's Resume").toBeTruthy();
-    expect(header()).toContain("Paused");
+    expect(header()).toContain("It was paused. No new step starts until somebody resumes it.");
     expect(header()).not.toContain("Working");
     // The pause has landed; then the resume is answered while the run still reads paused.
     runStatus.now = "paused";
@@ -672,7 +693,7 @@ describe("LiveRun, a workflow's pause and resume", () => {
     await settle();
     expect(button("Pause"), "the graph's Pause").toBeTruthy();
     expect(header()).toContain("Working");
-    expect(header()).not.toContain("Paused");
+    expect(header()).not.toContain("It was paused");
   });
 
   it("a pause refused while the server was starting is said until the run is read well, with no click", async () => {

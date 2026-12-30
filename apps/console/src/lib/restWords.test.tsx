@@ -38,10 +38,12 @@ const ROWS: [string, object, string, string | null][] = [
   ["leading workers, two of which wait for their person", { status: "completed", state: "idle", team: { workers: 3, waiting: 2 } }, "Needs you", "2 of its workers wait for you."],
   ["at work while a worker waits", { status: "working", state: "working", team: { workers: 3, waiting: 1 } }, "Working", null],
   ["leading workers", { status: "completed", state: "idle", wake: { trigger_id: "t", why: "Your workers' news.", at: null } }, "Resting", "Wakes when a worker has news."],
-  ["a workflow somebody paused", { status: "paused", state: "idle", kind: "workflow" }, "Paused", null],
+  ["a workflow somebody paused", { status: "paused", state: "idle", kind: "workflow" }, "Needs you", "It was paused. No new step starts until somebody resumes it."],
   // Nothing wakes a cancelled run, and one in line does not work yet: no other word is true of them.
-  ["cancelled", { status: "cancelled", state: "idle" }, "Cancelled", null],
-  ["in line", { status: "queued", state: "idle" }, "Queued", null],
+  ["cancelled", { status: "cancelled", state: "idle" }, "Resting", "It was cancelled."],
+  ["in line", { status: "queued", state: "idle" }, "Working", "Waits for a free place."],
+  ["its computer starts", { status: "queued", state: "working", computer: { kind: "desktop", state: "starting" } }, "Working", "It hasn't begun yet."],
+  ["it has a sandbox and hasn't begun", { status: "queued", state: "working", computer: { kind: "sandbox", state: "starting" } }, "Working", "It hasn't begun yet."],
 ];
 
 describe("how a run stands, in a person's words", () => {
@@ -50,6 +52,22 @@ describe("how a run stands, in a person's words", () => {
     expect(renderToStaticMarkup(<StatusBadge run={one} />).replace(/<[^>]+>/g, "")).toBe(word);
     if (why === null) expect(stateWords(one)).toBeNull();
     else expect(stateWords(one)).toContain(why);
+  });
+});
+
+describe("a run that takes no more messages", () => {
+  const stopped = { status: "input_required", state: "idle", pending: { kind: "stopped" }, error: null, review: null, wake: null };
+  it.each([
+    ["a native session", { native: { runtime: "codex" } }],
+    ["one in a person's own backend", { sdk: { runtime: "codex-sdk" } }],
+    ["one in a person's own CLI", { cli_learning: { runtime: "codex", connection_id: "c1", project: "shop" } }],
+  ])("asks nobody to write to it: %s", (_, over) => {
+    expect(stateWords(run({ ...stopped, ...over }))).toBe("It was stopped. It takes no more messages.");
+    expect(stateWords(run({ ...stopped, ...over, wake_held: true }))).toBe("This run was interrupted, so it won't wake by itself.");
+    // Nobody could wake it: the sentence ends after the time, with no blank and no half sentence.
+    expect(stateWords(run({ ...stopped, ...over, status: "completed", pending: null, wake_missed: { at: "2026-11-18T10:39:00Z", reason: "wakes_off" } }))).toMatch(/^It couldn't be woken at [^.]+\.$/);
+    expect(stateWords(run({ ...stopped, ...over, pending: { kind: "stopped", broke_off: true } }))).toBe("Its turn broke off, and gave no reason.");
+    expect(stateWords(run({ ...stopped, ...over, pending: { kind: "stopped", reason: "plan_limit_reached" } }))).toBe("Its model login could not go on.");
   });
 });
 

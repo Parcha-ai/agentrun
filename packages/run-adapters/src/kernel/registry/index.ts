@@ -2,7 +2,7 @@
 // hands, and the executors the kernel owns; a desktop's or a phone's computer tools and the one port they run on. A
 // browser computer's tools are the host's browser tool's (serve's tools.ts, pi-browser's durable extension), not
 // the registry's.
-export { armBackground, BACKGROUND_EXECUTORS, backgroundAlive, backgroundLost, backgroundWatched, type BackgroundEnd, endBackground, LOG_CAPPED, lookBackground, lostKey, onBackgroundChange, NEEDS_A_COMPUTER, NO_SHELL, NO_SUCH_COMMAND, stopBackground } from "./background.js";
+export { armBackground, BACKGROUND_EXECUTORS, backgroundAlive, backgroundLossSaid, backgroundLost, backgroundWatched, type BackgroundEnd, endBackground, isLostKey, LOG_CAPPED, lookBackground, lostKey, onBackgroundChange, NEEDS_A_COMPUTER, NO_SHELL, NO_SUCH_COMMAND, stopBackground } from "./background.js";
 export { boundedBash } from "./bash.js";
 export { bashTimeoutWords, CAPABILITY_KINDS, hostToolDefs } from "./defs.js";
 export type { RunFolders, ShellPlace, ToolDef } from "./defs.js";

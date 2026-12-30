@@ -2709,7 +2709,8 @@ fixed yet (never the learning one: that run starts), or a revision saved before 
 workflow of fast nodes runs with `AGENT_MODEL_FAST` and no `AGENT_MODEL`.
 
 An agentic run accepts a native reasoning `effort` (`low`, `medium`, `high`, `xhigh` or `max`) when its model and
-harness support it. Read `GET /capabilities` for the default model's `harnesses[].effort_levels` and each model's
+harness support it. Grok Build offers `medium` only.
+Read `GET /capabilities` for the default model's `harnesses[].effort_levels` and each model's
 `model_effort_levels`, keyed by its full id. An empty list means there is no advertised override. For compatibility with
 older clients and trigger targets, explicit `low`, `medium` and `high` still reach the harness even when the model
 omits the level from its choices. The provider can map or ignore the request. For example, Pi sends `high` for
@@ -3326,7 +3327,7 @@ agent_not_runnable`, with `details.unbound` and `details.missing`).
 | `monid:<provider>/<endpoint>`, `monid:<provider>/*` | One monid endpoint, or every endpoint monid lists for a provider (at most 50), each pinned at the save and run as a tool of its own, paid per call from the monid wallet: `{body?, queryParams?, pathParams?}` in, the run's `output`, `price` and `cost` out ([monid](#monid)) | `MONID_API_KEY` | no, no |
 | `pdf_pages` | A workflow call only: `{path, maxPages?, dpi?}` in, `{name, pageCount, dpi, pages: [{page, image}], text}` out. Draws a document's first pages (3 by default, at 110 dpi) as PNGs under the run's `work/pages/<stem>/<dpi>/` (`<stem>`: the document's path below its directory made one name, with a short hash, so two documents of one file name never share pages), the dpi lowered so a page's long side is at most 1568 px, with its text (`pdftotext`, cut at 20,000 characters). A PNG or JPEG passes through as one page, scaled down to 1568 px. `path` is under `--documents` or the run's `work/`, never outside | `pdftoppm`, `pdftotext` | no, yes |
 | `llm` | A workflow call only: `{prompt, system?, maxTokens?, tier?}` in, `{text, model, usage, cost_usd}` out. One completion on the run's model of the tier (`default`; a tier the state fills in, such as `"{requestedTier}"`, may be any of the three, and a tier with no model fails the call), no tools and no loop; `cost_usd` is null when the model has no price, never 0 | a model | no, yes |
-| `subagent` | pi only (Codex and Claude Code have [sub-agents of their own](#codex-and-claude-code-sub-agents)): `{prompt, tools?, model?, effort?}` in, the child's last text out, bounded like a host tool's result. Runs a fresh conversation whose whole task is `prompt`, with `tools` a subset of the agent's own (by catalog or session name, MCP tools and `bash` included; absent, none), on the agent's own model or the tier `model` names (`fast` or `strong`: the definition's `model_tiers`, else `AGENT_MODEL_FAST` / `AGENT_MODEL_STRONG`, else the agent's own model) ([subagents](#subagents)) | a pi run | no, no |
+| `subagent` | pi only (Codex and Claude Code have [sub-agents of their own](#codex-and-claude-code-sub-agents); Grok Build runs without sub-agents for now): `{prompt, tools?, model?, effort?}` in, the child's last text out, bounded like a host tool's result. Runs a fresh conversation whose whole task is `prompt`, with `tools` a subset of the agent's own (by catalog or session name, MCP tools and `bash` included; absent, none), on the agent's own model or the tier `model` names (`fast` or `strong`: the definition's `model_tiers`, else `AGENT_MODEL_FAST` / `AGENT_MODEL_STRONG`, else the agent's own model) ([subagents](#subagents)) | a pi run | no, no |
 
 `bash` and the background tools run only in a box: a runner agent, and a workflow, get no shell on this machine (see [Safety](#safety)). In a
 sandbox place `read`, `write` and `edit` run in the box too.
@@ -3716,7 +3717,8 @@ A child is a conversation in the run's own journal, owned by its call, so it liv
 #### Codex and Claude Code sub-agents
 
 A `codex` or `claude-agent` run is never given `subagent`. When its sub-agents are on, it uses the tool's own: Codex's
-`spawn_agent`, Claude Code's `Agent`. The setting is `subagents`, on an agent's definition or a run's start:
+`spawn_agent`, Claude Code's `Agent`. Grok Build runs without sub-agents for now.
+The setting is `subagents`, on an agent's definition or a run's start:
 `{"enabled": true, "max_depth": 1, "max_threads": 4}`. Those are the values of any field left out: the run's start wins
 over the definition, and the definition over the server's default, whose `enabled` is false under
 `AGENTRUN_SUBAGENTS_DEFAULT=off`. How deep Codex's sub-agents nest in a headless run is Codex's to say.
@@ -5665,6 +5667,22 @@ runner that token is for, in one step with the run's own record, so two runners 
   the runner stopped is cut as before; a program the agent started in the background goes on.
 - **Turning it on and off.** Set it on every runner once all of them and every server run this version. A runner without
   it, or of an earlier version, never uses a computer that was let go for it: the run gets a new one.
+
+#### A sandbox kept for files that could not be saved: `AGENTRUN_KEEP_UNSAVED_FILES=1`
+
+Off by default: a run's sandbox goes with the run's end, and where the last save of its folder failed, the run says that
+files may be missing (`folder_sync_failed`).
+
+With the switch on, that sandbox stays for ten minutes instead, after a turn that completed or one a person stopped. The
+run's next message goes on in it at once, and its files are saved while it works; until they are, the run goes on saying
+that files may be missing. The turn's end waits for them as for any save.
+
+- **What it doesn't cover.** A sandbox that does not answer, or whose programs can't all be ended, goes as ever, and so
+  does one no message comes for in the ten minutes. An agent's runs keep three at once at most. A folder over its
+  limits keeps none, nor does a save that left out only what can't be saved (`left_out` in `folder_sync_failed`).
+- **What it costs.** The provider bills the kept time to its account; it is counted to no run.
+- **Turning it on and off.** Set it on every runner. One that is kept when it is turned off is still taken back, or
+  ended at its time.
 
 #### Conversations: one run per sender thread
 
@@ -7903,7 +7921,8 @@ would find it, till its time is over. The question then carries `live: true`, an
 `live: true` too begins it: one without gives the one place. From then on the client that answered sends
 `PUT /v2/runs/{id}/location` with `latitude`, `longitude`, `accuracy_m` and `at`, every 15 seconds at most, and reads what became of it: `{"sharing": "on"}`; `"held"` while the run
 waits for a person's answer (that point is thrown away); or `"over"`. The newest `at` wins. A point is no finer than the
-answer's own place was, and one sooner than 5 seconds after the last is `429` with `Retry-After`. The agent reads the newest
+answer's own place was, and one sooner than 5 seconds after the last, or while the server still takes one, is `429` with
+`Retry-After`. `DELETE` is never refused for that. The agent reads the newest
 with `person_location`, a tool a run has only where this is on: how old it is by its own `at` (or its arrival, if that is
 earlier), that it is old after two minutes, and that the person no longer shares it. The same point sent again keeps the
 sharing alive and makes it no younger. One that was already old when the answer gave it is told as the last known place until
@@ -7939,7 +7958,9 @@ and `to`, 31 at most, and in `hours` the part of each day, 08:00 to 20:00 withou
 200 at most, each within one day, by the calendars the person counts as their own on that device:
 `"given": {"free": [{"from": "2027-01-04T09:00:00+01:00", "to": "2027-01-04T10:30:00+01:00"}]}`. Nothing of what is in the
 calendar can be sent, and a time outside the days and hours asked about is refused. The agent reads that other calendars may
-not have been looked at. Such a run is kept like one that was given a place, with `not_exportable: "free_times"`. With
+not have been looked at. Where the question carries `not_all: true` the answer may say so for certain, with `not_all: true` beside
+`free` and nothing of which calendar or how many; then the agent reads that not every calendar was looked at. An answer
+without it says nothing of that, not that all were. Such a run is kept like one that was given a place, with `not_exportable: "free_times"`. With
 `calendar_entry` a question can propose one entry (`title`, `start`, `end`, `place`, `all_day`), and
 `"given": {"added": true}` says that the person added it, perhaps changed. A question of either kind that lacks its days, or
 its title and times, reaches no person: the agent's call fails and says what is missing. A proposed entry's

@@ -180,7 +180,7 @@ test("free times answer their question, the agent reads whose calendars they are
   const { api, ask, store } = await setup(t, CALENDAR);
   const run = await ask(free, { ...free, hours: { from: "9", to: "18:00" } });
   // Hours that are no hours are left out, and the usual ones hold.
-  assert.deepEqual(run.pending.questions, [{ ...free, multiSelect: false }, { ...free, multiSelect: false }]);
+  assert.deepEqual(run.pending.questions, [{ ...free, not_all: true, multiSelect: false }, { ...free, not_all: true, multiSelect: false }]);
   for (const given of [
     { free: [{ ...span, title: "Dentist" }] }, { free: [{ ...span, from: "2027-01-04T07:00:00+01:00" }] }, { free: [{ ...span, to: "2027-01-05T10:00:00+01:00" }] },
     { free: [{ from: "2027-01-06T09:00:00+01:00", to: "2027-01-06T10:00:00+01:00" }] }, { free: [{ ...span, to: "2027-01-04T20:00:59+01:00" }] }, { free: Array(201).fill(span) },
@@ -198,6 +198,29 @@ test("free times answer their question, the agent reads whose calendars they are
   assert.ok(!JSON.stringify(shared.body).includes("09:00"));
   assert.equal((await store.commands(run.id, 0))[0].body.learn, false);
   await assert.rejects(traceOf(store, run.id, []));
+});
+
+test("a phone can say that not every calendar was looked at, and no more than that", { timeout: 120_000 }, async t => {
+  const { api, ask, store } = await setup(t, CALENDAR);
+  const run = await ask(free, free, free);
+  for (const [not_all, reason] of [[false, "wrong_type"], ["Team", "wrong_type"], [2, "wrong_type"]]) refused(await run.post([{ question: 0, given: { free: [span], not_all } }]), "answers[0].given.not_all", reason);
+  assert.equal((await store.commands(run.id, 0)).length, 0);
+  assert.equal((await run.post([{ question: 0, given: { free: [span], not_all: true } }, { question: 1, given: { free: [span] } }, { question: 2, given: { free: [], not_all: true } }])).status, 202);
+  const row = (await follow(api, run.id, ["completed"])).rows.findLast(one => one.kind === "user_message");
+  const said = "Not every calendar on the phone was looked at, so the person may be busy at these times.";
+  assert.equal(row.text.split(`${span.from} to ${span.to}. ${said}`).length, 2, row.text);
+  // With no times there are none to be busy at.
+  assert.match(row.text, /: at no time\. Not every calendar on the phone was looked at\.(?!,)/);
+  // The other answer says nothing of it, and that is not that all were looked at.
+  assert.equal(row.text.split("(others may not have been looked at)").length, 2, row.text);
+  assert.deepEqual(row.answers.map(one => one.given), [{ free: [span], not_all: true }, { free: [span] }, { free: [], not_all: true }]);
+  // The person's device reads that the server takes it. The agent's call never said so, and is not shown as if it had.
+  const call = (await api("GET", `/runs/${run.id}/timeline?calls=whole`)).body.rows.find(one => one.kind === "tool_use" && one.tool_name === "ask_person");
+  assert.deepEqual(call.questions.map(one => one.not_all), [true, true, true]);
+  assert.deepEqual(call.tool_input.questions, [free, free, free].map(one => ({ ...one, multiSelect: false })));
+  const kept = await api("GET", `/runs/${run.id}/export`);
+  assert.deepEqual([kept.status, kept.body.error.details.reason], [409, "free_times"]);
+  assert.match(kept.body.error.message, /was given when a person is free/);
 });
 
 test("an entry that was added is said as that, and its run is exported as every other", { timeout: 120_000 }, async t => {
@@ -264,6 +287,7 @@ test("an entry's hour without an offset is served as it was written, for the per
 
 test("the tool tells the agent never to say more than the calendars do", () => {
   assert.match(askPersonWith(["free_times"]).parameters.properties.questions.items.properties.wants.description, /others may not have been looked at\. So say "by your calendar you're free", never "you're free"\./);
+  assert.match(askPersonWith(["calendar_entry"]).parameters.properties.questions.items.properties.wants.description, /named the day without its date, like tomorrow or Friday, put the weekday and the date into your question/);
 });
 
 test("the served document names every kind a run can hold, whichever is on now", () => {

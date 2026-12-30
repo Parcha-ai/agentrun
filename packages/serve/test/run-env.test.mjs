@@ -26,7 +26,17 @@ test("the supplied runner grant wins over the process and stays out of the run",
   assert.equal(runnerLoop(store, dir, {}, Buffer.alloc(32)).computers.embeddedGrant, undefined);
 });
 
-const RUNNER_ONLY = ["AGENTRUN_EMBEDDED_GRANT", "AGENTRUN_EMBEDDED_GRANTS", "AGENTRUN_OWNED_COMPUTERS", "AGENTRUN_TOKEN", "AGENTRUN_TOKENS", "AGENTRUN_API_KEY", SEAL_KEY_ENV, LAUNCH_HOOK_SECRET_ENV, "AGENTRUN_EMAIL_HOOK_SECRET", WEBHOOK_SECRET_ENV, RELAY_SIGNING_KEY_ENV, COMPOSIO_KEY_ENV, SECOND_LOGS_ENDPOINT, "AGENTRUN_STORE_URL", "OTEL_EXPORTER_OTLP_HEADERS", "SENTRY_DSN"];
+test("a runner keeps a sandbox for unsaved files only with its switch on, and hands no run the switch", async (t) => {
+  const { runnerLoop } = await import("../dist/runner/main.js");
+  const { store, dir } = await (await import("./store-helpers.mjs")).storeOn(t);
+  const name = "AGENTRUN_KEEP_UNSAVED_FILES";
+  const on = runnerLoop(store, dir, { [name]: "1" }, Buffer.alloc(32));
+  assert.equal(on.computers.keepsUnsaved, true);
+  assert.equal(on.env[name], undefined);
+  for (const env of [{}, { [name]: "0" }, { [name]: "maybe" }]) assert.ok(!("keepsUnsaved" in runnerLoop(store, dir, env, Buffer.alloc(32)).computers));
+});
+
+const RUNNER_ONLY = ["AGENTRUN_EMBEDDED_GRANT", "AGENTRUN_EMBEDDED_GRANTS", "AGENTRUN_KEEP_UNSAVED_FILES", "AGENTRUN_OWNED_COMPUTERS", "AGENTRUN_TOKEN", "AGENTRUN_TOKENS", "AGENTRUN_API_KEY", SEAL_KEY_ENV, LAUNCH_HOOK_SECRET_ENV, "AGENTRUN_EMAIL_HOOK_SECRET", WEBHOOK_SECRET_ENV, RELAY_SIGNING_KEY_ENV, COMPOSIO_KEY_ENV, SECOND_LOGS_ENDPOINT, "AGENTRUN_STORE_URL", "OTEL_EXPORTER_OTLP_HEADERS", "SENTRY_DSN"];
 
 // In the child: runEnv given the environment its process started with (read from its stdin), and what it made, said as
 // JSON.
