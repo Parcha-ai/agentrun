@@ -97,11 +97,13 @@ async function until(done, ms = 30_000) {
 /** Beside the store no file under `data` has what the agent read once its run is over, nor has what the harness kept of the
  *  talk; the look finds one the agent wrote it to. */
 async function keptNowhere(data) {
-  const left = async () => {
+  const look = async () => {
     const files = (await readdir(data, { recursive: true, withFileTypes: true })).filter((one) => one.isFile() && !one.name.startsWith("store.sqlite")).map((one) => join(one.parentPath, one.name));
-    const texts = await Promise.all(files.map((file) => readFile(file, "latin1").catch(() => "")));
+    const texts = await Promise.all(files.map((file) => readFile(file, "latin1")));
     return files.filter((_, index) => /52[.]5[12]/.test(texts[index]));
   };
+  // What goes while it is looked through ends the look: it is begun anew, or what was not reached would count as empty.
+  const left = () => until(() => look().catch((error) => { if (error.code !== "ENOENT") throw error; }));
   await until(async () => !(await left()).length);
   const wrote = join(data, "disk", "agents", "guide", "note.txt");
   await mkdir(dirname(wrote), { recursive: true });
