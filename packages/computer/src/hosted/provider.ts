@@ -2383,7 +2383,7 @@ export class HostedProvider implements ComputerProvider {
 		const opened = await openBridge(this.host, ref.id, { argv, name: ref.name, version: VERSION, requestMs, helloMs, ...(signal ? { signal } : {}), ...(early ? { early } : {}), ...(stderr ? { stderr } : {}) });
 		if (!opened.ok) return opened;
 		// A host with download takes a read past one chunk out through it, not the bridge (./download.ts); a copy that fails
-		// is said on onNote, once per connection.
+		// is said on onNote, with its reason.
 		const download = this.host.download?.bind(this.host);
 		const { execMs, uploadMs } = this.#timeouts;
 		const said = (note: string) => this.#onNote?.({ computer: ref.name, note });
