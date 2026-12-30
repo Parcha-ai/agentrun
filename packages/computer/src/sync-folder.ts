@@ -210,12 +210,13 @@ function unsavedWords(paths: readonly string[]): string {
 	return `${names.join(", ")}${paths.length > names.length ? ` and ${paths.length - names.length} more` : ""} ${one ? "is" : "are"} not saved; files deleted since are kept in the saved copy until ${one ? "it is" : "they are"}`;
 }
 
-/** An entry no sync can keep, whatever its size: `problem`, what its name holds that no sink takes (none: a directory the
- *  computer's user can't read); `inside`, how many of the listing's entries are under it; `bytes`, what its files hold. */
+/** An entry no sync can keep, whatever its size: `problem`, what its name holds that no sink takes; `holds`, what the sink
+ *  holds in its place while deletes wait for the others (neither: a directory the computer's user can't read); `inside`, how many of the listing's entries are under it; `bytes`, what its files hold. */
 interface Unkept {
 	readonly path: string;
 	readonly dir: boolean;
 	readonly problem?: string;
+	readonly holds?: "file" | "folder";
 	inside: number;
 	bytes: number;
 }
@@ -232,7 +233,12 @@ function quoted(path: string, end: string): string {
 
 /** Entries no sync can keep, by name: why each is not saved, and what mends it. */
 function unkeptWords(entries: readonly Unkept[]): string {
-	const shown = entries.slice(0, 3).map(({ path, dir, problem }) => `${quoted(path, dir ? "/" : "")} (${problem === undefined ? "the computer's user can't read it, so what was saved of it is kept as it is: chmod u+rx it" : `its name ${problem}: rename or remove it`})`);
+	const why = ({ problem, holds }: Unkept) => {
+		if (problem !== undefined) return `its name ${problem}: rename or remove it`;
+		if (holds !== undefined) return `the saved copy holds a ${holds} of that name, which is kept until the others are mended`;
+		return "the computer's user can't read it, so what was saved of it is kept as it is: chmod u+rx it";
+	};
+	const shown = entries.slice(0, 3).map((one) => `${quoted(one.path, one.dir ? "/" : "")} (${why(one)})`);
 	return `${shown.join(", ")}${entries.length > shown.length ? ` and ${entries.length - shown.length} more` : ""}`;
 }
 
@@ -243,6 +249,22 @@ function unkeptAt(path: string): string | undefined {
 	const parts = path.split("/");
 	if (parts.some((part) => part === "" || part === "." || part === "..")) return "";
 	return parts.slice(0, parts.findIndex((part) => folderPathProblem(part) !== undefined) + 1).join("/");
+}
+
+/** The topmost entries of `listing` that stand where `manifest` holds a file, or a directory with one under it, of another kind. */
+function replacingSaved(listing: ReadonlyMap<string, FileEntry>, manifest: ReadonlyMap<string, Known>): Unkept[] {
+	const retyped = [...listing].filter(([path, entry]) => manifest.has(path) && manifest.get(path)?.type !== entry.type);
+	if (retyped.length === 0) return [];
+	const holding = new Set([...manifest].filter(([, known]) => known.type === "file").flatMap(([path]) => [path, ...ancestorsOf(path)]));
+	const found = new Map<string, Unkept>();
+	for (const [path, entry] of retyped) {
+		if (holding.has(path)) found.set(path, { path, dir: entry.type === "dir", holds: manifest.get(path)?.type === "dir" ? "folder" : "file", inside: 0, bytes: 0 });
+	}
+	for (const path of listing.keys()) for (const dir of ancestorsOf(path)) {
+		const one = found.get(dir);
+		if (one !== undefined) one.inside++;
+	}
+	return [...found.values()];
 }
 
 /** A folder, or files of one (`files`), a sync over a cap left out: by the folder's path ("" the synced folder itself). */
@@ -772,10 +794,17 @@ export class FolderSync {
 			signal,
 		);
 		if (!unreadable.ok) return unreadable;
-		const unkept: readonly Unkept[] = [...got.value.unkept, ...unreadable.value.map((path) => ({ path, dir: true, inside: 0, bytes: 0 }))];
+		const unkept: Unkept[] = [...got.value.unkept, ...unreadable.value.map((path) => ({ path, dir: true, inside: 0, bytes: 0 }))];
 		// Its own entry too, so the sink keeps the mode it was saved with: one shut would shut it for a later claim.
-		const readable = unreadable.value.length === 0 ? listed : new Map(listed);
+		let readable = unreadable.value.length === 0 ? listed : new Map(listed);
 		for (const path of unreadable.value) (readable as Map<string, FileEntry>).delete(path);
+		// Nor is what is saved deleted to make room for an entry of another kind: that one waits as the deletes do.
+		const replacing = unkept.length === 0 ? [] : replacingSaved(readable, manifest);
+		if (replacing.length > 0) {
+			unkept.push(...replacing);
+			const waits = new Set(replacing.map(({ path }) => path));
+			readable = new Map([...readable].filter(([path]) => !atOrUnder(path, waits)));
+		}
 
 		// Over a cap, or with an entry no sync can keep, what fits is saved and nothing is deleted: what an earlier sync saved
 		// stays, there or gone, and so does what is under a directory left out.

@@ -1249,6 +1249,25 @@ test("the baseline of a folder that holds such a name is taken without it: the n
 	assert.deepEqual(written(sink), ["n"]);
 });
 
+test("while a name holds deletes back, a saved folder or file replaced by another kind stays as it was saved, its place named; one that held no file is replaced; the name mended, all are", async () => {
+	const { state, sink, sync } = overCap(sorted([...many("was-dir", 2), file("was-file"), dir("empty")]));
+	assert.equal((await sync.baseline()).ok, true);
+	const put = sink.put;
+	sink.put = async (path, body) => (path.startsWith("was-") ? { ok: false, error: { code: "timeout", message: "no answer" } } : put(path, body));
+	const now = [file("was-dir"), dir("was-file"), file("was-file/in"), file("empty"), file("n")];
+	state.entries = sorted([...now, file("a\\b")]);
+	const { error } = await sync.sync();
+	assert.deepEqual([written(sink, "remove"), written(sink).sort()], [["empty"], ["empty", "n"]]);
+	const kept = (kind) => `the saved copy holds a ${kind} of that name, which is kept until the others are mended`;
+	assert.equal(error.message, keptOut(`"a\\\\b" (${BACKSLASH}), "was-dir" (${kept("folder")}), "was-file/" (${kept("file")})`));
+	assert.deepEqual(["was-dir", "was-file", "was-file/in", "empty", "n"].map((path) => error.unsaved.left(path)), [true, true, true, false, false]);
+	sink.put = put;
+	state.entries = sorted([...now, file("ab")]);
+	assert.equal((await sync.sync()).ok, true);
+	assert.deepEqual(written(sink, "remove").slice(1).sort(), ["was-dir", "was-dir/f000000", "was-dir/f000001", "was-file"]);
+	assert.deepEqual(written(sink).slice(2).sort(), ["ab", "was-dir", "was-file/in"]);
+});
+
 test("a path outside the synced folder still refuses the whole sync, a backslash in it or not", async () => {
 	for (const path of ["/etc/passwd", "/workspace/../etc/passwd", "/workspace/../a\\b", "/workspace//a", "/workspace/a\\b/../../../x"]) {
 		const { state, sink, sync } = overCap([]);
