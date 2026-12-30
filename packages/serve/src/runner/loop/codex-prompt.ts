@@ -34,7 +34,7 @@ export async function codexPromptAtTakeover(root: readonly EntryRecord[], key: s
   }
   if (!prompt) return;
   // A placed message can still be held after its stop. A stop before the send mark belongs to an earlier turn.
-  if (session.stoppedUnread?.(prompt) || session.stoppedUnread?.() || session.stopped ||
+  if (session.stoppedUnread?.(prompt) || session.stoppedUnread?.() || session.stoppedOnRecord ||
       root.slice(root.indexOf(mark) + 1).some((entry) => entry.kind === KINDS.turnEnd && (entry.data as { status?: string }).status === "interrupted")) {
     return { command, stopped: true };
   }

@@ -1905,6 +1905,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     if (askParking) return { later: "the run is parking on its question: the message answers it on the resume" };
     const clearSummary = (reopen !== undefined && reopen === waitTurn) || endedOnAsk || specNow?.attached?.woken;
     const followUpTake = { take: [command.id], ...(clearSummary ? { run: { summary: null } } : {}) };
+    // A client's stop of it that the session's own record doesn't hold: nothing drives its turn yet, so it ends as one that does.
+    if (takeoverPrompt?.command === command.id && given !== undefined && stopKept(given)) takeoverPrompt = { ...takeoverPrompt, stopped: true };
     if (cliRecord && command.id === takeoverPrompt?.command && !takeoverPrompt.stopped && !session.stoppedUnread?.(given ?? requestId)) {
       const origin = originOf((command.body as { origin?: unknown } | null)?.origin);
       gate.expect(writesCliMessage(origin, requestId), followUpTake).catch(() => undefined);
@@ -1979,7 +1981,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           const again = await theRecord.sending(command.id);
           // Settling a combined first prompt leaves Codex idle. Its retry still owes the original input
           // on the record, even though the session already carries it.
-          if (again && specNow?.adapter.id === "codex" && rootRecord && !rootRecord.some((entry) => entry.kind === KINDS.turnStart)) firstLine = specNow;
+          if (again && specNow?.facts?.promptFromSession && rootRecord && !rootRecord.some((entry) => entry.kind === KINDS.turnStart)) firstLine = specNow;
           await deps.flush();
         }
         await theSession.send(content, { id: sendId, ...(by ? { origin: by } : {}) });
@@ -4051,7 +4053,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         let endBeforeReopen: EndData | undefined;
         // Woken from a pause for fresh usage: with no message placed, the run ends on the turn that was refused.
         let usagePaused = false;
-        takeoverPrompt = record && spec.adapter.id === "codex"
+        takeoverPrompt = record && spec.facts?.promptFromSession
           ? await codexPromptAtTakeover(atOpen, spec.session.key, sessionOpened, gate.journal, context)
           : undefined;
         let inFlight = takeoverPrompt !== undefined;
@@ -4128,7 +4130,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // the session still reads the turn open (its adapter halted it, or a client stopped it), so it is not recovered and
         // its model is not asked again. One that completed and still reads open holds a message no turn placed: recovered.
         const endOnRecord = () => {
-          if (takeoverPrompt?.stopped || (spec.adapter.id === "codex" && session!.state === "open_turn" && session!.stopped)) return { status: "interrupted" as const };
+          if (takeoverPrompt?.stopped || (session!.state === "open_turn" && session!.stoppedOnRecord)) return { status: "interrupted" as const };
           if (takeoverPrompt !== undefined || (piMarks && (inFlight || spec.attached?.woken))) return undefined;
           const found = recordedTurnEnd(foundEntries, isUsagePause as never, piMarks);
           if (found && (session!.state === "idle" || (session!.state === "open_turn" && found.status !== "completed"))) return found;

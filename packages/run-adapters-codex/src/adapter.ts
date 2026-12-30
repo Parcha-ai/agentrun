@@ -822,7 +822,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           hub?.drop((id) => !drive.state().submissions.some((s) => s.id === id));
         },
         // A prompt submitted after the stop may still be waiting for its first placement.
-        get stopped() {
+        get stoppedOnRecord() {
           const state = drive.state();
           return stoppedOpen(state) !== undefined && pendingSubmissions(state).length === 0;
         },

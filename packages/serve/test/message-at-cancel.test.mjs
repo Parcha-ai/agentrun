@@ -482,6 +482,99 @@ test("codex: the first input and the follow-up each appear once when another run
   assert.deepEqual(rows.filter((row) => row.kind === "user_message").map((row) => row.text), ["Remember the word heron.", words]);
 });
 
+for (const [when, late] of [["before the runner was lost", false], ["once the next runner had the run", true]]) test(`codex: a follow-up whose stop came to its row alone, ${when}, is asked nothing, and the message that waited behind it carries it`, { timeout: 120_000 }, async (t) => {
+  const harnessTable = new URL("./fixtures/codex-send-table.mjs", import.meta.url).pathname;
+  const loss = loseAtMessage(t);
+  const at = await running(t, "codex", { first: "answered", rounds: 3, harnessTable });
+  const completed = (what) => until(async () => (await at.read()).status === "completed" && (await at.store.runs.get(at.id)).runner === null, 60_000, what);
+  at.letGo();
+  await completed("the first answer");
+  // The sender is held once Codex has the follow-up: its row is not taken, and Codex is never told of the stop.
+  const sent = Promise.withResolvers();
+  const lost = Promise.withResolvers();
+  t.mock.method(boundary, "sent", () => {
+    sent.resolve();
+    return lost.promise;
+  }, { times: 1 });
+  const words = "Also say the word crane.";
+  const next = "Say the word stork.";
+  const message = await at.say(words, KEY_ONE);
+  await sent.promise;
+  await at.request(2);
+  await loss.saved(2);
+  await at.say(next);
+  const { epoch } = await at.store.runs.get(at.id);
+  let kept;
+  const stop = async () => {
+    const run = await at.store.runs.get(at.id);
+    kept = await at.store.stopWaiting({ runId: at.id, runner: run.runner, epoch: run.epoch }, message);
+  };
+  if (late) {
+    // The next runner has the run and is about to read the row for the first time.
+    const stores = Object.getPrototypeOf(at.store);
+    const commandsOf = stores.commandsOf;
+    t.mock.method(stores, "commandsOf", async function (wanted) {
+      if (kept === undefined && wanted.some(({ runId }) => runId === at.id) && (await at.store.runs.get(at.id)).epoch > epoch) await stop();
+      return commandsOf.call(this, wanted);
+    });
+  } else await stop();
+  await at.crashRunner();
+  lost.reject(new Error("the runner died"));
+  at.letGo(2);
+  await at.request(3);
+  at.letGo(3);
+  await completed("the answer to the message that waited");
+  assert.equal(kept, true, "the stop is on the message's row");
+  assert.equal(at.posts().length, 3, "one request after the stop, the waiting message's");
+  assert.deepEqual([times(at.posts()[2], words), times(at.posts()[2], next)], [1, 1]);
+  // The model is told of a stop, not of a lost process whose work it is to carry on with.
+  assert.equal(times(at.posts()[2], "[Recovery]"), 0);
+  const command = (await at.store.commands(at.id, 0)).find((one) => one.body.message_id === message);
+  assert.ok(command?.takenAt != null, "the stopped message is accounted for");
+  const rows = (await at.api("GET", `/runs/${at.id}/timeline`)).body.rows;
+  assert.deepEqual(rows.filter((row) => row.kind === "user_message").map((row) => row.text).slice(1), [words, next]);
+});
+
+test("codex: a follow-up whose stop came to its row alone, with nothing behind it, is asked nothing when another runner takes over, and a later message carries it", { timeout: 180_000 }, async (t) => {
+  const harnessTable = new URL("./fixtures/codex-send-table.mjs", import.meta.url).pathname;
+  const loss = loseAtMessage(t);
+  const at = await running(t, "codex", { first: "answered", rounds: 3, harnessTable });
+  const rested = (state, what) => until(async () => { const run = await at.store.runs.get(at.id); return run.state === state && run.runner === null; }, 60_000, what);
+  at.letGo();
+  await rested("ended", "the first answer");
+  const sent = Promise.withResolvers();
+  const lost = Promise.withResolvers();
+  t.mock.method(boundary, "sent", () => {
+    sent.resolve();
+    return lost.promise;
+  }, { times: 1 });
+  const words = "Also say the word crane.";
+  const message = await at.say(words, KEY_ONE);
+  await sent.promise;
+  await at.request(2);
+  await loss.saved(2);
+  const { runner, epoch } = await at.store.runs.get(at.id);
+  assert.equal(await at.store.stopWaiting({ runId: at.id, runner, epoch }, message), true);
+  await at.crashRunner();
+  lost.reject(new Error("the runner died"));
+  at.letGo(2);
+  await rested("stopped", "the run at rest as stopped");
+  assert.equal(at.posts().length, 2, "nothing asked after the stop");
+  const next = "Say the word stork.";
+  // This build has no release number, so a runner the server did not start itself reads as an earlier one until its row goes.
+  await until(async () => {
+    for (const row of await at.store.runners.list()) await at.store.runners.remove(row.runner, row.incarnation);
+    return (await at.api("POST", `/runs/${at.id}/messages`, { content: next, model_key: KEY_ONE })).status === 202;
+  }, 60_000, "the later message to be taken");
+  await at.request(3);
+  at.letGo(3);
+  await rested("ended", "the later message's answer");
+  assert.equal(at.posts().length, 3);
+  assert.deepEqual([times(at.posts()[2], words), times(at.posts()[2], next), times(at.posts()[2], "[Recovery]")], [1, 1, 0]);
+  const rows = (await at.api("GET", `/runs/${at.id}/timeline`)).body.rows;
+  assert.deepEqual(rows.filter((row) => row.kind === "user_message").map((row) => row.text).slice(1), [words, next]);
+});
+
 async function stoppedFollowUp(t, next) {
   const harnessTable = new URL("./fixtures/codex-send-table.mjs", import.meta.url).pathname;
   const loss = loseAtMessage(t);
