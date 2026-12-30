@@ -295,7 +295,7 @@ async function started(t, { where = "runner", files, putMs, commands = 1, park =
     assert.deepEqual(await store.computerIntervals.owedForRun(RUN), [], "no time left owed");
     return interval;
   };
-  return { waiting, bookedOnce, dir, asked, clock: where === "process" ? 1 : CLOCK, server, store, runner, disk, puts, answer, beforeEnd, seen: box.seen, lines, events, rested, parkedFirst, all: files * commands };
+  return { waiting, bookedOnce, dir, asked, outputs, clock: where === "process" ? 1 : CLOCK, server, store, runner, disk, puts, answer, beforeEnd, seen: box.seen, lines, events, rested, parkedFirst, all: files * commands };
 }
 
 /** Of the files the commands wrote, those the store holds. */
@@ -309,7 +309,7 @@ function answeredEarly(run, putMs) {
   assert.match(run.answer.words, /has not confirmed that/);
 }
 
-function runEndCases() {
+describe("a run's end behind a command's early answer", { concurrency: 7 }, () => {
   test("an ordinary end right after the answer, the sync behind it moving for longer than the last one may: every file is in the store", { timeout: 200_000 }, async (t) => {
     const run = await started(t, { files: 400, putMs: 400 });
     const { said } = await run.rested("ended");
@@ -344,8 +344,12 @@ function runEndCases() {
   });
 
   test("two commands answered early: the end waits for the files of both", { timeout: 300_000 }, async (t) => {
-    const run = await started(t, { files: 320, putMs: 400, commands: 2 });
+    // Both commands spill their output. This also starts the file and journal workers
+    // during the copies, before the tests that time a long answer.
+    const run = await started(t, { files: 320, putMs: 400, commands: 2, output: LONG });
     const { said } = await run.rested("ended");
+    assert.equal(run.outputs.size, 2);
+    for (const text of run.outputs.values()) assert.ok(text === LONG, "the store got the whole output");
     t.diagnostic(`${run.answer.held} files held at the last answer, ${saved(run)} of ${run.all} at the end's rest`);
     assert.equal(saved(run), run.all);
     assert.deepEqual(said, []);
@@ -411,14 +415,14 @@ function runEndCases() {
     assert.ok(restedAt - run.answer.at < 5_000, `ended ${restedAt - run.answer.at} ms after the answer`);
     assert.deepEqual(said, []);
   });
-}
+});
 
 /** The file of the whole output the last command's answer names, in the run's folder. */
 const outputFile = (run) => /\.agentrun\/output\/[0-9a-f]+\.log/.exec(run.answer.words)?.[0];
 const LONG = Array.from({ length: 20_000 }, (_, n) => `line ${n}\n`).join("");
 
 describe("what comes after a command's early answer", { concurrency: 4 }, () => {
-  function longOutput(where) {
+  for (const where of ["runner", "process"]) {
     test(`a command with a long output is answered as early as one with a short output, its whole output is there to read, and in the store as the run first reads as parked (${where})`, { timeout: 300_000 }, async (t) => {
       const run = await started(t, { where, files: 400, putMs: 600, output: LONG, park: true });
       await until(() => run.answer.at, "the command is answered", 150_000);
@@ -437,27 +441,6 @@ describe("what comes after a command's early answer", { concurrency: 4 }, () => 
     });
   }
 
-  // Keep child launches out of the local command's answer window.
-  longOutput("runner");
-
-  const PARKS = { "a question": { park: true }, "idle clients": { idle: true }, "the cost cap": { cap: true } };
-  for (const [why, how] of Object.entries(PARKS)) {
-    test(`a park on ${why}: at the first moment the run reads as parked, every file is in the store`, { timeout: 300_000 }, async (t) => {
-      // Fifty batches still leave more than the last copy's limit at the answer (checked below).
-      const putMs = 260;
-      const run = await started(t, { files: 400, putMs, ...how });
-      const first = await run.parkedFirst();
-      // The cap parks the run before the model is sent the answer.
-      if (why !== "the cost cap") answeredEarly(run, putMs);
-      t.diagnostic(`${first.held} of ${run.all} files held as the run first read as parked`);
-      assert.equal(first.held, run.all, `${first.held} of ${run.all} files held as the run first read as parked`);
-      await run.rested("parked");
-      assert.equal(saved(run), run.all);
-      assert.ok(await run.store.settings.get(keptKeyOf(RUN)), "the computer is kept");
-    });
-  }
-
-  longOutput("process");
   for (const where of ["runner", "process"]) {
     test(`the command after an early answer is stopped at its own limit, counted from its start, and its files are saved (${where})`, { timeout: 300_000 }, async (t) => {
       const run = await started(t, { where, files: 200, putMs: 600, commands: 2 });
@@ -474,7 +457,22 @@ describe("what comes after a command's early answer", { concurrency: 4 }, () => 
     });
   }
 
+  const PARKS = { "a question": { park: true }, "idle clients": { idle: true }, "the cost cap": { cap: true } };
   for (const [why, how] of Object.entries(PARKS)) {
+    test(`a park on ${why}: at the first moment the run reads as parked, every file is in the store`, { timeout: 300_000 }, async (t) => {
+      // Fifty batches still leave more than the last copy's limit at the answer (checked below).
+      const putMs = 260;
+      const run = await started(t, { files: 400, putMs, ...how });
+      const first = await run.parkedFirst();
+      // The cap parks the run before the model is sent the answer.
+      if (why !== "the cost cap") answeredEarly(run, putMs);
+      t.diagnostic(`${first.held} of ${run.all} files held as the run first read as parked`);
+      assert.equal(first.held, run.all, `${first.held} of ${run.all} files held as the run first read as parked`);
+      await run.rested("parked");
+      assert.equal(saved(run), run.all);
+      assert.ok(await run.store.settings.get(keptKeyOf(RUN)), "the computer is kept");
+    });
+
     /** The run in the wait before this park, and every state it reads in from then on. */
     const inWait = async (t) => {
       const run = await started(t, { files: 400, putMs: 400, ...how });
@@ -552,9 +550,6 @@ describe("what comes after a command's early answer", { concurrency: 4 }, () => 
     });
   }
 });
-
-// Run the timing-sensitive output checks before the batch that launches four children.
-describe("a run's end behind a command's early answer", { concurrency: 7 }, runEndCases);
 
 describe("the wait for what an early answer left open", () => {
   const ok = { ok: true, value: undefined };
