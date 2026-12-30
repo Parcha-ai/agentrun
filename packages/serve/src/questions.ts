@@ -237,12 +237,13 @@ export function prepareAsk(input: unknown, kinds: readonly Offer[] = []) {
   return { ...plain, questions: asCalled(questions) };
 }
 
-/** Without what the server adds for the person's device: that is no argument of the agent's. */
+/** As the agent called it: without what the server adds for the person's device, and with the `wants` it wrote. */
 export function asCalled(questions: readonly Question[]): Question[] {
-  return questions.map(question => {
-    const asks = question.wants && kindSpec(question.wants).asks;
+  return questions.map(({ stays: _, wants_told, ...question }) => {
+    const wants = question.wants ?? wants_told, asks = wants && kindSpec(wants).asks;
     const added = asks ? Object.keys(asks.served).filter(field => !(field in asks.tool)) : [];
-    return added.length ? Object.fromEntries(Object.entries(question).filter(([field]) => !added.includes(field))) as unknown as Question : question;
+    const own = added.length ? Object.fromEntries(Object.entries(question).filter(([field]) => !added.includes(field))) as unknown as Question : question;
+    return wants_told ? { ...own, wants: wants_told } : own;
   });
 }
 

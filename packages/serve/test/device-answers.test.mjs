@@ -661,6 +661,10 @@ test("what was given with the word on files stays as close with its run as witho
     refused(await post({}), "answers[0].told", "missing");
     assert.equal((await post({ told: "workspace_files" })).status, 202, kind);
     await follow(api, id, ["completed"]);
+    // The word on files is the server's: the agent's call is shown as the agent wrote it.
+    const call = (await api("GET", `/runs/${id}/timeline?calls=whole`)).body.rows.find((one) => one.kind === "tool_use" && one.tool_name === "ask_person");
+    assert.deepEqual(call.tool_input.questions, [{ ...question, multiSelect: false }], kind);
+    assert.equal(call.questions[0].wants_told, kind);
     assert.equal((await api("GET", `/runs/${id}`)).body.not_exportable, kind);
     assert.equal((await api("GET", `/runs/${id}/export`)).body.error?.details?.reason, kind);
     assert.equal((await api("POST", "/agents/forms/runs", { input: { content: "Go on." }, files_from_run: id })).body.error?.details?.reason, "earlier_run_not_exportable", kind);
