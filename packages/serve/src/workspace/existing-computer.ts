@@ -1,8 +1,9 @@
 // A machine somebody else made, that a run works on (the computer package's openExisting): who has it, and what this
 // server does while the machine does not run. This server never starts, wakes, pauses or deletes one. So:
 //   one run at a time   one settings row per machine names the run that has it, from its claim to the run's end, its waits
-//                       for a person included (holdExisting). The row says too whether that claim works on the machine
-//                       right now and when the machine last answered, for the machine's owner, who may pause it otherwise;
+//                       for a person and a stopped turn included (holdExisting). The row says too whether that claim works
+//                       on the machine right now and when the machine last answered, for the machine's owner, who may
+//                       pause it otherwise;
 //   asleep, or gone     the launch hook's host is asked for it (learning-judge.ts, kind computer_needed), again and again,
 //                       until it says the machine is ready, or the time is up (openWhenReady).
 // The row keeps two runs of this server apart. Inside the machine its holder's number does (the daemon's holder.take): a
@@ -10,8 +11,9 @@
 import { setTimeout as pause } from "node:timers/promises";
 import type { ComputerError, Result } from "@parcha/agentrun-computer";
 import type { ComputerAnswer, ComputerNeededState } from "../learning-judge.js";
+import { isStopCandidate } from "../store/run-life.js";
+import { isFinalRunState } from "../store/run-states.js";
 import type { Claim, Store } from "../store/store.js";
-import { liveHolderOf } from "./agent-computer.js";
 import { ownWords } from "./provider-error-words.js";
 
 /** The settings key of the row of machine `id` at `provider`. */
@@ -44,23 +46,31 @@ export interface ExistingHold {
 
 type Holding = { readonly settings: Pick<Store["settings"], "get" | "putIfAbsent" | "replaceIf">; readonly runs?: Pick<Store["runs"], "get"> | undefined };
 
+/** Whether run `id` has not ended, so its machine stays its own. A stop ends the turn alone: the run waits for a message,
+ *  until a cancel or a purge ends it (isStopCandidate; no workflow works on such a machine, so the revision is not asked).
+ *  With no run rows to read, every run goes on: never two on one machine. */
+async function goesOn({ runs }: Holding, id: string): Promise<boolean> {
+  if (!runs) return true;
+  const run = await runs.get(id);
+  return run != null && (!isFinalRunState(run.state) || (run.purgedAt === null && isStopCandidate(run)));
+}
+
 /** What a run is told whose machine another run has. It names neither: they may be in different workspaces. */
-const HELD = "the machine this run was given is in use by another run, and it serves one at a time: continue this run once that one has ended";
+const HELD = "the machine this run was given is in use by another run, and it serves one at a time: continue this run once that one has ended or is cancelled";
 const unavailable = (words: string): Error => Object.assign(ownWords(words), { code: "computer_unavailable" });
 
 /**
  * Machine `id` at `provider`, taken for `claim`'s run. Refused with code computer_unavailable while another run has it
- * that has not ended (a run that waits for a person has not). The run's own row of an earlier claim, and an ended run's,
- * are taken over. Of two claims that come at once one gets it, and one that no longer holds its run gets nothing (the
- * store's fence, Fenced thrown).
+ * that has not ended (one that waits for a person, or whose turn was stopped, has not). The run's own row of an earlier
+ * claim, and an ended run's, are taken over. Of two claims that come at once one gets it, and one that no longer holds
+ * its run gets nothing (the store's fence, Fenced thrown).
  */
 export async function holdExisting(store: Holding, { provider, id }: { readonly provider: string; readonly id: string }, claim: Claim, now: () => number = Date.now): Promise<ExistingHold> {
   const key = existingComputerKey(provider, id);
-  const isLive = liveHolderOf(store);
   for (let tries = 0; tries < 3; tries++) {
     const seen = await store.settings.get(key);
     const held = readRow(seen);
-    if (held && held.run !== claim.runId && (await isLive(held.run))) throw unavailable(HELD);
+    if (held && held.run !== claim.runId && (await goesOn(store, held.run))) throw unavailable(HELD);
     // The time, so a machine this server has no row of most likely gets a higher number than another server gave it.
     const mine: ExistingRow = { v: 1, run: claim.runId, epoch: claim.epoch, holder: Math.max(now(), (held?.holder ?? 0) + 1), in_use: false };
     const took = seen === undefined ? sameTake(readRow(await store.settings.putIfAbsent(key, mine, undefined, claim)), mine) : await store.settings.replaceIf(key, seen, mine, claim);

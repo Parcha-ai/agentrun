@@ -47,6 +47,33 @@ test("a machine is one run's at a time: another run is refused while it goes and
   assert.equal((await row()).run, "run-2");
 });
 
+test("a run whose turn a person stopped keeps its machine, since a message goes on with it; a cancel frees the machine, and so does a purge", async (t) => {
+  const { store, claim, hold, row } = await world(t, "run-1", "run-2", "run-3");
+  const stop = async (one) => {
+    await store.runs.update(one, { state: "stopped", outcome: "stopped", summary: "the turn was interrupted" });
+    assert.equal((await store.runs.get(one.runId)).state, "stopped");
+  };
+  const [first, second] = [await claim("run-1"), await claim("run-2")];
+  const held = await hold(first);
+  await stop(first);
+  assert.match(await refused(hold(second)), /once that one has ended or is cancelled$/);
+  const message = await store.runs.reopen("run-1", { kind: "steer", body: { content: "Go on." } });
+  const again = await claim("run-1");
+  await store.take(again, message.id);
+  assert.ok((await hold(again)).holder > held.holder, "the run goes on on its own machine");
+  await stop(again);
+  await refused(hold(second));
+  assert.equal(await store.runs.cancelStopped("run-1"), true);
+  await hold(second);
+  assert.equal((await row()).run, "run-2");
+  await stop(second);
+  const third = await claim("run-3");
+  await refused(hold(third));
+  await store.runs.purge("run-2", { meters: null, spend: { usd: 0 }, learning: null });
+  await hold(third);
+  assert.equal((await row()).run, "run-3");
+});
+
 test("of two runs that come for a machine at once, one gets it", async (t) => {
   const { claim, hold, row } = await world(t, "run-1", "run-2");
   const claims = [await claim("run-1"), await claim("run-2")];
