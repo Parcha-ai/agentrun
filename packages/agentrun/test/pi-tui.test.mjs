@@ -319,9 +319,12 @@ test("a typed line goes to the run as a prompt and is drawn only when the run se
   assert.match(sent.ack, /^[A-Za-z0-9_-]{1,64}$/);
   hub.send({ ack: sent.ack });
   await settle();
-  assert.doesNotMatch(await term.screen(), /hello there/, "not drawn as typed, nor once the door took it");
+  const accepted = await term.screen();
+  assert.match(accepted, /Sending: hello there/);
+  assert.equal(count(accepted, "hello there"), 1, "only the preview before the echo");
   hub.live({ type: "message_end", message: user("hello there") });
-  await until(async () => count(await term.screen(), "hello there") === 1, "the run's echo, drawn once");
+  await until(async () => !(await term.screen()).includes("Sending:"), "the echo replaces the preview");
+  assert.equal(count(await term.screen(), "hello there"), 1, "the run's echo, drawn once");
 
   hub.live({ type: "agent_start" });
   await until(async () => (await term.screen()).includes("Working."), "the run working");
@@ -334,7 +337,9 @@ test("a typed line goes to the run as a prompt and is drawn only when the run se
   hub.send({ ack: hub.got[1].ack });
   hub.send({ ack: hub.got[2].ack, error: { message: "agentrun: the run is not taking messages: it ended (stopped)", data: { code: "RUN_ENDED" } } });
   const screen = await until(async () => ((text) => text.includes("agentrun: the run is not taking messages: it ended (stopped)") && text)(await term.screen()), "the refusal");
-  assert.doesNotMatch(screen, /check the README too|then summarize/, "neither drawn: the run sent neither back");
+  assert.match(screen, /Sending: check the README too/);
+  assert.equal(count(screen, "check the README too"), 1);
+  assert.doesNotMatch(screen, /then summarize/, "the refused preview goes away");
 });
 
 test("Esc sends abort only while the run works; nothing else of the person's reaches the run", async (t) => {
@@ -1257,7 +1262,7 @@ async function cutBeforeHistory(hub) {
 for (const [name, history, open, notice] of [
   ["still working", ["first"], true],
   ["settled", ["first"], false, endedTurn],
-  ["a wake started another turn", ["first", "wake"], true, endedTurn],
+  ["a wake started another turn", ["first", "wake"], true, uncertainTurn],
   ["missing from truncated history", ["later"], true, uncertainTurn],
   ["the same words twice", ["first", "first"], true, uncertainTurn],
 ]) test(`Esc during reconnect waits for history: ${name}`, async (t) => {
@@ -1310,7 +1315,7 @@ for (const newer of [false, true]) test(`a stop whose ack was lost checks histor
   assert.doesNotMatch(await term.screen(), /may still have taken this message/);
 });
 
-for (const outcome of ["echo", "refusal", "cut", "queued", "ack"]) test(`Sending preview clears on ${outcome}`, async (t) => {
+for (const outcome of ["echo", "refusal", "cut", "queued", "history"]) test(`Sending preview clears on ${outcome}`, async (t) => {
   const hub = await hubOf(t);
   hub.acks = false;
   const { term } = await tuiOf(t, hub);
@@ -1322,7 +1327,8 @@ for (const outcome of ["echo", "refusal", "cut", "queued", "ack"]) test(`Sending
   if (outcome === "echo") hub.live({ type: "message_end", message: user("small task") });
   else if (outcome === "cut") await cutBeforeHistory(hub);
   else if (outcome === "queued") hub.live({ type: "queue_update", steering: ["small task"] });
-  else hub.send({ ack: hub.got[0].ack, ...(outcome === "refusal" ? { error: { message: "Try tomorrow" } } : {}) });
+  else if (outcome === "history") hub.send({ history: HISTORY });
+  else hub.send({ ack: hub.got[0].ack, error: { message: "Try tomorrow" } });
   await settle();
   const screen = await term.screen();
   assert.doesNotMatch(screen, /Sending:/);
@@ -1396,4 +1402,74 @@ test("a shorter history cannot disambiguate a stop for repeated words", async (t
   await term.type("\x1b");
   await until(() => hub.got.length === 1, "explicit stop");
   assert.deepEqual(hub.got[0].event, { type: "abort" });
+});
+
+test("a steer last in open history leaves the kept stop uncertain", async (t) => {
+  const hub = await hubOf(t, { history: [user("first")], open: true });
+  const { term } = await tuiOf(t, hub);
+  await until(async () => (await term.screen()).includes("Working."), "working");
+  await term.type("also the docs");
+  await term.type("\r");
+  await until(() => hub.got.length === 1, "steer");
+  await cutBeforeHistory(hub);
+  await term.type("\x1b");
+  hub.send({ history: [user("first"), user("also the docs")], open: true });
+  await settle();
+  assert.deepEqual(hub.got.map(({ event }) => event.type), ["steer"]);
+  assert.ok((await term.screen()).includes(uncertainTurn));
+});
+
+for (const [name, previous, finished] of [
+  ["absent", false, false],
+  ["only the earlier copy answered", true, false],
+  ["both copies answered", true, true],
+]) test(`a stop for a just-sent message returns to idle history: ${name}`, async (t) => {
+  const pair = [user("again"), assistant([{ type: "text", text: "Done." }])];
+  const history = previous ? pair : [user("earlier")];
+  const hub = await hubOf(t, { history, open: false });
+  const { term } = await tuiOf(t, hub);
+  await until(async () => (await term.screen()).includes(previous ? "Done." : "earlier"), "history");
+  await term.type("again");
+  await term.type("\r");
+  await until(() => hub.got.length === 1, "prompt");
+  await cutBeforeHistory(hub);
+  await term.type("\x1b");
+  hub.send({ history: finished ? [...history, ...pair] : history, open: false });
+  await settle();
+  const screen = await term.screen();
+  assert.ok(screen.includes(finished ? endedTurn : "The stop was not sent. If your message starts, press Esc again."), screen);
+  assert.deepEqual(hub.got.map(({ event }) => event.type), ["prompt"]);
+  if (!finished) {
+    hub.live({ type: "message_end", message: user("again") }, { type: "agent_start" });
+    await until(async () => (await term.screen()).includes("Working."), "turn started");
+    await term.type("\x1b");
+    assert.deepEqual(hub.got.map(({ event }) => event.type), ["prompt", "abort"]);
+  }
+});
+
+test("a question while a stop waits explains why the stop did not go", async (t) => {
+  const hub = await hubOf(t, { history: [user("first")], open: true });
+  let controls;
+  const { term } = await tuiOf(t, hub, { pausing: (handle) => (controls = handle) });
+  await until(async () => (await term.screen()).includes("Working."), "working");
+  await cutBeforeHistory(hub);
+  await term.type("\x1b");
+  controls.looking()({ pending: { kind: "question", question: "Which file?" } });
+  await until(async () => (await term.screen()).includes("Which file?"), "question");
+  const screen = await term.screen();
+  assert.match(screen, /The stop was not sent: the run waits for your answer\./);
+  assert.ok(!screen.includes(keptStop) && !screen.includes(endedTurn));
+  assert.deepEqual(hub.got, []);
+});
+
+test("a new user message allows Esc again without an intervening agent_settled", async (t) => {
+  const hub = await hubOf(t, { history: [user("first")], open: true });
+  const { term } = await tuiOf(t, hub);
+  await until(async () => (await term.screen()).includes("Working."), "working");
+  await term.type("\x1b");
+  await until(() => hub.got.length === 1, "first stop");
+  hub.live({ type: "message_end", message: user("second") });
+  await until(async () => (await term.screen()).includes("second"), "new user message");
+  await term.type("\x1b");
+  assert.deepEqual(hub.got.map(({ event }) => event.type), ["abort", "abort"]);
 });
