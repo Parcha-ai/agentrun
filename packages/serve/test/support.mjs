@@ -317,7 +317,7 @@ export async function harnessData(t) {
 }
 
 /** The servers started on each data directory serve() made (a restart's, `serve(t, { data: first.data })`), by that
- *  directory: its owner's after-hook closes them before it removes the directory. */
+ *  directory: its owner's after-hook closes them. */
 const sharing = new Map();
 
 /** Each data directory's trigger store (createServer's `store`), shared by every server serve() starts on it (a restart
