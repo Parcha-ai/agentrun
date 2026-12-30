@@ -157,14 +157,14 @@ function refusalOf(error: unknown): Frame {
 }
 
 /** A client of the hub: its frames are kept (`kept`, with their size) until its history is sent; `gone` once it left.
- *  `midway`: the id of the answer it joined while that answer was written. */
+ *  `midway`: it joined while an answer was written. */
 interface Member {
   readonly client: PiAttachClient;
   kept: Frame[] | undefined;
   keptBytes: number;
   overflowed: boolean;
   gone: boolean;
-  midway?: string;
+  midway?: true;
 }
 
 /**
@@ -319,7 +319,7 @@ export async function piAttachHub(root: Conversation, context: Context, window?:
     if (streaming) {
       const { id, sent, to } = streaming;
       to.push(member);
-      member.midway = id;
+      member.midway = true;
       for (const [at, text] of [...sent].sort((a, b) => a[0] - b[0])) {
         const frame: Frame = { live: { id, at, text } };
         soFar.add(frame);
@@ -430,8 +430,9 @@ export async function piAttachHub(root: Conversation, context: Context, window?:
     }
     if (!record) {
       if (committedAssistant) {
-        // A client that joined this answer and still reads its history is sent it once, whole: none of its pieces.
-        for (const member of streaming?.to ?? []) if (member.midway === streaming!.id && member.kept) member.kept = member.kept.filter((one) => (one.live as Frame | undefined)?.id !== streaming!.id);
+        // A client that joined mid-answer and still reads its history is sent an answer that ended once, whole: none of
+        // the pieces kept for it, a retried attempt's neither.
+        for (const member of members) if (member.midway && member.kept) member.kept = member.kept.filter((one) => one.live === undefined);
         streaming = undefined;
         ignoredGen = generationKey(live);
       }

@@ -1064,7 +1064,7 @@ test("pi front streams live assistant text ahead of message_end for present clie
   await until(() => first.got.some((f) => f.live?.text) && second.got.some((f) => f.live?.text), "live pieces for both present clients");
   assert.equal(first.got.some((f) => f.message?.type === "message_end" && f.message.message?.role === "assistant"), false, "pieces arrive ahead of message_end");
 
-  // Join a late client mid-stream: must get NO pieces for turn 0.
+  // Join a late client mid-stream, halfway through the split secret: it is sent turn 0's text so far, screened.
   const late = await dialPi(t, front);
   releaseMid();
   await pemReady;
@@ -1088,13 +1088,16 @@ test("pi front streams live assistant text ahead of message_end for present clie
     assert.equal(liveWire.includes("tool-input-secret"), false, `${label}: tool input never in live`);
   }
 
-  // First and second got live pieces for BOTH answers; late got live pieces ONLY for the second answer.
+  // All three got live pieces for BOTH answers; late's of turn 0 from the block's beginning.
   const firstIds = [...new Set(first.got.filter((f) => f.live?.text).map((f) => f.live.id))];
   const secondIds = [...new Set(second.got.filter((f) => f.live?.text).map((f) => f.live.id))];
   const lateIds = [...new Set(late.got.filter((f) => f.live?.text).map((f) => f.live.id))];
   assert.equal(firstIds.length, 2, `first saw both streamed turns: ${JSON.stringify(firstIds)}`);
   assert.deepEqual(secondIds, firstIds, "second saw the same two streamed turns");
-  assert.deepEqual(lateIds, [firstIds[1]], "late joiner saw no pieces for turn 0 and got pieces for turn 1");
+  assert.deepEqual(lateIds, firstIds, "the late joiner saw both streamed turns");
+  const lateTurn0 = late.got.filter((f) => f.live?.id === firstIds[0] && f.live.text).map((f) => f.live.text).join("");
+  assert.ok(lateTurn0.startsWith(`${pad}whole=[redacted] `), "from the block's beginning, its held value covered");
+  assert.ok(lateTurn0.includes("split=[redacted] "), "the value the join fell in is covered");
   const turn0Live = first.got.filter((f) => f.live?.id === firstIds[0] && f.live.text).map((f) => f.live.text).join("");
   assert.ok(turn0Live.includes("[redacted]"), "redacted marker appeared in live text");
 });

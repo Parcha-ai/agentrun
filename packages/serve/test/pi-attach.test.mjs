@@ -1008,6 +1008,21 @@ test("an answer that ends while a joining client's history is read reaches it on
   assert.deepEqual(piecesOf(early).map((piece) => piece.text), ["One. ", "Two."]);
 });
 
+test("an answer retried and then ended while a joining client's history is read reaches it once, whole, with no piece of either attempt", async (t) => {
+  const { root, join } = await midway(t);
+  await root.emit(writing(["First try "]));
+  const release = root.hold();
+  const late = join();
+  await root.emit(writing(["Second try."], 2));
+  const answer = said(1, "Second try.");
+  root.store.push(answer);
+  await root.emit({ entries: [answer], docs: { "pi.live": { run: { taskId: "task-1", turns: 0 } } } });
+  release();
+  await until(() => late.saw("message_end"), "the answer");
+  assert.deepEqual(piecesOf(late), []);
+  assert.deepEqual(transcript(late), ["assistant: Second try."]);
+});
+
 test("a client that joins in an answer's second text block is sent both, each at its own place", async (t) => {
   const { root, join } = await midway(t);
   await root.emit(writing(["Block one. "]));
