@@ -10,3 +10,15 @@ export function fromCopy<T extends object>(answer: T): T {
 
 /** Whether `answer` (a read's result, the object itself) was given out of a downloaded copy. */
 export const readFromCopy = (answer: object): boolean => copied.has(answer);
+
+const copying = new WeakSet<object>();
+
+/** `listed`, a files.list answer, noted as from a connection that reads a tar.pull from a copy it downloads. */
+export function byCopies<T extends object>(listed: T): T {
+	copying.add(listed);
+	return listed;
+}
+
+/** Whether `listed` came from a connection that reads each tar.pull from a downloaded copy: there one large tar is cheap,
+ *  and each tar costs its round trips to the host. */
+export const tarsAreCopied = (listed: object): boolean => copying.has(listed);
