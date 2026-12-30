@@ -632,6 +632,24 @@ test("attached, a copied folder: the wait behind the answer ends 2 minutes after
   assert.deepEqual(rejected, []);
 });
 
+test("attached with no log named, as a machine's own disk is: a failure behind an answer is one line on the runner's own log, with the computer's id", async (t) => {
+  const { computer } = endless();
+  const said = [];
+  t.mock.method(console, "error", (line) => void said.push(String(line)));
+  const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((resolve) => setImmediate(resolve)); };
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const running = attachedWorkspace({}, computer, { root: "/home/dev/repo" }).exec(["sleep", "300"], { env: {}, timeoutMs: 1_000 });
+  await settle();
+  t.mock.timers.tick(1_000);
+  await settle();
+  t.mock.timers.tick(5_000);
+  assert.equal((await running).note, END_NOT_CONFIRMED);
+  await settle();
+  t.mock.timers.tick(120_000);
+  await settle();
+  assert.deepEqual(said.map((line) => line.replace(/^.*event=/, "event=")), ["event=command_end_sync_failed computer=computer-1 code=timeout level=warn"]);
+});
+
 test("attached, a copied folder: a sync of over 2 minutes behind a command that ended is waited for: no line, and the run's end is told of the wait", async (t) => {
   let endedAt = null;
   const { waits, computer } = endless(() => endedAt);

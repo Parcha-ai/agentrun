@@ -73,6 +73,7 @@ import type {
 } from "@parcha/agentrun-computer";
 import { listProcesses } from "@parcha/agentrun-computer";
 import { logLine } from "../print.js";
+import { stderrLog } from "./computer-intervals.js";
 import { readUntil } from "../paid-calls.js";
 import { relativeSegments } from "./paths.js";
 import {
@@ -194,6 +195,9 @@ const chunks = (bytes: Uint8Array): Uint8Array[] => {
   return out.length === 0 ? [bytes] : out;
 };
 
+/** Where a failure behind an answer is said when nobody named a log for it. */
+const RUNNERS_LOG: { readonly runId?: string; readonly log: (line: string) => void } = { log: stderrLog };
+
 /**
  * The attached Workspace: `base` (the run's folder, as the computer mounts it) reached inside `computer`. File calls
  * and exec go to its computerd client at /workspace/<path>; grep goes to `base`; `process` is the computer's.
@@ -204,7 +208,8 @@ const chunks = (bytes: Uint8Array): Uint8Array[] => {
  * the computer's own can be): the computer then syncs it itself, as its owner (`sync <path>`, exec.run), and a call
  * whose change cannot be made durable either way fails in words, never silently. A command past its limit answers
  * whether or not its end and the sync after it are seen, and `late.log` gets one line when the wait for them behind that
- * answer fails, naming `late.runId`, or the computer's id without one. `copied`, when given (`late` too, unless that is),
+ * answer fails, naming `late.runId`, or the computer's id without one; on the runner's own log where neither `late` nor
+ * `copied` is given. `copied`, when given (`late` too, unless that is),
  * says that the folder is a copy the run syncs once more before its end or park is written: `copied.behind` is told of
  * that wait before the answer goes out. `root`: the absolute folder in the computer the paths are
  * under, MOUNT_AT unless given; `logs`: the one a background process's log is under, `root` unless given.
@@ -222,7 +227,7 @@ export function attachedWorkspace(base: Pick<Workspace, "grep" | "mountSpec">, c
     if (one === undefined || one.endedAt === null) return { ended: false, within: false };
     return { ended: true, within: one.endedAt - one.startedAt < ms, exitCode: one.exitCode, signal: one.signal };
   };
-  const { copied, late = copied, root = MOUNT_AT } = options;
+  const { copied, late = copied ?? RUNNERS_LOG, root = MOUNT_AT } = options;
   /** `call`, for a step that may still wait once what it is part of was answered (`unread`, aborted then). */
   const callUntil = (unread: AbortSignal): typeof call => (method, params, asked) => readUntil(unread, () => call(method, params, asked));
   /** `call`, for a step whose failure is dropped. */
