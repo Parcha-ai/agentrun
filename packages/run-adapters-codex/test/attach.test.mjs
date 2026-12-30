@@ -11,7 +11,7 @@ import { foldSession, openDrive } from '@parcha/agentrun-kernel/kernel';
 import { NativeJournal, transcriptOf } from '@parcha/agentrun-kernel/process';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { codexAdapter, NEW_RUN } from '@parcha/agentrun-harness-codex';
-import { CodexAttachHub, DRIVE_DOWN, NOT_RUNNING, THREAD_OUTPUT_MAX, THREAD_OUTPUTS_MAX, folderRead, namesOf } from '../dist/attach.js';
+import { CodexAttachHub, DRIVE_DOWN, NOT_RUNNING, THREAD_OUTPUT_MAX, THREAD_OUTPUTS_MAX } from '../dist/attach.js';
 
 process.env.AGENTRUN_CODEX_STANDIN = '1';
 const FAKE = fileURLToPath(new URL('./fake-app-server.mjs', import.meta.url));
@@ -279,25 +279,6 @@ test("a client that attaches while the last turn's app-server is being let go wa
   assert.equal(answer.error, undefined);
   assert.deepEqual(answer.result.thread.turns.flatMap((turn) => turn.items.map((i) => i.text ?? i.content?.[0]?.text)), ['first', 'echo: first']);
   late.close();
-});
-
-test('a folder is told by its name wherever it stands whole, and nothing else is', () => {
-  const told = namesOf(new Map([['/tmp/home', '/workspace/.codex'], ['/data', '/workspace'], ['/data/deep', '/workspace/.codex'], ['/private/data', '/workspace']]));
-  for (const [said, heard] of [
-    ['/data/a.txt', '/workspace/a.txt'], ['in /data.', 'in /workspace.'], ['file:///data/a', 'file:///workspace/a'], ['/data:/tmp/home/x', '/workspace:/workspace/.codex/x'],
-    ['/data/deep/x', '/workspace/.codex/x'], ['/private/data/x', '/workspace/x'],
-    ['/tmp/other', '/tmp/other'], ['/tmp', '/tmp'], ['/mnt/data', '/mnt/data'], ['/database', '/database'], ['/data-old/x', '/data-old/x'], ['../data', '../data'],
-  ]) assert.equal(told(said), heard, said);
-  assert.deepEqual(told({ projects: { '/data': { trust_level: 'untrusted' } }, 'projects./data.trust_level': [1, '/data'] }), { projects: { '/workspace': { trust_level: 'untrusted' } }, 'projects./workspace.trust_level': [1, '/workspace'] });
-  const same = { a: [1, null, { b: '/tmp/other' }] };
-  assert.equal(told(same), same, 'handed back as it is');
-});
-
-test("the work folder's name is learned from the run's own thread, never from a sub-agent's", () => {
-  assert.equal(folderRead({ thread: { id: 'main', cwd: '/data/run' } }, 'main'), '/data/run');
-  const below = { thread: { id: 'child', cwd: '/data/run/sub' } };
-  for (const answer of [below, { data: [] }, {}, null, undefined, { thread: { id: 'main' } }]) assert.equal(folderRead(answer, 'main'), undefined);
-  assert.equal(namesOf(new Map([['/data/run', '/workspace']]))(below).thread.cwd, '/workspace/sub');
 });
 
 test('one run, one thread: a new or forked conversation is refused, the thread list names the run\'s thread alone, and other methods are refused', { timeout: 30_000 }, async (t) => {

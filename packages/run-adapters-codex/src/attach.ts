@@ -54,7 +54,7 @@ export interface Attached {
 export interface AttachLink {
   readonly init: unknown;
   readonly threadId: string;
-  /** The session's folders where app-server runs, each with the name a client is told for it. One may come later. */
+  /** The session's folders where app-server runs, each with the name a client is shown for it (CodexAttachHub.folders). */
   readonly folders?: ReadonlyMap<string, string>;
   /** The threads of the run's sub-agents, each with whether its turn runs now. */
   children?(): ReadonlyMap<string, boolean>;
@@ -323,14 +323,6 @@ export class CodexAttachHub implements AttachPoint {
   private readonly left = new Map<AttachClient, Set<string>>();
   private readonly listeners = new Set<() => void>();
   private live: AttachLink | undefined;
-  /** What a client is sent, with the run's folder named in it (AttachLink.folders). */
-  private named<T>(value: T): T {
-    if (this.namesFor !== this.folders.size) [this.names, this.namesFor] = [namesOf(this.folders), this.folders.size];
-    return this.names(value);
-  }
-  private folders: ReadonlyMap<string, string> = new Map();
-  private names: <T>(value: T) => T = (value) => value;
-  private namesFor = 0;
   /** The sub-agents of the last app-server, while none is linked. */
   private rested: ReadonlyMap<string, boolean> | undefined;
   private linked: { promise: Promise<AttachLink>; resolve: (link: AttachLink) => void; reject: (error: Error) => void };
@@ -414,10 +406,16 @@ export class CodexAttachHub implements AttachPoint {
     return () => this.listeners.delete(listener);
   }
 
+  /** The newest drive's folders and the names a client is shown for them. The hub renames nothing: the front does, in what
+   *  its redactor already cut, so no held value is changed before the redactor sees it. */
+  folders(): ReadonlyMap<string, string> {
+    return this.named;
+  }
+  private named: ReadonlyMap<string, string> = new Map();
+
   link(link: AttachLink): void {
     this.live = link;
-    this.folders = link.folders ?? new Map();
-    this.namesFor = 0;
+    this.named = link.folders ?? new Map();
     this.linked.resolve(link);
     this.changed();
   }
@@ -606,7 +604,7 @@ export class CodexAttachHub implements AttachPoint {
     const thread = (message.params as { threadId?: unknown } | undefined)?.threadId;
     if (typeof thread === 'string' && this.left.get(client)?.has(thread)) return;
     try {
-      client.send('id' in message ? { ...this.named(message), id: message.id } : this.named(message));
+      client.send(message);
     } catch (error) {
       this.options.log?.('codex attach: a client could not be sent a message', { method: String(message.method ?? 'answer'), error: String((error as Error)?.message ?? error).slice(0, 200) });
     }
@@ -863,40 +861,6 @@ export class CodexAttachHub implements AttachPoint {
         return link.request(method, withoutPaths(params));
     }
   }
-}
-
-/** The work folder as app-server names it in an answer that reads thread `threadId`, the run's own, back: by its resolved
- *  path, another one where a link leads to it. Not a sub-agent's, which may work in a folder below. */
-export function folderRead(answer: unknown, threadId: string): string | undefined {
-  const { id, cwd } = (answer as { thread?: Fields } | null | undefined)?.thread ?? {};
-  return id === threadId && typeof cwd === 'string' ? cwd : undefined;
-}
-
-/** `value` with each of `folders` in its strings and its keys (Codex's config names a project by its folder) by its name,
- *  whole ones only: the longest first, so one inside another has its own. A value that names none is handed back as it is.
- *  Two keys that come to one name are one entry, the later's: a client is only shown them. A name cut over two messages
- *  (a text as it is written) stays in those; the finished item has it whole. */
-export function namesOf(folders: ReadonlyMap<string, string>): <T>(value: T) => T {
-  const known = [...folders.keys()].filter((folder) => folder.length > 1).sort((a, b) => b.length - a.length);
-  if (known.length === 0) return (value) => value;
-  const each = new RegExp(`(?<![\\w-]|(?:^|\\W)\\.)(?:${known.map((folder) => folder.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&')).join('|')})(?![\\w-])`, 'g');
-  const text = (value: string) => (known.some((folder) => value.includes(folder)) ? value.replace(each, (folder) => folders.get(folder)!) : value);
-  const named = (value: unknown): unknown => {
-    if (typeof value === 'string') return text(value);
-    if (value === null || typeof value !== 'object') return value;
-    if (Array.isArray(value)) {
-      const list = value.map(named);
-      return list.some((one, i) => one !== value[i]) ? list : value;
-    }
-    let changed = false;
-    const entries = Object.entries(value).map(([key, one]) => {
-      const entry = [text(key), named(one)] as const;
-      changed ||= entry[0] !== key || entry[1] !== one;
-      return entry;
-    });
-    return changed ? Object.fromEntries(entries) : value;
-  };
-  return named as <T>(value: T) => T;
 }
 
 /** `params` without the folders and files a client names (`cwd`, `cwds`, `path`, `paths`): app-server reads them where it

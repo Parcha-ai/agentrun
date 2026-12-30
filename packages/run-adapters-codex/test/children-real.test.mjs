@@ -423,8 +423,6 @@ for (const model of [CLASSIC, CODE]) test(`${model}: a turn whose main thread re
   await a.steer('hurry');
   await says('told it');
   await until(() => ends.length === 2);
-  // It is told once its record is in the log; that it works is known from its start.
-  await until(() => w.children().get('child_a'));
   assert.equal(w.children().get('child_a').state, 'running');
   assert.deepEqual([a.turning, a.ending], [true, false], 'a stop is this turn\'s, and so is a message');
   finish();
@@ -504,7 +502,7 @@ test('an attached terminal lists the sub-agents, follows and reads each, and can
   await a.close();
 });
 
-for (const linked of [false, true]) test(`an attached terminal is told the run's folder${linked ? ', reached by a link,' : ''} as /workspace, and what it sends back of it opens nothing else`, { skip, timeout: 60_000 }, async (t) => {
+for (const linked of [false, true]) test(`every folder of the session's own in what a terminal is sent${linked ? ', the run\'s reached by a link,' : ''} has a name for the front, and a path sent back opens nothing else`, { skip, timeout: 60_000 }, async (t) => {
   const link = join(tmpdir(), `agentrun-codex-link-${randomUUID()}`);
   const real = mkdtempSync(join(tmpdir(), 'agentrun-codex-linked-'));
   symlinkSync(real, link);
@@ -519,11 +517,11 @@ for (const linked of [false, true]) test(`an attached terminal is told the run's
   const tui = a.attach({ send: (m) => (got.push(m), answers.get(m.id)?.(m)) }, { submit: (text, id) => a.send(text, { id }), interrupt: async () => {} });
   const ask = (method, params = {}) => new Promise((resolve) => (answers.set(++n, resolve), tui.receive({ id: n, method, params })));
   const home = (await ask('initialize', { clientInfo: { name: 'a-terminal', version: '1' } })).result.codexHome;
-  assert.equal(home, '/workspace/.codex');
-  const { thread, cwd } = (await ask('thread/resume')).result;
-  assert.equal(cwd, '/workspace');
-  assert.equal(thread.cwd, '/workspace');
-  assert.match(thread.path, new RegExp(`^/workspace/\\.codex/sessions/.*${thread.id}\\.jsonl$`));
+  const { thread } = (await ask('thread/resume')).result;
+  // The front learns the work folder from the thread's answers (sessionFolderOf), its resolved path among them.
+  const names = new Map([...a.folders(), [thread.cwd, '/workspace'], [(await ask('thread/read')).result.thread.cwd, '/workspace']]);
+  assert.equal(names.get(home), '/workspace/.codex');
+  assert.ok(thread.path.startsWith(`${home}/`), thread.path);
   await ask('turn/start', { input: [{ type: 'text', text: 'go' }] });
   await until(() => w.events.some((e) => e.type === 'text' && e.delta === 'waiting'));
   await until(() => w.children().get('child_a'));
@@ -539,9 +537,12 @@ for (const linked of [false, true]) test(`an attached terminal is told the run's
     for (const method of ['thread/resume', 'thread/read']) assert.equal((await ask(method, { path, cwd: '/etc' })).result.thread.id, thread.id, `${method} ${path}`);
   }
   assert.equal((await ask('thread/resume', { path: thread.path, excludeTurns: true })).result.thread.path, thread.path, 'the same name each time');
+  // What is left of a text once each folder with a name is taken out of it.
+  const known = [...names.keys()].sort((one, other) => other.length - one.length);
+  const left = (text) => known.reduce((rest, folder) => rest.replaceAll(folder, ''), text);
   const folders = linked ? [link, real] : [w.dir];
-  const named = (value, at = '') => (typeof value === 'string' ? (folders.some((folder) => value.includes(folder)) ? [`${at}: ${value}`] : []) : value && typeof value === 'object' ? Object.entries(value).flatMap(([key, one]) => [...(folders.some((folder) => key.includes(folder)) ? [`${at} key ${key}`] : []), ...named(one, `${at}.${key}`)]) : []);
-  assert.deepEqual(got.flatMap((m) => named(m, m.method ?? 'answer')), [], "nothing sent names a folder of app-server's own");
+  const named = (value, at = '') => (typeof value === 'string' ? (folders.some((folder) => left(value).includes(folder)) ? [`${at}: ${value}`] : []) : value && typeof value === 'object' ? Object.entries(value).flatMap(([key, one]) => [...(folders.some((folder) => left(key).includes(folder)) ? [`${at} key ${key}`] : []), ...named(one, `${at}.${key}`)]) : []);
+  assert.deepEqual(got.flatMap((m) => named(m, m.method ?? 'answer')), [], "no folder without a name");
   finish();
   await a.turnEnd();
   await a.close();

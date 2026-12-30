@@ -47,7 +47,7 @@ import {
 } from './host/process.js';
 import { acknowledgeInDrive, attachInDrive, cliPath, CODEX_CLI, DriveFiles, SANDBOX_DOC } from './host/sandbox.js';
 import { AppServer, type AppServerOptions, RpcError, type RpcNotification, type RpcServerRequest, within } from './app-server.js';
-import { type AttachLink, type AttachPoint, folderRead, QUESTION_STREAM } from './attach.js';
+import { type AttachLink, type AttachPoint, QUESTION_STREAM } from './attach.js';
 import { threadInstructions } from './catalog.js';
 import { BARRIER_WAIT_MS, untilLogged } from './barrier.js';
 import { CallLine } from './call-line.js';
@@ -1920,12 +1920,11 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         // A thread with no turn yet has no rollout, and a client can't resume a thread with none: it is given one now, an
         // item Codex keeps out of the model's input.
         if (!resume && ctx.pending().length === 0) await guard(rpc.request('thread/inject_items', { threadId, items: [{ type: 'other' }] }));
-        // Codex's own files and the session's others, under one name that stays the same over a restart, and the work folder.
-        const folders = new Map([...[...homes, ...Object.values(dirs)].map((dir) => [dir, '/workspace/.codex'] as const), [cwd, '/workspace'] as const]);
         linked = {
           init,
           threadId,
-          folders,
+          // Codex's own files and the session's others, under one name that stays the same over a restart, and the work folder.
+          folders: new Map([...[...homes, ...Object.values(dirs)].map((dir) => [dir, '/workspace/.codex'] as const), [cwd, '/workspace'] as const]),
           children: () => children?.threads() ?? new Map(),
           keepQuestionTurn: async (record) => {
             journal.append(QUESTION_STREAM, record);
@@ -1940,12 +1939,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
             await guard(rpc.request('turn/interrupt', { threadId, turnId: t.id }));
             return true;
           },
-          request: async (method, params) => {
-            const answer: unknown = await guard(rpc.request(method, params));
-            const own = folderRead(answer, threadId);
-            if (own !== undefined && !folders.has(own)) folders.set(own, '/workspace');
-            return answer;
-          },
+          request: (method, params) => guard(rpc.request(method, params)),
         };
         options.attach.link(linked);
       }
