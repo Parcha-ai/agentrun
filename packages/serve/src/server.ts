@@ -899,7 +899,7 @@ async function tokenIn(file: string): Promise<{ token: string; made: boolean }> 
  *  browser is unavailable is said as for any run.
  *  TODO: the agent's own `computer: {kind, provider?}` setting once definitions carry it (desktop, phone). */
 function computerOf(kept: KeptBrowser, env: NodeJS.ProcessEnv, family: LiveFamily = "computer", own?: string, leftOut?: string): ComputerOf {
-  if (kept === ON_COMPUTER) return { kind: "browser" };
+  if (kept === NOT_THE_PLANES) return { kind: "browser" };
   const browser = kept === undefined ? undefined : recheckPlane({ browser: kept }, env).browser;
   // A run its start would have given the browser by default and did not (default-tools.ts) says why in its start's words.
   if (browser === undefined) return { off: family === "browser" ? (leftOut ?? "this run's agent has no browser tool") : own === "sandbox" ? SANDBOX_NO_SCREEN : "this run's agent has no computer" };
@@ -911,8 +911,9 @@ const SANDBOX_NO_SCREEN = "A sandbox has no screen: what the agent runs in it is
 /** The run's kept browser vendor, over the store, as computerOf reads it: the vendor its launch plane resolved at start
  *  (the same source the runner's claim reads), normalized to the vendor name (keptVendor) so recheckPlane re-resolves it as
  *  a vendor, not a stored no-key sentinel; with no browser in the plane, the default vendor when the run's revision grants
- *  the browser tool, else none. A revision that grants the tool to an agent whose computer is a browser is ON_COMPUTER:
- *  the tool's sessions are that computer's (tools.ts browserComputer), whatever the plane says. */
+ *  the browser tool, else none. A revision that grants the tool to an agent whose computer is a browser, and a run whose
+ *  browser is held to a list of hosts (RunLaunch.browserOnly), are NOT_THE_PLANES: the tool's sessions are that computer's
+ *  (tools.ts browserComputer) or the listed browser's (listed-browser.ts), whatever the plane says. */
 async function keptBrowserOf(store: Store, runId: string): Promise<{ kept: KeptBrowser; leftOut?: string }> {
   const runRow = await store.runs.get(runId);
   const revision = runRow ? await store.agents.revision(runRow.revisionId) : undefined;
@@ -926,16 +927,17 @@ async function keptBrowserOf(store: Store, runId: string): Promise<{ kept: KeptB
   // A browser its definition names that the run's own start denied (RunCreate tool_settings): its gate refuses every call
   // of it, and a browser computer it is the only tool of is never started, so the run has none, in the deny's words.
   if (granted && launch?.toolSettings && Object.hasOwn(launch.toolSettings, "browser")) return { kept: undefined, leftOut: leftOut ?? runDeniedWords("browser") };
-  if (granted && body?.computer?.kind === "browser") return { kept: ON_COMPUTER };
+  if (granted && (launch?.browserOnly || body?.computer?.kind === "browser")) return { kept: NOT_THE_PLANES };
   const plane = launch?.plane;
   const kept = plane ? keptVendor(plane).browser : undefined;
   if (kept !== undefined) return { kept, ...(leftOut ? { leftOut } : {}) };
   return { kept: granted ? DEFAULT_BROWSER_VENDOR : undefined, ...(leftOut ? { leftOut } : {}) };
 }
 
-/** keptBrowserOf's answer for a run whose browser is its agent's browser computer. */
-const ON_COMPUTER = Symbol("the agent's browser computer");
-type KeptBrowser = Plane["browser"] | typeof ON_COMPUTER;
+/** keptBrowserOf's answer for a run whose browser no key of the tool plane opens: its agent's browser computer, or the one
+ *  held to its launch's list. */
+const NOT_THE_PLANES = Symbol("a browser that is not the tool plane's");
+type KeptBrowser = Plane["browser"] | typeof NOT_THE_PLANES;
 
 const ownedReadAt = (agentId: string): OwnedReadAt => (owned) => (owned === SIGN_INS_DIR ? `/v2/agents/${agentId}` : ROUTES.some((r) => r.method === "GET" && r.pattern.test(`/agents/${agentId}/${owned}`)) ? `/v2/agents/${agentId}/${owned}` : undefined);
 

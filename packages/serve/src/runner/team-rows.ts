@@ -243,7 +243,7 @@ async function start(deps: TeamDeps, run: TeamRun, args: Record<string, unknown>
   // A replay or an audit of a lead compares answers: it starts nothing. And a worker would not carry the limits a start
   // put on this run alone.
   if (launch.replay || launch.audit) return refuse("a run that replays or audits another starts no workers.");
-  if (launch.toolQuotas?.length || launch.browserSends) return refuse("your run holds limits a worker would not, so it starts none.");
+  if (launch.toolQuotas?.length || launch.browserSends || launch.browserOnly) return refuse("your run holds limits a worker would not, so it starts none.");
   // Only its person's next message opens such a run again (store.runs.reopen), so no worker's news would reach it.
   if (launch.features?.turn_budget_v1) return refuse("your run has a budget for each turn, so nothing can wake it when a worker ends: it starts none.");
   // A run that is denied the wake tool never wakes, by the server's wake neither.

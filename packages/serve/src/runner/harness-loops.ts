@@ -46,7 +46,7 @@ import { held } from "./held.js";
 import { monidWebOf, parseToolName } from "../tool-names.js";
 import { builtInWebOn } from "./monid-run.js";
 import { requiredCarriers } from "./tool-routes.js";
-import { runRevision } from "../default-tools.js";
+import { runRevision, runTools } from "../default-tools.js";
 import type { Revision } from "../agent-rows.js";
 import { ownUserRefusal, type RunsKept, userKept } from "../harness-own-user.js";
 import { IMAGE_ENV } from "../place-offers.js";
@@ -136,6 +136,25 @@ export async function refuseInactiveDevice(deps: Pick<AdapterSpecDeps, "store" |
   }
 }
 
+/** Refuses at its claim, a woken or recovered run's too, a run whose browser is held to a list of hosts
+ *  (RunLaunch.browserOnly) where that browser can't be given: nothing on this server holds one to a list, its agent's own
+ *  computer has another, it is a run whose calls pass no tool of this server's, or its start gave it no browser. Before
+ *  its process, its folder and its first model call, so it never goes on with an ordinary browser, or with none and no
+ *  word of it. */
+export async function refuseUnlisted(deps: Pick<AdapterSpecDeps, "store" | "claimRead" | "env" | "sealKey">, launch: RunLaunch, runId: string): Promise<void> {
+  if (!launch.browserOnly) return;
+  const { revision } = await runAndRevision(deps, runId);
+  if (launch.sdk || launch.cli_learning || launch.native || launch.mediaProgram || launch.pane !== undefined || (revision && isWorkflowRevision(revision)))
+    throw new ClaimRefused("This run did not run. Its browser may reach only the hosts it lists, and a run of this kind opens no browser that can be held to them.");
+  const { listedRunRefusal } = await import("../listed-browser.js");
+  const why = await listedRunRefusal(deps, (revision?.body as { computer?: { kind?: string } } | undefined)?.computer?.kind);
+  if (why) throw new ClaimRefused(why);
+  // A replay and an audit's shadow are given their agent's own tools and no default one, whether a list is theirs or not.
+  if (launch.replay || launch.audit || runTools((revision?.body as { tools?: readonly string[] } | undefined)?.tools, launch).includes("browser")) return;
+  const leftOut = launch.toolsLeftOut?.find(({ tool }) => tool === "browser")?.why;
+  throw new ClaimRefused(`This run did not run. Its browser may reach only the hosts it lists, and it was started without one: ${leftOut ?? "its agent's tools name no browser"}.`);
+}
+
 /** The dispatch's `resolve`, built from the runner's deps: it reads the run's revision (for a workflow revision) and
  *  returns the loop the run runs on, or undefined when this runner does not run it (the dispatch fails it in words).
  *  `keysCounted`: a run's own process (run-child.ts), whose runner counted its harness's key rows before it made the
@@ -157,6 +176,7 @@ export function resolveRunnerLoop(given: AdapterSpecDeps, options: { readonly ke
       if (launch.pane !== undefined) await refuseHarnessOff(given, paneHarnessOf(launch.pane));
       await refuseRecipeTriggerRun(given, harness, launch);
       await refuseInactiveDevice(given, launch, runId);
+      await refuseUnlisted(given, launch, runId);
     }
     // The model gateway saved in the console (model-gateway.ts), read from the store at each claim and laid over the run
     // environment as its variables would be, so a gateway saved or removed since reaches the next run with no restart. A

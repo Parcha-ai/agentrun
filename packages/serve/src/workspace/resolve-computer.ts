@@ -158,6 +158,9 @@ export type ClaimBrowser = {
   readonly maxLifetimeS: number;
   /** What its sessions offer beyond the protocol (the provider's capabilities().browser), which `open` may ask for. */
   readonly features: BrowserFeatures;
+  /** The hosts its sessions reach, and nothing else, which its provider holds each one to (listed-browser.ts). Absent: a
+   *  browser held to no list. */
+  readonly only?: readonly string[];
   /** Makes a session for `tag`, to live at most `lifetimeS`, with its own options (spec.browser): its computer's id.
    *  `lifetimeS` is what the provider is asked: a wall-clock vendor ends the session that long after its create, one that
    *  ends sessions on idle time alone (features.timeout "inactivity") after that long with no client. `endS`: for the

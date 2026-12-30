@@ -1,4 +1,4 @@
-import { browserFailure, type BrowserFailure } from "./failures.js";
+import { browserFailure, type BrowserFailure, SIGNED_OUT } from "./failures.js";
 import type { EffectObserver } from "./effects.js";
 import type { SendWatch } from "./sends.js";
 import type { AttachTarget, BrowserConfig, BrowserProvider, Geo, HandoffOutcome, ProviderCaps, ReleaseReason, SentEffect, SessionRecord, SessionSpec, SessionsState } from "./host.js";
@@ -184,15 +184,18 @@ export const backoffMs = (attempt: number) => Math.min(30_000, 500 * 2 ** attemp
  *  long the person took. An answer is a cheap read on the host's side; only a read that fails backs off (backoffMs). */
 export const HANDOFF_POLL_MS = 500;
 
+/** What a fresh session's notice adds where it opens on no saved sign-ins. */
+const signedOut = (signIns: boolean): string => (signIns ? "" : ` (${SIGNED_OUT})`);
+
 export const notices = {
   kept: (url: string | null) => `Your browser session survived an interruption and is still open${url ? ` on ${url}` : ""}. Take a snapshot before acting again.`,
   lost: (url: string | null) => `Your browser session ended during an interruption. The next browser call opens a fresh session with no cookies or page state${url ? `; the last page was ${url}` : ""}.`,
-  ended: (url: string | null) => `Your previous browser session had ended (the provider closed it), so this call runs in a fresh session with no cookies or page state${url ? `; the last page was ${url}` : ""}.`,
-  unreachable: (url: string | null) => `Your previous browser session could not be reconnected and was released, so this call runs in a fresh session with no cookies or page state${url ? `; the last page was ${url}, so navigate there again to continue` : ""}.`,
+  ended: (url: string | null, signIns: boolean) => `Your previous browser session had ended (the provider closed it), so this call runs in a fresh session with no cookies or page state${signedOut(signIns)}${url ? `; the last page was ${url}` : ""}.`,
+  unreachable: (url: string | null, signIns: boolean) => `Your previous browser session could not be reconnected and was released, so this call runs in a fresh session with no cookies or page state${signedOut(signIns)}${url ? `; the last page was ${url}, so navigate there again to continue` : ""}.`,
   handedBack: (outcome: HandoffOutcome, condition: string) => outcome === "done"
     ? `A person finished your handoff: verify on the page that ${condition} before acting.`
     : `Your handoff ended ${outcome} before the person finished it. Take a snapshot to see the page before acting.`,
-  released: (reason: "idle" | "close", url: string | null, idleS: number) => `Your previous browser session was released ${reason === "idle" ? `after ${idleS} seconds without a browser call` : "when the host closed it"}, so this call runs in a fresh session that starts on a blank page with no cookies or page state${url ? `; the last page was ${url}, so navigate there again to continue` : ""}.`,
+  released: (reason: "idle" | "close", url: string | null, idleS: number, signIns: boolean) => `Your previous browser session was released ${reason === "idle" ? `after ${idleS} seconds without a browser call` : "when the host closed it"}, so this call runs in a fresh session that starts on a blank page with no cookies or page state${signedOut(signIns)}${url ? `; the last page was ${url}, so navigate there again to continue` : ""}.`,
 };
 
 export function currentRecord(state: SessionsState | undefined, plane: string): SessionRecord | null {

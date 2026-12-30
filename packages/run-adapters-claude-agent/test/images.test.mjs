@@ -9,10 +9,12 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
+import { crc32 } from 'node:zlib';
 import { createHarnessRunner } from '@parcha/agentrun-kernel';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { CLAUDE_AGENT_MAX_IMAGE_BYTES, claudeAgentAdapter, toolImageProblems, verifyClaudeAgent } from '@parcha/agentrun-harness-claude';
 import { fakeAnthropic, fakeSdk } from '@parcha/agentrun-harness-claude/testing';
+import { facts } from '../dist/facts.js';
 
 const required = process.env.AGENTRUN_CLAUDE_AGENT_REQUIRE_BINARY === '1';
 let problem;
@@ -97,4 +99,48 @@ test("on the pinned CLI, a tool's image reaches the model inline in its result, 
   assert.deepEqual(kept.content.find((c) => c.type === 'image').source, { type: 'base64', media_type: 'image/png', data: PNG });
   assert.ok(!JSON.stringify(third).includes('[Image: source:'), 'no note of a local file after the resume either');
   assert.equal(shots, 1, 'the screenshot was taken once');
+});
+
+/** A PNG that says it is `width` by `height` and holds `weight` bytes that are no pixels: whatever decodes it fails. */
+const unreadable = (width, height, weight) => {
+  const chunk = (type, data) => {
+    const body = Buffer.concat([Buffer.from(type), data]);
+    const size = Buffer.alloc(4), sum = Buffer.alloc(4);
+    size.writeUInt32BE(data.length);
+    sum.writeUInt32BE(crc32(body));
+    return Buffer.concat([size, body, sum]);
+  };
+  const head = Buffer.alloc(13);
+  head.writeUInt32BE(width, 0);
+  head.writeUInt32BE(height, 4);
+  head.set([8, 2], 8);
+  return Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), chunk('IHDR', head), chunk('IDAT', Buffer.alloc(weight, 0xa5)), chunk('IEND', Buffer.alloc(0))]).toString('base64');
+};
+
+test("on the pinned CLI, a picture of 1280x720 and just under 2 MB goes to the model unread, as the facts say (passesPictures): its pixels can't be decoded, and it arrives byte for byte; the same pixels as a picture the CLI makes smaller do not", { skip, timeout: 120_000 }, async (t) => {
+  assert.equal(facts.passesPictures, true);
+  /** The picture the model is sent for a tool that answers with `data`. */
+  const sent = async (data) => {
+    let main = 0;
+    const provider = await fakeAnthropic({ reply: (r) => (r.model !== MODEL ? { text: 'ok' } : ++main === 1 ? { tool: { name: 'mcp__hands__shot', input: {} } } : { text: 'done' }) });
+    t.after(() => provider.close());
+    const shot = { name: 'shot', description: 'A screenshot of the page.', inputSchema: { type: 'object' }, replay: 'safe', call: async () => ({ text: 'the page', images: [{ mimeType: 'image/png', data }] }) };
+    const store = memorySessionStore();
+    const spec = { key: 'step:unread', label: 'shot', system: ['Look at the page.'], tools: [shot], context: 'fresh' };
+    const session = await claudeAgentAdapter({ model: MODEL, provider: { origin: provider.url, credential: () => 'provider-secret' }, sessionsDir: mkdtempSync(join(ROOT, 'unread-')) })
+      .open(spec, { store, writer: await store.open(spec.key), models: { beforeRequest: async () => {}, afterRequest: async () => {} }, signal: new AbortController().signal, onEvent: () => {} });
+    await session.send('Look at the page.');
+    assert.equal((await session.turnEnd()).status, 'completed');
+    await session.close();
+    const second = provider.messages().filter((r) => r.model === MODEL)[1]?.body;
+    return results(second).flatMap((r) => (Array.isArray(r.content) ? r.content : [])).find((c) => c.type === 'image')?.source;
+  };
+  const picture = unreadable(1280, 720, 1_990_000);
+  // Compared by hand: a difference of 2.6 million characters is no message.
+  const got = await sent(picture);
+  assert.equal(got?.media_type, 'image/png');
+  assert.ok(got.data === picture, `the picture arrives as it was given: ${got.data?.length} characters of ${picture.length}`);
+  // What tells the two apart: a picture this CLI does open is not sent as it was given.
+  const opened = unreadable(2600, 1500, 100_000);
+  assert.ok((await sent(opened))?.data !== opened, 'a picture the CLI makes smaller is one it opens');
 });

@@ -50,7 +50,7 @@ import { type HarnessLook, runnerHarnessLook, warmHarnessLooks } from "./harness
 import { claimArchilEnv, loadArchilSettings, noExecRegionOf, withArchilRegion } from "../archil-settings.js";
 import { handingBack, type PlanReader, planOf } from "../chatgpt-plan.js";
 import { forgottenSignIns, handedSignInReadsBack, peekSignIn, runSignIn, signInReads, verifyRunSignIn } from "../sign-ins-store.js";
-import { planeBrowserKeys, type PlaneBrowsers, planeBrowsersOn } from "./plane-browser.js";
+import { listedOption, planeBrowserKeys, type PlaneBrowsers, planeBrowsersOn } from "./plane-browser.js";
 import { runRevision } from "../default-tools.js";
 import { grantedOf } from "../tools.js";
 import type { Revision } from "../agent-rows.js";
@@ -118,7 +118,7 @@ import { learnedTiers, learnsWorkflows, mcpReachOf, type AdapterSpecDeps } from 
 import { createDispatchLoop } from "./dispatch.js";
 import type { PaneAccount } from "./pane-jail.js";
 import type { PaneHost } from "./pane-drivers.js";
-import { checkCliConfinement, isWorkflowRevision, refuseHarnessOff, refuseInactiveDevice, refuseRecipeTriggerRun, refuseSharedUser, resolveRunnerLoop, underServerCeilings, withSavedGatewayDeps } from "./harness-loops.js";
+import { checkCliConfinement, isWorkflowRevision, refuseHarnessOff, refuseInactiveDevice, refuseRecipeTriggerRun, refuseSharedUser, refuseUnlisted, resolveRunnerLoop, underServerCeilings, withSavedGatewayDeps } from "./harness-loops.js";
 import { RUN_SEMI_SPACE_ENV, RUN_SEMI_SPACE_MIB, runSemiSpaceMib } from "./memory-claim.js";
 import { type ClaudeAgentLogin, testLoginOrigin } from "@parcha/agentrun-harness-claude";
 import { loginForRun } from "../claude-login.js";
@@ -1252,9 +1252,10 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   const handedSignIns = new Map<string, { readonly ref: string; readonly save: boolean }>();
   let planes: Promise<PlaneBrowsers> | undefined;
   const claimPlanes = (): Promise<PlaneBrowsers> => (planes ??= (async () => {
-    const keys = await planeBrowserKeys({ store, sealKey, env: deps.env, redact: cut }, revision as unknown as Revision, claim.runId);
+    const from = { store, sealKey, env: deps.env, redact: cut };
+    const keys = await planeBrowserKeys(from, revision as unknown as Revision, claim.runId, launch.browserOnly);
     const browserRun = { runId: claim.runId, epoch: claim.epoch, server: await serverIdOf(store), startedAt: run.startedAt };
-    return planeBrowsersOn(keys, claimed, browserRun, { store, redact: cut, signIn: (vendor) => handedSignIns.get(vendor) });
+    return planeBrowsersOn(keys, claimed, browserRun, { store, redact: cut, signIn: (vendor) => handedSignIns.get(vendor), ...listedOption(from, launch.browserOnly) });
   })());
   const releases: (() => Promise<void> | void)[] = [() => bigs.close(), async () => (await planes?.catch(() => undefined))?.release?.(), viewers.released];
   const source = sourceSyncOf(revision.body), placed = launch.sourceProject;
@@ -1587,9 +1588,11 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       // The run's process gets which vendors are held and opens browsers through the runner. The faux browser opens
       // locally in the process and needs the labels the runner would have supplied.
       const fauxClaim = deps.env?.[FAUX_ENV] ? planes.claim : undefined;
-      return { ...(fauxClaim ? { claim: fauxClaim } : {}), held: planes.held, open: (vendor: string) => planes.open(String(vendor)) };
+      return { ...(fauxClaim ? { claim: fauxClaim } : {}), ...(planes.only ? { only: planes.only } : {}), held: planes.held, open: (vendor: string) => planes.open(String(vendor)) };
     },
     runSignIn: async (resolution) => {
+      // A run whose browser is held to a list keeps no saved sign-in, whatever its process asks (listed-browser.ts).
+      if (launch.browserOnly) return undefined;
       // A sign-in made at the vendor is made on the keys the runner holds for the claim (claimPlanes), never on the run's.
       const kept = await runSignIn(store, sealKey, claim, String(resolution), { vendors: (await claimPlanes()).vendors!, log });
       if (kept) handedSignIns.set(kept.provider, { ref: kept.ref, save: kept.save });
@@ -2405,6 +2408,7 @@ export function childLoops(options: ChildLoopsOptions): LoopFactory {
       stepMarks(runId, (line) => options.log(line, runId))("runner.place", at);
       if (place.stays) return here(harness, launch, runId, claim);
       await refuseInactiveDevice(options.deps, launch, runId);
+      await refuseUnlisted(options.deps, launch, runId);
       const own: LoopFactory = (loopDeps) => childLoop({ ...options, argv: program, ...(compiled ? { compiled } : {}) }, slots, loopDeps, place.login, reaper, deaths);
       return own;
     },

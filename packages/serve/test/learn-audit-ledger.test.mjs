@@ -1102,6 +1102,20 @@ test("a shadow keeps its served run's egress as kept: open, none, or one this se
   }
 });
 
+// The hosts a served run's browser is held to are its shadow's (src/listed-browser.ts): the shadow runs the same input.
+test("a shadow's browser is held to its served run's list, and a run with none has a shadow with none", async () => {
+  const { startAudit } = await import("../dist/runner/audit.js");
+  const { launchBody } = await import("../dist/run-launch.js");
+  for (const only of [["shop.example", "img.shop.example"], undefined]) {
+    const { store, made, launches } = servedStore(3, { audit_every: 1 }, DIGEST);
+    const launch = readLaunchBody(launchBody({ input: { content: "Next?" }, title: "Next", place: { mode: "runner" }, caller: CALLER, learning: startAt("0".repeat(40)), ...(only ? { browserOnly: only } : {}) }));
+    const runId = only ? "listed" : "open";
+    await startAudit({ store, agentId: "agent-1", revisionId: "rev-1", context: {}, shown: async () => ({ text: (text) => text }), log: () => {}, runId, launch }, { name: "answer", digest: DIGEST });
+    assert.deepEqual(made, [`audit.${runId}`]);
+    assert.deepEqual(launches.get(`audit.${runId}`).browser_only, only);
+  }
+});
+
 // Review on #3746 (PRRT_kwDOUmdVMs68K74_): a started line whose digest a purge took since the draw is refused in the append's
 // own transaction (appendLines' held). With no line, settleAudits would never settle a shadow, so none is made. A started
 // line already there (a crash between the line and its shadow) still makes the shadow.

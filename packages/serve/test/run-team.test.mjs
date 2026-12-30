@@ -341,6 +341,15 @@ test("a run with a budget for each turn, which no wake opens, starts no worker",
   assert.equal((await one.store().triggers.all(one.lead)).length, 0);
 });
 
+test("a run whose browser is held to a list of hosts starts no worker, whose browser would have no list", { timeout: 240_000 }, async (t) => {
+  const one = await teamed(t);
+  const { runs } = one.store();
+  const launch = async (id) => { const row = await runs.launch(id); return { ...row, body: { ...row.body, browser_only: ["shop.example"] } }; };
+  const store = Object.create(one.store(), { runs: { value: Object.create(runs, { launch: { value: launch } }) } });
+  assert.match(await one.call({ action: "start", agent_id: "w1", name: "a", content: "x" }, { deps: { store } }), /holds limits a worker would not/);
+  assert.equal((await one.store().triggers.all(one.lead)).length, 0);
+});
+
 test("a lead that is denied the wake tool, by its agent or by its start, starts no worker", { timeout: 240_000 }, async (t) => {
   const one = await teamed(t);
   const deny = { wake: { permission: "deny" } };

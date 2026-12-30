@@ -179,6 +179,7 @@ test("a run's model-key budget leaves out monid's allowance, as it does computer
   const off = offKeyProviders(env);
   assert.ok(off.has("monid") && !off.has("fal") && !off.has("anthropic"), JSON.stringify([...off]));
   for (const provider of timeProviders(env)) assert.ok(off.has(provider), provider);
+  for (const provider of ["browserbase", "archil-browser"]) assert.ok(timeProviders(env).has(provider), `${provider}'s time is browser time`);
   assert.deepEqual([...TOOL_PROVIDERS], ["fal", "monid"]);
   const limits = { timeUsd: 2, otherUsd: 0.5, allowances: [{ provider: "anthropic", usd: 1 }, { provider: "fal", usd: 0.25 }, { provider: "monid", usd: 3 }, { provider: "daytona", usd: 4 }] };
   // other_usd + anthropic's + fal's: never monid's $3 nor daytona's $4.

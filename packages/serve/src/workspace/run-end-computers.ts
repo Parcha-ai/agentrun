@@ -58,6 +58,7 @@
 // claim that took the run keeps its sessions, as it keeps its computers; --faux opens no vendor's.
 import { type ComputerProvider, epochOf, ok, releaseOlder, RUN_START_LABEL, RUN_SERVER_LABEL } from "@parcha/agentrun-computer";
 import { archilBoxRegion, archilRegionsEnabled, providerSettingsNow, runDiskKept } from "../archil-settings.js";
+import type { listedBrowser } from "../listed-browser.js";
 import type { ProviderSettings } from "../computer-keys.js";
 import { readLaunchBody } from "../run-launch.js";
 import { type Claim, type RunRow, type Store, StoreLaunchMissing } from "../store/index.js";
@@ -184,6 +185,8 @@ export interface RunEndComputersDeps {
   /** The plane vendor `vendor`'s provider over `env` (the runner's environment with the run's browser keys): the
    *  registry's (browser-computer.ts planeComputer), unless a test stands in for it. */
   readonly planeVendor?: (vendor: string, env: NodeJS.ProcessEnv) => Promise<ComputerProvider>;
+  /** The provider of a browser held to a list (listed-browser.ts listedBrowser), unless a test stands in for it. */
+  readonly listedBrowser?: typeof listedBrowser;
 }
 
 /** The run's end for its computers (RunEndComputersDeps): given the claim that ended the run, every computer of the run
@@ -290,18 +293,24 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: Pick<Claim, 
       const launch = await store.runs.launch(runId).then((row) => readLaunchBody(row.body), (error) => (error instanceof StoreLaunchMissing ? undefined : Promise.reject(error)));
       const revision = runRevision(stored, launch);
       const { PLANE_BROWSER_KEYS, planeBrowserKeys } = await import("../runner/plane-browser.js");
+      const { LISTED_BROWSER, listedBrowser } = await import("../listed-browser.js");
       const { BROWSER_KEYS } = await import("../tool-plane.js");
       const { browserRunScope, planeComputer } = await import("../browser-computer.js");
-      const keys = await planeBrowserKeys({ store: { sealedKeys: store.sealedKeys, runs: store.runs }, sealKey: deps.sealKey, ...(deps.env ? { env: deps.env } : {}) }, revision as never, runId);
+      const keys = await planeBrowserKeys({ store: { sealedKeys: store.sealedKeys, runs: store.runs }, sealKey: deps.sealKey, ...(deps.env ? { env: deps.env } : {}) }, revision as never, runId, launch?.browserOnly);
       secrets.push(...Object.values(keys));
-      const vendors = Object.entries(BROWSER_KEYS).filter(([, names]) => names.every((name) => Boolean(keys[name])));
+      // A run whose browser is held to a list had that browser alone, where its revision binds one at all.
+      const listed = launch?.browserOnly !== undefined && ((revision.body as { tools?: readonly string[] }).tools ?? []).includes("browser");
+      const vendors = listed ? [LISTED_BROWSER] : Object.entries(BROWSER_KEYS).filter(([, names]) => names.every((name) => Boolean(keys[name]))).map(([vendor]) => vendor);
       if (vendors.length === 0) return;
+      const providerOf = (vendor: string) => listed
+        ? (deps.listedBrowser ?? listedBrowser)({ store, sealKey: deps.sealKey, ...(deps.env ? { env: deps.env } : {}) }, (values) => void secrets.push(...values))
+        : (deps.planeVendor ?? planeComputer)(vendor, { ...base, ...keys });
       const base: NodeJS.ProcessEnv = {};
       for (const [name, value] of Object.entries(deps.env ?? {})) if (!PLANE_BROWSER_KEYS.includes(name)) base[name] = value;
       const labels = browserRunScope({ server: await serverIdOf(store), startedAt: run.startedAt });
-      for (const [vendor] of vendors) {
+      for (const vendor of vendors) {
         try {
-          const released = await releaseOlder(await (deps.planeVendor ?? planeComputer)(vendor, { ...base, ...keys }), runId, epoch + 1, { signal, labels });
+          const released = await releaseOlder(await providerOf(vendor), runId, epoch + 1, { signal, labels });
           if (!released.ok) log(`run ${runId} is over, but its browser sessions on ${vendor} could not be let go: ${redactedProviderText(released.error, secrets)}`);
           else if (released.value.released.length > 0) log(`run ${runId} is over: let go of ${released.value.released.length === 1 ? "the browser session" : "the browser sessions"} its claims left on ${vendor}, ${released.value.released.map((ref) => ref.id).join(", ")}`);
         } catch (error) {

@@ -1512,10 +1512,10 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // The plane's browser, held by the runner: the run is handed no vendor's key (run-secrets.ts SERVER_ONLY), so its
   // browser tool opens its sessions through the runner's (runner/plane-browser.ts), in a run's own process over its channel.
   const planeBrowsers = granted.includes(BROWSER_TOOL) && !claimBrowser
-    ? await claimPlaneBrowsers({ store: deps.store, sealKey: deps.sealKey, env: deps.env, redact: cut }, { ...revisionRow, body } as unknown as Parameters<typeof claimPlaneBrowsers>[1], { runId: claim.runId, epoch: claim.epoch, startedAt: runRow.startedAt }, toolEnv)
+    ? await claimPlaneBrowsers({ store: deps.store, sealKey: deps.sealKey, env: deps.env, redact: cut }, { ...revisionRow, body } as unknown as Parameters<typeof claimPlaneBrowsers>[1], { runId: claim.runId, epoch: claim.epoch, startedAt: runRow.startedAt }, toolEnv, launch.browserOnly)
     : undefined;
   bindDirectWeb(toolEnv, direct);
-  const host: ToolHost = { ...buildToolHost({ root, ...(archil ? { archilRun: runRow } : {}), workspace: written, claim, env: toolEnv, run, store: deps.store, sealKey: deps.sealKey, life, redact: cut, launch, toolSettings: body.toolSettings, ...(fakes ? { fakes } : {}), ...reach, ...(liveAt ? { liveAt } : {}), ...(deps.saveSlots ? { saveSlots: deps.saveSlots } : {}) }), ...(claimBrowser ? { browserComputer: claimBrowser } : planeBrowsers ? { planeBrowsers } : {}) };
+  const host: ToolHost = { ...buildToolHost({ root, harness: launch.harness ?? harnessOfBody(revisionRow.body as { harness?: string }), ...(archil ? { archilRun: runRow } : {}), workspace: written, claim, env: toolEnv, run, store: deps.store, sealKey: deps.sealKey, life, redact: cut, launch, toolSettings: body.toolSettings, ...(fakes ? { fakes } : {}), ...reach, ...(liveAt ? { liveAt } : {}), ...(deps.saveSlots ? { saveSlots: deps.saveSlots } : {}) }), ...(claimBrowser ? { browserComputer: claimBrowser } : planeBrowsers ? { planeBrowsers } : {}) };
   gate.askedOn(host);
 
   // The run's tools. The hands (read/write/edit/bash and the background tools) are the kernel registry's over the run's
@@ -2001,7 +2001,9 @@ export function buildToolHost(opts: {
   readonly redact: HeldRedact;
   /** The run's launch (its trigger and origin, as the email tools read them, and whether a raise will come to it, as the
    *  browser reads it: RunLaunch.raises) and its agent's own tool settings. */
-  readonly launch?: Pick<RunLaunch, "trigger" | "inputOrigin" | "raises" | "browserSends">;
+  readonly launch?: Pick<RunLaunch, "trigger" | "inputOrigin" | "raises" | "browserSends" | "browserOnly">;
+  /** The run's harness, by id (ToolHost.harness). */
+  readonly harness?: string;
   readonly toolSettings?: unknown;
   /** The run's template eval fakes, where the eval's own runner gives them (AdapterSpecDeps.evalFakes). */
   readonly fakes?: EvalFakes;
@@ -2025,6 +2027,9 @@ export function buildToolHost(opts: {
     ...(opts.saveSlots ? { saveSlots: opts.saveSlots } : {}),
     // The operator's limits on the run's browser sends (browser-sends.ts), as its launch keeps them.
     ...(opts.launch?.browserSends ? { browserSends: opts.launch.browserSends } : {}),
+    // The hosts its browser is held to (listed-browser.ts), and the harness its pictures would go to.
+    ...(opts.launch?.browserOnly ? { browserOnly: opts.launch.browserOnly } : {}),
+    ...(opts.harness !== undefined ? { harness: opts.harness } : {}),
     // The run's directory and its per-claim environment: the hands come from runTools, so the non-hand tools get the run's
     // environment only.
     where: { root, work: root, ref: { id: claim.runId } },

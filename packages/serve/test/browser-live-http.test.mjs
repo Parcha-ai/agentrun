@@ -21,6 +21,7 @@ import { connect } from "./fixtures/ws-client.mjs";
 import { call, cookieOf, serve, withEnv } from "./support.mjs";
 
 const { dropLiveViewer, LIVE_CSP, putLiveViewer } = await import("../dist/browser-live.js");
+const { launchBody } = await import("../dist/run-launch.js");
 const { openSqliteStore, STORE_FILE } = await import("../dist/store/sqlite/store.js");
 const { viewerAssets } = await import("@parcha/pi-browser/live-view");
 
@@ -257,4 +258,27 @@ test("a runner that dies without letting its session go names no viewer once its
     assert.equal((await liveWs(w, `/v2/runs/${w.runId}/${family}/live/v/${w.id}/ws`)).status, 404, `${family}: no socket`);
   }
   assert.deepEqual(w.viewer.upgrades, [], "nothing reached the run's port");
+});
+
+// Such a run's browser is no vendor's (src/listed-browser.ts), so what the server says of it asks for no vendor's key.
+test("on a server with no browser vendor's key, a run whose browser is held to a list of hosts has none open yet, where a run with no list has its browser off", { timeout: 120_000 }, async (t) => {
+  withEnv(t, {}, KEYS);
+  const server = await serve(t, { runner: false, accounts: true, openSetup: true });
+  const made = await call(server.port, { method: "POST", path: "/v2/setup", headers: { ...json, origin: `http://127.0.0.1:${server.port}` }, body: { password: PASSWORD } });
+  assert.equal(made.status, 201, made.text);
+  const headers = { cookie: cookieOf(made) };
+  const { store } = server;
+  await store.agents.create({ id: "watch", name: "watch" }, { id: "rev-watch", kind: "agentic", body: { instructions: "Browse.", tools: ["browser"] } });
+  const read = async (id, launch) => {
+    await store.runs.create({ id, agentId: "watch", revisionId: "rev-watch" }, { body: launchBody({ input: { content: "Browse." }, title: "Browse", place: { mode: "runner" }, ...launch }) });
+    const [browser, computer] = [await call(server.port, { path: `/v2/runs/${id}/browser`, headers }), await call(server.port, { path: `/v2/runs/${id}/computer`, headers })];
+    assert.deepEqual([browser.status, computer.status], [200, 200], browser.text + computer.text);
+    return { browser: browser.json, computer: computer.json };
+  };
+  const open = await read("open", {});
+  assert.equal(open.browser.state, "off", JSON.stringify(open));
+  assert.match(open.browser.reason, /BROWSERBASE_API_KEY/);
+  const listed = await read("listed", { browserOnly: ["shop.example"] });
+  assert.deepEqual(listed.browser, { state: "none" });
+  assert.deepEqual([listed.computer.state, listed.computer.kind], ["none", "browser"], JSON.stringify(listed));
 });

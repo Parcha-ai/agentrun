@@ -1491,6 +1491,7 @@ function replayLaunchOf(deps: PromotionDeps, keyed?: { readonly capUsd: number |
     // The claimed run's egress, which only a server token's start set (run-egress.ts); a person's ask makes a launch with none.
     ...(launch.egress ? { egress: launch.egress } : {}),
     ...(launch.unreadEgress !== undefined ? { unreadEgress: launch.unreadEgress } : {}),
+    ...(launch.browserOnly ? { browserOnly: launch.browserOnly } : {}),
     ...(launch.learning ? { learning: launch.learning } : {}),
     ...(launch.archilDisk ? { archilDisk: launch.archilDisk } : {}),
   };
@@ -1571,9 +1572,11 @@ async function startReplay(deps: PromotionDeps, workflow: LearnedWorkflow, diges
   // owner's session could not have asked for it. So does one reserved before replays named who started them (no
   // `initiator`): whose it was is unknown, and it fails closed. One this server does not read is
   // carried as it was kept (run-launch.ts unreadEgress), whoever asked, so the replay's claim refuses it.
-  const { egress: _claimed, unreadEgress: _claimedUnread, boxAllow: claimedList, boxAllowSet: claimedSet, existingComputer: _theirs, ...shared } = base;
+  // The hosts its browser is held to are the replayed run's too, whoever asked: a run with a list replays on that list, never
+  // on the claimed run's or on none.
+  const { egress: _claimed, unreadEgress: _claimedUnread, browserOnly: _claimedOnly, boxAllow: claimedList, boxAllowSet: claimedSet, existingComputer: _theirs, ...shared } = base;
   const list = from.boxAllow !== undefined ? { boxAllow: from.boxAllow, ...(from.boxAllowSet ? { boxAllowSet: true as const } : {}) } : { ...(claimedList !== undefined ? { boxAllow: claimedList } : {}), ...(claimedSet ? { boxAllowSet: true as const } : {}) };
-  const network = { ...list, ...(from.egress && launch.initiator === "server" ? { egress: from.egress } : {}), ...(from.unreadEgress !== undefined ? { unreadEgress: from.unreadEgress } : {}) };
+  const network = { ...list, ...(from.egress && launch.initiator === "server" ? { egress: from.egress } : {}), ...(from.unreadEgress !== undefined ? { unreadEgress: from.unreadEgress } : {}), ...(from.browserOnly ? { browserOnly: from.browserOnly } : {}) };
   const replay: RunLaunch = { ...shared, ...network, input: from.input, title: `Replay of ${workflow.name}: ${from.title}`.slice(0, 200), replay: { of, workflow: workflow.name, digest, ...paidBy, deadlineAt: at + LEARNING_CHILD_MS } };
   const sealed = await handedTo(deps, launch, id);
   // The reserving claim's run names it as its learning work before it exists (learning-work.ts), so no replay runs that

@@ -30,6 +30,7 @@ import { hostScopeOf, type HostScope } from "./host-scope.js";
 import { goalOnLaunch, type GoalOnLaunch } from "./goal-says.js";
 import { ID, isObject, type Json } from "./validate.js";
 import { type BrowserSendLimits, browserSendsBody, readBrowserSends } from "./browser-sends.js";
+import { readBrowserOnly } from "./browser-only.js";
 import type { ExistingMachine } from "./workspace/existing-for-claim.js";
 import type { Place } from "./workspace/place.js";
 import { relativeSegments } from "./workspace/paths.js";
@@ -241,6 +242,10 @@ export interface RunLaunch {
    *  (browser-sends.ts). Absent: its sends are counted, never refused. Kept as `browser_sends`; one kept that can't be read
    *  makes the whole launch unreadable, so its claim fails rather than send unheld. */
   readonly browserSends?: BrowserSendLimits;
+  /** The hosts the run's browser may reach, and nothing else (listed-browser.ts): every claim of the run opens a browser
+   *  held to them, or none. Absent: the tool plane's browser. Kept as `browser_only`; one kept that can't be read makes
+   *  the launch unreadable, never a run whose browser reaches everything. */
+  readonly browserOnly?: readonly string[];
   /** EXPERIMENTAL (runner/pane-loop.ts): the run is a person's own session of this CLI, its agent loop on the runner and
    *  its commands in a sandbox made when it first runs one. It runs until it is stopped, and parks while nothing uses it;
    *  attaching wakes it. Saved runs keep their CLI name even after the runner stops supporting it. */
@@ -435,6 +440,7 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.toolQuotas?.length ? { tool_quotas: launch.toolQuotas.map((quota) => ({ ...quota, tools: [...quota.tools] })) as unknown as Json } : {}),
     ...(launch.toolSettings && Object.keys(launch.toolSettings).length ? { tool_settings: Object.fromEntries(Object.keys(launch.toolSettings).map((key) => [key, { permission: "deny" }])) } : {}),
     ...(browserSendsBody(launch.browserSends) ? { browser_sends: browserSendsBody(launch.browserSends)! } : {}),
+    ...(launch.browserOnly ? { browser_only: [...launch.browserOnly] } : {}),
     ...(launch.pane ? { pane: launch.pane } : {}),
     ...(launch.pane && launch.paneName ? { pane_name: launch.paneName } : {}),
     ...(launch.pane && launch.paneMcpPin ? { pane_mcp_pin: launch.paneMcpPin } : {}),
@@ -519,6 +525,8 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
   if (toolSettings === null) return undefined;
   const browserSends = readBrowserSends(stored.browser_sends);
   if (browserSends === null) return undefined;
+  const browserOnly = readBrowserOnly(stored.browser_only);
+  if (browserOnly === null) return undefined;
   const pane = stored.pane;
   if (pane !== undefined && (typeof pane !== "string" || !pane)) return undefined;
   const paneMcpPin = stored.pane_mcp_pin;
@@ -593,6 +601,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(toolQuotas?.length ? { toolQuotas } : {}),
     ...(toolSettings ? { toolSettings } : {}),
     ...(browserSends ? { browserSends } : {}),
+    ...(browserOnly ? { browserOnly } : {}),
     ...(pane ? { pane } : {}),
     ...(pane && typeof stored.pane_name === "string" && stored.pane_name ? { paneName: stored.pane_name } : {}),
     ...(paneMcpPin ? { paneMcpPin } : {}),

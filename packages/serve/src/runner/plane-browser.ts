@@ -8,6 +8,7 @@ import type { ComputerProvider } from "@parcha/agentrun-computer";
 import type { Revision } from "../agent-rows.js";
 import type { BrowserRun } from "../browser-computer.js";
 import { fauxFetch } from "../decisions.js";
+import { LISTED_BROWSER, type ListedDeps, listedBrowser } from "../listed-browser.js";
 import { FAUX_ENV } from "../model.js";
 import { BROWSER_FIELDS, needsOf, unlockedFields } from "../run-secrets.js";
 import { getSealedKey } from "../server-keys.js";
@@ -33,6 +34,9 @@ export type PlaneBrowsers = {
   /** Which vendors' keys the runner holds for the claim, by vendor id (tool-plane.ts recheckPlane reads it in place of
    *  the claim's environment). Names alone, never a value. */
   readonly held: Readonly<Record<string, boolean>>;
+  /** Where the run's launch lists the hosts its browser may reach (RunLaunch.browserOnly): those hosts, and the one
+   *  provider `open` takes, which holds each session to them (listed-browser.ts). */
+  readonly only?: { readonly provider: string; readonly hosts: readonly string[] };
   /** Vendor `vendor`'s browser for the claim (browser-computer.ts openPlaneBrowser: the run's sessions of a lower claim
    *  epoch released first), made by the runner on the claim's keys. A vendor id the plane does not know is refused. */
   open(vendor: string): Promise<ClaimBrowser>;
@@ -63,7 +67,9 @@ export type PlaneKeysDeps = {
  *  sealed with its launch, one its revision declares: run-keys.ts) over the runner's (its environment's value, else the
  *  one saved in the store, opened under its seal key), as claimSecrets laid them before the run stopped being handed
  *  them. */
-export async function planeBrowserKeys(deps: PlaneKeysDeps, revision: Revision, runId: string | undefined): Promise<Record<string, string>> {
+export async function planeBrowserKeys(deps: PlaneKeysDeps, revision: Revision, runId: string | undefined, only?: readonly string[]): Promise<Record<string, string>> {
+  // A run whose browser is held to a list opens no vendor's: it reads no vendor's key.
+  if (only) return {};
   const needs = await needsOf(revision);
   const bound = unlockedFields(needs.tools).filter((name) => PLANE_BROWSER_KEYS.includes(name));
   if (bound.length === 0) return {};
@@ -160,6 +166,10 @@ export type PlaneOptions = {
   readonly signIn?: (vendor: string) => { readonly ref: string; readonly save: boolean } | undefined;
   /** The vendor's provider over its environment: planeComputer's, unless a test stands in for it. */
   readonly provider?: (vendor: string, env: NodeJS.ProcessEnv) => Promise<ComputerProvider>;
+  /** The hosts the run's browser is held to, from its launch as the runner reads it, never from the run's process, and the
+   *  provider that holds it to them (listed-browser.ts listedBrowser), which is given each key it reads to `hold`. With
+   *  it, nothing else is opened, whatever is asked. */
+  readonly listed?: { readonly hosts: readonly string[]; readonly provider: (hold: (values: readonly string[]) => void) => Promise<ComputerProvider> };
 };
 
 /** The plane's browsers for `claim` on the runner, over `keys` (planeBrowserKeys) and `env`, the claim's environment (a
@@ -171,7 +181,8 @@ export function planeBrowsersOn(keys: Readonly<Record<string, string>>, env: Nod
   const base: NodeJS.ProcessEnv = {};
   for (const [name, value] of Object.entries(env)) if (!PLANE_BROWSER_KEYS.includes(name)) base[name] = value;
   const vendorEnv = (): NodeJS.ProcessEnv => ({ ...base, ...keys });
-  const keyCut = secretRedactor(Object.values(keys));
+  let keyCut = secretRedactor(Object.values(keys));
+  const listed = options.listed;
   const redact = options.redact;
   const cut = (text: string): string => keyCut(redact ? redact(text) : text);
   const vendorFetch = async () => (env[FAUX_ENV] ? fauxFetch(env, FAUX_VENDOR_API_ENV) : fetch);
@@ -182,19 +193,20 @@ export function planeBrowsersOn(keys: Readonly<Record<string, string>>, env: Nod
   let closed = false;
   return {
     ...(claim ? { claim } : {}),
+    ...(listed ? { only: { provider: LISTED_BROWSER, hosts: [...listed.hosts] } } : {}),
     held: Object.fromEntries(Object.entries(BROWSER_KEYS).map(([vendor, names]) => [vendor, names.every((name) => Boolean(keys[name]))])),
     async open(vendor) {
       const { BrowserFailureError, browserFailure } = await import("@parcha/pi-browser");
-      if (typeof vendor !== "string" || !Object.hasOwn(BROWSER_KEYS, vendor)) throw new BrowserFailureError(browserFailure("browser_unavailable", `The browser does not run here: ${JSON.stringify(vendor)} is not a browser vendor.`));
+      if (listed ? vendor !== LISTED_BROWSER : typeof vendor !== "string" || !Object.hasOwn(BROWSER_KEYS, vendor)) throw new BrowserFailureError(browserFailure("browser_unavailable", `The browser does not run here: ${JSON.stringify(vendor)} is not a browser vendor.`));
       const { openPlaneClaim, planeComputer } = await import("../browser-computer.js");
       try {
         if (closed) throw unavailable();
         let ready = byVendor.get(vendor);
         if (!ready) {
           ready = (async () => {
-            const provider = await (options.provider ?? planeComputer)(vendor, vendorEnv());
+            const provider = await (listed ? listed.provider((values) => void (keyCut = secretRedactor([...Object.values(keys), ...values]))) : (options.provider ?? planeComputer)(vendor, vendorEnv()));
             if (closed) throw unavailable();
-            const opened = await openPlaneClaim(provider, claim, { store: options.store });
+            const opened = await openPlaneClaim(provider, claim, { store: options.store, ...(listed ? { only: listed.hosts } : {}) });
             if (closed) throw unavailable();
             releases.add(opened.release);
             return cutBrowser(claimScoped(opened.browser, vendor, options.signIn), cut);
@@ -225,13 +237,21 @@ export function planeBrowsersOn(keys: Readonly<Record<string, string>>, env: Nod
  *  which holds none of them); in a run's own process, asked of its runner (held.ts planeBrowsers), which holds the keys and
  *  opens the vendor's browser for it. */
 export async function claimPlaneBrowsers(
-  deps: PlaneKeysDeps & { readonly store: Partial<Pick<Store, "readJournal">> & { readonly settings: Pick<Store["settings"], "putIfAbsent"> } },
+  deps: PlaneKeysDeps & { readonly store: Partial<Pick<Store, "readJournal">> & { readonly settings: Pick<Store["settings"], "putIfAbsent" | "get"> } },
   revision: Revision,
   claim: Omit<BrowserRun, "server">,
   claimed: NodeJS.ProcessEnv,
+  only?: readonly string[],
 ): Promise<PlaneBrowsers> {
   const seam = deps.sealKey ? undefined : held();
   if (seam) return seam.planeBrowsers();
   const identity = { ...claim, server: await serverIdOf(deps.store) };
-  return planeBrowsersOn(await planeBrowserKeys(deps, revision, claim.runId), claimed, identity, { store: deps.store, ...(deps.redact ? { redact: deps.redact } : {}) });
+  return planeBrowsersOn(await planeBrowserKeys(deps, revision, claim.runId, only), claimed, identity, { store: deps.store, ...(deps.redact ? { redact: deps.redact } : {}), ...listedOption(deps, only) });
 }
+
+/** planeBrowsersOn's `listed` for a launch's `only`, its provider made on the runner's own account (listed-browser.ts), its
+ *  key held in the claim's redactor as it is read. Nothing for a launch with no list. */
+export const listedOption = (deps: PlaneKeysDeps & { readonly store: ListedDeps["store"] }, only: readonly string[] | undefined): Pick<PlaneOptions, "listed"> =>
+  only
+    ? { listed: { hosts: only, provider: (hold) => listedBrowser(deps, (values) => { deps.redact?.hold([...values]); hold(values); }) } }
+    : {};
