@@ -463,7 +463,8 @@ for (const wake of [false, true]) {
     assert.deepEqual(rows.filter((row) => row.text === words).map((row) => row.origin ?? row.kind), [wake ? "trigger" : "user_message"]);
     const after = rows.slice(rows.findIndex((row) => row.text === words) + 1);
     assert.ok(after.some((row) => row.kind === "final_answer" && row.text === "Answered."), "the message has an answer");
-    assert.ok(at.posts().length <= 3, "at most one more request");
+    // The answer stands in the saved session alone, which is not read back: the message is asked once more.
+    assert.equal(at.posts().length, 3, "asked once more");
   });
 }
 
