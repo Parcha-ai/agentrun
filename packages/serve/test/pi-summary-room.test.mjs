@@ -18,6 +18,7 @@ import { until } from "./runner-support.mjs";
 import { storeOn } from "./store-helpers.mjs";
 
 const { openSqliteStore } = await import("../dist/store/index.js");
+const { runTimeline } = await import("../dist/store-reads/journal.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { piAdapter } = await import("../dist/runner/adapters/pi.js");
@@ -72,9 +73,9 @@ function waitOrAbort(promise, signal) {
  *  in output; one asked for with less is cut at what it was given. `summaryBeside`: the turn pi sends a summary beside, by
  *  its number: `tools` gets a wait that holds that turn's call until the summary is answered. `onSummary`: called before a
  *  summary answers (returning `"fail"` answers HTTP 400). `onTurn`: called when a non-summary turn reaches fetch
- *  (returning `"too long"` refuses it so). Returns
+ *  (returning `"too long"` refuses it so). `onRequest` sees even a request a stop cuts before it is billed. Returns
  *  the run, what each request was billed, and what the run booked. */
-async function run(t, { input, tools, calls, summaryTokens = 200, summaryBeside, onSummary, onTurn, capUsd, during, readBooked = true, note, journalOf, storesOf }) {
+async function run(t, { input, tools, calls, summaryTokens = 200, summaryBeside, onSummary, onTurn, onRequest, capUsd, during, readBooked = true, note, journalOf, storesOf }) {
   const bills = [];
   let made = 0;
   let turns = 0;
@@ -82,6 +83,7 @@ async function run(t, { input, tools, calls, summaryTokens = 200, summaryBeside,
   const fetch = async (_url, init) => {
     const body = JSON.parse(init.body);
     const summary = isSummary(body);
+    onRequest?.(summary, body.input);
     if (!summary) {
       turns += 1;
       if ((await onTurn?.(turns, init.signal)) === "too long") {
@@ -139,7 +141,7 @@ async function run(t, { input, tools, calls, summaryTokens = 200, summaryBeside,
       await harness.close(ctx);
     }
   }
-  return { row: ran.row, bills, booked, refused: ran.asked.map((ask) => ask.answer?.refuse).filter(Boolean), summariesAsked, requestCount: () => turns + summariesAsked, server: ran.server, store: ran.store };
+  return { row: ran.row, bills, booked, refused: ran.asked.map((ask) => ask.answer?.refuse).filter(Boolean), summariesAsked, server: ran.server, store: ran.store };
 }
 const sum = (figures) => figures.reduce((total, usd) => total + usd, 0);
 const near = (actual, expected, what) => assert.ok(Math.abs(actual - expected) < 1e-9, `${what}: ${actual}, not ${expected}`);
@@ -340,7 +342,9 @@ test("until reports what it saw once on timeout and keeps the original error if 
 
 async function stopAtSummary(t, { duringRead }) {
   let reads = 0;
-  const firstSummary = Promise.withResolvers();
+  const message = "What now?";
+  const requests = [];
+  const report = () => ({ requests });
   const laterSummary = Promise.withResolvers();
   const turnAnswered = Promise.withResolvers();
   const tools = () => hostTools({
@@ -353,7 +357,7 @@ async function stopAtSummary(t, { duringRead }) {
       },
     },
   });
-  const { row, bills, server, requestCount } = await run(t, {
+  const { row, bills, server } = await run(t, {
     ...LONG,
     summaryBeside: undefined,
     readBooked: false,
@@ -364,9 +368,11 @@ async function stopAtSummary(t, { duringRead }) {
       const { store } = await storeOn(t, { clock, file, role: "runner" });
       return { server, store };
     },
+    onRequest: (summary, input) => {
+      requests.push({ kind: summary ? "summary" : "turn", hasMessage: JSON.stringify(input).includes(message) });
+    },
     onSummary: async (nth, signal) => {
       if (nth === 1) {
-        firstSummary.resolve();
         await waitOrAbort(new Promise(() => {}), signal);
       } else if (duringRead) {
         laterSummary.resolve();
@@ -377,17 +383,25 @@ async function stopAtSummary(t, { duringRead }) {
       if (duringRead && nth === 4) await waitOrAbort(laterSummary.promise, signal);
     },
     during: async (srv) => {
-      await firstSummary.promise;
-      await until(() => reads === 3, "the third read to start", 30_000);
+      await until(() => reads === 3 && requests.some((request) => request.kind === "summary"), "the third read and the summary to start", 30_000, report);
+      if (!duringRead) {
+        // Returning from the tool still leaves its result to be committed. A stop in that gap cuts the read.
+        await until(async () => {
+          const timeline = await runTimeline(srv, "run-1", ctx);
+          return timeline.filter((event) => event.kind === "tool_result" && event.tool_name === "read" && event.tool_status === "success").length === 3;
+        }, "the third read's result to be recorded", 30_000, report);
+      }
       await srv.command("run-1", { kind: "stop", body: {} });
     },
   });
-  assert.equal(row.state, "stopped", JSON.stringify(row));
-  await server.runs.reopen("run-1", { kind: "steer", body: { text: "What now?" } });
+  assert.equal(row.state, "stopped", JSON.stringify({ row, requests }));
+  const before = bills.length;
+  await server.runs.reopen("run-1", { kind: "steer", body: { text: message } });
   if (duringRead) {
-    await until(() => bills.filter((bill) => !bill.summary).length === 4, "the turn beside the summary to answer", 30_000);
+    // The turn waits for the parallel summary to start. Only its answer lets that summary finish.
+    await until(() => bills.slice(before).some((bill) => !bill.summary), "the turn beside the summary to answer", 30_000, report);
     turnAnswered.resolve();
-    await until(() => bills.some((bill) => bill.summary), "the later summary to answer", 30_000);
+    await until(() => bills.slice(before).some((bill) => bill.summary), "the later summary to answer", 30_000, report);
   }
   let current;
   const afterReopen = await until(async () => {
@@ -396,10 +410,11 @@ async function stopAtSummary(t, { duringRead }) {
   }, "the follow-up message to be answered", 30_000, () => ({
     state: current.state,
     runner: current.runner,
-    requests: requestCount(),
+    requests,
   }));
-  assert.equal(afterReopen.state, "ended", JSON.stringify(afterReopen));
-  assert.ok(JSON.stringify(bills.at(-1).input).includes("What now?"), "the next message reached the model");
+  assert.equal(afterReopen.state, "ended", JSON.stringify({ afterReopen, requests }));
+  const turns = requests.filter((request) => request.kind === "turn" && request.hasMessage);
+  assert.equal(turns.length, 1, `exactly one turn carries "${message}": ${JSON.stringify(requests)}`);
 }
 
 test("a person's stop while the round waits for the summary ends the turn at once, and the next message is answered", { timeout: 90_000 }, async (t) => {
