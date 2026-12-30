@@ -313,6 +313,17 @@ test('what a halt finds queued is cut as every record is, though it is written l
   assert.deepEqual(await kept(), ['at the store', 'queued [cut] it']);
 });
 
+test('a record a halt finds on its way to the blob stream is kept by the close checkpoint, its blob written once', async () => {
+  const { sessions, journal, kept } = await haltedMidWrite({ inlineMaxBytes: 16 });
+  journal.append('history', 'after the halt, and too long to be kept inline');
+  journal.checkpointOnClose({ signal: new AbortController().signal, deadline: Date.now() + 3_000 });
+  await journal.flush();
+  assert.deepEqual(await kept(), ['at the store', 'queued behind it', 'after the halt, and too long to be kept inline']);
+  const blobs = (await (await sessions.open('s')).read()).filter((row) => row.kind === 'kernel.blob').map((row) => row.data.hash);
+  assert.equal(blobs.length, new Set(blobs).size, 'each blob once');
+  assert.ok(blobs.length >= 2);
+});
+
 for (const [name, close, refusal] of [
   ['the session has a newer owner', async ({ sessions, journal }) => (await sessions.open('s'), journal.checkpointOnClose({ signal: new AbortController().signal, deadline: Date.now() + 3_000 })), { name: 'Restart' }],
   ['the close checkpoint is over', async ({ journal }) => journal.checkpointOnClose({ signal: new AbortController().signal, deadline: Date.now() }), /checkpoint expired/],

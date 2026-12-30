@@ -86,7 +86,7 @@ describe.each([["the run page", header], ["the runs list", list]])("where %s say
     expect(text).not.toContain("Resting");
     expect(text).not.toContain("Wakes ");
   });
-  it.each([["no wake", { wake: null }, "Resting"], ["a server that knows no wakes", {}, "Resting"], ["at work", { wake: WAKE, status: "working", state: "working", ended_at: null }, "Working"], ["cancelled", { wake: WAKE, status: "cancelled" }, "Cancelled"]] as const)("%s: as before", (_case, more, label) => {
+  it.each([["no wake", { wake: null }, "Resting"], ["a server that knows no wakes", {}, "Resting"], ["at work", { wake: WAKE, status: "working", state: "working", ended_at: null }, "Working"], ["cancelled", { wake: WAKE, status: "cancelled" }, "Resting"]] as const)("%s: as before", (_case, more, label) => {
     const text = shown(run(more as Partial<Sleeper>));
     expect(text).toContain(label);
     expect(text).not.toContain(WAKE.why);
@@ -136,6 +136,12 @@ it("the run page links the pull request a run waits for, in a new tab; the list,
   const links = (html: string) => { const div = document.createElement("div"); div.innerHTML = html; return [...div.querySelectorAll('a[href^="https://github.com/"]')].map((a) => [a.textContent, a.getAttribute("href"), a.getAttribute("target"), a.getAttribute("rel")]); };
   expect(links(renderToStaticMarkup(createElement(RunHeader, { run: waits, agentName: "Fixer" })))).toEqual([["PR #12 of acme/shop", "https://github.com/acme/shop/pull/12", "_blank", "noopener noreferrer"]]);
   expect(links(renderToStaticMarkup(createElement(RunsList, { runs: [waits], agentName: () => "Fixer", onOpen: () => {} })))).toEqual([]);
+});
+
+// The run page knows how the run's computer stands; the list's rows don't.
+it.each([["the run page", header, "Waits for a free place."], ["the runs list", list, "It hasn't begun yet."]])("%s says that a run was cancelled, or hasn't begun, beside its word", (_name, shown, begins) => {
+  expect(shown(run({ status: "cancelled" }))).toContain("It was cancelled.");
+  expect(shown(run({ status: "queued", state: "working", ended_at: null })).replaceAll("&#x27;", "'")).toContain(begins);
 });
 
 it.each([["the run page", header], ["the runs list", list]])("%s says how a run goes on whose wake didn't run", (_name, shown) => {

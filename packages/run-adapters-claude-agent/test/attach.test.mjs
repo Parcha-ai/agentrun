@@ -842,6 +842,31 @@ test('a stop whose door answers that it found what it stops goes once, also with
   assert.deepEqual(calls, ['submit go', 'interrupt', 'submit next'], 'one stop, and the turn sent after it goes on');
 });
 
+test('a stop the door answers as failed goes once, also with a turn the door still holds back: its client was told to stop again', async () => {
+  const hub = hubOn();
+  let take;
+  const taking = new Promise((resolve) => (take = resolve));
+  const calls = [];
+  const attached = hub.join(client(), {
+    submit: async (text) => {
+      calls.push(`submit ${text}`);
+      if (text === 'go') await taking;
+    },
+    interrupt: async () => {
+      calls.push('interrupt');
+      throw new Error('agentrun: stop it again');
+    },
+  });
+  await tick();
+  attached.receive({ event: { type: 'user', uuid: '99999999-9999-4999-8999-999999999999', message: { content: 'go' } } });
+  attached.receive({ event: { type: 'control_request', request_id: 'esc', request: { subtype: 'interrupt' } } });
+  attached.receive({ event: { type: 'user', uuid: '88888888-8888-4888-8888-888888888888', message: { content: 'next' } } });
+  for (let i = 0; i < 10; i++) await tick();
+  take();
+  for (let i = 0; i < 10; i++) await tick();
+  assert.deepEqual(calls, ['submit go', 'interrupt', 'submit next']);
+});
+
 test('a stop sent while the door holds a turn back is not sent again when the door refuses that turn: the turn running then may be another client\'s', async () => {
   const hub = hubOn();
   let refuse;

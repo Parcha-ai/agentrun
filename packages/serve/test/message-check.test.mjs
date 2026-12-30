@@ -14,6 +14,7 @@ import { createServer } from "node:http";
 import { join } from "node:path";
 import { text } from "node:stream/consumers";
 import { test } from "node:test";
+import { inspect } from "node:util";
 import { WebSocket, WebSocketServer } from "ws";
 import { fakeAnthropic } from "@parcha/agentrun-harness-claude/testing";
 import { agent, call, client, cookieOf, scratch, serve, withEnv } from "./support.mjs";
@@ -1072,7 +1073,7 @@ test("a client's turn whose run's seal stops opening while the host answers is r
   assert.equal(run.status, 202, JSON.stringify(run.body));
   runId = run.body.run_id;
   await assert.rejects(attachMessage(server.store, server.sealKey, runId, "a turn after the seal broke", "tui-w2", async () => {}, undefined, server.data), (error) => {
-    assert.equal(error?.envelope?.error?.code, "not_continuable", JSON.stringify(error?.envelope));
+    assert.equal(error?.envelope?.error?.code, "not_continuable", `refused with ${inspect(error, { depth: 4 })}`);
     assert.equal(error.envelope.error.details?.reason, "withheld");
     return true;
   });

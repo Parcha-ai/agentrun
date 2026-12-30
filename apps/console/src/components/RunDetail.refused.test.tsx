@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it } from "vitest";
 import { RunDetail } from "@/components/RunDetail";
 import { messageFeatures } from "@/fixtures";
+import { when } from "@/lib/format";
 import type { Run } from "@/lib/v2";
 
 // A run's page names each message its run's read lists as not taken (`refused_messages`): the server's words and the id.
@@ -32,6 +33,7 @@ describe("a run's page, the messages its run did not take", () => {
     expect(items).toHaveLength(2);
     expect(items[0]).toMatch(/The run was stopped, so it did not run\..*m-1/);
     expect(items[1]).toMatch(/It is not known whether it ran\..*m-2/);
+    expect(items[1]).toMatch(new RegExp(`${when("2026-11-11T10:00:11Z")}$`));
   });
 
   it.each([["none", []], ["no list, from an older server", undefined]])("says nothing with %s", (_, refused) => {

@@ -217,6 +217,17 @@ test("a revise naming only place replaces the computer the old one said; only co
   const agreed = await api("PUT", "/agents/swap/definition", agent("swap", { version: 4, computer: { kind: "sandbox", provider: "docker" }, place: { mode: "sandbox", box: "docker" } }));
   assert.equal(agreed.status, 200, JSON.stringify(agreed.body));
   assert.deepEqual([agreed.body.definition.computer, agreed.body.definition.place], [{ kind: "sandbox", provider: "docker" }, { mode: "sandbox", box: "docker" }]);
+  // What a read gives, sent back with other instructions, saves: for every kind, the computer unchanged.
+  for (const [n, computer] of [{ kind: "none" }, { kind: "sandbox", provider: "docker" }, { kind: "browser", provider: "kernel" }, { kind: "desktop", provider: "e2b" }, { kind: "phone", provider: "phone-harness" }].entries()) {
+    const id = `again-${n}`;
+    const first = await api("POST", "/agents", agent(id, { computer }));
+    assert.equal(first.status, 201, JSON.stringify(first.body));
+    const { definition } = (await api("GET", `/agents/${id}`)).body;
+    assert.ok(definition.place, "the read says a place");
+    const again = await api("PUT", `/agents/${id}/definition`, { ...agent(id, { version: 2 }), definition: { ...definition, version: 2, instructions: "Other words." } });
+    assert.equal(again.status, 200, `${computer.kind}: ${JSON.stringify(again.body)}`);
+    assert.deepEqual([again.body.definition.computer, again.body.definition.place], [definition.computer, definition.place]);
+  }
   // (d) Both, disagreeing, in one revise: 422 on definition.place, in these words; nothing changes.
   const two = await api("PUT", "/agents/swap/definition", agent("swap", { version: 5, computer: { kind: "desktop", provider: "e2b" }, place: { mode: "sandbox", box: "docker" } }));
   assert.equal(two.status, 422, JSON.stringify(two.body));

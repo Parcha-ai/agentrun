@@ -601,10 +601,10 @@ describe("the Screen tab for every kind, and the agent's ask", () => {
     const phone = { ...working, status: "queued", computer: { kind: "phone", provider: "phone-harness", state: "starting" } } as Run;
     const p = await screen(async () => ({ state: "none", kind: "phone", hold: "agent", session: "opening" }), phone, { tab: "screen" });
     expect(p.panel()!.textContent).toContain("Waiting for the phone. Its screen shows here once it is up.");
-    // The run's badge says the phone is starting, never that the run is queued.
+    // The run's header says that it hasn't begun, never that it waits for a place: its phone may be starting.
     const badge = p.host.querySelector("header")!.textContent ?? "";
-    expect(badge).toContain("Starting");
-    expect(badge).not.toContain("Queued");
+    expect(badge).toContain("It hasn't begun yet.");
+    expect(badge).not.toContain("Waits for a free place");
   });
 
   it("a live phone's frame fits the page's visible height below it, so the whole phone shows without scrolling; on a short page it keeps a usable size", async () => {

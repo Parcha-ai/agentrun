@@ -132,7 +132,7 @@ test("a release at a park gives the run back with its state and wake_at; an ende
   assert.deepEqual(await store.runs.get("run-1").then((r) => [r.state, r.wakeAt, r.endedAt]), ["running", null, null], "a release with no wakeAt clears it");
 });
 
-const NOTE = { words: "Files may be missing.", code: "timeout", timed_out: true, deadline_ms: 45_000, provider: "daytona", at: 1_000 };
+const NOTE = { words: "Files may be missing.", code: "timeout", timed_out: true, deadline_ms: 45_000, provider: "daytona", at: 1_000, left_out: 3 };
 const entriesOf = async (store, runId = "run-1") => (await journalEntries(store.readJournal(runId), BACKGROUND_CONTEXT)).slice().sort((a, b) => Number(a.id) - Number(b.id));
 /** An end as a loop writes it: its entry and the run's patch in one commit. */
 async function endUnder(store, claim, patch) {
@@ -168,7 +168,7 @@ test("the one entry a run takes after its end is its folder's lost last copy, by
   assert.equal(await store.runs.copyLostAfterEnd(claim, NOTE), false, "and at that later claim's end");
   const after = await entriesOf(store);
   assert.deepEqual(after.map((one) => one.kind), ["agentrun.end", "agentrun.folder_sync_failed", "agentrun.end"], "nothing but the one note went in");
-  assert.equal(folderSyncFailedOf(after)?.message, NOTE.words, "the run still says it after its follow-up");
+  assert.deepEqual([folderSyncFailedOf(after)?.message, folderSyncFailedOf(after)?.left_out], [NOTE.words, 3], "the run still says it after its follow-up");
 });
 
 for (const [how, leave] of [

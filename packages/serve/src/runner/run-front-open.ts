@@ -83,6 +83,7 @@ export async function openRunFront(session: AttachableSession, interrupt: () => 
       check: (text, caller) => (sealKey ? attachCheck(deps.store, sealKey, claim.runId, redact(text), refuseHarnessOff, caller, deps.data) : heldDoor(() => heldOrThrow("a Codex client's command").codexAttachCheck(redact(text), caller), CHECK_FAILED)),
       wrote: (caller) => (sealKey ? attachWrote(deps.store, sealKey, claim.runId, caller) : heldOrThrow("a Codex client's command").codexAttachWrote(caller)),
       interrupt,
+      stopWaiting: (id) => (sealKey ? deps.store.stopWaiting(claim, id) : heldOrThrow("a client's stop of its message").codexAttachStop(id)),
       ...(open.stopTask ? { stopTask: open.stopTask } : {}),
       ...(open.files ? { files: open.files } : {}),
       ...(open.diff ? { diff: open.diff } : {}),

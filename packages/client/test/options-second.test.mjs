@@ -74,3 +74,31 @@ test("runs.pause(id, options) and runs.resume(id, options) still pass their opti
     ]);
   }
 });
+
+test("runs.get(id, options) still passes its options; runs.get(id, {claims}, options) sends ?claims= and its options", { timeout: 60_000 }, async (t) => {
+  const held = [];
+  const server = await listener(t, (req, res) => {
+    if (req.url.startsWith("/v2/runs/slow")) return void held.push(res);
+    return [200, { "content-type": "application/json" }, JSON.stringify({ run_id: "r1", status: "completed" })];
+  });
+  t.after(() => held.forEach((res) => res.destroy()));
+  const client = new AgentRun({ baseUrl: server.base, apiKey: "test-key", maxRetries: 0 });
+
+  const aborted = new AbortController();
+  const pending = client.runs.get("slow", { signal: aborted.signal });
+  while (held.length < 1) await new Promise((resolve) => setTimeout(resolve, 10));
+  aborted.abort(new Error("stopped by the caller"));
+  await assert.rejects(pending, /stopped by the caller/);
+  await assert.rejects(client.runs.get("slow", { claims: "whole" }, { timeoutMs: 200 }), (error) => error instanceof AgentRunUnreachable && /\(timeout\)/.test(error.message));
+
+  await client.runs.get("r1");
+  await client.runs.get("r1", undefined);
+  await client.runs.get("r1", { claims: "whole" });
+  assert.deepEqual(server.requests.map((r) => `${r.method} ${r.url}`), [
+    "GET /v2/runs/slow",
+    "GET /v2/runs/slow?claims=whole",
+    "GET /v2/runs/r1",
+    "GET /v2/runs/r1",
+    "GET /v2/runs/r1?claims=whole",
+  ]);
+});

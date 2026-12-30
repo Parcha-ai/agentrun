@@ -44,10 +44,11 @@ describe("NeedsYouStrip, the runs waiting on a person", () => {
       stuck("broke", { kind: "stopped", broke_off: true, message: "The model stopped answering." }),
       stuck("login", { kind: "stopped", reason: "plan_limit_reached", message: "The plan's limit is reached." }),
       stuck("key", { kind: "model_key_spent", said: "The key's budget is spent.", at: "2026-11-03T16:19:00Z" }),
+      run("paused", "notes", { kind: "workflow", status: "paused" }),
     ] });
     const cards = [...host.querySelectorAll("[data-asking] [data-run]")];
-    expect(cards.map((c) => c.getAttribute("data-run"))).toEqual(["broke", "login", "key"]);
-    ["The model stopped answering.", "The plan's limit is reached.", "The key's budget is spent."].forEach((why, i) => expect(cards[i]!.textContent).toContain(why));
+    expect(cards.map((c) => c.getAttribute("data-run"))).toEqual(["broke", "login", "key", "paused"]);
+    ["The model stopped answering.", "The plan's limit is reached.", "The key's budget is spent.", "It was paused. No new step starts until somebody resumes it."].forEach((why, i) => expect(cards[i]!.textContent).toContain(why));
     expect(cards.every((c) => c.querySelector('a[href^="#/runs/"]') && !c.querySelector("input, button"))).toBe(true);
   });
   it("heads itself with how many things need you, the questions and the failures, not the live runs", () => {
