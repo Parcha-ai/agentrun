@@ -81,7 +81,7 @@ import { computerLeaseWriter, type LeaseStore } from "../computer-leases.js";
 import { createRunIn } from "../run-create.js";
 import { NEW_RUNNER_PREFIX, newRunnerWait, newRunnerWaitsOver, passedOnKey, passOnToNewRunner, waitForNewRunner } from "../new-runner-wait.js";
 import { activeRun, costAgentic, costPersonStop, followableTurn, idleStoppedTurn, liveRun, NOT_A_LEARNING_RUN, NOT_A_SHADOW_RUN } from "../run-life-sql.js";
-import { applyRunPatch, BY_HAND_BEFORE, EXACT_COST_USD, ledgerPasses, nameUnanswered, recordLedger, refuseLeftovers, refuseMovedOn, RUN_COLUMNS, runOf, SIGN_IN_HANDED_LOCK, type RunRecord, waitAtPark } from "./run-patch.js";
+import { applyRunPatch, BY_HAND_BEFORE, EXACT_COST_USD, ledgerPasses, nameUnanswered, opensAfterStop, recordLedger, refuseLeftovers, refuseMovedOn, RUN_COLUMNS, runOf, SIGN_IN_HANDED_LOCK, type RunRecord, waitAtPark } from "./run-patch.js";
 import { readOpenedAgain } from "./opened-again.js";
 import { readableJson, readLaunch, readLaunchWithCensus, readLaunchWithCensusDigest, readLearningStarts, readSeededBefore, readUsageMetadata, rewriteLaunch, writeLaunch, writeKeptSealed, writeLaunchLearning, writeRecensus, writeLaunchSealed } from "./run-launch.js";
 import { canonical } from "../agent-body.js";
@@ -4915,6 +4915,10 @@ class SqliteStore implements Store, LeaseStore {
 
   async refusedMessages(runId: string): Promise<Command[]> {
     return (await this.#db.all<CommandRecord>(`SELECT ${COMMAND_COLUMNS} FROM commands WHERE run_id = ? AND kind IN ('steer', 'deny') AND refused IS NOT NULL ORDER BY id`, runId)).map(commandOf);
+  }
+
+  async opensAfterStop(runId: string): Promise<readonly number[]> {
+    return opensAfterStop(this.#db, runId, this.#db.dialect);
   }
 
   async pauseRequest(runId: string): Promise<PauseRequest> {
