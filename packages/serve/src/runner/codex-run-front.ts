@@ -965,14 +965,18 @@ export function pageAsked(method: unknown, params: unknown): PageAsked | undefin
 /** A message of a thread as its end keeps it: Codex gives it one id, live and in every page of the history. */
 type Piece = { readonly id: unknown; readonly text: string };
 const textOf = (pieces: readonly Piece[]): string => pieces.map((one) => one.text).join("");
+/** Whether the text of one of two messages under one id holds the other's: they are one message, whole and in part. */
+const holds = (one: Piece, other: Piece): boolean => one.text.includes(other.text) || other.text.includes(one.text);
 /** Whether each of `pieces` has an id of its own among them. */
 const eachNamed = (pieces: readonly Piece[]): boolean => pieces.every((one) => typeof one.id === "string" && one.id !== "") && new Set(pieces.map((one) => one.id)).size === pieces.length;
 
 /** The end of a thread's text, known by `known` and by `page`, a page of its history: the two joined at a message both
  *  hold, so a page that says less, or an older one, never shortens it. With none the page comes after. Where a message
- *  has no id of its own, they are joined by their letters. */
+ *  has no id of its own, or one id stands on two messages (neither text holds the other), they are joined by their
+ *  letters. */
 function joinedEnd(known: readonly Piece[], page: readonly Piece[]): readonly Piece[] {
-  if (!eachNamed(known) || !eachNamed(page)) return [{ id: undefined, text: joinedText(textOf(known), textOf(page)) }];
+  const two = known.some((one) => page.some((other) => other.id === one.id && !holds(one, other)));
+  if (two || !eachNamed(known) || !eachNamed(page)) return [{ id: undefined, text: joinedText(textOf(known), textOf(page)) }];
   const at = known.findIndex((one) => page.some((other) => other.id === one.id));
   if (at === -1) return [...known, ...page];
   const on = page.findIndex((one) => one.id === known[at]!.id);
@@ -1073,12 +1077,13 @@ function threadSeams(held: () => readonly string[]): { covered(message: RpcMessa
     if ((method === "item/started" || method === "item/completed") && says(params?.item)) {
       const { item, threadId } = params;
       const known = last(threadId);
-      // A page may have shown this message before it comes live: it is told by its id and its words, for a model behind
-      // a gateway may name every message alike.
-      const at = known.findIndex((one) => one.id === item.id && one.text !== "" && item.text.endsWith(one.text));
-      const before = textOf(at === -1 ? known : known.slice(0, at));
+      const whole: Piece = { id: item.id, text: item.text };
+      // A page may have shown this message, or its beginning, before it comes live whole.
+      const shown = known.findIndex((one) => one.id === whole.id && one.text !== "" && holds(one, whole));
+      const at = shown === -1 ? known.length : shown;
+      const before = textOf(known.slice(0, at));
       const text = before ? wentOn(before, item.text, held()) : item.text;
-      if (method === "item/completed" && at === -1) keep(threadId, [...known, { id: item.id, text: item.text }]);
+      if (method === "item/completed") keep(threadId, [...known.slice(0, at), whole, ...known.slice(at + 1)]);
       return text === item.text ? message : { ...message, params: { ...params, item: { ...item, text } } };
     }
     if ((method === "turn/started" || method === "turn/completed") && params?.turn) {

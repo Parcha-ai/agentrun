@@ -530,13 +530,14 @@ test("pages answered in the wrong order, and one that ends inside a message, kee
 });
 
 /** What a client is shown of the last of `parts`, one value over several messages: the first `live` of them come live,
- *  then a page, newest first, holds those of `page` (`params` on its request; `id` names each, `paged` as the page names it), then the last comes live. */
-function shownAfterPage(parts, live, page, { params = {}, id = (n) => `i${n}`, again = [] } = {}) {
+ *  then a page, newest first, holds those of `page` (`params` on its request; `id` names each, `paged` as the page names it;
+ *  `shown` letters of each but the first), then the last comes live. */
+function shownAfterPage(parts, live, page, { params = {}, id = (n) => `i${n}`, again = [], shown } = {}) {
   const { redact, held } = redactorOf([parts.join("")]);
   const screen = clientStreams(redact, held);
   const say = (n) => saidIn(screen, redact, "t", id(n), n ? parts[n] : `It is ${parts[n]}`, 3);
   for (let n = 0; n < live; n++) say(n);
-  screen({ id: 1, result: { data: named(...page.map((n) => [id(n, true), n ? parts[n] : `It is ${parts[n]}`])).reverse(), nextCursor: "n" } }, pageAsked("thread/items/list", { threadId: "t", sortDirection: "desc", ...params }));
+  screen({ id: 1, result: { data: named(...page.map((n) => [id(n, true), n ? parts[n].slice(0, shown) : `It is ${parts[n]}`])).reverse(), nextCursor: "n" } }, pageAsked("thread/items/list", { threadId: "t", sortDirection: "desc", ...params }));
   for (const n of again) assert.deepEqual(screen({ method: "item/completed", params: { threadId: "t", turnId: "tu", item: said(parts[n], id(n)) } }).at(-1).params.item.text, COVERED);
   return saidIn(screen, redact, "t", id(parts.length - 1), parts.at(-1), 3);
 }
@@ -544,8 +545,10 @@ for (const [what, parts, live, page, more] of [
   ["a message of two letters that stood there before", ["Qz7Lk2Wm9Xp4", "Lk", "Rt8Vb3NcHd6J"], 1, [1]],
   ["a message that begins with the letter the one before it ends with", ["Qz7Lk2Wm9Xp4", "4Rt8Vb3N", "cHd6Jy1Ts5Gf"], 1, [1]],
   ["a message a page shows before its end comes live", ["Qz7Lk2Wm9Xp4", "Rt8V", "b3NcHd6Jy1Ts5Gf"], 1, [0, 1], { again: [1] }],
+  ["a message a page shows half-written before its end comes live", ["Qz7Lk2Wm9Xp4", "Rt8V", "b3NcHd6Jy1Ts5Gf"], 1, [0, 1], { again: [1], shown: 3 }],
   ["a page whose messages have no id", PARTS, 3, [2], { id: (n, paged) => (paged ? null : `i${n}`) }],
   ["messages that are all named alike", PARTS, 3, [2], { id: () => "msg_1" }],
+  ["two messages named alike, one on each side", ["Qz7Lk2Wm9Xp4", "Rt8V", "b3NcHd6Jy1Ts5Gf"], 1, [1], { id: () => "msg_1" }],
   ["a page of one turn, where nothing was known yet", ["Qz7Lk2Wm9Xp4", "Rt8Vb3NcHd6J"], 0, [0], { params: { turnId: "tu" } }],
 ]) test(`a thread's end is joined with a page of its history: ${what}`, () => assert.deepEqual(shownAfterPage(parts, live, page, more), [COVERED, COVERED]));
 
