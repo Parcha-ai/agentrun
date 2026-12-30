@@ -70,8 +70,15 @@ export interface RecoveryNote {
   turn: OpenTurn;
 }
 
-/** The line above a message the user did not write: whose it is. */
-const notTheirs = (s: Submission): string[] => (writerOf(s.origin) === 'user' ? [] : [`(${writerOf(s.origin)}:)`]);
+/** Whether the user wrote every one of `given`. */
+const allTheirs = (given: readonly Submission[]): boolean => given.every((s) => writerOf(s.origin) === 'user');
+/** The line above each of `given`: whose it is, the user's own too, so none reads as the writer's above it. None when all are the user's. */
+const writerLines = (given: readonly Submission[]): string[][] =>
+  given.map((s) => {
+    if (allTheirs(given)) return [];
+    const writer = writerOf(s.origin);
+    return [`(${writer === 'user' ? 'from the user' : writer}:)`];
+  });
 
 /** The note for the open turn, or `undefined` if no turn is open. */
 export function recoveryNote(state: SessionState, options: RecoveryOptions = {}): RecoveryNote | undefined {
@@ -86,8 +93,9 @@ export function recoveryNote(state: SessionState, options: RecoveryOptions = {})
   if (options.prompts) {
     const given = turn.placed.flatMap((id) => state.submissions.find((s) => s.id === id && s.text) ?? []);
     const texts = given.map((s) => s.text!);
+    const writers = writerLines(given);
     const whole = options.maxBytes === undefined ? undefined : wholeMessages(texts, Math.min(NOTE_MESSAGE_BYTES, Math.floor(options.maxBytes / 2)), options.crosses, 2, 3);
-    if (texts.length) lines.push('', given.some((s) => writerOf(s.origin) !== 'user') ? 'The messages in that turn:' : 'The user\'s message in that turn:', ...texts.flatMap((t, at) => [...notTheirs(given[at]!), quote(whole?.get(at) ?? clip(t, max, options.crosses))]));
+    if (texts.length) lines.push('', allTheirs(given) ? 'The user\'s message in that turn:' : 'The messages in that turn:', ...texts.flatMap((t, at) => [...writers[at]!, quote(whole?.get(at) ?? clip(t, max, options.crosses))]));
   }
   lines.push('');
   if (calls.length === 0) lines.push(options.ownTools ? 'The log records no tool call in that turn.' : 'No tool call had started in that turn.');
@@ -108,7 +116,8 @@ export function recoveryNote(state: SessionState, options: RecoveryOptions = {})
   lines.push('', 'Check the actual state before repeating anything that may have taken effect, then carry on with the task.');
   if (pending.length) {
     lines.push('', 'New messages since then:');
-    for (const s of pending) lines.push(...notTheirs(s), quote(s.text ?? ''));
+    const writers = writerLines(pending);
+    for (const [at, s] of pending.entries()) lines.push(...writers[at]!, quote(s.text ?? ''));
   }
   return { text: lines.join('\n'), calls, pending, turn };
 }

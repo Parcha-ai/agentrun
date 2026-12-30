@@ -45,7 +45,33 @@ test("a recovery note says whose each message is when the user did not write it"
   const next = await openDrive({ writer: await store.open("whose"), signal: new AbortController().signal });
   const { text } = recoveryNote(next.state(), { prompts: true, maxBytes: 2_000 });
   assert.ok(text.includes("The messages in that turn:\n(brought by a trigger, not the user's words:)\n> a new order\n"), text);
-  assert.ok(text.endsWith("New messages since then:\n(from the host, not the user's words:)\n> the cap was raised\n> count the herons"), text);
+  assert.ok(text.endsWith("New messages since then:\n(from the host, not the user's words:)\n> the cap was raised\n(from the user:)\n> count the herons"), text);
+});
+
+test("a recovery note sets each message under its own writer, and names none when the user wrote them all", async () => {
+  const outside = { kind: "trigger", trigger_id: "trigger-1", source: "webhook", owner: false };
+  const mixed = [["the cap was raised", { kind: "server", reason: "cap_raised" }], ["count the herons"], ["a new order", outside], ["and the storks"]];
+  const told = [
+    "(from the host, not the user's words:)\n> the cap was raised",
+    "(from the user:)\n> count the herons",
+    "(brought by a trigger, not the user's words:)\n> a new order",
+    "(from the user:)\n> and the storks",
+  ].join("\n");
+  const noteOf = async (id, messages) => {
+    const store = memorySessionStore();
+    const first = await openDrive({ writer: await store.open(id), signal: new AbortController().signal });
+    for (const [n, [text, origin]] of messages.entries()) await first.submit({ id: `placed-${n}`, kind: n ? "followUp" : "prompt", text, ...(origin && { origin }) });
+    await placeSubmissions(first, first.pending());
+    for (const [n, [text, origin]] of messages.entries()) await first.submit({ id: `since-${n}`, kind: "followUp", text, ...(origin && { origin }) });
+    const next = await openDrive({ writer: await store.open(id), signal: new AbortController().signal });
+    return recoveryNote(next.state(), { prompts: true, maxBytes: 4_000 }).text;
+  };
+  const text = await noteOf("mixed", mixed);
+  assert.ok(text.includes(`The messages in that turn:\n${told}\n\n`), text);
+  assert.ok(text.endsWith(`New messages since then:\n${told}`), text);
+  const own = await noteOf("own", [["count the herons"], ["and the storks"]]);
+  assert.ok(own.includes("The user's message in that turn:\n> count the herons\n> and the storks\n\n"), own);
+  assert.ok(own.endsWith("New messages since then:\n> count the herons\n> and the storks"), own);
 });
 
 test("a note of many short messages between long results stays within its bound, what it says is left out counted", async () => {
