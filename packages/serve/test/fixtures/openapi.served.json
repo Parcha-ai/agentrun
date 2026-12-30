@@ -456,6 +456,7 @@
         "Run.recordings",
         "Run.input",
         "Run.file_ids",
+        "Run.not_exportable",
         "Run.warnings",
         "Run.claim",
         "Run.place",
@@ -627,6 +628,7 @@
         "Features.egress_open",
         "Features.files_from_run",
         "Features.existing_computer",
+        "Features.run_files_incomplete",
         "Features.run_mcp_grants",
         "Features.media_program",
         "Features.inline_media_program",
@@ -68418,6 +68420,11 @@
             "description": "Whether POST /agents/{agent_id}/runs and POST /runs take `computer` (RunCreate `computer`: a sandbox that exists already) from a server token the operator lists: true only where AGENTRUN_EXISTING_COMPUTER_TOKENS lists one, a launch hook is set, this server has a key for the sandboxes' provider, and every runner seen in the last 30 seconds runs release 0.1.0-beta.1670 or later or a canary of this server's own build. While an earlier runner is present, a start with it, and a message to such a run, is 503 `unavailable`, nothing written. Earlier servers omit this feature and refuse the field (422).",
             "x-agentrun-serve": "existingcomputer/1"
           },
+          "run_files_incomplete": {
+            "type": "boolean",
+            "description": "Whether a run read's `not_exportable` says `files_incomplete` (Run `not_exportable`). Absent on an earlier server, whose run read says nothing of it.",
+            "x-agentrun-serve": "filesfromrun/1"
+          },
           "run_mcp_grants": {
             "type": "boolean",
             "description": "Whether a server token can add saved MCP servers to a pane with `mcp_grants` on POST /agents/{agent_id}/runs.",
@@ -75151,6 +75158,14 @@
             },
             "description": "On the run read, never a list's: the uploaded files the run was started with (RunCreate `file_ids`), in order; empty for none.",
             "x-agentrun-serve": "runinput/1"
+          },
+          "not_exportable": {
+            "type": "string",
+            "enum": [
+              "files_incomplete"
+            ],
+            "description": "Why GET /runs/{run_id}/export answers 409 `not_exportable` for this run, as its `details.reason` says it: `files_incomplete`, it was started with `files_from_run` and does not have all those files, or not yet. Absent for any other run. A client that shares a run, or hands its files on, in another way must do neither with this one, whatever word stands here.",
+            "x-agentrun-serve": "filesfromrun/1"
           },
           "warnings": {
             "type": "array",

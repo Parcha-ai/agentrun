@@ -111,7 +111,7 @@ test("off, the tool, the questions, an answer and the document are as without it
   // A document served with it leaves the next one without it as it was.
   const before = JSON.stringify(openapiDocument(() => undefined));
   const on = JSON.stringify(openapiDocument(() => undefined, undefined, ["location"]));
-  assert.ok(["deviceanswers/1", "not_exportable\":{", "latitude"].every((word) => on.includes(word)));
+  assert.ok(["deviceanswers/1", "latitude"].every((word) => on.includes(word)));
   assert.equal(JSON.stringify(openapiDocument(() => undefined)), before);
   assert.ok(!before.includes("deviceanswers/1"));
 });
@@ -254,10 +254,10 @@ test("the tool tells the agent never to say more than the calendars do", () => {
 
 test("the served document names every kind a run can hold, whichever is on now", () => {
   const held = (...kinds) => openapiDocument(() => undefined, undefined, kinds).components.schemas.Run.properties.not_exportable;
-  for (const on of [["location"], ["contact"], ["location", "contact"], ["free_times"]]) assert.deepEqual(held(...on).enum, ["location", "contact", "free_times"]);
+  for (const on of [["location"], ["contact"], ["location", "contact"], ["free_times"]]) assert.deepEqual(held(...on).enum, ["location", "contact", "free_times", "files_incomplete"]);
   // An entry that was added holds nothing the agent did not write itself.
-  assert.equal(held("calendar_entry"), undefined);
-  assert.equal(held(), undefined);
+  assert.deepEqual(held("calendar_entry").enum, ["files_incomplete"]);
+  assert.deepEqual(held().enum, ["files_incomplete"]);
 });
 
 const pay = { question: "Send the letter to Lakeside?", wants: "confirm" }, yes = { yes: true, at: "2026-12-29T20:03:00Z" };

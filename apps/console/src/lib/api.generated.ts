@@ -886,6 +886,7 @@ export interface components {
     egress_open?: boolean;
     files_from_run?: boolean;
     existing_computer?: boolean;
+    run_files_incomplete?: boolean;
     run_mcp_grants?: boolean;
     media_program?: boolean;
     inline_media_program?: boolean;
@@ -1440,6 +1441,7 @@ export interface components {
     }[];
     input?: Record<string, unknown> | null;
     file_ids?: string[];
+    not_exportable?: "files_incomplete";
     warnings?: components["InputIssue"][];
     claim?: {
       runner: string;

@@ -1201,6 +1201,8 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
       /** POST /agents/{agent_id}/runs and POST /runs take `files_from_run` from a server token (filesfromrun/1): the run
        *  starts with the whole folder of an earlier one. The capabilities route answers it: every runner knows the field. */
       files_from_run: false as boolean,
+      /** The run read says `not_exportable` `files_incomplete` where the run does not have the files it was started with. */
+      run_files_incomplete: true,
       run_mcp_grants: true,
       media_program: false,
       inline_media_program: false,
