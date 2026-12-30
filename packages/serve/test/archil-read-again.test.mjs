@@ -81,6 +81,51 @@ async function said(disk) {
   return assert.fail("the read did not fail");
 }
 
+for (const breaks of [0, 1, 2]) {
+  test(`a complete read with ${breaks} interruptions logs only a resumed read, once and without file or endpoint details`, async (t) => {
+    const { disk } = await gateway(t, (n, { first, response }) =>
+      part(response, first, { etag: '"private-endpoint-words"', cut: n <= breaks ? 50_000 : undefined }));
+    const lines = [];
+    const store = archilWorkspace(disk, ROOT, { tell: { runId: "r1", log: (line) => lines.push(line) } }).syncStore();
+    const parts = [];
+    for await (const chunk of store.read(PATH, SIZE)) parts.push(Buffer.from(chunk));
+    assert.deepEqual(Buffer.concat(parts), BODY);
+    assert.equal(lines.length, breaks === 0 ? 0 : 1);
+    if (breaks) {
+      assert.doesNotMatch(lines[0], /inputs|data\.part01|private-endpoint-words|127\.0\.0\.1|loopback-dummy/);
+      assert.match(lines[0], new RegExp(`^at=\\S+ event=archil_read_resumed tries=${breaks + 1} bytes=${SIZE} elapsed_ms=\\d+$`));
+    }
+  });
+}
+
+test("stopping part way through the second reply logs no completed read", async (t) => {
+  const { disk, seen } = await gateway(t, (n, { first, response }) => part(response, first, n === 1 ? { cut: 50_000 } : {}));
+  const lines = [];
+  const store = archilWorkspace(disk, ROOT, { tell: { runId: "r1", log: (line) => lines.push(line) } }).syncStore();
+  const parts = [];
+  for await (const chunk of store.read(PATH, SIZE)) {
+    parts.push(Buffer.from(chunk));
+    if (seen.length === 2) break;
+  }
+  const got = Buffer.concat(parts);
+  assert.ok(got.length > 50_000 && got.length < SIZE);
+  assert.deepEqual(got, BODY.subarray(0, got.length));
+  assert.deepEqual(lines, []);
+});
+
+test("a resumed read that fails logs only the original failure", async (t) => {
+  const { disk } = await gateway(t, (n, { first, response }) => part(response, first, n === 1 ? { cut: 50_000 } : { etag: '"v2"' }));
+  const lines = [];
+  const store = archilWorkspace(disk, ROOT, { tell: { runId: "r1", log: (line) => lines.push(line) } }).syncStore();
+  const parts = [];
+  await assert.rejects(async () => {
+    for await (const chunk of store.read(PATH, SIZE)) parts.push(Buffer.from(chunk));
+  }, /changed while it was being read/);
+  assert.deepEqual(Buffer.concat(parts), BODY.subarray(0, 50_000));
+  assert.equal(lines.length, 1);
+  assert.match(lines[0], /read "inputs\/data\.part01"/);
+});
+
 test("a closed connection part way: the read goes on from there, names the version it read, and gives the whole file", async (t) => {
   const { disk, seen } = await gateway(t, (n, { first, response }) => part(response, first, n === 1 ? { cut: 100_000 } : {}));
   assert.ok((await read(disk)).equals(BODY));
