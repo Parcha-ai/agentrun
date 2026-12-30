@@ -285,9 +285,12 @@ export class HostError extends Error {
 	readonly status?: number;
 	/** The vendor's rate limit refused the call past its waits (ComputerError.rateLimited). */
 	readonly rateLimited?: true;
-	constructor(code: ComputerErrorCode, message: string, status?: number, rateLimited?: boolean) {
+	/** The vendor could not make the image, so it made no machine (ComputerError.noImage). */
+	readonly noImage?: true;
+	constructor(code: ComputerErrorCode, message: string, status?: number, rateLimited?: boolean, noImage?: boolean) {
 		super(message);
 		this.code = code;
+		if (noImage === true) this.noImage = true;
 		if (status !== undefined) this.status = status;
 		if (rateLimited === true) this.rateLimited = true;
 	}

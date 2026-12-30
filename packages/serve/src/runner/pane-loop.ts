@@ -1,5 +1,6 @@
 import { servedProviderOfHost } from "../model-charger.js";
 import { drainReportsFor, queuedReport } from "./end-reports.js";
+import { refusalMoney } from "../host-cap.js";
 import { BUDGET_EXHAUSTED, turnAdmission } from "./turn-limits.js";
 // EXPERIMENTAL (a run started with `pane: "codex"`, AGENTRUN_EXPERIMENTAL_CODEX_TUI=1): a pane, a person's own Codex
 // session whose agent loop runs here on the runner, for their TUI to attach to from wherever they are.
@@ -902,7 +903,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // The names the run's own MCP servers book under, never absorbed (absorbed.ts platformAbsorbed): the claim budget
             // the server reads (store/turn-limits.ts) leaves out the same.
             const ownChargers = ownMcpChargers((await host.store.mcp.servers()).map((one) => one.name), grants, revision.mcpPin, launch.paneMcpPin);
-            const cap = paneCap({ ...admission, ...(admission.turnBudget && { servedBy: servedProviderOfHost }), ...(reports && { reportSignal: reports.signal }), sessions: paneSessions, capUsd: () => capUsd, modelOf: () => capModel, stopped: deps.signal }, ownChargers, runKey);
+            const cap = paneCap({ refusalMoney: refusalMoney(launch, host.store, claim.runId), ...admission, ...(admission.turnBudget && { servedBy: servedProviderOfHost }), ...(reports && { reportSignal: reports.signal }), sessions: paneSessions, capUsd: () => capUsd, modelOf: () => capModel, stopped: deps.signal }, ownChargers, runKey);
             const rule = cap.before;
             const reservations = new Map<number, { settle(usd: number | null, provider?: string): Promise<void> }>();
             // What each request this claim sent holds, by its turn: the figure it is booked at, at most (bookRequest).
@@ -1001,7 +1002,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                   if (answer && "refuse" in answer) {
                     const atGuard = admission.turnBudget !== undefined && capUsd === undefined && answer.forGood === false;
                     if (atGuard) throw Object.assign(new Error(`${CAP_REFUSAL_CODE}${BUDGET_EXHAUSTED}`), answer.code ? { code: answer.code } : {});
-                    throw Object.assign(new Error(answer.refuse), { ...(answer.code ? { code: answer.code } : {}), ...(answer.figures ? { figures: answer.figures } : {}) });
+                    throw Object.assign(new Error(answer.refuse), { ...(answer.code ? { code: answer.code } : {}), ...(answer.figures ? { figures: answer.figures } : {}), ...(answer.hostAmounts && { hostAmounts: true }) });
                   }
                   const holdUsd = answer?.holdUsd;
                   const outputTokensMax = answer?.outputTokensMax;

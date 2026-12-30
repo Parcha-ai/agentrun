@@ -365,6 +365,8 @@ export interface CapCutSaid {
 
 /** A cap's refusal as the proxy read it from the admission's error (ProviderPolicy.capRefusalAnswer). */
 export interface CapRefusalSaid {
+  /** The sentence uses host dollars. Do not quote the server minimum beside it. */
+  readonly hostAmounts?: true;
   /** The cap's words, its code first ("spend_cap_reached (out of budget): Not sent: …"). */
   readonly message: string;
   /** What the run had spent, what the request needs at the least, and the least cap that sends it: present only when all
@@ -3105,7 +3107,8 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         let answer: { contentType: string; body: string } | undefined;
         try {
           const figures = capFiguresOf(error);
-          answer = policy.capRefusalAnswer({ message: words, ...(figures ? { figures } : {}) }, { path: route.path });
+          const hostAmounts = (error as { hostAmounts?: unknown })?.hostAmounts === true;
+          answer = policy.capRefusalAnswer({ message: words, ...(hostAmounts && { hostAmounts }), ...(figures ? { figures } : {}) }, { path: route.path });
         } catch (failed) {
           say(`model proxy (${policy.id}): the cap's refusal could not be put in the client's words; it is refused as it is`, { error: String((failed as Error)?.message ?? failed).slice(0, 200) });
         }

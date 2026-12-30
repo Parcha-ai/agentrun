@@ -6,8 +6,7 @@ import { closedSchema, type Source, type TriggerAdapter } from "./trigger-adapte
 import { isObject } from "./validate.js";
 
 export const RUN = "run";
-/** The label that says which run started a run. */
-export const STARTED_BY = "started_by";
+export { STARTED_BY } from "./team-start.js";
 export const STARTED_BY_REFUSED = "labels.started_by is written by this server alone, on a run another run started.";
 /** A wake for every run this run started, those it starts later too. */
 export const ANY_RUN = "any";
