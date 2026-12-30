@@ -122,6 +122,13 @@ export interface ComputerError {
 	readonly unsaved?: { readonly paths: readonly string[]; readonly left?: (path: string) => boolean; readonly leftEntries?: number; readonly found?: true; readonly links?: true };
 	/** With code limit, the concurrent sessions the account allows, when the provider reported it. */
 	readonly sessionLimit?: number;
+	/**
+	 * With a save that failed after a call asked with `keepAnswer` (syncingClient): that call's own answer, so what a
+	 * command printed and how it ended are not lost with the save. It holds output as the program wrote it, so it goes
+	 * only where a good answer's output would, and the error is never logged whole: syncingClient's accessor keeps it out
+	 * of a print only until the error crosses the run's channel, where it is a plain field again.
+	 */
+	readonly answer?: unknown;
 }
 
 export const ok = <T>(value: T): Result<T, never> => ({ ok: true, value });
