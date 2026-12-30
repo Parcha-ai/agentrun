@@ -25,7 +25,7 @@ import { randomUUID } from "node:crypto";
 import { advanceUsageControl, consumeUsageEndCut, readUsageCut, readUsageHead } from "../usage-snapshots.js";
 import { JournalPositionChanged, RevisionMovedOn, TurnConflict } from "../store.js";
 import { AGENT_CREATES, claimCreate, commitReceipt, messageScope, turnScope, type MutationKey, readReceipt, reserveReceipt } from "../mutation-receipt.js";
-import { CLOSING, isClosing, messageWaits, neverReopens } from "../closing.js";
+import { CLOSING, isClosing, messageWaits, neverReopens, stopWaits } from "../closing.js";
 import { claimFence, storeNow, type StoreNow } from "../fence.js";
 import { endMarks, opensAt, pauseOpens, wakeNeedsKey } from "../own-wake.js";
 import { JOURNAL_FIRST_ID, type JournalLanding, newLanding, RunStorage, writeCopyLostAfterEnd } from "../journal/storage.js";
@@ -4735,7 +4735,7 @@ class SqliteStore implements Store, LeaseStore {
     const result = await this.#db.transaction(async (tx) => {
       await lockCommandsOf(tx, runId);
       if (slot) await reserveReceipt(tx, slot, this.#now);
-      if (neverReopens(kind, body) && (await isClosing(tx, runId))) throw new RunFinal(runId);
+      if (neverReopens(kind, body) && ((await isClosing(tx, runId)) || (await stopWaits(tx, runId)))) throw new RunFinal(runId);
       if (questionMark !== undefined) {
         // Journal commits, claims, cancellation and every command move list_mark in their
         // own transaction. Lock the version through insert, including across API processes.

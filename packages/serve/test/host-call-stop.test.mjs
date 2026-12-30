@@ -186,7 +186,7 @@ test("codex: a person's stop with a message waiting behind a host call that igno
   const { took, row, refused } = await stoppedRun(t, "codex", { tools: lookup.tools, ready: lookup.out, waiting: "and one more thing" });
   assert.ok(took >= HOST_CALL_STOP_MS - 1_000 && took < HOST_CALL_STOP_MS + 1_000, `let go at the ${HOST_CALL_STOP_MS} ms bound: ${took} ms after the stop`);
   assert.equal(row.state, "stopped", row.summary);
-  assert.deepEqual(refused, ["the run was stopped before this command was taken"]);
+  assert.deepEqual(refused, ["the run was stopped before this message was taken, so it did not run: send it again"]);
   assert.equal(lookup.runs(), 1);
 });
 
