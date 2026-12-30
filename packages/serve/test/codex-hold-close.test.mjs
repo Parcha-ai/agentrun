@@ -3,8 +3,11 @@
 // (adapter-loop.ts holdForClients, afterHold). Driven from the real adapter loop, the harness's close in the test's hand.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { WebSocket } from "ws";
 import { Harness } from "@earendil-works/pi-durable";
+import { ClaudeAttachHub } from "@parcha/agentrun-harness-claude";
 import { createAdapterLoop } from "../dist/runner/adapter-loop.js";
+import { startRunFront } from "../dist/runner/codex-run-front.js";
 import { heldRedactor } from "../dist/runner/redact.js";
 import { journalRecords } from "../dist/runner/journal-reader.js";
 import { HOLD_TURN, KINDS } from "../dist/runner/journal-kinds.js";
@@ -657,7 +660,8 @@ async function leftOutHold(t, { connected = true, send = true, more = {}, client
   // A hold left open by a failed row would keep the process from ending.
   t.after(() => void (release = true));
   const after = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-  return { ended, sends, outcome, taken, after, over: () => over, letGo: () => ((release = true), ended) };
+  const steer = async (text) => loop.command(await store.command("run-1", { kind: "steer", body: { text, answers: false } }));
+  return { ended, sends, outcome, taken, after, steer, over: () => over, letGo: () => ((release = true), ended) };
 }
 
 test("a message that hands the credential of a server the claim left out ends a hold for clients: the run parks, the message untaken and not sent on the old session", { timeout: 30_000 }, async (t) => {
@@ -691,3 +695,106 @@ for (const [name, options] of [
     await run.letGo();
   });
 }
+
+const WAIT_CLOSED = "A message that connects a tool server waits. It runs, with everything sent after it, once this terminal is closed.";
+const WAIT_BUSY = "A message that connects a tool server waits. It runs, with everything sent after it, once the running command has ended.";
+const WAIT_BUSY_AND_CLOSED = "A message that connects a tool server waits. It runs, with everything sent after it, once the running command has ended and this terminal is closed.";
+
+const until = async (check, what, ms = 10_000) => {
+  const end = Date.now() + ms;
+  while (!check()) {
+    if (Date.now() > end) throw new Error(`not within ${ms} ms: ${what}`);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+};
+
+test("a run that parks for a waiting credential message sends no notice to its terminal", { timeout: 30_000 }, async (t) => {
+  const said = [];
+  const run = await leftOutHold(t, { clientMore: { say: (words) => said.push(words) } });
+  const ended = await Promise.race([run.ended, run.after(2_000).then(() => "still held")]);
+  assert.equal(ended === "still held" ? ended : ended.state, "parked");
+  assert.deepEqual(said, []);
+});
+
+test("a non-parking run with a running command tells its terminal the message waits until the command ends (and, with a checkout, until the terminal closes)", { timeout: 30_000 }, async (t) => {
+  for (const [pauses, expected] of [[true, WAIT_BUSY], [false, WAIT_BUSY_AND_CLOSED]]) {
+    const said = [];
+    const run = await leftOutHold(t, { clientMore: { pauses, busy: () => true, say: (words) => said.push(words) } });
+    await until(() => said.length >= 1, `notice for pauses=${pauses}`);
+    assert.equal(said[0], expected);
+    await run.letGo();
+  }
+});
+
+test("Codex front on a non-parking run: a waiting credential message warns every joined client once, a client joining while it waits once, and a second waiting message sends no extra warning", { timeout: 30_000 }, async (t) => {
+  const front = await startRunFront({
+    session: {
+      attach: (c) => ({
+        receive: (m) => c.send({ id: m.id, result: m.method === "thread/resume" ? { thread: { id: "th-1", cwd: "/workspace" } } : {} }),
+        close: () => {},
+      }),
+    },
+    door: { submit: async () => {}, interrupt: async () => {} },
+    listen: { bind: "127.0.0.1" },
+    redact: (text) => text,
+  });
+  t.after(() => front.close());
+  const joinCodex = async () => {
+    const ws = new WebSocket(`ws://127.0.0.1:${front.port}`, { headers: { authorization: `Bearer ${front.token}` } });
+    t.after(() => ws.terminate());
+    await new Promise((resolve, reject) => (ws.once("open", resolve), ws.once("error", reject)));
+    const got = [];
+    ws.on("message", (raw) => got.push(JSON.parse(String(raw))));
+    ws.send(JSON.stringify({ id: "r1", method: "thread/resume", params: {} }));
+    await until(() => got.some((one) => one.id === "r1"), "thread/resume");
+    return { warnings: () => got.filter((one) => one.method === "warning").map((one) => one.params) };
+  };
+  const first = await joinCodex();
+  const run = await leftOutHold(t, { clientMore: { pauses: false, say: (words) => front.say(words) } });
+  await until(() => first.warnings().length === 1, "first Codex client warned");
+  const second = await joinCodex();
+  await until(() => second.warnings().length === 1, "second Codex client warned on join");
+  const again = await run.steer("a second waiting message");
+  assert.ok("later" in again, JSON.stringify(again));
+  await run.after(400);
+  for (const one of [first, second]) {
+    assert.deepEqual(one.warnings(), [{ threadId: "th-1", message: WAIT_CLOSED }]);
+  }
+  await run.letGo();
+});
+
+test("Claude Code front on a non-parking run: a waiting credential message sends a notice to every joined client once, a client joining while it waits once, and a second waiting message sends no extra notice", { timeout: 30_000 }, async (t) => {
+  const hub = new ClaudeAttachHub({ history: async () => ({ lines: [], submissionOf: () => undefined }), open: () => false, used: () => false });
+  const front = await startRunFront({
+    session: {
+      attach: (c, door) => hub.join(c, door),
+      said: (words, options) => hub.said(words, options),
+    },
+    door: { submit: async () => {}, interrupt: async () => {} },
+    listen: { bind: "127.0.0.1" },
+    redact: (text) => text,
+    screen: "claude",
+  });
+  t.after(() => front.close());
+  const joinClaude = async () => {
+    const ws = new WebSocket(`ws://127.0.0.1:${front.port}`, { headers: { authorization: `Bearer ${front.token}` } });
+    t.after(() => ws.terminate());
+    const got = [];
+    ws.on("message", (raw) => got.push(JSON.parse(String(raw))));
+    await new Promise((resolve, reject) => (ws.once("open", resolve), ws.once("error", reject)));
+    await until(() => got.some((f) => Array.isArray(f.history)), "history");
+    return { notices: () => got.map((f) => f.message).filter((m) => m?.type === "system" && m?.subtype === "informational").map((m) => [m.level, m.content]) };
+  };
+  const first = await joinClaude();
+  const run = await leftOutHold(t, { clientMore: { pauses: false, say: (words) => front.say(words) } });
+  await until(() => first.notices().length === 1, "first Claude client notified");
+  const second = await joinClaude();
+  await until(() => second.notices().length === 1, "second Claude client notified on join");
+  const again = await run.steer("a second waiting message");
+  assert.ok("later" in again, JSON.stringify(again));
+  await run.after(400);
+  for (const one of [first, second]) {
+    assert.deepEqual(one.notices(), [["notice", WAIT_CLOSED]]);
+  }
+  await run.letGo();
+});

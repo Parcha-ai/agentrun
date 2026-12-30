@@ -67,6 +67,26 @@ test('every joined client gets harness words at notice level and runner messages
   }
 });
 
+test('a kept notice (said with keep) reaches every live and joining client once, every client that joins later once, and a second kept notice is ignored', async () => {
+  const hub = hubOn();
+  const live = client();
+  const joining = client();
+  hub.join(live, door());
+  await tick();
+  hub.join(joining, door());
+  const first = 'A message that connects a tool server waits. It runs, with everything sent after it, once this terminal is closed.';
+  hub.said(first, { keep: true });
+  hub.said('A second notice that must not go out.', { keep: true });
+  await tick();
+  const later = client();
+  hub.join(later, door());
+  await tick();
+  const noticesOf = ({ frames }) => frames.map((f) => f.message).filter((m) => m?.type === 'system' && m?.subtype === 'informational').map((m) => [m.level, m.content]);
+  for (const one of [live, joining, later]) {
+    assert.deepEqual(noticesOf(one), [['notice', first]]);
+  }
+});
+
 test('a client that joins is sent the turn as the SDK\'s messages, read from the transcript: no attachment, queue or cost line', async () => {
   const hub = hubOn();
   const one = client();

@@ -149,3 +149,67 @@ for (const [name, leaves] of [["the first client goes meanwhile: the next one is
     assert.equal(line.notice.words(), undefined);
   });
 }
+
+test("front.say tells every joined Codex client once, each client that joins later once, and ignores a second call", async (t) => {
+  const WAITS = "A message that connects a tool server waits. It runs, with everything sent after it, once this terminal is closed.";
+  const opened = await front(t);
+  const first = await client(t, opened);
+  const second = await client(t, opened);
+  await first.ask("thread/resume");
+  await second.ask("thread/start");
+  opened.say(WAITS);
+  opened.say("A second notice that must not go out.");
+  await until(() => first.warnings().length === 1 && second.warnings().length === 1, "both joined clients told");
+  const third = await client(t, opened);
+  await third.ask("thread/resume");
+  await first.ask("thread/resume");
+  for (const one of [first, second, third]) {
+    assert.deepEqual(one.warnings().map((m) => m.params), [{ threadId: "th-1", message: WAITS }]);
+  }
+});
+
+test("front.say on a Claude Code front forwards a kept notice to every joined and later-joining client once", async (t) => {
+  const WAITS = "A message that connects a tool server waits. It runs, with everything sent after it, once this terminal is closed.";
+  const clients = new Set();
+  let kept;
+  const opened = await startRunFront({
+    session: {
+      attach: (c) => {
+        clients.add(c);
+        c.send({ history: [], open: false });
+        if (kept) c.send({ message: kept });
+        return { receive: () => {}, close: () => clients.delete(c) };
+      },
+      said: (words, options) => {
+        if (options?.keep && kept) return;
+        const message = { type: "system", subtype: "informational", level: "notice", content: words, uuid: "n-1", session_id: "s-1" };
+        if (options?.keep) kept = message;
+        for (const c of clients) c.send({ message });
+      },
+    },
+    door: { submit: async () => {}, interrupt: async () => {} },
+    listen: { bind: "127.0.0.1" },
+    redact: (text) => text,
+    screen: "claude",
+  });
+  t.after(() => opened.close());
+  const joinClaude = async () => {
+    const ws = new WebSocket(`ws://127.0.0.1:${opened.port}`, { headers: { authorization: `Bearer ${opened.token}` } });
+    t.after(() => ws.terminate());
+    const got = [];
+    ws.on("message", (raw) => got.push(JSON.parse(String(raw))));
+    await new Promise((resolve, reject) => (ws.once("open", resolve), ws.once("error", reject)));
+    await until(() => got.some((f) => Array.isArray(f.history)), "history");
+    return { got, notices: () => got.map((f) => f.message).filter((m) => m?.type === "system" && m?.subtype === "informational").map((m) => [m.level, m.content]) };
+  };
+  const first = await joinClaude();
+  opened.say(WAITS);
+  opened.say("A second notice that must not go out.");
+  await until(() => first.notices().length === 1, "first client told");
+  const later = await joinClaude();
+  await until(() => later.notices().length === 1, "later client told");
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  for (const one of [first, later]) {
+    assert.deepEqual(one.notices(), [["notice", WAITS]]);
+  }
+});
