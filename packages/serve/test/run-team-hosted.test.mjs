@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { test } from "node:test";
 import { teamCall } from "../dist/runner/team-rows.js";
+import { teamWakeId } from "../dist/team-workers.js";
 import { startRowId, TEAM_STOPPED } from "../dist/team.js";
 import { LAUNCH_HOOK_LATE_START_MS } from "../dist/trigger-launch-hook.js";
 import { isMessageRow } from "../dist/timeline/index.js";
@@ -95,11 +96,21 @@ test("the host is handed whose worker a start makes and who wrote a message, the
 
 test("a host's final no is told to the lead with its words, tried once, and a busy one is tried again", { timeout: 200_000 }, async (t) => {
   const at = await hosted(t);
+  /** The lead is told `words`, step by step: kept on its wake, handed to its host, and brought by the host to the lead,
+   *  which reads it and ends its turn. Until a wake is brought, the lead's later news waits behind it. */
+  const leadTold = async (words) => {
+    await until(async () => (await at.store.triggers.firings(teamWakeId(at.lead))).some((one) => String(one.payload).includes(words)), 60_000, `the news is kept: ${words}`);
+    const wake = await until(async () => (await at.tick(), at.hook.got.map((one) => one.sent).find((one) => one.made_by_run && one.run_id === at.lead && one.input.content.includes(words))), 60_000, `the lead is told: ${words}`);
+    const brought = await at.take(wake);
+    assert.ok(brought.status < 300, JSON.stringify(brought.body));
+    await until(async () => (await at.told(at.lead)).some((text) => text.includes(words)), 60_000, `the lead read: ${words}`);
+    await follow(at.api, at.lead, ["completed"], { deadlineMs: 60_000 });
+  };
   at.host.no = { start: answers(409, { code: "team_cap_over", message: "The team's cost cap\n does not fit $5 more." }) };
   await at.call({ action: "start", agent_id: "w1", name: "a", content: "x" });
   await until(async () => (await at.tick(), (await at.listed("a")).state.startsWith("ended")), 60_000, "refused");
   assert.equal((await at.listed("a")).state, "ended: did not start: team_cap_over: The team's cost cap does not fit $5 more.");
-  await until(async () => (await at.tick(), at.news().includes("A worker you started did not start")), 60_000, "the lead is told");
+  await leadTold("A worker you started did not start");
   assert.doesNotMatch(at.news(), /cost cap/, "in fixed words");
   assert.equal(at.sent(undefined).length, 1);
 
@@ -109,12 +120,13 @@ test("a host's final no is told to the lead with its words, tried once, and a bu
   at.host.no = undefined;
   const b = await until(async () => (await at.tick(120_000), (await at.store.runs.list({ labels: { started_by: at.lead } }))[0]?.id), 60_000, "started later");
   await follow(at.api, b, ["completed"], { deadlineMs: 60_000 });
+  await leadTold(`Run ${b} ended: completed.`);
 
   at.host.no = { message: answers(409, { code: "team_words_refused", message: "Not sent." }) };
   await at.call({ action: "message", name: "b", content: "bad words" });
   await until(async () => (await at.tick(), (await at.listed("b")).messages_not_delivered), 60_000, "refused");
   assert.deepEqual((await at.listed("b")).messages_not_delivered, ["team_words_refused: Not sent."]);
-  await until(async () => (await at.tick(), at.news().includes("A message in your team was not delivered")), 60_000, "the lead is told");
+  await leadTold("A message in your team was not delivered");
   assert.equal(at.sent("message").length, 1);
 });
 
