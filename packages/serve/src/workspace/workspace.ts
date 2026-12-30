@@ -54,8 +54,7 @@ export class WorkspaceError extends Error {
     this.path = options?.path;
     this.words = options?.words;
     const ran = options?.ran;
-    // An accessor, which no print reads: Node's crash report asks no error for its own print. Across the run's channel it
-    // is a plain field again, which only the print below leaves out.
+    // An accessor, which no print reads: Node's crash report asks no error for its own print.
     if (ran !== undefined) Object.defineProperty(this, "ran", { get: () => ran, enumerable: true });
   }
 

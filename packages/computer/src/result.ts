@@ -125,8 +125,8 @@ export interface ComputerError {
 	/**
 	 * With a save that failed after a call asked with `keepAnswer` (syncingClient): that call's own answer, so what a
 	 * command printed and how it ended are not lost with the save. It holds output as the program wrote it, so it goes
-	 * only where a good answer's output would, and the error is never logged whole: syncingClient's accessor keeps it out
-	 * of a print only until the error crosses the run's channel, where it is a plain field again.
+	 * only where a good answer's output would. Across the run's channel a result is plain data and this a plain field:
+	 * log the error's code and words, never the result.
 	 */
 	readonly answer?: unknown;
 }
