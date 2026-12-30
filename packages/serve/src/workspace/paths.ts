@@ -55,6 +55,13 @@ export const agentFolder = (dataDir: string, agentId: string): string => join(da
 /** Run `runId`'s folder as a key from a disk's root: `agents/<agent>/runs/<run>/work` (an Archil workspace's root). */
 export const runKey = (agentId: string, runId: string): string => `agents/${agentDirName(agentId)}/runs/${checkId(runId, "run")}/work`;
 
+/** The run whose folder (runKey) disk key `key` names a file in, as `key` spells it, and the file's path in that folder;
+ *  undefined for any other key. */
+export function runOfKey(key: string): { readonly key: string; readonly runId: string; readonly rel: string } | undefined {
+  const [, folder, runId, rel] = /^(agents\/[^/]+\/runs\/([^/]+)\/work)\/(.+)$/s.exec(key) ?? [];
+  return folder === undefined || runId === undefined || rel === undefined ? undefined : { key: folder, runId, rel };
+}
+
 /** Run `runId`'s folder, the root of its Workspace: `<data>/disk/agents/<agent>/runs/<run>/work`. */
 export const runFolder = (dataDir: string, agentId: string, runId: string): string => join(dataDir, DISK_DIR, runKey(agentId, runId));
 

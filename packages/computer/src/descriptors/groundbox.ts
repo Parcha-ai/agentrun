@@ -1,7 +1,7 @@
 // Groundbox's descriptor: a Linux sandbox on a Groundbox sandbox (a Firecracker microVM), started from our box image, the
 // public registry tag its prepareImage() answers (box-image.ts), which Groundbox turns into a disk at the first create.
 // A spec may name Groundbox's own image ("default"), a template of the key's team, or another public image instead. Kind
-// linux or desktop; the run's folder is a synced folder (derived); no Archil mount yet.
+// linux or desktop; the run's folder is a synced folder by default, with Archil available by opt-in.
 import { defineProvider } from "../descriptor.js";
 import { LINUX_DESKTOP, SANDBOX } from "./shared.js";
 
@@ -19,10 +19,15 @@ const GROUNDBOX_SIZES = {
 	range: { cpus: { least: 1, most: 16, whole: true }, memoryGb: { least: 1, most: 64, whole: true }, memoryGbPerCpu: 4 },
 };
 
+export const GROUNDBOX_ARCHIL_MOUNT = "GROUNDBOX_ARCHIL_MOUNT";
+
 export const GROUNDBOX = defineProvider({
 	id: "groundbox",
 	label: "Groundbox",
-	keys: [{ name: "GROUNDBOX_API_KEY", option: "apiKey", required: true }],
+	keys: [
+		{ name: "GROUNDBOX_API_KEY", option: "apiKey", required: true },
+		{ name: GROUNDBOX_ARCHIL_MOUNT, option: "archilMount", required: false },
+	],
 	metered: true,
 	// Each machine sized as asked, its create's cpus and memory_gb (groundbox.ts create), a sandbox's and a desktop's
 	// alike: 1 to 16 whole CPUs, whole GB of memory, at most 4 a CPU. Source: agentrun.ai/docs/computer/groundbox (size
@@ -30,8 +35,9 @@ export const GROUNDBOX = defineProvider({
 	sizes: { sandbox: GROUNDBOX_SIZES, desktop: GROUNDBOX_SIZES },
 	// Its create answers the size the vendor runs the computer at (resources), which its time is priced by.
 	sized: true,
-	// None yet: the guest kernel has FUSE, and Archil's client there is untried.
 	mounts: [],
+	unmounted: { archil: `Groundbox uses a synced folder unless the operator sets ${GROUNDBOX_ARCHIL_MOUNT}=1 to allow Archil mounts` },
+	mountsWith: { archil: GROUNDBOX_ARCHIL_MOUNT },
 	// All three are ours: root in the guest makes a network namespace, so init's fence holds none and its egress proxy
 	// open and a list (hosted/network.ts). Groundbox's own allowlist (allow_hosts) is not used.
 	network: ["none", "open", "allow"],

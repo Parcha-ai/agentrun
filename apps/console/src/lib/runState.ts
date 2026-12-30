@@ -119,13 +119,22 @@ type Runtime = Pick<Run, "native" | "sdk" | "cli_learning">;
 /** Whether a message can set a run going again: none can where its runtime takes a task per run (a native session), or
  *  runs in a person's own backend or CLI. */
 const takesMessages = (run: Runtime) => !run.native && !run.sdk && !run.cli_learning;
-const UNBEGUN = "It hasn't begun yet.";
+const UNBEGUN = "It hasn't begun yet.", BY_KEY = "It goes on once a message brings a new model key.";
+
+/** What stands in place of the message box of a run that spends only its caller's model keys (`on_model_key_spent`
+ *  "wait"), once its turn has ended: the server erases its key with that end, so a message needs a new `model_key` (422
+ *  model_key_required), which the console sends none of. Null while the run is open and holds its key (at work, held
+ *  between turns, put away with nothing to do, asking), for a run that takes no messages, and for one without the option. */
+export const keyOnlyWords = (run: Pick<Run, "status" | "state" | "on_model_key_spent">): string | null =>
+  run.on_model_key_spent === "wait" && run.state === "idle" && (run.status === "completed" || run.status === "input_required")
+    ? "It takes a message only with a new model key. Send it through the API, with model_key." : null;
 
 /** Why a run stands as it does, in one sentence: until when it rests, who stopped it, or what went wrong. Null where the
  *  word alone says it, and for what is asked, which stands beside its answer. */
-export function stateWords(run: Pick<Run, "status" | "state" | "kind" | "pending"> & Runtime & Wakes & { error?: Run["error"]; review?: Run["review"]; computer?: Pick<RunMachine, "kind" | "state"> | null; idle_paused?: boolean; pane?: string }): string | null {
+export function stateWords(run: Pick<Run, "status" | "state" | "kind" | "pending" | "on_model_key_spent"> & Runtime & Wakes & { error?: Run["error"]; review?: Run["review"]; computer?: Pick<RunMachine, "kind" | "state"> | null; idle_paused?: boolean; pane?: string }): string | null {
   const { cause } = runState(run.status, run.state, run.kind, NO_MESSAGES, true, run.error, run.review, run.computer, run.pending, run);
-  const write = takesMessages(run) ? "Write to it to go on." : "";
+  // What a person can do to have it go on: writing to a run that spends only its caller's keys takes a new one.
+  const write = !takesMessages(run) ? "" : run.on_model_key_spent === "wait" ? BY_KEY : "Write to it to go on.";
   // As the hosted console says them. With a computer it may wait for a place or start that computer: the read can't tell.
   if (cause === "queued") return run.computer ? UNBEGUN : "Waits for a free place.";
   if (cause === "starting") return UNBEGUN;
@@ -142,7 +151,7 @@ export function stateWords(run: Pick<Run, "status" | "state" | "kind" | "pending
   if (cause === "stopped" && run.wake_held) return `This run was interrupted, so it won't wake by itself. ${write}`.trim();
   // The server names a lead's stop and no person's: a stop it says no more of may be a turn another runner took up.
   if (cause === "stopped") return `${stop?.by_team ? "Stopped by its lead" : "It was stopped"}. ${write || "It takes no more messages."}`;
-  if (run.pending?.kind === "model_key_spent") return `${run.pending.said} It goes on once a message brings a new model key.`;
+  if (run.pending?.kind === "model_key_spent") return `${run.pending.said} ${BY_KEY}`;
   if (cause === "between" && run.idle_paused) return "A message wakes it.";
   if (cause === "team_waits") return run.team!.waiting === 1 ? "One of its workers waits for you." : `${run.team!.waiting} of its workers wait for you.`;
   const missed = missedWakeOf(run);

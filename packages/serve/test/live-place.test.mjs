@@ -8,7 +8,7 @@ import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { servedApiOnly, servedScoped } from "../dist/api-only.js";
-import { liveLocationFrom } from "../dist/device-answers.js";
+import { liveLocationFrom, offeredTo } from "../dist/device-answers.js";
 import { ONE_PLACE, SHARED } from "../dist/device-kinds/location.js";
 import { holdsPlace } from "../dist/given-place.js";
 import { LIVE_ROUTES, ROUTES } from "../dist/http-routes.js";
@@ -1566,5 +1566,8 @@ test("the setting is 1 or 0, and only with location; a launch keeps it beside lo
   assert.throws(() => liveLocationFrom("yes", ["location"]), /AGENTRUN_LIVE_LOCATION is "yes": it is 1 \(on\) or 0 \(off\)/);
   const launch = { input: { content: "x" }, title: "x", place: { mode: "runner" } };
   assert.deepEqual(readLaunchBody({ ...launchBody(launch), device_answers: ["live_location", "location"] })?.deviceAnswers, ["location", "live_location"]);
-  assert.ok(!("deviceAnswers" in readLaunchBody({ ...launchBody(launch), device_answers: ["live_location"] })));
+  // One that names something of which nothing is left was offered nothing; only one that does not say leaves it to the server.
+  const none = readLaunchBody({ ...launchBody(launch), device_answers: ["live_location"] });
+  assert.deepEqual([none.deviceAnswers, offeredTo(["location", "live_location"], none.deviceAnswers)], [[], []]);
+  assert.ok(!("deviceAnswers" in readLaunchBody(launchBody(launch))));
 });

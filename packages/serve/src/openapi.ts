@@ -43,7 +43,8 @@ import { COMPUTER_UNAVAILABLE_CODE } from "./computer-lost.js";
 import { CAP_LIMITS } from "./cap.js";
 import { FAILURE_CAUSES } from "./runner/failure-cause.js";
 import { MAX_NEEDS, NEED_NAME } from "./computer-needs.js";
-import { CHATGPT_LOGIN_FLOOR, EXISTING_COMPUTER_FLOOR, EXPECT_MODE_FLOOR, FILES_FROM_RUN_FLOOR, LEARN_FLOOR, MESSAGE_FILES_FLOOR, OPENCODE_LOGIN_FLOOR, OPERATOR_SYSTEM_FLOOR, RUN_ONEPASSWORD_FLOOR, RUN_TOOL_DENIES_FLOOR, RUNNER_REFUSED_CODE, SAID_FLOOR } from "./runner/presence.js";
+import { KEYS_ENDED_AT_ONCE } from "./run-keys-ended.js";
+import { CHATGPT_LOGIN_FLOOR, EXISTING_COMPUTER_FLOOR, EXPECT_MODE_FLOOR, FILES_FROM_RUN_ANY_FOLDER_FLOOR, FILES_FROM_RUN_FLOOR, LEARN_FLOOR, MESSAGE_FILES_FLOOR, OPENCODE_LOGIN_FLOOR, OPERATOR_SYSTEM_FLOOR, RUN_ONEPASSWORD_FLOOR, RUN_TOOL_DENIES_FLOOR, RUNNER_REFUSED_CODE, SAID_FLOOR } from "./runner/presence.js";
 import { FINAL_RUN_STATES } from "./store/run-states.js";
 import { RUNNER_STALE_MS } from "./store/store.js";
 import { HARNESS_NOT_ALLOWED } from "./harness-allow.js";
@@ -3840,6 +3841,18 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
       "x-agentrun-serve": "runwake/3",
     },
   },
+  "/runs/{run_id}/keys-ended": {
+    post: {
+      operationId: "endRunKeys", tags: ["runs"], summary: "Say which keys handed to a run open nothing any more",
+      description: "From a server token that names no person: the host that handed a run keys of its own (`model_key`, `keys`, `mcp_auth`) says which of them ended. Say it once a key is refused where it was used. A file a later turn wrote is read once every key the turns before were handed has ended or was handed again. It may come before, while or after the run works another turn, and more than once.",
+      parameters: [ref("parameters/RunId")],
+      requestBody: { required: true, content: { "application/json": { schema: closedWith({
+        sha256: { type: "array", minItems: 1, maxItems: KEYS_ENDED_AT_ONCE, items: { type: "string", pattern: "^[0-9a-f]{64}$" }, description: "The SHA-256 of each key, in lowercase hex: of the token alone, without an authorization header's scheme." },
+      }, {}) } } },
+      responses: { "200": json(closed({ run_id: { type: "string" } }), "Taken."), ...errors(400, 401, 403, 404, 413, 422, 429) },
+      "x-agentrun-serve": "runkeysended/1",
+    },
+  },
   "/runs/{run_id}/pause": {
     post: {
       operationId: "pauseRun", tags: ["runs"], summary: "Pause a workflow run",
@@ -7215,6 +7228,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     operator_system: { type: "boolean", description: `Whether POST /agents/{agent_id}/runs and POST /runs take operator_system from a server token. The runner that claims the run applies the instructions. True when every runner seen in the last ${RUNNER_STALE_MS / 1000} seconds runs release ${OPERATOR_SYSTEM_FLOOR} or later or a canary of this server's own build, or when none is present. While an earlier runner is present, a start with operator_system returns 503 unavailable and writes nothing. Earlier servers omit this feature and refuse the field (422).`, "x-agentrun-serve": "operatorsystem/1" },
     egress_open: { type: "boolean", description: "Whether POST /agents/{agent_id}/runs and POST /runs take `egress: \"open\"` from a server token (RunCreate `egress`) and it opens anything here: true only where this server's list (AGENTRUN_BOX_ALLOW) is not `none` and a computer provider set up here, with no run refused it (`runs_refused`), makes an open network through its egress proxy for a computer the list would not leave open already: a sandbox under any list, a desktop or Local Chrome only under a list the operator set. Where it is false a start that sends it is still taken, and its computer keeps the list or no network. A runner from before it ignores the field and holds the run to the list, which reaches less. Earlier servers omit this feature and refuse the field (422).", "x-agentrun-serve": "runegress/1" },
     files_from_run: { type: "boolean", description: `Whether POST /agents/{agent_id}/runs and POST /runs take \`files_from_run\` (RunCreate \`files_from_run\`: an earlier run's whole folder to start with) from a server token: true while every runner seen in the last ${RUNNER_STALE_MS / 1000} seconds runs release ${FILES_FROM_RUN_FLOOR} or later. Earlier servers omit this feature and refuse the field (422).`, "x-agentrun-serve": "filesfromrun/1" },
+    files_from_run_any_folder: { type: "boolean", description: `Whether \`files_from_run\` takes an earlier run's folder of any kind: true while every runner seen in the last ${RUNNER_STALE_MS / 1000} seconds runs release ${FILES_FROM_RUN_ANY_FOLDER_FLOOR} or later. Earlier servers omit this feature.`, "x-agentrun-serve": "filesfromrun/2" },
     existing_computer: { type: "boolean", description: `Whether POST /agents/{agent_id}/runs and POST /runs take \`computer\` (RunCreate \`computer\`: a sandbox that exists already) from a server token the operator lists: true only where AGENTRUN_EXISTING_COMPUTER_TOKENS lists one, a launch hook is set, this server has a key for the sandboxes' provider, and every runner seen in the last ${RUNNER_STALE_MS / 1000} seconds runs release ${EXISTING_COMPUTER_FLOOR} or later or a canary of this server's own build. While an earlier runner is present, a start with it, and a message to such a run, is 503 \`unavailable\`, nothing written. Earlier servers omit this feature and refuse the field (422).`, "x-agentrun-serve": "existingcomputer/1" },
     run_files_incomplete: { type: "boolean", description: "Whether a run read's `not_exportable` says `files_incomplete` (Run `not_exportable`). Absent on an earlier server, whose run read says nothing of it.", "x-agentrun-serve": "filesfromrun/1" },
     run_mcp_grants: { type: "boolean", description: "Whether a server token can add saved MCP servers to a pane with `mcp_grants` on POST /agents/{agent_id}/runs.", "x-agentrun-serve": "runmcpgrants/1" },
@@ -7333,6 +7347,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       ...TRIGGER_MARK,
     },
     launch_hook: { type: "boolean", description: "Whether this server has its launch hook (`AGENTRUN_LAUNCH_HOOK_URL` and `AGENTRUN_LAUNCH_HOOK_SECRET`): each trigger firing that would start a run is handed to the hook's host, which decides on it and starts its run, and on a server that serves the run API only (`AGENTRUN_API_ONLY=1`) so is a workspace's repository scan. False on a server with no hook: on one that serves the run API only, nothing is handed to a host, and its start says so in one error-level line, `launch_hook_off`, naming each. Absent on an earlier server, which doesn't say.", "x-agentrun-serve": "launchhookstate/1" },
+    launch_hook_news: { const: true, description: "A wake that tells a lead of its workers is handed to the launch hook's host with `news`: each thing that woke the lead, as fields. Absent on an earlier server, which sends the text alone.", "x-agentrun-serve": "launchhooknews/1" },
     email: {
       type: "object", additionalProperties: false, required: ["mode"],
       properties: { mode: { enum: ["account", "host"], description: "`account`: the email tools run on the server's one email account (Settings → Email). `host`: the server has its email hook (`AGENTRUN_EMAIL_HOOK_URL` and `AGENTRUN_EMAIL_HOOK_SECRET`): each email_send call is handed to the hook's host, which sends it from its own sender to the recipients it allows; a send it refuses, or that it can't be reached for, ends the run failed (`run_failed`, `details.reason` `refused` or `platform`), in its words and its fix. The tools that read or change a mailbox (email_search, email_read, email_draft, email_file) are unavailable there, saying why." } },

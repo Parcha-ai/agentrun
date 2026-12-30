@@ -96,10 +96,68 @@ function choices(list: unknown, multi: boolean, redact: (s: string) => string, a
   return options.length >= 2 ? options : undefined;
 }
 
-/** From here on it asks for nothing from the device, and is answered in words. */
-function inWords(q: Question) {
+/** The start of the server's own line under an answered question whose `wants` it dropped (question-answers.ts
+ *  answerText): every other line there that holds a person's or an agent's words has them quoted after another start. */
+const SERVER = "Server: asked in words, without wants: ";
+/** Why it dropped one, in words. Of those that hold for a question, the one listed first is said. */
+const REASONS = {
+  covered: "something in it was covered.",
+  long: "it was too long.",
+  added: "other questions were added to it.",
+  after: "it came after the fourth question.",
+  choices: "it had choices.",
+};
+type Reason = keyof typeof REASONS;
+const ranked = Object.keys(REASONS) as Reason[];
+const SERVER_LINES: ReadonlySet<string> = new Set(ranked.map(reason => SERVER + REASONS[reason]));
+
+/** The first line of the text that hands the agent a person's answers. */
+export const ANSWERED = "The person answered the agent's questions:";
+
+/** A message as a person's row shows it: an answer to questions without the server's lines to the agent. */
+export const withoutServerLines = (text: string) => text.startsWith(ANSWERED) && text.includes("\n" + SERVER)
+  ? text.split("\n").filter(part => !SERVER_LINES.has(part)).join("\n") : text;
+
+/** The questions that lost a `wants`. Kept beside them and never on them, so no document or row says it. `whole`: what
+ *  was wanted is of a kind that is `whole`, so cutting the question short is a reason too. */
+const lost = new WeakMap<Question, { reason: Reason; whole: boolean }>();
+function lose(q: Question, reason: Reason, kind?: DeviceKind) {
+  const before = lost.get(q);
+  lost.set(q, {
+    reason: before && ranked.indexOf(before.reason) < ranked.indexOf(reason) ? before.reason : reason,
+    whole: !!before?.whole || (!!kind && !!kindSpec(kind).whole),
+  });
+}
+
+/** The server's line under `q`; undefined for one that lost nothing. */
+export function serverLine(q: Question): string | undefined {
+  const why = lost.get(q);
+  return why && SERVER + REASONS[why.reason];
+}
+
+/** Copies for a later fit to cut, each still knowing what it lost. */
+export const copyQuestions = (questions: readonly Question[]) => questions.map(q => {
+  const copy = structuredClone(q), why = lost.get(q);
+  if (why) lost.set(copy, why);
+  return copy;
+});
+
+/** From here on it asks for nothing from the device, and is answered in words. `reason`: why, for one that asked for
+ *  something or had lost it already. */
+function inWords(q: Question, reason: Reason) {
+  if (q.wants || lost.has(q)) lose(q, reason, q.wants);
   delete q.wants;
   for (const field of ASKS) delete q[field];
+}
+
+/** Why the words of a question can't carry `kind`, whatever else is asked beside them. `text` is what the agent wrote,
+ *  `question` that with what a question must not show covered. */
+function unfit(item: Fields, kind: DeviceKind, text: string, question: string, redact: (s: string) => string): Reason | undefined {
+  const { asks, whole } = kindSpec(kind);
+  if (whole && question !== text) return "covered";
+  if (asks && !asks.read(item, redact) && asks.read(item, words => words)) return "covered";
+  if (whole && length(question) > 2000) return "long";
+  return undefined;
 }
 
 /** Read the original arguments, including on harnesses that keep no result details. `kinds`: what a question may want.
@@ -112,12 +170,14 @@ export function questionsOf(args: Fields, redact: (s: string) => string = s => s
     const text = apart(item.question, redact, false, again);
     if (!text.trim()) continue;
     const question = redact(text);
+    const wanted = item.wants !== LIVE && kinds.includes(item.wants as DeviceKind) ? item.wants as DeviceKind : undefined;
     if (questions.length === 4) {
       const last = questions[3]!;
       last.question = clip(last.question + "\n" + question, 2000);
       // What the person presses or gives answers one question, and here are two.
       delete last.options;
-      inWords(last);
+      if (wanted) lose(last, unfit(item, wanted, text, question, redact) ?? "added", wanted);
+      inWords(last, "added");
       continue;
     }
     const multiSelect = item.multiSelect === true;
@@ -127,9 +187,13 @@ export function questionsOf(args: Fields, redact: (s: string) => string = s => s
     const options = length(text) <= 2000 && question === q.question && (item.multiSelect === undefined || typeof item.multiSelect === "boolean")
       ? choices(item.options, multiSelect, redact, again) : undefined;
     if (options) q.options = options;
-    else if (item.wants !== LIVE && kinds.includes(item.wants as DeviceKind)) {
-      const kind = item.wants as DeviceKind, { whole } = kindSpec(kind), read = whole && q.question !== text ? undefined : asksOf(kind, item, kinds, redact);
-      if (read) Object.assign(q, { wants: kind }, read);
+    if (wanted) {
+      const why = unfit(item, wanted, text, question, redact) ?? (options ? "choices" : undefined);
+      if (why) lose(q, why, wanted);
+      else {
+        const read = asksOf(wanted, item, kinds, redact);
+        if (read) Object.assign(q, { wants: wanted }, read);
+      }
     }
     questions.push(q);
   }
@@ -184,7 +248,7 @@ export function fitQuestions(questions: Question[]) {
   for (const [i, q] of questions.entries()) {
     if (i >= 4) {
       delete q.options;
-      inWords(q);
+      inWords(q, "after");
     }
     size += length(q.question) + length(q.header);
     for (const o of q.options ?? []) size += optionSize(o);
@@ -211,7 +275,7 @@ export function fitQuestions(questions: Question[]) {
   for (const q of back) {
     const n = length(q.question);
     q.question = clip(q.question, Math.max(1, n - (size - max)));
-    if (q.wants && kindSpec(q.wants).whole) inWords(q);
+    if (q.wants ? kindSpec(q.wants).whole : lost.get(q)?.whole) inWords(q, "long");
     size -= n - length(q.question);
     if (size <= max) return;
   }

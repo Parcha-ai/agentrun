@@ -886,6 +886,7 @@ export interface components {
     operator_system?: boolean;
     egress_open?: boolean;
     files_from_run?: boolean;
+    files_from_run_any_folder?: boolean;
     existing_computer?: boolean;
     run_files_incomplete?: boolean;
     run_mcp_grants?: boolean;
@@ -990,6 +991,7 @@ export interface components {
       public_url?: boolean;
     };
     launch_hook?: boolean;
+    launch_hook_news?: true;
     email?: {
       mode: "account" | "host";
     };
@@ -3801,6 +3803,14 @@ export interface operations {
           usage: boolean;
         };
       }[];
+    };
+  };
+  endRunKeys: {
+    body: {
+      sha256: string[];
+    };
+    answer: {
+      run_id: string;
     };
   };
   enrollCliLearning: {

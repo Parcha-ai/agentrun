@@ -20,6 +20,8 @@ private final class FakeServer: @unchecked Sendable {
 	private var closes: UInt16?
 	/// After its first socket it takes the others and says nothing on them.
 	var deaf = false
+	/// These sockets are ended as soon as they come.
+	var away: ClosedRange<Int>?
 
 	/// first: sent on each socket as soon as it is open. closes: instead, the first socket is closed with this code.
 	func start(port wanted: UInt16 = 0, first: String, closes code: UInt16? = nil) throws {
@@ -34,6 +36,7 @@ private final class FakeServer: @unchecked Sendable {
 			got.append([])
 			held.append(Data())
 			line.start(queue: queue)
+			if away?.contains(lines.count - 1) == true { return line.forceCancel() }
 			hear(line, lines.count - 1, first, open: false)
 		}
 		made.start(queue: queue)
@@ -127,6 +130,14 @@ private final class Press: @unchecked Sendable {
 	}
 }
 
+/// What the window was told, in order.
+private final class Words: @unchecked Sendable {
+	private let lock = NSLock()
+	private var all: [String] = []
+	func add(_ one: String) { lock.withLock { all.append(one) } }
+	var told: [String] { lock.withLock { all } }
+}
+
 /// The person's Stop, as a server gets it.
 final class StopTests: XCTestCase {
 	private let hello = #"{"jsonrpc":"2.0","id":1,"method":"hello","params":{}}"#
@@ -166,6 +177,88 @@ final class StopTests: XCTestCase {
 		await fulfillment(of: [told], timeout: 5)
 		try await Task.sleep(nanoseconds: 2_500_000_000)
 		XCTAssertEqual(server.said.count, 2, "stopped, it dials no more")
+	}
+
+	private func listened(_ port: UInt16, _ words: Words) -> AttachClient {
+		AttachClient(settings: AttachSettings(server: "http://127.0.0.1:\(port)", computer: "c1"), token: "t", makeDriver: { MacPlatform.driver(.attached) }) { words.add($0) }
+	}
+
+	func testALineTheServerMovedIsBackInASecondAndNobodyIsTold() async throws {
+		let server = FakeServer(), words = Words()
+		try server.start(first: hello)
+		defer { server.stop() }
+		let one = listened(server.port, words)
+		one.start()
+		defer { one.stop() }
+		for n in 0..<3 {
+			await until("line \(n)", on: server) { server.seen.count == n + 1 && server.seen[n].first == "text" }
+			server.close(n, 4411)
+			await until("the dial after move \(n)", 1.8, on: server) { server.seen.count == n + 2 }
+		}
+		await until("the last line", on: server) { server.seen.last?.first == "text" }
+		XCTAssertEqual(Set(words.told), ["Connected"])
+	}
+
+	func testAMovedLineThatIsNotBackIsSaid() async throws {
+		let server = FakeServer(), words = Words()
+		server.deaf = true
+		try server.start(first: hello)
+		defer { server.stop() }
+		let one = listened(server.port, words)
+		one.start()
+		defer { one.stop() }
+		await until("the hello's answer", on: server) { server.seen.first?.first == "text" }
+		server.close(0, 4411)
+		await until("the second dial", 1.8, on: server) { server.seen.count == 2 }
+		XCTAssertEqual(words.told, ["Connected"], "not said for that second")
+		await until("that it is not connected", 6, on: server) { words.told == ["Connected", "Not connected. Trying again…"] }
+	}
+
+	func testADialThatFailsAfterAMoveIsNotSaidWithinTheFiveSeconds() async throws {
+		let server = FakeServer(), words = Words()
+		server.away = 1...1
+		try server.start(first: hello)
+		defer { server.stop() }
+		let one = listened(server.port, words)
+		one.start()
+		defer { one.stop() }
+		await until("the hello's answer", on: server) { server.seen.first?.first == "text" }
+		server.close(0, 4411)
+		await until("the third dial's line", 4.5, on: server) { server.seen.count == 3 && server.seen[2].first == "text" }
+		// Past the five seconds: that word is off with the line.
+		try await Task.sleep(nanoseconds: 5_500_000_000)
+		XCTAssertEqual(Set(words.told), ["Connected"])
+	}
+
+	func testDialsThatGoOnFailingAfterAMoveAreSaidAfterFiveSeconds() async throws {
+		let server = FakeServer(), words = Words()
+		server.away = 1...99
+		try server.start(first: hello)
+		defer { server.stop() }
+		let one = listened(server.port, words)
+		one.start()
+		defer { one.stop() }
+		await until("the hello's answer", on: server) { server.seen.first?.first == "text" }
+		server.close(0, 4411)
+		await until("the third dial", 4.5, on: server) { server.seen.count >= 3 }
+		XCTAssertEqual(words.told, ["Connected"], "said before the five seconds")
+		await until("that it is not connected", 6, on: server) { words.told.dropFirst().first == "Not connected. Trying again…" }
+	}
+
+	func testAStopPressedWhileALineIsMovedEndsItAndIsTold() async throws {
+		let server = FakeServer(), words = Words()
+		try server.start(first: hello)
+		defer { server.stop() }
+		let one = listened(server.port, words)
+		one.start()
+		await until("the hello's answer", on: server) { server.seen.first?.first == "text" }
+		server.close(0, 4411)
+		await until("the line's end", 0.7, on: server) { server.ends.contains("0 end") }
+		one.stopByPerson()
+		await until("the stop", on: server) { server.said.last == ["close 4410"] }
+		try await Task.sleep(nanoseconds: 2_500_000_000)
+		XCTAssertEqual(server.said.count, 2, "stopped, it dials no more: \(server.said)")
+		XCTAssertEqual(server.said.last, ["close 4410"])
 	}
 
 	func testAStopPressedWithNoServerIsToldAtTheNextContact() async throws {
