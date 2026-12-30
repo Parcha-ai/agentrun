@@ -1,0 +1,97 @@
+name: Real programs daily
+
+# The rows that run an agent's real program (Grok Build, Muse Code, Antigravity, Goose) against a stand-in model, on main
+# each day: a pull request's checks have no program, so there these rows skip. Each program is the release its adapter
+# pins, fetched and checked by the server's own installer; the rows themselves run with loopback alone and no secret.
+# One table (scripts/real-programs.mjs) in the run's summary; a red run on main opens the issue "real programs: <files>
+# broke", or updates the open one, and the next green closes it.
+on:
+  schedule:
+    - cron: '47 5 * * *'
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/real-programs-daily.yml'
+      - 'scripts/real-programs.mjs'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: real-programs-daily-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  rows:
+    name: rows ${{ matrix.share }} of 4
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        share: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24.22.3'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - run: node scripts/build-workspaces.mjs
+      # One that does not install leaves its rows without a program, which the rows' own step reports.
+      - name: Install the pinned programs
+        run: |
+          for harness in grok muse agy goose; do
+            node packages/serve/dist/cli.js install-harness "$harness" --data "$RUNNER_TEMP/programs" || echo "::warning::$harness did not install"
+          done
+      - name: Let the rows make a user namespace
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: The rows, with loopback alone
+        env:
+          OUT: ${{ runner.temp }}/real-programs-${{ matrix.share }}.json
+          SHARE: ${{ matrix.share }}/4
+        run: |
+          unshare -rn sh -c 'ip link set lo up && exec unshare -U --map-user="$1" --map-group="$2" node scripts/real-programs.mjs run "$RUNNER_TEMP/programs" "$OUT" "$SHARE"' rows "$(id -u)" "$(id -g)"
+      - name: Keep the result
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: real-programs-${{ matrix.share }}
+          path: ${{ runner.temp }}/real-programs-${{ matrix.share }}.json
+          if-no-files-found: ignore
+
+  report:
+    name: one table, and the issue
+    needs: [rows]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    env:
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24.22.3'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: real-programs-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/results
+      - name: The table
+        run: node scripts/real-programs.mjs report "$RUNNER_TEMP/results" 4
+      # A pull request's run leaves the issue that tracks main alone.
+      - name: The issue that tracks a red row
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: node scripts/real-programs.mjs report "$RUNNER_TEMP/results" 4 --issue
