@@ -11,6 +11,7 @@ import { localWorkspace, removeFolderHeld } from "../dist/workspace/index.js";
 import { agentFolder, recordingsFolder, runFolder } from "../dist/workspace/paths.js";
 import { moveRecordings } from "../dist/workspace/recordings-moved.js";
 import { openRunWorkspace } from "../dist/workspace/run-workspace.js";
+import { serve } from "./support.mjs";
 
 const dirs = [];
 after(() => { for (const dir of dirs) rmSync(dir, { recursive: true, force: true }); });
@@ -80,6 +81,23 @@ test("the folders on the way need only be ones this user may enter, not list", {
     for (const at of way) chmodSync(at, 0o700);
   }
 });
+
+for (const procFd of [undefined, false]) {
+  test(`a search reads the run's own files, never those of the folder above${procFd === false ? ", as off Linux too" : ""}`, async () => {
+    const one = here();
+    mkdirSync(join(one.folder, "sub"));
+    writeFileSync(join(one.folder, "sub", "mine.txt"), "mine");
+    for (const above of [one.data, join(one.data, "sub")]) {
+      mkdirSync(above, { recursive: true });
+      writeFileSync(join(above, "mine.txt"), "mine, says the folder above");
+    }
+    const work = localWorkspace(one.folder, { under: one.data, ...(procFd === undefined ? {} : { procFd }) });
+    const found = async (path) => (await work.grep("mine", path === undefined ? {} : { path })).matches.map(({ path, text }) => [path, text]);
+    assert.deepEqual(await found(), [["mine.txt", "mine"], ["sub/mine.txt", "mine"]]);
+    assert.deepEqual(await found("sub"), [["sub/mine.txt", "mine"]]);
+    assert.deepEqual(await found("sub/mine.txt"), [["sub/mine.txt", "mine"]]);
+  });
+}
 
 test("a workspace open while a link takes the place of its folder reads and writes nothing through it", async () => {
   const one = here();
@@ -175,4 +193,13 @@ test("a run that has recordings in both places keeps them all: none is written o
   mkdirSync(beside);
   await moveRecordings(one.data, (line) => lines.push(line));
   assert.equal(existsSync(beside), true);
+});
+
+test("a start that fails on the recordings' place holds nothing: the next one, in the same process, serves", async (t) => {
+  const { data } = here();
+  writeFileSync(join(data, "recordings"), "no folder");
+  await assert.rejects(serve(t, { data }), { code: "EEXIST" });
+  rmSync(join(data, "recordings"));
+  const { api } = await serve(t, { data });
+  assert.equal((await api("GET", "/agents")).status, 200);
 });

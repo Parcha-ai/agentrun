@@ -577,10 +577,11 @@ class LocalWorkspace implements Workspace {
     const { rules, timeMs } = grepRules(pattern, options);
     const from = options.path ?? "";
     const segments = relativeSegments(from);
+    const { under } = this.#options;
     // Off /proc/self/fd the worker opens each entry through no link below the root, as a read does (grep-worker.ts).
     const search = async (dir: Held, rel: string, only?: string): Promise<GrepResult> => {
       await dir.confirm(from);
-      return searchInWorker({ ...rules, dir: dir.self, rel, procFd: dir.reach.procFd, root: dir.reach.root, ...(only === undefined ? {} : { only }) }, timeMs);
+      return searchInWorker({ ...rules, dir: dir.self, rel, procFd: dir.reach.procFd, root: dir.reach.root, ...(under === undefined ? {} : { base: relative(under, this.#root).split(sep).join("/") }), ...(only === undefined ? {} : { only }) }, timeMs);
     };
     if (segments.length === 0) return this.#in(from, segments, 0, (root) => search(root, ""));
     return this.#in(from, segments, segments.length - 1, async (parent) => {

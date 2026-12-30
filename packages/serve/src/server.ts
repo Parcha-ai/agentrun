@@ -1666,9 +1666,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // dies, so a crashed server never leaves it held.
   // Its wait runs from when the store was held at the earliest, since a store on Postgres may have been waited for first.
   const dataLock = await whileReplaced(() => takeServerLock(data), (error) => error instanceof ServerLockHeldError, Math.max(replacedUntil, Date.now() + START_WAIT_MARGIN_MS), waitingForReplaced);
+  stops.push(async () => dataLock.release());
   // Before any run is claimed: what an earlier version recorded beside its runs' folders goes to the place of its own.
   await moveRecordings(data, (line) => void process.stderr.write(`agentrun-serve: ${line}\n`));
-  stops.push(async () => dataLock.release());
   // The token, once both locks are held: a start the locks refuse reads, makes and removes nothing in the data root.
   // Given a token list (AGENTRUN_TOKENS), DIR/.token is no token of this server's, as with AGENTRUN_TOKEN.
   const given = options.token !== undefined || (options.tokens?.length ?? 0) > 0;
