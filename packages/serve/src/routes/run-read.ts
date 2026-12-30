@@ -71,12 +71,12 @@ export function runReadRoutes({
    *  An ended job can have an exact bill with absorbed unpriced calls (knownLinesOverStore)
    *  or with a matching bound entirely on excluded lines (billAtBound). While the run
    *  is at work, `atWork` supplies the deduction from the same snapshot as the total. */
-  const allInViewOf = async (from: Store, runId: string, view: Record<string, unknown>, atWork?: number | null, checked?: CheckedReceipts): Promise<Record<string, unknown>> => {
+  const allInViewOf = async (from: Store, runId: string, view: Record<string, unknown>, atWork?: number | null, checked?: CheckedReceipts, lookingBack?: true): Promise<Record<string, unknown>> => {
     const cost = (view.cost ?? {}) as Partial<CostWords> & { repair?: string };
     const own = typeof cost.usd === "number" && cost.upper_bound !== true ? cost.usd : null;
     const unpriced = own === null && cost.upper_bound !== true && (cost as { repair?: unknown }).repair !== "pending" && typeof (cost as { unpriced?: unknown }).unpriced === "number";
     const bound = cost.upper_bound && typeof cost.usd === "number" && cost.repair !== "pending" ? { ...cost, usd: cost.usd } : undefined;
-    const { all, tools_usd, absorbed_usd, known_lines, exactBill, exactKnownUsd } = await runCostOverStore(from, runId, own, atWork, unpriced, checked, bound);
+    const { all, tools_usd, absorbed_usd, known_lines, exactBill, exactKnownUsd, most } = await runCostOverStore(from, runId, own, atWork, unpriced, checked, bound, lookingBack);
     if (!all) return {};
     // Use the full bound to reserve room. Otherwise usd is the job's (its ledger row's, the same figure the cost series
     // gives): known as it answered even when its compile turn's cost is not; the row's while the run is at work.
@@ -107,15 +107,23 @@ export function runReadRoutes({
       display.usd = null;
       if (exactKnownUsd !== undefined) display.so_far_usd = exactKnownUsd;
     }
-    return { cost: { ...display, ...unsplit, tools_usd, billable_usd, learning_usd, all_in_usd, compile_usd, followup_usd, shadow_usd, check_usd, share_usd, learning_spend } };
+    // The most the job and the run's learning can have cost, each once it ended and nothing of its end is read again: the
+    // cost itself where it is known. The job's while the run still learns is its own requests' (`usd` holds what its
+    // learning spent so far). Told alone: no bill, cap or hold is read from either.
+    const told = cost.repair === "pending" ? undefined : most;
+    const mostUsd = told && (!told.lookingBack && typeof display.usd === "number" && !display.upper_bound ? display.usd : told.job);
+    const ownLearning = told && (compile_usd !== null && followup_usd !== null ? compile_usd + followup_usd : told.learning);
+    const mostLearningUsd = ownLearning === undefined || shadow_usd === null || check_usd === null ? undefined : Math.round((ownLearning + shadow_usd + check_usd) * 1e12) / 1e12;
+    const bounds = { ...(mostUsd === undefined ? {} : { most_usd: mostUsd }), ...(mostLearningUsd === undefined ? {} : { most_learning_usd: mostLearningUsd }) };
+    return { cost: { ...display, ...bounds, ...unsplit, tools_usd, billable_usd, learning_usd, all_in_usd, compile_usd, followup_usd, shadow_usd, check_usd, share_usd, learning_spend } };
   };
 
   /** A run as GET /v2/runs/{run_id} answers it, its links at `origin`; `readAgain` as runViewOverStore reads it. */
   const runRead = async (runId: string, origin: string, from: ReadSources = readSources, readAgain = true): Promise<Record<string, unknown> | undefined> => {
     const read = await runViewOverStore(from.store, runId, runReadDepsFor(origin, from), readAgain);
     if (!read) return undefined;
-    const { view, absorbedAtWork, withheld } = read;
-    const whole = { ...view, ...(await runComputerRead(from.store, runId, view, { context: ctx })), ...(await allInViewOf(from.store, runId, view, absorbedAtWork, read.checked)) };
+    const { view, absorbedAtWork, lookingBack, withheld } = read;
+    const whole = { ...view, ...(await runComputerRead(from.store, runId, view, { context: ctx })), ...(await allInViewOf(from.store, runId, view, absorbedAtWork, read.checked, lookingBack)) };
     return { ...whole, learning_receipt: withheld ? null : await learningReceiptOf(runId, whole, from) };
   };
   /** The run read's learning receipt (learning-receipt.ts): what learning did on the run in one line, from the read's own

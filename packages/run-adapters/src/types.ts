@@ -274,6 +274,9 @@ export interface ModelRequest {
   /** When that cache is no longer expected warm, in ms since the epoch (the earlier answer's read and CACHE_WARM_MS): a
    *  host that admits the request later (a wait for room) prices it uncached from then. Absent: no expiry. */
   inputTokensCachedUntil?: number;
+  /** Its body asks its provider to keep what it writes to its cache for an hour (a cache marker's `ttl`), which Anthropic
+   *  bills above its usual cache write: read for the most the request can cost (Admission.mostUsd), never for its hold. */
+  cacheWriteLong?: true;
   /** The most output tokens the request asks for, when its body says (the proxy's policy reads it). */
   outputTokensAsked?: number;
   /** The least output it may be limited to and still answer: its answer's 1,024 tokens, plus the least thinking its

@@ -377,6 +377,44 @@ export function runCostOf(entries: readonly EntryLike[], { unbooked = false }: {
   return { usd, known, bounded: usd === null ? 0 : Math.max(0, round(usd - known)), unpriced: cost.unpriced, atMost: cost.atMost ?? 0, requests: parts.reduce((sum, part) => sum + part.requests, 0) };
 }
 
+/** The most `entries` can have cost: each request at its own known cost, and one with none (or known only as a bound) at
+ *  the most its admission said it can cost (the kernel's Admission.mostUsd, on its records). `learning`: whether a request
+ *  is learning's, by its runner.request's entry id; its booking goes with it wherever it was written. Each part's `usd` is
+ *  undefined when one of its requests has no such figure: a record from before it was kept, a request admitted under no
+ *  cap, or a paid tool call with no known charge, whose hold does not limit what its provider bills. `open`: how many of
+ *  its requests have no booking yet, each of which may still lower the figure. Never a cost: nothing is booked or billed
+ *  from it. */
+export type MostPart = { readonly usd: number | undefined; readonly requests: number; readonly open: number };
+export function mostCostOf(entries: readonly EntryLike[], learning: (id: number) => boolean): { readonly job: MostPart; readonly learning: MostPart } {
+  type Data = Parameters<typeof turnCostOf>[0] & { mostUsd?: unknown; paid?: unknown; freeRequest?: unknown; localRequest?: unknown; givenBack?: unknown; unsent?: unknown };
+  const asked = new Map<string, { id: number; data: Data }>();
+  const booked = new Map<string, { id: number; data: Data }>();
+  for (const e of entries) {
+    const kept = e.kind === RUNNER_RECORDS.request ? asked : e.kind === RUNNER_RECORDS.turn ? booked : undefined;
+    if (kept && !kept.has(turnOf(e))) kept.set(turnOf(e), { id: Number(e.id), data: (e.data ?? {}) as Data });
+  }
+  const mostOf = (request: Data | undefined, end: Data | undefined): number | undefined => {
+    if (end?.givenBack === true || end?.unsent === true) return 0;
+    const own = end && turnCostOf(end);
+    if (own && own.usd !== null && !own.atMost) return own.usd;
+    if (request?.paid === true) return undefined;
+    if (!end && (billedToPlan(request) || request?.freeRequest === true || request?.localRequest === true)) return 0;
+    const most = end?.mostUsd ?? request?.mostUsd;
+    return typeof most === "number" && Number.isFinite(most) && most >= 0 ? most : undefined;
+  };
+  const sums = { job: { usd: 0 as number | undefined, requests: 0, open: 0 }, learning: { usd: 0 as number | undefined, requests: 0, open: 0 } };
+  for (const turn of new Set([...asked.keys(), ...booked.keys()])) {
+    const [request, end] = [asked.get(turn), booked.get(turn)];
+    const part = learning((request ?? end)!.id) ? sums.learning : sums.job;
+    const most = mostOf(request?.data, end?.data);
+    part.requests += 1;
+    if (!end) part.open += 1;
+    part.usd = part.usd === undefined || most === undefined ? undefined : part.usd + most;
+  }
+  const said = ({ usd, ...counts }: MostPart): MostPart => ({ usd: usd === undefined ? undefined : floatNoiseOff(usd), ...counts });
+  return { job: said(sums.job), learning: said(sums.learning) };
+}
+
 /** How many of the run's requests (`entries`, every conversation of its journal) are still out: admitted, with no booking
  *  yet. While one is, the run's cost reads unknown (bookedSpend) only for now: its booking may still land. */
 export function openRequestsOf(entries: readonly EntryLike[]): number {

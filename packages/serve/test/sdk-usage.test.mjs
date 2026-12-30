@@ -105,6 +105,7 @@ async function assertPublicTotals(server, { cost, input = 20, output = 5, cacheR
   const run = (await server.api("GET", `/runs/${server.runId}`)).body;
   assert.equal(run.status, "completed", JSON.stringify(run));
   assert.equal(run.cost.usd, cost, "the public run cost is the SDK's");
+  assert.ok(run.cost.most_usd >= run.cost.usd, JSON.stringify(run.cost));
   // The SDK's one booking for its whole task (aggregate) is its harness's own figure, an estimate; its tokens are the
   // stored aggregate's, with its request count unknown (left out), and none while any count is unknown, never a 0.
   assert.equal(run.cost.basis, cost === null ? "unpriced" : "estimate", JSON.stringify(run.cost));

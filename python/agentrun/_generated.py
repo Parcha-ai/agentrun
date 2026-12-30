@@ -4432,6 +4432,8 @@ class Cost(_CostRequired, total=False):
     cut_at_end: int
     tokens: CostTokens
     learning_usd: float | None
+    most_usd: float
+    most_learning_usd: float
     tools_usd: float | None
     billable_usd: float | None
     all_in_usd: float | None
@@ -12860,6 +12862,7 @@ class _CapabilitiesBudgetsRequired(TypedDict):
 class CapabilitiesBudgets(_CapabilitiesBudgetsRequired, total=False):
     ceiling: bool
     pane_ceiling: bool
+    most_usd: bool
     rates: bool
     cap_pricing: bool
     raises: bool

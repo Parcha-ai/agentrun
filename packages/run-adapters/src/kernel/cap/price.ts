@@ -60,6 +60,12 @@ export function pricingOf(price: ModelPrice): Pricing {
   };
 }
 
+/** `price` with its cache writes kept for an hour: Anthropic bills those at twice the input rate, at every tier. */
+export function longCacheWrites(price: ModelPrice): ModelPrice {
+  const long = <R extends PriceRates>(rates: R): R => ({ ...rates, cacheWrite: Math.max(rates.cacheWrite ?? 0, 2 * rates.input) });
+  return { ...long(price), ...(price.tiers ? { tiers: price.tiers.map(long) } : {}) };
+}
+
 /** A stopped request's price when its answer reported its input (`read`): that input as the provider bills it (uncached
  *  tokens at the input rate, cache reads at the cache-read rate, cache writes at the cache-write rate, each the input rate
  *  where the price has none, at the tier the whole input passes) and `output` tokens at the output rate, with the fee. */

@@ -69,4 +69,5 @@ for(const runtime of ["claude-agent-sdk","codex-sdk"])test(`${runtime} real comp
  // A8: the run's view says its task's own; the compile turn's spend is its revision's (or the bill's unattributed), never the run's.
  const read=(await s.api("GET",`/runs/${runId}`)).body;
  assert.deepEqual([read.cost.usd,read.cost.learning_usd,read.cost.all_in_usd],[0.25,0,0.25],JSON.stringify(read.cost));
+ assert.ok(read.cost.most_usd>=read.cost.usd,JSON.stringify(read.cost));
 });

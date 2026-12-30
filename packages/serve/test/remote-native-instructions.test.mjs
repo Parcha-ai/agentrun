@@ -215,6 +215,7 @@ async function preparedLearning(t, runtime, mode) {
  const calls = (await f.calls()).filter(row => row.args.includes('--print') || row.args.includes('exec'));
  assert.equal(calls.length, 1, 'the one scripted native task invocation agrees with the leased commands');
  if (runtime === 'codex') assert.equal(last.cost.usd, null, 'unknown native job cost stays unknown');
+ else assert.ok(last.cost.most_usd >= last.cost.usd && last.cost.usd > 0, JSON.stringify(last.cost));
  return { rows, last };
 }
 

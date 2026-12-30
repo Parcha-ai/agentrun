@@ -81,3 +81,12 @@ test("a host with no cap: its note still reaches the model once, unmeasured", as
   assert.equal(asked[0].noted, true);
   assert.equal(asked[0].inputTokensMax, undefined);
 });
+
+test("a request that asks for an hour's cache writes says so to its host; one that only quotes such a marker does not", async (t) => {
+  const { asked, send } = await proxied(t, true);
+  const marked = (cache_control) => ({ ...first, messages: [{ role: 'user', content: [{ type: 'text', text: 'Hi', cache_control }] }] });
+  await send(marked({ type: 'ephemeral', ttl: '1h' }));
+  await send(marked({ type: 'ephemeral' }));
+  await send({ ...first, messages: [{ role: 'user', content: 'What does {"ttl":"1h"} do?' }] });
+  assert.deepEqual(asked.map((request) => request.cacheWriteLong), [true, undefined, undefined]);
+});

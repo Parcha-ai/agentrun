@@ -1,0 +1,6 @@
+---
+packages: @parcha/agentrun-serve, @parcha/agentrun-kernel
+kind: feature
+---
+A run whose job has ended says the most it can have cost, also while its cost is unknown because a request has no price (its answer was broken off, or reported no usage). `GET /v2/runs/{run_id}` gains `cost.most_usd`: every known charge, and each model request without a price at its whole input uncached (written to a cache where that is dearer) and all the output it was sent with. It is in the dollars of `cost.usd` and equals it where that is known. `cost.most_learning_usd` is the same for the run's learning, 0 where that spent nothing. A host can keep that much of a budget set aside instead of all of it.
+Each field is absent when a charge cannot be bounded: a request recorded before this version or admitted under no cap, or a paid tool call whose charge is unknown. They come at two times: `most_usd` when the job has ended (the same once the learning has ended too), and `most_learning_usd` when the learning has ended. While the learning works `most_learning_usd` is absent, which never means 0. Both are absent while the run's end is still being repaired. Nothing is billed from them, and no other figure changes. Check `budgets.most_usd` in `GET /v2/capabilities`.

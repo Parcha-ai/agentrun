@@ -213,6 +213,8 @@ for (const [name, open] of Object.entries(LOOK_BACKS)) {
     assert.deepEqual([item?.status, item?.ended_at], ["completed", mid.ended_at], `the list reads it so: ${JSON.stringify(item)}`);
     const page = await w.timeline("run-read");
     assert.deepEqual([page.status, page.final], ["completed", false], "the timeline reads it so, still open");
+    assert.ok(mid.cost.most_usd > 0, `the most its job can have cost is said at the job's end: ${JSON.stringify(mid.cost)}`);
+    assert.equal("most_learning_usd" in mid.cost, false, "the learning's only once that ended");
 
     held.release();
     await w.endedPast("run-read", above);
@@ -221,6 +223,9 @@ for (const [name, open] of Object.entries(LOOK_BACKS)) {
     assert.deepEqual([after.status, after.ended_at, after.result], ["completed", mid.ended_at, mid.result], "its end stands as it was read while it looked back");
     assert.equal(after.poll_after_ms, 0);
     assert.equal((await w.timeline("run-read")).final, true);
+    assert.equal(after.cost.most_usd, mid.cost.most_usd, "the job's figure is the same after");
+    assert.ok(after.cost.most_usd >= after.cost.usd, `with no cap: ${JSON.stringify(after.cost)}`);
+    assert.equal(typeof after.cost.most_learning_usd, "number", `and the learning's is there: ${JSON.stringify(after.cost)}`);
   });
 
   test(`${name}: a person's stop and cancel are refused while it looks back, as for any ended run; its end stands`, { timeout: 120_000 }, async (t) => {

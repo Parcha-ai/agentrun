@@ -234,6 +234,7 @@ test("a pane's absorbed model request, admitted by its own cap with no reservati
   assert.equal(answer?.reservation, undefined, "an absorbed request holds no turn reservation");
   const data = paneRequestData(1, answer, MODEL, 3);
   assert.equal(data.charged_by, HOST, "booked with its charger, reservation or not");
+  assert.equal(paneRequestData(1, answer, MODEL, 3, undefined, 4).mostUsd, 4, "and the most it can cost, where its cap says it");
   await book([{ kind: "runner.request", data }, { kind: "runner.turn", data: { turn: 1, usd: 3 } }]);
   const paid = await cap.tools(await sessions.open(TOOL_SESSION));
   assert.equal(await admits(paid, 3), true, "before a sample: the $3 tool fits");

@@ -77,7 +77,7 @@ import { operatorDecisions } from "./runner/jev-allowance.js";
 import { overCapMessage, SPEND_CAP_REACHED } from "@parcha/agentrun-kernel/kernel/cap";
 import { idleBooking, inFlightBooking } from "./store-reads/cap.js";
 import { booksDecisions, decisionsOverStore, parallelChargedDecisions, receiptIdOf } from "./store-reads/decisions.js";
-import { type BookedSpend, bookedDecisionsOf, bookedSpend, cliModelWorked, type CostBasis, type CostWords, costBasisOf, costWordsOf, endCostOf, endCutsOf, type RunCost, runCostOf, storedBasisOf } from "./runner/metrics.js";
+import { type BookedSpend, bookedDecisionsOf, bookedSpend, cliModelWorked, type CostBasis, type CostWords, costBasisOf, costWordsOf, endCostOf, endCutsOf, mostCostOf, type RunCost, runCostOf, storedBasisOf } from "./runner/metrics.js";
 import { journalEmpty, journalRecords, recordOf, sessionEntriesOf } from "./runner/journal-reader.js";
 import { capNowOf, type EndData, HELD_FOR_CLIENTS, HOLD_TURN, KINDS, loweringOf, paneBudgetNowOf, PANE_TURN, planLimitNowOf, toolCalls } from "./runner/journal-kinds.js";
 import { type FailureCause, isFailureCause } from "./runner/failure-cause.js";
@@ -1036,6 +1036,10 @@ export async function toolsUsdOverStore(store: Store, runId: string): Promise<nu
   return (await paidPartsOverStore(store, runId)).tools_usd;
 }
 
+/** The most a run's job and its own learning turns can have cost (mostOverStore). `lookingBack`: its learning is still at
+ *  work, so its row's figures hold what that spent so far and `job` alone says the job's. */
+type MostCost = { readonly job?: number; readonly learning?: number; readonly lookingBack?: true };
+
 type PaidParts = { tools_usd: number | null; absorbed_usd: number | null; exactBill?: { usd: number; billable_usd: number }; exactKnownUsd?: number };
 
 /** The job's tool cost and its non-billable cost. The internal absorbed_usd includes every line
@@ -1170,6 +1174,35 @@ export async function knownLinesOverStore(store: Store, runId: string, checked?:
   return billable_usd === null ? undefined : { usd, billable_usd };
 }
 
+/** The most the job of an ended run and its own learning turns can have cost, from its journal (metrics.ts mostCostOf),
+ *  each undefined while a request in it has no such figure, and while a charge report is unread or a redirect unconfirmed.
+ *  Of a run that looks back after its job ended (lookingBackOf), the job's alone, once none of its charges can still move
+ *  (a request with no booking yet, a paid call's charge still at its ceiling), so its end says the same figure. None for a
+ *  replay or a shadow run there: its end's step grades the run on its own cost. */
+async function mostOverStore(store: Store, runId: string, checked?: CheckedReceipts): Promise<MostCost> {
+  const runRow = await store.runs.get(runId);
+  if (!runRow) return {};
+  const launch = await launchOf(store, runId);
+  if (runRow.importedFrom || launch?.native || launch?.sdk) return {};
+  const records = await journalRecords(store.readJournal(runId, LIGHT_JOURNAL), BACKGROUND_CONTEXT);
+  const full = records.entries as unknown as EntryLike[];
+  const ended = FINAL_STATES.includes(runRow.state);
+  if (!ended && (launch?.replay || launch?.audit || receiptProjection(full) || !(await lookingBackOf(runRow, records.entries, () => store.commands(runId, 0))))) return {};
+  const checkedReports = reportsFor(runRow, checked);
+  const reports = checkedReports === undefined ? await usageReports(store, runId, full) : checkedReports;
+  if (reports === null || reports.pendingRedirects?.length) return {};
+  const ranges = reflectRanges(records.submissions ?? [], records.entries);
+  const { job, learning } = mostCostOf(gapPricedEntries(full, reports, jobEntriesOf(records)), (id) => inReflect(ranges, id));
+  if (!ended) return job.usd === undefined || job.requests === 0 || job.open > 0 ? {} : { job: job.usd };
+  // A CLI's model that worked with no request booked spent what no record here bounds. A job with no request at all has
+  // nothing to say why its cost is unknown.
+  const unbooked = bookingTotal(full).requests === 0 && cliModelWorked(records.entries as never);
+  return {
+    ...(job.usd === undefined || job.requests === 0 ? {} : { job: job.usd }),
+    ...(learning.usd === undefined || (ranges.length > 0 && unbooked) ? {} : { learning: learning.usd }),
+  };
+}
+
 /** Keep learning room on the job's gross cost even when some lines are excluded from its bill. */
 export function billableOfRead(usd: unknown, jobUsd: number | null, absorbed: number | null, known?: { readonly usd: number; readonly billable_usd: number }): { billable_usd: number | null; usd: number | null } {
   return { billable_usd: billableUsdOf(usd, absorbed) ?? known?.billable_usd ?? null, usd: jobUsd ?? known?.usd ?? null };
@@ -1189,11 +1222,13 @@ export function billableUsdOf(usd: unknown, nonBillable: number | null): number 
  *  revision's spend is read after, over the agent's ledger (runAllInOf), so the snapshot, which holds SQLite's one
  *  connection, never grows with the agent's runs. `atWork`: what the view's own read found absorbed while the run was
  *  at work (StoreRun.absorbedAtWork), the `absorbed_usd` of a run still at work here, so it is read with `own`; a run
- *  that ended since reads both from the snapshot. */
-export async function runCostOverStore(store: Store, runId: string, own: number | null, atWork?: number | null, unpriced = false, checked?: CheckedReceipts, bound?: CostWords): Promise<PaidParts & { all: RunAllIn | undefined; known_lines?: { usd: number; billable_usd: number } }> {
+ *  that ended since reads both from the snapshot. `most`, of an ended run: what its journal says the parts these figures
+ *  leave unknown can have cost at most (mostOverStore); with `lookingBack`, as the view's read found the run
+ *  (StoreRun.lookingBack), also what it says of the job alone while the run's learning is at work. */
+export async function runCostOverStore(store: Store, runId: string, own: number | null, atWork?: number | null, unpriced = false, checked?: CheckedReceipts, bound?: CostWords, lookingBack = false): Promise<PaidParts & { all: RunAllIn | undefined; known_lines?: { usd: number; billable_usd: number }; most?: MostCost }> {
   // Read in one snapshot, built after it commits (read-ahead.ts outsideSnapshot): a long run's paid parts are summed with
   // no transaction open.
-  const read = await outsideSnapshot(store, (snapshot) => costReadsAhead(snapshot, runId, own, atWork, checked, bound), async (snapshot) => {
+  const read = await outsideSnapshot(store, (snapshot) => costReadsAhead(snapshot, runId, own, atWork, checked, bound, lookingBack), async (snapshot) => {
     buildsOutside.seen?.("cost");
     const mine = await runOwnOverStore(snapshot, runId, own);
     const parts = mine ? await paidPartsOverStore(snapshot, runId, atWork, bound, checked) : { tools_usd: null, absorbed_usd: null };
@@ -1205,7 +1240,11 @@ export async function runCostOverStore(store: Store, runId: string, own: number 
     // A failed ceiling check or a partial redirect supersedes that amount.
     const unchecked = checked && (checked.reports === null ? checked.storedCeiling : unpriced && hasRedirect(checked.reports))
       && (await snapshot.runs.get(runId))?.epoch === checked.epoch;
-    return { mine, unchecked, ...parts, ...(known_lines ? { known_lines } : {}) };
+    // Read from the journal only where the run's own figures do not say it. Undefined while the job is at work.
+    const ended = mine && FINAL_STATES.includes((await snapshot.runs.get(runId))!.state);
+    const priced = mine && !bound && !unchecked && mine.all.usd !== null && mine.all.compile_usd !== null && mine.all.followup_usd !== null;
+    const most: MostCost | undefined = !mine || (!ended && !lookingBack) ? undefined : !ended ? { ...(await mostOverStore(snapshot, runId, checked)), lookingBack: true } : priced ? {} : await mostOverStore(snapshot, runId, checked);
+    return { mine, unchecked, ...parts, ...(known_lines ? { known_lines } : {}), ...(most ? { most } : {}) };
   }, readAheadSaid("cost", runId));
   const { mine, unchecked, ...parts } = read;
   const all = mine && await runAllInOf(store, mine);
@@ -1215,23 +1254,22 @@ export async function runCostOverStore(store: Store, runId: string, own: number 
 /** The reads runCostOverStore's build makes of run `runId`, made in its snapshot ahead of it: the run's own figures
  *  (runOwnOverStore: its row, revision, launch and ledger rows, read and summed as they are, a few rows each), then what
  *  paidPartsOverStore reads (its row, launch, journal, claims' attempts and decisions), read and not summed, past the same
- *  early returns: a run at work whose view gave `atWork` reads no journal. */
-async function costReadsAhead(store: Store, runId: string, own: number | null, atWork: number | null | undefined, checked?: CheckedReceipts, bound?: CostWords): Promise<void> {
+ *  early returns: a run at work whose view gave `atWork` reads no journal, but for one that looks back (mostOverStore). */
+async function costReadsAhead(store: Store, runId: string, own: number | null, atWork: number | null | undefined, checked?: CheckedReceipts, bound?: CostWords, lookingBack = false): Promise<void> {
   if (!(await runOwnOverStore(store, runId, own))) return;
   const runRow = await store.runs.get(runId);
   if (!runRow) return;
   const launch = await launchOf(store, runId);
   if (runRow.importedFrom || launch?.native || launch?.sdk) return;
   const ended = FINAL_STATES.includes(runRow.state);
-  if (!ended && atWork !== undefined) return;
+  if (!ended && atWork !== undefined && !lookingBack) return;
   const records = await journalRecords(store.readJournal(runId, LIGHT_JOURNAL), BACKGROUND_CONTEXT);
+  if (!ended && lookingBack) await store.commands(runId, 0);
   // Read whether the build asks for them or not: a read the build makes and this did not is a miss.
   if (store.runAttempts) await store.runAttempts.forRun(runId);
   // The runner ledger row's mismatches (run-usage.ts usageReports), which billedEntries reads.
   const atBound = ended && bound && runRow.costAtMostUsd === bound.usd;
-  if (ended && reportsFor(runRow, checked) === undefined) {
-    await usageReports(store, runId, atBound ? records.entries as readonly EntryLike[] : jobEntriesOf(records));
-  }
+  if ((ended || lookingBack) && reportsFor(runRow, checked) === undefined) await usageReports(store, runId, records.entries as readonly EntryLike[]);
   const operator = await operatorDecisions(store, runId);
   if (atBound && store.computerIntervals) await store.computerIntervals.forRun(runId);
   if (ended || operator) await decisionsOverStore(store, runId, BACKGROUND_CONTEXT, LIGHT_JOURNAL).catch(() => undefined);
@@ -1376,13 +1414,13 @@ export async function statusOverStore(store: Store, runId: string, deps: ViewDep
  *  can't be read back here), so nothing of its learning is said beside it. Rows whose cut is refused answer 503, read it
  *  again (row-cut-pool.ts RowCutUnserved): a run that ended is never read as ended with no answer for it. `readAgain`
  *  false: the run is withheld instead, for a reader that takes no result from it. */
-export async function runViewOverStore(store: Store, runId: string, deps: ViewDeps, readAgain = true): Promise<{ view: Record<string, unknown>; withheld: boolean; absorbedAtWork?: number | null; checked?: CheckedReceipts } | undefined> {
+export async function runViewOverStore(store: Store, runId: string, deps: ViewDeps, readAgain = true): Promise<{ view: Record<string, unknown>; withheld: boolean; absorbedAtWork?: number | null; lookingBack?: true; checked?: CheckedReceipts } | undefined> {
   const run = await storeRunOf(store, runId, deps, false, true, readAgain);
   if (!run) return undefined;
   const read = { withheld: false };
   const view = await viewOfRun(store, runId, deps, run, read);
   return { view, withheld: read.withheld, ...(run.checked && { checked: run.checked }),
-    ...(run.absorbedAtWork === undefined ? {} : { absorbedAtWork: run.absorbedAtWork }) };
+    ...(run.absorbedAtWork === undefined ? {} : { absorbedAtWork: run.absorbedAtWork }), ...(run.lookingBack && { lookingBack: run.lookingBack }) };
 }
 
 /** GET /runs/{id}'s answer for a run already read (storeRunOf). `read.withheld` is set to whether the answer withholds the

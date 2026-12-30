@@ -182,10 +182,10 @@ async function paneWorkspace(store: PaneHost["store"], runId: string): Promise<{
  *  names one, as a headless run's runner.request carries it (the kernel's runner.ts), so the spend of a provider this
  *  server absorbs, which holds no reservation, is told apart before any sample; and the ledger id of the turn
  *  reservation it holds. */
-export function paneRequestData(turn: number, answer: { readonly reservation?: { readonly id: string }; readonly chargedBy?: string } | undefined | void, model: string, holdUsd?: number, noUsageUsd?: number) {
+export function paneRequestData(turn: number, answer: { readonly reservation?: { readonly id: string }; readonly chargedBy?: string } | undefined | void, model: string, holdUsd?: number, noUsageUsd?: number, mostUsd?: number) {
   return {
     turn, ...(answer?.reservation && { ledgerId: answer.reservation.id }), ...(answer?.chargedBy !== undefined && { charged_by: answer.chargedBy }),
-    model, aggregate: true, ...(holdUsd !== undefined ? { heldUsd: holdUsd } : {}), ...(noUsageUsd !== undefined ? { noUsageUsd } : {}),
+    model, aggregate: true, ...(holdUsd !== undefined ? { heldUsd: holdUsd } : {}), ...(noUsageUsd !== undefined ? { noUsageUsd } : {}), ...(mostUsd !== undefined ? { mostUsd } : {}),
   };
 }
 
@@ -913,6 +913,8 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // What each request is booked at, at most, if it ends with no usage reported (Admission.noUsageUsd: a raised
             // gateway model's input and its base ceiling's output), by its turn: below its hold, else absent.
             const noUsages = new Map<number, number>();
+            // The most each request can cost (Admission.mostUsd), by its turn: kept on its booking when it ends with no price.
+            const mosts = new Map<number, number>();
             let admitting: Promise<unknown> = Promise.resolve();
             // The pane's paid web requests (a search or a page read through a paid provider) on the run's one ledger, as a
             // headless run's paid tool calls are (adapter-loop.ts): the run booking's paid calls (cap.tools) on the run's
@@ -1009,14 +1011,16 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                   turn = next;
                   if (answer?.stoppedUsd) stoppedPrices.set(next, answer.stoppedUsd);
                   if (noUsageUsd !== undefined) noUsages.set(next, noUsageUsd);
+                  if (answer?.mostUsd !== undefined) mosts.set(next, answer.mostUsd);
                   flying.set(next, { turn: next, model: request.model, ...(request.inputTokensMax !== undefined ? { inputTokensMax: request.inputTokensMax } : {}), ...(outputTokensMax !== undefined ? { outputTokensMax } : {}), ...(holdUsd !== undefined ? { holdUsd } : {}) });
                   clock.work.start();
                   try {
-                    await book(RUNNER_RECORDS.request, paneRequestData(next, answer, request.model ?? modelName, holdUsd, noUsageUsd));
+                    await book(RUNNER_RECORDS.request, paneRequestData(next, answer, request.model ?? modelName, holdUsd, noUsageUsd, answer?.mostUsd));
                   } catch (error) {
                     flying.delete(next);
                     stoppedPrices.delete(next);
                     noUsages.delete(next);
+                    mosts.delete(next);
                     clock.work.end(Date.now());
                     await answer?.reservation?.settle(0);
                     throw error;
@@ -1078,13 +1082,14 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                     await reservations.get(at)?.settle(reported, by);
                     return;
                   }
-                  await book(RUNNER_RECORDS.turn, { turn: at, usd: usage.usd, usage: tokens, ...deployment, ...(usage.estimated ? { estimated: true } : {}), ...(usage.tableUsd === undefined ? {} : { tableUsd: usage.tableUsd }), ...(booking ? { bookedUsd: booking.usd, rule: booking.rule, ...(booking.atMost ? { atMost: true } : booking.rule === STOPPED_RULE && booking.usd !== null ? { streamed: true } : {}), ...(booking.stoppedCostUsd === undefined ? {} : { stoppedCostUsd: booking.stoppedCostUsd }) } : {}), ...stoppedCachedOf(ended) });
+                  await book(RUNNER_RECORDS.turn, { turn: at, usd: usage.usd, usage: tokens, ...deployment, ...(usage.estimated ? { estimated: true } : {}), ...(usage.tableUsd === undefined ? {} : { tableUsd: usage.tableUsd }), ...(booking ? { bookedUsd: booking.usd, rule: booking.rule, ...(booking.atMost ? { atMost: true } : booking.rule === STOPPED_RULE && booking.usd !== null ? { streamed: true } : {}), ...(booking.stoppedCostUsd === undefined ? {} : { stoppedCostUsd: booking.stoppedCostUsd }) } : {}), ...(usage.usd === null && mosts.has(at) ? { mostUsd: mosts.get(at)! } : {}), ...stoppedCachedOf(ended) });
                   await reservations.get(at)?.settle(ended?.end === "lost" && !by ? null : usage.usd ?? booking?.usd ?? null, by);
                 } finally {
                   reservations.delete(at);
                   flying.delete(at);
                   stoppedPrices.delete(at);
                   noUsages.delete(at);
+                  mosts.delete(at);
                   clock.work.end(Date.now());
                 }
             }

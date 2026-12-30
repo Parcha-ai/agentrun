@@ -849,6 +849,8 @@ export type Cost = {
     unmetered?: number;
   };
   learning_usd?: number | null;
+  most_usd?: number;
+  most_learning_usd?: number;
   tools_usd?: number | null;
   billable_usd?: number | null;
   all_in_usd?: number | null;
@@ -2002,6 +2004,7 @@ export type Capabilities = {
     limits: boolean;
     ceiling?: boolean;
     pane_ceiling?: boolean;
+    most_usd?: boolean;
     rates?: boolean;
     cap_pricing?: boolean;
     raises?: boolean;

@@ -9291,6 +9291,18 @@ and says how its figure was reached.
   `billable: false` and `charged_by: null`. Its tokens count and its host cost is zero.
   A key-paid request has no `billing` field, even at zero or on the same model. Tools and compute keep
   their own charges.
+- `most_usd` (on `GET /runs/{id}` once the job has ended, `mostcost/1`, `capabilities.budgets.most_usd`) is the most the job can have
+  cost the run's owner, in the dollars of `usd`, not a limit on what a provider bills the host: a request stopped part way
+  counts at the estimate it was booked at, as in `usd`. It equals `usd` where that is known. Otherwise it is every known charge, and each model
+  request without a price at its whole input uncached (written to a cache where that is dearer) and all the output it was sent with. `most_learning_usd` is the same
+  for the run's learning (the lines of `learning_spend`, so its own compile turns and no `share_usd`, unlike `learning_usd`), 0 for a run whose
+  learning spent nothing. `so_far_usd` and a `usd` marked
+  `upper_bound` can hold some learning, so compare them with the two together. While a run still learns, `usd` can
+  already hold learning that `most_usd` leaves out. Each is absent when a charge
+  cannot be bounded: a request recorded before `mostcost/1` or admitted under no cap, or a paid tool call whose charge is
+  unknown. The two come at two times: `most_usd` when the job has ended and none of its charges can still move, and it stays
+  the same after; `most_learning_usd` when the learning has ended, a shadow run and check replays included. While the
+  learning works, `most_learning_usd` is absent, and absent never means 0. Both are absent while `repair` is `pending`. No bill, cap or hold is read from them.
 - `billable_usd` (on `GET /runs/{id}` alone, `billable/3`) excludes every usage line with `billable: false` from
   `usd` exactly once. For example, when a runner stops during a request and the next attempt sends it again,
   the unfinished request is excluded even without an `absorbed` tag. While the run is active the deduction uses the same snapshot as `usd`.

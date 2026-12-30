@@ -157,7 +157,9 @@ test("each project is one agent with a revision per harness, its CLAUDE.md or AG
   assert.deepEqual(schemaProblems(doc, { $ref: "#/components/schemas/RunList" }, page), [], JSON.stringify(page));
   assert.ok(listed.every((r) => r.imported_from?.source), "each listed run says where it was imported from");
   assert.equal((await api("GET", `/runs/${runs[2].id}`)).body.cost.usd, null, "Codex records no cost: unknown, never 0");
-  assert.equal((await api("GET", `/runs/${runs[0].id}`)).body.cost.usd, 0.0421);
+  const { cost } = (await api("GET", `/runs/${runs[0].id}`)).body;
+  assert.equal(cost.usd, 0.0421);
+  assert.ok(cost.most_usd >= cost.usd, JSON.stringify(cost));
   const { body } = await api("GET", `/runs/${runs[0].id}/timeline`);
   assert.equal(body.rows.findLast((r) => r.kind === "usage")?.usage?.requests, (await storedMetrics(store, runs[0].id)).requests, "the served usage row counts the requests the metrics do");
   const rows = body.rows.map((r) => `${r.kind}:${r.text ?? r.name ?? ""}`).join("\n");

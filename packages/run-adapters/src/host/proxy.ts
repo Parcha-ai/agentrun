@@ -816,6 +816,8 @@ export interface ProxyRequest {
   /** Of `inputTokensMax`, the tokens its provider is expected to read from its cache (the policy's `cachedAfter`), never
    *  more than it: an expectation, never a bound. Absent: none expected. */
   inputTokensCached?: number;
+  /** Its body asks for an hour's cache writes (ModelRequest.cacheWriteLong). */
+  cacheWriteLong?: true;
   /** Its size as it left (InputSize), for a stop's own cost, and the same without the host's note; absent: unknown. */
   inputSize?: InputSize;
   inputSizeWithoutNote?: InputSize;
@@ -2464,6 +2466,9 @@ function retryAndCacheMeasurement({ policy, route, body, host, answering, earlie
   return { inputTokensAgain, inputTokensCached, inputTokensCachedUntil };
 }
 
+/** A cache marker that keeps its write for an hour, in a body's JSON: a text that quotes one has its quotes escaped there. */
+const LONG_CACHE_WRITE = /"ttl":"1h"/;
+
 type RequestBody = { readonly body: Record<string, unknown>; readonly sent: string };
 
 /** Prepare the note on the same bounds that admission reads. Keep the plain request for a ticket that drops the note. */
@@ -3052,6 +3057,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         // the session's model that is no answer of the turn (a title, a summary, a child's: `answering`, the policy's
         // answers) is `unanswered`: booked as any request, but no answer the host keeps its reserve back for.
         model: asked, inputTokensMax, ...(inputTokensCached === undefined ? {} : { inputTokensCached, ...(inputTokensCachedUntil === undefined ? {} : { inputTokensCachedUntil }) }), ...(asked !== model || host !== undefined ? { side: true as const } : {}), ...(!answering && host === undefined ? { unanswered: true as const } : {}),
+        ...(LONG_CACHE_WRITE.test(sent) ? { cacheWriteLong: true as const } : {}),
         ...(plainPair ? { noted: true as const, ...(inputTokensMaxWithoutNote === undefined ? {} : { inputTokensMaxWithoutNote }) } : {}),
         ...(inputSize === undefined ? {} : { inputSize }),
         ...(plainPair && inputSizeWithoutNote ? { inputSizeWithoutNote } : {}),

@@ -358,6 +358,8 @@
         "Cost.cut_at_end",
         "Cost.tokens",
         "Cost.learning_usd",
+        "Cost.most_usd",
+        "Cost.most_learning_usd",
         "Cost.tools_usd",
         "Cost.billable_usd",
         "Cost.all_in_usd",
@@ -662,6 +664,7 @@
         "Features.messages.expect_mode",
         "Features.timeline.live_workflow_rows",
         "Capabilities.budgets.pane_ceiling",
+        "Capabilities.budgets.most_usd",
         "Capabilities.budgets.rates",
         "Cost.limits.rates",
         "RunCreate.limits.rates",
@@ -66582,6 +66585,11 @@
                 "description": "Whether a pane can start with `ceiling_usd` beside `max_cost_usd` and take raises up to that ceiling. Earlier servers can advertise `budgets.ceiling` for other runs while refusing the field on panes. The pane experiment must also be enabled.",
                 "x-agentrun-serve": "pane-ceiling/1"
               },
+              "most_usd": {
+                "type": "boolean",
+                "description": "Whether the run read says the most a run can have cost where that is known: `cost.most_usd` once its job has ended, `cost.most_learning_usd` once its learning has. Absent on an earlier server.",
+                "x-agentrun-serve": "mostcost/1"
+              },
               "rates": {
                 "type": "boolean",
                 "description": "Whether a run's start (POST /agents/{agent_id}/runs, POST /runs, a trigger's target) takes `limits.rates`: the host's multiplier for each provider's charges, so the run's cap and allowances are the host's dollars and every charge draws them at its provider's rate. Absent on a server that does not; send `limits.rates` only to one whose value is true.",
@@ -73244,6 +73252,18 @@
             "minimum": 0,
             "description": "On the run read (GET /v2/runs/{run_id}) alone, where `usd` is the run's own spend, the job's: what learning spent for it, on the agent's own model route. Its audit shadow's cost (the agent on its input with learning off), what the replays of a check it started on its own model key cost (`check_usd`), and its share of its workflow revision's learning spend: the compile turn that drafted that revision and its check's replay runs, spread over the first `compile_after` runs the revision serves (GET /agents/{agent_id}/learning/cost `bill.revisions`). A compile turn is never in the `usd` or `learning_usd` of the run whose session asked it: it is its revision's (a recompile's, its recompiled revision's), or, when it kept no draft (every draft failed its checks, or the cap stopped it), on no run (`bill.unattributed_usd`). 0 for a replay or shadow run, whose spend is on the runs it serves. As booked (float noise rounded off at 1e-12, as `usd` is); null while the run, its shadow or an own-key check's replay is at work, or a part is unknown: never $0 for unknown.",
             "x-agentrun-serve": "allin/1"
+          },
+          "most_usd": {
+            "type": "number",
+            "minimum": 0,
+            "description": "On the run read (GET /v2/runs/{run_id}), from the end of the run's job on: the most that job can have cost the run's owner, in the dollars of `usd`. It is not a limit on what a provider bills the host: a request stopped part way counts at the estimate it was booked at, as in `usd`, and that figure does not change later. Equal to `usd` where that is known. Otherwise every known charge, and each model request without a price at the most it was admitted to cost: its whole input uncached, written to a cache where that is dearer, and all the output it was sent with, its fees included. This is the figure for a request `upper_bound` counts at its hold too, so with `cap_pricing: \"expected\"` it can be above `usd`. It covers the whole run, follow-ups included. What the run spent on learning is in `most_learning_usd`, never here, while `so_far_usd` and a `usd` marked `upper_bound` can hold some of it. While a run still learns, `usd` can already hold learning that this figure leaves out. Absent when a charge cannot be bounded: a request recorded before this field or admitted under no cap, or a paid tool call whose charge is unknown. Absent also while the job works, while a charge of it can still move and while `repair` is `pending`. A run whose job has ended may go on learning: this figure is there then and is the same once the learning has ended, while `most_learning_usd` comes only at that later end. Absent never means 0. Nothing is billed from it. A server that sends it says `budgets.most_usd` in its capabilities.",
+            "x-agentrun-serve": "mostcost/1"
+          },
+          "most_learning_usd": {
+            "type": "number",
+            "minimum": 0,
+            "description": "On the run read, once the run's learning has ended: the most that learning can have cost, counted as `most_usd` is: its compile turns, its other end-of-run turns, its shadow run and the check replays on its own model key (the lines of `learning_spend`). It is not `learning_usd` with its unknown parts filled in: it holds the run's own compile turns, which `learning_usd` leaves out, and not `share_usd`, which was spent under other runs. 0 for a run whose learning spent nothing: none was asked, or there was no room for it. Absent when unknown and while the learning is at work, the run's own or a shadow run or replay of it, though `most_usd` may be there already. Absent never means 0: a host keeps room for the learning until this field is there. Nothing is billed from it.",
+            "x-agentrun-serve": "mostcost/1"
           },
           "tools_usd": {
             "type": [

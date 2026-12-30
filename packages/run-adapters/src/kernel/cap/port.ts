@@ -6,7 +6,7 @@
 import type { InputRead } from "../../booking.js";
 import { modelMeter, paidMeter, type RateMeter, type Reservation, type Refusal, type BeforeRequest } from "../../runner.js";
 import { CapRefused } from "./errors.js";
-import { FIT_TOLERANCE, inputBound, mostOutput, pricingOf } from "./price.js";
+import { FIT_TOLERANCE, inputBound, longCacheWrites, mostOutput, pricingOf } from "./price.js";
 import { capRule, isFigure, priced } from "./rule.js";
 import { allowanceRefusal, CAP_REFUSAL_CODE, leastMoney, money, raiseFigure, roomLeftUsd, roomRefusal, SPEND_CAP_REACHED, unmeasured } from "./words.js";
 import type { OutputShare, RequestAlone } from "../../types.js";
@@ -408,7 +408,13 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
         // past its hold (noUsageOf). Absent: its hold, as ever.
         const noUsage = base === undefined ? undefined : noUsageOf(sized, judged.outputTokensMax, base);
         const noUsageUsd = noUsage === undefined ? undefined : Math.min(provided.holdUsd, modelRate === undefined ? noUsage : noUsage / modelRate);
-        return { holdUsd: provided.holdUsd, ...(judged.outputTokensMax === undefined ? {} : { outputTokensMax: judged.outputTokensMax }), stoppedUsd: provided.stoppedUsd, ...(capCut ? { capCut } : {}), ...(noUsageUsd !== undefined && noUsageUsd < provided.holdUsd ? { noUsageUsd } : {}) };
+        // The most it can cost in its provider's dollars as it is sent: no input read from a cache, all of it written to
+        // one where that is dearer (for an hour where its body asks that), and all the output it may write.
+        const { cachedInputTokens: _cached, rate: _rate, ...uncached } = sized;
+        const { price } = sized.model;
+        const most = request.cacheWriteLong && price ? { ...uncached, model: { ...sized.model, price: longCacheWrites(price) } } : uncached;
+        const mostUsd = Math.max(provided.holdUsd, priced(most)!.cost(judged.outputTokensMax ?? 0));
+        return { holdUsd: provided.holdUsd, mostUsd, ...(judged.outputTokensMax === undefined ? {} : { outputTokensMax: judged.outputTokensMax }), stoppedUsd: provided.stoppedUsd, ...(capCut ? { capCut } : {}), ...(noUsageUsd !== undefined && noUsageUsd < provided.holdUsd ? { noUsageUsd } : {}) };
       } catch (error) {
         // Its words, and what the run's end is decided from (parkOf): for good, or for room with its figures.
         if (error instanceof CapRefused) return refusalOf(error);
