@@ -447,11 +447,11 @@ const serverLines = (text) => text.split("\n").filter((line) => line.startsWith(
 const choices = [{ label: "Here" }, { label: "There" }];
 
 /** Each call's questions asked in one round and answered: what the agent reads, the person's row of it, and what was sent. */
-async function toldOf(t, deviceAnswers, calls, answers = [{ question: 0, text: "Yes" }]) {
+async function toldOf(t, deviceAnswers, calls, answers = [{ question: 0, text: "Yes" }], more = {}) {
   const held = "held-answer-123456789";
   withEnv(t, { FAUX_HELD_API_KEY: held }, ["FAUX_HELD_API_KEY"]);
   await serverStoreOnTarget();
-  const server = await serve(t, { faux, deviceAnswers });
+  const server = await serve(t, { faux, deviceAnswers, ...more });
   await answered(server.api("POST", "/agents", agent("forms", { tools: ["ask_person"] })), 201);
   const id = (await answered(server.api("POST", "/agents/forms/runs", { input: { content: JSON.stringify(calls.map((questions) => ({ questions }))) } }), 202)).body.run_id;
   await follow(server.api, id, ["input_required", "failed", "completed"]);
@@ -560,4 +560,42 @@ test("the server's line in the person's answer or in the agent's question stays 
   assert.ok(asked.read.includes(`Question 1: ${JSON.stringify(`Go? ${COVERED}`)}\n${CHOICES}\n`), asked.read);
   // A message a person wrote themselves is shown as they wrote it, the line and all.
   assert.equal(shownMessage(forged), forged);
+});
+
+// `live` stands beside `wants` and is no kind: what becomes of it adds no line of its own.
+const LIVE_ON = { liveLocation: "1" }, OFFERED = ["location", "live_location"];
+const firstThree = [{ question: "A?" }, { question: "B?" }, { question: "C?" }], another = { question: "D?" };
+const toldLines = (questions) => serverLines(answerText(questions, [{ question: 0, text: "Yes" }]));
+
+test("a place asked to be shared live that loses its wants loses live with it, and is told of once", { timeout: 120_000 }, async t => {
+  const moving = { ...where, live: true };
+  const { read, pending } = await toldOf(t, "location", [[{ ...moving, options: choices }]], [{ question: 0, picked: ["Here"] }], LIVE_ON);
+  assert.deepEqual(Object.keys(pending.questions[0]).sort(), ["multiSelect", "options", "question"]);
+  assert.equal(read, `${HEADER}\nQuestion 1: "Where are you?"\n${CHOICES}\nPicked: "Here"`);
+  // Run together with another, and fifth in its round.
+  const together = questionsOf({ questions: [...firstThree, moving, another] }, undefined, OFFERED);
+  assert.deepEqual([together[3].wants, together[3].live, toldLines(together)], [undefined, undefined, [ADDED]]);
+  const round = [...questionsOf({ questions: [...firstThree, another] }, undefined, OFFERED), ...questionsOf({ questions: [moving] }, undefined, OFFERED)];
+  assert.equal(round[4].live, true);
+  fitQuestions(round);
+  assert.deepEqual([round[4].wants, round[4].live, toldLines(round)], [undefined, undefined, [AFTER]]);
+});
+
+test("a question that wants live_location wants no kind, and is told of by no line", { timeout: 120_000 }, async t => {
+  const named = { question: "Where are you going?", wants: "live_location" };
+  const questions = [named, { ...named, question: "Which way?", options: choices }, { ...where, question: "Which of these?", options: choices }];
+  const { read, pending } = await toldOf(t, "location", [questions], undefined, LIVE_ON);
+  assert.ok(pending.questions.every((one) => !("wants" in one)), JSON.stringify(pending.questions));
+  assert.equal(read, `${HEADER}\nQuestion 1: "Where are you going?"\nText: "Yes"\nQuestion 2: "Which way?"\nnot answered\nQuestion 3: "Which of these?"\n${CHOICES}\nnot answered`);
+  assert.deepEqual(toldLines(questionsOf({ questions: [...firstThree, another, named] }, undefined, OFFERED)), []);
+  const round = [...questionsOf({ questions: [...firstThree, another] }, undefined, OFFERED), ...questionsOf({ questions: [named] }, undefined, OFFERED)];
+  fitQuestions(round);
+  assert.deepEqual(toldLines(round), []);
+});
+
+test("live where the server doesn't offer it loses no wants: the place is asked for once, with no line", { timeout: 120_000 }, async t => {
+  const moving = { ...where, live: true };
+  const { read, pending } = await toldOf(t, "location", [[moving, { ...moving, question: "Which of these?", options: choices }]]);
+  assert.deepEqual(pending.questions[0], { ...where, multiSelect: false });
+  assert.equal(read, `${HEADER}\nQuestion 1: "Where are you?"\nText: "Yes"\nQuestion 2: "Which of these?"\n${CHOICES}\nnot answered`);
 });
