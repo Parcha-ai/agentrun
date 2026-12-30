@@ -13,6 +13,7 @@ import { text } from "node:stream/consumers";
 import { test } from "node:test";
 import { raw } from "./store-target.mjs";
 import { WebSocket, WebSocketServer } from "ws";
+import { CAP_FINAL } from "@parcha/agentrun-kernel/kernel/cap";
 import { goingOn, wakesStanding } from "./goes-on-support.mjs";
 import { agent, call, client, cookieOf, follow, scratch, serve, startInProcessRunner, withEnv } from "./support.mjs";
 import { copyStandIn } from "../../run-adapters-codex/test/stand-in.mjs";
@@ -1792,6 +1793,16 @@ test("a request refused because the run parked is shown to a Codex terminal as a
   const read = { type: "mcpToolCall", error: { message: words }, result: { structuredContent: { error: { message: words } } } };
   assert.deepEqual(codexCapWords({ method: "item/completed", params: { item: read } }).params.item, read);
   assert.deepEqual(codexCapWords({ id: 1, result: { thread: { turns: [{ items: [read], error: { message: words } }] } } }).result.thread.turns, [{ items: [read], error: { message: said } }]);
+});
+
+test("a run stopped for good for another reason than its cap is shown to a Codex terminal as stopped, never the cap's doing, in an error and in a resumed thread's turns", async () => {
+  const { codexCapWords } = await import("../dist/runner/cap-terminal.js");
+  const words = `refused before it was sent: computer_unavailable: the run's computer could not be started${CAP_FINAL}`;
+  const said = "The run stopped before this request was sent.";
+  const live = { method: "error", params: { error: { message: words, codexErrorInfo: null, additionalDetails: words }, willRetry: false } };
+  assert.deepEqual(codexCapWords(live).params.error, { message: said, codexErrorInfo: null, additionalDetails: null });
+  const resumed = { id: 1, result: { thread: { turns: [{ id: "t", error: { message: words } }] } } };
+  assert.deepEqual(codexCapWords(resumed).result.thread.turns.map((turn) => turn.error.message), [said]);
 });
 
 // A held run with nothing to do pauses (idle-pause.ts): its claim is released, so it holds no slot, and a message wakes
