@@ -7905,11 +7905,11 @@ before the agent reads it. Off unless the server starts with `AGENTRUN_MESSAGE_F
 `GET /v2/capabilities`): such a message is then `501 unsupported_here`, and nothing is written.
 
 A start and a message can say in which time zone the person writes (`time_zone`, `America/New_York`;
-`features.messages.time_zone`). When it is another day there than the day the run's agent is told, the agent reads their
-words with one sentence after them that names their day, and from then on with each later message of the run that names a
-zone, so "tomorrow" is theirs. The server keeps the day, never the zone. No timeline row, share or export has the
-sentence, and nothing is learned from it. The day is reckoned as the request arrives. A zone the server does not know is
-passed over.
+`features.messages.time_zone`). Where the agent would take another day for theirs as it gets the words, it reads them
+with one sentence after them that names the day they were written on, so "tomorrow" is theirs, also when the words waited
+past midnight. It does so too where that day is another than the one of the words before. The server keeps the day, never
+the zone. No timeline row, share or export has the sentence, and nothing is learned from it. The day is reckoned as the
+request arrives. A zone the server does not know is passed over.
 
 A question can ask where the person is instead of words (experimental). With `AGENTRUN_DEVICE_ANSWERS=location` the
 agent's question tool takes `wants: "location"` on a question without options, and `features.device_answers` lists the
