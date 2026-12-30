@@ -84,7 +84,10 @@ export const FAUX_BROWSER_ENV = "AGENTRUN_SERVE_FAUX_BROWSER";
 export const FAUX_VENDOR_API_ENV = "AGENTRUN_SERVE_FAUX_VENDOR_API";
 
 /** What the result of `ask_person` says; the person's page shows the question as a waiting row. */
-export const asked = (question: string) => `Asked the person: ${question.slice(0, 500)}. Waiting for their answer.`;
+export const asked = (question: string) => {
+  const said = question.slice(0, 500);
+  return `Asked the person: ${said}${/[?!.…？！。]$/.test(said) ? "" : "."} Waiting for their answer.`;
+};
 
 const askTool = (kinds: readonly DeviceKind[]) => defineTool({
   name: ASK_TOOL,
