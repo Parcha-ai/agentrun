@@ -13,7 +13,11 @@ public final class AttachClient: NSObject, URLSessionWebSocketDelegate, @uncheck
 	private let lock = NSLock()
 	private var closes: [Int: Int] = [:]
 
-	public init(settings: AttachSettings, token: String, makeDriver: @escaping @Sendable () -> Driver, onStatus: @escaping @Sendable (String) -> Void) {
+	/// paused, untold: the person's Stop as it stands (PersonStop). onTold: the server has heard it.
+	public init(settings: AttachSettings, token: String, paused: Bool = false, untold: Bool = false, makeDriver: @escaping @Sendable () -> Driver, onTold: @escaping @Sendable () -> Void = {}, onStatus: @escaping @Sendable (String) -> Void) {
+		self.paused = paused
+		self.untold = untold
+		self.onTold = onTold
 		self.settings = settings
 		self.token = token
 		self.makeDriver = makeDriver
@@ -24,6 +28,12 @@ public final class AttachClient: NSObject, URLSessionWebSocketDelegate, @uncheck
 
 	private var stopped = false
 	private var current: URLSessionWebSocketTask?
+	/// While paused only an untold Stop is dialed for, and nothing the server sends is answered.
+	private var paused: Bool
+	private var untold: Bool
+	private var hurry = false
+	private var nap: Task<Void, Never>?
+	private let onTold: @Sendable () -> Void
 
 	public func start() {
 		Task { await self.run() }
@@ -38,6 +48,24 @@ public final class AttachClient: NSObject, URLSessionWebSocketDelegate, @uncheck
 		task?.cancel(with: .goingAway, reason: nil)
 	}
 
+	/// The person pressed Stop: the socket goes at once, which ends every step and command under way, then the server is
+	/// told on a socket of its own (TellStopped), now or at the next contact.
+	public func stopByPerson() {
+		lock.lock()
+		paused = true
+		untold = true
+		hurry = true
+		let task = current, waiting = nap
+		lock.unlock()
+		log("attach: the person at this Mac pressed Stop")
+		task?.cancel(with: .goingAway, reason: nil)
+		waiting?.cancel()
+		Task { await Leftovers.end() }
+	}
+
+	/// Whether the server is not to be answered: stopped, or a Stop is still to be told.
+	private var silent: Bool { lock.withLock { paused || untold } }
+
 	var isStopped: Bool {
 		lock.lock()
 		defer { lock.unlock() }
@@ -50,9 +78,28 @@ public final class AttachClient: NSObject, URLSessionWebSocketDelegate, @uncheck
 		defer { session.finishTasksAndInvalidate() }
 		var attempt = 0
 		while !isStopped {
+			if lock.withLock({ untold }), await TellStopped.tell(settings, token: token) {
+				if isStopped { return }
+				log("attach: the server knows that this Mac was stopped")
+				lock.withLock { untold = false }
+				onTold()
+				attempt = 0
+			}
+			if lock.withLock({ paused && !untold }) { return }
 			let started = Date()
+			// While a Stop is untold this only asks why: a socket that opens is dropped unanswered.
 			let code = await dialOnce()
+			let pressed = lock.withLock { () -> Bool in
+				defer { hurry = false }
+				return hurry
+			}
+			// Removed at the server: what an agent left here ends as at a Stop.
+			if pressed || code == Attach.Close.unauthorized { await Leftovers.end() }
 			if isStopped { return }
+			if pressed {
+				attempt = 0
+				continue
+			}
 			if let why = Attach.stop(code) {
 				log("attach: stopped (\(code)): \(why)")
 				onStatus("Stopped: \(why)")
@@ -63,7 +110,11 @@ public final class AttachClient: NSObject, URLSessionWebSocketDelegate, @uncheck
 			attempt += 1
 			log("attach: closed (\(code)), dialing again in \(delay) ms")
 			onStatus("Offline: dialing \(settings.server) again in \(max(1, delay / 1000)) s")
-			try? await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000)
+			let sleep = Task { _ = try? await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000) }
+			// A Stop pressed since the dial ended does not wait.
+			if lock.withLock({ () -> Bool in nap = sleep; return hurry }) { sleep.cancel() }
+			await sleep.value
+			lock.withLock { (nap, hurry) = (nil, false) }
 		}
 	}
 
@@ -104,6 +155,7 @@ public final class AttachClient: NSObject, URLSessionWebSocketDelegate, @uncheck
 					break reading
 				}
 				heard.now()
+				if self.silent { continue }
 				switch message {
 				case .string(let text):
 					input.yield(.data(Data(text.utf8)))
@@ -158,6 +210,7 @@ public final class AttachClient: NSObject, URLSessionWebSocketDelegate, @uncheck
 			webSocketTask.cancel(with: URLSessionWebSocketTask.CloseCode(rawValue: Attach.Close.protocol) ?? .protocolError, reason: nil)
 			return
 		}
+		if silent { return webSocketTask.cancel(with: .goingAway, reason: nil) }
 		log("attach: up to \(settings.server) as computer \(settings.computer)")
 		onStatus("Attached to \(settings.server)")
 	}

@@ -25,6 +25,8 @@ public enum Attach {
 		/// The token is unknown or was revoked: pair again.
 		public static let unauthorized = 4401
 		public static let idle = 4408
+		/// Sent by the driver: the person at this Mac pressed Stop. The server ends the run that holds it.
+		public static let stopped = 4410
 		/// The driver speaks another protocol version: update it.
 		public static let `protocol` = 4426
 	}
@@ -90,10 +92,16 @@ public struct AttachSettings: Sendable, Codable, Equatable {
 	public var server: String
 	/// The id the server gave this computer when it paired.
 	public var computer: String
+	/// The person at this Mac pressed Stop. It holds after a restart too, until they allow agents again.
+	public var stopped: Bool?
+	/// A Stop the server has not been told of yet.
+	public var untold: Bool?
 
-	public init(server: String, computer: String) {
+	public init(server: String, computer: String, stopped: Bool? = nil, untold: Bool? = nil) {
 		self.server = server
 		self.computer = computer
+		self.stopped = stopped
+		self.untold = untold
 	}
 
 	/// A server's base URL, checked: http or https, a host, no query. Plain http only for this machine itself.
@@ -134,6 +142,61 @@ public struct AttachSettings: Sendable, Codable, Equatable {
 		guard FileManager.default.createFile(atPath: path, contents: data, attributes: [.posixPermissions: 0o600]) else {
 			throw RPCError.denied("cannot write \(path)")
 		}
+	}
+}
+
+/// The person's Stop. What counts is held here, not in the file: an agent with a shell can delete or break the file, and
+/// the Stop works all the same. The file only carries it over a restart.
+public struct PersonStop: Sendable {
+	public private(set) var settings: AttachSettings?
+	public private(set) var stopped = false
+	/// The server is still to be told, also when the person has allowed agents again meanwhile: until then it holds
+	/// that the run goes on.
+	public private(set) var untold = false
+	/// Whether the file says the same.
+	public private(set) var kept = true
+	let path: String
+
+	public init(path: String = Paths.attach) {
+		self.path = path
+		read()
+	}
+
+	/// At the start, and after this Mac was paired or unpaired: a new pairing begins with no Stop.
+	public mutating func read() {
+		settings = AttachSettings.load(path)
+		stopped = settings?.stopped == true
+		untold = settings?.untold == true
+		kept = true
+	}
+
+	public mutating func press() {
+		stopped = true
+		untold = true
+	}
+
+	public mutating func allow() {
+		stopped = false
+	}
+
+	public mutating func told() {
+		untold = false
+		keep()
+	}
+
+	/// Writes it down. Called after the line is closed, never before.
+	public mutating func keep() {
+		guard var now = settings else { return }
+		now.stopped = stopped ? true : nil
+		now.untold = untold ? true : nil
+		settings = now
+		kept = (try? now.save(path)) != nil
+	}
+
+	/// What the menu says while it holds.
+	public var words: String? {
+		guard stopped else { return nil }
+		return kept ? "Stopped by you: the server can't use this Mac" : "Stopped until this program starts again"
 	}
 }
 

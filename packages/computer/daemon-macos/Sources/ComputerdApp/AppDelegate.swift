@@ -16,6 +16,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 	var grants: GrantsWindow?
 	var onboarding: Onboarding?
 	var attachStatus = "Not paired"
+	var stop = PersonStop()
 	let environment = ProcessInfo.processInfo.environment
 	var headless: Bool { environment["COMPUTERD_HEADLESS"] == "1" }
 	/// launchd names a job's processes by its label; an app opened from the Finder gets another name.
@@ -33,7 +34,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 		}
 		// Pairing sends the server the hello its attached connection will answer: what the owner grants it, no more.
 		let controls = Pairing.controls(hello: { MacPlatform.driver(.attached).hello() }, changed: { [weak self] in
-			Task { @MainActor in self?.startAttach() }
+			Task { @MainActor in
+				self?.stop.read()
+				self?.startAttach()
+			}
 		})
 		let server = SocketServer(auth: PeerAuth(), makeDriver: { MacPlatform.driver(.local) }, controls: controls)
 		do {
@@ -58,7 +62,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 	func startAttach() {
 		attach?.stop()
 		attach = nil
-		guard let settings = AttachSettings.load() else {
+		guard let settings = stop.settings else {
 			setStatus("Not paired")
 			return
 		}
@@ -70,7 +74,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 			setStatus("Not paired: the token is missing from the keychain")
 			return
 		}
-		let client = AttachClient(settings: settings, token: token, makeDriver: { MacPlatform.driver(.attached) }) { [weak self] words in
+		let client = AttachClient(settings: settings, token: token, paused: stop.stopped, untold: stop.untold, makeDriver: { MacPlatform.driver(.attached) }, onTold: { [weak self] in
+			Task { @MainActor in
+				self?.stop.told()
+				self?.setStatus(self?.attachStatus ?? "")
+			}
+		}) { [weak self] words in
 			Task { @MainActor in self?.setStatus(words) }
 		}
 		attach = client
@@ -78,10 +87,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 		client.start()
 	}
 
+	/// Stop the Agent ends what an agent does here and the run that holds this Mac. Allow Agents Again dials the server
+	/// again. The line closes first and the file is written after: nothing an agent did to the file keeps it open.
+	@objc func toggleStop() {
+		if stop.stopped {
+			stop.allow()
+			stop.keep()
+			startAttach()
+		} else {
+			stop.press()
+			attach?.stopByPerson()
+			stop.keep()
+			if !stop.kept { log("Stop is not kept for the next start: \(Paths.attach) cannot be written") }
+			setStatus(attachStatus)
+		}
+	}
+
 	func setStatus(_ words: String) {
-		attachStatus = words
+		attachStatus = stop.words ?? words
 		onboarding?.refresh()
-		statusItem?.menu?.item(withTag: 1)?.title = words
+		statusItem?.menu?.item(withTag: 1)?.title = attachStatus
+		let button = statusItem?.menu?.item(withTag: 2)
+		button?.isHidden = attach == nil && !stop.stopped
+		button?.title = stop.stopped ? "Allow Agents Again" : "Stop the Agent"
 	}
 
 	func makeStatusItem() {
@@ -94,11 +122,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 		status.isEnabled = false
 		menu.addItem(status)
 		menu.addItem(.separator())
+		let button = NSMenuItem(title: "Stop the Agent", action: #selector(toggleStop), keyEquivalent: "")
+		button.tag = 2
+		button.target = self
+		menu.addItem(button)
 		menu.addItem(NSMenuItem(title: "Grants and Pairing…", action: #selector(openOnboarding), keyEquivalent: ""))
 		menu.addItem(NSMenuItem(title: "Quit Computerd", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
 		for entry in menu.items where entry.action == #selector(openOnboarding) { entry.target = self }
 		item.menu = menu
 		statusItem = item
+		setStatus(attachStatus)
 	}
 
 	@objc func openOnboarding() {
