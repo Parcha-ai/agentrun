@@ -683,7 +683,7 @@ test("a succeeded edit draws two replacements in order, lone old_string/new_stri
   assert.match(screen, /^\s*- lone old\s*$/m);
   assert.match(screen, /^\s*\+ lone new\s*$/m);
   // edits as a JSON string, with control sequences kept inert.
-  assert.match(screen, /^\s*- json old\s*$/m);
+  assert.match(screen, /^\s*- json old\]0;pwned\s*$/m);
   assert.match(screen, /^\s*\+ json new\s*$/m);
   assert.deepEqual(term.titles, [], "escape sequence inside JSON-string edits stays inert");
   // Anything else: the one line as today, no error.

@@ -232,17 +232,73 @@ export function webSearchLines(answerText, expanded, theme) {
   return [head, ...preview(lines, 5, expanded, theme, (line) => line)];
 }
 
+const EDIT_DIFF_LINES = 40;
+const EDIT_PAIR_KEYS = [["oldText", "newText"], ["old_string", "new_string"], ["old_text", "new_text"]];
+
+function editPair(entry) {
+  if (!entry || typeof entry !== "object") return undefined;
+  for (const [oldKey, newKey] of EDIT_PAIR_KEYS) {
+    if (typeof entry[oldKey] === "string" && typeof entry[newKey] === "string") {
+      return { oldText: entry[oldKey], newText: entry[newKey] };
+    }
+  }
+  return undefined;
+}
+
+function editPairs(args) {
+  if (!args || typeof args !== "object") return [];
+  let list = args.edits;
+  if (typeof list === "string") {
+    try {
+      list = inert(JSON.parse(list));
+    } catch {
+      list = undefined;
+    }
+  }
+  if (Array.isArray(list)) {
+    const pairs = list.map(editPair).filter(Boolean);
+    if (pairs.length) return pairs;
+  }
+  const one = editPair(args);
+  return one ? [one] : [];
+}
+
+/** A display diff built from an edit call's own arguments, with no line numbers (the place in the sandbox file is not
+ *  known here). Multiple replacements are separated by a blank line; collapsed calls show at most EDIT_DIFF_LINES. */
+function editArgsDiff(args, expanded) {
+  const hunks = [];
+  for (const { oldText, newText } of editPairs(args)) {
+    const { diff } = P.generateDiffString(oldText.replace(/\r\n?/g, "\n"), newText.replace(/\r\n?/g, "\n"));
+    if (!diff) continue;
+    hunks.push(diff.split("\n").map((line) => line.replace(/^([+-\s])\s*\d*\s/, "$1 ")));
+  }
+  if (!hunks.length) return undefined;
+  const lines = hunks.flatMap((hunk, i) => (i ? ["", ...hunk] : hunk));
+  if (!expanded && lines.length > EDIT_DIFF_LINES) {
+    return [...lines.slice(0, EDIT_DIFF_LINES), `... ${lines.length - EDIT_DIFF_LINES} more lines`].join("\n");
+  }
+  return lines.join("\n");
+}
+
 /** The tools drawn here as pi's own are: pi's read, write, edit, bash and grep (AgentRun's are pi's, by the same names),
  *  and AgentRun's web tools. The edit tool's call is drawn without its preview, which reads the file on this machine:
- *  the file is in the run's sandbox. AgentRun's grep caps its matches with `maxMatches`, which pi's renderer reads as
- *  `limit`. Any other tool is drawn as pi draws a tool it has no renderer for: its name, arguments and text. */
+ *  the file is in the run's sandbox. When an edit succeeds without `details.diff`, its change is drawn from the call's
+ *  own arguments. AgentRun's grep caps its matches with `maxMatches`, which pi's renderer reads as `limit`. Any other
+ *  tool is drawn as pi draws a tool it has no renderer for: its name, arguments and text. */
 function toolDefinitions() {
   const edit = P.createEditToolDefinition(CWD);
   const grep = P.createGrepToolDefinition(CWD);
   return new Map([
     ["read", P.createReadToolDefinition(CWD)],
     ["write", P.createWriteToolDefinition(CWD)],
-    ["edit", { ...edit, renderCall: (args, theme, context) => edit.renderCall(args, theme, { ...context, argsComplete: false }) }],
+    ["edit", {
+      ...edit,
+      renderCall: (args, theme, context) => edit.renderCall(args, theme, { ...context, argsComplete: false }),
+      renderResult: (result, options, theme, context) => {
+        const diff = !context.isError && !options?.isPartial && !result?.details?.diff ? editArgsDiff(context.args, options?.expanded) : undefined;
+        return edit.renderResult(diff ? { ...result, details: { ...result?.details, diff } } : result, options, theme, context);
+      },
+    }],
     ["bash", P.createBashToolDefinition(CWD)],
     ["grep", { ...grep, renderCall: (args, theme, context) => grep.renderCall({ ...args, limit: args?.limit ?? args?.maxMatches }, theme, context) }],
     ["web_fetch", webFetch],
