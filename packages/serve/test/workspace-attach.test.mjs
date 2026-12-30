@@ -638,7 +638,7 @@ test("attached with no log named, as a machine's own disk is: a failure behind a
   t.mock.method(console, "error", (line) => void said.push(String(line)));
   const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((resolve) => setImmediate(resolve)); };
   t.mock.timers.enable({ apis: ["setTimeout"] });
-  const running = attachedWorkspace({}, computer, { root: "/home/dev/repo" }).exec(["sleep", "300"], { env: {}, timeoutMs: 1_000 });
+  const running = attachedWorkspace({}, computer, { root: "/repo" }).exec(["sleep", "300"], { env: {}, timeoutMs: 1_000 });
   await settle();
   t.mock.timers.tick(1_000);
   await settle();
