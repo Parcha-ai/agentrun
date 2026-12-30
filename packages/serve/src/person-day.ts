@@ -9,7 +9,8 @@
 /** A day as dayIn writes it. */
 const DAY = "(?:Mon|Tues|Wednes|Thurs|Fri|Satur|Sun)day \\d{1,2} (?:January|February|March|April|May|June|July|August|September|October|November|December) \\d{4}";
 const A_DAY = new RegExp(`^${DAY}$`);
-const LINE = new RegExp(`(?:^|\\n\\n)When this was written, it was ${DAY} for the person who wrote it\\.(?=\\n\\n|$)`, "g");
+// Whatever follows it: a harness may put a frame of its own around the words of a "no".
+const LINE = new RegExp(`(?:^|\\n\\n)When this was written, it was ${DAY} for the person who wrote it\\.`, "g");
 
 /** A stored day, or undefined for anything else. */
 export const personDayOf = (stored: unknown): string | undefined => (typeof stored === "string" && A_DAY.test(stored) ? stored : undefined);

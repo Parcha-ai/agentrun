@@ -171,6 +171,7 @@ test("the sentence is put after the words once, and comes off alone", () => {
   assert.equal(withoutPersonDay(own), own);
   const files = "\n\nFiles for this run: a.txt";
   assert.equal(withoutPersonDay(withPersonDay("Hi", day) + files), `Hi${files}`);
+  assert.equal(withoutPersonDay(`<reply>${withPersonDay("Hi", day)}</reply>`), "<reply>Hi</reply>");
   // A message that declines a call: the day goes with the words its agent is told, and no reader has it.
   const command = { id: 1, kind: "deny", body: { approval: "c", note: "No, tomorrow.", person_day: day } };
   const once = sayPersonDay(command);
