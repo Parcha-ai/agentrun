@@ -6,7 +6,7 @@ import { location } from "./location.js";
 const KINDS = { location, contact };
 export type DeviceKind = keyof typeof KINDS;
 /** What a question may carry beside `wants`. */
-export type Asks = { exact?: true; fields?: readonly ("phone" | "email")[] };
+export type Asks = { exact?: true; fields?: ("phone" | "email")[] };
 /** What a person hands over, as its kind's `given` says. */
 export type Given = Record<string, unknown>;
 

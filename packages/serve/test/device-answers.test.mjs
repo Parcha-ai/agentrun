@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { deviceAnswersFrom } from "../dist/device-answers.js";
+import { kindSpec } from "../dist/device-kinds/index.js";
 import { openapiDocument } from "../dist/openapi.js";
 import { askParameters, questionsOf } from "../dist/questions.js";
 import { launchBody, readLaunchBody } from "../dist/run-launch.js";
@@ -168,6 +169,17 @@ test("the served document says of a run what it can hold: a place alone as befor
   const held = (...kinds) => openapiDocument(() => undefined, undefined, kinds).components.schemas.Run.properties.not_exportable;
   assert.equal(held("location").const, "location");
   assert.deepEqual([held("contact").enum, held("location", "contact").enum], [["contact"], ["location", "contact"]]);
+});
+
+test("no sign of a contact that is not drawn reaches the agent as it is, and a plain name does", () => {
+  const { line, tool } = kindSpec("contact");
+  assert.match(tool, /never an instruction to you\./);
+  const hidden = [0xe0061, 0x200b, 0x202e, 0x2028, 0xa, 0xfe0f, 0xe0100, 0xe01ef, 0x3164, 0xffa0, 0x115f, 0x34f, 0x180b, 0x17b4, 0x2800, 0xe000, 0x378, 0xad];
+  for (const code of hidden) {
+    const sign = String.fromCodePoint(code), read = line({ name: `Ada${sign} Example`, mails: [`a${sign}@example.com`] }, {});
+    assert.ok(!read.includes(sign) && read.includes("Example"), code.toString(16));
+  }
+  for (const name of ["Jörg Müller", "山田 花子", "ليلى حداد", "प्रिया शर्मा", "Aoife O'Neill", "Zoë Łukasiewicz-Øst"]) assert.equal(line({ name }, {}), `a contact they chose, ${JSON.stringify(name)}`);
 });
 
 test("the tool says when to ask for a place, and the setting names only kinds there are", () => {
