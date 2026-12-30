@@ -1958,13 +1958,13 @@ export class Triggers {
     };
     const run = await this.store.runs.get(runId);
     if (!run || run.purgedAt !== null) return this.forgetWakes(runId);
-    if (!isFinalRunState(run.state)) return behind();
+    const opening = new Set<string>();
+    if (run.state !== "ended") for (const id of new Set(due.map((f) => f.triggerId))) if (await this.store.triggers.opensEnd(id, runId)) opening.add(id);
+    if (!isFinalRunState(run.state) && opening.size === 0) return behind();
     if (run.outcome === "cancelled") return rest(WAKE_CANCELLED);
-    if (run.state !== "ended") {
+    if (run.state !== "ended" && isFinalRunState(run.state)) {
       // A goal's wake opens the failed or broken-off turn it was set at, one of the run's own a turn that broke off.
       const why = run.state === "stopped" ? RUN_STOPPED : "The run failed: no wake goes on with it.";
-      const opening = new Set<string>();
-      for (const id of new Set(due.map((f) => f.triggerId))) if (await this.store.triggers.opensEnd(id, runId)) opening.add(id);
       const opener = due.find((f) => opening.has(f.triggerId));
       const resting = due.filter((f) => !opening.has(f.triggerId));
       if (resting.length) {

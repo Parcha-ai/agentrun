@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { attachOf, closedWords, refusal, refusedClose } from "./claude.mjs";
 import { childSignals, endChild, endedFirst, keptTerminal } from "./codex.mjs";
 import { printable } from "./follow.mjs";
-import { AGENT_ID, againCommand, atCap, attachPath, backgroundLine, call, ctrlC, endOf, endRead, goOn, ID, joinRun, paneUp, QUIET, REFUSED, refusedMessages, signalled, silentMsOf, startPaneRun, targetFlags, unopened, waitingOn, WATCH_MS, wokenOf } from "./pane.mjs";
+import { AGENT_ID, againCommand, atCap, attachPath, backgroundLine, call, ctrlC, endOf, endReason, endRead, goOn, ID, joinRun, paneUp, QUIET, REFUSED, refusedMessages, signalled, silentMsOf, startPaneRun, targetFlags, unopened, waitingOn, WATCH_MS, wokenOf } from "./pane.mjs";
 import { cacheOf, PinError, roomIn } from "./pin.mjs";
 import { inertPlain } from "./run-line.mjs";
 
@@ -132,7 +132,7 @@ export async function runTui(tui, { values, env, io, cli }) {
   let pid; // the TUI's, from its guard
   let out; // how it exited, from its guard
   linesOf(guard.stdio[3], (line) => (line.pid !== undefined ? (pid = line.pid) : (out = line)));
-  // Why the TUI was closed here: the run's end (`{ status }`, from a read), the socket's final close (closedWords), or a
+  // Why the TUI was closed here: the run's end (`{ status, run }`, from a read), the socket's final close (closedWords), or a
   // TUI with no helper.
   let ended;
   let closed;
@@ -154,7 +154,7 @@ export async function runTui(tui, { values, env, io, cli }) {
     const status = endOf(answer);
     if (!status && helper.line.paused && wokenOf(answer)) helper.line.woken();
     if (!why()) for (const line of refused(answer)) status ? unsaid.push(line) : helper.line.note(line);
-    if (status && !why()) (ended = { status }), close();
+    if (status && !why()) (ended = { status, run: answer }), close();
   };
   // The first read, at once, is what later ones are compared with.
   void look();
@@ -204,10 +204,10 @@ export async function runTui(tui, { values, env, io, cli }) {
   const waits = atCap(read, runId, flags);
   if (closed && !waits) {
     const status = endOf(read);
-    if (status || runEnded) ended = { status };
+    if (status || runEnded) ended = { status, run: read };
   }
   if (ended) {
-    io.stderr.write(`${say}: run ${runId} ended${ended.status ? ` (${ended.status})` : ""}: its ${tui.label} session with it${goOn(ended.status, back)}\n`);
+    io.stderr.write(`${say}: run ${runId} ended${ended.status ? ` (${ended.status})` : ""}: its ${tui.label} session with it${endReason(ended.run)}${goOn(ended.status, back)}\n`);
     return 0;
   }
   if (closed) {

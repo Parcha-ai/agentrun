@@ -122,7 +122,7 @@ async function archilSandbox(t, provider = "modal", { existing = [], saved = PRO
     const answer = await computerForClaim({ runId: "run-1", epoch: 3, server, startedAt: 1_764_547_200_000, computer: { kind: "sandbox", provider } }, claimStore, {
       mode: 2, kinds: REAL_KINDS, sealKey, providers, ...(settings ? { settings } : {}),
       spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }),
-      workspace, check: { readBackOf, epoch: 3 }, revokeMount: () => claim.revoke(),
+      workspace, check: { readBackOf, epoch: 3 }, revokeMount: () => claim.revoke(), folderMounted: () => claim.mounted(),
     });
     assert.deepEqual(record.created, [], "the claim made no sandbox");
     await bookedIn({ call: "toolu_0", pause: async () => {} }, () => answer.computer.lazy.make());
@@ -173,17 +173,21 @@ async function fullArchilPath(t, provider, keyed = PROVIDER_KEYS[provider], name
   assert.equal(control.users.size, 0, "the token removed with the computer");
 }
 
-test("a Modal run's lost claim removes its token at once; a reclaim removes an earlier claim's before it mints", async (t) => {
+test("a Modal run's lost claim removes its token once its computer let the folder go; a reclaim removes an earlier claim's once its own is mounted", async (t) => {
   const lost = await archilSandbox(t);
-  await lost.run();
+  const held = await lost.run();
   assert.equal(lost.control.users.size, 1);
   lost.controller.abort(new Error("the claim was fenced"));
-  assert.equal(await usersAt(lost.control, 0), 0, "removed when the claim was lost");
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(lost.control.users.size, 1, "its computer still saves the folder under it");
+  await held.release();
+  assert.equal(await usersAt(lost.control, 0), 0, "removed with the lost claim's computer");
   const reclaim = await archilSandbox(t, "modal", { existing: [{ identifier: "tok-epoch-2", nickname: "agentrun:run-1:2" }] });
   const answer = await reclaim.run();
   const order = reclaim.control.requests.map((one) => one.method);
-  assert.ok(order.indexOf("DELETE") < order.indexOf("POST"), `epoch 2's removed before epoch 3's mint: ${order.join(", ")}`);
+  assert.equal(await usersAt(reclaim.control, 1), 1);
   assert.ok(!reclaim.control.users.has("tok-epoch-2"));
+  assert.ok(!order.includes("DELETE") || order.indexOf("POST") < order.indexOf("DELETE"), `epoch 3's minted, then epoch 2's removed: ${order.join(", ")}`);
   await answer.release();
   assert.equal(reclaim.control.users.size, 0);
 });

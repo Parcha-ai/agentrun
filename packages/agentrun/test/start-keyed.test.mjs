@@ -7,8 +7,9 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
+import { once } from "node:events";
 import { mkdirSync, writeFileSync } from "node:fs";
-import { createServer } from "node:http";
+import { createServer, get } from "node:http";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as wallTimeout } from "node:timers";
@@ -307,7 +308,7 @@ const sent = (server) => server.requests.map((request) => `${request.method} ${r
 
 for (const wait of [[], ["--wait"], ["--wait", "--timeout", "60"]]) {
   const how = `runs start${wait.map((word) => ` ${word}`).join("")}`;
-  const start = (agent, base) => cli(["runs", "start", agent, "--body", BODY, "--idempotency-key", "k-1", ...wait, "--base-url", base]);
+  const start = (agent, base, env) => cli(["runs", "start", agent, "--body", BODY, "--idempotency-key", "k-1", ...wait, "--base-url", base], env);
 
   test(`${how}: a 404 whose agent is not there says so after the server's error, with a way out, and asks once`, { timeout: 60_000 }, async (t) => {
     t.after(fastClock(SPEED));
@@ -350,22 +351,39 @@ for (const wait of [[], ["--wait"], ["--wait", "--timeout", "60"]]) {
     });
   }
 
+  // This server counts only what comes under its own random path: a program on the same machine may send `GET /` to each
+  // new port, and the row sends one itself while the command waits for its read. The command limits this read in one place
+  // for all three forms, so the plain form alone holds that limit: there alone, a read never answered runs on the wall's
+  // clock. With --wait it stays on the fast clock, where fetch's headers timeout ends it first.
   test(`${how}: a read never answered, or cut off, leaves the server's words as they are`, { timeout: 60_000 }, async (t) => {
     t.after(fastClock(SPEED));
     for (const cut of [false, true]) {
+      const prefix = `/${randomBytes(8).toString("hex")}`;
+      const arrived = [];
       const seen = [];
+      const read = Promise.withResolvers();
       const server = createServer((req, res) => {
-        seen.push(req.method);
+        arrived.push(`${req.method} ${req.url}`);
         req.resume();
+        if (!req.url.startsWith(`${prefix}/v2/`)) return void res.writeHead(404).end();
+        seen.push(`${req.method} ${req.url.slice(prefix.length + 3)}`);
         if (req.method === "POST") return void res.writeHead(404, { "content-type": "application/json" }).end(JSON.stringify(START_404[1]));
-        if (cut) req.socket.destroy();
+        read.resolve(req.socket);
       });
       await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
       t.after(() => new Promise((resolve) => (server.closeAllConnections(), server.close(resolve))));
-      const got = await start("a1", `http://127.0.0.1:${server.address().port}/v2`);
-      assert.equal(got.err, serversWords("k-1"));
-      assert.equal(got.code, 1);
-      assert.deepEqual(seen, ["POST", "GET"]);
+      const origin = `http://127.0.0.1:${server.address().port}`;
+      const running = start("a1", `${origin}${prefix}/v2`, cut || wait.length ? {} : { FAST_CLOCK_SPEED: "1" });
+      const socket = await Promise.race([read.promise, running.then(() => undefined)]);
+      // Not fetch: this process is on the fast clock too, which shortens fetch's own timeouts.
+      get(`${origin}/`, (res) => res.resume()).on("error", () => {});
+      await once(server, "request");
+      if (cut) socket?.destroy();
+      const got = await running;
+      const all = `${cut ? "cut off" : "never answered"}: the server got ${arrived.join(", ")}\n${got.err}`;
+      assert.equal(got.err, serversWords("k-1"), all);
+      assert.equal(got.code, 1, all);
+      assert.deepEqual(seen, ["POST /agents/a1/runs", "GET /agents/a1"], all);
     }
   });
 

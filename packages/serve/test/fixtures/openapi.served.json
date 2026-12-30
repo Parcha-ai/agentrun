@@ -378,6 +378,7 @@
         "RunCreate.subagents",
         "RunCreate.github",
         "RunCreate.egress",
+        "RunCreate.computer",
         "RunCreate.model_access",
         "RunCreate.goal",
         "RunCreate.cap_pricing",
@@ -438,6 +439,7 @@
         "Run.on_model_key_spent",
         "Run.raises",
         "Run.idle_paused",
+        "Run.takes_wakes",
         "Run.wake",
         "Run.goes_on",
         "Run.wake_missed",
@@ -622,6 +624,7 @@
         "Features.operator_system",
         "Features.egress_open",
         "Features.egress_none",
+        "Features.existing_computer",
         "Features.run_mcp_grants",
         "Features.media_program",
         "Features.inline_media_program",
@@ -2146,7 +2149,7 @@
           "runs"
         ],
         "summary": "Send the run a message",
-        "description": "One route for every message a person or a program sends a run. The run's state decides what it does, and\nthe answer says which (`mode`):\n\n| Run | `mode` | What happens |\n| --- | --- | --- |\n| `queued`, or `working` with state `working` | `steer` | Lands after the current tool round. |\n| `input_required` with state `waiting` | `answer` | Answers what the agent asked; the run goes back to work. |\n| `input_required` with state `idle` (stopped), `working` with state `idle` (parked), `completed` | `follow_up` | Starts a new turn of the same run, under the same cap. |\n| `failed`, `cancelled` | none | `409 not_continuable`. |\n\nEach mode is gated by `features.messages`: an off mode answers `501 unsupported_here` naming\n`messages.<mode>`. A steer to a workflow run where `features.messages.steer_workflow_runs` is false answers\n`501 unsupported_here` naming `messages.steer_workflow_runs`. A local run whose sign-ins already went back to\nits agent is finished: `409 not_continuable`.\nHere a hosted server (`features.messages.durable_after_message`) keeps a message's `Idempotency-Key` for seven days, not `limits.idempotency_ttl_s`: the same key and body answers the first message, and another body is `409 idempotency_mismatch`.\n",
+        "description": "One route for every message a person or a program sends a run. The run's state decides what it does, and\nthe answer says which (`mode`):\n\n| Run | `mode` | What happens |\n| --- | --- | --- |\n| `queued`, or `working` with state `working` | `steer` | Lands after the current tool round. |\n| `input_required` with state `waiting` | `answer` | Answers what the agent asked; the run goes back to work. |\n| `input_required` with state `idle` (stopped), `working` with state `idle` (parked), `completed` | `follow_up` | Starts a new turn of the same run, under the same cap. |\n| `failed`, `cancelled` | none | `409 not_continuable`. |\n\nEach mode is gated by `features.messages`: an off mode answers `501 unsupported_here` naming\n`messages.<mode>`. A steer to a workflow run where `features.messages.steer_workflow_runs` is false answers\n`501 unsupported_here` naming `messages.steer_workflow_runs`. A local run whose sign-ins already went back to\nits agent is finished: `409 not_continuable`.\nHere a hosted server (`features.messages.durable_after_message`) keeps a message's `Idempotency-Key` for seven days, not `limits.idempotency_ttl_s`: the same key and body answers the first message, and another body is `409 idempotency_mismatch`.\n\nHere a run that failed with `computer_unavailable` because it could not have the sandbox its start named (RunCreate `computer`) takes a message, and goes on. Any other failed run takes none.\n",
         "x-agentrun-backends": [
           "hosted",
           "local"
@@ -68064,6 +68067,11 @@
             "description": "Whether POST /agents/{agent_id}/runs and POST /runs take `egress: \"none\"` (RunCreate `egress`): the run's computer has no network, or the run is refused. Whether one agent's run can be held to it is that start's answer. Earlier servers omit this feature and refuse the field's value.",
             "x-agentrun-serve": "runegressnone/1"
           },
+          "existing_computer": {
+            "type": "boolean",
+            "description": "Whether POST /agents/{agent_id}/runs and POST /runs take `computer` (RunCreate `computer`: a sandbox that exists already) from a server token the operator lists: true only where AGENTRUN_EXISTING_COMPUTER_TOKENS lists one, a launch hook is set, this server has a key for the sandboxes' provider, and every runner seen in the last 30 seconds runs release 0.1.0-beta.1670 or later or a canary of this server's own build. While an earlier runner is present, a start with it, and a message to such a run, is 503 `unavailable`, nothing written. Earlier servers omit this feature and refuse the field (422).",
+            "x-agentrun-serve": "existingcomputer/1"
+          },
           "run_mcp_grants": {
             "type": "boolean",
             "description": "Whether a server token can add saved MCP servers to a pane with `mcp_grants` on POST /agents/{agent_id}/runs.",
@@ -72053,6 +72061,43 @@
             "description": "What network the run's computer has, in place of this server's host list (AGENTRUN_BOX_ALLOW, or its default package-install list). `none`: the programs on the run's computer have no network, whatever the list is: no request to a host, no name lookup, and no way to the provider's metadata address, the local network or the storage the run's folder is kept on (this server saves the folder by its own way). Anyone who may start the run may send it, since it only narrows. It does not cover the tools that work on this server (web search, web fetch, the browser tool, MCP servers): those are the agent's own setting. Where the run can't be held to it, it is refused 422 `not_allowed` and nothing starts, or its claim is refused before the provider is sent anything, never run on the list: a computer whose provider makes no network `none` (a browser or a phone of a vendor's, a paired computer), one the agent keeps between runs or one that exists already, a shell on Archil's serverless exec, a harness that runs programs of its own on this server (Cursor, or a recipe or module harness that does not refuse its own tools), a native job and a workflow run. An agent with no computer and no shell takes it. Kept for the run: every claim and turn of it, and a run the server makes from it (an audit's shadow, a replay, its owner's too); a run with it starts no team workers. No later request changes it: a message or a cap raise that names `egress` is 422. A pane start joins a live pane only when both have it or neither does (409 `agent_not_runnable`). A trigger's run has it when the launch hook's host sends it on the firing's start. Check `capabilities.features.egress_none` before sending it. `open`: the run's computer reaches the public internet in place of this server's host list (AGENTRUN_BOX_ALLOW, or its default package-install list), where its computer's provider makes an open network; one whose provider makes none keeps the list, which reaches less, and a server whose list is `none` keeps no network. Open is the egress proxy's open: private and shared ranges (RFC 1918, CGNAT 100.64/10), loopback, link-local and cloud metadata, the machine's own addresses, and mail's ports 25, 465, 587 and 2525 stay refused, and its budget of connections for the computer's life is larger than a list's. Only a server token may send it, naming a caller or not; any other credential (a key made in the console, a workspace member's, the owner's or the console's session) is 403 `forbidden` with `details.reason` `server_token_only`. Kept for the run: every claim and turn of it, and a run the server makes from it (an audit's shadow, a replay). A pane start with it joins only a live pane whose launch recorded it: any other is 409 `agent_not_runnable`, never a join. A pane whose launch recorded it is joined, attached to (its `/v2/runs/{run_id}/attach/{cli}` socket, every CLI) and answered on an idempotent replay (`AgentRun-Replay-Only` too) by a server token alone: any other credential's start or replay is 409 `agent_not_runnable`, and its attach is refused 409, nothing made or joined. The same holds for every route that drives such a run, pane or not: a follow-up message, resume, start, a cap raise, take-over, viewer (and the live view's socket) and computer call, though not an approval's answer; and a `message_run` trigger, whose firings are its own where no launch hook hands them to the host, targets none (422); while that launch cannot be read, or does not read as one, it is 503 `unavailable`, retryable. A server token's start without it joins the live pane as it is, and a listed pane stays on the list. A trigger's run has it only when the launch hook's host sends it on the firing's start, and a start of that firing answered with a run of another egress (the host's second start, or one that raced another server's) is `idempotency_mismatch`; a launch that cannot be read just now to check is 503 `unavailable`, retryable, never a mismatch. A native job, a workflow run and a run whose computer resolves to none take no `open` (422 `not_allowed`). Any other value than these two, 422 `not_an_option`. Absent: the server's list. Check `capabilities.features.egress_open` before sending it.",
             "x-agentrun-serve": "runegress/1"
           },
+          "computer": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "kind",
+              "provider",
+              "existing",
+              "folder"
+            ],
+            "properties": {
+              "kind": {
+                "enum": [
+                  "sandbox"
+                ]
+              },
+              "provider": {
+                "type": "string",
+                "enum": [
+                  "archil"
+                ],
+                "description": "Where the sandbox is: an account this server has a key for."
+              },
+              "existing": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
+                "description": "The sandbox's id at its provider. No read of the run says it."
+              },
+              "folder": {
+                "type": "string",
+                "minLength": 2,
+                "maxLength": 1024,
+                "description": "The folder on the sandbox's own disk that the agent works in: absolute, there already, and writable by the user the agent's commands run as (2510)."
+              }
+            },
+            "description": "A sandbox that exists already, for this run to work on in place of one this server makes. Whoever made it keeps it, pays for it, and starts, pauses and deletes it; this server does none of those. The agent's shell and file tools work in `folder` on its own disk, and the run's own files are in `/tmp/agentrun-<run id>` there. Kept for the run: every turn works there, and no other run has the sandbox until this one ends.\n\nOnly a server token that the operator lists in AGENTRUN_EXISTING_COMPUTER_TOKENS may send it: any other credential is 403 `forbidden` with `details.reason` `listed_token_only`. After the start, only a server token drives the run (messages, resume, a raise of its cap), listed or not. It needs a launch hook, whose host is asked for a sandbox that does not run (`computer_needed`); without one it is 422 `not_allowed`. So is what such a run can't have, on the field that asks for it: a workflow, a harness other than `pi`, an agent whose own computer is a desktop, a phone, a browser or an embedded one, a tool that works on files this server holds (`browser`, `codemode` and others), `repo`, `github`, `egress`, `learning`, `hold`, `pane` and `onepassword_token`. A run made by a trigger, `message_run` included, never has one.\n\nThe sandbox is not opened at the start. A run whose turn can't have it, because it is held by another run, its network is not closed or it did not come back in time, fails with `computer_unavailable`, and a message goes on from there. Check `capabilities.features.existing_computer` before sending it.",
+            "x-agentrun-serve": "existingcomputer/1"
+          },
           "model_access": {
             "type": "object",
             "additionalProperties": false,
@@ -74374,6 +74419,14 @@
             "description": "`true` while the run is paused with nothing to do: no runner holds it (`claim` null), it reads `working`/`idle`, and a message wakes it (`expect_mode` `steer` is taken). Absent otherwise. A host that ends a run no runner holds must read `idle_paused` first.",
             "x-agentrun-serve": "idlepause/1"
           },
+          "takes_wakes": {
+            "type": "boolean",
+            "enum": [
+              true
+            ],
+            "description": "On the run read alone, never a list's, beside `idle_paused`: `true` while a wake the run set on itself may open it, so its host may deliver that wake as a message (`trigger_firing`, `expect_mode` `steer`), one turn on the keys the run holds. Absent: it opens no pause, as after a person's stop, or it is not known. It tells what the read found; the delivery decides, and one refused is 409 `not_continuable` with `details.reason` `run_working`: the wake waits. After a person's stop it is 422 `not_due`: the stop put the wake to rest.",
+            "x-agentrun-serve": "runwake/1"
+          },
           "wake": {
             "type": "object",
             "additionalProperties": false,
@@ -74580,7 +74633,7 @@
                 "description": "When it failed. A run reopened by a follow-up keeps naming an earlier turn's until a later one fails, so compare it with when the turn began. Null for one that failed on a server that did not record it."
               }
             },
-            "description": "The last copy of the run's files out of its computer, made when the run ends or pauses, did not land, so files written there since the copy before it may be missing from the run's folder. The newest one, when it happened more than once. It changes nothing else: the run's status, result and error are its own, and nothing is run again. Absent when no such copy failed, or when the run's next runner took the same computer back and saved what that copy left. Trust its absence once `ended_at` is set: a copy is made before then. A cancelled run reads `cancelled` before its copy is made, so go by `ended_at`, never by `status` alone. While the run is paused or waits on someone it says nothing yet, as that copy may still be under way (30 seconds at most). A run with learning on makes one more copy after it reads as ended, once its learning is done, so what a background program wrote in between may still be named later; `completed_turn` is there once that is done too.",
+            "description": "The last copy of the run's files out of its computer, made when the run ends or pauses, did not land, so files written there since the copy before it may be missing from the run's folder. The newest one, when it happened more than once. It changes nothing else: the run's status, result and error are its own, and nothing is run again. Absent when no such copy failed, or when the run's next runner took the same computer back and saved what that copy left. Trust its absence once `ended_at` is set: a copy is made before then. On a run that works on a sandbox that exists already (RunCreate `computer`) it is the copy of `outputs/` after a turn, and `message` names the files that were left out and why. A cancelled run reads `cancelled` before its copy is made, so go by `ended_at`, never by `status` alone. While the run is paused or waits on someone it says nothing yet, as that copy may still be under way (30 seconds at most). A run with learning on makes one more copy after it reads as ended, once its learning is done, so what a background program wrote in between may still be named later; `completed_turn` is there once that is done too.",
             "x-agentrun-serve": "foldersync/1"
           },
           "refused_messages": {
@@ -74808,7 +74861,20 @@
                   "ended",
                   "failed"
                 ],
-                "description": "`taken_over` while the owner holds the run's desktop or phone (POST /runs/{run_id}/computer/take-over), or its browser (Take over in the browser's live view); `released` while the run waits on its person with its computer let go: stopped, or parked on a question or an approval with no desktop, phone or sandbox kept for its resume; the run's next turn starts a new one; `failed` when the run could not have its computer (error code `computer_unavailable`)."
+                "description": "`taken_over` while the owner holds the run's desktop or phone (POST /runs/{run_id}/computer/take-over), or its browser (Take over in the browser's live view); `released` while the run waits on its person with its computer let go: stopped, or parked on a question or an approval with no desktop, phone or sandbox kept for its resume; the run's next turn starts a new one; `failed` when the run could not have its computer (error code `computer_unavailable`). Of one that exists already (`existing`): `starting` until it answered this turn, `ready` while the turn goes on, and `released` while the run waits on its person, whose sandbox is still kept for it."
+              },
+              "existing": {
+                "const": true,
+                "description": "The run works on a sandbox its caller made (RunCreate `computer`), whose id is not said. Absent on a computer this server makes."
+              },
+              "in_use": {
+                "type": "boolean",
+                "description": "With `existing`: whether a turn of the run works on the sandbox now, or waits for it to come back. False once the turn ended or waits on a person: its owner may pause it then. True for as long as the runner holds the run: read `answered_at` beside it."
+              },
+              "answered_at": {
+                "type": "string",
+                "format": "date-time",
+                "description": "With `existing`: when the sandbox last answered this turn's runner, or the last turn's once that ended, written every 30 s or so while `in_use`. With `in_use` true and this more than 5 minutes ago, nobody is on it. Absent until it answered."
               },
               "image": {
                 "oneOf": [
@@ -76881,7 +76947,20 @@
                   "ended",
                   "failed"
                 ],
-                "description": "`taken_over` while the owner holds the run's desktop or phone (POST /runs/{run_id}/computer/take-over), or its browser (Take over in the browser's live view); `released` while the run waits on its person with its computer let go: stopped, or parked on a question or an approval with no desktop, phone or sandbox kept for its resume; the run's next turn starts a new one; `failed` when the run could not have its computer (error code `computer_unavailable`)."
+                "description": "`taken_over` while the owner holds the run's desktop or phone (POST /runs/{run_id}/computer/take-over), or its browser (Take over in the browser's live view); `released` while the run waits on its person with its computer let go: stopped, or parked on a question or an approval with no desktop, phone or sandbox kept for its resume; the run's next turn starts a new one; `failed` when the run could not have its computer (error code `computer_unavailable`). Of one that exists already (`existing`): `starting` until it answered this turn, `ready` while the turn goes on, and `released` while the run waits on its person, whose sandbox is still kept for it."
+              },
+              "existing": {
+                "const": true,
+                "description": "The run works on a sandbox its caller made (RunCreate `computer`), whose id is not said. Absent on a computer this server makes."
+              },
+              "in_use": {
+                "type": "boolean",
+                "description": "With `existing`: whether a turn of the run works on the sandbox now, or waits for it to come back. False once the turn ended or waits on a person: its owner may pause it then. True for as long as the runner holds the run: read `answered_at` beside it."
+              },
+              "answered_at": {
+                "type": "string",
+                "format": "date-time",
+                "description": "With `existing`: when the sandbox last answered this turn's runner, or the last turn's once that ended, written every 30 s or so while `in_use`. With `in_use` true and this more than 5 minutes ago, nobody is on it. Absent until it answered."
               },
               "image": {
                 "oneOf": [
@@ -81163,6 +81242,43 @@
             ],
             "description": "What network the run's computer has, in place of this server's host list (AGENTRUN_BOX_ALLOW, or its default package-install list). `none`: the programs on the run's computer have no network, whatever the list is: no request to a host, no name lookup, and no way to the provider's metadata address, the local network or the storage the run's folder is kept on (this server saves the folder by its own way). Anyone who may start the run may send it, since it only narrows. It does not cover the tools that work on this server (web search, web fetch, the browser tool, MCP servers): those are the agent's own setting. Where the run can't be held to it, it is refused 422 `not_allowed` and nothing starts, or its claim is refused before the provider is sent anything, never run on the list: a computer whose provider makes no network `none` (a browser or a phone of a vendor's, a paired computer), one the agent keeps between runs or one that exists already, a shell on Archil's serverless exec, a harness that runs programs of its own on this server (Cursor, or a recipe or module harness that does not refuse its own tools), a native job and a workflow run. An agent with no computer and no shell takes it. Kept for the run: every claim and turn of it, and a run the server makes from it (an audit's shadow, a replay, its owner's too); a run with it starts no team workers. No later request changes it: a message or a cap raise that names `egress` is 422. A pane start joins a live pane only when both have it or neither does (409 `agent_not_runnable`). A trigger's run has it when the launch hook's host sends it on the firing's start. Check `capabilities.features.egress_none` before sending it. `open`: the run's computer reaches the public internet in place of this server's host list (AGENTRUN_BOX_ALLOW, or its default package-install list), where its computer's provider makes an open network; one whose provider makes none keeps the list, which reaches less, and a server whose list is `none` keeps no network. Open is the egress proxy's open: private and shared ranges (RFC 1918, CGNAT 100.64/10), loopback, link-local and cloud metadata, the machine's own addresses, and mail's ports 25, 465, 587 and 2525 stay refused, and its budget of connections for the computer's life is larger than a list's. Only a server token may send it, naming a caller or not; any other credential (a key made in the console, a workspace member's, the owner's or the console's session) is 403 `forbidden` with `details.reason` `server_token_only`. Kept for the run: every claim and turn of it, and a run the server makes from it (an audit's shadow, a replay). A pane start with it joins only a live pane whose launch recorded it: any other is 409 `agent_not_runnable`, never a join. A pane whose launch recorded it is joined, attached to (its `/v2/runs/{run_id}/attach/{cli}` socket, every CLI) and answered on an idempotent replay (`AgentRun-Replay-Only` too) by a server token alone: any other credential's start or replay is 409 `agent_not_runnable`, and its attach is refused 409, nothing made or joined. The same holds for every route that drives such a run, pane or not: a follow-up message, resume, start, a cap raise, take-over, viewer (and the live view's socket) and computer call, though not an approval's answer; and a `message_run` trigger, whose firings are its own where no launch hook hands them to the host, targets none (422); while that launch cannot be read, or does not read as one, it is 503 `unavailable`, retryable. A server token's start without it joins the live pane as it is, and a listed pane stays on the list. A trigger's run has it only when the launch hook's host sends it on the firing's start, and a start of that firing answered with a run of another egress (the host's second start, or one that raced another server's) is `idempotency_mismatch`; a launch that cannot be read just now to check is 503 `unavailable`, retryable, never a mismatch. A native job, a workflow run and a run whose computer resolves to none take no `open` (422 `not_allowed`). Any other value than these two, 422 `not_an_option`. Absent: the server's list. Check `capabilities.features.egress_open` before sending it.",
             "x-agentrun-serve": "runegress/1"
+          },
+          "computer": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "kind",
+              "provider",
+              "existing",
+              "folder"
+            ],
+            "properties": {
+              "kind": {
+                "enum": [
+                  "sandbox"
+                ]
+              },
+              "provider": {
+                "type": "string",
+                "enum": [
+                  "archil"
+                ],
+                "description": "Where the sandbox is: an account this server has a key for."
+              },
+              "existing": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
+                "description": "The sandbox's id at its provider. No read of the run says it."
+              },
+              "folder": {
+                "type": "string",
+                "minLength": 2,
+                "maxLength": 1024,
+                "description": "The folder on the sandbox's own disk that the agent works in: absolute, there already, and writable by the user the agent's commands run as (2510)."
+              }
+            },
+            "description": "A sandbox that exists already, for this run to work on in place of one this server makes. Whoever made it keeps it, pays for it, and starts, pauses and deletes it; this server does none of those. The agent's shell and file tools work in `folder` on its own disk, and the run's own files are in `/tmp/agentrun-<run id>` there. Kept for the run: every turn works there, and no other run has the sandbox until this one ends.\n\nOnly a server token that the operator lists in AGENTRUN_EXISTING_COMPUTER_TOKENS may send it: any other credential is 403 `forbidden` with `details.reason` `listed_token_only`. After the start, only a server token drives the run (messages, resume, a raise of its cap), listed or not. It needs a launch hook, whose host is asked for a sandbox that does not run (`computer_needed`); without one it is 422 `not_allowed`. So is what such a run can't have, on the field that asks for it: a workflow, a harness other than `pi`, an agent whose own computer is a desktop, a phone, a browser or an embedded one, a tool that works on files this server holds (`browser`, `codemode` and others), `repo`, `github`, `egress`, `learning`, `hold`, `pane` and `onepassword_token`. A run made by a trigger, `message_run` included, never has one.\n\nThe sandbox is not opened at the start. A run whose turn can't have it, because it is held by another run, its network is not closed or it did not come back in time, fails with `computer_unavailable`, and a message goes on from there. Check `capabilities.features.existing_computer` before sending it.",
+            "x-agentrun-serve": "existingcomputer/1"
           },
           "model_access": {
             "type": "object",

@@ -766,8 +766,14 @@ test("a computer that isn't made for the run refuses egress \"none\": one the ag
   const run = await api("POST", "/agents/boxed/runs", { input, ...NONE });
   assert.equal(run.status, 202, JSON.stringify(run.body));
   await refusedClaim(t, store, run.body.run_id, /keeps its computer between runs/, { computer: kept });
-  await editLaunch(data, run.body.run_id, (body) => ({ ...body, existing_computer: { provider: "docker", id: "theirs", folder: "/srv/theirs" } }));
-  await refusedClaim(t, store, run.body.run_id, /egress "none"/);
+  // Somebody else's computer (RunCreate `computer`): refused beside an egress at the start, and by the claim of a launch
+  // that names both.
+  const theirs = { kind: "sandbox", provider: "archil", existing: "theirs", folder: "/srv/theirs" };
+  const listed = await serve(t, { runner: false, existingComputerTokens: ["default"], launchHook: { url: "http://127.0.0.1:9/hook", secret: mintSecret() } });
+  assert.equal((await listed.api("POST", "/agents", agent("mender", desk))).status, 201);
+  refusedStartOf(await listed.api("POST", "/agents/mender/runs", { input, computer: theirs, ...NONE }), /egress does not go with computer/);
+  await editLaunch(data, run.body.run_id, (body) => ({ ...body, existing_computer: { provider: "archil", id: "theirs", region: "aws-us-east-1", folder: "/srv/theirs" } }));
+  await refusedClaim(t, store, run.body.run_id, /asks for no network \(egress "none"\), and a computer that exists already was not made for it/);
 });
 
 test("an agent with no computer starts with egress \"none\" where it has no shell anywhere, and is refused where its shell is Archil's serverless exec; a claim that would give it that shell is refused too", { timeout: 120_000 }, async (t) => {

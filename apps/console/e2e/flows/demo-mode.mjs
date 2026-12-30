@@ -1,7 +1,7 @@
 // Demo mode, from Settings → Demo: the console fills with the sample story, says so on every page, lets the person
 // approve a waiting call and grade its answer, attach a file in the page, and asks the server for nothing but the session and its catalogue; turned off, the console is
 // the server's again (here: a new server, with no agents).
-import { check } from "../harness.mjs";
+import { check, stood } from "../harness.mjs";
 
 export default {
   name: "demo-mode",
@@ -17,6 +17,7 @@ export default {
 
     await page.getByRole("link", { name: /Approve a tool call/ }).click();
     await page.getByRole("heading", { name: "Refund request R-48213: Mara Ellison" }).waitFor();
+    await stood(page.getByRole("region", { name: "Approval required" }));
     await page.getByRole("button", { name: "Allow once" }).click();
     await page.getByText("You allowed email_send. It ran.").waitFor();
     await page.getByText(/^Full refund, no return for Mara Ellison/).first().waitFor();
