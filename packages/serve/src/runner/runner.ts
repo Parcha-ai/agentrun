@@ -24,6 +24,7 @@ import { type EndData, KINDS, withdrawnAnswers } from "./journal-kinds.js";
 import { unansweredMessages } from "./loop/unanswered.js";
 import { TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { journalEntries, newestRootEntryOf } from "./journal-reader.js";
+import { keptValuesSettled } from "./kept-values.js";
 import { cliModelWorked, type EndCost, endCostOf, runCostOf } from "./metrics.js";
 import { inLogOrder, isCliRecord } from "../store-reads/journal.js";
 import { bookCutRequests, bookOwedComputers, bookToolReceipts } from "./book-cut.js";
@@ -851,6 +852,8 @@ export function startRunner(options: RunnerOptions): Runner {
     // First: a message taken from here on would have its values left out of the count, and be refused by the end.
     await closeToMessages(claim, { now: true });
     if (!census) return {};
+    // And a value a command is being handed (kept-values.ts) lands first, or it would change the launch under the count.
+    await keptValuesSettled(runId);
     const watch: CensusWatch = { files: 0, bytes: 0, capped: false };
     const began = performance.now();
     const counting = census(runId, watch);

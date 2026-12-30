@@ -33,11 +33,11 @@ test("a pi session's thinking is its agent's thinking level: a reasoning model i
   const low = await bodiesAt(t, "low");
   const high = await bodiesAt(t, "high");
   assert.ok(low.length >= 1 && high.length >= 1, "pi asked the model");
-  // Anthropic's wire: thinking on, its budget pi-ai's for the level (low 2,048 tokens, high 16,384).
-  assert.deepEqual([low[0].thinking?.type, low[0].thinking?.budget_tokens], ["enabled", 2048], `low: ${JSON.stringify(low[0].thinking)}`);
-  assert.deepEqual([high[0].thinking?.type, high[0].thinking?.budget_tokens], ["enabled", 16384], `high: ${JSON.stringify(high[0].thinking)}`);
+  // Anthropic's wire, on a model that thinks adaptively only: thinking on, at the level by name.
+  assert.deepEqual([low[0].thinking?.type, low[0].output_config?.effort], ["adaptive", "low"], `low: ${JSON.stringify(low[0].thinking)}`);
+  assert.deepEqual([high[0].thinking?.type, high[0].output_config?.effort], ["adaptive", "high"], `high: ${JSON.stringify(high[0].thinking)}`);
   const none = await bodiesAt(t, undefined);
-  assert.notDeepEqual(none[0].thinking, high[0].thinking, `none leaves pi's default: ${JSON.stringify(none[0].thinking)}`);
+  assert.notDeepEqual(none[0].output_config, high[0].output_config, `none leaves pi's default: ${JSON.stringify(none[0].thinking)}`);
 });
 
 test("a pi run's spec carries the launch's effort as its session's thinking, and none without one", async (t) => {
@@ -70,9 +70,9 @@ async function subagentBodies(t, args) {
 test("a subagent call's effort is its child's thinking level, reaching the child's model request; absent, the child thinks as the agent does", async (t) => {
   const high = await subagentBodies(t, { effort: "high" });
   assert.ok(high.child.length >= 1 && high.own.length >= 2, `the child and the run both asked: ${high.child.length}, ${high.own.length}`);
-  assert.deepEqual(high.child.map((body) => body.thinking?.budget_tokens), high.child.map(() => 16384), `the child thinks high: ${JSON.stringify(high.child.map((body) => body.thinking))}`);
-  assert.deepEqual(high.own.map((body) => body.thinking?.budget_tokens), high.own.map(() => 2048), "the run's own requests stay at its own low");
+  assert.deepEqual(high.child.map((body) => body.output_config?.effort), high.child.map(() => "high"), `the child thinks high: ${JSON.stringify(high.child.map((body) => body.thinking))}`);
+  assert.deepEqual(high.own.map((body) => body.output_config?.effort), high.own.map(() => "low"), "the run's own requests stay at its own low");
   const same = await subagentBodies(t, {});
   assert.ok(same.child.length >= 1);
-  assert.deepEqual(same.child.map((body) => body.thinking?.budget_tokens), same.child.map(() => 2048), `no effort: the agent's own level: ${JSON.stringify(same.child.map((body) => body.thinking))}`);
+  assert.deepEqual(same.child.map((body) => body.output_config?.effort), same.child.map(() => "low"), `no effort: the agent's own level: ${JSON.stringify(same.child.map((body) => body.thinking))}`);
 });

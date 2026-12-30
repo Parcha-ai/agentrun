@@ -112,7 +112,8 @@ export const AGY_PIN: AcpBinaryPin = Object.freeze({
 
 /** Muse Code 1.5.1 (build R11278.1), as Meta's release manifest for it lists it (`source`): one binary per platform,
  *  not packed, so its sha256 is the download's. Both Linux downloads matched the manifest's sha256 and size when read,
- *  and the x86_64 one was run over ACP. A drift is refused. */
+ *  and the x86_64 one was run over ACP. A drift is refused. Raising it: play test/stop-signal.test.mjs on the new binary
+ *  (AGENTRUN_TEST_MUSE), as its recipe's holdStops needs one process that keeps the block and no helper. */
 export const MUSE_PIN: AcpBinaryPin = Object.freeze({
   id: "muse",
   version: "1.5.1-R11278.1",

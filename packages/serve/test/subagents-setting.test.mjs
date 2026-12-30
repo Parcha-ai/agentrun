@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { agent, scratch, serve, whenFree } from "./support.mjs";
+import { agent, scratch, serve, whenFree, withEnv } from "./support.mjs";
 
 const { claimSubagents, harnessSubagents, resolveSubagents, serverSubagents, subagentsCapability, subagentsIssues, SUBAGENTS_DEFAULT } = await import("../dist/subagents-setting.js");
 const { factsOf, harnessIds } = await import("../dist/harness-table.js");
@@ -59,6 +59,7 @@ test("the launch keeps the run's setting and reads it back; a hand-written bad o
   assert.deepEqual(readLaunchBody(launchBody({ ...base, subagents: { enabled: false } })).subagents, { enabled: false });
   assert.equal(readLaunchBody(launchBody(base)).subagents, undefined);
   assert.equal(readLaunchBody({ ...launchBody(base), subagents: { max_threads: 0 } }).subagents, undefined);
+  assert.deepEqual([launchBody({ ...base, subagentsOffered: true }), {}].map((body) => readLaunchBody({ ...launchBody(base), ...body }).subagentsOffered), [true, undefined]);
   assert.deepEqual(readLaunchBody(launchBody({ ...base, subagentsDefault: { enabled: false, max_depth: 1, max_threads: 4 } })).subagentsDefault, { enabled: false, max_depth: 1, max_threads: 4 });
 });
 
@@ -98,6 +99,18 @@ test("a definition and a run's start take subagents, refuse a bad one by field, 
   const doc = (await api("GET", "/openapi.json")).body;
   for (const schema of ["RunCreate", "RunCreateInline", "DefinitionInput"]) assert.equal(doc.components.schemas[schema].properties.subagents?.["x-agentrun-serve"], "subagents/1", schema);
   assert.equal(doc.components.schemas.Features.properties.subagents?.["x-agentrun-serve"], "subagents/1");
+});
+
+test("a run's launch says whether the server let its harness have sub-agents as it started", { timeout: 60_000 }, async (t) => {
+  for (const [listed, harness, allowed] of [["codex", "codex", true], ["codex", undefined, undefined], ["", "codex", undefined]]) {
+    withEnv(t, { AGENTRUN_SUBAGENTS_HARNESSES: listed, OPENAI_API_KEY: `not-a-secret-${"openai"}` });
+    const { api, store } = await serve(t, { runner: false, ...(harness ? { faux: undefined } : {}) });
+    const made = await whenFree(() => api("POST", "/agents", agent("helper", harness ? { harness, model: "openai/gpt-6.1-sol" } : {})));
+    assert.equal(made.status, 201, JSON.stringify(made.body));
+    const started = await api("POST", "/agents/helper/runs", { input: { content: "hi" } });
+    assert.equal(started.status, 202, JSON.stringify(started.body));
+    assert.equal(readLaunchBody((await store.runs.launch(started.body.run_id)).body).subagentsOffered, allowed, `${listed} ${harness}`);
+  }
 });
 
 test("a template's update in place keeps the owner's sub-agents when its package leaves them out", { timeout: 60_000 }, async (t) => {

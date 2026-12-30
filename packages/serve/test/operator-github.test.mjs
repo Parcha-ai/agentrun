@@ -23,6 +23,7 @@ import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { realProcesses } from "./workspace-fake-processes.mjs";
 import { hookServer } from "./trigger-support.mjs";
+import { agentWithRevision } from "./store-helpers.mjs";
 
 const { GITHUB_CREDENTIAL_HELPER, githubCommandEnv, installationIdentity, operatorGithubTokens, RENEW_UNDER_MS, revokeInstallationToken, runOperatorGithub, UNAVAILABLE_MS } = await import("../dist/runner/operator-github.js");
 const { askHost, besideLearningJudge, githubTokenOf, LEARNING_ASK_PREFIX, LEARNING_JUDGE_MS, sealToken, startLearningRelay, writeLearningJudge } = await import("../dist/learning-judge.js");
@@ -536,11 +537,14 @@ const assertCommits = (text) => assert.deepEqual(text.trim().split("\n").filter(
 /** A claim's tokens as a runner makes them: asked of the launch hook, the App of GitHub's API. */
 async function claimTokens(t, graphql = answerWith(200, VIEWER)) {
   const { dir, server } = await stores(t);
+  await agentWithRevision(server, "builder", "rev_1");
+  await server.runs.create({ id: "run_1", agentId: "builder", revisionId: "rev_1" }, { body: { input: { content: "Go." } } });
+  const claim = await server.claim("run_1", "runner-a", { leaseMs: 60 * MINUTE });
   const hook = await hookServer(t, answerWith(200, { token: TOKEN, expires_at: new Date(Date.now() + 60 * MINUTE).toISOString() }));
   const api = await graphqlServer(t, graphql);
   await writeLearningJudge(server.settings, { judged: false, relay: true });
   t.after(besideLearningJudge(dir, { url: hook.url, secret: mintSecret() }));
-  const tokens = runOperatorGithub({ store: server, sealKey: Buffer.alloc(32, 1), data: dir, githubApi: api.url }, { runId: "run_1", agentId: "builder", labels: {} }, () => {});
+  const tokens = runOperatorGithub({ store: server, sealKey: Buffer.alloc(32, 1), data: dir, githubApi: api.url }, { runId: "run_1", epoch: claim.epoch, agentId: "builder", labels: {} }, () => {});
   return { tokens, api, hook };
 }
 

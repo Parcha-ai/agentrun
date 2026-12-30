@@ -23,7 +23,7 @@ import { anthropicPolicy, isoDay, withWebSearches } from "./host/policy.js";
 import { facts } from "./facts.js";
 import { findClaudeExecutable, platformSuffix } from "./binary.js";
 import { CLAUDE_AGENT_PACKAGE, ClaudeAgentNotInstalled, ClaudeAgentPinMismatch, ClaudeAgentThinkingOff } from "./errors.js";
-import { type ClaudeAgentSdk, claudeCodeHarness, claudeToolSearch, DATE_EFFECT, LoginRestart, lostPrompts } from "./harness.js";
+import { type ClaudeAgentSdk, claudeCodeHarness, claudeToolSearch, DATE_EFFECT, LoginRestart, lostPrompts, SUMMARY_NOTE } from "./harness.js";
 import { CLAUDE_STREAM, JournalSessionStore, type BarrierTimers, type TranscriptLine } from "./store.js";
 import { type Attached, type AttachClient, type AttachDoor, CLIENT_ID, ClaudeAttachHub, RUNNER_ID, submissionsByUuid } from "./attach.js";
 import { type ConfineChild, localMachine } from "./host/machine.js";
@@ -537,6 +537,8 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
       };
       // The CLI's own tools offered to the model: Skill only when the session has skills, WebSearch only when it is on.
       const builtins = [...(skills.length ? ["Skill"] : []), ...(webSearch ? ["WebSearch"] : []), ...(options.subagents ? AGENT_TOOLS : [])];
+      // Set by the harness's PreCompact hook, read by the session's model proxy: a summary takes no note of the host's.
+      const summary = { words: SUMMARY_NOTE, asked: false };
       // The cap's cut of the turn's last answer request, which a turn whose final answer is cut says on its end.
       const capCuts = keptCapCuts(io.models);
       const acquire = localMachine({
@@ -562,6 +564,7 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
           ...(provider.auth ? { auth: provider.auth } : {}),
           ...(provider.headers ? { headers: provider.headers } : {}),
           ...(provider.gateway ? { gateway: provider.gateway } : {}),
+          summary,
           // The CLI's own date lines follow the clock (policy.ts `day`).
           ...(options.now ? { day: () => isoDay(options.now!(), options.zone) } : {}),
           ...(options.log ? { log: options.log } : {}),
@@ -601,6 +604,7 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
         ...(hub ? { attach: hub } : {}),
         capCut: capCuts.capCut,
         rests: capCuts.rests,
+        onSummary: () => void (summary.asked = true),
         sandbox: {
           attach: (ctx, request) => acquire({ ctx, ...(request.model ? { model: request.model } : {}), ...(request.deadline === undefined ? {} : { deadline: request.deadline }) }),
           // No command of its own: the CLI reaches nothing but its model proxy (a web search, when on, is the provider's).
