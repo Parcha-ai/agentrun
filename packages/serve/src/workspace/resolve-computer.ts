@@ -62,7 +62,7 @@ export type { ComputerSettingKind, KindCapabilities, ProviderEntry, ShellPlace }
  *  also gives the run no shell, and leaves the run's folder mounted where the computer mounts it (the mount is serve's
  *  own calls). A desktop's, a phone's or a browser's `record`: the claim
  *  records its screen (computer-for-claim.ts, computer-record.ts). */
-export type ComputerSetting = { readonly kind: string; readonly provider?: string | null; readonly image?: CallerImage; readonly gpu?: GpuSpec; readonly volumes?: Readonly<Record<string, string>>; readonly cpus?: number; readonly memory_mb?: number; readonly persistent?: boolean; readonly surface?: "code" | "tools"; readonly exec?: boolean; readonly record?: boolean; readonly needs?: readonly string[] };
+export type ComputerSetting = { readonly kind: string; readonly provider?: string | null; readonly image?: CallerImage; readonly gpu?: GpuSpec; readonly volumes?: Readonly<Record<string, string>>; readonly cpus?: number; readonly memory_mb?: number; readonly persistent?: boolean; readonly surface?: "code" | "tools"; readonly exec?: boolean; readonly record?: boolean; readonly needs?: readonly string[]; readonly keep_minutes?: number };
 
 /** Whether a computer (or its setting) takes its agent's programs away: `exec: false`. Only a desktop or a phone takes
  *  `exec` (computer-setting.ts refuses it on any other kind at save), so a computer without programs is one of those. */

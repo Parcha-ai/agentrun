@@ -66,7 +66,7 @@ import { serverIdOf } from "./agent-computer.js";
 import { ArchilClaimRefused } from "./archil-claim.js";
 import type { ComputerDeps } from "./computer-deps.js";
 import { cleanupProviderOptions, keptMountRevoke, sweepKeptComputers } from "./computer-janitor.js";
-import { capKeepKeyOf, endingKept, finishedKept, forgetEnded, keptForRaise, type KeptHolder, type KeptMountRevoke, readKept } from "./computer-kept.js";
+import { capKeepKeyOf, endingKept, finishedKept, forgetEnded, keptPastEnd, type KeptHolder, type KeptMountRevoke, readKept } from "./computer-kept.js";
 import { storeLedger } from "./computer-ledger.js";
 import type { ComputerSetting } from "./resolve-computer.js";
 import { endingDeletes, intervalWrites } from "./computer-intervals.js";
@@ -312,13 +312,14 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: Pick<Claim, 
       log(`run ${runId} is over, but its browser sessions could not be read: ${redactedProviderText(error instanceof Error ? error : String(error), secrets)}`);
     }
   };
-  /** The run's kept computer a stop at its cap leaves for the raise (keptForRaise), its time still ahead. A read that
-   *  fails leaves nothing: the end goes on as at any stop. */
+  /** The run's kept computer its end leaves (keptPastEnd): a stop at its cap leaves it for the raise, and a turn's end
+   *  for the next message where its agent says so; its time still ahead. A read that fails leaves nothing: the end goes
+   *  on as at any stop. */
   const leftForRaise = async (runId: string, epoch: number): Promise<{ readonly id: string; readonly leftMs: number } | undefined> => {
     try {
       const kept = await readKept(store.settings, runId);
       if (!kept || kept.ending || kept.ended || kept.taking !== undefined || kept.epoch > epoch) return undefined;
-      if (!(await keptForRaise(store.settings, await store.runs.get(runId), runId, kept))) return undefined;
+      if (!(await keptPastEnd(store.settings, await store.runs.get(runId), runId, kept))) return undefined;
       const leftMs = kept.until - (await store.sealedKeys.clock());
       return leftMs > 0 ? { id: kept.id, leftMs } : undefined;
     } catch {
@@ -334,7 +335,7 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: Pick<Claim, 
     const swept = await sweepKeptComputers({ store, computers, env: deps.env, sealKey: deps.sealKey, ...(self ? { self } : {}), ...(deps.mountControl ? { mountControl: deps.mountControl } : {}), log, leftStart: {}, only: runId }, secrets);
     for (const words of swept?.failed ?? []) log(`run ${runId} is purged, but its kept computer could not be ended, so it is left to the computer janitor: ${redactedProviderText(words, [...secrets])}`);
   };
-  /** A cancel or a purge of a stopped run is written with no runner to end it (store cancelStopped, runs.purge), so the
+  /** A cancel or a purge of a stopped run, and a purge of a completed one, is written with no runner to end it (store cancelStopped, runs.purge), so the
    *  run is read until the keep's time, and either ends its computer at once. A follow-up ends the watch: the run is a
    *  claim's again. A row gone leaves it to the janitor, as a process gone does: no end can tell whose it was. */
   const watchForCancel = (claim: Pick<Claim, "runId" | "epoch" | "startedAt">, leftMs: number): void => {
@@ -342,7 +343,7 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: Pick<Claim, 
     const look = async (): Promise<void> => {
       const read = await store.runs.get(claim.runId).then((run) => ({ run }), () => undefined);
       if (!read) return next();
-      if (read.run?.state !== "stopped" || read.run.startedAt !== claim.startedAt) return;
+      if ((read.run?.state !== "stopped" && read.run?.state !== "ended") || read.run.startedAt !== claim.startedAt) return;
       if (read.run.purgedAt != null) await endPurged(claim.runId);
       else if (read.run.outcome === "cancelled") await end(claim);
       else next();

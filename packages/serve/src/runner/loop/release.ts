@@ -1,11 +1,11 @@
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { type Harness, ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
-import type { ParkCause } from "../../workspace/computer-kept.js";
+import type { KeepCause } from "../../workspace/computer-kept.js";
 import { KINDS } from "../journal-kinds.js";
 import { type LoopDeps, type LoopEnd, RELEASE_MARGIN_MS, releaseBoundMs } from "../loop-contract.js";
 import type { Gate } from "../loop.js";
 
-type PassRelease = (how: { readonly parked?: ParkCause }) => Promise<void>;
+type PassRelease = (how: { readonly parked?: KeepCause }) => Promise<void>;
 /** What a hook that waits on a last copy is lent: `extend`, `ms` more on the bound it runs under, for work that still gets
  *  further; `leaving`, whether it should stop waiting, for one whose work the release takes on; `ending`: this is the
  *  run's end, so its computer goes for good, not a park or a hand-over. */
@@ -33,7 +33,7 @@ export function createReleaseWindow(deps: Pick<LoopDeps, "releaseBy" | "releaseB
       readonly settle?: readonly SettleHook[];
     };
   } | undefined;
-  readonly parked: ParkCause | undefined;
+  readonly parked: KeepCause | undefined;
   /** The loop's first stop was its runner's shutdown: the run goes to another runner's claim, and its release keeps the
    *  computer for it as a park does (ParkCause "shutdown"). */
   readonly shutDown?: boolean;

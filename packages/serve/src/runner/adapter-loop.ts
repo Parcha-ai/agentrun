@@ -150,7 +150,7 @@ import { HELD_KIND, heldWords } from "../computer-held.js";
 import { CALL_KIND, COMPUTER_CALL, PROCESS_WATCH } from "../computer-channel.js";
 import { COMPUTER_CALLS, type ComputerCallRecord, recordingCalls } from "../computer-calls.js";
 import type { LoopComputer } from "./computer-channel.js";
-import type { ParkCause } from "../workspace/computer-kept.js";
+import type { KeepCause, ParkCause } from "../workspace/computer-kept.js";
 import type { LeftCommand, LeftEnd } from "../workspace/open-commands.js";
 import type { ScriptComputer } from "../workspace/run-tools.js";
 import { journalSessions } from "./sessions.js";
@@ -400,11 +400,16 @@ export interface AdapterRunSpec {
    *  Harness are closed, when its pass ends (a restart's included) and at the run's end. Never throws out: a failure is
    *  logged, and the end stands. `parked`: the pass ended in a park, for that cause, which keeps the run's computer
    *  (`keptWords`) and says the cause on its owner's live view. */
-  readonly release?: (how?: { readonly parked?: ParkCause }) => Promise<void>;
+  readonly release?: (how?: { readonly parked?: KeepCause }) => Promise<void>;
   /** The run's pull request checkout removed from its folder (pr-checkout.ts), once; the release finds it done. The run's
    *  end calls it before its commit, so no run reads final while its folder still holds the pull request's code. Never
    *  throws out: a failure is logged. Absent: the run has no checkout. */
   readonly endCheckout?: () => Promise<void>;
+  /** A computer its agent keeps after a turn (ClaimComputer.keepsFor), asked at the run's end: undefined where this
+   *  claim's is not kept (turned off since). `removeCheckout` takes the checkout alone, with no tools' end, so what the
+   *  run left running goes on; `keep` writes the keep before the end is committed and answers the timeline's line,
+   *  undefined where nothing is kept. */
+  readonly keepAfterEnd?: () => { removeCheckout(): Promise<void>; keep(harness: Harness): Promise<string | undefined> } | undefined;
   /** How many running background commands were ended with this run, read after `endCheckout`. Absent: 0. */
   readonly backgroundEnded?: () => number;
   /** A park of this pass keeps the run's desktop, phone or sandbox for its resume (computer-for-claim.ts ClaimComputer.keeps): the
@@ -1198,7 +1203,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   const callsEnd = new AbortController();
   const projectCall = <T>(call: () => Promise<T>, strict = !!specNow?.projectCheckpoint): Promise<T> => strict ? projectWork.run(call) : call();
   /** The current pass ended in a park that keeps its computer (keepAtPark), for this cause, until its release reads it. */
-  let parkedNow: ParkCause | undefined;
+  let parkedNow: KeepCause | undefined;
   /** A cap refusal of a request of the end-of-run turn, until that turn's ask reads it: the run has answered, so it parks
    *  nothing; the ask fails in the refusal's words, and the learning is dropped visibly (reflect-hook.ts CAP_REFUSAL:
    *  learning_bound). Its requests are admitted under learning's ceiling (capAdmitting), never the run's cap alone. An
@@ -5830,8 +5835,13 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       await race;
       clearTimeout(timer);
     };
+    // A computer its agent keeps after a turn is kept at an end a follow-up can go on from: a turn that completed, or one
+    // a person stopped. Decided before the tools' end, which would end what the run left running on it.
+    const goesOn = (end: EndData): boolean => end.state === "ended" || (stoppedByPerson(end) && personsStop(loopStop.snapshot.reason));
+    const keeping = goesOn(base) ? specNow?.keepAfterEnd?.() : undefined;
     // The pull request's checkout goes before the end is committed: a run that reads final never still holds its code.
-    await specNow?.endCheckout?.();
+    if (keeping) await keeping.removeCheckout();
+    else await specNow?.endCheckout?.();
     // A CLI's own session goes before the end is committed, as its checkout does: the end lets the claim go (an ending
     // patch clears its runner), and a message sent the moment the run reads ended reopens it onto a new session on the
     // same thread, never beside this one still closing. Closed before the end's patch and its late stop are read, so a
@@ -5845,6 +5855,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // Each computer's time booked up to now, the project capture's and the checkout's and session's close included,
     // before the end's patch reads the cost (releaseHost's `end` left it owed).
     await settleHost(on);
+    // The keep's row is there before the end: a message sent the moment the run reads ended finds its computer. One not
+    // written ends the tools as at any end.
+    const keptWords = await keeping?.keep(on);
+    if (keeping && !keptWords) await specNow?.endCheckout?.();
     // The amendment and the end share a writer. Waiting inside the end's
     // commit would put the charge behind the very commit waiting for it.
     if (specNow?.runCap?.drainReports) await reports.finish();
@@ -5960,6 +5974,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         if (noAnswerAtCap && keptAt === undefined && data.state === "ended") await tx.appendEntry(conversation.id, noAnswerAtCapEntry(now()));
         const endedBackground = specNow?.backgroundEnded?.() ?? 0;
         if (endedBackground > 0) await tx.appendEntry(conversation.id, endedBackgroundEntry(endedBackground, keptAt ?? now()));
+        if (keptWords && goesOn(data)) await tx.appendEntry(conversation.id, { kind: HOST_PHASE, data: { summary: keptWords, at: now(), tells: "computer_held" satisfies HostStep } as unknown as JsonValue });
         return tx.appendEntry(conversation.id, { kind: KINDS.end, data: data as unknown as JsonValue });
       }, context);
     } catch (error) {
@@ -5968,6 +5983,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       throw error;
     }
     await ended;
+    // Its release keeps the computer, as a park's does (a cancel that came as the run ended releases it).
+    if (keptWords && goesOn(data)) parkedNow = "ended";
     for (const callId of recordEnds) ends.noteEnd(callId, "refused", notRun);
     for (const callId of cutOpen) ends.noteEnd(callId, "interrupted");
     const repairing = endRepair ? { endRepair } : {};

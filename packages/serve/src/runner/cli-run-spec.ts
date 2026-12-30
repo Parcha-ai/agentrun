@@ -141,7 +141,7 @@ import { monidSaveOf } from "./monid-files.js";
 import { besideBuiltInWeb, builtInWebOn, pinLessLeftOut, monidSchemaOf, monidWhereHeld, withMonid } from "./monid-run.js";
 import { verifyPlacedProject, movedSkills } from "../source-sync/claim.js";
 import { projectCheckpointForRun } from "./project-checkpoint.js";
-import { keepOf, registerComputerRelease } from "./final-sync.js";
+import { keepAfterEndOf, keepOf, registerComputerRelease } from "./final-sync.js";
 import { sourceAuxiliaryAdmitter } from "../source-sync/auxiliary.js";
 import { agentOfRun, routeTrace } from "../otel/genai.js";
 import { HOST_PHASE, USER_SHELL } from "../timeline/index.js";
@@ -1606,6 +1606,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     ...(projectCheckpoint ? { projectCheckpoint } : {}),
     endCheckout: () => holds.endCheckout(),
     backgroundEnded: () => (tools?.backgroundEnded() ?? 0) + (projectCheckpoint?.backgroundEnded() ?? 0),
+    ...keepAfterEndOf(computer, launch, holds),
   };
 }
 

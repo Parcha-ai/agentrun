@@ -64,7 +64,7 @@ import { deleteDisk } from "./archil-disks.js";
 import { archilAccount, archilKeyEnv, regionalArchilKey, withArchilKey } from "./archil-key.js";
 import { archilHasExec, removeRunMountTokens } from "./archil-mount-credential.js";
 import type { ComputerDeps } from "./computer-deps.js";
-import { endingKeptMachine, finishedKept, type Kept, KEPT_DELETE_MS, keptForRaise, keptKeyOf, type KeptHolder, type KeptMountRevoke, keptOf, type KeptSweep, sweepKept } from "./computer-kept.js";
+import { endingKeptMachine, finishedKept, type Kept, KEPT_DELETE_MS, keptPastEnd, keptKeyOf, type KeptHolder, type KeptMountRevoke, keptOf, type KeptSweep, sweepKept } from "./computer-kept.js";
 import { MOUNT_TTL_MS } from "./archil-claim.js";
 import { storeLedger } from "./computer-ledger.js";
 import { type MountRevokeStart, sweepMountRevokes } from "./mount-revoke-left.js";
@@ -359,11 +359,12 @@ function thisServers(provider: ComputerProvider, store: JanitorDeps["store"], ou
       unread.set(info.ref.id, error instanceof Error ? error.message : String(error));
     }
   };
-  /** Whether `info` is the machine a stop at the run's cap left for its raise, its keep's time still ahead. */
+  /** Whether `info` is the machine the run's end left (keptPastEnd: for a cap's raise, or the next message), its keep's
+   *  time still ahead. */
   const forRaise = async (info: ComputerInfo, run: RunRow): Promise<boolean> => {
     if (!settings) return false;
     const row = keptOf(await settings.get(keptKeyOf(run.id)).catch(() => undefined));
-    if (!row || row.ending || row.ended || row.id !== info.ref.id || !(await keptForRaise(settings, run, run.id, row))) return false;
+    if (!row || row.ending || row.ended || row.id !== info.ref.id || !(await keptPastEnd(settings, run, run.id, row))) return false;
     return (await store.sealedKeys.clock()) < row.until;
   };
   const recoverTerminal = terminalRecovery ? async (info: ComputerInfo): Promise<boolean> => {

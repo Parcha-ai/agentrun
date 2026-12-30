@@ -1,5 +1,5 @@
 // An agent's computer, its one setting for where its tools run (Settings → Computers): `computer: { kind, provider?,
-// image?, gpu?, persistent?, surface?, exec?, record?, needs?, volumes? }` on its revision. kind is none, sandbox, desktop, phone, browser or embedded;
+// image?, gpu?, persistent?, surface?, exec?, record?, needs?, volumes?, keep_minutes? }` on its revision. kind is none, sandbox, desktop, phone, browser or embedded;
 // provider names one of the computer providers (the computer package's kind registry), and is absent for none; image
 // names one the provider offers for the kind, and absent is the kind's default; a sandbox's gpu is { type, count };
 // persistent: true keeps the agent's own computer between its runs, where the configuration declares persistence. A
@@ -13,6 +13,7 @@ import { type CallerImage, checkVolumes, configurationOf, imageSpecIssues, isIma
 import { needsIssues } from "./computer-needs.js";
 import { recorderMissing } from "./computer-record.js";
 import type { InputIssue } from "./errors.js";
+import { KEEP_MS } from "./workspace/computer-kept.js";
 import { MAX_ASKED_NAME } from "./volume-owner.js";
 
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
@@ -36,9 +37,9 @@ export type ComputerSurface = (typeof COMPUTER_SURFACES)[number];
  *  desktop or a phone may say its surface, and `exec: false`: the agent gets no shell and starts no program on it. */
 export type ComputerSetting =
   | { readonly kind: "none" }
-  | { readonly kind: "sandbox"; readonly provider: string; readonly image?: CallerImage; readonly gpu?: GpuSetting; readonly cpus?: number; readonly memory_mb?: number; readonly persistent?: boolean; readonly needs?: readonly string[]; readonly volumes?: Readonly<Record<string, string>> }
-  | { readonly kind: "desktop"; readonly provider: string; readonly image?: string; readonly cpus?: number; readonly memory_mb?: number; readonly persistent?: boolean; readonly surface?: ComputerSurface; readonly exec?: boolean; readonly record?: boolean }
-  | { readonly kind: "phone"; readonly provider: string; readonly image?: string; readonly persistent?: boolean; readonly surface?: ComputerSurface; readonly exec?: boolean; readonly record?: boolean }
+  | { readonly kind: "sandbox"; readonly provider: string; readonly image?: CallerImage; readonly gpu?: GpuSetting; readonly cpus?: number; readonly memory_mb?: number; readonly persistent?: boolean; readonly needs?: readonly string[]; readonly volumes?: Readonly<Record<string, string>>; readonly keep_minutes?: number }
+  | { readonly kind: "desktop"; readonly provider: string; readonly image?: string; readonly cpus?: number; readonly memory_mb?: number; readonly persistent?: boolean; readonly surface?: ComputerSurface; readonly exec?: boolean; readonly record?: boolean; readonly keep_minutes?: number }
+  | { readonly kind: "phone"; readonly provider: string; readonly image?: string; readonly persistent?: boolean; readonly surface?: ComputerSurface; readonly exec?: boolean; readonly record?: boolean; readonly keep_minutes?: number }
   | { readonly kind: "browser"; readonly provider: string; readonly image?: string; readonly persistent?: boolean; readonly record?: boolean }
   | { readonly kind: "embedded"; readonly provider: string; readonly image?: string; readonly persistent?: false };
 
@@ -117,6 +118,12 @@ const OPTIONAL: Readonly<Record<string, { readonly kinds?: readonly ComputerKind
     kinds: ["sandbox"],
     check: needsIssues,
   },
+  // Whole minutes the computer is kept after a turn's end or a person's stop, for the run's next message, as a waiting
+  // run's is (workspace/computer-kept.ts), and at most as long. Absent: it goes at the turn's end.
+  keep_minutes: {
+    kinds: ["sandbox", "desktop", "phone"],
+    check: (value, field) => (Number.isInteger(value) && (value as number) >= 1 && (value as number) <= KEEP_MS / 60_000 ? [] : [{ field, reason: "wrong_type", message: `${field} is a whole number of minutes from 1 to ${KEEP_MS / 60_000}: how long the computer is kept after a turn for the run's next message; absent, it goes at the turn's end` }]),
+  },
   // Named volumes of the provider's account, by the absolute path each is mounted at: made where missing, kept after
   // the computer (the computer package's checkVolumes: the paths and names it takes, each name MAX_ASKED_NAME characters
   // at most, volume-owner.ts). Whether the provider mounts them is the claim's check (resolve-computer.ts).
@@ -186,6 +193,7 @@ export function computerIssues(value: unknown, field: string): InputIssue[] {
   if (isImageSpec(value.image) && kind !== "sandbox") return bad("not_allowed", `only a sandbox computer starts from an image built from a spec, not a ${kind} one`, `Give ${field}.image an image's name.`);
   const issues = Object.entries(OPTIONAL).flatMap(([key, { check }]) => (value[key] === undefined ? [] : check(value[key], `${field}.${key}`)));
   if (issues.length > 0 || value.persistent !== true) return issues;
+  if (value.keep_minutes !== undefined) return [{ field: `${field}.keep_minutes`, reason: "not_allowed", message: "an agent's own computer is kept between its runs anyway", fix: `Remove ${field}.keep_minutes, or ${field}.persistent.` }];
   if (isImageSpec(value.image)) return [{ field: `${field}.persistent`, reason: "not_allowed", message: "an agent's own computer, kept between its runs, starts from its provider's images, not one built from a spec", fix: `Remove ${field}.persistent, or give ${field}.image an image the provider offers.` }];
   return persistenceIssues(kind, value.provider, typeof value.image === "string" ? value.image : undefined, `${field}.persistent`);
 }

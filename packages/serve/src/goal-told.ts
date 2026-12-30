@@ -12,20 +12,25 @@ import { type Store, StoreLaunchMissing } from "./store/store.js";
 import type { HookGoal } from "./trigger-launch-hook.js";
 import { isObject } from "./validate.js";
 import { settingOf } from "./workspace/computer-for-claim.js";
+import { readKept } from "./workspace/computer-kept.js";
 
-/** `computerGone`: the run's computer was its own for that turn alone, so it went as the run slept, and all on it but the run's folder. */
+/** `computerGone`: the run's computer was its own for that turn alone, so it went as the run slept, and all on it but the run's folder.
+ *  Never while it is still kept for the next message (computer-kept.ts). */
 export type GoalTold = { readonly shown: GoalShown; readonly mark: HookGoal; readonly computerGone: boolean };
 
 /** Whether run `runId`'s computer goes at each of its ends (workspace/run-end-computers.ts): one a provider made for the run,
  *  not the agent's own (`persistent`), a paired one or a board. */
-async function goesAtItsEnd(store: Pick<Store, "runs" | "agents">, runId: string, launch: ReturnType<typeof readLaunchBody> | undefined): Promise<boolean> {
+async function goesAtItsEnd(store: Pick<Store, "runs" | "agents" | "settings" | "sealedKeys">, runId: string, launch: ReturnType<typeof readLaunchBody> | undefined): Promise<boolean> {
   const run = launch && (await store.runs.get(runId));
   if (!run) return false;
   const setting = await settingOf({ revisionId: run.revisionId, ...(launch?.place ? { place: launch.place } : {}) }, store);
-  return setting !== undefined && setting.kind !== "none" && setting.kind !== "embedded" && setting.persistent !== true && PROVIDERS.some(({ id }) => id === setting.provider);
+  if (setting === undefined || setting.kind === "none" || setting.kind === "embedded" || setting.persistent === true || !PROVIDERS.some(({ id }) => id === setting.provider)) return false;
+  if (!setting.keep_minutes) return true;
+  const kept = await readKept(store.settings, runId);
+  return !kept || kept.ending === true || kept.ended === true || kept.until <= (await store.sealedKeys.clock());
 }
 
-export async function goalTold(store: Pick<Store, "readJournal" | "commands" | "triggers" | "runs" | "agents">, runId: string, context: Context): Promise<GoalTold | undefined> {
+export async function goalTold(store: Pick<Store, "readJournal" | "commands" | "triggers" | "runs" | "agents" | "settings" | "sealedKeys">, runId: string, context: Context): Promise<GoalTold | undefined> {
   const row = await store.runs.launch(runId).catch((error: unknown) => (error instanceof StoreLaunchMissing ? undefined : Promise.reject(error)));
   const launch = row && readLaunchBody(row.body);
   const all = await journalRecords(store.readJournal(runId), context);

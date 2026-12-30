@@ -89,7 +89,7 @@ import { byProvider, noteStart, type StartNote } from "./provider-last-start.js"
 import { bookOwed, type ComputeLedger, type ComputeMeter, computeMeter, type ComputeMeterOptions, teeMeter, unsized } from "../compute-cost.js";
 import { type OwnedComputerRow, StoreLaunchMissing } from "../store/index.js";
 import { readLaunchBody } from "../run-launch.js";
-import { bounded, capKeepKeyOf, capKeepOf, deleteKept, endedOrRevoked, endKept, finishedKept, HANDOVER_KEEP_MS, heldElsewhere, keepKept, KEEP_MS, keepWithdrawn, KEPT_DELETE_MS, type Kept, keptBy, type KeptHolder, keptTaken, KEPT_METHODS, type ParkCause, type ParkedEnd, ownUntil, pinnedOf, readKept, restampKept, restoreKept, returningWords, SAVE_KEPT_MS, SAVE_STAMP_MS, savingKept, stillKept, takeHandedOver, TAKE_PAUSED_MS, takeKept, takenOver, untakeKept, type Untold, waitingKept, wakingKept } from "./computer-kept.js";
+import { bounded, capKeepKeyOf, capKeepOf, deleteKept, endedOrRevoked, endKept, finishedKept, HANDOVER_KEEP_MS, heldElsewhere, keepKept, KEEP_MS, keepWithdrawn, KEPT_DELETE_MS, type Kept, keptBy, type KeptHolder, keptTaken, KEPT_METHODS, type KeepCause, type ParkedEnd, endKeepOf, ownUntil, pinnedOf, readKept, restampKept, restoreKept, returningWords, SAVE_KEPT_MS, SAVE_STAMP_MS, savingKept, stillKept, takeHandedOver, TAKE_PAUSED_MS, takeKept, takenOver, untakeKept, type Untold, waitingKept, wakingKept } from "./computer-kept.js";
 import { expiryResult, keeperResult, type KeptResult, noKeptReason, provesReplacement, replacementOf, restoredResult } from "./kept-result.js";
 import { type ProviderLedger, storeLedger } from "./computer-ledger.js";
 import { type Left, leaveComputer, takeLeft } from "./computer-left.js";
@@ -468,7 +468,14 @@ export interface ClaimComputer {
    *  A shutdown's (`shutdown`) keeps it for another runner's claim, so one only this runner reaches (pinnedOf) is
    *  released as `release` does, and one whose last sync failed or has not answered is kept: that claim pulls its folder whole.
    *  Idempotent with `release`. */
-  park?(cause: ParkCause): Promise<boolean>;
+  park?(cause: KeepCause): Promise<boolean>;
+  /** For how many minutes this computer is kept after the run's turn (the setting's `keep_minutes`), where it is one a
+   *  park keeps. Absent: it goes at the turn's end. */
+  readonly keepsFor?: number;
+  /** Writes that keep, its row and its note, before the run's end is committed, so the next message's claim finds it and
+   *  the end's own deleters leave it (computer-kept.ts keptPastEnd). The claim's release then keeps it (park("ended")).
+   *  False: nothing is kept. Present with `keepsFor`. */
+  keepAfterEnd?(): Promise<boolean>;
   /** The claim's release at a claim its runner lost while it goes on claiming (LoopDeps.claimLost): a computer it `keeps`
    *  is left running for LEFT_MS for the same runner's next claim of the run (computer-left.ts), its live view and hold
    *  ended, its connection closed and its meter stopped, but the machine and its mount credential left as they are, and
@@ -3627,7 +3634,7 @@ export async function computerForClaim(
   /** Whether the folder a park for `cause` would keep is on its disk, its last copy made here where none was before, once.
    *  Always true at a runner's shutdown, which keeps the computer whatever that copy answered. */
   let landing: Promise<boolean> | undefined;
-  const landed = (cause?: ParkCause): Promise<boolean> =>
+  const landed = (cause?: KeepCause): Promise<boolean> =>
     (landing ??= (async () => {
       // A final sync made before this park (finalSync, the spec's beforeRelease) that failed, or that has not answered
       // (its hook gave up at its deadline): the folder it would keep did not land, and a sync now would queue behind the
@@ -3636,6 +3643,8 @@ export async function computerForClaim(
       // takes it back pulls the folder whole (pullFolder).
       const cut = cause === "shutdown" && finalTaken !== undefined && finalTaken.answered !== "ok";
       if (finalTaken && finalTaken.answered !== "ok" && !cut) return false;
+      // A turn's end has just had its folder's last copy: another would only hold up the end.
+      if (cause === "ended" && finalTaken) return true;
       // A synced folder's own sync at the keep (what was written since its final sync landed) has the final sync's bound
       // (FINAL_SYNC_MS): one that has not landed by then keeps nothing (a shutdown keeps its computer, as above), and the
       // computer goes as at the run's end, never holding the park. An Archil mount's (its modes and links recorded,
@@ -3670,7 +3679,7 @@ export async function computerForClaim(
    *  Every write is under this claim (keepKept's claim, the store's fence): one that lost the run by now (its lease ran
    *  out, another claim may have parked and kept since) writes and marks nothing. No clock read, no row, a row this park
    *  may not write over, or a claim fenced: undefined, and the park keeps nothing. */
-  const keepRow = (deadline?: number, handover?: DialHandover, cause?: ParkCause): Promise<Reservation | undefined> =>
+  const keepRow = (deadline?: number, handover?: DialHandover, cause?: KeepCause): Promise<Reservation | undefined> =>
     closing.reserve(async () => {
       if (!closing.available(keepsNow()) || !settings) return undefined;
       // A shutdown's row waits for no copy: the computer is kept whatever that answers, and a runner ended before it
@@ -3700,7 +3709,7 @@ export async function computerForClaim(
   /** `kept`, a row written before the folder's last copy, once that copy was made or given up: its time counted again
    *  from now, or no later than `deadline`. The computer is kept whatever the copy answered, for the runner closes. Any
    *  other row comes after its copy, and stands as it is. */
-  const landedAfter = async (kept: Reservation | undefined, cause: ParkCause, deadline?: number): Promise<Reservation | undefined> => {
+  const landedAfter = async (kept: Reservation | undefined, cause: KeepCause, deadline?: number): Promise<Reservation | undefined> => {
     if (!kept || !settings || !(ahead || cause === "shutdown")) return kept;
     await landed(ahead ? "shutdown" : cause);
     if (!ahead || (stampedAfter && deadline === undefined)) return kept;
@@ -3725,6 +3734,21 @@ export async function computerForClaim(
     ...(held ? { held } : {}),
     ...launchFields(outcome, runComputer),
     ...(keepsKind ? { keeps: keepsKind } : {}),
+    ...(keepsKind && setting?.keep_minutes ? {
+      keepsFor: setting.keep_minutes,
+      async keepAfterEnd(): Promise<boolean> {
+        // A closing runner reaches a computer only it reaches no longer, and the next message's claim is another's.
+        if (deps.close?.closing() && closing.available(keepsNow())?.pinned) return false;
+        // An archived run, or a run of an archived agent, takes no message. A read that fails keeps nothing.
+        const archived = await Promise.all([store.runs?.get(launch.runId), launch.agentId === undefined ? undefined : store.agents.get(launch.agentId)])
+          .then(([run, agent]) => run?.archivedAt != null || agent?.archivedAt != null, () => true);
+        if (archived) return false;
+        const deadline = now() + setting.keep_minutes! * 60_000;
+        const kept = await landedAfter(await keepRow(deadline, undefined, "ended"), "ended", deadline);
+        if (!kept || !settings) return false;
+        return settings.put(capKeepKeyOf(launch.runId), endKeepOf(kept.row, launch.epoch)).then(() => true, () => false);
+      },
+    } : {}),
     ...(takenBack !== undefined && folderHeld.whole ? { savedWhole: takenBack } : {}),
     ...(meter ? { settle: async () => {
       await meter.stopAll();
@@ -3809,7 +3833,7 @@ export async function computerForClaim(
       leaveComputer({ runId: launch.runId, server: launch.server, startedAt: launch.startedAt, holder, epoch: keeps.epoch, provider: keeps.entry, kind: keeps.kind, id: ref.id, name: ref.name, ...(resolved.folder ? { folder: resolved.folder } : {}), ...(disk ? { disk } : {}), ...(region ? { region } : {}), ...(daemons.has(ref.id) ? { daemon: daemons.get(ref.id)! } : {}), ...stillUntold(keeps.computer), drop }, undefined, deps.log ?? stderrLog);
       return true;
     },
-    async park(cause: ParkCause): Promise<boolean> {
+    async park(cause: KeepCause): Promise<boolean> {
       // A shutdown hands the run to another runner: a computer only this one reaches is no use to that claim.
       // One that dials is handed over instead, where this runner does so (dial-handover.ts).
       const handover = cause === "shutdown" ? handoverOf(closing.available(keepsNow())) : undefined;
@@ -3832,9 +3856,15 @@ export async function computerForClaim(
       }
       // Another runner saves the folder from here on, once this claim is let go: what this one still has out is cut first.
       if (cause === "shutdown") folderHeld.cut?.abort(new Error("the run's computer was handed to its next runner"));
+      const row: Kept = kept.row;
+      // After a turn's end the run reads final before this release: a follow-up's claim may have the computer already, or
+      // its end may have begun. Either way nothing more of this claim reaches it (release leaves it, or lets it go).
+      if (cause === "ended" && !(await stillKept(settings, launch.runId, row))) {
+        await release();
+        return true;
+      }
       keeps.computer.keep?.();
       const ref = keeps.computer.ref;
-      const row: Kept = kept.row;
       /** The keep's end on this process's clock: its length from the stamp, its own timer and its live view count from it. */
       const localUntil = kept.stamped + kept.keepMs;
       const liveUsage = async (): Promise<boolean> =>
@@ -3849,16 +3879,18 @@ export async function computerForClaim(
       // (capabilities.parks) pauses it then (release stop): its memory, processes and mount kept, no compute while the
       // run waits, and the resume's attach runs it again. A pause that fails leaves it running, kept as any other is.
       const close = closing.publish((async () => {
-        // The recording pauses: the claim that resumes the run goes on in a new file.
-        await Promise.all(recordings.map((one) => one.stop("parked")));
+        // The recording pauses: the claim that resumes the run goes on in a new file. A turn's end ends it, and the live
+        // view with it, as at any end.
+        await Promise.all(recordings.map((one) => one.stop(cause === "ended" ? "released" : "parked")));
         // The viewer counts down on this process's clock, so it is told the end on it.
-        await Promise.resolve(view?.close({ parked: cause, until: localUntil })).catch(() => undefined);
+        await Promise.resolve(view?.close(cause === "ended" ? "released" : { parked: cause, until: localUntil })).catch(() => undefined);
         endHold();
         await keeps.computer.close();
         handover?.letGo(ref.name);
         // Its recordings' files on the run's disk before the claim lets its disk go: a resumed run may be another runner's.
         await Promise.all(recordings.map((one) => one.kept()));
-        if (keeps.provider.capabilities().parks === "pause") {
+        // Not where a follow-up's claim took it meanwhile: the pause would stop what that claim is doing on it.
+        if (keeps.provider.capabilities().parks === "pause" && (cause !== "ended" || (await stillKept(settings, launch.runId, row)))) {
           const paused = await keeps.provider.release(ref, "stop").catch((error: unknown) => ({ ok: false as const, error: { message: error instanceof Error ? error.message : String(error) } }));
           if (!paused.ok) (deps.log ?? stderrLog)(`the ${keeps.kind} kept for run ${launch.runId} was left running, as its pause failed: ${paused.error.message}`);
         }

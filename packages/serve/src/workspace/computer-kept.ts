@@ -83,6 +83,10 @@ export const HANDOVER_KEEP_MS = 2 * 60_000;
  *  on, and no other is kept for it, computer-for-claim.ts park). */
 export type ParkCause = "approval" | "answer" | "cap" | "refusal" | "stale" | "workflow" | "delivery" | "idle" | "shutdown";
 
+/** Why a claim keeps its computer at its release: a park, or `ended`: the run's turn is over and its agent keeps the
+ *  computer for a while (the setting's `keep_minutes`). */
+export type KeepCause = ParkCause | "ended";
+
 /** The live view's end at a park: why it parked, and the time its computer is kept until (ms), on the parking process's
  *  own clock (the viewer counts down from it there), not the row's store-clock `until`. */
 export type ParkedEnd = { readonly parked: ParkCause; readonly until: number };
@@ -169,6 +173,29 @@ export async function parkedAtCap(settings: Pick<KeptSettings, "get">, runId: st
 export async function keptForRaise(settings: Pick<KeptSettings, "get">, run: RunRow | undefined, runId: string, kept: Kept): Promise<boolean> {
   if (!run || run.purgedAt != null || run.startedAt !== kept.started || !((run.state === "running" && run.runner === null) || (run.state === "stopped" && run.outcome === "stopped"))) return false;
   return parkedAtCap(settings, runId, kept);
+}
+
+/** The note of a keep past a turn's end, under capKeepKeyOf: which keep it is about, and the claim that ended its turn.
+ *  Its `after` keeps it from reading as a cap's note, here and in a build that knows no such keep, which ends the
+ *  computer at the run's end as before. */
+export const endKeepOf = (kept: Pick<Kept, "id" | "epoch" | "until">, claim: number) => ({ ...capKeepOf(kept), after: "end" as const, claim });
+
+/** Whether `kept` stays although the run's turn is over: its agent keeps the computer for the next message, after a turn
+ *  that completed or one a person stopped, and its follow-up may be on its way. Never a run cancelled, failed or purged,
+ *  nor one a later claim has ended again since (it did not take this computer). A read that fails answers false. */
+async function keptForFollowUp(settings: Pick<KeptSettings, "get">, run: RunRow | undefined, runId: string, kept: Kept): Promise<boolean> {
+  if (!run || run.purgedAt != null || run.startedAt !== kept.started || kept.ended) return false;
+  const final = (FINAL_STATES as readonly string[]).includes(run.state);
+  if (final && !(run.state === "ended" || (run.state === "stopped" && run.outcome === "stopped"))) return false;
+  const note = (await settings.get(capKeepKeyOf(runId)).catch(() => undefined)) as { claim?: unknown } | undefined;
+  if (typeof note?.claim !== "number" || JSON.stringify(note) !== JSON.stringify(endKeepOf(kept, note.claim))) return false;
+  // The end's own write moves the run's epoch past its claim (run-patch.ts).
+  return !final || run.epoch <= note.claim + 1;
+}
+
+/** Whether `kept` stays for the run's next claim although the run's turn is over (keptForRaise, keptForFollowUp). */
+export async function keptPastEnd(settings: Pick<KeptSettings, "get">, run: RunRow | undefined, runId: string, kept: Kept): Promise<boolean> {
+  return (await keptForRaise(settings, run, runId, kept)) || keptForFollowUp(settings, run, runId, kept);
 }
 
 /** One conversation of the run (a sub-agent by its id; none: the main one) that worked on a computer lost since and
@@ -744,7 +771,7 @@ export async function sweepKept(deps: {
         continue;
       }
       const run = await deps.runs.get(runId);
-      const over = run === undefined || ((FINAL_STATES as readonly string[]).includes(run.state) && !(await keptForRaise(deps.settings, run, runId, kept)));
+      const over = run === undefined || ((FINAL_STATES as readonly string[]).includes(run.state) && !(await keptPastEnd(deps.settings, run, runId, kept)));
       if (kept.ended) {
         if (over && (await deps.settings.removeIf(row.key, kept))) await deps.settings.remove(capKeepKeyOf(runId));
         continue;

@@ -61,7 +61,7 @@ export type RevisionPlace = { mode: string; box?: string };
  *  sandbox's GPUs, a type its provider names and how many; `place` is its v2 view. `image`: one the provider offers for
  *  the kind, absent for its default. A desktop's or a phone's surface and exec: how the agent drives it, and whether it
  *  may run programs on it, and whether each run records a video of its screen. */
-export type RevisionComputer = { kind: string; provider?: string; image?: CallerImage; gpu?: { type: string; count: number }; cpus?: number; memory_mb?: number; persistent?: boolean; surface?: "code" | "tools"; exec?: boolean; record?: boolean; needs?: string[]; volumes?: Record<string, string> };
+export type RevisionComputer = { kind: string; provider?: string; image?: CallerImage; gpu?: { type: string; count: number }; cpus?: number; memory_mb?: number; persistent?: boolean; surface?: "code" | "tools"; exec?: boolean; record?: boolean; needs?: string[]; volumes?: Record<string, string>; keep_minutes?: number };
 /** A revision's tool settings as its body keeps them: a map of a tool's key to its settings ({provider?, permission?,
  *  pin?}), checked and made canonical by the caller (agents-store.ts, through tool-plane's settingsIssues +
  *  canonicalToolSettings, the one copy). The store body holds it as it is given; this validator never reimplements it. */
@@ -102,7 +102,7 @@ function placeOf(place: unknown): RevisionPlace {
 const GPU_TYPE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 /** The keys a body's computer keeps. */
-const COMPUTER_KEYS: ReadonlySet<string> = new Set(["kind", "provider", "image", "gpu", "cpus", "memory_mb", "persistent", "surface", "exec", "record", "needs", "volumes"]);
+const COMPUTER_KEYS: ReadonlySet<string> = new Set(["kind", "provider", "image", "gpu", "cpus", "memory_mb", "persistent", "surface", "exec", "record", "needs", "volumes", "keep_minutes"]);
 
 /** A computer as a body keeps it: `{kind, provider?, image?, gpu?, persistent?, surface?, exec?, record?, needs?}`,
  *  nothing else: kind and provider ids, image a name with no spaces around it or a spec to build (image-spec.ts), gpu
@@ -123,6 +123,8 @@ function computerOf(computer: unknown): RevisionComputer {
   const { cpus, memory_mb: memoryMb } = computer as { cpus?: unknown; memory_mb?: unknown };
   if (cpus !== undefined && !(typeof cpus === "number" && Number.isFinite(cpus) && cpus > 0)) invalid("the computer's cpus is not a number of CPUs above 0");
   if (memoryMb !== undefined && !(Number.isSafeInteger(memoryMb) && (memoryMb as number) > 0)) invalid("the computer's memory_mb is not a whole number of MiB above 0");
+  const keepMinutes = (computer as { keep_minutes?: unknown }).keep_minutes;
+  if (keepMinutes !== undefined && !(Number.isSafeInteger(keepMinutes) && (keepMinutes as number) > 0)) invalid("the computer's keep_minutes is not a whole number of minutes above 0");
   const needs = (computer as { needs?: unknown }).needs;
   const needsIssue = needs === undefined ? undefined : needsIssues(needs, "the computer's needs")[0];
   if (needsIssue) invalid(needsIssue.message);
@@ -130,7 +132,7 @@ function computerOf(computer: unknown): RevisionComputer {
   const volumesIssue = volumes === undefined ? undefined : checkVolumes(volumes, { volumes: { via: "" } }, WORK, MAX_ASKED_NAME)[0];
   if (volumesIssue) invalid(`the computer's volumes: ${volumesIssue.message}`);
   const kept = gpu as { type: string; count: number } | undefined;
-  return { kind: ok.kind, ...(ok.provider !== undefined ? { provider: ok.provider } : {}), ...(ok.image !== undefined ? { image: typeof ok.image === "string" ? ok.image : keptImageSpec(ok.image) } : {}), ...(kept !== undefined ? { gpu: { type: kept.type, count: kept.count } } : {}), ...(cpus !== undefined ? { cpus: cpus as number } : {}), ...(memoryMb !== undefined ? { memory_mb: memoryMb as number } : {}), ...(ok.persistent !== undefined ? { persistent: ok.persistent } : {}), ...(ok.surface !== undefined ? { surface: ok.surface } : {}), ...(ok.exec !== undefined ? { exec: ok.exec } : {}), ...(ok.record !== undefined ? { record: ok.record } : {}), ...(needs !== undefined ? { needs: [...(needs as string[])] } : {}), ...(volumes !== undefined ? { volumes: { ...(volumes as Record<string, string>) } } : {}) };
+  return { kind: ok.kind, ...(ok.provider !== undefined ? { provider: ok.provider } : {}), ...(ok.image !== undefined ? { image: typeof ok.image === "string" ? ok.image : keptImageSpec(ok.image) } : {}), ...(kept !== undefined ? { gpu: { type: kept.type, count: kept.count } } : {}), ...(cpus !== undefined ? { cpus: cpus as number } : {}), ...(memoryMb !== undefined ? { memory_mb: memoryMb as number } : {}), ...(ok.persistent !== undefined ? { persistent: ok.persistent } : {}), ...(ok.surface !== undefined ? { surface: ok.surface } : {}), ...(ok.exec !== undefined ? { exec: ok.exec } : {}), ...(ok.record !== undefined ? { record: ok.record } : {}), ...(needs !== undefined ? { needs: [...(needs as string[])] } : {}), ...(volumes !== undefined ? { volumes: { ...(volumes as Record<string, string>) } } : {}), ...(keepMinutes !== undefined ? { keep_minutes: keepMinutes as number } : {}) };
 }
 
 /** The body of a new revision and the text of each skill it names (path to text), everything checked here, before any
