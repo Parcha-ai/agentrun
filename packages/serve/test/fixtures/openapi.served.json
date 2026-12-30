@@ -70731,6 +70731,11 @@
                                 "minimum": 0,
                                 "description": "What the refused request needs by itself: its input counted without this run's earlier answers and uncached, and the least output a run that has seen none needs. It is what a new run that carries the same input needs. Never below `needs_usd`, which this run's earlier answers can set lower. A figure to read: nothing is held at it. Absent when it is not known, and for a paid call."
                               },
+                              "work_needs_usd": {
+                                "type": "number",
+                                "minimum": 0,
+                                "description": "Room under the cap for the refused model request at its standalone bounds, with uncached input, to go without a wrap-up note and for its first tool call to pass the wrap-up gate. Never below `fresh_needs_usd`. Add spent and held amounts, any computer hold renewed on wake and the cost of the raise message. Absent when unknown, for paid tool refusals and on a plan."
+                              },
                               "least_cap_usd": {
                                 "type": "number",
                                 "exclusiveMinimum": 0,
@@ -75351,6 +75356,11 @@
                     "minimum": 0,
                     "description": "What the refused request needs by itself: its input counted without this run's earlier answers and uncached, and the least output a run that has seen none needs. It is what a new run that carries the same input needs. Never below `needs_usd`, which this run's earlier answers can set lower. A figure to read: nothing is held at it. Absent when it is not known, and for a paid call."
                   },
+                  "work_needs_usd": {
+                    "type": "number",
+                    "minimum": 0,
+                    "description": "Room under the cap for the refused model request at its standalone bounds, with uncached input, to go without a wrap-up note and for its first tool call to pass the wrap-up gate. Never below `fresh_needs_usd`. Add spent and held amounts, any computer hold renewed on wake and the cost of the raise message. Absent when unknown, for paid tool refusals and on a plan."
+                  },
                   "least_cap_usd": {
                     "type": "number",
                     "exclusiveMinimum": 0,
@@ -78170,6 +78180,11 @@
                     "type": "number",
                     "minimum": 0,
                     "description": "What the refused request needs by itself: its input counted without this run's earlier answers and uncached, and the least output a run that has seen none needs. It is what a new run that carries the same input needs. Never below `needs_usd`, which this run's earlier answers can set lower. A figure to read: nothing is held at it. Absent when it is not known, and for a paid call."
+                  },
+                  "work_needs_usd": {
+                    "type": "number",
+                    "minimum": 0,
+                    "description": "Room under the cap for the refused model request at its standalone bounds, with uncached input, to go without a wrap-up note and for its first tool call to pass the wrap-up gate. Never below `fresh_needs_usd`. Add spent and held amounts, any computer hold renewed on wake and the cost of the raise message. Absent when unknown, for paid tool refusals and on a plan."
                   },
                   "least_cap_usd": {
                     "type": "number",

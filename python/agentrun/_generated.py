@@ -2433,6 +2433,7 @@ class AgentRunsTopPending3(_AgentRunsTopPending3Required, total=False):
     held_usd: float
     needs_usd: float
     fresh_needs_usd: float
+    work_needs_usd: float
     least_cap_usd: float
     suggested_cap_usd: float
     allowance: AgentRunsTopPending3Allowance
@@ -3260,6 +3261,7 @@ class GetAgentResponseRunsTopPending3(_GetAgentResponseRunsTopPending3Required, 
     held_usd: float
     needs_usd: float
     fresh_needs_usd: float
+    work_needs_usd: float
     least_cap_usd: float
     suggested_cap_usd: float
     allowance: GetAgentResponseRunsTopPending3Allowance
@@ -4819,6 +4821,7 @@ class RunSummaryPending3(_RunSummaryPending3Required, total=False):
     held_usd: float
     needs_usd: float
     fresh_needs_usd: float
+    work_needs_usd: float
     least_cap_usd: float
     suggested_cap_usd: float
     allowance: RunSummaryPending3Allowance
@@ -8883,6 +8886,7 @@ class RunPending3(_RunPending3Required, total=False):
     held_usd: float
     needs_usd: float
     fresh_needs_usd: float
+    work_needs_usd: float
     least_cap_usd: float
     suggested_cap_usd: float
     allowance: RunPending3Allowance

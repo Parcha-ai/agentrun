@@ -57,6 +57,7 @@ export type Agent = {
         held_usd?: number;
         needs_usd?: number;
         fresh_needs_usd?: number;
+        work_needs_usd?: number;
         least_cap_usd?: number;
         suggested_cap_usd?: number;
         allowance?: {
@@ -748,6 +749,7 @@ export type RunSummary = {
     held_usd?: number;
     needs_usd?: number;
     fresh_needs_usd?: number;
+    work_needs_usd?: number;
     least_cap_usd?: number;
     suggested_cap_usd?: number;
     allowance?: {
@@ -1265,6 +1267,7 @@ export type Run = {
     held_usd?: number;
     needs_usd?: number;
     fresh_needs_usd?: number;
+    work_needs_usd?: number;
     least_cap_usd?: number;
     suggested_cap_usd?: number;
     allowance?: {

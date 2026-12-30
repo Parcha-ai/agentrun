@@ -123,7 +123,7 @@ export function createCap(options: CapOptions, seed: { costs?: { model: string; 
         ledger.hold(request.id, { usd: null });
       } else {
         try {
-          const judged = capRule.judge(request, { capUsd, spentUsd: ledger.spent(), heldUsd: ledger.held() });
+          const judged = capRule.judge(request, { capUsd, spentUsd: ledger.spent(), heldUsd: ledger.held(), ...(request.kind === "model" && request.alone ? { costs: ownCosts(request.model.id) } : {}) });
           admission = { id: request.id, ...judged };
         } catch (error) {
           if (error instanceof CapRefused) return refusing(request.id, error, extra);

@@ -50,7 +50,9 @@ test("a park's pending says what the step needs by itself, its input uncached: n
   assert.ok(cached.needs_usd < 0.05286 && cached.fresh_needs_usd === 0.05286, JSON.stringify(cached));
   assert.equal("fresh_needs_usd" in (await pendingOf({})), false);
   // It sizes nothing: the least cap and the raise offered are the same with it as without.
-  const { fresh_needs_usd: _fresh, ...rest } = known;
+  assert.ok(known.work_needs_usd >= known.fresh_needs_usd);
+  assert.equal("work_needs_usd" in (await pendingOf({})), false);
+  const { fresh_needs_usd: _fresh, work_needs_usd: _work, ...rest } = known;
   assert.deepEqual(rest, await pendingOf({}));
 });
 
@@ -149,4 +151,25 @@ test("on a run with allowances, a park's pending says what the refused step coul
 test("a park on a run without allowances carries no allowance", async () => {
   const { pending } = parkOf(await refusedFor(0.05, 0.01), 0.05);
   assert.equal("allowance" in pending, false, JSON.stringify(pending));
+});
+
+test("a paid tool refusal has no work figure and a plan still admits the request at zero", async () => {
+  const { cap } = capOn(0);
+  const refused = await cap.admit({ kind: "tool", name: "read", id: "read", holdUsd: 1, basis: "one call" }).catch((error) => error);
+  assert.equal("work_needs_usd" in parkOf(refused, 0).pending, false);
+  const plan = await cap.admit(modelRequest({ ...SONNET, plan: true }, 100, 1024, { alone: { inputTokensMax: 100 } }));
+  assert.equal(plan.heldUsd, 0);
+  assert.equal("workNeedsUsd" in plan, false);
+});
+
+test("the displayed spend and hold leave room at the strict note threshold after rounding", async () => {
+  const { cap } = capOn(0.05, { spentUsd: 0.01000049 });
+  await cap.admit({ kind: "tool", name: "read", id: "held", holdUsd: 0.02000049, basis: "one call" });
+  const request = modelRequest(SONNET, 10_000, 4_096, { cachedInputTokens: 9_000, alone: { inputTokensMax: 30_000 } });
+  const refusal = await cap.admit(request).catch((error) => error);
+  const p = parkOf(refusal, 0.05).pending;
+  // $0.1125 uncached input plus $0.06144 output, three times. Both displayed amounts round down.
+  assert.equal(p.work_needs_usd, 0.521821);
+  const raised = capOn(p.spent_usd + p.held_usd + p.work_needs_usd, { spentUsd: 0.03000098 }).cap;
+  assert.equal(raised.note(modelRequest(SONNET, 30_000, 4_096)), undefined);
 });
