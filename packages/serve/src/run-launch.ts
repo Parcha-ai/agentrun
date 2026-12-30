@@ -488,7 +488,7 @@ function panePin(value: unknown): value is McpPin {
 }
 
 const existingComputerOf = (value: unknown): ExistingMachine | undefined =>
-  isObject(value) && typeof value.provider === "string" && value.provider && typeof value.id === "string" && value.id && typeof value.folder === "string" && value.folder ? { provider: value.provider, id: value.id, folder: value.folder } : undefined;
+  isObject(value) && typeof value.provider === "string" && value.provider && typeof value.id === "string" && value.id && typeof value.region === "string" && value.region && typeof value.folder === "string" && value.folder ? { provider: value.provider, id: value.id, region: value.region, folder: value.folder } : undefined;
 
 /** A launch body read back into a `RunLaunch`, with the input-origin fail-safe applied through the body's own trigger, or
  *  undefined when the body is not one (not an object, or it names no place: a damaged or hand-edited body). */

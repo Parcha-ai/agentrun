@@ -39,7 +39,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { ATTACH_PATH, AttachHub } from "@parcha/agentrun-computer";
 import { type AttachTiming, bearerOf, createAttachRoutes, denyAttach as deny, sha256Hex } from "./computer-attach.js";
 import type { RunnerDial } from "./dial-handover.js";
-import { dialHandover } from "./env-switch.js";
+import { dialHandover, ownedComputersOn } from "./env-switch.js";
 import { isTokenSha256, LOOPBACK, relayCheckOf, RELAY_TOKEN_HEADER, relayProofs, runnerLiveOf } from "./live-reach.js";
 import { logLine } from "./print.js";
 import { PRESENCE_RENEW_MS, type Presence } from "./runner/presence.js";
@@ -66,7 +66,7 @@ const unavailable = (words: string): Error => Object.assign(new Error(words), { 
 const cancelledWords = (name: string, runner: string): string => `${name} was not brought to runner ${runner}: this run's claim was cancelled while it waited for the box, and its route was let go`;
 
 export interface RunnerRelayOptions {
-  readonly store: Pick<Store, "mintedTokens" | "pairedComputers" | "settings" | "runners" | "runs">;
+  readonly store: Pick<Store, "mintedTokens" | "pairedComputers" | "ownedComputers" | "settings" | "runners" | "runs">;
   readonly sealKey: Buffer;
   /** The runner's name, as its claims and its row carry it. */
   readonly runner: string;
@@ -201,7 +201,7 @@ export async function startRunnerRelay(options: RunnerRelayOptions): Promise<Run
   const relayed = pairedRelayOn({ store, hub, runner, incarnation, log, now });
   const { paired } = relayed;
   const routes = createAttachRoutes({
-    store, hub, owner: mine, now, embeddedGrant: embeddedGrantsFrom(options.env),
+    store, hub, owner: mine, now, embeddedGrant: embeddedGrantsFrom(options.env), owned: ownedComputersOn(options.env),
     log: (event, fields) => log(logLine(event, fields)),
     onSocket: (computer, ws) => {
       if (computer.startsWith(PAIRED_ID_PREFIX)) ws.once("close", () => void relayed.left(computer).catch(() => undefined));

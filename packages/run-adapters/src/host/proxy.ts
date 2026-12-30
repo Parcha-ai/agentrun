@@ -21,7 +21,7 @@ import { CONTENT_FILTERED, type CapCut, type CapCutAgain, type NoteRequest, type
 import { type Ended, type InputRead, type InputSize, inputReadOf, isConnectCode, isGatewayTimeout, rejectionCode } from "../booking.js";
 import { CAP_FINAL, SPEND_CAP_REACHED } from "../kernel/cap/words.js";
 import { BROKEN_CALLS, BROKEN_CALLS_CODE, BROKEN_CALLS_MOST, brokenCallCount } from "./broken-calls.js";
-import { type BilledRequest, CACHE_WARM_MS, type InputMark, type RecordedRequest, sealedMemory, type SealedTally, type SealedAnswer } from "./overhead.js";
+import { type BilledRequest, CACHE_WARM_MS, type InputMark, type PromptChangedBound, type RecordedRequest, sealedMemory, type SealedTally, type SealedAnswer } from "./overhead.js";
 import { textInputSize } from "./input-size.js";
 import type { FitReport } from "./fit.js";
 import { onOpenRouter, openRouterAttribution } from "./openrouter-attribution.js";
@@ -217,9 +217,10 @@ export interface ProviderPolicy {
   inputAfter?(earlier: BilledRequest, body: Record<string, unknown>): number | undefined;
   /** The mark kept on the record of a request with this body (`messagesInputMark`, `responsesInputMark`), and `inputAfter`
    *  by the mark and the bill of the last request an earlier process recorded: for a session's request before this process
-   *  has an answer of its own to go by. Undefined, or absent: its other bounds stand. */
+   *  has an answer of its own to go by. A figure reached under another system prompt says so (PromptChangedBound), for its
+   *  log line. Undefined, or absent: its other bounds stand. */
   inputMark?(body: Record<string, unknown>): InputMark | undefined;
-  inputAfterMark?(recorded: RecordedRequest, body: Record<string, unknown>): number | undefined;
+  inputAfterMark?(recorded: RecordedRequest, body: Record<string, unknown>): number | PromptChangedBound | undefined;
   /** The conversation the body `apply` returned is a request of, where a client sends several on one model (agy: its turn,
    *  its title and its tool rater, each with its own system prompt and tools): the earlier billed request `inputAfter` and
    *  `cachedAfter` read is the last of the same model and conversation. Undefined, or absent: the last of the same model. */
@@ -2266,14 +2267,16 @@ function recordedOutputMost(hooks: ModelProxyHooks, policy: ProviderPolicy, body
 
 /** The input bound the session's last recorded answer gives a request (ModelProxyHooks.lastAnswered,
  *  ProviderPolicy.inputAfterMark), for a process with no answer of its own yet. Undefined: its other bounds stand. */
-function recordedInputAfter(hooks: ModelProxyHooks, policy: ProviderPolicy, body: Record<string, unknown>, model: string, conversation: string | undefined, say: MeasureLog): number | undefined {
+function recordedInputAfter(hooks: ModelProxyHooks, policy: ProviderPolicy, body: Record<string, unknown>, model: string, conversation: string | undefined, say: MeasureLog): { tokens: number; by: "recorded" | "recorded_prompt_changed" } | undefined {
   if (!hooks.lastAnswered || !policy.inputAfterMark) return undefined;
   try {
     const thread = policy.conversationOf?.(body);
     const recorded = hooks.lastAnswered(model, { ...(conversation === undefined ? {} : { conversation }), ...(typeof thread === "string" ? { thread } : {}) });
     const after = recorded && policy.inputAfterMark(recorded, body);
-    if (after !== undefined && (!Number.isSafeInteger(after) || after < 0)) throw new Error(`not a token count: ${String(after).slice(0, 40)}`);
-    return after;
+    if (after === undefined) return undefined;
+    const count = typeof after === "object" && after !== null ? after.atMost : after;
+    if (!Number.isSafeInteger(count) || count < 0) throw new Error(`not a token count: ${String(count).slice(0, 40)}`);
+    return { tokens: count, by: typeof after === "object" ? "recorded_prompt_changed" : "recorded" };
   } catch (error) {
     say(`model proxy (${policy.id}): the bound from the recorded answer failed; the request keeps its bound`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
     return undefined;
@@ -2826,7 +2829,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     const { byteBound, outputTokensAsked, outputTokensLeast, outputTokensLeastAlone, effort, hiddenTokens, sentOf, feeUsd } = initial;
     let inputTokensMax = initial.inputTokensMax;
     /** What set the input bound: its bytes, the provider's count, the local count, or an earlier billed request. */
-    let boundBy: "bytes" | "count" | "local" | "earlier" | "recorded" = "bytes";
+    let boundBy: "bytes" | "count" | "local" | "earlier" | "recorded" | "recorded_prompt_changed" = "bytes";
     /** The local count, when one was taken, whatever then set the bound: for the input bound's log line. */
     let localCount: number | undefined;
     /** What that count says of the body's sealed reasoning items, where it says. */
@@ -2969,9 +2972,9 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     }
     if (earlier === undefined && ownModel && counted === undefined && !route.free && inputTokensMax !== undefined) {
       const recorded = recordedInputAfter(hooks, policy, body, asked, conversation, say);
-      if (recorded !== undefined && recorded < inputTokensMax) {
-        inputTokensMax = recorded;
-        boundBy = "recorded";
+      if (recorded !== undefined && recorded.tokens < inputTokensMax) {
+        inputTokensMax = recorded.tokens;
+        boundBy = recorded.by;
       }
     }
     // Of the body its client sent, before any note: the note is not in the client's next request.

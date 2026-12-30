@@ -16,7 +16,7 @@ import { BROWSER_HANDOVER_KIND } from "../dist/browser-commands.js";
 import { COMPUTER_HANDOVER_KIND } from "../dist/computer-commands.js";
 import { asksOf } from "../dist/run-view.js";
 import { standsOnPerson } from "../dist/store-view.js";
-import { agent, follow, retried, scratch, serve, startInProcessRunner, withEnv } from "./support.mjs";
+import { agent, FAUX, follow, retried, scratch, serve, startInProcessRunner, withEnv } from "./support.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
 import { ofType, PRIVATE_OK, receiver } from "./webhook-support.mjs";
 
@@ -134,6 +134,29 @@ for (const harness of ["pi", "codex"]) {
     }
   });
 }
+
+test("a run stopped before its first turn reads queued until a runner took the stop, then stopped, in its read and in the list; its run.needs_input tells it, no run.ended does, and a message continues it", { timeout: 150_000 }, async (t) => {
+  const hook = await receiver(t);
+  const server = await serve(t, { ...PRIVATE_OK, runner: false });
+  const { api, data } = server;
+  assert.equal((await api("PUT", "/settings/webhook", { url: hook.url })).status, 201);
+  assert.equal((await api("POST", "/agents", agent("early", {}))).status, 201);
+  const runId = (await api("POST", "/agents/early/runs", { input: { content: "Hello" } })).body.run_id;
+  assert.equal((await api("POST", `/runs/${runId}/stop`, {})).status, 200);
+  assert.deepEqual((await reads(api, runId)).one.slice(0, 2), ["queued", "working"], "nobody took the stop yet");
+  const runner = await startInProcessRunner(data, { ...PRIVATE_OK, faux: FAUX, mcpOwn: server.own });
+  try {
+    const stopped = await until(api, runId, ({ one }) => one[0] !== "queued", "stopped before its first turn");
+    assert.deepEqual(stopped, { one: ["input_required", "idle", { kind: "stopped" }], listed: ["input_required", "idle", { kind: "stopped" }] });
+    await hook.when(() => toldKind(hook, runId) === "stopped", "run.needs_input stopped");
+    assert.equal((await api("POST", `/runs/${runId}/messages`, { content: "Go on, please." })).status, 202);
+    await until(api, runId, ({ one }) => one[0] === "completed", "continued by the message", 55_000);
+    await hook.when((got) => ofType(got, "run.ended").length > 0, "run.ended");
+    assert.deepEqual([...new Map(hook.got.map((r) => [r.headers["webhook-id"], JSON.parse(r.body)])).values()].map((b) => [b.type, b.data.status]), [["run.needs_input", "input_required"], ["run.ended", "completed"]], "each once");
+  } finally {
+    await runner();
+  }
+});
 
 test("a turn stands on a person while a call's approval or a hand-over has no answer in its journal, a hand-over past its expiry too, until its expiry is written as its answer", () => {
   const past = { asked_at: new Date(Date.now() - 120_000).toISOString(), expires_at: new Date(Date.now() - 60_000).toISOString() };

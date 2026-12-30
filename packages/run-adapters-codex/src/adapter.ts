@@ -485,7 +485,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
       // once the halted drive's last writes are in.
       const writer = serialWriter(io.writer);
       // `attempt`: which rebuild of a drive whose app-server died mid-turn this is (harness.ts APP_SERVER_RESTARTS).
-      const open = (attempt = 0) => openDrive({ writer, signal: io.signal, live, attempt });
+      const open = (attempt = 0) => openDrive({ writer, signal: io.signal, live, attempt, ...(io.cutWords ? { cutWords: io.cutWords } : {}) });
       let drive = await open();
       const initial = drive.state();
       // A turn is open while the session holds input no turn placed, or a turn with no end (its recovery note).

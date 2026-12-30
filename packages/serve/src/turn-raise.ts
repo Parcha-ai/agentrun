@@ -3,7 +3,7 @@ import { hostCapIssues, hostCapOf } from "./host-cap.js";
 import { ceilingIssues, limitsAfterRaisesOf, limitsBody, raisedLimits, type KnownProviders, type RunLimits } from "./run-limits.js";
 import type { RunMoment, State, Status } from "./run-view.js";
 import { sendCommand } from "./runner/commands.js";
-import { refuseLoginTurnWhileEarlierRunner } from "./runner/presence.js";
+import { refuseTurnWhileEarlierRunner } from "./runner/presence.js";
 import type { MutationKey, MutationResult } from "./store/mutation-receipt.js";
 import { CommandRaced, RunFinal, TurnConflict, type Store } from "./store/store.js";
 import { UsageCutUnavailable } from "./store/usage-snapshots.js";
@@ -56,7 +56,7 @@ export async function raiseTurn(store: Store, runId: string, body: Json, key: Mu
   const ceilingUsd = typeof body.ceiling_usd === "number" ? body.ceiling_usd : undefined;
   checkTurnAmount(ceilingUsd, "ceiling_usd", maximum);
   const hostCap = hostCapOf(body.host_cap);
-  await refuseLoginTurnWhileEarlierRunner(store.runners, moment.modelLogin);
+  await refuseTurnWhileEarlierRunner(store.runners, moment);
   const view = moment.paused ? { status: "queued", state: "working" } : await status(runId);
   try {
     const result = await sendCommand(store, runId, { kind: "raise", body: { capUsd, ...(limits && { limits: limitsBody(limits) }), ceilingUsd, ...(hostCap && { host_cap: hostCap }) } }, {
