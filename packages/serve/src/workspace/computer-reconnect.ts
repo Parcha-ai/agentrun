@@ -95,6 +95,9 @@ export type Line = {
   over(): boolean;
   /** Told what the folder read back as, so a computer that comes back is held to the same. */
   readAs(mount: unknown): void;
+  /** Tells `told` whether what a second connection to a computer with an Archil mount is held to could be read
+   *  (mountedSince), once for each read; never for a computer with no such mount. */
+  marking(told: (read: boolean) => void): void;
   /** Has the provider open a new way to the computer (ComputerProvider.renewLine), where it can. */
   renew?(signal: AbortSignal): Promise<Result<void>>;
   /** One try to connect again. Nothing is replaced once `signal` has aborted: a connection that comes late is closed. */
@@ -132,6 +135,8 @@ export function lineOf(provider: ComputerProvider, ref: ComputerRef, first: Comp
   let mount: string | undefined;
   /** What mountedSince read as this claim took the computer. */
   let since: Promise<string | undefined> | undefined;
+  let marks: boolean | undefined;
+  let marked: ((read: boolean) => void) | undefined;
   const sameMount = async (on: ComputerClient, signal: AbortSignal): Promise<boolean> => {
     const [then, now] = await Promise.all([since, mountedSince(on, signal)]);
     return then !== undefined && then === now;
@@ -174,7 +179,17 @@ export function lineOf(provider: ComputerProvider, ref: ComputerRef, first: Comp
       if ((read as { kind?: unknown } | undefined)?.kind !== "archil") return;
       // One that failed is made again as the folder is next read back.
       const on = current.client;
-      since = Promise.resolve(since).then((said) => said ?? mountedSince(on));
+      since = Promise.resolve(since).then(async (before) => {
+        if (before !== undefined) return before;
+        const said = await mountedSince(on);
+        marks = said !== undefined;
+        marked?.(marks);
+        return said;
+      });
+    },
+    marking(told) {
+      marked = told;
+      if (marks !== undefined) told(marks);
     },
     ...(provider.renewLine ? { renew: (signal: AbortSignal) => provider.renewLine!(ref, { signal }) } : {}),
     async reconnect(signal) {

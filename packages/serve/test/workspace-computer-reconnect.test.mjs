@@ -247,6 +247,8 @@ async function mountedClaim(t, options) {
   assert.equal((await answer.computer.computer.readBack()).ok, true, "as the run's folder is read back at its attach");
   await until(() => kernel.read === 3);
   await pause(0);
+  // One line says whether what it is known by again could be read.
+  assert.deepEqual(one.seen.lines.filter((line) => line.includes("computer_marked")).map((line) => / read=(\w+)/.exec(line)[1]), ["yes"]);
   return { ...one, kernel };
 }
 

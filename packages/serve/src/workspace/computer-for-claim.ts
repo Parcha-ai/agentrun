@@ -3035,7 +3035,10 @@ export async function computerForClaim(
     asked: (held, tried, ms) => (deps.log ?? stderrLog)(logLine("computer_reconnect", { run: launch.runId, provider: entry.id, computer: held.ref.name, found: tried.is, ...(held.line.endedBy() ? { ended: held.line.endedBy() } : {}), ...(tried.is === "back" ? {} : { code: tried.error.code, ...(tried.error.standing ? { standing: tried.error.standing } : {}), ...(tried.error.goneReason ? { reason: tried.error.goneReason } : {}), ...(tried.error.refusal ? { refusal: tried.error.refusal } : {}), ...(tried.unsaid ? { unsaid: "started_again" } : {}) }), ms })),
     renewed: (held, how, ms) => (deps.log ?? stderrLog)(logLine("computer_line_renewed", { run: launch.runId, provider: entry.id, computer: held.ref.name, line: how, ms })),
     quiet: (held, said) => (deps.log ?? stderrLog)(logLine("then" in said ? "computer_silent_over" : "computer_silent", { run: launch.runId, provider: entry.id, computer: held.ref.name, ...said, ...("box" in said && said.box === "silent" ? { level: "warn" } : {}) })),
-    timed: (held, silentFor) => void signs.set(signOf(entry.id, held.ref.id), silentFor),
+    timed: (held, silentFor) => {
+      signs.set(signOf(entry.id, held.ref.id), silentFor);
+      held.line.marking((read) => (deps.log ?? stderrLog)(logLine("computer_marked", { run: launch.runId, provider: entry.id, computer: held.ref.name, read: read ? "yes" : "no", ...(read ? {} : { level: "warn" }) })));
+    },
     letGoFound: () => letGoFound,
     untimed: async (held) => {
       if (unsized(entry.id)) lastHeard.set(signOf(entry.id, held.ref.id), now() - Math.max(0, Date.now() - held.line.answeredAt()));
