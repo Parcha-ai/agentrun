@@ -157,6 +157,7 @@ export function LiveRun({ v2, runId, caps, agentName, embedded, onChanged }: { v
     const ctl = new AbortController();
     setPageCost(null);
     setInFlight([]);
+    let open = false;
     follow(v2, runId, {
       signal: ctl.signal,
       // A tool round can write files, and start a recording of its computer's screen, while the run stays working: re-read
@@ -169,11 +170,15 @@ export function LiveRun({ v2, runId, caps, agentName, embedded, onChanged }: { v
       // card the person answers) is never an earlier wait's.
       // A move of the run's own (it started, waits, or ended; not the first look at it) is told to whoever holds this view
       // too, once the run is read back, as a person's act here is: the board beside it shows the move, not 10 s later.
+      // A cancelled run reads cancelled before its files are copied out and its end is written, a minute later at most: the
+      // page that says it is over reads the run again, though its status and state are the same.
       onPage: (p) => {
+        const over = open && p.final;
+        open = !p.final;
         setTimelineError(null);
         if (p.cost) setPageCost(p.cost); setInFlight(p.final ? [] : [...(p.in_flight ?? [])]);
         const s = `${p.status}/${p.state}`, moved = status.current !== "" && s !== status.current;
-        if (s !== status.current || (p.status === "input_required" && !p.unchanged)) { status.current = s; void refresh().then(() => { if (moved) changed.current?.(); }); }
+        if (s !== status.current || over || (p.status === "input_required" && !p.unchanged)) { status.current = s; void refresh().then(() => { if (moved || over) changed.current?.(); }); }
       },
     }).catch((e) => { if (!ctl.signal.aborted) setTimelineError(failure(e)); });
     return () => ctl.abort();

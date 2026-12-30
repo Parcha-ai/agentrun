@@ -420,6 +420,39 @@ describe("LiveRun, a working run's cost", () => {
     expect(header()).toContain(cost(at$(0.08) as Run["cost"], { ended: true }));
     expect(header()).not.toContain(cost(at$(0.09) as Run["cost"]));
   });
+  it("reads a cancelled run again once it is over, and says by itself that its last files may be missing", async () => {
+    vi.useFakeTimers();
+    const message = "The run's final sync did not finish within 45 s, so files written in its computer since the last sync may be missing from the run's folder.";
+    const page = (over: Partial<TimelinePage>): TimelinePage => ({ ...final("cancelled"), reset: false, ...over });
+    const waiting: ((p: TimelinePage) => void)[] = [];
+    let over = false;
+    const onChanged = vi.fn();
+    const v2 = {
+      getRun: async () => (over ? { ...at("cancelled", false), folder_sync_failed: { reason: "timeout", message, at: "2026-10-30T06:01:03Z" } } : { ...at("cancelled", false), ended_at: null }),
+      listFiles: async () => ({ run_id: "r1", files: [], complete: true, truncated: false }),
+      getTimeline: () => new Promise<TimelinePage>((resolve) => { waiting.push(resolve); }),
+      listRevisions: async () => ({ revisions: [], next_cursor: null }),
+    };
+    const host = document.body.appendChild(document.createElement("div"));
+    root = createRoot(host);
+    act(() => root!.render(createElement(LiveRun, { v2: v2 as never, runId: "r1", caps: null, agentName: () => "Calc", onChanged })));
+    const step = async (ms: number) => { await act(async () => { await vi.advanceTimersByTimeAsync(ms); }); };
+    const hand = async (p: TimelinePage) => {
+      for (let i = 0; i < 20 && !waiting.length; i++) await step(50);
+      expect(waiting.length).toBeGreaterThan(0);
+      waiting.shift()!(p);
+      for (let i = 0; i < 5; i++) await step(0);
+    };
+    // Cancelled at once; its files are still being copied out, for up to a minute.
+    await hand(page({ final: false }));
+    expect(host.textContent).toContain("This run was cancelled.");
+    expect(host.textContent).not.toContain(message);
+    expect(onChanged).not.toHaveBeenCalled();
+    over = true;
+    await hand(page({ final: true }));
+    expect(host.querySelector('[aria-label="Files may be missing"]')?.textContent ?? "").toContain(message);
+    expect(onChanged).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("LiveRun, a run that moves from one wait to the next", () => {
