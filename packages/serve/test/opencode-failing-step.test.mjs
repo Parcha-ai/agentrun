@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { STEP_CALLS_UNREAD, STEP_FAILED, STEP_FAILED_CODE } from "@parcha/agentrun-harness-acp";
+import { STEP_BROKE_ONCE, STEP_CALLS_UNREAD, STEP_FAILED, STEP_FAILED_CODE } from "@parcha/agentrun-harness-acp";
 import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
 import { findOpenCode } from "../dist/harness-opencode/binary.js";
 import { facts } from "../dist/harness-opencode/facts.js";
@@ -33,12 +33,12 @@ function answer(kind, n) {
     events.push({ type: "response.output_item.added", output_index: 0, item: { ...item, status: "in_progress", content: [] } });
     if (kind === "refused") events.push({ type: "response.refusal.delta", item_id: item.id, output_index: 0, content_index: 0, delta: refusal });
     events.push({ type: "response.output_item.done", output_index: 0, item: kind === "refused" ? { ...item, content: [] } : item });
-  } else if (kind === "partial" || kind === "done") {
-    const text = kind === "partial" ? "Half an" : "Done.";
+  } else if (["partial", "done", "blank", "blank whole"].includes(kind)) {
+    const text = kind === "partial" ? "Half an" : kind === "done" ? "Done." : " \n\n";
     const item = { type: "message", id: `msg_${n}`, role: "assistant", status: "completed", content: [{ type: "output_text", text, annotations: [] }] };
-    events.push({ type: "response.output_item.added", output_index: 0, item: { ...item, content: [] } },
-      { type: "response.output_text.delta", item_id: item.id, output_index: 0, content_index: 0, delta: text });
-    if (kind === "done") events.push({ type: "response.output_item.done", output_index: 0, item });
+    events.push({ type: "response.output_item.added", output_index: 0, item: { ...item, content: [] } });
+    if (kind !== "blank whole") events.push({ type: "response.output_text.delta", item_id: item.id, output_index: 0, content_index: 0, delta: text });
+    if (kind !== "partial") events.push({ type: "response.output_item.done", output_index: 0, item });
   }
   if (kind !== "empty" && kind !== "partial") {
     const incomplete = kind === "tool_calls" || kind === "unknown";
@@ -122,6 +122,13 @@ for (const [name, program] of [["stand-in", standIn], ["pinned", undefined]]) {
     assert.deepEqual([seen.sent, seen.booked.length], [6, 6]);
     assert.deepEqual(await ask("Next."), { status: "completed" }, "its count starts again");
     assert.deepEqual([seen.sent, seen.booked.length], [11, 11]);
+  });
+
+  for (const blank of ["blank", "blank whole"]) test(`${name}: an answer of only spaces and newlines (${blank}) is no answer`, options, async (t) => {
+    const { ask, seen } = await open(t, program, [blank]);
+    assert.deepEqual(await ask(), { status: "failed", error: `${STEP_FAILED_CODE}: ${STEP_BROKE_ONCE}` });
+    assert.deepEqual([seen.sent, seen.booked], [1, [[1, 110 / 1e6]]]);
+    assert.deepEqual(await ask("Next."), { status: "completed" });
   });
 
   for (const call of ["call", "Hands_lookup"]) test(`${name}: a whole ${call} starts the count again`, options, async (t) => {

@@ -142,6 +142,7 @@ export function openCodeSteps(isSummary: () => boolean, calls: (kind: "whole" | 
       if (Array.isArray(body.tools)) for (const tool of body.tools) {
         if (isPlain(tool) && typeof tool.name === "string") offered.add(tool.name);
       }
+      // Spaces and newlines alone show the person nothing: they are no words.
       let words = false;
       let called: "whole" | "cut" | "unrun" | undefined;
       let useful = false;
@@ -155,7 +156,7 @@ export function openCodeSteps(isSummary: () => boolean, calls: (kind: "whole" | 
         }
         if (!isPlain(part)) return useful;
         // A model that declines answers too: its words come as a refusal part.
-        if ((part.type === "response.output_text.delta" || part.type === "response.refusal.delta") && typeof part.delta === "string" && part.delta.length) words = true;
+        if ((part.type === "response.output_text.delta" || part.type === "response.refusal.delta") && typeof part.delta === "string" && part.delta.trim()) words = true;
         if (part.type === "response.output_item.done" && isPlain(part.item)) {
           const item = part.item;
           // A single whole call makes progress. Say "incomplete" only when all the calls were cut.
@@ -167,7 +168,7 @@ export function openCodeSteps(isSummary: () => boolean, calls: (kind: "whole" | 
           if (item.type === "message" && Array.isArray(item.content)) {
             words ||= item.content.some((p) => {
               const said = isPlain(p) ? (p.type === "output_text" ? p.text : p.type === "refusal" ? p.refusal : undefined) : undefined;
-              return typeof said === "string" && said.length > 0;
+              return typeof said === "string" && said.trim() !== "";
             });
           }
         }
