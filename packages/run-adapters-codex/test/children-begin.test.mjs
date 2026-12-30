@@ -209,6 +209,42 @@ for (const model of [CODE, CLASSIC]) test(`${model}: work a sub-agent never begi
   await a.close();
 });
 
+test('a message Codex refuses while the main thread rests is tried once there, and work never begun still ends the turn', { skip, timeout: 60_000 }, async (t) => {
+  let answer;
+  const w = world(t, CODE, async (who, k) => {
+    if (who !== ROOT) return new Promise(() => {});
+    if (k === 0) return [spawn('child_a')];
+    await new Promise((resolve) => (answer = resolve));
+    return [words('all is well')];
+    // Past the 5 s after which the session looks for messages again.
+  }, { more: { beginMs: 7_000 } });
+  hold(t);
+  // Codex refuses the message each time: into the turn that is about to end, and as a turn of its own.
+  const { request } = AppServer.prototype;
+  t.after(() => (AppServer.prototype.request = request));
+  const refused = [];
+  AppServer.prototype.request = function (method, params) {
+    if (!JSON.stringify(params?.input ?? '').includes('hurry')) return request.call(this, method, params);
+    refused.push({ method, at: Date.now() });
+    return Promise.reject(new Error('refused by the test'));
+  };
+  const a = await w.open_();
+  await a.send('go');
+  await until(() => answer);
+  a.steer('hurry').catch(() => undefined);
+  await until(() => refused.length === 1);
+  const from = Date.now();
+  answer();
+  const end = await Promise.race([a.turnEnd(), new Promise((resolve) => setTimeout(resolve, 25_000, { status: 'open' }))]);
+  assert.equal(end.status, 'failed', `after ${Date.now() - from} ms, refused: ${refused.map(({ method, at }) => `${method} at ${at - from} ms`).join(', ')}`);
+  assert.equal(w.children().get('child_a').failed, true, 'the work never begun is told');
+  assert.deepEqual(refused.map(({ method }) => method), ['turn/steer', 'turn/start', 'turn/start'], 'once at the rest, once at its end');
+  assert.ok(refused[2].at - from >= 7_000, 'nothing between the two');
+  assert.equal(w.events.filter((e) => e.type === 'turn_end').length, 1);
+  release();
+  await a.close();
+});
+
 for (const model of [CODE, CLASSIC]) test(`${model}: a turn does not wait for a sub-agent interrupted before it is heard of`, { skip, timeout: 60_000 }, async (t) => {
   const w = world(t, model, async (who, k) => (who === ROOT ? ([[spawn('child_a')], [agent('interrupt_agent', { target: 'child_a' })]][k] ?? [words('stopped it')]) : new Promise(() => {})));
   hold(t);
