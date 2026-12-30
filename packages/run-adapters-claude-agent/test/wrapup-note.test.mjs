@@ -88,6 +88,33 @@ test('a title or summary call on the session\'s own model (no small model set, s
   assert.deepEqual(forwarded.map(carries), [false, true], 'the title call goes as the CLI sent it; the turn\'s request carries the note');
 });
 
+test('a summary the CLI asks for with the session\'s tools takes no note, sent again or not: the turn\'s next request takes it; nor does a sub-agent\'s; the same words from a person, with no summary due, change nothing', async (t) => {
+  const { startModelProxy } = await import('@parcha/agentrun-kernel/host');
+  const summary = { words: 'After section 9 add one more.', asked: false };
+  const own = anthropicPolicy({ model: 'claude-main', tools: ['lookup'], subagents: true, summary });
+  const forwarded = [];
+  let notes = [NOTE];
+  const hooks = { beforeRequest: async () => {}, afterRequest: async () => {}, note: () => notes.shift() };
+  const fetchUp = async (_url, init) => (forwarded.push(JSON.parse(init.body)), new Response('{}', { headers: { 'content-type': 'application/json' } }));
+  const proxy = await startModelProxy({ policy: own, model: 'claude-main', origin: 'https://provider.invalid', credential: () => 'provider-secret', hooks, log: () => {}, fetch: fetchUp }, 'session-key');
+  t.after(() => proxy.close());
+  const tools = [{ name: 'mcp__hands__lookup', description: 'Look up a thing.', input_schema: { type: 'object', properties: {} } }];
+  const ask = async (content, headers = {}) => {
+    const res = await fetch(`${proxy.url}/v1/messages`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer session-key', 'anthropic-version': '2023-06-01', ...headers }, body: JSON.stringify({ model: 'claude-main', max_tokens: 512, tools, messages: [{ role: 'user', content }] }) });
+    await res.text();
+    assert.equal(res.status, 200);
+    return JSON.stringify(forwarded.at(-1)).includes(NOTE);
+  };
+  const request = [{ type: 'text', text: 'Read the files.' }, { type: 'text', text: `Summarise the conversation. ${summary.words}` }];
+  summary.asked = true;
+  assert.deepEqual([await ask(request), await ask(request)], [false, false], 'the summary, and the summary sent again');
+  assert.equal(await ask(request, { 'x-claude-code-agent-id': 'child-1' }), false, 'a sub-agent\'s own summary');
+  assert.equal(await ask('Read the files.'), true, 'the next request of the turn');
+  notes = [NOTE];
+  assert.equal(await ask(request, { 'x-claude-code-agent-id': 'child-1' }), false, 'a sub-agent\'s own summary, after a request of the turn');
+  assert.equal(await ask(request), true, 'the words alone, with no summary due since');
+});
+
 test('a session with no tools is never left untold: with nothing to tell its requests apart, its turn request, which offers no tools, takes the note', async (t) => {
   const { startModelProxy } = await import('@parcha/agentrun-kernel/host');
   const bare = anthropicPolicy({ model: 'claude-main', tools: [] });
