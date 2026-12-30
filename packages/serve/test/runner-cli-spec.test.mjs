@@ -619,10 +619,10 @@ test("a place that changes is read by the model's own call alone: in Codex's own
   });
 });
 
-test("a run started while its server offered it reads no place once the server does not", async (t) => {
+test("a run started while its server offered it reads a place only where its runner is told that the server offers it now", async (t) => {
   const { held } = await import("../dist/runner/held.js");
   const { liveRows } = await import("../dist/live-place.js");
-  for (const livePlaces of [true, false]) await t.test(`livePlaces ${livePlaces}`, async (t) => {
+  for (const livePlaces of [true, false, undefined]) await t.test(`livePlaces ${livePlaces}`, async (t) => {
     const { store } = await specOn(t, "codex", { ownProcess: true, model: { provider: "openai", modelId: "gpt-5.4-mini" }, body: { tools: ["ask_person"] }, launch: { deviceAnswers: ["location", "live_location"] }, prepare: (data) => linkHarnesses(data), deps: { serverFacts: () => ({ livePlaces }) } });
     const given = { latitude: 52.52, longitude: 13.38, accuracy_m: 1000, at: new Date().toISOString(), live: true };
     for (const [key, value] of Object.entries(await liveRows(store, RUN, "token:a", given, Date.now()))) if (value !== undefined) await store.settings.put(key, value);

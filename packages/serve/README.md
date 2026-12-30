@@ -7873,8 +7873,9 @@ the place there: that is not checked. Unset, the tool, the routes and the served
 Such a question can also ask to follow the person while the agent works (experimental). `AGENTRUN_LIVE_LOCATION=1` beside
 `AGENTRUN_DEVICE_ANSWERS=location` turns it on (`features.live_location`); without `location` the server does not start. All
 servers on one store have it on, or all have it off: one that has it off removes every shared place from the store at its
-start, also those shared through the others, and tries again each minute until none is left; the agent of a run beside it
-reads none meanwhile. The
+start and each minute after, also those shared through the others, and shows a question that was asked while it was on as one
+for a single place. An agent reads a shared place only where its runner is told that the server offers this, as the runner
+beside a server is. A runner started apart is not told, so its agents read none. The
 question then carries `live: true`, and only an answer whose `given` has `live: true` too begins it: one without gives the
 one place. From then on the client that answered sends `PUT /v2/runs/{id}/location` with `latitude`, `longitude`,
 `accuracy_m` and `at`, every 15 seconds at most, and reads what became of it: `{"sharing": "on"}`; `"held"` while the run

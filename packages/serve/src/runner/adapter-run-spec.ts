@@ -336,7 +336,7 @@ export interface AdapterSpecDeps extends DirectDeps {
    *  decide whether its claim of a run's harness is refused, before any process or folder of the run is made
    *  (harness-loops.ts refuseHarnessOff). Where they say its server serves others, claude-agent's skills are handed no
    *  arguments from the model's Skill call (claude-skill-args.ts, cli-run-spec.ts). `livePlaces`: whether its server lets a
-   *  person share where they are while the agent works; absent, the runner is not told. */
+   *  person share where they are while the agent works; absent, the runner is not told, and no run of its reads one. */
   readonly serverFacts?: () => ServesOthersFacts & { readonly livePlaces?: boolean };
   /** The launch hook's host's check of a call a tool quota checks (learning-judge.ts toolCheckOf). A run in a process of
    *  its own is handed its runner's (run-child-deps.ts): the rows the check reads and writes are the server's, which a
