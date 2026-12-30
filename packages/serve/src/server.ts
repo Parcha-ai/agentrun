@@ -179,8 +179,6 @@ import { createLister, listerTimesOf, listingKeepOf } from "./run-listing.js";
 import { heldWaitRereadMsOf } from "./held-waits.js";
 import { createRunChangeFeed } from "./jobs/run-change-feed.js";
 import { createRunNotices } from "./jobs/run-notices.js";
-import { goalHostOnly, goalIssues } from "./goal-says.js";
-import { goalTold } from "./goal-told.js";
 import { startAttachTicks } from "./jobs/attach-ticks.js";
 import { startLocalSync } from "./jobs/local-sync.js";
 import { startRefusedSweep } from "./jobs/refused-sweep.js";
@@ -383,7 +381,7 @@ import { agentComputerOf, agentComputerView, agentDirName, agentFolder, claimKin
 import { keyReader } from "./key-meta.js";
 import { redacted } from "./key-refusal.js";
 import { serveFile } from "./serve-file.js";
-import { BODY_FIELDS, hasExactFields, RUN_FIELDS } from "./body-fields.js";
+import { BODY_FIELDS, hasExactFields, PASSED_OVER, RUN_FIELDS } from "./body-fields.js";
 
 /** Why a grade with words is refused from any caller but a server token on a run that is its host's to drive: its feedback
  *  round would reopen the run for another turn on them (runner/feedback-round.ts). */
@@ -1245,8 +1243,6 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
       /** A run's start takes `on_model_key_spent: "wait"` (RunCreate): such a run waits, `pending` kind model_key_spent,
        *  when the model gateway refuses its own key for a spent budget. */
       model_key_spent_wait: true,
-      /** A run's start and a message take `goal`, and a stop `by_host` (goal-says.ts): whose the model key and the words are. */
-      run_goes_on: true,
       /** /settings/webhook: one URL POSTed, signed by the Standard Webhooks spec, when a run needs its person and when it
        *  ends (webhooks.ts); its secret kept sealed under the same seal key. */
       // Always sealed: the server starts with its seal key (seal-key.ts bootSealKey), so nothing is kept in the clear.
@@ -3288,7 +3284,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // (startServe's `store`).
     store: options.store ?? store,
     clock: options.triggerClock,
-    goalOf: (runId) => goalTold(store, runId, BACKGROUND_CONTEXT),
     onStore: turnOn("trigger", "the trigger"),
     ...(options.publicUrl ? { publicUrl: options.publicUrl.replace(/\/+$/, "") } : {}),
     adapters,
@@ -4239,7 +4234,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     if (body.turn_rates !== undefined && !byHost(req)) {
       throw new ApiError("forbidden", "Only a server token without AgentRun-Caller can set turn_rates.");
     }
-    if (body.goal !== undefined && !byHost(req)) throw goalHostOnly();
     if (body.host_scope !== undefined) {
       if (!byHost(req)) throw new ApiError("forbidden", "Only a server token without AgentRun-Caller can set host_scope.");
       if (!Object.values(runSwitches).some(Boolean)) {
@@ -4299,7 +4293,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
 
   /** A run create's body as POST /agents/{id}/runs checks it before it reads the agent: each field issue. */
   function runBodyIssues(body: Json): InputIssue[] {
-    const issues = unknownFields(body, RUN_FIELDS);
+    const issues = unknownFields(body, [...RUN_FIELDS, ...PASSED_OVER]);
     if (body.media_program !== undefined && !mediaLaunch(body.media_program)) {
       issues.push({ field: "media_program", reason: "wrong_type", message: "Use version 1, language javascript or python, and nonempty code up to 64 KiB." });
     }
@@ -4330,8 +4324,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // Open egress for its computer (runegress/1): "open" alone; who may send it is the route's check (run-create.ts).
     issues.push(...runEgressIssues(body.egress));
     // Whether the run's harness may start sub-agents, over its revision's and the server's (subagents-setting.ts).
-    // Whose its cap and its model key are; who may say it is the route's check (runStartBody).
-    issues.push(...goalIssues(body.goal, true));
     if (body.subagents !== undefined) issues.push(...subagentsIssues(body.subagents, "subagents"));
     if (body.raises !== undefined && body.raises !== "never") issues.push({ field: "raises", reason: "not_an_option", message: `raises is "never": the run's host never raises its budget while it is paused at its cap, so a paid tool call its cap refuses answers the agent and the run goes on. Absent: such a call pauses the run for a raise.` });
     if (body.on_model_key_spent !== undefined && body.on_model_key_spent !== "wait" && body.on_model_key_spent !== "fail") issues.push({ field: "on_model_key_spent", reason: "not_an_option", message: `on_model_key_spent is "wait" or "fail" (the default): what the run does when the model gateway refuses its own model_key for a spent budget.` });

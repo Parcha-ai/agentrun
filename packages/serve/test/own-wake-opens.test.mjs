@@ -1,4 +1,4 @@
-// Which end of a run a wake opens again that the run set itself (store/goal-row.ts opensAt): one whose turn broke off by
+// Which end of a run a wake opens again that the run set itself (store/own-wake.ts opensAt): one whose turn broke off by
 // itself, as its own claim wrote it, and that nobody asked to stop.
 import assert from "node:assert/strict";
 import { test } from "node:test";

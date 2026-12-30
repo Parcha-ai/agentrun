@@ -119,9 +119,9 @@ test("a run of an earlier version that waits on an open goal is shared with that
   assert.ok(!JSON.stringify(doc).includes("bakery"));
 });
 
-test("a shared run shows that the server keeps it going, not why; a wake the run set itself as it is", async () => {
+test("a shared run shows that an earlier version's server kept it going, not why; a wake the run set itself as it is", async () => {
   const at = { times: ["2026-12-29T10:05:00Z"], source: "schedule" };
-  const server = wakeInput([{ id: "trg_1", goal: true, reason: "The offer to the bakery is not sent.", ...at }], { messages: [{ text: "Write to the bakery." }], before: [], missing: 0 }).content;
+  const server = "The server woke you because the goal you were given is still open. The server wrote this message; no person did.\n\nThe offer to the bakery is not sent.";
   const own = wakeInput([{ id: "trg_2", reason: "Look for the bakery's answer.", ...at }]).content;
   const rows = [server, own].map((text, n) => ({ id: `${n + 1}`, seq: n + 1, kind: "phase", conv: "main", origin: "trigger", trigger: { id: `trg_${n + 1}`, source: "schedule" }, summary: `Schedule trg_${n + 1}: ${text.split("\n")[0]}`, text }));
   const { body } = await exportBundle(inputOf({ rows }));
