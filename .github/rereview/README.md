@@ -30,8 +30,8 @@ or dollars the review says so on the pull request.
 | Environment | Secrets | The key's rights |
 |---|---|---|
 | `rereview` | `REREVIEW_APP_KEY`, `REREVIEW_AGENTRUN_KEY` | the App's key; `runs:read`, `runs:write`, `agents:read` |
-| `rereview-cleanup` | `REREVIEW_CLEANUP_KEY` | may delete runs |
-| `rereview-setup`, a person approves each use | `REREVIEW_SETUP_KEY` | may make agents; deleted after its one use |
+| `rereview-cleanup` | `REREVIEW_CLEANUP_KEY` | `agents:write`, `runs:read`; its owner is an admin |
+| `rereview-setup`, a person approves each use | `REREVIEW_SETUP_KEY` | `agentrun:deploy`; deleted after its one use |
 
 4. Repository variables: `REREVIEW_APP_ID`, `REREVIEW_ON` = `on`, `REREVIEW_CLEANUP` = `on`.
 5. Run "Re-review set-up" once.
