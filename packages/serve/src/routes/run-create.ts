@@ -193,10 +193,14 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
     // server token alone names one.
     if (isObject(body) && body.files_from_run !== undefined) {
       if (!byServerToken(req)) throw new ApiError("forbidden", "Only a server token can set files_from_run.", { details: { reason: "server_token_only", field: "files_from_run" } });
-      await refuseFilesFromRunWhileEarlierRunner(store.runners);
     }
     return body;
   }
+
+  /** What a new start of `body` waits for, asked only once no run exists under its key: a repeat is answered its run. */
+  const refuseNewStart = async (body: Json): Promise<void> => {
+    if (body.files_from_run !== undefined) await refuseFilesFromRunWhileEarlierRunner(store.runners);
+  };
 
   async function startCreatedRun(req: IncomingMessage, agentId: string, deviceBackend = false) {
     const entry = await needRunnableAgent(agentId);
@@ -262,6 +266,7 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
         const headers = replayHeaders(first);
         return { status: 202, body: await inputAsSent(await withFileWarning(await viewOverStore(store, first.runId, viewDepsFor(linkOrigin(req))), first.runId, body), first.runId, body.input), headers };
       }
+      await refuseNewStart(body);
       await refuseTakenRunId(body);
       const secrets = await handed(runIn);
       const seal = startSeal(secrets);
@@ -339,6 +344,7 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
         const headers = replayHeaders(first);
         return { status: 202, body: await inputAsSent(await withFileWarning(await viewOverStore(store, first.runId, viewDepsFor(linkOrigin(req))), first.runId, run), first.runId, run.input), headers };
       }
+      await refuseNewStart(run);
       await refuseTakenRunId(run);
       // An inline agent already stored is in its own workspace: its runs call that workspace's servers.
       const secrets = await handed(mapped ? ((await store.agents.workspace(mapped.id)) ?? null) : undefined);
