@@ -7908,10 +7908,11 @@ they were.
 A place, a contact and free times (below) are asked for only where what the run writes ends with the run. A terminal, a
 computer the agent keeps between its runs, a board, a sandbox with named volumes, a computer that was there already
 (`computer` in the start) and a computer setting that does not read are not offered them: there the agent asks in words. A
-worker of a team is offered them only where its lead is, and a run that is offered them does not move to a version whose
-computer keeps files. Two things stay with the operator. What the agent sends to a tool or a connected server is kept there
-by its own rules. And where `GET /v2/capabilities` says `run_isolation: "process"`, a run can read what the server's
-own user can, other runs' folders and the data directory included: offer these there to nobody but the server's owner.
+worker of a team is offered them only where its lead is, and a run that is offered them, or whose team was given one,
+does not move to a version whose computer keeps files. Two things stay with the operator. What the agent sends to a tool
+or a connected server is kept there by its own rules. And where `GET /v2/capabilities` says `run_isolation: "process"`,
+a run can read what the server's own user can, other runs' folders and the data directory included: offer these there to
+nobody but the server's owner.
 
 Such a question can also ask to follow the person while the agent works (experimental). `AGENTRUN_LIVE_LOCATION=1` beside
 `AGENTRUN_DEVICE_ANSWERS=location` turns it on (`features.live_location`); without `location` the server does not start. All

@@ -15,6 +15,7 @@ import { prepareLaunch } from "../dist/runs-over-store.js";
 import { traceOf } from "../dist/runner/learning-end.js";
 import { askPerson, askPersonWith } from "../dist/tools.js";
 import { hostToolsOf } from "./host-tools-of.mjs";
+import { agentOf, box, OFFERS } from "./revision-move-support.mjs";
 import { onPostgres, raw, serverStoreOnTarget } from "./store-target.mjs";
 import { agent, answered, follow, serve, withEnv } from "./support.mjs";
 
@@ -380,18 +381,6 @@ test("a proposed entry's title and place are covered as a question's words are",
   }
 });
 
-const OFFERS = ["location", "contact", "free_times", "calendar_entry", "confirm", "live_location"];
-const box = { kind: "sandbox", provider: "modal" };
-/** An agent of `definition`, and what its starts read of a server that offers all of it. */
-function agentOf(definition, id = "r") {
-  const revision = { id, agentId: "a", kind: "agentic", body: { instructions: "Ask.", harness: "pi", tools: ["ask_person"], skills: {}, ...definition } };
-  const deps = {
-    deviceAnswers: OFFERS, runBodyIssues: () => [], pinnedOf: async () => ({ revision, version: 1 }), inputIssuesOf: async () => [], explainRun: async (issues) => issues, told: (error) => error,
-    runnable: async () => undefined, readyFiles: async () => [], fallbackPlace: () => ({ mode: "runner" }), serverSecrets: () => [], toolSettings: () => ({}), planeEnv: () => ({}), modelOf: () => undefined,
-    existingMachine: async (named) => ({ ...named, region: null }),
-  };
-  return { revision, deps, entry: { agent: { id: "a", name: "Guide", currentRevision: id }, revision, version: 1 } };
-}
 const launched = async (definition, body = {}, deviceAnswers = OFFERS) => {
   const { deps, entry } = agentOf(definition);
   return (await prepareLaunch({ ...deps, deviceAnswers }, entry, { input: { content: "Start." }, ...body })).launch;
