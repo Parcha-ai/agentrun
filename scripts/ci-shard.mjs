@@ -132,17 +132,16 @@ const { AGENTRUN_TEST_RESULTS: folder, ...env } = process.env;
 let work = commands(shard).map((command) => ({ command, name: shown(command) }));
 let results;
 if (folder) {
-  const [{ reporterFlags }, reader] = await Promise.all(['test-run.mjs', 'test-run-results.mjs'].map((name) => import(`../packages/serve/scripts/${name}`)));
+  const [{ leftOpenFlag, reporterFlags }, reader] = await Promise.all(['test-run.mjs', 'test-run-results.mjs'].map((name) => import(`../packages/serve/scripts/${name}`)));
   results = reader;
   mkdirSync(resolve(root, folder), { recursive: true });
   const folderOf = (suite) => resolve(root, folder, `${wanted}.${suite.replace(/[^\w.-]+/g, '-').replace(/^-/, '')}`);
   const fileOf = (suite) => `${folderOf(suite)}.ndjson`;
   const whole = new Set(shard.suites.filter((suite) => suite.whole).map((suite) => suite.name));
-  const leftOpen = `--import=${new URL('../packages/serve/scripts/test-run-left-open.mjs', import.meta.url).href}?ms=${LEFT_OPEN_MS}`;
-  const reporters = (suite) => [...reporterFlags('stdout', fileOf(suite)), leftOpen].map((flag) => `'${flag}'`);
+  const reporters = (suite) => [...reporterFlags('stdout', fileOf(suite)), leftOpenFlag(LEFT_OPEN_MS)].map((flag) => `'${flag}'`);
   work = commandsOf(shard.suites, shard.units, { timeoutMs: TEST_TIMEOUT_MS, reporters })
     .map(({ suite, command, files }, at) => ({ ...work[at], command, ...(files && { kept: fileOf(suite), files: files.map((file) => join(root, file)) }),
-      ...(whole.has(suite) && { own: { AGENTRUN_TEST_RESULTS: folderOf(suite) } }) }));
+      ...(whole.has(suite) && { own: { AGENTRUN_TEST_RESULTS: folderOf(suite), CI_SHARD_LEFT_OPEN_MS: String(LEFT_OPEN_MS) } }) }));
   for (const { kept } of work) if (kept) writeFileSync(kept, '');
 }
 

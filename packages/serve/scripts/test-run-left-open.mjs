@@ -1,18 +1,24 @@
-// Loaded in every test file's process of a shard (scripts/ci-shard.mjs at the root, `--import` with `?ms=<n>`). A file whose
+// Loaded in every test file's process of a shard (scripts/ci-shard.mjs at the root, `--import` with `?ms=<n>`; a suite that
+// starts its own runner, pi-browser's, adds it itself). A file whose
 // tests have all ended and whose process is still there `ms` later ends with status 1, so it fails by its name. Without it
 // such a file (a clean-up that failed left a server open, say) held its shard until the shard's own limit, about 20 min,
 // and the files after it in the queue of node's runner were never read. A file that closes in time is not touched: the
 // timer keeps no process alive.
-import { readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { after } from "node:test";
 import { isMainThread } from "node:worker_threads";
 
-/** Every process `pid` started that is still there, the deepest first; none where the kernel lists none. */
-function startedBy(pid) {
-  let listed;
-  try { listed = readFileSync(`/proc/${pid}/task/${pid}/children`, "utf8"); } catch { return []; }
-  return listed.trim().split(/\s+/).filter(Boolean).map(Number).flatMap((child) => [...startedBy(child), child]);
+const read = (path) => { try { return readFileSync(path, "utf8"); } catch { return ""; } };
+const numbered = (path) => { try { return readdirSync(path).filter((name) => /^\d+$/.test(name)); } catch { return []; } };
+
+/** The processes `pid` started: each of its threads lists its own (a worker's child is in the worker's list). A kernel that
+ *  keeps no such lists has each process's parent in its stat, after the command's last `)`. */
+function childrenOf(pid) {
+  if (existsSync(`/proc/${process.pid}/task/${process.pid}/children`)) return numbered(`/proc/${pid}/task`).flatMap((thread) => read(`/proc/${pid}/task/${thread}/children`).split(" ").filter(Boolean).map(Number));
+  return numbered("/proc").map(Number).filter((each) => { const stat = read(`/proc/${each}/stat`); return Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]) === pid; });
 }
+/** Every process `pid` started that is still there, the deepest first; none on a system without /proc. */
+const startedBy = (pid) => childrenOf(pid).flatMap((child) => [...startedBy(child), child]);
 
 const ms = Number(new URL(import.meta.url).searchParams.get("ms"));
 // A process a test forks inherits --import, and is no test file.
