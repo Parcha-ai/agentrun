@@ -213,12 +213,16 @@ test("paths and prompt names are sent as typed, with no local file suggestions",
   const sent = [];
   const screen = new PiScreen({ terminal: terminal(), runId: "run-1", send: async (event) => (sent.push(event), {}) });
   screen.frame({ history: [] });
-  for (const message of ["/tmp/x is broken", "/review the diff", "/hi", "see /tmp/"]) {
+  for (const message of ["/tmp/x is broken", "/review the diff", "/hp", "see /tmp/"]) {
     await typeIn(screen.editor, message);
     assert.equal(screen.editor.isShowingAutocomplete(), false, message);
     await typeIn(screen.editor, "\r");
     assert.deepEqual(sent.at(-1), { type: "prompt", message });
   }
+  // The path and Enter may arrive together, before pi finishes updating the open list.
+  await typeIn(screen.editor, "/");
+  for (const key of "tmp/x is broken\r") screen.editor.handleInput(key);
+  assert.deepEqual(sent.at(-1), { type: "prompt", message: "/tmp/x is broken" });
   await typeIn(screen.editor, "/tmp/\t");
   assert.equal(screen.editor.isShowingAutocomplete(), false);
   assert.equal(screen.editor.getText(), "/tmp/");
@@ -260,6 +264,7 @@ test("/copy sends the latest answer's text to the local clipboard and reports su
     copied.push(text);
   } });
   screen.frame({ history: HISTORY });
+  screen.frame({ message: { type: "message_end", message: assistant([], "toolUse") } });
   await screen.submit("/copy");
   assert.match(chatText(screen), /Copied the last answer to the local clipboard/);
   screen.frame({ message: { type: "message_end", message: assistant([{ type: "text", text: "New " }, { type: "text", text: "**answer**" }]) } });
@@ -268,6 +273,10 @@ test("/copy sends the latest answer's text to the local clipboard and reports su
   await screen.submit("/copy");
   assert.match(chatText(screen), /Could not copy/);
   assert.equal(count(chatText(screen), "Copied the last answer"), 2);
+  screen.frame({ message: { type: "message_end", message: assistant([]) } });
+  await screen.submit("/copy");
+  assert.match(chatText(screen), /No answer to copy yet/);
+  screen.frame({ history: HISTORY });
   screen.frame({ history: [] });
   await screen.submit("/copy");
   assert.match(chatText(screen), /No answer to copy yet/);
