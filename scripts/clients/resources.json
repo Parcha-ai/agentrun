@@ -67,6 +67,7 @@
     "sendMessage": ["runs", "message"],
     "handPullRequestEvent": ["runs", "hand-pull-request-event"],
     "handWakeEvent": ["runs", "hand-wake-event"],
+    "endRunKeys": ["runs", "end-keys"],
     "stopRun": ["runs", "stop"],
     "cancelRun": ["runs", "cancel"],
     "raiseRunCap": ["runs", "raise-cap"],

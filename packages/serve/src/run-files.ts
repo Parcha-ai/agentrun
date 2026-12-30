@@ -12,7 +12,7 @@ export const FILE_LIST_CAP = 2_000;
 /** How many folders deep the list goes: a folder below it is not entered, and the list says it is not whole. */
 export const WALK_DEPTH = 16;
 /** How much one read of a file being sent takes. */
-const SEND_CHUNK = 4 * 1024 * 1024;
+export const SEND_CHUNK = 4 * 1024 * 1024;
 /** The CSP a served HTML file runs under: an opaque origin, no scripts, no network. */
 export const FILE_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox; form-action 'none'";
 
@@ -277,9 +277,12 @@ export async function listFiles(workspace: Workspace, cap: number, { owned: isOw
   return { files, deep, owned };
 }
 
+/** What a file is found and read through: a Workspace, or a run's file as checked (run-file-checked.ts). */
+export type SentFrom = Pick<Workspace, "read" | "list" | "fileEntry">;
+
 /** The listing entry at `rel`, a file's or a folder's, or undefined when there is none: not there, or a link (never
  *  listed). */
-export async function entryAt(workspace: Workspace, rel: string): Promise<Entry | undefined> {
+export async function entryAt(workspace: SentFrom, rel: string): Promise<Entry | undefined> {
   const cut = rel.lastIndexOf("/");
   const name = rel.slice(cut + 1);
   try {
@@ -291,7 +294,7 @@ export async function entryAt(workspace: Workspace, rel: string): Promise<Entry 
 }
 
 /** The listing entry of file `rel`, or undefined when there is none: not there, a link (never listed), a folder. */
-export async function fileEntry(workspace: Workspace, rel: string): Promise<Entry | undefined> {
+export async function fileEntry(workspace: SentFrom, rel: string): Promise<Entry | undefined> {
   try {
     const entry = workspace.fileEntry ? await workspace.fileEntry(rel) : await entryAt(workspace, rel);
     return entry?.kind === "file" ? entry : undefined;
@@ -329,7 +332,7 @@ function drained(res: ServerResponse): Promise<void> {
 
 /** File `rel` of `workspace`, raw, in reads of SEND_CHUNK, whole or the one byte range its Range header asks (206): its
  *  length from the listing, so HEAD reads no byte. `who` names who makes a file private, in the words of a 403. */
-export async function sendFile(req: IncomingMessage, res: ServerResponse, url: URL, workspace: Workspace, rel: string, who: string): Promise<void> {
+export async function sendFile(req: IncomingMessage, res: ServerResponse, url: URL, workspace: SentFrom, rel: string, who: string): Promise<void> {
   const unreadable = () => new ApiError("system_file_forbidden", `This file was created private by ${who}: this server cannot read it.`, { details: { reason: "unreadable" } });
   const entry = await fileEntry(workspace, rel);
   if (res.destroyed) return;

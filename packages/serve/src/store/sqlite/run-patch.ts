@@ -449,10 +449,11 @@ export async function nameUnanswered(tx: Pick<SqliteExecutor, "run" | "all">, ru
 
 /** A final run's launch secrets erased, in its end's commit, and what that end knew of where they sat written in their
  *  place: `census` when it was made under the sealed bytes erased here, else CENSUS_UNSCANNED (an end with none, or one
- *  whose launch a message sealed anew after the census read it). A launch with no sealed bytes is left as it is: its
- *  census, if any, is the end's that erased them. */
+ *  whose launch a message sealed anew after the census read it). A launch with no sealed bytes is left as it is but for a
+ *  census made for none (RunPatch.census): what it has, if any, is the end's that erased them. */
 async function eraseLaunchSecrets(tx: Pick<SqliteExecutor, "run">, runId: string, census: RunPatch["census"] | undefined): Promise<void> {
-  if (census) await tx.run("UPDATE run_launch SET census = ?, sealed = NULL WHERE run_id = ? AND sealed = ?", census.json, runId, census.sealed);
+  if (census?.sealed === null) await tx.run("UPDATE run_launch SET census = ? WHERE run_id = ? AND sealed IS NULL AND census = ?", census.json, runId, census.before);
+  else if (census) await tx.run("UPDATE run_launch SET census = ?, sealed = NULL WHERE run_id = ? AND sealed = ?", census.json, runId, census.sealed);
   await tx.run("UPDATE run_launch SET census = ?, sealed = NULL WHERE run_id = ? AND sealed IS NOT NULL", CENSUS_UNSCANNED, runId);
 }
 

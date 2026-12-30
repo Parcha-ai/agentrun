@@ -12621,6 +12621,7 @@ class Features(_FeaturesRequired, total=False):
     operator_system: bool
     egress_open: bool
     files_from_run: bool
+    files_from_run_any_folder: bool
     existing_computer: bool
     run_mcp_grants: bool
     media_program: bool
