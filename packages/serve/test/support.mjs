@@ -802,7 +802,9 @@ function budgetSaysItsLeast(body, where) {
   const pendings = [body?.pending, ...(Array.isArray(body?.runs) ? body.runs.map((run) => run?.pending) : [])];
   for (const pending of pendings) {
     if (pending?.kind !== "budget" || pending.spent_usd === undefined) continue;
-    const named = Number(/Raise the cap to at least \$(\d+\.\d\d)\b/.exec(pending.said ?? "")?.[1]);
+    // A pause at a turn's figure names the least figure for a turn, which a message carries: no raise lifts that one.
+    const words = pending.limit === "turn" ? /a figure for its turn of at least \$(\d+\.\d\d)\b/ : /Raise the cap to at least \$(\d+\.\d\d)\b/;
+    const named = Number(words.exec(pending.said ?? "")?.[1]);
     assert.equal(pending.least_cap_usd, named, `${where}: least_cap_usd is the cap its words name: ${JSON.stringify(pending)}`);
   }
 }

@@ -133,6 +133,13 @@ export interface Admission {
   stoppedUsd(streamedTokens: number, input?: InputRead, seenOnly?: boolean, cachedInput?: number): number;
 }
 
+/** What a run's turn may cost beside its cap: `usd`, counted over what the run spends past `fromUsd`, its spend at the
+ *  message that gave the figure. */
+export interface TurnFigure {
+  readonly usd: number;
+  readonly fromUsd: number;
+}
+
 /** A refusal for room's figures, beside its words: what the run had spent (never a hold), what its steps in flight held,
  *  the least the step needs, and the least cap that sends it (the figure its words name). */
 export interface RefusalFigures {
@@ -157,6 +164,11 @@ export interface RefusalFigures {
   /** A refusal under a ceiling of a request the cap or the key would cut (or refuse at its least), for the least cap
    *  that sends it whole: the raise a park offers is at least that cap, so the host that takes it is not parked again. */
   readonly wholeAsk?: true;
+  /** On a run whose turn has a figure (TurnFigure), which of the two limits the step met. "turn": every figure here is
+   *  the turn's (its own spend, and `leastCapUsd` the least figure whose own turn sends the step), and `turnUsd` is the
+   *  figure it met. */
+  readonly limit?: "turn" | "run";
+  readonly turnUsd?: number;
 }
 
 /** What a step may draw on a run with allowances: what is left of the allowance of the provider its charge names (null:

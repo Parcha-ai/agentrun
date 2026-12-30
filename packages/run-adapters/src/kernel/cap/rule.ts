@@ -7,15 +7,16 @@ import { CapRefused } from "./errors.js";
 import type { InputRead } from "../../booking.js";
 import { cachedOf, FIT_TOLERANCE, inputBound, mostOutput, outputAsked, outputLeast, pricingOf, readInputPrice, requestPrice, STOP_ALLOWANCE_TOKENS, thinkingWithin } from "./price.js";
 import { capReachOf, typicalCost, typicalForWork, workNeedsFor, WRAP_UP_STEP0_ANSWER_TOKENS, wrapUpDue, wrapUpWords } from "./wrap-up.js";
-import { allowanceRefusal, noCeiling, noPrice, noToolPrice, paidRefusal, roomLeftUsd, roomRefusal, unknownHeld, unknownSpend, unmeasured } from "./words.js";
+import { allowanceRefusal, noCeiling, noPrice, noToolPrice, paidRefusal, roomLeftUsd, roomRefusal, turnRefusal, unknownHeld, unknownSpend, unmeasured } from "./words.js";
 import type { AllowanceRoom, ModelCapRequest, ToolCapRequest } from "./types.js";
 
 /** What a judgement reads: the cap (read before this check), the run's spend (null: unknown) and its holds (null:
  *  unknown). `keepUsd`: what the host keeps back beside a model request for the steps it may still ask for while it
  *  streams (serve's wrap-up reserve: one typical step and one least answer); judgeModel says how it limits the output.
  *  `room`: on a run with allowances, what the step may draw (its provider's allowance left, then the pool left): what is
- *  left to it in place of the cap less the run's spend and holds, and refused in allowanceRefusal's words. */
-export type JudgeState = { costs?: readonly number[]; capUsd: number; spentUsd: number | null; heldUsd: number | null; keepUsd?: number; room?: AllowanceRoom; spentAtMost?: true };
+ *  left to it in place of the cap less the run's spend and holds, and refused in allowanceRefusal's words. `turn`: the
+ *  state is a turn's (TurnFigure): `capUsd` its figure, `spentUsd` and `heldUsd` its own, refused in turnRefusal's. */
+export type JudgeState = { costs?: readonly number[]; capUsd: number; spentUsd: number | null; heldUsd: number | null; keepUsd?: number; room?: AllowanceRoom; spentAtMost?: true; turn?: true };
 /** The state once both figures are known. */
 type Known = JudgeState & { spentUsd: number; heldUsd: number };
 
@@ -57,7 +58,7 @@ function freshNeeds({ alone, cachedInputTokens: _cached, ...request }: ModelCapR
   return p && isFigure(p.leastUsd) ? { ...p, leastUsd: Math.max(p.leastUsd, needsUsd) } : undefined;
 }
 
-function judgeModel(request: ModelCapRequest, { costs = [], capUsd, spentUsd: spent, heldUsd: held, keepUsd, room, spentAtMost: atMost }: Known): Judged {
+function judgeModel(request: ModelCapRequest, { costs = [], capUsd, spentUsd: spent, heldUsd: held, keepUsd, room, spentAtMost: atMost, turn }: Known): Judged {
   // A request on a person's subscription plan (CapModel.plan) is billed to the plan, never in dollars: held at $0, its
   // output never limited (the plan's own limits apply), and admitted at any known spend, even one at the cap. Whatever else the run pays for (a
   // paid tool, a model on a key) is judged as ever, so the cap still holds every dollar.
@@ -87,7 +88,7 @@ function judgeModel(request: ModelCapRequest, { costs = [], capUsd, spentUsd: sp
   const kept = keepBack === undefined ? undefined : mostOutput(p.cost, p.least, p.asked ?? 0, left - keepBack);
   const output = kept ?? mostOutput(p.cost, p.least, p.asked ?? 0, left);
   if (output === undefined) {
-    const { text, figures } = room ? allowanceRefusal(capUsd, spent, held, room, p.cost(p.least)) : roomRefusal(capUsd, spent, held, p.cost(p.least), atMost);
+    const { text, figures } = turn ? turnRefusal(capUsd, spent, held, p.cost(p.least), undefined, atMost) : room ? allowanceRefusal(capUsd, spent, held, room, p.cost(p.least)) : roomRefusal(capUsd, spent, held, p.cost(p.least), atMost);
     const fresh = freshNeeds(request, p.cost(p.least));
     if (!fresh) throw new CapRefused(text, { forGood: false, spentUsd: spent, figures });
     const work = workNeedsFor(fresh, typicalForWork(costs, fresh), spent, held);
@@ -120,7 +121,7 @@ function judgeModel(request: ModelCapRequest, { costs = [], capUsd, spentUsd: sp
   };
 }
 
-function judgeTool(request: ToolCapRequest, { capUsd, spentUsd: spent, heldUsd: held, room, spentAtMost: atMost }: Known): Judged {
+function judgeTool(request: ToolCapRequest, { capUsd, spentUsd: spent, heldUsd: held, room, spentAtMost: atMost, turn }: Known): Judged {
   // A hold that is not a finite figure of 0 or more cannot be kept within a cap (a NaN would fail every check open; a
   // negative one would free room): refused for good.
   if (typeof request.holdUsd !== "number" || !Number.isFinite(request.holdUsd) || request.holdUsd < 0) throw new CapRefused(noToolPrice(capUsd, request.name), { forGood: true, spentUsd: spent });
@@ -139,7 +140,8 @@ function judgeTool(request: ToolCapRequest, { capUsd, spentUsd: spent, heldUsd: 
   }
   // Refused: in the words of what it needs at the least, so the cap its words name sends it.
   const [needs, basis] = fits ? [least.usd, least.basis] : [request.holdUsd, request.basis];
-  const { text, figures } = room ? allowanceRefusal(capUsd, spent, held, room, needs, { name: request.name, holdUsd: needs, basis }) : paidRefusal(capUsd, spent, held, request.name, needs, basis, atMost);
+  const step = { name: request.name, holdUsd: needs, basis };
+  const { text, figures } = turn ? turnRefusal(capUsd, spent, held, needs, step, atMost) : room ? allowanceRefusal(capUsd, spent, held, room, needs, step) : paidRefusal(capUsd, spent, held, request.name, needs, basis, atMost);
   throw new CapRefused(text, { forGood: false, spentUsd: spent, figures });
 }
 
@@ -166,8 +168,8 @@ export function requestFigures(request: ModelCapRequest): { leastUsd: number; st
 
 /** What the wrap-up reads: the cap, spend and holds as admission counts them, the run's own priced answers on the
  *  request's model, and whether it was told; and its host's ceiling, where it has one (capReachOf: what is left is
- *  counted against the higher of the two). */
-export type NoteState = { capUsd: number | undefined; spentUsd: number | null; heldUsd: number; costs: readonly number[]; told: boolean; ceilingUsd?: number | undefined };
+ *  counted against the higher of the two). `turn`: the cap and spend are a turn's (TurnFigure), and the words say so. */
+export type NoteState = { capUsd: number | undefined; spentUsd: number | null; heldUsd: number; costs: readonly number[]; told: boolean; ceilingUsd?: number | undefined; turn?: true };
 
 /** The wrap-up for `request`, the run's next main-model request measured before the note is placed: due under three times
  *  the typical cost (step 0: its input and a 4,096-token answer) or twice its least, not yet told, never for a side call,
@@ -181,7 +183,7 @@ export function noteFor(request: ModelCapRequest, state: NoteState): { words: st
   const typical = typicalCost(state.costs, p.cost(Math.min(p.asked ?? 0, WRAP_UP_STEP0_ANSWER_TOKENS)));
   const due = wrapUpDue(capReachOf(state.capUsd, state.ceilingUsd)!, state.spentUsd, state.heldUsd, typical, least);
   if (!due) return undefined;
-  const words = wrapUpWords(due.leftUsd, state.costs.length === 0);
+  const words = wrapUpWords(due.leftUsd, state.costs.length === 0, state.turn);
   const noted = priced({ ...request, inputTokens: (request.inputTokens ?? 0) + Buffer.byteLength(words, "utf8") });
   if (noted && noted.cost(noted.least) > due.leftUsd + FIT_TOLERANCE && least <= due.leftUsd + FIT_TOLERANCE) return undefined;
   return { words, leftUsd: due.leftUsd };
