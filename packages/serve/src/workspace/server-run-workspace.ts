@@ -132,8 +132,8 @@ export async function runFolderSource(store: Pick<Store, "runs" | "settings" | "
   return { entries, read, readMeta };
 }
 
-/** Where run `runId`'s folder is kept on its disk, for the save of a computer kept past the run's end alone
- *  (kept-save.ts); undefined where it is on no disk. */
+/** Where run `runId`'s folder is kept on its disk, for the save of a computer kept past the run's end alone;
+ *  undefined where it is on no disk. */
 export async function runFolderStore(store: Pick<Store, "runs" | "settings" | "sealedKeys">, run: Pick<RunRow, "id" | "agentId">, options: Omit<ServerRunWorkspaceOptions, "data">): Promise<FolderStore | undefined> {
   const settings = await loadArchilSettings(store, options.env);
   const location = settings && (await diskForRead(store, run.id, run.agentId, settings, options.env));

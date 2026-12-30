@@ -233,8 +233,8 @@ export async function leftPaths(settings: Pick<KeptSettings, "all">, runId: stri
 
 /** A person writes or removes `path` of the run's folder on the disk itself, its computer kept for files not saved:
  *  written down first, so no save out of that computer writes over it or brings it back (leavingStore). "saving": such a
- *  save is under way and may not have seen it, so the write must wait for it. A save marks the row before it reads these
- *  (kept-save.ts), and this reads the row after its own write: one of the two always sees the other. */
+ *  save is under way and may not have seen it, so the write must wait for it. A save marks the row before it reads these,
+ *  and this reads the row after its own write: one of the two always sees the other. */
 export async function leftToPerson(settings: Pick<KeptSettings, "get" | "all" | "putIfAbsent">, run: Pick<RunRow, "agentId" | "runner">, runId: string, path: string): Promise<"free" | "saving"> {
   const kept = await readKept(settings, runId);
   if (!kept || kept.ended || !(await unsavedNoteStands(settings, { agentId: run.agentId, runId }, kept))) return "free";
@@ -273,7 +273,7 @@ export async function keptPastEnd(settings: Pick<KeptSettings, "get">, run: RunR
   return (stopped || run.state === "running" || run.state === "ended") && keptUnsaved(settings, { agentId: run.agentId, runId }, kept);
 }
 
-/** Whether a runner saves the run's folder out of `kept` with no claim of the run (kept-save.ts): the claim that kept it
+/** Whether a runner saves the run's folder out of `kept` with no claim of the run: the claim that kept it
  *  is over, and none took it back. */
 export const savedByRunner = (kept: Kept): boolean => kept.taking === kept.epoch && kept.taker?.saving === true;
 
