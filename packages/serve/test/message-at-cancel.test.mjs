@@ -482,7 +482,7 @@ test("codex: the first input and the follow-up each appear once when another run
   assert.deepEqual(rows.filter((row) => row.kind === "user_message").map((row) => row.text), ["Remember the word heron.", words]);
 });
 
-test("codex: a stopped follow-up stays stopped when another runner takes over", { timeout: 120_000 }, async (t) => {
+async function stoppedFollowUp(t, next) {
   const harnessTable = new URL("./fixtures/codex-send-table.mjs", import.meta.url).pathname;
   const loss = loseAtMessage(t);
   const at = await running(t, "codex", { first: "answered", rounds: 2, harnessTable });
@@ -506,6 +506,13 @@ test("codex: a stopped follow-up stays stopped when another runner takes over", 
   await session.interrupt();
   assert.equal((await session.turnEnd()).status, "interrupted");
   await session.stopCalls();
+  // The first sender is still held, so the next message waits for the replacement runner.
+  const waiting = next ? await at.say(next, KEY_ONE) : undefined;
+  if (waiting) {
+    const queued = (await at.store.commands(at.id, 0)).find((one) => one.body.message_id === waiting);
+    assert.equal(queued?.takenAt, null);
+    assert.equal(at.posts().length, 2, "the next request waits for takeover");
+  }
   const { epoch } = await at.store.runs.get(at.id);
   await at.crashRunner();
   lost.reject(new Error("the runner died"));
@@ -515,10 +522,47 @@ test("codex: a stopped follow-up stays stopped when another runner takes over", 
     const row = await at.store.runs.get(at.id);
     return row.epoch > epoch && row.runner === null && row;
   }, 60_000, "the next runner to finish");
+  const commands = await at.store.commands(at.id, 0);
+  const command = commands.find((one) => one.body.message_id === message);
+  assert.ok(command?.takenAt != null, "the stopped message is accounted for");
+  if (waiting) assert.ok(commands.find((one) => one.body.message_id === waiting)?.takenAt != null, "the next message was taken");
+  return { at, words, run };
+}
+
+test("codex: a stopped follow-up stays stopped when another runner takes over", { timeout: 120_000 }, async (t) => {
+  const { at, words, run } = await stoppedFollowUp(t);
   assert.equal(at.posts().length, 2, "nothing asked after the stop");
   assert.equal(run.state, "stopped");
-  const command = (await at.store.commands(at.id, 0)).find((one) => one.body.message_id === message);
-  assert.ok(command?.takenAt != null, "the stopped message is accounted for");
   const rows = (await at.api("GET", `/runs/${at.id}/timeline`)).body.rows;
   assert.equal(rows.filter((row) => row.kind === "user_message" && row.text === words).length, 1);
+});
+
+test("codex: a message waiting behind a stopped follow-up gets its own answer when another runner takes over", { timeout: 120_000 }, async (t) => {
+  const next = "Now say the word stork.";
+  const { at, words, run } = await stoppedFollowUp(t, next);
+  assert.equal(run.state, "ended");
+  assert.equal((await at.read()).status, "completed");
+  const requests = at.posts().slice(2);
+  assert.deepEqual(requests.map((post) => times(post, next)), [1], "one request, for the next message alone");
+  // The stopped message may stand in the history. If carried into the new input, it is marked stopped.
+  const latest = JSON.stringify(requests[0].body.input.findLast((item) => item.role === "user"));
+  assert.ok(latest?.includes(next));
+  assert.ok(times(requests[0], words) <= 1);
+  if (latest.includes(words)) assert.match(latest, /stopped before any work on it began/);
+
+  const rows = (await at.api("GET", `/runs/${at.id}/timeline`)).body.rows;
+  const messages = rows.filter((row) => row.kind === "user_message");
+  assert.deepEqual(messages.map((row) => row.text), ["Remember the word heron.", words, next]);
+  const afterStop = rows.slice(rows.indexOf(messages[1]) + 1);
+  assert.deepEqual(afterStop.filter((row) => row.kind === "user_message" || row.kind === "final_answer").map((row) => [row.kind, row.text]), [
+    ["user_message", next], ["final_answer", "Answered."],
+  ]);
+
+  const record = await entriesOf(at, at.id, ["agentrun.message", "agentrun.turn.start", "agentrun.turn.end"]);
+  const turns = record.filter((entry) => entry.kind !== "agentrun.message" || entry.text === words || entry.text === next);
+  assert.deepEqual(turns.map((entry) => entry.text ?? entry.status ?? entry.kind), [
+    "agentrun.turn.start", "completed",
+    words, "agentrun.turn.start", "interrupted",
+    next, "agentrun.turn.start", "completed",
+  ]);
 });
