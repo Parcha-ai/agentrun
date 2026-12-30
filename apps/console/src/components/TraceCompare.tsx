@@ -58,12 +58,17 @@ export function TraceCompare({ v2, ids, now: fixed }: { v2: Pick<Client, "getRun
   const heads = sides.map((side, i) => {
     const why = stateWords(side.run);
     return (
-      <th key={side.run.run_id} scope="col" className={cn(TH, "min-w-40 max-w-64 align-bottom")}>
+      <th key={side.run.run_id} scope="col" className={cn(TH, "min-w-40 max-w-64 align-top")}>
         <span className="block text-muted-foreground">{pair ? (i === 0 ? "First" : "Second") : `Run ${i + 1}`}</span>
         <a href={`#/runs/${encodeURIComponent(side.run.run_id)}`} className="mt-1 block truncate font-mono text-small font-semibold normal-case tracking-normal text-foreground underline underline-offset-2" title={runTitle(side.run)}>{runTitle(side.run)}</a>
         <span className="mt-1 flex justify-end normal-case tracking-normal"><StatusBadge run={side.run} /></span>
-        {/* No width of its own (w-0 min-w-full): the sentence wraps in the column as it is, never widens it. */}
-        {why && <span data-run-why="" className="mt-1 line-clamp-2 w-0 min-w-full whitespace-normal break-words text-small normal-case tracking-normal text-muted-foreground">{why}</span>}
+        {/* The wrapper has no width of its own (w-0 min-w-full), so the column never widens. The sentence reads from the left
+            in a block at the right: in right-aligned text a browser drops the "…" of a cut line. */}
+        {why && (
+          <span className="mt-1 flex w-0 min-w-full justify-end">
+            <span data-run-why="" className="line-clamp-2 min-w-0 whitespace-normal break-words text-left font-sans text-small normal-case tracking-normal text-muted-foreground">{why}</span>
+          </span>
+        )}
       </th>
     );
   });
@@ -81,7 +86,7 @@ export function TraceCompare({ v2, ids, now: fixed }: { v2: Pick<Client, "getRun
           <h2 className="caps mb-2 text-small font-semibold">The runs in figures</h2>
           <div {...scroll("The runs' figures, side by side")}>
             <table className="w-full text-small">
-              <thead><tr className="border-b"><th scope="col" className={TH}>Figure</th>{heads}{pair && <th scope="col" className={cn(TH, "align-bottom")}>Second against first</th>}</tr></thead>
+              <thead><tr className="border-b"><th scope="col" className={cn(TH, "align-top")}>Figure</th>{heads}{pair && <th scope="col" className={cn(TH, "align-top")}>Second against first</th>}</tr></thead>
               <tbody>
                 {figures.map((row) => {
                   const said = pair ? differenceWords(row) : null;

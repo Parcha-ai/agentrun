@@ -92,7 +92,13 @@ describe("the compare page", () => {
     const heads = [...host.querySelectorAll("section[aria-label='The runs in figures'] thead th")];
     expect(heads[1]!.querySelector("[data-run-why]")).toBeNull();
     expect(heads[2]!.querySelector("[data-run-why]")?.textContent).toBe("It was cancelled.");
-    expect(heads[2]!.querySelector("[data-run-why]")?.className).toContain("line-clamp-2");
+    // The sentence reads from the left, in its own font, in a block at the right that never widens the column.
+    const why = heads[2]!.querySelector("[data-run-why]")!;
+    expect([...why.classList]).toEqual(expect.arrayContaining(["line-clamp-2", "font-sans", "text-left", "min-w-0"]));
+    expect([...why.parentElement!.classList]).toEqual(expect.arrayContaining(["flex", "w-0", "min-w-full", "justify-end"]));
+    // Every head of the row stands at the top, with a sentence or without.
+    expect(heads).toHaveLength(4);
+    for (const th of heads) expect([...th.classList]).toContain("align-top");
     expect(host.textContent!.split("It was cancelled.")).toHaveLength(2);
   });
   it("writes no sentence for a run at work, or one that completed with no wake", async () => {

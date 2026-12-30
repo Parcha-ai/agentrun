@@ -13,7 +13,7 @@ import { runEnded } from "@/lib/format";
 import { uuid } from "@/lib/idempotency";
 import { firstRevision, type LaneChoice } from "@/lib/race";
 import { blinded, deepJudgeStart, type JudgeHarness, judgePick, judgesOf, laneRecord, modelsOf, quickJudgeStart, unblind } from "@/lib/raceJudges";
-import { listedWords, stateWords } from "@/lib/runState";
+import { listedWords } from "@/lib/runState";
 import { fromDecisions, fromEvaluation } from "@/lib/scorecard";
 import { uploadFile } from "@/lib/uploads";
 import type { Run } from "@/lib/v2";
@@ -29,8 +29,7 @@ export function RaceJudges({ v2, label, lanes, judges, harnesses, now, onStarted
 }) {
   const { quick: listed, deep } = judgesOf(judges);
   const quick = useRunRead(v2, listed);
-  // Until the judge is read by itself it is the list's row, which can't say all a run's own read can.
-  const quickWhy = quick ? (quick === listed ? listedWords : stateWords)(quick) : null;
+  const quickWhy = quick ? listedWords(quick) : null;
   const ended = lanes.length >= 2 && lanes.every((r) => runEnded(r.status));
   const name = (judge: Run) => {
     const map = unblind(judge, lanes);

@@ -12,7 +12,7 @@ import { APPROVAL_ROW, approvalOf, approvalRefusal } from "@/lib/approval";
 import { type Client, follow } from "@/lib/client";
 import { costOfCap, markdown, runEnded, runTitle } from "@/lib/format";
 import { problem } from "@/lib/problem";
-import { stateWords } from "@/lib/runState";
+import { listedWords } from "@/lib/runState";
 import { LANE_KEY, LANE_WAIT_MS, laneStats, raceFilter, readRace } from "@/lib/race";
 import { compareHref, MIN_COMPARED } from "@/lib/traceCompare";
 import { useStill } from "@/lib/still";
@@ -164,7 +164,7 @@ export function RaceLane({ v2, first, now, answer: pinAnswer = true, onRun }: { 
   const harness = run.labels?.harness, model = run.labels?.model;
   const lane = run.labels?.[LANE_KEY];
   const pending = approvalOf(run);
-  const why = stateWords(run);
+  const why = listedWords(run);
   // The run is read again whatever came of the answer, as the run page does.
   const answer = async (id: string, decision: "allow" | "deny", note?: string, confirmed?: true): Promise<string | null> => {
     let refused: string | null = null;

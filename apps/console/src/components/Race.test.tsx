@@ -268,6 +268,13 @@ describe("Race: the runs one race:<label> label groups, side by side", () => {
     expect(head.querySelector("[data-run-why]")?.className).toContain("line-clamp-2");
   });
 
+  it("a queued lane whose computer isn't named says it hasn't begun, as its chip does", async () => {
+    const queued = { ...run("r1", { race: "bench", lane: "1" }), status: "queued", state: "idle" } as Run;
+    const head = (await render(server([queued]).v2)).querySelector("[data-race-lane='r1'] header")!;
+    expect(head.querySelector("[data-run-why]")?.textContent).toBe("It hasn't begun yet.");
+    expect(head.textContent).not.toContain("Waits for a free place.");
+  });
+
   it("a lane at work, or completed with no wake, writes no sentence", async () => {
     const host = await render(server([run("r1", { race: "bench", lane: "1" }), run("r2", { race: "bench", lane: "2" }, "completed")]).v2);
     expect(host.querySelectorAll("[data-race-lane]")).toHaveLength(2);
