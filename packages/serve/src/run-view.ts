@@ -965,10 +965,15 @@ export function noteShown(note: string | undefined, redact: (text: string) => st
   const line = scrubUrls(redact(note)).split(/\r?\n/).map((part) => part.trim()).find(Boolean);
   return line ? clipPoints(line, NOTE_CHARS) : undefined;
 }
+/** How an allowed call ended: whether it failed by itself, or "interrupted", cut off before it ended (its result row's
+ *  `interrupted` mark), which is neither a failure nor a result that went to the agent. */
+type CallEnd = boolean | "interrupted";
+const endedAs = (end: CallEnd): string => (end === "interrupted" ? ", and was interrupted" : end ? ", and failed" : "");
 /** What came of an approval, as its outcome row's summary says it. A deny: "You declined <tool>: <note>" (one colon), or
  *  "You declined <tool>." with none; a declining message adds nothing (it shows as the person's own row). An allow: that it
- *  ran and where its result went, or that it failed; a note sent with an allow is shown nowhere, as on main. */
-export function outcomeSays(tool: string, answer: { decision: string; by?: string; note?: string; superseded?: { decision: string } }, failed: boolean, redact: (text: string) => string): string {
+ *  ran and where its result went, or that it failed or was interrupted (`failed`, CallEnd); a note sent with an allow is
+ *  shown nowhere, as on main. */
+export function outcomeSays(tool: string, answer: { decision: string; by?: string; note?: string; superseded?: { decision: string } }, failed: CallEnd, redact: (text: string) => string): string {
   if (answer.decision === "deny") {
     if (answer.by === "setting") return `AgentRun: ${deniedSince(tool, answer)}`;
     if (answer.by === "message") return `AgentRun: Your message declined ${tool}.`;
@@ -976,14 +981,16 @@ export function outcomeSays(tool: string, answer: { decision: string; by?: strin
     return note ? `AgentRun: You declined ${tool}: ${note}` : `AgentRun: You declined ${tool}.`;
   }
   const ran = answer.by === "setting" ? "ran, as its setting allows it" : "ran once you allowed it";
-  return `AgentRun: ${tool} ${ran}${failed ? ", and failed" : "; its result went to the agent"}`;
+  return `AgentRun: ${tool} ${ran}${endedAs(failed) || "; its result went to the agent"}`;
 }
 /** What a person reads when they open the outcome row: the outcome, then the call's result (`rest`), or the refusal's words.
- *  An empty result says so: "Its result: (no output)", never "Its result:" and nothing. */
-export function outcomeShows(tool: string, answer: { decision: string; by?: string; superseded?: { decision: string } }, rest: string, failed: boolean): string {
+ *  An empty result says so: "Its result: (no output)", never "Its result:" and nothing; an interrupted call's with none
+ *  ends at "was interrupted.". */
+export function outcomeShows(tool: string, answer: { decision: string; by?: string; superseded?: { decision: string } }, rest: string, failed: CallEnd): string {
   if (answer.decision === "deny") return `${answer.by === "setting" ? `${deniedSince(tool, answer)}.` : answer.by === "message" ? `Your message declined ${tool}.` : `You declined ${tool}.`}${rest.trim() ? `\n${rest.trim()}` : ""}`;
-  const head = `${tool} ${answer.by === "setting" ? "ran, as its setting allows it" : "ran once you allowed it"}${failed ? ", and failed" : ""}.`;
-  return rest.trim() ? `${head} Its result:\n${rest}` : `${head} Its result: (no output)`;
+  const head = `${tool} ${answer.by === "setting" ? "ran, as its setting allows it" : "ran once you allowed it"}${endedAs(failed)}.`;
+  if (rest.trim()) return `${head} Its result:\n${rest}`;
+  return failed === "interrupted" ? head : `${head} Its result: (no output)`;
 }
 
 /** A call refused by a deny its tool's setting gained while it waited (runner/loop/approval-answers.ts deniedBySetting), as its outcome
@@ -1008,11 +1015,11 @@ const unrefused = (row: TimelineEvent): TimelineEvent => {
   const { refused: _refused, ...rest } = row;
   return rest;
 };
-/** A row made from a call's own row for its approval or for what came of it: without the `refused` mark (unrefused), and
- *  without the computer calls the call made, which are its own result row's alone, as a call that never waited has
- *  them (a sum over rows counts each once). */
+/** A row made from a call's own row for its approval or for what came of it: without the `refused` mark (unrefused) or
+ *  the `interrupted` one, and without the computer calls the call made, which are its own result row's alone, as a call
+ *  that never waited has them (a sum over rows counts each once). */
 const madeFrom = (row: TimelineEvent): TimelineEvent => {
-  const { computer_calls: _calls, computer_calls_dropped: _dropped, tool_result_cut: _cut, wake: _wake, ...rest } = unrefused(row);
+  const { computer_calls: _calls, computer_calls_dropped: _dropped, tool_result_cut: _cut, wake: _wake, interrupted: _interrupted, ...rest } = unrefused(row);
   return rest;
 };
 /** A synthesized row's id: the approval's own, so a pass over rows this function gave drops and remakes it. */
@@ -1078,7 +1085,8 @@ export function withApprovalRows(rows: readonly TimelineEvent[], asks: ReadonlyM
     const asked: TimelineEvent = { ...madeFrom(row), ...when, id: approvalRowId(approval.call_id), kind: APPROVAL_ROW as TimelineEvent["kind"], summary: `${head}: ${approval.tool} ${clip(words, 400)}`, text: words, tool_name: approval.tool, tool_status: null, tool_input_preview: clip(args, 500), tool_result_preview: null, tool_result_size_bytes: null };
     const placed = !askHere ? [own] : row.id === call ? [own, asked] : [asked, own];
     if (!last || !outcome) return placed;
-    const failed = answer!.decision === "allow" && result?.tool_status === "failed";
+    // An interrupted call is told by its result row's mark, whatever its status (null on one the run's end closed).
+    const failed: CallEnd = answer!.decision === "allow" && (result?.interrupted ? "interrupted" : result?.tool_status === "failed");
     // The result's words: a tool_result row keeps them as its preview (the renderer's, redacted and cut), its text empty.
     const told: TimelineEvent = { ...madeFrom(result ?? row), id: `${at}:outcome`, kind: "phase", origin: "server", summary: outcomeSays(approval.tool, answer!, failed, redact), text: outcomeShows(approval.tool, answer!, redact(result?.text || result?.tool_result_preview || ""), failed), tool_name: null, tool_use_id: null, tool_status: null, tool_input_preview: null, tool_result_preview: null, tool_result_size_bytes: null } as TimelineEvent;
     // A person's message that declined the call (runs-over-store.ts message: a deny carrying their words) is theirs as any
