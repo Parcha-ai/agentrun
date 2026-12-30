@@ -51,8 +51,9 @@ function standIn(turns, sent, opened) {
 /** Runs the turns; with `lost`, the first runner dies once turn `lost`'s end is stored (`when`: once an entry it names
  *  is; `by`: once that says so) and a second one takes over. `spec` gives each claim's own fields of the run's spec, and
  *  `after` is what is done to the run once a runner has it. */
-async function play(t, turns, { lost = 0, by, when, between, after, endOfRun, spec } = {}) {
+async function play(t, turns, { lost = 0, by, when, between, after, endOfRun, spec, opened: given } = {}) {
   const opened = await stores({ runners: 2 });
+  given?.(opened);
   await queue(opened.server, "run-1");
   const sent = [];
   const own = await spec?.(t, sent);
@@ -325,18 +326,21 @@ function folders(t) {
 const priced = (model) => (_id, used) => (used.input * model.price.input + used.output * model.price.output) / 1e6;
 /** The reply to the next request: one for all, or each in turn, the last for the rest. */
 const replyTo = (reply, sent) => [reply].flat()[Math.min(sent.length, [reply].flat().length - 1)];
+/** One given as a function is made when its request comes. */
+const made = async (one) => (typeof one === "function" ? one() : one);
 /** Claude Code on a key, or on a login's token (`login`, made for each run). Each model request is counted in `sent`, and
  *  its body given to `asked`. */
 const claude = (reply, login, asked) => async (t, sent) => {
   const server = createServer((req, res) => {
     const body = [];
     req.on("data", (part) => body.push(part));
-    req.on("end", () => {
+    req.on("end", async () => {
       if (req.method !== "POST" || !req.url.startsWith("/v1/messages")) return void res.writeHead(404).end();
       if (req.url.includes("count_tokens")) return void res.writeHead(200, { "content-type": "application/json" }).end('{"input_tokens":10}');
-      const one = replyTo(reply, sent);
+      const next = replyTo(reply, sent);
       sent.push("request");
       asked?.push(Buffer.concat(body).toString());
+      const one = await made(next);
       res.writeHead(one.status, { "content-type": one.type }).end(one.body);
     });
   });
@@ -353,9 +357,10 @@ const claude = (reply, login, asked) => async (t, sent) => {
 const codex = (reply, asked) => async (t, sent) => {
   const folder = folders(t);
   const fetch = async (url, init) => {
-    const one = replyTo(reply, sent);
+    const next = replyTo(reply, sent);
     sent.push("request");
     asked?.push(await new Request(url, init).text());
+    const one = await made(next);
     return new Response(one.body, { status: one.status, headers: { "content-type": one.type } });
   };
   return () => ({
@@ -410,3 +415,90 @@ for (const [program, name, spec, answered] of [
   // The ended turn is told as ended: the message's request has the message, and no word of a turn that was cut off.
   assert.deepEqual([asked[1].includes("and one more thing"), asked[1].includes("[Recovery]")], [true, false]);
 });
+
+// No runner is lost below: a message sent while a model request is in flight, whose turn then fails.
+const WORDS = "and one more thing";
+/** Runs `replies`, the message sent while the first request waits for its reply. */
+async function steeredRun(t, program, replies, spec, lost = 0) {
+  const [asked, running] = [[], Promise.withResolvers()];
+  let store;
+  const first = async () => {
+    store = (await running.promise).server;
+    await steer({ server: store });
+    // Long enough for the runner to hand it to the CLI.
+    await sleep(1_000);
+    return replies[0];
+  };
+  const own = (program === "claude" ? claude([first, ...replies.slice(1)], undefined, asked) : codex([first, ...replies.slice(1)], asked));
+  // With `lost`, the store is known before the run starts playing: the runner that takes over is never asked for it first.
+  const over = await play(t, [], { spec: spec ? spec(own) : own, lost, opened: (opened) => running.resolve(opened), after: (opened) => running.resolve(opened) });
+  const message = (await store.commands("run-1", 0)).find((one) => one.kind === "steer");
+  // How often each request holds the message.
+  return { ...over, message, held: asked.map((body) => body.split(WORDS).length - 1) };
+}
+const halfFiltered = { claude: messages("Half", "refusal"), codex: filtered };
+const good2 = { claude: messages("Five.", "end_turn"), codex: responses };
+/** A call of a tool neither CLI has: its error goes back to the model, with the message sent meanwhile. */
+const toolCall = {
+  claude: stream([
+    { type: "message_start", message: { id: "msg_1", type: "message", role: "assistant", model: CLAUDE.id, content: [], stop_reason: null, usage: { input_tokens: 1000, output_tokens: 1 } } },
+    { type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "toolu_1", name: "no_such_tool", input: {} } }, { type: "content_block_stop", index: 0 },
+    { type: "message_delta", delta: { stop_reason: "tool_use", stop_sequence: null }, usage: { output_tokens: 500 } }, { type: "message_stop" },
+  ]),
+  codex: stream([
+    { type: "response.created", response: { id: "resp_1" } },
+    { type: "response.output_item.done", output_index: 0, item: { type: "function_call", id: "fc_1", call_id: "call_1", name: "no_such_tool", arguments: "{}" } },
+    { type: "response.completed", response: { id: "resp_1", status: "completed", output: [], usage } },
+  ]),
+};
+/** The same call again, under ids of its own. */
+const again = (reply) => ({ ...reply, body: reply.body.replace(/(toolu|call|fc|resp|msg)_1\b/g, "$1_2") });
+const later = (reply) => async () => (await sleep(1_000), reply);
+const costly = {
+  claude: stream([
+    { type: "message_start", message: { id: "msg_1", type: "message", role: "assistant", model: CLAUDE.id, content: [], stop_reason: null, usage: { input_tokens: 1000, output_tokens: 1 } } },
+    { type: "message_delta", delta: { stop_reason: "refusal", stop_sequence: null }, usage: { output_tokens: 1_000_000 } }, { type: "message_stop" },
+  ]),
+  codex: stream([{ type: "response.created", response: { id: "resp_1" } }, { type: "response.incomplete", response: { id: "resp_1", status: "incomplete", incomplete_details: { reason: "content_filter" }, usage: { input_tokens: 1000, output_tokens: 1_000_000, total_tokens: 1_001_000 } } }]),
+};
+for (const [program, answered] of [["claude", "Five."], ["codex", "Four."]]) {
+  const options = { skip: SKIP[program], timeout: 200_000 };
+  test(`${program}: a message sent during a turn a content filter ends is the run's next turn`, options, async (t) => {
+    const over = await steeredRun(t, program, [halfFiltered[program], good2[program]]);
+    assert.deepEqual([over.state, over.status, over.answer, over.turnEnds.at(-1), over.ends], ["ended", "completed", answered, "completed", 1]);
+    assert.deepEqual([over.held, over.message.takenAt != null, over.message.refused ?? null], [[0, 1], true, null]);
+  });
+  test(`${program}: the runner lost after the failed turn's end, the message handed over and unread: answered once`, options, async (t) => {
+    const over = await steeredRun(t, program, [halfFiltered[program], good2[program]], undefined, 1);
+    assert.deepEqual([over.state, over.status, over.answer, over.held, over.message.takenAt != null, over.message.refused ?? null], ["ended", "completed", answered, [0, 1], true, null]);
+  });
+  test(`${program}: a message's own turn fails too, with nothing waiting: the run ends failed`, options, async (t) => {
+    const over = await steeredRun(t, program, [halfFiltered[program], halfFiltered[program]]);
+    assert.deepEqual([over.state, over.held, over.message.refused ?? null], ["failed", [0, 1], null]);
+  });
+  test(`${program}: a message the model read before its turn failed is not sent again`, options, async (t) => {
+    // The message's request is answered (another call), and the one after it fails.
+    // As slow as a model: Claude Code, ended at once on a filter stop, has written what it read by then.
+    const over = await steeredRun(t, program, [toolCall[program], later(again(toolCall[program])), later(halfFiltered[program]), good2[program]]);
+    assert.deepEqual([over.state, over.held, over.message.takenAt != null, over.message.refused ?? null], ["failed", [0, 1, 1], true, null]);
+  });
+  // Codex writes a message into its history before it asks the model with it; Claude Code only with the answer.
+  test(`${program}: a message whose first request fails is ${program === "claude" ? "the run's next turn" : "on the thread, not sent again"}`, options, async (t) => {
+    const over = await steeredRun(t, program, [toolCall[program], halfFiltered[program], good2[program]]);
+    assert.deepEqual([over.state, over.held, over.message.takenAt != null, over.message.refused ?? null], program === "claude" ? ["ended", [0, 1, 1], true, null] : ["failed", [0, 1], true, null]);
+  });
+  test(`${program}: no message waits behind a turn a content filter ends: the run ends failed`, options, async (t) => {
+    const over = await play(t, [], { spec: program === "claude" ? claude(halfFiltered.claude) : codex(halfFiltered.codex) });
+    assert.deepEqual([over.state, over.sent.length], ["failed", 1]);
+  });
+  test(`${program}: a turn over the run's cap ends the run in the cap's words, a message waiting or not`, options, async (t) => {
+    const capped = (own) => async (...given) => {
+      const fields = await own(...given);
+      const rule = { capUsd: 1, park: (refusal) => cap.parkOf(refusal, 1), checkRaise: cap.checkRaise, followUpOf: cap.followUpOf };
+      return () => ({ ...fields(), cap: rule, runCap: { capUsd: () => 1, modelOf: () => (program === "claude" ? CLAUDE : CODEX) } });
+    };
+    const over = await steeredRun(t, program, [costly[program], good2[program]], capped);
+    assert.deepEqual([over.state, over.cause, over.sent.length], ["failed", "limit", 1]);
+    assert.match(over.summary, /cap/);
+  });
+}

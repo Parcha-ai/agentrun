@@ -4,7 +4,7 @@ import type { ImageSpec } from "./image-spec.js";
 import { createHash } from "node:crypto";
 import type { MountKind, MountReadBack, MountSpec } from "./mount.js";
 import type { ComputerClient, ComputerKind, ComputerOs, Group, HelloResult, NetworkFence } from "./protocol.js";
-import type { Result } from "./result.js";
+import type { ComputerErrorCode, Result } from "./result.js";
 import type { ScreenWatch, ScreenWatchHandlers, WatchOptions } from "./screen-watch.js";
 
 export type NetworkSpec = "none" | "open" | { allow: string[] };
@@ -630,7 +630,11 @@ export interface AttachContext extends CallContext {
 }
 
 /** connect's context: daemonVersion as attach's. */
-export type ConnectContext = Pick<AttachContext, "daemonVersion">;
+export interface ConnectContext extends Pick<AttachContext, "daemonVersion"> {
+	/** Told the code of each save of a mounted folder that failed (syncingClient's, after a call that may change it), once,
+	 *  where the provider's client makes them. The call's own answer says it as before. */
+	onSaveFailed?: (code: ComputerErrorCode) => void;
+}
 
 /**
  * How release ends or lets go of a computer. stop: stopped and kept, until deleted. delete: gone. detach: an agent's

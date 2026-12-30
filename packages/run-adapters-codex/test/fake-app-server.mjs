@@ -18,7 +18,8 @@
  * - `turn/steer` adds a user message to the running turn
  *   (`FAKE_CODEX_STEER=reject` refuses every steer, as Codex does once a
  *   turn has ended; `FAKE_CODEX_STEER=late` records none before the turn's
- *   end on an error, as Codex does with one taken as its request fails);
+ *   end on an error, as Codex does with one taken as its request fails;
+ *   `FAKE_CODEX_STEER=lost` takes one and never records it);
  * - `thread/inject_items` appends `response_item` lines;
  * - closing stdin mid-turn writes `turn_aborted`, kills the running command
  *   and exits (its VM, or Codex's own shutdown, would take it).
@@ -833,7 +834,7 @@ async function handle(m) {
       if (!active || p.expectedTurnId !== active.id || process.env.FAKE_CODEX_STEER === 'reject') return fail(-32600, 'no active turn to steer');
       const text = (p.input ?? []).map((i) => i.text ?? '').join('\n');
       if (process.env.FAKE_CODEX_STEER === 'late') active.late.push([p.clientUserMessageId, text]);
-      else {
+      else if (process.env.FAKE_CODEX_STEER !== 'lost') {
         userMessage(active.id, p.clientUserMessageId, text);
         active.steers.push(text);
       }

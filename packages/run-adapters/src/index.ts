@@ -14,5 +14,5 @@ export { bookRequest, inputReadOf, isConnectCode, isGatewayTimeout, rejectionCod
 export type { Booked, Ended, InputRead, Priced } from "./booking.js";
 export type {
   AdapterEvent, AdapterSession, AgentAdapter, AdapterFacts, GateAnswer, GateCall, SessionPort, HarnessWire, ProxyWire, Wire, HarnessEvent, InConversation, ChildEvent, ChildState, SubagentFacts, HostTool, McpCallResult, McpTool, NestedCalls, NestedResult, ToolImage, EditHunk, JsonValue, ModelPort, ModelTicket, CapCut, CapCutAgain, ModelRequest, ModelUsage, NoteRequest, OutputShare, PlanLimit, PlanRefusal,
-  NodeRequest, OwnCalls, HostNotes, SessionIO, SessionRecord, SessionSpec, SessionState, SessionStore, SessionWriter, ToolPermission, TurnStatus,
+  NodeRequest, OwnCalls, HostNotes, SessionIO, SessionRecord, SessionSpec, SessionState, SessionStore, SessionWriter, ToolPermission, TurnStatus, CutSpan,
 } from "./types.js";

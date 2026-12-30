@@ -1,0 +1,241 @@
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { ClientError } from "@/lib/client";
+import { CAPS, madeClient, madeRow, madeStart, madeTeam, QUESTION } from "@/lib/team.fixture";
+import type { Run } from "@/lib/v2";
+import { LiveRun } from "./LiveRun";
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+let root: Root | undefined;
+afterEach(async () => { await act(async () => root?.unmount()); root = undefined; document.body.replaceChildren(); });
+
+const t = madeTeam(Date.now());
+async function page(lead: Run, workers: Run[], over: Parameters<typeof madeClient>[3] = {}, runId = lead.run_id, rows?: Parameters<typeof madeClient>[2]) {
+  const box = document.body.appendChild(document.createElement("div"));
+  root = createRoot(box);
+  await act(async () => root!.render(<LiveRun v2={madeClient(lead, workers, rows, over)} runId={runId} caps={CAPS} agentName={(id) => id} />));
+}
+/** Waits until `read` holds, with the page's own reads let through. */
+const until = async <T,>(read: () => T | null | undefined | false): Promise<T> => {
+  for (let i = 0; i < 100; i++) {
+    const got = read();
+    if (got) return got;
+    await act(async () => { await new Promise((r) => setTimeout(r, 10)); });
+  }
+  throw new Error(`Never came. The page: ${document.body.textContent?.slice(0, 600)}`);
+};
+const button = (words: string, within: ParentNode = document) => [...within.querySelectorAll("button")].find((b) => b.textContent?.trim() === words);
+const tab = (words: string) => [...document.querySelectorAll('[role="tab"]')].find((b) => b.textContent?.trim() === words);
+const press = (el: Element) => act(async () => (el as HTMLElement).click());
+const tile = (name: string) => until(() => document.querySelector(`[data-worker="run-${name}"]`));
+const says = async (name: string, words: string) => { const at = await tile(name); await until(() => at.textContent?.includes(words)); };
+
+describe("the page of a run that leads a team", () => {
+  it("opens on the team, with a tile for each worker and what the team cost", async () => {
+    await page(t.lead, [t.working, t.asleep, t.done]);
+    expect((await until(() => tab("Team 3"))).getAttribute("aria-selected")).toBe("true");
+    await says("cart-totals", "Running the cart tests");
+    await says("currency-switch", "waiting for review");
+    await says("address-form", "out/change.patch");
+    expect(document.body.textContent).toContain("$6.25 for the team");
+  });
+  it("leaves the page of a run that leads nobody as it is, and reads no team", async () => {
+    const listRuns = vi.fn();
+    await page(t.lead, [], { listRuns }, "lead", { lead: [madeRow("final_answer", "Done", { text: "Done" })] });
+    await until(() => tab("Report"));
+    expect(document.body.textContent).not.toMatch(/Team|Stop team/);
+    expect(listRuns).not.toHaveBeenCalled();
+  });
+  it("answers a question from its tile, bound to the question that stood there", async () => {
+    const sendMessage = vi.fn(async (..._: unknown[]) => ({ mode: "answer", message_id: "m" }));
+    await page(t.lead, [t.working, t.asks], { sendMessage });
+    const asks = await tile("refund-copy");
+    expect(asks.textContent).toContain(QUESTION);
+    await press(button("Only the amount", asks)!);
+    expect(sendMessage).toHaveBeenCalledTimes(1);
+    const [id, text, , askedAt] = sendMessage.mock.calls[0]!;
+    expect([id, text, askedAt]).toEqual(["run-refund-copy", "Only the amount", (t.asks.pending as { asked_at: string }).asked_at]);
+  });
+  it("says that nothing was sent when the question changed meanwhile, or this person may not answer", async () => {
+    const sendMessage = vi.fn().mockRejectedValueOnce(new ClientError(412, "precondition_failed", "changed")).mockRejectedValueOnce(new ClientError(403, "forbidden", "You may not answer this run."));
+    await page(t.lead, [t.asks], { sendMessage });
+    const asks = await tile("refund-copy");
+    await press(button("Name the items", asks)!);
+    expect(asks.querySelector('[role="alert"]')?.textContent).toBe("Not sent: it no longer waits on that question.");
+    await press(button("Name the items", asks)!);
+    expect(asks.querySelector('[role="alert"]')?.textContent).toBe("Not sent: You may not answer this run.");
+  });
+  it("shows no run as a worker by its labels alone, on the wall or on its own page", async () => {
+    const forged = { ...t.asks, run_id: "run-forged", labels: { started_by: "lead", worker: "cart-totals" }, team: undefined } as Run;
+    const getRun = vi.fn(async (id: string) => (id === "lead" ? t.lead : forged));
+    await page(t.lead, [t.working, forged]);
+    await until(() => tab("Team 1"));
+    expect([...document.querySelectorAll("[data-worker]")].map((el) => (el as HTMLElement).dataset.worker)).toEqual(["run-cart-totals"]);
+    expect(document.body.textContent).toContain("$2.78 for the team");
+    await act(async () => root!.unmount()); document.body.replaceChildren();
+    await page(t.lead, [forged], { getRun }, "run-forged");
+    await until(() => tab("Timeline"));
+    expect(getRun.mock.calls.every(([id]) => id === "run-forged")).toBe(true);
+  });
+  it("reads the archived workers once, for the team's cost", async () => {
+    const listRuns = vi.fn(async (_n: number, _c: string | null, f: { archived?: boolean } = {}) => ({ runs: f.archived ? [t.done] : [t.working], next_cursor: null }));
+    await page(t.lead, [t.working, t.done], { listRuns, stop: async () => ({}) });
+    await until(() => document.body.textContent?.includes("$4.88 for the team"));
+    const read = (archived: boolean) => listRuns.mock.calls.filter(([, , f]) => !!f?.archived === archived).length;
+    const before = read(false);
+    await press(button("Stop team")!);
+    await press(button("Stop team", await until(() => document.querySelector('[role="dialog"], [role="alertdialog"], dialog')))!);
+    await until(() => read(false) > before);
+    expect(read(true)).toBe(1);
+  });
+  it("shows the task of a worker started while the page was open", async () => {
+    let started = false;
+    const row = (w: Run, content: string) => madeStart(w.labels!.worker!, null, { last_run_id: w.run_id, target: { kind: "start_run", input: { content }, team: { lead: "lead", name: w.labels!.worker! } } });
+    const listRuns = vi.fn(async (_n: number, _c: string | null, f: { archived?: boolean } = {}) => ({ runs: f.archived ? [] : started ? [t.working, t.done] : [t.working], next_cursor: null }));
+    const listTriggers = vi.fn(async () => ({ triggers: started ? [row(t.working, "Mend the **total**."), row(t.done, "Mend the form.")] : [row(t.working, "Mend the **total**.")] }));
+    await page(t.lead, [t.working, t.done], { listRuns, listTriggers, stop: async () => ({}) });
+    await says("cart-totals", "Mend the total.");
+    started = true;
+    await press(button("Stop team")!);
+    await press(button("Stop team", await until(() => document.querySelector('[role="dialog"], [role="alertdialog"], dialog')))!);
+    await says("address-form", "Mend the form.");
+    expect(listTriggers).toHaveBeenCalledTimes(2);
+  });
+  it("has two of its tiles' reads under way at most, however many workers there are", async () => {
+    let now = 0, most = 0;
+    const workers = Array.from({ length: 5 }, (_, i) => ({ ...t.working, run_id: `run-w${i}`, team: { lead: "lead", name: `w${i}` } }) as Run);
+    const plain = madeClient(t.lead, workers);
+    const seen = new Set<string>();
+    const getTimeline = async (id: string, opts: object) => {
+      if (id === "lead") return plain.getTimeline(id, opts);
+      most = Math.max(most, ++now); seen.add(id);
+      await new Promise((r) => setTimeout(r, 15));
+      now--;
+      return plain.getTimeline(id, opts);
+    };
+    await page(t.lead, workers, { getTimeline });
+    await until(() => seen.size === 5);
+    expect(most).toBe(2);
+  });
+  /** The page with its clocks in the test's hand: `pass` lets that many seconds go by. */
+  const clocked = async (over: Parameters<typeof madeClient>[3], act1: (pass: (seconds: number) => Promise<void>) => Promise<void>) => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      await page(t.lead, [t.done], over);
+      const pass = async (seconds: number) => { for (let i = 0; i < seconds; i++) await act(async () => { await vi.advanceTimersByTimeAsync(1_000); }); };
+      await pass(1);
+      await act1(pass);
+    } finally { vi.useRealTimers(); }
+  };
+  it("says that a worker did not start once its start is refused, while the lead sleeps on", async () => {
+    let refused = false;
+    const listTriggers = vi.fn(async () => ({ triggers: [madeStart("stock", refused ? "No computer was free." : null)] }));
+    await clocked({ listTriggers }, async (pass) => {
+      const state = () => document.querySelector<HTMLElement>('[data-start="start-stock"]')?.dataset.state;
+      expect(state()).toBe("starting");
+      const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+      const seen = listTriggers.mock.calls.length;
+      await pass(20);
+      expect(listTriggers.mock.calls.length, "a hidden page asks nothing").toBe(seen);
+      hidden.mockRestore();
+      refused = true;
+      await pass(6);
+      expect(state()).toBe("not_started");
+      const read = listTriggers.mock.calls.length;
+      await pass(20);
+      expect(listTriggers.mock.calls.length - read, "not on the clock once nothing starts").toBeLessThanOrEqual(1);
+    });
+  });
+  it("keeps a worker archived while the page is open, and its cost", async () => {
+    let archived = false;
+    const listRuns = async (_n: number, _c: string | null, f: { archived?: boolean } = {}) => ({ runs: !!f.archived === archived ? [t.done] : [], next_cursor: null });
+    await clocked({ listRuns }, async (pass) => {
+      expect(document.body.textContent).toContain("$3.04 for the team");
+      archived = true;
+      await pass(20);
+      expect(document.querySelectorAll('[data-worker="run-address-form"]')).toHaveLength(1);
+      expect(document.body.textContent).toContain("$3.04 for the team");
+    });
+  });
+  it("shows an open worker once while its answer is typed on its tile, and gives its page's tabs ids of their own", async () => {
+    await page(t.lead, [t.asks, t.working]);
+    const asks = await tile("refund-copy");
+    await press(asks.querySelector("[data-open-worker]")!);
+    await until(() => document.querySelector('aside[aria-label="Worker"] [role="tab"]'));
+    await act(async () => (asks.querySelector("input") as HTMLElement).focus());
+    expect(document.querySelectorAll('[data-worker="run-refund-copy"]')).toHaveLength(1);
+    const ids = [...document.querySelectorAll('[role="tab"], [role="tabpanel"]')].map((el) => el.id);
+    expect(new Set(ids).size).toBe(ids.length);
+  });
+  it("reads again what a busy server refused, so a tile read once never stays empty", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const good = madeClient(t.lead, [t.done]);
+      const busy = <A extends unknown[], R>(read: (...args: A) => Promise<R>, only: (...args: A) => boolean = () => true) => {
+        let refused = false;
+        return async (...args: A) => { if (!refused && only(...args)) { refused = true; throw new ClientError(429, "rate_limited", "busy", true); } return read(...args); };
+      };
+      await page(t.lead, [t.done], {
+        listTriggers: busy(async () => ({ triggers: [madeStart("stock", "No computer was free.")] })),
+        listRuns: busy(good.listRuns, (_n, _c, f) => f?.archived === true),
+        getTimeline: busy(good.getTimeline, (id) => id === "run-address-form"),
+        listFiles: busy(good.listFiles, (id) => id === "run-address-form"),
+      });
+      for (let i = 0; i < 12; i++) await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+      const words = document.body.textContent ?? "";
+      expect(words).toContain("Pull request 209 is merged.");
+      expect(words).toContain("out/change.patch");
+      expect(words).toContain("No computer was free.");
+    } finally { vi.useRealTimers(); }
+  });
+  it("shows a worker that did not start, with its reason, and reads that once", async () => {
+    const listTriggers = vi.fn(async () => ({ triggers: [madeStart("stock", "No computer was free."), madeStart("cart-totals", "An older try.")] }));
+    await page(t.lead, [t.working], { listTriggers });
+    const did = await until(() => document.querySelector('[data-start="start-stock"]'));
+    expect(did.textContent).toContain("Did not start");
+    expect(did.textContent).toContain("No computer was free.");
+    expect(document.querySelectorAll("[data-start]")).toHaveLength(1);
+    expect(listTriggers).toHaveBeenCalledTimes(1);
+  });
+  it("opens a worker beside the wall, and Team goes back", async () => {
+    await page(t.lead, [t.working, t.done]);
+    await press((await tile("cart-totals")).querySelector("[data-open-worker]")!);
+    const worker = await until(() => document.querySelector('aside[aria-label="Worker"]'));
+    await press(button("Team", worker)!);
+    expect(document.querySelector('aside[aria-label="Worker"]')).toBeNull();
+  });
+  it("asks once before it stops the whole team, also while the lead itself sleeps", async () => {
+    const stop = vi.fn(async (_id: string) => ({}));
+    await page(t.lead, [t.working], { stop });
+    await press(await until(() => button("Stop team")));
+    expect(stop).not.toHaveBeenCalled();
+    const dialog = await until(() => document.querySelector('[role="dialog"], [role="alertdialog"], dialog'));
+    await press(button("Stop team", dialog)!);
+    expect(stop.mock.calls.map(([id]) => id)).toEqual(["lead"]);
+  });
+  it("offers to stop a team whose workers are all done while its lead sleeps, and not once the lead is done too", async () => {
+    await page(t.lead, [t.done]);
+    await until(() => button("Stop team"));
+    await act(async () => root!.unmount()); document.body.replaceChildren();
+    await page({ ...t.lead, wake: undefined } as Run, [t.done]);
+    await until(() => tab("Team 1"));
+    expect(button("Stop team")).toBeUndefined();
+  });
+  it("shows a worker the way back to its lead only where the lead's run may be read", async () => {
+    const back = () => [...document.querySelectorAll("a")].find((a) => a.textContent?.startsWith("Team:"));
+    await page(t.lead, [t.working], {}, "run-cart-totals");
+    expect((await until(back)).getAttribute("href")).toBe("#/runs/lead");
+    // On a narrow screen a long name is cut, and the link keeps its place.
+    expect(back()!.classList).toContain("min-w-24");
+    const name = [...back()!.parentElement!.children].at(-1)!;
+    expect([name.textContent, name.getAttribute("title")]).toEqual(["cart-totals", "cart-totals"]);
+    expect(name.classList).toContain("truncate");
+    expect(name.classList).not.toContain("shrink-0");
+    await act(async () => root!.unmount()); document.body.replaceChildren();
+    await page(t.lead, [t.working], { getRun: async (id: string) => { if (id === "lead") throw new ClientError(404, "not_found", "No such run"); return t.working; } }, "run-cart-totals");
+    await until(() => tab("Timeline"));
+    expect(back()).toBeUndefined();
+  });
+});

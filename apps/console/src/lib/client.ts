@@ -65,6 +65,8 @@ function restartWait(tries: number, res: Response, retryAfterMs: number | undefi
   const named = /^\d+$/.test(header) ? Number(header) * 1000 : header ? Date.parse(header) - Date.now() : 0;
   return Math.max(Number.isFinite(named) ? named : 0, typeof retryAfterMs === "number" && Number.isFinite(retryAfterMs) ? retryAfterMs : 0, restartDelayMs(tries));
 }
+/** How long a read goes on asking a server that has too many reads under way (429, retryable), before it is refused. */
+const BUSY_BUDGET_MS = 15_000;
 /** Resolves after `ms`, or rejects with the signal's reason once it aborts. */
 function sleep(ms: number, signal: AbortSignal | undefined): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -106,13 +108,15 @@ export function createClient({ fetch: f = globalThis.fetch.bind(globalThis), bas
       });
       if (res.ok) break;
       e = ((await res.json().catch(() => null)) as { error?: typeof e } | null)?.error;
-      if (!restartable || !isServerRestart(res.status, e)) break;
+      const busy = !json && res.status === 429 && e?.retryable === true;
+      if (!busy && (!restartable || !isServerRestart(res.status, e))) break;
+      const budget = busy ? BUSY_BUDGET_MS : RESTART_BUDGET_MS;
       since ??= Date.now();
       const wait = restartWait(++restarts, res, e?.retry_after_ms);
-      if (Date.now() + wait - since > RESTART_BUDGET_MS) break;
+      if (Date.now() + wait - since > budget) break;
       await sleep(wait, signal);
       // A wait in a suspended tab ends late: past the budget, this 503 is the answer.
-      if (Date.now() - since > RESTART_BUDGET_MS) break;
+      if (Date.now() - since > budget) break;
     }
     if (!res.ok) {
       if (res.status === 401 && !SIGNING_IN.has(path)) onSignedOut?.();
@@ -327,8 +331,9 @@ export function createClient({ fetch: f = globalThis.fetch.bind(globalThis), bas
      *  read a run's file the same way. The raw bytes are the file's own route (fileUrl), a download alone. */
     readFile: async (id: string, path: string) => call<string>("GET", `${runFile(id, path)}?cut=run`, { text: true }),
     /** One send, one key: a retry of the same send reuses its key, so the server keeps the first request's identity. */
-    sendMessage: (id: string, content: string, idempotencyKey: string) =>
-      call<{ mode: string; message_id: string }>("POST", `${run(id)}/messages`, { body: { content }, headers: { "idempotency-key": idempotencyKey } }),
+    /** `askedAt`: the question this answers, by when it was asked: refused (412) once the run waits on another, or on none. */
+    sendMessage: (id: string, content: string, idempotencyKey: string, askedAt?: string) =>
+      call<{ mode: string; message_id: string }>("POST", `${run(id)}/messages`, { body: { content, ...(askedAt ? { question_asked_at: askedAt } : {}) }, headers: { "idempotency-key": idempotencyKey } }),
     /** A workflow run's graph, live: each node's state, its decisions and tool calls, and the totals. */
     getRunGraph: (id: string, signal?: AbortSignal) => call<RunGraph>("GET", `${run(id)}/graph`, { signal }),
     /** A run's trace: each model request and tool call as a span, with its time, tokens and cost. */

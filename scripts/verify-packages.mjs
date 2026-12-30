@@ -16,6 +16,7 @@ import { importsOf } from './package-imports.mjs';
 import { npmTree } from './pnpm-lock.mjs';
 import { RECORD as DAEMON_RECORD, sha256Of, sourceDigest as daemonSourceDigest } from '../packages/computer/scripts/daemon-source.mjs';
 import { DAEMON_SHA256, DAEMON_SOURCE, DAEMON_VERSION } from '../packages/computer/src/daemon-version.ts';
+import { RECIPE as browserRecipe } from '../packages/computer/browser/recipe.mjs';
 import { runtimeSmokeChecks } from './release-preflight.mjs';
 import { verifyEvePackage } from './verify-eve-package.mjs';
 import { npmExecutableMode } from './npm-executable-mode.mjs';
@@ -212,6 +213,7 @@ const usedEndpoints = new Set();
 // binaries from a published package by that record. Its ./mount subpath is what a host reads the mount rule from. The Docker
 // provider binds dist/docker and package.json into each egress proxy container, which runs the egress files with Node alone.
 // dist/box-image.js imports box/recipe.mjs at run time, to name the published box image Agent37 registers.
+// The listed browser's image is built from this package too, its compiled programs included (packages/computer/browser/recipe.mjs).
 const daemonMachines = { amd64: 0x3e, arm64: 0xb7 };
 const egressCode = ['egress-main.js', 'egress-proxy.js', 'egress-table.js'];
 const creationManifest = await json(join(root, 'packages/serve/skills/agentrun-create/manifest.json'));
@@ -227,7 +229,7 @@ const requiredFiles = {
   // serve's web_search and web_fetch machinery: a caller's entry, the server's pieces (./server), and the link finder
   // the console's timeline compiles from source.
   web: ['package/LICENSE', 'package/NOTICE', 'package/README.md', 'package/dist/index.js', 'package/dist/index.d.ts', 'package/dist/server.js', 'package/dist/server.d.ts', 'package/dist/text-urls.js', 'package/dist/text-urls.d.ts'],
-  computer: ['package/LICENSE', 'package/NOTICE', 'package/README.md', 'package/media/Dockerfile', 'package/documents/Dockerfile', 'package/documents/documents.sh', 'package/dist/index.js', 'package/dist/index.d.ts', 'package/dist/mount.js', 'package/dist/mount.d.ts', 'package/box/recipe.mjs', ...egressCode.map(file => `package/dist/docker/${file}`), ...Object.keys(daemonMachines).map(arch => `package/dist/computerd-linux-${arch}`), `package/dist/${DAEMON_RECORD}`],
+  computer: ['package/LICENSE', 'package/NOTICE', 'package/README.md', 'package/media/Dockerfile', 'package/documents/Dockerfile', 'package/documents/documents.sh', ...browserRecipe.map(file => `package/${file}`), 'package/dist/index.js', 'package/dist/index.d.ts', 'package/dist/mount.js', 'package/dist/mount.d.ts', 'package/box/recipe.mjs', ...egressCode.map(file => `package/dist/docker/${file}`), ...Object.keys(daemonMachines).map(arch => `package/dist/computerd-linux-${arch}`), `package/dist/${DAEMON_RECORD}`],
   // What serve loads of the ACP adapter at runtime: its entry, Goose's and Cursor's recipes (recipeFile), and the stdio MCP
   // bridge an agent's MCP client starts by path (STDIO_BRIDGE), which no import reaches, so the import smoke alone misses it.
   // And the fake ACP agent a harness module's author tests on, which ./testing starts by path. And each recipe it ships by

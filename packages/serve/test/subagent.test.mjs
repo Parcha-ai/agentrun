@@ -303,7 +303,14 @@ test("a child's command that its runner's stop cut: the runner closes, the next 
   t.after(() => (firstClosed ? undefined : closeFirst()));
   const runId = await start("child-cut", { tools: ["bash", "subagent"] }, delegate([{ prompt: 'Call bash with {"command":"echo ran >> times.txt; exec sleep 120"}', tools: ["bash"] }]));
   const times = join(runFolder(data, "child-cut", runId), "times.txt");
-  await until(() => existsSync(times), "the child's command at work");
+  await until(() => {
+    try {
+      return readFileSync(times, "utf8") === "ran\n";
+    } catch (error) {
+      if (error?.code === "ENOENT") return false;
+      throw error;
+    }
+  }, "the child's command at work");
   const from = Date.now();
   await closeFirst();
   firstClosed = true;

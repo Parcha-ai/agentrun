@@ -23,11 +23,11 @@ import type { ToolSettingsMap, ToolSettingsRead } from "./tool-plane.js";
 export type WakeStore = Pick<Store, "runs" | "agents" | "readJournal" | "mcp" | "settings">;
 
 /** Whether every runner here can read run `runId`'s launch, by the login its host supplies for it (runner/presence.ts
- *  modelLoginProvidersKnown, the rule its messages are held to): a ChatGPT login's alone waits on one. False too while the
- *  runners can't be read: that run stays parked, and the save's other runs are woken all the same. */
+ *  modelLoginProvidersKnown, the rule its messages are held to): never a Claude login's, which each one reads. False too while
+ *  the runners can't be read: that run stays parked, and the save's other runs are woken all the same. */
 export async function loginTurnReadable(store: Pick<Store, "runs" | "runners">, runId: string): Promise<boolean> {
   const login = loginProviderOf((await store.runs.launch(runId).catch(() => undefined))?.body);
-  return login !== "chatgpt" || modelLoginProvidersKnown(store.runners).then((known) => known.includes(login), () => false);
+  return login === undefined || login === "claude" || modelLoginProvidersKnown(store.runners).then((known) => known.includes(login), () => false);
 }
 
 /** Whether a save changed any tool key's permission (added, removed or changed), or an MCP server's Allow reads

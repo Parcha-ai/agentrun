@@ -356,10 +356,10 @@ export class ArchilLasting implements LastingMachines {
 }
 
 /** A call that had no answer within its bound, or whose caller stopped waiting. */
-class Late extends Error {}
+export class Late extends Error {}
 
 /** The work's value, or a Late once ctx's bound passes or its signal aborts. The work goes on. */
-async function bounded<T>(work: Promise<T>, { timeoutMs, signal }: HostCall): Promise<T> {
+export async function bounded<T>(work: Promise<T>, { timeoutMs, signal }: HostCall): Promise<T> {
 	work.catch(() => {});
 	let timer: NodeJS.Timeout | undefined;
 	let stop: (() => void) | undefined;

@@ -1,5 +1,5 @@
 ---
-packages: @parcha/agentrun-serve
+packages: @parcha/agentrun-kernel, @parcha/agentrun-harness-claude, @parcha/agentrun-serve
 kind: fix
 ---
-A value a run holds is covered also where a message carries it over several text blocks.
+In an attached terminal, the rest of a value a run holds is covered where a later text block of the same message goes on with it.
