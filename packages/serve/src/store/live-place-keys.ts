@@ -1,6 +1,7 @@
 // The rows a place shared while the agent works has (live-place.ts), named here for the store, which ends a sharing with
-// the agent's work and removes them with the run.
-import { HOLD_TURN, KINDS } from "./runner/journal-kinds.js";
+// the agent's work and removes them with the run. Whoever writes one of them and the run's row writes the run's row first
+// (Dialect.lockRow, held as its own update holds it).
+import { HOLD_TURN, KINDS } from "../runner/journal-kinds.js";
 
 /** The place and whose it is: there while it is shared. */
 export const liveKey = (runId: string): string => `run_live_place:${runId}`;

@@ -9,13 +9,14 @@ import { servedApiOnly, servedScoped } from "../dist/api-only.js";
 import { liveLocationFrom } from "../dist/device-answers.js";
 import { holdsPlace } from "../dist/given-place.js";
 import { LIVE_ROUTES, ROUTES } from "../dist/http-routes.js";
-import { liveByKey, liveKey, liveOverKey } from "../dist/live-place-keys.js";
-import { endLive, liveRows, liveWords, putLive, sweepLive } from "../dist/live-place.js";
+import { liveByKey, liveKey, liveOverKey } from "../dist/store/live-place-keys.js";
+import { endLive, liveRows, liveWords, putLive, sendLive, sweepLive } from "../dist/live-place.js";
 import { openapiDocument } from "../dist/openapi.js";
 import { answerText } from "../dist/question-answers.js";
 import { callerProof } from "../dist/run-caller.js";
 import { attachCheck, attachMessage } from "../dist/runner/codex-run-front.js";
 import { launchBody, readLaunchBody } from "../dist/run-launch.js";
+import { timelineOf } from "../dist/timeline/index.js";
 import { askPersonWith } from "../dist/tools.js";
 import { momentOverStore } from "../dist/store-view.js";
 import { CommandRaced, openStore } from "../dist/store/index.js";
@@ -23,6 +24,7 @@ import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { PROGRAMS } from "./message-programs.mjs";
 import { agent, answered, asOwner, call, follow, serve, withEnv } from "./support.mjs";
 import { serverStoreOnTarget } from "./store-target.mjs";
+import * as stored from "./timeline-lib-support.mjs";
 
 const faux = new URL("./fixtures/faux-live-place.mjs", import.meta.url).pathname;
 const ON = { faux, deviceAnswers: "location", liveLocation: "1" };
@@ -77,7 +79,7 @@ async function until(done, ms = 30_000) {
   }
 }
 const over = async (answer, why) => assert.deepEqual([(await answer).status, (await answer).body], [200, { sharing: "over", ended_by: why }]);
-/** What putLive told, in one word or two. */
+/** What putLive or sendLive told, in one word or two. */
 const said = async (telling) => Object.values(await telling).join(" ");
 const on = async (answer) => assert.deepEqual([(await answer).status, (await answer).body], [200, { sharing: "on" }]);
 const refused = (answer, field, reason) => assert.deepEqual([answer.status, answer.body.error?.fields?.[0]?.field, answer.body.error?.fields?.[0]?.reason], [422, field, reason], JSON.stringify(answer.body));
@@ -557,6 +559,22 @@ test("a terminal's turn and its command end it too, unless the server names the 
   }
 });
 
+test("no row of person_location's result has a number of a place in its preview or its text: after its call, before it, and before it with no name", () => {
+  const read = "The newest, from 12 seconds ago: where they were at 2026-12-30T12:00:00.000Z: latitude 52.52, longitude 13.38, within about 39 m";
+  const [result, call] = [(name) => stored.result("p1", name, read, 1), () => stored.assistant([stored.call("p1", "person_location")], 2)];
+  for (const [entries, options] of [
+    [[call(), result("person_location")]],
+    [[result("person_location"), call()]],
+    [[result(undefined), call()]],
+    [[result(undefined), call()], { calls: { result: 1_000 } }],
+  ]) {
+    const rows = timelineOf([stored.user("Where am I?", 0), ...entries], options);
+    const [row, ...more] = rows.filter((one) => one.kind === "tool_result");
+    assert.deepEqual([more.length, row.tool_name, row.tool_status, row.tool_result_preview], [0, "person_location", "success", "Shown to the agent alone."]);
+    assert.doesNotMatch(JSON.stringify(rows), NUMBERS);
+  }
+});
+
 test("while the run waits for an answer a point is thrown away, and it goes on after", { timeout: 120_000 }, async (t) => {
   const { api, start } = await setup(t);
   const run = await start(live);
@@ -685,6 +703,27 @@ test("another caller is told what one is told of a run there is none of", { time
   await follow(api, run.id, ["completed"]);
   assert.deepEqual(words(await run.put({}, theirs), run.id), words(none, "no-such-run"));
   await over(run.put({}, mine), "done");
+});
+
+test("the run is read whole only for a point that is not refused, and for whoever does not share", async (t) => {
+  const { store } = await serve(t, { ...ON, runner: false });
+  const now = Date.now();
+  const moment = { id: "run-reads", terminal: false, paused: false, waitsOnPerson: false, awaitingAnswer: false };
+  await begin(store, moment.id, "token:a", { ...gate(), live: true }, now);
+  let wholes = 0;
+  const send = async (by, point, ms, seen = true) => {
+    const before = wholes;
+    const run = { sees: async () => seen, whole: async () => (wholes++, moment) };
+    const told = await said(sendLive(store, moment.id, run, by, point, () => now + ms)).catch((error) => error.code);
+    return [told, wholes - before];
+  };
+  assert.deepEqual(await send("token:a", gate({ at: at(10) }), 1_000), ["on", 1]);
+  for (let n = 0; n < 5; n += 1) assert.deepEqual(await send("token:a", gate({ at: at(20) }), 1_500 + n), ["rate_limited", 0]);
+  assert.deepEqual(await send("token:a", gate({ latitude: 52.516272 }), 9_000), ["input_invalid", 0]);
+  for (const [by, seen] of [["token:b", true], [undefined, true], ["token:b", false]]) assert.deepEqual(await send(by, gate(), 1_500, seen), ["not_found", 1]);
+  // One whose credential no longer reaches the run gets the run's own answer too, whatever they shared.
+  assert.equal((await send("token:a", gate(), 1_500, false))[1], 1);
+  assert.deepEqual(await send("token:a", gate({ at: at(30) }), 7_000), ["on", 1]);
 });
 
 test("a point is as fine as the question asked and the person gave, and no refusal repeats it", { timeout: 120_000 }, async (t) => {

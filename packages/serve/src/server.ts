@@ -133,7 +133,7 @@ import { ownerRoutes } from "./routes/owner.js";
 import { API_KEY_SETTING, API_KEYS_LIMIT, ApiKeys } from "./api-keys.js";
 import { acceptedTokens, type ApiToken, bearerCheck, tokenProblem } from "./api-token.js";
 import { LIVE } from "./device-kinds/index.js";
-import { endLive, putLive, startLiveSweep } from "./live-place.js";
+import { endLive, sendLive, startLiveSweep } from "./live-place.js";
 import { DEVICE_ANSWERS_ENV, deviceAnswersFrom, LIVE_LOCATION_ENV, liveLocationFrom } from "./device-answers.js";
 import { CALLER, CALLER_HEADER, callerProof, keyCaller, SESSION_CALLER, tokenCaller } from "./run-caller.js";
 import { answerPage, byConsoleSession, byOwnerSession, ConsoleSessions, ownerCookieName, ownOrigin, signedIn } from "./page.js";
@@ -4989,7 +4989,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "putRunLocation": {
         const body = await bodyOf(req);
         if (!isObject(body)) throw invalid([{ field: "body", reason: "wrong_type", message: "The body is an object with latitude, longitude, accuracy_m and at." }]);
-        return send(res, 200, await putLive(store, await needRun(id), callerOf(req), body, Date.now()), { "cache-control": "no-store" });
+        const run = { sees: async () => ID.test(id) && !(await runOutOfScope(id)), whole: () => needRun(id) };
+        return send(res, 200, await sendLive(store, id, run, callerOf(req), body, Date.now), { "cache-control": "no-store" });
       }
       case "deleteRunLocation":
         await endLive(store, await needRun(id), callerOf(req));
