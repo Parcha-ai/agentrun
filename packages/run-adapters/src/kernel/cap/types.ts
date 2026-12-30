@@ -55,6 +55,9 @@ export interface ModelCapRequest {
   readonly model: CapModel;
   /** Its input bound: one token per UTF-8 byte of what is sent. Undefined: not measured. */
   readonly inputTokens: number | undefined;
+  /** Its bounds by itself, where an earlier answer may have set `inputTokens` or `outputTokensLeast` lower: priced only
+   *  for a refusal's `freshNeedsUsd`, never admitted or held at. Absent: not known. */
+  readonly alone?: import("../../types.js").RequestAlone;
   /** Of its input bound, the tokens its provider is expected to read from its cache (the model proxy's `cachedAfter`: the
    *  session's last billed request on its model, which it carries whole, within CACHE_WARM_MS): priced at the cache-read
    *  rate (price.ts pricingOf). Set only on a run that prices "expected" (BeforeRequestOptions.capPricing). Absent: its
@@ -138,6 +141,8 @@ export interface RefusalFigures {
   readonly spentAtMost?: true;
   readonly heldUsd?: number;
   readonly needsUsd: number;
+  /** What the same step needs by itself, its input uncached (ModelCapRequest.alone): never below `needsUsd`. Absent: not known, or no model request's least. */
+  readonly freshNeedsUsd?: number;
   readonly leastCapUsd: number;
   /** A paid call's refusal: the call (its name, hold and basis), so a pause that lands after the refusal can say it again
    *  with the run's spend as it is then (paidRefusal). */

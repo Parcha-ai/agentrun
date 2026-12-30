@@ -229,6 +229,7 @@ const NOT_FOR_RUN = {
   AGENTRUN_MESSAGE_CHECK: "the server's switch for its message check (message-check.ts messageCheckFrom), read by the CLI's start alone: a runner reads whether messages are checked from the server's settings row, never its environment",
   AGENTRUN_PHONE_CALLS: "the server's switch for making a phone provider's calls for its runners (phone-calls.ts), read by the CLI's start alone: a runner reads whether it does from the server's settings row, never its environment",
   AGENTRUN_MESSAGE_FILES: "the server's switch for files on a message (runner/presence.ts MESSAGE_FILES_ENV), read by the server's start alone: a runner delivers the files a message's row names, whatever it says",
+  AGENTRUN_DEVICE_ANSWERS: "the server's switch for what a question may ask of a person's device (device-answers.ts), read by the server's start alone: a run reads the kinds kept with its launch, never its environment",
   AGENTRUN_UPLOAD_RETENTION: "how long the server keeps uploaded files no run names (uploads-archil.ts), read by its sweep alone: a run's process removes none",
   AGENTRUN_LIVE_STALL_MS: "the server's liveness bound (server.ts liveStallMsOf): a run's process answers no health check",
   AGENTRUN_STORE_POOL_SIZE: "the store's own: run-env.ts runEnv keeps every AGENTRUN_STORE_* to the runner (RUNNER_ONLY) before childEnv",

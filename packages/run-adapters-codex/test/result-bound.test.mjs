@@ -2,7 +2,8 @@
 // which every host tool's result passes on its way to Codex, cuts it there and says so. A skill file of the most a skill
 // holds (1 MiB) reaches Codex (the function_call_output in its rollout) within the bound,
 // ending with the line that says where it was cut, and the host hears the call's end flagged truncated. The stand-in
-// app-server (fake-app-server.mjs) only: no network, no binary.
+// app-server (fake-app-server.mjs) and no binary, but for the sub-agent's row: the pinned Codex with a scripted model. No
+// network.
 import assert from 'node:assert/strict';
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -12,6 +13,7 @@ import { fileURLToPath } from 'node:url';
 import * as kernel from '@parcha/agentrun-kernel';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { codexAdapter } from '@parcha/agentrun-harness-codex';
+import { lookupBy, ROOT as MAIN, agent, outputs as outputsOf, skip, spawn, words, world } from './children-world.mjs';
 
 process.env.AGENTRUN_CODEX_STANDIN = '1';
 const FAKE = fileURLToPath(new URL('./fake-app-server.mjs', import.meta.url));
@@ -24,7 +26,7 @@ const BIG = 'x'.repeat(1024 * 1024 - Buffer.byteLength(SKILL_MD));
 const SCHEMA = { type: 'object', required: ['answer'], properties: { answer: { type: 'string' } } };
 
 /** The output `name`'s one call reached Codex with (the function_call_output lines of its rollout), and its tool_end. */
-async function reached({ tools = [], skills, call, contextWindow }) {
+async function reached({ tools = [], skills, call, contextWindow, finder }) {
   const dir = mkdtempSync(join(ROOT, 'n-'));
   const script = join(dir, 'script.json');
   writeFileSync(script, JSON.stringify([call, 'call submit {"value":{"answer":"ok"}}']));
@@ -32,7 +34,8 @@ async function reached({ tools = [], skills, call, contextWindow }) {
   const fetch = async () => new Response(`${events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join('')}data: [DONE]\n\n`, { status: 200, headers: { 'content-type': 'text/event-stream' } });
   const adapter = codexAdapter({ model: 'luna-test', provider: { origin: 'https://provider.invalid', credential: () => 'k' }, sessionsDir: join(dir, 'sessions'), standIn: { command: process.execPath, args: [FAKE], env: { FAKE_CODEX_MODEL: 'remote', FAKE_CODEX_SCRIPT: script } }, fetch, ...(skills ? { skills } : {}), ...(contextWindow ? { contextWindow } : {}) });
   const heard = [];
-  const runNode = kernel.createHarnessRunner(adapter, { store: memorySessionStore(), tools, onEvent: (e) => heard.push(e) });
+  const found = finder ? { ...adapter, open: (spec, io) => adapter.open(spec, { ...io, crosses: finder }) } : adapter;
+  const runNode = kernel.createHarnessRunner(found, { store: memorySessionStore(), tools, onEvent: (e) => heard.push(e) });
   assert.deepEqual(await runNode({ kind: 'agent', label: 'bound', system: [], user: 'Go.', schema: SCHEMA, tools: tools.map((t) => t.name) }), { answer: 'ok' });
   const name = /^call (\S+)/.exec(call)[1];
   const files = readdirSync(join(dir, 'sessions'), { recursive: true }).filter((f) => /rollout-.*\.jsonl$/.test(String(f)));
@@ -78,4 +81,27 @@ test("a host tool's end carries the text its result reached Codex with, as every
   const lookup = { name: 'lookup', description: 'Look a thing up.', inputSchema: { type: 'object', properties: { q: { type: 'string' } } }, replay: 'safe', call: async () => ({ text: 'the lookup result' }) };
   const { ended } = await reached({ tools: [lookup], call: 'call lookup {"q":"x"}' });
   assert.equal(ended?.result, 'the lookup result');
+});
+
+/** A finder naming one span across every bound: the cut comes back to its start, 100. */
+const crosses = (_text, at) => (at > 100 && at < 45_000 ? [100, 45_000] : undefined);
+
+test("the host's finder (SessionIO.crosses) reaches Codex's tool bridge: the cut stands where it says", async () => {
+  const { outputs } = await reached({ finder: crosses, contextWindow: 16_384, skills: [{ name: 'research', files: { 'SKILL.md': SKILL_MD, 'big.md': SMALL_MD } }], call: 'call read_skill_file {"skill":"research","path":"big.md"}' });
+  assert.ok(outputs.length >= 1, 'the call reached Codex');
+  for (const output of outputs) assert.ok(output.startsWith(`${SMALL_MD.slice(0, 100)}\n[kept 100 of 50000`), output.slice(0, 300));
+});
+
+test("a sub-agent's own tool bridge takes the finder too", { skip, timeout: 120_000 }, async (t) => {
+  const model = 'gpt-6.3-astra';
+  const w = world(t, model, async (who, k) => {
+    if (who === MAIN) return k === 0 ? [spawn('child_a')] : k === 1 ? [agent('wait_agent', { timeout_ms: 60_000 })] : [words('done')];
+    return k === 0 ? [lookupBy(model, 'x')] : [words('child done')];
+  }, { finder: crosses, more: { contextWindow: 16_384 }, call: async () => SMALL_MD });
+  const session = await w.open_();
+  await session.send('go');
+  assert.equal((await session.turnEnd()).status, 'completed');
+  const read = w.bodies.filter((one) => one.who !== MAIN).flatMap((one) => outputsOf(one.body)).join();
+  assert.deepEqual(w.ran, ['x']);
+  assert.ok(read.includes(`${SMALL_MD.slice(0, 100)}\\n[kept 100 of 50000`), read.slice(0, 600));
 });

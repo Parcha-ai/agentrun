@@ -1491,12 +1491,14 @@ __all__ = [
     "RunSummarySdk2",
     "RunSummarySdk2Usage",
     "RunSummarySdkUsage",
+    "RunSummaryTeam",
     "RunSummaryTrigger",
     "RunSummaryWake",
     "RunSummaryWakeMissed",
     "RunSummaryWakePullRequestsItem",
     "RunSummaryWorkflow",
     "RunSummaryWorkflowCallsItem",
+    "RunTeam",
     "RunToolQuotasItem",
     "RunToolSettingsValue",
     "RunTrigger",
@@ -1717,6 +1719,8 @@ __all__ = [
     "TimelineRowSandbox",
     "TimelineRowToolResultCut",
     "TimelineRowTrigger",
+    "TimelineRowWake",
+    "TimelineRowWakePullRequest",
     "TimelineUsage",
     "Timestamp",
     "ToolKeysResource",
@@ -2426,6 +2430,7 @@ class AgentRunsTopPending3(_AgentRunsTopPending3Required, total=False):
     spent_usd: float
     held_usd: float
     needs_usd: float
+    fresh_needs_usd: float
     least_cap_usd: float
     suggested_cap_usd: float
     allowance: AgentRunsTopPending3Allowance
@@ -2463,6 +2468,7 @@ class AgentRunsTopPending6(_AgentRunsTopPending6Required, total=False):
     reason: str
     message: str
     plan_limit: AgentRunsTopPending6PlanLimit
+    by_team: Literal[True]
 
 
 class _AgentRunsTopPending6PlanLimitRequired(TypedDict):
@@ -3250,6 +3256,7 @@ class GetAgentResponseRunsTopPending3(_GetAgentResponseRunsTopPending3Required, 
     spent_usd: float
     held_usd: float
     needs_usd: float
+    fresh_needs_usd: float
     least_cap_usd: float
     suggested_cap_usd: float
     allowance: GetAgentResponseRunsTopPending3Allowance
@@ -3287,6 +3294,7 @@ class GetAgentResponseRunsTopPending6(_GetAgentResponseRunsTopPending6Required, 
     reason: str
     message: str
     plan_limit: GetAgentResponseRunsTopPending6PlanLimit
+    by_team: Literal[True]
 
 
 class _GetAgentResponseRunsTopPending6PlanLimitRequired(TypedDict):
@@ -4358,6 +4366,7 @@ class RunSummary(_RunSummaryRequired, total=False):
     wake: RunSummaryWake
     goes_on: Literal[True]
     wake_missed: RunSummaryWakeMissed
+    team: RunSummaryTeam
     computer: RunSummaryComputer
     sdk: RunSummarySdk | RunSummarySdk2
     cli_learning: RunSummaryCliLearning
@@ -4460,7 +4469,7 @@ class CostLearningSpendLinesItem(TypedDict):
 class CostPlan(TypedDict):
     requests: int
     tokens: int
-    on: Literal["chatgpt", "claude_code"]
+    on: Literal["chatgpt", "claude_code", "opencode_go"]
 
 
 class _RunSummaryWakeRequired(TypedDict):
@@ -4481,6 +4490,12 @@ class RunSummaryWakePullRequestsItem(TypedDict):
 class RunSummaryWakeMissed(TypedDict):
     at: str
     reason: str
+
+
+class RunSummaryTeam(TypedDict, total=False):
+    workers: int
+    lead: str
+    name: str
 
 
 class _RunSummaryComputerRequired(TypedDict):
@@ -4702,6 +4717,7 @@ class _RunErrorDetailsRequired(TypedDict):
 
 class RunErrorDetails(_RunErrorDetailsRequired, total=False):
     model: str
+    runner_lost: Literal[True]
     spec: Literal[True]
     provider: str
     status: int
@@ -4795,6 +4811,7 @@ class RunSummaryPending3(_RunSummaryPending3Required, total=False):
     spent_usd: float
     held_usd: float
     needs_usd: float
+    fresh_needs_usd: float
     least_cap_usd: float
     suggested_cap_usd: float
     allowance: RunSummaryPending3Allowance
@@ -4832,6 +4849,7 @@ class RunSummaryPending6(_RunSummaryPending6Required, total=False):
     reason: str
     message: str
     plan_limit: RunSummaryPending6PlanLimit
+    by_team: Literal[True]
 
 
 class _RunSummaryPending6PlanLimitRequired(TypedDict):
@@ -8393,6 +8411,7 @@ class Run(_RunRequired, total=False):
     wake: RunWake
     goes_on: Literal[True]
     wake_missed: RunWakeMissed
+    team: RunTeam
     waiting: RunWaiting
     paid_calls_refused: list[RunPaidCallsRefusedItem]
     after_message_id: str | None
@@ -8674,6 +8693,12 @@ class RunWakeMissed(TypedDict):
     reason: str
 
 
+class RunTeam(TypedDict, total=False):
+    workers: int
+    lead: str
+    name: str
+
+
 RunWaiting = TypedDict("RunWaiting", {"for": "Literal[\"runner\"]", "ahead": "int", "message": "str"})
 
 
@@ -8845,6 +8870,7 @@ class RunPending3(_RunPending3Required, total=False):
     spent_usd: float
     held_usd: float
     needs_usd: float
+    fresh_needs_usd: float
     least_cap_usd: float
     suggested_cap_usd: float
     allowance: RunPending3Allowance
@@ -8882,6 +8908,7 @@ class RunPending6(_RunPending6Required, total=False):
     reason: str
     message: str
     plan_limit: RunPending6PlanLimit
+    by_team: Literal[True]
 
 
 class _RunPending6PlanLimitRequired(TypedDict):
@@ -10924,7 +10951,7 @@ class RunCreateInlineSubagents(TypedDict, total=False):
 
 class RunCreateInlineModelAccess(TypedDict):
     kind: Literal["host_login"]
-    provider: Literal["claude", "chatgpt"]
+    provider: Literal["claude", "chatgpt", "opencode"]
     connection_id: str
     generation: int
 
@@ -11462,7 +11489,7 @@ class MessageCreateModelAccess1(TypedDict):
 
 class MessageCreateModelAccess2(TypedDict):
     kind: Literal["host_login"]
-    provider: Literal["claude", "chatgpt"]
+    provider: Literal["claude", "chatgpt", "opencode"]
     connection_id: str
     generation: int
 
@@ -11521,7 +11548,7 @@ class QuestionAnswerCreateModelAccess1(TypedDict):
 
 class QuestionAnswerCreateModelAccess2(TypedDict):
     kind: Literal["host_login"]
-    provider: Literal["claude", "chatgpt"]
+    provider: Literal["claude", "chatgpt", "opencode"]
     connection_id: str
     generation: int
 
@@ -11726,7 +11753,7 @@ class RunCreateSubagents(TypedDict, total=False):
 
 class RunCreateModelAccess(TypedDict):
     kind: Literal["host_login"]
-    provider: Literal["claude", "chatgpt"]
+    provider: Literal["claude", "chatgpt", "opencode"]
     connection_id: str
     generation: int
 
@@ -11886,10 +11913,11 @@ class TimelineRow(_TimelineRowRequired, total=False):
     interrupted: Literal[True]
     reason: Literal["model_error", "harness_error", "harness_install", "harness_signin", "child_exit", "refused", "setup", "protocol", "platform", "limit", "no_answer", "model_not_answering", "workflow_failed", "internal"]
     turn_error: Literal[True]
-    phase: Literal["runner_claimed", "model_note", "computer_starting", "computer_ready", "computer_kept", "computer_replaced", "computer_replaced_folder_kept", "computer_held", "computer_replaced_note", "cap_near", "free_limit_near", "browsers_released", "browsers_unreleased", "folder_sync_failed", "cap_raised", "approval", "handed_back", "output_retry", "continue", "output_continue", "background_ended", "approval_declined"]
+    phase: Literal["runner_claimed", "model_note", "computer_starting", "computer_ready", "computer_kept", "computer_replaced", "computer_replaced_folder_kept", "computer_held", "computer_replaced_note", "cap_near", "free_limit_near", "browsers_released", "browsers_unreleased", "folder_sync_failed", "folder_sync_landed", "cap_raised", "approval", "handed_back", "output_retry", "continue", "output_continue", "background_ended", "approval_declined"]
     origin: Literal["server", "trigger"]
     source: Literal["user_shell"]
     trigger: TimelineRowTrigger
+    wake: TimelineRowWake
     learned_nodes: list[TimelineRowLearnedNodesItem]
     computer_calls: list[TimelineRowComputerCallsItem]
     media_job: TimelineRowMediaJob
@@ -11982,6 +12010,20 @@ class _TimelineRowTriggerRequired(TypedDict):
 
 class TimelineRowTrigger(_TimelineRowTriggerRequired, total=False):
     name: str
+
+
+class _TimelineRowWakeRequired(TypedDict):
+    why: str
+    at: str | None
+
+
+class TimelineRowWake(_TimelineRowWakeRequired, total=False):
+    pull_request: TimelineRowWakePullRequest
+
+
+class TimelineRowWakePullRequest(TypedDict):
+    repository: str
+    number: int
 
 
 class _TimelineRowLearnedNodesItemRequired(TypedDict):
@@ -12505,7 +12547,7 @@ class Features(_FeaturesRequired, total=False):
     model_login: bool
     model_login_move: bool
     model_login_generation: bool
-    model_login_providers: list[Literal["claude", "chatgpt"]]
+    model_login_providers: list[Literal["claude", "chatgpt", "opencode"]]
     model_login_store: bool
     operator_system: bool
     egress_open: bool

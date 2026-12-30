@@ -147,6 +147,8 @@ export interface ReleaseOlderOptions extends CallContext {
 	/** A run's own computer that is still being paused is left for the janitor and named in `parking`, not failed: nothing
 	 *  resumes it, and the new claim need not wait to delete it. */
 	leaveParking?: boolean;
+	/** A computer still starting whose delete is refused is left, and named (ReleasedOlder.starting), rather than failing the call. */
+	leaveStarting?: boolean;
 }
 
 /** The labels a listing of `run`'s computers asks: the run's first (a vendor that filters by one label lists by it,
@@ -160,6 +162,8 @@ function runFilter(run: string, also: Record<string, string>): Record<string, st
 export interface ReleasedOlder {
 	/** With leaveParking: the computers left because they are still being paused. */
 	parking?: ComputerRef[];
+	/** With leaveStarting: the computers still starting whose delete was refused, for the caller to ask again. */
+	starting?: ComputerRef[];
 	/** The run's computers deleted: each with a lower epoch, and each that carries no epoch it can read. */
 	released: ComputerRef[];
 	/** The agents' computers among them, detached instead of deleted: their state kept for the claim to attach. */
@@ -201,7 +205,7 @@ export function runServerMatches(labels: Record<string, string> | undefined, ser
  * An agent's computer (an owner label, readable or not, or an info marked owned, of a provider that declares
  * persistence) of a lower epoch is detached, never deleted: its state is the agent's, and the new claim attaches it.
  */
-export async function releaseOlder(provider: ComputerProvider, run: string, epoch: number, { signal, serverId, labels: also = {}, leaveParking }: ReleaseOlderOptions = {}): Promise<Result<ReleasedOlder>> {
+export async function releaseOlder(provider: ComputerProvider, run: string, epoch: number, { signal, serverId, labels: also = {}, leaveParking, leaveStarting }: ReleaseOlderOptions = {}): Promise<Result<ReleasedOlder>> {
 	const problem = runProblem(run) ?? epochProblem(epoch);
 	if (problem !== undefined) return fail("invalid", problem);
 	const what = `the release of run ${JSON.stringify(run)}'s computers below epoch ${epoch}`;
@@ -210,11 +214,12 @@ export async function releaseOlder(provider: ComputerProvider, run: string, epoc
 	const matchesScope = (labels: Record<string, string>) =>
 		runServerMatches(labels, also[RUN_SERVER_LABEL] ?? serverId) &&
 		Object.entries(also).every(([key, value]) => labels[key] === value);
-	const listed = await provider.list(filter, { signal });
+	// One a lost claim's create left starting is the run's too, though it never ran.
+	const listed = await provider.list(filter, { signal, starting: true });
 	if (!listed.ok) return failAs(listed.error, `could not list run ${JSON.stringify(run)}'s computers: ${listed.error.message}`);
 
 	const { persistence } = provider.capabilities();
-	const older: Array<{ ref: ComputerRef; epoch?: number; owned: boolean }> = [];
+	const older: Array<{ ref: ComputerRef; epoch?: number; owned: boolean; starting: boolean }> = [];
 	const kept: ComputerRef[] = [];
 	const unproven: ReleasedOlder["unproven"] = [];
 	const newer: string[] = [];
@@ -223,10 +228,13 @@ export async function releaseOlder(provider: ComputerProvider, run: string, epoc
 		if (labels?.[RUN_LABEL] !== run || !matchesScope(labels)) continue;
 		const read = epochOf(labels);
 		const owned = tenureOf(info, persistence).agent;
+		const starting = info.state === "starting";
+		// An agent's own computer coming up is its next claim's to attach.
+		if (owned && starting) continue;
 		if (!read.ok) {
-			older.push({ ref, owned });
+			older.push({ ref, owned, starting });
 			unproven.push({ ref, problem: read.error.message });
-		} else if (read.value < epoch) older.push({ ref, epoch: read.value, owned });
+		} else if (read.value < epoch) older.push({ ref, epoch: read.value, owned, starting });
 		else if (read.value === epoch) kept.push(ref);
 		else newer.push(`${ref.name} at epoch ${read.value}`);
 	}
@@ -241,9 +249,10 @@ export async function releaseOlder(provider: ComputerProvider, run: string, epoc
 	let leftovers: string[] = [];
 	let leftBehind: string | undefined;
 	const parking: ComputerRef[] = [];
+	const leftStarting: ComputerRef[] = [];
 	const done = () =>
 		`it released ${released.map((ref) => ref.name).join(", ") || "none"}${detached.length > 0 ? `, detached the agents' ${detached.map((ref) => ref.name).join(", ")}` : ""}${failed.length > 0 ? `, and could not release ${failed.join("; ")}` : ""}${leftBehind === undefined ? "" : `, and could not remove what its claims left behind: ${leftBehind}`}`;
-	for (const [at, { ref, epoch: was, owned }] of older.entries()) {
+	for (const [at, { ref, epoch: was, owned, starting }] of older.entries()) {
 		if (signal?.aborted) {
 			const left = older.slice(at).map((one) => one.ref.name);
 			return fail("aborted", `${what} was aborted: ${done()}; it did not start ${left.join(", ")}`);
@@ -251,6 +260,7 @@ export async function releaseOlder(provider: ComputerProvider, run: string, epoc
 		const result = await provider.release(ref, owned ? "detach" : "delete");
 		if (result.ok) (owned ? detached : released).push(ref);
 		else if (leaveParking && !owned && result.error.parking) parking.push(ref);
+		else if (leaveStarting && starting) leftStarting.push(ref);
 		else {
 			firstError ??= result.error;
 			failed.push(`${ref.name} (${was === undefined ? "no epoch" : `epoch ${was}`}): ${result.error.message}`);
@@ -267,7 +277,7 @@ export async function releaseOlder(provider: ComputerProvider, run: string, epoc
 		}
 	}
 	if (firstError) return failAs(firstError, `${what} is incomplete: ${done()}`);
-	return ok({ released, detached, kept, unproven, leftovers, ...(parking.length > 0 ? { parking } : {}) });
+	return ok({ released, detached, kept, unproven, leftovers, ...(parking.length > 0 ? { parking } : {}), ...(leftStarting.length > 0 ? { starting: leftStarting } : {}) });
 }
 
 /** What a host records around each release releaseUnheld makes. `releasing` runs before a computer's release is sent: a

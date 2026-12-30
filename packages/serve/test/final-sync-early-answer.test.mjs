@@ -227,6 +227,8 @@ async function started(t, { where = "runner", files, putMs, commands = 1, park =
   const control = archilControlFetch();
   const box = sandbox(dir, files, Buffer.from(output));
   const [lines, events] = [[], []];
+  /** When the run entered its before-end wait (after deciding to pause or park, before the park is written). */
+  const beforeEnd = { at: undefined };
   const log = (line) => void lines.push(String(line));
   const env = { PATH: process.env.PATH, TMPDIR: dir, ANTHROPIC_BASE_URL: gw.url, NODE_TEST_CONTEXT: process.env.NODE_TEST_CONTEXT ?? "1", ...PRICES };
   const computerDeps = { kinds: KINDS, providers: { daytona: () => box.provider }, spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 600_000, network: "none", cpus: 2, memoryMb: 4096 }), check: { readBackOf }, log, ...more };
@@ -235,6 +237,7 @@ async function started(t, { where = "runner", files, putMs, commands = 1, park =
     ? childLoops({ deps, isolation: { kind: "process", why: "a test's runner" }, log })
     : createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (name, given) => (name === "pi" ? createAdapterLoop(async (claim, run) => {
       const spec = await adapterRunSpecFromLaunch(given, run, deps, claim);
+      spec.lifecycle?.register?.beforeEnd(async () => { beforeEnd.at ??= Date.now(); });
       if (idle) return { ...spec, attached: { held: () => false, used: () => {}, idle: () => true } };
       return spec;
     }) : undefined) });
@@ -281,7 +284,7 @@ async function started(t, { where = "runner", files, putMs, commands = 1, park =
     assert.deepEqual(await store.computerIntervals.owedForRun(RUN), [], "no time left owed");
     return interval;
   };
-  return { waiting, bookedOnce, dir, asked, clock: where === "process" ? 1 : CLOCK, server, store, runner, disk, puts, answer, seen: box.seen, lines, events, rested, parkedFirst, all: files * commands };
+  return { waiting, bookedOnce, dir, asked, clock: where === "process" ? 1 : CLOCK, server, store, runner, disk, puts, answer, beforeEnd, seen: box.seen, lines, events, rested, parkedFirst, all: files * commands };
 }
 
 /** Of the files the commands wrote, those the store holds. */
@@ -452,11 +455,7 @@ describe("what comes after a command's early answer", { concurrency: 4 }, () => 
       const run = await started(t, { files: 400, putMs: 400, ...how });
       await until(() => run.seen.killed > 0, "the command is stopped at its limit", 60_000);
       // The cap parks the run before the model is sent the answer; else the model is sent it, replies, and the wait begins.
-      if (why === "the cost cap") await sleep(8_000);
-      else {
-        await until(() => run.answer.at !== undefined, "the model is sent the answer", 60_000);
-        await sleep(2_000);
-      }
+      await until(() => run.beforeEnd.at !== undefined, `the run enters the wait before parking on ${why}`, 60_000);
       assert.equal(run.answer.at === undefined, why === "the cost cap", "the model was sent the answer, but for the cap");
       assert.ok(saved(run) < run.all / 2, `${saved(run)} of ${run.all} files are in the store`);
       const states = [];

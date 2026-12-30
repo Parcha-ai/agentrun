@@ -37,6 +37,8 @@ import { PI_SCREEN } from "./pi-run-screen.js";
 import { codexCapWords } from "./cap-terminal.js";
 import { type CutAhead, frameQueue } from "./run-front-queue.js";
 import { ATTACH_BACKGROUND_HOLD_MS } from "./loop/background-ended.js";
+import { unbegunMessages } from "./unbegun-messages.js";
+import type { FileSuggestions } from "./file-names.js";
 
 type RpcMessage = Record<string, unknown>;
 /** The rules a client's frames are screened by, by its protocol (RunFrontOptions `screen`): none for Codex's JSON-RPC. */
@@ -47,6 +49,8 @@ export interface AttachableSession {
   attach(client: { send(message: RpcMessage): void }, door: AttachDoor): { receive(message: RpcMessage): void; close(): void };
   /** A person's command's record (`<user_shell_command>`) put into the run's thread for the model (CodexAttachHub.record). */
   record?(text: string): Promise<void>;
+  /** Whether a turn of the session runs now and no stop has reached it (AdapterSession.turning). */
+  readonly turning?: boolean;
   /** A Claude session's background commands alive now (the hub's `background`): each list replaces the last. */
   background?(tasks: readonly { task_id: string; description: string }[]): void;
 }
@@ -56,11 +60,15 @@ export interface AttachableSession {
  *  attachMessage) and its stop of the turn; and `check`, a person's `!command` held to the checks a turn of theirs is
  *  (attachCheck) before it runs, as the same person: it resolves with the text to run and record (the text the checks
  *  read, cut once), and a rejection is its refusal, in words: it never runs. `stopTask` stops one background command
- *  (a Claude Code terminal's list): whoever may stop the turn here may, and nobody else. */
+ *  (a Claude Code terminal's list): whoever may stop the turn here may, and nobody else. `files` names the run's files
+ *  for what such a terminal has typed after `@` (file-names.ts).
+ *  `interrupt` answers true when it stopped one thing: the turn running, or, with none running, the oldest message whose
+ *  turn has not begun (unbegun-messages.ts). `named`: the client named the turn it stops, which is no waiting message's. */
 export interface AttachDoor {
   submit(text: string, id: string, caller?: AttachCaller, again?: boolean): Promise<void>;
-  interrupt(): Promise<void>;
+  interrupt(named?: boolean): Promise<boolean | void>;
   stopTask?(id: string): Promise<void>;
+  files?(query: string): Promise<FileSuggestions>;
   check?(text: string, caller?: AttachCaller): Promise<string>;
 }
 
@@ -116,6 +124,10 @@ export interface RunFront {
   busy(): boolean;
   /** The notice (RunFrontOptions.notice), read now and sent to a client whose thread was answered, if one is attached. */
   tell(): void;
+  /** Whether a client's stop is kept for the message of this id, whose turn has not begun (unbegun-messages.ts). */
+  stopped(id: string): boolean;
+  /** The turn of a client's message has begun, or none will. True when a stop was kept for it: the turn is stopped at once. */
+  begun(id: string): boolean;
   close(end?: SessionEnd): Promise<void>;
 }
 
@@ -265,7 +277,17 @@ const digest = (text: string) => createHash("sha256").update(text).digest();
 export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
   // A stop of the run's turn that failed is told each client in plain words (STOP_FAILED), on either screen.
   const given = opts.door;
-  opts = { ...opts, door: { submit: (text, id, caller, again) => given.submit(text, id, caller, again), interrupt: async () => (await opts.pressed?.(), stopTold(() => given.interrupt())), ...(given.stopTask ? { stopTask: (id) => given.stopTask!(id) } : {}), ...(given.check ? { check: (text, caller) => given.check!(text, caller) } : {}) } };
+  const unbegun = unbegunMessages();
+  /** A client's stop: of the turn running, or, before its message's turn has begun, of that message. One that names its
+   *  turn is that turn's alone. A session that cannot tell whether a turn runs is told to stop, as ever. */
+  const interrupt = async (named = false): Promise<boolean> => {
+    const { turning } = opts.session;
+    if (!named && turning === false && unbegun.stopNext()) return true;
+    await opts.pressed?.();
+    await stopTold(() => given.interrupt());
+    return turning === true;
+  };
+  opts = { ...opts, door: { submit: (text, id, caller, again) => (again ? unsure(given.submit(text, id, caller, again)) : unbegun.took(id, () => unsure(given.submit(text, id, caller)))), interrupt, ...(given.stopTask ? { stopTask: (id) => given.stopTask!(id) } : {}), ...(given.files ? { files: (query) => given.files!(query) } : {}), ...(given.check ? { check: (text, caller) => given.check!(text, caller) } : {}) } };
   const graceMs = opts.graceMs ?? ATTACH_HOLD_GRACE_MS;
   const idleMs = opts.idleMs ?? Infinity;
   const { heartbeatMs, silentMs, sendMax = ATTACH_SEND_MAX } = opts.liveness ?? { heartbeatMs: ATTACH_HEARTBEAT_MS, silentMs: ATTACH_IDLE_MS };
@@ -421,7 +443,7 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
         noticed.set(ws, (words, sent) => toClient({ method: "warning", params: { threadId, message: words }, emittedAtMs: Date.now() }, sent));
         tellNotice();
       }
-    } }, caller === undefined ? opts.door : { submit: (text, id) => opts.door.submit(text, id, caller), interrupt: () => opts.door.interrupt() });
+    } }, caller === undefined ? opts.door : { submit: (text, id) => opts.door.submit(text, id, caller), interrupt: (named) => opts.door.interrupt(named) });
     let gone = false;
     const leave = () => {
       if (gone) return;
@@ -581,7 +603,7 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
       rules,
       session: opts.session,
       // The hub names no caller: the front's is put in its place.
-      door: { submit: (text, id, _, again) => unsure(again ? opts.door.submit(text, id, caller, true) : caller === undefined ? opts.door.submit(text, id) : opts.door.submit(text, id, caller)), interrupt: () => opts.door.interrupt(), ...(opts.door.stopTask ? { stopTask: opts.door.stopTask } : {}) },
+      door: { submit: (text, id, _, again) => again ? opts.door.submit(text, id, caller, true) : caller === undefined ? opts.door.submit(text, id) : opts.door.submit(text, id, caller), interrupt: () => opts.door.interrupt(), ...(opts.door.stopTask ? { stopTask: opts.door.stopTask } : {}), ...(opts.door.files ? { files: opts.door.files } : {}) },
       redact: opts.redact,
       ...(opts.held ? { held: opts.held } : {}),
       ...(opts.ahead ? { ahead: opts.ahead } : {}),
@@ -647,6 +669,8 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
     promised: () => void (promised = true),
     idle: (now = Date.now()) => idleMs !== Infinity && shells.size === 0 && !working() && (opts.woken === true && !joined ? !waited(now) || now - usedAt >= idleMs : now - usedAt >= idleMs && present(now)),
     tell: tellNotice,
+    stopped: unbegun.stopped,
+    begun: unbegun.begun,
     close: async (end = SESSION_GONE) => {
       clearInterval(beat);
       for (const stop of shells.values()) stop.abort();
@@ -1000,7 +1024,7 @@ async function refusalForClient(error: unknown): Promise<boolean> {
 /** What a client is told of a stop of the run's turn that failed (the session's, whose failure may name the runner's
  *  insides: an address, a socket): STOP_FAILED, the failure its cause, never sent. */
 export const STOP_FAILED = "agentrun: the run's turn was not stopped: stop it again";
-async function stopTold(interrupt: () => Promise<void>): Promise<void> {
+async function stopTold(interrupt: () => Promise<boolean | void>): Promise<void> {
   try {
     await interrupt();
   } catch (error) {

@@ -11,7 +11,8 @@
 //   it began, so a TUI draws it as it comes, as it does with a local loop. The whole message follows in their place.
 // - A client's `user` event is the run's next message, through the host's door (the console's own way in), under the
 //   client's id. Its `interrupt` is the host's stop of the run's turn. Its `stop_task` is the host's stop of one
-//   background command, where the door has one. `get_context_usage` and `list_models` are answered
+//   background command, where the door has one. Its `file_suggestions` (what follows `@`) is answered with names of the
+//   run's files, where the door lists them. `get_context_usage` and `list_models` are answered
 //   (the context by the run's program, the run's one model). Every other control request is refused in words.
 // The host applies the run's redactor to every frame it sends a client: the CLI's messages come as it wrote them, and
 // only the host holds the run's secrets. The frames are the ones docs/claude-attach.md lists.
@@ -37,11 +38,15 @@ export interface AttachDoor {
    *  door held it goes to it as to a taken one. `again`: the client says it sent this turn under this id before and had
    *  no answer: the door queues it only if the first was not. `caller` is the host's to fill. */
   submit(text: string, id: string, caller?: undefined, again?: boolean): Promise<void>;
-  /** A client's stop: the run's turn stopped, as a person's stop-turn does. */
-  interrupt(): Promise<void>;
+  /** A client's stop: the run's turn stopped, as a person's stop-turn does. Resolves true when it found what it stops: the
+   *  turn running, or a client's message whose turn has not begun, which is then never asked of the model. */
+  interrupt(): Promise<boolean | void>;
   /** A client's stop of one background command, by the id the terminal's list names it by. Resolves once it has ended;
    *  a rejection is the client's answer. Absent: a client is told to ask the agent. */
   stopTask?(id: string): Promise<void>;
+  /** The names of the run's files that answer what a client typed after `@`: paths from the run's folder (`cwd`), a
+   *  folder's ending in `/`. Absent: a client is told the run does not offer it. */
+  files?(query: string): Promise<{ readonly suggestions: readonly { readonly path: string }[]; readonly cwd: string }>;
 }
 
 /** A client joined: the host hands it each frame the client sent, and closes it when the client goes. */
@@ -132,9 +137,16 @@ function notice(uuid: unknown, content: unknown, sessionId: unknown, level: 'inf
   return { type: 'system', subtype: 'informational', level, content: text, uuid, session_id: sessionId };
 }
 
+/** The id a person's message was first sent under, for one sent again after its turn failed (`ID:UUID`, adapter.ts send).
+ *  The runner's own keep theirs: each of those is a notice of its own. */
+const sentAs = (submission: string): string => (RUNNER_ID.test(submission) ? submission : submission.replace(/:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i, ''));
 /** A user message's id on the wire: its submission's id when that is a client's (a UUID, as a TUI makes), so the TUI
- *  that typed it finds its own prompt by it, live and on rejoining; else the transcript's own. */
-const wireId = (uuid: unknown, submission: string | undefined): unknown => (submission && UUID.test(submission) ? submission : uuid);
+ *  that typed it finds its own prompt by it, live and on rejoining; else the transcript's own, for one sent again the one it
+ *  had the first time. */
+const wireId = (uuid: unknown, submission: string | undefined): unknown => {
+  const first = submission && sentAs(submission);
+  return !first ? uuid : UUID.test(first) ? first : first === submission ? uuid : uuidFrom(first);
+};
 
 const STOPPED_RESULT = new Set<unknown>([STOPPED_CALL, STOPPED_BEGUN_CALL]);
 const INTERRUPTED_RESULT = '[Request interrupted by user for tool use]';
@@ -152,20 +164,23 @@ function interruptedCall(message: unknown): { message: Frame; tool_result_meta: 
   return { message: { ...inner, content: [{ ...block, content: INTERRUPTED_RESULT }] }, tool_result_meta: [{ id: block.tool_use_id, non_execution_kind: 'cancelled' }] };
 }
 
+const timestampOf = (value: unknown): { timestamp: string } | Record<string, never> => (typeof value === 'string' && Number.isFinite(Date.parse(value)) ? { timestamp: value } : {});
+
 /** A transcript line as the SDK's message, or undefined for a line no client is shown: only the main thread's user and
  *  assistant lines (no sidechain, no meta line, no other attachment, queue, cost or summary line). A message taken
  *  mid-turn is a `queued_command` attachment naming the user message it was: it is shown as that message. */
 export function lineMessage(line: TranscriptLine, submissionOf: (uuid: string) => string | undefined): Frame | undefined {
-  const l = line as TranscriptLine & { isSidechain?: unknown; isMeta?: unknown; message?: unknown; sessionId?: unknown; toolUseResult?: unknown; mcpMeta?: { _meta?: Frame }; attachment?: { type?: unknown; prompt?: unknown; source_uuid?: unknown; isMeta?: unknown } };
+  const l = line as TranscriptLine & { isSidechain?: unknown; isMeta?: unknown; message?: unknown; sessionId?: unknown; timestamp?: unknown; toolUseResult?: unknown; mcpMeta?: { _meta?: Frame }; attachment?: { type?: unknown; prompt?: unknown; source_uuid?: unknown; isMeta?: unknown } };
   if (l.isSidechain === true || l.isMeta === true) return undefined;
+  const at = timestampOf(l.timestamp);
   const queued = l.type === 'attachment' ? l.attachment : undefined;
   if (queued?.type === 'queued_command' && queued.isMeta !== true && typeof queued.source_uuid === 'string' && (typeof queued.prompt === 'string' || Array.isArray(queued.prompt))) {
-    if (fromRunner(submissionOf(queued.source_uuid))) return notice(queued.source_uuid, queued.prompt, l.sessionId);
-    return { type: 'user', message: { role: 'user', content: queued.prompt }, uuid: wireId(queued.source_uuid, submissionOf(queued.source_uuid)), session_id: l.sessionId, parent_tool_use_id: null };
+    if (fromRunner(submissionOf(queued.source_uuid))) return { ...notice(queued.source_uuid, queued.prompt, l.sessionId), ...at };
+    return { type: 'user', message: { role: 'user', content: queued.prompt }, uuid: wireId(queued.source_uuid, submissionOf(queued.source_uuid)), session_id: l.sessionId, parent_tool_use_id: null, ...at };
   }
   if ((l.type !== 'user' && l.type !== 'assistant') || !l.message || typeof l.uuid !== 'string') return undefined;
   const content = withoutHostNotes((l.message as { content?: unknown }).content);
-  if (l.type === 'user' && l.toolUseResult === undefined && fromRunner(submissionOf(l.uuid))) return notice(l.uuid, content, l.sessionId);
+  if (l.type === 'user' && l.toolUseResult === undefined && fromRunner(submissionOf(l.uuid))) return { ...notice(l.uuid, content, l.sessionId), ...at };
   const stopped = l.type === 'user' ? interruptedCall(l.message) : undefined;
   // As the CLI says it live. Nothing else of `mcpMeta` goes to a client.
   const hunks = l.mcpMeta?._meta?.[EDIT_HUNKS_META];
@@ -176,6 +191,7 @@ export function lineMessage(line: TranscriptLine, submissionOf: (uuid: string) =
     uuid: l.type === 'user' ? wireId(l.uuid, submissionOf(l.uuid)) : l.uuid,
     session_id: l.sessionId,
     parent_tool_use_id: null,
+    ...at,
     ...(result === undefined ? {} : { tool_use_result: result }),
     ...(stopped ? { tool_result_meta: stopped.tool_result_meta } : {}),
   };
@@ -327,7 +343,8 @@ export class ClaudeAttachHub implements AttachTap {
     return this.live.size + this.joining.size;
   }
 
-  message(message: Frame, submission?: string, carried: readonly string[] = []): void {
+  message(message: Frame, submission?: string, ids: readonly string[] = []): void {
+    const carried = ids.map(sentAs);
     // The CLI stamps its own ids on a turn's first answer alone, and says by this frame when it takes each message.
     if (message.type === 'command_lifecycle') {
       if (message.state === 'started') this.taken.push(...(this.sent.get(message.command_uuid) ?? []));
@@ -452,11 +469,12 @@ export class ClaudeAttachHub implements AttachTap {
   join(client: AttachClient, door: AttachDoor): Attached {
     let open = true;
     // A client's turns go to the door one after another, in the order it sent them. Its stop goes at once: a door may take
-    // a turn only once the running one ends, and the stop must reach that one. The turns it sent before the stop that the
-    // door has not taken yet are stopped too, once taken: it stops what it typed. If the door refuses them all, that
-    // second stop is not sent: the turn running then may be another client's, started after this stop. A failure that
-    // may still have reached the run (`mayHaveReached`) is no refusal: its stop still goes. The turns it
-    // sends after the stop wait for it: a door refuses a turn while a stop winds the running one down.
+    // a turn only once the running one ends, and the stop must reach that one. One stop stops one thing: with no answer
+    // from the door that it found it, the turns sent before the stop that the door has not taken yet are stopped too, once
+    // taken. If the door refuses them all, that second stop is not sent: the turn running then may be another client's,
+    // started after this stop. A failure that may still have reached the run (`mayHaveReached`) is no refusal: its stop
+    // still goes. The turns it sends after the stop wait for it: a door refuses a turn while a stop winds the running one
+    // down.
     let turns: Promise<void> = Promise.resolve();
     let waiting = 0;
     let taken = 0;
@@ -487,11 +505,13 @@ export class ClaudeAttachHub implements AttachTap {
           turns = logged(turns.then(() => this.answer(client, door, frame)).then((took) => void (took && (taken += 1))).finally(() => void (waiting -= 1)));
           return;
         }
-        const answered = logged(this.answer(client, door, frame).then(() => undefined));
         const request = event.type === 'control_request' ? (event as { request_id?: unknown; request?: { subtype?: unknown } }) : undefined;
-        if (request?.request?.subtype !== 'interrupt' || typeof request.request_id !== 'string' || !CLIENT_ID.test(request.request_id)) return;
+        if (request?.request?.subtype !== 'interrupt' || typeof request.request_id !== 'string' || !CLIENT_ID.test(request.request_id)) return void logged(this.answer(client, door, frame).then(() => undefined));
         const before = taken;
-        const held = waiting > 0 ? logged(turns.then(() => (taken > before ? door.interrupt() : undefined))) : turns;
+        let found = false;
+        // A turn that came in the same read as its stop is with the door first.
+        const answered = logged(Promise.resolve().then(() => this.answer(client, door, frame)).then((did) => void (found = did)));
+        const held = waiting > 0 ? logged(Promise.all([turns, answered]).then(async () => void (taken > before && !found && (await door.interrupt())))) : turns;
         turns = Promise.all([held, answered]).then(() => undefined);
       },
       close: () => {
@@ -528,7 +548,7 @@ export class ClaudeAttachHub implements AttachTap {
 
   /** A frame receive() let in: its ack, when it has one, a client id, and its event an object. */
   /** Answers one frame of a client's; true when it was a turn the door took, or one it failed that may still have
-   *  reached the run. */
+   *  reached the run, or a stop that found what it stops (AttachDoor.interrupt). */
   private async answer(client: AttachClient, door: AttachDoor, frame: Frame): Promise<boolean> {
     const ack = frame.ack as string | undefined;
     const event = frame.event as Frame;
@@ -570,6 +590,15 @@ export class ClaudeAttachHub implements AttachTap {
           .catch(() => reply(NOT_OFFERED)).then(done);
         return false;
       }
+      if (subtype === 'file_suggestions' && door.files) {
+        const query = (request as { query?: unknown }).query;
+        // Not waited for, as above. A list that fails is an empty one: the terminal draws no error for it.
+        void Promise.resolve()
+          .then(() => door.files!(typeof query === 'string' ? query : ''))
+          .then((found) => reply(undefined, found), () => reply(undefined, { suggestions: [] }))
+          .then(() => done());
+        return false;
+      }
       if (subtype === 'list_models' && this.source.model) return (reply(undefined, { models: [{ value: this.source.model, displayName: this.source.model, description: "The run's model. For another one, start another run" }] }), done(), false);
       if (subtype === 'set_model') return (reply(MODEL_KEPT), done(), false);
       if (subtype === 'stop_task' && !door.stopTask) return (reply(STOP_TASK_REFUSED), done(), false);
@@ -578,9 +607,10 @@ export class ClaudeAttachHub implements AttachTap {
       // A command's id is a number; a sub-agent's, in the same list, is not.
       if (subtype === 'stop_task' && !(typeof task === 'string' && /^[1-9][0-9]{0,8}$/.test(task))) return (reply(NO_SUCH_COMMAND), done(), false);
       try {
-        await (subtype === 'interrupt' ? door.interrupt() : door.stopTask!(task as string));
+        const found = await (subtype === 'interrupt' ? door.interrupt() : door.stopTask!(task as string));
         reply();
         done();
+        return found === true;
       } catch (error) {
         reply(said(error));
         done(error);

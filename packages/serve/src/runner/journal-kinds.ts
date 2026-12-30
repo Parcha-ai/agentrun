@@ -298,7 +298,7 @@ export function capNowOf(launchCapUsd: number | undefined, entries: readonly { r
  *  still running, the least the refused request needs, the least cap that sends it and the raise offered, in the run's
  *  money units (dollars). */
 export interface BudgetData {
-  readonly pending: { readonly kind: "budget"; readonly cap_usd: number; readonly spent_usd: number; readonly held_usd: number; readonly needs_usd: number; readonly least_cap_usd: number; readonly suggested_cap_usd: number; readonly allowance?: { readonly provider: string | null; readonly allowance_left_usd: number | null; readonly pool_left_usd: number }; readonly whole_ask?: true };
+  readonly pending: { readonly kind: "budget"; readonly cap_usd: number; readonly spent_usd: number; readonly held_usd: number; readonly needs_usd: number; readonly fresh_needs_usd?: number; readonly least_cap_usd: number; readonly suggested_cap_usd: number; readonly allowance?: { readonly provider: string | null; readonly allowance_left_usd: number | null; readonly pool_left_usd: number }; readonly whole_ask?: true };
   /** The cap's words, as the run row's summary says them. */
   readonly words: string;
   /** A workflow run's: the label of the node whose step waits at the cap, null when it is not known. Absent on an agentic
@@ -598,6 +598,10 @@ export interface EndData {
    *  Served as the run's error's details.reason, said on the runner's run_ended line as `cause`. Absent on an end of a run that did
    *  not fail, and on one written before it was kept. */
   readonly cause?: FailureCause;
+  /** On the failed end of a turn that lost its runner too many times in a row, with no stop of a person's waiting
+   *  (runner.ts lostEnded), and on no other end:
+   *  served as the run's error's details.runner_lost, which tells it from the other `platform` ends. */
+  readonly runnerLost?: true;
   /** `output_limit` (loop-contract's OUTPUT_LIMIT): the answer the run ended on was cut at the model's output limit
    *  (loop.ts cutOf), an ended end's (a failed one's, written before such a run ended on its answer). `cap_cut`
    *  (CAP_CUT): the answer the run would end on was cut at the output its cap left it (cutOf `cap`), a failed end's, in

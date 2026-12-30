@@ -42,6 +42,9 @@
     "ui.observe",
     "wasm.run"
   ],
+  "holderMethods": [
+    "holder.take"
+  ],
   "jsonrpc": {
     "version": "2.0",
     "cancelMethod": "$/cancelRequest",

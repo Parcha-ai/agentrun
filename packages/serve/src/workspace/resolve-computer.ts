@@ -28,7 +28,7 @@
 import { NO_SHELL_WORDS } from "../archil-settings.js";
 import { missingSettings, missingSettingsWords, type ProviderSettings } from "../computer-keys.js";
 import { hostToolDefs, type ShellPlace } from "@parcha/agentrun-kernel/kernel";
-import { archilSync, asksSize, type BrowserFeatures, type BrowserFile, type BrowserSessionUsage, type BrowserSpec, type CallerImage, callerImageKey, type ComputerClient, type ComputerSettingKind, connectOf, dialImages, dialVolumes, type GpuSpec, type Group, type HelloResult, imageChoice, imageChoicesOf, type KindCapabilities, type MountKind, type MountReadBack, type MountSpec, mountsOf, offerOf, type ProviderEntry, type Result, type SettingKindSpec, type SizeAsk, type SizeFit, type SyncAsked, startingImage, syncingClient, withConfiguredImage } from "@parcha/agentrun-computer";
+import { archilSync, asksSize, type BrowserFeatures, type BrowserFile, type BrowserSessionUsage, type BrowserSpec, type CallerImage, callerImageKey, type CdpTarget, type ComputerClient, type ComputerSettingKind, connectOf, dialImages, dialVolumes, type GpuSpec, type Group, type HelloResult, imageChoice, imageChoicesOf, type KindCapabilities, type MountKind, type MountReadBack, type MountSpec, mountsOf, offerOf, type ProviderEntry, type Result, type SettingKindSpec, type SizeAsk, type SizeFit, type SyncAsked, startingImage, syncingClient, withConfiguredImage } from "@parcha/agentrun-computer";
 
 /** A sandbox's or a desktop's size as its create takes it (ComputerSpec.cpus, ComputerSpec.memoryMb). */
 export type ComputerSize = { readonly cpus?: number; readonly memoryMb?: number };
@@ -147,7 +147,7 @@ export type UnheldSessions = {
 
 /** A browser computer's provider as the run's browser tool opens its sessions through it: each session one computer of
  *  the provider's, made under the run's labels and the tool's tag (so a create whose answer was lost is found again),
- *  its CDP URL read through the provider's connect at each attach (a secret: it goes only to the driver), and released
+ *  its CDP target read through the provider's connect at each attach (a secret: it goes only to the driver), and released
  *  when the tool lets it go. Errors carry the provider's words, and its code. So the session's time is the time the
  *  tool holds it, which is what the run's spend books. */
 export type ClaimBrowser = {
@@ -167,8 +167,8 @@ export type ClaimBrowser = {
   find(tag: string, signal?: AbortSignal): Promise<string[]>;
   /** Whether the session runs: false once it has ended or its provider no longer knows it. */
   running(id: string, signal?: AbortSignal): Promise<boolean>;
-  /** The session's CDP URL now. */
-  url(id: string): Promise<string>;
+  /** The session's CDP target now: its URL, with the headers and the message limit its provider gives, where it does. */
+  cdp(id: string): Promise<CdpTarget>;
   /** Ends the session; one already gone is ended. */
   close(id: string): Promise<void>;
   /** Where the agent's setting asks for it (computer.record), records session `id`'s screen through `watch` (its live
@@ -820,7 +820,8 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
         try {
           const at = stepNow();
           let pushed: PushFigures | undefined;
-          held.folder = again ? await pullFolder(noted, own, signal) : await holdSynced(noted, own, stored!, signal, (figures) => (pushed = figures));
+          if (again) Object.assign(held, await pullFolder(noted, own, signal));
+          else held.folder = await holdSynced(noted, own, stored!, signal, (figures) => (pushed = figures));
           mark("computer.folder", at, { vendor: entry.id, ...(pushed ? { files: pushed.files, bytes: pushed.bytes, largest: pushed.largest, disk_ms: pushed.diskMs, computer_ms: pushed.computerMs } : {}) });
         } catch (error) {
           const lead = `${entry.label} could not start a ${kind} computer`;

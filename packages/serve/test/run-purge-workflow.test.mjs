@@ -72,13 +72,21 @@ async function endedRuns(api, store, agentId, runIds, make = true) {
 /** A promotion record of `workflow` at `digest`, decided `decided`, read at save `commit`. */
 const recordOf = (workflow, digest, decided, commit, extra = {}) => ({ workflow, digest, at: new Date().toISOString(), decided, reason: `checked: ${decided === "promote" ? "promoted" : decided}`, ...(commit ? { commit } : {}), ...extra });
 
+/** Waits for the shadow audit of served run `runId`: it writes its result row after the run has ended, so a snapshot
+ *  of the learning rows taken before it could differ from a later one with no DELETE's doing. */
+const shadowAudited = (store, agentId, runId) => until(async () => {
+  const audits = await store.learning.records(agentId, "audit");
+  return audits.some((row) => row.runId === runId && row.data?.source === "shadow");
+}, `the shadow audit for ${runId}`, 60_000);
+
 /** Agent `agentId`'s champion of `answer` as the promotions read names it (its save, or null), and the digest a run that
- *  fits `answer` is served first (null: the agent takes it). */
-const servedNow = async (api, store, agentId, question) => {
+ *  fits `answer` is served first (null: the agent takes it). With `audited`, the run's shadow audit is in the learning rows too. */
+const servedNow = async (api, store, agentId, question, { audited = false } = {}) => {
   const promotions = (await api("GET", `/agents/${agentId}/learning/promotions`)).body;
   const run = await api("POST", `/agents/${agentId}/runs`, { input: { content: question, question } });
   assert.equal(run.status, 202, JSON.stringify(run.body));
   await ended(api, run.body.run_id);
+  if (audited) await shadowAudited(store, agentId, run.body.run_id);
   return { champion: promotions.serving.find((line) => line.workflow === "answer")?.champion?.commit ?? null, served: (await store.runs.get(run.body.run_id)).metrics?.workflow_digest ?? null };
 };
 
@@ -221,11 +229,7 @@ test("a purge leaves the version another run wrote before the purged run's held 
     assert.equal(run.status, 202, JSON.stringify(run.body));
     const runId = run.body.run_id;
     await ended(api, runId);
-    // The shadow writes separately after this run ends. Include its result in both snapshots.
-    await until(async () => {
-      const audits = await store.learning.records("holder", "audit");
-      return audits.some((row) => row.runId === runId && row.data?.source === "shadow");
-    }, `the shadow audit for ${runId}`, 60_000);
+    await shadowAudited(store, "holder", runId);
     return { description: view?.description ?? null, file: file.status === 200 ? JSON.stringify(file.body) : file.status, served: (await store.runs.get(runId)).metrics?.workflow_digest ?? null };
   };
   assert.deepEqual(await asked(), { revise: "answer", holds: true, replay: true, champion }, "before the purge, Q's ask and the replayed one revise answer from the purged run's text");
@@ -345,7 +349,7 @@ test("purge removes an already settled audit only for the run being deleted", { 
 test("a purge of a run that put a workflow's earlier bytes back leaves the earlier run's version: v1 reads and serves", { timeout: 300_000 }, async (t) => {
   const mark = `PURGED-UNDONE-${randomBytes(6).toString("hex")}`;
   const { api, store } = await serve(t, { learning: "on" });
-  const first = (await startRun(api, "undone", "What is two?", { learning: true, instructions: "Answer the question." })).run_id;
+  const first = (await startRun(api, "undone", "What is two?", { learning: { audit_every: 1 }, instructions: "Answer the question." })).run_id;
   await ended(api, first);
   const gone = await started(api, "undone", "What is three?");
   await ended(api, gone);
@@ -357,7 +361,7 @@ test("a purge of a run that put a workflow's earlier bytes back leaves the earli
   await putPromotions(store, "undone", [recordOf("answer", digestOf(v1[path]), "promote", champion)]);
   const reads = async (question) => {
     const file = await api("GET", `/agents/undone/learning/files/${encodeURIComponent(path)}`);
-    const now = await servedNow(api, store, "undone", question);
+    const now = await servedNow(api, store, "undone", question, { audited: true });
     return { file: file.status === 200 ? JSON.stringify(file.body) : `${file.status} ${file.body?.error?.code}`, served: now.served, champion: now.champion };
   };
   assert.equal((await api("DELETE", `/runs/${gone}`)).status, 204);

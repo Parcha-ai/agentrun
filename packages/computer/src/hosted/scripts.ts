@@ -334,6 +334,54 @@ export function portCommands(port: number, uid: string, loopback = false): { rea
 	return { in: [DAEMON_IN_COMPUTER, "port-in", "--port", String(port), "--socket", socket], out: argvOf(script, [DAEMON_IN_COMPUTER, String(port), socket, uid]) };
 }
 
+/** Where a machine keeps the id of the boot its own network was read closed in (closedCommand): root's alone. */
+const NETWORK_CLOSED = `${SOCKET_DIR}-network-closed`;
+const BOOT_ID = "/proc/sys/kernel/random/boot_id";
+/** What diagnose says, in the report's place, where this boot's network was read closed already. */
+export const READ_CLOSED = "read closed in this boot";
+
+/**
+ * diagnose: [d, c]. As root, in the machine's own network and not the programs': whether anything outside answers it
+ * (computerd probe --diagnose), or READ_CLOSED where c holds this boot's id. It takes seconds where packets are dropped,
+ * and a machine keeps its boot through a pause. It believes c, as it runs the daemon, only when its path is root's alone
+ * (held): a link to the boot's id, or a file another user can write, says nothing.
+ */
+const DIAGNOSE_SCRIPT = [
+	"# agentrun-computer: diagnose",
+	"d=$1; c=$2",
+	ROOT,
+	HELD,
+	`b=$(cat ${BOOT_ID}) && [ -n "$b" ] && held "$c" >/dev/null && [ "$($p cat "$c" 2>/dev/null)" = "$b" ] && { echo "${READ_CLOSED}"; exit 0; }`,
+	'held "$d" >&2 || exit 6',
+	`exec $p env -i PATH=${PATH} "$d" probe --diagnose`,
+].join("\n");
+export const diagnoseCommand = (): string[] => argvOf(DIAGNOSE_SCRIPT, [DAEMON_IN_COMPUTER, NETWORK_CLOSED]);
+/** closed: [c]. Keeps this boot's id in c, once a diagnose of it was read and showed no way out: in a new file of root's,
+ *  whatever was at its path. */
+const CLOSED_SCRIPT = ["# agentrun-computer: closed", ROOT, `exec $p sh -c 'rm -rf -- "$0" && umask 077 && set -C && cat ${BOOT_ID} >"$0"' "$1"`].join("\n");
+export const closedCommand = (): string[] => argvOf(CLOSED_SCRIPT, [NETWORK_CLOSED]);
+
+/** folder: [f]. Whether the program's own user can work in the folder f of a machine somebody else made (openExisting): exit
+ *  FOLDER_MISSING where it reaches no folder there, FOLDER_READ_ONLY where it may not write in it. It writes nothing. */
+const FOLDER_SCRIPT = ["# agentrun-computer: folder", '[ -d "$1" ] || exit 3', 'cd -- "$1" && [ -w . ] && [ -x . ] || exit 4'].join("\n");
+export const FOLDER_MISSING = 3;
+export const FOLDER_READ_ONLY = 4;
+export const folderCommand = (folder: string): string[] => argvOf(FOLDER_SCRIPT, [folder]);
+
+/**
+ * running-stdio: [d, r]. stdio's bridge where a program whose file is d runs, whatever is at that path since. Where none
+ * does, it ends (exit 7) and runs nothing of the disk's: what a fork's disk holds at d was not read yet, and a bridge
+ * would run it as root. Its look takes none of the bridge's stdin.
+ */
+const RUNNING_STDIO_SCRIPT = [
+	"# agentrun-computer: running-stdio",
+	"d=$1; r=$2",
+	ROOT,
+	`$p sh -c 'ls -l /proc/[0-9]*/exe 2>/dev/null' </dev/null | grep -q -e "-> $d\\$" -e "-> $d (deleted)\\$" || { echo "no computerd runs" >&2; exit 7; }`,
+	`exec sh -c ${quote(STDIO_SCRIPT)} sh "$d" "$r"`,
+].join("\n");
+export const runningStdioCommand = (): string[] => argvOf(RUNNING_STDIO_SCRIPT, [DAEMON_IN_COMPUTER, SOCKET_DIR]);
+
 /** The last words init wrote to its log, as root; nothing when it wrote none. */
 const LOG_SCRIPT =["# agentrun-computer: log", "l=$1", ROOT, '$p tail -c 2000 "$l" 2>/dev/null || true'].join("\n");
 

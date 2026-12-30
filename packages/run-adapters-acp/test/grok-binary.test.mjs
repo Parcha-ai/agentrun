@@ -4,9 +4,10 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { chmodSync, closeSync, constants, cpSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { test as nodeTest } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { modelPortFor } from '@parcha/agentrun-kernel';
 import { beforeRequestOf } from '@parcha/agentrun-kernel/kernel/cap';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
@@ -104,15 +105,27 @@ test('a runtime this process can write is refused before Grok starts: nothing ru
   assert.equal(grokProcesses().length, 0);
 });
 
+/** The arguments of each git that runs now and names a remote. */
+function gitsWaiting() {
+  return readdirSync('/proc').filter((name) => /^\d+$/.test(name)).flatMap((pid) => {
+    try {
+      const argv = readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').slice(0, -1);
+      return argv[0] === 'git' && argv.includes('remote') ? [argv] : [];
+    } catch {
+      return [];
+    }
+  });
+}
+
 /** One completed turn of a session whose echo tool answers `result`, on a fake answering by `answers`. */
-async function echoTurn(t, answers, result, { path = process.env.PATH, ...options } = {}) {
+async function echoTurn(t, answers, result, { path = process.env.PATH, more = 0, ...options } = {}) {
   const origin = await fakeAnthropic(answers);
   t.after(() => origin.close());
   const echo = { name: 'echo', description: 'Echo the text back.', inputSchema: { type: 'object', properties: { text: { type: 'string' } } }, replay: 'never', call: async () => ({ text: result }) };
-  const adapter = grokAdapter({ binary: join(INSTALL, 'grok'), runtime: join(INSTALL, 'runtime'), model: MODEL, ...options, provider: { origin: origin.url, credential: () => PROVIDER_KEY }, price, sessionsDir: join(scratch(), 'sessions'), env: { PATH: path, LANG: 'C.UTF-8' } });
+  const adapter = grokAdapter({ binary: join(INSTALL, 'grok'), runtime: join(INSTALL, 'runtime'), model: MODEL, sessionsDir: join(scratch(), 'sessions'), ...options, provider: { origin: origin.url, credential: () => PROVIDER_KEY }, price, env: { PATH: path, LANG: 'C.UTF-8' } });
   const writer = await memorySessionStore().open('e');
   const booking = await modelPortFor(writer, { key: 'e' });
-  const session = await adapter.open({ key: 'e', label: 'root', system: [], tools: [echo], context: 'fresh' }, { writer, models: booking.models, signal: new AbortController().signal, onEvent: () => {}, gate: async () => 'allow' });
+  const session = await adapter.open({ key: 'e', label: 'root', system: [], tools: [echo, ...Array.from({ length: more }, (_, i) => ({ ...echo, name: `echo_${i}`, description: `${i} ${'words '.repeat(200)}` }))], context: 'fresh' }, { writer, models: booking.models, signal: new AbortController().signal, onEvent: () => {}, gate: async () => 'allow' });
   t.after(() => session.close());
   await session.send('CALL_ECHO please');
   const end = await session.turnEnd();
@@ -129,6 +142,30 @@ test("a host's own PATH, a window, and a result past what Grok hands its model: 
     const kept = /[xé]{100,}/.exec(JSON.stringify(asked.at(-1).messages))?.[0].length ?? 0;
     assert.ok(kept > least && kept < most, `the model was handed ${kept} characters of the result, not ${least} to ${most}`);
   }
+});
+
+test("a tool list too long for one answer: Grok asks git for its work folder's origin before it files the list, and the turn goes on", async (t) => {
+  const sessionsDir = join(scratch(), 'sessions');
+  // Git reads its settings from a pipe nobody writes to, so that it is still there when the watch looks: let go once seen.
+  const seen = [];
+  let pipe;
+  const answers = (body) => {
+    if (pipe) return { text: 'DONE' };
+    const [session] = readdirSync(sessionsDir);
+    pipe = join(sessionsDir, session, 'home', '.gitconfig');
+    execFileSync('mkfifo', [pipe]);
+    void until(() => seen.push(...gitsWaiting()) > 0, 'a git that waits', 4_000)
+      .then(() => delay(1_000))
+      .finally(() => {
+        const end = openSync(pipe, constants.O_RDWR | constants.O_NONBLOCK);
+        rmSync(pipe);
+        closeSync(end);
+      });
+    return { tool: 'GetMcpTools', input: { server: step(body).input.server } };
+  };
+  const { asked } = await echoTurn(t, { step: answers }, 'never called', { sessionsDir, more: 12 });
+  assert.deepEqual(seen[0], ['git', '-C', join(dirname(dirname(pipe)), 'work'), 'remote', 'get-url', 'origin']);
+  assert.match(JSON.stringify(asked.at(-1).messages.at(-1)), /agent-tools/, 'the list was filed');
 });
 
 test("a turn that nears its model's window goes on from its model's own summary, asked through the proxy and booked", async (t) => {

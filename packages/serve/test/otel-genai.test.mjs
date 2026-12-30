@@ -2116,3 +2116,30 @@ test("the typing test is linear by construction: every quantifier in SCRIPT_TYPI
   const hostile = [["\\".repeat(100_000), false], [".".repeat(100_000), false], [`.${" ".repeat(100_000)}fill(`, false], [`${". ".repeat(50_000)}value =`, true], [`page.fill('${"\\".repeat(100_000)}`, true], [`[${" ".repeat(100_000)}'value'] =`, false]];
   for (const [text, typing] of hostile) assert.equal(typesIntoAPage(text), typing, text.slice(0, 40));
 });
+
+test("a long text on a span counts its end without whitespace", async () => {
+  const { capturedValue, claimContent, CONTENT_MAX, CUT_MARK, held } = await import("../dist/otel/content.js");
+  const { redactSecrets } = await import("../dist/redact/secrets.js");
+  const key = ["held", "0123456789abcdef", "ghijklmnop"].join("-");
+  const redact = (piece) => redactSecrets(piece, [key], Number.POSITIVE_INFINITY);
+  const kept = (text) => capturedValue(held(text), redact);
+  for (const lead of [0, 1000, 16_000]) for (const blank of [" ", "\u200b"]) for (const blanks of [50_000, 70_000]) {
+    const text = "y ".repeat(lead / 2) + key.slice(0, 16) + blank.repeat(blanks) + key.slice(16) + " end".repeat(20_000);
+    assert.ok(!kept(text).includes(key.slice(0, 8)), `${lead}, ${blanks}`);
+    // A claim's messages too, given whole or as a run's own process posts them: held already, at a surrogate pair a unit shorter.
+    const pair = `${text.slice(0, 65_535)}\u{1f600}${text.slice(65_535)}`;
+    assert.equal(held(pair).length, 65_535);
+    for (const given of [text, held(text), held(pair)]) {
+      const claim = claimContent(redact);
+      claim.instructions([given]);
+      claim.input(given);
+      claim.text(given);
+      const said = Object.values(claim.attributes());
+      assert.equal(said.length, 3);
+      assert.ok(said.every((one) => !one.includes(key.slice(0, 8))), `${lead}, ${blanks}, ${given.length}`);
+    }
+  }
+  // An indented long text is kept as far as before.
+  const lines = `${" ".repeat(32)}the run read a file and went on\n`.repeat(4000);
+  assert.equal(kept(lines), lines.slice(0, CONTENT_MAX - Buffer.byteLength(CUT_MARK)) + CUT_MARK);
+});

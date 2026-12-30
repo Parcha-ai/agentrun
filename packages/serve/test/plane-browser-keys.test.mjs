@@ -150,7 +150,7 @@ test("a run's process opens the plane's browser through its runner: the runner h
   assert.equal(browser.provider, "browserbase");
   const id = await browser.open("tag-1", 60);
   assert.ok((await browser.find("tag-1")).includes(id), "the session it made is found under its tag");
-  assert.match(await browser.url(id), /^wss:\/\/connect\.browserbase\.com\//, "its CDP URL, for the run's driver");
+  assert.match((await browser.cdp(id)).url, /^wss:\/\/connect\.browserbase\.com\//, "its CDP URL, for the run's driver");
   await browser.close(id);
   assert.ok(asked.some((call) => call.method === "POST" && call.path === "/v1/sessions"), `a session was made at the vendor: ${JSON.stringify(asked)}`);
   assert.deepEqual([...new Set(asked.map((call) => call.key))], [SAVED.BROWSERBASE_API_KEY], "every vendor call on the key the runner read for the claim");
@@ -204,7 +204,7 @@ test("the browser tool, bound in a run's process with its runner holding the pla
   // The runner's side, as held.ts planeBrowsers hands it (and, on the runner itself, its vendors): every call recorded.
   const opened = [];
   const made = [];
-  const browser = { provider: "browserbase", maxLifetimeS: 3600, features: {}, open: async () => "sess-1", find: async () => [], running: async () => true, url: async () => "wss://connect.browserbase.com/?signingKey=signed", close: async () => {} };
+  const browser = { provider: "browserbase", maxLifetimeS: 3600, features: {}, open: async () => "sess-1", find: async () => [], running: async () => true, cdp: async () => ({ url: "wss://connect.browserbase.com/?signingKey=signed" }), close: async () => {} };
   const planeBrowsers = {
     held: { browserbase: true, kernel: false },
     open: async (vendor) => (opened.push(vendor), browser),

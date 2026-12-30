@@ -56,6 +56,7 @@ export type Agent = {
         spent_usd?: number;
         held_usd?: number;
         needs_usd?: number;
+        fresh_needs_usd?: number;
         least_cap_usd?: number;
         suggested_cap_usd?: number;
         allowance?: {
@@ -89,6 +90,7 @@ export type Agent = {
           used_percent?: number;
           resets_at?: string;
         };
+        by_team?: true;
       } | {
         kind: "model_key_spent";
         said: string;
@@ -545,6 +547,11 @@ export type RunSummary = {
     at: string;
     reason: string;
   };
+  team?: {
+    workers?: number;
+    lead?: string;
+    name?: string;
+  };
   computer?: {
     kind: "sandbox" | "desktop" | "phone" | "browser" | "embedded";
     provider: string;
@@ -736,6 +743,7 @@ export type RunSummary = {
     spent_usd?: number;
     held_usd?: number;
     needs_usd?: number;
+    fresh_needs_usd?: number;
     least_cap_usd?: number;
     suggested_cap_usd?: number;
     allowance?: {
@@ -769,6 +777,7 @@ export type RunSummary = {
       used_percent?: number;
       resets_at?: string;
     };
+    by_team?: true;
   } | {
     kind: "model_key_spent";
     said: string;
@@ -856,7 +865,7 @@ export type Cost = {
   plan?: {
     requests: number;
     tokens: number;
-    on: "chatgpt" | "claude_code";
+    on: "chatgpt" | "claude_code" | "opencode_go";
   };
 };
 
@@ -870,6 +879,7 @@ export type RunError = {
   details?: {
     reason: "server_lost_at_launch" | "server_lost_at_setup" | "capacity" | "unreached" | "rate_limited" | "start_refused" | "output_limit" | "cap_cut" | "workflow_failed" | "model_error" | "harness_error" | "harness_install" | "harness_signin" | "child_exit" | "refused" | "setup" | "protocol" | "platform" | "limit" | "no_answer" | "model_not_answering" | "internal";
     model?: string;
+    runner_lost?: true;
     spec?: true;
     provider?: string;
     status?: number;
@@ -1119,6 +1129,11 @@ export type Run = {
     at: string;
     reason: string;
   };
+  team?: {
+    workers?: number;
+    lead?: string;
+    name?: string;
+  };
   waiting?: {
     for: "runner";
     ahead: number;
@@ -1240,6 +1255,7 @@ export type Run = {
     spent_usd?: number;
     held_usd?: number;
     needs_usd?: number;
+    fresh_needs_usd?: number;
     least_cap_usd?: number;
     suggested_cap_usd?: number;
     allowance?: {
@@ -1273,6 +1289,7 @@ export type Run = {
       used_percent?: number;
       resets_at?: string;
     };
+    by_team?: true;
   } | {
     kind: "model_key_spent";
     said: string;
@@ -1485,7 +1502,7 @@ export type RunCreateInline = {
   egress?: "open";
   model_access?: {
     kind: "host_login";
-    provider: "claude" | "chatgpt";
+    provider: "claude" | "chatgpt" | "opencode";
     connection_id: string;
     generation: number;
   };
@@ -1576,7 +1593,7 @@ export type MessageCreate = {
     kind: "model_key";
   } | {
     kind: "host_login";
-    provider: "claude" | "chatgpt";
+    provider: "claude" | "chatgpt" | "opencode";
     connection_id: string;
     generation: number;
   };
@@ -1618,7 +1635,7 @@ export type QuestionAnswerCreate = {
     kind: "model_key";
   } | {
     kind: "host_login";
-    provider: "claude" | "chatgpt";
+    provider: "claude" | "chatgpt" | "opencode";
     connection_id: string;
     generation: number;
   };
@@ -1686,7 +1703,7 @@ export type RunCreate = {
   egress?: "open";
   model_access?: {
     kind: "host_login";
-    provider: "claude" | "chatgpt";
+    provider: "claude" | "chatgpt" | "opencode";
     connection_id: string;
     generation: number;
   };
@@ -1855,7 +1872,7 @@ export type TimelineRow = {
   interrupted?: true;
   reason?: "model_error" | "harness_error" | "harness_install" | "harness_signin" | "child_exit" | "refused" | "setup" | "protocol" | "platform" | "limit" | "no_answer" | "model_not_answering" | "workflow_failed" | "internal";
   turn_error?: true;
-  phase?: "runner_claimed" | "model_note" | "computer_starting" | "computer_ready" | "computer_kept" | "computer_replaced" | "computer_replaced_folder_kept" | "computer_held" | "computer_replaced_note" | "cap_near" | "free_limit_near" | "browsers_released" | "browsers_unreleased" | "folder_sync_failed" | "cap_raised" | "approval" | "handed_back" | "output_retry" | "continue" | "output_continue" | "background_ended" | "approval_declined";
+  phase?: "runner_claimed" | "model_note" | "computer_starting" | "computer_ready" | "computer_kept" | "computer_replaced" | "computer_replaced_folder_kept" | "computer_held" | "computer_replaced_note" | "cap_near" | "free_limit_near" | "browsers_released" | "browsers_unreleased" | "folder_sync_failed" | "folder_sync_landed" | "cap_raised" | "approval" | "handed_back" | "output_retry" | "continue" | "output_continue" | "background_ended" | "approval_declined";
   origin?: "server" | "trigger";
   source?: "user_shell";
   trigger?: {
@@ -1863,6 +1880,14 @@ export type TimelineRow = {
     source: "schedule" | "webhook" | "slack" | "github" | "composio" | "email" | "feed" | "device" | "connection" | "run";
     owner: boolean;
     name?: string;
+  };
+  wake?: {
+    why: string;
+    at: string | null;
+    pull_request?: {
+      repository: string;
+      number: number;
+    };
   };
   learned_nodes?: Array<{
     label: string;
@@ -2240,7 +2265,7 @@ export type Features = {
   model_login?: boolean;
   model_login_move?: boolean;
   model_login_generation?: boolean;
-  model_login_providers?: Array<"claude" | "chatgpt">;
+  model_login_providers?: Array<"claude" | "chatgpt" | "opencode">;
   model_login_store?: boolean;
   operator_system?: boolean;
   egress_open?: boolean;

@@ -39,6 +39,30 @@ describe("createClient", () => {
     expect(a.init?.credentials).toBe("same-origin");
   });
 
+  it("asks a read again, quietly, when the server has too many of them under way, and sends a message once", async () => {
+    vi.useFakeTimers();
+    try {
+      const busy = { error: { code: "rate_limited", message: "this caller has as many reads under way as it takes", retryable: true, retry_after_ms: 1000 } };
+      let asked = 0;
+      const read = createClient({ fetch: (async () => json(++asked < 3 ? 429 : 200, asked < 3 ? busy : { run_id: "r1" })) as typeof fetch }).getRun("r1");
+      await vi.advanceTimersByTimeAsync(5_000);
+      await expect(read).resolves.toMatchObject({ run_id: "r1" });
+      expect(asked).toBe(3);
+      const refused = createClient({ fetch: (async () => json(429, busy)) as typeof fetch }).getRun("r1").catch((e) => e);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(await refused, "a server that stays busy is said").toMatchObject({ status: 429 });
+      let sent = 0;
+      const wrote = await createClient({ fetch: (async () => (sent++, json(429, busy))) as typeof fetch }).sendMessage("r1", "x", "k").catch((e) => e);
+      expect([wrote.status, sent]).toEqual([429, 1]);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("names the question an answer is for by when it was asked", async () => {
+    const { fn, calls } = fakeFetch(() => json(202, { mode: "answer", message_id: "m1" }));
+    await createClient({ fetch: fn }).sendMessage("r1", "EUR", "k-1", "2026-11-18T10:37:00Z");
+    expect(JSON.parse(String(calls[0]!.init?.body))).toEqual({ content: "EUR", question_asked_at: "2026-11-18T10:37:00Z" });
+  });
+
   it("sends a tool key's PUT and its bodiless DELETE as same-origin JSON, so the server takes the session cookie", async () => {
     const { fn, calls } = fakeFetch(() => new Response(null, { status: 204 }));
     const v2 = createClient({ fetch: fn });

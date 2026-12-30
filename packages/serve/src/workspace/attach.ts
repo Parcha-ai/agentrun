@@ -80,7 +80,8 @@ import {
   type Workspace, WorkspaceError, type WorkspaceErrorCode,
 } from "./workspace.js";
 
-/** Where every computer mounts a run's folder: D's WORKSPACE, checked against its type, so a change there fails here. */
+/** Where every computer mounts a run's folder: D's WORKSPACE, checked against its type, so a change there fails here.
+ *  A machine whose own disk the run works on mounts nothing: its folders are where they are (machine-disk.ts). */
 export const MOUNT_AT: typeof WORKSPACE = "/workspace";
 
 /** What attach runs of D, passed in (the cutover passes D's own): the read-back a mount made as `spec` asks gives, and
@@ -204,9 +205,10 @@ const chunks = (bytes: Uint8Array): Uint8Array[] => {
  * folder is a copy the run syncs once more before its end or park is written: only then does a command past its limit
  * answer before its end and the sync after it are seen, and `copied.log` gets one line when the wait for them behind
  * that answer fails, naming `copied.runId`, or the computer's id without one; `copied.behind` is told of that wait before
- * the answer goes out. Without `copied`, exec waits for both.
+ * the answer goes out. Without `copied`, exec waits for both. `root`: the absolute folder in the computer the paths are
+ * under, MOUNT_AT unless given; `logs`: the one a background process's log is under, `root` unless given.
  */
-export function attachedWorkspace(base: Workspace, computer: AttachableComputer, options: { readonly synced?: (path: string, only?: "file") => Promise<boolean>; readonly copied?: { readonly runId?: string; readonly log: (line: string) => void; readonly behind?: Behind } } = {}): Workspace {
+export function attachedWorkspace(base: Pick<Workspace, "grep" | "mountSpec">, computer: Pick<AttachableComputer, "id" | "client">, options: { readonly root?: string; readonly logs?: string; readonly synced?: (path: string, only?: "file") => Promise<boolean>; readonly copied?: { readonly runId?: string; readonly log: (line: string) => void; readonly behind?: Behind } } = {}): Workspace {
   const call = <M extends DaemonMethod>(method: M, params: DaemonMethods[M]["params"], options?: LandedOptions): Promise<Result<DaemonMethods[M]["result"]>> => (options === undefined ? computer.client.call(method, params) : computer.client.call(method, params, options));
   /** What the computer's list says of process `id`: whether it ended, and whether it ran for less than `ms` by the
    *  computer's own clock. No answer within LIST_MS, or a list without it: neither, and why is not read. */
@@ -219,7 +221,7 @@ export function attachedWorkspace(base: Workspace, computer: AttachableComputer,
     if (one === undefined || one.endedAt === null) return { ended: false, within: false };
     return { ended: true, within: one.endedAt - one.startedAt < ms };
   };
-  const { copied } = options;
+  const { copied, root = MOUNT_AT } = options;
   /** `call`, for a step that may still wait once what it is part of was answered (`unread`, aborted then). */
   const callUntil = (unread: AbortSignal): typeof call => (method, params, asked) => readUntil(unread, () => call(method, params, asked));
   /** `call`, for a step whose failure is dropped. */
@@ -279,7 +281,7 @@ export function attachedWorkspace(base: Workspace, computer: AttachableComputer,
   };
   const synced = async (rel: string, only?: "file"): Promise<void> => {
     if (options.synced === undefined || (await options.synced(rel, only))) return;
-    const ran = await call("exec.run", { argv: ["sync", `${MOUNT_AT}/${rel}`], timeoutMs: SYNC_TIMEOUT_MS });
+    const ran = await call("exec.run", { argv: ["sync", `${root}/${rel}`], timeoutMs: SYNC_TIMEOUT_MS });
     if (!ran.ok || ran.value.exitCode !== 0) {
       const why = ran.ok ? `sync exited ${ran.value.timedOut ? "at its deadline" : ran.value.exitCode}` : ran.error.message;
       throw new WorkspaceError("UNAVAILABLE", `${JSON.stringify(rel)} could not be made durable: this host cannot open it, and the computer's own sync failed (${why})`, { path: rel });
@@ -288,7 +290,7 @@ export function attachedWorkspace(base: Workspace, computer: AttachableComputer,
   const at = (path: string): { rel: string; abs: string; segments: string[] } => {
     const segments = relativeSegments(path);
     const rel = segments.join("/");
-    return { rel, abs: rel === "" ? MOUNT_AT : `${MOUNT_AT}/${rel}`, segments };
+    return { rel, abs: rel === "" ? root : `${root}/${rel}`, segments };
   };
   const below = (path: string, what: string): { rel: string; abs: string; segments: string[] } => {
     const where = at(path);
@@ -312,7 +314,7 @@ export function attachedWorkspace(base: Workspace, computer: AttachableComputer,
   const noLinkOnTheWay = async (segments: readonly string[], count: number, rel: string): Promise<void> => {
     for (let i = 1; i <= count; i++) {
       const part = segments.slice(0, i).join("/");
-      const stat = await statOf(`${MOUNT_AT}/${part}`, rel);
+      const stat = await statOf(`${root}/${part}`, rel);
       if (stat === undefined) return;
       if (stat.type === "symlink") throw new WorkspaceError("ESCAPE", `${JSON.stringify(part)} is a symbolic link, and a workspace follows none`, { path: rel });
       if (stat.type !== "dir") return;
@@ -328,7 +330,7 @@ export function attachedWorkspace(base: Workspace, computer: AttachableComputer,
    *  move puts it in place, so the name never points at bytes a crash could lose. */
   const tempOf = async (segments: readonly string[], rel: string, bytes: Uint8Array, mode: number | undefined): Promise<string> => {
     const tempRel = [...segments.slice(0, -1), `.workspace-${randomBytes(8).toString("hex")}.tmp`].join("/");
-    const temp = `${MOUNT_AT}/${tempRel}`;
+    const temp = `${root}/${tempRel}`;
     try {
       let written = 0;
       for (const [i, part] of chunks(bytes).entries()) {
@@ -348,7 +350,7 @@ export function attachedWorkspace(base: Workspace, computer: AttachableComputer,
 
   const processes: Processes = {
     start: async (params) => {
-      const log = params.log === undefined ? {} : { log: below(params.log, "a log file").abs };
+      const log = params.log === undefined ? {} : { log: `${options.logs ?? root}/${below(params.log, "a log file").rel}` };
       return call("process.start", { ...params, cwd: at(params.cwd ?? "").abs, ...log });
     },
     read: (params) => call("process.read", params),

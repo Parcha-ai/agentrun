@@ -1,4 +1,4 @@
-// Archil's lasting machines (./lasting.ts): the sandboxes that live as long as a coding task, each a fork of a stopped
+// Archil's lasting machines (./lasting.ts): the sandboxes that outlive a run, each a fork of a stopped
 // template. They are apart from the runs' own (./archil.ts): another name, labels that are not packed, and no call here
 // repeats another's. Sources as ./archil-sdk.ts names them, and Archil's API reference (docs.archil.com).
 //
@@ -12,6 +12,10 @@
 // - A sandbox handle keeps one connection for its commands, which a pause ends for good. So each call takes a new handle,
 //   and the host lets go of its own after a wake.
 // - Any request with a good port token wakes a paused sandbox, and any new command does too.
+// - A failed sandbox keeps its disk as of the last flush, and a start boots it from there (Archil's docs, "What survives a
+//   crash"). A start that was taken is answered "pending" or "running", and the SDK's own wait takes the first other state
+//   for its end (S waitForSandboxStart). A read here is a call of its own, and one that still says "failed" may be from
+//   before the start. So it counts only once it can't be (#change).
 import { type SdkClient, type SdkNetwork, type SdkSandbox, codeOf, statusOf } from "./archil-sdk.js";
 import { type HostCall, HostError } from "./host.js";
 import { dateOf, isWhole } from "./hosted/values.js";
@@ -120,7 +124,7 @@ export class ArchilLasting implements LastingMachines {
 	}
 
 	async start(id: string, ctx: HostCall): Promise<void> {
-		await this.#change(id, { what: "the start", from: ["stopped"], by: ["starting"], to: "running", send: (sandbox) => sandbox.start({ wait: false }) }, ctx);
+		await this.#change(id, { what: "the start", from: ["stopped", "failed"], by: ["starting"], to: "running", send: (sandbox) => sandbox.start({ wait: false }) }, ctx);
 	}
 
 	async stop(id: string, ctx: HostCall): Promise<void> {
@@ -215,7 +219,7 @@ export class ArchilLasting implements LastingMachines {
 		const no = (why: string) => new HostError("invalid", `the template ${id} is refused: ${why}`);
 		if (sandbox === undefined) throw no("Archil has no sandbox of that id");
 		if (sandbox.status !== "stopped") throw no(`it is ${sandbox.status}, and a fork comes from a stopped one alone, its disk and never its memory`);
-		if (sandbox.onTimeout !== "pause") throw no(`at its limit Archil would ${sandbox.onTimeout ?? "do what it does not say"}, its forks too, and a task's computer pauses`);
+		if (sandbox.onTimeout !== "pause") throw no(`at its limit Archil would ${sandbox.onTimeout ?? "do what it does not say"}, its forks too, and a machine that outlives a run pauses`);
 		if (some(sandbox.mounts)) throw no("it mounts a disk, which its forks would share");
 		if (some(sandbox.endpoints)) throw no("it holds a service of Archil's that publishes a port, which starts by itself in a fork before its outbound rule can be read");
 		const [ports, rule] = await Promise.all([
@@ -247,17 +251,27 @@ export class ArchilLasting implements LastingMachines {
 	/**
 	 * One change of a machine's state: read first, sent once and only from a state it can be sent from, then waited for. A
 	 * change already under way or done is not sent.
+	 *
+	 * A failed machine that is started may still read "failed" from before. A read of it is this start's own failure once
+	 * another state was read since, or where the machine ended later than it had before. Any other is read again, to the bound.
 	 */
 	async #change(id: string, { what, from, by, to, send }: { what: string; from: LastingState[]; by: LastingState[]; to: LastingState; send: (sandbox: SdkSandbox) => Promise<unknown> }, ctx: HostCall): Promise<void> {
 		const sandbox = await this.#need(id, ctx);
 		const state = machineOf(sandbox)?.state ?? "deleting";
 		if (state === to) return;
 		if (!from.includes(state) && !by.includes(state)) throw new HostError("refused", `${what} of ${id} was not sent: it is ${state}`);
-		const ended: (LastingState | undefined)[] = ["failed", "deleting", undefined];
+		// Taken now: the SDK writes the answer of the call over this handle.
+		const endedAt = endOf(sandbox);
+		let mayBeOld = state === "failed";
+		const over = (read: LastingState | undefined, held: SdkSandbox | undefined): boolean => {
+			if (read === "failed") return !mayBeOld || endOf(held) > endedAt;
+			mayBeOld = false;
+			return read === to || read === "deleting" || read === undefined;
+		};
 		let now: LastingState | undefined;
 		try {
 			const lost = from.includes(state) ? await this.#send(`${what} of ${id}`, () => send(sandbox), ctx) : undefined;
-			now = await this.#until(id, what, (read) => read === to || ended.includes(read), ctx, lost);
+			now = await this.#until(id, what, over, ctx, lost);
 		} finally {
 			this.#renewed(id);
 		}
@@ -273,10 +287,11 @@ export class ArchilLasting implements LastingMachines {
 	}
 
 	/** Reads the state until done holds for it. Past the bound the change may still come: an UnclearAnswer. */
-	async #until(id: string, what: string, done: (state: LastingState | undefined) => boolean, ctx: HostCall, lost?: UnclearAnswer): Promise<LastingState | undefined> {
+	async #until(id: string, what: string, done: (state: LastingState | undefined, sandbox: SdkSandbox | undefined) => boolean, ctx: HostCall, lost?: UnclearAnswer): Promise<LastingState | undefined> {
 		const bound = lost === undefined ? ctx.timeoutMs : Math.min(ctx.timeoutMs, LOOKUP_MS);
-		const read = await waitUntil(async () => (await this.read(id, ctx))?.state, done, this.#wait(bound, `${what} of ${id}`, ctx));
-		if (read.ok) return read.value;
+		const stateOf = (sandbox: SdkSandbox | undefined) => (sandbox === undefined ? undefined : machineOf(sandbox)?.state);
+		const read = await waitUntil(() => this.#get(id, ctx), (sandbox) => done(stateOf(sandbox), sandbox), { ...this.#wait(bound, `${what} of ${id}`, ctx), describe: (sandbox) => JSON.stringify(stateOf(sandbox) ?? "gone") });
+		if (read.ok) return stateOf(read.value);
 		throw new UnclearAnswer(lost === undefined ? read.error.message : `${lost.message}; ${read.error.message}`, { ended: lost?.ended });
 	}
 
@@ -341,10 +356,10 @@ export class ArchilLasting implements LastingMachines {
 }
 
 /** A call that had no answer within its bound, or whose caller stopped waiting. */
-class Late extends Error {}
+export class Late extends Error {}
 
 /** The work's value, or a Late once ctx's bound passes or its signal aborts. The work goes on. */
-async function bounded<T>(work: Promise<T>, { timeoutMs, signal }: HostCall): Promise<T> {
+export async function bounded<T>(work: Promise<T>, { timeoutMs, signal }: HostCall): Promise<T> {
 	work.catch(() => {});
 	let timer: NodeJS.Timeout | undefined;
 	let stop: (() => void) | undefined;
@@ -367,6 +382,9 @@ function limitSeconds(ms: number): number {
 	if (!isWhole(seconds) || seconds < MIN_LIMIT_S || seconds > MAX_LIMIT_S) throw new HostError("invalid", `Archil holds a session to 60 s at least and 36 hours at most, not ${ms} ms`);
 	return seconds;
 }
+
+/** When a sandbox's last session ended, ms; NaN, which is later than nothing, where Archil does not say. */
+const endOf = (sandbox: SdkSandbox | undefined): number => dateOf(sandbox?.finishedAt)?.getTime() ?? Number.NaN;
 
 /** A sandbox as a lasting machine; a deleted one is none. */
 function machineOf(sandbox: SdkSandbox): LastingMachine | undefined {

@@ -36,8 +36,12 @@ looks the same as one's own. No streamed text: a message reaches a client once i
   (`attachMessage`), with its checks, as the person the attach named. The run decides when it goes in: between turns it
   is the next turn, during one it steers it. One client's turns go one after another, in its order.
 - `abort`, which Esc in the terminal sends, stops the run's turn. Any attached client may send it. The turn
-  ends interrupted, and the run holds for its clients: the next message is its next turn. A message sent before the Esc
-  and not read yet runs after it, as a turn of its own.
+  ends interrupted, and the run holds for its clients: the next message is its next turn. A message sent while the turn
+  ran and not read yet runs after it, as a turn of its own. An Esc that comes before a message's turn has begun, with no
+  other turn running, stops that message: the model is not asked for it, and the next message is sent with its words.
+  The terminal sends one `abort` for a message it has just sent and whose turn it has not seen begin. A message stopped
+  like that reads "Operation aborted" beneath, live and in the history. With nothing sent and no turn running, Esc sends
+  nothing.
 - A sandbox pi run may start blank: it waits for its first terminal (120 s), and that terminal's first message is its
   first turn. Between turns it holds while a client is attached, and 30 s past the last one.
 

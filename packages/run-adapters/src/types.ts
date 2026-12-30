@@ -254,6 +254,15 @@ export interface SessionSpec {
  *  price, so the side request still fits under the cap after it. Absent: none kept back. */
 export type OutputShare = { readonly inFlight: number; readonly least: number; readonly most: number; readonly beside?: number };
 
+/** A request's bounds by itself, where the session's earlier answers may have set its own lower: what a new run that
+ *  carries the same input is held at. Its input's (its bytes or a count of it), the least output it may be limited to, and
+ *  what it asks where that is not what the request itself asks (a share of what the run has left). */
+export interface RequestAlone {
+  readonly inputTokensMax: number;
+  readonly outputTokensLeast?: number;
+  readonly outputTokensAsked?: number;
+}
+
 export interface ModelRequest {
   model: string;
   /** The most input tokens the request can be billed for (the model proxy's `inputTokensMaxOf`: the body's UTF-8 bytes
@@ -315,6 +324,9 @@ export interface ModelRequest {
    *  `inputTokensMaxWithoutNote`: its input measured as its client sent it, before the note was placed. */
   noted?: true;
   inputTokensMaxWithoutNote?: number;
+  /** Its bounds by itself (RequestAlone). Only a refusal's figures read them (RefusalFigures.freshNeedsUsd), never what is
+   *  admitted or held. Absent: not known. */
+  alone?: RequestAlone;
   /** Its size as it left (booking.ts InputSize), and the same without the note: kept on its record, a number and its
    *  kind, for a stop's own cost. */
   inputSize?: import("./booking.js").InputSize;
@@ -521,7 +533,14 @@ export interface SessionIO {
   /** What the host has to say to the model beside the session's next message. A harness that keeps its own conversation
    *  reads it whenever it sends one (a person's, or its own that takes a cut turn up again). Absent: nothing. */
   hostNotes?: HostNotes;
+  /** Where no cut of a tool result may stand (CutSpan): inside the values the host keeps secret. A harness's tool bridge
+   *  takes it (ToolBridgeOptions.crosses). Absent: a result is cut at its bound. */
+  crosses?: CutSpan;
 }
+
+/** The span of `text` no cut may stand inside that covers place `at` (its start < `at` < its end), undefined when none
+ *  does, or 'unread' when the host could not read there. */
+export type CutSpan = (text: string, at: number) => readonly [number, number] | undefined | 'unread';
 
 /** The host's own words to the model, said once and kept in the conversation (SessionIO.hostNotes). */
 export interface HostNotes {
@@ -631,6 +650,9 @@ export interface PlanLimit {
   usedPercent?: number;
   /** When the limit resets, in milliseconds since the epoch. */
   resetsAt?: number;
+  /** What paid for an answer in the plan's place once the limit was reached, where the provider goes on past it: the
+   *  person's own `balance` with it. */
+  paidFrom?: "balance";
 }
 
 /** Why a provider refused a request made on a person's plan, where its credential was not the reason:
@@ -683,6 +705,9 @@ export const TURN_UNANSWERED = "The last message may not have been answered.";
 
 export interface AdapterSession {
   readonly state: SessionState;
+  /** Whether a turn runs now and no stop has reached it: a stop that comes while none does is no running turn's. Absent:
+   *  the session cannot tell. */
+  readonly turning?: boolean;
   /** Place the input, then send it: a new turn. `id`: the input's own request id (a follow-up's, such as a raised run's
    *  turn), so placing it again is the same input, never the run's first one. `origin`: who wrote it when the person did
    *  not (a trigger's first input, its launch's): an adapter that keeps the run's record writes it with the input. */
@@ -699,7 +724,8 @@ export interface AdapterSession {
   settleOpenTurn(options?: { opening?: string; stopped?: boolean }): Promise<void>;
   /** Answer as stopped each call the open turn left with no answer, its sub-agents' too, and leave the turn open: a person
    *  stopped the turn and the session goes on, so what comes next runs none of them. A call whose end is recorded keeps it.
-   *  Only when `state` is `open_turn`. Absent: the harness's next turn never runs a call an earlier turn left. */
+   *  A turn stopped before its harness had the person's message is settled instead, the session `idle` after: the message
+   *  is no turn of its own any more, and the next prompt carries its words. Only when `state` is `open_turn`. Absent: the harness's next turn never runs a call an earlier turn left. */
   stopCalls?(): Promise<void>;
   /** Whether the turn last sent was told to stop here (interrupt), so a host that parks on one of its calls can tell that
    *  the call goes with the turn. Absent: the harness's calls never park beside others that still run. */
@@ -732,6 +758,10 @@ export interface AdapterSession {
   /** Whether the session holds the message of this id, whether or not its model has it yet: `steer` under that id places
    *  nothing again. One withdrawn before it was placed is not held. Absent: the adapter cannot tell. */
   holds?(id: string): boolean;
+  /** Whether the message placed under `id` will never reach the model: its turn is over and the program's history does not
+   *  have it (it was handed to the program, which ended before it wrote it). `steer` under the same id places nothing, so
+   *  only a new turn delivers it. False while a turn runs or is open. */
+  lost?(id: string): Promise<boolean>;
   /** The session's own model route, for a request the host sends beside the harness's own (a learned workflow's model
    *  node): its model proxy's address with a side key minted for `label` (ModelProxy.sideKey), the model its policy
    *  takes and the API it speaks. Undefined while no proxy is up (no turn has attached one yet). Every model request of

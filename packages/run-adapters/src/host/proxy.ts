@@ -17,7 +17,7 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from "node:http";
 import type { Socket } from "node:net";
-import { CONTENT_FILTERED, type CapCut, type CapCutAgain, type NoteRequest, type OutputShare, type PlanLimit, type PlanRefusal } from "../types.js";
+import { CONTENT_FILTERED, type CapCut, type CapCutAgain, type NoteRequest, type OutputShare, type PlanLimit, type PlanRefusal, type RequestAlone } from "../types.js";
 import { type Ended, type InputRead, type InputSize, inputReadOf, isConnectCode, isGatewayTimeout, rejectionCode } from "../booking.js";
 import { CAP_FINAL, SPEND_CAP_REACHED } from "../kernel/cap/words.js";
 import { BROKEN_CALLS, BROKEN_CALLS_CODE, BROKEN_CALLS_MOST, brokenCallCount } from "./broken-calls.js";
@@ -82,7 +82,7 @@ export class CredentialUnavailable extends Error {
 }
 
 /** The code a request is refused with where its credential is gone (CredentialUnavailable). */
-const CREDENTIAL_UNAVAILABLE = "credential_unavailable";
+export const CREDENTIAL_UNAVAILABLE = "credential_unavailable";
 
 /** What one provider-native web search costs, in USD, beside the tokens: $10 per 1,000 searches (Anthropic's "Web search tool"
  *  and OpenAI's "Web search (all models)" list the same price). The one figure every fee reads: the proxy policies of the
@@ -315,6 +315,12 @@ export interface ProviderPolicy {
    *  for that error (ModelProxyOptions.planRefused): one that ends its turn in `message`, and that it never asks again
    *  on. Absent: such an event reaches the client as it came. */
   finalEvent?(final: { message: string; code: string }): string;
+  /** A successful answer the person's plan did not pay for (the provider went on past the plan's limit on the person's own
+   *  money), read from one event's data, or from a whole JSON answer: the turn ends on it as on the plan's limit
+   *  (`finalError`), before its client has that event. The answer is booked as any other. Asked only where the host has
+   *  words for it (ModelProxyOptions.planRefused) and the policy an event to end on (`finalEvent`), of every event: cheap
+   *  for one that says nothing of it. */
+  pastPlan?(data: string): { message: string; code: string; planLimit: PlanLimit } | undefined;
   /** The words a request's client is told, at `refusedStatus`, in place of a failed answer (the provider's error status,
    *  with its error's type on a 400 that gave one; 502 where it gave none, or one that broke off), for a client that would
    *  ask that request again and again where it can go on without it. Only the client's answer: the log and the booking read
@@ -800,6 +806,8 @@ export interface ProxyRequest {
   model: string;
   /** The most input tokens it can be billed for (see `inputTokensMaxOf`), undefined when that could not be measured. */
   inputTokensMax?: number;
+  /** Its bounds by itself, never lowered by an earlier answer of the session (ModelRequest.alone). */
+  alone?: RequestAlone;
   /** Of `inputTokensMax`, the tokens its provider is expected to read from its cache (the policy's `cachedAfter`), never
    *  more than it: an expectation, never a bound. Absent: none expected. */
   inputTokensCached?: number;
@@ -1527,7 +1535,7 @@ const MAY_BE_ERROR = /error|\\u00/;
  *  is JSON and no stream is one event, whatever its content type says. Past an event of GATE_MAX_CHARS nothing more is
  *  passed, as where the provider's connection breaks. `end`: what the answer ended on with no blank line. An answer that
  *  breaks off is never ended, and what was held of its last event never passed. */
-function eventGate(instead: (data: string) => string | undefined): { push(text: string): string; end(): string } {
+function eventGate(instead: (data: string) => string | undefined, every = false): { push(text: string): string; end(): string } {
   const ends = new RegExp(EVENT_END, "g");
   /** What came of the event still coming, in pieces, how long it is, and its last characters, which may begin its end. */
   let held: string[] = [];
@@ -1549,7 +1557,7 @@ function eventGate(instead: (data: string) => string | undefined): { push(text: 
     return event;
   };
   const judged = (event: string): string => {
-    if (!MAY_BE_ERROR.test(event)) return event;
+    if (!every && !MAY_BE_ERROR.test(event)) return event;
     const other = instead(json ? event : event.split(/\r\n|\r|\n/).filter((line) => line.startsWith("data:")).map((line) => line.slice(5).replace(/^ /, "")).join("\n"));
     if (other !== undefined) over = true;
     return other ?? event;
@@ -2299,6 +2307,8 @@ function initialMeasurement({ policy, body, sent, measuring, ownModel, reasoning
   const figure = (value: unknown): number | undefined => (typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined);
   let outputTokensAsked: number | undefined;
   let outputTokensLeast: number | undefined;
+  /** The same with none of the session's reasoning seen. */
+  let outputTokensLeastAlone: number | undefined;
   /** The effort the body names (the policy's `effortOf`): words only, never a figure, so one it cannot read is none. */
   let effort: string | undefined;
   try {
@@ -2314,7 +2324,9 @@ function initialMeasurement({ policy, body, sent, measuring, ownModel, reasoning
   const sentOf = eventCounter({ content: policy.contentBytesOf?.bind(policy), reasoning: policy.reasoningBytesOf?.bind(policy), tokens: policy.contentTokensOf?.bind(policy) });
   try {
     outputTokensAsked = figure(policy.outputAsked?.(body));
-    outputTokensLeast = figure(ownModel ? policy.outputLeast?.(body, { most: reasoningMost() }) : policy.outputLeast?.(body));
+    const most = ownModel ? reasoningMost() : undefined;
+    outputTokensLeast = figure(ownModel ? policy.outputLeast?.(body, { most }) : policy.outputLeast?.(body));
+    outputTokensLeastAlone = most === undefined ? outputTokensLeast : figure(policy.outputLeast?.(body));
     hiddenTokens = figure(policy.reasoningHidden?.(body)) ?? 0;
   } catch (error) {
     say(`model proxy (${policy.id}): the policy could not read the body's output; its worst case is unmeasured`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
@@ -2331,7 +2343,7 @@ function initialMeasurement({ policy, body, sent, measuring, ownModel, reasoning
     say(`model proxy (${policy.id}): the request's fees have no bound; its worst case is unmeasured`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
     inputTokensMax = undefined;
   }
-  return { inputTokensMax, byteBound, outputTokensAsked, outputTokensLeast, effort, hiddenTokens, sentOf, feeUsd };
+  return { inputTokensMax, byteBound, outputTokensAsked, outputTokensLeast, outputTokensLeastAlone, effort, hiddenTokens, sentOf, feeUsd };
 }
 
 /** Read the earlier measured request for this conversation and any tighter input bound it gives. */
@@ -2806,14 +2818,16 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     const ownModel = asked === model && host === undefined;
     const recordedMost = ownModel && measuring ? recordedOutputMost(hooks, policy, body, asked, conversation, say) : undefined;
     const initial = initialMeasurement({ policy, body, sent, measuring, ownModel, reasoningMost: () => (recordedMost === undefined ? reasoningMost : Math.max(recordedMost, reasoningMost ?? 0)), say });
-    const { byteBound, outputTokensAsked, outputTokensLeast, effort, hiddenTokens, sentOf, feeUsd } = initial;
+    const { byteBound, outputTokensAsked, outputTokensLeast, outputTokensLeastAlone, effort, hiddenTokens, sentOf, feeUsd } = initial;
     let inputTokensMax = initial.inputTokensMax;
     /** What set the input bound: its bytes, the provider's count, the local count, or an earlier billed request. */
     let boundBy: "bytes" | "count" | "local" | "earlier" | "recorded" = "bytes";
     /** The local count, when one was taken, whatever then set the bound: for the input bound's log line. */
     let localCount: number | undefined;
     /** What that count says of the body's sealed reasoning items, where it says. */
-    const tally: SealedTally = {};
+    let tally: SealedTally = {};
+    /** The input bound with none of the session's earlier answers known. */
+    let inputTokensMaxAlone = inputTokensMax;
     // The check's verdict, before anything of the credential's (above).
     if (admitted !== undefined && !(await admitted)) return refuse(res, 403, NOT_THE_SESSION, req);
     // The provider's credential and its headers come before the runner is asked: a request that could not be sent is
@@ -2907,6 +2921,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       if (gone.signal.aborted || res.destroyed) return;
       if (counted !== undefined && inputTokensMax !== undefined && counted < inputTokensMax) {
         inputTokensMax = counted;
+        inputTokensMaxAlone = counted;
         boundBy = "count";
       }
     }
@@ -2916,7 +2931,10 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       const local = await localInputOf(policy, body, say, policy.sealedIn ? sealed.of : undefined, tally);
       if (res.destroyed) return;
       localCount = local;
+      const { matchedLess = 0, ...said } = tally;
+      tally = said;
       if (local !== undefined && inputTokensMax !== undefined && local < inputTokensMax) {
+        inputTokensMaxAlone = Math.min(inputTokensMax, local + matchedLess);
         inputTokensMax = local;
         boundBy = "local";
       }
@@ -2925,6 +2943,9 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     let inputSize: InputSize | undefined = route.free || inputTokensMax === undefined ? undefined
       : boundBy === "local" ? { by: "local", n: inputTokensMax } : textInputSize(policy, body, sent, byteBound);
     let inputSizeWithoutNote: InputSize | undefined;
+    /** Its bounds by itself, none lowered by an earlier answer: what a run with no such answer is held at. */
+    const alone: RequestAlone | undefined = inputTokensMaxAlone === undefined ? undefined
+      : { inputTokensMax: inputTokensMaxAlone, ...(outputTokensLeastAlone === undefined ? {} : { outputTokensLeast: outputTokensLeastAlone }) };
     const { billedKey, earlier, lowerBound, afterParts } = earlierMeasurement({
       policy, route, body, host, asked, measuring, counted, inputTokensMax, billed, say,
     });
@@ -2989,6 +3010,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         ...(policy.cachedAcrossTurns === undefined ? {} : { cachedAcrossTurns: policy.cachedAcrossTurns }),
         ...(policy.cachedAsReported === true ? { cachedAsReported: true as const } : {}),
         ...(inputTokensAgain === undefined ? {} : { inputTokensAgain }),
+        ...(alone === undefined ? {} : { alone }),
         ...(outputTokensAsked === undefined ? {} : { outputTokensAsked }),
         ...(outputTokensLeast === undefined ? {} : { outputTokensLeast }),
         // A turn's own request asks for its share of what the run has left; a side request beside it (a title: no answer
@@ -3256,11 +3278,16 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
      *  other request is sent. Nothing of the provider's own event is passed on. */
     const planEnd = (data: string): string | undefined => {
       let final: ReturnType<NonNullable<ProviderPolicy["finalError"]>>;
+      let past = false;
       try {
-        const event = JSON.parse(data) as { type?: unknown; error?: unknown; response?: { error?: unknown } | null };
-        const error = event.response?.error ?? event.error ?? (event.type === "error" ? event : undefined);
-        // The status such an error has where no answer began.
-        final = error ? policy.finalError!(429, JSON.stringify({ error }), { answering }) : undefined;
+        final = policy.pastPlan?.(data);
+        past = final !== undefined;
+        if (!final && MAY_BE_ERROR.test(data)) {
+          const event = JSON.parse(data) as { type?: unknown; error?: unknown; response?: { error?: unknown } | null };
+          const error = event.response?.error ?? event.error ?? (event.type === "error" ? event : undefined);
+          // The status such an error has where no answer began.
+          final = error ? policy.finalError!(429, JSON.stringify({ error }), { answering }) : undefined;
+        }
       } catch {
         return undefined;
       }
@@ -3268,7 +3295,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       if (!final || words === undefined) return undefined;
       planSaid = words;
       if (stopTold === undefined) {
-        say(`model proxy (${policy.id}): the provider's error answer ends the run`, { status: 200, code: final.code });
+        say(`model proxy (${policy.id}): ${past ? "an answer the plan did not pay for" : "the provider's error answer"} ends the run`, { status: 200, code: final.code });
         stopTold = "stopped at a limit of the plan it runs on";
         tellFinal(words, final.code);
       }
@@ -3499,7 +3526,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       const change = host === undefined && upstream.ok ? policy.rewrite?.(context) : undefined;
       const rewritten = change && eventRewriter(change, (error) => say(`model proxy (${policy.id}): an answer's event could not be read to be changed; the rest of the answer is not passed on`, { error: String((error as Error)?.message ?? error).slice(0, 200) }));
       // An answer on a person's plan is passed an event at a time, so an error event is read before any of it is passed.
-      const gate = upstream.ok && !route.free && options.planRefused && policy.finalError && policy.finalEvent ? eventGate(planEnd) : undefined;
+      const gate = upstream.ok && !route.free && options.planRefused && policy.finalError && policy.finalEvent ? eventGate(planEnd, policy.pastPlan !== undefined) : undefined;
       let watcher: { chunk(text: string): void; failed?(): void; end?(): void } | undefined;
       try {
         // The host's own side requests are never the harness's to watch.

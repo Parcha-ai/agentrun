@@ -237,6 +237,43 @@ const refused = (id, error = CLAUDE_ATTACH_NOT_OFFERED) => ({ subtype: 'error', 
 
 const LATER = 'agentrun: the run has nothing to count right now. Ask again after its next answer';
 
+test('file_suggestions is answered with what the door lists, as the terminal takes it; without that function it is refused as before; a list that fails is an empty one', async () => {
+  const hub = hubOn();
+  const [one, bare, failing] = [client(), client(), client()];
+  const asked = [];
+  const found = { suggestions: [{ path: 'src/' }, { path: 'src/alpha.ts' }], cwd: '/workspace' };
+  const listed = hub.join(one, { ...door(), files: async (query) => (asked.push(query), found) });
+  const without = hub.join(bare, door());
+  const broken = hub.join(failing, { ...door(), files: () => { throw new Error('the list broke in /srv/runs'); } });
+  await tick();
+  asks(listed, 'r1', { subtype: 'file_suggestions', query: 'al' });
+  asks(listed, 'r2', { subtype: 'file_suggestions', query: 7 });
+  asks(without, 'r3', { subtype: 'file_suggestions', query: 'al' });
+  asks(broken, 'r4', { subtype: 'file_suggestions', query: 'al' });
+  await tick();
+  assert.deepEqual(asked, ['al', '']);
+  assert.deepEqual(responses(one), ['r1', 'r2'].map((id) => ({ subtype: 'success', request_id: id, response: found })));
+  assert.deepEqual(responses(bare), [refused('r3')]);
+  assert.deepEqual(responses(failing), [{ subtype: 'success', request_id: 'r4', response: { suggestions: [] } }]);
+});
+
+test('a slow list of files holds back none of the client\'s next requests: a stop goes at once, and the list is answered when it comes', async () => {
+  const hub = hubOn();
+  const one = client();
+  let list;
+  const open = { ...door(), files: () => new Promise((resolve) => (list = resolve)) };
+  const attached = hub.join(one, open);
+  await tick();
+  asks(attached, 'r1', { subtype: 'file_suggestions', query: 'al' });
+  asks(attached, 'r2', { subtype: 'interrupt' });
+  await tick();
+  assert.deepEqual(open.calls, [['interrupt']]);
+  assert.deepEqual(responses(one), [{ subtype: 'success', request_id: 'r2' }]);
+  list({ suggestions: [], cwd: '/workspace' });
+  await tick();
+  assert.deepEqual(responses(one).map((r) => r.request_id), ['r2', 'r1']);
+});
+
 const SQUARE = { color: 'c', isFilled: true, categoryName: 'Messages', tokens: 5, percentage: 1, squareFullness: 0.5 };
 const FULL = {
   model: 'the-run-s-model', categories: [{ id: 'messages', name: 'Messages', tokens: 7, color: 'c', kind: 'used' }], totalTokens: 7, maxTokens: 100, rawMaxTokens: 100, percentage: 7,
@@ -389,7 +426,7 @@ test('the history keeps the main thread\'s user and assistant lines alone, and n
   hubOn({ history: async () => ({ lines, submissionOf: () => undefined }) }).join(one, door());
   await tick();
   assert.deepEqual(one.frames[0].history.map((m) => m.uuid), ['keep']);
-  assert.deepEqual(Object.keys(one.frames[0].history[0]).sort(), ['message', 'parent_tool_use_id', 'session_id', 'type', 'uuid'], 'no cwd, branch, version or other field of the line');
+  assert.deepEqual(Object.keys(one.frames[0].history[0]).sort(), ['message', 'parent_tool_use_id', 'session_id', 'timestamp', 'type', 'uuid'], 'no cwd, branch, version or other field of the line');
 });
 
 test('a history says a long tool result as its size, with none of its text; a short one, and what was asked and answered, stay whole', async () => {
@@ -687,6 +724,30 @@ test('prompts a stop left unread, said again in one message: the clients that dr
   }
 });
 
+test('a message sent again under a new id, its turn having failed before the model had it, is drawn once, by the clients that drew it and by one that joins later', async () => {
+  for (const sent of ['66666666-6666-4666-8666-666666666666', 'agentrun:command:7']) {
+    const again = `${sent}:77777777-7777-4777-8777-777777777777`;
+    const lines = [];
+    const ids = submissionsByUuid([sent, again]);
+    const hub = hubOn({ history: async () => ({ lines: [...lines], submissionOf: (one) => ids.get(one) }) });
+    const here = client();
+    hub.join(here, door());
+    await tick();
+    for (const id of [sent, again]) hub.message({ type: 'user', message: { role: 'user', content: 'one more' }, parent_tool_use_id: null, uuid: uuidFrom(id), session_id: 's' }, id, [id]);
+    const drawn = (one) => one.frames.flatMap((f) => [...(f.history ?? []), f.message]).filter((m) => m?.type === 'user');
+    assert.equal(drawn(here).length, 1, `drawn once: ${sent}`);
+    for (const held of [false, true]) {
+      if (held) lines.push({ type: 'user', uuid: uuidFrom(again), sessionId: 's', message: { role: 'user', content: 'one more' } });
+      const later = client();
+      hub.join(later, door());
+      await tick();
+      assert.equal(drawn(later).length, 1, `a later client, held by the journal ${held}: ${sent}`);
+      assert.equal(drawn(later)[0].uuid, drawn(here)[0].uuid, `a client that drew it and comes back knows it by its id, held by the journal ${held}: ${sent}`);
+      if (sent.startsWith('6')) assert.equal(drawn(later)[0].uuid, sent, 'under the id its client typed it with');
+    }
+  }
+});
+
 test('the list of tasks holds each sub-agent while it works, beside the commands, and none past the turn', async () => {
   const hub = new ClaudeAttachHub({ history: async () => ({ lines: [], submissionOf: () => undefined }), open: () => false, used: () => false });
   const seen = [];
@@ -734,6 +795,29 @@ test('a stop goes at once, even while the door holds a turn back until the runni
   attached.receive({ event: { type: 'control_request', request_id: 'esc', request: { subtype: 'interrupt' } } });
   for (let i = 0; i < 10; i++) await tick();
   assert.deepEqual(calls, ['submit go', 'interrupt', 'taken', 'interrupt'], 'the stop reached the door while the turn was held back, then again once it was taken');
+});
+
+test('a stop whose door answers that it found what it stops goes once, also with a turn the door still holds back', async () => {
+  const hub = hubOn();
+  let take;
+  const taking = new Promise((resolve) => (take = resolve));
+  const calls = [];
+  const attached = hub.join(client(), {
+    submit: async (text) => {
+      calls.push(`submit ${text}`);
+      if (text === 'go') await taking;
+    },
+    interrupt: async () => (calls.push('interrupt'), true),
+  });
+  await tick();
+  attached.receive({ event: { type: 'user', uuid: '99999999-9999-4999-8999-999999999999', message: { content: 'go' } } });
+  attached.receive({ event: { type: 'control_request', request_id: 'esc', request: { subtype: 'interrupt' } } });
+  attached.receive({ event: { type: 'user', uuid: '88888888-8888-4888-8888-888888888888', message: { content: 'next' } } });
+  for (let i = 0; i < 10; i++) await tick();
+  assert.deepEqual(calls, ['submit go', 'interrupt'], 'the stop is answered while the turn is held back');
+  take();
+  for (let i = 0; i < 10; i++) await tick();
+  assert.deepEqual(calls, ['submit go', 'interrupt', 'submit next'], 'one stop, and the turn sent after it goes on');
 });
 
 test('a stop sent while the door holds a turn back is not sent again when the door refuses that turn: the turn running then may be another client\'s', async () => {
@@ -1393,4 +1477,26 @@ test('a history\'s bound on a result is its content\'s: hunks within their own b
   assert.ok(JSON.stringify(hunks).length > 4_000, 'longer as JSON than a result may be');
   assert.deepEqual((await pastResult(answered('edited', { 'agentrun/editHunks': hunks }))).tool_use_result._meta, { 'agentrun/editHunks': hunks });
   assert.equal((await pastResult(answered('x'.repeat(4_001), { 'agentrun/editHunks': HUNKS }))).tool_use_result, undefined);
+});
+
+test('lineMessage passes a valid timestamp on for every kind of line it shows, and omits one that is missing or not a date', () => {
+  const at = '2026-12-22T17:48:07.415Z';
+  const fromRunner = (id) => (id === 'runner-u' || id === 'runner-q' ? 'runner:1' : undefined);
+  const kinds = [
+    ['user', { type: 'user', uuid: 'u-1', sessionId: 's', timestamp: at, message: { role: 'user', content: 'hello' } }],
+    ['assistant', { type: 'assistant', uuid: 'a-1', sessionId: 's', timestamp: at, message: { role: 'assistant', content: [{ type: 'text', text: 'hi' }] } }],
+    ['tool_result', { ...resultLine(ASKED, CALL, { text: 'ok', isError: false }), timestamp: at }],
+    ['queued_command', { type: 'attachment', uuid: 'att-1', sessionId: 's', timestamp: at, attachment: { type: 'queued_command', source_uuid: 'q-1', prompt: 'wait' } }],
+    ['runner user notice', { type: 'user', uuid: 'runner-u', sessionId: 's', timestamp: at, message: { role: 'user', content: 'note' } }],
+    ['runner queued notice', { type: 'attachment', uuid: 'att-2', sessionId: 's', timestamp: at, attachment: { type: 'queued_command', source_uuid: 'runner-q', prompt: 'note' } }],
+  ];
+  for (const [label, line] of kinds) {
+    const shown = lineMessage(line, fromRunner);
+    assert.equal(shown?.timestamp, at, label);
+    for (const bad of [undefined, null, '', 'not-a-date', 1797961687415]) {
+      const without = bad === undefined ? (({ timestamp: _t, ...rest }) => rest)(line) : { ...line, timestamp: bad };
+      const plain = lineMessage(without, fromRunner);
+      assert.equal('timestamp' in plain, false, `${label} with ${String(bad)}`);
+    }
+  }
 });

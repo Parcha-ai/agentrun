@@ -61,6 +61,9 @@ export interface EgressProxyOptions {
 	 *  every other host, any IP literal outside a listed CIDR, and any port but 80 and 443 are refused 403 (SOCKS reply 2,
 	 *  class `not-listed`) before any lookup. Absent, every public host is reached. */
 	allow?: string | readonly string[];
+	/** The ports a list opens, LISTED_PORTS unless given: [443] where its hosts are reached over TLS alone. It narrows a
+	 *  list, so one given with no `allow`, or an empty one, refuses the start. */
+	ports?: readonly number[];
 	/** What a refusal for a host off the list says to do, after its words (the caller's, which knows its settings):
 	 *  printable ASCII, since it goes into the status line; anything else refuses the start. */
 	allowHint?: string;
@@ -167,6 +170,8 @@ export async function startEgressProxy(options: EgressProxyOptions): Promise<Egr
 	const { socketPath, maxTunnels, maxConnections, log } = options;
 	const allow = options.allow === undefined ? undefined : parseAllow(options.allow);
 	const names = (allow ?? []).filter((entry) => !entry.includes("/"));
+	if (options.ports !== undefined && (allow === undefined || options.ports.length === 0)) throw new Error("the egress proxy's ports narrow a list: they come with allow, and name at least one port");
+	const ports = options.ports ?? LISTED_PORTS;
 	const cidrs = (allow ?? []).filter((entry) => entry.includes("/")).map((entry) => cidrOf(entry) as Cidr);
 	// The hint goes into a status line, which carries printable ASCII only: Node refuses anything else there (an em dash
 	// included), and a control character would end the line.
@@ -188,7 +193,7 @@ export async function startEgressProxy(options: EgressProxyOptions): Promise<Egr
 					: !listedHost(names, host)
 						? hinted(`${shown} is not on this box's network list`)
 						: undefined;
-		const portWords = words === undefined && !LISTED_PORTS.includes(port) ? `${shown}:${port} is not open on this box's network list, which takes ports 80 and 443 only` : undefined;
+		const portWords = words === undefined && !ports.includes(port) ? `${shown}:${port} is not open on this box's network list, which takes port${ports.length === 1 ? "" : "s"} ${ports.join(" and ")} only` : undefined;
 		const said = words ?? portWords;
 		return said === undefined ? undefined : { status: 403, reason: "not-listed", socks: 2, words: said };
 	};

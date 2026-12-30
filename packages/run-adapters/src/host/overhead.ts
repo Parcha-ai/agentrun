@@ -376,8 +376,9 @@ const withMargin = (tokens: number, items: number, opaque: number): number => Ma
 export interface SealedAnswer { readonly outputTokens: number }
 
 /** What one local count says of the reasoning items with `encrypted_content` its body carried: how many there were
- *  (`sealed`), and how many of them it counted at their answer's output (`matched`). */
-export interface SealedTally { sealed?: number; matched?: number }
+ *  (`sealed`), how many of them it counted at their answer's output (`matched`), and how many tokens lower than at their
+ *  bytes the count is for it (`matchedLess`). */
+export interface SealedTally { sealed?: number; matched?: number; matchedLess?: number }
 
 /** The most sealed items remembered: past it the oldest is let go, and counts at its bytes again. */
 const SEALED_KEPT = 4_096;
@@ -467,9 +468,14 @@ export async function responsesLocalInputTokens(body: Record<string, unknown>, s
   // Messages tool_result's blocks), each tool and the instructions.
   const outputParts = list(body.input).reduce<number>((sum, item) => sum + (plain(item) && item.type === "function_call_output" ? list(item.output).filter(plain).length : 0), 0);
   const items = list(body.input).length + outputParts + list(body.tools).length + (typeof body.instructions === "string" && body.instructions !== "" ? 1 : 0);
-  for (const [answer, bytes] of answers) opaque += Math.min(answer.outputTokens, bytes);
+  let less = 0;
+  for (const [answer, bytes] of answers) {
+    opaque += Math.min(answer.outputTokens, bytes);
+    less += Math.max(0, bytes - answer.outputTokens);
+  }
   tally.sealed = sealed;
   tally.matched = carried.size;
+  tally.matchedLess = less;
   return withMargin(await o200kTokens(text), items, opaque);
 }
 

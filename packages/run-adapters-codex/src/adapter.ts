@@ -16,7 +16,7 @@ import { HOST_RESULT_MAX_CHARS, READ_SKILL_FILE, hostedTool, readSkillFileTool, 
 import type { AdapterEvent, AdapterSession, AgentAdapter, CapCut, ChildEvent, GateCall, HostTool, PlanLimit, SessionIO, SessionSpec, TurnStatus } from "@parcha/agentrun-kernel";
 import { abortedOutcome, createSessionController, openDrive, Restart, SessionHalt, type Drive } from "@parcha/agentrun-kernel/kernel";
 import { holdsSubmission, pendingSubmissions } from "@parcha/agentrun-kernel/kernel";
-import { bridgeTool, eachResultBudget, journalRecords, NativeJournal, recoveryNote, settleTurn, transcriptOf, TurnBudget } from "@parcha/agentrun-kernel/process";
+import { bridgeTool, eachResultBudget, journalRecords, NativeJournal, recoveryNote, settleTurn, settleUnread, transcriptOf, TurnBudget } from "@parcha/agentrun-kernel/process";
 import { codexOffered, codexToolSchemaProblems, describedDescription, needsArgumentCheck } from "./schema.js";
 import { markParked, NESTED_CALL } from "./scripts.js";
 import type { SilenceClock } from "./code-mode.js";
@@ -360,7 +360,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
       // web_search setting allows it, read before each request (a deny or ask set mid-run drops it from the next one).
       const searchAllowed = options.webSearch && io.permission ? async () => (await io.permission!("web_search")) === "allow" : undefined;
       // The session's attach point: its clients outlive each drive (attach.ts). `wake` starts a drive with no turn for them.
-      const hub = options.attach ? new CodexAttachHub({ ...options.attach, host: io.signal, wake: () => wake(), stopping: () => void (stopped = true), used: (id) => drive.state().submissions.some((s) => s.id === id), children: () => journalRecords<ChildRecord>(drive.state(), CHILD_STREAM).map((r) => r.data.threadId), ...(options.log ? { log: options.log } : {}) }) : undefined;
+      const hub = options.attach ? new CodexAttachHub({ ...options.attach, host: io.signal, wake: () => wake(), stopping: () => void (stopped = true), submissions: () => drive.state().submissions, children: () => journalRecords<ChildRecord>(drive.state(), CHILD_STREAM).map((r) => r.data.threadId), ...(options.log ? { log: options.log } : {}) }) : undefined;
       /** A client's stop, until a turn is on its way again: an open turn is then left to the host, and no drive starts for a
        *  client. A turn the host itself cut, or one a lost runner left, is not this: its host recovers it in a moment. */
       let stopped = false;
@@ -400,6 +400,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         })),
         // The host's gate, asked about each host-tool call before its intent is written.
         ...(io.gate ? { gate: (call: GateCall) => io.gate!({ ...call, tool: hostName(call.tool) }) } : {}),
+        ...(io.crosses ? { crosses: io.crosses } : {}),
         // The host's record of a code-mode `exec`: its row, and its script's calls under it.
         ...(io.ownCalls ? { ownCalls: io.ownCalls } : {}),
         ...(io.hostNotes ? { hostNotes: io.hostNotes } : {}),
@@ -702,6 +703,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
       let admitting: Promise<void> = Promise.resolve();
       return {
         get state() { return session.state; },
+        get turning() { return session.phase === 'turning'; },
         send(text, sent) {
           // The next message is on its way: a client's request waits for its turn's drive.
           stopped = false;
@@ -758,6 +760,12 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           void turn.then(own, own);
         },
         holds: (id) => holdsSubmission(drive.state(), id),
+        async lost(id) {
+          if (!between() || session.state !== "idle") return false;
+          const folded = drive.state();
+          if (!folded.placed.has(id)) return false;
+          return owedSubmissions(folded, [id], summarizeRollout(await resumedRollout(new NativeJournal(drive), spec))).length > 0;
+        },
         async recover() {
           if (session.state !== "open_turn") throw new Error("agentrun-harness-codex: there is no turn to recover");
           // Another stop, while the drive opens again, stops this turn too.
@@ -790,7 +798,14 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         async stopCalls() {
           if (session.state !== "open_turn") throw new Error("agentrun-harness-codex: there is no open turn");
           await ready();
-          await answerStoppedCalls(drive, await resumedRollout(new NativeJournal(drive), spec));
+          const rollout = await resumedRollout(new NativeJournal(drive), spec);
+          await answerStoppedCalls(drive, rollout);
+          const folded = drive.state();
+          const unsent = owedSubmissions(folded, recoveryNote(folded)?.turn.placed ?? [], summarizeRollout(rollout)).map((s) => s.id);
+          if (!(await settleUnread(drive, unsent))) return;
+          session.settled();
+          // As settleOpenTurn: no client's turn starts under the carried message's id.
+          hub?.drop((id) => !drive.state().submissions.some((s) => s.id === id));
         },
         turnEnd: session.turnEnd,
         owedTurn() {

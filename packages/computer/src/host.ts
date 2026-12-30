@@ -185,6 +185,13 @@ export interface MachineHost {
 	 */
 	readonly lasting?: LastingMachines;
 	/**
+	 * The names of the programs the vendor starts by itself as this machine boots, before anything of ours is there: none
+	 * for a machine that holds none. Read in the running machine by the vendor's own tool, as root; a read that is not
+	 * clear throws. With lasting, whose machines are forks: one its template holds starts in every fork. The adapter's admit reads
+	 * it.
+	 */
+	services?(id: string, ctx: HostCall): Promise<string[]>;
+	/**
 	 * Makes images of the vendor's own that hold the daemon (./hosted/bake.ts): the adapter installs the daemon in a seed
 	 * machine made for that alone, then snapshot makes an image of it, which later creates name as MachineRequest.image.
 	 * Optional: a host without it installs the daemon in every machine.
@@ -463,6 +470,8 @@ export interface HostFacts {
 	 * before create answers.
 	 */
 	uniqueNames?: true;
+	/** Its machines with no GPU read running within seconds of the create, so one that does not is stuck, not slow. */
+	startsInSeconds?: true;
 	/**
 	 * The bridge carries ready: a child's create from a baked image runs ready in the bridge's own command (ready && the
 	 * daemon's stdio, ready's words on stderr) rather than as a command before it, where each command is a round trip of

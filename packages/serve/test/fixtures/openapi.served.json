@@ -441,6 +441,7 @@
         "Run.wake",
         "Run.goes_on",
         "Run.wake_missed",
+        "Run.team",
         "Run.waiting",
         "Run.paid_calls_refused",
         "Run.after_message_id",
@@ -474,6 +475,7 @@
         "RunSummary.wake",
         "RunSummary.goes_on",
         "RunSummary.wake_missed",
+        "RunSummary.team",
         "RunSummary.computer",
         "RunSummary.sdk",
         "RunSummary.cli_learning",
@@ -516,6 +518,7 @@
         "TimelineRow.origin",
         "TimelineRow.source",
         "TimelineRow.trigger",
+        "TimelineRow.wake",
         "TimelineRow.learned_nodes",
         "TimelineRow.computer_calls",
         "TimelineRow.media_job",
@@ -41432,7 +41435,7 @@
           "local"
         ],
         "summary": "Set the webhook's URL",
-        "description": "Messages follow the Standard Webhooks spec (standardwebhooks.com), so a receiver verifies them with any of its libraries. Each is POSTed to `url` as JSON `{type, timestamp, data}`: `run.needs_input` when a run comes to need its person (status input_required; `data.pending.kind` `question` for an ask_person question, `approval` for a tool call that waits for a person's approval, `stopped` for a turn a person stopped or, with `data.pending.reason`, the run's model login did, `model_key_spent` for a run waiting on its own model key, `budget` for a run paused at its spend cap, `browser` or `computer` for an agent's ask for the person in its browser or on its desktop or phone: always the run read's own `pending.kind`; no `pending` when the run waits on nothing named, as when its harness ended its turn on its own) and `run.ended` when it ends (completed, failed or cancelled), with `data: {run_id, agent_id, agent_name, status, title, url}`, `url` the run on the page, and `goes_on: true` when the server will wake the run again by itself, its goal still open; and `trigger.failed` when a trigger's firing could not start its run (/triggers), with `data: {trigger_id, name, agent_id, agent_name, firing_key, nominal_at, error: {code, message}, auto_paused}`, `agent_id` the agent the trigger runs as (a start_run target's agent, or the agent of the run a message_run target names, so always present), `auto_paused` true when it was the 5th in a row and turned the trigger off, its `webhook-id` the same for the same firing, after a restart too. `agent_name` in each is the agent's name as the message is built, or its `agent_id` when it has none. For a computer started by `POST /computers/held`, `computer.process_exited` reports a background command's `{id, process_id, exit_code, signal, ended_by}` and `computer.released` reports `{id, provider, ended_by}` plus `gpu_seconds` and `compute_seconds` when known. Both use the computer's `id`. Never a tool's arguments, an output or an input, which the API reads. Headers: `webhook-id` (the same on every try, the receiver's idempotency key), `webhook-timestamp` (Unix seconds) and `webhook-signature: v1,<base64 HMAC-SHA256 of \"{id}.{timestamp}.{body}\">` under the secret's 32 bytes; a receiver refuses a timestamp more than 5 minutes from its clock. A try not answered 2xx in 15 s (no redirect followed) is tried again after about 5 s, 5 min, 30 min, 2 h, 5 h and 10 h, with jitter, then logged as failed; pending messages go on after a restart. A 410 turns the webhook off until it is set again. The first PUT makes the secret and answers 201 with it, once; a later PUT of the same URL keeps it, turns the webhook on again and answers 200, and one of a new URL makes a new secret. POST /settings/webhook/secret makes a new secret for the same URL. 422 for a URL that is not http or https, holds a user or password, or is over 2048 characters. On a server started with AGENTRUN_WEBHOOK_URL and AGENTRUN_WEBHOOK_SECRET (features.webhooks.env), that URL and secret are the webhook, every message signed with that secret, and this PUT is 409 key_set_by_server, to the token and the owner's session alike, with `details.fields` naming the two variables: the webhook is changed where the server starts. A webhook saved before is kept, unread, and is the webhook again once the server starts without them.",
+        "description": "Messages follow the Standard Webhooks spec (standardwebhooks.com), so a receiver verifies them with any of its libraries. Each is POSTed to `url` as JSON `{type, timestamp, data}`: `run.needs_input` when a run comes to need its person (status input_required; `data.pending.kind` `question` for an ask_person question, `approval` for a tool call that waits for a person's approval, `stopped` for a turn a person stopped or, with `data.pending.reason`, the run's model login did, `model_key_spent` for a run waiting on its own model key, `budget` for a run paused at its spend cap, `browser` or `computer` for an agent's ask for the person in its browser or on its desktop or phone: always the run read's own `pending.kind`; no `pending` when the run waits on nothing named, as when its harness ended its turn on its own) and `run.ended` when it ends (completed, failed or cancelled), with `data: {run_id, agent_id, agent_name, status, title, url}`, `url` the run on the page, and `goes_on: true` when the server will wake the run again by itself, its goal still open; and `trigger.failed` when a trigger's firing could not start its run (/triggers), with `data: {trigger_id, name, agent_id, agent_name, firing_key, nominal_at, error: {code, message}, auto_paused}`, `agent_id` the agent the trigger runs as (a start_run target's agent, or the agent of the run a message_run target names, so always present), `auto_paused` true when it was the 5th in a row and turned the trigger off, its `webhook-id` the same for the same firing, after a restart too. A firing its host was too busy to take is not counted. `agent_name` in each is the agent's name as the message is built, or its `agent_id` when it has none. For a computer started by `POST /computers/held`, `computer.process_exited` reports a background command's `{id, process_id, exit_code, signal, ended_by}` and `computer.released` reports `{id, provider, ended_by}` plus `gpu_seconds` and `compute_seconds` when known. Both use the computer's `id`. Never a tool's arguments, an output or an input, which the API reads. Headers: `webhook-id` (the same on every try, the receiver's idempotency key), `webhook-timestamp` (Unix seconds) and `webhook-signature: v1,<base64 HMAC-SHA256 of \"{id}.{timestamp}.{body}\">` under the secret's 32 bytes; a receiver refuses a timestamp more than 5 minutes from its clock. A try not answered 2xx in 15 s (no redirect followed) is tried again after about 5 s, 5 min, 30 min, 2 h, 5 h and 10 h, with jitter, then logged as failed; pending messages go on after a restart. A 410 turns the webhook off until it is set again. The first PUT makes the secret and answers 201 with it, once; a later PUT of the same URL keeps it, turns the webhook on again and answers 200, and one of a new URL makes a new secret. POST /settings/webhook/secret makes a new secret for the same URL. 422 for a URL that is not http or https, holds a user or password, or is over 2048 characters. On a server started with AGENTRUN_WEBHOOK_URL and AGENTRUN_WEBHOOK_SECRET (features.webhooks.env), that URL and secret are the webhook, every message signed with that secret, and this PUT is 409 key_set_by_server, to the token and the owner's session alike, with `details.fields` naming the two variables: the webhook is changed where the server starts. A webhook saved before is kept, unread, and is the webhook again once the server starts without them.",
         "requestBody": {
           "required": true,
           "content": {
@@ -43915,7 +43918,7 @@
                           "failures_in_a_row": {
                             "type": "integer",
                             "minimum": 0,
-                            "description": "Failed firings since the last that started a run; at 5 the trigger turns itself off (`disabled`). Turned on again, it counts from 0."
+                            "description": "Failed firings since the last that started a run; at 5 the trigger turns itself off (`disabled`). A firing its host was too busy to take is not counted. Turned on again, it counts from 0."
                           },
                           "disabled": {
                             "oneOf": [
@@ -44067,7 +44070,7 @@
                                 "type": "null"
                               }
                             ],
-                            "description": "Why it is off, when the server turned it off: `agent_archived`, the agent it runs as was archived (turning it on is 409 agent_archived until the agent is unarchived); `auto_paused`, 5 failed firings in a row (turned on again in the console, or by PATCH /triggers/{trigger_id} with `{\"enabled\": true}`); `connection_lost`, the connection it needs went (GitHub disconnected here, or the App's installation deleted or suspended on GitHub); `sign_in_refused`, an email trigger's mail server refused the sign-in 3 times in a row (fix the account in Settings → Email, then turn it on); `source_unreadable`, its cron line or zone no longer reads here (a newer cron library or time zone data refuses it) or its every_s is out of range (a hand edit of its row), found at a start or when it came due, and only this trigger is turned off, or every feed a feed trigger reads has stopped (a 410, or a 404 three checks running, each), which turning it on again reads from the start (edit its urls first). Null once it is on again, which for `source_unreadable` takes a new source."
+                            "description": "Why it is off, when the server turned it off: `agent_archived`, the agent it runs as was archived (turning it on is 409 agent_archived until the agent is unarchived); `auto_paused`, 5 failed firings in a row (turned on again in the console, or by PATCH /triggers/{trigger_id} with `{\"enabled\": true}`); `connection_lost`, the connection it needs went (GitHub disconnected here, or the App's installation deleted or suspended on GitHub); `sign_in_refused`, an email trigger's mail server refused the sign-in 3 times in a row (fix the account in Settings → Email, then turn it on); `source_unreadable`, its cron line or zone no longer reads here (a newer cron library or time zone data refuses it) or its every_s is out of range (a hand edit of its row), found at a start or when it came due, and only this trigger is turned off, or every feed a feed trigger reads has stopped (a 410, or a 404 three checks running, each), which turning it on again reads from the start (edit its urls first). A firing its host was too busy to take is not counted toward auto-pause. Null once it is on again, which for `source_unreadable` takes a new source."
                           },
                           "next_at": {
                             "type": [
@@ -46437,7 +46440,7 @@
                     "failures_in_a_row": {
                       "type": "integer",
                       "minimum": 0,
-                      "description": "Failed firings since the last that started a run; at 5 the trigger turns itself off (`disabled`). Turned on again, it counts from 0."
+                      "description": "Failed firings since the last that started a run; at 5 the trigger turns itself off (`disabled`). A firing its host was too busy to take is not counted. Turned on again, it counts from 0."
                     },
                     "disabled": {
                       "oneOf": [
@@ -46589,7 +46592,7 @@
                           "type": "null"
                         }
                       ],
-                      "description": "Why it is off, when the server turned it off: `agent_archived`, the agent it runs as was archived (turning it on is 409 agent_archived until the agent is unarchived); `auto_paused`, 5 failed firings in a row (turned on again in the console, or by PATCH /triggers/{trigger_id} with `{\"enabled\": true}`); `connection_lost`, the connection it needs went (GitHub disconnected here, or the App's installation deleted or suspended on GitHub); `sign_in_refused`, an email trigger's mail server refused the sign-in 3 times in a row (fix the account in Settings → Email, then turn it on); `source_unreadable`, its cron line or zone no longer reads here (a newer cron library or time zone data refuses it) or its every_s is out of range (a hand edit of its row), found at a start or when it came due, and only this trigger is turned off, or every feed a feed trigger reads has stopped (a 410, or a 404 three checks running, each), which turning it on again reads from the start (edit its urls first). Null once it is on again, which for `source_unreadable` takes a new source."
+                      "description": "Why it is off, when the server turned it off: `agent_archived`, the agent it runs as was archived (turning it on is 409 agent_archived until the agent is unarchived); `auto_paused`, 5 failed firings in a row (turned on again in the console, or by PATCH /triggers/{trigger_id} with `{\"enabled\": true}`); `connection_lost`, the connection it needs went (GitHub disconnected here, or the App's installation deleted or suspended on GitHub); `sign_in_refused`, an email trigger's mail server refused the sign-in 3 times in a row (fix the account in Settings → Email, then turn it on); `source_unreadable`, its cron line or zone no longer reads here (a newer cron library or time zone data refuses it) or its every_s is out of range (a hand edit of its row), found at a start or when it came due, and only this trigger is turned off, or every feed a feed trigger reads has stopped (a 410, or a 404 three checks running, each), which turning it on again reads from the start (edit its urls first). A firing its host was too busy to take is not counted toward auto-pause. Null once it is on again, which for `source_unreadable` takes a new source."
                     },
                     "next_at": {
                       "type": [
@@ -47934,7 +47937,7 @@
                     "failures_in_a_row": {
                       "type": "integer",
                       "minimum": 0,
-                      "description": "Failed firings since the last that started a run; at 5 the trigger turns itself off (`disabled`). Turned on again, it counts from 0."
+                      "description": "Failed firings since the last that started a run; at 5 the trigger turns itself off (`disabled`). A firing its host was too busy to take is not counted. Turned on again, it counts from 0."
                     },
                     "disabled": {
                       "oneOf": [
@@ -48086,7 +48089,7 @@
                           "type": "null"
                         }
                       ],
-                      "description": "Why it is off, when the server turned it off: `agent_archived`, the agent it runs as was archived (turning it on is 409 agent_archived until the agent is unarchived); `auto_paused`, 5 failed firings in a row (turned on again in the console, or by PATCH /triggers/{trigger_id} with `{\"enabled\": true}`); `connection_lost`, the connection it needs went (GitHub disconnected here, or the App's installation deleted or suspended on GitHub); `sign_in_refused`, an email trigger's mail server refused the sign-in 3 times in a row (fix the account in Settings → Email, then turn it on); `source_unreadable`, its cron line or zone no longer reads here (a newer cron library or time zone data refuses it) or its every_s is out of range (a hand edit of its row), found at a start or when it came due, and only this trigger is turned off, or every feed a feed trigger reads has stopped (a 410, or a 404 three checks running, each), which turning it on again reads from the start (edit its urls first). Null once it is on again, which for `source_unreadable` takes a new source."
+                      "description": "Why it is off, when the server turned it off: `agent_archived`, the agent it runs as was archived (turning it on is 409 agent_archived until the agent is unarchived); `auto_paused`, 5 failed firings in a row (turned on again in the console, or by PATCH /triggers/{trigger_id} with `{\"enabled\": true}`); `connection_lost`, the connection it needs went (GitHub disconnected here, or the App's installation deleted or suspended on GitHub); `sign_in_refused`, an email trigger's mail server refused the sign-in 3 times in a row (fix the account in Settings → Email, then turn it on); `source_unreadable`, its cron line or zone no longer reads here (a newer cron library or time zone data refuses it) or its every_s is out of range (a hand edit of its row), found at a start or when it came due, and only this trigger is turned off, or every feed a feed trigger reads has stopped (a 410, or a 404 three checks running, each), which turning it on again reads from the start (edit its urls first). A firing its host was too busy to take is not counted toward auto-pause. Null once it is on again, which for `source_unreadable` takes a new source."
                     },
                     "next_at": {
                       "type": [
@@ -50438,7 +50441,7 @@
                     "failures_in_a_row": {
                       "type": "integer",
                       "minimum": 0,
-                      "description": "Failed firings since the last that started a run; at 5 the trigger turns itself off (`disabled`). Turned on again, it counts from 0."
+                      "description": "Failed firings since the last that started a run; at 5 the trigger turns itself off (`disabled`). A firing its host was too busy to take is not counted. Turned on again, it counts from 0."
                     },
                     "disabled": {
                       "oneOf": [
@@ -50590,7 +50593,7 @@
                           "type": "null"
                         }
                       ],
-                      "description": "Why it is off, when the server turned it off: `agent_archived`, the agent it runs as was archived (turning it on is 409 agent_archived until the agent is unarchived); `auto_paused`, 5 failed firings in a row (turned on again in the console, or by PATCH /triggers/{trigger_id} with `{\"enabled\": true}`); `connection_lost`, the connection it needs went (GitHub disconnected here, or the App's installation deleted or suspended on GitHub); `sign_in_refused`, an email trigger's mail server refused the sign-in 3 times in a row (fix the account in Settings → Email, then turn it on); `source_unreadable`, its cron line or zone no longer reads here (a newer cron library or time zone data refuses it) or its every_s is out of range (a hand edit of its row), found at a start or when it came due, and only this trigger is turned off, or every feed a feed trigger reads has stopped (a 410, or a 404 three checks running, each), which turning it on again reads from the start (edit its urls first). Null once it is on again, which for `source_unreadable` takes a new source."
+                      "description": "Why it is off, when the server turned it off: `agent_archived`, the agent it runs as was archived (turning it on is 409 agent_archived until the agent is unarchived); `auto_paused`, 5 failed firings in a row (turned on again in the console, or by PATCH /triggers/{trigger_id} with `{\"enabled\": true}`); `connection_lost`, the connection it needs went (GitHub disconnected here, or the App's installation deleted or suspended on GitHub); `sign_in_refused`, an email trigger's mail server refused the sign-in 3 times in a row (fix the account in Settings → Email, then turn it on); `source_unreadable`, its cron line or zone no longer reads here (a newer cron library or time zone data refuses it) or its every_s is out of range (a hand edit of its row), found at a start or when it came due, and only this trigger is turned off, or every feed a feed trigger reads has stopped (a 410, or a 404 three checks running, each), which turning it on again reads from the start (edit its urls first). A firing its host was too busy to take is not counted toward auto-pause. Null once it is on again, which for `source_unreadable` takes a new source."
                     },
                     "next_at": {
                       "type": [
@@ -52216,7 +52219,7 @@
           "local"
         ],
         "summary": "The launch hook's host releases a firing it took and will start no run for",
-        "description": "On a server with the launch hook (AGENTRUN_LAUNCH_HOOK_URL): the host answered the firing 2xx, then its own job failed before any run started, so it says it will start none. A `sent` firing with no run, before or after its `start_by`, is `failed` at once: `error.code` is `host_released` and `error.message` the host's words, cut of every secret the server holds, as any stored text is. Its trigger's room is free from then on (`max_active_runs` no longer counts it), so a firing waiting on it starts on the engine's next tick rather than at `start_by`. A trigger.failed webhook message says so, and it counts toward the failures in a row that turn the trigger off, as any failed firing does. Every 2xx the hook gets resets that count, and a firing is released only after its own 2xx, so releases alone turn a trigger off only when 5 land with no 2xx between them; any other failed firing counts in the same streak. When the host's job was cancelled rather than failed, the release says so with `reason` `cancelled`: the firing is `skipped` instead, `error.code` is `cancelled` and `error.message` the host's words, its room is free the same way, no trigger.failed goes out, and the failures in a row stay as they are, neither added to nor reset. `reason` left out is `failed`. A release that lands during the engine's turn on the firing (its hook call still open, or the hook's answer not yet recorded) waits for that turn to end before it answers: up to the hook's timeout (10 s), and longer while earlier firings of the same trigger are queued ahead of it. Two releases during one wait both get the same 200. Give the release call a client timeout above 10 s. On a transport error, send it again: the same call on a firing already released answers 200 with it, unchanged, whatever its words or its `reason`: the first release stands. Or read the firing in the trigger's firings. Send it after answering the hook, never from inside the hook's handler, where it waits out the hook's timeout and is `not_due`. Every 422 is `input_invalid`, with `retryable` false and `fields[0]` saying which case: field `firing_id` with reason `not_allowed` on a server with no launch hook; field `error` with reason `invalid` or `wrong_type` for words missing or too long; field `reason` with reason `invalid` or `wrong_type` for one that is neither `failed` nor `cancelled`; a field the body does not take with reason `not_allowed`; field `firing_id` with reason `not_due`, in words, for a firing that is not released: one whose run started (`details.reason` is `run_started` and `details.run_id` is the run), one still `due` once any hand of it in progress ends (the hook answered non-2xx, did not answer in time, or the server stopped), or one in any other status. A client matches `details.reason`; the release adds no error code. A release and the host's `trigger_firing` start of the same firing each write only while the firing is `sent` with no run: exactly one is taken, and the other is refused. 404 for an unknown trigger or firing, or a firing of another trigger. The API-only profile serves it: the host's token sends it.",
+        "description": "On a server with the launch hook (AGENTRUN_LAUNCH_HOOK_URL): the host answered the firing 2xx, then its own job failed before any run started, so it says it will start none. A `sent` firing with no run, before or after its `start_by`, is `failed` at once: `error.code` is `host_released` and `error.message` the host's words, cut of every secret the server holds, as any stored text is. Its trigger's room is free from then on (`max_active_runs` no longer counts it), so a firing waiting on it starts on the engine's next tick rather than at `start_by`. A trigger.failed webhook message says so, and it counts toward the failures in a row that turn the trigger off. Every 2xx the hook gets resets that count, and a firing is released only after its own 2xx, so releases alone turn a trigger off only when 5 land with no 2xx between them. A firing its host was too busy to take is not counted. When the host's job was cancelled rather than failed, the release says so with `reason` `cancelled`: the firing is `skipped` instead, `error.code` is `cancelled` and `error.message` the host's words, its room is free the same way, no trigger.failed goes out, and the failures in a row stay as they are, neither added to nor reset. `reason` left out is `failed`. A release that lands during the engine's turn on the firing (its hook call still open, or the hook's answer not yet recorded) waits for that turn to end before it answers: up to the hook's timeout (10 s), and longer while earlier firings of the same trigger are queued ahead of it. Two releases during one wait both get the same 200. Give the release call a client timeout above 10 s. On a transport error, send it again: the same call on a firing already released answers 200 with it, unchanged, whatever its words or its `reason`: the first release stands. Or read the firing in the trigger's firings. Send it after answering the hook, never from inside the hook's handler, where it waits out the hook's timeout and is `not_due`. Every 422 is `input_invalid`, with `retryable` false and `fields[0]` saying which case: field `firing_id` with reason `not_allowed` on a server with no launch hook; field `error` with reason `invalid` or `wrong_type` for words missing or too long; field `reason` with reason `invalid` or `wrong_type` for one that is neither `failed` nor `cancelled`; a field the body does not take with reason `not_allowed`; field `firing_id` with reason `not_due`, in words, for a firing that is not released: one whose run started (`details.reason` is `run_started` and `details.run_id` is the run), one still `due` once any hand of it in progress ends (the hook answered non-2xx, did not answer in time, or the server stopped), or one in any other status. A client matches `details.reason`; the release adds no error code. A release and the host's `trigger_firing` start of the same firing each write only while the firing is `sent` with no run: exactly one is taken, and the other is refused. 404 for an unknown trigger or firing, or a firing of another trigger. The API-only profile serves it: the host's token sends it.",
         "parameters": [
           {
             "name": "trigger_id",
@@ -68024,7 +68027,7 @@
           },
           "model_login_generation": {
             "type": "boolean",
-            "description": "Whether POST /runs/{run_id}/messages takes the run's own `model_access` with a higher `generation` from a server token, which moves a run to a newer sign-in of the connection it is on, and a `chatgpt` login's run on a model key back to its login (MessageCreate `model_access`). True where `model_login` is; for a `chatgpt` run, `model_login_providers` must list it too; absent on an earlier server, which refuses it (422).",
+            "description": "Whether POST /runs/{run_id}/messages takes the run's own `model_access` with a higher `generation` from a server token, which moves a run to a newer sign-in of the connection it is on, and a `chatgpt` login's run on a model key back to its login (MessageCreate `model_access`). True where `model_login` is; for a `chatgpt` or `opencode` run, `model_login_providers` must list it too; absent on an earlier server, which refuses it (422).",
             "x-agentrun-serve": "modellogingeneration/1"
           },
           "model_login_providers": {
@@ -68033,10 +68036,11 @@
               "type": "string",
               "enum": [
                 "claude",
-                "chatgpt"
+                "chatgpt",
+                "opencode"
               ]
             },
-            "description": "The `provider` values `model_access` takes here (RunCreate `model_access`): `claude`, a Claude plan on claude-agent, and `chatgpt`, a ChatGPT plan on codex. Empty while `model_login` is false. The runner that claims a run reads the login, not the server: `chatgpt` is listed only while every runner seen in the last 30 seconds runs a release of 0.1.0-beta.1537 or later or a canary of this server's own build, or while none is, and only while none of them leaves Codex's network less held than `AGENTRUN_LOGIN_EGRESS` asks. Where it is not listed, a start with it is 503 `unavailable`, nothing written. Absent on an earlier server, which takes `claude` alone where `model_login` is true.",
+            "description": "The `provider` values `model_access` takes here (RunCreate `model_access`): `claude`, a Claude plan on claude-agent; `chatgpt`, a ChatGPT plan on codex; and `opencode`, an OpenCode Go plan on opencode. Empty while `model_login` is false. The runner that claims a run reads the login, not the server: `chatgpt` is listed only while every runner seen in the last 30 seconds runs a release of 0.1.0-beta.1537 or later or a canary of this server's own build, or while none is, and only while none of them leaves Codex's network less held than `AGENTRUN_LOGIN_EGRESS` asks; `opencode` by the same rule for OpenCode, from release 0.1.0-beta.1700, and only where this server runs OpenCode (`harnesses`). Where it is not listed, a start with it is 503 `unavailable`, nothing written. Absent on an earlier server, which takes `claude` alone where `model_login` is true.",
             "x-agentrun-serve": "modellogin/1"
           },
           "model_login_store": {
@@ -68605,7 +68609,7 @@
                 "description": "Whether this server has a public address (AGENTRUN_PUBLIC_URL) a sender such as Composio can reach: without one, a Composio trigger is refused 409 composio_no_public_url. The address itself is never answered here. On GET /capabilities."
               }
             },
-            "description": "/triggers: schedules and signed webhooks that start an agent's runs or message a run: the source and target kinds this server takes, the shortest interval, how many firings each trigger keeps, the default catch-up window, and how many failed firings in a row turn a trigger off.",
+            "description": "/triggers: schedules and signed webhooks that start an agent's runs or message a run: the source and target kinds this server takes, the shortest interval, how many firings each trigger keeps, the default catch-up window, and how many failed firings in a row turn a trigger off. A firing its host was too busy to take is not counted.",
             "x-agentrun-serve": "trigger/1"
           },
           "launch_hook": {
@@ -70714,6 +70718,11 @@
                                 "minimum": 0,
                                 "description": "The least the refused request needs, at its worst case: every input token priced uncached (at the cache-write rate when that is dearer) and its least output. A cap above `spent_usd` + `held_usd` + `needs_usd` sends it. Absent with `spent_usd`."
                               },
+                              "fresh_needs_usd": {
+                                "type": "number",
+                                "minimum": 0,
+                                "description": "What the refused request needs by itself: its input counted without this run's earlier answers and uncached, and the least output a run that has seen none needs. It is what a new run that carries the same input needs. Never below `needs_usd`, which this run's earlier answers can set lower. A figure to read: nothing is held at it. Absent when it is not known, and for a paid call."
+                              },
                               "least_cap_usd": {
                                 "type": "number",
                                 "exclusiveMinimum": 0,
@@ -70906,6 +70915,10 @@
                                   }
                                 },
                                 "description": "With `reason` `model_login_plan_limit`: the limit that was reached, and when it resets."
+                              },
+                              "by_team": {
+                                "const": true,
+                                "description": "The run is a worker of another run, and that run stopped it or was stopped itself. Absent when a person stopped the worker too, and when its turn ended by itself."
                               }
                             },
                             "description": "The run's turn was stopped, by a person (POST /runs/{run_id}/stop) or, with `reason`, by its model login (status input_required, state idle): it waits for a message, which starts its next turn. The run.needs_input webhook names the same kind. A turn its harness ended on its own reads input_required and idle too, with `pending` null.",
@@ -72049,9 +72062,10 @@
                 "type": "string",
                 "enum": [
                   "claude",
-                  "chatgpt"
+                  "chatgpt",
+                  "opencode"
                 ],
-                "description": "Whose login it is. `claude`: a person's Claude plan, for a claude-agent run on Anthropic's own Claude model. `chatgpt`: a person's ChatGPT plan, for a codex run on one of the plan's models (`chatgpt/<model-id>`). A server takes those in `capabilities.features.model_login_providers`."
+                "description": "Whose login it is. `claude`: a person's Claude plan, for a claude-agent run on Anthropic's own Claude model. `chatgpt`: a person's ChatGPT plan, for a codex run on one of the plan's models (`chatgpt/<model-id>`). `opencode`: a person's OpenCode Go plan, for an opencode run on one of the plan's models (`opencode-go/<model-id>`). A server takes those in `capabilities.features.model_login_providers`."
               },
               "connection_id": {
                 "type": "string",
@@ -72065,7 +72079,7 @@
                 "description": "The generation the host holds the connection at."
               }
             },
-            "description": "`host_login`: the run's model requests go on a model login its host supplies, never on a model key: the host names its connection and the generation it holds it at, and the server keeps no credential. On `claude` the run's model is pinned to Anthropic's own Claude model (`anthropic/claude-...`; a gateway's Claude model is pinned to Anthropic's own id), so no request of it goes to the model gateway. On `chatgpt` its agent names a ChatGPT plan's model (`chatgpt/<model-id>`), and every request goes to OpenAI on the login: never to the model gateway, on a key, or on this server's own ChatGPT sign-in, which the run does not need. Only a server token may send it; any other credential is 403 `forbidden` with `details.reason` `model_access_server_token`. Only on a server with a launch hook whose runs are each a user of their own (`capabilities.features.model_login`); on another, 422. While a runner of an earlier build is there, which would run it on a key or (`chatgpt`) could not run it, a start with it is 503 `unavailable` (retryable) and nothing is written; so it is on a server with no runner of its own while a live runner has not said that its runs are each a user of their own (`details.reason` `model_login_isolation`); and so it is while the network of the login's CLI (Claude Code, or Codex on `chatgpt`) can't be held as `AGENTRUN_LOGIN_EGRESS` asks (`details.reason` `model_login_egress`). A `chatgpt` run already started waits the same way: while a runner that can't run it is there, a message to it, a raise of its cap, an approval's answer and an attach that wakes it are 503 `unavailable` (retryable) and write nothing, and a tool setting that would answer its waiting call leaves it waiting; a stop or a cancel is always taken. A model key the run's model would otherwise need here is not asked: the login is its route. Each refusal is a field issue at `model_access`, before anything is written, with its own `code`: `model_access_invalid` (the shape), `model_login_unsupported` (no launch hook), `model_login_isolation` (runs not each a user of their own), `model_access_model_key` (with a `model_key`, which would otherwise win; a message to the run that hands one is refused with the same code at `model_key`, unless it moves the run to that key: MessageCreate `model_access`), `model_access_harness` (a harness other than the login's: claude-agent for `claude`, codex for `chatgpt`), `model_access_model` (a model other than the login's: Anthropic's own Claude, or `chatgpt/<model-id>`), `model_access_mode` (a workflow, a pane, a held computer, a trigger's run, a native or media run), `model_access_learning` (any `learning`, or an agent that learns), `model_access_subagents` (`subagents` not `{\"enabled\": false}`) and `model_access_paid_tool` (the fal tool). Its web tools (`web_search`, `web_fetch`, `browser`) are taken with Jev's ranking and picking off, whatever the agent's tool settings say (Run `web_ranking`); the server's safety check of what they read still runs, on the server's key, billed to no run. A runner checks the same again at its claim and fails the run (error code `claim-refused`, failure cause `refused`) on any of them, or where it can't hold that network (code `model_login_egress`), or (failure cause `harness_signin`) where it has no way to fetch the login from its host: such a run is refused at its claim, never run on a key. Kept for the run: every turn and claim of it, until a message moves the run to a model key (MessageCreate `model_access`). Absent: the run's model goes on a key, as ever.",
+            "description": "`host_login`: the run's model requests go on a model login its host supplies, never on a model key: the host names its connection and the generation it holds it at, and the server keeps no credential. On `claude` the run's model is pinned to Anthropic's own Claude model (`anthropic/claude-...`; a gateway's Claude model is pinned to Anthropic's own id), so no request of it goes to the model gateway. On `chatgpt` its agent names a ChatGPT plan's model (`chatgpt/<model-id>`), and every request goes to OpenAI on the login: never to the model gateway, on a key, or on this server's own ChatGPT sign-in, which the run does not need. On `opencode` its agent names one of the OpenCode Go plan's models this server lists (`opencode-go/<model-id>`; naming none runs `opencode-go/glm-5.3`), and every request goes to OpenCode Go on the login alone. Only a server token may send it; any other credential is 403 `forbidden` with `details.reason` `model_access_server_token`. Only on a server with a launch hook whose runs are each a user of their own (`capabilities.features.model_login`); on another, 422. While a runner of an earlier build is there, which would run it on a key or (`chatgpt`, `opencode`) could not run it, a start with it is 503 `unavailable` (retryable) and nothing is written; so it is on a server with no runner of its own while a live runner has not said that its runs are each a user of their own (`details.reason` `model_login_isolation`); and so it is while the network of the login's CLI (Claude Code, Codex on `chatgpt`, or OpenCode on `opencode`) can't be held as `AGENTRUN_LOGIN_EGRESS` asks (`details.reason` `model_login_egress`). A `chatgpt` or `opencode` run already started waits the same way: while a runner that can't run it is there, a message to it, a raise of its cap, an approval's answer and an attach that wakes it are 503 `unavailable` (retryable) and write nothing, and a tool setting that would answer its waiting call leaves it waiting; a stop or a cancel is always taken. A model key the run's model would otherwise need here is not asked: the login is its route. Each refusal is a field issue at `model_access`, before anything is written, with its own `code`: `model_access_invalid` (the shape), `model_login_unsupported` (no launch hook), `model_login_isolation` (runs not each a user of their own), `model_access_model_key` (with a `model_key`, which would otherwise win; a message to the run that hands one is refused with the same code at `model_key`, unless it moves the run to that key: MessageCreate `model_access`), `model_access_harness` (a harness other than the login's: claude-agent for `claude`, codex for `chatgpt`, opencode for `opencode`), `model_access_model` (a model other than the login's: Anthropic's own Claude, `chatgpt/<model-id>`, or a listed `opencode-go/<model-id>`), `model_access_mode` (a workflow, a pane, a held computer, a trigger's run, a native or media run), `model_access_learning` (any `learning`, or an agent that learns), `model_access_subagents` (`subagents` not `{\"enabled\": false}`) and `model_access_paid_tool` (the fal tool). Its web tools (`web_search`, `web_fetch`, `browser`) are taken with Jev's ranking and picking off, whatever the agent's tool settings say (Run `web_ranking`); the server's safety check of what they read still runs, on the server's key, billed to no run. A runner checks the same again at its claim and fails the run (error code `claim-refused`, failure cause `refused`) on any of them, or where it can't hold that network (code `model_login_egress`), or (failure cause `harness_signin`) where it has no way to fetch the login from its host: such a run is refused at its claim, never run on a key. Kept for the run: every turn and claim of it, until a message moves the run to a model key (MessageCreate `model_access`). Absent: the run's model goes on a key, as ever.",
             "x-agentrun-serve": "modellogin/1"
           },
           "goal": {
@@ -72443,7 +72457,7 @@
                 }
               }
             },
-            "description": "The run's own denies, for this run alone: a settings key (a tool's own name, `mcp:<server>/<tool>`, `mcp:<server>/*`, `monid:<provider>/<endpoint>` or `monid:<provider>/*`) to `{\"permission\": \"deny\"}`, at most 64. The run reads each as if its definition's `tool_settings` set that key's permission to deny (anything else that key holds kept): a tool on by default (the browser) is left out, its launch saying why (GET /runs/{run_id}/browser `reason`); a tool its definition names is refused by its gate at each call, as a definition's deny refuses it; a computer every tool of which is denied is not started; a workflow whose call node calls a tool it denies is refused at its start (409 `agent_not_runnable`), as under its definition's deny, since a call node can't wait past a refusal. A run's deny always wins: a wildcard it denies covers each key of the definition's own under it too (an exact allow there no longer stands). Kept on the run, so every claim of it reads the same; the stored definition is never changed and no revision is made. Only `permission: \"deny\"` is taken: another permission, another field or another shape is 422 under `tool_settings` or `tool_settings.<key>[.<field>]`. A native job takes none (422). Absent or `{}`: none. While a runner of an earlier build that does not know the field is there (a release before 0.1.0-beta.573, other than a canary of this server's own build), a start that denies anything is 503 `unavailable`, nothing written. With `pane`, the agent's live pane is joined only when it already denies each of them, by its own start's denies or its revision's `tool_settings` (409 `agent_not_runnable` otherwise). A run that denies anything is outside learning, as on a server with learning off: it is served and audited by no learned workflow, starts no check, learns and compiles nothing, and no check, compile or serve_after count reads it. Served on the run read (Run.tool_settings). `capabilities.features.run_tool_denies` says a server takes it.",
+            "description": "The run's own denies, for this run alone: a settings key (a tool's own name, `mcp:<server>/<tool>`, `mcp:<server>/*`, `monid:<provider>/<endpoint>` or `monid:<provider>/*`) to `{\"permission\": \"deny\"}`, at most 64. The run reads each as if its definition's `tool_settings` set that key's permission to deny (anything else that key holds kept): a tool on by default (the browser) is left out, its launch saying why (GET /runs/{run_id}/browser `reason`); a tool its definition names is refused by its gate at each call, as a definition's deny refuses it (but `wake`, which the run then isn't given: it never wakes); a computer every tool of which is denied is not started; a workflow whose call node calls a tool it denies is refused at its start (409 `agent_not_runnable`), as under its definition's deny, since a call node can't wait past a refusal. A run's deny always wins: a wildcard it denies covers each key of the definition's own under it too (an exact allow there no longer stands). Kept on the run, so every claim of it reads the same; the stored definition is never changed and no revision is made. Only `permission: \"deny\"` is taken: another permission, another field or another shape is 422 under `tool_settings` or `tool_settings.<key>[.<field>]`. A native job takes none (422). Absent or `{}`: none. While a runner of an earlier build that does not know the field is there (a release before 0.1.0-beta.573, other than a canary of this server's own build), a start that denies anything is 503 `unavailable`, nothing written. With `pane`, the agent's live pane is joined only when it already denies each of them, by its own start's denies or its revision's `tool_settings` (409 `agent_not_runnable` otherwise). A run that denies anything is outside learning, as on a server with learning off: it is served and audited by no learned workflow, starts no check, learns and compiles nothing, and no check, compile or serve_after count reads it. Served on the run read (Run.tool_settings). `capabilities.features.run_tool_denies` says a server takes it.",
             "x-agentrun-serve": "runtooldenies/1"
           },
           "pane": {
@@ -72731,6 +72745,10 @@
               "model": {
                 "type": "string",
                 "description": "With `model_error`, `harness_error` or `model_not_answering`: the run's model as its start pinned it, `provider/model`. Absent on a run that pinned none."
+              },
+              "runner_lost": {
+                "const": true,
+                "description": "With `platform`: the run's turn lost its runner too many times in a row (each stopped, or could not renew its hold), so the server ended it. Read from what the run's end kept, never from the error's words. Absent on any other failure, on a run a person's stop was waiting on, on one whose end could not be kept whole, and on one that ended before this field was added."
               },
               "spec": {
                 "const": true,
@@ -73197,12 +73215,13 @@
               "on": {
                 "enum": [
                   "chatgpt",
-                  "claude_code"
+                  "claude_code",
+                  "opencode_go"
                 ],
-                "description": "Which plan: `chatgpt`, the server's ChatGPT sign-in; `claude_code`, Claude Code's login on this machine (claude-agent, GET /settings/claude-login)."
+                "description": "Which plan: `chatgpt`, the server's ChatGPT sign-in; `claude_code`, Claude Code's login on this machine (claude-agent, GET /settings/claude-login); `opencode_go`, an OpenCode Go plan its host supplied the login of (RunCreate `model_access`)."
               }
             },
-            "description": "Set when the run made a model request on a person's plan: the server's ChatGPT plan (a `chatgpt/<id>` model), or their Claude plan through Claude Code's login on this machine. Those requests cost no dollars here: they are in neither `usd` nor `unpriced`, so a run whose only unpriced requests were on the plan has a known `usd`. The plan's own limits apply to them.",
+            "description": "Set when the run made a model request on a person's plan: the server's ChatGPT plan (a `chatgpt/<id>` model), or their Claude plan through Claude Code's login on this machine, or one a host supplied the login of (RunCreate `model_access`). Those requests cost no dollars here: they are in neither `usd` nor `unpriced`, so a run whose only unpriced requests were on the plan has a known `usd`. The plan's own limits apply to them.",
             "x-agentrun-serve": "chatgpt/1"
           }
         }
@@ -74423,6 +74442,28 @@
             "description": "On a completed run whose newest wake came due and opened no turn. Also on one whose newest wake waited for a pull request until its `until` and heard nothing of it: `at` is that time. And, from the archive on, on one whose agent was archived while it slept. Gone once the run goes on, with a person's message or another wake. It may stand beside `wake`, when another one is still to come. Absent when none was missed: one a person removed, turned off, or ended with the run is not. Absent too on a server without AGENTRUN_RUN_WAKES=1.",
             "x-agentrun-serve": "runwake/1"
           },
+          "team": {
+            "type": "object",
+            "additionalProperties": false,
+            "minProperties": 1,
+            "properties": {
+              "workers": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "On a lead: how many workers it has started that have a run, whether still open or ended. The runs themselves: GET /runs?label=started_by:<run_id>, those of them whose own `team.lead` is this run."
+              },
+              "lead": {
+                "type": "string",
+                "description": "On a worker, with `name`: the run that started it."
+              },
+              "name": {
+                "type": "string",
+                "description": "On a worker, with `lead`: its name in its lead's team."
+              }
+            },
+            "description": "On a run that leads a team (the tool `team`) and on its workers: how many workers it started, or whose worker it is. By the server's own record of the start, never by a label: a caller may have written one while the server had teams off. Absent on any other run, on a server without AGENTRUN_RUN_TEAMS=1, and in a shared run.",
+            "x-agentrun-serve": "runteam/1"
+          },
           "waiting": {
             "type": "object",
             "required": [
@@ -74527,7 +74568,7 @@
                 "description": "When it failed. A run reopened by a follow-up keeps naming an earlier turn's until a later one fails, so compare it with when the turn began. Null for one that failed on a server that did not record it."
               }
             },
-            "description": "The last copy of the run's files out of its computer, made when the run ends or pauses, did not land, so files written there since the copy before it may be missing from the run's folder. The newest one, when it happened more than once. It changes nothing else: the run's status, result and error are its own, and nothing is run again. Absent when no such copy failed. Trust its absence once `ended_at` is set: a copy is made before then. A cancelled run reads `cancelled` before its copy is made, so go by `ended_at`, never by `status` alone. While the run is paused or waits on someone it says nothing yet, as that copy may still be under way (30 seconds at most). A run with learning on makes one more copy after it reads as ended, once its learning is done, so what a background program wrote in between may still be named later; `completed_turn` is there once that is done too.",
+            "description": "The last copy of the run's files out of its computer, made when the run ends or pauses, did not land, so files written there since the copy before it may be missing from the run's folder. The newest one, when it happened more than once. It changes nothing else: the run's status, result and error are its own, and nothing is run again. Absent when no such copy failed, or when the run's next runner took the same computer back and saved what that copy left. Trust its absence once `ended_at` is set: a copy is made before then. A cancelled run reads `cancelled` before its copy is made, so go by `ended_at`, never by `status` alone. While the run is paused or waits on someone it says nothing yet, as that copy may still be under way (30 seconds at most). A run with learning on makes one more copy after it reads as ended, once its learning is done, so what a background program wrote in between may still be named later; `completed_turn` is there once that is done too.",
             "x-agentrun-serve": "foldersync/1"
           },
           "refused_messages": {
@@ -75235,6 +75276,11 @@
                     "minimum": 0,
                     "description": "The least the refused request needs, at its worst case: every input token priced uncached (at the cache-write rate when that is dearer) and its least output. A cap above `spent_usd` + `held_usd` + `needs_usd` sends it. Absent with `spent_usd`."
                   },
+                  "fresh_needs_usd": {
+                    "type": "number",
+                    "minimum": 0,
+                    "description": "What the refused request needs by itself: its input counted without this run's earlier answers and uncached, and the least output a run that has seen none needs. It is what a new run that carries the same input needs. Never below `needs_usd`, which this run's earlier answers can set lower. A figure to read: nothing is held at it. Absent when it is not known, and for a paid call."
+                  },
                   "least_cap_usd": {
                     "type": "number",
                     "exclusiveMinimum": 0,
@@ -75427,6 +75473,10 @@
                       }
                     },
                     "description": "With `reason` `model_login_plan_limit`: the limit that was reached, and when it resets."
+                  },
+                  "by_team": {
+                    "const": true,
+                    "description": "The run is a worker of another run, and that run stopped it or was stopped itself. Absent when a person stopped the worker too, and when its turn ended by itself."
                   }
                 },
                 "description": "The run's turn was stopped, by a person (POST /runs/{run_id}/stop) or, with `reason`, by its model login (status input_required, state idle): it waits for a message, which starts its next turn. The run.needs_input webhook names the same kind. A turn its harness ended on its own reads input_required and idle too, with `pending` null.",
@@ -76763,6 +76813,28 @@
             "description": "On a completed run whose newest wake came due and opened no turn. Also on one whose newest wake waited for a pull request until its `until` and heard nothing of it: `at` is that time. And, from the archive on, on one whose agent was archived while it slept. Gone once the run goes on, with a person's message or another wake. It may stand beside `wake`, when another one is still to come. Absent when none was missed: one a person removed, turned off, or ended with the run is not. Absent too on a server without AGENTRUN_RUN_WAKES=1.",
             "x-agentrun-serve": "runwake/1"
           },
+          "team": {
+            "type": "object",
+            "additionalProperties": false,
+            "minProperties": 1,
+            "properties": {
+              "workers": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "On a lead: how many workers it has started that have a run, whether still open or ended. The runs themselves: GET /runs?label=started_by:<run_id>, those of them whose own `team.lead` is this run."
+              },
+              "lead": {
+                "type": "string",
+                "description": "On a worker, with `name`: the run that started it."
+              },
+              "name": {
+                "type": "string",
+                "description": "On a worker, with `lead`: its name in its lead's team."
+              }
+            },
+            "description": "On a run that leads a team (the tool `team`) and on its workers: how many workers it started, or whose worker it is. By the server's own record of the start, never by a label: a caller may have written one while the server had teams off. Absent on any other run, on a server without AGENTRUN_RUN_TEAMS=1, and in a shared run.",
+            "x-agentrun-serve": "runteam/1"
+          },
           "computer": {
             "type": "object",
             "additionalProperties": false,
@@ -78007,6 +78079,11 @@
                     "minimum": 0,
                     "description": "The least the refused request needs, at its worst case: every input token priced uncached (at the cache-write rate when that is dearer) and its least output. A cap above `spent_usd` + `held_usd` + `needs_usd` sends it. Absent with `spent_usd`."
                   },
+                  "fresh_needs_usd": {
+                    "type": "number",
+                    "minimum": 0,
+                    "description": "What the refused request needs by itself: its input counted without this run's earlier answers and uncached, and the least output a run that has seen none needs. It is what a new run that carries the same input needs. Never below `needs_usd`, which this run's earlier answers can set lower. A figure to read: nothing is held at it. Absent when it is not known, and for a paid call."
+                  },
                   "least_cap_usd": {
                     "type": "number",
                     "exclusiveMinimum": 0,
@@ -78199,6 +78276,10 @@
                       }
                     },
                     "description": "With `reason` `model_login_plan_limit`: the limit that was reached, and when it resets."
+                  },
+                  "by_team": {
+                    "const": true,
+                    "description": "The run is a worker of another run, and that run stopped it or was stopped itself. Absent when a person stopped the worker too, and when its turn ended by itself."
                   }
                 },
                 "description": "The run's turn was stopped, by a person (POST /runs/{run_id}/stop) or, with `reason`, by its model login (status input_required, state idle): it waits for a message, which starts its next turn. The run.needs_input webhook names the same kind. A turn its harness ended on its own reads input_required and idle too, with `pending` null.",
@@ -78931,6 +79012,7 @@
               "browsers_released",
               "browsers_unreleased",
               "folder_sync_failed",
+              "folder_sync_landed",
               "cap_raised",
               "approval",
               "handed_back",
@@ -78940,7 +79022,7 @@
               "background_ended",
               "approval_declined"
             ],
-            "description": "On a `phase` row, what it tells, so a client can place it or leave it out without reading its summary: `runner_claimed`, a runner took the run up, at its start or when it went on later (it never says which runner); `model_note`, the server told the run's model where its computer reaches or where the run's files are, or that a person stopped a background command there, which asks nothing of a person; `computer_starting`, the run's computer is being made or connected to; `computer_ready`, it is there, on a row that says nothing was lost with an earlier one; `computer_kept`, it is there, the one kept while the run waited; `computer_replaced`, it is there in place of an earlier one, and nothing that was on that one is on it, or `computer_replaced_folder_kept`, the same with the run's folder kept; `computer_held`, the run pauses and its computer is kept for it. On the server's notes (`origin` `server`): `computer_replaced_note`, the model was told that its computer was replaced, which the computer's own row says too; `cap_near`, the model was told to finish near the run's spend cap, and `free_limit_near`, near its limit of free requests; `browsers_released`, browsers left running were let go, and `browsers_unreleased`, not all of them were; `folder_sync_failed`, the last copy of the run's files did not land (the run's `folder_sync_failed` says why). On a message the server wrote to the agent, why: `cap_raised`, the spend cap was raised; `approval` or `approval_declined`, a person decided a call; `handed_back`, a learned workflow gave the job back; `output_retry`, `continue` or `output_continue`, an answer did not fit its schema, was empty or was cut; `background_ended`, a background process ended. Absent on every other row, and on rows written before their value was added. Values may be added: show a row whose value you don't know.",
+            "description": "On a `phase` row, what it tells, so a client can place it or leave it out without reading its summary: `runner_claimed`, a runner took the run up, at its start or when it went on later (it never says which runner); `model_note`, the server told the run's model where its computer reaches or where the run's files are, or that a person stopped a background command there, which asks nothing of a person; `computer_starting`, the run's computer is being made or connected to; `computer_ready`, it is there, on a row that says nothing was lost with an earlier one; `computer_kept`, it is there, the one kept while the run waited; `computer_replaced`, it is there in place of an earlier one, and nothing that was on that one is on it, or `computer_replaced_folder_kept`, the same with the run's folder kept; `computer_held`, the run pauses and its computer is kept for it. On the server's notes (`origin` `server`): `computer_replaced_note`, the model was told that its computer was replaced, which the computer's own row says too; `cap_near`, the model was told to finish near the run's spend cap, and `free_limit_near`, near its limit of free requests; `browsers_released`, browsers left running were let go, and `browsers_unreleased`, not all of them were; `folder_sync_failed`, the last copy of the run's files did not land (the run's `folder_sync_failed` says why); `folder_sync_landed`, the files such a copy left are saved now. On a message the server wrote to the agent, why: `cap_raised`, the spend cap was raised; `approval` or `approval_declined`, a person decided a call; `handed_back`, a learned workflow gave the job back; `output_retry`, `continue` or `output_continue`, an answer did not fit its schema, was empty or was cut; `background_ended`, a background process ended. Absent on every other row, and on rows written before their value was added. Values may be added: show a row whose value you don't know.",
             "x-agentrun-serve": "rowphase/1"
           },
           "origin": {
@@ -78997,6 +79079,47 @@
             },
             "description": "On a trigger's row (`origin` `trigger`) alone: the trigger whose input the row is, so a client labels it by its source without reading its summary. Absent on every other row.",
             "x-agentrun-serve": "origin/1"
+          },
+          "wake": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "why",
+              "at"
+            ],
+            "properties": {
+              "why": {
+                "type": "string"
+              },
+              "at": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "date-time"
+              },
+              "pull_request": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "repository",
+                  "number"
+                ],
+                "properties": {
+                  "repository": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}$",
+                    "description": "owner/name"
+                  },
+                  "number": {
+                    "type": "integer",
+                    "minimum": 1
+                  }
+                }
+              }
+            },
+            "description": "On a successful wake set's tool_result row with a visible preview, the reason after redaction and the next time as set, null while waiting for an event. A pull request wake also names the repository and number. The details remain after the run wakes.",
+            "x-agentrun-serve": "timelinewake/1"
           },
           "learned_nodes": {
             "type": "array",
@@ -79645,7 +79768,8 @@
                     "type": "string",
                     "enum": [
                       "claude",
-                      "chatgpt"
+                      "chatgpt",
+                      "opencode"
                     ]
                   },
                   "connection_id": {
@@ -79662,7 +79786,7 @@
                 "x-agentrun-serve": "modellogingeneration/1"
               }
             ],
-            "description": "One of two moves of a run on its host's model login. `host_login`: to a newer sign-in of the same connection (that form's own description). `model_key`: moves the run from the model login its host supplies (RunCreate `model_access`) to the `model_key` sent in the same message: the run goes on in the same conversation, with its files, and that key pays from this message's turn on. One direction, once (a `chatgpt` login's run may go back with `host_login`, and move again), and only when asked: a login that fails or a plan that is used up never moves a run. Only a server token may send it; any other credential is 403 `forbidden` with `details.reason` `model_access_server_token`. The run must wait for a message or be done: one whose turn has not ended is 412 `precondition_failed` with `details.reason` `mode_not_expected`, and one that failed or was cancelled is 409 `not_continuable`. It goes on on the same model (`chatgpt/<model-id>` as `openai/<model-id>`). From the move on it is a run on a key like any other: no login is asked for, its web tools rank as its agent and the server say, and its cap and cost count what the key spends; what its earlier turns used on the login stays at zero. Later messages take a `model_key` with no `model_access`. Refused before anything is written: 422 with a field `code` of `model_access_invalid` (another `kind`, or not in its shape), `model_access_key_missing` (no `model_key`), `model_access_turn` (with `question_asked_at`, `trigger_firing`, or an `expect_mode` other than `follow_up`), `model_access_no_login` (the run is on no such login) or, at `model_key`, `model_access_key_model` (the server has no route that takes a key for the model, the model gateway refused the key, or it lists its models to the key and not this one; a list that can't be read refuses nothing); 409 `not_continuable` with `details.reason` `model_access_moved` for a second move of a `claude` login's run; 503 `unavailable` (retryable) while a runner of an earlier build is there. Send an `Idempotency-Key`: a retry under it answers as the first did. The run's `model_payer` says which turns ran on which. Taken where `capabilities.features.model_login_move` is true.",
+            "description": "One of two moves of a run on its host's model login. `host_login`: to a newer sign-in of the same connection (that form's own description). `model_key`: moves the run from the model login its host supplies (RunCreate `model_access`) to the `model_key` sent in the same message: the run goes on in the same conversation, with its files, and that key pays from this message's turn on. One direction, once (a `chatgpt` login's run may go back with `host_login`, and move again), and only when asked: a login that fails or a plan that is used up never moves a run. Only a server token may send it; any other credential is 403 `forbidden` with `details.reason` `model_access_server_token`. The run must wait for a message or be done: one whose turn has not ended is 412 `precondition_failed` with `details.reason` `mode_not_expected`, and one that failed or was cancelled is 409 `not_continuable`. It goes on on the same model (`chatgpt/<model-id>` as `openai/<model-id>`). From the move on it is a run on a key like any other: no login is asked for, its web tools rank as its agent and the server say, and its cap and cost count what the key spends; what its earlier turns used on the login stays at zero. Later messages take a `model_key` with no `model_access`. Refused before anything is written: 422 with a field `code` of `model_access_invalid` (another `kind`, or not in its shape), `model_access_key_missing` (no `model_key`), `model_access_turn` (with `question_asked_at`, `trigger_firing`, or an `expect_mode` other than `follow_up`), `model_access_no_login` (the run is on no such login) or, at `model_key`, `model_access_key_model` (the server has no route that takes a key for the model, as for every `opencode` login's run, the model gateway refused the key, or it lists its models to the key and not this one; a list that can't be read refuses nothing); 409 `not_continuable` with `details.reason` `model_access_moved` for a second move of a `claude` login's run; 503 `unavailable` (retryable) while a runner of an earlier build is there. Send an `Idempotency-Key`: a retry under it answers as the first did. The run's `model_payer` says which turns ran on which. Taken where `capabilities.features.model_login_move` is true.",
             "x-agentrun-serve": "modelloginmove/1"
           },
           "revision": {
@@ -79730,7 +79854,7 @@
                 "description": "The firing's id, as the launch hook sent it (its webhook-id too)."
               }
             },
-            "description": "On a server with the launch hook (AGENTRUN_LAUNCH_HOOK_URL): the message firing the hook handed this host as kind `message` (a message_run trigger's firing, or a later event of a conversation), which this message delivers. The server delivers no such firing itself: the host admits it and sends it here. Only the host sends it: it is taken from a request a server token (AGENTRUN_TOKENS) opened that names no person (no `AgentRun-Caller`); a key made in the console, a console or owner session, or a server token with `AgentRun-Caller` is 403 `forbidden` with field `trigger_firing`, and nothing is written. (RunCreate's `trigger_firing` keeps its own rule: a host's start may name the person it is for.) A conversation's events are handed in order: the next one only once the host answered the one before it, 2xx or final. The message is the trigger's, as one the server sent would be: its origin is the trigger's (never the caller's), it waits within the trigger's bound for the run, and a conversation's event steers, answers the run's question or opens a completed run again as a person's message does. `content` is what the run is told (the hand's `input.content`); the message's id is the firing's. Its launch secrets (`model_key`, `mcp_auth`, `keys`) ride as on any message: sealed for the run in the message's own write, whether it is queued for a run that is working or opens a completed one again. It carries no person's words for learning: `said` or `learn` with it is 422 `not_allowed`. The firing reads `sent` with the run in the same write. A second delivery of the same firing writes nothing and answers the same `message_id`, with `Idempotent-Replayed: true`: the firing is the message's key, so the request takes no Idempotency-Key (422 with one). The host may deliver it before or after it answers the hook: a firing it answered 2xx is `sent` to the run with a `start_by` 10 minutes after that answer, until which it takes this one delivery. Every 422 for it is `input_invalid`, with its field saying which case: `trigger_firing` with reason `not_allowed` when this server has no launch hook; `trigger_firing.trigger_id` with reason `not_found` for a trigger the server does not have; `trigger_firing.firing_id` with reason `not_found` for a firing the trigger does not have, and `not_due` for one not handed for this run (another run's, skipped, failed, or past its `start_by`). A run that takes no message from the trigger now (it waits on an approval or its cap, a message_run firing reaches a run that waits on a question, or the trigger's messages already waiting fill its bound) is 409 `not_continuable`, and the firing is `skipped` in those words, as it would be here; any other refusal of the message is answered as for any message and ends the firing as the server's own delivery would.",
+            "description": "On a server with the launch hook (AGENTRUN_LAUNCH_HOOK_URL): the message firing the hook handed this host as kind `message` (a message_run trigger's firing, or a later event of a conversation), which this message delivers. The server delivers no such firing itself: the host admits it and sends it here. Only the host sends it: it is taken from a request a server token (AGENTRUN_TOKENS) opened that names no person (no `AgentRun-Caller`); a key made in the console, a console or owner session, or a server token with `AgentRun-Caller` is 403 `forbidden` with field `trigger_firing`, and nothing is written. (RunCreate's `trigger_firing` keeps its own rule: a host's start may name the person it is for.) A conversation's events are handed in order: the next one only once the host answered the one before it, 2xx or final. The message is the trigger's, as one the server sent would be: its origin is the trigger's (never the caller's), it waits within the trigger's bound for the run, and a conversation's event steers, answers the run's question or opens a completed run again as a person's message does. `content` is what the run is told (the hand's `input.content`); the message's id is the firing's. Its launch secrets (`model_key`, `mcp_auth`, `keys`) ride as on any message: sealed for the run in the message's own write, whether it is queued for a run that is working or opens a completed one again. It carries no person's words for learning: `said` or `learn` with it is 422 `not_allowed`. The firing reads `sent` with the run in the same write. A second delivery of the same firing writes nothing and answers the same `message_id`, with `Idempotent-Replayed: true`: the firing is the message's key, so the request takes no Idempotency-Key (422 with one). The host may deliver it before or after it answers the hook: a firing it answered 2xx is `sent` to the run with a `start_by` 10 minutes after that answer, until which it takes this one delivery. Every 422 for it is `input_invalid`, with its field saying which case: `trigger_firing` with reason `not_allowed` when this server has no launch hook; `trigger_firing.trigger_id` with reason `not_found` for a trigger the server does not have; `trigger_firing.firing_id` with reason `not_found` for a firing the trigger does not have, and `not_due` for one not handed for this run (another run's, skipped, failed, or past its `start_by`). A run that takes no message from the trigger now (it waits on an approval or its cap, a message_run firing reaches a run that waits on a question, or the trigger's messages already waiting fill its bound) is 409 `not_continuable`, and the firing is `skipped` in those words, as it would be here; any other refusal of the message is answered as for any message and ends the firing as the server's own delivery would. While AGENTRUN_RUN_WAKES is off, a wake the run set is 409 `not_continuable` with `details.reason` `wakes_off`, nothing is written, and the same firing goes in once it is on, while its time lasts.",
             "x-agentrun-serve": "launchhook/2"
           },
           "onepassword_token": {
@@ -81039,9 +81163,10 @@
                 "type": "string",
                 "enum": [
                   "claude",
-                  "chatgpt"
+                  "chatgpt",
+                  "opencode"
                 ],
-                "description": "Whose login it is. `claude`: a person's Claude plan, for a claude-agent run on Anthropic's own Claude model. `chatgpt`: a person's ChatGPT plan, for a codex run on one of the plan's models (`chatgpt/<model-id>`). A server takes those in `capabilities.features.model_login_providers`."
+                "description": "Whose login it is. `claude`: a person's Claude plan, for a claude-agent run on Anthropic's own Claude model. `chatgpt`: a person's ChatGPT plan, for a codex run on one of the plan's models (`chatgpt/<model-id>`). `opencode`: a person's OpenCode Go plan, for an opencode run on one of the plan's models (`opencode-go/<model-id>`). A server takes those in `capabilities.features.model_login_providers`."
               },
               "connection_id": {
                 "type": "string",
@@ -81055,7 +81180,7 @@
                 "description": "The generation the host holds the connection at."
               }
             },
-            "description": "`host_login`: the run's model requests go on a model login its host supplies, never on a model key: the host names its connection and the generation it holds it at, and the server keeps no credential. On `claude` the run's model is pinned to Anthropic's own Claude model (`anthropic/claude-...`; a gateway's Claude model is pinned to Anthropic's own id), so no request of it goes to the model gateway. On `chatgpt` its agent names a ChatGPT plan's model (`chatgpt/<model-id>`), and every request goes to OpenAI on the login: never to the model gateway, on a key, or on this server's own ChatGPT sign-in, which the run does not need. Only a server token may send it; any other credential is 403 `forbidden` with `details.reason` `model_access_server_token`. Only on a server with a launch hook whose runs are each a user of their own (`capabilities.features.model_login`); on another, 422. While a runner of an earlier build is there, which would run it on a key or (`chatgpt`) could not run it, a start with it is 503 `unavailable` (retryable) and nothing is written; so it is on a server with no runner of its own while a live runner has not said that its runs are each a user of their own (`details.reason` `model_login_isolation`); and so it is while the network of the login's CLI (Claude Code, or Codex on `chatgpt`) can't be held as `AGENTRUN_LOGIN_EGRESS` asks (`details.reason` `model_login_egress`). A `chatgpt` run already started waits the same way: while a runner that can't run it is there, a message to it, a raise of its cap, an approval's answer and an attach that wakes it are 503 `unavailable` (retryable) and write nothing, and a tool setting that would answer its waiting call leaves it waiting; a stop or a cancel is always taken. A model key the run's model would otherwise need here is not asked: the login is its route. Each refusal is a field issue at `model_access`, before anything is written, with its own `code`: `model_access_invalid` (the shape), `model_login_unsupported` (no launch hook), `model_login_isolation` (runs not each a user of their own), `model_access_model_key` (with a `model_key`, which would otherwise win; a message to the run that hands one is refused with the same code at `model_key`, unless it moves the run to that key: MessageCreate `model_access`), `model_access_harness` (a harness other than the login's: claude-agent for `claude`, codex for `chatgpt`), `model_access_model` (a model other than the login's: Anthropic's own Claude, or `chatgpt/<model-id>`), `model_access_mode` (a workflow, a pane, a held computer, a trigger's run, a native or media run), `model_access_learning` (any `learning`, or an agent that learns), `model_access_subagents` (`subagents` not `{\"enabled\": false}`) and `model_access_paid_tool` (the fal tool). Its web tools (`web_search`, `web_fetch`, `browser`) are taken with Jev's ranking and picking off, whatever the agent's tool settings say (Run `web_ranking`); the server's safety check of what they read still runs, on the server's key, billed to no run. A runner checks the same again at its claim and fails the run (error code `claim-refused`, failure cause `refused`) on any of them, or where it can't hold that network (code `model_login_egress`), or (failure cause `harness_signin`) where it has no way to fetch the login from its host: such a run is refused at its claim, never run on a key. Kept for the run: every turn and claim of it, until a message moves the run to a model key (MessageCreate `model_access`). Absent: the run's model goes on a key, as ever.",
+            "description": "`host_login`: the run's model requests go on a model login its host supplies, never on a model key: the host names its connection and the generation it holds it at, and the server keeps no credential. On `claude` the run's model is pinned to Anthropic's own Claude model (`anthropic/claude-...`; a gateway's Claude model is pinned to Anthropic's own id), so no request of it goes to the model gateway. On `chatgpt` its agent names a ChatGPT plan's model (`chatgpt/<model-id>`), and every request goes to OpenAI on the login: never to the model gateway, on a key, or on this server's own ChatGPT sign-in, which the run does not need. On `opencode` its agent names one of the OpenCode Go plan's models this server lists (`opencode-go/<model-id>`; naming none runs `opencode-go/glm-5.3`), and every request goes to OpenCode Go on the login alone. Only a server token may send it; any other credential is 403 `forbidden` with `details.reason` `model_access_server_token`. Only on a server with a launch hook whose runs are each a user of their own (`capabilities.features.model_login`); on another, 422. While a runner of an earlier build is there, which would run it on a key or (`chatgpt`, `opencode`) could not run it, a start with it is 503 `unavailable` (retryable) and nothing is written; so it is on a server with no runner of its own while a live runner has not said that its runs are each a user of their own (`details.reason` `model_login_isolation`); and so it is while the network of the login's CLI (Claude Code, Codex on `chatgpt`, or OpenCode on `opencode`) can't be held as `AGENTRUN_LOGIN_EGRESS` asks (`details.reason` `model_login_egress`). A `chatgpt` or `opencode` run already started waits the same way: while a runner that can't run it is there, a message to it, a raise of its cap, an approval's answer and an attach that wakes it are 503 `unavailable` (retryable) and write nothing, and a tool setting that would answer its waiting call leaves it waiting; a stop or a cancel is always taken. A model key the run's model would otherwise need here is not asked: the login is its route. Each refusal is a field issue at `model_access`, before anything is written, with its own `code`: `model_access_invalid` (the shape), `model_login_unsupported` (no launch hook), `model_login_isolation` (runs not each a user of their own), `model_access_model_key` (with a `model_key`, which would otherwise win; a message to the run that hands one is refused with the same code at `model_key`, unless it moves the run to that key: MessageCreate `model_access`), `model_access_harness` (a harness other than the login's: claude-agent for `claude`, codex for `chatgpt`, opencode for `opencode`), `model_access_model` (a model other than the login's: Anthropic's own Claude, `chatgpt/<model-id>`, or a listed `opencode-go/<model-id>`), `model_access_mode` (a workflow, a pane, a held computer, a trigger's run, a native or media run), `model_access_learning` (any `learning`, or an agent that learns), `model_access_subagents` (`subagents` not `{\"enabled\": false}`) and `model_access_paid_tool` (the fal tool). Its web tools (`web_search`, `web_fetch`, `browser`) are taken with Jev's ranking and picking off, whatever the agent's tool settings say (Run `web_ranking`); the server's safety check of what they read still runs, on the server's key, billed to no run. A runner checks the same again at its claim and fails the run (error code `claim-refused`, failure cause `refused`) on any of them, or where it can't hold that network (code `model_login_egress`), or (failure cause `harness_signin`) where it has no way to fetch the login from its host: such a run is refused at its claim, never run on a key. Kept for the run: every turn and claim of it, until a message moves the run to a model key (MessageCreate `model_access`). Absent: the run's model goes on a key, as ever.",
             "x-agentrun-serve": "modellogin/1"
           },
           "goal": {
@@ -81310,7 +81435,7 @@
                 }
               }
             },
-            "description": "The run's own denies, for this run alone: a settings key (a tool's own name, `mcp:<server>/<tool>`, `mcp:<server>/*`, `monid:<provider>/<endpoint>` or `monid:<provider>/*`) to `{\"permission\": \"deny\"}`, at most 64. The run reads each as if its definition's `tool_settings` set that key's permission to deny (anything else that key holds kept): a tool on by default (the browser) is left out, its launch saying why (GET /runs/{run_id}/browser `reason`); a tool its definition names is refused by its gate at each call, as a definition's deny refuses it; a computer every tool of which is denied is not started; a workflow whose call node calls a tool it denies is refused at its start (409 `agent_not_runnable`), as under its definition's deny, since a call node can't wait past a refusal. A run's deny always wins: a wildcard it denies covers each key of the definition's own under it too (an exact allow there no longer stands). Kept on the run, so every claim of it reads the same; the stored definition is never changed and no revision is made. Only `permission: \"deny\"` is taken: another permission, another field or another shape is 422 under `tool_settings` or `tool_settings.<key>[.<field>]`. A native job takes none (422). Absent or `{}`: none. While a runner of an earlier build that does not know the field is there (a release before 0.1.0-beta.573, other than a canary of this server's own build), a start that denies anything is 503 `unavailable`, nothing written. With `pane`, the agent's live pane is joined only when it already denies each of them, by its own start's denies or its revision's `tool_settings` (409 `agent_not_runnable` otherwise). A run that denies anything is outside learning, as on a server with learning off: it is served and audited by no learned workflow, starts no check, learns and compiles nothing, and no check, compile or serve_after count reads it. Served on the run read (Run.tool_settings). `capabilities.features.run_tool_denies` says a server takes it.",
+            "description": "The run's own denies, for this run alone: a settings key (a tool's own name, `mcp:<server>/<tool>`, `mcp:<server>/*`, `monid:<provider>/<endpoint>` or `monid:<provider>/*`) to `{\"permission\": \"deny\"}`, at most 64. The run reads each as if its definition's `tool_settings` set that key's permission to deny (anything else that key holds kept): a tool on by default (the browser) is left out, its launch saying why (GET /runs/{run_id}/browser `reason`); a tool its definition names is refused by its gate at each call, as a definition's deny refuses it (but `wake`, which the run then isn't given: it never wakes); a computer every tool of which is denied is not started; a workflow whose call node calls a tool it denies is refused at its start (409 `agent_not_runnable`), as under its definition's deny, since a call node can't wait past a refusal. A run's deny always wins: a wildcard it denies covers each key of the definition's own under it too (an exact allow there no longer stands). Kept on the run, so every claim of it reads the same; the stored definition is never changed and no revision is made. Only `permission: \"deny\"` is taken: another permission, another field or another shape is 422 under `tool_settings` or `tool_settings.<key>[.<field>]`. A native job takes none (422). Absent or `{}`: none. While a runner of an earlier build that does not know the field is there (a release before 0.1.0-beta.573, other than a canary of this server's own build), a start that denies anything is 503 `unavailable`, nothing written. With `pane`, the agent's live pane is joined only when it already denies each of them, by its own start's denies or its revision's `tool_settings` (409 `agent_not_runnable` otherwise). A run that denies anything is outside learning, as on a server with learning off: it is served and audited by no learned workflow, starts no check, learns and compiles nothing, and no check, compile or serve_after count reads it. Served on the run read (Run.tool_settings). `capabilities.features.run_tool_denies` says a server takes it.",
             "x-agentrun-serve": "runtooldenies/1"
           },
           "pane": {

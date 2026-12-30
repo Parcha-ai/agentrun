@@ -157,6 +157,7 @@ COPY packages/client/src/restart-policy.ts packages/client/src/
 COPY packages/serve/src/timeline packages/serve/src/timeline
 COPY packages/serve/src/tool-names.ts packages/serve/src/
 COPY packages/serve/src/questions.ts packages/serve/src/
+COPY packages/serve/src/device-kinds packages/serve/src/device-kinds
 COPY packages/serve/src/runner/failure-cause.ts packages/serve/src/runner/
 COPY packages/serve/src/redact/shapes.json packages/serve/src/redact/
 COPY packages/web/src/text-urls.ts packages/web/src/

@@ -81,6 +81,7 @@ import { paneDiskRefusal } from "./workspace/pane-folder.js";
 import { paneLimitRefusal, paneMaxOf } from "./pane-names.js";
 import { clip } from "@parcha/agentrun-web/server";
 import { goalOnLaunch, type GoalRow } from "./goal-says.js";
+import { BY_TEAM } from "./team.js";
 import { blankInputIssue, IDEMPOTENCY_TTL_S, inputIssues, isObject, type Json } from "./validate.js";
 
 /** The store slice these writers need: the run rows, its commands, and the origin read a retry makes. */
@@ -161,6 +162,8 @@ export interface EndRequest {
   readonly key?: string;
   /** The run's host stops it, no person (goal-says.ts by_host). */
   readonly byHost?: true;
+  /** The run is a worker that its lead stops, or that stops with its lead (team-stop.ts). No request says so. */
+  readonly byTeam?: true;
   readonly lastMessageId?: string;
 }
 
@@ -169,7 +172,7 @@ export interface EndRequest {
  *  runs by then. "final": the run is over, so nothing was written. A newer message than `lastMessageId` is 412, nothing
  *  written. The key is looked up before the run's state, so a retry after the run ended or opened again still finds its
  *  command. Written only while no command it was judged on has a newer one (CommandRaced), else read again. */
-async function sendEnd(store: RunsStore, moment: RunMoment, kind: "stop" | "cancel", { key, lastMessageId, byHost }: EndRequest, now = Date.now()): Promise<"written" | "final" | "ended" | { readonly sentAt: number }> {
+async function sendEnd(store: RunsStore, moment: RunMoment, kind: "stop" | "cancel", { key, lastMessageId, byHost, byTeam }: EndRequest, now = Date.now()): Promise<"written" | "final" | "ended" | { readonly sentAt: number }> {
   for (let tries = 1; ; tries++) {
     const commands = key === undefined && lastMessageId === undefined ? [] : await store.commands(moment.id, 0);
     const newest = (of: string): number => commands.findLast((command) => command.kind === of)?.id ?? 0;
@@ -186,7 +189,7 @@ async function sendEnd(store: RunsStore, moment: RunMoment, kind: "stop" | "canc
     }
     const after = [...(key !== undefined ? [{ kind, id: newest(kind) }] : []), ...(lastMessageId !== undefined ? [{ kind: "steer", id: newest("steer") }] : [])];
     try {
-      await sendCommand(store, moment.id, { kind, body: { ...(key === undefined ? {} : { key }), ...(byHost ? { goal: { by_host: true } } : {}) } }, after.length ? { after } : undefined);
+      await sendCommand(store, moment.id, { kind, body: { ...(key === undefined ? {} : { key }), ...(byHost ? { goal: { by_host: true } } : {}), ...(byTeam ? BY_TEAM : {}) } }, after.length ? { after } : undefined);
       return "written";
     } catch (error) {
       if (error instanceof RunFinal) return "final";
@@ -462,6 +465,7 @@ export async function message(
     } catch (error) {
       if (error instanceof TurnConflict) throw staleTurn();
       if (error instanceof RevisionMovedOn) throw revisionMovedOn();
+      if (error instanceof RunKeyNeeded) throw keyNeeded(error);
       // A firing's own door reads the run again (trigger-targets.ts openingMessage).
       if (firing || !(error instanceof RunFinal)) throw error;
       if (revision) throw modeNotExpected(modeOf(moment));
@@ -526,6 +530,8 @@ const revisionMovedOn = (): ApiError => new ApiError("unavailable", "Not sent: t
 
 /** A message's uploads, checked ready, and what keeps them for its run from retention. */
 export type MessageUploads = { readonly ids: readonly string[]; readonly keep: () => Promise<void> };
+
+const keyNeeded = ({ message }: RunKeyNeeded): ApiError => new ApiError("model_key_required", message, { fields: [{ field: "model_key", reason: "missing", message }] });
 
 /** A message that hands a new model key: `beside`, the runner beside this server, when there is one. */
 export type NewKey = { readonly beside?: BesideRunner };
@@ -611,7 +617,7 @@ async function steerOrReopen(store: RunsStore, moment: RunMoment, command: Steer
       return { reopened: true };
     } catch (again) {
       if (again instanceof TurnConflict) throw staleTurn();
-      if (again instanceof RunKeyNeeded) throw new ApiError("model_key_required", again.message, { fields: [{ field: "model_key", reason: "missing", message: again.message }] });
+      if (again instanceof RunKeyNeeded) throw keyNeeded(again);
       if (!(again instanceof RunFinal)) throw again;
       // Refused: another message may have opened the run again meanwhile, so the steer is sent once more, to the run now
       // running. Refused that too, the run takes no message.
@@ -845,6 +851,7 @@ type StartBody = { readonly maxCostUsd?: number; readonly place?: unknown; reado
  *  them in the old order, with the old words. */
 export interface StartDeps {
   readonly runFeatures?: RunLaunch["features"];
+  readonly deviceAnswers?: RunLaunch["deviceAnswers"];
   /** The server's sub-agents default (subagents-setting.ts serverSubagents), written on each run's launch. */
   readonly subagentsDefault?: SubagentsSetting;
   /** A new run id; defaults to a UUIDv7. */
@@ -1849,10 +1856,10 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   // The run's model, resolved once, at start (the runner reads launch.model only). None for a held run whose model was
   // refused: resolving it would throw those words, and its claim takes the stand-in on its revision's model (computer-held.ts).
   // A computer held with no agent has no model to resolve either.
-  // On its host's ChatGPT login its model is the one its agent names, read from that name alone (planModelNamed): this
+  // On its host's ChatGPT or OpenCode Go login its model is the one its agent names, read from that name alone (planModelNamed): this
   // server's keys, gateway and own ChatGPT sign-in choose none for it.
   const modelAccess = modelAccessOf(body.model_access);
-  const model = modelRefused || internal ? undefined : modelAccess?.provider === "chatgpt" ? planModelNamed(rbody.model) : await deps.modelOf(entry, revision, pane);
+  const model = modelRefused || internal ? undefined : modelAccess && modelAccess.provider !== "claude" ? planModelNamed(modelAccess.provider, rbody.model) : await deps.modelOf(entry, revision, pane);
   // The run's Archil disk, chosen now and kept in its launch (run-launch.ts archilDisk): the one the body names (a disk per
   // customer), else its agent's when it has one; with neither, its claim makes the agent's.
   if (named !== undefined && !deps.launchDiskOf) throw invalid([{ field: "archil_disk", reason: "not_allowed", message: "This server keeps no run on an Archil disk." }]);
@@ -1906,7 +1913,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   // A model login its host supplies (RunCreate `model_access`, model-access.ts): its body's fields were checked with the
   // rest; here what the run became, before anything is written. On a Claude login its model is pinned to Anthropic's own
   // Claude model, one the gateway names included, so no request of it is ever routed to the gateway (provider.ts
-  // providerFor); on a ChatGPT login it is the plan's model its agent names.
+  // providerFor); on a ChatGPT or OpenCode Go login it is the plan's model its agent names.
   if (modelAccess) {
     const mode = native ? "native run" : trigger ? "trigger's run" : mediaProgram ? "media program" : agentless ? "computer held with no agent" : hold !== undefined ? "held run" : pane !== undefined ? "pane" : undefined;
     const accessIssues = modelAccessRunIssues({ provider: modelAccess.provider, kind: revision.kind, harness: harnessOfBody(revision.body), model, ownModelKey: ownModelKey === true, mode, learns: learning !== undefined, tools: tooling?.tools ?? [] }, MODEL_PROVIDER);
@@ -1923,6 +1930,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
     ...(heldUsage ? { features: { live_usage_v1: true as const }, heldUsageDigest: heldUsage.digest }
       : hostScope && deps.runFeatures && Object.keys(deps.runFeatures).length ? { features: deps.runFeatures } : {}),
     ...(mediaProgram ? { mediaProgram } : {}),
+    ...(deps.deviceAnswers?.length && revision.kind === "agentic" ? { deviceAnswers: deps.deviceAnswers } : {}),
     input,
     ...(picked.repo !== undefined ? { repo: picked.repo } : {}),
     title: clip(redacted(title.trim().replace(/\s+/g, " "), deps.serverSecrets()), RUN_TITLE_CHARS),
@@ -1938,6 +1946,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
     // kept only where the run will: an agentic run with its own model_key, on a harness whose requests the model proxy
     // sends. Its read says it (`on_model_key_spent`), so a host that asked knows when it was not taken.
     ...(!protectedTurn && body.on_model_key_spent === "wait" && ownModelKey === true && revision.kind === "agentic" && !native && !mediaProgram && !pane && !hold && !agentless && harnessOfBody(revision.body) !== "cursor" ? { onModelKeySpent: "wait" as const } : {}),
+    ...(ownModelKey === true ? { ownKey: true as const } : {}),
     // Its cap prices its model requests at what their cache is expected to make them cost (RunCreate `cap_pricing`,
     // checked with the body's fields).
     ...(body.cap_pricing === "expected" ? { capPricing: "expected" as const } : {}),

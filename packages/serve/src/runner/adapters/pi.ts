@@ -641,7 +641,7 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
           // replaced by an error the model would answer by running it again.
           const turn = call.parent === undefined && (await restoreOf(api.conversationId, hookContext).then(() => true, () => false)) ? turnOf(api.conversationId) : undefined;
           const schema = hostTools.find((tool) => tool.name === call.name)?.inputSchema;
-          return (await boundPiResult(result, windowOf(agent?.model), turn ? { turn, callId: call.id } : undefined, cutRuleOf(schema, call.arguments))) as never;
+          return (await boundPiResult(result, windowOf(agent?.model), turn ? { turn, callId: call.id } : undefined, { ...cutRuleOf(schema, call.arguments), ...(io.crosses ? { crosses: io.crosses } : {}) })) as never;
         },
       }),
       // An answer's cost is the runner's booking of its request, never pi's $0 for a model it has no price for: set on
@@ -845,6 +845,9 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
     },
     get stopped() {
       return stopping;
+    },
+    get turning() {
+      return state === "open_turn" && !stopping;
     },
     ...(hub ? { attach: hub.attach, background: hub.background } : {}),
     async send(text, options) {
@@ -1182,7 +1185,7 @@ export function piTool(tool: HostTool, io: PiSessionIO, attemptOf: (callId: stri
       }), letGo);
       // The answer's text within the bound for the calling agent's model (its window, when the host knows it), as the
       // tool bridge holds a bridged harness's; the host's record of the call (its tool_end) carries the same text.
-      const { text, truncated, bound } = await boundText(answer.text, max, Boolean(answer.isError), claim, cutRuleOf(tool.inputSchema, args));
+      const { text, truncated, bound } = await boundText(answer.text, max, Boolean(answer.isError), claim, { ...cutRuleOf(tool.inputSchema, args), ...(io.crosses ? { crosses: io.crosses } : {}) });
       // A call let go while the session stops its turn has no outcome: it gets no tool_end, so the stopped turn's end closes
       // it as interrupted, never as failed. One let go while the turn goes on (a script's deadline cut a nested call) ends
       // here, an error in the let-go words, so its record closes.

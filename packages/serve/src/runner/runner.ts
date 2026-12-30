@@ -49,6 +49,7 @@ import { clearWaitEnded, waitForBrowserWait } from "../browser-wait-ended.js";
 import { clearBrowserHeld } from "../browser-hold.js";
 import { wasPassedOn } from "../store/new-runner-wait.js";
 import { stoppedOnItsWay } from "../team-stop.js";
+import { BY_TEAM } from "../team.js";
 import type { Store } from "../store/index.js";
 import { RunnerClosing } from "../workspace/archil-claim.js";
 import { saidByHost } from "../goal-says.js";
@@ -1543,7 +1544,7 @@ export function startRunner(options: RunnerOptions): Runner {
    * in its journal, a reopen would find no turn to follow (its next claim would read the run as never started), so it
    * reads as a stop that is over (cancelled), as it read before a stop and a cancel were told apart.
    */
-  const endRun = async (claim: Claim, given: { state: "stopped" | "failed"; summary: string; outcome?: "stopped" | "cancelled"; cause?: FailureCause; byHost?: true }, take: readonly number[], withdrawnAs: "withdrawn" | "canceled" = "withdrawn", landed: () => void = () => {}, cost?: EndCost) => {
+  const endRun = async (claim: Claim, given: { state: "stopped" | "failed"; summary: string; outcome?: "stopped" | "cancelled"; cause?: FailureCause; runnerLost?: true; byHost?: true }, take: readonly number[], withdrawnAs: "withdrawn" | "canceled" = "withdrawn", landed: () => void = () => {}, cost?: EndCost) => {
     // Why the run ended, as its end and its row say it: cut of every secret the runner holds (an error's text may echo one).
     // A failed end always keeps a class: the one given, else internal, the class its run_ended line says for it
     // (announceEnd), so its served error names one (details.reason) as that line does.
@@ -1840,11 +1841,11 @@ export function startRunner(options: RunnerOptions): Runner {
    *  the run again. */
   /** Ends the run of `claim`, whose turn lost its runner `lost` times in a row, through lostEnded: said once, for its
    *  metric line, and kept among the endings a close waits on. */
-  const endLost = (claim: Claim, lost: number) => {
+  const endLost = (claim: Claim, lost: number, stopWaits: boolean) => {
     emit({ type: "lost-too-often", runId: claim.runId, epoch: claim.epoch, lost });
     const key = `${claim.runId}:${claim.epoch}`;
     endingClaims.add(key);
-    const ending = lostEnded(claim, lost);
+    const ending = lostEnded(claim, lost, stopWaits);
     endings.add(ending);
     void ending.finally(() => {
       endings.delete(ending);
@@ -1852,18 +1853,19 @@ export function startRunner(options: RunnerOptions): Runner {
     });
   };
 
-  const lostEnded = async (claim: Claim, lost: number) => {
+  const lostEnded = async (claim: Claim, lost: number, stopWaits: boolean) => {
     const only: EndOnly = { claim, landed: false, renewing: false };
     endOnly.add(only);
     try {
       // What its earlier claims spent, as their journal booked it (bookedOf): the failed row keeps it as the run's cost.
       const cost = await bookedOf(claim);
       // Its end in its journal with its class (endRun: an agentrun.end entry and the failed row in one commit), so its
-      // served error names it (details.reason platform), as a loop's end does. A final row ends the claim (its epoch
-      // moves on), so the end can't be appended after the row: it goes in the row's own commit. A journal that refuses
-      // that commit costs it the class on the row: endRun writes the row alone then, in words the served error reads its
-      // class from (run-failure.ts errorOfRow, lostTooOftenEndMessage). A lost claim (Fenced) writes neither.
-      await endRun(claim, { state: "failed", summary: lostTooOftenWords(lost), cause: "platform" }, [], "withdrawn", () => void (only.landed = true), cost);
+      // served error names it (details.reason platform, with runner_lost), as a loop's end does. A final row ends the
+      // claim (its epoch moves on), so the end can't be appended after the row: it goes in the row's own commit. A
+      // journal that refuses that commit costs it both on the row: endRun writes the row alone then, in words the served
+      // error reads its class from, without runner_lost (run-failure.ts errorOfRow, lostTooOftenEndMessage). With a
+      // person's stop waiting (`stopWaits`) the end leaves runner_lost out. A lost claim (Fenced) writes neither.
+      await endRun(claim, { state: "failed", summary: lostTooOftenWords(lost), cause: "platform", ...(stopWaits ? {} : { runnerLost: true as const }) }, [], "withdrawn", () => void (only.landed = true), cost);
       await store.flush();
       await announceEnd(claim, "platform");
     } catch (error) {
@@ -2611,6 +2613,8 @@ export function startRunner(options: RunnerOptions): Runner {
         // guard below does; short of that it lapses, one more lost runner, as a claim whose count could not be read does.
         const lost = lostRunners.get(claim.runId);
         const keepsLost = (lost === "unread" || (typeof lost === "number" && lost > 0)) && !liveHold(runs.get(claim.runId));
+        /** Whether a person's stop or cancel waits: an end it asked for is not named a lost runner's. */
+        const stopWaits = () => endingRow((rows.get(claim.runId) ?? []).filter((row) => row.takenAt === null)) !== undefined;
         const giveBack = async (said: boolean) => {
           if (!keepsLost) {
             await release(claim, keepsDeaths(claim)).then(() => {
@@ -2618,7 +2622,7 @@ export function startRunner(options: RunnerOptions): Runner {
             }, () => {});
             return;
           }
-          if (typeof lost === "number" && lost >= maxLostRunners && !claimsOver()) endLost(claim, lost);
+          if (typeof lost === "number" && lost >= maxLostRunners && !claimsOver()) endLost(claim, lost, stopWaits());
         };
         if (!(deadlines instanceof Map)) {
           emit({ type: "error", runId: claim.runId, step: "learning deadline", message: deadlines.unread });
@@ -2651,7 +2655,7 @@ export function startRunner(options: RunnerOptions): Runner {
         if (!stop && claim.labels && store.triggers && store.runs.workspace) {
           try {
             if ((await stoppedOnItsWay(store as unknown as Parameters<typeof stoppedOnItsWay>[0], claim.runId, claim.labels)) && (await noInputYet(claim)) && !(await store.commands(claim.runId, 0)).some((row) => row.kind === "stop" && row.takenAt !== null)) {
-              await sendCommand(store as CommandSink, claim.runId, { kind: "stop", body: {} });
+              await sendCommand(store as CommandSink, claim.runId, { kind: "stop", body: BY_TEAM });
               stop = endingRow((await store.commands(claim.runId, 0)).filter((row) => row.takenAt === null));
             }
           } catch (error) {
@@ -2685,7 +2689,7 @@ export function startRunner(options: RunnerOptions): Runner {
         // run over next reads again, this claim one more lost runner.
         if (lost === "unread" && !liveHold(runs.get(claim.runId))) continue;
         if (typeof lost === "number" && !liveHold(runs.get(claim.runId)) && lost >= maxLostRunners && !closed && !killed) {
-          endLost(claim, lost);
+          endLost(claim, lost, stop !== undefined);
           continue;
         }
         const before = runs.get(claim.runId);

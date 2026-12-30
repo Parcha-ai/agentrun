@@ -3,6 +3,7 @@
 // each origin's localStorage. It stays in memory and goes to the host's vault port; nothing here logs or returns a value.
 // Local storage needs a frame on its origin: a short-lived target is made at the origin and every request it makes is answered locally
 // (Fetch.fulfillRequest with an empty document), so nothing goes to the network and no script of the site runs.
+import { openDial, type Dialable } from "../core/dial.js";
 import { clampSessionCookieAgeMs, cookieKept, vaultOrigins, type CapturedState, type VaultCookie } from "../core/vault.js";
 
 export interface CdpLink {
@@ -11,9 +12,9 @@ export interface CdpLink {
   close(): void;
 }
 
-/** One websocket to the browser (its `sdkCdpUrl`). */
-export async function connectCdp(url: string, timeoutMs = 10_000): Promise<CdpLink> {
-  const socket = new WebSocket(url);
+/** One websocket to the browser at `target`: a CDP URL, or an attach target, dialled as openDial dials it. */
+export async function connectCdp(target: string | Dialable, timeoutMs = 10_000): Promise<CdpLink> {
+  const socket = openDial(typeof target === "string" ? { sdkCdpUrl: target } : target);
   // A socket nobody receives is closed: a handshake that finishes after the deadline, or a setup that fails, leaves no connection open.
   try {
     await new Promise<void>((resolve, reject) => {

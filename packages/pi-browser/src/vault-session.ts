@@ -79,7 +79,7 @@ export async function planRestore(rt: VaultRuntime | null, target: VaultTarget |
       let link: Awaited<ReturnType<typeof connectCdp>> | undefined;
       try {
         await within((async () => {
-          link = await connectCdp(attached.sdkCdpUrl);
+          link = await connectCdp(attached);
           const counts = await restoreCdpState(link, kept, checked.origins, rt.now(), rt.maxAgeMs);
           rt.warn(`the session vault restored ${counts.cookies} cookies and ${counts.origins} origins of local storage (dropped: ${counts.droppedExpired} expired, ${counts.droppedAged} aged, ${counts.droppedOutside} outside the origins)`);
         })(), rt.restoreMs, () => link?.close());
@@ -127,7 +127,7 @@ export function captureFor(rt: VaultRuntime, target: VaultTarget | undefined | (
       const off = gate?.onChange((now) => { if (now === "person") interrupted = true; });
       try {
         const attached = await provider.attach(ref, stop.signal);
-        link = await connectCdp(attached.sdkCdpUrl);
+        link = await connectCdp(attached);
         if (stop.signal.aborted) { link.close(); return; }
         state = await captureCdpState(link, checked.origins, capturedAt);
       } finally { off?.(); }
