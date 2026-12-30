@@ -40,6 +40,6 @@ for _ in $(seq 90); do C=$(api "runs/$RUN" --jq '.conclusion // empty'); [ -n "$
 unset_setup
 [ "$C" = success ] || { echo "STOP: the set-up job ended with '$C': https://github.com/$R/actions/runs/$RUN . The reviewer is off."; exit 1; }
 echo "The agent is made."
-read -rp "Type on to switch the reviewer on, at most 20 reviews and 10 dollars a day (anything else leaves it off): " Y
+read -rp "Type on to switch the reviewer on, without a limit for a day, at most 6 dollars for one review (anything else leaves it off): " Y
 if [ "$Y" = on ]; then gh variable set REREVIEW_CLEANUP -R $R --body on; gh variable set REREVIEW_ON -R $R --body on; echo "DONE. It is ON. Off again: gh variable set REREVIEW_ON -R $R --body off"
 else echo "DONE. It is OFF. On: gh variable set REREVIEW_CLEANUP -R $R --body on; gh variable set REREVIEW_ON -R $R --body on"; fi

@@ -466,7 +466,8 @@ def busy(e): return str(e).rsplit(" ", 1)[-1] in ("429", "503", "529")
 def room(ar, agent, runs, usd, each, most):
     """"go", "wait" or "full" for one more run, over every repository the agent reviews: at most `runs` a day (UTC) and `usd`
     dollars, at most `most` at once. A run whose bill is not known yet, and the new one, count with `each` dollars. That
-    is more than one mostly costs and less than its cap: a wild one can pass the day's sum once, and then nothing starts."""
+    is more than one mostly costs and less than its cap: a wild one can pass the day's sum once, and then nothing starts.
+    Without a number in the settings there is no limit for the day."""
     today, n, spent, unknown, at = time.strftime("%Y-%m-%d", time.gmtime()), 0, 0.0, 0, ""
     while True:
         a = ar("GET", f"/agents/{agent}/runs?limit=100" + (f"&cursor={urllib.parse.quote(at, safe='')}" if at else "")); L = [r for r in a["runs"] if r["created_at"][:10] == today]
@@ -647,7 +648,7 @@ def main_run():
             ar = Http(conf("AGENTRUN_BASE_URL"), env("AGENTRUN_API_KEY"))
             agent, revision = reviewer(ar); cap = float(conf("CAP_USD", "6")); minutes = int(conf("MINUTES", "15"))
             code, words = sealed(texts(d, base, last, head, drop, names))
-            in_turn(ar, agent, int(conf("DAY_RUNS", "20")), float(conf("DAY_USD", "10")), float(conf("COUNT_USD", "1")), int(conf("AT_ONCE", "2")), minutes)
+            in_turn(ar, agent, float(conf("DAY_RUNS", "inf")), float(conf("DAY_USD", "inf")), float(conf("COUNT_USD", "1")), int(conf("AT_ONCE", "2")), minutes)
             a = ask(ar, agent, revision, code, message(repo, pull, base, last, head, len(words), joined, open_, names, by_person), f"rereview-{repo.replace('/', '-')}-{n}-{head}-{k}", cap, minutes, network)
         elif last not in {o["read"] for o in own}: raise Stop("nothing of this pull request itself has changed since the other reviewer read it")  # green without a run only after a reading of our own
         else: a = {"summary": "This push changes nothing of the pull request itself, and nothing was open.", "findings": [], "earlier": [], "read": []}; words = ()

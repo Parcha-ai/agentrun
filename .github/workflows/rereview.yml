@@ -14,9 +14,7 @@ env:
   AGENTRUN_BASE_URL: https://api.agentrun.ai/v2
   EGRESS: server # this code is public, so the server's own list of hosts will do
   CAP_USD: '6' # a run's most; the server refuses to start one with less room than its model could use
-  DAY_USD: '10'
-  DAY_RUNS: '20'
-  AT_ONCE: '2'
+  AT_ONCE: '2' # the others wait their turn; DAY_RUNS and DAY_USD would set a limit for a day
 jobs:
   who:
     if: vars.REREVIEW_ON == 'on' && github.event.issue.pull_request && startsWith(github.event.comment.body, '@agentrun-reviewer')

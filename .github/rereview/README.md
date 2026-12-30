@@ -17,8 +17,8 @@ reviewed" is red and means that nobody has looked at this commit; ask again. The
 `rereview.yml` runs `rereview.py` as it is on the default branch. It packs the pull request's code as plain text files, starts
 one run of the agent in `agent.json` on AgentRun, and writes the review and the check. The code is never run. The files
 sent are deleted when the review ends; the run keeps its own copy, which goes when the clean-up deletes the run. The agent has a shell that only reads. If the workspace holds no agent that is word for
-word the one in `agent.json`, nothing starts. At most two reviews run at once and the rest wait; at the day's limit of runs
-or dollars the review says so on the pull request.
+word the one in `agent.json`, nothing starts. At most two reviews run at once and the rest wait.
+There is no limit for a day; `DAY_RUNS` and `DAY_USD` in the workflow set one, and at it the review says so on the pull request.
 
 `rereview-cleanup.yml` deletes the runs after a day. Runs that failed, and those named in `REREVIEW_KEEP`, stay seven days.
 `rereview-setup.yml` makes the agent, by hand, once.

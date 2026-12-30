@@ -290,8 +290,17 @@ class T(unittest.TestCase):
     def test_day(self):
         now, old = time.strftime("%Y-%m-%dT00:00:01Z", time.gmtime()), "2026-01-01T00:00:00Z"
         for items, runs in (([now] * 14 + [old] * 9, 1), ([now] * 20, 0), (None, 0)):
-            w = self.none(today={"runs": [{"created_at": x, "cost": {"usd": 0.1}} for x in items], "next_cursor": None} if items is not None else {}); self.assertEqual(len(w.runs), runs); self.assertEqual(w.sent == {}, not runs)
+            with mock.patch.dict(os.environ, {"DAY_RUNS": "20", "DAY_USD": "10"}): w = self.none(today={"runs": [{"created_at": x, "cost": {"usd": 0.1}} for x in items], "next_cursor": None} if items is not None else {})
+            self.assertEqual(len(w.runs), runs); self.assertEqual(w.sent == {}, not runs)
             if not runs: self.unread(w); c, = [b["body"] for m, p, b in w.log if m == "POST" and p.endswith("/issues/3/comments")]; self.assertIn("used up" if items else "could not be read", c)  # never silence
+
+    def test_no_limit_for_a_day(self):
+        """None in the settings: the 501st of a day starts, a thousand dollars spent; two at once still holds."""
+        now = time.strftime("%Y-%m-%dT00:00:01Z", time.gmtime()); L = {"runs": [{"created_at": now, "cost": {"usd": 2}}] * 500, "next_cursor": None}
+        w = self.none(today=L); self.assertEqual((len(w.runs), w.closed[0]["conclusion"]), (1, "success")); inf = float("inf")
+        self.assertEqual(R.room(lambda m, p: {"runs": [L["runs"][0]] * 2 if "&status=queued" in p else L["runs"], "next_cursor": None}, "a", inf, inf, 1, 2), "wait")
+        with open(os.path.join(os.path.dirname(R.__file__), "../workflows/rereview.yml")) as f: y = f.read()
+        self.assertNotIn("DAY_RUNS:", y); self.assertNotIn("DAY_USD:", y)
 
     def test_day_over_pages(self):
         """More runs a day than one page of the list holds."""
