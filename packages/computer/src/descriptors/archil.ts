@@ -14,6 +14,8 @@ export const ARCHIL = defineProvider({
 	// The region its sandboxes and disks are in (aws-us-east-1): required, with no default, since a key is for one region
 	// and a disk mounts only in its own. A server that names none has the provider not set up.
 	settings: [{ name: "archilRegion", option: "region", required: true }],
+	// What the provider says that is no failure.
+	notes: { option: "onNote" },
 	metered: true,
 	// Each sandbox sized as asked, its create's vcpuCount and memSizeMiB (archil.ts create): 1 to 32 whole vCPUs, 256 to
 	// 65536 MiB. Source: pypi.org/project/archil/0.22.0 (size catalog 12-07); an account's limits can be narrower.

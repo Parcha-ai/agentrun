@@ -349,6 +349,9 @@ export const computerStartingWords = ({ provider, kind }: Pick<ComputerSaid, "pr
  *  say the folder was kept. A desktop's or a phone's say it as they always have. */
 const savedCopy = ({ kind, folder }: Replaced): boolean => kind === "sandbox" && folder === "sync";
 
+/** The run's folder where the computer before was still being paused as the new one took it (Replaced.unsaved). */
+const KEPT_AS_SAVED = "The run folder is kept as it was last saved; the newest changes made on the one before may be missing.";
+
 /** The run's timeline phase once its claim's computer is connected (computerForClaim's onConnected): what it says it
  *  is, in its hello's own facts, such as "The phone is ready: Android 15 (arm64), from Phone harness." A computer that
  *  replaced an earlier claim's (`replaced`) says it is a new one and the one before is gone with what was on it, never
@@ -377,7 +380,7 @@ export const computerReadyWords = ({ provider, kind, hello, replaced, kept }: Co
           : "";
   // Another runner still holds the one before and ends it: still there for now, so never said gone.
   const before = replaced.elsewhere ? "; nothing on the one before comes with it." : ": the one before is gone, with what was on it.";
-  const folder = !replaced.folder ? "" : savedCopy(replaced) ? " It starts with the run folder as it was last saved." : " The run folder is kept.";
+  const folder = !replaced.folder ? "" : savedCopy(replaced) ? " It starts with the run folder as it was last saved." : replaced.unsaved ? ` ${KEPT_AS_SAVED}` : " The run folder is kept.";
   return `${ready}${why} It's a new ${kind}${before}${folder}`;
 };
 
@@ -398,12 +401,14 @@ export const computerKeptWords = (kind: KeptKind): string => `The ${kind} is kep
 export const computerReplacedNote = (replaced: Replaced): string => {
   const { kind, folder } = replaced;
   const gone = `${SERVER_NOTE_LABEL}your computer was replaced. The earlier one is gone, with its`;
-  if (kind !== "sandbox") return `${gone} screen and refs. Look at the screen again before acting.${folder ? " The run folder is kept." : ""}`;
+  if (kind !== "sandbox") return `${gone} screen and refs. Look at the screen again before acting.${folder ? ` ${replaced.unsaved ? KEPT_AS_SAVED : "The run folder is kept."}` : ""}`;
   const left = !folder
     ? "Check its files again before relying on them."
     : savedCopy(replaced)
       ? "The new one starts with the run folder as it was last saved; anything outside it is gone."
-      : `The run folder is kept; anything outside it is gone.${replaced.found ? " Check its files again before relying on them." : ""}`;
+      : replaced.unsaved
+        ? `${KEPT_AS_SAVED} Anything outside it is gone. Check its files again before relying on them.`
+        : `The run folder is kept; anything outside it is gone.${replaced.found ? " Check its files again before relying on them." : ""}`;
   return `${gone} files and processes. ${left}`;
 };
 
