@@ -1,0 +1,132 @@
+// A place shared while the agent works ends with the turn or a stop, whichever comes first, and an answer beside either
+// leaves none: each pair in both orders, by a server's store and a runner's. A message that opens no turn leaves it. Every
+// place here is the Brandenburg Gate's.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { commitWrites } from "@earendil-works/pi-durable/testing";
+import { liveKey, liveOverKey } from "../dist/live-place-keys.js";
+import { liveRows } from "../dist/live-place.js";
+import { HOLD_TURN, KINDS } from "../dist/runner/journal-kinds.js";
+import { CommandRaced, RunFinal } from "../dist/store/index.js";
+import { queued, storeOn, T0 } from "./store-helpers.mjs";
+import { client, onPostgres, schemaOf } from "./store-target.mjs";
+
+const given = { latitude: 52.52, longitude: 13.38, accuracy_m: 1000, at: new Date(T0).toISOString(), live: true };
+
+/** A server's store and a runner's on one database, and `begin`: a run at work whose person shares a place or not yet,
+ *  with the three writes as each side makes them. */
+async function sides(t) {
+  const { store: server, file } = await storeOn(t);
+  const { store: runner } = await storeOn(t, { file, role: "runner" });
+  const begin = async (id, shares) => {
+    await queued(server, id);
+    const journal = runner.journal(await runner.claim(id, "runner-a", { leaseMs: 30_000 }));
+    await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }], BACKGROUND_CONTEXT);
+    if (shares) for (const [key, value] of Object.entries(await liveRows(server, id, "ada", given, T0))) if (value) await server.settings.put(key, value);
+    const over = await journal.mintId();
+    const entry = (kind) => commitWrites(journal, [{ type: "entry", value: { id: over, conversationId: 1, kind, data: {} } }], BACKGROUND_CONTEXT);
+    const questionMark = await server.runs.listMark(id);
+    const settings = await liveRows(server, id, "ada", given, T0);
+    return {
+      answer: () => server.command(id, { kind: "steer", body: { text: "Here.", message_id: `m-${id}`, reopens: false } }, { by: "ada", questionMark, settings }),
+      stop: () => server.command(id, { kind: "stop" }),
+      // The turn's end that ends the run, the pause at its cap, and the hold for an attached client.
+      end: () => {
+        journal.stage({ run: { state: "ended", summary: "done" }, effect: over });
+        return entry(KINDS.end);
+      },
+      cap: () => {
+        journal.stage({ run: { state: "parked", summary: "at its cap" }, effect: over });
+        return entry(KINDS.budget);
+      },
+      hold: () => entry(HOLD_TURN),
+      why: () => server.settings.get(liveOverKey(id)),
+      left: () => server.settings.get(liveKey(id)),
+    };
+  };
+  return { begin, server, schema: schemaOf(file) };
+}
+
+/** Both writes, the first asked first: on SQLite, which has one writer, the second once the first is done. */
+async function together(t, schema, id, first, second) {
+  if (!onPostgres) return [...await Promise.allSettled([first()]), ...await Promise.allSettled([second()])];
+  const holder = await client(schema);
+  t.after(() => holder.end());
+  await holder.query("BEGIN");
+  assert.equal((await holder.query("SELECT 1 FROM settings WHERE key = $1 FOR UPDATE", [liveKey(id)])).rowCount, 1);
+  const both = [];
+  for (const write of [first, second]) {
+    both.push(write());
+    both.at(-1).catch(() => undefined);
+    for (const until = Date.now() + 8_000; ; await new Promise((resolve) => setTimeout(resolve, 20))) {
+      const { rows } = await holder.query("SELECT COUNT(*)::int AS n FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid WHERE NOT l.granted AND split_part(a.application_name, ':', 2) = $1", [schema]);
+      if (rows[0].n >= both.length) break;
+      assert.ok(Date.now() < until, `${rows[0].n} wait, not ${both.length}`);
+    }
+  }
+  await holder.query("COMMIT");
+  return Promise.allSettled(both);
+}
+
+const WORDS = { answer: "an answer", stop: "a stop", end: "end", cap: "pause at its cap", hold: "hold for an attached client" };
+for (const end of ["end", "cap", "hold"]) for (const act of ["answer", "stop"]) {
+  test(`${WORDS[act]} beside the turn's ${WORDS[end]}, in either order: the shared place ends with the turn`, { timeout: 60_000 }, async (t) => {
+    const { begin, schema } = await sides(t);
+    for (const order of [[act, end], [end, act]]) {
+      const id = `run-${order.join("-")}`;
+      const run = await begin(id, true);
+      const [first, second] = await together(t, schema, id, run[order[0]], run[order[1]]);
+      assert.equal(first.status, "fulfilled", `${order[0]} first: ${first.reason}`);
+      // Asked second, the end is written; what comes after it is refused for it, but a stop of a run that only waits.
+      if (order[1] === end || (act === "stop" && end !== "end")) assert.equal(second.status, "fulfilled", `${order[1]} second: ${second.reason}`);
+      else assert.ok(second.reason instanceof (act === "answer" ? CommandRaced : RunFinal), `${second.reason}`);
+      assert.equal(await run.left(), undefined, order.join(", then "));
+    }
+  });
+}
+
+test("a first answer that shares, beside the turn's end: the end is written, and no place is left", { timeout: 60_000 }, async (t) => {
+  const { begin } = await sides(t);
+  for (let round = 0; round < 12; round += 1) {
+    const run = await begin(`run-${round}`, false);
+    const over = ["end", "cap", "hold"][round % 3];
+    const endFirst = round % 2 === 0;
+    const writes = endFirst ? [run[over], run.answer] : [run.answer, run[over]];
+    const done = await Promise.allSettled(writes.map((write) => write()));
+    const [ended, answer] = endFirst ? done : [done[1], done[0]];
+    assert.equal(ended.status, "fulfilled", `round ${round}: ${ended.reason}`);
+    assert.ok(answer.status === "fulfilled" || answer.reason instanceof CommandRaced, `round ${round}: ${answer.reason}`);
+    assert.equal(await run.left(), undefined, `round ${round}`);
+  }
+});
+
+test("a message that would open a run at work is refused, and the place shared in its turn is still there", { timeout: 60_000 }, async (t) => {
+  const { begin, server } = await sides(t);
+  const run = await begin("run-works", true);
+  const shared = await run.left();
+  assert.ok(shared);
+  await assert.rejects(server.runs.reopen("run-works", { kind: "steer", body: { text: "Go on." } }), RunFinal);
+  assert.deepEqual(await run.left(), shared);
+});
+
+test("an event that brings the run a message ends the shared place in the same write", { timeout: 60_000 }, async (t) => {
+  const { begin, server } = await sides(t);
+  const run = await begin("run-event", true);
+  const { agentId } = await server.runs.get("run-event");
+  await server.triggers.create({ id: "trg-1", agentId, name: "hook", enabled: true, source: { kind: "webhook" }, target: {}, nextAt: null, catchupWindowS: 3600 });
+  await server.triggers.record("trg-1", [{ key: "k-1", by: "webhook", nominalAt: T0, status: "due", attrs: {} }]);
+  const send = (key) => server.triggers.message({ triggerId: "trg-1", key }, "run-event", { kind: "steer", body: { text: "Where are they?" } }, { max: 5, reason: "full" });
+  assert.equal(await send("k-none"), undefined);
+  assert.ok(await run.left(), "one that is not delivered ends nothing");
+  assert.equal((await send("k-1"))?.sent, true);
+  assert.deepEqual([await run.left(), await run.why()], [undefined, "other"]);
+});
+
+test("an answer that shares while an earlier message still waits shares nothing: whose that is, is not known", { timeout: 60_000 }, async (t) => {
+  const { begin, server } = await sides(t);
+  const run = await begin("run-waits", false);
+  await server.command("run-waits", { kind: "steer", body: { text: "Where are they?" } }, { by: "bob" });
+  await server.command("run-waits", { kind: "steer", body: { text: "Here." } }, { by: "ada", settings: await liveRows(server, "run-waits", "ada", given, T0) });
+  assert.deepEqual([await run.left(), await run.why()], [undefined, "other"]);
+});
