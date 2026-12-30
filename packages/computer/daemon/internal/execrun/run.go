@@ -73,7 +73,7 @@ func Run(ctx context.Context, spec Spec) (Result, error) {
 		return Result{}, rpc.Errorf(rpc.KindAborted, "exec.run was cancelled before it started")
 	}
 	startCtx, cancelStart := context.WithDeadline(ctx, deadline)
-	g, err := Start(startCtx, Program{Argv: spec.Argv, Cwd: spec.Cwd, Env: spec.Env, User: spec.User}, nil, stdout.writer, stderr.writer)
+	g, err := start(startCtx, Program{Argv: spec.Argv, Cwd: spec.Cwd, Env: spec.Env, User: spec.User}, nil, stdout.writer, stderr.writer, 0)
 	cancelStart()
 	stdout.collect()
 	stderr.collect()

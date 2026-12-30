@@ -53,10 +53,11 @@ for (const harness of ["pi", "claude-agent"]) {
     assert.ok(run.cost.usd <= AT[harness].cap, run.shown);
   });
 
+  // The second request fits by the first one's bill and its call is refused too; the third does not fit, so the run waits.
   test(`${harness}: a run that waits at its cap and is raised counts from the earlier bill, and its next tool call runs`, { timeout: 200_000, skip: harness !== "pi" && noSetpriv }, async (t) => {
-    const run = await longRun(t, harness, { cap: 0.26, calls: 2, raiseTo: 0.36 });
-    assert.deepEqual([run.waited, run.status, run.written, run.budget_refused_calls], ["input_required", "completed", 1, 1], run.shown);
-    assert.ok(run.cost.usd <= 0.36, run.shown);
+    const run = await longRun(t, harness, { cap: 0.26, calls: 3, raiseTo: 0.65, billedAt: () => 120_000 });
+    assert.deepEqual([run.waited, run.status, run.written, run.budget_refused_calls], ["input_required", "completed", 1, 2], run.shown);
+    assert.ok(run.cost.usd <= 0.65, run.shown);
   });
 }
 

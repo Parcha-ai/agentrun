@@ -130,7 +130,7 @@ import { createReleaseWindow, type ReleaseRoom, type SettleHook } from "./loop/r
 import { createStopControl } from "./loop/stop.js";
 import { type AskOptions, jobEndEntry, jobEndKept, keepJobEnd, lookBackAtOpen, lookBackSteps, reflectionOpen } from "./loop/look-back.js";
 import { carriedRecordCut, heldCrossing, type HeldRedact, messageRecords, mustHold, requestCut } from "./redact.js";
-import { CHILD_ASKS_NOBODY, CALLS_CUT_BY_STOP, deniedText as setToDenyText, CUT_BY_STOP, ENDED_WHILE_WAITING, refusedText, STOPPED_WHILE_WAITING } from "../refusal-words.js";
+import { CHILD_ASKS_NOBODY, CHILD_NEVER, CALLS_CUT_BY_STOP, deniedText as setToDenyText, CUT_BY_STOP, ENDED_WHILE_WAITING, refusedText, STOPPED_WHILE_WAITING } from "../refusal-words.js";
 import { ADAPTER_API } from "../turn-end.js";
 import { providerStatus } from "../key-refusal.js";
 import { endedOnModelLogin, MODEL_LOGIN_FAILURES, modelLoginStop } from "../model-access.js";
@@ -617,7 +617,8 @@ export type AdapterRun = PiRun & {
   readonly shutDown?: () => boolean;
   /** LoopDeps.claimGone. */
   readonly claimGone?: AbortSignal;
-  /** LoopDeps.clientsAttached: told by the run's front as clients attach and leave. */
+  /** Told by the run's front as clients attach and leave: whether any is attached now (LoopDeps.heldForClients is told of
+   *  it with whether a turn works). Absent where no loop gave one. */
   readonly clientsAttached?: (attached: boolean) => void;
   /** LoopDeps.handBack: a request the run needs refused because the runner is closing hands the run back to resume
    *  (claim-secrets.ts: the plan's renewal). Absent where no loop gave one. */
@@ -1270,10 +1271,38 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     askParking = true;
     return undefined;
   };
+  /** What the claim rests on, while it does: its clients' next message, the person's answer, a computer's owner, or the
+   *  message that opened the run again. Empty while a turn works, or anything else of the run's own. */
+  const restsOn = new Set<"clients" | "answer" | "owner" | "message">();
+  /** A client is attached to the run's front (AdapterRun.clientsAttached). */
+  let clientOn = false;
+  let heldTold = false;
+  /** Tells LoopDeps.heldForClients when its answer changed. */
+  const tellHeld = (): void => {
+    const held = clientOn && restsOn.size > 0;
+    if (held === heldTold) return;
+    heldTold = held;
+    deps.heldForClients?.(held);
+  };
+  const rests = (on: "clients" | "answer" | "owner" | "message", now: boolean): void => {
+    if (now) restsOn.add(on);
+    else restsOn.delete(on);
+    tellHeld();
+  };
+  /** `wait`, the claim at rest on `on` until it settles. `waits`: false where there is nothing to wait for. */
+  const restingOn = async <T>(on: "owner" | "message", wait: Promise<T>, waits = true): Promise<T> => {
+    rests(on, waits);
+    try {
+      return await wait;
+    } finally {
+      rests(on, false);
+    }
+  };
   const { endWait, waitInClaim, parkOnAsk, cutAtQuestion } = createPersonWait({
     options, now, said, parkingOnAsk, answerHeld, unreadSteers, steersTaken, parkClaim, openEndedBeforePark,
     settlePlacing: (ms, rows) => settlePlacing(ms, rows),
     standsAtAsk: () => standsAtAsk(),
+    waitsOnPerson: (on) => rests("answer", on),
     endCut: async (calls) => {
       for (const callId of calls) await cliRecord?.end(callId, "interrupted");
     },
@@ -1677,6 +1706,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             markHold = undefined;
           }
           if (go) tell();
+          // At rest once the turn's end and its hold are on their way to the record, a message placed since not waiting.
+          rests("clients", go);
           return go;
         }, [stopping, shut]);
         if (ended || !waiting() || !((leftToClaim() && attached.held()) || attached.idle?.())) break;
@@ -1691,6 +1722,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       }
     } finally {
       holding = false;
+      rests("clients", false);
       await told;
     }
     return !ended && afterTurn.length > 0 && !loopStop.snapshot.reason && !deps.signal.aborted;
@@ -2408,7 +2440,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             await deps.flush();
           },
         });
-        const runOf: AdapterRun = { harness, escape, falDelivery, registry, setModels: (given) => void ([models, modelsSet] = [given, true]), summariseAll: (all) => void (summariseAll = all), ledger, redact: deps.redact, signal: deps.signal, stopped: AbortSignal.any([deps.signal, stopAbort.signal]), phase, sandbox, computerMade, rowSummaryOn,...(deps.incarnation ? { incarnation: deps.incarnation } : {}), ...(deps.handBack ? { handBack: deps.handBack } : {}), ...(deps.passOn ? { passOn: deps.passOn } : {}), ...(deps.stillHolds ? { stillHolds: deps.stillHolds } : {}), ...(deps.claimLost ? { claimLost: deps.claimLost } : {}), ...(deps.claimGone ? { claimGone: deps.claimGone } : {}), shutDown, ...(deps.clientsAttached ? { clientsAttached: deps.clientsAttached } : {}), endCut };
+        const runOf: AdapterRun = { harness, escape, falDelivery, registry, setModels: (given) => void ([models, modelsSet] = [given, true]), summariseAll: (all) => void (summariseAll = all), ledger, redact: deps.redact, signal: deps.signal, stopped: AbortSignal.any([deps.signal, stopAbort.signal]), phase, sandbox, computerMade, rowSummaryOn,...(deps.incarnation ? { incarnation: deps.incarnation } : {}), ...(deps.handBack ? { handBack: deps.handBack } : {}), ...(deps.passOn ? { passOn: deps.passOn } : {}), ...(deps.stillHolds ? { stillHolds: deps.stillHolds } : {}), ...(deps.claimLost ? { claimLost: deps.claimLost } : {}), ...(deps.claimGone ? { claimGone: deps.claimGone } : {}), shutDown, ...(deps.heldForClients ? { clientsAttached: (attached: boolean) => { clientOn = attached; tellHeld(); } } : {}), endCut };
         // The spec, its MCP claim step among it (mcpForClaim, before the session opens). A refusal there ends the run in its
         // words with nothing sent; a claim lost during its refresh ends the loop with nothing more written. A claim the spec
         // refuses (ClaimRefused: a handed sign-in that won't read back) ends the run in its words too.
@@ -3704,10 +3736,12 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             record.inChild(call.callId, call.conversation);
             // A sub-agent's call that comes once the run is stopped is held, never asked about: its card could not be answered.
             if (loopStop.snapshot.reason) return { park: true };
-            // The person is asked by the run's own conversation alone, as pi's sub-agents are never given the tool.
-            if (endsTurn(call.tool)) {
-              await record.refused(call.callId, call.tool, call.args ?? {}, false, CHILD_ASKS_NOBODY).catch(unlessSealed);
-              return { deny: CHILD_ASKS_NOBODY };
+            // The person is asked, and the run woken or led, by its own conversation alone, as pi's sub-agents are never
+            // given the tools.
+            const never = endsTurn(call.tool) ? CHILD_ASKS_NOBODY : Object.hasOwn(CHILD_NEVER, call.tool) ? CHILD_NEVER[call.tool] : undefined;
+            if (never !== undefined) {
+              await record.refused(call.callId, call.tool, call.args ?? {}, false, never).catch(unlessSealed);
+              return { deny: never };
             }
           }
           const answer = await bridgeGate(call, hookContext);
@@ -4064,7 +4098,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // stopped, and a lost claim leaves it for the next claim.
         if (heldNow && (heldNow.state() === "waiting" || (heldBeforeStart && heldNow.state() === "released"))) {
           const aborted = new Promise<void>((resolve) => (deps.signal.aborted ? resolve() : deps.signal.addEventListener("abort", () => resolve(), { once: true })));
-          const waited = await heldNow.untilStarted(Promise.race([stopping, aborted, harness.closed]));
+          const waited = await restingOn("owner", heldNow.untilStarted(Promise.race([stopping, aborted, harness.closed])), heldNow.state() === "waiting");
           // Set by stop() during the wait: read past the narrowing TypeScript did before it.
           const cut = loopStop.snapshot.reason as StopReason | undefined;
           if (cut?.kind === "command") return await writeEnd(harness, root, gate, stopEnd(cut.cancel), [cut.commandId], await cutRows(claim, spec, "stopped"));
@@ -4143,7 +4177,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // runner reads on a later poll is waited for (or the run's stop, park or loss).
           if (firstInputPlaced && !reopen.sent) {
             const lost = new Promise<void>((resolve) => (deps.signal.aborted ? resolve() : deps.signal.addEventListener("abort", () => resolve(), { once: true })));
-            const woke = await Promise.race([firstInputPlaced.then(() => true), stopping.then(() => false), parking.then(() => false), harness.closed.then(() => false, () => false), lost.then(() => false)]);
+            const woke = await restingOn("message", Promise.race([firstInputPlaced.then(() => true), stopping.then(() => false), parking.then(() => false), harness.closed.then(() => false, () => false), lost.then(() => false)]));
             // Woken with nothing placed (the reopen's own message refused or left): the claim sends nothing into the
             // session that never started, asks nothing of it, and ends the run on the end it had before (a stop's, or its
             // learned workflow's answer). A message handed over from here on is the run's next claim's (`later`), never
@@ -5037,8 +5071,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // Until the run returns: a steer after the hand-back would start a turn its end then cuts, too.
           handingBack = true;
           const handBack = computerNow.heldAtEnd(Promise.race([stopping, aborted, harness.closed]));
-          if (delivering && spec.computer?.hold && spec.computer.hold.state() !== "agent") await falDelivery.duringHold(paidUnder, handBack);
-          else await handBack;
+          const personHas = spec.computer?.hold !== undefined && spec.computer.hold.state() !== "agent";
+          await restingOn("owner", delivering && personHas ? falDelivery.duringHold(paidUnder, handBack) : handBack, personHas);
           // Set by stop() during the wait: read past the narrowing TypeScript did before it.
           const cut = loopStop.snapshot.reason as StopReason | undefined;
           if (cut?.kind === "command") return await writeEnd(harness, root, gate, stopEnd(cut.cancel), [cut.commandId], await cutRows(claim, spec, "stopped"));
@@ -5051,7 +5085,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           const aborted = new Promise<void>((resolve) => (deps.signal.aborted ? resolve() : deps.signal.addEventListener("abort", () => resolve(), { once: true })));
           handingBack = true;
           const release = heldNow.heldAtEnd(Promise.race([stopping, aborted, harness.closed]));
-          const waited = delivering && heldNow.state() !== "released" ? await falDelivery.duringHold(paidUnder, release) : await release;
+          const ownerHas = heldNow.state() !== "released";
+          const waited = await restingOn("owner", delivering && ownerHas ? falDelivery.duringHold(paidUnder, release) : release, ownerHas);
           const cut = loopStop.snapshot.reason as StopReason | undefined;
           if (cut?.kind === "command") return await writeEnd(harness, root, gate, stopEnd(cut.cancel), [cut.commandId], await cutRows(claim, spec, "stopped"));
           if (cut || deps.signal.aborted || waited === "cut") return await interrupted(cut?.kind ?? "its claim's signal aborted");
