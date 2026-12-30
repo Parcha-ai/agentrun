@@ -92,7 +92,7 @@ test('kept results weigh each file by its own tests, whatever their names: the m
   const root = join(scratch, 'kept');
   write(join(root, 'packages/a/test/one.test.mjs'), "describe('a', { concurrency: 4 }, () => {}); describe('b', { concurrency: 2 }, () => {});");
   write(join(root, 'packages/a/test/two.test.mjs'), "test('the same name', () => {});");
-  const line = (file, ms, more = {}) => JSON.stringify({ type: 'pass', name: 'the same name', of: `/home/runner/_work/repo/repo/packages/a/test/${file}.test.mjs`, ms, ...more });
+  const line = (file, ms, more = {}) => JSON.stringify({ type: 'pass', name: 'the same name', of: `/work/repo/repo/packages/a/test/${file}.test.mjs`, ms, ...more });
   const run = (one, two) => [line('one', one), line('one', one, { type: 'fail' }), line('one', 2 * one, { suite: true }), line('two', two), line('gone', 9_000), JSON.stringify({ type: 'end', counts: {} })].join('\n') + '\n';
   assert.deepEqual(keptTimes(root, [run(20_000, 1_000), run(40_000, 3_000), run(60_000, 2_000)]), { 'packages/a/test/one.test.mjs': 20, 'packages/a/test/two.test.mjs': 2 });
   assert.deepEqual(keptTimes(root, []), {});
