@@ -624,6 +624,8 @@ export interface AttachContext extends CallContext {
 	claim?: ComputerClaim;
 	/** Told once when the computer is still being paused, before attach waits for the pause to end and resumes it. */
 	onParking?: () => void;
+	/** Told after each read of that wait that did not end it: the pause still under way, or the code of a read that failed. */
+	onParkingRead?: (last: "pausing" | ComputerErrorCode) => void;
 	/**
 	 * Asked after onParking, once that pause has ended and before anything is sent to the computer: false when the caller
 	 * no longer has it (another claim took it meanwhile). Attach then answers aborted and leaves the computer untouched.

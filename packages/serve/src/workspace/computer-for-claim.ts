@@ -2195,7 +2195,7 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
 /** The computer an earlier claim of the run kept at its park (`kept`), attached again through `provider` and connected;
  *  `refused`, the provider's words, when it refuses to attach it or reads it gone though there (a vendor's stop); or undefined when its provider no longer has it or it
  *  does not connect (one that does not is deleted). */
-async function keptLaunch(provider: ComputerProvider, kept: Pick<Kept, "id" | "name">, signal: AbortSignal | undefined, ended: EndInterval, attaches?: AttachMarks, wait?: Pick<AttachContext, "onParking" | "onWake">, handed?: { readonly withinMs: number; readonly awayMs: () => number; readonly bounds: ReconnectBounds }): Promise<ProviderComputer | { readonly refused: string } | undefined> {
+async function keptLaunch(provider: ComputerProvider, kept: Pick<Kept, "id" | "name">, signal: AbortSignal | undefined, ended: EndInterval, attaches?: AttachMarks, wait?: Pick<AttachContext, "onParking" | "onParkingRead" | "onWake">, handed?: { readonly withinMs: number; readonly awayMs: () => number; readonly bounds: ReconnectBounds }): Promise<ProviderComputer | { readonly refused: string } | undefined> {
   const ref = { id: kept.id, name: kept.name };
   // Handed over by a runner that stopped: it dials here once its daemon tries again, so it is waited for, then held to
   // what any computer that comes back is (comeBack): the provider still has it, and it did not start again meanwhile.
@@ -2244,6 +2244,9 @@ function savesTold(provider: ComputerProvider, failed: (code: string) => void): 
     },
   });
 }
+
+/** How long a claim waits for a computer's pause to end before the log says that it still does, and what was read last. */
+const LONG_PAUSE_SECONDS = 60;
 
 /** How long a closing runner waits for the row that keeps its computer before it goes on to end the run's commands. */
 const KEEP_FIRST_MS = 2_000;
@@ -3087,6 +3090,9 @@ export async function computerForClaim(
       /** When the wait for a pause still under way began, and its end said on the log: the same machine, a new one, or
        *  the wait cut by the claim's signal. */
       let pausedAt: number | undefined;
+      /** What the last read of that wait said (AttachContext.onParkingRead), and whether the log was told it goes on. */
+      let lastRead: string | undefined;
+      let toldLong = false;
       /** The write that says on the row that this claim waits, while it is under way; the claim found lost by it or by
        *  the one before the wake-up; and whether the row was no longer this claim's then, so the machine was sent nothing. */
       let saidWaiting: Promise<void> | undefined;
@@ -3096,7 +3102,7 @@ export async function computerForClaim(
       let tookOff = false;
       const waited = (then: "same" | "new" | "stopped") => {
         if (pausedAt === undefined) return;
-        (deps.log ?? stderrLog)(logLine("paused_computer_waited", { run: launch.runId, provider: entry.id, seconds: Math.round((Date.now() - pausedAt) / 1000), then, ...(then === "new" ? { level: "warn" } : {}) }));
+        (deps.log ?? stderrLog)(logLine("paused_computer_waited", { run: launch.runId, provider: entry.id, seconds: Math.round((Date.now() - pausedAt) / 1000), then, ...(lastRead === undefined ? {} : { last: lastRead }), ...(then === "new" ? { level: "warn" } : {}) }));
         pausedAt = undefined;
       };
       // Taken and not used here: the row turns ending (restoreKept), whoever is there: this claim goes on on a new
@@ -3155,6 +3161,12 @@ export async function computerForClaim(
           saidWaiting = waitingKept(settings, launch.runId, mark, fence).then((row) => void (taking = row), (error: unknown) => void (lost = error instanceof Fenced ? error : undefined));
           (deps.log ?? stderrLog)(logLine("paused_computer_wait", { run: launch.runId, provider: entry.id }));
           deps.onComputerNote?.(returningWords(record.kind));
+        }, onParkingRead: (last) => {
+          lastRead = last;
+          const seconds = Math.round((Date.now() - pausedAt!) / 1000);
+          if (toldLong || seconds < LONG_PAUSE_SECONDS) return;
+          toldLong = true;
+          (deps.log ?? stderrLog)(logLine("paused_computer_waiting", { run: launch.runId, provider: entry.id, seconds, last, level: "warn" }));
         }, onWake: async () => {
           await saidWaiting;
           saidWaiting = undefined;
