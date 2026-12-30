@@ -779,8 +779,8 @@ export class FolderSync {
 		}
 		// What a folder that changed since the listing holds is saved by the next sync. After the last there is none, so it is
 		// made here, once.
-		const missing = () => options.last === true && this.#behind && !options.signal?.aborted && (synced.ok || synced.error.unsaved !== undefined);
-		if (missing()) synced = await this.#sync(options);
+		const missing = () => options.last === true && this.#behind && (synced.ok || synced.error.unsaved !== undefined);
+		if (missing() && !options.signal?.aborted) synced = await this.#sync(options);
 		if (missing()) return fail("refused", "a folder was still changing at the last save, so files in it may be missing");
 		return synced;
 	}
@@ -1294,14 +1294,14 @@ export class FolderSync {
 
 	/** Whether `removed`, the saved paths `listing` has no more, are gone. A folder shut while it was listed leaves its last
 	 *  names out of a listing that is not empty, so before any is deleted one of them is asked for in each directory that is
-	 *  there still, the synced folder among them: the last in a listing's order, by the bytes of its name. A directory gone whole is asked for once, by its own
-	 *  path. Gone: not_found, or not_dir, or an entry the folder doesn't keep (a socket). One that is there, or that is
+	 *  there still, the synced folder among them: the last in a listing's order, by the bytes of its name. A directory gone
+	 *  whole is asked for once, by its own path; one a link or a file stands for now is gone, whatever the link leads to. Gone: not_found, or not_dir, or an entry the folder doesn't keep (a socket). One that is there, or that is
 	 *  answered `denied`, is not gone; a call that failed any other way is the answer. */
 	async #goneFrom(removed: readonly string[], listing: ReadonlyMap<string, FileEntry>, signal?: AbortSignal): Promise<Result<boolean>> {
 		const last = new Map<string, string>();
 		for (const path of removed) {
 			const dir = parentOf(path);
-			if (dir !== "" && !listing.has(dir)) continue;
+			if (dir !== "" && listing.get(dir)?.type !== "dir") continue;
 			const before = last.get(dir);
 			if (before === undefined || Buffer.compare(Buffer.from(before), Buffer.from(path)) < 0) last.set(dir, path);
 		}

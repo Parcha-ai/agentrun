@@ -1554,6 +1554,41 @@ test("before anything is deleted, one of what a listing has no more is asked for
 	assert.deepEqual([asked, written(sink, "remove").sort()], [["/workspace/d"], ["d", "d/a", "d/in", "d/in/b"]]);
 });
 
+test("a saved folder a link stands for now is not asked for through the link: its files are deleted, whatever the link leads to, by a sync that took the sink's own list too", async () => {
+	for (const held of [undefined, [["d", "dir"], ["d/a", "file"]], [["d/a", "file"]]]) {
+		const { state, sink, client, sync } = overCap([dir("d"), file("d/a")]);
+		if (held === undefined) assert.equal((await sync.baseline()).ok, true);
+		else sync.adopt(held, { modes: {}, links: {} });
+		const { call } = client;
+		const asked = [];
+		client.call = (method, params) => {
+			if (method === "files.stat") asked.push(params.path);
+			return method === "files.stat" && params.path === "/workspace/d/a" ? { ok: true, value: file("d/a") } : call(method, params);
+		};
+		state.entries = [link("d", "other"), dir("other"), file("other/a")];
+		assert.equal((await sync.sync()).ok, true);
+		assert.deepEqual([asked, written(sink), written(sink, "remove").includes("d/a")], [[], ["other/a"], true], JSON.stringify(held));
+		assert.deepEqual(sink.calls.at(-1), ["meta", { modes: {}, links: { d: "other" } }]);
+	}
+});
+
+test("a last sync stopped before it is made once more says that files may be missing", async () => {
+	const { state, sink, client, sync } = overCap([file("a"), file("b")]);
+	assert.equal((await sync.baseline()).ok, true);
+	const { call } = client;
+	const stop = new AbortController();
+	let lists = 0;
+	client.call = (method, params) => {
+		if (method === "files.list") lists++;
+		if (method !== "files.stat") return call(method, params);
+		stop.abort();
+		return { ok: true, value: file("b") };
+	};
+	state.entries = [file("a")];
+	const { error } = await sync.sync({ last: true, signal: stop.signal });
+	assert.deepEqual([error?.code, error?.message, lists, sink.calls], ["refused", "a folder was still changing at the last save, so files in it may be missing", 1, []]);
+});
+
 test("at the last sync a listing that passed over a file still there is made once more", async () => {
 	const { state, sink, client, sync } = overCap([file("a"), file("b")]);
 	assert.equal((await sync.baseline()).ok, true);
