@@ -4566,7 +4566,7 @@ class SqliteStore implements Store, LeaseStore {
     });
   }
 
-  async release(claim: Claim, { state, messagesWait, forMessage, wakeAt = null, backoffUntil = null, passOn, cut, died, fault }: { state?: ReleasedState; messagesWait?: true; forMessage?: true; wakeAt?: number | null; backoffUntil?: number | null; passOn?: true; cut?: "drain" | "retry"; died?: AttemptDeath; fault?: AttemptFault } = {}): Promise<readonly number[]> {
+  async release(claim: Claim, { state, sharesOn, messagesWait, forMessage, wakeAt = null, backoffUntil = null, passOn, cut, died, fault }: { state?: ReleasedState; sharesOn?: true; messagesWait?: true; forMessage?: true; wakeAt?: number | null; backoffUntil?: number | null; passOn?: true; cut?: "drain" | "retry"; died?: AttemptDeath; fault?: AttemptFault } = {}): Promise<readonly number[]> {
     // The end commit is the one write that makes a run final (applyRunPatch: the leftover rows refused and the run_live
     // row deleted with it). A release never does: asked to, it is refused before anything is written.
     if (isFinalRunState(state)) throw new TypeError(`a release never makes a run final (asked for ${state}): only the run's end commit does, refusing its leftover rows with it`);
@@ -4580,6 +4580,7 @@ class SqliteStore implements Store, LeaseStore {
       // The deadlines' clock (the database's on Postgres) judges the lease and stamps when the run left running.
       const now = this.#clock();
       await transitionRunIn(tx, { kind: "release", claim, now, previous: final?.state, state, wakeAt, backoffUntil });
+      if (state === "parked" && !sharesOn) await tx.run(...endsLive(claim.runId, "other"));
       if (passOn) await passOnToNewRunner(tx, now, claim.runId);
       if (messagesWait) {
         const waiting = await tx.all<{ id: number; body: string }>("SELECT id, body FROM commands WHERE run_id = ? AND taken_at IS NULL AND refused IS NULL AND kind = 'steer'", claim.runId);

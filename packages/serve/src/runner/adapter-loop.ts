@@ -5063,7 +5063,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             // computer go as at the run's end, its row with it.
             if (keeping) parkedNow = "delivery";
             gate.seal(new Parked());
-            return { state: "parked", wakeAt, again: true };
+            return { state: "parked", wakeAt, again: true, sharesOn: true };
           }
         }
         // Before the job's end is kept, so a reader of the kept end is served its review (x-landed); writeEnd asks again

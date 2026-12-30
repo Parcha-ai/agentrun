@@ -496,6 +496,9 @@ export function tombstoneMetrics(metrics: unknown, kept: PurgeKept): Record<stri
 /** What a runner may change on its run's row, under its claim. A final state with no `endedAt` is stamped now. */
 export interface RunPatch {
   readonly state?: RunState;
+  /** With `state` "parked": a place its person shares (live-place.ts) goes on. Said only by a park for that person's answer
+   *  (an approval, a question). Any other park ends it in its own write. */
+  readonly sharesOn?: true;
   readonly costUsd?: number | null;
   /** Whether `costUsd` is the most the run can have cost (stored as runs.cost_upper_bound, read back as
    *  RunRow.costAtMostUsd): read only with `costUsd`, which always writes it (absent: false). */
@@ -2919,8 +2922,9 @@ export interface Store {
    *  `wakes: false` in the same write, so it never wakes the run to park again. The next claim takes the mark off.
    *  `forMessage`: the run parks for a message, so one that would wake it at once was left by this claim: it wakes the run
    *  after a pause, and is refused after the last (run-patch.ts waitAtPark): the ids refused so are returned.
-   *  `passOn`: the run waits for a runner of another daemon than this build's (new-runner-wait.ts passOnToNewRunner). */
-  release(claim: Claim, options?: { state?: ReleasedState; messagesWait?: true; forMessage?: true; wakeAt?: number | null; backoffUntil?: number | null; passOn?: true; cut?: "drain" | "retry"; died?: AttemptDeath; fault?: AttemptFault }): Promise<readonly number[]>;
+   *  `passOn`: the run waits for a runner of another daemon than this build's (new-runner-wait.ts passOnToNewRunner).
+   *  `sharesOn`, with `state` "parked": as RunPatch's, said where the run goes on by itself (LoopEnd, a resume tried again). */
+  release(claim: Claim, options?: { state?: ReleasedState; sharesOn?: true; messagesWait?: true; forMessage?: true; wakeAt?: number | null; backoffUntil?: number | null; passOn?: true; cut?: "drain" | "retry"; died?: AttemptDeath; fault?: AttemptFault }): Promise<readonly number[]>;
   /** The run's journal: pi-durable's Storage for this one run, every commit fenced by the claim (store/journal). Its commit
    *  holds the store's one connection while it runs, so it awaits nothing but its own statements, under a deadline. */
   journal(claim: Claim): Journal;

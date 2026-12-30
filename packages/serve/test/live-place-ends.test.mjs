@@ -24,7 +24,8 @@ async function sides(t) {
   const { store: runner } = await storeOn(t, { file, role: "runner" });
   const begin = async (id, shares) => {
     await queued(server, id);
-    const journal = runner.journal(await runner.claim(id, "runner-a", { leaseMs: 30_000 }));
+    const claim = await runner.claim(id, "runner-a", { leaseMs: 30_000 });
+    const journal = runner.journal(claim);
     await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }], BACKGROUND_CONTEXT);
     if (shares) for (const [key, value] of Object.entries(await liveRows(server, id, "ada", given, T0))) if (value) await server.settings.put(key, value);
     const over = await journal.mintId();
@@ -51,6 +52,12 @@ async function sides(t) {
         journal.stage({ run: { state: "parked", summary: IDLE_PAUSED_WORDS }, effect: over });
         return entry(HOST_PHASE, { summary: IDLE_PAUSED_WORDS, at: T0, takesWakes: true });
       },
+      // A park in words of its own, and one that the release writes.
+      park: (more) => {
+        journal.stage({ run: { state: "parked", summary: "Resting.", ...more }, effect: over });
+        return entry(HOST_PHASE, { summary: "Resting.", at: T0 });
+      },
+      release: (more) => runner.release(claim, { state: "parked", ...more }),
       why: () => server.settings.get(liveOverKey(id)),
       left: () => server.settings.get(liveKey(id)),
     };
@@ -150,6 +157,19 @@ test("an event that brings the run a message ends the shared place in the same w
   assert.deepEqual([await run.left(), await run.why()], [undefined, "other"]);
 });
 
+test("a run that parks ends the shared place in that write, whatever its words, unless the park says that it goes on", { timeout: 60_000 }, async (t) => {
+  const { begin, server } = await sides(t);
+  for (const by of ["park", "release"]) {
+    const [rests, goesOn] = [await begin(`run-${by}`, true), await begin(`run-${by}-on`, true)];
+    const shared = await goesOn.left();
+    await rests[by]();
+    await goesOn[by]({ sharesOn: true });
+    for (const id of [`run-${by}`, `run-${by}-on`]) assert.equal((await server.runs.get(id)).state, "parked");
+    assert.deepEqual([await rests.left(), await rests.why()], [undefined, "other"], by);
+    assert.deepEqual([await goesOn.left(), await goesOn.why()], [shared, undefined], by);
+  }
+});
+
 test("a pause with nothing to do ends the shared place, and a wake the run set itself, which opens it then, any that is there, each in its own write", { timeout: 60_000 }, async (t) => {
   const { begin, server } = await sides(t);
   const run = await begin("run-wake", true);
@@ -161,7 +181,7 @@ test("a pause with nothing to do ends the shared place, and a wake the run set i
   const shared = await run.left();
   assert.ok(shared, "one that waits behind the turn ends nothing");
   await run.idle();
-  assert.deepEqual([await run.left(), await run.why()], [undefined, "done"]);
+  assert.deepEqual([await run.left(), await run.why()], [undefined, "other"]);
   await server.settings.put(liveKey("run-wake"), shared);
   assert.equal((await send()).sent, true);
   assert.deepEqual([await run.left(), await run.why()], [undefined, "other"]);

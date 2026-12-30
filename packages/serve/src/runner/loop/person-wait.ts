@@ -183,7 +183,7 @@ export function createPersonWait(live: {
     live.closeParkAdmission(theGate);
     const ended = await openEndedBeforePark?.(on, conversation, theGate);
     if (ended) return ended;
-    const parkedAt = theGate.expect(writesEntry(KINDS.personAsked, (entry) => entry.callId === callId), { run: { state: "parked", summary: ASK_PERSON_WAITING } });
+    const parkedAt = theGate.expect(writesEntry(KINDS.personAsked, (entry) => entry.callId === callId), { run: { state: "parked", sharesOn: true, summary: ASK_PERSON_WAITING } });
     parkedAt.catch(() => undefined);
     await on.commit((tx) => tx.appendEntry(conversation.id, { kind: KINDS.personAsked, data: { callId } }), live.context);
     await parkedAt;

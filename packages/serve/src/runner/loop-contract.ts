@@ -153,8 +153,9 @@ export type LoopEnd =
    *  where it stood with nothing written (a run woken at its cap by raises that were all refused), so the release itself
    *  parks the row again; else the loop's last commit parked it. `messagesWait`: parked for what no message
    *  answers, so one still untaken waits for the wake that does (store release `messagesWait`). `forMessage`: parked for a
-   *  message, so one left untaken is tried again after a pause (store release `forMessage`). */
-  | { readonly state: "parked"; readonly wakeAt?: number; readonly again?: true; readonly messagesWait?: true; readonly forMessage?: true };
+   *  message, so one left untaken is tried again after a pause (store release `forMessage`). `sharesOn`, with `again`: the
+   *  run goes on by itself at `wakeAt`, and so does a place its person shares (store release `sharesOn`). */
+  | { readonly state: "parked"; readonly wakeAt?: number; readonly again?: true; readonly sharesOn?: true; readonly messagesWait?: true; readonly forMessage?: true };
 
 export type StopReason =
   /** A stop or cancel row: the loop stages that row's take in the commit that ends the run as stopped (`cancel`: a cancel
