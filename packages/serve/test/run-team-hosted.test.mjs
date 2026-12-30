@@ -164,7 +164,9 @@ test("a message to a worker that asks its person is held by the host's word and 
   assert.equal(at.sent("message").length, 2);
   assert.equal((await at.listed("a")).messages_not_delivered, undefined);
   at.host.no = undefined;
-  await until(async () => (await at.tick(901_000), (await at.told(a)).some((text) => text.endsWith("Wait for me."))), 60_000, "read").catch((error) => { throw new Error(`${error.message}: ${JSON.stringify(at.host.taken)}`); });
+  await at.tick(again - Math.max(at.clock.now(), Date.now()) + 1_000);
+  await until(() => at.sent("message").length === 3, 60_000, "handed once more");
+  await until(async () => (await at.told(a)).some((text) => text.endsWith("Wait for me.")), 60_000, "read").catch((error) => { throw new Error(`${error.message}: ${JSON.stringify(at.host.taken)}`); });
 });
 
 test("a message the host took, whose worker asks its person by the time it is brought, is handed again and read after the answer", { timeout: 200_000 }, async (t) => {
@@ -172,7 +174,9 @@ test("a message the host took, whose worker asks its person by the time it is br
   const a = await at.worker("a", `Calls ${JSON.stringify([["ask_person", { question: "Which?" }]])}`);
   await follow(at.api, a, ["input_required"], { deadlineMs: 60_000 });
   await at.call({ action: "message", name: "a", content: "Read me later." });
-  await until(async () => (await at.tick(), at.host.taken.some(([kind]) => kind === "message")), 60_000, "brought");
+  await until(async () => (await at.tick(), at.sent("message").length === 1), 60_000, "handed");
+  // The clock stands while the host brings it: one that runs on would pass the hold, and hand it a second time.
+  await until(() => at.host.taken.some(([kind]) => kind === "message"), 60_000, "brought");
   assert.deepEqual(at.host.taken.filter(([kind]) => kind === "message").map(([, status]) => status), [409]);
   const { id } = (await at.store.triggers.all()).find((one) => one.target.kind === "message_run" && one.target.team);
   const [now] = await at.store.triggers.firings(id);
@@ -181,7 +185,10 @@ test("a message the host took, whose worker asks its person by the time it is br
   assert.ok(!at.news().includes("not delivered"), "the lead is not told it was lost");
   assert.ok((await at.api("POST", `/runs/${a}/messages`, { content: "The first." })).status < 300);
   await follow(at.api, a, ["completed"], { deadlineMs: 60_000 });
-  await until(async () => (await at.tick(901_000), (await at.told(a)).some((text) => text.endsWith("Read me later."))), 60_000, "read").catch((error) => { throw new Error(`${error.message}: ${JSON.stringify(at.host.taken)}`); });
+  // Once past the wait, and it stands again while the host brings it.
+  await at.tick(901_000);
+  await until(() => at.sent("message").length === 2, 60_000, "handed again");
+  await until(async () => (await at.told(a)).some((text) => text.endsWith("Read me later.")), 60_000, "read").catch((error) => { throw new Error(`${error.message}: ${JSON.stringify(at.host.taken)}`); });
   assert.equal((await at.told(a)).filter((text) => text.endsWith("Read me later.")).length, 1, "once");
 });
 

@@ -1,5 +1,5 @@
 // The Archil machines that outlive a run (src/archil-lasting.ts), against the SDK's stand-in (fake-archil-sandbox.mjs):
-// what each call sends and how often, what it answers when Archil's answer is lost, and what it refuses. The last two run
+// what each call sends and how often, what it answers when Archil's answer is lost, and what it refuses. The last three run
 // the real SDK against a stand-in API on 127.0.0.1. Nothing reaches Archil.
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
@@ -13,8 +13,8 @@ const { isMine, UnclearAnswer } = await import("../dist/lasting.js");
 
 const DENY = { egress: { default: "deny" } };
 const HOUR = 3_600_000;
-const MINE = { namePrefix: "task-", labels: { "example.task": "yes" } };
-const REQUEST = { name: "task-1-1", labels: { "example.task": "yes", "example.id": "1" }, limitMs: 6 * HOUR };
+const MINE = { namePrefix: "kept-", labels: { "example.kept": "yes" } };
+const REQUEST = { name: "kept-1-1", labels: { "example.kept": "yes", "example.id": "1" }, limitMs: 6 * HOUR };
 /** Bounds in ms, so a wait that ends by its bound ends soon. */
 const CTX = { timeoutMs: 80 };
 
@@ -36,7 +36,7 @@ test("a fork comes from the disk of a stopped template, under its own name and l
 	const { vendor, lasting } = setup();
 	const source = template(vendor, { maxTtlSeconds: 129_600 });
 	const made = await lasting.fork(source.id, REQUEST, CTX);
-	assert.deepEqual({ name: made.name, labels: made.labels, state: made.state }, { name: "task-1-1", labels: REQUEST.labels, state: "running" });
+	assert.deepEqual({ name: made.name, labels: made.labels, state: made.state }, { name: "kept-1-1", labels: REQUEST.labels, state: "running" });
 	const record = vendor.records.get(made.id);
 	assert.equal(record.forkedFrom, "disk");
 	assert.deepEqual([record.maxTtlSeconds, record.idleTtlSeconds, record.onTimeout], [21_600, 0, "pause"]);
@@ -48,6 +48,7 @@ test("a template a fork could not be safe from is refused before anything is mad
 	for (const [fields, words] of [
 		[{ status: "running" }, /it is running/],
 		[{ status: "paused" }, /it is paused/],
+		[{ status: "failed" }, /it is failed/],
 		[{ onTimeout: "delete" }, /would delete/],
 		[{ mounts: [{ diskId: "dsk-0123456789abcdef", path: "/mnt/archil" }] }, /mounts a disk/],
 		[{ endpoints: [{ port: 8080, hostname: "8080-x.example.com" }] }, /holds a service/],
@@ -167,7 +168,7 @@ test("a fork refused because its name is taken is unclear while nobody can say w
 
 test("a name another machine has is refused, and that machine is not touched", async () => {
 	const { vendor, lasting } = setup();
-	const other = vendor.seed({ name: REQUEST.name, labels: { "example.task": "yes", "example.id": "2" } });
+	const other = vendor.seed({ name: REQUEST.name, labels: { "example.kept": "yes", "example.id": "2" } });
 	await assert.rejects(lasting.fork(template(vendor).id, REQUEST, CTX), coded("exists", /another machine's/));
 	assert.equal(other.maxTtlSeconds, 86_400);
 	assert.equal(sent(vendor, "fork"), 0);
@@ -178,9 +179,9 @@ test("a fork's request is held to what Archil takes: a name, labels and a limit 
 	const source = template(vendor);
 	for (const [change, words] of [
 		[{ name: "" }, /name/],
-		[{ name: "Task 1" }, /name/],
+		[{ name: "Kept 1" }, /name/],
 		[{ labels: {} }, /needs a label/],
-		[{ labels: { "example.task": "a b" } }, /takes a label/],
+		[{ labels: { "example.kept": "a b" } }, /takes a label/],
 		[{ limitMs: 1_000 }, /60 s at least and 36 hours/],
 		[{ limitMs: 37 * HOUR }, /60 s at least and 36 hours/],
 		[{ limitMs: Number.NaN }, /60 s at least and 36 hours/],
@@ -192,13 +193,14 @@ test("a fork's request is held to what Archil takes: a name, labels and a limit 
 
 const MOVES = [
 	{ call: "start", sdk: "start", from: "stopped", by: "pending", to: "running" },
+	{ call: "start", sdk: "start", from: "failed", by: "pending", to: "running" },
 	{ call: "stop", sdk: "stop", from: "running", by: "stopping", to: "stopped" },
 	{ call: "pause", sdk: "pause", from: "running", by: "pausing", to: "paused" },
 	{ call: "resume", sdk: "resume", from: "paused", by: "pending", to: "running" },
 ];
 
 for (const { call, sdk, from, by, to } of MOVES) {
-	test(`${call} is sent once and answers when the state reads ${to}; one that is there or on its way is not sent`, async () => {
+	test(`${call} of a ${from} one is sent once and answers when the state reads ${to}; one that is there or on its way is not sent`, async () => {
 		const { vendor, lasting, renewed } = setup();
 		const { id } = vendor.seed({ status: from });
 		vendor.moves = true;
@@ -218,7 +220,7 @@ for (const { call, sdk, from, by, to } of MOVES) {
 		assert.equal(sent(vendor, sdk), 1, "on its way already");
 	});
 
-	test(`${call} whose answer is lost is settled by the state: done where Archil took it, unclear where it did not, sent once either way`, async () => {
+	test(`${call} of a ${from} one whose answer is lost is settled by the state: done where Archil took it, unclear where it did not, sent once either way`, async () => {
 		const { vendor, lasting } = setup();
 		const taken = vendor.seed({ status: from });
 		vendor.fail(sdk, { taken: true });
@@ -231,7 +233,7 @@ for (const { call, sdk, from, by, to } of MOVES) {
 		assert.equal(sent(vendor, sdk), 1, "never sent again by the call");
 	});
 
-	test(`${call} that never answers is unclear at its bound, and says when the SDK is done with it`, async () => {
+	test(`${call} of a ${from} one that never answers is unclear at its bound, and says when the SDK is done with it`, async () => {
 		const { vendor, lasting } = setup();
 		const { id } = vendor.seed({ status: from });
 		const answer = vendor.fail(sdk, { hang: true });
@@ -287,6 +289,65 @@ test("a machine that fails on its way up is told as failed, in Archil's words, n
 	await assert.rejects(starting, coded("vendor", /it is failed/));
 	vendor.records.get(id).exitReason = "the host was lost";
 	assert.deepEqual(await lasting.read(id, CTX).then(({ state, why }) => ({ state, why })), { state: "failed", why: "the host was lost" });
+	// A stopped one had no failure before, so the first read of one is this start's.
+	vendor.onStart = (record) => Object.assign(record, { status: "failed" });
+	await assert.rejects(lasting.start(vendor.seed({ status: "stopped" }).id, { timeoutMs: 1_000 }), coded("vendor", /it is failed/));
+});
+
+/** When the failed machine of a test ended, and when one that was started again and failed again did. */
+const ENDED = new Date("2026-01-02T03:04:05Z");
+const ENDED_AGAIN = new Date("2026-01-02T03:09:05Z");
+
+test("a start of a failed machine boots it from its disk, in either of Archil's words for one, and only once", async () => {
+	const { vendor, lasting, renewed } = setup();
+	for (const status of ["failed", "exited"]) {
+		const { id } = vendor.seed({ status, finishedAt: ENDED });
+		const before = sent(vendor, "start");
+		await lasting.start(id, CTX);
+		await lasting.start(id, CTX);
+		assert.equal((await lasting.read(id, CTX)).state, "running", status);
+		assert.equal(sent(vendor, "start"), before + 1, status);
+		assert.ok(renewed.includes(id), "the handles from before are let go");
+	}
+});
+
+test("a read that still says failed after the start is the failure from before, and is read again", async () => {
+	for (const finishedAt of [ENDED, undefined]) {
+		const { vendor, lasting } = setup();
+		vendor.lag = 2;
+		const { id } = vendor.seed({ status: "failed", finishedAt });
+		await lasting.start(id, { timeoutMs: 5_000 });
+		assert.equal((await lasting.read(id, CTX)).state, "running");
+		assert.equal(sent(vendor, "start"), 1);
+	}
+});
+
+test("a failed machine that fails again on its way up is told at once where that can't be the failure from before", async () => {
+	// It was read on its way up in between, and nothing else about it changed.
+	const seen = setup();
+	seen.vendor.moves = true;
+	seen.vendor.lag = 1;
+	const one = seen.vendor.seed({ status: "failed", finishedAt: ENDED });
+	const starting = seen.lasting.start(one.id, { timeoutMs: 5_000 });
+	setTimeout(() => seen.vendor.settle(one.id, "failed"), 40);
+	await assert.rejects(starting, coded("vendor", /did not end running: it is failed/));
+	// It failed before any read saw it on its way up, and Archil says it ended later than before.
+	const quick = setup();
+	quick.vendor.lag = 1;
+	quick.vendor.onStart = (record) => Object.assign(record, { status: "failed", finishedAt: ENDED_AGAIN });
+	const two = quick.vendor.seed({ status: "failed", finishedAt: ENDED });
+	await assert.rejects(quick.lasting.start(two.id, { timeoutMs: 5_000 }), coded("vendor", /did not end running: it is failed/));
+	assert.equal(sent(quick.vendor, "start"), 1);
+});
+
+test("a failure nothing tells from the one before ends the start at its bound, unclear, and is never taken for a start", async () => {
+	for (const [before, after] of [[ENDED, ENDED], [ENDED, undefined], [undefined, undefined], [undefined, ENDED]]) {
+		const { vendor, lasting } = setup();
+		vendor.onStart = (record) => Object.assign(record, { status: "failed", finishedAt: after });
+		const { id } = vendor.seed({ status: "failed", finishedAt: before });
+		await assert.rejects(lasting.start(id, CTX), (error) => unclear(error) && /"failed"/.test(error.message));
+		assert.equal(sent(vendor, "start"), 1, "never sent again by the call");
+	}
 });
 
 test("deny sets the rule and answers only when a read of its own says deny", async () => {
@@ -385,15 +446,15 @@ test("a token's delete whose answer is lost is settled by the tokens left", asyn
 
 test("list and delete take only a machine with both the name and every label", async () => {
 	const { vendor, lasting } = setup();
-	const ours = vendor.seed({ name: "task-1-1", labels: { "example.task": "yes", "example.id": "1" } });
+	const ours = vendor.seed({ name: "kept-1-1", labels: { "example.kept": "yes", "example.id": "1" } });
 	const others = [
-		vendor.seed({ name: "task-2-1", labels: { "example.id": "1" } }),
-		vendor.seed({ name: "computer-0123456789ab", labels: { "example.task": "yes" } }),
-		vendor.seed({ name: "task-3-1", labels: { "example.task": "no" } }),
+		vendor.seed({ name: "kept-2-1", labels: { "example.id": "1" } }),
+		vendor.seed({ name: "computer-0123456789ab", labels: { "example.kept": "yes" } }),
+		vendor.seed({ name: "kept-3-1", labels: { "example.kept": "no" } }),
 	];
 	assert.deepEqual((await lasting.list(MINE, CTX)).map(({ id }) => id), [ours.id]);
 	for (const { id, name } of others) await assert.rejects(lasting.delete(id, MINE, CTX), coded("denied", /is not deleted/), name);
-	for (const mine of [{ namePrefix: "", labels: MINE.labels }, { namePrefix: "task-", labels: {} }]) {
+	for (const mine of [{ namePrefix: "", labels: MINE.labels }, { namePrefix: "kept-", labels: {} }]) {
 		assert.deepEqual(await lasting.list(mine, CTX), []);
 		await assert.rejects(lasting.delete(ours.id, mine, CTX), coded("denied", /is not deleted/));
 		assert.equal(isMine(ours, mine), false);
@@ -403,11 +464,14 @@ test("list and delete take only a machine with both the name and every label", a
 	assert.deepEqual([ours.status, sent(vendor, "stop"), sent(vendor, "delete")], ["deleted", 1, 1]);
 	await lasting.delete(ours.id, MINE, CTX);
 	assert.equal(sent(vendor, "delete"), 1, "one Archil no longer has is done");
+	const failed = vendor.seed({ name: "kept-4-1", labels: MINE.labels, status: "failed" });
+	await lasting.delete(failed.id, MINE, CTX);
+	assert.deepEqual([failed.status, sent(vendor, "stop"), sent(vendor, "start")], ["deleted", 1, 0], "a failed one is deleted as it is");
 });
 
 test("a delete whose answer is lost is settled by the read, a pause under way is waited out, and one with forks is refused", async () => {
 	const { vendor, lasting } = setup();
-	const mine = (fields = {}) => vendor.seed({ name: "task-1-1", labels: MINE.labels, ...fields });
+	const mine = (fields = {}) => vendor.seed({ name: "kept-1-1", labels: MINE.labels, ...fields });
 	const taken = mine();
 	vendor.fail("delete", { taken: true });
 	await lasting.delete(taken.id, MINE, CTX);
@@ -440,7 +504,7 @@ test("a caller that stopped sends nothing, and a read past its bound is a timeou
 test("the runs' host never lists or takes a lasting machine, and its own handle is a new one after a wake", async () => {
 	const { vendor, client } = setup();
 	const host = new ArchilHost(client);
-	const { id } = vendor.seed({ name: "task-1-1", labels: MINE.labels });
+	const { id } = vendor.seed({ name: "kept-1-1", labels: MINE.labels });
 	assert.deepEqual(await host.list({}, CTX), []);
 	await host.get(id, CTX);
 	await host.lasting.pause(id, CTX);
@@ -452,7 +516,8 @@ test("the runs' host never lists or takes a lasting machine, and its own handle 
 
 /**
  * The real SDK over a stand-in of Archil's API: one stopped template, and the forks made of it. `requests` holds each
- * request as "METHOD path"; `drop(line)` closes the connection of a request with no answer while it says so.
+ * request as "METHOD path"; `drop(line)` closes the connection of a request with no answer while it says so; `says(box)`
+ * is what a read of a sandbox answers, by default the sandbox.
  */
 async function wire(t) {
 	const { Archil } = await import("disk");
@@ -460,7 +525,7 @@ async function wire(t) {
 	const bodies = [];
 	const box = (id, fields = {}) => ({ sandbox_id: id, name: "template-1", labels: {}, status: "stopped", vcpu_count: 1, mem_size_mib: 2048, base_image: "x", max_ttl_seconds: 86_400, idle_ttl_seconds: 600, on_timeout: "pause", max_concurrent_execs: 32, mounts: [], endpoints: [], created_at: new Date().toISOString(), last_active_at: new Date().toISOString(), network: DENY, tokens: [], ...fields });
 	const boxes = new Map([["t1", box("t1", { checkpoint: "cp-1" })]]);
-	const held = { drop: () => false };
+	const held = { drop: () => false, says: (at) => at };
 	const server = createServer((req, res) => {
 		let text = "";
 		req.on("data", (chunk) => (text += chunk));
@@ -480,10 +545,11 @@ async function wire(t) {
 			if (id === undefined) return answer({ sandboxes: [...boxes.values()].filter(({ name }) => name.startsWith(url.searchParams.get("name_prefix") ?? "")) });
 			if (at === undefined) return answer("not found", 404);
 			if (part === undefined && req.method === "DELETE") return boxes.delete(id), answer({});
-			if (part === undefined) return answer(at);
+			if (part === undefined) return answer(held.says(at));
 			if (part === "fork") return boxes.set("f1", box("f1", { ...at, sandbox_id: "f1", name: body.name, labels: body.labels, status: "running", tokens: [] })), answer(boxes.get("f1"));
 			if (part === "pause" && at.status === "running") at.status = "paused";
 			if (part === "resume" || part === "start") at.status = "running";
+			if (part === "start") delete at.finished_at;
 			if (part === "stop") at.status = "stopped";
 			if (part === "timeout") Object.assign(at, { max_ttl_seconds: body.timeout, idle_ttl_seconds: body.idle_ttl_seconds });
 			if (part === "network" && req.method === "PUT") at.network = body;
@@ -498,15 +564,15 @@ async function wire(t) {
 	await new Promise((done) => server.listen(0, "127.0.0.1", done));
 	t.after(() => (server.closeAllConnections(), server.close()));
 	const client = new Archil({ apiKey: KEY, region: REGION, baseUrl: `http://127.0.0.1:${server.address().port}` });
-	return { lasting: new ArchilLasting(client, { pollMs: 5 }), requests, bodies, boxes, set drop(says) { held.drop = says; } };
+	return { lasting: new ArchilLasting(client, { pollMs: 5 }), requests, bodies, boxes, set drop(says) { held.drop = says; }, set says(answer) { held.says = answer; } };
 }
 
-test("the wire: a task's life through the real SDK, from the template to the delete", async (t) => {
+test("the wire: a kept machine's life through the real SDK, from the template to the delete", async (t) => {
 	const { lasting, requests, bodies, boxes } = await wire(t);
 	const ctx = { timeoutMs: 5_000 };
 	const { id } = await lasting.fork("t1", REQUEST, ctx);
 	const forked = bodies.find(({ line }) => line === "POST /api/sandboxes/t1/fork");
-	assert.deepEqual(forked.body, { name: "task-1-1", checkpoint: "cp-1", labels: REQUEST.labels });
+	assert.deepEqual(forked.body, { name: "kept-1-1", checkpoint: "cp-1", labels: REQUEST.labels });
 	assert.equal(forked.query.wait, "false");
 	assert.deepEqual(bodies.find(({ line }) => line === "POST /api/sandboxes/f1/timeout").body, { timeout: 21_600, idle_ttl_seconds: 0 });
 	await lasting.limit(id, 6 * HOUR, ctx);
@@ -521,7 +587,7 @@ test("the wire: a task's life through the real SDK, from the template to the del
 		await lasting[call](id, ctx);
 		assert.equal((await lasting.read(id, ctx)).state, state);
 	}
-	assert.deepEqual((await lasting.list(MINE, ctx)).map(({ name }) => name), ["task-1-1"]);
+	assert.deepEqual((await lasting.list(MINE, ctx)).map(({ name }) => name), ["kept-1-1"]);
 	await lasting.delete(id, MINE, ctx);
 	assert.deepEqual([...boxes.keys()], ["t1"], "the template is left");
 	assert.equal(boxes.get("t1").status, "stopped");
@@ -539,4 +605,22 @@ test("the wire: the SDK repeats a wake by itself after a lost answer, so the cal
 	await error.ended;
 	assert.equal(api.boxes.get("t1").status, "running", "woken by the SDK's own repeat, after the call had given up");
 	assert.ok(api.requests.filter((line) => line.endsWith("/resume")).length > 1);
+});
+
+test("the wire: the SDK writes a start's answer over its handle, and a read that still says failed is not taken for its end", async (t) => {
+	const api = await wire(t);
+	const failed = { status: "failed", finished_at: ENDED.toISOString() };
+	const machine = api.boxes.get("t1");
+	Object.assign(machine, failed);
+	const old = { ...machine };
+	const started = () => api.requests.filter((line) => line.endsWith("/start")).length;
+	let stale = 2;
+	api.says = (at) => (started() > 0 && stale-- > 0 ? old : at);
+	await api.lasting.start("t1", { timeoutMs: 5_000 });
+	assert.equal((await api.lasting.read("t1", CTX)).state, "running");
+	// Started again after another failure, and it fails at once: the answer had said it runs.
+	Object.assign(machine, failed);
+	api.says = (at) => (started() > 1 ? { ...at, status: "failed", finished_at: ENDED_AGAIN.toISOString() } : at);
+	await assert.rejects(api.lasting.start("t1", { timeoutMs: 1_000 }), coded("vendor", /did not end running: it is failed/));
+	assert.equal(started(), 2);
 });

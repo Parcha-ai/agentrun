@@ -94,11 +94,14 @@ async function replayStoreOf({ graded = 6, rows: given = [], records = [], newes
     },
     agents: { revision: async (id) => ({ id, body: { instructions: "Answer.", learning: setting, ...(sourceBinding ? { sourceSync: sourceBinding } : {}) } }) },
     runOfOrigin: async () => undefined,
+    // No team, and no message that gave a run anything (given-place.ts).
+    triggers: { all: async () => [] },
+    commands: async () => [],
     command: async (runId, command) => (commands.push([runId, command.kind]), { id: `c-${commands.length}`, runId, ...command }),
   };
   const logs = [];
   const gateOf = (now = Date.now) => promotionGate({ store, shown: async () => secretsShown([]), agentId: "a", runId: "now", revisionId: "rev", launch: { input: { question: "Now" }, title: "", place: { mode: "runner" }, caller: CALLER, learning: LEARNING }, context: ctx, log: (line) => logs.push(line), now, ...(newest ? { newest: typeof newest === "function" ? newest : async () => newest } : {}), ...(champion ? { champion } : {}) });
-  return { learning, created, commands, logs, gateOf, rows, launches };
+  return { learning, created, commands, logs, gateOf, rows, launches, store };
 }
 
 // Review on #2644 (two challengers): two claims of different revisions of one workflow at once both read no revision
@@ -129,6 +132,18 @@ test("a check passes over the inputs of runs whose start denied tools", async ()
   assert.deepEqual([...record.inputs].sort(), ["graded-1", "graded-3", "graded-4", "graded-5"], "graded-0 and graded-2 denied tools at their start");
   assert.equal(open.created.length, 4);
   for (const id of open.created) assert.equal(open.launches.get(id).toolSettings, undefined, `replay ${id} denies nothing`);
+});
+
+test("a check passes over the inputs of runs that hold where a person is, and of those it can't tell of", async () => {
+  const flow = flowOf();
+  const digest = workflowDigest({ workflow: flow });
+  const { learning, created, gateOf, store } = await replayStoreOf({ newest: digest });
+  await store.settings.putIfAbsent("run_holds_place:graded-1", true);
+  store.commands = async (id) => (id === "graded-4" ? Promise.reject(new Error("unreadable")) : []);
+  assert.equal(await gateOf()({ name: "answer", workflow: flow }, digest), undefined);
+  const [record] = (await promotionsOf(learning, "a")).filter((one) => one.decided === "replaying");
+  assert.deepEqual([...record.inputs].sort(), ["graded-0", "graded-2", "graded-3", "graded-5"]);
+  assert.equal(created.length, 4);
 });
 
 // Chain13 (11-15): each draft that came while the previous one's replay ran cancelled it, so no draft after the second got

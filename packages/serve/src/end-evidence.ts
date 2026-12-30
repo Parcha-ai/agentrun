@@ -129,6 +129,8 @@ export function fallbackFailure(summary: string | null, stop?: EndData["stop"]):
 
 interface FailedRun {
   readonly failureCause?: FailureCause;
+  /** Its end is the one a turn that lost its runner too often gets (EndData.runnerLost). */
+  readonly runnerLost?: boolean;
   readonly launch: RunLaunch | undefined;
   readonly planLimit?: PlanLimit;
 }
@@ -173,8 +175,15 @@ export const keptFailureCause = (workflow: boolean, errorRow: TimelineEvent | un
 export const saysCause = (rowError: RowError): boolean => rowError.code === "run_failed" && rowError.details === undefined;
 
 /** A workflow has its own reason only when its own summary supplied the words.
- *  Other generic failures can carry the cause recorded at the end of the run. */
-export function withFailureReason(
+ *  Other generic failures can carry the cause recorded at the end of the run. A lost runner's end says so beside its
+ *  class (`runner_lost`), from what that end kept, never from its words. */
+export function withFailureReason(...args: Parameters<typeof reasonOf>): RowError {
+  const error = reasonOf(...args);
+  const details = error.details as { reason?: unknown } | undefined;
+  return args[3].runnerLost && details?.reason === "platform" ? { ...error, details: { ...details, runner_lost: true } } : error;
+}
+
+function reasonOf(
   rowError: RowError,
   workflow: boolean,
   errorRow: TimelineEvent | undefined,

@@ -1,9 +1,9 @@
 // AGENTRUN_LOGIN_EGRESS (runner/login-egress.ts): a run on a model login its host supplies runs its CLI only where its
-// network can be held: a Claude CLI's to Anthropic, Codex's to the run's own model proxy. A runner that can't hold it
-// refuses the run at its claim and says so on the store; the server then refuses the start and leaves the login out of its
-// features. Made-up runners and a stand-in jail; the held CLIs themselves are login-egress.test.mjs of
-// run-adapters-claude-agent and run-adapters-codex, and a run of each host-model-login.test.mjs and
-// host-chatgpt-login.test.mjs.
+// network can be held: a Claude CLI's to Anthropic, Codex's to the run's own model proxy, OpenCode's to that proxy and the
+// run's tools. A runner that can't hold it refuses the run at its claim and says so on the store; the server then refuses
+// the start and leaves the login out of its features. Made-up runners and a stand-in jail; the held CLIs themselves are
+// login-egress.test.mjs of run-adapters-claude-agent and run-adapters-codex (OpenCode's is opencode-egress.test.mjs), and a run of each
+// host-model-login.test.mjs, host-chatgpt-login.test.mjs and host-opencode-login.test.mjs.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
@@ -12,7 +12,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { findCodex } from "../../run-adapters-codex/dist/binary.js";
-import { chatgptServer } from "./host-login-support.mjs";
+import { findOpenCode } from "../dist/harness-opencode/binary.js";
+import { absent, chatgptServer, filesText, openCodeServer, storeText } from "./host-login-support.mjs";
 import { agent, serve, withEnv } from "./support.mjs";
 import { mintSecret } from "../dist/standard-webhooks.js";
 
@@ -27,6 +28,7 @@ const { openSqliteStore } = await import("../dist/store/index.js");
 
 const ACCESS = { kind: "host_login", provider: "claude", connection_id: "conn-0001", generation: 3 };
 const CHATGPT = { ...ACCESS, provider: "chatgpt" };
+const OPENCODE = { ...ACCESS, provider: "opencode" };
 const NO_JAIL = "/nonexistent/agentrun-jail";
 
 async function storeOn(t) {
@@ -45,10 +47,11 @@ function standInJail(dir, line, status) {
   return jail;
 }
 const HELD = "agentrun-jail: pane: network only: no file rule";
-/** A jail of a build before it could hold Codex: it holds a Claude CLI, and doesn't know Codex's flags. */
-function earlierJail(dir) {
-  const jail = join(dir, "jail-earlier");
-  writeFileSync(jail, `#!/bin/sh\ncase "$*" in *--hold-stops*) echo "agentrun-jail: usage: pane" >&2; exit 126 ;; esac\necho "${HELD}" >&2\n`, { mode: 0o755 });
+/** A jail of a build before it could hold a later CLI: it doesn't know `flag`, and holds what needs none. Without
+ *  `--hold-stops` it holds a Claude CLI alone; without `--serve`, Codex too. */
+function earlierJail(dir, flag = "--hold-stops") {
+  const jail = join(dir, `jail-earlier${flag}`);
+  writeFileSync(jail, `#!/bin/sh\ncase "$*" in *${flag}*) echo "agentrun-jail: usage: pane" >&2; exit 126 ;; esac\necho "${HELD}" >&2\n`, { mode: 0o755 });
   return jail;
 }
 const REFUSED = "agentrun-jail: gate: a network-only pane's network can't be held here: Landlock is below ABI 4; nothing ran";
@@ -131,17 +134,23 @@ test("each runner says whether it holds it, and what the server makes of them", 
   assert.deepEqual(await settings.all({ prefix: "runner.login_egress." }), [], "a runner's word goes with it");
 });
 
-test("a claim of a run on its host's ChatGPT login is taken where the jail holds Codex, and refused where it can't, by the runner's setting or the run's own, even with a jail that holds a Claude CLI", async (t) => {
+/** The logins whose CLI a jail may not hold though it holds a Claude CLI: each with its harness, a model of it, the flag a
+ *  jail of an earlier build lacks, and the words of a refusal. */
+const HELD_APART = [
+  { login: "ChatGPT", access: CHATGPT, cli: "Codex", harness: "codex", model: { provider: "chatgpt", modelId: "gpt-6.1-sol" }, flag: "--hold-stops", words: /its Codex only where its network is held to the run's own model proxy alone/ },
+  { login: "OpenCode Go", access: OPENCODE, cli: "OpenCode", harness: "opencode", model: { provider: "opencode-go", modelId: "glm-5.3" }, flag: "--serve", words: /its OpenCode only where its network is held to the run's own model proxy and tools alone/ },
+];
+for (const { login, access, cli, harness, model, flag, words } of HELD_APART) test(`a claim of a run on its host's ${login} login is taken where the jail holds ${cli}, and refused where it can't, by the runner's setting or the run's own, even with a jail that holds a Claude CLI`, async (t) => {
   const { dir, store } = await storeOn(t);
   await writeLearningJudge(store.settings, { judged: false, relay: true });
-  const launch = { input: { content: "Do the task." }, title: "t", place: { mode: "runner" }, harness: "codex", model: { provider: "chatgpt", modelId: "gpt-6.1-sol" }, modelAccess: modelAccessOf(CHATGPT) };
+  const launch = { input: { content: "Do the task." }, title: "t", place: { mode: "runner" }, harness, model, modelAccess: modelAccessOf(access) };
   const runs = { ...store.runs, launch: async () => ({ body: launchBody(launch), sealed: null }) };
-  const claim = (env, what = launch) => staysInRunner({ store: { ...store, runs }, sealKey: Buffer.alloc(32, 9), env, data: dir }, "codex", what, "run", { kind: "uid", helper: "/nonexistent/agentrun-runas", first: 0, slots: 1 });
+  const claim = (env, what = launch) => staysInRunner({ store: { ...store, runs }, sealKey: Buffer.alloc(32, 9), env: { ...env, AGENTRUN_SERVE_HARNESSES: harness }, data: dir }, harness, what, "run", { kind: "uid", helper: "/nonexistent/agentrun-runas", first: 0, slots: 1 });
   const kept = { ...launch, modelAccess: { ...launch.modelAccess, egress: "required" } };
-  const earlier = earlierJail(dir);
+  const earlier = earlierJail(dir, flag);
   assert.equal(await loginEgressProblem({ AGENTRUN_LOGIN_EGRESS: "required", AGENTRUN_SCRIPT_JAIL_PATH: earlier }), undefined, "it holds a Claude CLI");
   for (const [jail, why] of [[NO_JAIL, /no jail at/], [standInJail(dir, REFUSED, 126), /Landlock is below ABI 4/], [earlier, /can't hold its network/]]) {
-    const refused = (error) => error.name === "ClaimRefused" && error.failure === "refused" && /its Codex only where its network is held to the run's own model proxy alone/.test(error.message) && why.test(error.message) && !/Claude|Anthropic/.test(error.message);
+    const refused = (error) => error.name === "ClaimRefused" && error.failure === "refused" && words.test(error.message) && why.test(error.message) && !/Claude|Anthropic/.test(error.message);
     await assert.rejects(claim({ AGENTRUN_LOGIN_EGRESS: "required", AGENTRUN_SCRIPT_JAIL_PATH: jail }), refused);
     await assert.rejects(claim({ AGENTRUN_SCRIPT_JAIL_PATH: jail }, kept), refused);
     assert.equal((await claim({ AGENTRUN_SCRIPT_JAIL_PATH: jail })).stays, false, "with the setting off it is claimed");
@@ -151,10 +160,10 @@ test("a claim of a run on its host's ChatGPT login is taken where the jail holds
   assert.equal((await claim({ AGENTRUN_SCRIPT_JAIL_PATH: holds }, kept)).stays, false);
 });
 
-test("a server takes a start on a ChatGPT login once each runner said its jail holds Codex, and none while one said it can't", async (t) => {
+for (const { login, access, cli, flag } of HELD_APART) test(`a server takes a start on its host's ${login} login once each runner said its jail holds ${cli}, and none while one said it can't`, async (t) => {
   const { dir, store: { runners, settings } } = await storeOn(t);
   const on = { AGENTRUN_LOGIN_EGRESS: "required" };
-  const why = (env, provider = "chatgpt") => loginEgressUnkept(runners, settings, env, provider);
+  const why = (env, provider = access.provider) => loginEgressUnkept(runners, settings, env, provider);
   const said = (name, jail) => {
     const presence = keepPresence(runners, name, null, { settings, env: { ...on, AGENTRUN_SCRIPT_JAIL_PATH: jail }, renewMs: 50 });
     t.after(() => presence.close());
@@ -177,13 +186,13 @@ test("a server takes a start on a ChatGPT login once each runner said its jail h
   assert.match(await why(on), /has not said that it holds it \(silent\)/);
   assert.equal(await why({}), undefined);
   await runners.remove("silent", "i-silent");
-  const cannot = said("cannot", earlierJail(dir));
+  const cannot = said("cannot", earlierJail(dir, flag));
   await settled({}, /can't hold its network \(cannot;/);
   await settled(on, undefined, "claude");
   await cannot.close();
   await settled({}, undefined);
   await holds.close();
-  assert.deepEqual(await settings.all({ prefix: "runner.login_egress_chatgpt." }), [], "a runner's word goes with it");
+  assert.deepEqual(await settings.all({ prefix: `runner.login_egress_${access.provider}.` }), [], "a runner's word goes with it");
 });
 
 test("over HTTP: a server set to hold a login's network answers a ChatGPT login's start 503 and leaves it out of model_login_providers until its runner said it holds Codex", { timeout: 120_000 }, async (t) => {
@@ -206,6 +215,33 @@ test("over HTTP: a server set to hold a login's network answers a ChatGPT login'
   assert.equal((await start()).status, 202);
 });
 
+test("over HTTP: an OpenCode Go login's start is 503, and its provider is left out of model_login_providers, until the runner said it holds OpenCode; a server that doesn't offer OpenCode never names it", { timeout: 120_000 }, async (t) => {
+  withEnv(t, { AGENTRUN_LOGIN_EGRESS: "required", AGENTRUN_SERVE_HARNESSES: "claude-agent,codex,opencode" });
+  const hook = { url: "http://127.0.0.1:9/agentrun/firings", secret: mintSecret() };
+  const holding = async (serves) => {
+    const made = await serve(t, { runner: false, runnerApart: true, launchHook: hook });
+    await made.store.runners.put({ runner: "open", incarnation: "i-open", refused: null, slots: 1, version: "0.1.0-beta.9999" });
+    await made.store.settings.put("runner.run_isolation.v1.i-open", "uid");
+    for (const key of ["login_egress", "login_egress_chatgpt", ...serves]) await made.store.settings.put(`runner.${key}.v1.i-open`, "held");
+    return { ...made, providers: async () => (await made.api("GET", "/capabilities")).body.features.model_login_providers };
+  };
+  const { api, store, providers } = await holding([]);
+  assert.equal((await api("POST", "/agents", agent("coder", { harness: "opencode", model: "opencode-go/glm-5.3" }))).status, 201);
+  const start = () => api("POST", "/agents/coder/runs", { input: { content: "hi" }, model_access: OPENCODE });
+  const refused = await start();
+  assert.equal(refused.status, 503, JSON.stringify(refused.body));
+  assert.deepEqual(refused.body.error.details, { reason: "model_login_egress", field: "model_access" });
+  assert.match(refused.body.error.message, /has not said that it holds it \(open\)/);
+  assert.deepEqual((await api("GET", "/agents/coder/runs")).body.runs, []);
+  assert.deepEqual(await providers(), ["claude", "chatgpt"]);
+  await store.settings.put("runner.login_egress_opencode.v1.i-open", "held");
+  assert.deepEqual(await providers(), ["claude", "chatgpt", "opencode"]);
+  assert.equal((await start()).status, 202);
+  // A server that serves others offers OpenCode only where its operator names it: with a runner that holds it, still not.
+  delete process.env.AGENTRUN_SERVE_HARNESSES;
+  assert.deepEqual(await (await holding(["login_egress_opencode"])).providers(), ["claude", "chatgpt"]);
+});
+
 test("over HTTP: a start is 503 while a runner has not said it holds the network, and nothing is written", { timeout: 120_000 }, async (t) => {
   withEnv(t, { AGENTRUN_LOGIN_EGRESS: "required" });
   const { api, store } = await serve(t, { runner: false, launchHook: { url: "http://127.0.0.1:9/agentrun/firings", secret: mintSecret() } });
@@ -224,19 +260,20 @@ test("over HTTP: a start is 503 while a runner has not said it holds the network
 
 const real = process.env.AGENTRUN_SCRIPT_JAIL_PATH;
 test("the real jail holds each login's network here", { skip: !real && "AGENTRUN_SCRIPT_JAIL_PATH names no jail" }, async () => {
-  for (const provider of ["claude", "chatgpt"]) assert.equal(await loginEgressProblem({ AGENTRUN_LOGIN_EGRESS: "required", AGENTRUN_SCRIPT_JAIL_PATH: real }, undefined, provider), undefined, provider);
+  for (const provider of ["claude", "chatgpt", "opencode"]) assert.equal(await loginEgressProblem({ AGENTRUN_LOGIN_EGRESS: "required", AGENTRUN_SCRIPT_JAIL_PATH: real }, undefined, provider), undefined, provider);
 });
 
-/** The jail's own start: setpriv, a moment before it becomes the jail, already holds Codex's whole command line. Only that
- *  exact form: a Codex that setpriv starts without the jail counts as one outside it. */
+/** The jail's own start: setpriv, a moment before it becomes the jail, already holds the CLI's whole command line. Only that
+ *  exact form: a CLI that setpriv starts without the jail counts as one outside it. */
 const startsJail = (argv, jail) => argv[0].endsWith("/setpriv") && ["--no-new-privs", "--", jail, "pane", "--network-only"].every((word, i) => argv[i + 1] === word);
 
-/** Codex's app-servers on this machine whose config is under `folder`, each as the command lines from it up to the first
- *  that is no copy of it. A child Codex has just forked is one until it starts its own program. */
-function appServers(folder) {
+/** The CLIs on this machine whose environment names `folder`, each as the command lines from it up to the first that is no
+ *  copy of it: Codex's app-servers, or those `isCli` says of a command line. A child one has just forked is one until it
+ *  starts its own program. */
+function appServers(folder, isCli = (argv) => argv.includes("app-server")) {
   const read = (pid, file) => { try { return readFileSync(`/proc/${pid}/${file}`, "utf8"); } catch { return ""; } };
   const line = (pid) => read(pid, "cmdline");
-  const isServer = (pid, argv) => argv[0] !== real && !startsJail(argv, real) && argv.includes("app-server") && read(pid, "environ").includes(folder);
+  const isServer = (pid, argv) => argv[0] !== real && !startsJail(argv, real) && isCli(argv) && read(pid, "environ").includes(folder);
   const parentOf = (pid) => { const stat = read(pid, "stat"); return stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]; };
   return readdirSync("/proc").filter((name) => /^\d+$/.test(name)).flatMap((pid) => {
     const own = line(pid); // Read once: a forked child may start its own program at any moment.
@@ -288,6 +325,57 @@ test("a run on its host's ChatGPT login and its follow-up complete under AGENTRU
     assert.deepEqual(parent.slice(0, 3), [real, "pane", "--network-only"], JSON.stringify(chain));
     assert.equal(parent.filter((flag) => flag === "--connect").length, 1);
   }
+});
+
+/** Each `opencode --version` a process this one started is running: a run's own process, never this server's startup check,
+ *  which is this process's own child. Its environment names no folder of the runner's, so appServers can't see it. */
+function versionStarts() {
+  const read = (pid, file) => { try { return readFileSync(`/proc/${pid}/${file}`, "utf8"); } catch { return ""; } };
+  const parentOf = (pid) => { const stat = read(pid, "stat"); return stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]; };
+  return readdirSync("/proc").filter((name) => /^\d+$/.test(name)).flatMap((pid) => {
+    const argv = read(pid, "cmdline").split("\0");
+    if (!argv[0].endsWith("/opencode") || argv[1] !== "--version") return [];
+    let up = parentOf(pid);
+    if (up === String(process.pid)) return [];
+    while (up && up !== "0" && up !== String(process.pid)) up = parentOf(up);
+    return up === String(process.pid) ? [argv] : [];
+  });
+}
+
+const noHeldOpenCode = (!real && "AGENTRUN_SCRIPT_JAIL_PATH names no jail") || (process.arch !== "x64" && "OpenCode's sha256 is pinned for x64 alone") || (!findOpenCode() && "no pinned OpenCode here");
+test("a run on its host's OpenCode Go login and its follow-up complete under AGENTRUN_LOGIN_EGRESS=required, the pinned OpenCode never outside the jail, and the key in nothing but the requests to Go", { skip: noHeldOpenCode, timeout: 180_000 }, async (t) => {
+  const { start, end, say, go, markers, data, runnerData, rows, lines, handed, close } = await openCodeServer(t, { pinned: true, env: { AGENTRUN_LOGIN_EGRESS: "required" }, go: { replies: [{ text: "Forty-two.", afterMs: 1_500 }] } });
+  const [seen, versions] = [[], []];
+  const look = setInterval(() => {
+    seen.push(...appServers(runnerData, (argv) => /\/opencode$/.test(argv[0])));
+    versions.push(...versionStarts());
+  }, 25);
+  t.after(() => clearInterval(look));
+  const asked = spawn("/bin/sh", ["-c", '"$0" --version; :', findOpenCode().path], { stdio: "ignore" });
+  await once(asked, "exit");
+  assert.ok(versions.splice(0).length > 0, "positive control: a child's look at its version is seen");
+  const runId = await start("conn-ok");
+  const first = await end(runId);
+  assert.equal(first.view.status, "completed", `${JSON.stringify(first.view.error)}\n${lines.join("\n")}`);
+  const second = await say(runId, { content: "And again?" });
+  clearInterval(look);
+  assert.equal(second.view.status, "completed", JSON.stringify(second.view.error));
+  assert.ok(go.requests.length >= 2 && go.tokens().every((token) => token === "a"), JSON.stringify(go.tokens()));
+  assert.match(JSON.stringify(go.requests.at(-1).body.input), /Do the task\..*And again\?/s);
+  assert.deepEqual(versions, [], "neither claim started it for its version");
+  assert.ok(seen.length > 0, "positive control: OpenCode was seen");
+  for (const chain of seen) {
+    const parent = chain.at(-1);
+    assert.deepEqual(parent.slice(0, 3), [real, "pane", "--network-only"], JSON.stringify(chain));
+    assert.ok(parent.includes("--serve"), JSON.stringify(parent));
+  }
+  const tokens = [markers.a, markers.b];
+  for (const [what, text] of [["a read of the run", JSON.stringify([first, second])], ["OpenCode's command line", JSON.stringify(seen)], ["what the runner handed the run's process", handed()], ["a relay row", rows.join("\n")], ["the store", storeText(data)]]) absent(text, what, tokens);
+  await close();
+  absent(lines.join("\n"), "the runner's or the run's log", tokens);
+  const files = filesText(runnerData);
+  assert.match(files, /Do the task\./, "positive control: the run's conversation is among the files read");
+  absent(files, "the runner's folder, the pinned OpenCode's own files among them", tokens);
 });
 
 // OpenCode's network in the real jail (opencode-egress.test.mjs), in the CI job that builds the jail and runs this file.

@@ -2,7 +2,7 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "$id": "https://agentrun.ai/spec/computer/0.2/methods.schema.json",
   "title": "AgentRun computer protocol 0.2: methods",
-  "$comment": "Generated from packages/computer/src/protocol.ts (DaemonMethods) by node scripts/generate-computer-spec.mjs. Each property of DaemonMethods is a method: its params and its result.",
+  "$comment": "Generated from packages/computer/src/protocol.ts (DaemonMethods) by node scripts/generate-computer-spec.mjs. Each property of DaemonMethods is a method: its params and its result. HolderMethods is the same for holder.take, which only the caller that opens a connection sends.",
   "$ref": "#/definitions/DaemonMethods",
   "definitions": {
     "App": {
@@ -151,7 +151,7 @@
       "type": "string"
     },
     "DaemonMethods": {
-      "description": "Every method the daemon answers: its params and its result.",
+      "description": "Every method the daemon answers, but holder.take (HolderMethods): its params and its result.",
       "type": "object",
       "properties": {
         "hello": {
@@ -1472,6 +1472,61 @@
         "os",
         "protocol",
         "version"
+      ]
+    },
+    "HolderMethods": {
+      "description": "What a caller that shares a computer with others, one at a time, calls first on each of its connections\n(DaemonClient.takeHolder). A higher number takes the computer over: when it is answered, every call and program of a\nlower one has ended, and that one's later calls are `refused`. A connection that never calls it is outside all of this:\nnothing of its is refused or ended. Apart from DaemonMethods, as it is no part of what a run or an agent calls: only\nwhoever opens the connection does. hello does not list it: a computer without it answers `unsupported`.",
+      "type": "object",
+      "properties": {
+        "holder.take": {
+          "type": "object",
+          "properties": {
+            "params": {
+              "$ref": "#/definitions/HolderTakeParams",
+              "title": "params"
+            },
+            "result": {
+              "$ref": "#/definitions/HolderTakeResult",
+              "title": "result"
+            }
+          },
+          "required": [
+            "params",
+            "result"
+          ],
+          "title": "holder.take"
+        }
+      },
+      "required": [
+        "holder.take"
+      ]
+    },
+    "HolderTakeParams": {
+      "description": "holder.take: the number this connection's caller holds the computer by, a whole number from 1 to 2^53 - 1.",
+      "title": "HolderTakeParams",
+      "type": "object",
+      "properties": {
+        "holder": {
+          "type": "integer",
+          "title": "holder"
+        }
+      },
+      "required": [
+        "holder"
+      ],
+      "additionalProperties": false
+    },
+    "HolderTakeResult": {
+      "title": "HolderTakeResult",
+      "type": "object",
+      "properties": {
+        "holder": {
+          "type": "number",
+          "title": "holder"
+        }
+      },
+      "required": [
+        "holder"
       ]
     },
     "InputAction": {

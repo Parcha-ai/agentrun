@@ -342,7 +342,7 @@ export function fakeHost({
 	});
 
 	/** What the daemon in m answers to one request. */
-	function answer(m, { method, params }) {
+	function answer(m, { method, params }, link) {
 		const result = (value) => ({ result: value });
 		const error = (kind, message) => ({ error: { code: -32000, message, data: { kind } } });
 		const displayUp = m.init?.display && m.displayUp;
@@ -353,6 +353,13 @@ export function fakeHost({
 			return result({ ...m.box.hello, groups, kind: displayUp ? "desktop" : "linux", ...(windowManager ? { windowManager } : {}), ...(m.box.helloPatch ?? {}) });
 		}
 		if (method === "ping") return result({});
+		// One holder at a time, as computerd's gate: init keeps the number, and so does the connection that took it (link).
+		if (method === "holder.take" && !m.box.noHolders) {
+			if (params.holder < (m.init.holder ?? 0)) return error("refused", "a later holder has this computer");
+			m.init.holder = link.holder = params.holder;
+			return result({ holder: params.holder });
+		}
+		if (link?.holder < m.init?.holder) return error("refused", "a later holder has this computer");
 		if (method === "files.read" && params.path === "/proc/self/mounts") return result({ data: Buffer.from(mountsOf(m.box)).toString("base64"), size: 0, eof: true });
 		if (method === "mount.sync") {
 			fake.syncs.push(m.id);
@@ -461,6 +468,8 @@ export function fakeHost({
 				return result({ exitCode: 0, stdout: Buffer.from(`${JSON.stringify(report)}\n`).toString("base64"), stderr: "", timedOut: false, truncated: false });
 			}
 			if (argv[0] === "env") return result({ exitCode: 0, stdout: Buffer.from(`HOME=${m.box.cwd}\n`).toString("base64"), stderr: "", timedOut: false, truncated: false });
+			// openExisting's look at the folder it is to work in: what the box says of it, by default a folder to work in.
+			if (scriptOfWords(argv)?.kind === "folder") return result({ exitCode: m.box.folderExit ?? 0, stdout: "", stderr: "", timedOut: false, truncated: false });
 			// A command still running: its answer comes once it ends, which a test never lets it.
 			if (argv[0] === "sleep") return undefined;
 			return result({ exitCode: 0, stdout: Buffer.from(`${argv.join(" ")}\n`).toString("base64"), stderr: "", timedOut: false, truncated: false });
@@ -960,7 +969,7 @@ export function fakeHost({
 				// Each request answered on its own (computerd's rpc serves each in a goroutine): a request onStep holds
 				// never holds the requests sent after it on the same connection.
 				void Promise.resolve(onStep(request.method, m)).then(() => {
-					const reply = answer(m, request);
+					const reply = answer(m, request, proc);
 					if (reply !== undefined) send(`${JSON.stringify({ jsonrpc: "2.0", id: request.id, ...reply })}\n`);
 				});
 			}

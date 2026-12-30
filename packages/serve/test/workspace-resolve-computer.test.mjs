@@ -43,7 +43,7 @@ function claim(root, saved = SAVED) {
     keysOf: async (id) => saved[id] ?? {},
     launch: async (entry, spec) => {
       launched.push([entry.id, spec]);
-      if (spec.kind === "browser") return { id: "browserbase", groups: ["cdp"], browser: { provider: "browserbase", maxLifetimeS: 600, open: async () => "b1", find: async () => [], url: async () => "wss://connect.browserbase.test/b1?signingKey=SECRET", close: async () => {} }, release: async () => void launched.push(["released", "b1"]) };
+      if (spec.kind === "browser") return { id: "browserbase", groups: ["cdp"], browser: { provider: "browserbase", maxLifetimeS: 600, open: async () => "b1", find: async () => [], cdp: async () => ({ url: "wss://connect.browserbase.test/b1?signingKey=SECRET" }), close: async () => {} }, release: async () => void launched.push(["released", "b1"]) };
       const computer = fakeComputer(root);
       const kind = spec.kind === "phone" ? "android" : spec.kind === "desktop" ? "desktop" : "linux";
       const groups = entry.capabilities.find((one) => one.kind === kind).groups;
@@ -381,7 +381,7 @@ test("start: an unmounted desktop, a phone and a browser launch with no mount; t
   const browser = await (await resolveComputer({ kind: "browser", provider: "browserbase" }, 1, KIND_REGISTRY, side)).start({ workspace: localWorkspace(root), check: { readBackOf } });
   assert.equal(browser.computer.kind, "browser");
   assert.equal(browser.computer.browser.provider, "browserbase", "the run's browser tool opens its sessions through the claim's provider");
-  assert.equal(await browser.computer.browser.url("b1"), "wss://connect.browserbase.test/b1?signingKey=SECRET");
+  assert.deepEqual(await browser.computer.browser.cdp("b1"), { url: "wss://connect.browserbase.test/b1?signingKey=SECRET" });
   const browserbase = KIND_REGISTRY.PROVIDERS.find((one) => one.id === "browserbase").capabilities[0];
   assert.deepEqual(side.launched[0], ["browserbase", { kind: "browser", keys: { BROWSERBASE_API_KEY: "bk", BROWSERBASE_PROJECT_ID: "bp" }, configuration: browserbase }]);
 });

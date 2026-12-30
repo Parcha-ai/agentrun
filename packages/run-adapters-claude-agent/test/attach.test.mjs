@@ -389,7 +389,7 @@ test('the history keeps the main thread\'s user and assistant lines alone, and n
   hubOn({ history: async () => ({ lines, submissionOf: () => undefined }) }).join(one, door());
   await tick();
   assert.deepEqual(one.frames[0].history.map((m) => m.uuid), ['keep']);
-  assert.deepEqual(Object.keys(one.frames[0].history[0]).sort(), ['message', 'parent_tool_use_id', 'session_id', 'type', 'uuid'], 'no cwd, branch, version or other field of the line');
+  assert.deepEqual(Object.keys(one.frames[0].history[0]).sort(), ['message', 'parent_tool_use_id', 'session_id', 'timestamp', 'type', 'uuid'], 'no cwd, branch, version or other field of the line');
 });
 
 test('a history says a long tool result as its size, with none of its text; a short one, and what was asked and answered, stay whole', async () => {
@@ -684,6 +684,30 @@ test('prompts a stop left unread, said again in one message: the clients that dr
     // One of them new to the clients: all of it is sent.
     user('new', `${both}\n\nmore`, 'agentrun:command:9', ['agentrun:command:9', ...sent]);
     assert.match(drawn(here), /more$/);
+  }
+});
+
+test('a message sent again under a new id, its turn having failed before the model had it, is drawn once, by the clients that drew it and by one that joins later', async () => {
+  for (const sent of ['66666666-6666-4666-8666-666666666666', 'agentrun:command:7']) {
+    const again = `${sent}:77777777-7777-4777-8777-777777777777`;
+    const lines = [];
+    const ids = submissionsByUuid([sent, again]);
+    const hub = hubOn({ history: async () => ({ lines: [...lines], submissionOf: (one) => ids.get(one) }) });
+    const here = client();
+    hub.join(here, door());
+    await tick();
+    for (const id of [sent, again]) hub.message({ type: 'user', message: { role: 'user', content: 'one more' }, parent_tool_use_id: null, uuid: uuidFrom(id), session_id: 's' }, id, [id]);
+    const drawn = (one) => one.frames.flatMap((f) => [...(f.history ?? []), f.message]).filter((m) => m?.type === 'user');
+    assert.equal(drawn(here).length, 1, `drawn once: ${sent}`);
+    for (const held of [false, true]) {
+      if (held) lines.push({ type: 'user', uuid: uuidFrom(again), sessionId: 's', message: { role: 'user', content: 'one more' } });
+      const later = client();
+      hub.join(later, door());
+      await tick();
+      assert.equal(drawn(later).length, 1, `a later client, held by the journal ${held}: ${sent}`);
+      assert.equal(drawn(later)[0].uuid, drawn(here)[0].uuid, `a client that drew it and comes back knows it by its id, held by the journal ${held}: ${sent}`);
+      if (sent.startsWith('6')) assert.equal(drawn(later)[0].uuid, sent, 'under the id its client typed it with');
+    }
   }
 });
 
@@ -1416,4 +1440,26 @@ test('a history\'s bound on a result is its content\'s: hunks within their own b
   assert.ok(JSON.stringify(hunks).length > 4_000, 'longer as JSON than a result may be');
   assert.deepEqual((await pastResult(answered('edited', { 'agentrun/editHunks': hunks }))).tool_use_result._meta, { 'agentrun/editHunks': hunks });
   assert.equal((await pastResult(answered('x'.repeat(4_001), { 'agentrun/editHunks': HUNKS }))).tool_use_result, undefined);
+});
+
+test('lineMessage passes a valid timestamp on for every kind of line it shows, and omits one that is missing or not a date', () => {
+  const at = '2026-12-22T17:48:07.415Z';
+  const fromRunner = (id) => (id === 'runner-u' || id === 'runner-q' ? 'runner:1' : undefined);
+  const kinds = [
+    ['user', { type: 'user', uuid: 'u-1', sessionId: 's', timestamp: at, message: { role: 'user', content: 'hello' } }],
+    ['assistant', { type: 'assistant', uuid: 'a-1', sessionId: 's', timestamp: at, message: { role: 'assistant', content: [{ type: 'text', text: 'hi' }] } }],
+    ['tool_result', { ...resultLine(ASKED, CALL, { text: 'ok', isError: false }), timestamp: at }],
+    ['queued_command', { type: 'attachment', uuid: 'att-1', sessionId: 's', timestamp: at, attachment: { type: 'queued_command', source_uuid: 'q-1', prompt: 'wait' } }],
+    ['runner user notice', { type: 'user', uuid: 'runner-u', sessionId: 's', timestamp: at, message: { role: 'user', content: 'note' } }],
+    ['runner queued notice', { type: 'attachment', uuid: 'att-2', sessionId: 's', timestamp: at, attachment: { type: 'queued_command', source_uuid: 'runner-q', prompt: 'note' } }],
+  ];
+  for (const [label, line] of kinds) {
+    const shown = lineMessage(line, fromRunner);
+    assert.equal(shown?.timestamp, at, label);
+    for (const bad of [undefined, null, '', 'not-a-date', 1797961687415]) {
+      const without = bad === undefined ? (({ timestamp: _t, ...rest }) => rest)(line) : { ...line, timestamp: bad };
+      const plain = lineMessage(without, fromRunner);
+      assert.equal('timestamp' in plain, false, `${label} with ${String(bad)}`);
+    }
+  }
 });

@@ -75,7 +75,8 @@ install line. `OPENCODE_BIN` names a binary in place of the platform package's.
 
 - **OpenCode's network, held, where the host asks for it.** With `provider.egress: { jail }`, a path to the host's
   `agentrun-jail`, each drive's OpenCode and everything it starts run in that jail
-  (`agentrun-jail pane --network-only --serve`). No setting, provider or login turns it on: only this option does.
+  (`agentrun-jail pane --network-only --serve`). Only this option turns it on. AgentRun Server gives it to
+  a run on its host's OpenCode Go login under `AGENTRUN_LOGIN_EGRESS=required`, and to no other.
   - It connects to two TCP ports on the loopback interface, the session's model proxy and its MCP server, and to no
     other: no other host or port, no UDP, so no DNS. The kernel holds that (Landlock and seccomp).
   - It has one listener, on loopback, and opens no other. The kernel answers a connection to it only where it is signed
@@ -94,5 +95,26 @@ install line. `OPENCODE_BIN` names a binary in place of the platform package's.
   - A SIGTERM or SIGHUP to the jail ends no turn while this process lives. When this process ends, however it ends, so do
     the jail and OpenCode.
   - It holds the network alone. OpenCode reads what files its user may.
+
+- **An OpenCode Go plan as the payer.** With `provider.go` and an `origin` of Go's Responses API
+  (`https://opencode.ai/inference/go/openai`), the session's proxy sends OpenCode's requests to a person's
+  [OpenCode Go](https://opencode.ai/docs/console/go/) subscription (`host/go.ts`). OpenCode itself has the proxy's
+  address and its session key alone, as with any provider.
+  - Each request carries one `x-opencode-session` for the session, the same on every drive. The host sets the credential
+    and, in `headers`, the user agent.
+  - Its usage is booked with `billing: "plan"`.
+  - A 401 is the host's `refused` to answer: a new credential has the request sent again, once. A 403 ends the turn.
+  - A 429 or a 402 is read against Go's usage endpoint, on the same credential. Where a meter there says `rate-limited`,
+    or the answer was a 402, the turn ends, and its `turn_end` carries the limit (`planLimit`). Any other 429 is a limit
+    on the rate, and OpenCode asks again.
+  - An answer whose usage says the person's balance paid (`usage.opencode.billing_source: "balance"`) ends the turn at
+    that answer: no other request is sent, and the answer is booked. The other payers Go names (`go`, `go-plus`, `free`,
+    and `byok`, the person's own key at another provider, which spends their money there) end nothing.
+  - A turn the plan ended is over, with its end in the session's records. The next message, in the same process or after
+    a reopen, is a turn of its own: the ended one is not recovered, and its words stay in the conversation.
+  - Go's docs do not say which status or body a request past a limit gets. The rules above are what the adapter assumes.
+
+  In AgentRun Server only a run on its host's OpenCode Go login is on a Go plan (`model_access` provider `opencode`; the
+  server's README, "A run's model login from its host").
 
 OpenCode is MIT-licensed (https://github.com/anomalyco/opencode). The server ships none of it.

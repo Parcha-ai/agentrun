@@ -360,7 +360,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
       // web_search setting allows it, read before each request (a deny or ask set mid-run drops it from the next one).
       const searchAllowed = options.webSearch && io.permission ? async () => (await io.permission!("web_search")) === "allow" : undefined;
       // The session's attach point: its clients outlive each drive (attach.ts). `wake` starts a drive with no turn for them.
-      const hub = options.attach ? new CodexAttachHub({ ...options.attach, host: io.signal, wake: () => wake(), stopping: () => void (stopped = true), used: (id) => drive.state().submissions.some((s) => s.id === id), children: () => journalRecords<ChildRecord>(drive.state(), CHILD_STREAM).map((r) => r.data.threadId), ...(options.log ? { log: options.log } : {}) }) : undefined;
+      const hub = options.attach ? new CodexAttachHub({ ...options.attach, host: io.signal, wake: () => wake(), stopping: () => void (stopped = true), submissions: () => drive.state().submissions, children: () => journalRecords<ChildRecord>(drive.state(), CHILD_STREAM).map((r) => r.data.threadId), ...(options.log ? { log: options.log } : {}) }) : undefined;
       /** A client's stop, until a turn is on its way again: an open turn is then left to the host, and no drive starts for a
        *  client. A turn the host itself cut, or one a lost runner left, is not this: its host recovers it in a moment. */
       let stopped = false;
@@ -759,6 +759,12 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           void turn.then(own, own);
         },
         holds: (id) => holdsSubmission(drive.state(), id),
+        async lost(id) {
+          if (!between() || session.state !== "idle") return false;
+          const folded = drive.state();
+          if (!folded.placed.has(id)) return false;
+          return owedSubmissions(folded, [id], summarizeRollout(await resumedRollout(new NativeJournal(drive), spec))).length > 0;
+        },
         async recover() {
           if (session.state !== "open_turn") throw new Error("agentrun-harness-codex: there is no turn to recover");
           // Another stop, while the drive opens again, stops this turn too.

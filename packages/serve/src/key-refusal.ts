@@ -5,7 +5,7 @@
 import { DEFAULT_HARNESS } from "./harness.js";
 import { widestForm } from "./held-form.js";
 import { harnessOf } from "./harness-table.js";
-import { endsInScheme, foldsHeld, heldNeedles, redactSecrets, secretShapes } from "./redact/secrets.js";
+import { beginsHeld, endsInScheme, foldsHeld, heldNeedles, MIN_SECRET, redactSecrets, secretShapes } from "./redact/secrets.js";
 import { hostModel, MODEL_KEYS, MODEL_PROVIDER } from "./model.js";
 import { modelWire, openRouterOnly, WIRES } from "./provider.js";
 import { holds, keyPartAcross, type Marks, marksOf, planCutApart, privateKeyEnd, scanned, SECRET_SHAPES, shortRun, shownIn, type Span } from "./redact/match.js";
@@ -100,8 +100,13 @@ export function redactedRead(text: string, secrets: readonly string[], shown = S
   // (a value of 8 or 9 characters grows into it). So output[0, shown - S) comes from raw text before `shown`, where every
   // key that starts ends inside the window and was found whole; past that, a copy the window cut could come into view.
   const shift = window - out.length + 2 * out.split("[redacted]").length - 2;
-  const keep = shown - shift;
-  return { made: keep <= 0 ? "[redacted]" : `${out.slice(0, keep)}...`, whole: uncut(head, out) };
+  // The window's end is counted as the matcher reads it, whitespace as nothing (tailStart): a costly count, so it is made
+  // only where the preview, already cut, still holds something to count for, and holds there only from that end on.
+  const preview = out.slice(0, Math.max(0, shown - shift));
+  const sure = beginsHeld(preview, secrets, MIN_SECRET) ? Math.min(shown, tailStart(head, window - shown, foldsHeld(secrets))) : shown;
+  const begun = sure < shown && beginsHeld(preview.slice(Math.max(0, sure - shift)), secrets, MIN_SECRET);
+  const keep = (begun ? sure : shown) - shift;
+  return { made: keep <= 0 ? "[redacted]" : `${out.slice(0, keep)}...`, whole: !begun && uncut(head, out) };
 }
 
 /** The most of a run's answer one redaction pass reads: learning's redactSecrets restarts after each overlapping match,
@@ -482,10 +487,9 @@ function collapsed(text: string, from: number, size: number, marks: Marks): { st
   // A run written short that is longer than the room left (many backspaces after it) ends the stretch inside it.
   let cut = false;
   while (at < text.length && length < size) {
-    SPACES.lastIndex = at;
-    let next: number;
-    if (SPACES.test(text)) {
-      next = SPACES.lastIndex;
+    let next = at;
+    while ((SPACES.lastIndex = next, SPACES.test(text))) next = SPACES.lastIndex;
+    if (next > at) {
       const run = shortRun(text.slice(at, next), marks.backspacesFrom(next));
       cut = run.length > size - length;
       const part = cut ? run.slice(0, size - length) : run;
@@ -523,7 +527,8 @@ function referenceStart(text: string, start: number, at: number): number {
   scanned.chars += at - k + 1;
   return k > start && text[k - 1] === "&" && text[k] === "#" ? k - 1 : at;
 }
-const SPACES = /\s+/y;
+/** Whitespace, a bounded step of a run at a time: one match over millions of characters can run out of the engine's stack. */
+const SPACES = /\s{1,65536}/y;
 
 /** Where the piece of `text` read from `from` ends: at its last whitespace before ANSWER_PIECE characters; with none, at
  *  runCut's place, else at the next whitespace (a run read as one, or unread past ANSWER_PIECE). Never inside a private
@@ -768,6 +773,10 @@ const LOOPBACK = new RegExp(String.raw`https?:\/\/${LOOPBACK_HOST}(?![\w.-])(?::
  *  that ends no sentence names no address of the host's, so it is kept. */
 const LOOPBACK_BARE = new RegExp(String.raw`(?<![\w.\/-])${LOOPBACK_HOST}:\d+(?:\/${PATH})?(?![\w-])(?!\.(?!${STOP}|$))`, "gi"); // key-gate: loopback-rule replaces a bare loopback address with its port, a refused connection to the proxy
 
+/** Claude Code's closing advice on a failed request, naming the address it was given for the model, when that is a
+ *  loopback one: the runner's own proxy, which a reader can do nothing about. */
+const LOOPBACK_ADVICE = new RegExp(String.raw` ?If it persists, check your inference gateway \((?:https?:\/\/)?${LOOPBACK_HOST}(?::\d+)?(?:\/[^\s()]*)?\)\.`, "gi"); // key-gate: loopback-rule drops the advice that names a loopback address
+
 /** `text` with each loopback address in it, with a scheme or bare with its port, its path with it, as "a local address",
  *  and nothing else of it changed: a sentence's full stop, a label before it, its line's end and a JSON string's quotes
  *  stay. What a learning text is served through (learning.ts secretsShown), and what withoutLoopback ends with. */
@@ -775,8 +784,9 @@ export function withoutLoopbackAddresses(text: string): string {
   return text.replace(LOOPBACK, "a local address").replace(LOOPBACK_BARE, "a local address");
 }
 
-/** `text`, a run's error, with no loopback address in it: Codex's `url:` tail goes (tried at the last "url:" only), and
- *  any other address alone becomes "a local address" (withoutLoopbackAddresses). */
+/** `text`, a run's error, with no loopback address in it: Codex's `url:` tail goes (tried at the last "url:" only), so
+ *  does Claude Code's advice that names one (LOOPBACK_ADVICE), and any other address alone becomes "a local address"
+ *  (withoutLoopbackAddresses). */
 export function withoutLoopback(text: string): string {
   let at = -1;
   for (const found of text.matchAll(/url:/gi)) at = found.index;
@@ -785,7 +795,7 @@ export function withoutLoopback(text: string): string {
     out = text.slice(0, at).trimEnd();
     if (out.endsWith(",")) out = out.slice(0, -1);
   }
-  return withoutLoopbackAddresses(out);
+  return withoutLoopbackAddresses(out.replace(LOOPBACK_ADVICE, ""));
 }
 
 /** `value` with each string in it, however deep, through `cut`: what a run error's details hold is served and kept as its

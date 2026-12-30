@@ -26,6 +26,9 @@ always.
 
 A method a computer does not have is an error of kind `unsupported`, in words; the connection goes on.
 
+One more method, `holder.take`, is for whoever opens the connection, never for a run or an agent
+([One holder at a time](#one-holder-at-a-time)).
+
 ## hello
 
 `hello` is the first call on a connection. Its result says what the computer is:
@@ -106,6 +109,39 @@ A caller cancels a request with the notification `$/cancelRequest` and params `{
 - When the input ends, every request still running on that connection is cancelled. A process started by
   `process.start` is not: it outlives the connection.
 
+## One holder at a time
+
+Several callers may reach one computer, one after another: each takes over from the one before, which may have died
+mid-command, or may still run and not know it lost the computer. Each caller has a number, higher than every one before
+it, and sends it on each of its connections, before it does anything else there:
+
+```json
+{"jsonrpc":"2.0","id":2,"method":"holder.take","params":{"holder":7}}
+```
+
+- When the result comes, `{"holder":7}`, nothing of a lower number is left: its calls in flight were cancelled, and every
+  program it started with `exec.run`, `process.start` or `apps.launch` has ended with all it started (SIGTERM, then
+  SIGKILL 2 s later), what `orphans: "keep"` left running included. The last of their output is in their `log` files,
+  which are not written after that. A `tar.push` it had not ended is cut, as when its connection ends.
+- Every later call of a lower number is an error of kind `refused`, on its open connections and on new ones: its
+  `holder.take` too. `hello` and `ping` are still answered.
+- The same number may be taken again, on the same connection or on another. It ends nothing of its own.
+- An error of kind `timeout` says that something of an earlier holder has not ended. The caller's own calls are then
+  `denied` until it sends the same number again and that succeeds.
+- A connection has one number for good: another one on it is `invalid`. So is a number that is not whole, under 1, or
+  over 2^53 - 1.
+- A program on the computer cannot take a number (`denied`). A connection that a holder's program opens to the daemon
+  has that holder's number.
+
+A connection that sends no `holder.take` is outside all of this. Its calls are never refused for a holder, whoever has the
+computer, and its programs are never ended by one: a service that must outlive every holder is started on such a
+connection. Its replies are the same as before the method was there, `hello` included, which does not list it: a computer
+without the method answers `unsupported`, and has ended nothing. The daemon keeps the number in memory. When it ends,
+every program and connection ends with it, and the next daemon starts with none.
+
+`holder.take` is in the schema's `HolderMethods` and in `holderMethods` in [`protocol.json`](protocol.json), apart from
+the methods a run may call.
+
 ## Errors
 
 An error reply is JSON-RPC's, with the protocol's kind in `data`:
@@ -120,7 +156,7 @@ An error reply is JSON-RPC's, with the protocol's kind in `data`:
   kind, never on the message. `stale` is the `ui` group's: a ref whose element is gone, or a point whose window
   changed under it. `invalid` is a request malformed whatever the computer; `unsupported` a method or feature this
   computer does not have; `refused` a call it has, on a value or state it does not serve (a step on a disabled
-  control). A provider's results use the same kinds the same way, with `vendor` as the only open one
+  control, or any call of a holder that a later one took the computer from). A provider's results use the same kinds the same way, with `vendor` as the only open one
   ([`provider.md`](provider.md#every-call-answers-a-result)).
 - `code` follows from the kind:
 
