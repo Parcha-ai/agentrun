@@ -595,8 +595,9 @@ export function archilSync(client: ComputerClient, failed?: (code: ComputerError
 }
 
 /** What asked a sync of syncingClient's: the first call that asked it (`why`, its computerd method), and how many calls
- *  its answer is shared by (`calls`: more than one where calls during the sync before it were coalesced into it). */
-export type SyncAsked = { readonly why: DaemonMethod; readonly calls: number };
+ *  its answer is shared by (`calls`: more than one where calls during the sync before it were coalesced into it).
+ *  `starts`: every one of them started a program, so a save after each is still to come. */
+export type SyncAsked = { readonly why: DaemonMethod; readonly calls: number; readonly starts?: true };
 
 /** Whether `method` failed to save what it wrote, where the sync after it left the files `unsaved`: a write or a move onto
  *  one of them. Where the path can't be told from theirs (outside the folder, a folder with links, a pushed archive), it is
@@ -644,14 +645,14 @@ export function syncingClient(client: ComputerClient, once: (asked?: SyncAsked) 
 	// At most one sync in flight, and at most one follower shared by every call that comes during it. The hand-over from a
 	// run to its follower happens in one step, inside the run's own settling, so no call can land between them.
 	let running: Promise<Result<void>> | undefined;
-	let follower: { promise: Promise<Result<void>>; resolve: (run: Promise<Result<void>>) => void; why: DaemonMethod; calls: number } | undefined;
+	let follower: { promise: Promise<Result<void>>; resolve: (run: Promise<Result<void>>) => void; why: DaemonMethod; calls: number; starts: boolean } | undefined;
 	const start = (asked: SyncAsked): Promise<Result<void>> => {
 		const now = once(asked)
 			.catch((error: unknown) => fail("refused", `the run's folder's sync could not be asked: ${error instanceof Error ? error.message : String(error)}`))
 			.then((result) => {
 				const next = follower;
 				follower = undefined;
-				running = next === undefined ? undefined : start({ why: next.why, calls: next.calls });
+				running = next === undefined ? undefined : start({ why: next.why, calls: next.calls, ...(next.starts ? { starts: true } : {}) });
 				if (next !== undefined && running !== undefined) next.resolve(running);
 				return result;
 			});
@@ -659,15 +660,16 @@ export function syncingClient(client: ComputerClient, once: (asked?: SyncAsked) 
 		return now;
 	};
 	const sync = (why: DaemonMethod): Promise<Result<void>> => {
-		if (running === undefined) return start({ why, calls: 1 });
+		if (running === undefined) return start({ why, calls: 1, ...(why === "process.start" ? { starts: true } : {}) });
 		if (follower === undefined) {
 			let resolve: (run: Promise<Result<void>>) => void = () => {};
 			const promise = new Promise<Result<void>>((settle) => {
 				resolve = settle;
 			});
-			follower = { promise, resolve, why, calls: 0 };
+			follower = { promise, resolve, why, calls: 0, starts: true };
 		}
 		follower.calls += 1;
+		if (why !== "process.start") follower.starts = false;
 		return follower.promise;
 	};
 	return {
