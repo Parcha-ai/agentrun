@@ -4,8 +4,8 @@
 // On Daytona the bridge is a session command's log, read at about 0.3 MB/s (the sandbox bench, 11-25); its toolbox's
 // files/download is not. The daemon's read is the check: a file it refuses is never copied, and the copy, opened as its
 // user, holds what that user can read and nothing more, whatever the path names by the time it is copied. A tar.pull
-// takes the same way out: once the daemon has begun it (its check), the tar is made as the daemon's user (tree-stage)
-// and downloaded whole, and its reads are answered from that copy. The copy is the calling user's alone (read-stage's
+// takes the same way out: once the daemon has begun it (its check), the tar is made as the daemon's user (tree-pieces)
+// and downloaded piece by piece, and its reads are answered from those. The copy is the calling user's alone (read-stage's
 // comment, ./scripts.ts), the user the vendor's download opens it as. A copy that fails leaves the read the daemon's,
 // and says why (note), in this file's own words.
 import { randomBytes } from "node:crypto";
@@ -13,10 +13,11 @@ import { posix } from "node:path";
 import type { MachineHost } from "../host.js";
 import type { ComputerConnection } from "../provider.js";
 import { type ComputerClient, type DaemonMethod, type DaemonMethods, type FilesReadParams, MAX_CHUNK_BYTES, type TarPullBeginParams, type TarPullBeginResult, type TarPullReadParams } from "../protocol.js";
-import { type ComputerError, ok, type Result } from "../result.js";
+import { type ComputerError, fail, ok, type Result } from "../result.js";
 import { MAX_READ_BYTES } from "../surface/core.js";
-import { hostCall, type RunResult, runToExit, untilAborted } from "./process.js";
-import { READ_COPIES, readStage, readUnstage, treeStage } from "./scripts.js";
+import { fromCopy } from "./copied-read.js";
+import { hostCall, pause, type RunResult, runToExit, untilAborted } from "./process.js";
+import { READ_COPIES, readStage, readUnstage, treeNext, treePieces, treeUnstage } from "./scripts.js";
 
 export interface DownloadBounds {
 	/** Each of read-stage and read-unstage, and the daemon's read of its own /proc/self/status. */
@@ -38,23 +39,37 @@ const copyable = ({ path, length }: FilesReadParams) => path.startsWith("/") && 
 /** The bytes one connection's copies may hold at once: two files at the read limit. */
 const COPIES_BYTES = 2 * MAX_READ_BYTES;
 
-/**
- * The most bytes the pulls' copies of one connection hold at once. A copy is made one at a time, with what the copies
- * still held leave of this as its tar's file-size limit (tree-stage's, in 512-byte blocks): a tar past it is cut off,
- * and its pull is the daemon's. A copy is held from its download until its pull's end, its last read, or the
- * connection's close, so a pull read once and left holds its room until then.
- */
-export const TREE_COPY_BYTES = 256 * 1024 * 1024;
+/** The bytes of one piece of a pull's tar (tree-pieces). A pull holds one piece at a time in memory, a tar of any size. */
+export const TREE_PIECE_BYTES = 64 * 1024 * 1024;
+
+/** The pulls of one connection read from their copies at once, each from its first piece to its end: with a piece in
+ *  memory each, and two in the machine (tree-pieces). The others wait for a place in the order they asked. */
+export const TREE_PULLS = 2;
+
+/** The bounds of a pull's copy, a test's own in place of these. */
+export interface TreeBounds {
+	pieceBytes: number;
+	/** How long a pull waits for a place while no other pull's copy moves: then it is the daemon's. */
+	placeMs: number;
+	/** How long the machine may take for one piece. */
+	pieceMs: number;
+}
+const TREE_BOUNDS: TreeBounds = { pieceBytes: TREE_PIECE_BYTES, placeMs: 60_000, pieceMs: 5 * 60_000 };
+
+/** How long a tar's pieces stay in the machine with no one asking for the next, in seconds: a runner that is gone. */
+const TREE_IDLE_S = 600;
 
 /**
- * The most bytes one download may bring into memory: the largest copy this adapter ever asks for (a pull's tar, at most
- * TREE_COPY_BYTES; a file's copy is at most MAX_READ_BYTES). Each download is held to its own copy's size below it; this
+ * The most bytes one download may bring into memory: the largest copy this adapter ever asks for (a piece of a
+ * pull's tar, TREE_PIECE_BYTES; a file's copy is at most MAX_READ_BYTES). Each download is held to its own copy's size below it; this
  * is the bound of a host's download given none.
  */
-export const MAX_DOWNLOAD_BYTES = Math.max(TREE_COPY_BYTES, MAX_READ_BYTES);
+export const MAX_DOWNLOAD_BYTES = Math.max(TREE_PIECE_BYTES, MAX_READ_BYTES);
 
 /** A copy that fails for a reason said less than this long ago on its connection is counted, and said with the next. */
 export const SAY_AGAIN_MS = 60_000;
+
+const CHANGED = "it changed while it was copied";
 
 /**
  * Why a stage made no copy, in one of these few words: its own output names files of the run, and the words here go to
@@ -62,8 +77,8 @@ export const SAY_AGAIN_MS = 60_000;
  */
 function stageWords({ exitCode, stdout, stderr }: RunResult): string {
 	const said = `${stdout}\n${stderr}`;
-	if (/changed as we read it|removed before we read it|shrank by/i.test(said)) return "it changed while it was copied";
-	if (/file too large|file size limit/i.test(said)) return "it is past the room left for copies";
+	if (/changed as we read it|removed before we read it|shrank by/i.test(said)) return CHANGED;
+	if (/file too large|file size limit/i.test(said)) return "it is past the size a copy may have";
 	if (/no space left/i.test(said)) return "the computer has no space left for the copy";
 	if (/permission denied|operation not permitted/i.test(said)) return "a part of it may not be read or copied";
 	if (/no such file|not found/i.test(said)) return "a file or a program of the copy was not there";
@@ -75,14 +90,24 @@ function callWords(step: string, { code, status }: ComputerError): string {
 	return `${step} failed: ${code}${status === undefined ? "" : ` ${status}`}`;
 }
 
-/** A pull the daemon began: the copy of its tar starts at its first read, and stop ends it; read is how far it was read. */
+/** A pull the daemon began: the copy of its tar starts at its first read, and stop ends it. */
 interface TreeCopy {
 	path: string;
 	stop: AbortController;
-	read: number;
-	bytes?: Promise<Uint8Array | undefined>;
-	/** The bytes of its copy once held, counted against TREE_COPY_BYTES until the pull is let go. */
-	held?: number;
+	/** Its reads one after another: each answers from where the one before it stopped. */
+	turn: Promise<unknown>;
+	/** Its pieces' directory in the machine and the number of the piece held, once its copy began. */
+	dir?: string;
+	k: number;
+	/** What of the piece held is not read yet, and whether no piece comes after it. */
+	left: Uint8Array;
+	last: boolean;
+	/** Its copy could not go on after some of it was answered: the words each read after that answers, and whether a new
+	 *  copy may come whole, as after a file that shrank or a download that broke off. */
+	broke?: string;
+	again?: boolean;
+	/** Lets its place go (TREE_PULLS). */
+	leave?: () => void;
 }
 
 /** A file a first chunk found worth copying: the copy starts at the first read past that chunk, and stop ends it. */
@@ -107,19 +132,25 @@ interface Copy {
  * of the connection or of its client lets every copy go: each read after it, or still waiting on a copy, is the closed
  * daemon client's (gone).
  *
- * A tar.pull of an absolute path outside /proc is read from a copy too. The daemon begins it, so a path it refuses is
- * never copied; at the pull's first read, tree-stage makes its tar as the daemon's user (one pull's at a time per
- * connection, within the room the copies still held leave of TREE_COPY_BYTES), it is downloaded and removed from the
- * machine, and the daemon's own pull is ended. Every read of the pull is then answered from the copy, as the daemon answers (maxBytes of it, fewer only at
- * its end, which eof marks), and the copy goes at its end, at tar.pull.end, or at the connection's close. A copy that
- * fails at any step (the daemon's user unread, tree-stage refused or cut off, the download) leaves the pull the
- * daemon's, from its first byte, since nothing of the copy was answered yet. A call of another method does not let a
- * pull's copy go: once read from, the daemon's pull is ended, and the copy is the one tar of the pull there is.
+ * A tar.pull of an absolute path outside /proc is read from a copy too, whatever its size. The daemon begins it, so a path
+ * it refuses is never copied; at the pull's first read, tree-pieces makes its tar as the daemon's user, once, and cuts it
+ * into pieces of TREE_PIECE_BYTES in the machine as it comes. Each piece is downloaded when the one before it is read
+ * through, which is then removed from the machine; the daemon's own pull is ended once the first is held. Every read of the
+ * pull is answered from the pieces, as the daemon answers (maxBytes of the tar, fewer only at its end, which eof marks).
+ * TREE_PULLS pulls of the connection are read so at once, and the others wait: a pull waits for its place as long as the
+ * ones before it are being read, and one that waits placeMs with no piece of theirs on its way and no read of theirs answered
+ * (their reader waits for something this pull's reader holds) is the daemon's, so no two ever wait for each other.
  *
- * note: a copy that fails, of a file's or a pull's, is said there with its reason (stageWords, callWords, or that the
- * copies still held left it no room), never with a path or a byte of a file: the reads still answer, through the daemon,
- * only slower. The same reason is said again SAY_AGAIN_MS later at the earliest, with how many copies failed for it
- * meanwhile. A copy let go (stopped, or the connection closed) did not fail and says nothing.
+ * A copy that fails before its first piece is held (the daemon's user unread, tree-pieces refused, the download) leaves
+ * the pull the daemon's, from its first byte. One that fails after that can't go on from the daemon, whose tar would be
+ * another: the read answers invalid, as the daemon's does for a file that shrank while it was read,
+ * noted as a copy's (fromCopy) where a new copy may come whole. A call of another method does not let a pull's copy go; its end, tar.pull.end and the
+ * connection's close do, and take its pieces from the machine.
+ *
+ * note: a copy that fails, of a file's or a pull's, is said there with its reason (stageWords, callWords, or that it did
+ * not get its turn), never with a path or a byte of a file: the reads still answer, through the daemon, only slower. The
+ * same reason is said again SAY_AGAIN_MS later at the earliest, with how many copies failed for it meanwhile. A copy let
+ * go (stopped, or the connection closed) did not fail and says nothing.
  */
 export function downloadingConnection(
 	host: MachineHost,
@@ -128,29 +159,35 @@ export function downloadingConnection(
 	connection: ComputerConnection,
 	bounds: DownloadBounds,
 	note?: (words: string) => void,
+	{ pieceBytes, placeMs, pieceMs }: TreeBounds = TREE_BOUNDS,
 ): ComputerConnection {
 	const { client } = connection;
 	const copies = new Map<string, Copy>();
 	/** Pulls the daemon began, by its id. */
 	const trees = new Map<string, TreeCopy>();
-	/** The last pull's copy, so the next starts after it: one at a time. */
-	let treeTurn: Promise<unknown> = Promise.resolve();
+	/** The pulls that read from their copies, those that wait for a place, how many of the first have a piece on its way,
+	 *  and when a read of a copy was last answered. */
+	let placed = 0;
+	const waiting: (() => void)[] = [];
+	let coming = 0;
+	let readAt = 0;
 	let closed = false;
 	let user: Promise<[string, string] | undefined> | undefined;
 	/** When each reason was last said, and how many copies failed for it since. */
 	const said = new Map<string, { at: number; more: number }>();
 
-	/** Why the copy of a file or a pull failed, said on note; nothing where signal aborted (the copy was let go). */
-	const failed = (signal: AbortSignal, what: "file" | "pull", why: string, room?: number): undefined => {
+	/** Why the copy of a file or a pull failed, said on note; nothing where signal aborted (the copy was let go). `begun`: some
+	 *  of it was answered, so the daemon can't go on from there. */
+	const failed = (signal: AbortSignal, what: "file" | "pull", why: string, begun = false): undefined => {
 		if (closed || signal.aborted || note === undefined) return undefined;
-		const reason = `${what}: ${why}`;
-		const last = said.get(reason);
+		const words = begun ? `a ${what}'s downloaded copy ended part way: ${why}` : `a ${what} is read through the daemon, not a downloaded copy: ${why}`;
+		const last = said.get(words);
 		if (last !== undefined && Date.now() - last.at < SAY_AGAIN_MS) {
 			last.more += 1;
 			return undefined;
 		}
-		said.set(reason, { at: Date.now(), more: 0 });
-		note(`a ${what} is read through the daemon, not a downloaded copy: ${why}${room === undefined ? "" : ` (room for ${room} bytes)`}${last?.more ? `; ${last.more} more since this was last said` : ""}`);
+		said.set(words, { at: Date.now(), more: 0 });
+		note(`${words}${last?.more ? `; ${last.more} more since this was last said` : ""}`);
 		return undefined;
 	};
 
@@ -191,55 +228,131 @@ export function downloadingConnection(
 		return got.value.length === size ? got.value : failed(signal, "file", got.value.length > size ? "it grew while it was copied" : "its copy came short");
 	};
 
-	/** The tar of path's pull, made as the daemon's user within `blocks` 512-byte blocks and downloaded until signal
-	 *  aborts: its bytes, else undefined. */
-	const treeCopyOf = async (path: string, blocks: number, signal: AbortSignal): Promise<Uint8Array | undefined> => {
-		const who = await userOf();
-		if (signal.aborted) return undefined;
-		if (who === undefined) return failed(signal, "pull", "the daemon's user could not be read");
-		const copy = `${READ_COPIES}/${randomBytes(16).toString("hex")}`;
-		const unstage = () => void runToExit(host, id, readUnstage(copy), { ms: bounds.execMs, what: `removing the tar of ${path}` });
-		const what = `making the tar of ${path} as the daemon's user`;
-		const staged = await runToExit(host, id, treeStage(who[0], who[1], path, copy, blocks), { ms: bounds.execMs, signal, what });
-		if (!staged.ok || staged.value.exitCode !== 0) {
-			if (!staged.ok) unstage();
-			return failed(signal, "pull", staged.ok ? stageWords(staged.value) : callWords("the copy", staged.error), blocks * 512);
+	/** A place among the connection's TREE_PULLS, or undefined: signal aborted, or placeMs passed with no copy read. */
+	const placeFor = async (signal: AbortSignal): Promise<(() => void) | undefined> => {
+		let mine = placed < TREE_PULLS && waiting.length === 0;
+		if (mine) placed++;
+		else {
+			let still = Date.now();
+			const given = () => void (mine = true);
+			waiting.push(given);
+			while (!mine && !signal.aborted && Date.now() - still < placeMs) {
+				await pause(Math.min(100, placeMs), signal);
+				// A piece on its way has bounds of its own.
+				still = coming > 0 ? Date.now() : Math.max(still, readAt);
+			}
+			if (!mine) {
+				waiting.splice(waiting.indexOf(given), 1);
+				return failed(signal, "pull", "no other pull's copy moved, so it did not wait longer for its turn");
+			}
 		}
-		const got = await hostCall(host, `downloading the tar of ${path}`, (ctx) => download(id, copy, ctx, blocks * 512), bounds.downloadMs, signal);
-		unstage();
-		return got.ok ? got.value : failed(signal, "pull", callWords("the download", got.error));
+		let left = false;
+		return () => {
+			if (left) return;
+			left = true;
+			// Handed to the next that waits, or free.
+			const next = waiting.shift();
+			if (next) next();
+			else placed--;
+		};
 	};
 
-	/** The 512-byte blocks the copies still held leave of TREE_COPY_BYTES. */
-	const roomBlocks = () => {
-		let held = 0;
-		for (const each of trees.values()) held += each.held ?? 0;
-		return Math.floor((TREE_COPY_BYTES - held) / 512);
+	/** tree's copy ended: its place let go, and its pieces taken from the machine, without waiting for that. */
+	const treeOver = (tree: TreeCopy) => {
+		tree.left = new Uint8Array();
+		tree.leave?.();
+		if (tree.dir === undefined) return;
+		const { dir } = tree;
+		tree.dir = undefined;
+		void runToExit(host, id, treeUnstage(dir), { ms: bounds.execMs, what: `removing the tar of ${tree.path}` });
 	};
 
-	/** pullId's copy, one at a time: made after the last pull's copy settles, within the room the copies still held leave;
-	 *  once it is held, the daemon's pull is ended. */
-	const treeBytes = (pullId: string, tree: TreeCopy): Promise<Uint8Array | undefined> => {
-		const made = treeTurn.then(() => {
-			const blocks = roomBlocks();
-			if (blocks < 1) return failed(tree.stop.signal, "pull", "the copies still held leave it no room");
-			return tree.stop.signal.aborted ? undefined : treeCopyOf(tree.path, blocks, tree.stop.signal);
+	/** The next piece of tree's tar held, the first one's making begun: whether there is more to read, or undefined where it failed. */
+	const nextPiece = async (tree: TreeCopy): Promise<boolean | undefined> => {
+		const { signal } = tree.stop;
+		if (tree.last) return false;
+		const k = tree.k + 1;
+		const broken = (why: string) => failed(signal, "pull", why, k > 1);
+		const what = `making piece ${k} of the tar of ${tree.path}`;
+		// treeOver may take tree.dir while a call here is under way.
+		const dir = tree.dir ?? `${READ_COPIES}/${randomBytes(16).toString("hex")}`;
+		let argv = treeNext(dir, k);
+		if (k === 1) {
+			const who = await userOf();
+			if (signal.aborted) return undefined;
+			if (who === undefined) return broken("the daemon's user could not be read");
+			tree.dir = dir;
+			argv = treePieces(who[0], who[1], tree.path, dir, pieceBytes, TREE_IDLE_S);
+		}
+		let answer: string;
+		for (const end = Date.now() + pieceMs; ; argv = treeNext(dir, k)) {
+			const made = await runToExit(host, id, argv, { ms: bounds.execMs, signal, what });
+			if (!made.ok || made.value.exitCode !== 0) {
+				const why = made.ok ? stageWords(made.value) : callWords("the copy", made.error);
+				tree.again = !made.ok || why === CHANGED;
+				return broken(why);
+			}
+			answer = made.value.stdout.trim();
+			if (answer !== "wait") break;
+			if (Date.now() > end) return broken("the copy took too long");
+			// tree-next waits in the machine; one that answers at once is not asked without a pause.
+			await pause(20, signal);
+			if (signal.aborted) return undefined;
+		}
+		if (answer === "none") {
+			tree.last = true;
+			return false;
+		}
+		if (answer !== "more" && answer !== "last") return broken("the copy gave no answer it knows");
+		const got = await hostCall(host, `downloading piece ${k} of the tar of ${tree.path}`, (ctx) => download(id, `${dir}/${k}`, ctx, pieceBytes), bounds.downloadMs, signal);
+		if (!got.ok) {
+			tree.again = true;
+			return broken(callWords("the download", got.error));
+		}
+		// Every piece but the last is a whole one: a shorter one would leave a hole in the tar.
+		if (answer === "more" ? got.value.length !== pieceBytes : got.value.length === 0) return broken("a piece of its copy came short");
+		tree.k = k;
+		tree.left = got.value;
+		tree.last = answer === "last";
+		return true;
+	};
+
+	const fetched = <T>(piece: Promise<T>): Promise<T> => {
+		coming++;
+		return piece.finally(() => {
+			coming--;
+			readAt = Date.now();
 		});
-		// The turn waits for the copy and keeps none of its bytes.
-		treeTurn = made.then(
-			() => undefined,
-			() => undefined,
-		);
-		return made.then(
-			async (bytes) => {
-				if (bytes === undefined || tree.stop.signal.aborted) return undefined;
-				tree.held = bytes.length;
-				// The daemon's tar is no longer read: its pull is ended, and frees its slot of the daemon's MaxPulls.
-				await client.call("tar.pull.end", { id: pullId }).catch(() => undefined);
-				return bytes;
-			},
-			() => undefined,
-		);
+	};
+
+	/** Up to `size` more bytes of pullId's tar, fewer only at its end; undefined where nothing of the copy could be held. */
+	const treeRead = async (pullId: string, tree: TreeCopy, size: number): Promise<Uint8Array | "broke" | undefined> => {
+		const { signal } = tree.stop;
+		if (tree.broke !== undefined) return "broke";
+		if (tree.k === 0) {
+			tree.leave ??= await placeFor(signal);
+			if (tree.leave === undefined || !(await fetched(nextPiece(tree))) || signal.aborted) return treeOver(tree), undefined;
+			// The daemon's tar is no longer read: its pull is ended, and frees its slot of the daemon's MaxPulls.
+			await client.call("tar.pull.end", { id: pullId }).catch(() => undefined);
+		}
+		const parts: Uint8Array[] = [];
+		for (let need = size; need > 0; ) {
+			if (tree.left.length === 0) {
+				const more = await fetched(nextPiece(tree));
+				if (more === undefined) {
+					treeOver(tree);
+					tree.broke = "its tar ended before it was whole";
+					return "broke";
+				}
+				if (!more) break;
+			}
+			const part = tree.left.subarray(0, need);
+			tree.left = tree.left.subarray(part.length);
+			need -= part.length;
+			parts.push(part);
+		}
+		readAt = Date.now();
+		return parts.length === 1 ? (parts[0] as Uint8Array) : Buffer.concat(parts);
 	};
 
 	/** key's copy let go, and stopped if it is still coming. */
@@ -253,7 +366,10 @@ export function downloadingConnection(
 	const drop = () => {
 		closed = true;
 		letAllGo();
-		for (const tree of trees.values()) tree.stop.abort();
+		for (const tree of trees.values()) {
+			tree.stop.abort();
+			treeOver(tree);
+		}
 		trees.clear();
 	};
 
@@ -263,13 +379,15 @@ export function downloadingConnection(
 			const begun = await client.call(method, params, options);
 			const { path } = params as TarPullBeginParams;
 			if (begun.ok && !closed && path.startsWith("/") && !cleaned(path).startsWith("/proc/")) {
-				trees.set((begun.value as TarPullBeginResult).id, { path: cleaned(path), stop: new AbortController(), read: 0 });
+				trees.set((begun.value as TarPullBeginResult).id, { path: cleaned(path), stop: new AbortController(), turn: Promise.resolve(), k: 0, left: new Uint8Array(), last: false });
 			}
 			return begun;
 		}
 		if (method === "tar.pull.end") {
 			const { id: pullId } = params as { id: string };
-			trees.get(pullId)?.stop.abort();
+			const tree = trees.get(pullId);
+			tree?.stop.abort();
+			if (tree) treeOver(tree);
 			trees.delete(pullId);
 			return client.call(method, params, options);
 		}
@@ -277,18 +395,24 @@ export function downloadingConnection(
 		const tree = trees.get(pullId);
 		const size = maxBytes ?? MAX_CHUNK_BYTES;
 		if (tree === undefined || !Number.isSafeInteger(size) || size < 1 || size > MAX_CHUNK_BYTES) return client.call(method, params, options);
-		tree.bytes ??= treeBytes(pullId, tree);
-		const bytes = await untilAborted(tree.bytes, [options?.signal, tree.stop.signal]);
-		if (bytes === undefined) {
-			// Nothing of the copy was answered (a copy is answered only once held), so the daemon's pull is read from its start.
+		const read = tree.turn.then(() => (tree.stop.signal.aborted ? undefined : treeRead(pullId, tree, size)));
+		tree.turn = read.catch(() => undefined);
+		const got = await untilAborted(read, [options?.signal, tree.stop.signal]);
+		if (got === undefined) {
+			// Nothing of the copy was answered, so the daemon's pull is read from its start.
 			if (!options?.signal?.aborted) trees.delete(pullId);
 			return client.call(method, params, options);
 		}
-		const data = bytes.subarray(tree.read, tree.read + size);
-		tree.read += data.length;
-		const eof = data.length < size;
-		if (eof) trees.delete(pullId);
-		return ok({ data: Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString("base64"), eof }) as Result<DaemonMethods[M]["result"]>;
+		if (got === "broke") {
+			const ended = fail("invalid", tree.broke as string);
+			return tree.again ? fromCopy(ended) : ended;
+		}
+		const eof = got.length < size;
+		if (eof) {
+			trees.delete(pullId);
+			treeOver(tree);
+		}
+		return ok({ data: Buffer.from(got.buffer, got.byteOffset, got.byteLength).toString("base64"), eof }) as Result<DaemonMethods[M]["result"]>;
 	};
 
 	const reading: ComputerClient = {
