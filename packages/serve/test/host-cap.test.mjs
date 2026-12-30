@@ -37,12 +37,15 @@ test("cents: what is spent never counts for less, what is left never for more", 
   assert.deepEqual([centsUp(1.001), centsDown(1.009)], [1.01, 1]);
 });
 
-test("the launch keeps it and reads it back; a raised run's follow-up then names no sum", () => {
+test("the launch keeps it and reads it back; a raised run's follow-up names no sum once its start or a raise said it", async () => {
   const base = { input: { content: "hi" }, title: "hi", place: { mode: "runner" }, maxCostUsd: 6 };
   const kept = readLaunchBody(launchBody({ ...base, hostCap: { usd: 12, rate: 2 } }));
   assert.deepEqual(kept.hostCap, { usd: 12, rate: 2 });
-  assert.equal(raisedWords(kept)(9).text, "The cap was raised; continue the task.");
-  assert.equal(raisedWords(readLaunchBody(launchBody(base)))(9).text, "The cap was raised to $9; continue the task.");
+  const words = async (launch, ...raises) => (await raisedWords(launch, async () => raises)(9)).text;
+  const plain = readLaunchBody(launchBody(base));
+  assert.equal(await words(kept, raise(9)), "The cap was raised; continue the task.");
+  assert.equal(await words(plain, raise(9, { usd: 18, rate: 2 })), "The cap was raised; continue the task.", "a raise is the first to say it");
+  assert.equal(await words(plain, raise(8, { usd: 16, rate: 2 }, "refused"), raise(9)), "The cap was raised to $9; continue the task.");
   for (const bad of [null, 2, {}, { usd: 12 }, { rate: 2 }, { usd: null, rate: 2 }, { usd: 0, rate: 2 }, { usd: 12, rate: 0.99 }, { usd: 12, rate: Infinity }, { usd: NaN, rate: 2 }, { usd: 12, rate: 2, more: 1 }]) assert.equal(hostCapOf(bad), undefined, JSON.stringify(bad));
 });
 

@@ -40,7 +40,7 @@ import { automatic } from "../workspace/automatic.js";
 import { foldedName } from "../workspace/folded.js";
 import { storeSecrets } from "./store-secrets.js";
 import { FILE_PART, filePartAnswer, type ListedWorker, listAnswer, readAnswer } from "../team-answer.js";
-import { ensureTeamWake, NO_START, standing, teamWake, type Worker, workersOf, yetToFire } from "../team-workers.js";
+import { ensureTeamWake, moneyNow, NO_START, standing, teamWake, type Worker, workersOf, yetToFire } from "../team-workers.js";
 
 const NAME = /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$/;
 const NOT_YOURS = "that is not one of your workers.";
@@ -184,11 +184,6 @@ async function openCount(store: Store, workers: ReadonlyMap<string, Worker>, now
   return open;
 }
 
-/** Run `runId`'s money as it stands now, its raises counted; a purged run's launch is gone, and names no cap. */
-async function moneyNow(store: Store, runId: string): Promise<RunMoney> {
-  const launch = await store.runs.launch(runId).catch((error: unknown) => (error instanceof StoreLaunchMissing ? undefined : Promise.reject(error)));
-  return moneyOf(readLaunchBody(launch?.body), await store.commands(runId, 0));
-}
 const capped = (money: RunMoney): money is RunMoney & { readonly most: number } => money.most !== undefined;
 
 /** Why a message may not reach `worker`, or undefined. One that isn't open is opened by it, under its whole old cap: that

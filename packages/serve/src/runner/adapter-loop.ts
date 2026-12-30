@@ -298,7 +298,7 @@ export interface AdapterRunSpec {
      *  refused, the run having no cap rule to raise by. */
     checkRaise?(state: RaiseState, raiseUsd: number): RaiseCheck;
     /** The kernel cap's follow-up (followUpOf): the server's words a raised run goes on with. */
-    followUpOf?(capUsd: number): { readonly text: string };
+    followUpOf?(capUsd: number): { readonly text: string } | Promise<{ readonly text: string }>;
     /** "never": the run's host never raises it (RunLaunch.raises), so a paid step of a tool call the cap refuses for room
      *  answers the call and pauses nothing (paid-calls.ts Ledger.raises); a refused model request still parks the run.
      *  Absent: the step pauses the run, which parks at its next request. */
@@ -4083,7 +4083,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             if (!resumes && (await raiseStateOf()).pause !== undefined) return await parkAgain(harness, gate);
             if (!resumes || raising.capUsd === undefined || !spec.cap?.followUpOf) return await parkAtCap(harness, root, gate, paused, "cap");
             // The server's words, shown as its row ("AgentRun: …"), never as the person's; under the id a raise's answer named.
-            const followUp = spec.cap.followUpOf(raising.capUsd).text;
+            const followUp = (await spec.cap.followUpOf(raising.capUsd)).text;
             const followUpId = raiseFollowUpId(raising.state?.lastRaise?.pause ?? "follow-up");
             await markServerFollowUp(harness, root, followUp, followUpId);
             await session!.send(followUp, { id: followUpId });
@@ -4101,7 +4101,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           const entries = await entriesOf(gate.journal, root.id, context);
           const answered = answeredPauseOf(entries);
           if (state.pause === undefined && state.lastRaise && answered !== undefined && !pausedSinceRaise(entries)) {
-            const followUp = spec.cap.followUpOf(state.lastRaise.to).text;
+            const followUp = (await spec.cap.followUpOf(state.lastRaise.to)).text;
             const followUpId = raiseFollowUpId(answered);
             await markServerFollowUp(harness, root, followUp, followUpId);
             await session!.send(followUp, { id: followUpId });

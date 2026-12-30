@@ -64,6 +64,7 @@ export function moneyOf(
 export const centsUp = (usd: number): number => Math.ceil(usd * 100 - 1e-6) / 100;
 export const centsDown = (usd: number): number => Math.floor(usd * 100 + 1e-6) / 100;
 
-/** The server's words a raised run goes on with: no sum where the host's cap is another one than this server's. */
-export const raisedWords = (launch: { readonly hostCap?: HostCap }): typeof followUpOf =>
-  launch.hostCap ? (usd) => ({ ...followUpOf(usd), text: "The cap was raised; continue the task." }) : followUpOf;
+/** The server's words a raised run goes on with: no sum where the host's cap is another one than this server's, said at the
+ *  run's start or by a raise since (`commands`, read as the words are made). */
+export const raisedWords = (launch: { readonly hostCap?: HostCap }, commands: () => Promise<Parameters<typeof moneyOf>[1]>) => async (usd: number): Promise<{ readonly text: string }> =>
+  moneyOf(launch, await commands()).host ? { text: "The cap was raised; continue the task." } : followUpOf(usd);

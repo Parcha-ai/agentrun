@@ -4,8 +4,10 @@ import { createHash } from "node:crypto";
 import { momentOverStore } from "./store-view.js";
 import { offReason, WAKE_RESTS, wakeOf, wakeTarget } from "./run-wakes.js";
 import { sleeps } from "./runner/wake-rows.js";
+import { moneyOf, type RunMoney } from "./host-cap.js";
+import { readLaunchBody } from "./run-launch.js";
 import { isFinalRunState } from "./store/run-states.js";
-import type { RunRow, Store, TriggerRow } from "./store/index.js";
+import { type RunRow, type Store, StoreLaunchMissing, type TriggerRow } from "./store/index.js";
 import { workerOf } from "./team-proof.js";
 import { teamRows } from "./team-stop.js";
 import { LEAD, TEAM_STOPPED, teamOf, WORKER_LABEL } from "./team.js";
@@ -14,6 +16,12 @@ import { ANY_RUN, runSource, STARTED_BY } from "./wake-run.js";
 const iso = (ms: number) => new Date(ms).toISOString();
 /** What is read to tell a lead's workers and how each stands. */
 export type Workers = Pick<Store, "runs" | "triggers" | "runOfOrigin" | "commands">;
+
+/** Run `runId`'s money as it stands now, its raises counted; a purged run's launch is gone, and names no cap. */
+export async function moneyNow(store: Pick<Store, "runs" | "commands">, runId: string): Promise<RunMoney> {
+  const launch = await store.runs.launch(runId).catch((error: unknown) => (error instanceof StoreLaunchMissing ? undefined : Promise.reject(error)));
+  return moneyOf(readLaunchBody(launch?.body), await store.commands(runId, 0));
+}
 
 /** `incoming`: the messages written to it. */
 export type Worker = { readonly name: string; row?: TriggerRow; run?: RunRow; incoming?: TriggerRow[] };

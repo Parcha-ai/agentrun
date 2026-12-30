@@ -483,6 +483,12 @@ test("a lead's cap is told and counted in the dollars its person reads, a raise 
   assert.match(await past.start("b", 5.01), /open workers may spend \$5 .*\$5 is left/);
   await spend(open, 2.6);
   assert.match(await past.start("b", 5), /open workers may spend \$5\.2 .*\$4\.8 is left/);
+  // Started by this server, a worker is held to the sum its lead named, in the server's own dollars, and counts as that sum.
+  const { maxCostUsd, hostCap } = readLaunchBody((await store.runs.launch(open)).body);
+  assert.deepEqual([maxCostUsd, hostCap, (await money(open)).most], [2.5, { usd: 5, rate: 2 }, 5]);
+  assert.equal((await one.call({ action: "start", agent_id: "w1", name: "p", content: "c", max_cost_usd: 1 }, { run: plain.run, money: { rate: 1 } })).name, "p");
+  const same = readLaunchBody((await store.runs.launch(await one.started("p", plain.run))).body);
+  assert.deepEqual([same.maxCostUsd, same.hostCap], [1, undefined]);
   // The team's words tell no rate.
   assert.doesNotMatch(JSON.stringify([await last.list(), await last.start("b", 9)]), /rate|host_cap/);
 });
