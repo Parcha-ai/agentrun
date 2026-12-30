@@ -58,6 +58,7 @@ export interface components {
           held_usd?: number;
           needs_usd?: number;
           fresh_needs_usd?: number;
+          work_needs_usd?: number;
           least_cap_usd?: number;
           suggested_cap_usd?: number;
           allowance?: {
@@ -883,6 +884,7 @@ export interface components {
     operator_system?: boolean;
     egress_open?: boolean;
     egress_none?: boolean;
+    files_from_run?: boolean;
     existing_computer?: boolean;
     run_mcp_grants?: boolean;
     media_program?: boolean;
@@ -1530,6 +1532,7 @@ export interface components {
       held_usd?: number;
       needs_usd?: number;
       fresh_needs_usd?: number;
+      work_needs_usd?: number;
       least_cap_usd?: number;
       suggested_cap_usd?: number;
       allowance?: {
@@ -1743,6 +1746,7 @@ export interface components {
       existing: string;
       folder: string;
     };
+    files_from_run?: string;
     model_access?: {
       kind: "host_login";
       provider: "claude" | "chatgpt" | "opencode";
@@ -1854,6 +1858,7 @@ export interface components {
       existing: string;
       folder: string;
     };
+    files_from_run?: string;
     model_access?: {
       kind: "host_login";
       provider: "claude" | "chatgpt" | "opencode";
@@ -2251,6 +2256,7 @@ export interface components {
       held_usd?: number;
       needs_usd?: number;
       fresh_needs_usd?: number;
+      work_needs_usd?: number;
       least_cap_usd?: number;
       suggested_cap_usd?: number;
       allowance?: {
@@ -2498,6 +2504,7 @@ export interface components {
     };
     computer_calls_dropped?: number;
     tool_input?: Record<string, unknown>;
+    tool_input_described?: true;
     tool_result_cut?: {
       kept: number;
       whole: number;
@@ -3611,6 +3618,16 @@ export interface operations {
       s3Url?: string;
       s3UrlFrom?: "region" | "given";
       image?: string;
+    };
+  };
+  deleteWorkspaceDisk: {
+    body: never;
+    answer: {
+      on: boolean;
+      workspace_disk: null;
+      removed: {
+        disk_id: string;
+      } | null;
     };
   };
   deleteWorkspaceDiskFile: {

@@ -163,7 +163,9 @@ import { workspaceRoutes } from "./routes/workspace.js";
 import { uploadRoutes } from "./routes/uploads.js";
 import { usageRoute } from "./routes/usage.js";
 import { heldAccess } from "./runner/login-egress.js";
-import { existingComputerKnown, noteOwnRunner, sandboxCapabilities, harnessBehind, loginEgressUnkept, mediaRunnersReady, messageCheckKnown, messageFieldsKnown, messageFilesKnown, MESSAGE_FILES_ENV, modelLoginKnown, modelLoginProvidersKnown, offersRunnersRun, operatorSystemKnown, refuseHarnessSharingUser, refuseLoginEgressUnkept, refuseLoginMoveWhileEarlierRunner, refuseRevisionMoveWhileEarlierRunner, revisionMoveKnown, refuseModelLoginWhileEarlierRunner, refuseModelLoginWhileShared, refuseRunKeyWaitWhileEarlierRunner, refuseRunOnePasswordWhileEarlierRunner, refuseRunToolDeniesWhileEarlierRunner, runnersIsolation, runnersRefused, runOnePasswordKnown, runToolDeniesKnown } from "./runner/presence.js";
+import { earlierRuns } from "./earlier-run.js";
+import { earlierFolderKey, folderGoingKey } from "./workspace/earlier-folder-row.js";
+import { existingComputerKnown, filesFromRunKnown, noteOwnRunner, sandboxCapabilities, harnessBehind, loginEgressUnkept, mediaRunnersReady, messageCheckKnown, messageFieldsKnown, messageFilesKnown, MESSAGE_FILES_ENV, modelLoginKnown, modelLoginProvidersKnown, offersRunnersRun, operatorSystemKnown, refuseHarnessSharingUser, refuseLoginEgressUnkept, refuseLoginMoveWhileEarlierRunner, refuseRevisionMoveWhileEarlierRunner, revisionMoveKnown, refuseModelLoginWhileEarlierRunner, refuseModelLoginWhileShared, refuseRunKeyWaitWhileEarlierRunner, refuseRunOnePasswordWhileEarlierRunner, refuseRunToolDeniesWhileEarlierRunner, runnersIsolation, runnersRefused, runOnePasswordKnown, runToolDeniesKnown } from "./runner/presence.js";
 import { openRoundsOf } from "./learning-rounds.js";
 import { archiveRun, cancel, cancelStart, type HostDriven, hostDrivenOf, prepareLaunch, raiseBudgets, raiseCap, openRunStatus, refuseOpenRun, refuseReplayedOpenRun, runExists, type StartDeps, type StartedRun, type StartOptions, startRun } from "./runs-over-store.js";
 import { capOfBody, ceilingIssues, type KnownProviders, limitsBody, limitsIssues } from "./run-limits.js";
@@ -363,7 +365,7 @@ import { calendarRoute } from "./calendar/routes.js";
 import { settingOptions } from "./computer-keys.js";
 import { archilAccount, withArchilKey } from "./workspace/archil-key.js";
 import { panePlacementRefusal } from "./workspace/pane-folder.js";
-import { type WorkspaceDisk, workspaceDiskOf } from "./workspace/workspace-disk.js";
+import { type WorkspaceDisk, workspaceDiskDeletingWords, workspaceDiskOf } from "./workspace/workspace-disk.js";
 import { ARCHIL_SETTINGS_KEY, agentDiskKey, agentDiskRow, placedDiskRegion, runDiskRegion, agentsOnDisk, ARCHIL_COMPUTER_REGION_ENV, ARCHIL_DISK_ID, archilPlacementEnabled, archilProviderSettings, archilRegionsEnabled, archilSettingsFromEnv, ArchilSettingsEnvInvalid, existingMachineRegion, forgetRunDisk, inArchilMode, loadArchilSettings, NO_SHELL_WORDS, noExecRegionOf, runDiskKept, workspaceOfDisk } from "./archil-settings.js";
 import { forgetLearningWork } from "./learning-work.js";
 import { computerOfPlace, type ComputerKind, type ComputerSetting, type PlaceView, settingOfDefinition } from "./computer-setting.js";
@@ -1190,6 +1192,9 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
        *  run, a provider's key opens one, and every runner knows the field. The capabilities route answers it; false here,
        *  where no server's options are read. */
       existing_computer: false as boolean,
+      /** POST /agents/{agent_id}/runs and POST /runs take `files_from_run` from a server token (filesfromrun/1): the run
+       *  starts with the whole folder of an earlier one. The capabilities route answers it: every runner knows the field. */
+      files_from_run: false as boolean,
       run_mcp_grants: true,
       media_program: false,
       inline_media_program: false,
@@ -2540,7 +2545,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const agents = {
     get: (id: string) => getAgent(store, id),
     // A scoped request (workspace-scope.ts) lists its workspace's agents alone, and stamps the ones it makes.
-    list: (options: { archived?: boolean } = {}) => listAgents(store, { ...options, ...scopeOf() }),
+    list: (options: { archived?: boolean | "any" } = {}) => listAgents(store, { ...options, ...scopeOf() }),
     create: (body: DefinitionBody, check?: SaveCheck, fresh?: { place: RevisionPlace; tools: readonly string[] }, template?: TemplatePackage, receipt?: MutationKey) =>
       createAgent(store, body, { ...(check ? { check } : {}), ...(fresh ? { fresh } : {}), ...(template ? { template } : {}), ...(receipt ? { receipt } : {}), ...scopeOf() }),
     revision: (agentId: string, revisionId: string) => agentRevision(store, agentId, revisionId),
@@ -2789,6 +2794,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   });
   const pinnedOf = runRevisionSelector(agents.revision);
   const startDeps: StartDeps = {
+    earlierRuns: earlierRuns({ store, sealKey, signIns, outOfScope: runOutOfScope }),
     heldNetwork: (kind, provider, rule) => {
       const entry = claimRegistry().PROVIDERS.find(one => one.id === provider);
       const policy = networkPolicy(kind, entry, rule.boxAllow, rule.boxAllowSet === true);
@@ -2868,6 +2874,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       const settings = await loadArchilSettings(store, process.env);
       if (!settings) return undefined;
       const disk = await workspaceDiskForAgent(agentId, settings.region);
+      if (disk?.removing) throw new ApiError("agent_not_runnable", workspaceDiskDeletingWords(disk.diskId));
       const missing = panePlacementRefusal(disk, archilEnv);
       if (missing) throw new ApiError("agent_not_runnable", missing);
       return disk?.pending ? undefined : disk;
@@ -3624,6 +3631,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     removeDisk: async (agentId) => {
       // The disk stored on the agent, read whatever the Archil settings are now: with Archil off the route below removes
       // nothing, and the agent's row going would leave its disk at Archil with nothing here to reach it.
+      // Its folder on its workspace's disk goes first where the server is set to delete it, and the disk itself stays.
+      await notYetWith(() => archil.removeAgentFolder(agentId), ["unavailable", "upstream_failed"]);
       const stored = await store.settings.get(agentDiskKey(agentId));
       if (!isObject(stored) || typeof stored.diskId !== "string" || !ARCHIL_DISK_ID.test(stored.diskId)) return;
       if (!(await archil.agentView(agentId)).on) throw new ApiError("unavailable", `The agent ${agentId}'s Archil disk ${stored.diskId} is not deleted yet: Archil is off on this server, so it can't be deleted there. Turn Archil on again (PUT /v2/workspace/archil). ${AGAIN}`, { retry_after_ms: 5_000 });
@@ -3632,6 +3641,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     },
     forgetRun: async (agentId, runId, alone) => {
       await keepPlace(store, runId);
+      // From here on its folder may be there in part: no start takes its files (earlier-run.ts folderGone).
+      if (alone) await store.settings.put(folderGoingKey(runId), true);
       const again = alone ? RUN_AGAIN : AGAIN;
       // Its own folder on a disk its launch named (the caller's disk, which stays): read from its launch record, which goes
       // with the run's rows after this, so a failure or a stop here leaves the record that names the disk for the next
@@ -3643,7 +3654,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         ? await runDiskKept(store, runId, launch)
         : launch?.archilDisk ?? (alone ? await runDiskKept(store, runId) : undefined);
       if (disk && (alone || disk.kind !== "agent")) {
-        await notYetWith(() => archil.removeRunFolder(agentId, runId, disk, disk.kind), ["unavailable", "upstream_failed"], again);
+        // With its agent, everything of the agent goes from a workspace's disk one of its runs used, which may be another
+        // than the disk of the agent's workspace now. A server not set to delete agents' folders deletes the run's own alone.
+        await notYetWith(async () => {
+          if (alone || disk.kind !== "workspace" || !(await archil.removeAgentFolder(agentId, disk))) await archil.removeRunFolder(agentId, runId, disk, disk.kind);
+        }, ["unavailable", "upstream_failed"], again);
       }
       // The run's folder (its work and what sits beside it), its scratch and its native context, on this machine, each
       // removed through a held folder (removeFolderHeld): a computer kept for the run may still share work/ and swap a
@@ -3660,11 +3675,13 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // longer there and then the row: removed here, the computer would have nothing left to reach it.
       await forgetSdkInbox(store.settings, runId);
       await forgetRunDisk(store.settings, runId);
+      await store.settings.remove(earlierFolderKey(runId));
       await forgetLearningWork(store.settings, runId);
       await forgetKept("run", runId);
     },
     forgetLeftMark: async (runId) => {
       await forgetPlace(store, runId);
+      await store.settings.remove(folderGoingKey(runId));
       await removeHeld(join(scratchLeftFolder(data), runId), RUN_AGAIN);
     },
     forgetAgent: async (agentId) => {
@@ -4309,6 +4326,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     issues.push(...holdIssues(body), ...paneIssues(body), ...paneNameIssues(body), ...existingComputerBodyIssues(body, options.launchHook !== undefined));
     issues.push(...runIdIssues(body.run_id, Date.now()));
     if (body.repo !== undefined && !(typeof body.repo === "string" && REPO_NAME.test(body.repo))) issues.push({ field: "repo", reason: "wrong_type", message: "repo is a GitHub repository as owner/name, one the agent is bound to" });
+    if (body.files_from_run !== undefined && !(typeof body.files_from_run === "string" && ID.test(body.files_from_run))) issues.push({ field: "files_from_run", reason: "wrong_type", message: "files_from_run is the id of an earlier run of this agent." });
     if (body.archil_disk !== undefined) {
       const disk = body.archil_disk;
       const extra = isObject(disk) ? Object.keys(disk).filter((key) => key !== "disk_id") : [];
@@ -4691,7 +4709,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         if (provider === GO_HOST_LOGIN && !runsOpenCode) continue;
         if ((await loginEgressUnkept(store.runners, store.settings, base, provider).catch(() => "unread")) === undefined) loginProviders.push(provider);
       }
-      const doc = { ...answer, sandbox, run_isolation: kept, learning_model: servedLearningModel(answer.learning_model, servesConnectedLearning(options.apiOnly === true)), harnesses, workflows: withListedModels(answer.workflows), learning: { ...answer.learning, ...learningKeptOf(options.apiOnly === true, options.launchHook !== undefined) }, tools: withHeld(answer.tools), ...storeSchema, runner_refused: runnerRefused, features: { ...answer.features, ...readyRunFeatures, ...(deviceAnswers.length ? { device_answers: deviceAnswers } : {}), webhooks: { ...answer.features.webhooks, env: options.envWebhook !== undefined }, push_devices: pushOn, messages: { ...answer.features.messages, ...messageFields, files: messageFiles, revision: revisionMoves, ...(options.apiOnly && messageFields.expect_mode ? { durable_answer: true } : {}) }, computers: { kinds: computerView.kinds.filter((kind) => kind.offered).map((kind) => kind.kind) }, triggers: { ...answer.features.triggers, public_url: Boolean(options.publicUrl) }, claude_login: loginServed, api_keys: { ...answer.features.api_keys, routes: !options.apiOnly }, workspaces: { ...answer.features.workspaces, enforced: options.apiOnly === true, required_for_tokens: (options.workspaceTokens ?? []).length > 0, echoed: options.apiOnly === true, accounts: options.apiOnly === true }, tool_quota_check: options.launchHook !== undefined, github_operator: options.launchHook !== undefined, model_login: loginStarts, model_login_providers: loginProviders, model_login_move: loginTaken, model_login_generation: loginStarts, model_login_store: (await modeNow().catch(() => 1)) === 2, message_check: messageChecks.on && (await messageCheckKnown(store.runners).catch(() => false)), run_tool_denies: runToolDenies, run_onepassword: runOnePassword, media_program: mediaReady, inline_media_program: options.apiOnly === true && mediaReady, operator_system: await operatorSystemKnown(store.runners).catch(() => false), egress_open: egressOpenHere(boxAllow, explicitNetwork, computerView, claimRegistry().PROVIDERS), existing_computer: await existingComputersHere().catch(() => false) } };
+      const doc = { ...answer, sandbox, run_isolation: kept, learning_model: servedLearningModel(answer.learning_model, servesConnectedLearning(options.apiOnly === true)), harnesses, workflows: withListedModels(answer.workflows), learning: { ...answer.learning, ...learningKeptOf(options.apiOnly === true, options.launchHook !== undefined) }, tools: withHeld(answer.tools), ...storeSchema, runner_refused: runnerRefused, features: { ...answer.features, files_from_run: await filesFromRunKnown(store.runners).catch(() => false), ...readyRunFeatures, ...(deviceAnswers.length ? { device_answers: deviceAnswers } : {}), webhooks: { ...answer.features.webhooks, env: options.envWebhook !== undefined }, push_devices: pushOn, messages: { ...answer.features.messages, ...messageFields, files: messageFiles, revision: revisionMoves, ...(options.apiOnly && messageFields.expect_mode ? { durable_answer: true } : {}) }, computers: { kinds: computerView.kinds.filter((kind) => kind.offered).map((kind) => kind.kind) }, triggers: { ...answer.features.triggers, public_url: Boolean(options.publicUrl) }, claude_login: loginServed, api_keys: { ...answer.features.api_keys, routes: !options.apiOnly }, workspaces: { ...answer.features.workspaces, enforced: options.apiOnly === true, required_for_tokens: (options.workspaceTokens ?? []).length > 0, echoed: options.apiOnly === true, accounts: options.apiOnly === true }, tool_quota_check: options.launchHook !== undefined, github_operator: options.launchHook !== undefined, model_login: loginStarts, model_login_providers: loginProviders, model_login_move: loginTaken, model_login_generation: loginStarts, model_login_store: (await modeNow().catch(() => 1)) === 2, message_check: messageChecks.on && (await messageCheckKnown(store.runners).catch(() => false)), run_tool_denies: runToolDenies, run_onepassword: runOnePassword, media_program: mediaReady, inline_media_program: options.apiOnly === true && mediaReady, operator_system: await operatorSystemKnown(store.runners).catch(() => false), egress_open: egressOpenHere(boxAllow, explicitNetwork, computerView, claimRegistry().PROVIDERS), existing_computer: await existingComputersHere().catch(() => false) } };
       // Whom it serves now (serves-others.ts), its API keys as they are counted now among the facts: a key made since its start counts.
       if (readsRemedies({ servesOthers: await servesOthersOf(serverFacts()), writesSecrets: mayHoldSecrets(req) })) return send(res, 200, doc);
       // An unsigned caller reads no variable of the server's by name either; a signed one (an API-only server's backend)
@@ -4808,13 +4826,13 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       authFailed(`/v2${path}`, "approve_without_session");
       throw new ApiError("forbidden", owner ? "Answering a tool call's approval takes the owner's password sign-in in the console, never a token." : "Answering a tool call's approval takes the owner's password sign-in, and this server has no accounts (AGENTRUN_ACCOUNTS=0).");
     }
-    // Purging a run or an agent, deleting another system's agent, or resetting an agent's learning cannot be undone: the
+    // Purging a run or an agent, deleting another system's agent or a workspace's disk, or resetting an agent's learning cannot be undone: the
     // owner's session or the API token. A console session counts as the owner's only where it does for a secret
     // (secret-writes.ts: accounts off on a loopback-bound server); bound off loopback with accounts off, whoever opened the
     // console is no owner. With no credential at all it is 401, as every route is.
-    if ((found.name === "deleteRun" || found.name === "deleteAgent" || found.name === "deleteAgentLearning") && byConsoleSession(req) && !writesSecretsAllowed(req, { accounts: owner !== undefined, loopbackBound: boundLoopback })) {
+    if ((found.name === "deleteRun" || found.name === "deleteAgent" || found.name === "deleteAgentLearning" || found.name === "deleteWorkspaceDisk") && byConsoleSession(req) && !writesSecretsAllowed(req, { accounts: owner !== undefined, loopbackBound: boundLoopback })) {
       authFailed(`/v2${path}`, "delete_without_owner");
-      throw new ApiError("forbidden", "Deleting a run or an agent, or resetting an agent's learning, takes the owner's session (the password sign-in, or the console on a server bound to loopback) or the API token.");
+      throw new ApiError("forbidden", "Deleting a run, an agent or a workspace's disk, or resetting an agent's learning, takes the owner's session (the password sign-in, or the console on a server bound to loopback) or the API token.");
     }
     // Saving, replacing or removing a secret (secret-writes.ts): the one check. Who may is mayWriteSecrets' alone (the
     // owner's session); which writes are secret is each plane's registered predicate, read from the body, so a token's
@@ -5262,7 +5280,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         return await workspaceDisks.settings(req, res, found.name);
       }
       case "getWorkspaceDisk":
-      case "ensureWorkspaceDisk": {
+      case "ensureWorkspaceDisk":
+      case "deleteWorkspaceDisk": {
         return await workspaceDisks.workspaceDisk(req, res, found.name);
       }
       case "listWorkspaceDiskFiles": {

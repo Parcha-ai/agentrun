@@ -36,7 +36,7 @@ import type { HeldStateSeed } from "./state-seed.js";
 import { hostHeaderProblems, serialWriter, startModelProxy, type ModelProxyOptions } from "@parcha/agentrun-kernel/host";
 import { codexPolicy, withWebSearches } from "./host/policy.js";
 import { toolImageProblems } from "./tool-images.js";
-import { type Attached, type AttachClient, type AttachDoor, CLIENT_ID, CodexAttachHub, DRIVE_DOWN, RUNNER_ID, TURN_STOPPED } from "./attach.js";
+import { type Attached, type AttachClient, type AttachDoor, CLIENT_ID, CodexAttachHub, DRIVE_DOWN, RUNNER_ID, QUESTION_STREAM, type QuestionTurn, TURN_STOPPED } from "./attach.js";
 import { answerStoppedCalls, CHILD_STREAM, type ChildRecord } from "./children.js";
 
 /** A name app-server accepts for a dynamic tool. */
@@ -184,6 +184,10 @@ export interface CodexAttachSession extends AdapterSession {
   attach(client: AttachClient, door: AttachDoor): Attached;
   /** A person's own command's record put into the session's thread (CodexAttachHub.record). */
   record(text: string): Promise<void>;
+  /** The host is about to stop the running turn at its question to the person (CodexAttachHub.cutAtQuestion). */
+  cutAtQuestion(): Promise<void>;
+  /** The host holds the session on that question: clients are told it (CodexAttachHub.questionHeld). */
+  questionHeld(): void;
 }
 
 /** The adapter's event for a harness live event, if it has one: a tool's by the host's name for it (`hostName`). */
@@ -366,7 +370,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
       // web_search setting allows it, read before each request (a deny or ask set mid-run drops it from the next one).
       const searchAllowed = options.webSearch && io.permission ? async () => (await io.permission!("web_search")) === "allow" : undefined;
       // The session's attach point: its clients outlive each drive (attach.ts). `wake` starts a drive with no turn for them.
-      const hub = options.attach ? new CodexAttachHub({ ...options.attach, host: io.signal, wake: () => wake(), stopping: () => void (stopped = true), submissions: () => drive.state().submissions, children: () => journalRecords<ChildRecord>(drive.state(), CHILD_STREAM).map((r) => r.data.threadId), ...(options.log ? { log: options.log } : {}) }) : undefined;
+      const hub = options.attach ? new CodexAttachHub({ ...options.attach, host: io.signal, wake: () => wake(), stopping: () => void (stopped = true), submissions: () => drive.state().submissions, questionTurns: () => journalRecords<QuestionTurn>(drive.state(), QUESTION_STREAM).map((r) => r.data), children: () => journalRecords<ChildRecord>(drive.state(), CHILD_STREAM).map((r) => r.data.threadId), ...(options.log ? { log: options.log } : {}) }) : undefined;
       /** A client's stop, until a turn is on its way again: an open turn is then left to the host, and no drive starts for a
        *  client. A turn the host itself cut, or one a lost runner left, is not this: its host recovers it in a moment. */
       let stopped = false;
@@ -827,6 +831,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         // As close: a held drive's cleanup is in before the interrupt returns (the drive it halted, not one a client wakes after).
         async interrupt() {
           const held = driving;
+          hub?.stopping();
           await session.interrupt();
           await held?.done.catch(() => {});
         },
@@ -834,7 +839,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         // The session's one model route, for the host's own request beside Codex's: the session's host port, which never
         // restarts once closed.
         port: (label: string) => (session.phase === "closed" || hostClosed ? undefined : { url: hostPort.url, key: hostPort.sideKey(label), model: modelFor(spec), api: "openai-responses" as const }),
-        ...(hub ? { attach: (client: AttachClient, door: AttachDoor) => hub.join(client, door), record: (text: string) => hub.record(text) } : {}),
+        ...(hub ? { attach: (client: AttachClient, door: AttachDoor) => hub.join(client, door), record: (text: string) => hub.record(text), cutAtQuestion: () => hub.cutAtQuestion(), questionHeld: () => hub.questionHeld() } : {}),
       };
     },
   };

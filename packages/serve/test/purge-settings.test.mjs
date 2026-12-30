@@ -15,6 +15,7 @@ import { sdkRunKey } from "../dist/sdk/runs.js";
 import { checkpointAckPrefix, sourceKey, sourceLocalKey } from "../dist/source-sync/store.js";
 import { openPostgresStore, openSqliteStore } from "../dist/store/index.js";
 import { keptKeyOf, sweepKept } from "../dist/workspace/computer-kept.js";
+import { earlierFolderKey, folderGoingKey } from "../dist/workspace/earlier-folder-row.js";
 import { queued, storeOn, T0 } from "./store-helpers.mjs";
 import { atTestEnd, dropSchema, freshSchema, PG_URL } from "./store-target.mjs";
 import { agent, serve, WINDOW, withEnv } from "./support.mjs";
@@ -84,6 +85,7 @@ async function seed(settings, rows) {
 function runRows(id, agentId) {
   return [
     [sdkRunKey(id), { run_id: id }],
+    [earlierFolderKey(id), { v: 1, from: "run-0", epoch: 1, own: [], done: true }],
     [learningWorkKey(id), { children: [{ run: "replay-1", kind: "replay", at: T0 }] }],
     [agentRunLearningKey(agentId, id), { run: id, at: T0 }],
     [browserHoldKey(id), { session: id, at, epoch: 1 }],
@@ -92,7 +94,8 @@ function runRows(id, agentId) {
 }
 
 const place = `run_holds_place:${run}`;
-const beforeCommit = [sdkRunKey(run), runDiskKey(run), learningWorkKey(run)];
+const going = folderGoingKey(run);
+const beforeCommit = [sdkRunKey(run), runDiskKey(run), earlierFolderKey(run), learningWorkKey(run)];
 const membership = agentRunLearningKey(owner, run);
 
 function recordRemovals(t, settings) {
@@ -142,7 +145,9 @@ test("run DELETE leaves browser rows until commit and retries a late SDK copy fr
   let competing = true;
   const { api, store } = await fixture(t, async (step, id) => {
     if (step !== "run_forgotten" || id !== run) return;
-    expected.drop(sdkRunKey(run), learningWorkKey(run));
+    expected.drop(sdkRunKey(run), earlierFolderKey(run), learningWorkKey(run));
+    // Its folder is going, and says so until the delete is done.
+    expected.set(going, true);
     await expected.check("before the tombstone");
     assert.equal((await store.runs.get(run)).purgedAt, null);
     // A second writer committed after the initial copy scrub.
@@ -172,8 +177,8 @@ test("run DELETE leaves browser rows until commit and retries a late SDK copy fr
   const before = await usage(api);
   const blocked = await api("DELETE", path);
   assert.deepEqual([blocked.status, blocked.body.error?.code, blocked.body.error?.retryable], [503, "unavailable", true]);
-  assert.deepEqual(removed, [...beforeCommit, membership, place]);
-  expected.drop(browserHoldKey(run), waitEndedKey(run), membership);
+  assert.deepEqual(removed, [...beforeCommit, membership, place, going]);
+  expected.drop(going, browserHoldKey(run), waitEndedKey(run), membership);
   await expected.check("copy contention after commit");
   const tomb = await tombstone(api);
 
@@ -182,7 +187,7 @@ test("run DELETE leaves browser rows until commit and retries a late SDK copy fr
   expected.set(lateKey, { ...inbox, learning_workflows: [] });
   await expected.check("copy scrub retried");
   assert.equal((await api("DELETE", path)).status, 204);
-  assert.deepEqual(removed, [...beforeCommit, membership, place, membership, place, membership, place]);
+  assert.deepEqual(removed, [...beforeCommit, membership, place, going, membership, place, going, membership, place, going]);
   await expected.check("replayed DELETE");
   assert.deepEqual(await tombstone(api), tomb);
   assert.deepEqual(await usage(api), before);

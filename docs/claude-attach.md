@@ -122,6 +122,16 @@ message before, under the same `uuid`, and had no answer. If the first was writt
 is the first one's; another text or another person under that `uuid` is refused. If it was not written, it is checked
 as a first one is, and it does not open a run that has ended.
 
+A run whose start or a message brought a model key of its own is opened again only by a message that brings the next key.
+Once such a run has ended, or a stop of it is asked, a client's `user` message is refused and nothing is written: the
+error's `data` is the one a message sent with `expect_mode` `steer` gets (`details.reason` is `mode_not_expected`). The
+shim keeps the words and sends them as the run's next message once the connection has closed (see "An open terminal and a
+run with no session"). Where it still stands 8 seconds later (a long last save, or a computer its owner holds), the shim
+sends them then, once, and says what came of it: that the message is in and goes on once the run has stopped, or the
+server's reason why it is not. Several go one at a time, in the order they were typed, and none behind one that did not
+go in. A message the run took and its stop left unread is in `refused_messages`, and the shim
+says so once.
+
 ## Step 2: the host (`packages/serve`)
 
 - **The run's front, as Codex's.** The runner opens one front on every `claude-agent` session, as on every Codex one
