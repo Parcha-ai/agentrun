@@ -8761,10 +8761,14 @@ class RunPaidCallsRefusedItem(TypedDict):
     calls: int
 
 
-class RunFolderSyncFailed(TypedDict):
+class _RunFolderSyncFailedRequired(TypedDict):
     reason: Literal["timeout", "computer_gone", "failed"]
     message: str
     at: str | None
+
+
+class RunFolderSyncFailed(_RunFolderSyncFailedRequired, total=False):
+    left_out: int
 
 
 class RunRefusedMessagesItem(TypedDict):

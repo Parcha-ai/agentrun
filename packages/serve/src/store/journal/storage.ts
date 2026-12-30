@@ -145,8 +145,9 @@ export async function writeUnclaimedEnd(tx: SqliteExecutor & { readonly dialect:
 }
 
 /** What a last copy of a run's folder that did not land says on its root (timeline.ts FOLDER_SYNC_FAILED), field by field:
- *  the only data writeCopyLostAfterEnd stores. */
-export type CopyLostNote = { readonly words: string; readonly code: string; readonly timed_out: boolean; readonly deadline_ms: number; readonly provider: string; readonly at: number; readonly computer?: string };
+ *  the only data writeCopyLostAfterEnd stores. `left_out`: how many entries of the folder that copy left out, only where it
+ *  saved every other one. */
+export type CopyLostNote = { readonly words: string; readonly code: string; readonly timed_out: boolean; readonly deadline_ms: number; readonly provider: string; readonly at: number; readonly computer?: string; readonly left_out?: number };
 
 /** The one entry a run takes after its end: `note`, a FOLDER_SYNC_FAILED on its root, by the claim that ended it, whose
  *  computer's release ran on past that end. Every other write stays under the claim's fence (store/fence.ts), which this
@@ -163,10 +164,10 @@ export async function writeCopyLostAfterEnd(tx: SqliteExecutor & { readonly dial
   if (!metadata) return false;
   const id = Number(metadata.next_id);
   const seq = Number(metadata.next_seq);
-  const { words, code, timed_out, deadline_ms, provider, at } = note;
+  const { words, code, timed_out, deadline_ms, provider, at, left_out } = note;
   await tx.run(`INSERT INTO ${T.recordIds} (run_id, id, record_type) VALUES (?, ?, ?)`, runId, id, "entry");
   await tx.run(`INSERT INTO ${T.entries} (run_id, id, conversation_id, head, commit_seq, record) VALUES (?, ?, ?, ?, ?, ?)`, runId, id, ROOT_CONVERSATION, null, seq,
-    encodeJson({ id, conversationId: ROOT_CONVERSATION, kind: FOLDER_SYNC_FAILED, data: { words, code, timed_out, deadline_ms, provider, at } }));
+    encodeJson({ id, conversationId: ROOT_CONVERSATION, kind: FOLDER_SYNC_FAILED, data: { words, code, timed_out, deadline_ms, provider, at, ...(left_out === undefined ? {} : { left_out }) } }));
   await tx.run(`UPDATE ${T.metadata} SET next_id = ?, next_seq = ? WHERE run_id = ?`, String(id + 1), seq + 1, runId);
   await tx.run("UPDATE runs SET list_mark = list_mark + 1 WHERE id = ?", runId);
   return true;

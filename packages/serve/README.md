@@ -5678,7 +5678,8 @@ run's next message goes on in it at once, and its files are saved while it works
 that files may be missing. The turn's end waits for them as for any save.
 
 - **What it doesn't cover.** A sandbox that does not answer, or whose programs can't all be ended, goes as ever, and so
-  does one no message comes for in the ten minutes. An agent's runs keep three at once at most.
+  does one no message comes for in the ten minutes. An agent's runs keep three at once at most. A folder over its
+  limits keeps none, nor does a save that left out only what can't be saved (`left_out` in `folder_sync_failed`).
 - **What it costs.** The provider bills the kept time to its account; it is counted to no run.
 - **Turning it on and off.** Set it on every runner. One that is kept when it is turned off is still taken back, or
   ended at its time.

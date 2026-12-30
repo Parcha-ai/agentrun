@@ -1426,6 +1426,7 @@ export interface components {
       reason: "timeout" | "computer_gone" | "failed";
       message: string;
       at: string | null;
+      left_out?: number;
     };
     refused_messages?: {
       message_id: string;
