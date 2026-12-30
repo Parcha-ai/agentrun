@@ -1098,7 +1098,8 @@ async function writesWhileOneWaits(at, a, stands, goesOn, more = {}) {
   const told = () => at.hook.got.map((one) => one.sent).filter((one) => one.made_by_run && one.run_id === at.lead);
   const wake = () => at.store.triggers.get(teamWakeId(at.lead));
   at.host.news = REST;
-  await follow(at.api, await at.worker("other"), ["completed"], { deadlineMs: 60_000 });
+  const other = await at.worker("other");
+  await follow(at.api, other, ["completed"], { deadlineMs: 60_000 });
   await until(async () => (await at.tick(), (await wake()).disabled?.reason === WAKE_RESTS), 60_000, "the lead's wake rests");
   at.host.news = undefined;
   const before = told().length;
@@ -1108,13 +1109,15 @@ async function writesWhileOneWaits(at, a, stands, goesOn, more = {}) {
   const { enabled, disabled } = await wake();
   assert.deepEqual([enabled, disabled], [stands, null]);
   for (let n = 0; n < 3; n++) (await sleep(1_000), await at.tick());
-  // The other's end may be told now: where the wake was put to rest before it, the lead has not heard of it.
+  // The other's end may be told now: where the wake was put to rest before it, the lead has not heard of it. Its message
+  // says who waits, too: that is no news of the wait.
   const says = (words) => told().slice(before).filter((one) => one.input.content.includes(words)).length;
-  assert.equal(says("waits for its person"), 0, "the wait is no news");
+  const waitAlone = () => told().slice(before).map((one) => one.input.content).filter((words) => words.includes("waits for its person") && !words.includes(`Run ${other} ended: completed.`));
+  assert.deepEqual(waitAlone(), [], "the wait is no news");
   await goesOn();
   await until(async () => (await at.tick(), says(`Run ${a} ended: completed.`) > 0), 60_000, "the lead hears of its end");
   for (let n = 0; n < 3; n++) (await sleep(1_000), await at.tick());
-  assert.deepEqual([says(`Run ${a} ended: completed.`), says("waits for its person")], [1, 0], "once");
+  assert.deepEqual([says(`Run ${a} ended: completed.`), waitAlone()], [1, []], "once");
 }
 
 test("a lead whose person writes while a worker waits at its cap hears nothing of the wait, and of the worker's end once", { timeout: 300_000 }, async (t) => {
