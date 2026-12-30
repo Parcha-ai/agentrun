@@ -52,6 +52,9 @@
 //   `tools` under the server `agentrun` (GOOGLE_GEMINI_BASE_URL, GEMINI_API_KEY); or {headers, body}: that request as
 //   it is, to FAKE_MODEL_URL with FAKE_MODEL_KEY; its answer read whole and dropped, and its status said, with the start
 //   of a refusal's words, or that it broke off; the step's turn goes on;)
+//   (with `history: true`, that "anthropic" or "gemini" request carries the session's conversation instead of its one
+//   fixed message, as a real agent's does: every prompt the session was sent, whole, and "Noted." for each of its
+//   earlier requests, so a loaded session sends them all again and a new one only what it was told;)
 //   models: the models session/new and session/load list ({modelId, name}), the first current; session/set_model
 //           takes one of them and refuses any other;
 //   loadUnknown: answer the load of a session it does not have as if it had it (its prompts then fail);
@@ -350,7 +353,8 @@ async function permitted(client, session, update) {
 
 /** One request of the agent's own model through the session's model proxy (a `modelRequest` step): its answer's status,
  *  and the start of what a refusal said. */
-async function askModel({ api, model, maxTokens = 32_000, tools = [], headers: sent, body: whole }) {
+async function askModel({ api, model, maxTokens = 32_000, tools = [], headers: sent, body: whole, history: carries }, history) {
+  const said = history.flatMap((h) => (h.kind === "user" ? [["user", h.whole]] : h.kind === "modelRequest" ? [["model", "Noted."]] : []));
   const [url, headers, body] = whole
     ? [process.env.FAKE_MODEL_URL, { "x-api-key": process.env.FAKE_MODEL_KEY ?? "", authorization: `Bearer ${process.env.FAKE_MODEL_KEY}`, ...sent }, whole]
     : api === "gemini"
@@ -358,7 +362,7 @@ async function askModel({ api, model, maxTokens = 32_000, tools = [], headers: s
         `${process.env.GOOGLE_GEMINI_BASE_URL}/v1beta/models/${model}:streamGenerateContent?alt=sse`,
         { "x-goog-api-key": process.env.GEMINI_API_KEY ?? "" },
         {
-          contents: [{ role: "user", parts: [{ text: "Write the report." }] }],
+          contents: carries ? said.map(([role, words]) => ({ role, parts: [{ text: words }] })) : [{ role: "user", parts: [{ text: "Write the report." }] }],
           generationConfig: { maxOutputTokens: maxTokens },
           tools: [{ functionDeclarations: tools.map((name) => ({ name: `mcp_agentrun_${name}`, description: `${name}.`, parameters: { type: "OBJECT", properties: {} } })) }],
         },
@@ -366,7 +370,7 @@ async function askModel({ api, model, maxTokens = 32_000, tools = [], headers: s
     : [
         `${process.env.ANTHROPIC_HOST}/v1/messages`,
         { "x-api-key": process.env.ANTHROPIC_API_KEY ?? "", "anthropic-version": "2023-06-01" },
-        { model, max_tokens: maxTokens, messages: [{ role: "user", content: "Write the report." }], stream: true },
+        { model, max_tokens: maxTokens, messages: carries ? said.map(([role, words]) => ({ role: role === "model" ? "assistant" : "user", content: words })) : [{ role: "user", content: "Write the report." }], stream: true },
       ];
   const response = await fetch(url, { method: "POST", headers: { ...headers, "content-type": "application/json" }, body: JSON.stringify(body) });
   const answer = await response.text().catch(() => undefined);
@@ -381,7 +385,7 @@ async function takeTurn(client, session, prompt, signal) {
   const known = new Set(session.history.filter((h) => h.kind === "call").map((h) => h.id));
   const extra = [...new Set(namedCalls(notes))].filter((id) => !known.has(id));
   let step = steps(session.history) + extra.length + notedAnswers(notes);
-  session.history.push({ kind: "user", text: said_ });
+  session.history.push({ kind: "user", text: said_, whole: blocks.join("\n\n") });
   save(session);
   const notify = (update) => client.notify("session/update", { sessionId: session.id, update });
   let lastResult = lastNotedResult(notes) ?? [...session.history].reverse().find((h) => (h.kind === "call" || h.kind === "native") && h.result !== undefined)?.result;
@@ -391,7 +395,7 @@ async function takeTurn(client, session, prompt, signal) {
     if (!s) return { stopReason: "end_turn" };
     step++;
     if ("modelRequest" in s) {
-      const answer = await askModel(s.modelRequest);
+      const answer = await askModel(s.modelRequest, session.history);
       session.history.push({ kind: "modelRequest", status: answer.status });
       save(session);
       said({ type: "modelRequest", api: s.modelRequest.api, ...answer });
