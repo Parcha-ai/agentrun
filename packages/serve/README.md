@@ -7885,15 +7885,17 @@ not have been looked at. Such a run is kept like one that was given a place, wit
 `calendar_entry` a question can propose one entry (`title`, `start`, `end`, `place`, `all_day`), and
 `"given": {"added": true}` says that the person added it, perhaps changed. A question of either kind that lacks its days, or
 its title and times, reaches no person: the agent's call fails and says what is missing. A proposed entry's
-title and place are covered as a question's words are: with a covered title the question is one to answer in words, and a
-covered place is left out.
+title and place are read and covered as a question's words are: with a covered title, or in a question that is covered or
+longer than 2,000 characters, the question is one to answer in words, and a covered place is left out.
 
 With `confirm` in it a question can ask for a yes to what it says (experimental): `wants: "confirm"` and no options. A client
 answers after the device's own lock let the person through: `"given": {"yes": true, "at": "2027-01-04T09:00:00Z"}`; a no is an
 answer in words. The server can't see that check and takes the word of the caller who answers. The yes is no proof of who
 gave it and approves no tool call: one that waits for an approval still waits. A yes is asked for only where the person sees
-the whole question, unchanged and alone: one with a covered word in it, one longer than 2,000 characters, and a fourth
-question that a fifth was added to, are to be answered in words.
+the whole question, unchanged and alone: one with a covered word in it and one longer than 2,000 characters are to be
+answered in words.
+
+A fourth question that a fifth was added to is two questions, and is to be answered in words, whatever either wanted.
 
 A run names up to `limits.max_files_per_run`, 20, ready files in `file_ids`: an unknown, pending or repeated one is
 `422` at `file_ids` before anything starts. Each is copied, never linked, into the run's `work/inputs/` at its `path`,
