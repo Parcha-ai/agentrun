@@ -257,7 +257,7 @@ test("display renames: each host tool to the TUI's native call and the input fie
   assert.equal(call("mcp__hands__write", { path: "b.md", content: "x" }).name, "Write");
   assert.deepEqual(call("mcp__hands__edit", { path: "a.ts", edits: [{ oldText: "a", newText: "b" }, { oldText: "c", newText: "d" }] }).input, { file_path: "a.ts", old_string: "a\nc", new_string: "b\nd" }, "only the fields Edit knows: the TUI draws nothing for a call with another");
   assert.deepEqual(call("mcp__hands__web_fetch", { url: "https://example.org" }), { type: "tool_use", id: "toolu_mcp__hands__web_fetch", name: "WebFetch", input: { prompt: "", url: "https://example.org" } });
-  assert.equal(call("mcp__hands__web_search", { query: "direct", queries: ["a"], objective: "b" }).input.query, "direct");
+  assert.deepEqual(call("mcp__hands__web_search", { query: "direct", queries: ["a"], objective: "b" }).input, { query: "direct" }, "only the field WebSearch knows: the TUI draws no line for a call with another");
   assert.equal(call("mcp__hands__web_search", { queries: ["one", "two"], objective: "b" }).input.query, "one, two");
   assert.equal(call("mcp__hands__web_search", { objective: "only objective" }).input.query, "only objective");
   for (const [host, native] of [["glob", "Glob"], ["grep", "Grep"], ["web_search", "WebSearch"]]) assert.equal(call(`mcp__hands__${host}`, {}).name, native);
@@ -1295,6 +1295,8 @@ test("the pinned TUI through the shim, loopback only: history, a turn, live mess
   assert.match(out.caps.history, /● Bash\(npm test\)\s*\n\s*⎿\s+PASS 12 tests/);
   assert.match(out.caps.history, /● Update\(\/workspace\/a\.ts\)\s*\n\s*⎿\s+Added 2 lines, removed 2 lines/, "a file edit is drawn, its changes counted");
   assert.match(out.caps.history, /\n\s*1\s+-\s*a\b[\s\S]*\n\s*1\s+\+\s*b\b[\s\S]*\n\s*3\s+-\s*c\b[\s\S]*\n\s*3\s+\+\s*d\b/, "and its lines numbered");
+  assert.match(out.caps.history, /● Web Search\("capital of Norway"\)\s*\n\s*⎿\s+Did 1 search/, "a search is drawn with its words");
+  assert.match(out.caps.history, /● web_save\(url: "https:\/\/a\.test\/a\.png"\)\s*\n\s*⎿\s+Error: no room for it/, "a refused call of a tool the program has none of its own for says why");
   assert.match(out.caps.turn, /❯ hello from the tui/);
   assert.match(out.caps.turn, /Conversation summarised\./);
   assert.equal(out.caps.turn.match(/❯ hello from the tui/g).length, 1, "the prompt once: never echoed under another uuid");

@@ -32,8 +32,9 @@ const CLEARS = /^\/(clear|new|reset)(\s|$)/;
 export const EFFORT_KEPT = "agentrun: not changed: this run keeps the effort it was started with";
 
 /** A host tool's call as the TUI draws it natively: its native name, and the input fields that native tool's line reads
- *  (it draws nothing for a call it can't read: an Edit with no old_string or with a field it doesn't know, a WebFetch
- *  with no prompt). A host tool reaches the TUI as `mcp__hands__<tool>`, which it draws as nothing at all in cloud mode.
+ *  (it draws nothing for a call it can't read: an Edit with no old_string, an Edit or a WebSearch with a field it doesn't
+ *  know, a WebFetch with no prompt). A host tool reaches the TUI as `mcp__hands__<tool>`, which it draws as nothing at all
+ *  in cloud mode.
  *  Display only: the journal and the console keep the real calls. */
 const filePath = (input) => ({ ...input, file_path: input.file_path ?? input.path });
 const edited = (input, side) => input[`${side}_string`] ?? (Array.isArray(input.edits) ? input.edits.map((edit) => edit?.[`${side}Text`] ?? "").join("\n") : "");
@@ -54,7 +55,7 @@ export const NATIVE_TOOLS = {
   glob: ["Glob"],
   grep: ["Grep"],
   web_fetch: ["WebFetch", (input) => ({ prompt: "", ...input })],
-  web_search: ["WebSearch", (input) => ({ ...input, query: searchQuery(input) })],
+  web_search: ["WebSearch", (input) => ({ query: searchQuery(input) })],
 };
 const HOST_TOOL = /^mcp__hands__(.+)$/;
 /** A model name the TUI's header may show: a run's message names it, so nothing else (no escape or control byte). */
