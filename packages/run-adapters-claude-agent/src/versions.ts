@@ -15,13 +15,13 @@ import { Unavailable } from './host/kernel.js';
  * that SDK release bundles (`claudeCodeVersion`). A test keeps these equal
  * to package.json's, the installed SDK's and harness-world-sandbox's base.
  */
-export const CLAUDE_AGENT_SDK_VERSION = '0.3.355';
+export const CLAUDE_AGENT_SDK_VERSION = '0.3.358';
 
 /** The Claude Code CLI the pinned SDK release bundles (its package.json's `claudeCodeVersion`), installed in the VM image. */
-export const CLAUDE_CODE_VERSION = '2.1.355';
+export const CLAUDE_CODE_VERSION = '2.1.358';
 
 /**
- * The input tokens the pinned CLI (2.1.355, from Agent SDK 0.3.355) sends in its first model request before the
+ * The input tokens the pinned CLI (2.1.358, from Agent SDK 0.3.358) sends in its first model request before the
  * agent's own prompt: its system prompt, with no tool of its own (the harness turns its built-ins off). Counted with
  * o200k_base on the first request the pinned CLI sent to a scripted provider, 1006 tokens (less the line it adds when a
  * session has no tool at all), stated at 1000 so a line it words differently on another machine never puts it over

@@ -5,6 +5,7 @@ import { test } from "node:test";
 import { closedForGood, diedForGood, storeFailedForGood, storeRefused } from "../dist/runner/run-death.js";
 
 const { errorOfRow } = await import("../dist/run-failure.js");
+const { NO_SCREEN_LEFT_WORDS, NO_SCREEN_WORDS, startRefusedEnd } = await import("../dist/computer-capacity.js");
 
 const { lostTooOftenWords } = await import("../dist/runner/runner.js");
 
@@ -50,4 +51,26 @@ test("a class the run's end kept is served before the runner's end words: with o
   assert.equal(errorOfRow(storeRefused("x"), undefined, keptFailureCause(true, undefined, run)).details.reason, "platform");
   // No class kept: the words decide, as before.
   assert.equal(keptFailureCause(false, undefined, {}), undefined);
+});
+
+test("a start refused for a phone that gave no picture is retryable, since another start gets another phone; any other refused start is not", () => {
+  const served = (words) => errorOfRow(startRefusedEnd("Phone harness", "phone", words));
+  const black = served(NO_SCREEN_WORDS);
+  assert.deepEqual([black.code, black.retryable, black.details], ["computer_unavailable", true, { reason: "start_refused" }]);
+  assert.match(black.message, /Start again for another one$/);
+  assert.equal(served(NO_SCREEN_LEFT_WORDS).retryable, false, "one its vendor did not end may still be up");
+  assert.equal(served("its key was refused").retryable, false);
+});
+
+test("only the end a lost runner got says runner_lost, on an agent's run and on a workflow's, whatever its words", async () => {
+  const { keptFailureCause, withFailureReason } = await import("../dist/end-evidence.js");
+  const words = lostTooOftenWords(3);
+  const served = (workflow, run, said = words) => withFailureReason(errorOfRow(said, undefined, keptFailureCause(workflow, undefined, run)), workflow, undefined, run, said).details;
+  for (const workflow of [false, true]) {
+    assert.deepEqual(served(workflow, { failureCause: "platform", runnerLost: true }), { reason: "platform", runner_lost: true });
+    assert.deepEqual(served(workflow, { failureCause: "platform" }), { reason: "platform" });
+    assert.deepEqual(served(workflow, { failureCause: "platform" }, storeRefused("x")), { reason: "platform" });
+  }
+  // An end of another class never carries it.
+  assert.equal(served(false, { failureCause: "harness_error", runnerLost: true }).runner_lost, undefined);
 });

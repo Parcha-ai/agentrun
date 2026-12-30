@@ -4469,7 +4469,7 @@ class CostLearningSpendLinesItem(TypedDict):
 class CostPlan(TypedDict):
     requests: int
     tokens: int
-    on: Literal["chatgpt", "claude_code"]
+    on: Literal["chatgpt", "claude_code", "opencode_go"]
 
 
 class _RunSummaryWakeRequired(TypedDict):
@@ -4717,6 +4717,7 @@ class _RunErrorDetailsRequired(TypedDict):
 
 class RunErrorDetails(_RunErrorDetailsRequired, total=False):
     model: str
+    runner_lost: Literal[True]
     spec: Literal[True]
     provider: str
     status: int
@@ -10950,7 +10951,7 @@ class RunCreateInlineSubagents(TypedDict, total=False):
 
 class RunCreateInlineModelAccess(TypedDict):
     kind: Literal["host_login"]
-    provider: Literal["claude", "chatgpt"]
+    provider: Literal["claude", "chatgpt", "opencode"]
     connection_id: str
     generation: int
 
@@ -11488,7 +11489,7 @@ class MessageCreateModelAccess1(TypedDict):
 
 class MessageCreateModelAccess2(TypedDict):
     kind: Literal["host_login"]
-    provider: Literal["claude", "chatgpt"]
+    provider: Literal["claude", "chatgpt", "opencode"]
     connection_id: str
     generation: int
 
@@ -11547,7 +11548,7 @@ class QuestionAnswerCreateModelAccess1(TypedDict):
 
 class QuestionAnswerCreateModelAccess2(TypedDict):
     kind: Literal["host_login"]
-    provider: Literal["claude", "chatgpt"]
+    provider: Literal["claude", "chatgpt", "opencode"]
     connection_id: str
     generation: int
 
@@ -11752,7 +11753,7 @@ class RunCreateSubagents(TypedDict, total=False):
 
 class RunCreateModelAccess(TypedDict):
     kind: Literal["host_login"]
-    provider: Literal["claude", "chatgpt"]
+    provider: Literal["claude", "chatgpt", "opencode"]
     connection_id: str
     generation: int
 
@@ -12546,7 +12547,7 @@ class Features(_FeaturesRequired, total=False):
     model_login: bool
     model_login_move: bool
     model_login_generation: bool
-    model_login_providers: list[Literal["claude", "chatgpt"]]
+    model_login_providers: list[Literal["claude", "chatgpt", "opencode"]]
     model_login_store: bool
     operator_system: bool
     egress_open: bool

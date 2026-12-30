@@ -66,13 +66,17 @@ export async function bookCutRequests(journal: Journal, context: Context, flush:
 /** Books, for an end written with no loop, the time of the run's computers that its process went without booking (store
  *  ComputerIntervals.owedForRun; bookOwed: each stretch once, at the prices it was held at), and settles the computer
  *  steps that process left open: a hold is given back, time already owed is booked at its figure. Every other paid step
- *  stays as it is. A run whose computers are owed nothing opens no session. */
+ *  stays as it is. A run owed nothing that has no paid-tools session gets none. */
 export async function bookOwedComputers(journal: Journal, context: Context, flush: () => Promise<void>, { intervals, runId }: { readonly intervals: OwedIntervals | undefined; readonly runId: string }): Promise<void> {
   // A store that keeps no owed time (an older test's) owes none.
-  if (typeof intervals?.owedForRun !== "function" || (await intervals.owedForRun(runId)).length === 0) return;
+  if (typeof intervals?.owedForRun !== "function") return;
+  const owed = (await intervals.owedForRun(runId)).length > 0;
   const harness = await Harness.open(unclosed(journal), { models: createModels(), registry: createRegistry(), onReport: () => {} }, context);
   try {
-    const writer = await journalSessions(harness, context, { flush }).open(TOOL_SESSION);
+    const sessions = journalSessions(harness, context, { flush });
+    // Nothing owed: only a computer step left open is settled, in the session that holds it.
+    if (!owed && !(await sessions.keys()).includes(TOOL_SESSION)) return;
+    const writer = await sessions.open(TOOL_SESSION);
     const ours = (request: unknown) => (request as { tool?: unknown } | undefined)?.tool === COMPUTE_TOOL;
     // Its provider is owed it: no cap is asked.
     const paid = await paidCalls(writer, async () => undefined, { flush, cutOnly: ours });

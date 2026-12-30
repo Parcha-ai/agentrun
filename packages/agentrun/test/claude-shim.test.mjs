@@ -2006,3 +2006,126 @@ test("words sent again after a lost answer keep their key when the server then s
     assert.deepEqual(run.posts.map((post) => post.key), Array(posts).fill("typed-1"));
   }
 });
+
+/** A shim whose run's live messages carry ids and names as the run sends them, and the times its results reach the TUI with. */
+async function timed(t) {
+  const { hub, post, events } = await shimOf(t, standIn({ history: [], open: false }));
+  await until(() => hub.sockets.length === 1);
+  const id = (n) => `0190a000-0000-7000-8000-${String(n).padStart(12, "0")}`;
+  return {
+    hub, id,
+    async type(n) {
+      const before = hub.got.length;
+      const sending = post({ type: "user", uuid: id(n), message: { role: "user", content: `message ${n}` } });
+      await until(() => hub.got.length > before);
+      hub.send({ ack: hub.got.at(-1).ack });
+      assert.equal((await sending).status, 200);
+    },
+    // An answer names the messages it took (attach.ts), the runner's own words none.
+    answers: (...took) => hub.send({ message: { type: "assistant", uuid: `answer-${took}-${hub.got.length}`, message: { id: `m-${took}`, role: "assistant", content: [{ type: "text", text: `answer to ${took}` }] }, ...(took.length ? { user_message_uuid: id(took.at(-1)), user_message_uuids: took.map(id) } : {}) } }),
+    async ends(uuid, duration_ms, more = {}) {
+      hub.send({ message: { type: "result", subtype: "success", is_error: false, duration_ms, uuid, ...more } });
+      const all = async () => (await events()).data.map((e) => e.payload);
+      return (await all()).find((p) => p.uuid === uuid);
+    },
+  };
+}
+
+test("the time under an answer counts from when its message was typed here, and never from before the turn before it ended", async (t) => {
+  const { type, answers, ends } = await timed(t);
+  await type(1);
+  await sleep(1_200);
+  answers(1);
+  const first = await ends("res-1", 300, { duration_api_ms: 250, usage: { output_tokens: 7 } });
+  assert.ok(first.duration_ms >= 1_200, `expected >= 1200, got ${first.duration_ms}`);
+  assert.deepEqual([first.duration_api_ms, first.usage], [250, { output_tokens: 7 }]);
+
+  // Two typed one after another: the second waits for the first's turn.
+  await type(2);
+  await type(3);
+  await sleep(1_000);
+  answers(2);
+  assert.ok((await ends("res-2", 300)).duration_ms >= 1_000);
+  await sleep(350);
+  answers(3);
+  const third = await ends("res-3", 100);
+  assert.ok(third.duration_ms >= 350 && third.duration_ms < 950, `counts from the first's end, got ${third.duration_ms}`);
+
+  // One taken in the middle of a turn: the turn began with the first.
+  await type(4);
+  await sleep(400);
+  answers(4);
+  await type(5);
+  answers(5);
+  assert.ok((await ends("res-4", 10)).duration_ms >= 400);
+
+  // A stopped turn, or a run at rest, stays at 0; a longer time of the run's own stays as it came.
+  await type(6);
+  await sleep(100);
+  answers(6);
+  assert.equal((await ends("res-0", 0)).duration_ms, 0);
+  await type(7);
+  answers(7);
+  assert.equal((await ends("res-long", 60_000)).duration_ms, 60_000);
+});
+
+test("a message no turn answered, and a turn that answers none, leave the time under the other answers right", async (t) => {
+  const { type, answers, ends } = await timed(t);
+  await type(1);
+  await type(2);
+  answers(1);
+  await ends("res-1", 10);
+  // Nobody answers 2. Later the person types 3: the time since does not count.
+  await sleep(1_000);
+  await type(3);
+  answers(3);
+  const third = await ends("res-3", 10);
+  assert.ok(third.duration_ms < 900, `the rest between two turns counted: ${third.duration_ms}`);
+  // The run's own words get an answer while 4 waits: its time stays as it came, and 4 keeps its own.
+  await type(4);
+  await sleep(300);
+  answers();
+  assert.equal((await ends("res-own", 20)).duration_ms, 20);
+  await sleep(300);
+  answers(4);
+  const fourth = await ends("res-4", 10);
+  assert.ok(fourth.duration_ms >= 290 && fourth.duration_ms < 900, `got ${fourth.duration_ms}`);
+});
+
+test("a connection lost and back within a turn leaves the turn's time as it was; back in a later turn, that one's own counts", async (t) => {
+  const { hub, id, type, answers, ends } = await timed(t);
+  const back = async (...history) => {
+    const { attaches } = hub;
+    hub.history = { history, open: true };
+    hub.drop(1006);
+    await until(() => hub.attaches > attaches);
+    await sleep(50);
+  };
+  // As the run's history has it: under the time Claude Code took it, later than it was typed.
+  const taken = (n) => ({ type: "user", uuid: id(n), timestamp: new Date().toISOString(), message: { role: "user", content: `message ${n}` } });
+  for (const [n, inHistory] of [[1, true], [2, false]]) {
+    await type(n);
+    await sleep(600);
+    answers(n);
+    await back(...(inHistory ? [taken(n)] : []));
+    const { duration_ms } = await ends(`res-${n}`, 20);
+    assert.ok(duration_ms >= 600 && duration_ms < 1_500, `in the history ${inHistory}: ${duration_ms}`);
+  }
+  await type(3);
+  await sleep(600);
+  answers(3);
+  await back(taken(3), taken(4));
+  assert.ok((await ends("res-4", 20)).duration_ms < 500, "the turn that began meanwhile has its own time");
+});
+
+test("a message from elsewhere counts from its own time where it has one; else the time stays as it came", async (t) => {
+  const { hub, id, answers, ends } = await timed(t);
+  const elsewhere = (n, more) => hub.send({ message: { type: "user", uuid: id(n), message: { role: "user", content: `from elsewhere ${n}` }, ...more } });
+  elsewhere(1, { timestamp: new Date(Date.now() - 1_200).toISOString() });
+  answers(1);
+  assert.ok((await ends("res-1", 300)).duration_ms >= 1_150);
+  elsewhere(2);
+  await sleep(200);
+  answers(2);
+  assert.equal((await ends("res-2", 50)).duration_ms, 50);
+});
