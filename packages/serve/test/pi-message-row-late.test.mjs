@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { after, describe, test } from "node:test";
 import { closeOpenSessions } from "./conformance-pi-adapter.mjs";
 import { model, PROGRAMS, RUN, SECOND, until, WORDS } from "./message-programs.mjs";
-import { release, stores } from "./runner-support.mjs";
+import { release, runsOfLoops, stores } from "./runner-support.mjs";
 
 const { startRunner } = await import("../dist/runner/runner.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
@@ -37,13 +37,19 @@ async function lateRow(t, { round, had = [], later = [], then = [], sent, client
   const runners = [];
   const hung = [];
   const computers = { claimed: 0, released: 0 };
+  const runs = runsOfLoops();
+  // Before the clean-up, so that it closes first: a killed runner's run ends once the request it waits on is gone.
+  const llm = await model(t, [round, ...then]);
   t.after(async () => {
     for (const letGo of hung) letGo();
     for (const runner of runners) await runner.close().catch(() => {});
-    await release(opened);
-    rmSync(dir, { recursive: true, force: true });
+    try {
+      await runs.ended();
+    } finally {
+      await release(opened);
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
-  const llm = await model(t, [round, ...then]);
   await server.agents.create({ id: "agent-2", name: "Agent" }, { id: "rev-2", kind: "agentic", body: { instructions: "Answer briefly.", harness: "pi", tools: ["read", "write", "ask_person"], toolSettings: { write: { permission: "allow" } } } });
   await server.runs.create({ id: RUN, agentId: "agent-2", revisionId: "rev-2" }, { body: { input: { content: "Say hello." }, title: "t", place: { mode: "runner" }, harness: "pi", model: PROGRAMS.pi.model, max_cost_usd: 5 } });
   await server.flush?.();
@@ -77,7 +83,7 @@ async function lateRow(t, { round, had = [], later = [], then = [], sent, client
         if (stopped && hung.length === 1) signal.addEventListener("abort", hung[0]);
       }) } : tool)) } };
     }) : undefined) });
-    runners.push(startRunner({ store, name: `runner-${n}`, leaseMs: LEASE_MS, renewEveryMs: 1_000, stopMarginMs: 2_000, createLoop }));
+    runners.push(startRunner({ store, name: `runner-${n}`, leaseMs: LEASE_MS, renewEveryMs: 1_000, stopMarginMs: 2_000, createLoop: runs.of(createLoop) }));
   };
   const send = async (messages) => {
     const rows = [];

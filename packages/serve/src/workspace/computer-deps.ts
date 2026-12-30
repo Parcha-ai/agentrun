@@ -184,6 +184,8 @@ export interface ComputerDepsOptions {
   /** The store: its sealed keys (a provider's saved keys), its computer ledger (the phone provider's) and its paired
    *  computers (a test's stand-in may have none). */
   readonly store: Pick<Store, "sealedKeys" | "computerLedger"> & Partial<Pick<Store, "settings">> & { readonly pairedComputers?: Pick<Store["pairedComputers"], "list">; readonly ownedComputers?: Pick<Store["ownedComputers"], "get"> };
+  /** Whether a sandbox is kept for files its run's last save left (env-switch.ts KEEP_UNSAVED_ENV). */
+  readonly keepsUnsaved?: boolean;
   /** Whether a person's own computers are served (env-switch.ts OWNED_COMPUTERS_ENV). */
   readonly ownedComputers?: boolean;
   /** The server's AttachHub, where this runner shares the server's process (runner/beside.ts): a paired computer's
@@ -584,6 +586,7 @@ export function computerDepsFrom(options: ComputerDepsOptions): { computerForCla
     check: { readBackOf },
     keyOf: callingKeyOf(keyReader(store, sealKey, env), new Set(calling.flatMap((one) => one.keys.map((key) => key.name))), serverMakes),
     archilCleanup: () => ({ env }),
+    ...(options.keepsUnsaved ? { keepsUnsaved: true } : {}),
     ...(store.settings ? { askComputer: computerAskOf(store.settings, options.data) } : {}),
     // Under --faux, its launch makes a faux provider's computer, its keys beside the package's: any other provider's is
     // made as without it.

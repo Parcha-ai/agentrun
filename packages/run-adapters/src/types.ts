@@ -263,6 +263,10 @@ export interface RequestAlone {
   readonly outputTokensAsked?: number;
 }
 
+/** Of a request's input, the tokens its provider is expected to read from the cache its last recorded answer left, and
+ *  when that cache is no longer expected warm, in ms since the epoch. */
+export interface RecordedCache { readonly tokens: number; readonly until: number }
+
 export interface ModelRequest {
   model: string;
   /** The most input tokens the request can be billed for (the model proxy's `inputTokensMaxOf`: the body's UTF-8 bytes
@@ -274,6 +278,9 @@ export interface ModelRequest {
   /** When that cache is no longer expected warm, in ms since the epoch (the earlier answer's read and CACHE_WARM_MS): a
    *  host that admits the request later (a wait for room) prices it uncached from then. Absent: no expiry. */
   inputTokensCachedUntil?: number;
+  /** The same, as the session's records say it, on a process with no answer of its own yet: for what a host tells the
+   *  model and keeps back, never for what it admits or holds. Absent: none. */
+  cachedByRecord?: RecordedCache;
   /** The most output tokens the request asks for, when its body says (the proxy's policy reads it). */
   outputTokensAsked?: number;
   /** The least output it may be limited to and still answer: its answer's 1,024 tokens, plus the least thinking its
@@ -359,6 +366,9 @@ export interface ModelRequest {
    *  ProviderPolicy.effortOf), when the body names one. What its least output was read at, so words that name its
    *  figures can name it too. */
   effort?: string;
+  /** The names of the tools its body offers (host/offered.ts), names alone: kept on its record when they are not its
+   *  conversation's last ones. Null: they cannot be said (offeredTools). Absent: not read (a paid step). */
+  offered?: readonly string[] | null;
   /** Aborted when the request's client goes (a stop, a cancel, a lost claim): a request still waiting for room under the
    *  run's cap (runBooking) leaves its line then, admitted for nothing and holding nothing. */
   signal?: AbortSignal;
@@ -467,8 +477,8 @@ export interface ModelPort {
  *  count where the proxy took one, else its bytes) and the output it asks for and needs at least, as the model proxy reads
  *  them: ModelRequest's figures without the note (its `inputTokensMaxWithoutNote`), the same ones the cap admits it by.
  *  `inputSize`, `conversation` and `thread` as its record would keep them; `inputTokensCounted` as BeforeRequest's, which
- *  the booking adds. */
-export type NoteRequest = { inputTokensMax?: number; inputTokensCached?: number; inputTokensCachedUntil?: number; outputTokensAsked?: number; outputTokensLeast?: number; inputSize?: import("./booking.js").InputSize; conversation?: string; thread?: string; inputTokensCounted?: number };
+ *  the booking adds; `cachedByRecord` as ModelRequest's. */
+export type NoteRequest = { inputTokensMax?: number; inputTokensCached?: number; inputTokensCachedUntil?: number; outputTokensAsked?: number; outputTokensLeast?: number; inputSize?: import("./booking.js").InputSize; conversation?: string; thread?: string; inputTokensCounted?: number; cachedByRecord?: RecordedCache };
 
 /** What a cut answer says when the run's cap limited its output: the cap, and the least cap that sends its request with
  *  all the output it asked (its whole input uncached and that output, beside what the run had spent and held), in USD. */
@@ -742,6 +752,14 @@ export interface AdapterSession {
    *  A turn stopped before its harness had the person's message is settled instead, the session `idle` after: the message
    *  is no turn of its own any more, and the next prompt carries its words. Only when `state` is `open_turn`. Absent: the harness's next turn never runs a call an earlier turn left. */
   stopCalls?(): Promise<void>;
+  /** A client stopped the messages of these ids (steer) before the model read them: none is sent again, and the next
+   *  prompt carries their words, told as stopped. The turn stays open. The same id steered again is told as taken. Absent:
+   *  the harness keeps no message a stop left unread. */
+  stopUnread?(ids: readonly string[]): Promise<void>;
+  /** Whether a client stopped the message of this id so (stopUnread), in this process or one before it: a host whose
+   *  runner was lost before it wrote that down sends it to no turn. Without an id: whether nothing came after the last
+   *  message stopped so, so the turn still open was stopped before it, and is not to be recovered. Absent as stopUnread is. */
+  stoppedUnread?(id?: string): boolean;
   /** Whether the turn last sent was told to stop here (interrupt), so a host that parks on one of its calls can tell that
    *  the call goes with the turn. Absent: the harness's calls never park beside others that still run. */
   readonly stopped?: boolean;

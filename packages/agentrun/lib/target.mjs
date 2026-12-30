@@ -21,6 +21,27 @@ export const entitlementLine = (base, status, error) =>
     ? `This workspace needs a verified phone and a claimed offer, or funds, to use the API. Verify a phone and claim an offer, or add funds, in the console at ${consoleOf(base)}, then run the command again.`
     : undefined;
 
+/** What this CLI says in place of a bare 404, the body `{"detail":"Not Found"}` and no AgentRun error, which a hosted
+ *  server answers to a start, or a read of the saved MCP servers, from a key that may not make it: the words for `method`
+ *  on `path` (under the API base `base`), else undefined, and the answer is printed as it is. The 404 proves nothing of
+ *  the key, so the words say what is likely. A pane's start prints 300 characters of them at most (pane.mjs spoken).
+ *  With `list` they link the agents, not the start's own: for one that is archived once its start is refused. */
+export function bare404Words(base, method, path, status, body, list = false) {
+  if (status !== 404 || body?.detail !== "Not Found" || Object.keys(body).length !== 1) return undefined;
+  const route = path.split(/[?#]/)[0];
+  const agent = method === "POST" ? /^\/agents\/([^/]+)\/runs$/.exec(route)?.[1] : undefined;
+  const read = method === "GET" && /^\/settings\/mcp-servers(?:\/[^/]+)?$/.test(route);
+  if (agent === undefined && !read) return undefined;
+  // The id goes into a link and to a terminal: only one a URL holds as it is. `#/agents/new` and `#/agents/connect` are
+  // the console's setup forms, so an agent with such an id is linked by its Runs tab, as the console links it.
+  const page = read ? "settings/mcp" : list || !/^[\w.~%-]+$/.test(agent) ? "agents" : `agents/${agent}${agent === "new" || agent === "connect" ? "/runs" : ""}`;
+  const link = `${consoleOf(base)}/#/${page}`;
+  const [what, may, instead] = read
+    ? ["this read of the saved MCP servers", "read them", `See them in the console: ${link}. Or use a key that may read them.`]
+    : ["this start", "start runs", `Start the run from the console: ${link}. Or use a key that may start runs.`];
+  return `The server refused ${what} with a 404 and no reason. Most likely this API key may not ${may}. ${instead} If this key may, check the server's address.`;
+}
+
 /** The API base of a server's address, the one rule every command takes it by: the address without its trailing
  *  slashes, with /v2 added when its path holds no v2 segment, so `https://host/prefix` is `https://host/prefix/v2` and
  *  `https://host/v2/` is `https://host/v2`. Only the path's end changes: the string is never re-serialized, so the

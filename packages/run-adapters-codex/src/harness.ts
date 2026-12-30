@@ -5,7 +5,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { dirname } from 'node:path';
 import { type CapCut, type GateAnswer, type GateCall, HOST_CALL_STOP_MS, type HostNotes, type OwnCalls, type CutSpan, startsOver, withdrawnSince } from '@parcha/agentrun-kernel';
-import { type DriveContext, EffectFailure, type EffectRecord, type Harness, type HostTool, type ReplayPolicy, Restart, type SessionState, type Submission, Unavailable, UNAVAILABLE_STEP } from './host/kernel.js';
+import { type DriveContext, EffectFailure, type EffectRecord, type Harness, type HostTool, type ReplayPolicy, Restart, type SessionState, type Submission, Unavailable, UNAVAILABLE_STEP, stoppedUnread } from './host/kernel.js';
 import {
   type AcquireMachine,
   BuiltinCalls,
@@ -1923,6 +1923,8 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         linked = {
           init,
           threadId,
+          // Codex's own files and the session's others, under one name that stays the same over a restart, and the work folder.
+          folders: new Map([...[...homes, ...Object.values(dirs)].map((dir) => [dir, '/workspace/.codex'] as const), [cwd, '/workspace'] as const]),
           children: () => children?.threads() ?? new Map(),
           keepQuestionTurn: async (record) => {
             journal.append(QUESTION_STREAM, record);
@@ -2478,7 +2480,7 @@ export function owedSubmissions(state: SessionState, placed: string[], { clientI
     if (at >= 0) for (const carried of id.slice(at + 1).split(',')) recorded.add(carried);
   }
   let owed = placed
-    .filter((id) => !recorded.has(id))
+    .filter((id) => !recorded.has(id) && !stoppedUnread(state, id))
     .map((id) => state.submissions.find((s) => s.id === id))
     .filter((s): s is Submission => !!s && (s.kind === 'prompt' || s.kind === 'steer' || s.kind === 'followUp'));
   if (!threadId || owed.length === 0 || unnamed.length === 0) return owed;

@@ -1,6 +1,7 @@
 // document-review-batch, a bundled decision-workflow package: a batch, each outcome chosen.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { pdfPrograms, skipIfMissing } from "../../../scripts/test-program.mjs";
 import { scratch, serve, withEnv } from "./support.mjs";
 import { fauxTable, runOf, standIn } from "./template-decision-support.mjs";
 
@@ -10,6 +11,7 @@ import { fauxTable, runOf, standIn } from "./template-decision-support.mjs";
 // 0.6); a decision Jev refuses sends its document to review, not to the unreadable list; a file no PDF reader opens is
 // listed unreadable and the batch goes on. The code-built report has a row for each, a "|" in a name escaped.
 test("document-review-batch: each document is valid, invalid, accepted on a second look or held for review, a refused one sent to review, an unreadable one listed, and the tally and report say so", { timeout: 240_000 }, async (t) => {
+  if (skipIfMissing(pdfPrograms, t)) return;
   const dir = await scratch(t);
   const clear = { doc_type: { choice: "certificate_of_incorporation", confidence: 0.95 }, looks_altered: 0.1, issuer_marks: 0.9, signed: 0.9, name_consistent: 0.9, date_not_future: 0.9 };
   const fauxJev = fauxTable(dir, {

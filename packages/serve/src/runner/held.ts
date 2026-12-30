@@ -35,6 +35,7 @@ import type { BrowserHoldWriter } from "../browser-hold.js";
 import type { BrowserWaitWriter } from "../browser-wait-ended.js";
 import type { Refusal } from "@parcha/agentrun-kernel";
 import type { AttachCaller } from "../run-caller.js";
+import type { HeldQuestion } from "./codex-run-front.js";
 
 /** One MCP tool of the claim, its call made by the runner (mcp-run.ts mcpForClaim), with what the gate reads of it. */
 export interface HeldMcpTool {
@@ -210,7 +211,11 @@ export interface Held {
   /** A client's turn on the claim's Codex session: the run's next message, as a console's (codex-run-front.ts attachMessage),
    *  from the person the server named at its attach (`caller`, with the server's proof: the runner checks it), whom its
    *  message check names. `ownKey` as attachMessage's. */
-  codexAttachMessage(text: string, id: string, caller?: AttachCaller, again?: boolean, ownKey?: boolean): Promise<void>;
+  codexAttachMessage(text: string, id: string, caller?: AttachCaller, again?: boolean, ownKey?: boolean, asked?: string | null): Promise<void>;
+  /** The question the claim's run waits on (codex-run-front.ts attachQuestion), for a client of its held session. */
+  codexAttachQuestion(): Promise<HeldQuestion | undefined>;
+  /** A client's stop of its message that waits (Store.stopWaiting, on the claim's own run). */
+  codexAttachStop(id: string): Promise<boolean>;
   /** A person's `!command` on the claim's Codex session held to a turn's checks before it runs (codex-run-front.ts
    *  attachCheck), as the person the server named at its attach (`caller`, with its proof: the runner checks it): the
    *  text to run and record, cut once. Nothing is written. */
@@ -251,8 +256,8 @@ export interface Held {
   personLocation(): Promise<string>;
   /** Whether the claim's own run may take a second computer (offload-names.ts). */
   offloadOffered(): Promise<boolean>;
-  /** One command on the claim's own run's second computer (workspace/offload-run.ts). */
-  offloadCall(args: Record<string, unknown>, callId?: string, signal?: AbortSignal): Promise<ToolExecutionResult>;
+  /** One command on the claim's own run's second computer (workspace/offload-run.ts); `say`: told what it waits for. */
+  offloadCall(args: Record<string, unknown>, callId?: string, signal?: AbortSignal, say?: (words: string) => void): Promise<ToolExecutionResult>;
   /** Whether the claim's own run has a wake standing (wake-rows.ts wakeStands). */
   wakeStands(): Promise<boolean>;
   /** The harness `name`'s install for the claim (harness-install.ts installForClaim), run by the runner. */

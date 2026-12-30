@@ -19,7 +19,8 @@ export function workflowAnswer(first: WorkflowFirst, spec: { readonly input: str
   /** The call's answer as the run takes it: one the agent could not stand behind goes back to it, either one the
    *  tool cut (learnedText: no agent turn could recover its ending) or, for an agent with an output schema, one that
    *  cannot be shaped to it (answerAsServed: the answer as the run serves it, the one replay and grading read; why
-   *  goes back with it). Pure in the call's end, so a claim that recovers a handback rebuilds the same words. */
+   *  goes back with it). Pure in the call's end, so a claim that recovers a handback rebuilds the same words, but for the
+   *  day said after the run's input, which each claim compares anew (person-day.ts dayToSay). */
   const taken = (got: { text: string; isError: boolean }): { text: string; isError: boolean } => {
     if (got.isError) return got;
     if (got.text.length > LEARNED_CLIP) return { ...got, isError: true };

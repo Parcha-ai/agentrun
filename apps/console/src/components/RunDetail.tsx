@@ -23,14 +23,14 @@ import { Timeline, Working } from "@/components/Timeline";
 import { tabPanelProps, Tabs } from "@/components/ui/tabs";
 import { APPROVAL_ROW, approvalOf } from "@/lib/approval";
 import { askedAt, askOf, computerRefusal } from "@/lib/computerAsk";
-import { capDollars, chargeWords, runEnded } from "@/lib/format";
+import { capDollars, chargeWords, runEnded, when } from "@/lib/format";
 import { asksPerson } from "@/lib/needs";
 import { wakeOf } from "@/lib/wake";
 import { stepCall, videoSteps } from "@/lib/runVideo";
 import { callSpanIds } from "@/lib/trace";
 import { BY_THE_MINUTE, providerOf } from "@/lib/computers";
 import { type LearningDiff, type RunLearningResultData, learningSteps } from "@/lib/learning";
-import { isEscalated, type MessageFeatures, type RunView, runState, stateWords } from "@/lib/runState";
+import { ARCHIVED, isEscalated, keyOnlyWords, type MessageFeatures, type RunView, runState, stateWords } from "@/lib/runState";
 import { useStill } from "@/lib/still";
 import { cn } from "@/lib/utils";
 import { backendSdkLabel, backendSdkOf } from "@/lib/backendSdk";
@@ -172,10 +172,10 @@ function beforeAnswer(run: Pick<Run, "status" | "state" | "pending" | "pane">, v
   const ask = askOf(run);
   if (ask) return { title: `Waiting for you at the ${askedAt(ask)}`, note: "The run continues once you answer the ask above, or hand the computer back on the Screen tab.", spin: false };
   if (run.status === "input_required" && run.state === "waiting") return { title: "Waiting for your answer", note: view.messageMode === "answer" ? "The run continues when you reply below." : "The run continues once the question is answered.", spin: false };
-  // The model gateway refused the run's own key (on_model_key_spent "wait"): a message with a new key goes on.
-  if (run.status === "input_required" && run.pending?.kind === "model_key_spent") return { title: "Waiting on its model key", note: "The key's budget is spent or it is blocked. The run continues with the next message and its new model key.", spin: false };
+  // The model gateway refused the run's own key (on_model_key_spent "wait"): how it goes on is said above and below.
+  if (run.status === "input_required" && run.pending?.kind === "model_key_spent") return { title: "Waiting on its model key", note: "The key's budget is spent or it is blocked.", spin: false };
   if (run.status === "input_required") return { title: view.label, note: `Stopped before it wrote an answer.${view.canMessage ? " Send a message below to continue it." : ""}`, spin: false };
-  if (run.status === "paused") return { title: "Paused", note: "No new step starts until it's resumed. The answer appears here when it finishes.", spin: false };
+  if (run.status === "paused") return { title: "Waiting to be resumed", note: "No new step starts until it's resumed. The answer appears here when it finishes.", spin: false };
   return { title: "Writing the answer", note: "The answer appears here when the run finishes. Follow it on the timeline.", spin: view.live };
 }
 
@@ -204,7 +204,10 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
   const state = runState(run.status, run.state, run.kind, messages, harnessSteers, run.error, run.review, run.computer, run.pending, run);
   // A pane takes its messages in its CLI, never here (the server answers 409 not_continuable): no composer for it.
   const pane = paneCli(run.pane);
-  const view = sdk || cli || native || budget || run.pane ? { ...state, canMessage: false, messageMode: null } : ask ? { ...state, canMessage: askMode !== null, messageMode: askMode } : state;
+  const offered = sdk || cli || native || budget || run.pane ? { ...state, canMessage: false, messageMode: null } : ask ? { ...state, canMessage: askMode !== null, messageMode: askMode } : state;
+  // Archived, or resting on its caller's keys alone, it takes no message from here: a sentence stands where its box would.
+  const noBox = !offered.canMessage ? null : run.archived_at ? ARCHIVED : keyOnlyWords(run);
+  const view = noBox ? { ...offered, canMessage: false, messageMode: null } : offered;
   const defaultTab: Tab = team ? "team" : graphView ? "graph" : view.final && run.status === "completed" ? "report" : "timeline";
   const [picked, setPicked] = useState<Tab>(initial ?? defaultTab);
   // The team is known once the run's steps are read: its tab opens then, unless somebody chose another one by now.
@@ -383,6 +386,8 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
     box?.scrollIntoView({ block: "center" });
     box?.querySelector("input")?.focus();
   }, [raiseAsked]);
+  // Where the box is the lead's to show: not beside an open worker or the lead's question.
+  const boxHere = !(tab === "team" && team && (team.opened || asksPerson(run)));
   const tabs: [Tab, string][] = [...(team ? [["team", `Team ${team.workers}`] as [Tab, string]] : []), ...(graphView ? [["graph", "Graph"] as [Tab, string]] : []), ["report", "Report"], ["timeline", "Timeline"], ...(readTrace ? [["trace", "Dev tools"] as [Tab, string]] : []), ...(run.learning ? [["learning", "Learning"] as [Tab, string]] : []), ["files", `Files ${listedFiles(files, showHidden).length}`], ...(hasScreen ? [["screen", "Screen"] as [Tab, string]] : [])];
   return (
     // On a short screen (a phone on its side) the page scrolls as a whole, in <main>: the header, the tabs and the composer
@@ -405,8 +410,7 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
           {cli && <CliLearningRun cli={cli} ended={view.final} />}
           {run.status === "failed" && run.error && <RunError error={run.error} title={isEscalated(run.status, run.error) ? "The run escalated" : undefined} />}
           {run.status === "cancelled" && (
-            <section className="border border-border-strong/60 p-4"><p className="caps text-label text-muted-foreground">Cancelled</p>
-              <p className="mt-2 text-lead text-muted-foreground">This run was cancelled. It keeps what it did before; it takes no more messages.</p></section>
+            <section className="border border-border-strong/60 p-4"><p className="text-lead text-muted-foreground">This run was cancelled. It keeps what it did before; it takes no more messages.</p></section>
           )}
           {run.review && (
             <section className="border border-warning/50 bg-warning/10 p-4" aria-label={run.status === "completed" ? "Needs review" : "Review"}><p className="caps text-label text-warning-text">{run.status === "completed" ? "Needs review" : "Review"}</p>
@@ -415,16 +419,21 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
           )}
           {refused && refused.id !== approval?.id && <p className="border border-destructive/50 px-4 py-2.5 font-mono text-small text-destructive-text" role="alert">Your answer wasn't taken: {refused.text}</p>}
           {askRefused && askRefused.at !== ask?.asked_at && <p className="border border-destructive/50 px-4 py-2.5 font-mono text-small text-destructive-text" role="alert">Your answer wasn't taken: {askRefused.text}</p>}
+          {run.folder_sync_failed && (
+            <section className="border border-warning/50 bg-warning/10 p-4" aria-label="Files may be missing"><p className="caps text-label text-warning-text">Files may be missing</p>
+              <p className="mt-2 break-words text-body">{run.folder_sync_failed.message}</p>
+              {run.folder_sync_failed.at && <p className="mt-1 font-mono text-small text-muted-foreground">{when(run.folder_sync_failed.at)}</p>}</section>
+          )}
           {!!run.refused_messages?.length && (
             <section className="border border-warning/50 bg-warning/10 p-4" aria-label="Messages not taken"><p className="caps text-label text-warning-text">Messages not taken</p>
               <ul className="mt-2 space-y-2">{run.refused_messages.map((one) => (
                 <li key={one.message_id}><p className="break-words text-body">{one.reason}</p>
-                  <p className="mt-1 break-all font-mono text-small text-muted-foreground">Message {one.message_id}, {new Date(one.refused_at).toLocaleString()}</p></li>))}</ul></section>
+                  <p className="mt-1 break-all font-mono text-small text-muted-foreground">Message {one.message_id}, {when(one.refused_at)}</p></li>))}</ul></section>
           )}
           {approval ? <div key={approval.id} data-still={approval.id}><ApprovalCard pending={approval} onAnswer={(decision, note, confirmed) => (confirmed ? approve(approval.id, decision, note, confirmed) : approve(approval.id, decision, note))} /></div>
             : ask ? <div key={askKey} data-still={askKey!}><ComputerAskCard ask={ask} onAnswer={onHandBack ? answerAsk : undefined}
                 open={tab !== "screen" ? <Button size="sm" variant="primary" onClick={() => setTab("screen")}>Open the screen</Button> : null} /></div>
-            : !native && view.needsYou && (budget ? <BudgetPaused pending={budget} /> : <NeedsYou waiting={waiting} state={state} why={stateWords(run)} />)}
+            : !native && view.needsYou && (budget ? <BudgetPaused pending={budget} /> : <NeedsYou waiting={waiting} state={state} why={stateWords(run)} unwritable={!!noBox} />)}
           {/* With no served cap the banner names none to raise above; the run header's raise reads the run's own cap. */}
           {bannerRaise && <div ref={bannerRaiseRef} data-still={`${run.run_id} ${budget!.at}`}><RaiseCap key={`${run.run_id}:${budget!.at}`} cap={budget!.cap_usd!} suggested={suggestedCap(budget)} least={leastCap(budget)} paused onRaise={actions!.onRaiseCap!} /></div>}
           {tab === "report" && <RunResult run={run} rows={rows} files={files} onOpen={show} schema={outputSchema} readFile={readFile} fileUrl={fileUrl} />}
@@ -455,8 +464,11 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
       {pane && !view.final && <p className="border-t px-5 py-4 text-small text-muted-foreground md:px-8">This run is a session in {pane.name}. Send it messages there: attach with <code className="font-mono">{pane.command} --run {run.run_id}</code>.</p>}
       {sdk && <p className="border-t px-5 py-4 text-small text-muted-foreground md:px-8">{backendSdkLabel(sdk)} runs in your backend. Start, stop and follow up through that application's controls. AgentRun records the result and checked learning.</p>}
       {/* While a call waits on an approval, a message declines it, as its reason: the box says so. */}
-      {view.canMessage && !(tab === "team" && team && (team.opened || asksPerson(run))) && (
-        <div className="border-t px-5 py-4 md:px-8"><div className="mx-auto max-w-4xl"><Composer mode={view.messageMode!} asks={waitsOn} onSend={onMessage && ((text) => onMessage(text, run.pending?.kind === "question" ? run.pending.asked_at : undefined))} purpose={tab === "team" && team ? TO_THE_LEAD[view.messageMode!] : approval ? DECLINES : ask && askMode ? NOT_THE_ASK[askMode] : undefined} /></div></div>
+      {/* It answers nothing, so the lead's page shows it too, beside the lead's question. */}
+      {noBox && !boxHere && !team?.opened && <p className="border-t px-5 py-4 text-small text-muted-foreground md:px-8">{noBox}</p>}
+      {/* One box whether it takes a message now or not, so a draft outlives the end of the turn it was written in. */}
+      {offered.canMessage && boxHere && (
+        <div className="border-t px-5 py-4 md:px-8"><Composer closed={noBox ?? undefined} mode={offered.messageMode!} asks={waitsOn} onSend={onMessage && ((text) => onMessage(text, run.pending?.kind === "question" ? run.pending.asked_at : undefined))} purpose={tab === "team" && team ? TO_THE_LEAD[offered.messageMode!] : approval ? DECLINES : ask && askMode ? NOT_THE_ASK[askMode] : undefined} /></div>
       )}
       {open && <ArtifactViewer file={open.file} text={open.text} notice={open.notice} onClose={close} files={files} onOpen={show} src={fileUrl?.(open.file.path)} reads={frameReads} />}
     </div>

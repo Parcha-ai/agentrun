@@ -67,8 +67,8 @@ export function RunHeader({ run, agentName, embedded = false, actions = {}, cost
   const missed = missedWakeOf(run), next = wakeOf(run);
   // Beside one that was missed, a wake whose time is past as well says nothing more.
   const wake = next && !(missed && isPast(next)) ? next : null;
-  // Why it needs somebody, whatever tab is open. What it asks stands in its card.
-  const why = view.label === "Needs you" ? stateWords(run) : setbackWords(run);
+  // Why it needs somebody, works on nothing yet or takes no more messages, whatever tab is open. What it asks stands in its card.
+  const why = view.label === "Needs you" || ["queued", "starting", "cancelled"].includes(view.cause) ? stateWords(run) : setbackWords(run);
   // The wake the question is about: one that woke the run meanwhile, or gave way to the next, takes the question with it.
   const [toRemove, setToRemove] = useState<string | null>(null);
   const archived = !!run.archived_at;
@@ -132,7 +132,7 @@ export function RunHeader({ run, agentName, embedded = false, actions = {}, cost
             {/* A run on the ChatGPT plan says so, with where its usage is managed: ChatGPT's settings, in a new tab. The
                 graph's totals are dollars alone, so a workflow on the plan reads its run's cost (tokens, the plan). */}
             {costText !== undefined && !onPlan ? <span className="font-mono" title="The run's decisions and model calls, as the providers priced them">{costOfCap(run.cost, cap, { text: costText })}</span>
-              : <span className={fact} title={costTitle(run.cost, runEnded(run.status))}>{costOfCap(run.cost, cap, { ended: runEnded(run.status) })}{chatGPTPlan && <> · <ManageUsage /></>}</span>}
+              : <span className={fact} title={costTitle(run.cost, runEnded(run.status))}>{costOfCap(run.cost, cap, { ended: runEnded(run.status), queued: run.status === "queued" })}{chatGPTPlan && <> · <ManageUsage /></>}</span>}
             {/* Its model requests' tokens (costbasis/1 `cost.tokens`), beside what they cost. */}
             {tokensWords(run.cost) && <span className={fact} data-run-tokens title={TOKENS_TITLE}>{tokensWords(run.cost)}</span>}
             <LearningChips run={run} link />

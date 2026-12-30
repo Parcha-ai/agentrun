@@ -1,5 +1,7 @@
+import { withoutPersonDay } from "../person-day.js";
+import { USER_DENIED_OPENING } from "../refusal-words.js";
 import { LIVE_TOOL } from "../device-kinds/index.js";
-import { type Answer, type Offer, type Question, questionsOf } from "../questions.js";
+import { type Answer, type Offer, type Question, asCalled, questionsOf, withoutServerLines } from "../questions.js";
 import { sandboxEvent, type SandboxEvent } from "./sandbox.js";
 import { legacyCapRefusal, proxyAnswerOf, requestOutcomeOf } from "./legacy-cap-refusal.js";
 import { BROWSER_OPENERS, BROWSER_STEPS, callFailed, endsTurn, failedWith, inputPreview, isCatalogTool, labelOf, outcomeOf, resultFieldsOf, type ResultFields, runningLabelOf, refusedLabel, savedPaths, saysFailure, type LabelFn, type ToolResultView } from "./labels.js";
@@ -181,10 +183,11 @@ export type AgentEventLike = { type: string; [key: string]: unknown };
 /** The base caps, so a row is the same on both sides. `thinking` cuts the first sentence of a thinking summary. */
 export const CAPS = { summary: 500, preview: 500, text: 2000, thinking: 100 };
 
-/** A person's message as its `user_message` row's text shows it: trimmed, then cut at `max` (CAPS.text). The one rule
+/** A person's message as its `user_message` row's text shows it: without the server's lines to the agent
+ *  (withoutServerLines), trimmed, then cut at `max` (CAPS.text). The one rule
  *  every such row is made by, so a reader that pairs a row with the message it came from (runner/learning-end.ts
  *  messagesOf) reads the message's text by it, never by a rule of its own. */
-export const shownMessage = (text: string, max: number = CAPS.text): string => cut(text.trim(), max);
+export const shownMessage = (text: string, max: number = CAPS.text): string => cut(withoutPersonDay(withoutServerLines(text)).trim(), max);
 /** The most of a call's output a read for a grader shows (`calls`, tool_result_text): most of what a grader's whole
  *  prompt takes (template-eval.ts GRADER_PROMPT_MAX), so a grader judges what the run read, not a head of it; the grader's own
  *  fit (fitCalls) shares that room among the calls. The run's redaction reads it in pieces of an answer's size
@@ -301,7 +304,8 @@ export const PAID_CALL_REFUSED = "agentrun.paid_call_refused";
 export const BROWSERS_UNHELD = "agentrun.browsers_unheld";
 /** The run's synced folder's final sync, made before its end or park was written (serve's runner/final-sync.ts), failed or
  *  did not finish within its deadline: `words` say writes since the last sync may be missing, `code` why (`timeout`
- *  past its deadline, `deadline_ms`), `timed_out` (false where the copy itself answered `timeout`), `at` when (ms).
+ *  past its deadline, `deadline_ms`), `timed_out` (false where the copy itself answered `timeout`), `at` when (ms),
+ *  `left_out` how many entries it left out, only where it saved every other one.
  *  Never the provider's words. A row of its own, the server's, as the wrap-up's; no request, no cost. */
 export const FOLDER_SYNC_FAILED = "agentrun.folder_sync_failed";
 /** What a FOLDER_SYNC_FAILED said may be missing is saved: the run's next claim took back the same `computer` (both name it
@@ -1209,7 +1213,7 @@ function createProjector(options: TimelineOptions) {
       const questions = questionsOf(raw, text => scrubUrls((options.questionRedact ?? redactText)(text)), options.deviceAnswers);
       const input = questions.length ? { questions } : {};
       return make("tool_use", conv, rowId, { summary: runningLabelOf(labelled(name), input, options.labels),
-        tool_name: name, tool_use_id: callId, ...input, ...(options.calls ? { tool_input: input } : {}), ...fields });
+        tool_name: name, tool_use_id: callId, ...input, ...(options.calls ? { tool_input: questions.length ? { questions: asCalled(questions) } : {} } : {}), ...fields });
     }
     return make("tool_use", conv, rowId, { summary: runningLabelOf(labelled(name), shown(args), options.labels), tool_name: name, tool_use_id: callId, tool_input_preview: previewOf(name, args), ...(described(name, args) && { tool_input_described: true as const }), ...inputOf(args, raw), ...fields });
   };
@@ -1264,6 +1268,11 @@ function createProjector(options: TimelineOptions) {
       shown = { text: "Shown to the agent alone." };
       preview = shown.text;
       view = { isError: false, text: shown.text };
+    }
+    // A refusal repeats what the person wrote with their "no", with the day the agent alone is told (person-day.ts). A
+    // call's own output is never touched: its words are not the person's.
+    if (refused(view) || (view.isError && view.text.startsWith(USER_DENIED_OPENING))) {
+      [view, shown, preview] = [{ ...view, text: withoutPersonDay(view.text) }, { text: withoutPersonDay(shown.text) }, withoutPersonDay(preview)];
     }
     const outcome = outcomeOf(tool.name, view);
     // The words the summary shows of it, read from the whole output as redacted (`shown`), never from the output as it
@@ -1640,7 +1649,7 @@ function createProjector(options: TimelineOptions) {
       // and the row says it is the server's. Its whole text is redacted as a person's is (a resume's later lines hold the
       // call's result, where a held key can be), then its first line is taken, scrubbed and cut as a phase's. No `path`:
       // a phase row with one folds into the tool row before it.
-      const text = redactText(textOf(message));
+      const text = withoutPersonDay(redactText(textOf(message)));
       // A person's message that declined the call: their words are the message the turn took, a row of theirs under a
       // person's rules, with the entry's own id; the server's resume beside it is the server's (`origin: "server"`) but
       // not a message (an id of its own, BESIDE_SUFFIX, which isMessageRow passes over). Any other: the server's row is
@@ -1648,7 +1657,7 @@ function createProjector(options: TimelineOptions) {
       // (TRIGGER_LABELS; serve names the trigger as it is now), `origin: "trigger"`, never the person's.
       if (origin.kind === "trigger") add(make("phase", conv, base, { summary: `${TRIGGER_LABELS[origin.source]} ${origin.trigger_id}: ${firstLine(text)}`, text, origin: "trigger", trigger: { id: origin.trigger_id, source: origin.source, owner: origin.owner } }));
       else if (origin.reason === "approval_declined") {
-        const said = redactText(origin.said.trim());
+        const said = withoutPersonDay(redactText(origin.said.trim()));
         add(make("phase", conv, `${base}${BESIDE_SUFFIX}`, { summary: `AgentRun: ${firstLine(text)}`, text, origin: "server", phase: origin.reason }));
         add(make("user_message", conv, base, { summary: `You: ${firstLine(said)}`, text: shownMessage(said, caps.text) }));
       } else add(make("phase", conv, base, { summary: `AgentRun: ${firstLine(text)}`, text, origin: "server", phase: origin.reason }));
@@ -1666,7 +1675,7 @@ function createProjector(options: TimelineOptions) {
       const steer = previous.get(conv) === "pi.tool-result" && !ended.get(conv) && !cutTurns.has(conv);
       // A person can paste a held key: their row shows it redacted, as the host's `redact` makes it. The entry, which the
       // model reads, keeps what they typed.
-      const text = redactText(textOf(message));
+      const text = withoutPersonDay(redactText(textOf(message)));
       add(make("user_message", conv, base, { summary: `${author ?? "You"}${steer ? " (steer)" : ""}: ${firstLine(text)}`, text: shownMessage(text, caps.text) }));
       provisional.delete(conv);
       turnAnswer.delete(conv);

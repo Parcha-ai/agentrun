@@ -5,7 +5,9 @@ import {cliPolicyOf} from "./sdk/runs.js";
 // (store-reads/learning.ts), fed through the run view's pure functions (run-view.ts) so the figures and words a person or a
 // model sees do not change. runs.ts still answers the API from files; this is the store-backed path the server cut switches
 // onto. viewOverStore answers the run read, summaryOverStore the run list, momentOverStore the one acceptance each act reads.
+import { offeredTo } from "./device-answers.js";
 import { LIVE, type Offer, STAYING } from "./device-kinds/index.js";
+import { FILES_INCOMPLETE, filesUnfinished } from "./earlier-run.js";
 import { showsPlace } from "./given-place.js";
 import { ASK_TOOL } from "./tools.js";
 import { pauseTakesWakes } from "./going-on.js";
@@ -690,7 +692,7 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   // looking back is still going: its look-back's rows come yet.
   // A call's arguments, or a web call's output, split across two strings are withheld whole (TimelineOptions.holds).
   // Each text cut once per held value set (rowCutsOnce): a polled view cuts only what an earlier read had not.
-  const timelineOptions = { settled: terminal && !lookingBack, ended: terminal && !lookingBack, ...rowCutsOnce(store, runId, cut, since), ...(launch?.deviceAnswers?.includes(LIVE) ? { live: true } : {}), ...(deps.deviceAnswers?.length ? { deviceAnswers: deps.deviceAnswers } : {}) };
+  const timelineOptions = { settled: terminal && !lookingBack, ended: terminal && !lookingBack, ...rowCutsOnce(store, runId, cut, since), ...(launch?.deviceAnswers?.includes(LIVE) ? { live: true } : {}), deviceAnswers: offeredTo(deps.deviceAnswers, launch?.deviceAnswers) };
   // Rendered from the records read above, so its usage row and the cost's `plan` (bookedSpend over the same entries) are
   // of one read.
   const timeline = withAsks(await wholeAnswers(store, runId, context, await runTimeline(store, runId, context, timelineOptions, records), timelineOptions, wholeAnswerFor(values, unshown), since, wholeOf));
@@ -1487,7 +1489,7 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
   // A run looking back reads its job's end, and is settled only once its look-back's end is in.
   const settled = terminal && ended && !run.lookingBack;
 
-  const holds = await showsPlace(store, runId, runRow.labels, STAYING.some((kind) => launch?.deviceAnswers?.includes(kind)));
+  const holds = await showsPlace(store, runId, runRow.labels, STAYING.some((kind) => launch?.deviceAnswers?.includes(kind))) ?? ((await filesUnfinished(store, runId, launch)) ? FILES_INCOMPLETE : undefined);
   return {
     ...(run.cli_learning && !unshown ? {cli_learning:redactedOutput(run.cli_learning,values)}:{}),
     ...(run.factory ? { factory: { ...run.factory, controls: {

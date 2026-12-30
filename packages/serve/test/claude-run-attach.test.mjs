@@ -813,6 +813,8 @@ async function attachClaude(t, url, token, runId, more = {}) {
 }
 const results = (client) => client.got.filter((f) => f.message?.type === "result").length;
 const said = (client, type, words) => client.got.some((f) => f.message?.type === type && JSON.stringify(f.message).includes(words));
+/** Whether the CLI's own record, as the session keeps it, holds the message of these words (what it only queued aside). */
+const writtenDown = async (store, id, words) => (await journalEntries(store.readJournal(id), BACKGROUND_CONTEXT)).some(({ kind, data }) => kind === "kernel.start" && data.name === "journal" && (data.input.streams.claude?.entries ?? []).some(({ data: line }) => line?.type !== "queue-operation" && JSON.stringify(line ?? null).includes(words)));
 
 // Short enough that rows not checking the 30 s default do not sit on it, long enough for a close and reconnect under load.
 const SHORT_ATTACH_GRACE_MS = 3_000;
@@ -997,7 +999,7 @@ for (const [where, more] of [["in the runner", {}], ["in a run's own process", {
 
   // A message typed while a turn runs waits in the CLI until its next step. An Esc before that stops the turn, not the
   // message: it is the next turn, on the same open run, so what the run holds (its background commands) lives on.
-  for (const twice of [false, true]) test(`${where}: a message typed mid-turn and not read yet when the TUI's Esc comes${twice ? ", and a second Esc before it is read," : ""} is the run's next turn, once, and the run never ends`, { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+  for (const twice of [false, true]) test(`${where}: a message typed mid-turn and not read yet when the TUI's Esc comes${twice ? ", and a second Esc before it is read: it stands stopped, never sent, and the next message carries it" : " is the run's next turn, once"}, and the run never ends`, { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
     let release;
     const held = new Promise((resolve) => (release = resolve));
     const fake = await fakeAnthropic({ reply: (request) => (request.text.includes("typed before the Esc") ? { text: "Claude read it." } : { hold: held, then: { text: "too late" } }) });
@@ -1011,7 +1013,8 @@ for (const [where, more] of [["in the runner", {}], ["in a run's own process", {
     await until(() => tui.got.some((f) => Array.isArray(f.history)), "its history first");
     tui.send({ event: { type: "user", uuid: randomUUID(), message: { role: "user", content: "start working" } }, ack: "a1" });
     await until(() => fake.messages().length > 0, "the turn's first request, held", 120_000);
-    const typed = randomUUID();
+    await until(() => writtenDown(store, id, "start working"), "its message in the CLI's own record", 60_000);
+    const [typed, next] = [randomUUID(), randomUUID()];
     tui.send({ event: { type: "user", uuid: typed, message: { role: "user", content: "typed before the Esc" } }, ack: "a2" });
     await until(() => tui.got.some((f) => f.ack === "a2"), "the message taken by the run", 60_000);
     // Taken is stored; the runner places it in the turn in flight a moment later. Only then is it what this test is about.
@@ -1024,18 +1027,130 @@ for (const [where, more] of [["in the runner", {}], ["in a run's own process", {
       await until(() => results(tui) >= 1, "the stopped turn's end", 60_000);
       await until(() => written(({ kind, data }) => kind === "kernel.start" && data.name === "covers" && data.input.ids.includes(typed)), "the message's turn starting", 60_000);
       tui.send({ event: { type: "control_request", request_id: "esc-2", request: { subtype: "interrupt" } } });
+      await until(async () => (await api("GET", `/runs/${id}`)).body.state === "idle" && (await api("GET", `/runs/${id}/timeline`)).body.rows.some((row) => row.kind === "user_message" && JSON.stringify(row).includes("typed before the Esc")), "the message on the run's record, the run between turns", 60_000);
+      assert.ok(!fake.messages().some((asked) => JSON.stringify(asked.messages).includes("typed before the Esc")), "its model is never asked for it");
+      tui.send({ event: { type: "user", uuid: next, message: { role: "user", content: "and now this" } }, ack: "a3" });
     }
     await until(() => said(tui, "assistant", "Claude read it.") && results(tui) >= 2, "the message's own turn", 120_000);
     await until(async () => (await api("GET", `/runs/${id}`)).body.state === "idle", "the run between turns", 60_000);
     assert.equal(JSON.stringify(await store.agentAttaches.of(id)), attaches, "the same session all along: the run never ended");
     const last = JSON.stringify(fake.messages().at(-1).messages);
     assert.deepEqual([last.split("typed before the Esc").length - 1, last.includes("start working")], [1, true], "sent once, in the same conversation");
+    // Stopped before its CLI had it, the next message carries it; stopped once its CLI had written it down, it stands there.
     const shown = tui.got.filter((f) => JSON.stringify(f.message ?? {}).includes("typed before the Esc"));
-    assert.deepEqual(shown.map((f) => [f.message.type, f.message.uuid]), [["user", typed]], "drawn once, as the prompt the person typed");
+    assert.deepEqual(shown.map((f) => [f.message.type, f.message.uuid, JSON.stringify(f.message).includes("stopped before any work on it began")]), [["user", typed, false], ...(twice && shown.length > 1 ? [["user", next, true]] : [])], "drawn once, as the prompt the person typed, and before the next message's words where that carries it, told as stopped");
     const { rows } = (await api("GET", `/runs/${id}/timeline`)).body;
     assert.equal(rows.filter((row) => row.kind === "user_message" && JSON.stringify(row).includes("typed before the Esc")).length, 1, "once on the timeline");
     assert.ok(!said(tui, "assistant", "too late"), "nothing of the stopped turn after its Esc");
     await tui.close();
+  });
+
+  test(`${where}: a message typed mid-turn, the TUI's Esc, and a second one once the model reads it: it stands as read, and the next message neither carries it nor calls it stopped`, { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+    let release;
+    const held = new Promise((resolve) => (release = resolve));
+    const fake = await fakeAnthropic({ reply: (request) => (request.text.includes("and now this") ? { text: "Claude goes on." } : { hold: held, then: { text: "too late" } }) });
+    t.after(() => (release(), fake.close()));
+    withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), ANTHROPIC_API_KEY: KEY, ANTHROPIC_BASE_URL: fake.url, AGENT_MODEL: `anthropic/${MODEL}` }, ["AGENT_MODEL_BASE_URL", "AGENTRUN_EXPERIMENTAL_CODEX_TUI"]);
+    const { api, url, token, store } = await serve(t, { faux: undefined, ...more });
+    assert.equal((await api("POST", "/agents", agent("claude", { harness: "claude-agent", model: `anthropic/${MODEL}` }))).status, 201);
+    const id = (await api("POST", "/agents/claude/runs", { input: { content: "" } })).body.run_id;
+    await until(async () => (await store.agentAttaches.of(id)).some((row) => row.cli === "claude"), "the session's front handed over", 120_000);
+    const tui = await attachClaude(t, url, token, id);
+    await until(() => tui.got.some((f) => Array.isArray(f.history)), "its history first");
+    const say = (words, ack) => tui.send({ event: { type: "user", uuid: randomUUID(), message: { role: "user", content: words } }, ack });
+    const esc = (request_id) => tui.send({ event: { type: "control_request", request_id, request: { subtype: "interrupt" } } });
+    const asks = (words) => fake.messages().filter((asked) => JSON.stringify(asked.messages).includes(words));
+    say("start working", "a1");
+    await until(() => fake.messages().length > 0, "the turn's first request, held", 120_000);
+    await until(() => writtenDown(store, id, "start working"), "its message in the CLI's own record", 60_000);
+    say("typed before the Esc", "a2");
+    await until(async () => (await journalEntries(store.readJournal(id), BACKGROUND_CONTEXT)).some(({ kind, data }) => kind === "kernel.submission" && data.kind === "steer"), "the message in the turn in flight", 60_000);
+    esc("esc-1");
+    await until(() => asks("typed before the Esc").length > 0, "the model reads the message", 120_000);
+    // The CLI writes a message down beside its request. Stopped before that, the message is the next one's to carry.
+    await until(() => writtenDown(store, id, "typed before the Esc"), "the message in the CLI's own record", 60_000);
+    esc("esc-2");
+    await until(async () => results(tui) >= 2 && (await api("GET", `/runs/${id}`)).body.state === "idle", "the run between turns", 60_000);
+    say("and now this", "a3");
+    await until(() => said(tui, "assistant", "Claude goes on."), "the next message answered", 120_000);
+    const last = JSON.stringify(asks("and now this").at(-1).messages);
+    assert.deepEqual([last.split("typed before the Esc").length - 1, last.includes("stopped before any work on it began")], [1, false], "in the conversation once, as read");
+    const { rows } = (await api("GET", `/runs/${id}/timeline`)).body;
+    assert.equal(rows.filter((row) => row.kind === "user_message" && JSON.stringify(row).includes("typed before the Esc")).length, 1, "once on the timeline");
+    await tui.close();
+  });
+}
+
+// A question asked while the run's session is held open (a browser is up): no line closes, so the terminals are told it
+// by a frame of its own.
+const FAUX_BROWSER = new URL("./fixtures/faux-browser.mjs", import.meta.url).pathname;
+const WHICH = { questions: [{ question: "Which colour?", options: [{ label: "Blue" }, { label: "Green" }] }] };
+const ASKS = "Which colour? [Blue, Green]";
+const questions = (client) => client.got.filter((f) => f.question);
+const turnEnds = (client) => client.got.filter((f) => f.message?.type === "result").map((f) => [f.message.subtype, f.message.is_error]);
+
+for (const [where, more, names] of [["in the runner", {}, true], ["in a run's own process", { childRuns: {} }, true], ["in the runner, by a terminal that names no question", {}, false]]) {
+  test(`${where}: a question asked while the run's session is held is told each terminal once, with its choices; the turn's end is no error, and the next message is the answer, once`, { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+    const fake = await fakeAnthropic({
+      reply: (request) => request.text.includes("the colour is blue") ? { text: "Painted." } : { tool: Object.keys(request.results).length === 0 ? { name: "mcp__hands__snapshot", input: {} } : { name: "mcp__hands__ask_person", input: WHICH } },
+    });
+    t.after(() => fake.close());
+    const log = join(await scratch(t), "browser.jsonl");
+    withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), ANTHROPIC_API_KEY: KEY, ANTHROPIC_BASE_URL: fake.url, AGENT_MODEL: `anthropic/${MODEL}`, BROWSERBASE_API_KEY: "fake-test-key", BROWSERBASE_PROJECT_ID: "fake-project", FAUX_BROWSER_LOG: log }, ["AGENT_MODEL_BASE_URL", "AGENTRUN_EXPERIMENTAL_CODEX_TUI"]);
+    // The fake browser is read only beside the fake model's switch: the runner has both, or, for a run's own process,
+    // that process alone (faux-browser-in-run.mjs). The model is the stand-in API either way.
+    const envWith = more.childRuns
+      ? { NODE_OPTIONS: `--import=${new URL("./fixtures/faux-browser-in-run.mjs", import.meta.url).href}` }
+      : { AGENTRUN_SERVE_FAUX: new URL("./fixtures/faux-browse-ask-browse.mjs", import.meta.url).pathname, AGENTRUN_SERVE_FAUX_BROWSER: FAUX_BROWSER };
+    const { api, url, token, store } = await serve(t, { faux: undefined, ...more, envWith });
+    assert.equal((await api("POST", "/agents", agent("claude", { harness: "claude-agent", model: `anthropic/${MODEL}`, tools: ["browser", "ask_person"] }))).status, 201);
+    const run = await api("POST", "/agents/claude/runs", { input: { content: "" } });
+    assert.equal(run.status, 202, JSON.stringify(run.body));
+    const id = run.body.run_id;
+    await until(async () => (await store.agentAttaches.of(id)).some((row) => row.cli === "claude"), "the session's front handed over", 120_000);
+    const written = async () => (await store.commands(id, 0)).filter((row) => row.kind === "steer").length;
+    const tui = await attachClaude(t, url, token, id);
+    await until(() => tui.got.some((f) => Array.isArray(f.history)), "its history first");
+    let sent = 0;
+    const say = async (client, content, asked) => {
+      const ack = `a${++sent}`;
+      client.send({ event: { type: "user", uuid: randomUUID(), message: { role: "user", content } }, ack, ...(names ? { question_asked_at: asked } : {}) });
+      await until(() => client.got.some((f) => f.ack === ack), `${ack} answered`, 60_000);
+      return client.got.find((f) => f.ack === ack).error?.message;
+    };
+    assert.equal(await say(tui, "paint it", null), undefined);
+    await until(() => questions(tui).length >= 1, "the terminal is told the question", 120_000);
+    const read = (await api("GET", `/runs/${id}`)).body;
+    assert.deepEqual([read.status, read.pending?.question], ["input_required", ASKS]);
+    const asked = read.pending.asked_at;
+    assert.deepEqual(questions(tui), [{ question: { text: ASKS, asked_at: asked } }]);
+    assert.deepEqual(turnEnds(tui), [["success", false]], "the turn cut at its question");
+    // One that joins while it is held is told it too.
+    const second = await attachClaude(t, url, token, id);
+    await until(() => questions(second).length >= 1, "the second is told", 60_000);
+    assert.deepEqual(questions(second), [{ question: { text: ASKS, asked_at: asked } }]);
+    if (names) {
+      // Words typed before the question was shown, or as the answer to another one, never answer it.
+      const before = await written();
+      for (const other of [null, "2026-01-01T00:00:00.000Z"]) assert.match(await say(second, "typed early", other), /^agentrun: your message was not sent: /, String(other));
+      assert.match(await say(second, "typed early", null), /the run asks you: Which colour\? \[Blue, Green\] Your next message here is the answer\./);
+      assert.equal(await written(), before, "nothing written");
+    }
+    assert.equal(await say(tui, "the colour is blue", asked), undefined);
+    await until(() => said(tui, "assistant", "Painted.") && results(tui) >= 2, "the answer's turn", 120_000);
+    if (names) assert.match(await say(second, "the colour is green", asked), /^agentrun: your message was not sent: the run has gone on/);
+    await until(async () => (await api("GET", `/runs/${id}`)).body.state === "idle", "the run between turns", 60_000);
+    assert.equal(fake.messages().filter((one) => one.text.includes("the colour is blue")).length, 1, "the answer reaches the model once");
+    assert.ok(!fake.messages().some((one) => one.text.includes("typed early") || one.text.includes("green")));
+    assert.deepEqual(turnEnds(tui), [["success", false], ["success", false]]);
+    assert.equal(questions(tui).length, 1, "told once");
+    const later = await attachClaude(t, url, token, id);
+    await until(() => later.got.some((f) => Array.isArray(f.history)), "its history");
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    assert.deepEqual(questions(later), [], "answered: no longer said");
+    await tui.close();
+    await second.close();
+    await later.close();
   });
 }
 

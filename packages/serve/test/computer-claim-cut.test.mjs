@@ -13,6 +13,7 @@ import { after, test } from "node:test";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { DaemonClient, readBackOf } from "@parcha/agentrun-computer";
 import { claimCutClient } from "../dist/computer-calls.js";
+import { createReleaseWindow } from "../dist/runner/loop/release.js";
 import { localWorkspace } from "../dist/workspace/index.js";
 import { runHands } from "../dist/workspace/run-tools.js";
 
@@ -89,4 +90,39 @@ test("a run's hands on a sandbox whose daemon never answers: the start ends once
   assert.notEqual(ended, "pending", "the claim's abort ends the start");
   assert.ok(ended.error, `it failed: ${JSON.stringify(ended)}`);
   assert.match(ended.error.message, /aborted/);
+});
+
+test("claimCutClient: from release() on, a call that ran out of its own time or found its connection gone is silence; one a cut of ours ended is not, nor an error the computer answered", async () => {
+  let answer;
+  const scripted = { call: (_method, _params, options) => (answer === undefined ? new Promise((resolve) => options.signal.addEventListener("abort", () => resolve({ ok: false, error: { code: "aborted", message: "cut" } }), { once: true })) : Promise.resolve(answer)), close() {} };
+  const failed = (code) => ({ ok: false, error: { code, message: code } });
+  for (const [given, said] of [[failed("timeout"), "silent"], [failed("gone"), "silent"], [failed("aborted"), "cut"], [failed("not_found"), undefined], [{ ok: true, value: {} }, undefined]]) {
+    const cut = claimCutClient(scripted, new AbortController().signal);
+    cut.release();
+    answer = given;
+    await cut.client.call("process.list", {});
+    assert.equal(cut.unanswered(), said, JSON.stringify(given));
+  }
+  // The end's own cut: a close's says nothing of the computer; its own time run out (a TimeoutError) does.
+  for (const [reason, said] of [[new Error("the close's cut"), "cut"], [new DOMException("the run's end did not finish", "TimeoutError"), "silent"]]) {
+    answer = undefined;
+    const [cut, end] = [claimCutClient(scripted, new AbortController().signal), new AbortController()];
+    cut.release(end.signal);
+    const going = cut.client.call("process.list", {});
+    assert.equal(cut.waiting(), true);
+    end.abort(reason);
+    await going;
+    assert.deepEqual([cut.unanswered(), cut.waiting()], [said, false], reason.name);
+  }
+});
+
+test("a loop's cut of a run's end is its own time run out with no close, and the close's where a close gave one", async () => {
+  for (const [releaseBy, name, askMs] of [[undefined, "TimeoutError", undefined], [() => Date.now() - 1, "Error", 500]]) {
+    const window = createReleaseWindow({ releaseBy, releaseBoundMs: 5, releaseMarginMs: 1_000 }, {});
+    const signal = window.endCut();
+    if (!signal.aborted) await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
+    assert.equal(signal.reason.name, name);
+    const ask = window.letGoAskMs();
+    assert.ok(askMs === undefined ? ask === undefined : ask > 400 && ask <= 500, `the wait for a sign of life: ${ask}`);
+  }
 });

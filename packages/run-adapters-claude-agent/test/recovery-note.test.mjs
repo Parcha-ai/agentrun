@@ -30,7 +30,7 @@ const SCHEMA = { type: 'object', required: ['answer'], properties: { answer: { t
 const request = { kind: 'agent', label: 'task', system: [], user: 'Search, then answer.', schema: SCHEMA, tools: ['search'], step: { sessionId: 'recovery', attempt: 0, earlierSessionIds: [] } };
 
 /** An adapter over the fake SDK, with what each query sent as its system prompt and each user message it consumed. */
-async function claude(t, { script, sessionsDir, heard = () => {} }) {
+async function claude(t, { script, sessionsDir, heard = () => {}, around = (sdk) => sdk }) {
   const provider = await fakeAnthropic({ reply: () => ({ text: 'ok' }) });
   t.after(() => provider.close());
   const systems = [];
@@ -41,7 +41,7 @@ async function claude(t, { script, sessionsDir, heard = () => {} }) {
     price: (_model, usage) => (usage.input + usage.output) / 1e6,
     sessionsDir,
     standIn: { command: process.execPath },
-    sdk: fakeSdk({ remoteModel: true, mirrorLagMs: 10, script, onSystem: (s) => systems.push(s), onMessage: (m) => { users.push(m.text); heard(users.length); } }),
+    sdk: around(fakeSdk({ remoteModel: true, mirrorLagMs: 10, script, onSystem: (s) => systems.push(s), onMessage: (m) => { users.push(m.text); heard(users.length); } })),
   });
   return { adapter, systems, users };
 }
@@ -113,6 +113,48 @@ test('a turn a person stopped, left open for their next message: that message go
   assert.equal((await session.turnEnd()).status, 'completed');
   assert.deepEqual(systems.map((s) => [s.resumed, s.snapshot, s.sent.includes('[Recovery]')]), [[false, true, false], [true, true, false]]);
   assert.match(users.at(-1), /and check the totals[^]*what is new$/, 'the unread steer goes out with it');
+});
+
+for (const late of [true, false]) test(`a message a person stops once the CLI read it ${late ? 'and before the CLI wrote it down: the next message carries its words once, told as stopped' : 'and wrote it down: it stands in the conversation, and the next message carries nothing'}`, async (t) => {
+  const store = memorySessionStore();
+  const search = paidSearch(60_000);
+  const words = 'and check the totals';
+  // The CLI writes the message down only once it has read it. `late`: the stop comes in between.
+  const around = (sdk) => ({ ...sdk, query: ({ prompt, options }) => {
+    const append = async (key, entries) => {
+      const its = entries.some((entry) => entry.type === 'user' && JSON.stringify(entry).includes(words) && !JSON.stringify(entry).includes('what is new'));
+      if (its && late) return new Promise((resolve) => options.abortController.signal.addEventListener('abort', () => resolve(), { once: true }));
+      await options.sessionStore.append(key, entries);
+    };
+    return sdk.query({ prompt, options: { ...options, sessionStore: new Proxy(options.sessionStore, { get: (target, name) => (name === 'append' ? append : typeof target[name] === 'function' ? target[name].bind(target) : target[name]) }) } });
+  } });
+  const { adapter, users } = await claude(t, { script: (text) => (text.includes('what is new') ? 'say ok' : 'call search {"q":"x"}'), sessionsDir: join(mkdtempSync(join(ROOT, 't-')), 'sessions'), around });
+  const spec = { key: 'chat:stopped-twice', label: 'chat', system: [], tools: [search.tool], context: 'fresh' };
+  const models = { beforeRequest: async () => {}, afterRequest: async () => {} };
+  const taken = [];
+  const session = await adapter.open(spec, { store, writer: await store.open(spec.key), models, signal: new AbortController().signal, onEvent: (e) => { if (e.type === 'message_taken') taken.push(...e.ids); } });
+  t.after(() => session.close());
+  await session.send('go');
+  await search.started;
+  await session.steer(words, 'typed');
+  await session.interrupt();
+  assert.equal((await session.turnEnd()).status, 'interrupted');
+  await session.stopCalls();
+  // The message's own turn: its CLI has read it.
+  await session.recover();
+  const until = async (check, what) => {
+    for (const end = Date.now() + 30_000; !check(); await new Promise((resolve) => setTimeout(resolve, 5))) assert.ok(Date.now() < end, what);
+  };
+  await until(() => users.some((text) => text.includes(words)), 'its CLI reads the message');
+  if (!late) await until(() => taken.includes('typed'), 'the message written down');
+  await session.interrupt();
+  assert.equal((await session.turnEnd()).status, 'interrupted');
+  await session.stopUnread(['typed']);
+  assert.equal(session.stoppedUnread('typed'), late);
+  await session.stopCalls();
+  await session.send('what is new');
+  assert.equal((await session.turnEnd()).status, 'completed');
+  assert.equal(users.at(-1), late ? `${words}\n\n(The message above was stopped before any work on it began.)\n\nwhat is new` : 'what is new');
 });
 
 test('a tool output that reads as instructions reaches no system prompt and no user message after a crash: only the statuses do', async (t) => {
@@ -426,6 +468,36 @@ test('a turn that fails before its message is in the transcript leaves the note 
   assert.match(refused.note, /\n- pay, call \S+: interrupted before it reported a result\./);
   assert.deepEqual([next.note, next.words], [refused.note, 'Is it paid?']);
   assert.equal(users[2], 'And now?');
+});
+
+// A stop takes the turn's note with it: the next message carries none. What a lost process left open is told all the same.
+for (const written of [false, true]) test(`a person stops the message that carries the note ${written ? 'once the CLI wrote it down: the note stands in the conversation' : 'before the CLI wrote it down: the call itself is told as one that may have run'}`, async (t) => {
+  const w = await mortal(t, 'step:stopped-note', ['pay']);
+  await w.life((session) => session.send('Pay.'), ['call pay {"amount":5}']);
+  const record = async () => JSON.stringify(journalRecords(foldSession(w.spec.key, await w.store.read(w.spec.key))).filter((r) => r.stream.startsWith('claude')));
+  const around = (sdk) => ({ ...sdk, query: ({ prompt, options }) => {
+    const append = async (key, entries) => {
+      const its = entries.some((entry) => entry.type === 'user' && JSON.stringify(entry).includes('[Recovery]'));
+      if (its && !written) return new Promise((resolve) => options.abortController.signal.addEventListener('abort', () => resolve(), { once: true }));
+      return options.sessionStore.append(key, entries);
+    };
+    return sdk.query({ prompt, options: { ...options, sessionStore: new Proxy(options.sessionStore, { get: (target, name) => (name === 'append' ? append : typeof target[name] === 'function' ? target[name].bind(target) : target[name]) }) } });
+  } });
+  const { adapter, users } = await claude(t, { script: (text) => (text.includes('what now') ? 'say ok' : 'call pay {"amount":7}'), sessionsDir: w.dir, around });
+  const session = await adapter.open(w.spec, { store: w.store, writer: await w.store.open(w.spec.key), models: { beforeRequest: async () => {}, afterRequest: async () => {} }, signal: new AbortController().signal, onEvent: () => {} });
+  t.after(() => session.close());
+  await session.recover();
+  for (const end = Date.now() + 20_000; !(users.length && (!written || (await record()).includes('[Recovery]'))); await new Promise((resolve) => setTimeout(resolve, 5))) assert.ok(Date.now() < end, 'its CLI reads the message');
+  assert.match(parts(users[0]).note, /\n- pay, call \S+: interrupted before it reported a result\./);
+  await session.interrupt();
+  assert.equal((await session.turnEnd()).status, 'interrupted');
+  await session.stopCalls();
+  await session.send('what now');
+  assert.equal((await session.turnEnd()).status, 'completed');
+  assert.equal(users.at(-1), 'what now');
+  const said = await record();
+  assert.equal(said.includes('[Recovery]'), written);
+  assert.ok(written || said.includes('this call had begun when the turn was stopped and may have run; check before repeating it'));
 });
 
 test('a call that waits for its approval at the first cut, approved and cut half-way at the second: the note says it may have taken effect', async (t) => {

@@ -640,10 +640,17 @@ export const COMMANDS = [
         "type": "string",
         "enum": [
           "active",
-          "review"
+          "review",
+          "needs_person"
         ],
         "required": false,
-        "description": "Factory active executions (including archived) or unarchived terminal escalations and failures for this agent, excluding imports. Uses keyset cursors bound to filters; incompatible with status and archived. Default scoped page size 50, maximum 100."
+        "description": "active includes nonterminal executions and continuable stopped turns, including archived runs. review selects unarchived escalations and failures. needs_person lists unarchived waits for input, broken turns, paused workflows, failures, escalations and completed runs with a missed wake. It excludes deliberate stops and runs a wake can still open. With needs_person, `failed_since` leaves out failures from before a time. All scopes exclude imports and use keyset cursors bound to scope, agent, revision, label and `failed_since`. Cannot combine with status or archived. Page limit defaults to 50 (maximum 100). Omit scope for the ordinary history listing."
+      },
+      {
+        "name": "failed_since",
+        "type": "string",
+        "required": false,
+        "description": "With `scope=needs_person` only: leaves out failed runs that ended before this instant (one with no end time: that were created before it); a run that ended at it is listed. Everything else in the scope stays, whatever its age. An RFC 3339 date-time with its zone, read as `from` is (an offset's `+` sent as `%2B`), to the millisecond. A cursor holds it: send the same instant with each page. Once per request; a second `failed_since`, one that is no instant with its zone, or one with another scope or none, is 400. A server without it ignores it in this scope and lists every failure."
       },
       {
         "name": "label",
@@ -4167,13 +4174,13 @@ export const COMMANDS = [
         "name": "AgentRun-Browser-Sends",
         "type": "string",
         "required": false,
-        "description": "The operator's limits on the run's browser sends: `run=<n>`, `day=<n>` or both (`run=10; day=50`), each a whole number from 1 to 100,000. A send is an agent's browser action (a click, a key, typing, a fill, a select) followed, while it runs or within 3 seconds, by a request of the page that is not a GET (a navigation such as a form's POST, an XHR or a fetch) to any site; one action is one send however many requests it starts. `run` holds the run to that many sends; `day` holds the run's account (its workspace, else its fetch group, `AgentRun-Fetch-Group`, which must be named on the same start) to that many sends a UTC day across its runs. A send past either is failed before it leaves, the agent is told in words that the account's browser send limit is reached and the send was not made, and the run goes on; GETs and the page's own background requests are never held. Without the header the run's sends are counted (`GET /runs/{run_id}/usage` `browser_sends`) and never refused. Taken only from a server token (`AGENTRUN_TOKENS`) on a run's start: otherwise, or malformed, `400 bad_request` and nothing starts. Kept with the run, its follow-ups included. It is not part of the `Idempotency-Key`'s body. A server without `capabilities.features.browser_sends` ignores the header."
+        "description": "The operator's limits on the run's browser sends: `run=<n>`, `day=<n>` or both (`run=10; day=50`), each a whole number from 1 to 100,000. A send is an agent's browser action (a click, a key, typing, a fill, a select) followed, while it runs or within 3 seconds, by a request of the page that is not a GET (a navigation such as a form's POST, an XHR or a fetch) to any site; one action is one send however many requests it starts. `run` holds the run to that many sends; `day` holds the run's account (its workspace, else its fetch group, `AgentRun-Fetch-Group`, which must be named on the same start) to that many sends a UTC day across its runs that have a day limit. A send past either is failed before it leaves, the agent is told in words that the account's browser send limit is reached and the send was not made, and the run goes on; GETs and the page's own background requests are never held. A lead with browser send limits needs an account and a launch hook to start workers. The host must send this header for the same account. For each of `run` and `day`, the worker keeps the lower of the lead's and host's limits, or the only limit named. Send `none` alone if the account no longer has limits (`capabilities.features.browser_sends.none`). With `none` or without the header the run's sends are counted (`GET /runs/{run_id}/usage` `browser_sends`) and never refused. Taken only from a server token (`AGENTRUN_TOKENS`) on a run's start: otherwise, or malformed, `400 bad_request` and nothing starts. Kept with the run, its follow-ups included. It is not part of the `Idempotency-Key`'s body. A server without `capabilities.features.browser_sends` ignores the header."
       },
       {
         "name": "AgentRun-Browser-Sends-Note",
         "type": "string",
         "required": false,
-        "description": "The operator's own words, said to the agent after a refusal of `AgentRun-Browser-Sends`'s limits: 1 to 300 printable ASCII characters. Only beside `AgentRun-Browser-Sends`, from a server token, on a run's start: otherwise `400 bad_request`."
+        "description": "The operator's own words, said to the agent after a refusal of `AgentRun-Browser-Sends`'s limits: 1 to 300 printable ASCII characters. Only beside numeric limits in `AgentRun-Browser-Sends`, from a server token, on a run's start: otherwise `400 bad_request`."
       }
     ],
     "bodyFlags": [
@@ -4207,6 +4214,12 @@ export const COMMANDS = [
         "type": "string",
         "required": false,
         "description": "Run at a quote's terms. A different `effort` or `max_cost_usd` than the quote's is `409 quote_invalid`."
+      },
+      {
+        "name": "time_zone",
+        "type": "string",
+        "required": false,
+        "description": "The IANA time zone of the person who writes (`America/New_York`). Where the agent would take another day for theirs as it gets the words, it reads them with one sentence after them that names the day they were written on; so it does where that day is another than the one of the words before. Only the day is kept with the run, never the zone, and the sentence is in no timeline row. The day is reckoned as the request arrives, however long the words then wait. A zone this server does not know is passed over, and so is one on a trigger's firing and on a run whose first message no agent reads (a workflow, a pane, a media program). Not part of what an Idempotency-Key compares: a repeat that names another zone is the same request. Send it only where `features.messages.time_zone` is true."
       },
       {
         "name": "operator_system",
@@ -4486,7 +4499,17 @@ export const COMMANDS = [
       "run_id"
     ],
     "multiSegment": [],
-    "query": [],
+    "query": [
+      {
+        "name": "claims",
+        "type": "string",
+        "enum": [
+          "whole"
+        ],
+        "required": false,
+        "description": "`whole`: a run that ended or was stopped says each claim that held it (`claim_history`). Absent, the answer names none."
+      }
+    ],
     "headers": [],
     "bodyFlags": [],
     "hasBody": false,
@@ -4699,10 +4722,17 @@ export const COMMANDS = [
         "type": "string",
         "enum": [
           "active",
-          "review"
+          "review",
+          "needs_person"
         ],
         "required": false,
-        "description": "Factory scope: active includes every nonterminal execution and continuable stopped turn, including archived runs; review selects unarchived terminal escalations and failures separately. Both exclude imported history and use keyset cursors bound to scope, agent and revision. Cannot combine with status or archived. Page limit defaults to 50 (maximum 100). No scope preserves the ordinary history listing."
+        "description": "active includes nonterminal executions and continuable stopped turns, including archived runs. review selects unarchived escalations and failures. needs_person lists unarchived waits for input, broken turns, paused workflows, failures, escalations and completed runs with a missed wake. It excludes deliberate stops and runs a wake can still open. With needs_person, `failed_since` leaves out failures from before a time. All scopes exclude imports and use keyset cursors bound to scope, agent, revision, label and `failed_since`. Cannot combine with status or archived. Page limit defaults to 50 (maximum 100). Omit scope for the ordinary history listing."
+      },
+      {
+        "name": "failed_since",
+        "type": "string",
+        "required": false,
+        "description": "With `scope=needs_person` only: leaves out failed runs that ended before this instant (one with no end time: that were created before it); a run that ended at it is listed. Everything else in the scope stays, whatever its age. An RFC 3339 date-time with its zone, read as `from` is (an offset's `+` sent as `%2B`), to the millisecond. A cursor holds it: send the same instant with each page. Once per request; a second `failed_since`, one that is no instant with its zone, or one with another scope or none, is 400. A server without it ignores it in this scope and lists every failure."
       },
       {
         "name": "archived",
@@ -4795,6 +4825,12 @@ export const COMMANDS = [
         "type": "string",
         "required": false,
         "description": "At most `limits.max_message_chars`. Not only whitespace."
+      },
+      {
+        "name": "time_zone",
+        "type": "string",
+        "required": false,
+        "description": "The IANA time zone of the person who writes (`America/New_York`). Where the agent would take another day for theirs as it gets the words, it reads them with one sentence after them that names the day they were written on; so it does where that day is another than the one of the words before. Only the day is kept with the run, never the zone, and the sentence is in no timeline row. The day is reckoned as the request arrives, however long the words then wait. A zone this server does not know is passed over, and so is one on a trigger's firing and on a run whose first message no agent reads (a workflow, a pane, a media program). Not part of what an Idempotency-Key compares: a repeat that names another zone is the same request. Send it only where `features.messages.time_zone` is true."
       },
       {
         "name": "max_cost_usd",
@@ -5122,13 +5158,13 @@ export const COMMANDS = [
         "name": "AgentRun-Browser-Sends",
         "type": "string",
         "required": false,
-        "description": "The operator's limits on the run's browser sends: `run=<n>`, `day=<n>` or both (`run=10; day=50`), each a whole number from 1 to 100,000. A send is an agent's browser action (a click, a key, typing, a fill, a select) followed, while it runs or within 3 seconds, by a request of the page that is not a GET (a navigation such as a form's POST, an XHR or a fetch) to any site; one action is one send however many requests it starts. `run` holds the run to that many sends; `day` holds the run's account (its workspace, else its fetch group, `AgentRun-Fetch-Group`, which must be named on the same start) to that many sends a UTC day across its runs. A send past either is failed before it leaves, the agent is told in words that the account's browser send limit is reached and the send was not made, and the run goes on; GETs and the page's own background requests are never held. Without the header the run's sends are counted (`GET /runs/{run_id}/usage` `browser_sends`) and never refused. Taken only from a server token (`AGENTRUN_TOKENS`) on a run's start: otherwise, or malformed, `400 bad_request` and nothing starts. Kept with the run, its follow-ups included. It is not part of the `Idempotency-Key`'s body. A server without `capabilities.features.browser_sends` ignores the header."
+        "description": "The operator's limits on the run's browser sends: `run=<n>`, `day=<n>` or both (`run=10; day=50`), each a whole number from 1 to 100,000. A send is an agent's browser action (a click, a key, typing, a fill, a select) followed, while it runs or within 3 seconds, by a request of the page that is not a GET (a navigation such as a form's POST, an XHR or a fetch) to any site; one action is one send however many requests it starts. `run` holds the run to that many sends; `day` holds the run's account (its workspace, else its fetch group, `AgentRun-Fetch-Group`, which must be named on the same start) to that many sends a UTC day across its runs that have a day limit. A send past either is failed before it leaves, the agent is told in words that the account's browser send limit is reached and the send was not made, and the run goes on; GETs and the page's own background requests are never held. A lead with browser send limits needs an account and a launch hook to start workers. The host must send this header for the same account. For each of `run` and `day`, the worker keeps the lower of the lead's and host's limits, or the only limit named. Send `none` alone if the account no longer has limits (`capabilities.features.browser_sends.none`). With `none` or without the header the run's sends are counted (`GET /runs/{run_id}/usage` `browser_sends`) and never refused. Taken only from a server token (`AGENTRUN_TOKENS`) on a run's start: otherwise, or malformed, `400 bad_request` and nothing starts. Kept with the run, its follow-ups included. It is not part of the `Idempotency-Key`'s body. A server without `capabilities.features.browser_sends` ignores the header."
       },
       {
         "name": "AgentRun-Browser-Sends-Note",
         "type": "string",
         "required": false,
-        "description": "The operator's own words, said to the agent after a refusal of `AgentRun-Browser-Sends`'s limits: 1 to 300 printable ASCII characters. Only beside `AgentRun-Browser-Sends`, from a server token, on a run's start: otherwise `400 bad_request`."
+        "description": "The operator's own words, said to the agent after a refusal of `AgentRun-Browser-Sends`'s limits: 1 to 300 printable ASCII characters. Only beside numeric limits in `AgentRun-Browser-Sends`, from a server token, on a run's start: otherwise `400 bad_request`."
       }
     ],
     "bodyFlags": [
@@ -5156,6 +5192,12 @@ export const COMMANDS = [
         "type": "string",
         "required": false,
         "description": "Run at a quote's terms. A different `effort` or `max_cost_usd` than the quote's is `409 quote_invalid`."
+      },
+      {
+        "name": "time_zone",
+        "type": "string",
+        "required": false,
+        "description": "The IANA time zone of the person who writes (`America/New_York`). Where the agent would take another day for theirs as it gets the words, it reads them with one sentence after them that names the day they were written on; so it does where that day is another than the one of the words before. Only the day is kept with the run, never the zone, and the sentence is in no timeline row. The day is reckoned as the request arrives, however long the words then wait. A zone this server does not know is passed over, and so is one on a trigger's firing and on a run whose first message no agent reads (a workflow, a pane, a media program). Not part of what an Idempotency-Key compares: a repeat that names another zone is the same request. Send it only where `features.messages.time_zone` is true."
       },
       {
         "name": "operator_system",

@@ -10,7 +10,7 @@ import { teamCall } from "../dist/runner/team-rows.js";
 import { ensureTeamWake } from "../dist/team-workers.js";
 import { wakeCall } from "../dist/runner/wake-rows.js";
 import { startRowId } from "../dist/team.js";
-import { NOT_STARTED, runNewsLine, wakesLead } from "../dist/wake-run.js";
+import { newsAttrs, newsOf, NOT_STARTED, runNewsLine, wakesLead } from "../dist/wake-run.js";
 import { isMessageRow } from "../dist/timeline/index.js";
 import { serverStoreOnTarget } from "./store-target.mjs";
 import { agent, asOwner, follow, scratch, serve, withEnv } from "./support.mjs";
@@ -79,8 +79,8 @@ async function leading(t, { wake = null, faux = FAUX_WAKE, cap = 1, leadCap = 1,
       assert.equal((await api("PATCH", `/triggers/${startRowId(lead, name)}`, { enabled: false })).status, 200);
       return until(async () => (await server.store.runs.list({ labels: { started_by: lead, worker: name } }))[0]?.id, 60_000, `run of ${name}`);
     },
-    /** Until the lead's wakes hold `n` firings. */
-    heard: (n) => until(async () => (await firings()).length >= n, 60_000, `${n} firings`),
+    /** Until the lead's wakes hold `n` firings, each that waits with the time it is told at, or behind the lead's turn: the server writes that after it. */
+    heard: (n) => until(async () => (await firings()).length >= n && (await Promise.all((await triggers()).map((one) => server.store.triggers.pending(one.id)))).flat().every((firing) => firing.retryAt !== null || firing.waitsOn !== null), 60_000, `${n} firings`),
     /** The clock moved on by `ms`, once the timer is armed for then or sooner. */
     after: async (ms) => {
       const at = clock.now() + ms;
@@ -210,6 +210,14 @@ test("which waits of a worker wake its lead: its question and a turn that broke 
   for (const [kind, reason] of wakes) assert.equal(wakesLead(kind, reason), true, kind);
   for (const [kind, reason] of silent) assert.equal(wakesLead(kind, reason), false, `${kind} ${reason ?? ""}`);
   assert.equal(runNewsLine("r", "failed", undefined, true), "Run r ended: failed, at its spend cap.");
+});
+
+test("the news of a lead's wakes as fields: one for each firing, in order, or none when a firing of an earlier version is among them", () => {
+  const [capped, asks, gone] = [{ run_id: "r", ended: "failed", capped: true }, { run_id: "s", waits: "question" }, { team: "not_started" }];
+  assert.deepEqual(newsOf([capped, gone, asks, gone].map(newsAttrs)), [capped, gone, asks, gone], "two starts refused are two");
+  // A firing written before they were kept holds its line alone.
+  for (const earlier of [null, undefined, {}, { closed: "true" }]) assert.equal(newsOf([newsAttrs(capped), earlier]), undefined);
+  assert.equal(newsOf([]), undefined);
 });
 
 test("a worker at its spend cap wakes nobody: the next news says that it waits, while it does", { timeout: 240_000 }, async (t) => {

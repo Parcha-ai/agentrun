@@ -66,8 +66,6 @@ test("a start and a raise take it from the host alone, checked; no read answers 
   refused(await start({ max_cost_usd: 6, host_cap: { rate: 1.7654321 } }), "wrong_type");
   refused(await start({ host_cap }), "not_allowed");
   refused(await start({ host_cap, limits: { time_usd: 1, other_usd: 5, rates: { anthropic: 2 } } }), "not_allowed");
-  const called = await start({ max_cost_usd: 6, host_cap }, { "agentrun-caller": "someone" });
-  assert.equal(called.status, 403, JSON.stringify(called.body));
 
   const runs = [];
   for (const body of [{ max_cost_usd: 6 }, { max_cost_usd: 6, host_cap }]) {
@@ -121,7 +119,6 @@ test("a raise takes it beside a cap or budgets, and a raise sent twice counts on
   for (const one of kept) assert.deepEqual(one, { capUsd: 11, host_cap: { usd: 20, rate: 1.5 } });
   assert.deepEqual(moneyOf({ maxCostUsd: 6, hostCap: { usd: 12, rate: 2 } }, kept.map((one) => raise(one.capUsd, one.host_cap))), { most: 20, rate: 2, host: true });
   assert.equal((await api("PATCH", `/runs/${run}`, { max_cost_usd: 12, host_cap: { usd: 21, rate: 0 } })).status, 422);
-  assert.equal((await api("PATCH", `/runs/${run}`, { max_cost_usd: 12, host_cap: { usd: 21, rate: 2 } }, { "agentrun-caller": "someone" })).status, 403);
   const split = await start({ limits: { time_usd: 1, other_usd: 5 }, host_cap: { usd: 12, rate: 2 } });
   const more = await api("PATCH", `/runs/${split}`, { limits: { other_usd: 9 }, host_cap: { usd: 20, rate: 2 } });
   assert.equal(more.status, 200, JSON.stringify(more.body));

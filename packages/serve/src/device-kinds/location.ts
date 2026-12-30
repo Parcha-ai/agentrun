@@ -15,6 +15,10 @@ const FIELDS = ["latitude", "longitude", "accuracy_m", "at"] as const;
 const rounded = (value: number) => Number(value.toFixed(2)) === value;
 const inside = (value: unknown, low: number, high: number) => typeof value === "number" && value >= low && value <= high;
 
+/** What an answer's words say of a place that is shared, and of one that is not though its question asked for that. */
+export const SHARED = `. They share it while you work, at most an hour, and it ends when somebody else writes: read the newest with ${LIVE_TOOL}`;
+export const ONE_PLACE = ". It is this one place: they do not share where they go from there";
+
 export const location: DeviceKindSpec<{ exact?: true; live?: true }> = {
   tool: "location is where they are now, once: about a kilometre around them unless you also set exact. "
     + "When your answer depends on where they are now (somewhere near them, the way from here, the weather here) and they named no place, ask for it before you search; don't ask them to type it. "
@@ -60,8 +64,7 @@ export const location: DeviceKindSpec<{ exact?: true; live?: true }> = {
     const age = Date.now() - Date.parse(at);
     return `where they were at ${at}: latitude ${latitude}, longitude ${longitude}, within about ${within} m`
       + (given.live === true && age > OLD_MS ? `. It is their last known place, from ${ago(age)}, so they may be elsewhere now` : "")
-      + (given.live === true ? `. They share it while you work, at most an hour, and it ends when somebody else writes: read the newest with ${LIVE_TOOL}`
-        : asked.live ? ". It is this one place: they do not share where they go from there" : "");
+      + (given.live === true ? SHARED : asked.live ? ONE_PLACE : "");
   },
   stays: "where a person is",
 };

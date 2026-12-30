@@ -15,6 +15,7 @@ import { fakeAnthropic } from "@parcha/agentrun-harness-claude/testing";
 import { findCodex } from "../../run-adapters-codex/dist/binary.js";
 import { cap, quiet, sleep, STEADY } from "./adapter-pi-cap-support.mjs";
 import { closeOpenSessions, hostTools } from "./conformance-pi-adapter.mjs";
+import { runsOfLoops } from "./runner-support.mjs";
 
 const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
 const { openSqliteStore } = await import("../dist/store/index.js");
@@ -98,14 +99,20 @@ async function replaced(t, program, { during = "tool", capUsd, again = false, lo
   let atLoss = loss();
   const reads = again ? 4 : 3;
   let provider;
+  const runs = runsOfLoops();
   t.after(async () => {
     release();
     for (const runner of runners) await runner.close().catch(() => {});
     await closeOpenSessions();
-    for (const store of stores) await store.close().catch(() => {});
-    await server.close().catch(() => {});
+    // A killed runner's run ends once the request it waits on is gone.
     await provider?.close();
-    rmSync(dir, { recursive: true, force: true });
+    try {
+      await runs.ended();
+    } finally {
+      for (const store of stores) await store.close().catch(() => {});
+      await server.close().catch(() => {});
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
   let holding = false;
   let cached = 0;
@@ -155,7 +162,7 @@ async function replaced(t, program, { during = "tool", capUsd, again = false, lo
     cap: { get capUsd() { return limit; }, park: (refusal) => cap.parkOf(refusal, limit), checkRaise: cap.checkRaise, followUpOf: cap.followUpOf },
     runCap: { capUsd: () => limit, modelOf: () => PROGRAMS[program].model, judged: (request, answer) => void asked.push({ request, answer, generation }) },
   }), { restartLimit: MAX_RESTARTS });
-  const start = () => runners.push(startRunner({ store: stores[runners.length], createLoop: loopOf(join(dir, `sessions-${runners.length}`)), name: `runner-${runners.length}`, ...STEADY }));
+  const start = () => runners.push(startRunner({ store: stores[runners.length], createLoop: runs.of(loopOf(join(dir, `sessions-${runners.length}`))), name: `runner-${runners.length}`, ...STEADY }));
   const lose = () => {
     runners.at(-1).kill();
     generation += 1;

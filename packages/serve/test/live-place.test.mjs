@@ -1,31 +1,38 @@
 // Where a person is while the agent works (livelocation/1): begun by their answer, the newest point alone kept, read by the
 // run that asked, over when the agent is done or somebody else writes. Off, none of it is there. Every place here is the Brandenburg Gate's or beside it.
 import assert from "node:assert/strict";
-import { mkdtemp, writeFile } from "node:fs/promises";
+import { access, cp, mkdtemp, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { servedApiOnly, servedScoped } from "../dist/api-only.js";
-import { liveLocationFrom } from "../dist/device-answers.js";
+import { liveLocationFrom, offeredTo } from "../dist/device-answers.js";
+import { ONE_PLACE, SHARED } from "../dist/device-kinds/location.js";
 import { holdsPlace } from "../dist/given-place.js";
 import { LIVE_ROUTES, ROUTES } from "../dist/http-routes.js";
 import { liveByKey, liveFromKey, liveKey, liveOverKey, TERMINAL } from "../dist/store/live-place-keys.js";
-import { endLive, liveRows, liveWords, putLive, sendLive, startLiveSweep, sweepLive, takesLive } from "../dist/live-place.js";
+import { asOnePlace, endLive, liveRows, liveWords, putLive, sendLive, startLiveSweep, sweepLive, takesLive } from "../dist/live-place.js";
 import { openapiDocument } from "../dist/openapi.js";
 import { answerText } from "../dist/question-answers.js";
 import { callerProof } from "../dist/run-caller.js";
 import { attachCheck, attachMessage, attachWrote } from "../dist/runner/codex-run-front.js";
 import { launchBody, readLaunchBody } from "../dist/run-launch.js";
 import { timelineOf } from "../dist/timeline/index.js";
+import { withoutFaux } from "../dist/model.js";
+import { runnerBeside } from "../dist/runner/beside.js";
+import { besideRunEnv, ofStore, runnerLoop, startRunnerProcess } from "../dist/runner/main.js";
+import { fauxEnvOf } from "../dist/server.js";
 import { askPersonWith } from "../dist/tools.js";
+import { KINDS } from "../dist/runner/journal-kinds.js";
 import { momentOverStore } from "../dist/store-view.js";
 import { CommandRaced, openStore } from "../dist/store/index.js";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { PROGRAMS } from "./message-programs.mjs";
-import { agent, answered, asOwner, call, follow, serve, withEnv } from "./support.mjs";
-import { serverStoreOnTarget } from "./store-target.mjs";
+import { agent, answered, asOwner, call, follow as followFor, serve, startInProcessRunner, withEnv } from "./support.mjs";
+import { queued } from "./store-helpers.mjs";
+import { onPostgres, serverStoreOnTarget } from "./store-target.mjs";
 import * as stored from "./timeline-lib-support.mjs";
 
 const faux = new URL("./fixtures/faux-live-place.mjs", import.meta.url).pathname;
@@ -35,8 +42,8 @@ const READS = { ...ON, childRuns: true };
 const at = (ms = 0) => new Date(Date.now() - 60_000 + ms).toISOString();
 const gate = (more = {}) => ({ latitude: 52.52, longitude: 13.38, accuracy_m: 1000, at: at(), ...more });
 const live = { question: "Where are you?", wants: "location", live: true };
-// Not the seconds of a time of day, as in 21:40:13.314.
-const NUMBERS = /(?<![:\d])(?:52\.5|13\.3)/;
+/** No number of a place stands in `text` (all of them begin so; `numbers`: which ones), the seconds of a time of day aside, as in 21:40:52.517Z. */
+const noNumbers = (text, numbers = /(?<!\d)(?:52\.5|13\.3)/) => assert.doesNotMatch(text.replace(/(?:\d{4}-\d\d-\d\dT)?\d\d:\d\d:\d\d\.\d+Z?/g, ""), numbers);
 
 /** The rows an answer begins it with, with no message. */
 const begin = async (store, ...answer) => {
@@ -68,11 +75,17 @@ async function setup(t, options = ON) {
       const { since, heard, put: last, received } = was;
       await server.store.settings.put(liveKey(id), { ...was, since: since - ms, heard: heard - ms, received: received - ms, ...(last === undefined ? {} : { put: last - ms }) });
     };
-    const works = () => until(async () => (await server.api("GET", `/runs/${id}`)).body.status === "working");
-    return { id, step, rows, post, share, put, stop, kept, pass, works, view: async () => (await server.api("GET", `/runs/${id}`)).body };
+    const works = () => until(async () => (await server.api("GET", `/runs/${id}`)).body.status === "working", LONG_MS);
+    /** The model was called and waits for the test's first step: a message sent now comes to it only after that one. */
+    const called = () => until(() => access(`${steps}/called-1`).then(() => true, () => false), LONG_MS);
+    return { id, step, called, rows, post, share, put, stop, kept, pass, works, view: async () => (await server.api("GET", `/runs/${id}`)).body };
   };
   return { ...server, start };
 }
+// Many runs here are processes of their own, several at once: on a busy machine one can take half a minute to start. What a
+// server does by itself each minute is waited for no longer than `until` waits, or that look would hide one that is missing.
+const LONG_MS = 90_000;
+const follow = (api, id, states, more) => followFor(api, id, states, { deadlineMs: LONG_MS, ...more });
 async function until(done, ms = 30_000) {
   for (const end = Date.now() + ms; ; await new Promise((resolve) => setTimeout(resolve, 50))) {
     const value = await done();
@@ -85,6 +98,11 @@ const over = async (answer, why) => assert.deepEqual([(await answer).status, (aw
 const said = async (telling) => Object.values(await telling).join(" ");
 const on = async (answer) => assert.deepEqual([(await answer).status, (await answer).body], [200, { sharing: "on" }]);
 const refused = (answer, field, reason) => assert.deepEqual([answer.status, answer.body.error?.fields?.[0]?.field, answer.body.error?.fields?.[0]?.reason], [422, field, reason], JSON.stringify(answer.body));
+
+test("the looks for a number of a place find one after a colon, and not a time of day", () => {
+  noNumbers('{"at":"2026-12-30T13:44:52.517Z","text":"at 21:40:13.314"}');
+  for (const row of ['{"latitude":52.51}', '{"at":"2026-12-30T13:44:52.517Z","longitude":13.38}', "at 13.38"]) assert.throws(() => noNumbers(row), { code: "ERR_ASSERTION" }, row);
+});
 
 test("only the person's answer to a question that asked for it begins it", { timeout: 120_000 }, async (t) => {
   const { api, start } = await setup(t);
@@ -104,7 +122,7 @@ test("only the person's answer to a question that asked for it begins it", { tim
   assert.deepEqual([await run.kept(), (await run.put()).status, (await run.stop()).status], [undefined, 404, 404]);
 });
 
-test("the newest point wins, and the agent reads it on its own call alone", { timeout: 120_000 }, async (t) => {
+test("the newest point wins, and the agent reads it on its own call alone", { timeout: 300_000 }, async (t) => {
   const { api, start, port, token } = await setup(t, READS);
   const run = await start(live);
   await run.share();
@@ -121,7 +139,7 @@ test("the newest point wins, and the agent reads it on its own call alone", { ti
   assert.equal((await run.kept()).heard, heard, "nor do they keep it going");
   await run.works();
   await run.step("look");
-  await until(async () => (await run.rows()).rows.some((row) => row.kind === "tool_result" && row.tool_name === "person_location"));
+  await until(async () => (await run.rows()).rows.some((row) => row.kind === "tool_result" && row.tool_name === "person_location"), LONG_MS);
   await run.step("script");
   await run.step("There.");
   const { rows } = await follow(api, run.id, ["completed"]);
@@ -131,9 +149,10 @@ test("the newest point wins, and the agent reads it on its own call alone", { ti
   const whole = (await api("GET", `/runs/${run.id}/timeline?calls=whole`)).body;
   for (const page of [rows, whole.rows]) {
     assert.equal(page.filter((row) => row.kind === "user_message").length, 2);
-    assert.doesNotMatch(JSON.stringify(page.filter((row) => row.kind !== "user_message")), NUMBERS);
+    noNumbers(JSON.stringify(page.filter((row) => row.kind !== "user_message")));
   }
-  assert.doesNotMatch(JSON.stringify(rows), /52\.51/);
+  // The answer gave 52.52; the point that came after it is in no row at all.
+  noNumbers(JSON.stringify(rows), /52\.51/);
 });
 
 test("the tool's words: fresh, old and over, by the place's own time", async (t) => {
@@ -208,7 +227,7 @@ async function twoServers(t, body) {
   const { api, store } = server;
   const parked = async (run) => {
     await follow(api, run.id, ["input_required"]);
-    await until(async () => (await store.runs.get(run.id)).runner === null);
+    await until(async () => (await store.runs.get(run.id)).runner === null, LONG_MS);
     return run;
   };
   const reads = async (on, run, by, latitude) => {
@@ -283,7 +302,7 @@ test("two servers: a refused answer touches nothing, whatever the device or the 
     await run.pass(5_000);
     const { since } = await run.kept();
     await run.step("ask");
-    await until(async () => (await run.view()).pending?.question === "Which way?");
+    await until(async () => (await run.view()).pending?.question === "Which way?", LONG_MS);
     await parked(run);
     const refused = await reads(store, run, "ada", 52.51);
     if (end) await endLive(second, await momentOverStore(second, run.id), "ada");
@@ -430,6 +449,49 @@ test("each end is for good: the answer done, failed, stopped, cancelled, silence
   for (const run of [silent, own]) await run.step("Bye.");
 });
 
+test("two servers: once the run's work is done, the very next point hears that it is over, never that it came too soon, also where the end left the place's row", { timeout: 120_000 }, (t) => twoServers(t, async ({ api, start, store, second }) => {
+  // The server's own look of each minute would end a row left here first, with a word of its own.
+  const all = store.settings.all.bind(store.settings);
+  t.mock.method(store.settings, "all", async (of) => (of?.prefix === liveKey("") ? [] : all(of)));
+  const state = async (run) => (await store.runs.get(run.id)).state;
+  for (const [end, final, why] of [
+    [(run) => run.step("Done."), "ended", "done"],
+    [(run) => run.step("fail"), "failed", "done"],
+    [(run) => api("POST", `/runs/${run.id}/stop`), "stopped", "stop"],
+    [(run) => api("POST", `/runs/${run.id}/cancel`), "stopped", "stop"],
+  ]) {
+    const run = await start(live);
+    await run.share();
+    await run.works();
+    await on(run.put({ at: at(10) }));
+    // Too soon while it works, however often it is asked.
+    assert.equal((await run.put({ at: at(20) })).status, 429);
+    const row = await run.kept();
+    await end(run);
+    await until(async () => (await state(run)) === final);
+    const there = (now) => said(sendLive(second, run.id, { sees: async () => true, whole: () => assert.fail("read whole"), ended: true }, row.by, gate({ at: at(30) }), () => now));
+    const here = async () => Object.values((await answered(run.put({ at: at(30) }), 200)).body).join(" ");
+    const soon = row.put + 1_000;
+    assert.deepEqual([await here(), await there(soon)], [`over ${why}`, `over ${why}`], final);
+    // As an end that says nothing of the place leaves it, the last point just taken.
+    for (const point of [here, () => there(soon)]) {
+      await store.settings.put(liveKey(run.id), { ...row, put: Date.now() });
+      await store.settings.remove(liveOverKey(run.id));
+      assert.deepEqual([await point(), await run.kept(), await point()], ["over done", undefined, "over done"], final);
+    }
+  }
+}));
+
+test("a run's row read as done before it was opened and shared with again ends nothing: the place is on, and a point too soon is told so", async (t) => {
+  const { store } = await serve(t, { ...ON, runner: false });
+  const now = Date.now();
+  await queued(store, "run-again");
+  await begin(store, "run-again", "token:a", { ...gate(), live: true }, now);
+  const send = (ms) => said(sendLive(store, "run-again", { sees: async () => true, whole: async () => ({ id: "run-again", ...WORKING }), ended: true }, "token:a", gate({ at: at(ms) }), () => now + ms)).catch((error) => error.code);
+  assert.deepEqual([await send(10), await send(20)], ["on", "rate_limited"]);
+  assert.ok(await store.settings.get(liveKey("run-again")));
+});
+
 const [ADA, BOB] = ["ada", "bob"].map((name) => ({ "agentrun-caller": name }));
 /** A run at work with ada's place, sent anew: `says` writes to it, `reads` has the agent look once more and tells whether
  *  it read a place of just now, at the end of the turn it is in (`turns`) or in the middle of it. */
@@ -450,7 +512,7 @@ async function shared(server) {
 
 for (const turns of [true, false]) {
   const when = turns ? "waiting as the turn ends" : "in the middle of the turn";
-  test(`the person's own message, ${when}: the sharing goes on, and its hour is the same`, { timeout: 120_000 }, async (t) => {
+  test(`the person's own message, ${when}: the sharing goes on, and its hour is the same`, { timeout: 300_000 }, async (t) => {
     const run = await shared(await setup(t, READS));
     const { since } = await run.kept();
     await run.says("Go on.", ADA);
@@ -460,7 +522,7 @@ for (const turns of [true, false]) {
   });
   // One with the same key that names nobody is not known to be the person who shares.
   for (const [who, senders] of [["another person's", [BOB]], ["the person's own and another's", [ADA, BOB]], ["another's and then the person's own", [BOB, ADA]], ["one that names nobody", [undefined]]]) {
-    test(`a message, ${when}, ${who}: the sharing is over before the agent reads it`, { timeout: 120_000 }, async (t) => {
+    test(`a message, ${when}, ${who}: the sharing is over before the agent reads it`, { timeout: 300_000 }, async (t) => {
       const server = await setup(t, READS);
       const run = await shared(server);
       for (const sender of senders) await run.says("Where are they?", sender);
@@ -500,6 +562,31 @@ test("an answer to another question goes on with it; ended by somebody else's me
   await on(run.put({ at: at(90_000) }, BOB));
   await run.step("Bye.");
   await follow(server.api, run.id, ["completed"]);
+});
+
+test("words sent after the run's end open it with no place shared, whoever sent them and by whichever road, and those refused there open nothing", { timeout: 300_000 }, async (t) => {
+  withEnv(t, { AGENTRUN_SEAL_KEY: Buffer.alloc(32, 7).toString("base64") });
+  const server = await setup(t, READS);
+  const { api, store, data } = server;
+  const typed = (run, ownKey) => (text, { "agentrun-caller": name }) => attachMessage(store, Buffer.alloc(32, 7), run.id, text, "tui-1", async () => {}, { caller: `token:t/${name}`, proof: callerProof(Buffer.alloc(32, 7), run.id, `token:t/${name}`) }, data, undefined, false, ownKey);
+  await Promise.all([ADA, BOB].flatMap((who) => ["message", "terminal"].map(async (road) => {
+    const run = await shared(server);
+    await run.step("Here.");
+    await follow(api, run.id, ["completed"]);
+    assert.deepEqual([await run.kept(), await store.settings.get(liveOverKey(run.id))], [undefined, "done"]);
+    // On a run whose caller hands its model key the terminal's words are refused, and nothing of them is written.
+    await assert.rejects(typed(run, true)("Where are they?", who), /the run ended before it took this message/);
+    assert.equal((await run.view()).status, "completed");
+    const before = (await store.commands(run.id, 0)).length;
+    await (road === "message" ? run.says : typed(run))("Where are they?", who);
+    assert.equal((await store.commands(run.id, 0)).length, before + 1);
+    await run.works();
+    await over(run.put({ at: at(70_000) }, ADA), "done");
+    for (const what of ["look", "told"]) await run.step(what);
+    const { rows } = await follow(api, run.id, ["completed"]);
+    assert.match(JSON.stringify(rows), /Not shared\./);
+    assert.equal(await run.kept(), undefined);
+  })));
 });
 
 test("a stop while messages wait ends it, and of two ends the first is told", { timeout: 120_000 }, async (t) => {
@@ -605,7 +692,7 @@ test("whose terminal command the agent has still to read about is in no read, li
   }
   const { api, start, store } = await setup(t);
   const run = await start();
-  await run.works();
+  await run.called();
   const write = (content) => answered(api("POST", `/runs/${run.id}/messages`, { content }, ADA), 202);
   const reads = async () => [await run.view(), (await api("GET", "/runs")).body, await run.rows(), (await api("GET", `/runs/${run.id}/timeline?calls=whole`)).body];
   await store.wroteBeside(run.id, "token:t/bob", true);
@@ -621,7 +708,7 @@ test("whose terminal command the agent has still to read about is in no read, li
   assert.doesNotMatch(lines.join(""), /t\/bob|run_live/);
   // One that nothing took goes with the run's end, and any left with the run.
   const stopped = await start();
-  await stopped.works();
+  await stopped.called();
   await store.wroteBeside(stopped.id, "token:t/bob", true);
   assert.equal((await senders(store, stopped.id)).length, 1);
   assert.equal((await api("POST", `/runs/${stopped.id}/stop`)).status, 200);
@@ -690,11 +777,12 @@ test("a stored result with no name shows no text until its call comes, to who fo
     await until(() => followed.includes("tool_result"));
     const [between, sent] = [await result(), followed];
     assert.deepEqual([between.tool_result_preview, between.tool_result_text ?? null], [null, null]);
-    assert.doesNotMatch(JSON.stringify(between) + sent, /52\.52|13\.38|Three notes/);
+    noNumbers(JSON.stringify(between) + sent);
+    assert.doesNotMatch(JSON.stringify(between) + sent, /Three notes/);
     await write(stored.assistant([stored.call("p1", tool)], 2));
     await until(() => followed.slice(sent.length).includes(shows));
     assert.deepEqual([(await result()).tool_name, (await result()).tool_result_preview], [tool, shows]);
-    assert.doesNotMatch(followed, /52\.52|13\.38/);
+    noNumbers(followed);
     ended.abort();
   }
 });
@@ -711,7 +799,7 @@ test("no row of person_location's result has a number of a place in its preview 
     const rows = timelineOf([stored.user("Where am I?", 0), ...entries], options);
     const [row, ...more] = rows.filter((one) => one.kind === "tool_result");
     assert.deepEqual([more.length, row.tool_name, row.tool_status, row.tool_result_preview], [0, "person_location", "success", "Shown to the agent alone."]);
-    assert.doesNotMatch(JSON.stringify(rows), NUMBERS);
+    noNumbers(JSON.stringify(rows));
   }
 });
 
@@ -770,7 +858,7 @@ test("nor does an approval end it, and a run ended at its open question keeps no
 });
 
 // A question ends the program's turn, not the agent's: shared, asked, held, answered, on, read, over.
-for (const harness of Object.keys(PROGRAMS)) test(`${harness}: a question in between ends nothing, and the agent reads the place that came after it`, { timeout: 150_000 }, async (t) => {
+for (const harness of Object.keys(PROGRAMS)) test(`${harness}: a question in between ends nothing, and the agent reads the place that came after it`, { timeout: 300_000 }, async (t) => {
   const steps = [["ask_person", { questions: [live] }], ["person_location", {}], ["ask_person", { questions: [{ question: "Which way?" }] }], ["person_location", {}]];
   const seen = [];
   let letGo;
@@ -803,9 +891,9 @@ for (const harness of Object.keys(PROGRAMS)) test(`${harness}: a question in bet
     const { pending } = (await api("GET", `/runs/${id}`)).body;
     return answered(api("POST", `/runs/${id}/messages`, { answers: [{ question: 0, ...more }], question_asked_at: pending.asked_at }), 202);
   };
-  await follow(api, id, ["input_required", "completed", "failed"], { deadlineMs: 60_000 });
+  await follow(api, id, ["input_required", "completed", "failed"]);
   await answer({ given: { ...gate(), live: true } });
-  await until(async () => (await api("GET", `/runs/${id}`)).body.pending?.question === "Which way?", 60_000);
+  await until(async () => (await api("GET", `/runs/${id}`)).body.pending?.question === "Which way?", LONG_MS);
   assert.match(seen[2], /The newest, from \d+ s ago: [^"]*52\.52/);
   assert.deepEqual((await put({ at: at(10) })).body, { sharing: "held" });
   assert.equal((await kept()).point.latitude, 52.52);
@@ -818,7 +906,7 @@ for (const harness of Object.keys(PROGRAMS)) test(`${harness}: a question in bet
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
   letGo();
-  await follow(api, id, ["completed", "failed"], { deadlineMs: 60_000 });
+  await follow(api, id, ["completed", "failed"]);
   assert.equal(seen.length, 5);
   assert.match(seen[4], /The newest, from \d+ s ago: [^"]*52\.51/);
   assert.equal(await kept(), undefined);
@@ -826,22 +914,305 @@ for (const harness of Object.keys(PROGRAMS)) test(`${harness}: a question in bet
   assert.equal(await kept(), undefined);
 });
 
+/** A runner started apart, each of its runs a process of its own, as runner/main.ts makes one: all it is told of its server
+ *  is `told`, in its own environment. `watch`: its store, before it takes a run. */
+async function apart(t, { data, store }, told, watch = () => {}) {
+  const { AGENTRUN_DEVICE_ANSWERS: _kinds, AGENTRUN_LIVE_LOCATION: _live, ...given } = withoutFaux(process.env);
+  const env = { ...given, ...fauxEnvOf({ faux }), ...told };
+  const runner = await startRunnerProcess({ dataDir: data, name: "runner-apart", env, createLoop: ofStore((store, sealKey) => (watch(store), runnerLoop(store, data, env, sealKey, { kind: "process", why: "a test's runner" }))), warn: () => {} });
+  t.after(() => runner.close());
+  // A checkout's own version may be older than what a server asks of a runner apart before it takes an answer.
+  // Its row is written as it starts, and nobody waits for that.
+  const { seenAt: _, ...row } = await until(async () => (await store.runners.list()).find((one) => one.runner === "runner-apart"));
+  await store.runners.put({ ...row, version: "1.0.0" });
+}
+/** A runner's store that fails at the first `times` ends of a sharing. */
+const failing = (times) => ({ settings }) => {
+  const removeIf = settings.removeIf.bind(settings);
+  settings.removeIf = async (key, ...rest) => {
+    if (key.startsWith(liveKey("")) && times-- > 0) throw new Error("the store is not there");
+    return removeIf(key, ...rest);
+  };
+};
+const TOLD = { AGENTRUN_DEVICE_ANSWERS: "location", AGENTRUN_LIVE_LOCATION: "1" };
+
+test("a runner started apart asks for a place as it changes, and reads one, only where its own environment says that its server offers it", { timeout: 300_000 }, async (t) => {
+  await t.test("told", async (t) => {
+    const { api, data, start, store } = await setup(t, { ...ON, runner: false });
+    await apart(t, { data, store }, TOLD);
+    const run = await start(live);
+    await run.share();
+    await run.works();
+    await on(run.put({ latitude: 52.51, at: at(60_000) }));
+    await run.step("look");
+    await run.step("told");
+    await follow(api, run.id, ["completed"]);
+    assert.equal((await run.view()).result.final_answer, "Just now.");
+  });
+  await t.test("not told", async (t) => {
+    const { api, data, start, store } = await setup(t, { ...ON, runner: false });
+    await apart(t, { data, store }, {});
+    const run = await start(live);
+    await run.step("look");
+    await run.step("Bye.");
+    await follow(api, run.id, ["completed", "input_required", "failed"]);
+    assert.equal((await run.view()).status, "completed");
+    const { rows } = (await api("GET", `/runs/${run.id}/timeline?calls=whole`)).body;
+    assert.ok(!rows.some((row) => row.kind === "waiting"));
+    const results = rows.filter((row) => row.kind === "tool_result");
+    assert.deepEqual(results.map((row) => [row.tool_name, row.tool_status]), [["ask_person", "failed"], ["person_location", "failed"]]);
+    assert.match(JSON.stringify(results[0]), /Nobody was asked: .* Ask again without live, for one place\./);
+    await nothing(store, run);
+  });
+  assert.throws(() => runnerLoop({}, "/nowhere", { AGENTRUN_LIVE_LOCATION: "1" }, Buffer.alloc(32)), /AGENTRUN_LIVE_LOCATION=1 needs location in AGENTRUN_DEVICE_ANSWERS/);
+});
+
+for (const times of [0, 4]) test(`an answer that shares, taken by a runner not told that its server offers that, gives its one place and ends the sharing${times ? ", a store that fails meanwhile too" : ""}`, { timeout: 120_000 }, async (t) => {
+  const { api, data, start, store, closeRunner } = await setup(t);
+  const run = await start(live);
+  await follow(api, run.id, ["input_required"]);
+  await closeRunner();
+  await run.share();
+  assert.ok(await run.kept());
+  await apart(t, { data, store }, {}, failing(times));
+  await until(async () => (await store.runs.get(run.id)).runner === "runner-apart", LONG_MS);
+  await until(async () => !(await run.kept()));
+  await over(run.put({ latitude: 52.51, at: at(10) }), "other");
+  await run.step("heard");
+  await follow(api, run.id, ["completed"]);
+  assert.equal((await run.view()).result.final_answer, "One place.");
+});
+
+test("an answer that shares has its words changed for a runner not told so, and none put in where it has none", async (t) => {
+  const { store } = await serve(t, { ...ON, runner: false });
+  const answers = [{ question: 0, given: { ...gate(), live: true } }];
+  assert.deepEqual((await asOnePlace(store, "run-words", { kind: "steer", body: { answers } })).body, { answers });
+  const { text } = (await asOnePlace(store, "run-words", { kind: "steer", body: { answers, text: `Here${SHARED}` } })).body;
+  assert.equal(text, `Here${ONE_PLACE}`);
+});
+
+test("a read of the place that a runner's end cut off is no read at the next one, which is not told that its server offers it", { timeout: 300_000 }, async (t) => {
+  const { api, beside, data, own, serverFacts, start, store } = await setup(t, { ...ON, runner: false });
+  let reading;
+  const cut = new Promise((resolve) => (reading = resolve));
+  // The place's read never comes back, and the runner dies in it.
+  const watchRunnerStore = ({ settings }) => {
+    const get = settings.get.bind(settings);
+    settings.get = (key) => (key.startsWith(liveKey("")) ? new Promise(() => reading()) : get(key));
+  };
+  const first = await startInProcessRunner(data, { faux, mcpOwn: own, serverFacts, childRuns: {}, watchRunnerStore, runnerTiming: { name: beside.runner, incarnation: beside.incarnation, leaseMs: 1_500, renewEveryMs: 300, stopMarginMs: 300, pollMs: 20, commandPollMs: 30 } });
+  t.after(() => first());
+  const run = await start(live);
+  await run.share();
+  await run.step("look");
+  await cut;
+  first.kill();
+  await apart(t, { data, store }, {});
+  await run.step("Bye.");
+  await follow(api, run.id, ["completed", "failed"]);
+  assert.equal((await run.view()).result?.final_answer, "Bye.");
+  const { rows } = (await api("GET", `/runs/${run.id}/timeline?calls=whole`)).body;
+  noNumbers(JSON.stringify(rows.filter((row) => row.kind === "tool_result")));
+  assert.equal(await run.kept(), undefined);
+});
+
+test("a sharing begun under a runner told that its server offers it ends as one that is not told claims the run", { timeout: 300_000 }, async (t) => {
+  const { api, data, start, store, closeRunner } = await setup(t, READS);
+  const run = await start(live);
+  await run.share();
+  await on(run.put({ latitude: 52.51, at: at(10) }));
+  // Once the agent has looked, the answer is taken: no message comes with the next claim.
+  await run.step("look");
+  await until(async () => (await run.rows()).rows.some((row) => row.kind === "tool_result" && row.tool_name === "person_location"), LONG_MS);
+  await closeRunner();
+  assert.ok(await run.kept());
+  // Its store fails as it claims the run, and it tries again.
+  await apart(t, { data, store }, {}, failing(2));
+  await until(async () => (await store.runs.get(run.id)).runner === "runner-apart", LONG_MS);
+  await until(async () => !(await run.kept()));
+  await over(run.put({ latitude: 52.5, at: at(60_000) }), "other");
+  await run.step("Bye.");
+  await follow(api, run.id, ["completed"]);
+});
+
+test("a runner beside its server that can't read that server's facts as it claims the run ends the sharing, and the person's client is told", { timeout: 300_000 }, async (t) => {
+  const { api, beside, data, serverFacts, start } = await setup(t, { ...ON, runner: false });
+  let gone = false;
+  const facts = () => {
+    if (gone) throw new Error("the facts are not there");
+    return serverFacts();
+  };
+  const runner = await runnerBeside(data, { env: besideRunEnv(withoutFaux(process.env), fauxEnvOf({ faux })), ownProcesses: true, beside, serverFacts: facts });
+  t.after(() => runner.close());
+  const run = await start(live);
+  await run.share();
+  await run.works();
+  await run.step("ask");
+  await follow(api, run.id, ["input_required"]);
+  assert.ok(await run.kept(), "a claim with facts, and the question after it, end nothing");
+  gone = true;
+  await answered(run.post([{ question: 0, text: "Left." }]), 202);
+  // Its loop reads the facts too, so no claim gets further till they are there again.
+  await until(async () => !(await run.kept()));
+  await over(run.put({ latitude: 52.51, at: at(60_000) }), "other");
+  gone = false;
+  await run.step("look");
+  await run.step("told");
+  await follow(api, run.id, ["completed", "failed"]);
+  assert.equal((await run.view()).result?.final_answer, "Not shared.");
+});
+
+test("a runner still told so, beside a server that has it off: the question reaches the person as one for a single place, and nothing begins", { timeout: 120_000 }, async (t) => {
+  // Started while the server had it on, and taken by no runner until it is off.
+  const { data, start, stop } = await setup(t, { ...ON, runner: false });
+  const run = await start(live);
+  await stop();
+  const { api, store } = await serve(t, { ...ON, liveLocation: undefined, data, runner: false });
+  await apart(t, { data, store }, TOLD);
+  await follow(api, run.id, ["input_required", "failed"]);
+  const { pending } = (await api("GET", `/runs/${run.id}`)).body;
+  assert.deepEqual(pending.questions, [{ question: live.question, multiSelect: false, wants: "location" }]);
+  const send = (given) => api("POST", `/runs/${run.id}/messages`, { answers: [{ question: 0, given }], question_asked_at: pending.asked_at });
+  refused(await send({ ...gate(), live: true }), "answers[0].given", "not_allowed");
+  await answered(send(gate()), 202);
+  await run.step("look");
+  await run.step("told");
+  await follow(api, run.id, ["completed"]);
+  assert.equal((await api("GET", `/runs/${run.id}`)).body.result.final_answer, "Not known.");
+  for (const name of [liveKey, liveByKey, liveOverKey]) assert.equal(await store.settings.get(name(run.id)), undefined);
+});
+
 test("a server that does not offer it looks each minute for good: a place shared through another one after a look that found none goes too", async (t) => {
   const { store } = await serve(t, { ...ON, runner: false });
+  let foundNone = 0;
+  const all = async (of) => {
+    const rows = await store.settings.all(of);
+    if (rows.length === 0) foundNone += 1;
+    return rows;
+  };
+  const settings = { all, get: (key) => store.settings.get(key), removeIf: (...args) => store.settings.removeIf(...args) };
   t.mock.timers.enable({ apis: ["setInterval"] });
-  const stop = startLiveSweep(store, false);
-  // Longer than a look at a store with nothing in it takes.
-  const looked = () => new Promise((resolve) => setTimeout(resolve, 500));
-  await looked();
-  for (const run of ["run-beside", "run-later"]) {
+  const stop = startLiveSweep({ settings, runs: store.runs }, false);
+  for (const [n, run] of ["run-beside", "run-later"].entries()) {
+    await until(() => foundNone === n + 1);
     await begin(store, run, "token:a", { ...gate(), live: true }, Date.now());
-    for (let look = 0; look < 2; look += 1) {
-      t.mock.timers.tick(60_000);
-      await looked();
-    }
-    assert.deepEqual(await store.settings.all({ prefix: liveKey("") }), [], run);
+    t.mock.timers.tick(60_000);
+    await until(async () => !(await store.settings.get(liveKey(run))));
+    t.mock.timers.tick(60_000);
   }
   await stop();
+});
+
+/** Server A, which offers it, and B beside it on the same store, which does not, both up at once: on Postgres as servers that
+ *  share a store open it, on SQLite, where one server has the file, B by another process's way in. `look`: B's look of each
+ *  minute, now. */
+async function besideOff(t) {
+  const beside = (options, b) => openStore({ ...options, ...(onPostgres ? { shared: true } : b ? { role: "runner" } : {}) });
+  const a = await setup(t, { ...READS, openStore: (options) => beside(options) });
+  // A server holds its data folder alone: B has one of its own, with A's keys, and on SQLite A's store by a link.
+  const data = await mkdtemp(join(tmpdir(), "live-place-b-"));
+  await cp(a.data, data, { recursive: true, filter: (from) => !/(store\.sqlite|server\.lock)[^/]*$/.test(from) });
+  if (!onPostgres) await symlink(join(a.data, "store.sqlite"), join(data, "store.sqlite"));
+  const looks = [];
+  const { setInterval } = globalThis;
+  globalThis.setInterval = (run, ms, ...rest) => {
+    if (ms === 60_000 && /sweep/.test(run.name)) looks.push(run);
+    return setInterval(run, ms, ...rest);
+  };
+  const b = await serve(t, { ...ON, liveLocation: undefined, data, runner: false, openStore: (options) => beside(options, true) }).finally(() => (globalThis.setInterval = setInterval));
+  assert.equal(looks.length, 1);
+  // A checkout's own version may be older than what a server asks of a runner apart, as A's is to B.
+  for (const { seenAt: _, ...row } of await until(async () => { const all = await a.store.runners.list(); return all.length > 0 && all; })) await a.store.runners.put({ ...row, version: "1.0.0" });
+  const at = (server) => (run) => {
+    const path = `/runs/${run.id}`;
+    return { view: async () => (await server.api("GET", path)).body, put: (more) => server.api("PUT", `${path}/location`, gate(more)), send: (body) => server.api("POST", `${path}/messages`, body) };
+  };
+  return { ...a, b, atB: at(b), look: () => looks[0]() };
+}
+
+test("two servers at once, one with it off: that one's look ends what the other began, and the agent reads none", { timeout: 300_000 }, async (t) => {
+  const { start, look, store, api } = await besideOff(t);
+  const run = await start(live);
+  await run.share();
+  await on(run.put({ latitude: 52.51, at: at(10) }));
+  await run.works();
+  look();
+  await until(async () => !(await run.kept()));
+  await over(run.put({ latitude: 52.5, at: at(60_000) }), "other");
+  await run.step("look");
+  await run.step("told");
+  await follow(api, run.id, ["completed"]);
+  assert.equal((await run.view()).result.final_answer, "Not shared.");
+  assert.deepEqual([await run.kept(), await store.settings.get(liveOverKey(run.id))], [undefined, "other"]);
+});
+
+test("two servers at once, one with it off: an answer there that shares is refused and the question stands, and its one place shares nothing at the other", { timeout: 300_000 }, async (t) => {
+  const { start, atB, store, api } = await besideOff(t);
+  const run = await start(live);
+  await follow(api, run.id, ["input_required"]);
+  const { pending } = await run.view();
+  assert.equal(pending.questions[0].live, true);
+  assert.deepEqual((await atB(run).view()).pending.questions, [{ question: live.question, multiSelect: false, wants: "location" }]);
+  const send = (given) => atB(run).send({ answers: [{ question: 0, given }], question_asked_at: pending.asked_at });
+  refused(await send({ ...gate(), live: true }), "answers[0].given", "not_allowed");
+  assert.deepEqual((await run.view()).pending, pending);
+  await nothing(store, run);
+  await answered(send(gate()), 202);
+  await run.works();
+  assert.equal((await run.put({ at: at(10) })).status, 404);
+  await nothing(store, run);
+  await run.step("Bye.");
+  await follow(api, run.id, ["completed"]);
+});
+
+test("two servers at once, one with it off: a point in the moment of that one's look is not kept once it has looked again", { timeout: 300_000 }, async (t) => {
+  const { start, look, store, api } = await besideOff(t);
+  const run = await start(live);
+  await run.share();
+  await run.works();
+  const { by } = await run.kept();
+  const said = { on: 0, over: 0 };
+  for (let round = 0; round < 30; round += 1) {
+    await begin(store, run.id, by, { ...gate({ at: at(round * 10) }), live: true }, Date.now());
+    const point = () => run.put({ latitude: 52.51, at: at(round * 10 + 5) });
+    const gone = () => until(async () => !(await run.kept()), 20_000);
+    // The first five come after the look's end, the last five are answered before it; between them the two meet, the look a
+    // little later each time.
+    let answer;
+    if (round < 5) answer = await (look(), gone().then(point));
+    else if (round >= 25) answer = await point();
+    else [answer] = await Promise.all([point(), new Promise((resolve) => setTimeout(resolve, 3 * round)).then(look)]);
+    assert.equal(answer.status, 200, JSON.stringify(answer.body));
+    said[answer.body.sharing] += 1;
+    look();
+    // Asked for well within the minute after which it looks by itself.
+    await gone();
+    assert.equal(await store.settings.get(liveOverKey(run.id)), "other");
+  }
+  assert.ok(said.on >= 5 && said.over >= 5, JSON.stringify(said));
+  t.diagnostic(`of ${said.on + said.over} points in the moment of a look ${said.on} were on and ${said.over} over`);
+  await run.step("Bye.");
+  await follow(api, run.id, ["completed"]);
+});
+
+test("two servers at once, one with it off: once that one is gone a new question begins it anew, and it is kept", { timeout: 300_000 }, async (t) => {
+  const { start, look, b, api } = await besideOff(t);
+  const run = await start(live);
+  await run.share();
+  look();
+  await until(async () => !(await run.kept()));
+  await b.stop();
+  await run.works();
+  await run.step("ask live");
+  await run.share();
+  await on(run.put({ latitude: 52.51, at: at(60_000) }));
+  // Its look would still run here if its stop had left it.
+  look();
+  await run.works();
+  await run.step("look");
+  await run.step("told");
+  await follow(api, run.id, ["completed"]);
+  assert.equal((await run.view()).result.final_answer, "Just now.");
 });
 
 test("a question asked while it was on, answered at a server on the same store that has it off, is one for a single place", { timeout: 120_000 }, async (t) => {
@@ -955,25 +1326,220 @@ test("another caller is told what one is told of a run there is none of", { time
   await over(run.put({}, mine), "done");
 });
 
-test("the run is read whole only for a point that is not refused, and for whoever does not share", async (t) => {
+const WORKING = { terminal: false, paused: false, waitsOnPerson: false, awaitingAnswer: false };
+/** One server's way to the shared place of run `id` in `store`, as its routes take it: `send` a point, and what that cost,
+ *  the run read whole (`wholes`) and the place's row written (`writes`). `whole`: what such a read waits for. */
+function counted(store, id, whole = async () => {}) {
+  const cost = { wholes: 0, writes: 0 };
+  const settings = { ...store.settings, replaceIf: (...args) => (cost.writes++, store.settings.replaceIf(...args)) };
+  const one = { settings, runs: store.runs };
+  const run = { sees: async () => true, whole: async () => (cost.wholes++, await whole(), { id, ...WORKING }) };
+  const send = (by, point, now, seen = true) => said(sendLive(one, id, { ...run, sees: async () => seen }, by, point, () => now)).catch((error) => error.code ?? error.message);
+  return { cost, send, one };
+}
+const tally = (words) => words.reduce((sum, word) => ({ ...sum, [word]: (sum[word] ?? 0) + 1 }), {});
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+test("the run is read whole only for a point that may be taken: not for one refused, one of no sharer's, or one after the end", async (t) => {
   const { store } = await serve(t, { ...ON, runner: false });
   const now = Date.now();
-  const moment = { id: "run-reads", terminal: false, paused: false, waitsOnPerson: false, awaitingAnswer: false };
-  await begin(store, moment.id, "token:a", { ...gate(), live: true }, now);
-  let wholes = 0;
-  const send = async (by, point, ms, seen = true) => {
-    const before = wholes;
-    const run = { sees: async () => seen, whole: async () => (wholes++, moment) };
-    const told = await said(sendLive(store, moment.id, run, by, point, () => now + ms)).catch((error) => error.code);
-    return [told, wholes - before];
+  await begin(store, "run-reads", "token:a", { ...gate(), live: true }, now);
+  const { cost, send } = counted(store, "run-reads");
+  const costs = async (...asked) => {
+    const before = cost.wholes;
+    return [await send(...asked), cost.wholes - before];
   };
-  assert.deepEqual(await send("token:a", gate({ at: at(10) }), 1_000), ["on", 1]);
-  for (let n = 0; n < 5; n += 1) assert.deepEqual(await send("token:a", gate({ at: at(20) }), 1_500 + n), ["rate_limited", 0]);
-  assert.deepEqual(await send("token:a", gate({ latitude: 52.516272 }), 9_000), ["input_invalid", 0]);
-  for (const [by, seen] of [["token:b", true], [undefined, true], ["token:b", false]]) assert.deepEqual(await send(by, gate(), 1_500, seen), ["not_found", 1]);
-  // One whose credential no longer reaches the run gets the run's own answer too, whatever they shared.
-  assert.equal((await send("token:a", gate(), 1_500, false))[1], 1);
-  assert.deepEqual(await send("token:a", gate({ at: at(30) }), 7_000), ["on", 1]);
+  assert.deepEqual(await costs("token:a", gate({ at: at(10) }), now + 1_000), ["on", 1]);
+  for (let n = 0; n < 5; n += 1) assert.deepEqual(await costs("token:a", gate({ at: at(20) }), now + 1_500 + n), ["rate_limited", 0]);
+  assert.deepEqual(await costs("token:a", gate({ latitude: 52.516272 }), now + 9_000), ["input_invalid", 0]);
+  // The last: whose credential no longer reaches the run, whatever they shared.
+  for (const [by, seen] of [["token:b", true], [undefined, true], ["token:b", false], ["token:a", false]]) assert.deepEqual(await costs(by, gate(), now + 1_500, seen), ["not_found", 0]);
+  assert.deepEqual(await costs("token:a", gate({ at: at(30) }), now + 7_000), ["on", 1]);
+  // Its hour over, the row still there; then gone.
+  assert.deepEqual([await costs("token:a", gate(), now + 60 * 60_000), await costs("token:a", gate(), now + 60 * 60_000)], [["over hour", 0], ["over hour", 0]]);
+  assert.deepEqual(await costs("token:b", gate(), now), ["not_found", 0]);
+});
+
+for (const [when, last, answers, wholes] of [
+  ["before the first is taken", undefined, { on: 1, rate_limited: 99 }, 1],
+  ["a second after the last", 1_000, { rate_limited: 100 }, 0],
+  ["six seconds after the last", 6_000, { on: 1, rate_limited: 99 }, 1],
+  ["after the end", null, { "over stop": 100 }, 0],
+]) {
+  test(`a hundred points at once, ${when}: the run is read whole ${wholes ? "once" : "never"}`, { timeout: 60_000 }, async (t) => {
+    const { store } = await serve(t, { ...ON, runner: false });
+    const now = Date.now();
+    await begin(store, "run-flood", "token:a", { ...gate(), live: true }, now - 20_000);
+    if (last) await store.settings.put(liveKey("run-flood"), { ...(await store.settings.get(liveKey("run-flood"))), put: now - last });
+    if (last === null) await endLive(store, { id: "run-flood" }, "token:a");
+    const { cost, send } = counted(store, "run-flood", () => pause(200));
+    const told = await Promise.all(Array.from({ length: 100 }, (_, n) => send("token:a", gate({ at: at(n) }), now)));
+    assert.deepEqual([tally(told), cost], [answers, { wholes, writes: wholes }]);
+  });
+}
+
+test("two servers, points at both at once: the store takes one, and each server reads the run whole once at most", { timeout: 60_000 }, async (t) => {
+  await serverStoreOnTarget();
+  const server = await serve(t, { ...ON, runner: false });
+  const second = await openStore({ dataDir: server.data, role: "runner" });
+  t.after(() => second.close());
+  const now = Date.now();
+  await begin(server.store, "run-two", "token:a", { ...gate(), live: true }, now);
+  const sides = [server.store, second].map((store) => counted(store, "run-two", () => pause(200)));
+  const told = await Promise.all(Array.from({ length: 40 }, (_, n) => sides[n % 2].send("token:a", gate({ at: at(n) }), now + 1_000)));
+  assert.deepEqual(tally(told), { on: 1, rate_limited: 39 });
+  for (const { cost } of sides) assert.ok(cost.wholes <= 1, JSON.stringify(cost));
+});
+
+test("the person's end, the hour's and another person's words do not wait for a point being taken, which is over then", { timeout: 20_000 }, async (t) => {
+  const { store } = await serve(t, { ...ON, runner: false });
+  const now = Date.now();
+  for (const [why, ends] of [
+    ["stop", (one, id) => endLive(one, { id }, "token:a")],
+    ["hour", (_, id, send) => send("token:a", gate(), now + 60 * 60_000)],
+    // As the write that keeps another person's words ends it (endsLive).
+    ["message", async (_, id) => store.settings.removeIf(liveKey(id), await store.settings.get(liveKey(id)), { key: liveOverKey(id), value: "message" })],
+  ]) {
+    const id = `run-ends-${why}`;
+    await begin(store, id, "token:a", { ...gate(), live: true }, now);
+    let read, go;
+    const reading = new Promise((resolve) => (read = resolve));
+    const { send, one } = counted(store, id, () => (read(), new Promise((resolve) => (go = resolve))));
+    const point = send("token:a", gate({ at: at(10) }), now + 1_000);
+    await reading;
+    await ends(one, id, send);
+    assert.equal(await store.settings.get(liveKey(id)), undefined, why);
+    go();
+    assert.equal(await point, `over ${why}`);
+  }
+});
+
+test("a point whose read of the run fails holds back no other, and one whose read hangs does for fifteen seconds at most", { timeout: 20_000 }, async (t) => {
+  const { store } = await serve(t, { ...ON, runner: false });
+  const now = Date.now();
+  await begin(store, "run-hangs", "token:a", { ...gate(), live: true }, now);
+  let how = async () => { throw new Error("no store"); };
+  let begun;
+  const { cost, send } = counted(store, "run-hangs", () => (begun?.(), how()));
+  const point = (n) => send("token:a", gate({ at: at(n) }), now + 1_000);
+  assert.deepEqual([await point(1), await point(2), cost.wholes], ["no store", "no store", 2]);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  how = () => new Promise(() => {});
+  const reading = new Promise((resolve) => (begun = resolve));
+  void point(3);
+  await reading;
+  t.mock.timers.tick(14_999);
+  assert.deepEqual([await point(4), cost.wholes], ["rate_limited", 3]);
+  t.mock.timers.tick(1);
+  how = async () => {};
+  assert.deepEqual([await point(5), cost.wholes], ["on", 4]);
+});
+
+test("who may not share is told the same by PUT and DELETE, whoever they are: of another workspace, one who reads the run, and of a run there is none of; a deleted one says so", { timeout: 60_000 }, async (t) => {
+  const [SCOPED, OPERATOR] = ["s".repeat(48), "o".repeat(48)];
+  const server = await serve(t, { ...ON, runner: false, apiOnly: true, tokens: [{ id: "v2", token: SCOPED }, { id: "ops", token: OPERATOR }], workspaceTokens: ["v2"] });
+  const as = (workspace, caller) => ({ authorization: `Bearer ${SCOPED}`, "agentrun-workspace": workspace, "agentrun-caller": caller });
+  const ask = async (method, path, headers, body) => {
+    const answer = await call(server.port, { method, path: `/v2${path}`, headers: { ...headers, ...(body ? { "content-type": "application/json" } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) });
+    return { status: answer.status, body: answer.json };
+  };
+  const ada = as("one", "ada");
+  await answered(ask("POST", "/agents", ada, agent("guide", { tools: ["ask_person"] })), 201);
+  const { run_id: id } = (await answered(ask("POST", "/agents/guide/runs", ada, { input: { content: "Hello." } }), 202)).body;
+  await begin(server.store, id, "token:v2/ada", { ...gate(), live: true }, Date.now());
+  const both = (run, headers) => Promise.all([ask("PUT", `/runs/${run}/location`, headers, gate({ at: at(10) })), ask("DELETE", `/runs/${run}/location`, headers)]);
+  const words = (answers, run) => answers.map(({ status, body }) => [status, body.error.code, body.error.message.replace(run, "ID"), Object.keys(body.error).sort()]);
+  const none = words(await both("no-such-run", ada), "no-such-run");
+  assert.deepEqual(none.map(([status, code, message]) => [status, code, message]), Array(2).fill([404, "not_found", "no run ID"]));
+  assert.deepEqual([(await ask("GET", `/runs/${id}`, as("one", "bob"))).status, (await ask("GET", `/runs/${id}`, as("two", "ada"))).status], [200, 404]);
+  for (const other of [as("one", "bob"), as("two", "ada"), as("two", "bob")]) assert.deepEqual(words(await both(id, other), id), none);
+  assert.equal((await server.store.settings.get(liveKey(id))).by, "token:v2/ada", "and ends nothing");
+  await on(ask("PUT", `/runs/${id}/location`, ada, gate({ at: at(10) })));
+  assert.equal((await ask("DELETE", `/runs/${id}/location`, ada)).status, 204);
+  await over(ask("PUT", `/runs/${id}/location`, ada, gate({ at: at(20) })), "stop");
+  for (const other of [as("one", "bob"), as("two", "ada")]) assert.deepEqual(words(await both(id, other), id), none);
+  // Deleted: one of its workspace is told so, as by every read of it; one of another still is not.
+  const journal = server.store.journal(await server.store.claim(id, "runner-a", { leaseMs: 30_000 }));
+  await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }], BACKGROUND_CONTEXT);
+  const last = await journal.mintId();
+  journal.stage({ run: { state: "ended", summary: "done" }, effect: last });
+  await commitWrites(journal, [{ type: "entry", value: { id: last, conversationId: 1, kind: KINDS.end, data: {} } }], BACKGROUND_CONTEXT);
+  await server.store.runs.purge(id, { meters: null, spend: { usd: 0, basis: "list" }, learning: null });
+  for (const one of [ada, as("one", "bob")]) assert.deepEqual((await both(id, one)).map(({ status, body }) => [status, body.error.code]), [[410, "purged"], [410, "purged"]]);
+  assert.deepEqual(words(await both(id, as("two", "ada")), id), none);
+});
+
+test("a message through another of the server's tokens is the person's own by their name and workspace alone, and sends or ends no sharing for that", { timeout: 60_000 }, async (t) => {
+  const tokens = ["one", "two", "free"].map((id) => ({ id, token: id.padEnd(48, "x") }));
+  const server = await serve(t, { ...ON, runner: false, apiOnly: true, tokens, workspaceTokens: ["one", "two"] });
+  const ask = async (method, path, [token, workspace, caller], body) => {
+    const headers = { authorization: `Bearer ${tokens.find(({ id }) => id === token).token}`, "content-type": "application/json", ...(workspace ? { "agentrun-workspace": workspace } : {}), ...(caller ? { "agentrun-caller": caller } : {}) };
+    const answer = await call(server.port, { method, path: `/v2${path}`, headers, ...(body ? { body: JSON.stringify(body) } : {}) });
+    return { status: answer.status, body: answer.json };
+  };
+  const ada = ["one", "w1", "user:ada"];
+  await answered(ask("POST", "/agents", ada, agent("guide", { tools: ["ask_person"] })), 201);
+  for (const [writer, status, ended] of [
+    [ada, 202],
+    [["two", "w1", "user:ada"], 202],
+    // A token that names no workspace stands for the run's own.
+    [["free", undefined, "user:ada"], 202],
+    [["one", "w1", "user:bob"], 202, "message"],
+    [["two", "w1", "user:bob"], 202, "message"],
+    [["free", undefined, "user:bob"], 202, "message"],
+    [["two", "w1", "ada"], 202, "message"],
+    [["two", "w1"], 202, "message"],
+    [["free"], 202, "message"],
+    // In another workspace, or with a token that must name one and does not, nothing is written at all.
+    [["two", "w2", "user:ada"], 404],
+    [["free", "w2", "user:ada"], 404],
+    [["two", undefined, "user:ada"], 403],
+  ]) {
+    const what = JSON.stringify(writer);
+    const { run_id: id } = (await answered(ask("POST", "/agents/guide/runs", ada, { input: { content: "Hello." } }), 202)).body;
+    await begin(server.store, id, "token:one/user:ada", { ...gate(), live: true }, Date.now());
+    if (writer !== ada) for (const [method, body] of [["PUT", gate({ at: at(10) })], ["DELETE"]]) assert.equal((await ask(method, `/runs/${id}/location`, writer, body)).status, status === 403 ? 403 : 404, `${what}: ${method}`);
+    assert.equal((await ask("POST", `/runs/${id}/messages`, writer, { content: "Go on." })).status, status, what);
+    assert.deepEqual([(await server.store.settings.get(liveKey(id)))?.by, await server.store.settings.get(liveOverKey(id))], [ended ? undefined : "token:one/user:ada", ended], what);
+  }
+});
+
+test("a message refused for its workspace reaches the agent neither then nor later, and the sharing goes on to its own end", { timeout: 300_000 }, async (t) => {
+  const tokens = ["one", "two", "free"].map((id) => ({ id, token: id.padEnd(48, "x") }));
+  const server = await serve(t, { ...ON, apiOnly: true, tokens, workspaceTokens: ["one", "two"] });
+  const ask = async (method, path, [token, workspace, caller], body) => {
+    const headers = { authorization: `Bearer ${tokens.find(({ id }) => id === token).token}`, "content-type": "application/json", ...(workspace === undefined ? {} : { "agentrun-workspace": workspace }), "agentrun-caller": caller };
+    const answer = await call(server.port, { method, path: `/v2${path}`, headers, ...(body ? { body: JSON.stringify(body) } : {}) });
+    return { status: answer.status, body: answer.json };
+  };
+  const ada = ["one", "w1", "user:ada"];
+  const api = (method, path, body) => ask(method, path, ada, body);
+  await answered(api("POST", "/agents", agent("guide", { tools: ["ask_person"] })), 201);
+  const steps = await mkdtemp(join(tmpdir(), "live-place-"));
+  const id = (await answered(api("POST", "/agents/guide/runs", { input: { content: JSON.stringify({ steps, questions: [live] }) } }), 202)).body.run_id;
+  await follow(api, id, ["input_required", "failed"]);
+  const { pending } = (await api("GET", `/runs/${id}`)).body;
+  await answered(api("POST", `/runs/${id}/messages`, { answers: [{ question: 0, given: { ...gate(), live: true } }], question_asked_at: pending.asked_at }), 202);
+  await until(() => access(`${steps}/called-1`).then(() => true, () => false), LONG_MS);
+  const kept = await server.store.settings.get(liveKey(id));
+  assert.equal(kept.by, "token:one/user:ada");
+  const refusedHere = [
+    [["two", "w2", "user:ada"], 404], [["free", "w2", "user:bob"], 404],
+    [["two", undefined, "user:ada"], 403],
+    [["one", "w 1", "user:ada"], 400], [["free", "w/1", "user:bob"], 400], [["two", "", "user:bob"], 400],
+  ];
+  for (const [index, [writer, status]] of refusedHere.entries()) {
+    assert.equal((await ask("POST", `/runs/${id}/messages`, writer, { content: `Word ${index}` })).status, status, JSON.stringify(writer));
+    // The whole row, so its hour and its quarter of an hour run on as they did.
+    assert.deepEqual(await server.store.settings.get(liveKey(id)), kept, JSON.stringify(writer));
+  }
+  const answer = async () => (await follow(api, id, ["completed", "failed"]), (await api("GET", `/runs/${id}`)).body.result?.final_answer);
+  await writeFile(`${steps}/1`, "words");
+  assert.equal(await answer(), "No word.");
+  await answered(ask("POST", `/runs/${id}/messages`, ["two", "w1", "user:ada"], { content: "Word 99" }), 202);
+  await until(() => access(`${steps}/called-2`).then(() => true, () => false), LONG_MS);
+  await writeFile(`${steps}/2`, "words");
+  assert.equal(await answer(), "Word 99");
 });
 
 test("a point is as fine as the question asked and the person gave, and no refusal repeats it", { timeout: 120_000 }, async (t) => {
@@ -986,19 +1552,19 @@ test("a point is as fine as the question asked and the person gave, and no refus
   for (const run of [rough, chose]) {
     const answer = await run.put({ ...fine, at: at(10) });
     refused(answer, "latitude", "not_allowed");
-    assert.doesNotMatch(JSON.stringify(answer.body), NUMBERS);
+    noNumbers(JSON.stringify(answer.body));
   }
   await on(exact.put({ ...fine, accuracy_m: 9, at: at(10) }));
   for (const [body, field] of [[{ longitude: 200 }, "longitude"], [{ at: "now" }, "at"], [{ live: true }, "body"], [{ accuracy_m: undefined }, "accuracy_m"]]) {
     const answer = await rough.put(body);
     assert.deepEqual([answer.status, answer.body.error.fields[0].field], [422, field]);
-    assert.doesNotMatch(JSON.stringify(answer.body), NUMBERS);
+    noNumbers(JSON.stringify(answer.body));
   }
   for (const run of [rough, chose, exact]) await run.step("Bye.");
   await follow(api, exact.id, ["completed"]);
 });
 
-test("no point in the run, its lists, the export's refusal or the log", { timeout: 120_000 }, async (t) => {
+test("no point in the run, its lists, the export's refusal or the log", { timeout: 300_000 }, async (t) => {
   const lines = [];
   for (const stream of [process.stdout, process.stderr]) {
     const write = stream.write.bind(stream);
@@ -1015,9 +1581,9 @@ test("no point in the run, its lists, the export's refusal or the log", { timeou
   assert.equal((await run.view()).not_exportable, "location");
   const refusal = await api("GET", `/runs/${run.id}/export`);
   assert.deepEqual([refusal.status, refusal.body.error.code], [409, "not_exportable"]);
-  for (const body of [refusal.body, await run.view(), (await api("GET", "/runs")).body, (await run.rows()).rows.filter((row) => row.kind !== "user_message")]) assert.doesNotMatch(JSON.stringify(body), NUMBERS);
-  assert.doesNotMatch(lines.join(""), /52\.51|13\.38/);
-  assert.equal((await store.settings.all()).some(({ value }) => NUMBERS.test(JSON.stringify(value))), false, "nothing of it is left");
+  for (const body of [refusal.body, await run.view(), (await api("GET", "/runs")).body, (await run.rows()).rows.filter((row) => row.kind !== "user_message")]) noNumbers(JSON.stringify(body));
+  noNumbers(lines.join(""), /52\.51|13\.38/);
+  noNumbers(JSON.stringify((await store.settings.all()).map(({ value }) => value)));
 });
 
 test("off, the tools, the routes, the capabilities and the document are as without it", { timeout: 120_000 }, async (t) => {
@@ -1044,6 +1610,22 @@ test("off, the tools, the routes, the capabilities and the document are as witho
   assert.deepEqual(fields(["location", "live_location"]).wants, fields(["location"]).wants);
 });
 
+test("a fifth question run into a fourth that asks to follow the person: it is asked in words, and nothing is shared", { timeout: 60_000 }, async (t) => {
+  const { api, start, store } = await setup(t);
+  const plain = ["Which day?", "Which hour?", "How many?"].map((question) => ({ question }));
+  const alone = await start(...plain, live);
+  await follow(api, alone.id, ["input_required"]);
+  assert.deepEqual((await alone.view()).pending.questions[3], { question: live.question, multiSelect: false, wants: "location", live: true });
+  const run = await start(...plain, live, { question: "And with whom?" });
+  await follow(api, run.id, ["input_required"]);
+  const { questions } = (await run.view()).pending;
+  assert.deepEqual([questions.length, questions[3]], [4, { question: `${live.question}\nAnd with whom?`, multiSelect: false }]);
+  const words = [0, 1, 2].map((question) => ({ question, text: "Any." }));
+  refused(await run.post([...words, { question: 3, given: { ...gate(), live: true } }]), "answers[3].given", "not_allowed");
+  await nothing(store, run);
+  assert.equal((await run.put({ at: at(10) })).status, 404);
+});
+
 test("a question that names the live place as what it wants is asked in words", async () => {
   const tool = askPersonWith(["location", "live_location"]);
   const input = tool.prepareArguments({ questions: [{ ...live, wants: "live_location" }, live] });
@@ -1057,5 +1639,8 @@ test("the setting is 1 or 0, and only with location; a launch keeps it beside lo
   assert.throws(() => liveLocationFrom("yes", ["location"]), /AGENTRUN_LIVE_LOCATION is "yes": it is 1 \(on\) or 0 \(off\)/);
   const launch = { input: { content: "x" }, title: "x", place: { mode: "runner" } };
   assert.deepEqual(readLaunchBody({ ...launchBody(launch), device_answers: ["live_location", "location"] })?.deviceAnswers, ["location", "live_location"]);
-  assert.ok(!("deviceAnswers" in readLaunchBody({ ...launchBody(launch), device_answers: ["live_location"] })));
+  // One that names something of which nothing is left was offered nothing; only one that does not say leaves it to the server.
+  const none = readLaunchBody({ ...launchBody(launch), device_answers: ["live_location"] });
+  assert.deepEqual([none.deviceAnswers, offeredTo(["location", "live_location"], none.deviceAnswers)], [[], []]);
+  assert.ok(!("deviceAnswers" in readLaunchBody(launchBody(launch))));
 });

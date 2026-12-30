@@ -145,6 +145,16 @@ export interface RunAttemptRow {
   readonly claimedAt: number;
 }
 
+/** A claim of an ended or stopped run, as the run read says who held it (RunAttempts.held). */
+export interface HeldClaim {
+  readonly runner: string;
+  readonly epoch: number;
+  readonly claimedAt: number;
+  /** When the claim's own commit ended or stopped the run (runs.left_running_at, which a later cancel of a stopped run
+   *  leaves as it is); null for every other claim, whose end this read does not give. */
+  readonly leftAt: number | null;
+}
+
 /** Each claim of a run, its turn and attempt (RunAttemptRow): written in the claim's own transaction, its `cut` in its
  *  release's. The source-project recovery read also uses the actual claim identity and journal boundary to report a
  *  terminal attempt with no checkpoint; it never infers a completed capture or retries work from these rows. */
@@ -155,6 +165,8 @@ export interface RunAttempts {
   lapsed(runId: string, epoch: number): Promise<void>;
   /** The run's claims, by epoch. */
   forRun(runId: string): Promise<RunAttemptRow[]>;
+  /** An ended or stopped run's claims, by epoch; [] for any other run, and for claims that kept no row. */
+  held(runId: string): Promise<HeldClaim[]>;
   /** Several runs' claims, each run's by epoch, in one read (a runner's batch of claims, runner.ts lostRunnersOf): every
    *  run asked for is in the map, one with no claims as []. */
   forRuns(runIds: readonly string[]): Promise<Map<string, RunAttemptRow[]>>;
@@ -1225,8 +1237,9 @@ export interface NewTrigger {
  *  `ifSource`: its source is still this one, as the store keeps it; two writes in one millisecond share an updatedAt, so a
  *  write that must never land over another source write (a seal, an edit) gives both. */
 /** `ifAgent`: it is still that agent's (a PATCH may move it to another meanwhile). `ifNextAt`: this is still its next
- *  time, so of the servers whose timers fired for one time, one takes it. */
-export type TriggerUpdateOptions = { readonly ifUpdatedAt?: number; readonly ifSource?: unknown; readonly ifAgent?: string; readonly ifNextAt?: number };
+ *  time, so of the servers whose timers fired for one time, one takes it. `ifDisabled`: it is off for this reason still, or
+ *  for none (null), so nobody who turned it off meanwhile is overruled. */
+export type TriggerUpdateOptions = { readonly ifDisabled?: unknown; readonly ifUpdatedAt?: number; readonly ifSource?: unknown; readonly ifAgent?: string; readonly ifNextAt?: number };
 export type TriggerPatch = Partial<Pick<TriggerRow, "agentId" | "name" | "enabled" | "source" | "target" | "nextAt" | "catchupWindowS" | "failuresInARow" | "disabled" | "maxActiveRuns" | "templateId">>;
 /** The receipt read by a host operation before it tried to act. */
 type HostFiringReceipt = Extract<FiringState, { kind: "awaiting_host_start" | "awaiting_host_delivery" }>;
@@ -1395,6 +1408,8 @@ export interface Templates {
 export interface Triggers {
   get(id: string): Promise<TriggerRow | undefined>;
   list(agentId: string): Promise<TriggerRow[]>;
+  /** The triggers of these agents (no more than a page of runs has), oldest first. */
+  ofAgents(agentIds: readonly string[]): Promise<TriggerRow[]>;
   /** Every trigger, oldest first; with `about`, those whose target may hold that text: a run's id, or a word of the
    *  server's own, never a person's text. An id's `_` is any one letter to LIKE, so it reads a row too many at most,
    *  never one too few: the caller reads each one's target itself. */
@@ -1668,6 +1683,10 @@ export interface Runs {
    *  `learning.seededAt`): a reset's watermark (learn/compile.ts sinceReset). Reads that one number of the runs started
    *  after `at` alone. */
   seededBefore(agentId: string, at: number): Promise<string[]>;
+  /** The ids of agent `agentId`'s ended runs (no built-in learning run's) that a message opened again after an end: a
+   *  person's, a trigger's or one of the run's own wakes, never a grade's words. One read for all of them, from their claims
+   *  and commands, never a journal. A run whose claims were made before each kept its row (RunAttemptRow) is not among them. */
+  openedAgain(agentId: string): Promise<string[]>;
   /** Newest first, at most `limit` (no limit: all). `archived` filters on the run's own archive time (true: archived,
    *  false: not); its agent's archive is read apart. A built-in learning run (one a kept learning names) is never listed. `labels`: only runs holding every one of these labels, key and value.
    *  `disk`: only the runs on that disk (RunRow.disk), null for the default disk's; not given, every disk's.
@@ -1675,11 +1694,14 @@ export interface Runs {
    *  import's read of the sessions it holds, never a reader of a run's content.
    *  `scope` selects, before the limit, the runs the Agent Factory shows, never an imported one: `active`, every
    *  execution still going (a resumable agentic stop and a built-in learning run included); `review`, unarchived ended
-   *  escalations and failures. `before` is an exclusive keyset boundary in descending (startedAt, id) order. `workspace`:
+   *  escalations and failures. `needs_person` returns unarchived candidates for the page to check against fresh summaries
+   *  and wakes, including completions only for escalations and runs with their own wakes. `failedSince` (ms), with
+   *  `needs_person` alone: no failed run that ended before it, or, with no end on its row, started before it.
+   *  `before` is an exclusive keyset boundary in descending (startedAt, id) order. `workspace`:
    *  only the runs in it (Runs.workspace: the run's own, else its agent's). `caller`: only the runs whose launch body names
    *  that caller (RunLaunch.caller, run-caller.ts), the one read learning makes of an agent's runs; not given, every
    *  caller's and none's. */
-  list(filter: { agentId?: string; revisionId?: string; state?: RunState; archived?: boolean; labels?: RunLabels; disk?: string | null; limit?: number; purged?: boolean; scope?: "active" | "review"; before?: { startedAt: number; id: string }; workspace?: string; caller?: string }): Promise<RunRow[]>;
+  list(filter: { agentId?: string; revisionId?: string; state?: RunState; archived?: boolean; labels?: RunLabels; disk?: string | null; limit?: number; purged?: boolean; scope?: "active" | "review" | "needs_person"; failedSince?: number; before?: { startedAt: number; id: string }; workspace?: string; caller?: string }): Promise<RunRow[]>;
   /** A page of a runs list, in one read: newest first, `offset` rows on, at most `limit`, and whether more follow (`more`).
    *  Each with its listing as its row keeps it (RUN_LISTING_COLUMNS: null while none has been built), whether that is
    *  behind, and its agent's archive time. `archived` filters on the run's archive or its agent's (true: either; false:
@@ -3008,6 +3030,10 @@ export interface Store {
   /** Counts a failed resume on the untaken command that woke the run, under the claim, and answers its tries; the command
    *  stays untaken. Fenced on a stale claim; StoreConstraint when the command is taken or not the run's. */
   retry(claim: Claim, commandId: number): Promise<number>;
+  /** Marks the run's untaken message of `messageId` as stopped by its client before its turn began (its body's `stopped`),
+   *  under the claim: the runner that places it, this one or a later, withdraws it. Of two under one id, the
+   *  older. False when none waits. */
+  stopWaiting(claim: Claim, messageId: string): Promise<boolean>;
   /** Waits for every write asked for before it, then closes (and lets the owner lock go). A call after it is refused
    *  (StoreClosed). */
   close(): Promise<void>;

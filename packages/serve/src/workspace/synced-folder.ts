@@ -25,7 +25,7 @@
 // - Every write of a claim's goes through fencedStore: once a later claim has taken the run (the run's epoch and runner
 //   say so, held or not), it is refused, never sent.
 import { logLine } from "../print.js";
-import { ByteBudget, type ComputerClient, fail, type FolderMeta, folderPathProblem, FolderSync, ok, type Release, type Result, SYNC_MAX_BYTES, SYNC_MAX_ENTRIES, SYNC_WINDOW_BYTES, type SyncAsked, syncBudget, type SyncSink, type TarEntry, WORKSPACE } from "@parcha/agentrun-computer";
+import { ByteBudget, type ComputerClient, fail, type FolderMeta, folderPathProblem, FolderSync, ok, type Release, type Result, SYNC_MAX_BYTES, SYNC_MAX_ENTRIES, SYNC_WINDOW_BYTES, type SyncAsked, syncBudget, type SyncSink, type TarEntry, type Unkept, WORKSPACE } from "@parcha/agentrun-computer";
 import { WRITE_TRIES_MS } from "./archil-disk.js";
 import { fetchTallied, SyncTally, syncTally } from "./sync-tally.js";
 import { within } from "./computer-reconnect.js";
@@ -398,8 +398,8 @@ const RECORD_MS = 60_000;
  * sync.json as recordMeta writes them. Only once no computer holds the folder (after its release), since the exec takes
  * the folder's hold. Over the network a computer's listing paid a round trip per entry: a repository of 8,027 entries
  * did not list within RECORD_MS, and the release recorded nothing; the same walk on the disk took under 2 s. The caps
- * and the path rule are the listing's: a folder over a cap records nothing and is no failure, and a path no sink keeps
- * fails in the listing's words.
+ * and the path rule are the listing's: a folder over a cap records nothing and is no failure, and an entry whose name no
+ * sink takes has nothing recorded, the rest all the same.
  */
 export async function recordMetaOnDisk(store: FolderStore, folder: Pick<Workspace, "exec">, signal?: AbortSignal): Promise<Result<void>> {
   try {
@@ -423,8 +423,7 @@ export async function recordMetaOnDisk(store: FolderStore, folder: Pick<Workspac
       const head = /^([fdl]) ([0-7]+) (\d+) (.*)$/s.exec(fields[at]!);
       if (head === null) return fail("refused", `the folder's listing on the disk gave ${JSON.stringify(fields[at])}, which is no entry`);
       const [, type, octal, size, path] = head;
-      const problem = folderPathProblem(path!);
-      if (problem !== undefined) return fail("refused", `the run's folder holds ${JSON.stringify(path)}, which ${problem}, so no sink can keep it: rename or remove it`);
+      if (folderPathProblem(path!) !== undefined) continue;
       const mode = Number.parseInt(octal!, 8) & 0o777;
       if (type === "l") links.push([path!, fields[at + 1]!]);
       else if (mode !== (type === "d" ? DIR_MODE : FILE_MODE)) modes.push([path!, mode]);
@@ -524,8 +523,9 @@ type FolderSyncs = (asked?: SyncAsked, how?: SyncHow & { readonly own?: true }) 
  *  (FolderSync.sync's `moving`), so a start's answer waits for no copy that is old before it is whole: the program's end, a
  *  later call or the last sync saves it, and where none did within MOVING_LEFT_MS a sync of its own does (`own`: nothing is
  *  sent where, by its turn, another saved it or the folder was let go). The mark says how many it left (`moving`) and their
- *  bytes (`moving_bytes`). */
-export function syncOf(held: HeldFolder, mark?: StepMarks, runId?: string, failed?: (code: string) => void, movingMs: number = MOVING_LEFT_MS): FolderSyncs {
+ *  bytes (`moving_bytes`). `redact`: the run's redactor, through which a sync's answer names the entries no save can keep
+ *  (unkeptWords); without it they are only counted. */
+export function syncOf(held: HeldFolder, mark?: StepMarks, runId?: string, failed?: (code: string) => void, movingMs: number = MOVING_LEFT_MS, redact?: (text: string) => string): FolderSyncs {
   let before: Promise<unknown> = Promise.resolve();
   // Whether a sync left a file being written and none that may leave none has answered since; `later` makes one meanwhile.
   let owed = false;
@@ -554,14 +554,14 @@ export function syncOf(held: HeldFolder, mark?: StepMarks, runId?: string, faile
         const tally = new SyncTally(held.cut?.signal);
         const open = runId === undefined ? undefined : openStep(runId, "computer.sync");
         try {
-          const once = () => (left.files = 0, syncTally.run(tally, () => held.folder!.sync({ ...(how?.last ? { last: true } : {}), ...(how?.quiet ? { quiet: true } : {}), ...(mark ? { listed: (entries) => void (listed = entries) } : {}), ...(open ? { taken: (bytes) => void (open.bytes = bytes) } : {}), ...(mayLeave ? { moving: (files, bytes) => { left.files = files; left.bytes = bytes; } } : {}), moved: () => { held.moves = (held.moves ?? 0) + 1; held.moved?.(); } })));
+          const once = () => (left.files = 0, syncTally.run(tally, () => held.folder!.sync({ ...(redact ? { unkept: (unkept) => unkeptWords(unkept, redact) } : {}), ...(how?.last ? { last: true } : {}), ...(how?.quiet ? { quiet: true } : {}), ...(mark ? { listed: (entries) => void (listed = entries) } : {}), ...(open ? { taken: (bytes) => void (open.bytes = bytes) } : {}), ...(mayLeave ? { moving: (files, bytes) => { left.files = files; left.bytes = bytes; } } : {}), moved: () => { held.moves = (held.moves ?? 0) + 1; held.moved?.(); } })));
           // One that failed is made again, once, while its computer is there: what landed is not sent again. After a
           // connection that died under it, its calls wait for the connection first (computer-for-claim.ts lostAware's
           // ownOf), and fail at once where the computer was lost. A folder over a cap, or a file refused until it changes,
-          // would fail the same way.
+          // would fail the same way; one with a folder still changing was made again already.
           const folder = held.folder;
           let synced = await once();
-          if (!synced.ok && synced.error.code !== "limit" && !synced.error.unsaved && held.folder === folder) synced = await once();
+          if (!synced.ok && synced.error.code !== "limit" && !synced.error.unsaved && !synced.error.changing && held.folder === folder) synced = await once();
           if (mayLeave) owed ||= left.files > 0;
           // One that failed whole left it unsaved still; one over a cap, or that only skipped files, saved what it could.
           else if (synced.ok || synced.error.code === "limit" || synced.error.unsaved) owed = false;
@@ -577,13 +577,46 @@ export function syncOf(held: HeldFolder, mark?: StepMarks, runId?: string, faile
           open?.close();
         }
       })
-      .then((synced) => (synced.ok ? ok(undefined) : { ok: false as const, error: { code: synced.error.code, message: synced.error.message, ...(synced.error.unsaved ? { unsaved: synced.error.unsaved } : {}) } }), (error: unknown) => fail("refused", message(error)));
+      .then((synced) => (synced.ok ? ok(undefined) : { ok: false as const, error: { code: synced.error.code, message: synced.error.message, ...(synced.error.unsaved ? { unsaved: synced.error.unsaved } : {}), ...(synced.error.changing ? { changing: true as const } : {}) } }), (error: unknown) => fail("refused", message(error)));
     before = run;
     // A teller that throws is never the save's failure, nor the run's.
     if (failed) void run.then((synced) => void (synced.ok || failed(String(synced.error.code)))).catch(() => undefined);
     return run;
   };
   return made;
+}
+
+/** The syncs (`sync`, syncOf's) of a kept computer's folder whose first save (`first`: the folder pulled whole, `held` set)
+ *  is made while the turn goes on in the computer: the turn needs nothing of the store. Until it is made, a call that asks
+ *  for its sync is answered at once, and its files are saved with the rest right after; what the run says of files that may
+ *  be missing holds until then (runner/final-sync.ts). A sync no call asked (the final one, a copy) waits for it. `save`:
+ *  made now; a call's sync, or the final one, makes one that failed again. */
+export function savedBeside(sync: FolderSyncs, held: HeldFolder, first: () => Promise<void>): { sync: FolderSyncs; save: () => Promise<void> } {
+  let saving: Promise<Result<void>> | undefined;
+  let asked: SyncAsked | undefined;
+  /** The first save, and what calls changed while it was made. */
+  const save = (): Promise<Result<void>> =>
+    (saving ??= (async (): Promise<Result<void>> => {
+      try {
+        await first();
+      } catch (error) {
+        return fail((error as { code?: unknown } | null)?.code === "gone" ? "gone" : "refused", message(error));
+      }
+      return asked === undefined ? ok(undefined) : sync(asked);
+    })().finally(() => void (saving = undefined)));
+  return {
+    save: async () => void (await save()),
+    sync: async (by, how) => {
+      if (held.folder !== undefined) return sync(by, how);
+      if (by !== undefined) {
+        asked = by;
+        void save();
+        return ok(undefined);
+      }
+      const saved = await save();
+      return held.folder === undefined ? saved : sync(by, how);
+    },
+  };
 }
 
 /** A synced folder's syncs (`sync`, syncOf's) with its final one (`final`, made once, before the release: the run's end
@@ -771,18 +804,57 @@ export async function releaseCopy(copy: Promise<Result<void>>, moves: () => numb
 export const folderSaveFailedLine = (failed: { readonly run: string; readonly provider: string; readonly code: string }): string =>
   logLine("folder_save_failed", { run: failed.run, provider: failed.provider, level: "warn", code: failed.code });
 
-/** A last copy of a run's folder that did not land, as one alertable log line: a code, never the provider's words. */
-export const finalSyncFailedLine = (lost: { readonly run: string; readonly provider: string; readonly code: string; readonly deadlineMs: number }): string =>
-  logLine("final_sync_failed", { run: lost.run, provider: lost.provider, level: "error", code: lost.code, deadline_ms: lost.deadlineMs });
+/** A last copy of a run's folder that did not land, as one alertable log line: a code, never the provider's words, and how
+ *  many entries it left out where all the rest is saved (LostCopy.leftOut), never which; `changing=1`, LostCopy.changing. */
+export const finalSyncFailedLine = (lost: { readonly run: string; readonly provider: string; readonly code: string; readonly deadlineMs?: number; readonly leftOut?: number; readonly changing?: true }): string =>
+  logLine("final_sync_failed", { run: lost.run, provider: lost.provider, level: "error", code: lost.code, ...(lost.deadlineMs === undefined ? {} : { deadline_ms: lost.deadlineMs }), ...(lost.leftOut === undefined ? {} : { left_out: lost.leftOut }), ...(lost.changing ? { changing: 1 } : {}) });
 
 /** A copy of the run's folder that did not land: the code of why, and `late` where it had not answered in time. A copy
  *  that answered with a `timeout` of its own (one call in it ran out of time) failed: it is not `late`. `left`: a folder over
- *  a cap, all of it that fits saved: how many of its entries are not. */
-export type LostCopy = { readonly code: string; readonly late?: true; readonly left?: number };
+ *  a cap, all of it that fits saved: how many of its entries are not. `unkept`: the entries no save can keep, by their name
+ *  or their mode (ComputerError.unsaved): a program's own names, so only through unkeptWords to anyone, and never on a log
+ *  line. `leftOut`: how many entries both come to, only where every other one is saved. `changing`: a folder was still changing
+ *  at the last save (ComputerError.changing), for the log line alone. */
+export type LostCopy = { readonly code: string; readonly late?: true; readonly left?: number; readonly unkept?: Unkept; readonly leftOut?: number; readonly changing?: true };
 
 /** Why `failed`, a copy's answer, did not land (LostCopy). */
-export const lostOf = (failed: { readonly code: string; readonly unsaved?: { readonly leftEntries?: number } }): LostCopy =>
-  ({ code: String(failed.code), ...(failed.code === "limit" && failed.unsaved?.leftEntries !== undefined ? { left: failed.unsaved.leftEntries } : {}) });
+export const lostOf = ({ code, unsaved, changing }: { readonly code: string; readonly changing?: true; readonly unsaved?: { readonly paths?: readonly string[]; readonly leftEntries?: number; readonly unkept?: Unkept } }): LostCopy => {
+  const left = code === "limit" ? unsaved?.leftEntries : undefined;
+  const unkept = unsaved?.unkept;
+  const rest = (left !== undefined || unkept !== undefined) && !unsaved?.paths?.length;
+  return { code: String(code), ...(left === undefined ? {} : { left }), ...(unkept === undefined ? {} : { unkept }), ...(rest ? { leftOut: (left ?? 0) + (unkept?.entries ?? 0) } : {}), ...(changing ? { changing } : {}) };
+};
+
+/** How many characters of an entry's name unkeptWords shows: a longer one is cut in its middle. */
+const NAME_SHOWN = 80;
+/** `path` as a person reads it, `end` after it (a folder's "/"). The whole of it passes `redact` first, as the computer has
+ *  it. Then it is quoted, a line break and every other character not seen as it stands written as its escape, and cut short
+ *  last, never inside an escape. */
+function quotedName(path: string, end: string, redact: (text: string) => string): string {
+  const escaped = (char: string) => JSON.stringify(char).slice(1, -1).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, (one) => Array.from({ length: one.length }, (_, i) => `\\u${one.charCodeAt(i).toString(16).padStart(4, "0")}`).join(""));
+  const all = Array.from(`${redact(path)}${end}`, escaped);
+  /** As many of `chars`, from the first on, as `room` characters hold. */
+  const fits = (chars: readonly string[], room: number) => {
+    let at = 0;
+    for (let used = 0; at < chars.length && (used += chars[at]!.length) <= room; ) at++;
+    return at;
+  };
+  if (fits(all, NAME_SHOWN) === all.length) return `"${all.join("")}"`;
+  const back = all.toReversed();
+  return `"${all.slice(0, fits(all, NAME_SHOWN / 2)).join("")}…${back.slice(0, fits(back, NAME_SHOWN / 2)).reverse().join("")}"`;
+}
+
+/** The entries of a run's folder no save can keep, in the words every reader gets (a command's answer, the run's root):
+ *  the first few by name, cut of what the run's `redact` holds, each with why it is not saved and what mends it. */
+export function unkeptWords({ named, count }: Unkept, redact: (text: string) => string): string {
+  const why = ({ path, reason }: Unkept["named"][number]) => {
+    if (reason === "name") return `its name ${folderPathProblem(path)}: rename or remove it`;
+    if (reason === "unreadable") return "the computer's user can't read it, so what was saved of it is kept as it is: chmod u+rx it";
+    return `the saved copy holds a ${reason} of that name, which is kept until the others are mended`;
+  };
+  const shown = named.map((one) => `${quotedName(one.path, one.dir ? "/" : "", redact)} (${why(one)})`);
+  return `${shown.join(", ")}${count > shown.length ? ` and ${count - shown.length} more` : ""}`;
+}
 
 /** Told of a last copy a release made itself that did not land, with its computer's provider and how long it had: a caller
  *  that makes no last copy of its own and still holds the claim says it on the run. */

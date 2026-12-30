@@ -29,8 +29,9 @@ import type { TriggerTargets } from "../trigger-targets.js";
 import type { Triggers } from "../triggers.js";
 import { endTeam } from "../team-stop.js";
 import { RUN_STOPPED, WAKE_ARCHIVED, WAKE_CANCELLED, WAKE_WORDS, wakeOf } from "../run-wakes.js";
-import { runWakes } from "../env-switch.js";
+import { runTeams, runWakes } from "../env-switch.js";
 import { givePlace } from "../given-place.js";
+import { dayWithMessage, takeZone } from "../person-zone.js";
 import { ID, isObject, type Json, unknownFields } from "../validate.js";
 import { workspaceNow } from "../workspace-scope.js";
 
@@ -53,7 +54,7 @@ interface RunCommandDeps<Handed> extends MessageGuards {
   serverSecrets(): readonly string[];
   readonly keyedMessage: ReturnType<typeof createIdempotency>["keyedMessage"];
   apiOnly(): boolean | undefined;
-  readonly triggers: Pick<Triggers, "handedMessage" | "restWakes">;
+  readonly triggers: Pick<Triggers, "handedMessage" | "restWakes" | "leadGoesOn">;
   readonly targets: Pick<TriggerTargets, "message">;
   bodyOf(req: IncomingMessage): Promise<Json>;
   byHost(req: IncomingMessage): boolean;
@@ -248,7 +249,8 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     if (run.kind === "workflow") throw unsupported("messages.steer_workflow_runs", "A workflow run takes no messages here: its workflow runs to its end, or a cancel ends it.");
     // A run on a harness this server does not offer (harness-allow.ts) takes no message: it would start a turn.
     await refuseHarness(run.harness ?? DEFAULT_HARNESS);
-    const sent = await bodyOf(req);
+    const { body: sent, zone } = takeZone(await bodyOf(req));
+    const arrived = new Date();
     const { body, handed } = handedLaunchSecrets(sent, handedBy(req));
     // The host's message for a firing the launch hook handed it (triggers.ts handedMessage): the firing is its key, so
     // it takes no Idempotency-Key, and it is the trigger's, so it carries no person's words for learning.
@@ -439,8 +441,9 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
         const settings = shared && liveBy !== undefined ? await liveRows(store, run.id, liveBy, shared, Date.now()) : undefined;
         const alone = kept?.map((one) => (one.given?.live ? { ...one, given: Object.fromEntries(Object.entries(one.given).filter(([name]) => name !== "live")) } : one));
         const unshared = settings && { content: cutHanded(answerText(questions!, alone!), [...cutFor, ...(await heldNow())]), answers: alone! };
+        const personDay = zone === undefined ? undefined : await dayWithMessage(store, run.id, zone, arrived);
         const sent = () => message(store, now, content, {
-          env, by: liveBy,
+          env, by: liveBy, ...(personDay !== undefined ? { personDay } : {}),
           ...(lower ? { lower, beside } : {}),
           ...(files ? { files, beside } : {}),
           ...(secrets.model !== undefined ? { newKey: { beside } } : {}),
@@ -466,6 +469,8 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
         throw new ApiError("precondition_failed", "The question is no longer pending.", { details: { reason: "question_not_pending", question_asked_at: current.questionAskedAt ?? null } });
       });
       const { mode, messageId, acknowledgement } = await write(1);
+      // Written, and by a person: a trigger's or a wake's went its own way above.
+      if (runTeams(env)) await triggers.leadGoesOn(run.id);
       return acknowledgement ?? acknowledge(mode, messageId, snapshot ?? await runStatusState(run.id));
     }, turn === undefined ? undefined : "message").catch((error: unknown) => { throw versioned ? reasoned(error) : error; });
     return send(res, answer.status, answer.body, answer.headers);

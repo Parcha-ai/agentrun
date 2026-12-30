@@ -333,7 +333,7 @@ class ModalHost implements MachineHost {
 	}
 
 	/**
-	 * sandboxes.create in the app: the request's image (an im- id opened by fromId, else a registry tag) with HOME and the
+	 * sandboxes.create in the app: the request's image (an im- id opened by fromId, else a registry tag) with the
 	 * workdir the computer's home, the image's own ENTRYPOINT cleared and the adapter's entrypoint as its command, the lifetime as its timeout in the whole seconds the
 	 * SDK takes, the spec's sizes as limits over Modal's small default request, no network unless the adapter asks egress
 	 * (an Archil computer's root, to reach Archil, or the egress proxy of a network open or a list), and the labels as its tags, on gVisor for a GPU computer.
@@ -371,7 +371,10 @@ class ModalHost implements MachineHost {
 		};
 		// The image's own ENTRYPOINT cleared: the command is the whole of what runs. One that names a program (a caller's
 		// python image, a vLLM server's) would take the command as its arguments and end the sandbox (live 12-08).
-		const image = base.dockerfileCommands([`ENV HOME=${WORK}`, `WORKDIR ${WORK}`, "ENTRYPOINT []"]);
+		// HOME is root's own there, never the computer's home: what Modal's build of this layer runs, it runs as root, and a
+		// cache it leaves in its HOME would lie in the computer's home as root's, where the computer's user can't write.
+		// Init's HOME is its script's (./hosted/scripts.ts), whatever the image says.
+		const image = base.dockerfileCommands(["ENV HOME=/root", `WORKDIR ${WORK}`, "ENTRYPOINT []"]);
 		const sandbox = await this.#sdk.sandboxes.create((await this.#theApp(true)) as App, image, params);
 		this.#sandboxes.set(sandbox.sandboxId, sandbox);
 		this.#sizes.set(sandbox.sandboxId, sizeOf(params));

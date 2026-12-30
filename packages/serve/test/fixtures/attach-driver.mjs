@@ -2,11 +2,11 @@
 // dials the attach WebSocket with its token and keeps it as a driver on any OS must. It pings each heartbeat, answers
 // hello, screen.shot, screen.read and input.actions, closes with 1003 on a binary frame (ws closes with 1009 itself on a
 // frame over maxPayload), and after a close it dials again by the protocol's rule: never after 4400, 4401 or 4426 or an
-// upgrade refused 401, 403 or 426, else after redialDelay, the count reset by a socket that stayed up a minute. Every wait
+// upgrade refused 401, 403 or 426, else after RedialWait's wait, its count reset by a socket that stayed up a minute. Every wait
 // is the protocol's times `scale`. Nothing here is any one OS's: its hello is what a test gives it.
 import WebSocket from "ws";
 
-const { ATTACH_CLOSE, ATTACH_HEARTBEAT_MS, ATTACH_PATH, ATTACH_REDIAL_MAX_MS, ATTACH_SUBPROTOCOL, MAX_LINE_BYTES, PROTOCOL_VERSION, redialDelay, redials } = await import("@parcha/agentrun-computer");
+const { ATTACH_CLOSE, ATTACH_HEARTBEAT_MS, ATTACH_PATH, ATTACH_SUBPROTOCOL, MAX_LINE_BYTES, PROTOCOL_VERSION, RedialWait, redials } = await import("@parcha/agentrun-computer");
 
 /** A hello of no OS in particular. */
 export const DRIVER_HELLO = { protocol: PROTOCOL_VERSION, version: "0.2.0-test", os: "linux", osVersion: "test", kind: "desktop", arch: "x86_64", groups: ["screen", "input.pointer", "input.keys"], screen: { width: 1, height: 1, scale: 1 } };
@@ -31,16 +31,17 @@ export function attachDriver({ address, token, hello = DRIVER_HELLO, scale = 1, 
   const url = `${address.replace(/^http/, "ws")}${ATTACH_PATH}`;
   const calls = [];
   const closes = [];
+  const words = [];
   let running = false;
   let socket;
   let timer;
-  let attempt = 0;
+  let waits = new RedialWait();
   /** Why it stopped dialing: an upgrade's status or a close's code. */
   let stopped;
 
-  const later = () => {
+  const later = (code, stood) => {
     clearTimeout(timer);
-    timer = setTimeout(dial, Math.max(1, Math.round(redialDelay(attempt++) * scale)));
+    timer = setTimeout(dial, Math.max(1, Math.round(waits.after(code, stood / scale, Date.now() / scale) * scale)));
   };
 
   function dial() {
@@ -80,7 +81,10 @@ export function attachDriver({ address, token, hello = DRIVER_HELLO, scale = 1, 
       }
       ws.send(JSON.stringify({ jsonrpc: "2.0", id: message.id, error: { code: -32601, message: `no method ${message.method}` } }));
     });
-    ws.once("close", (code) => end(code));
+    ws.once("close", (code, reason) => {
+      words.push(reason.toString("utf8"));
+      end(code);
+    });
 
     function end(code) {
       if (ended) return;
@@ -91,21 +95,21 @@ export function attachDriver({ address, token, hello = DRIVER_HELLO, scale = 1, 
       if (!running) return;
       if (refused !== undefined && REFUSED.has(refused)) return void ((running = false), (stopped = { status: refused }));
       if (code !== undefined && refused === undefined && !redialsAfter(code)) return void ((running = false), (stopped = { code }));
-      // A socket that stayed up a minute starts the count again.
-      if (openedAt !== undefined && Date.now() - openedAt >= ATTACH_REDIAL_MAX_MS * scale) attempt = 0;
-      later();
+      later(code, openedAt === undefined ? 0 : Date.now() - openedAt);
     }
   }
 
   return {
     calls,
     closes,
+    /** What each of those closes said. */
+    words,
     /** Opens the socket, as a person opening the driver does; it is kept until stop(). */
     start() {
       if (running) return;
       running = true;
       stopped = undefined;
-      attempt = 0;
+      waits = new RedialWait();
       dial();
     },
     /** Quits: the socket closed with 1001, and no dial after. */
