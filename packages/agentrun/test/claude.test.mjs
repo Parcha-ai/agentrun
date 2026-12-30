@@ -151,7 +151,9 @@ async function standIn(t, { agents = { coder: { harness: "claude-agent" } }, fir
       const no = messageAnswers.shift();
       // `lost`: no answer at all.
       if (no?.lost) return void req.socket.destroy();
-      return no ? json(no.status, { error: { code: "refused", message: no.message, ...no.error } }) : json(202, { message_id: "message-1", run_id: "run-7" });
+      // `then`: the run's read from this answer on, parked there: no session to attach to.
+      if (no?.then) (status = no.then), (refused = { status: 404 });
+      return no && no.status ? json(no.status, { error: { code: "refused", message: no.message, ...no.error } }) : json(202, { message_id: "message-1", run_id: "run-7" });
     }
     // `cancelAfterMs`: a cancel answered that late (seen.cancelAnswered, when).
     if (req.method === "POST" && req.url === "/v2/runs/run-7/cancel") return (seen.cancels += 1), void setTimeout(() => ((seen.cancelAnswered = Date.now()), json(202, { already_terminal: false })), cancelAfterMs);
@@ -694,7 +696,7 @@ test("a run that asks, or has ended, while its session is gone: the TUI stays an
   const [question, moved, ended] = await Promise.all([
     said("asks", asks, "agentrun: the run asks you: Which color? Your next message here is the answer.", { question_asked_at: "2026-01-01T00:00:00.000Z" }),
     said("moved", asks, "agentrun: the run asks you: Which color?", { question_asked_at: "2026-01-01T00:00:00.000Z" }, [{ status: 412, message: "Not sent: the run waits on another question" }]),
-    said("ended", { status: "completed", result: { final_answer: "All 12 pass." } }, "All 12 pass.", {}, [{ status: 402, message: "this run's budget is spent" }]),
+    said("ended", { status: "completed", result: { final_answer: "All 12 pass." } }, "All 12 pass.", { expect_mode: "follow_up" }, [{ status: 402, message: "this run's budget is spent" }]),
   ]);
   assert.match(question, /^HTTP\/1\.1 200/);
   assert.match(moved, /your message was not sent: the run has gone on meanwhile/);
@@ -747,6 +749,27 @@ test("a run that ended, was sent more from elsewhere and ended again, all while 
   await closed;
 });
 
+/** A 412 to a message sent to go on with an ended run: the run takes it as `mode` by now. */
+const takenAs = (mode) => ({ status: 412, message: "Not sent: the run is past that", error: { details: { reason: "mode_not_expected", mode } } });
+
+test("a message to go on with an ended run says so: refused by a run that works again it goes as a word to it, and one that asks takes nothing: the terminal says the question", { timeout: 90_000 }, async (t) => {
+  const steered = async () => {
+    const { posted, said } = await sentToEnded(t, "steer", [takenAs("steer"), {}], { posts: 2 });
+    assert.deepEqual(posted, ["follow_up", "steer"].map((expect_mode) => ({ key: "typed-1", content: "fix the tests", expect_mode })));
+    assert.match(said, /^HTTP\/1\.1 200/);
+  };
+  const asks = async () => {
+    const question = { status: "input_required", pending: { kind: "question", question: "Which color?", asked_at: "2026-01-01T00:00:00.000Z" } };
+    const words = "agentrun: the run asks you: Which color? Your next message here is the answer.";
+    const { posted, said, shown } = await sentToEnded(t, "asks-now", [{ ...takenAs("answer"), then: question }], { until: words });
+    assert.deepEqual(posted, [{ key: "typed-1", content: "fix the tests", expect_mode: "follow_up" }], "nothing is sent again");
+    assert.match(said, /^HTTP\/1\.1 422/);
+    assert.match(said, /your message was not sent: the run waits on a question/);
+    assert.equal(times(shown, words), 1, shown);
+  };
+  await Promise.all([steered(), asks()]);
+});
+
 /** A refusal that is for now only, naming its wait. */
 const later = (retry_after_ms, message = "The server is busy.", status = 503) => ({ status, message, error: { retryable: true, retry_after_ms } });
 const goesInLine = (about, words = "The server is busy.") => `agentrun: ${words} It goes in by itself in about ${about}. Keep this terminal open until then.`;
@@ -770,7 +793,8 @@ async function sentToEnded(t, name, messageAnswers, { posts = messageAnswers.len
 
 test("a message the server can't take yet is kept: its words and the wait said once, then sent once more under the same key", { timeout: 60_000 }, async (t) => {
   const { posted, said, shown } = await sentToEnded(t, "taken", [later(200)], { posts: 2, until: goesInLine("1 s") });
-  assert.deepEqual(posted, [{ key: "typed-1", content: "fix the tests" }, { key: "typed-1", content: "fix the tests" }]);
+  const sent = { key: "typed-1", content: "fix the tests", expect_mode: "follow_up" };
+  assert.deepEqual(posted, [sent, sent]);
   assert.match(said, /^HTTP\/1\.1 200/);
   assert.equal(times(shown, goesInLine("1 s")), 1, shown);
   assert.doesNotMatch(shown + said, /may have your message/);

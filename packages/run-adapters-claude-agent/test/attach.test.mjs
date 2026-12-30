@@ -1659,3 +1659,37 @@ test('get_workspace_diff tells a run with no checkout from a read that failed', 
     assert.deepEqual(responses(one), [{ subtype: 'success', request_id: 'd1', response: { diff: null, noDiffReason } }]);
   }
 });
+
+test('a question the session is held on is told each client once, one that joins meanwhile too, until a turn begins; the result of the turn cut at it is no error', async () => {
+  let asked = { text: 'Which colour? [Blue, Green]', asked_at: '2026-01-01T00:00:00.000Z' };
+  const host = { ...door(), question: async () => asked };
+  const hub = hubOn();
+  const live = client();
+  hub.join(live, host);
+  await tick();
+  assert.equal(live.frames[0].questions, true);
+  const result = (uuid) => ({ type: 'result', subtype: 'error_during_execution', is_error: true, errors: ['[Request interrupted by user]'], uuid, session_id: 's' });
+  const ends = (one) => one.frames.filter((f) => f.message?.type === 'result').map((f) => [f.message.subtype, f.message.is_error]);
+  const questions = (one) => one.frames.flatMap((f) => (f.question ? [f.question] : []));
+  hub.turnStarted();
+  await hub.cutAtQuestion();
+  hub.message(result('r-1'));
+  hub.turnEnded();
+  hub.questionHeld();
+  await tick();
+  assert.deepEqual(questions(live), [asked]);
+  const joining = client();
+  hub.join(joining, host);
+  await tick();
+  assert.deepEqual(questions(joining), [asked]);
+  assert.ok(joining.frames.findIndex((f) => f.history) < joining.frames.findIndex((f) => f.question), 'after its history');
+  // The next turn: nothing is held, and its stop is an error as ever.
+  hub.turnStarted();
+  hub.message(result('r-2'));
+  hub.turnEnded();
+  const later = client();
+  hub.join(later, host);
+  await tick();
+  assert.deepEqual(questions(later), []);
+  assert.deepEqual(ends(live), [['success', false], ['error_during_execution', true]]);
+});
