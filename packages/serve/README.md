@@ -7296,7 +7296,7 @@ runner on a release that knows the field.
 
 ```json
 POST /v2/agents/builder/runs
-{ "input": "Fix the failing test.",
+{ "input": { "content": "Fix the failing test." },
   "computer": { "kind": "sandbox", "provider": "archil", "existing": "<the sandbox's id>", "folder": "/work/repo" },
   "labels": { "job": "job_123" } }
 ```
@@ -7330,7 +7330,7 @@ To keep them out of one run, deny each at its start:
 | `/tmp/agentrun-<run id>` | The run's own files: `inputs/`, `outputs/`, its skills, its commands' logs and `TMPDIR`. |
 
 - After each turn, what is in `outputs/` is copied into the run's files, the smallest first: at most 200 files, 64 MB each
-  and 256 MB for the whole run, in two minutes. `folder_sync_failed` on the run names what was left out, and why. The end
+  and 256 MB for the whole run, in 45 seconds. `folder_sync_failed` on the run names what was left out, and why. The end
   of the turn waits for this copy. The runner's log has a line for each: `step=computer.copy_out`, with `ms`, `files`,
   `bytes` and `left`, the number of files left out.
 - The run's own folder stays on the sandbox when the run ends. Delete it when you no longer need it.
@@ -7394,9 +7394,10 @@ any other failed run.
 
 **Who may drive it.** Any server token may message the run, raise its cap or resume it, listed or not. Every other
 credential, a person's included, may read the run, stop it, cancel it and answer an approval without a note, and is
-refused the rest with `409`. A trigger never starts such a run nor messages one. Nobody can call the sandbox, take it over
-or watch it through this server (`POST /v2/runs/{id}/computer/call` is `409 computer_not_live`). This server puts the
-sandbox's id in no read, event, export or webhook.
+refused the rest with `409`. A trigger's firing starts no such run, and messages one only where the launch hook's host
+delivers it, with a server token. Nobody can call the sandbox, take it over or watch it through this server
+(`POST /v2/runs/{id}/computer/call` is `409 computer_not_live`). This server puts the sandbox's id in no read, event,
+export or webhook.
 
 #### A run's model login from its host
 

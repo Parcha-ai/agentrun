@@ -3,6 +3,7 @@
 // server token its operator lists may (EXISTING_COMPUTER_TOKENS_ENV); the list is empty until then, and no one can. The
 // server never wakes the machine: a launch hook must be here, whose host is asked for it (learning-judge.ts, kind
 // computer_needed). What such a run can't have is existing-computer-rules.ts, its claim's rules too.
+import { EXISTING_COMPUTER_TOKENS_ENV } from "./env-switch.js";
 import { ApiError, type InputIssue, invalid } from "./errors.js";
 import { existingComputerIssues } from "./existing-computer-rules.js";
 import type { RunLaunch } from "./run-launch.js";
@@ -12,8 +13,6 @@ import { type ExistingMachine, machineFilesOf } from "./workspace/existing-for-c
 import { checkMachineFolders } from "./workspace/machine-disk.js";
 import { isWorkspaceError } from "./workspace/workspace.js";
 
-/** The token ids (AGENTRUN_TOKENS) that may start a run on a computer that exists already. */
-export const EXISTING_COMPUTER_TOKENS_ENV = "AGENTRUN_EXISTING_COMPUTER_TOKENS";
 /** The refusal's `details.reason` for a start that names one under any other credential. */
 export const EXISTING_COMPUTER_LISTED_ONLY = "listed_token_only";
 /** The providers a run can work on an existing sandbox of. */

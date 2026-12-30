@@ -90,6 +90,9 @@ export const RUN_TEAMS_ENV = "AGENTRUN_RUN_TEAMS";
  *  it does with this off. */
 export const DIAL_HANDOVER_ENV = "AGENTRUN_DIAL_HANDOVER";
 
+/** The token ids (AGENTRUN_TOKENS) that may start a run on a computer that exists already (existing-computer-start.ts). */
+export const EXISTING_COMPUTER_TOKENS_ENV = "AGENTRUN_EXISTING_COMPUTER_TOKENS";
+
 /** What each setting means on, and off where off needs saying: the words a refused value answers. */
 const SWITCHES = {
   AGENTRUN_TOOL_ADMISSION_V1: ["allow tool admission when ready"],
