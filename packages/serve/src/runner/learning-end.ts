@@ -596,14 +596,16 @@ export type TakenMessage = { readonly ids?: readonly string[]; readonly text: st
  *  the list, so its row still pairs with it (personWords), never with a later message of the same text. */
 export function messagesOf(commands: readonly Command[]): TakenMessage[] {
   return commands.flatMap((command) => {
-    const body = (command.body ?? {}) as { text?: unknown; note?: unknown; said?: unknown; learn?: unknown; origin?: unknown; feedback?: unknown; message_id?: unknown };
+    const body = (command.body ?? {}) as { text?: unknown; added?: unknown; note?: unknown; said?: unknown; learn?: unknown; origin?: unknown; feedback?: unknown; message_id?: unknown };
     const text = command.kind === "steer" ? body.text : command.kind === "deny" ? body.note : undefined;
     // A grade's feedback round (its steer's `feedback`, written by the server alone: feedback-round.ts openFeedbackRound)
     // is no message of the job's: its rows are left out (withoutFeedbackRounds), so its command is too, or a later message
     // with its text would pair with it and keep the grade's words in place of its own.
     if (command.refused !== null || typeof text !== "string" || !text.trim() || body.origin !== undefined || body.feedback !== undefined) return [];
     const request = commandRequest(command.id);
-    return [{ ids: [request, ...(typeof body.message_id === "string" ? [body.message_id] : [])], text: text.trim(), ...(typeof body.said === "string" ? { said: body.said } : {}), ...(body.learn === false ? { learn: false as const } : {}) }];
+    // What the server wrote after their words for the agent alone (runs-over-store.ts message).
+    const words = typeof body.said === "string" ? body.said : typeof body.added === "string" && text.endsWith(body.added) ? text.slice(0, -body.added.length).trim() : undefined;
+    return [{ ids: [request, ...(typeof body.message_id === "string" ? [body.message_id] : [])], text: text.trim(), ...(words !== undefined ? { said: words } : {}), ...(body.learn === false ? { learn: false as const } : {}) }];
   });
 }
 
