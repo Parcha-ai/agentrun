@@ -63,8 +63,10 @@ async function within<T>(ms: number, work: Promise<Result<T>>): Promise<Result<T
 }
 /** The end one's row is given: `at`, or the longest it can have lived. */
 const endBy = (startedAt: number, at: number): number => Math.min(at, startedAt + OFFLOAD_LIFE_MS);
-/** A delete after which the machine is known to be gone. */
-const goneBy = (released: Result<unknown>): boolean => released.ok || released.error.code === "not_found" || released.error.code === "gone";
+/** A second computer's delete, always by its id and `labels`: ok is proof that it is gone. The provider's plain release
+ *  answers ok where its one look for the computer finds none, and one look can miss a computer that still runs. */
+const deleted = (provider: ComputerProvider, id: string, labels: Record<string, string>): Promise<Result<void>> =>
+  within(OFFLOAD_LET_GO_MS, provider.releaseById?.(id, labels) ?? Promise.resolve(fail("unsupported", "its provider deletes none by its id")));
 
 type ProviderDeps = { readonly store: Pick<Store, "settings" | "sealedKeys" | "computerLedger">; readonly computers: JanitorDeps["computers"]; readonly env?: NodeJS.ProcessEnv | undefined; readonly sealKey?: Buffer | undefined };
 /** The one it is made on, whichever the run's own computer is on (its descriptor's `secondComputer`), as this
@@ -132,10 +134,10 @@ export async function letGoLeft(deps: LeftDeps, of: LeftOf): Promise<number> {
         continue;
       }
       if (!(await of.may())) return open.length;
-      const released = await within(OFFLOAD_LET_GO_MS, made.provider.release(one.ref, "delete"));
-      if (!goneBy(released)) {
+      const released = await deleted(made.provider, one.ref.id, labels);
+      if (!released.ok) {
         if (row) kept.add(row.providerId);
-        log(`run ${runId}'s second computer ${one.ref.name} could not be let go: ${redactedProviderText(released.ok ? "" : released.error, secrets)}`);
+        log(`run ${runId}'s second computer ${one.ref.name} could not be let go: ${redactedProviderText(released.error, secrets)}`);
         continue;
       }
       log(`run ${runId}: let go of the second computer ${one.ref.name} an earlier claim left`);
@@ -153,7 +155,7 @@ export async function letGoLeft(deps: LeftDeps, of: LeftOf): Promise<number> {
           if (now() - row.startedAt < OFFLOAD_LAND_MS) continue;
         } else {
           if (!(await of.may())) return open.length;
-          const released = await within(OFFLOAD_LET_GO_MS, made.provider.releaseById?.(row.providerId, labels) ?? Promise.resolve(fail("unsupported", "its provider deletes none by its id")));
+          const released = await deleted(made.provider, row.providerId, labels);
           if (!released.ok) {
             log(`run ${runId}'s second computer ${row.providerId} is in no list and could not be let go: ${redactedProviderText(released.error, secrets)}`);
             continue;
@@ -342,9 +344,9 @@ export function offloadComputers(launch: ClaimLaunch, store: ClaimStore, deps: C
       const booked = pay();
       await within(1_000, Promise.resolve(connection?.close()).then(() => ok(undefined)));
       // A claim the run moved past sends nothing more, not even this: the claim that has it lets it go.
-      const released = (await holds()) ? await within(OFFLOAD_LET_GO_MS, provider.release(ref, "delete")) : undefined;
+      const released = (await holds()) ? await deleted(provider, ref.id, spec.labels) : undefined;
       await booked;
-      if (named && released && goneBy(released)) {
+      if (named && released?.ok) {
         await written.ended(entry.id, ref.id, undefined, endBy(from, now()));
         return told(one);
       }

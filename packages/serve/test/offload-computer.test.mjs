@@ -197,6 +197,22 @@ test("a next stretch the cap has no room for lets the second computer go, and th
   assert.ok(Math.abs(one.run.spent() - usd(4, 16, 300)) < 1e-9);
 });
 
+test("let go at the cap, its end waits for no time to pass: its last time is booked, its row closed and the host told its billed seconds", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const one = await setUp(t, { cap: usd(4, 16, 300) + 1e-6 });
+  const claim = await one.claim();
+  const told = [];
+  assert.equal((await claim.offload.take(4, undefined, { ask: async () => undefined, ended: (...said) => told.push(said) })).ok, true);
+  one.clock.at += 5 * MINUTE;
+  one.time.tick();
+  // The timers never move: an end that waited for its own meter's step would never come.
+  await turns(() => told.length > 0);
+  assert.deepEqual(told, [["modal", 300]]);
+  assert.deepEqual((await one.rows()).map((row) => [row.bookedMs, row.endedAt]), [[5 * MINUTE, T0 + 5 * MINUTE]]);
+  assert.deepEqual([one.account.machines.size, one.run.held()], [0, 0]);
+  assert.ok(Math.abs(one.run.spent() - usd(4, 16, 300)) < 1e-9);
+});
+
 test("the run's own next stretch goes before the second computer's: with room for one, the second goes and the run stays", async (t) => {
   const one = await setUp(t, { cap: usd(4, 16, 300) + usd(2, 4, 300) + usd(2, 4, 100) });
   // The claim's own meter, as computerForClaim gets its ledger.
@@ -475,6 +491,48 @@ test("a delete that fails once is asked again by the same claim: gone, closed an
   await gone(one);
   assert.deepEqual((await one.rows()).map((row) => row.bookedMs), [MINUTE]);
   assert.ok(Math.abs(one.run.spent() - usd(4, 16, 60)) < 1e-9);
+});
+
+/** A provider whose first `misses` looks don't find a computer that runs: its plain delete then answers ok and sends
+ *  nothing, and its delete by id says it is no proof. */
+const missing = (misses) => {
+  const looks = { left: misses };
+  const missed = () => looks.left > 0 && (looks.left -= 1, true);
+  const ok = { ok: true, value: undefined };
+  return { looks, on: {
+    release: async (ref, machines) => (missed() || machines.delete(ref.id), ok),
+    releaseById: async (id, machines) => (missed() ? { ok: false, error: { code: "not_ready", message: "not found once, and then was" } } : (machines.delete(id), ok)),
+  } };
+};
+
+test("a look that misses a running computer is no proof that it is gone: the claim's own end keeps its row open, tells the host nothing and asks again until it is", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { looks, on } = missing(2);
+  const one = await setUp(t, { on });
+  const claim = await one.claim();
+  const told = [];
+  assert.equal((await claim.offload.take(4, undefined, { ask: async () => undefined, ended: (...said) => told.push(said) })).ok, true);
+  one.clock.at += MINUTE;
+  await claim.offload.letGo("done");
+  // Its own end's look, then the one it asks again by itself, both missed.
+  await turns(() => looks.left === 0);
+  assert.deepEqual([one.account.machines.size, (await one.rows())[0].endedAt, told], [1, null, []], "it still runs, so its row stands");
+  t.mock.timers.tick(MINUTE);
+  await gone(one);
+  await turns(() => told.length > 0);
+  assert.deepEqual(told, [["modal", 60]]);
+});
+
+test("a look that misses a computer an earlier claim left, listed a moment before, closes nothing: the janitor's next pass deletes it", async (t) => {
+  const { on } = missing(1);
+  const one = await setUp(t, { on });
+  await taken(await one.claim());
+  one.holds["run-1"] = { epoch: 1, runner: null };
+  await sweepOffload(one.left());
+  assert.deepEqual([one.account.machines.size, (await one.rows())[0].endedAt], [1, null]);
+  await sweepOffload(one.left());
+  assert.equal(one.account.machines.size, 0);
+  assert.notEqual((await one.rows())[0].endedAt, null);
 });
 
 test("one let-go has one wait, counted from its first call, whoever asks", async (t) => {
