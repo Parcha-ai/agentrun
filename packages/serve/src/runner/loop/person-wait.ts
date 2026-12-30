@@ -223,7 +223,9 @@ export function createPersonWait(live: {
     live.askCut.cutting = true;
     const settling = (async () => {
       // A session with clients is told the stop is the question's, not a person's (a Codex session's hub).
-      await (theSession as QuestionSession).cutAtQuestion?.();
+      // No await where it is not one: any other session's stop begins before the held request is refused.
+      const asking = theSession as QuestionSession;
+      if (asking.cutAtQuestion) await asking.cutAtQuestion();
       const stopped = theSession.interrupt().catch(() => {});
       live.askCut.done();
       await stopped;
