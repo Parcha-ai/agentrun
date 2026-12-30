@@ -37,7 +37,7 @@ class World:
         subprocess.run(["git", "clone", "-q", up, d], check=True, capture_output=True, env={**os.environ, **ENV})
         self.body, self.kind, self.uid, self.perm, self.fork = "@our-bot review", "User", 5, "write", REPO
         self.move = self.dead = False; self.status = "completed"; self.answer = None; self.checks = []; self.log = []; self.sent = {}; self.fail = None; self.reviews = []; self.leave = "secret"
-        self.threads = [self.thread(101, GR, "src/a.py", 10, "**Bug one** is wrong", True)]; self.reads = 0; self.guest = None; self.set_ = {}; self.busy = self.under_way = 0; self.slept = []; self.files = self.refuse = self.refuse_file = None
+        self.threads = [self.thread(101, GR, "src/a.py", 10, "**Bug one** is wrong", True)]; self.reads = 0; self.guest = None; self.set_ = {}; self.busy = self.under_way = 0; self.slept = []; self.files = self.refuse = self.refuse_file = self.code = self.named = None; self.edits = []
 
     def thread(self, i, by, path, line, body, resolved=False, closer="claudio-michel[bot]", answers=()):
         """As GitHub gives it: whoever resolved it is a "User" there, an App too."""
@@ -58,11 +58,12 @@ class World:
         if q.endswith("/check-runs") and m == "GET": return {"check_runs": self.checks}
         if q.endswith("/check-runs"): return {"id": 900}
         if "/check-runs/" in q: return {"status": "in_progress"}
-        if q.endswith("/issues/3/comments"): return [{"body": f"Last reviewed commit: [x](https://github.com/o/r/commit/{self.last})", "user": {"id": GR}, "updated_at": "2026-01-01T00:00:00Z"}, {"body": f"Last reviewed commit: [x](https://github.com/o/r/commit/{self.base})", "user": {"id": 1}, "updated_at": "2026-01-02T00:00:00Z"}]
+        if q.endswith("/issues/3/comments"): return [{"body": f"Last reviewed commit: [x](https://github.com/o/r/commit/{self.named or self.last})", "user": {"id": GR}, "updated_at": "2026-01-01T00:00:00Z"}, {"body": f"Last reviewed commit: [x](https://github.com/o/r/commit/{self.base})", "user": {"id": 1}, "updated_at": "2026-01-02T00:00:00Z"}]
         if q.endswith("/reviews") and m == "GET": return self.reviews
         if q.endswith("/pulls/3/comments") and len(self.at_files) == self.refuse_file: raise RuntimeError(f"{m} {q}: 422")
         if q.endswith("/reviews") and body["comments"] and self.refuse: raise RuntimeError(f"{m} {q}: {self.refuse}")
         if q.endswith("/events"): return self.events
+        if q == "/graphql" and "userContentEdits" in body["query"]: return {"data": {"repository": {"pullRequest": {"first": {"nodes": self.edits}, "last": {"nodes": self.edits}}}}}
         if q == "/graphql": return {"data": {"repository": {"pullRequest": {"reviewThreads": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": self.threads}}}}}
         return {}
 
@@ -78,7 +79,7 @@ class World:
         if m == "GET" and p == "/runs/r1":
             a = self.answer
             if isinstance(a, dict) and a.get("read", 0) is None: a = {**a, "read": self.words([b for i, b in enumerate(self.sent.values()) if self.there(i)]) + [p for p in R.git(self.d, "diff", "--name-only", "-z", "--no-renames", self.last, self.head).split("\0") if p]}
-            return {"run_id": "r1", "status": self.status, "result": {"output": a if isinstance(a, dict) else None, "final_answer": str(a)} if self.status == "completed" else None}
+            return {"run_id": "r1", "status": self.status, "error": {"code": self.code, "message": "secret words of the server"}, "result": {"output": a if isinstance(a, dict) else None, "final_answer": str(a)} if self.status == "completed" else None}
         if m == "GET" and "&status=" in p:
             if self.under_way: self.under_way -= 1; return {"runs": [{}] * 2}
             return {"runs": []}
@@ -139,7 +140,7 @@ class T(unittest.TestCase):
         w = self.world(more={"gone.py": None}); w.answer = A([F(**gone)], [FIXED | {"status": "not_fixed"}]); w.go(); self.assertIsNone(w.error); c, = w.at_files; self.assertEqual((c["path"], w.posted[0]["comments"]), ("src/a.py", []))
         self.assertEqual(R.beside({"path": "cli.py", "title": "x", "failure": "since gone.py went"}, ["a.py", "src/gone.py"]), "src/gone.py"); self.assertEqual(R.beside({"path": "z", "title": "x", "failure": "y"}, ["a.py"]), "a.py")
         w.threads = [w.thread(201, int(ME), c["path"], None, c["body"])]; w.log = []; w.sent = {}; w.answer = A(); w.go(); self.assertIsNone(w.error)
-        self.assertEqual((w.closed[0]["conclusion"], w.closed[0]["output"]["title"]), ("failure", "3/5")); self.assertIn("Still open from before:\n- `src/a.py`: **P1** **The command still loads it**", w.posted[0]["body"])
+        self.assertEqual((w.closed[0]["conclusion"], w.closed[0]["output"]["title"]), ("failure", "2/5")); self.assertIn("Still open from before:\n- `src/a.py`: **P1** **The command still loads it**", w.posted[0]["body"])
         with tempfile.TemporaryDirectory() as t: w = World(t); w.answer = A([F(**gone)], [FIXED]); w.fail = "POST /repos/o/r/pulls/3/comments"; w.go(); self.unread(w)
 
     def test_strangers(self):
@@ -152,7 +153,7 @@ class T(unittest.TestCase):
         for e in ([], [{**FIXED, "status": "not_fixed"}], [{"id": 1, "status": "fixed", "why": "x"}], [{**FIXED, "line": 60}], [{**FIXED, "path": "nowhere.py"}]):
             with self.subTest(e), tempfile.TemporaryDirectory() as t:
                 w = World(t); w.answer = A(earlier=e, summary="All fixed. Confidence Score: 5/5"); w.go()
-                self.assertEqual((w.closed[0]["conclusion"], w.closed[0]["output"]["title"]), ("failure", "3/5")); self.assertEqual(w.posted[0]["body"].count("Confidence Score:"), 1)
+                self.assertEqual((w.closed[0]["conclusion"], w.closed[0]["output"]["title"]), ("failure", "2/5")); self.assertEqual(w.posted[0]["body"].count("Confidence Score:"), 1)
 
     def test_deleted_file_is_a_mend(self): self.assertTrue(R.mended({"status": "fixed", "path": "g"}, {}, {"g": None})); self.assertFalse(R.mended({"status": "fixed", "path": "g"}, {}, {"g": []}))
 
@@ -165,6 +166,31 @@ class T(unittest.TestCase):
             with self.subTest(k), tempfile.TemporaryDirectory() as t:
                 w = World(t); w.answer = A(earlier=[FIXED]); vars(w).update(k); w.go(); self.assertEqual([c["conclusion"] for c in w.closed], ["failure"])
                 if "fail" not in k: self.unread(w)
+
+    def test_a_blocked_start_says_so(self):
+        """What AgentRun's check stops is red, told in our own words, and not asked again by the program."""
+        for code, words in (("moderated", "check of what is sent"), ("other", "without an answer"), (None, "without an answer")):
+            with self.subTest(code), tempfile.TemporaryDirectory() as t: w = World(t); w.status, w.code = "failed", code; w.go(); self.unread(w); self.assertEqual(len(w.runs), 1); self.assertIn(words, w.told[0]); self.assertNotIn("secret words", w.told[0] + str(w.closed) + str(w.out))
+
+    def test_the_other_reviewer_was_first(self):
+        """Its one summary already names the head: the commit before stands in the comment's history alone, in its own words alone."""
+        line = lambda s: f"Last reviewed commit: [x](https://github.com/o/r/commit/{s})"
+        note = lambda *E, by=GR: {"author": {"login": "other", "databaseId": by}, "userContentEdits": {"nodes": [{"editedAt": f"2026-01-0{d}T00:00:00Z", "editor": {"login": who}, "diff": x} for d, who, x in E]}}
+        for name, edits, read in (("kept", lambda w: [note((3, "other", line(w.head)), (1, "other", line(w.last)), (2, "other", line(w.last)))], True), ("none", lambda w: [], False), ("no history", lambda w: [{"author": None, "userContentEdits": None}, note((3, "other", line(w.head)))], False),
+                                  ("a person's words", lambda w: [note((1, "someone", line(w.last)), (3, "other", line(w.head)))], False), ("a stranger's comment", lambda w: [note((1, "other", line(w.last)), by=7)], False)):
+            with self.subTest(name), tempfile.TemporaryDirectory() as t:
+                w = World(t); w.named = w.head; w.edits = edits(w); w.answer = A(earlier=[FIXED])
+                old = w.gh; w.gh = lambda m, p, body=None, **k: [c for c in old(m, p, body, **k) if c["user"]["id"] != 1] if m == "GET" and p.split("?")[0].endswith("/issues/3/comments") else old(m, p, body, **k)
+                w.go()
+                if read: self.assertIsNone(w.error); self.assertEqual(len(w.runs), 1); self.assertIn(w.last, str(w.runs))
+                else: self.unread(w); self.assertEqual(w.runs, []); self.assertIn("nothing was pushed since", w.told[0])
+        w = self.world(); w.edits = [note((1, "other", line(w.last)), (5, "other", line(w.last)))]; self.assertEqual([d for d, _ in R.wordings(w.gh, REPO, 3, [str(GR)])], ["2026-01-01T00:00:00Z"])
+
+    def test_score(self):
+        """What is still open weighs as it did when it was new; a grade nobody can read weighs as a P1."""
+        old = lambda *g: [{"grade": x} for x in g]; new = lambda *g: [{"priority": x} for x in g]
+        for f, left, want in (((), (), 5), (("P2",), (), 4), (("P1",), (), 2), (("P0",), (), 1), ((), ("P0",), 1), ((), ("P1",), 2), ((), ("unknown",), 2), ((), ("P2",), 3), (("P2",), ("P2",), 3), (("P2",), ("P2", "P0"), 1)):
+            with self.subTest(new=f, old=left): self.assertEqual(R.score(new(*f), old(*left)), want)
 
     def test_too_long(self):
         calls = []; clock = iter(range(0, 10**6, 400)).__next__

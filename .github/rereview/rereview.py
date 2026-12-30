@@ -276,9 +276,9 @@ def checked(a, open_, files, since=lambda o: {}, names=(), words=()):
 
 
 def score(findings, left):
-    """Counted here from what is open, never read from the answer: 5 is nothing open, 1 a P0."""
+    """Counted here from what is open, never read from the answer: 5 is nothing open, 1 a P0, new or old."""
     if not findings and not left: return 5
-    p = {f["priority"] for f in findings}
+    p = {f["priority"] for f in findings} | {o["grade"] if o["grade"] in ("P0", "P1", "P2") else "P1" for o in left}
     return 1 if "P0" in p else 2 if "P1" in p else 3 if left else 4
 
 
@@ -377,6 +377,25 @@ def threads(gh, repo, n):
         c = t["pageInfo"]["endCursor"]
 
 
+EDITS = """query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){first:comments(first:50){nodes{...c}}last:comments(last:50){nodes{...c}}}}}fragment c on IssueComment{author{login ...on Bot{databaseId}...on User{databaseId}}userContentEdits(first:100){nodes{editedAt editor{login} diff}}}"""
+
+
+def wordings(gh, repo, n, readers):
+    """[(when, text)]: how a reader's own comments read before it wrote them anew, each commit where it was named first. The
+    other reviewer keeps one summary and overwrites it: once it has read the head too, only here stands what it read before."""
+    o, r = repo.split("/"); out, seen = [], set()
+    try: L = gh("POST", "/graphql", {"query": EDITS, "variables": {"o": o, "r": r, "n": n}})["data"]["repository"]["pullRequest"]; L = L["first"]["nodes"] + L["last"]["nodes"]  # its summary is among the first
+    except (RuntimeError, KeyError, TypeError): return []  # then the comments count as they stand now
+    for c in L:
+        a = c["author"] or {}
+        if str(a.get("databaseId")) not in readers: continue
+        for e in sorted((c.get("userContentEdits") or {}).get("nodes") or [], key=lambda e: e["editedAt"]):
+            if (e["editor"] or {}).get("login") != a["login"]: continue  # somebody else's words in its comment
+            now = last_read([(e["editedAt"], e["diff"])], "", lambda s: True)[0]
+            if now and now not in seen: seen.add(now); out.append((e["editedAt"], e["diff"]))
+    return out
+
+
 class People:
     """Who somebody is, asked once each. GitHub calls an App a "User" too where it says who resolved a thread, so nothing
     is taken from there but the login. What cannot be read is nobody."""
@@ -458,6 +477,10 @@ def reviewer(ar):
     return found[0]
 
 
+# Words of our own for how a run can end: the server's never reach the pull request. A refused start is not asked again by itself.
+ENDED = {"moderated": "AgentRun's check of what is sent stopped the review before it began, and it was not asked again"}
+
+
 def ask(ar, agent, revision, code, text, key, cap, minutes, egress, sleep=lambda s: time.sleep(s), clock=time.monotonic):
     """One run, from its files to its answer. The run stays as the record of what was said and what it cost; the code goes:
     the files are deleted whatever happened."""
@@ -480,7 +503,7 @@ def ask(ar, agent, revision, code, text, key, cap, minutes, egress, sleep=lambda
             while True:
                 r = patient("GET", f"/runs/{run}")
                 if r["status"] == "completed": answer = (r["result"] or {}).get("output"); break
-                if r["status"] in ("failed", "cancelled", "input_required"): raise Stop("the review ended without an answer")
+                if r["status"] in ("failed", "cancelled", "input_required"): raise Stop(ENDED.get(str((r.get("error") or {}).get("code")), "the review ended without an answer"))
                 if clock() > end: raise Stop("the review took too long")
                 sleep(5)
         except RuntimeError as e: print("agentrun answered", str(e).rsplit(" ", 1)[-1]); raise Stop("the reviewer could not be reached")
@@ -552,9 +575,9 @@ def main_run():
         if T is None: raise Stop("GitHub did not list the threads")
         d = env("CODE_DIR"); known = lambda s: _have(d, s); fetch = lambda *s: git(d, "fetch", "-q", "--no-tags", "--no-recurse-submodules", "origin", *s)
         fetch(head, pull["base"]["sha"]); base = git(d, "merge-base", head, pull["base"]["sha"]).strip()
-        said = sorted([(y["updated_at"], y["body"]) for y in gh.pages(f"/repos/{repo}/issues/{n}/comments") if str(y["user"]["id"]) in readers] + [(y["submitted_at"], y["body"]) for y in gh.pages(f"/repos/{repo}/pulls/{n}/reviews") if str(y["user"]["id"]) in readers and y["submitted_at"]], key=lambda y: y[0])
+        said = sorted([(y["updated_at"], y["body"]) for y in gh.pages(f"/repos/{repo}/issues/{n}/comments") if str(y["user"]["id"]) in readers] + [(y["submitted_at"], y["body"]) for y in gh.pages(f"/repos/{repo}/pulls/{n}/reviews") if str(y["user"]["id"]) in readers and y["submitted_at"]] + wordings(gh, repo, n, readers), key=lambda y: y[0])
         last, when = last_read(said, head, known)
-        if not last: raise Stop("no earlier review of this pull request was found")
+        if not last: raise Stop("nothing was pushed since the last review" if head in str(said) else "no earlier review of this pull request was found")
         if any(x["event"] in ("base_ref_changed", "automatic_base_change_succeeded") and _t(x["created_at"]) > _t(when) - 1800 for x in gh.pages(f"/repos/{repo}/issues/{n}/events")): raise Stop("its base branch was changed since the last review")  # half an hour: that review may have begun before
         settled = {int(i) for b in gh.pages(f"/repos/{repo}/pulls/{n}/reviews") if str(b["user"]["id"]) == me for i in re.findall(r"<!-- settled:(\d+) -->", b["body"] or "")}
         open_, by_person = earlier(T, readers, me, settled, people)
