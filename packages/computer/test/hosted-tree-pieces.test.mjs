@@ -336,11 +336,15 @@ test("a file that ends every tar it is in costs its own directory alone: the res
 });
 
 test("a few changed files in a large saved folder are read on their own, and a new directory beside a large saved file is not read with it", async (t) => {
-	const saved = { ...spread(0, 200), "/work/tree/saved.bin": bytesOf(400_000, 5) };
+	const saved = { ...spread(0, 200), "/work/tree/saved.bin": Buffer.alloc(9_000_000, 5) };
 	const { connection, m } = await world(t, saved);
 	const { sync, asked, reads, puts, list } = await folder(connection, saved);
 	assert.equal((await sync.sync()).ok, true);
+	// Files as new as the newest are read a second time by the first sync a second later: here, before what is counted.
+	await new Promise((done) => setTimeout(done, 1_100));
+	assert.equal((await sync.sync()).ok, true);
 	asked.length = 0;
+	reads.length = 0;
 	const changed = Object.keys(spread(7, 8)).slice(0, 3);
 	for (const path of changed) m.files.set(path, Buffer.from("other\n"));
 	list({ ...saved, ...Object.fromEntries(changed.map((path) => [path, Buffer.from("other\n")])) }, (path) => (changed.includes(path) ? 5_000 : 1));
@@ -348,14 +352,137 @@ test("a few changed files in a large saved folder are read on their own, and a n
 	assert.equal((await sync.sync()).ok, true);
 	assert.deepEqual([asked, [...reads].sort()], [[], changed]);
 	assert.deepEqual(puts().slice(before).sort(), changed.map((path) => path.slice("/work/".length)));
-	// Many files, few bytes: most of its files are new, most of its bytes are saved.
-	const more = spread(200, 500);
+	const more = spread(200, 202);
 	for (const [path, bytes] of Object.entries(more)) m.files.set(path, bytes);
 	list({ ...saved, ...more }, (path) => (changed.includes(path) ? 5_000 : 1));
 	before = puts().length;
 	assert.equal((await sync.sync()).ok, true);
 	assert.ok(!asked.includes("/work/tree"), "the saved bytes would come along");
 	assert.deepEqual(puts().slice(before).sort(), names(more));
+});
+
+/** `count` files spread evenly over 60 directories of /work/tree, as a program that fills them all in turn leaves them. */
+const evenly = (from, to, size = 300) => Object.fromEntries(Array.from({ length: to - from }, (_, n) => n + from).map((n) => [`/work/tree/p${String(n % 60).padStart(2, "0")}/lib${n % 3}/f${String(n).padStart(4, "0")}.bin`, Buffer.alloc(size, n % 251)]));
+
+test("a folder saved while it was filled, more than half of every directory of it, comes whole by one tar: nothing singly, nothing put twice, only what is saved counted as read", async (t) => {
+	const all = evenly(0, 1500);
+	const { fake, connection, m, slow } = await world(t, all);
+	const { sync, asked, reads, puts, list } = await folder(connection, evenly(0, 930));
+	assert.equal((await sync.sync()).ok, true);
+	asked.length = 0;
+	list(all);
+	const before = puts().length;
+	const taken = [];
+	assert.equal((await sync.sync({ taken: (bytes) => taken.push(bytes) })).ok, true);
+	assert.deepEqual([asked, reads], [["/work/tree"], []]);
+	assert.deepEqual(puts().slice(before).sort(), names(evenly(930, 1500)));
+	assert.equal(taken.at(-1), 570 * 300, "what the tar brought beside them is given back");
+	assert.equal(slow(), 0);
+	assert.equal(fake.trees.length, 2);
+	assert.deepEqual(await left(m), []);
+});
+
+test("where no copy of such a folder can be made, its new files alone are read, and the daemon's own tar of it is not", async (t) => {
+	for (const how of ["fail", { failsAt: 2 }]) {
+		const all = evenly(0, 1500);
+		let broken = false;
+		const { connection, m, slow } = await world(t, all, { treePieces: () => (broken ? how : "ok"), tree: { pieceBytes: 256 * 1024 } });
+		const { sync, asked, reads, puts, list } = await folder(connection, evenly(0, 930));
+		assert.equal((await sync.sync()).ok, true);
+		asked.length = 0;
+		broken = true;
+		list(all);
+		const before = puts().length;
+		const slowBefore = slow();
+		assert.equal((await sync.sync()).ok, true);
+		assert.deepEqual(puts().slice(before).sort(), names(evenly(930, 1500)), JSON.stringify(how));
+		assert.deepEqual([...new Set(asked)], ["/work/tree"], JSON.stringify(how));
+		assert.ok(reads.length > 0 && reads.every((path) => path in evenly(930, 1500)), JSON.stringify(how));
+		// The daemon answers a pull's first read before its tar is known to be no copy.
+		assert.ok(slow() - slowBefore <= 1, `${slow() - slowBefore} reads of the daemon's tar`);
+		assert.deepEqual(await left(m), [], JSON.stringify(how));
+	}
+});
+
+test("an archive of such a folder that would pass what a sync reads by a file nobody wants of it fails no save: its new files are read on their own", async (t) => {
+	const all = evenly(0, 1500);
+	let grown = false;
+	// A saved file of it, by the archive's word as large as all a sync may read.
+	const download = async (own, ...rest) => (grown ? lying("p00/lib0/f0000.bin", SYNC_MAX_BYTES + 1) : own(...rest));
+	const { connection, m, slow } = await world(t, all, { download, tree: { pieceBytes: 8 * 1024 * 1024 } });
+	const { sync, asked, reads, puts, list } = await folder(connection, evenly(0, 930));
+	assert.equal((await sync.sync()).ok, true);
+	asked.length = 0;
+	grown = true;
+	list(all);
+	const before = puts().length;
+	const taken = [];
+	const synced = await sync.sync({ taken: (bytes) => taken.push(bytes) });
+	assert.deepEqual([synced.ok, synced.error?.message], [true, undefined]);
+	assert.deepEqual([asked, [...reads].sort()], [["/work/tree"], Object.keys(evenly(930, 1500)).sort()]);
+	assert.deepEqual(puts().slice(before).sort(), names(evenly(930, 1500)));
+	assert.equal(taken.at(-1), 570 * 300);
+	assert.equal(slow(), 0);
+	assert.deepEqual(await left(m), []);
+});
+
+test("a log written while such a folder's tar is made costs nothing where it grows; where it shrinks the tar is made twice more, then what is missing is read on its own, and each file is put once", async (t) => {
+	const log = "/work/tree/build.log";
+	for (const how of ["grows", "shrinks"]) {
+		const first = { ...evenly(0, 930), [log]: bytesOf(100_000, 5) };
+		const all = { ...evenly(0, 1500), [log]: bytesOf(200_000, 5) };
+		let broken = false;
+		const { connection, m, slow } = await world(t, all, { treePieces: () => (broken ? { failsAt: 3 } : "ok"), tree: { pieceBytes: 256 * 1024 } });
+		const { sync, asked, reads, puts, list } = await folder(connection, first);
+		assert.equal((await sync.sync()).ok, true);
+		asked.length = 0;
+		reads.length = 0;
+		broken = how === "shrinks";
+		// Longer by now than its listing says.
+		m.files.set(log, bytesOf(210_000, 5));
+		list(all, (path) => (path === log ? 2 : 1));
+		const before = puts().length;
+		assert.equal((await sync.sync()).ok, true, how);
+		assert.deepEqual(puts().slice(before).sort(), names({ ...evenly(930, 1500), [log]: 1 }), how);
+		assert.deepEqual(asked, Array(how === "grows" ? 1 : 3).fill("/work/tree"), how);
+		if (how === "grows") assert.deepEqual(reads, []);
+		else assert.ok(reads.length > 0 && reads.length < 570, `${reads.length} read on their own`);
+		assert.equal(slow(), 0, how);
+		assert.deepEqual(await left(m), [], how);
+	}
+});
+
+test("where the new files are all in one of two folders, that one is the tar, and the other, saved, does not come along", async (t) => {
+	const saved = { "/work/tree/other/big.bin": Buffer.alloc(6_000_000, 7) };
+	const inOne = (from, to) => Object.fromEntries(Object.entries(evenly(from, to)).map(([path, bytes]) => [path.replace("/work/tree/", "/work/tree/one/"), bytes]));
+	const all = { ...saved, ...inOne(0, 600) };
+	const { connection } = await world(t, all);
+	const { sync, asked, reads, puts, list } = await folder(connection, { ...saved, ...inOne(0, 400) });
+	assert.equal((await sync.sync()).ok, true);
+	asked.length = 0;
+	list(all);
+	const before = puts().length;
+	assert.equal((await sync.sync()).ok, true);
+	assert.deepEqual([asked, reads], [["/work/tree/one"], []]);
+	assert.deepEqual(puts().slice(before).sort(), names(inOne(400, 600)));
+});
+
+test("a hundred small files changed in a large saved folder are read on their own", async (t) => {
+	const saved = { ...evenly(0, 1500), "/work/tree/saved.bin": Buffer.alloc(16_000_000, 7) };
+	const { connection, m } = await world(t, saved);
+	const { sync, asked, reads, puts, list } = await folder(connection, saved);
+	assert.equal((await sync.sync()).ok, true);
+	await new Promise((done) => setTimeout(done, 1_100));
+	assert.equal((await sync.sync()).ok, true);
+	asked.length = 0;
+	reads.length = 0;
+	const changed = Object.fromEntries(Object.keys(evenly(0, 100)).map((path) => [path, Buffer.from("other\n")]));
+	for (const [path, bytes] of Object.entries(changed)) m.files.set(path, bytes);
+	list({ ...saved, ...changed }, (path) => (path in changed ? 5_000 : 1));
+	const before = puts().length;
+	assert.equal((await sync.sync()).ok, true);
+	assert.deepEqual([asked, [...reads].sort()], [[], Object.keys(changed).sort()]);
+	assert.deepEqual(puts().slice(before).sort(), names(changed));
 });
 
 test("a folder over the most entries is never read whole, and what is left out of it is not put", async (t) => {
