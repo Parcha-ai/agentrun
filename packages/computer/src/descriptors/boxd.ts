@@ -14,6 +14,8 @@ export const BOXD = defineProvider({
 		{ name: "BOXD_ORG", option: "org", required: false },
 		{ name: "BOXD_REGION", option: "region", required: false },
 	],
+	// What the provider says that is no failure.
+	notes: { option: "onNote" },
 	metered: true,
 	// Its create sizes every VM with the provider's own vcpu and memory options, never a request's (size catalog 12-07:
 	// not honored by the adapter).
