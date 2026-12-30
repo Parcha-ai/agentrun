@@ -67,6 +67,14 @@ const REST_MS = 12_000;
 const AT_ONCE = 8;
 after(closeOpenSessions);
 
+/** Runs every step, also after one threw, then throws what the first one threw; each later error is told to `say`. */
+async function everyStep(steps, say = console.error) {
+  const errors = [];
+  for (const step of steps) await Promise.resolve().then(step).catch((error) => errors.push(error));
+  for (const error of errors.slice(1)) say("a later step of the clean-up failed too:", error);
+  if (errors.length > 0) throw errors[0];
+}
+
 /** The sandbox: a command of `make-files` writes `files` files of its own name into the run's folder once it is up, and
  *  runs until it is sent KILL; one of `make-soon` writes them and ends by itself. `output`: what each says on its stdout,
  *  at once. `seen.lost`: every sandbox is gone; `seen.root`: the last one's folder; `seen.ran`: each command's name, start
@@ -185,13 +193,19 @@ async function started(t, { where = "runner", files, putMs, commands = 1, park =
   });
   let runner;
   let over = false;
+  /** The loops' runs that have not ended yet. */
+  const going = new Set();
   t.after(async () => {
     over = true;
-    await runner?.close().catch(() => {});
-    await gw.close();
-    await store.close().catch(() => {});
-    await server.close().catch(() => {});
-    rmSync(dir, { recursive: true, force: true });
+    await everyStep([
+      () => runner?.close(),
+      // Every loop's run ends before its folder goes.
+      () => until(() => going.size === 0, "every loop's run has ended", 30_000),
+      () => gw.close(),
+      () => store.close(),
+      () => server.close(),
+      () => rmSync(dir, { recursive: true, force: true }),
+    ]);
   });
   await server.agents.create({ id: "agent-1", name: "Box" }, { id: "rev-1", kind: "agentic", body: { instructions: "Work.", tools: ["bash", "ask_person"], computer: { kind: "sandbox", provider: "daytona" } } });
   await putSealedKey(server, SEAL_KEY, "ANTHROPIC_API_KEY", `not-a-secret-${"early-answer"}`);
@@ -253,7 +267,19 @@ async function started(t, { where = "runner", files, putMs, commands = 1, park =
       if (idle) return { ...spec, attached: { held: () => false, used: () => {}, idle: () => true } };
       return spec;
     }) : undefined) });
-  runner = startRunner({ store, name: "runner-a", ...TIMING, createLoop, onEvent: (event) => void events.push(event), runEnded: runEndComputers({ store, computers: { ...computerDeps, keyOf: async () => "fake-test-key" }, log, env, sealKey: SEAL_KEY, retryMs: 50 }) });
+  const watched = (loopDeps) => {
+    const loop = createLoop(loopDeps);
+    const start = loop.start.bind(loop);
+    loop.start = (claim) => {
+      const run = start(claim);
+      going.add(run);
+      const ended = () => going.delete(run);
+      void run.then(ended, ended);
+      return run;
+    };
+    return loop;
+  };
+  runner = startRunner({ store, name: "runner-a", ...TIMING, createLoop: watched, onEvent: (event) => void events.push(event), runEnded: runEndComputers({ store, computers: { ...computerDeps, keyOf: async () => "fake-test-key" }, log, env, sealKey: SEAL_KEY, retryMs: 50 }) });
   /** The run once it rests in one of `states`. */
   const rested = async (...states) => {
     const row = await until(async () => {
@@ -417,6 +443,18 @@ describe("a run's end behind a command's early answer", { concurrency: 7 }, () =
   });
 });
 
+test("a clean-up step that throws leaves no later one out: the first error is thrown, each later one is told", async () => {
+  const [ran, told] = [[], []];
+  const fails = (words) => async () => {
+    ran.push(words);
+    throw new Error(words);
+  };
+  const steps = [() => ran.push("before"), fails("first"), fails("second"), () => ran.push("after")];
+  await assert.rejects(everyStep(steps, (_, error) => told.push(error.message)), { message: "first" });
+  assert.deepEqual(ran, ["before", "first", "second", "after"]);
+  assert.deepEqual(told, ["second"]);
+});
+
 /** The file of the whole output the last command's answer names, in the run's folder. */
 const outputFile = (run) => /\.agentrun\/output\/[0-9a-f]+\.log/.exec(run.answer.words)?.[0];
 const LONG = Array.from({ length: 20_000 }, (_, n) => `line ${n}\n`).join("");
@@ -475,6 +513,9 @@ describe("what comes after a command's early answer", { concurrency: 4 }, () => 
 
     /** The run in the wait before this park, and every state it reads in from then on. */
     const inWait = async (t) => {
+      // Registered ahead of started()'s clean-up: Node skips the hooks after one that throws.
+      let look;
+      t.after(() => clearInterval(look));
       const run = await started(t, { files: 400, putMs: 400, ...how });
       await until(() => run.seen.killed > 0, "the command is stopped at its limit", 60_000);
       // The cap parks the run before the model is sent the answer; else the model is sent it, replies, and the wait begins.
@@ -482,8 +523,7 @@ describe("what comes after a command's early answer", { concurrency: 4 }, () => 
       assert.equal(run.answer.at === undefined, why === "the cost cap", "the model was sent the answer, but for the cap");
       assert.ok(saved(run) < run.all / 2, `${saved(run)} of ${run.all} files are in the store`);
       const states = [];
-      const look = setInterval(() => void run.server.runs.get(RUN).then((row) => states.at(-1) !== row.state && states.push(row.state), () => {}), 10);
-      t.after(() => clearInterval(look));
+      look = setInterval(() => void run.server.runs.get(RUN).then((row) => states.at(-1) !== row.state && states.push(row.state), () => {}), 10);
       return { run, states };
     };
 

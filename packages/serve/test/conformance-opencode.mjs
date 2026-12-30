@@ -70,8 +70,8 @@ export const openSessions = new Set();
 const harnesses = new Set();
 const dirs = [];
 export async function closeOpenSessions() {
-  for (const session of [...openSessions]) await session.close().catch(() => undefined);
-  for (const harness of [...harnesses]) await harness.close().catch(() => undefined);
+  await Promise.all([...openSessions].map((session) => session.close().catch(() => undefined)));
+  await Promise.all([...harnesses].map((harness) => harness.close().catch(() => undefined)));
   harnesses.clear();
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 }
