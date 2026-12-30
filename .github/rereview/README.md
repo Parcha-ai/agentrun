@@ -32,9 +32,12 @@ The key opens the whole workspace, not the reviewer's agent alone. So the worksp
 repository, and adds nothing to its agents: no instructions, skills, connections, memory or shared disk.
 
 **In a workspace shared with other work**, one key is enough, `REREVIEW_AGENTRUN_KEY` in the environment `rereview`. Make
-the agent once with `setup_agent.py` and a key of your own, open the environment to the default branch alone before the key goes in, leave
-`REREVIEW_CLEANUP` off, and set `REREVIEW_ON` to `on`. The clean-up key could delete the others' runs, so it is not made. If
-the workspace tops itself up, its balance is no limit: what holds is the most for one review and two at once.
+the agent once with a key of your own that has `agentrun:deploy`: put it in the variable `AGENTRUN_API_KEY`, set
+`AGENTRUN_BASE_URL=https://api.agentrun.ai/v2`, and run `python3 -I .github/rereview/setup_agent.py`. Open the environment to
+the default branch alone before the reviewer's key goes in, leave `REREVIEW_CLEANUP` off, and set `REREVIEW_ON` to `on`. The
+clean-up key could delete the others' runs, so it is not made. If the workspace tops itself up, its balance is no limit. What
+holds is the most for one review. Two at once is a rule each review checks before it starts, so reviews that look in the same
+moment can pass it together; `DAY_USD` limits a day in the same way.
 
 **In a workspace of its own**, with money paid in and no automatic top-up, its balance is the last limit. Run `bash setup.sh` as
 an admin of the repository. It asks for the keys, shows none of them, makes the three environments for the default branch alone,
