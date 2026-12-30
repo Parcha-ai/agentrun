@@ -874,6 +874,7 @@ export interface components {
     tool_quotas?: boolean;
     run_tool_denies?: boolean;
     tool_quota_check?: boolean;
+    cancel_at_once?: boolean;
     message_check?: boolean;
     run_onepassword?: boolean;
     empty_run_secrets?: boolean;
@@ -1422,6 +1423,10 @@ export interface components {
       calls: number;
     }[];
     after_message_id?: string | null;
+    saving?: {
+      state: "saving";
+      since: string;
+    };
     folder_sync_failed?: {
       reason: "timeout" | "computer_gone" | "failed";
       message: string;

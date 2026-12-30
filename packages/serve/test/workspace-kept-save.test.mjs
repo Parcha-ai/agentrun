@@ -4,13 +4,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { folderSyncFailedOf } from "../dist/run-view.js";
-import { KEEP_MS, keptKeyOf, leftToPerson, sweepKept, UNSAVED_TRIES_MS } from "../dist/workspace/computer-kept.js";
-import { archilWorkspace, runKey } from "../dist/workspace/index.js";
-import { saveKeptNow, saveTries } from "../dist/workspace/kept-save.js";
+import { KEEP_MS, keptKeyOf, leftToPerson } from "../dist/workspace/computer-kept.js";
+import { runKey } from "../dist/workspace/index.js";
+import { saveKeptNow } from "../dist/workspace/kept-save.js";
 import { unsavedRun } from "./workspace-unsaved-run.mjs";
 
 const ROOT = runKey("acme", "run-1");
-const SAVED = "unsaved_files_save";
 
 /** A run over, its last save failed and its computer kept; the disk takes writes again. `save(more)`: one save now. */
 async function keptRun(t, { patch = { state: "ended", outcome: "completed" }, ...options } = {}) {
@@ -19,15 +18,9 @@ async function keptRun(t, { patch = { state: "ended", outcome: "completed" }, ..
   one.disk.away = true;
   assert.equal(await one.end(first, patch, { said: true }), true, one.log.join("\n"));
   one.disk.away = false;
-  const deps = {
-    store: one.store, log: (line) => one.log.push(line), revokeMount: async () => {},
-    providerOf: async (id) => (id === "daytona" ? one.account.provider : undefined),
-    folderOf: async (run) => archilWorkspace(one.disk, runKey("acme", run.id)).syncStore(),
-  };
-  const text = (path) => { const at = one.disk.files.get(`${ROOT}/${path}`); return at && Buffer.from(at).toString(); };
+  const deps = one.saves();
   const lost = async () => folderSyncFailedOf(await one.entries()) !== undefined;
-  const rows = async () => (await one.store.settings.all({ prefix: "computer_unsaved" })).map(({ key }) => key);
-  return { ...one, deps, lost, rows, save: (more) => saveKeptNow(deps, "run-1", more), text };
+  return { ...one, deps, lost, rows: one.notes, save: (more) => saveKeptNow(deps, "run-1", more) };
 }
 
 test("the folder of a run that is over is saved out of its kept computer: every file is there, the run no longer says any may be missing, and the computer goes", async (t) => {
@@ -46,7 +39,7 @@ test("the folder of a run that is over is saved out of its kept computer: every 
   assert.equal(await one.row(), undefined);
 });
 
-for (const [how, patch] of [["failed", { state: "failed" }], ["was stopped by a person", { state: "stopped", outcome: "stopped" }]])
+for (const [how, patch] of [["failed", { state: "failed" }], ["was cancelled", { state: "stopped", outcome: "cancelled" }], ["was stopped by a person", { state: "stopped", outcome: "stopped" }]])
   test(`a run that ${how} has its files saved the same way`, async (t) => {
     const one = await keptRun(t, { patch });
     assert.equal(await one.save(), "saved");
@@ -139,7 +132,7 @@ test("what a person changed, added or removed on the disk since the run's end st
   await byPerson(one, "added.txt", "a person's too\n");
   await byPerson(one, "removed.txt");
   assert.equal(await one.save(), "not_saved");
-  assert.deepEqual(["changed.txt", "added.txt", "removed.txt", "plain.txt", "last.txt"].map(one.text), ["a person's\n", "a person's too\n", undefined, "the run's plain.txt\n", "made up, last\n"]);
+  assert.deepEqual(["changed.txt", "added.txt", "removed.txt", "plain.txt", "last.txt"].map((path) => one.text(path)), ["a person's\n", "a person's too\n", undefined, "the run's plain.txt\n", "made up, last\n"]);
   assert.equal(await one.lost(), true, "the run says still that files may be missing");
   assert.equal((await one.row()).id, "c1");
 
@@ -147,7 +140,7 @@ test("what a person changed, added or removed on the disk since the run's end st
   await one.store.runs.reopen("run-1", { kind: "steer", body: { text: "go on" } });
   const next = await one.turn("runner-b");
   await next.got.finalSync.open();
-  assert.deepEqual(["changed.txt", "added.txt", "removed.txt"].map(one.text), ["a person's\n", "a person's too\n", undefined]);
+  assert.deepEqual(["changed.txt", "added.txt", "removed.txt"].map((path) => one.text(path)), ["a person's\n", "a person's too\n", undefined]);
   // From there on the folder is the turn's: what it writes there is saved.
   const { client } = next.got.computer.computer;
   assert.equal((await client.call("files.write", { path: "/workspace/changed.txt", data: Buffer.from("written in the next turn\n").toString("base64") })).ok, true);
@@ -167,33 +160,6 @@ test("a person's change waits for a save under way, and is free without one or o
   land();
   await saving;
   assert.equal(await ask(), "free");
-});
-
-test("the janitor saves it at a minute and at five, each once whichever server comes first, and no more once it is saved", async (t) => {
-  const one = await keptRun(t);
-  const [first, second] = [saveTries(one.deps), saveTries(one.deps)];
-  const pass = async (save) => sweepKept({ settings: one.store.settings, runs: one.store.runs, now: one.clock.now, providerOf: one.deps.providerOf, log: one.deps.log, save });
-  const said = async (n) => {
-    for (let i = 0; i < 300 && one.lines(SAVED).length < n; i++) await new Promise((resolve) => setTimeout(resolve, 10));
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    return one.lines(SAVED).map((line) => line.outcome);
-  };
-  const start = (await one.row()).until - KEEP_MS;
-  assert.equal((await pass(first)).next, start + UNSAVED_TRIES_MS[0], "woken for the first try");
-  assert.deepEqual(await said(0), []);
-  one.disk.away = true;
-  one.clock.now += UNSAVED_TRIES_MS[0];
-  assert.equal((await pass(first)).next, start + UNSAVED_TRIES_MS[1]);
-  await pass(second);
-  assert.deepEqual(await said(1), ["not_saved"]);
-  await pass(second);
-  assert.deepEqual(await said(1), ["not_saved"]);
-  one.disk.away = false;
-  one.clock.now = start + UNSAVED_TRIES_MS[1];
-  await pass(second);
-  assert.deepEqual(await said(2), ["not_saved", "saved"]);
-  await pass(first);
-  assert.deepEqual([await one.row(), one.account.calls, await one.rows()], [undefined, [["create", "c1"], ["delete", "c1"]], []]);
 });
 
 test("a run that kept no computer for its files has none to save", async (t) => {

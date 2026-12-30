@@ -29,7 +29,7 @@ import type { TriggerTargets } from "../trigger-targets.js";
 import type { Triggers } from "../triggers.js";
 import { endTeam } from "../team-stop.js";
 import { RUN_STOPPED, WAKE_ARCHIVED, WAKE_CANCELLED, WAKE_WORDS, wakeOf } from "../run-wakes.js";
-import { runTeams, runWakes } from "../env-switch.js";
+import { keepsUnsaved, runTeams, runWakes } from "../env-switch.js";
 import { givePlace } from "../given-place.js";
 import { ID, isObject, type Json, unknownFields } from "../validate.js";
 import { workspaceNow } from "../workspace-scope.js";
@@ -43,6 +43,7 @@ const NOTE_REFUSED: Readonly<Record<HostDriven, string>> = {
 };
 const HOST_FIRING_ONLY = "trigger_firing is taken only from the launch hook's host: a request a server token (AGENTRUN_TOKENS) opened, naming no person (no AgentRun-Caller). A key made in the console, a console or owner session, or a server token sent for a person can't deliver a trigger's message.";
 
+const HOST_AT_ONCE_ONLY = "at_once is taken only from this server's own token, sent for no person: cancel the run without it, and its computer goes once its files are saved";
 const HOST_REVISION_ONLY = "revision and effort are taken only from the launch hook's host: a request a server token (AGENTRUN_TOKENS) opened, naming no person (no AgentRun-Caller). It decides which version of its agent a run goes on with.";
 
 type Answer = { status: number; body: unknown; headers?: Record<string, string> };
@@ -120,15 +121,26 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
   bodyOf, refuseHarness, handedBy, handedLaunchSecrets, byHost, byServerToken, messageSeal, keyMove, signInMove, revisionMove,
   triggers, targets, runWrite, cutHeld, heldValues, serverSecrets, beforeSubmit, env, sealKey, purgeInTurn, checkMessage, messageFilesOn, filesUnchecked, messageFiles, deviceAnswersOn,
 }: RunCommandDeps<Handed>) {
+  /** Whether a cancel says `at_once`: the run's computer goes with its turn, whatever its last save left. The host's alone
+   *  (byHost). */
+  function atOnceIn(req: IncomingMessage, url: URL): boolean {
+    const asked = url.searchParams.get("at_once");
+    if (asked === null || asked === "false") return false;
+    if (asked !== "true") throw invalid([{ field: "at_once", reason: "wrong_type", message: "at_once is true or false" }]);
+    if (!byHost(req)) throw new ApiError("forbidden", HOST_AT_ONCE_ONLY, { fields: [{ field: "at_once", reason: "forbidden", message: HOST_AT_ONCE_ONLY }] });
+    return true;
+  }
+
   /** A stop or a cancel, once under its Idempotency-Key. The key's origin is kept on the command itself (sendEnd), so a
    *  retry after a restart, or on another server on the store, finds it there and never ends a turn started since. */
   async function endOnce(req: IncomingMessage, res: ServerResponse, url: URL, run: RunMoment, kind: "stop" | "cancel", end: (request: EndRequest) => Promise<Answer & { replayed?: { readonly sentAt: number } }>) {
     const lastMessageId = url.searchParams.get("last_message_id") ?? undefined;
     if (lastMessageId === "") throw invalid([{ field: "last_message_id", reason: "empty", message: "last_message_id is a message's id, or none for a run that has taken no message since its start" }]);
     // `by_host`, which an earlier version took, changes nothing: named here for a repeat of a stop that had it.
-    const target = { ...(lastMessageId === undefined ? {} : { last_message_id: lastMessageId }), ...(kind === "stop" && url.searchParams.get("by_host") === "true" ? { by_host: true } : {}) };
+    const atOnce = kind === "cancel" && atOnceIn(req, url);
+    const target = { ...(atOnce ? { at_once: true } : {}), ...(lastMessageId === undefined ? {} : { last_message_id: lastMessageId }), ...(kind === "stop" && url.searchParams.get("by_host") === "true" ? { by_host: true } : {}) };
     const answer = await idempotent(req, `/runs/${run.id}/${kind}`, target, async (origin) => {
-      const { replayed, ...ended } = await end({ ...(origin ? { key: origin.key } : {}), ...(lastMessageId !== undefined ? { lastMessageId } : {}) });
+      const { replayed, ...ended } = await end({ ...(origin ? { key: origin.key } : {}), ...(lastMessageId !== undefined ? { lastMessageId } : {}), ...(atOnce ? { atOnce: "asked" as const } : kind === "cancel" && !keepsUnsaved(env) ? { atOnce: "off" as const } : {}) });
       return { ...ended, ...(replayed ? { headers: { "idempotent-replayed": "true" } } : {}) };
     });
     return send(res, answer.status, answer.body, answer.headers);

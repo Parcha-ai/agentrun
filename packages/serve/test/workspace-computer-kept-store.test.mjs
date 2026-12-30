@@ -149,14 +149,15 @@ for (const how of ["purge", "remove"])
     assert.deepEqual((await one.store.settings.all({ prefix: "computer_" })).filter(({ key }) => key.includes("run-1")), []);
   });
 
-for (const [why, outcome, given, patch] of [
+for (const [why, outcome, given] of [
   ["its programs could not all be ended", "programs_not_ended", { programs: { exec: ({ argv }) => ({ exitCode: argv.at(-1) === END_LEFT ? 1 : 0, stdout: new Uint8Array(0), stderr: new Uint8Array(0), timedOut: false, truncated: false }) } }],
-  ["it was cancelled", "kept", {}, { state: "stopped", outcome: "cancelled" }],
+  ["its provider has no price", "no_price", { prices: {} }],
+  ["its time is booked by no claim", "no_price", { prices: null }],
 ])
   test(`a run whose last save failed keeps no computer past its end where ${why}`, async (t) => {
     const one = await unsavedRun(t, given);
     one.disk.away = true;
-    await one.end(await one.turn("runner-a"), patch);
+    await one.end(await one.turn("runner-a"));
     assert.deepEqual(one.lines(KEPT).map((line) => line.outcome), [outcome]);
     assert.deepEqual(one.account.calls, [["create", "c1"], ["delete", "c1"]]);
     assert.equal(await one.store.settings.get(unsavedKeepKeyOf("agent-1", "run-1")), undefined, "and no note of a keep is left");

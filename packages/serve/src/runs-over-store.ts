@@ -83,6 +83,7 @@ import { callerNow, triggerCaller } from "./run-caller.js";
 import type { PlaceOptions } from "./uploads-archil.js";
 import { workspaceNow } from "./workspace-scope.js";
 import type { WorkspaceDisk } from "./workspace/workspace-disk.js";
+import { askAtOnce, endUnsavedNow } from "./workspace/computer-kept.js";
 import { paneDiskRefusal } from "./workspace/pane-folder.js";
 import { paneLimitRefusal, paneMaxOf } from "./pane-names.js";
 import { clip } from "@parcha/agentrun-web/server";
@@ -169,6 +170,9 @@ export interface EndRequest {
   /** The run is a worker that its lead stops, or that stops with its lead (team-stop.ts). No request says so. */
   readonly byTeam?: true;
   readonly lastMessageId?: string;
+  /** A cancel after which no computer stays for files the run's last save left: `asked`, its sender said so; `off`, none is
+   *  kept for them here (AGENTRUN_KEEP_UNSAVED_FILES), so one from before that goes with it. */
+  readonly atOnce?: "asked" | "off";
 }
 
 /** The body of the stop or the cancel that `request` asks for. */
@@ -235,15 +239,30 @@ export async function stop(store: RunsStore, moment: RunMoment, request: EndRequ
  *  the turn in flight and cancelling a tool call waiting for approval). Returns whether a cancel was requested — the old
  *  cancel's checks and their result, verbatim: an imported run, or one already ended or ending, has none to cancel (false,
  *  nothing written). A run's first end is its last, so a cancel that races the end is the runner's to drop. `request`: its
- *  key and the message it was sent after (sendEnd). */
-export async function cancel(store: RunsStore, moment: RunMoment, request: EndRequest = {}): Promise<{ requested: boolean; replayed?: { readonly sentAt: number } }> {
+ *  key and the message it was sent after (sendEnd). A computer kept for files its last save left stays until they are
+ *  saved, a cancel or not, unless this one has it go too (`atOnce`), sent to a run already over among them. */
+export async function cancel(store: RunsStore & Pick<Store, "settings">, moment: RunMoment, request: EndRequest = {}): Promise<{ requested: boolean; replayed?: { readonly sentAt: number } }> {
   if (moment.importedSource !== undefined) return { requested: false };
   await refuseSdkStop(store, moment.id);
+  const { atOnce } = request;
+  const over = (state: string): boolean => (FINAL_STATES as readonly string[]).includes(state);
+  const was = atOnce && (await store.runs.get(moment.id));
+  // Written first: a turn that ends meanwhile, or the work after it, reads it before and after it keeps its computer.
+  if (atOnce === "asked" && was && !over(was.state)) await askAtOnce(store.settings, was);
   const sent = await sendEnd(store, moment, "cancel", request);
+  /** What the run's end kept, let go. Only while the run stands at that end, over before and unchanged or ended since, or
+   *  has this cancel to take: a message that opened it again needs the computer for its files, its epoch as it was. */
+  const endKeep = async (): Promise<void> => {
+    const run = was && (await store.runs.get(moment.id));
+    if (!was || !run) return;
+    const stands = over(run.state) && (over(was.state) ? run.epoch === was.epoch : !moment.terminal && run.epoch === was.epoch + 1);
+    if (stands || (atOnce === "asked" && (over(run.state) || sent === "written" || typeof sent === "object"))) await endUnsavedNow(store.settings, run);
+  };
   // A person's stop that still stands reads idle, not ended, yet its row is final: no command can be written for it, so
   // the cancel ends it in the store itself (cancelStopped). Any other final run was already ended: false.
-  if (sent === "final") return { requested: await store.runs.cancelStopped(moment.id) };
-  return typeof sent === "object" ? { requested: true, replayed: sent } : { requested: sent !== "ended" };
+  const requested = sent === "final" ? await store.runs.cancelStopped(moment.id) : sent !== "ended";
+  await endKeep();
+  return typeof sent === "object" ? { requested: true, replayed: sent } : { requested };
 }
 
 /** Older rows can lack launch metadata. Only that typed absence leaves their controls unchanged; a failed read

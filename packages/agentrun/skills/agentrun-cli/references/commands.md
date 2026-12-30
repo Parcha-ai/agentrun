@@ -1370,6 +1370,7 @@ End the run.
 Route: `POST /runs/{run_id}/cancel`.
 
 - `--last-message-id STRING` (string): The id of the newest message you know the run holds, or `none` when it has taken no message since its start. When the run holds a newer one, nothing is sent to it: `412 precondition_failed` with `details.reason` `newer_message` and `details.last_message_id`. So a request that arrives late never ends a turn you have not seen.
+- `--at-once` (boolean): `true`: the run's sandbox goes with its turn, though files of its last save may be missing. Without it such a sandbox stays until they are saved, ten minutes at most (`features.cancel_at_once`). It counts for a run that already ended too, and for a save of it under way, which writes nothing more. Only from this server's own token, sent for no person: `403 forbidden` from any other.
 - `--idempotency-key STRING` (string): Makes a create safe to retry. The same key and body within `limits.idempotency_ttl_s` replays the first answer with `Idempotent-Replayed: true`; another body is `409 idempotency_mismatch`; a retry while the first is in flight is `409 idempotency_in_progress`. Keys are scoped to the credential's account and the route.
 
 ### `agentrun runs changes RUN_ID`

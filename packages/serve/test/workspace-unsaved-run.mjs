@@ -8,7 +8,10 @@ import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { readBackOf } from "@parcha/agentrun-computer";
 import { launchBody } from "../dist/run-launch.js";
+import { launchValuesOf } from "../dist/handed-values.js";
+import { heldRedactorOf } from "../dist/runner/redact.js";
 import { putSealedKey } from "../dist/server-keys.js";
+import { sealRunLaunch } from "../dist/store/seal.js";
 import { readKept, sweepKept } from "../dist/workspace/computer-kept.js";
 import { archilWorkspace, computerForClaim, runKey, serverIdOf } from "../dist/workspace/index.js";
 import { runnerCloseOf } from "../dist/workspace/open-commands.js";
@@ -64,6 +67,10 @@ export function vendor(root, more) {
   return { provider, calls, plant: computer.plant };
 }
 
+/** A ledger that takes every booking, and a price for one of the sandbox's resources. */
+const ledgerOf = (admitted) => ({ paid: { admit: async ({ id }) => (admitted.push(id), {}), settle: async (_id, usd) => usd }, pause: async () => {} });
+export const PRICES = { AGENTRUN_COMPUTE_USD_PER_GIB_SECOND_DAYTONA: "0.000002" };
+
 /** What the run's root says of a last save that failed (final-sync.ts), in a commit under `claim`. */
 async function sayLost(store, claim) {
   const journal = store.journal(claim);
@@ -71,10 +78,10 @@ async function sayLost(store, claim) {
   await commitWrites(journal, [...(root ? [] : [{ type: "conversation", value: { id: 1 } }]), { type: "entry", value: { id: await journal.mintId(), conversationId: 1, kind: FOLDER_SYNC_FAILED, data: lostNote({ code: "failed" }, "daytona", 45_000, "c1") } }], BACKGROUND_CONTEXT);
 }
 
-/** A run on a synced sandbox over the store, whose disk refuses every write while `disk.away`. `turn(runner)`: a claim of
+/** A run on a synced sandbox over the store, handed `key` for its tools where given, whose disk refuses every write while `disk.away`. `turn(runner)`: a claim of
  *  the run and its computer, with `run` its row's changes; `end(turn, patch)`: its last save, what a run's end does next
  *  where that failed (final-sync.ts, spec-holds.ts), the end's commit, and the runner's work after it. */
-export async function unsavedRun(t, { programs, keepsUnsaved = true } = {}) {
+export async function unsavedRun(t, { programs, keepsUnsaved = true, watchMs, prices = PRICES, key, gpu } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "agentrun-unsaved-")));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   mkdirSync(join(root, "work"));
@@ -94,19 +101,21 @@ export async function unsavedRun(t, { programs, keepsUnsaved = true } = {}) {
   const server = await serverIdOf(store);
   const log = [];
   const revoked = [];
+  const admitted = [];
   const providers = { daytona: () => account.provider };
-  const turn = async (runner, runId = "run-1") => {
-    if (!(await store.agents.get("agent-1"))) await store.agents.create({ id: "agent-1", name: "agent-1" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", computer: { kind: "sandbox", provider: "daytona" } } });
-    if (!(await store.runs.get(runId))) await store.runs.create({ id: runId, agentId: "agent-1", revisionId: "rev-1" }, { body: launchBody({ input: { content: "Answer." }, title: "Answer", place: { mode: "runner" } }) });
+  const turn = async (runner, runId = "run-1", agentId = "agent-1") => {
+    if (!(await store.agents.get(agentId))) await store.agents.create({ id: agentId, name: agentId }, { id: `${agentId}-rev`, kind: "agentic", body: { instructions: "Answer.", computer: { kind: "sandbox", provider: "daytona" } } });
+    if (!(await store.runs.get(runId))) await store.runs.create({ id: runId, agentId, revisionId: `${agentId}-rev` }, { body: launchBody({ input: { content: "Answer." }, title: "Answer", place: { mode: "runner" } }), ...(key ? { sealed: sealRunLaunch(sealKey, runId, { keys: { TOOL_KEY: key } }) } : {}) });
     const claim = await store.claim(runId, runner, { leaseMs: LEASE_MS });
     const { startedAt } = await store.runs.get(runId);
-    const got = await computerForClaim({ runId, agentId: "agent-1", claim, epoch: claim.epoch, server, startedAt, computer: { kind: "sandbox", provider: "daytona" }, holder: { runner, incarnation: `${runner}-1` } }, store, {
+    const got = await computerForClaim({ runId, agentId, claim, epoch: claim.epoch, server, startedAt, computer: { kind: "sandbox", provider: "daytona" }, holder: { runner, incarnation: `${runner}-1` } }, store, {
       mode: 2, kinds: KINDS, sealKey, providers, spec: () => ({ image: "agentrun/computer:test", lifetimeMs: MINUTE, network: "none" }),
       workspace: archilWorkspace(disk, runKey("acme", runId)), check: { readBackOf, epoch: claim.epoch }, revokeMount: async () => void revoked.push(runId), inheritMount: () => {}, startNow: true, now: () => clock.now, log: (line) => log.push(line), hadComputer: async () => claim.epoch > 1, close: runnerCloseOf(new AbortController().signal), ...(keepsUnsaved ? { keepsUnsaved } : {}),
+      ...(prices ? { spec: () => ({ image: "agentrun/computer:test", lifetimeMs: MINUTE, network: "none", cpus: 2, memoryMb: 4096, ...(gpu ? { gpu } : {}) }), compute: { ledger: ledgerOf(admitted), env: prices } } : {}),
     });
     return { claim, got, startedAt };
   };
-  const ended = runEndComputers({ store, computers: { providers, kinds: KINDS, keyOf: async () => "fake-test-key", launch() {}, launches: () => false }, env: {}, sealKey, log: (line) => log.push(line), timeoutMs: 500, retryMs: 5 });
+  const ended = runEndComputers({ store, computers: { providers, kinds: KINDS, keyOf: async () => "fake-test-key", launch() {}, launches: () => false }, env: {}, sealKey, log: (line) => log.push(line), timeoutMs: 500, retryMs: 5, watchMs });
   const end = async ({ claim, got, startedAt }, patch = { state: "ended", outcome: "completed" }, { said = false } = {}) => {
     account.plant.file("/workspace/last.txt", "made up, last\n");
     const saved = await got.finalSync.sync({ last: true });
@@ -122,10 +131,21 @@ export async function unsavedRun(t, { programs, keepsUnsaved = true } = {}) {
     return kept;
   };
   const sweep = () => sweepKept({ settings: store.settings, runs: store.runs, now: clock.now, providerOf: async () => account.provider, log: (line) => log.push(line) });
+  /** The time of its computers that its turns booked, as `[from, to]`, a stretch each. */
+  const booked = () => admitted.flatMap((id) => { const at = /@(\d+)-(\d+)#\d+$/.exec(id); return at ? [[Number(at[1]), Number(at[2])]] : []; });
+  /** What a save out of a kept computer has of `runner` (kept-save.ts). */
+  const saves = (runner) => ({
+    store, log: (line) => log.push(line), revokeMount: async () => {}, sweep, ...(runner ? { self: { runner, incarnation: `${runner}-1` } } : {}),
+    providerOf: async (id) => (id === "daytona" ? account.provider : undefined),
+    folderOf: async (run) => archilWorkspace(disk, runKey("acme", run.id)).syncStore(),
+    redactFor: async (runId, sealed) => { const values = launchValuesOf(sealKey, runId, sealed); return values === "unreadable" ? undefined : heldRedactorOf([], values); },
+  });
   /** The log's lines of the event `name`, each its fields. */
   const lines = (name) => log.map((line) => Object.fromEntries([...line.matchAll(/([a-z_]+)=(\S+)/g)].map(([, key, value]) => [key, value]))).filter((line) => line.event === name);
   const entries = async (runId = "run-1") => (await journalEntries(store.readJournal(runId), BACKGROUND_CONTEXT)).slice().sort((a, b) => Number(a.id) - Number(b.id));
-  return { account, clock, disk, end, entries, lines, log, revoked, row: (runId = "run-1") => readKept(store.settings, runId), store, sweep, turn };
+  const text = (path, runId = "run-1") => { const at = disk.files.get(`${runKey("acme", runId)}/${path}`); return at && Buffer.from(at).toString(); };
+  const notes = async () => (await store.settings.all({ prefix: "computer_unsaved" })).map(({ key }) => key);
+  return { account, booked, notes, saves, text, clock, disk, end, entries, lines, log, revoked, row: (runId = "run-1") => readKept(store.settings, runId), store, sweep, turn };
 }
 
 /** A run kept for its files, its next message's claim begun while the disk answers no write: `land()` lets them through. */

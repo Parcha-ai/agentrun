@@ -6455,6 +6455,14 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       "x-agentrun-serve": "paidrefused/1",
     },
     after_message_id: { type: ["string", "null"], description: "The `message_id` of the newest message that continued or joined the run, null while its start alone has opened its turns. Send it back as `after_message_id` with a message or a raise of the cap, so one written for an earlier turn is refused.", "x-agentrun-serve": "lowercap/1" },
+    saving: {
+      ...closed({
+        state: { const: "saving", description: "`saving`: files are still being copied out of the run's sandbox." },
+        since: { type: "string", format: "date-time", description: "Since when." },
+      }),
+      description: "On the run read alone, never a list's: the run's turn is over and its last save did not land, so its sandbox stays, ten minutes at most, and its files are saved out of it (`features.cancel_at_once`). While it is there, the run's folder may hold older versions of files, or none. Gone once they are saved, or once the sandbox went without it: `folder_sync_failed` then says that files may be missing. The run's status, result and cost are what its end left.",
+      "x-agentrun-serve": "runsaving/1",
+    },
     folder_sync_failed: {
       ...closed({
         reason: { enum: ["timeout", "computer_gone", "failed"], description: "Why it did not land: `timeout`, it did not finish in its time; `computer_gone`, the computer was no longer there; `failed`, any other reason." },
@@ -7190,6 +7198,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     tool_quotas: { type: "boolean", description: "Whether POST /agents/{agent_id}/runs and POST /runs take `tool_quotas` (RunCreate `tool_quotas`): an operator's limits on some of the run's tools, kept by its gate, served with `used` on the run read. Absent on an earlier server, which refuses the field (422).", "x-agentrun-serve": "toolquotas/1" },
     run_tool_denies: { type: "boolean", description: `Whether POST /agents/{agent_id}/runs and POST /runs take \`tool_settings\` (RunCreate \`tool_settings\`): a deny per settings key for that run alone, read as if its definition denied each, the stored definition unchanged. The runner that claims a run reads them, not the server: true only while every runner seen in the last ${RUNNER_STALE_MS / 1000} seconds runs a release of ${RUN_TOOL_DENIES_FLOOR} or later or a canary of this server's own build, or while none is. While an earlier one is there, a start that denies anything is 503 \`unavailable\`, nothing written. Absent on an earlier server, which refuses the field (422).`, "x-agentrun-serve": "runtooldenies/1" },
     tool_quota_check: { type: "boolean", description: "Whether a tool quota takes `check: true` (RunCreate `tool_quotas[i].check`): each call it covers put to the launch hook's host before it runs. True only on a server with a launch hook. Absent on an earlier server, which refuses the field (422).", "x-agentrun-serve": "toolquotacheck/1" },
+    cancel_at_once: { type: "boolean", description: "Whether a cancelled run's sandbox stays until its files are saved where its last save failed (AGENTRUN_KEEP_UNSAVED_FILES=1), and POST /runs/{run_id}/cancel takes `at_once`, which has it go at once. False, or absent on an earlier server: a cancel always has it go.", "x-agentrun-serve": "cancelatonce/1" },
     message_check: { type: "boolean", description: "Whether a person's message is put to the launch hook's host before it is written (AGENTRUN_MESSAGE_CHECK=1 with the launch hook): each turn a Codex, Claude Code, Grok Build, Muse Code or pi client sends on a run's session (GET /v2/runs/{run_id}/attach/codex, /attach/claude, /attach/pi), and each POST /runs/{run_id}/messages a console key or session sends; never one a server token sends. The host's refusal is 403 `message_refused` in its words; no answer in 10 s, a 4xx or 5xx, or one that is no verdict is 503 `unavailable` (`details.reason` `message_check_unanswered`): nothing is written either way. On a server with a launch hook, a person a server token names (AgentRun-Caller) whose AgentRun-Caller-Role is not `owner` or `staff` (none counts as a member) attaches only while this is true and the host allows a probe for that person: 403 while it is false or the host refuses them, 503 while it does not answer. False on a server without it, where messages are written as they always were. Absent on an earlier server, which doesn't say.", "x-agentrun-serve": "messagecheck/1" },
     run_onepassword: { type: "boolean", description: `Whether POST /agents/{agent_id}/runs, POST /runs and POST /runs/{run_id}/messages take \`onepassword_token\` (RunCreate \`onepassword_token\`): the run's own 1Password service account token, by default handed to its shell commands as \`OP_SERVICE_ACCOUNT_TOKEN\`. The runner that claims a run reads it, not the server: true only while every runner seen in the last ${RUNNER_STALE_MS / 1000} seconds runs a release of ${RUN_ONEPASSWORD_FLOOR} or later or a canary of this server's own build, or while none is. While an earlier one is there, a start or a message that hands one is 503 \`unavailable\`, nothing written. Absent on an earlier server, which refuses the field (422).`, "x-agentrun-serve": "runonepassword/1" },
     empty_run_secrets: { type: "boolean", description: "Whether POST /runs/{run_id}/messages takes an empty `mcp_auth` (`{}`) and an empty `onepassword_token` (`\"\"`) as none of this set: the run is left with none of it from its next claim on, where a field left out keeps what the run holds. True for both together, on every profile. Absent on an earlier server, which refuses them (422).", "x-agentrun-serve": "emptyrunsecrets/1" },
@@ -7829,10 +7838,11 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   const once = (verb: string) => `Under an \`Idempotency-Key\` a retry answers as the first request did and sends no second ${verb}, so it never ends a turn started since.\n`;
   const optionsSecond = "It shipped as (run_id, options) before it took an Idempotency-Key: a call written that way still passes its options.";
   cancel.description += once("cancel");
-  cancel.parameters = [ref("parameters/IdempotencyKey"), lastMessage];
-  cancel.responses = { ...(cancel.responses as Json), ...errors(409, 412, 422) };
+  const atOnce = query("at_once", "`true`: the run's sandbox goes with its turn, though files of its last save may be missing. Without it such a sandbox stays until they are saved, ten minutes at most (`features.cancel_at_once`). It counts for a run that already ended too, and for a save of it under way, which writes nothing more. Only from this server's own token, sent for no person: `403 forbidden` from any other.", { type: "boolean" });
+  cancel.parameters = [ref("parameters/IdempotencyKey"), lastMessage, atOnce];
+  cancel.responses = { ...(cancel.responses as Json), ...errors(403, 409, 412, 422) };
   cancel["x-agentrun-options-second"] = optionsSecond;
-  cancel["x-agentrun-serve-changed"] = { description: "turnend/1", parameters: "endonce/1", responses: "endonce/1" };
+  cancel["x-agentrun-serve-changed"] = { description: "turnend/1", parameters: "cancelatonce/1", responses: "cancelatonce/1" };
   changed.push("POST /runs/{run_id}/cancel");
   // A stopped turn says so in the run's read: pending kind stopped, as its run.needs_input does.
   const stop = (doc.paths["/runs/{run_id}/stop"] as Json).post as Json;

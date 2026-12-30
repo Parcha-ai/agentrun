@@ -3960,12 +3960,16 @@ async function closingFirst(launch = {}, deps = {}, ran = 0) {
   return { one, a };
 }
 
+/** The launch of a run that was handed nothing sealed. */
+const NO_SECRETS = async () => ({ body: null, sealed: null });
+
 test("the time a computer is kept past its run's end for files that end could not save is in no interval: it counts again from when the next message's claim takes it back", async () => {
   const { runnerCloseOf } = await import("../dist/workspace/open-commands.js");
   const { ledger } = ledgerOf();
   const env = { AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_DAYTONA: "0.00001", AGENTRUN_COMPUTE_USD_PER_GIB_SECOND_DAYTONA: "0.000002" };
   const [first, next] = [ticker(), ticker()];
   const one = await syncedServer();
+  one.store.runs.launch = NO_SECRETS;
   const claim = (epoch, every, holder) => one.claim(epoch, { hadComputer: async () => epoch > 3, close: runnerCloseOf(new AbortController().signal), keepsUnsaved: true, spec: SIZED, compute: { ledger, env, every } }, { holder, agentId: "agent-1" });
   const records = async () => (await intervalsOf(one)).map((row) => [row.providerId, row.startedAt, row.endedAt, row.bookedMs]);
   const a = await claim(3, first.every, RUNNER_A);
@@ -4001,8 +4005,10 @@ for (const [how, last] of [["the run ends", true], ["the run parks", false]])
     const { client } = one.account.computer;
     const call = client.call;
     let [away, saves] = [true, 0];
+    one.store.runs.launch = NO_SECRETS;
+    const compute = { ledger: ledgerOf().ledger, env: { AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_DAYTONA: "0.00001" } };
     client.call = (method, ...rest) => (method === "mount.sync" ? (saves++, Promise.resolve({ ok: true, value: { exitCode: away ? 1 : 0 } })) : call.call(client, method, ...rest));
-    const turn = (epoch) => one.claim(epoch, { providers, workspace, startNow: true, hadComputer: async () => epoch > 5, keepsUnsaved: true, close: runnerCloseOf(new AbortController().signal), settings: withArchilRegion({}, claim), ...archilMount(claim) }, { agentId: "agent-1" });
+    const turn = (epoch) => one.claim(epoch, { providers, workspace, startNow: true, hadComputer: async () => epoch > 5, keepsUnsaved: true, spec: SIZED, compute, close: runnerCloseOf(new AbortController().signal), settings: withArchilRegion({}, claim), ...archilMount(claim) }, { agentId: "agent-1" });
     const a = await turn(5);
     assert.equal(a.savedBeside, undefined);
     assert.equal((await a.finalSync.sync({ last: true })).ok, false);
