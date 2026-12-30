@@ -177,8 +177,9 @@ export function statusOfError(error: unknown): number | undefined {
 export function withStatusOf<T>(failed: Result<T>, error: unknown): Result<T> {
 	const status = statusOfError(error);
 	const rateLimited = error instanceof HostError && error.rateLimited === true;
-	if (failed.ok || (status === undefined && !rateLimited)) return failed;
-	return { ok: false, error: { ...failed.error, ...(status === undefined ? {} : { status }), ...(rateLimited ? { rateLimited: true as const } : {}) } };
+	const noImage = error instanceof HostError && error.noImage === true;
+	if (failed.ok || (status === undefined && !rateLimited && !noImage)) return failed;
+	return { ok: false, error: { ...failed.error, ...(status === undefined ? {} : { status }), ...(rateLimited ? { rateLimited: true as const } : {}), ...(noImage ? { noImage: true as const } : {}) } };
 }
 
 /** A host call's thrown error as its failure: its code (codeOfError), its words, and the status it carries. */

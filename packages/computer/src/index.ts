@@ -146,7 +146,7 @@ export {
 } from "./providers.js";
 export { DAEMON_VERSION } from "./daemon-version.js";
 export { CALL_OPERATIONS, type CallOperationName, connectOf, type DescriptorKey, type DescriptorSetting, defineProvider, descriptorProblems, dialImages, dialVolumes, dialVolumesRefusal,type HostCommand, ISOLATIONS, mountsOf, type ParkedConfiguration, type ProviderCalls, type ProviderDescriptor, type ProviderSecrets } from "./descriptor.js";
-export { withConfiguredImage } from "./box-image.js";
+export { boxDevImageRef, withConfiguredImage } from "./box-image.js";
 export {
 	AGENT37,
 	AGENT37_BASE_TEMPLATE,
