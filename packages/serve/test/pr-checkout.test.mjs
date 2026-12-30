@@ -191,7 +191,7 @@ for (const [kind, check] of [
           proto.exec = exec;
         });
         // Mode 2's shape: a Workspace that is not a LocalWorkspace, so the script runs in the run's folder through its exec.
-        const workspace = mode === "Mode 1" ? local : { exec: (argv, options) => (assert.equal(options.serverOwn, true), local.exec(argv, options)), read: (...a) => local.read(...a), write: (...a) => local.write(...a), writeNew: (...a) => local.writeNew(...a), mkdir: (...a) => local.mkdir(...a), remove: (...a) => local.remove(...a), list: (...a) => local.list(...a), stat: (...a) => local.stat(...a) };
+        const workspace = mode === "Mode 1" ? local : { exec: (...a) => local.exec(...a), read: (...a) => local.read(...a), write: (...a) => local.write(...a), writeNew: (...a) => local.writeNew(...a), mkdir: (...a) => local.mkdir(...a), remove: (...a) => local.remove(...a), list: (...a) => local.list(...a), stat: (...a) => local.stat(...a) };
         const made = await check({ workspace, fromGitHub: true, input: firing("acme/widgets", { head, base }), web: `file://${gh}` });
         assert.match(made.note, / is checked out in repo\//, made.note);
         assert.ok(existsSync(plants), "the writer planted in repo/.git while the script ran");

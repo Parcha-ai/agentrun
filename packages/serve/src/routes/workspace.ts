@@ -4,13 +4,12 @@ import { type AgentEntry, ownedElsewhere } from "../agents-store.js";
 import { archilRoute, type ArchilRoutes, liveRunsOnDisk } from "../archil-routes.js";
 import { BODY_FIELDS } from "../body-fields.js";
 import { ApiError, invalid } from "../errors.js";
-import { entryAt, FILE_LIST_CAP, fileListOf, listFiles, sendFile as sendWorkspaceFile, type SentFrom, viewOf } from "../run-files.js";
+import { entryAt, FILE_LIST_CAP, fileListOf, listFiles, sendFile as sendWorkspaceFile, viewOf } from "../run-files.js";
 import type { Store } from "../store/index.js";
 import { type Json, unknownFields } from "../validate.js";
 import { diskFilePath, LISTED_BY_DEFAULT } from "../workspace-disk-files.js";
 import { workspaceNow } from "../workspace-scope.js";
-import { isWorkspaceError, type Workspace } from "../workspace/index.js";
-import { recordingsKey, runKey, runOfKey } from "../workspace/paths.js";
+import { isWorkspaceError } from "../workspace/index.js";
 
 interface WorkspaceRouteDeps {
   readonly archil: ArchilRoutes;
@@ -23,18 +22,7 @@ interface WorkspaceRouteDeps {
   bytesOf(req: IncomingMessage): Promise<Buffer>;
   /** The server's own token, sent for no person (server.ts byHost). */
   byHost(req: IncomingMessage): boolean;
-  /** What file `rel` of a run's folder is sent from (run-reads-over-store.ts runFileSource). */
-  runFileSource(runId: string, folder: Workspace, rel: string): Promise<SentFrom>;
-  /** What file `rel` of the workspace of the agent whose folder is `agents/<dir>`, which its panes mount, is sent from. */
-  paneFileSource(dir: string, folder: Workspace, rel: string, spill: boolean): Promise<SentFrom>;
 }
-
-/** A disk key under an agent's runs/. */
-const RUNS_FOLDER = /^agents\/[^/]+\/runs(\/|$)/i;
-const RUN_IN_KEY = /^agents\/[^/]+\/runs\/([^/]+)\//;
-/** A file of an agent's workspace (paths.ts agentWorkspaceKey): its folder, or the one beside it that its commands on
- *  the disk print into (archil.ts spillFolderOf); the agent's folder name; and the file's path there. */
-const AGENT_WORKSPACE = /^(agents\/([^/]+)\/workspace(\.exec-out)?)\/(.+)$/s;
 
 const IMPORT_SCOPED_ONLY = "An import takes this server's own token, sent in a workspace (AgentRun-Workspace) and for no person (no AgentRun-Caller).";
 
@@ -44,7 +32,7 @@ function writablePath(first: string, verb: "written" | "removed") {
 }
 
 export function workspaceRoutes({
-  archil, store, needAgent, listAgents, boxesAgain, jsonBody, bodyOf, bytesOf, byHost, runFileSource, paneFileSource,
+  archil, store, needAgent, listAgents, boxesAgain, jsonBody, bodyOf, bytesOf, byHost,
 }: WorkspaceRouteDeps) {
   async function agentDisk(req: IncomingMessage, res: ServerResponse, name: "getAgentArchil" | "deleteAgentArchil", id: string) {
     // The agent's Archil disk (archil-routes.ts): its rules are the handler's; the dispatch reads the agent (archived, or
@@ -107,20 +95,6 @@ export function workspaceRoutes({
     const cut = rel.indexOf("/");
     if (cut < 0) throw new ApiError("not_found", "no such file");
     const folder = await archil.workspaceDiskFiles(workspaceNow() ?? null);
-    // A file of a run's folder is sent as that run's own files are (GET /v2/runs/{id}/files/{path}).
-    if (RUNS_FOLDER.test(rel)) {
-      // Under an agent's runs/ no other path is a file.
-      const [, runId] = RUN_IN_KEY.exec(rel) ?? [];
-      const of = runId === undefined ? undefined : await store.runs.get(runId);
-      if (!of || of.purgedAt !== null) throw new ApiError("not_found", "no such file");
-      const recordings = recordingsKey(of.agentId, of.id);
-      if (rel.startsWith(`${recordings}/`)) return sendWorkspaceFile(req, res, url, folder(recordings), rel.slice(recordings.length + 1), "a pane");
-      const run = runOfKey(rel);
-      if (!run || runKey(of.agentId, of.id) !== run.key) throw new ApiError("not_found", "no such file");
-      return sendWorkspaceFile(req, res, url, await runFileSource(of.id, folder(run.key), run.rel), run.rel, "a pane");
-    }
-    const [, home, dir, spill, inWorkspace] = AGENT_WORKSPACE.exec(rel) ?? [];
-    if (home !== undefined) return sendWorkspaceFile(req, res, url, await paneFileSource(dir!, folder(home), inWorkspace!, spill !== undefined), inWorkspace!, "a pane");
     return sendWorkspaceFile(req, res, url, folder(rel.slice(0, cut)), rel.slice(cut + 1), "a pane");
   }
 

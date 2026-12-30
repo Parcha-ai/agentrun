@@ -83,6 +83,9 @@ export const ATTACH_CLOSE = {
 	replaced: 4409,
 	/** Sent by the driver: the person at the machine pressed Stop. The run that holds it is stopped as from its page. */
 	stopped: 4410,
+	/** Sent by the server: it moves the socket between itself and the runner of a run, and takes the next dial at once
+	 *  (RedialWait). It says nothing of the run. */
+	moved: 4411,
 	/** The driver speaks a protocol the server does not take (helloProblem), or its hello lacks a group its kind needs (kindServed): update it. */
 	protocol: 4426,
 } as const;
@@ -107,6 +110,38 @@ export const redials = (code: number): boolean => !STOPS.has(code);
 export function redialDelay(attempt: number, random: () => number = Math.random): number {
 	const base = Math.min(ATTACH_REDIAL_MAX_MS, 1000 * 2 ** Math.max(0, Math.min(attempt, 16)));
 	return Math.round(base * (1 - random() / 5));
+}
+
+/** The moves a driver dials again after at once within a minute; from the next on it waits as after any close. */
+export const ATTACH_MOVES_A_MINUTE = 10;
+
+/**
+ * How long a driver waits after each end of its socket, by attach.md's rule: redialDelay, its count from 0 again after a
+ * socket that stood a minute. A move the server announced (ATTACH_CLOSE.moved) waits the first delay and leaves the
+ * count as it was. After ATTACH_MOVES_A_MINUTE of those within a minute, a move waits like any other close, until a
+ * socket has stood a minute.
+ */
+export class RedialWait {
+	#attempt = 0;
+	#moves: number[] = [];
+	#bounded = false;
+
+	/** `code`: the close's, or undefined for a dial that opened no socket. `stoodMs`: how long the socket was open. */
+	after(code: number | undefined, stoodMs: number, nowMs: number, random: () => number = Math.random): number {
+		if (stoodMs >= ATTACH_REDIAL_MAX_MS) {
+			this.#attempt = 0;
+			this.#bounded = false;
+		}
+		if (code === ATTACH_CLOSE.moved && !this.#bounded) {
+			this.#moves = this.#moves.filter((at) => nowMs - at < 60_000);
+			if (this.#moves.length < ATTACH_MOVES_A_MINUTE) {
+				this.#moves.push(nowMs);
+				return redialDelay(0, random);
+			}
+			this.#bounded = true;
+		}
+		return redialDelay(this.#attempt++, random);
+	}
 }
 
 /** What a driver sends to trade a pairing code for its computer's token: POST /v2/computers/pair. */
