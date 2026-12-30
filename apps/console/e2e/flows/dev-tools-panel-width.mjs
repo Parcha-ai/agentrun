@@ -61,7 +61,7 @@ export default {
 
     await page.setViewportSize({ width: 1920, height: 900 });
     await page.goto(`${base}/#/runs/${encodeURIComponent(runId)}`);
-    await page.getByRole("heading", { level: 1 }).locator("xpath=..").getByText("Completed", { exact: true }).waitFor({ timeout: 45_000 });
+    await page.getByRole("heading", { level: 1 }).locator("xpath=..").getByText("Resting", { exact: true }).waitFor({ timeout: 45_000 });
     await page.getByRole("tab", { name: "Dev tools", exact: true }).click();
     const rows = page.locator("section[aria-label='Trace'] > div > table > tbody > tr");
     await rows.first().waitFor();

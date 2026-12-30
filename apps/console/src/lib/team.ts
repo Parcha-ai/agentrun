@@ -13,10 +13,11 @@ import { teamOf, workerOf } from "./worker";
 // lead started. The label below narrows a list to a lead's runs and proves nothing: a caller may have written it.
 const STARTED_BY = "started_by";
 
-export type TeamState = "needs_you" | "failed" | "not_started" | "working" | "starting" | "asleep" | "done" | "stopped";
+export type TeamState = "needs_you" | "failed" | "not_started" | "working" | "starting" | "asleep" | "done" | "stopped" | "cancelled";
 /** The states in the order the wall shows them: what a person can act on first. */
-export const TEAM_STATES: readonly TeamState[] = ["needs_you", "failed", "not_started", "working", "starting", "asleep", "done", "stopped"];
-export const STATE_WORDS: Record<TeamState, string> = { needs_you: "Needs you", failed: "Failed", not_started: "Did not start", working: "Working", starting: "Starting", asleep: "Asleep", done: "Done", stopped: "Stopped" };
+export const TEAM_STATES: readonly TeamState[] = ["needs_you", "failed", "not_started", "working", "starting", "asleep", "done", "stopped", "cancelled"];
+/** The word a person reads for each, as on every run (lib/runState): one that rests may have a wake ahead or none. */
+export const STATE_WORDS: Record<TeamState, string> = { needs_you: "Needs you", failed: "Needs you", not_started: "Needs you", working: "Working", starting: "Starting", asleep: "Resting", done: "Resting", stopped: "Resting", cancelled: "Cancelled" };
 
 export { workerOf };
 export const workerName = (run: Run): string => workerOf(run)?.name ?? run.title;
@@ -34,9 +35,10 @@ export const mayLead = (run: Run, rows: readonly TimelineRow[]): boolean =>
 
 export function teamState(run: Run): TeamState {
   if (asksPerson(run) || (run.status === "completed" && run.review)) return "needs_you";
-  if (run.status === "input_required") return run.state === "waiting" ? "needs_you" : "stopped";
+  if (run.status === "input_required") return run.state === "waiting" ? "needs_you" : run.pending?.kind === "stopped" && run.pending.broke_off ? "failed" : "stopped";
   if (run.status === "failed") return "failed";
-  if (run.status === "cancelled" || run.status === "paused") return "stopped";
+  if (run.status === "cancelled") return "cancelled";
+  if (run.status === "paused") return "stopped";
   if (run.status === "queued") return "starting";
   if (run.status === "working") return "working";
   return wakeOf(run) ? "asleep" : "done";

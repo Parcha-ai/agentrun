@@ -1,4 +1,4 @@
-import { CircleDollarSign, MessageCircleQuestion, Pause } from "lucide-react";
+import { CircleAlert, CircleDollarSign, MessageCircleQuestion, Moon } from "lucide-react";
 import { type FormEvent, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/field";
@@ -105,22 +105,30 @@ export function RaiseCap({ cap, suggested, least = null, paused, onRaise }: { ca
   );
 }
 
-/** What a run that waits for a person shows above the composer: the agent's question (input required) or that the turn
- *  was stopped and the run waits for the next message. The two read differently on purpose. */
-export function NeedsYou({ waiting }: { waiting: TimelineRow | null }) {
+/** What a run shows above the composer while no turn is under way: the agent's question, why its turn broke off (`broke`),
+ *  or that it rests because somebody stopped it (`by`). */
+export function NeedsYou({ waiting, broke = null, by = "a person" }: { waiting: TimelineRow | null; broke?: string | null; by?: string }) {
   if (waiting) {
     const question = (waiting.text ?? waiting.summary ?? "").replace(/^Waiting for you:\s*/, "");
     return (
       <section className="border border-warning/50 bg-warning/5 p-4" aria-label="The agent asks">
-        <p className="caps flex items-center gap-2 text-label text-warning-text"><MessageCircleQuestion className="size-3.5" aria-hidden /> Input required</p>
+        <p className="caps flex items-center gap-2 text-label text-warning-text"><MessageCircleQuestion className="size-3.5" aria-hidden /> Needs you</p>
         <p className="mt-2 whitespace-pre-line text-prose leading-relaxed">{question}</p>
       </section>
     );
   }
+  if (broke) {
+    return (
+      <section className="border border-destructive/50 p-4" aria-label="Its turn broke off">
+        <p className="caps flex items-center gap-2 text-label text-destructive-text"><CircleAlert className="size-3.5" aria-hidden /> Needs you</p>
+        <p className="mt-2 break-words text-lead">{broke} <span className="text-muted-foreground">Send a message to go on.</span></p>
+      </section>
+    );
+  }
   return (
-    <section className="border border-border-strong/60 p-4" aria-label="Stopped">
-      <p className="caps flex items-center gap-2 text-label text-muted-foreground"><Pause className="size-3.5" aria-hidden /> Stopped</p>
-      <p className="mt-2 text-lead text-muted-foreground">The turn was stopped. The run stays open: send a message to continue it.</p>
+    <section className="border border-border-strong/60 p-4" aria-label="Resting">
+      <p className="caps flex items-center gap-2 text-label text-muted-foreground"><Moon className="size-3.5" aria-hidden /> Resting</p>
+      <p className="mt-2 text-lead text-muted-foreground">Stopped by {by}. A message goes on.</p>
     </section>
   );
 }

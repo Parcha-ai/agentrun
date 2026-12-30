@@ -20,7 +20,7 @@ describe("RunDetail, a run waiting on a question", () => {
     expect(f.page.rows.some((r) => r.kind === "waiting")).toBe(true);
     const shown = page(f.run, f.page.rows);
     expect(times(shown, question)).toBe(1);
-    expect(shown).toContain("Input required");
+    expect(shown).toContain("Needs you");
     expect(shown).toContain("Asked you the question above.");
   });
 

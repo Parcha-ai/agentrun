@@ -30,7 +30,7 @@ import { stepCall, videoSteps } from "@/lib/runVideo";
 import { callSpanIds } from "@/lib/trace";
 import { BY_THE_MINUTE, providerOf } from "@/lib/computers";
 import { type LearningDiff, type RunLearningResultData, learningSteps } from "@/lib/learning";
-import { isEscalated, type MessageFeatures, type RunView, runState } from "@/lib/runState";
+import { isEscalated, type MessageFeatures, type RunView, runState, stateWords } from "@/lib/runState";
 import { useStill } from "@/lib/still";
 import { cn } from "@/lib/utils";
 import { backendSdkLabel, backendSdkOf } from "@/lib/backendSdk";
@@ -143,7 +143,7 @@ export function paneTimelineLive(run: Pick<Run, "pane" | "status" | "state">): {
   const cli = paneCli(run.pane);
   if (!cli || (run.status !== "working" && run.status !== "queued")) return undefined;
   const note = `Steps appear here a few seconds after ${cli.name} takes them.`;
-  if (run.status === "working" && run.state === "idle") return { title: "Between turns", note: `The session waits for you in ${cli.name}. ${note}`, spin: false };
+  if (run.status === "working" && run.state === "idle") return { title: "Resting", note: `The session waits for you in ${cli.name}. ${note}`, spin: false };
   return { title: `Working in ${cli.name}`, note, spin: true };
 }
 
@@ -154,7 +154,7 @@ export function paneTimelineLive(run: Pick<Run, "pane" | "status" | "state">): {
 function beforeAnswer(run: Pick<Run, "status" | "state" | "pending" | "pane">, view: RunView): { title: string; note: string; spin: boolean } {
   // A pane between its person's turns: nothing is being written until they send the next one, in the CLI.
   const cli = paneCli(run.pane);
-  if (cli && run.status === "working" && run.state === "idle") return { title: "Between turns", note: `The session waits for your next message in ${cli.name}.`, spin: false };
+  if (cli && run.status === "working" && run.state === "idle") return { title: "Resting", note: `The session waits for your next message in ${cli.name}.`, spin: false };
   // Paused at its spend cap: what it spent of its cap, from the served figures (without them, said without them).
   if (run.status === "input_required" && run.pending?.kind === "budget") {
     // Each figure only as served: a pause sent with its kind alone says so without an amount, as its banner does.
@@ -173,7 +173,7 @@ function beforeAnswer(run: Pick<Run, "status" | "state" | "pending" | "pane">, v
   if (run.status === "input_required" && run.state === "waiting") return { title: "Waiting for your answer", note: view.messageMode === "answer" ? "The run continues when you reply below." : "The run continues once the question is answered.", spin: false };
   // The model gateway refused the run's own key (on_model_key_spent "wait"): a message with a new key goes on.
   if (run.status === "input_required" && run.pending?.kind === "model_key_spent") return { title: "Waiting on its model key", note: "The key's budget is spent or it is blocked. The run continues with the next message and its new model key.", spin: false };
-  if (run.status === "input_required") return { title: "Stopped", note: `Stopped before it wrote an answer.${view.canMessage ? " Send a message below to continue it." : ""}`, spin: false };
+  if (run.status === "input_required") return { title: run.pending?.kind === "stopped" && run.pending.broke_off ? "Needs you" : "Resting", note: `Stopped before it wrote an answer.${view.canMessage ? " Send a message below to continue it." : ""}`, spin: false };
   if (run.status === "paused") return { title: "Paused", note: "No new step starts until it's resumed. The answer appears here when it finishes.", spin: false };
   return { title: "Writing the answer", note: "The answer appears here when the run finishes. Follow it on the timeline.", spin: view.live };
 }
@@ -200,7 +200,7 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
   // The agent's ask at its computer: a message is no answer to it, but one to a working run.
   const ask = askOf(run);
   const askMode = !sdk && !cli && !native && ask ? (harnessSteers && messages.steer ? "steer" as const : messages.follow_up ? "follow_up" as const : null) : null;
-  const state = runState(run.status, run.state, run.kind, messages, harnessSteers, run.error, run.review, run.computer, !!wakeOf(run));
+  const state = runState(run.status, run.state, run.kind, messages, harnessSteers, run.error, run.review, run.computer, run.pending);
   // A pane takes its messages in its CLI, never here (the server answers 409 not_continuable): no composer for it.
   const pane = paneCli(run.pane);
   const view = sdk || cli || native || budget || run.pane ? { ...state, canMessage: false, messageMode: null } : ask ? { ...state, canMessage: askMode !== null, messageMode: askMode } : state;
@@ -421,7 +421,7 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
           {approval ? <div key={approval.id} data-still={approval.id}><ApprovalCard pending={approval} onAnswer={(decision, note, confirmed) => (confirmed ? approve(approval.id, decision, note, confirmed) : approve(approval.id, decision, note))} /></div>
             : ask ? <div key={askKey} data-still={askKey!}><ComputerAskCard ask={ask} onAnswer={onHandBack ? answerAsk : undefined}
                 open={tab !== "screen" ? <Button size="sm" variant="primary" onClick={() => setTab("screen")}>Open the screen</Button> : null} /></div>
-            : !native && view.needsYou && (budget ? <BudgetPaused pending={budget} /> : <NeedsYou waiting={waiting} />)}
+            : !native && view.needsYou && (budget ? <BudgetPaused pending={budget} /> : <NeedsYou waiting={waiting} broke={state.cause === "broke_off" ? stateWords(run) : null} by={run.pending?.kind === "stopped" && run.pending.by_team ? "its lead" : "a person"} />)}
           {/* With no served cap the banner names none to raise above; the run header's raise reads the run's own cap. */}
           {bannerRaise && <div ref={bannerRaiseRef} data-still={`${run.run_id} ${budget!.at}`}><RaiseCap key={`${run.run_id}:${budget!.at}`} cap={budget!.cap_usd!} suggested={suggestedCap(budget)} least={leastCap(budget)} paused onRaise={actions!.onRaiseCap!} /></div>}
           {tab === "report" && <RunResult run={run} rows={rows} files={files} onOpen={show} schema={outputSchema} readFile={readFile} fileUrl={fileUrl} />}

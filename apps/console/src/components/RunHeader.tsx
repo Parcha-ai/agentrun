@@ -61,7 +61,7 @@ export function RunHeader({ run, agentName, embedded = false, actions = {}, cost
   const sdk = backendSdkOf(run);
   const cli = cliRunOf(run);
   const ranIn = cli ? "your CLI" : sdk ? "your backend" : runPlaceWords(run.place);
-  const state = runState(run.status, run.state, run.kind, NO_MESSAGES, true, run.error, run.review, run.computer, !!wakeOf(run));
+  const state = runState(run.status, run.state, run.kind, NO_MESSAGES, true, run.error, run.review, run.computer, run.pending);
   const view = sdk || cli ? { ...state, canStop: false, canCancel: false } : state;
   const [confirming, setConfirming] = useState(false);
   const wake = wakeOf(run), missed = missedWakeOf(run);

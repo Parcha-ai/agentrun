@@ -2,7 +2,7 @@ import type { FactoryCard, FactoryView } from "@/components/AgentFactoryBoard";
 import { cliRunLabel } from "./cliLearning";
 import type { Client } from "./client";
 import { cost, runEnded, runLabel, runTitle } from "./format";
-import { isEscalated, NO_MESSAGES, runState } from "./runState";
+import { isEscalated, NO_MESSAGES, runState, stateWords } from "./runState";
 import type { FactoryRun, FactoryScope } from "./v2";
 
 /** Bounds work per refresh while letting a large fleet be read further explicitly. */
@@ -83,7 +83,7 @@ function attention(run: FactoryRun): string | null {
   if (run.review) return run.review.reason;
   if (run.status === "failed" && run.error) return run.error.message;
   if (isEscalated(run.status, run.error)) return run.error?.message ?? "Open the run to review its escalation.";
-  if (run.status === "input_required") return run.state === "idle" ? "Stopped; open the run to continue." : "Open the run to answer.";
+  if (run.status === "input_required") return run.state === "idle" ? stateWords(run) ?? "It was stopped. A message goes on." : "Open the run to answer.";
   return null;
 }
 
@@ -143,18 +143,17 @@ export function factoryCards(runs: readonly FactoryRun[], agentName: (id: string
     const ended = settled(run);
     if (review ? !ended || !needsEndedAttention(run) : ended) continue;
     const factory = run.factory;
-    const state = runState(run.status, run.state, run.kind, NO_MESSAGES, false, run.error, run.review, run.computer);
+    const state = runState(run.status, run.state, run.kind, NO_MESSAGES, false, run.error, run.review, run.computer, run.pending);
     const sourceOffline = factory.observation.status === "offline" || factory.observation.status === "revoked";
     const reason = attention(run);
     const lane: FactoryCard["lane"] = review ? "attention"
       : sourceOffline ? "unknown"
-      : run.status === "input_required" ? "attention"
+      : run.status === "input_required" ? (state.cause === "stopped" ? "waiting" : "attention")
       : run.status === "cancelled" ? "waiting"
       : run.status === "queued" || run.status === "paused" || run.state !== "working" ? "waiting"
       : "working";
     const label = sourceOffline && !review ? "Activity unknown"
       : run.status === "cancelled" && !ended ? "Cancelling"
-      : run.status === "working" && run.state === "idle" ? "Between turns"
       : run.status === "working" && run.state === "waiting" ? "Waiting"
       : state.label;
     // A connected CLI session is named as the rest of the console names it (cliRunLabel): "Codex CLI", "Claude Code".

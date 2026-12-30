@@ -218,7 +218,7 @@ describe("the page of a run that leads a team", () => {
     const listTriggers = vi.fn(async () => ({ triggers: [madeStart("stock", "No computer was free."), madeStart("cart-totals", "An older try.")] }));
     await page(t.lead, [t.working], { listTriggers });
     const did = await until(() => document.querySelector('[data-start="start-stock"]'));
-    expect(did.textContent).toContain("Did not start");
+    expect(did.textContent).toContain("Needs you");
     expect(did.textContent).toContain("No computer was free.");
     expect(document.querySelectorAll("[data-start]")).toHaveLength(1);
     expect(listTriggers).toHaveBeenCalledTimes(1);
@@ -268,6 +268,16 @@ describe("the page of a run that leads a team", () => {
     expect((await tile("address-form")).textContent).toContain("ran 47 min");
     expect((await tile("cart-totals")).textContent).toContain("57 min");
     expect((await tile("cart-totals")).textContent).not.toContain("ran ");
+  });
+  it("counts its workers by three words, and a word shows all it stands for", async () => {
+    const stop = (name: string, pending: object) => ({ ...t.working, run_id: `run-${name}`, team: { lead: "lead", name }, status: "input_required", state: "idle", pending: { kind: "stopped", ...pending } }) as unknown as Run;
+    await page(t.lead, [t.working, t.asks, t.failed, t.asleep, t.done, stop("stopped-one", {}), stop("broken-one", { broke_off: true, message: "The model stopped answering." })]);
+    await tile("cart-totals");
+    const counts = () => [...document.querySelectorAll('[aria-label="Workers by state"] button')];
+    expect(counts().map((b) => b.textContent)).toEqual(["7 all", "3 needs you", "1 working", "3 resting"]);
+    await says("broken-one", "The model stopped answering.");
+    await press(counts()[1]!);
+    expect([...document.querySelectorAll<HTMLElement>("[data-worker]")].map((e) => e.dataset.worker).sort()).toEqual(["run-broken-one", "run-refund-copy", "run-tax-rounding"]);
   });
   it("gives no time for a worker its lead stopped: when it stopped isn't known", async () => {
     const stopped = { ...t.working, status: "input_required", state: "idle", pending: { kind: "stopped", by_team: true } } as unknown as Run;

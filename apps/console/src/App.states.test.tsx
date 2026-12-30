@@ -100,7 +100,7 @@ describe("a server that can't be reached", () => {
     await wait(() => !!host.textContent?.includes("Resumed"), "the banner says Resumed");
     // It says the server is back, never that the page is up to date before its reads have landed.
     expect(host.querySelector('[data-connection]')?.textContent).not.toMatch(/up to date/);
-    await wait(() => !!runHeader(host)?.textContent?.includes("Completed"), "the run reads completed");
+    await wait(() => !!runHeader(host)?.textContent?.includes("Resting"), "the run reads completed");
     expect(host.textContent).toContain("Files 2");
     await wait(() => !!host.textContent?.includes("Read notes.txt"), "the timeline's read carried on from its cursor");
     expect(host.querySelector('[role="alert"]')).toBeNull();

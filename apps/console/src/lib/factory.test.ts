@@ -28,8 +28,8 @@ describe("factory session projection", () => {
       run("offline", { status: "input_required", pending: { kind: "question", question: "Still waiting?", asked_at: "2026-11-21T10:00:00Z" }, factory: { ...FACTORY, observation: { basis: "connector", status: "offline", last_seen_at: null } } }),
     ], name);
     expect(cards.map((c) => [c.id, c.lane, c.stateLabel])).toEqual([
-      ["queue", "waiting", "Queued"], ["parked", "waiting", "Between turns"], ["pause", "waiting", "Paused"],
-      ["ask", "attention", "Input required"], ["stop", "attention", "Stopped"], ["offline", "unknown", "Activity unknown"],
+      ["queue", "waiting", "Queued"], ["parked", "waiting", "Resting"], ["pause", "waiting", "Paused"],
+      ["ask", "attention", "Needs you"], ["stop", "waiting", "Resting"], ["offline", "unknown", "Activity unknown"],
     ]);
     expect(cards[5].reason).toContain("Still waiting?");
     expect(cards[5].reason).toContain("Source offline");
