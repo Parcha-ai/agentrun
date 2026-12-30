@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { beforeRequestOf } from '@parcha/agentrun-kernel/kernel/cap';
 import { modelPortFor, RUNNER_RECORDS } from '@parcha/agentrun-kernel';
-import { LOCAL_COUNT_MARGIN, messagesCachedAfter, messagesInputAfter, messagesInputAfterMark, messagesInputMark, responsesInputAfter, responsesInputAfterMark, responsesInputMark, startModelProxy } from '@parcha/agentrun-kernel/host';
+import { CACHE_WARM_MS, LOCAL_COUNT_MARGIN, messagesCachedAfter, messagesInputAfter, messagesInputAfterMark, messagesInputMark, responsesInputAfter, responsesInputAfterMark, responsesInputMark, startModelProxy } from '@parcha/agentrun-kernel/host';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 
 const KEY = 'session-key-for-tests';
@@ -402,3 +402,43 @@ async function withMark(source, mark) {
   await (await store.open('chat:c')).append(records);
   return store;
 }
+
+/** What the host's note was asked with, request by request, on a new process that sends `bodies` over `store`'s journal. */
+async function notesOf(t, store, bodies, options = {}) {
+  const notes = [];
+  const later = await processOn(t, store, { ...options, note: (_model, request) => void notes.push(request), policy: { cachedAfter: messagesCachedAfter, addNote: (body) => body, ...options.policy } });
+  for (const body of bodies) assert.equal(await later.send(body), 200);
+  return { notes, asked: later.asked, bounds: later.bounds };
+}
+
+test("a new process's first note is asked with the cache the recorded answer left, its admission with none, and its next request with its own", async (t) => {
+  const sentAt = Date.now();
+  const { notes, asked } = await notesOf(t, await sentBefore(t), [second, grown(APIS.Messages, [...adds.slice(0, 1), { role: 'assistant', content: 'Madrid.' }])]);
+  assert.equal(notes[0].cachedByRecord.tokens, 896, "the last answer's cache read and write");
+  const left = notes[0].cachedByRecord.until - sentAt;
+  assert.ok(left > CACHE_WARM_MS - 60_000 && left <= CACHE_WARM_MS + 5_000, `cold in ${left} ms`);
+  assert.equal(notes[0].inputTokensCached, undefined);
+  assert.deepEqual([asked[0].inputTokensCached, asked[0].cachedByRecord], [undefined, undefined], 'the admission holds it as if nothing were cached');
+  assert.equal(notes[1].cachedByRecord, undefined);
+  assert.equal(notes[1].inputTokensCached, 896, 'its own answer, from then on');
+});
+
+test("after an answer whose request carried the host's note, a new process's first note is asked with what that answer read alone", async (t) => {
+  const noting = { usageOf: () => ({ input: 4, output: 10, cacheRead: 600, cacheWrite: 296 }), addNote: (body, note) => ({ ...body, messages: [...body.messages, { role: 'user', content: note }] }) };
+  const { notes } = await notesOf(t, await sentBefore(t, { note: () => 'Finish.', policy: noting }), [second]);
+  assert.equal(notes[0].cachedByRecord.tokens, 600);
+});
+
+test('no cache is expected from the records for another prefix, another model, a prompt that changed, no mark, a policy that expects none, or an answer too old', async (t) => {
+  const edited = { ...second, messages: [{ role: 'user', content: 'Summed up.' }, ...second.messages.slice(1)] };
+  const cases = [['nothing recorded', memorySessionStore(), second], ['summed up', await sentBefore(t), edited], ['another model', await sentBefore(t, { body: { ...first, model: 'n' } }), second],
+    ['another prompt', await sentBefore(t), { ...second, system: [{ type: 'text', text: 'You are brief.' }] }], ['no mark on the record', await sentBefore(t, { policy: { inputMark: undefined } }), second],
+    ['a policy that expects none', await sentBefore(t), second, { cachedAfter: undefined }]];
+  for (const [what, store, body, policy] of cases) assert.equal((await notesOf(t, store, [body], { policy })).notes[0].cachedByRecord, undefined, what);
+  const store = await sentBefore(t);
+  const wall = Date.now;
+  t.mock.method(Date, 'now', () => wall() + CACHE_WARM_MS);
+  const old = await notesOf(t, store, [second]);
+  assert.equal(old.notes[0].cachedByRecord, undefined, 'past its warm time');
+  assert.equal(old.bounds()[0].by, 'recorded', 'its bound still reads the bill');
+});

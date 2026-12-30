@@ -446,7 +446,7 @@ function stopBases(records: readonly SessionRecord[]) {
   const asked = new Map<number, SizedRequest>();
   /** Each answered turn: the input and output its provider billed, how much of that input it read from and wrote to its
    *  cache, and when it was booked, none where it is no bill to go by. */
-  const answers = new Map<number, { billed: number; cached: number; output: number; at: number } | undefined>();
+  const answers = new Map<number, { billed: number; read: number; cached: number; output: number; at: number } | undefined>();
   const numbered = new Map<SessionRecord, number>();
   metersOf(records, numbered);
   const learn = (added: readonly SessionRecord[]) => {
@@ -460,7 +460,7 @@ function stopBases(records: readonly SessionRecord[]) {
         const cached = (usage?.cacheRead ?? 0) + (usage?.cacheWrite ?? 0);
         const billed = (usage?.input ?? 0) + cached;
         const none = data.rule === STOPPED_RULE || data.stopped === true || data.cut === true || data.free === true || data.givenBack === true || data.unsent === true;
-        answers.set(data.turn, !none && Number.isSafeInteger(billed) && billed > 0 ? { billed, cached, output: usage?.output ?? 0, at: Date.parse(String(data.at)) } : undefined);
+        answers.set(data.turn, !none && Number.isSafeInteger(billed) && billed > 0 ? { billed, read: usage?.cacheRead ?? 0, cached, output: usage?.output ?? 0, at: Date.parse(String(data.at)) } : undefined);
       }
     }
   };
@@ -484,15 +484,16 @@ function stopBases(records: readonly SessionRecord[]) {
   };
 
   /** The last of the session's own requests on this model, conversation and thread that was answered with a bill to go by,
-   *  as its mark and that bill (ModelPort.lastAnswered). */
+   *  as its mark, that bill and what of it was cached (ModelPort.lastAnswered). */
   const lastAnswered = (request: { model: unknown; conversation: unknown; thread: unknown }): RecordedRequest | undefined => {
-    let last: { turn: number; mark: InputMark | undefined; billed: number } | undefined;
+    let last: { turn: number; mark: InputMark | undefined; billed: number; cached: number; at: number } | undefined;
+    // The write of one that carried the host's note ends past the note, which the next request does not carry: its read alone.
     for (const [turn, e] of asked) {
       const answer = answers.get(turn);
       if (!answer || e.side || e.unanswered || e.host !== undefined || e.model !== request.model || e.conversation !== request.conversation || e.thread !== request.thread) continue;
-      if (!last || turn > last.turn) last = { turn, mark: e.mark, billed: answer.billed };
+      if (!last || turn > last.turn) last = { turn, mark: e.mark, billed: answer.billed, cached: e.mark?.noted ? answer.read : answer.cached, at: answer.at };
     }
-    return last?.mark ? { mark: last.mark, inputTokens: last.billed } : undefined;
+    return last?.mark ? { mark: last.mark, inputTokens: last.billed, cached: last.cached, at: last.at } : undefined;
   };
 
   /** The last answered and billed request that `request` grew from: of the same model, conversation, thread, side and
