@@ -544,13 +544,15 @@ for (const [listed, launch, handed] of [
   ["codex", { subagents: { enabled: false } }, undefined],
   ["codex", { subagents: { max_threads: 2 } }, { maxThreads: 2, maxDepth: 1 }],
   ["codex", { subagentsDefault: { enabled: false } }, undefined],
+  // Started while the operator let its harness have none, so it has none since.
+  ["codex", { subagents: { enabled: true }, subagentsAllowed: undefined }, undefined],
 ]) {
   test(`with sub-agents listed for ${listed === undefined ? "nothing" : JSON.stringify(listed)} and ${JSON.stringify(launch)}, a run's adapter is handed ${JSON.stringify(handed) ?? "none"}`, async (t) => {
     const table = join(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "subagents-table-")), "table.mjs");
     t.after(() => rmSync(dirname(table), { recursive: true, force: true }));
     writeFileSync(table, `export const entries = () => ({ codex: { adapter: async (env, needs) => { throw new Error("handed " + JSON.stringify(needs.subagents ?? null)); } } });\n`);
     await assert.rejects(
-      specOn(t, "codex", { env: { NODE_TEST_CONTEXT: "child-v8", AGENTRUN_HARNESS_TABLE: table, ...(listed === undefined ? {} : { AGENTRUN_SUBAGENTS_HARNESSES: listed }) }, launch, prepare: (data) => linkHarnesses(data) }),
+      specOn(t, "codex", { env: { NODE_TEST_CONTEXT: "child-v8", AGENTRUN_HARNESS_TABLE: table, ...(listed === undefined ? {} : { AGENTRUN_SUBAGENTS_HARNESSES: listed }) }, launch: { subagentsAllowed: true, ...launch }, prepare: (data) => linkHarnesses(data) }),
       (error) => error.message === `handed ${JSON.stringify(handed ?? null)}` || assert.fail(error),
     );
   });
@@ -565,7 +567,7 @@ for (const replaced of [undefined, { kind: "sandbox", folder: "archil" }]) test(
   const box = sandboxForClaim();
   let data;
   const failed = await specOn(t, "codex", {
-    env: { NODE_TEST_CONTEXT: "child-v8", AGENTRUN_HARNESS_TABLE: table, AGENTRUN_SUBAGENTS_HARNESSES: "codex" }, prepare: (dir) => ((data = dir), linkHarnesses(dir)),
+    env: { NODE_TEST_CONTEXT: "child-v8", AGENTRUN_HARNESS_TABLE: table, AGENTRUN_SUBAGENTS_HARNESSES: "codex" }, launch: { subagentsAllowed: true }, prepare: (dir) => ((data = dir), linkHarnesses(dir)),
     deps: { computerForClaim: async (...args) => ({ ...(await box.forClaim(...args)), ...(replaced ? { replaced } : {}) }) },
   }).then(() => assert.fail("handed nothing"), (error) => error.message);
   assert.match(failed, /^handed /);
@@ -1298,7 +1300,7 @@ test("a claude-agent sub-agent sent on after the computer was replaced shows its
   );
   await server.runs.create(
     { id: RUN, agentId: "agent-1", revisionId: "rev-1" },
-    { body: { input: { content: "Say hello." }, title: "t", place: { mode: "runner" }, harness: "claude-agent", model: { provider: "anthropic", modelId: "claude-haiku-5-5" } } },
+    { body: { input: { content: "Say hello." }, title: "t", place: { mode: "runner" }, harness: "claude-agent", subagents_allowed: true, model: { provider: "anthropic", modelId: "claude-haiku-5-5" } } },
   );
   await server.flush?.();
 
