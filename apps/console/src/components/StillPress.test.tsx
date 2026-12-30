@@ -31,6 +31,7 @@ beforeEach(async () => {
   vi.stubGlobal("ResizeObserver", class { seen = new Set<Element>(); constructor(read: () => void) { resized = (el) => { if (this.seen.has(el)) read(); }; } observe(el: Element) { this.seen.add(el); } unobserve() {} disconnect() {} });
   root = createRoot(document.body.appendChild(document.createElement("div")));
   await show(asks("one"), asks("two"), asks("three"));
+  clock += 600;
 });
 afterEach(async () => { await act(async () => root.unmount()); document.body.replaceChildren(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
@@ -118,6 +119,7 @@ describe("a press on a card that just moved", () => {
     const onRaiseCap = vi.fn(async (..._: unknown[]) => ({}));
     const open = (run: Run) => act(async () => root.render(<RunDetail run={run} rows={[]} files={[]} agentName="Coder" messages={messageFeatures} harnessSteers actions={{ onRaiseCap } as never} onApprove={onApprove as never} tab="timeline" />));
     await open(asks("one"));
+    clock += 600;
     await open(madeRun("one", { status: "input_required", state: "waiting", pending: { kind: "budget", reason: "Its spend cap is reached.", at: "2026-11-18T10:40:00Z", cap_usd: 1, suggested_cap_usd: 2 } } as unknown as Partial<Run>));
     const raise = [...document.querySelectorAll("button")].find((b) => b.textContent === "Raise the cap and continue")!;
     clock += 100;
@@ -134,6 +136,11 @@ describe("a press on a card that just moved", () => {
     const v2 = madeClient(asks("one"), [], {}, { getRun: async () => asks("one", `one-${call}`), getTimeline, answerApproval });
     await act(async () => root.render(<RaceLane v2={v2} first={asks("one")} now={0} />));
     const button = () => [...document.querySelectorAll("button")].find((b) => b.textContent === "Allow once");
+    // The lane may have come to an open race, into another's place.
+    clock += 100;
+    await tap(button()!);
+    expect(answerApproval).not.toHaveBeenCalled();
+    clock += 500;
     await tap(button()!);
     for (let i = 0; i < 100 && !button(); i++) await act(async () => { await new Promise((r) => setTimeout(r, 10)); });
     clock += 100;
@@ -149,6 +156,11 @@ describe("a press on a card that just moved", () => {
     await act(async () => root.unmount());
     root = createRoot(document.body.appendChild(document.createElement("div")));
     await open("one-1");
+    // The second press of a double one that opened the page is not for what it shows.
+    clock += 100;
+    await tap([...document.querySelectorAll("button")].find((b) => b.textContent === "Allow once")!);
+    expect(answered).not.toHaveBeenCalled();
+    clock += 500;
     const button = () => [...document.querySelectorAll("button")].find((b) => b.textContent === "Allow once")!;
     await tap(button());
     await open("one-2");
