@@ -10,7 +10,7 @@
 import { BACKGROUND_EXECUTORS, NEEDS_A_COMPUTER, NO_SHELL } from "./background.js";
 import { boundedBash } from "./bash.js";
 import { COMPUTER_TOOLS, computerExecutors, computerToolDefs, computerToolsFor, type WasmOffer, WASM_RUN_TOOL } from "./computer.js";
-import { CAPABILITY_KINDS, hostToolDefs, type RunFolders, type ShellPlace, type ToolDef } from "./defs.js";
+import { CAPABILITY_KINDS, hostToolSet, type RunFolders, type ShellPlace, type ToolDef } from "./defs.js";
 import { answerOf, type CapabilityKind, type Executor, type HostExecutors, needsKindWords, type ToolAnswer, type ToolCall } from "./hands.js";
 import { BACKGROUND_TOOLS } from "./limits.js";
 
@@ -39,11 +39,11 @@ const grep: Executor = (args, call) => answerOf(call, async () => {
 
 /** The registry of a run's host tools, by where its shell is, and its computer's kind (`kinds`: none, or a desktop,
  *  a phone or an embedded device) with its groups (`groups`, its hello's: which of the computer's tools it offers), with the host's
- *  executors. `folders`: hostToolDefs'. */
-export function createRegistry(options: { maxExecS: number; shell: ShellPlace; grep?: boolean; folders?: RunFolders; kinds?: readonly CapabilityKind[]; groups?: readonly string[]; wasm?: WasmOffer; executors: HostExecutors }): Registry {
+ *  executors. `folders`: hostToolDefs'. `granted` tailors bash's guidance to the session's tools. */
+export function createRegistry(options: { maxExecS: number; shell: ShellPlace; grep?: boolean; folders?: RunFolders; kinds?: readonly CapabilityKind[]; groups?: readonly string[]; wasm?: WasmOffer; executors: HostExecutors }, granted?: readonly string[]): Registry {
   const { shell, executors } = options;
   const kind = CAPABILITY_KINDS.find((each) => options.kinds?.includes(each));
-  const own = hostToolDefs(options);
+  const { defs: own, background } = hostToolSet(options, granted);
   const runs = new Map<string, Executor>();
   for (const def of own) {
     if (def.name === "grep") {
@@ -51,7 +51,7 @@ export function createRegistry(options: { maxExecS: number; shell: ShellPlace; g
       continue;
     }
     const run = def.name === "bash"
-      ? executors.bash && boundedBash(executors.bash, shell === "computer")
+      ? executors.bash && boundedBash(executors.bash, background)
       : BACKGROUND_EXECUTORS[def.name] ?? executors[def.name as "read" | "write" | "edit"];
     if (!run) throw new Error(`the registry has no executor for ${def.name}, a tool the model sees: the host gives read, write, edit and bash's own run`);
     runs.set(def.name, run);

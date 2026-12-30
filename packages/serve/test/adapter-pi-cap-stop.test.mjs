@@ -29,6 +29,8 @@ after(closeOpenSessions);
 /** The faux model as the cap prices it, in this test only: free input, output at $100 a million, 16,384 at most. */
 const PRICED = Object.freeze({ id: MODEL, api: "anthropic-messages", price: { input: 0, output: 100, cacheRead: 0, cacheWrite: 0 }, outputCeiling: 16_384 });
 const PER_TOKEN = 100 / 1e6;
+/** A model that thinks only where a request says so, which pi's does not here: a stop counts no thinking for it. */
+const UNTHINKING = "claude-sonnet-4-6";
 const ALLOWANCE = cap.STOP_ALLOWANCE_TOKENS;
 const eight = (usd) => Math.round(usd * 1e8) / 1e8;
 
@@ -80,12 +82,12 @@ async function spendFromRecords(store) {
 
 /** A pi run under `capUsd`, `spentUsd` spent before it, whose first request streams `text` and is stopped by a person
  *  (`kind`: the command that ends it, a stop or a cancel). */
-async function stoppedRun(t, { capUsd, spentUsd = 0, text, journalOf, abortAfter, kind = "stop" }) {
+async function stoppedRun(t, { capUsd, spentUsd = 0, text, journalOf, abortAfter, kind = "stop", model = MODEL }) {
   let origin;
   const specOf = (sent) => {
     origin = stallingOrigin(sent, text, abortAfter);
     return (_claim, run) => ({
-      adapter: piAdapter({ redact: heldRedactor((text) => text), run, model: MODEL, provider: { api: "anthropic-messages", origin: "https://faux.invalid", credential: () => `not-a-secret-${"x"}` }, fetch: origin.fetch, price: () => 0 }),
+      adapter: piAdapter({ redact: heldRedactor((text) => text), run, model, provider: { api: "anthropic-messages", origin: "https://faux.invalid", credential: () => `not-a-secret-${"x"}` }, fetch: origin.fetch, price: () => 0 }),
       session: { key: "root", label: "root", system: ["Follow the script."], tools: [], context: "fresh" },
       input: "Take your time.",
       hooks: quiet,
@@ -97,7 +99,7 @@ async function stoppedRun(t, { capUsd, spentUsd = 0, text, journalOf, abortAfter
     cap: specCap(capUsd),
     ...(journalOf ? { journalOf } : {}),
     // `spentUsd` spent before: the host's priced tools (the cap's spentUsd hook), outside the model's records.
-    runCap: ({ capUsd: () => capUsd, modelOf: () => PRICED, ...(spentUsd ? { spentUsd: () => spentUsd } : {}) }),
+    runCap: ({ capUsd: () => capUsd, modelOf: () => ({ ...PRICED, id: model }), ...(spentUsd ? { spentUsd: () => spentUsd } : {}) }),
     during: async (server) => {
       await origin.streamed;
       await sendCommand(server, "run-1", { kind, body: {} });
@@ -157,8 +159,16 @@ test("a stopped request whose booking never lands is counted at its hold, never 
 });
 
 test("QA 7.4: under a $1 cap with $0.004 spent, a clamped request stopped before it streamed counts 1,024 tokens, $0.1024, never the rest of the cap", async (t) => {
-  const { sent, spent } = await stoppedRun(t, { capUsd: 1, spentUsd: 0.004, text: "" });
+  const { sent, spent } = await stoppedRun(t, { capUsd: 1, spentUsd: 0.004, text: "", model: UNTHINKING });
   assert.equal(sent[0].max_tokens, 9_960, "clamped to what $0.996 buys");
+  assert.equal(sent[0].thinking, undefined, "nothing said of thinking");
+  assert.equal(spent, eight(1_024 * PER_TOKEN), "nothing streamed and the allowance: $0.1024");
+});
+
+test("the same on a model whose request names its thinking only to ask for the drop: the same figure", async (t) => {
+  const { sent, spent } = await stoppedRun(t, { capUsd: 1, spentUsd: 0.004, text: "" });
+  assert.equal(sent[0].thinking.type, "adaptive");
+  assert.equal(sent[0].thinking.block_binding.prefix_mismatch_behavior, "drop_block");
   assert.equal(spent, eight(1_024 * PER_TOKEN), "nothing streamed and the allowance: $0.1024");
 });
 

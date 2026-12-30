@@ -6,6 +6,7 @@
 // bound; a new server that dies mid-takeover leaves the old one serving until the next one stands by.
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
+import { connect } from "node:net";
 import { test } from "node:test";
 import { client as pgClient, postgresOnly } from "./store-target.mjs";
 import { admin, deployment, health, seed, sleep, TOKEN, until } from "./fixtures/deployment-pg.mjs";
@@ -171,6 +172,29 @@ test("a request a closing drain did not start is answered as a restart's: 503, t
   assert.equal(error.message, "This AgentRun server is handing over to a new one, and did not start the request. Send it again in 1 s.");
   assert.equal(error.retryable, true);
   assert.equal(error.details?.reason, "server_unavailable");
+});
+
+for (const shared of [false, true]) test(`a request sent on a kept connection as the drain goes on to close is served, not dropped (${shared ? "beside other servers" : "handing the store over"})`, async (t) => {
+  const HEAD = "GET /v2/agents HTTP/1.1\r\nhost: a\r\n\r\n";
+  const drain = new HttpDrain(async () => "ok");
+  const server = createServer(drain.request((_req, res) => res.end("served")));
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const connection = async () => {
+    const socket = connect(server.address().port, "127.0.0.1");
+    const caller = { said: "", ask: () => { caller.said = ""; socket.write(HEAD); }, closed: new Promise((resolve) => socket.on("close", resolve)) };
+    socket.on("data", (bytes) => { caller.said += bytes; }).on("error", () => {});
+    caller.ask();
+    await until("the first answer", () => caller.said.endsWith("served"));
+    return caller;
+  };
+  const [asks, quiet] = [await connection(), await connection()];
+  const store = { markDraining: async () => {}, standbyWaiting: async () => true };
+  // Its last line before it closes: the request is on its way, and this process has not read it yet.
+  await drain.drain({ server, store, shared, settings: { ...HANDOFF_DEFAULTS, lingerMs: 50 }, say: (line) => { if (/ waits; handing over$|serves the store; stopping$/.test(line)) asks.ask(); } });
+  await Promise.all([asks.closed, quiet.closed]);
+  assert.match(asks.said, /^HTTP\/1\.1 200 OK\r\n[^]*connection: close\r\n[^]*served$/i);
+  assert.ok(quiet.said.endsWith("served"), "a quiet one is closed at once, as before");
 });
 
 test("AGENTRUN_HANDOFF's settings: off unless set to 1, each bound a duration, and a takeover bound longer than a whole drain", () => {

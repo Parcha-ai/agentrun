@@ -2801,6 +2801,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     runFeatures: readyRunFeatures,
     deviceAnswers,
     subagentsDefault: serverSubagents(env),
+    subagentsOffered: (harness) => harnessSubagents(env, harness, factsOf(env, harness)),
     project: { ...sourceProjects, place: async given => {
       try { return await sourceProjects.place(given); }
       catch (error) { if (error instanceof SnapshotError) throw new ApiError("agent_not_runnable", error.message); throw error; }

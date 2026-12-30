@@ -30,10 +30,13 @@ public struct InputActionsResult: Sendable, Codable, Equatable {
 	/// How many actions ran.
 	public var done: Int
 	public var failed: InputFailure?
+	/// What to check after the batch, in words. This daemon sends none: it types characters, not keys of a keyboard map.
+	public var note: String?
 
-	public init(done: Int, failed: InputFailure? = nil) {
+	public init(done: Int, failed: InputFailure? = nil, note: String? = nil) {
 		self.done = done
 		self.failed = failed
+		self.note = note
 	}
 }
 
