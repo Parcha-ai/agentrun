@@ -82,6 +82,7 @@ function attention(run: FactoryRun): string | null {
   if (pending?.kind === "budget") return pending.said;
   if (pending?.kind === "browser" || pending?.kind === "computer") return pending.instruction;
   if (run.review) return run.review.reason;
+  if (opensAgain(run)) return stateWords(run);
   if (run.status === "failed" && run.error) return run.error.message;
   if (isEscalated(run.status, run.error)) return run.error?.message ?? "Open the run to review its escalation.";
   if (run.status === "input_required") return run.state === "idle" ? stateWords(run) ?? "Open the run to go on." : "Open the run to answer.";
@@ -98,8 +99,10 @@ function nextStep(run: FactoryRun): FactoryCard["action"] {
 }
 
 /** Cancellation is optimistic in /v2: the runner can still be withdrawing effects until its end is recorded. */
-const settled = (run: FactoryRun) => runEnded(run.status) && run.ended_at !== null;
-const needsEndedAttention = (run: FactoryRun) => (run.status === "failed" && !wakeOf(run)) || !!run.review || isEscalated(run.status, run.error);
+const settled = (run: FactoryRun) => runEnded(run.status) && run.ended_at !== null && !opensAgain(run);
+/** A run whose last turn failed and that a wake of its own opens again: the server lists it as ended, and it is still open. */
+const opensAgain = (run: FactoryRun) => run.status === "failed" && wakeOf(run) !== null;
+const needsEndedAttention = (run: FactoryRun) => run.status === "failed" || !!run.review || isEscalated(run.status, run.error);
 
 /** Both scope queries can straddle an end or reopen. A committed watermark taken inside each run's snapshot orders
  * those observations; wall clocks and query start times cannot. Classify the newest observation independently of
