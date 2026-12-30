@@ -6,7 +6,7 @@
 // test slows, and the model a loopback gateway's.
 //
 // The bounds of the last copy (FINAL_SYNC_MS, FINAL_SYNC_MAX_MS) are measured on performance.now, which only they read
-// here: it runs CLOCK times as fast in this file, so their 45 seconds pass in 4.5.
+// here: it runs CLOCK times as fast in this file, so their 45 seconds pass in 4.5 here.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
