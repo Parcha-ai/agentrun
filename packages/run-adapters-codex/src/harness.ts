@@ -1137,7 +1137,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         if (t.resting) return over(t, t.resting);
         if (t.id) void rpc.request('turn/interrupt', { threadId, turnId: t.id }).catch((err) => log('codex: the turn whose script did not run could not be interrupted', { error: String((err as Error)?.message ?? err).slice(0, 200) }));
       };
-      const code = codeMode({ ctx, machine, journal, logged, synced, bridge, log, lines, rpc: () => rpc, guard: (p) => guard(p), threadId: () => threadId, ...(options.gate ? { gated: true } : {}), waitMs: () => barrierWaitMs(), declined: LAGGING_RESULT, ...(options.ownCalls ? { ownCalls: options.ownCalls, inOrder: (work: () => void) => afterSearches(work) } : {}), ...(options.resultBudget ? { budget: options.resultBudget } : {}),
+      const code = codeMode({ ctx, machine, journal, logged, synced, bridge, log, lines, rpc: () => rpc, guard: (p) => guard(p), threadId: () => threadId, ...(options.gate ? { gated: true } : {}), waitMs: () => barrierWaitMs(), declined: LAGGING_RESULT, ...(options.ownCalls ? { ownCalls: options.ownCalls, inOrder: (work: () => void) => afterSearches(work) } : {}), budget: { ...options.resultBudget, ...(options.crosses ? { crosses: options.crosses } : {}) },
         // The code-mode host did not run a script (Codex answered it with no script status, or the host went quiet on it):
         // Codex would end the turn completed, or wait on the host past any bound. The turn is stopped here, and fails naming
         // the host. A turn the harness already stopped (its answer's cut, a command past the deadline) is not: what Codex
@@ -1321,6 +1321,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       // The built-ins: each command and patch an intent before Codex runs it, its outcome when the item completes.
       const calls = (builtins = new BuiltinCalls(ctx, {
         live: true,
+        ...(options.crosses ? { crosses: options.crosses } : {}),
         // The barrier ran before `begin` (and declined the call without its line): flush what it mirrored.
         beforeNever: async () => {
           await journal.flush();
@@ -1429,7 +1430,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
           journal.append(WEB_SEARCH_STREAM, search);
           await journal.flush();
         }
-        const by = search.conversation === undefined ? calls : new BuiltinCalls(childContext(ctx, search.conversation), { live: true });
+        const by = search.conversation === undefined ? calls : new BuiltinCalls(childContext(ctx, search.conversation), { live: true, ...(options.crosses ? { crosses: options.crosses } : {}) });
         const start = await by.begin({ callId: search.id, name: 'web_search', input: search.input, replay: 'safe' });
         if (start.run) await by.end(search.id, { text: WEB_SEARCH_OUTCOME, isError: false });
         const own = options.ownCalls;
@@ -1513,6 +1514,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       const over = (t: ActiveTurn, end: NonNullable<ActiveTurn['resting']>) => {
         t.resting = undefined;
         t.over = true;
+        options.attach?.turnOver();
         t.done(end);
       };
       /** The steers sent to Codex that no turn of it has taken yet. */
@@ -1815,7 +1817,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
           heardNote(n);
           onNotification(n);
           children?.started(n);
-          options.attach?.notify(n);
+          options.attach?.notify(n, false, active?.resting !== undefined);
         },
         // A request of Codex's to the harness is work out (a tool call, an approval) until it is answered.
         onRequest: async (r) => {
@@ -1875,7 +1877,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       };
       // What a thread started in place of an earlier one is given of the turns before it. A crash can come before it has it:
       // a resume of a thread whose rollout does not hold the note gives it then.
-      let context = resume?.note && !lines.some((line) => line.includes(NOTE_HEAD)) ? contextNote(ctx.state()) : undefined;
+      let context = resume?.note && !lines.some((line) => line.includes(NOTE_HEAD)) ? contextNote(ctx.state(), options.crosses) : undefined;
       if (resume) {
         await guard(rpc.request('thread/resume', { threadId: resume.threadId, ...threadParams, excludeTurns: true }));
         threadId = resume.threadId;
@@ -1893,7 +1895,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         const path = rolloutPathIn(homes, String(started?.thread?.path ?? ''), id);
         threadId = id;
         children?.setRoot(id);
-        context = contextNote(ctx.state());
+        context = contextNote(ctx.state(), options.crosses);
         journal.append(THREAD_STREAM, { threadId, path, ...(context ? { note: true as const } : {}), ...(options.withdrawable ? { withdrawable: [...options.withdrawable] } : {}), ...(options.conversation !== undefined ? { conversation: options.conversation } : {}) } satisfies ThreadRecord, { id: `thread:${threadId}` });
         tail = await machine.tail('codex-home', path, { offset: 0 });
       }
@@ -2179,7 +2181,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       await driveFiles.catchUp();
       const notice = children?.notice() ?? (resume ? await ChildNotice.fromLog({ ctx, journal, guard, rpc: () => rpc }, resume.threadId) : undefined);
       // A turn a crash cut off.
-      const note = recoveryNote(ctx.state());
+      const note = recoveryNote(ctx.state(), options.crosses ? { crosses: options.crosses } : {});
       // With no recovery note, calls the rollout left unanswered still get their outputs before any turn is sent. A drive
       // for clients alone that left host calls unsettled (`callsLeft`) sends no turn: the next turn's drive runs what it
       // can of them first and tells the rest, as a turn with no client does, so the outcome is the same either way.
@@ -2200,7 +2202,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         sayTaken(note.turn.placed.filter((id) => !owed.some((s) => s.id === id)));
         if (resume && summary.dangling.length > 0) {
           // Calls the rollout has no output for get theirs from the log.
-          const items = summary.dangling.map((c) => ({ type: 'function_call_output', call_id: c.callId, output: repairOutput(ctx.state(), c) }));
+          const items = summary.dangling.map((c) => ({ type: 'function_call_output', call_id: c.callId, output: repairOutput(ctx.state(), c, options.crosses) }));
           await code.recoverItems(items, summary.dangling, lines, note.turn.since, true);
           await guard(rpc.request('thread/inject_items', { threadId, items }));
           await guard(synced());
@@ -2458,7 +2460,7 @@ export function owedSubmissions(state: SessionState, placed: string[], { clientI
  * log knows: the committed result (exactly once), the recorded failure, or
  * that it never started.
  */
-export function repairOutput(state: SessionState, call: RolloutCall): string {
+export function repairOutput(state: SessionState, call: RolloutCall, crosses?: CutSpan): string {
   const e: EffectRecord | undefined = state.effects.get(toolKey(call.callId));
   // Input to a running command (unified exec): that process went with the drive that ran it.
   if (!e && call.name === 'write_stdin') return 'Interrupted: the session stopped, and the process this input was for was stopped with it. Check the state its command left before running it again.';
@@ -2472,7 +2474,7 @@ export function repairOutput(state: SessionState, call: RolloutCall): string {
   if (recoveryNote(state)?.calls.find((c) => c.callId === call.callId)?.status === 'retryable') return 'Interrupted before it reported a result. It is safe to repeat.';
   if (e.status === 'failed' && e.error) {
     if (e.error.interrupted && e.replay === 'safe') return 'Interrupted before it reported a result. It is safe to repeat.';
-    return failureText(e.error);
+    return failureText(e.error, undefined, crosses);
   }
   return 'Interrupted: the session stopped while this call ran. It may have taken effect: check before repeating it.';
 }

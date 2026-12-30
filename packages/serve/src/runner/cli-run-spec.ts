@@ -73,6 +73,7 @@ import { layOwnSkills } from "../workspace/revision-skills.js";
 import { attachedIn, runTools, type ToolResults, withKindTools } from "../workspace/run-tools.js";
 import type { Hands } from "../workspace/hands.js";
 import { archilWhereHeld, archilMount, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
+import { runnerCloseOf } from "../workspace/open-commands.js";
 import { claimArchilEnv, loadArchilSettings, noExecRegionOf, withArchilRegion } from "../archil-settings.js";
 import { settingOfDefinition } from "../computer-setting.js";
 import { computerFilesNote, computerKeptWords, computerReachNote, computerReadyTells, computerReadyWords, computerReplacedNote, computerStartingWords, imageWaitWords } from "../workspace/computer-deps.js";
@@ -905,7 +906,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     // row names the disk that credential is on (mountDisk). Its screen's recording (computer.record) goes in the run's
     // recordings folder, as the pi spec's does. A sandbox starts at the run's first call of it, as the pi spec's does,
     // unless the run's hold or its checkout needs it at the claim (startNow); its making is the journal's (onMade).
-    { ...deps.computerDeps, mode, noExec, settings: withArchilRegion(deps.computerDeps?.settings, archil ?? archilSettings, claimArchilEnv(deps.env)), workspace: ws.workspace, sealKey: deps.sealKey, ...(offAlready ? { turnedOff: offAlready } : {}), ...(launch.hold || (body.checkout && noExec !== undefined) ? { startNow: true as const } : {}), ...(agentless ? { noFolder: true as const } : {}), ...(ws.folderFound ? { folderFound: true as const } : {}), onMade: (kind) => run.computerMade?.(kind), onSandboxLost: () => lost(), recordings: { folder: recordingsFolder(deps.data, runRow.agentId, claim.runId), say: (words) => run.phase?.(words), ...(archil ? { keep: diskRecordings(() => archil.disk, runRow.agentId, claim.runId) } : {}) }, hadComputer: () => hadComputer(deps.journal(claim), context), stopRun: stopRunWith((refusal) => run.ledger.pause(refusal)), ...(run.passOn ? { passOn: run.passOn } : {}), ...(run.ledger ? { compute: { ledger: { paid: run.ledger.paid, pause: (refusal: Refusal) => run.ledger.pause(refusal), judges: () => run.ledger.judges?.() ?? true, judged: () => run.ledger.judged?.() ?? Promise.resolve() }, env: deps.env } } : {}), ...(startSignal ? { signal: startSignal } : {}), ...(archil ? { revokeMount: () => archil.revoke(), inheritMount: () => archil.inherit(), ...archilMount(archil) } : {}), ...(run.sandbox ? { onSandbox: run.sandbox } : {}), ...(run.phase ? { onImageWait: (making, image) => run.phase?.(imageWaitWords(making, image)), onStarting: (said) => run.phase?.(computerStartingWords(said), undefined, "computer_starting"), onComputerNote: (words) => run.phase?.(words) } : {}), onConnected: (said) => {
+    { ...deps.computerDeps, mode, noExec, settings: withArchilRegion(deps.computerDeps?.settings, archil ?? archilSettings, claimArchilEnv(deps.env)), workspace: ws.workspace, sealKey: deps.sealKey, ...(offAlready ? { turnedOff: offAlready } : {}), ...(launch.hold || (body.checkout && noExec !== undefined) ? { startNow: true as const } : {}), ...(agentless ? { noFolder: true as const } : {}), ...(ws.folderFound ? { folderFound: true as const } : {}), onMade: (kind) => run.computerMade?.(kind), onSandboxLost: () => lost(), recordings: { folder: recordingsFolder(deps.data, runRow.agentId, claim.runId), say: (words) => run.phase?.(words), ...(archil ? { keep: diskRecordings(() => archil.disk, runRow.agentId, claim.runId) } : {}) }, hadComputer: () => hadComputer(deps.journal(claim), context), stopRun: stopRunWith((refusal) => run.ledger.pause(refusal)), ...(run.passOn ? { passOn: run.passOn } : {}), ...(run.ledger ? { compute: { ledger: { paid: run.ledger.paid, pause: (refusal: Refusal) => run.ledger.pause(refusal), judges: () => run.ledger.judges?.() ?? true, judged: () => run.ledger.judged?.() ?? Promise.resolve() }, env: deps.env } } : {}), ...(startSignal ? { signal: startSignal } : {}), close: runnerCloseOf(run.signal, run.claimGone), ...(archil ? { revokeMount: () => archil.revoke(), inheritMount: () => archil.inherit(), ...archilMount(archil) } : {}), ...(run.sandbox ? { onSandbox: run.sandbox } : {}), ...(run.phase ? { onImageWait: (making, image) => run.phase?.(imageWaitWords(making, image)), onStarting: (said) => run.phase?.(computerStartingWords(said), undefined, "computer_starting"), onComputerNote: (words) => run.phase?.(words) } : {}), onConnected: (said) => {
       run.phase?.(computerReadyWords(said), undefined, computerReadyTells(said));
       if (!said.kept && !said.replaced) return;
       computerLine.say(computerReadyWords(said));
@@ -1097,7 +1098,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // its front, once the session is open, and the hold it gives the loop between turns. One front a session; a session
   // closed takes its front and hand-over with it.
   let front: RunFront | undefined;
-  const attachCli = runAttachCliOf(name, revisionRow.body, launch.place);
+  const attachCli = runAttachCliOf(name, revisionRow.body, launch.place, launch.existingComputer !== undefined);
   let frontSession: AttachableSession | undefined;
   const { pauses, woken, pausedOnce, options: pauseBounds } = await idlePauseOf(deps, claim, { checkout: body.checkout, summary: runRow.summary }, attachCli !== undefined);
   let pausedIdle = false;
@@ -1328,7 +1329,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // written (final-sync.ts, compute-cost.ts): under the live claim, so a failed sync is said on the run, and the end's cost
   // holds the time; at the end, the booking comes after the project capture, so the capture's time is the run's too. The
   // release that deletes them comes after the end.
-  if (computer.finalSync || computer.settle) {
+  if (computer.endCommands || computer.finalSync || computer.settle) {
     life = hostLifecycle();
     registerComputerRelease(life.register, computer, { runId: claim.runId, log });
   }
@@ -1556,6 +1557,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     // A computer that replaced an earlier claim's: the model is told once, on its next request (the loop's computer note).
     ...(computer.replaced ? { computerNote: computerReplacedNote(computer.replaced) } : {}),
     ...(computer.savedWhole === undefined ? {} : { savedWhole: computer.savedWhole }),
+    ...(computer.lookAtLeft ? { lookAtLeft: computer.lookAtLeft } : {}),
     // A computer that reaches less than the internet: the model is told once in the run, on its first request, where it
     // reaches (nowhere, or the hosts of its list).
     ...(computer.reach && computer.computer && computer.computer.kind !== "browser" && computer.computer.kind !== "embedded" ? { computerReachNote: computerReachNote({ kind: computer.computer.kind, reach: computer.reach }) } : {}),

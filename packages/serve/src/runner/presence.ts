@@ -613,6 +613,13 @@ export async function refuseLoginTurnWhileEarlierRunner(runners: Pick<Runners, "
   if (login !== undefined && login !== "claude") await refuseModelLoginWhileEarlierRunner(runners, login, build);
 }
 
+/** Refuses what brings run `moment` back to a claim while a runner that can't read its launch is there: its host's model
+ *  login (refuseLoginTurnWhileEarlierRunner), or the computer it works on (EXISTING_COMPUTER_FLOOR). */
+export async function refuseTurnWhileEarlierRunner(runners: Pick<Runners, "live">, moment: { readonly modelLogin?: HostLoginProvider; readonly existingComputer?: true }, build: string = RUNNER_VERSION): Promise<void> {
+  await refuseLoginTurnWhileEarlierRunner(runners, moment.modelLogin, build);
+  if (moment.existingComputer) await refuseExistingComputerWhileEarlierRunner(runners, build);
+}
+
 /** Refuses a run's move from its host's login to a model key (model-access-move.ts) while such a runner is there: what the
  *  login's turns used is on their journal entries as the plan's, which it does not read, so it could count it as paid. */
 export async function refuseLoginMoveWhileEarlierRunner(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<void> {
@@ -676,6 +683,36 @@ export async function loginEgressUnkept(runners: Pick<Runners, "live">, settings
 export async function refuseLoginEgressUnkept(runners: Pick<Runners, "live">, settings: Pick<Settings, "all">, env: NodeJS.ProcessEnv, provider: HostLoginProvider = "claude"): Promise<void> {
   const why = await loginEgressUnkept(runners, settings, env, provider);
   if (why !== undefined) throw new ApiError("unavailable", `A run on a model login its host supplies runs ${LOGIN_CLI_WORDS[provider]}, and ${why}.`, { retry_after_ms: PRESENCE_RENEW_MS, details: { reason: MODEL_ACCESS_CODES.egress, field: "model_access" } });
+}
+
+/** The first release whose runners run a run on a computer that exists already (RunCreate `computer`, run-launch.ts
+ *  existingComputer), in the region its launch names. It keeps such a run from a runner of an earlier release while a
+ *  server and its runners are updated: one that reads the launch without `computer` would give the run another computer,
+ *  and one that reads it without the region would look for the computer in the wrong one. It is no feature switch:
+ *  AGENTRUN_EXISTING_COMPUTER_TOKENS is. A few releases past the newest tag when it landed (v0.1.0-beta.1660), by
+ *  OPENCODE_LOGIN_FLOOR's rule. */
+export const EXISTING_COMPUTER_FLOOR = "0.1.0-beta.1670";
+
+/** The runners started in this process (server.ts beside): their code is this process's, whatever version it says. */
+const ownRunners = new Set<string>();
+const runnerKeyOf = ({ runner, incarnation }: BesideRunner): string => `${runner}\n${incarnation}`;
+export const noteOwnRunner = (runner: BesideRunner): void => void ownRunners.add(runnerKeyOf(runner));
+
+/** Whether the runner of `row` knows a run's `computer` (EXISTING_COMPUTER_FLOOR), by knowsLearn's rule; one started in
+ *  this process does. */
+export const knowsExistingComputer = (version: string | null, server: string, row: RunnerRow): boolean =>
+  knowsSince(EXISTING_COMPUTER_FLOOR, version, server) || ownRunners.has(runnerKeyOf(row));
+
+/** Refuses a start with `computer` while a runner that does not know it is there. 503 `unavailable`, retryable: nothing
+ *  is written. */
+export async function refuseExistingComputerWhileEarlierRunner(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<void> {
+  await refuseWhileEarlierRunner(runners, build, knowsExistingComputer, "computer", EXISTING_COMPUTER_FLOOR, "it could claim this run and give it another computer");
+}
+
+/** Whether every runner seen within RUNNER_STALE_MS knows a run's `computer`, or none is there: half of
+ *  features.existing_computer. */
+export async function existingComputerKnown(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<boolean> {
+  return (await runners.live(RUNNER_STALE_MS)).every((row) => knowsExistingComputer(row.version, build, row));
 }
 
 export const OPERATOR_SYSTEM_FLOOR = "0.1.0-beta.735";

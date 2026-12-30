@@ -461,8 +461,12 @@ export type RunViewMeta = {
   limits?: RunLimits;
   approvals?: Record<string, ApprovalAnswer>;
   stopped_after?: number;
+  /** The stop's end is written: no runner has it left to take. */
+  stop_ended?: true;
   /** What stopped it is its team alone (team.ts stoppedByTeam). */
   stopped_by_team?: true;
+  /** Its turn broke off by itself (EndData.byItself), and nobody has stopped the run since. */
+  broke_off?: true;
 };
 
 /** The run fields the status, pending and moment views read, built from the run's row and journal. */
@@ -475,6 +479,8 @@ export interface RunView {
   harness: string;
   /** The provider of the model login its host supplies (its launch's `model_access`); absent for a run on a key. */
   modelLogin?: HostLoginProvider;
+  /** It works on a computer that exists already, which its launch names (RunCreate `computer`). */
+  existingComputer?: true;
   /** Imported history (`agentrun-serve import`): the source it ran in; absent for a run started here. */
   imported?: { source: string; session: string };
   kind: RevisionKind;
@@ -502,6 +508,8 @@ export interface RunView {
   pane?: "live" | "parked" | "waiting";
   /** Parked with nothing to do (idle-pause.ts): a message wakes it. */
   idlePaused?: boolean;
+  /** Paused so, and the run's own wakes may open it. */
+  takesWakes?: boolean;
   /** A live pane whose session works now: a turn its loop told begun (runner/journal-kinds.ts PANE_TURN) and not yet ended. */
   paneBusy?: boolean;
   meta: RunViewMeta;
@@ -627,7 +635,7 @@ export const pausedAt = (run: RunView, { inFlight = true }: { inFlight?: boolean
 /** What a run waits on, as `pending` says it (one field for every kind; a tool call waiting on approval is another):
  *  the question a waiting run asked, read from its last meaningful row (withAsks' waiting row), the same row its
  *  status reads, never from a scan of its timeline. */
-export type Pending = { kind: "question"; question: string; asked_at: string; questions?: Question[]; question_count?: number } | PendingApproval | { kind: "budget"; limit?: "guard" | "user"; cap_usd: number; spent_usd?: number; held_usd?: number; needs_usd?: number; fresh_needs_usd?: number; least_cap_usd?: number; suggested_cap_usd?: number; allowance?: BudgetAllowance; said: string; at: string; node?: string | null } | { kind: "browser"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "computer"; computer: "desktop" | "phone"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "stopped"; reason?: string; message?: string; plan_limit?: object; by_team?: true } | { kind: "model_key_spent"; said: string; at: string } | null;
+export type Pending = { kind: "question"; question: string; asked_at: string; questions?: Question[]; question_count?: number } | PendingApproval | { kind: "budget"; limit?: "guard" | "user"; cap_usd: number; spent_usd?: number; held_usd?: number; needs_usd?: number; fresh_needs_usd?: number; least_cap_usd?: number; suggested_cap_usd?: number; allowance?: BudgetAllowance; said: string; at: string; node?: string | null } | { kind: "browser"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "computer"; computer: "desktop" | "phone"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "stopped"; reason?: string; message?: string; plan_limit?: object; by_team?: true; broke_off?: true } | { kind: "model_key_spent"; said: string; at: string } | null;
 export const pendingOf = (rows: readonly TimelineEvent[], ofChild?: RunView["ofChild"]): Pending => {
   const last = meaningful(rows, ofChild);
   if (last?.kind !== "waiting") return null;
@@ -688,9 +696,9 @@ export function statusOf(run: RunView, facts: RunFacts): { status: Status; state
   if (run.idlePaused && run.submitted === 0) return stopped(run) ? { status: "input_required", state: "idle" } : { status: "working", state: "idle" };
   const users = usersOf(run.rows);
   if (run.submitted > 0) return { status: users ? "working" : "queued", state: "working" };
-  // No rows is a run not shown yet (adopted, before its first snapshot), whatever an old stop says. Rows with no
+  // No rows is a run not shown yet (adopted, before its first snapshot), or one stopped before its first turn. Rows with no
   // message of the person's are a compaction's (it shows its summary), which can summarize every message of a stop.
-  if (!run.rows.length) return { status: "queued", state: "working" };
+  if (!run.rows.length && !run.meta.stop_ended) return { status: "queued", state: "working" };
   if (stopped(run)) return { status: "input_required", state: "idle" };
   if (!users) return { status: "queued", state: "working" };
   // A tool call parked for approval (tool-gate.ts) waits for the person; once answered, its process acts on it.
@@ -734,8 +742,10 @@ export interface RunMoment {
    *  (trigger-targets.ts). Absent only where a caller builds a moment by hand. */
   readonly harness?: string;
   /** The provider of the model login its host supplies (run.modelLogin): what brings the run back to a claim waits while a
-   *  runner that can't read its launch is there (runner/presence.ts refuseLoginTurnWhileEarlierRunner). */
+   *  runner that can't read its launch is there (runner/presence.ts refuseTurnWhileEarlierRunner). */
   readonly modelLogin?: HostLoginProvider;
+  /** It works on a computer that exists already (run.existingComputer): waits for the same. */
+  readonly existingComputer?: true;
   /** Where an imported run came from (run.imported?.source); absent for a run started here. An imported run takes no act. */
   readonly importedSource?: string;
   /** A cancel is in flight (run.cancel), whether or not its end is written yet. */
@@ -746,6 +756,8 @@ export interface RunMoment {
   readonly terminalKind?: TerminalStatus;
   /** The run stands at a turn its model login stopped (end-evidence.ts loginStopOf), which a follow-up may name. */
   readonly loginStopped?: true;
+  /** The run waits since its own model key's budget was spent (`pending` kind model_key_spent). */
+  readonly keySpent?: true;
   /** The message "working" predicate: the run's turn is in flight (queued, working-working, or its agent waits on the
    *  person in its browser), so a message steers it or follows it, never answers. */
   readonly working: boolean;
@@ -831,6 +843,7 @@ export function momentOf(run: RunView, facts: RunFacts, live: boolean, canReadQu
     kind: run.kind,
     harness: run.harness,
     ...(run.modelLogin ? { modelLogin: run.modelLogin } : {}),
+    ...(run.existingComputer ? { existingComputer: true as const } : {}),
     ...(run.imported ? { importedSource: run.imported.source } : {}),
     cancelled: run.cancel,
     terminal,

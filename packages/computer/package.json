@@ -112,6 +112,10 @@
       "types": "./dist/archil.d.ts",
       "default": "./dist/archil.js"
     },
+    "./archil-browser": {
+      "types": "./dist/archil-browser.d.ts",
+      "default": "./dist/archil-browser.js"
+    },
     "./maritime": {
       "types": "./dist/maritime.d.ts",
       "default": "./dist/maritime.js"

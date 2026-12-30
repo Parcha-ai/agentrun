@@ -116,6 +116,33 @@ test("an abort sends $/cancelRequest for that id and returns aborted", async () 
 	client.close();
 });
 
+test("the daemon's answer to a call given up is told once, as `late`; an answer in time is not, and nothing is where the stream ends first", async () => {
+	const { client, next, send } = pair();
+	const told = [];
+	const late = (answer) => told.push(answer);
+	const controller = new AbortController();
+	const pending = client.call("exec.run", { argv: ["sleep", "60"], timeoutMs: 60_000 }, { signal: controller.signal, late });
+	const request = await next();
+	controller.abort();
+	assert.equal((await pending).error.code, "aborted");
+	await next();
+	assert.deepEqual(told, [], "cancelled, and not ended yet");
+	const ended = { jsonrpc: "2.0", id: request.id, error: { code: -32800, message: "exec.run was cancelled; the program and everything it started were ended", data: { kind: "aborted" } } };
+	send(ended);
+	send(ended);
+	const quick = client.call("exec.run", { argv: ["true"], timeoutMs: 60_000 }, { late });
+	send({ jsonrpc: "2.0", id: (await next()).id, result: { exitCode: 0, stdout: "", stderr: "", timedOut: false, truncated: false } });
+	assert.equal((await quick).ok, true);
+	assert.deepEqual(told, [{ ok: false, error: { code: "aborted", message: ended.error.message } }]);
+	const last = new AbortController();
+	const cut = client.call("exec.run", { argv: ["sleep", "60"], timeoutMs: 60_000 }, { signal: last.signal, late });
+	last.abort();
+	await cut;
+	client.close();
+	await tick();
+	assert.equal(told.length, 1);
+});
+
 test("a call whose params carry timeoutMs ends at that bound and the answer's slack when no answer comes: timeout, a cancel sent; a call with none waits", async (t) => {
 	const { client, next, send } = pair();
 	const ANSWER_SLACK_MS = 5_000;

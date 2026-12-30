@@ -25,10 +25,9 @@ import { fileURLToPath } from "node:url";
 import { CHROME_FLAGS, chromeFence, killTree, NO_SANDBOX } from "../chrome.js";
 import { isCommand } from "../entry.js";
 import { configOf, type ListedBrowserConfig } from "./config.js";
+import { RELAY_PORT } from "./devtools-relay.js";
 import type { GateLine } from "./gate.js";
 
-/** The port the relay listens on, for the sandbox's vendor to publish. */
-export const RELAY_PORT = 8722;
 /** The image's two users (browser/install.sh). */
 export const GATE_UID = 2520;
 export const PAGE_UID = 2521;
@@ -104,7 +103,7 @@ export async function supervise(config: ListedBrowserConfig, place: Place, out: 
 		gate.once("exit", (code, signal) => over(`its gate ended (${signal ?? code})`));
 		// The gate's stdin stays open for its whole life: it ends when this process does.
 		gate.stdin?.on("error", () => undefined);
-		gate.stdin?.write(`${JSON.stringify({ only: config.only, secret: config.secret })}\n`);
+		gate.stdin?.write(`${JSON.stringify({ only: config.only, secret: config.secret, window: config.window })}\n`);
 		const lines = createInterface({ input: gate.stdout as NodeJS.ReadableStream })[Symbol.asyncIterator]();
 		const line = async (): Promise<GateLine | { over: string }> =>
 			Promise.race([
@@ -137,7 +136,7 @@ export async function supervise(config: ListedBrowserConfig, place: Place, out: 
 		const answered = await line();
 		clearTimeout(late);
 		if (!("ready" in answered)) {
-			const why = "over" in answered ? answered.over : "its gate said something else than ready";
+			const why = "failed" in answered ? answered.failed : "over" in answered ? answered.over : "its gate said something else than ready";
 			const words = said.replace(/[^\x20-\x7e\n]/g, "").trim();
 			out({ failed: `${/No usable sandbox/i.test(words) ? NO_SANDBOX : why}${words ? `; Chrome said:\n${words}` : ""}` });
 			return false;

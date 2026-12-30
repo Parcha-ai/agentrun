@@ -57,6 +57,12 @@
 // answers `{"verdict": "allow"}` or `{"verdict": "refuse", "message": "...", "category": "..."}`; anything else is
 // unjudged, and an unjudged message is not written.
 //
+// And a ninth, on any server with a launch hook: `computer_needed`, a run on a machine somebody else made
+// (workspace/existing-computer.ts) that finds it not running: the run's id, its agent and its labels, the machine
+// (`provider`, `computer_id`) and the `state` its vendor reads. The host answers `{"verdict": "ready"}`, `"waiting"` (it is
+// asked again) or `"gone"`; anything else, or none within LAUNCH_HOOK_TIMEOUT_MS, is no answer, and it is asked again too.
+// A host that does not know the kind answers 422 `{"code": "unknown_kind"}`, as for a model login.
+//
 // Which servers judge is one settings row (LEARNING_JUDGE_KEY) the server writes at its start, as the approvers row is
 // (server-approvers.ts): a runner may run on another machine, with no server environment to read. A missing row (a
 // server from before it) judges nothing, as a self-hosted server judges nothing: what it learns is kept as it always was.
@@ -113,7 +119,7 @@ const CATEGORY = /^[a-z0-9_]{1,64}$/;
 /** The most characters of the host's words for a refusal that are kept. */
 export const MAX_HOST_WORDS = 500;
 /** The word the host answers yes with, by the ask's kind. */
-const YES: Readonly<Record<HostQuestion["kind"], string>> = { learning_correction: "keep", learning_workflow: "keep", tool_check: "allow", connector_result: "allow", learning_served: "keep", email_send: "sent", github_token: "token", pull_request: "claimed", connection: "claimed", message_check: "allow", model_login: "envelope", phone_call: "keep" };
+const YES: Readonly<Record<HostQuestion["kind"], string>> = { learning_correction: "keep", learning_workflow: "keep", tool_check: "allow", connector_result: "allow", learning_served: "keep", email_send: "sent", github_token: "token", pull_request: "claimed", connection: "claimed", message_check: "allow", model_login: "envelope", phone_call: "keep", computer_needed: "ready" };
 /** The most items one `learning_served` answer is read for. */
 const SERVED_ITEMS_MAX = 256;
 
@@ -161,9 +167,14 @@ export type ModelLoginQuestion = { readonly kind: "model_login"; readonly run_id
  *  came from (`attach`, a Codex client's turn; `api`, POST /runs/{id}/messages) and its text, cut of what the run holds.
  *  `probe`: no message, only whether the host answers now (an attach's check, message-check.ts messageCheckProbe). */
 export type MessageCheckQuestion = { readonly kind: "message_check"; readonly agent_id: string; readonly run_id: string; readonly workspace: string | null; readonly caller: string | null; readonly labels: Readonly<Record<string, string>>; readonly source: "attach" | "api"; readonly text: string; readonly probe?: true };
+/** What the vendor reads of a machine a run needs, that does not run: `gone` where it has none under that id. */
+export type ComputerNeededState = "paused" | "stopped" | "starting" | "failed" | "gone";
+/** Run `run_id` of agent `agent_id` needs machine `computer_id` at `provider`, which its host made and which does not run
+ *  (workspace/existing-computer.ts): `state`, and the run's labels as its start gave them. */
+export type ComputerNeededQuestion = { readonly kind: "computer_needed"; readonly agent_id: string; readonly run_id: string; readonly labels: Readonly<Record<string, string>>; readonly provider: string; readonly computer_id: string; readonly state: ComputerNeededState };
 /** Any question the host is asked: a learning end's, a tool check's, what a run is about to be given, a send, a run's
  *  GitHub token, or a person's message. */
-export type HostQuestion = PhoneCallQuestion | LearningQuestion | ToolCheckQuestion | ConnectorResultQuestion | ServedQuestion | EmailSendQuestion | GithubTokenQuestion | PullRequestQuestion | ConnectionQuestion | MessageCheckQuestion | ModelLoginQuestion;
+export type HostQuestion = PhoneCallQuestion | LearningQuestion | ToolCheckQuestion | ConnectorResultQuestion | ServedQuestion | EmailSendQuestion | GithubTokenQuestion | PullRequestQuestion | ConnectionQuestion | MessageCheckQuestion | ModelLoginQuestion | ComputerNeededQuestion;
 /** One ask as it is sent: its question and `event_id`, which is its `webhook-id` too. */
 export type HostAsk = HostQuestion & { readonly event_id: string };
 export type LearningAsk = LearningQuestion & { readonly event_id: string };
@@ -320,6 +331,7 @@ function answerVerdict(text: string, kind: HostQuestion["kind"]): HostVerdict {
   }
   const verdict = (body as { verdict?: unknown } | null)?.verdict;
   if (verdict === YES[kind]) return { keep: true };
+  if (kind === "computer_needed") return verdict === "waiting" || verdict === "gone" ? { refused: true, category: verdict } : { unjudged: "the host's answer says nothing of the machine" };
   if (kind === "connector_result" && verdict === "refuse") return refusedResult(body as ConnectorResultAnswer);
   if (verdict === "refuse") return refusedOf(body as { category?: unknown; message?: unknown });
   return { unjudged: "the host's answer names no verdict" };
@@ -434,13 +446,13 @@ export async function askHost(hook: LaunchHook, ask: HostAsk, until: number, sto
   const left = Math.min(budget, until - now());
   if (left <= 0) return { unjudged: `the host was not asked within ${budget / 1000} s` };
   const body = JSON.stringify(ask);
-  const headers = signedRequest(hook.secret, ask.event_id, String(Math.floor(now() / 1000)), body, ask.kind === "tool_check" ? "agentrun-serve-tool-check/1" : ask.kind === "github_token" ? "agentrun-serve-github-token/1" : ask.kind === "message_check" ? "agentrun-serve-message-check/1" : ask.kind === "model_login" ? "agentrun-serve-model-login/1" : "agentrun-serve-learning-judge/1");
+  const headers = signedRequest(hook.secret, ask.event_id, String(Math.floor(now() / 1000)), body, ask.kind === "tool_check" ? "agentrun-serve-tool-check/1" : ask.kind === "github_token" ? "agentrun-serve-github-token/1" : ask.kind === "message_check" ? "agentrun-serve-message-check/1" : ask.kind === "model_login" ? "agentrun-serve-model-login/1" : ask.kind === "computer_needed" ? "agentrun-serve-computer-needed/1" : "agentrun-serve-learning-judge/1");
   const signal = AbortSignal.any([AbortSignal.timeout(left), ...(hook.bound ? [hook.bound(left)] : []), ...(stop ? [stop] : [])]);
   try {
     const res = await undiciFetch(hook.url, { method: "POST", redirect: "manual", signal, headers, body });
-    // A host from before the model login kind refuses it 422 `{"code": "unknown_kind"}`: a refusal of its own, read
-    // from a bounded body, so the run's failure says the host does not supply model logins yet.
-    if (ask.kind === "model_login" && res.status === 422) return await unknownKindOf(res);
+    // A host from before one of these kinds refuses it 422 `{"code": "unknown_kind"}`: a refusal of its own, read from a
+    // bounded body, so the run's failure says the host does not supply model logins, or machines, yet.
+    if ((ask.kind === "model_login" || ask.kind === "computer_needed") && res.status === 422) return await unknownKindOf(res);
     // A GitHub token, a claimed wake and a model login come on 200 alone (githuboperator/1, modellogin/1); every other kind takes any 2xx.
     if (res.status < 200 || res.status > 299 || ((ask.kind === "github_token" || ask.kind === "pull_request" || ask.kind === "connection" || ask.kind === "model_login") && res.status !== 200)) {
       await res.body?.cancel().catch(() => undefined);
@@ -473,7 +485,7 @@ async function boundedText(res: Awaited<ReturnType<typeof undiciFetch>>): Promis
   return Buffer.concat(chunks).toString("utf8");
 }
 
-/** A host's 422 to a `model_login` ask: `{"code": "unknown_kind"}` refused under `unknown_kind`; any other unjudged. */
+/** A host's 422 to a `model_login` or `computer_needed` ask: `{"code": "unknown_kind"}` refused under `unknown_kind`; any other unjudged. */
 async function unknownKindOf(res: Awaited<ReturnType<typeof undiciFetch>>): Promise<HostVerdict> {
   const text = await boundedText(res).catch(() => undefined);
   if (text !== undefined) {
@@ -516,8 +528,8 @@ function askRowOf(value: unknown): AskSnapshot | undefined {
   if (row.state === "answered") return { ...snapshot, state: "answered", verdict: row.verdict, answeredAt: row.answeredAt };
 }
 
-function sameResult(row: AskSnapshot | undefined, expected: AskBase): row is AskSnapshot {
-  return row?.ask.kind === "connector_result" && row.ask.event_id === expected.ask.event_id && row.until === expected.until;
+function sameAsk(row: AskSnapshot | undefined, expected: AskBase): row is AskSnapshot {
+  return row?.ask.kind === expected.ask.kind && row.ask.event_id === expected.ask.event_id && row.until === expected.until;
 }
 
 type AskMove =
@@ -549,9 +561,10 @@ async function moveAsk(key: string, ...move: AskMove): Promise<boolean | TakenAs
       // One attempt per possible phase: a take and then an answer may win the comparison.
       for (let attempt = 0; attempt < 3; attempt++) {
         const row = askRowOf(await settings.get(key));
-        if (!sameResult(row, asked)) return false;
+        if (!sameAsk(row, asked)) return false;
         if (row.state === "cancelled") return true;
-        if (row.state === "taken" || row.state === "legacy-taken") {
+        // A result the relay took keeps its row, and so its slot, until the relay has dropped the request; any other ask's goes.
+        if (asked.ask.kind === "connector_result" && (row.state === "taken" || row.state === "legacy-taken")) {
           if (await settings.replaceIf(key, row.raw, { ...row.raw, state: "cancelled" })) return true;
         } else if (await settings.removeIf(key, row.raw)) return true;
       }
@@ -597,8 +610,9 @@ export async function askThroughStore(settings: AskStore, ask: HostAsk, until: n
   const now = clock.now ?? Date.now;
   const sleep = clock.sleep ?? ((ms: number) => new Promise<void>((done) => setTimeout(done, ms)));
   const key = poolFor(ask).prefix + ask.event_id;
-  const stop = ask.kind === "connector_result" ? signal : undefined;
-  const cancelled = { unjudged: "the result check stopped" };
+  // These two alone end with their asker: whatever the host does for one after that does no harm.
+  const stop = ask.kind === "connector_result" || ask.kind === "computer_needed" ? signal : undefined;
+  const cancelled = { unjudged: ask.kind === "connector_result" ? "the result check stopped" : "the run that asked stopped" };
   if (stop?.aborted) return cancelled;
   // The bound as words say it: the whole ask's, from now.
   const bound = `${Math.max(1, Math.round((until - now()) / 1000))} s`;
@@ -619,7 +633,7 @@ export async function askThroughStore(settings: AskStore, ask: HostAsk, until: n
   let seen: unknown = asked;
   const answered = async (value: unknown): Promise<HostVerdict | undefined> => {
     const row = askRowOf(value);
-    if (ask.kind === "connector_result" && !sameResult(row, asked)) return { unjudged: "the result ask is no longer present" };
+    if (ask.kind === "connector_result" && !sameAsk(row, asked)) return { unjudged: "the result ask is no longer present" };
     if (row?.state !== "answered") return undefined;
     await moveAsk(key, "remove", settings, value).catch(() => undefined);
     if (typeof row.answeredAt !== "number" || row.answeredAt > until) return { unjudged: `the host did not answer within ${bound}` };
@@ -709,7 +723,7 @@ function startPool(deps: Parameters<typeof startLearningRelay>[0], prefix: strin
       const cancelled = [];
       for (const job of inFlight) {
         const row = live.get(job.key);
-        if (row?.state === "taken" && sameResult(row, job.row)) continue;
+        if (row?.state === "taken" && sameAsk(row, job.row)) continue;
         job.stop.abort();
         cancelled.push(job.done);
       }
@@ -736,7 +750,7 @@ function startPool(deps: Parameters<typeof startLearningRelay>[0], prefix: strin
           await moveAsk(key, "answer", deps.settings, taken, { unjudged: "the taken result could not be read" }, now()).catch(() => false);
           continue;
         }
-        if (!sameResult(current, taken.row)) continue;
+        if (!sameAsk(current, taken.row)) continue;
         if (current.state === "cancelled") await moveAsk(key, "remove", deps.settings, current.raw).catch(() => false);
         if (current.state !== "taken") continue;
       }
@@ -943,6 +957,30 @@ export function wakeAskOf(settings: AskStore, data: string | undefined, clock: {
     const verdict = await asked(settings, data, { ...question, event_id: `${question.kind === "connection" ? "connection" : "pull"}_${randomUUID().replaceAll("-", "")}` }, now() + LAUNCH_HOOK_TIMEOUT_MS, clock).catch((): HostVerdict => ({ unjudged: "the ask could not be made" }));
     if ("keep" in verdict) return { claimed: true };
     return { claimed: false, ...("refused" in verdict && verdict.category ? { code: verdict.category } : {}) };
+  };
+}
+
+/** What the host said of a machine a run needs: `ready`, `waiting` or `gone`, its own words; `no_answer`, none of them;
+ *  `no_host`, there is none to ask: this server has no launch hook, or its host does not know the kind. */
+export type ComputerAnswer = "ready" | "waiting" | "gone" | "no_answer" | "no_host";
+
+/** Asks the host for a machine a run needs, within LAUNCH_HOOK_TIMEOUT_MS. `signal`: the claim's, which ends the ask with
+ *  `no_answer`. Never throws. */
+export type ComputerAsk = (question: ComputerNeededQuestion, signal?: AbortSignal) => Promise<ComputerAnswer>;
+
+/** The ask a claim on `data` makes for a machine its run needs, by the server's row read at each ask: the server's host,
+ *  in this process when the runner is beside it, else through the store. The host is sent the question's own fields and no
+ *  other its caller left on the object. */
+export function computerAskOf(settings: AskStore, data: string | undefined, clock: { now?: () => number; sleep?: (ms: number) => Promise<void>; pollMs?: number } = {}): ComputerAsk {
+  const now = clock.now ?? Date.now;
+  return async ({ kind, agent_id, run_id, labels, provider, computer_id, state }, signal) => {
+    const row = await readLearningJudge(settings).catch(() => "unreadable" as const);
+    if (row === "unreadable") return "no_answer";
+    if (row === undefined || !row.relay) return "no_host";
+    const verdict = await asked(settings, data, { kind, agent_id, run_id, labels, provider, computer_id, state, event_id: `computer_${randomUUID().replaceAll("-", "")}` }, now() + LAUNCH_HOOK_TIMEOUT_MS, clock, signal).catch((): HostVerdict => ({ unjudged: "the ask could not be made" }));
+    if ("keep" in verdict) return "ready";
+    if (!("refused" in verdict)) return "no_answer";
+    return verdict.category === "waiting" || verdict.category === "gone" ? verdict.category : verdict.category === "unknown_kind" ? "no_host" : "no_answer";
   };
 }
 

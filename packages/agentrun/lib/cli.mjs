@@ -1250,7 +1250,10 @@ async function local(entry, argv, env, io) {
   // starts runs of its own (team run): the same paths, never a copy of them, their words naming that command (`from`).
   const from = { say: `agentrun ${entry.command.join(" ")}`, flags: targetFlags(values) };
   const cli = { fail: (code, message) => new Exit(code, message), baseOf, targetOf, localToken, clientOf, request, privateFile, alive, BAD_HEADER, startAndWait: (client, req, agentId, timeout, waiting) => startAndWait(client, req, agentId, timeout, waiting, from), keyedStart: (client, req) => keyedStart(client, req, from), uploaded };
-  return entry.run({ values, args, env, io, cli });
+  // How many of `args` came before `--`: a command that passes words on reads those it is to judge itself.
+  const dash = argv.indexOf("--");
+  const plain = dash < 0 ? args.length : Math.max(0, args.length - (argv.length - dash - 1));
+  return entry.run({ values, args, plain, env, io, cli });
 }
 
 /** An external command's name: one plain word, so agentrun-NAME is a file in a folder of PATH, never a path below one. */

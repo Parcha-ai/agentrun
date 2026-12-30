@@ -19,8 +19,9 @@ export interface DeviceKindSpec<Asks extends object = object> {
   check(given: Json, asks: Asks): GivenIssue | undefined;
   /** What the agent reads. */
   line(given: Json, asks: Asks): string;
-  /** A run it was given to is its people's alone from then on: it is not exported and nothing is learned from it. */
-  readonly stays?: true;
+  /** A run it was given to is its people's alone from then on: it is not exported and nothing is learned from it. In words,
+   *  what such a run was given. */
+  readonly stays?: string;
 }
 
 /** A field that is there and not one of `known`. */

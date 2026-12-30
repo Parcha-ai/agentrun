@@ -5,7 +5,7 @@
 // the same `?` statements.
 import { createHash } from "node:crypto";
 import { connect, createServer } from "node:net";
-import { basename } from "node:path";
+import { basename, join } from "node:path";
 import { beforeEach } from "node:test";
 import { Worker } from "node:worker_threads";
 
@@ -350,3 +350,18 @@ export async function raw(place, { readOnly = false, timeout = 5_000 } = {}) {
     close: async () => c.end(),
   };
 }
+
+/** The store's claim on run `id` taken from its runner, as a lost one's. */
+export async function loseClaim(data, id) {
+  const db = await raw(join(data, "store.sqlite"));
+  await db.exec(`UPDATE runs SET runner = NULL, claimed_until = 0, epoch = epoch + 1 WHERE id = '${id}'`);
+  await db.close();
+}
+
+/** A test server's runner is this checkout's, its version before `expect_mode`'s floor: its row written as a release's. */
+export const releasedRunners = async ({ data }) => {
+  const db = await raw(join(data, "store.sqlite"));
+  const set = "BEGIN UPDATE runners SET version = '0.1.0-beta.570' WHERE runner = NEW.runner; END";
+  await db.exec(`CREATE TRIGGER released_put AFTER INSERT ON runners ${set}; CREATE TRIGGER released_beat AFTER UPDATE OF version ON runners ${set}; UPDATE runners SET version = '0.1.0-beta.570';`);
+  await db.close();
+};

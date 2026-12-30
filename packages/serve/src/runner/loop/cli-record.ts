@@ -5,6 +5,7 @@ import type { PlanLimit } from "@parcha/agentrun-kernel";
 import { HOST_PHASE, type MessageOrigin } from "../../timeline/index.js";
 import type { PiSessionIO } from "../adapters/pi.js";
 import { type CallEndData, type CallStartData, type CallStatus, type ChildData, KINDS, MESSAGE_SENT_AGAIN, type MessageData, type TurnRecordData, type TurnStop } from "../journal-kinds.js";
+import { cutWordsOf } from "./cut-commands.js";
 import type { EndOfRunKept } from "../loop-contract.js";
 import { entriesOf, type Gate } from "../loop.js";
 import { replayCliAsk } from "./look-back.js";
@@ -41,9 +42,11 @@ export interface CliRecord {
   /** The turn in flight is over (KINDS.turnEnd): written once its last text is on the record. `unread`: it may have ended
    *  before its model was sent an answer, so no background read of its is kept. `held`: what the run's end goes by beside
    *  the status and the error. */
-  turnEnded(status: "completed" | "failed" | "interrupted", error?: string, unread?: boolean, held?: Pick<TurnRecordData, "keySpent" | "usageStale">): Promise<readonly string[]>;
+  turnEnded(status: "completed" | "failed" | "interrupted", error?: string, unread?: boolean, held?: Pick<TurnRecordData, "keySpent" | "usageStale" | "byPerson">): Promise<readonly string[]>;
   /** SessionIO.answerLost. */
   answerLost(callId?: string): void;
+  /** SessionIO.cutWords, as the root's entries said it when this record opened (cut-commands.ts). */
+  cutWords(callId: string): string | undefined;
   /** The host refused the model's request (the loop's beforeRequest), before the harness hears of it: what the model said
    *  before it is written now, and what the harness says from here to the turn's end is no model's
    *  (Claude Code writes the proxy's 400 as an assistant message), so it is never written. The turn's end carries `stop`. */
@@ -237,6 +240,7 @@ export async function openCliRecord(harness: Harness, journal: Gate["journal"], 
     const data = entry.data as unknown as ChildData;
     if (entry.kind === KINDS.child) children.set(data.id, data);
   }
+  const cutWords = cutWordsOf(own);
   const theirs: typeof own = [];
   for (const { id, conversation } of children.values()) {
     for (const entry of await entriesOf(journal, conversation as unknown as ConversationId, context)) {
@@ -263,9 +267,11 @@ export async function openCliRecord(harness: Harness, journal: Gate["journal"], 
   }
   for (const callId of openNow()) {
     if (nesting.has(callId) || (rerunsSafe && safe.has(callId))) continue;
-    await append(KINDS.callEnd, { callId, status: "interrupted" }, childOf(callId));
+    const known = cutWords(callId);
+    const end = { status: "interrupted" as const, ...(known === undefined ? {} : { output: known }) };
+    await append(KINDS.callEnd, { callId, ...end }, childOf(callId));
     started.set(callId, true);
-    ends.set(callId, { status: "interrupted" });
+    ends.set(callId, end);
   }
   // A sub-agent working when the process that ran it was lost: what it last did is not known until its harness says.
   for (const { id, state } of [...children.values()]) if (state === "running" && !endsItsCalls) await keepChild({ id, state: "unknown" });
@@ -476,6 +482,7 @@ export async function openCliRecord(harness: Harness, journal: Gate["journal"], 
         written = endsRead;
       }).then(() => written);
     },
+    cutWords,
     answerLost(callId) {
       if (callId !== undefined) return void cutShort.add(callId);
       // A call started before this and ended after it is not counted either.

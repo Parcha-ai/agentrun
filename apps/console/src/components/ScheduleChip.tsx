@@ -2,6 +2,7 @@ import { CalendarClock } from "lucide-react";
 import { createContext, useContext } from "react";
 import { Chip } from "@/components/ui/chip";
 import type { Run, TriggerSource } from "@/lib/v2";
+import { workerOf } from "@/lib/worker";
 
 /** The triggers' names and kinds (`source.kind`) by id, as the app read them (GET /v2/triggers); empty on a server without
  *  triggers. */
@@ -13,10 +14,11 @@ const KIND_WORD: Record<TriggerSource["kind"], string> = { schedule: "Schedule",
 
 /** On a run a trigger started (its `trigger`): "<Kind>: <name>", by the trigger's kind in the triggers list ("Schedule:
  *  nightly", "Webhook: inbound-lead"), linking to the trigger. A trigger the list doesn't hold (deleted since, or not read
- *  yet; its runs keep its id) reads "Trigger: <id>". Nothing on any other run. */
+ *  yet; its runs keep its id) reads "Trigger: <id>". Nothing on any other run, nor on a worker, whose trigger is only how its
+ *  lead started it. */
 export function ScheduleChip({ run }: { run: Pick<Run, "trigger"> }) {
   const known = useContext(ScheduleNames);
-  if (!run.trigger) return null;
+  if (!run.trigger || workerOf(run)) return null;
   const { id } = run.trigger;
   const trigger = known.get(id);
   const label = trigger ? `${KIND_WORD[trigger.kind] ?? "Trigger"}: ${trigger.name}` : `Trigger: ${id}`;

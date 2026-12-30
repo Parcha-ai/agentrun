@@ -44,6 +44,7 @@ import { within } from "./computer-reconnect.js";
 import { COPY_SAY_MS, type SyncHow, type CopyLost, emptyMeta, FINAL_SYNC_MS, finalSyncWords, folderSaveFailedLine, type FolderStore, earlyAnswers, finalGuarded, type HeldFolder, holdSynced, lostOf, notingStore, type PushFigures, pullFolder, recordMeta, recordMetaOnDisk, recordWords, releaseCopy, type ReleaseCopyBounds, type StoredFolder, storedFolder, syncOf } from "./synced-folder.js";
 import { type Workspace, WorkspaceError } from "./workspace.js";
 import { ArchilClaimRefused } from "./archil-claim.js";
+import { openCommands, type OpenCommands, type RunnerClose } from "./open-commands.js";
 import { stderrLog } from "./computer-intervals.js";
 import { isOwnWords, providerFailed, type ProviderTell } from "./provider-error-words.js";
 import { openStep } from "../open-steps.js";
@@ -427,6 +428,11 @@ export type StartedComputer = {
   readonly open?: () => Promise<void>;
   /** How often the folder's syncs got further so far (HeldFolder.moves), for a caller that waits on `copy` or `final`. */
   readonly moves?: () => number;
+  /** Ends the commands the run's calls have running in it as its runner closes (open-commands.ts), before `final` and
+   *  before a park, neither of which then waits on what they still write. Absent: its calls run through no client. */
+  readonly endCommands?: OpenCommands["end"];
+  /** ClaimComputer.lookAtLeft. */
+  readonly lookAtLeft?: OpenCommands["look"];
 };
 
 /** A setting resolved: its kind and provider, the run's folder in it where it mounts one, the ports, and how to start it. */
@@ -449,8 +455,8 @@ export type ResolvedComputer = {
    *  and links on the disk once the computer is let go (recordMetaOnDisk), not through the computer before.
    *  `copyBounds`: how long the release waits for a last copy it makes itself (default releaseCopy's), and how long
    *  the syncs behind an early answer may stand still (`openStillMs`, default earlyAnswers'). `copyLost`: told of
-   *  one that did not land. */
-  start(run: { readonly workspace: Workspace; readonly check: MountCheck; readonly store?: FolderStore; readonly held: HeldFolder; readonly tell?: ProviderTell; readonly lazy?: true; readonly metaOnDisk?: true; readonly signal?: AbortSignal; readonly copyBounds?: ReleaseCopyBounds; readonly copyLost?: CopyLost }): Promise<StartedComputer>;
+   *  one that did not land. `close`: the runner's close, as the claim's commands are ended by it. */
+  start(run: { readonly workspace: Workspace; readonly check: MountCheck; readonly store?: FolderStore; readonly held: HeldFolder; readonly tell?: ProviderTell; readonly lazy?: true; readonly metaOnDisk?: true; readonly signal?: AbortSignal; readonly copyBounds?: ReleaseCopyBounds; readonly copyLost?: CopyLost; readonly close?: RunnerClose }): Promise<StartedComputer>;
 };
 
 const SETTINGS = "Settings → Computers";
@@ -490,8 +496,9 @@ function folderOf(kind: ComputerSettingKind, entry: ProviderEntry, serving: read
   return folderKindOf(callerImage ? { mounts: here.mounts } : here, mode, gpuMounts);
 }
 
-/** The configurations of `entry` that serve `kind`. */
-const servingOf = (registry: Pick<KindRegistry, "servingRefusals">, entry: ProviderEntry, kind: ComputerSettingKind): KindCapabilities[] => entry.capabilities.filter((one) => registry.servingRefusals(one, kind).length === 0);
+/** The configurations of `entry` that serve `kind`: none for a kind its descriptor says it gives no agent (unserved). */
+const servingOf = (registry: Pick<KindRegistry, "servingRefusals">, entry: ProviderEntry, kind: ComputerSettingKind): KindCapabilities[] =>
+  entry.unserved?.[kind] === undefined ? entry.capabilities.filter((one) => registry.servingRefusals(one, kind).length === 0) : [];
 
 /** What computer `setting` selects before anything starts, as the claim picks it (resolveComputer): its kind, its
  *  provider's entry, and the configuration serving the kind that its image selects (imageChoice). Undefined for kind
@@ -718,7 +725,7 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
     provider: entry.id,
     ...(folder ? { folder } : {}),
     ports,
-    async start({ workspace, check, store: disk, held, tell, lazy, metaOnDisk, signal, copyBounds, copyLost }) {
+    async start({ workspace, check, store: disk, held, tell, lazy, metaOnDisk, signal, copyBounds, copyLost, close }) {
       // A failure at the start, after `lead`: serve's own words as they are; a provider's (the computer's, or the run's
       // disk's, Archil) in serve's sentence for its class, the provider's own words on one log line with the run's id and
       // `site`, the provider's keys cut from it.
@@ -879,7 +886,10 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
       const early = guarded && folder === "sync" ? earlyAnswers(guarded.sync, held, copyBounds?.openStillMs) : undefined;
       sync = early?.sync ?? guarded?.sync;
       const checked = mounts ? { ...check, ...(again ? { epoch: again.epoch } : {}), ...(folder === "sync" ? { sync: true as const } : {}) } : undefined;
-      const computer = runComputerOf(kind, launched, checked, { ...(setting.surface ? { surface: setting.surface } : {}), ...(noPrograms(setting) ? { exec: false as const } : {}) }, sync, signal, early);
+      // The commands the run's calls start in it, noted under the folder's sync: ending them waits for no copy.
+      const commands = launched.client && close ? openCommands(launched.client, () => launched.id, close) : undefined;
+      const endCommands = commands ? { endCommands: commands.end, lookAtLeft: commands.look } : {};
+      const computer = runComputerOf(kind, launched, checked, { ...(setting.surface ? { surface: setting.surface } : {}), ...(noPrograms(setting) ? { exec: false as const } : {}) }, sync, signal, early, commands?.client);
       if (typeof computer === "string") {
         await launched.release();
         throw unavailable(`${entry.label} could not start a ${kind} computer: ${computer}`);
@@ -903,6 +913,7 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
         let looks = 0;
         return {
           computer,
+          ...endCommands,
           sync: record,
           final: async (how) => (how?.last ? (last ??= saved().then((first) => (first.ok || left ? first : saved())).then((made) => {
             if (made.ok) return made;
@@ -930,13 +941,14 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
           },
         };
       }
-      if (!guarded) return { computer, release: () => launched.release() };
+      if (!guarded) return { computer, ...endCommands, release: () => launched.release() };
       // A synced folder's release: a final delta (what a background program wrote since the last change), then the
       // computer goes, whatever the delta answered; a failed one is said in archilRelease's words. One made before the
       // release (the run's end or park, under its claim) is not made again: the computer goes without waiting on it, so
       // one that hung past its deadline holds nothing.
       return {
         computer,
+        ...endCommands,
         sync: guarded.sync,
         final: guarded.final,
         copy: guarded.copy,
@@ -971,15 +983,16 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
  *  that may change the folder, before it answers (syncingClient); the tools, the attached Workspace and the owner's door
  *  share the one client, and each call's recorded time holds its sync. `stopping`: the claim's signal, fired once the run
  *  is stopping, from when ending its programs waits for no sync (its last copy comes after them). `early`: a synced
- *  folder's early answers (synced-folder.ts earlyAnswers), which its calls and its commands tell and ask. */
-function runComputerOf(kind: Exclude<ComputerSettingKind, "none">, launched: LaunchedComputer, check: MountCheck | undefined, agent: AgentComputer, sync?: (asked?: SyncAsked) => Promise<Result<void>>, stopping?: AbortSignal, early?: Pick<ReturnType<typeof earlyAnswers>, "behind" | "client">): RunComputer | string {
+ *  folder's early answers (synced-folder.ts earlyAnswers), which its calls and its commands tell and ask. `under`: the
+ *  client all of that is laid over (open-commands.ts', where the claim's commands are noted). */
+function runComputerOf(kind: Exclude<ComputerSettingKind, "none">, launched: LaunchedComputer, check: MountCheck | undefined, agent: AgentComputer, sync?: (asked?: SyncAsked) => Promise<Result<void>>, stopping?: AbortSignal, early?: Pick<ReturnType<typeof earlyAnswers>, "behind" | "client">, under: ComputerClient | undefined = launched.client): RunComputer | string {
   // The run's browser tool opens a browser's sessions through its provider.
   if (kind === "browser") return launched.browser ? { kind, browser: launched.browser } : "it gave no CDP connection";
   const { hello } = launched;
-  if (!launched.client) return "it gave no computer protocol client";
+  if (!under) return "it gave no computer protocol client";
   // Each call the agent's tools make is recorded on the tool call's row (computer-calls.ts): the run's one client.
-  const syncing = (under: ComputerClient): ComputerClient => (sync ? syncingClient(under, sync, stopping) : under);
-  const client = recordedClient(early ? early.client(launched.client, syncing) : syncing(launched.client));
+  const syncing = (to: ComputerClient): ComputerClient => (sync ? syncingClient(to, sync, stopping) : to);
+  const client = recordedClient(early ? early.client(under, syncing) : syncing(under));
   const behind = early?.behind;
   if (kind === "embedded") return hello ? { kind, computer: { client }, hello } : "it gave no hello";
   if (kind === "phone") return hello ? { kind, computer: { client, ...(launched.lost ? { lost: launched.lost } : {}) }, hello, ...agent } : "it gave no hello";

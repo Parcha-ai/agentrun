@@ -238,7 +238,7 @@ export function openCodeAdapter(options: OpenCodeAdapterOptions): AgentAdapter {
       // Every drive of this session writes through one serialized writer, so a drive opened after an interrupt reads only
       // once the halted drive's last writes are in.
       const writer = serialWriter(io.writer);
-      const open = () => openDrive({ writer, signal: io.signal, live });
+      const open = () => openDrive({ writer, signal: io.signal, live, ...(io.cutWords ? { cutWords: io.cutWords } : {}) });
       let drive = await open();
       const initial = drive.state();
       // A turn is open while the session holds input no turn placed, or a turn with no end (its recovery note).
@@ -346,6 +346,8 @@ export function openCodeAdapter(options: OpenCodeAdapterOptions): AgentAdapter {
           const folded = drive.state();
           const sent = sentSubmissions(folded);
           const unsent = (recoveryNote(folded)?.turn.placed ?? []).filter((id) => !sent.has(id));
+          // Before the turn's end: lost in between, the turn is still open, and the next settle answers what is left.
+          if (options.stopped) await answerStoppedCalls(drive);
           await settleTurn(drive, { unsent, ...(options.opening === undefined ? {} : { host: options.opening }) });
           session.settled();
         },

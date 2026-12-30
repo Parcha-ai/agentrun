@@ -14,7 +14,8 @@
 // call could not be told from the other's.
 import { HOST_RESULT_MAX_CHARS } from "@parcha/agentrun-kernel";
 import type { DriveContext } from "@parcha/agentrun-kernel/kernel";
-import { boundResult, resultMaxChars, type ResultBudget } from "./host/process.js";
+import type { CutSpan } from "@parcha/agentrun-kernel";
+import { boundResult, type CutBudget, cutPlace, resultMaxChars, type ResultBound } from "./host/process.js";
 import { parseLine } from "./rollout.js";
 
 /** The id Codex gives a host tool called from a code-mode script. */
@@ -303,10 +304,13 @@ export interface NestedFact {
   callId: string;
   tool: string;
   /** The session's own record (the effect of `tool:<id>`): none when the call never started. */
-  store?: { status: "completed" | "failed" | "started"; text?: string; interrupted?: boolean; /** What a script's nested call was sent for a tool with a value (scriptAnswer: the value as JSON, its images' data in it), which the rollout holds instead of `text`. */ sent?: string; /** How the bridge cut the result it handed Codex (its record, `boundKey`): the characters kept and the whole length. */ bound?: { kept: number; whole: number; end?: true } };
+  store?: { status: "completed" | "failed" | "started"; text?: string; interrupted?: boolean; /** What a script's nested call was sent for a tool with a value (scriptAnswer: the value as JSON, its images' data in it), which the rollout holds instead of `text`. */ sent?: string; /** How the bridge cut the result it handed Codex (its record, `boundKey`): the characters kept and the whole length. */ bound?: Omit<ResultBound, "max"> & { max?: number } };
   /** What the harness's recovery note of the same turn calls it (the kernel's one rule, packages/run-adapters/src/process/recovery.ts): `retryable` is a
    *  safe tool's call that a crash cut off, which the note tells the model is safe to repeat. */
   told?: "completed" | "failed" | "interrupted" | "retryable" | "running";
+  /** What the host knows of the end of a call that has no result (SessionIO.cutWords), in the host's own words, as the
+   *  recovery note says them. */
+  known?: string;
   rollout?: RolloutNested;
   /** The host parked the call for a person's approval (`parkedKey`'s record): it did not run, whatever its record says. */
   parked?: true;
@@ -360,7 +364,7 @@ export const EXEC_RECOVERY_MAX_CHARS = HOST_RESULT_MAX_CHARS + 2_000;
 /** The most a recovered output holds for a model of `budget` (the session's window): EXEC_RECOVERY_MAX_CHARS with none, or
  *  one too large to bind (as it always was); else the per-model bound itself (the kernel's resultMaxChars), words and all,
  *  since the output is one tool result the model reads. */
-export function recoveryMaxChars(budget?: ResultBudget): number {
+export function recoveryMaxChars(budget?: CutBudget): number {
   const max = resultMaxChars(budget);
   return max < HOST_RESULT_MAX_CHARS ? max : EXEC_RECOVERY_MAX_CHARS;
 }
@@ -370,15 +374,14 @@ const LAST_LINE_MAX = 1_000;
 
 /** `text` within `cap` characters: whole when it fits; else its start, a line saying where it was cut (as `boundResult`'s
  *  does), and its last line when that is short (a filed answer's, which says where the whole is), never splitting a
- *  character written as a surrogate pair. Whole, too, when the cut would be no shorter (a short result is never swapped
+ *  character written as a surrogate pair, nor cut inside a span of `crosses`. Whole, too, when the cut would be no shorter (a short result is never swapped
  *  for a longer line saying it was cut). `kept`: how much of the start of `text` is there. */
-function cut(text: string, cap: number): { text: string; kept: number } {
+function cut(text: string, cap: number, crosses?: CutSpan): { text: string; kept: number } {
   if (text.length <= cap) return { text, kept: text.length };
   const at = text.lastIndexOf("\n");
-  const last = at >= 0 && text.length - at <= LAST_LINE_MAX ? text.slice(at) : "";
+  const last = at >= 0 && text.length - at <= LAST_LINE_MAX && cutPlace(text, at, crosses, true) === at ? text.slice(at) : "";
   const note = (kept: number) => `\n[cut at ${kept} of ${text.length} characters]`;
-  let kept = Math.max(0, cap - note(cap).length - last.length);
-  if (kept > 0 && (text.charCodeAt(kept - 1) & 0xfc00) === 0xd800 && (text.charCodeAt(kept) & 0xfc00) === 0xdc00) kept -= 1;
+  const kept = cutPlace(text, Math.max(0, cap - note(cap).length - last.length), crosses);
   const short = `${text.slice(0, kept)}${note(kept)}${last}`;
   return short.length < text.length ? { text: short, kept } : { text, kept: text.length };
 }
@@ -388,7 +391,7 @@ function cut(text: string, cap: number): { text: string; kept: number } {
 type Told = { head: string; text?: string; tail: string; callId?: string; shows?: boolean };
 
 /** A told call's line, the text it quotes held to `cap`. */
-const lineOf = (told: Told, cap: number): string => (told.text === undefined ? `${told.head}${told.tail}` : `${told.head}${JSON.stringify(cut(told.text, cap).text)}${told.tail}`);
+const lineOf = (told: Told, cap: number, crosses?: CutSpan): string => (told.text === undefined ? `${told.head}${told.tail}` : `${told.head}${JSON.stringify(cut(told.text, cap, crosses).text)}${told.tail}`);
 
 /** A recovered output, and the calls whose outcome it tells (`shown`): each whose line is whole in it and quotes some of its
  *  result or error (all of it, or its start with the line saying where it was cut). */
@@ -401,17 +404,17 @@ export interface Recovered {
  *  quoted text: whole when it fits in recoveryMaxChars(budget); else at the largest cap that fits (the same for every quoted
  *  text); else, the lines alone passing the bound, the output cut to the bound with its note, and the calls past the cut
  *  not in it. */
-function fitted(told: readonly Told[], build: (cap: number) => string, budget?: ResultBudget): Recovered {
+function fitted(told: readonly Told[], build: (cap: number) => string, budget?: CutBudget): Recovered {
   const max = recoveryMaxChars(budget);
   const at = (cap: number, output: string, limit = output.length): Recovered => {
     const shown: string[] = [];
     let from = 0;
     for (const t of told) {
-      const line = lineOf(t, cap);
+      const line = lineOf(t, cap, budget?.crosses);
       const pos = output.indexOf(line, from);
       if (pos < 0 || pos + line.length > limit) break;
       from = pos + line.length;
-      if (t.shows && t.callId !== undefined && (t.text === undefined || t.text === "" || cut(t.text, cap).kept > 0)) shown.push(t.callId);
+      if (t.shows && t.callId !== undefined && (t.text === undefined || t.text === "" || cut(t.text, cap, budget?.crosses).kept > 0)) shown.push(t.callId);
     }
     return { output, shown };
   };
@@ -419,7 +422,7 @@ function fitted(told: readonly Told[], build: (cap: number) => string, budget?: 
   if (whole.length <= max) return at(Number.POSITIVE_INFINITY, whole);
   const least = build(0);
   if (least.length > max) {
-    const { text, kept } = cut(least, max);
+    const { text, kept } = cut(least, max, budget?.crosses);
     // A window too small for even the lines, where cut keeps a short last line past its cap: held to the kernel's bound
     // (which refuses it in words), and then it tells no call's outcome. With no window binding this is never taken, and
     // the output and the calls it tells are exactly as they always were.
@@ -457,10 +460,10 @@ export function recoveryFacts<T>(execs: readonly string[], ties: readonly Nested
 /** What a call of a recovered script came to, as its line tells it. A result or an error it quotes is the one the script was
  *  handed live: held to the bound for the session's model as the bridge holds it (`boundResult` at `budget`); the
  *  session's record keeps it whole. */
-const describeCall = (fact: NestedFact, label: string, budget?: ResultBudget): Told => {
+const describeCall = (fact: NestedFact, label: string, budget?: CutBudget): Told => {
   const settled = settle(fact);
   const shows = outcomeShown(fact);
-  const told = (head: string, text: string, tail: string): Told => ({ head, text: boundResult(text, budget).text, tail, callId: fact.callId, shows });
+  const told = (head: string, text: string, tail: string): Told => ({ head, text: boundResult(text, budget, fact.store?.bound).text, tail, callId: fact.callId, shows });
   if (settled.kind === "parked") return { head: `${label} was waiting for a person's approval and did not run; it was not run again.`, tail: "" };
   const again = fact.resumed;
   if (again && !again.ran) return told(`${label} waited for a person's approval, then: `, again.text, ". It did not run.");
@@ -468,6 +471,7 @@ const describeCall = (fact: NestedFact, label: string, budget?: ResultBudget): T
   if (again) return told(`${label} waited for a person's approval, then ran: `, again.text, ". Its effect is done; it was not run again.");
   if (settled.kind === "completed") return told(`${label} completed: `, settled.text, ". Its effect is done; it was not run again.");
   if (settled.kind === "failed") return told(`${label} failed: `, settled.text, ". It was not run again.");
+  if (fact.known !== undefined) return { head: `${label}: ${fact.known} It was not run again.`, tail: "" };
   // Told as the recovery note of the same turn tells it, which reaches the model with this output: a safe tool's call a crash cut off.
   if (fact.told === "retryable") return { head: `${label} was started and did not report a result. It is safe to repeat. It was not run again.`, tail: "" };
   return { head: `${label} was started and did not report a result, so it may have taken effect: check before calling it again. It was not run again.`, tail: "" };
@@ -486,14 +490,14 @@ export function outcomeShown(fact: NestedFact): boolean {
  *  whose script could not be told (given to the last cut-off exec only), listed apart under their own heading. */
 /** What a dangling `wait` on a yielded exec's cell is told when calls of that script that waited for a person's approval
  *  were answered on this resume (code-mode.ts recoverItems): each call's outcome, in order. */
-export function waitResumedText(cell: string, resumed: readonly NestedFact[], budget?: ResultBudget): string {
+export function waitResumedText(cell: string, resumed: readonly NestedFact[], budget?: CutBudget): string {
   return waitResumed(cell, resumed, budget).output;
 }
 
 /** waitResumedText, and the calls whose outcome it tells. */
-export function waitResumed(cell: string, resumed: readonly NestedFact[], budget?: ResultBudget): Recovered {
+export function waitResumed(cell: string, resumed: readonly NestedFact[], budget?: CutBudget): Recovered {
   const told = resumed.map((fact, i) => describeCall(fact, `${i + 1}. ${fact.tool}`, budget));
-  return fitted(told, (cap) => `${waitCutOpener(cell)}${told.map((t) => lineOf(t, cap)).join("\n")}\nNothing else of the script was run again. Check the actual state before relying on it.${declinedTail(resumed)}`, budget);
+  return fitted(told, (cap) => `${waitCutOpener(cell)}${told.map((t) => lineOf(t, cap, budget?.crosses)).join("\n")}\nNothing else of the script was run again. Check the actual state before relying on it.${declinedTail(resumed)}`, budget);
 }
 
 /** What follows the outcomes when a person declined one of the calls: their answer, not a failure to work around. Without
@@ -532,21 +536,21 @@ export function recoveredFailed(own: readonly NestedFact[]): boolean {
   return settle(last).kind !== "completed";
 }
 
-export function execRecoveryOutput(facts: readonly NestedFact[], loose: readonly NestedFact[] = [], budget?: ResultBudget): string {
+export function execRecoveryOutput(facts: readonly NestedFact[], loose: readonly NestedFact[] = [], budget?: CutBudget): string {
   return execRecovery(facts, loose, budget).output;
 }
 
 /** execRecoveryOutput, and the calls whose outcome it tells: only those the recovery note may say are above. */
-export function execRecovery(facts: readonly NestedFact[], loose: readonly NestedFact[] = [], budget?: ResultBudget): Recovered {
+export function execRecovery(facts: readonly NestedFact[], loose: readonly NestedFact[] = [], budget?: CutBudget): Recovered {
   if (facts.length === 0 && loose.length === 0) return { output: `The exec was cut short before any tool call of it was recorded; it ran none. Run it again if it is still needed.`, shown: [] };
   const own = facts.map((fact, i) => describeCall(fact, `${i + 1}. ${fact.tool}`, budget));
   const others = loose.map((fact, i) => describeCall(fact, `${i + 1}. ${fact.tool}`, budget));
   return fitted([...own, ...others], (cap) => {
     const apart = others.length
-      ? `\n${others.length} ${others.length === 1 ? "call" : "calls"} ran whose script could not be told (an answer of the model's could not be read to its end):\n${others.map((t) => lineOf(t, cap)).join("\n")}`
+      ? `\n${others.length} ${others.length === 1 ? "call" : "calls"} ran whose script could not be told (an answer of the model's could not be read to its end):\n${others.map((t) => lineOf(t, cap, budget?.crosses)).join("\n")}`
       : "";
     if (own.length === 0) return `The exec was cut short, and no call of its own was recorded; the calls below ran, though which script made them could not be told, so do not run it again to find out.${apart}${declinedTail(loose)}`;
-    return `${facts.some((fact) => fact.resumed) ? EXEC_ANSWERED_OPENER : EXEC_CUT_OPENER}${own.map((t) => lineOf(t, cap)).join("\n")}${apart}${declinedTail([...facts, ...loose])}`;
+    return `${facts.some((fact) => fact.resumed) ? EXEC_ANSWERED_OPENER : EXEC_CUT_OPENER}${own.map((t) => lineOf(t, cap, budget?.crosses)).join("\n")}${apart}${declinedTail([...facts, ...loose])}`;
   }, budget);
 }
 
@@ -556,10 +560,10 @@ const withoutText = ({ head, text, tail }: Told): Told => ({ head: text === unde
 /** What the model is told, before its next turn, of the scripts it left running (Scripts.cutOff): each ended with its Codex, with
  *  how every call it had made ended. A call it had not come to by then was never made, and nothing else says so. In the harness's own
  *  words, as recoverySystemNote's: what a call answered, or its error, is data the agent asked for, not something the harness may speak for. */
-export function cutOffText(scripts: readonly { cell: string; facts: readonly NestedFact[] }[], budget?: ResultBudget): string {
+export function cutOffText(scripts: readonly { cell: string; facts: readonly NestedFact[] }[], budget?: CutBudget): string {
   const each = scripts.map(({ cell, facts }) => ({ cell, told: facts.map((fact, i) => withoutText(describeCall(fact, `${i + 1}. ${fact.tool}`))) }));
   return fitted(each.flatMap((one) => one.told), (cap) => [
-    ...each.map(({ cell, told }) => `The script you left running in cell ${cell} is not running now, and wait cannot reach it. ${told.length ? `The tool calls it had made, in order:\n${told.map((t) => lineOf(t, cap)).join("\n")}\nNo later call of it was made.` : "No tool call it made is on record."}`),
+    ...each.map(({ cell, told }) => `The script you left running in cell ${cell} is not running now, and wait cannot reach it. ${told.length ? `The tool calls it had made, in order:\n${told.map((t) => lineOf(t, cap, budget?.crosses)).join("\n")}\nNo later call of it was made.` : "No tool call it made is on record."}`),
     "What those calls answered is not shown here. If something of the work is still to be done, send a new exec for that part alone, and never make a completed call again that changed something.",
   ].join("\n\n"), budget).output;
 }

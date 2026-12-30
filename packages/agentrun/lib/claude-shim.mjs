@@ -410,6 +410,12 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
   let writing; // the message and the block the last piece was of, its text so far, and whether Esc was pressed in it
   const streamed = (event) => push({ type: "stream_event", event, parent_tool_use_id: null, uuid: randomUUID() });
   const begun = (id, content) => ({ id, type: "message", role: "assistant", model, content, stop_reason: null, stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0 } });
+  // A turn of the run's has begun, which the TUI may know nothing of: one another terminal, the console or a wake started, or
+  // a message it sent as the turn before ended. It shows work, and sends Esc on, from an answer's start on: it is given one.
+  const starts = () => {
+    last = "starts";
+    streamed({ type: "message_start", message: begun(randomUUID(), []) });
+  };
   const written = () => {
     if (!writing) return;
     const { id, at, text, cut } = writing;
@@ -543,7 +549,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       if (writing && frame.message.message?.id === writing.id) written();
       return;
     }
-    if (isObject(frame.live)) return write(frame.live);
+    if (isObject(frame.live)) return frame.live.starts === true ? starts() : write(frame.live);
     if (typeof frame.ack === "string") acks.get(frame.ack)?.(frame);
   };
 
@@ -914,6 +920,8 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     res.on("close", () => (streams.delete(res), clearInterval(beat)));
   };
 
+  // Whether the TUI has asked for its session: one that never did showed nobody the run.
+  let opened = false;
   const app = (req, res) => {
     const url = new URL(req.url, `https://${req.headers.host ?? "localhost"}`);
     const path = url.pathname;
@@ -935,6 +943,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       if (own) {
         if (own[1] !== ownSession) return notFound(res);
         const rest = own[2] ?? "";
+        opened = true;
         if (rest === "" && req.method === "GET") return json(res, 200, { session: session() });
         if (rest === "/events" && req.method === "GET") return json(res, 200, page(url));
         if (rest === "/events/stream" && req.method === "GET") return stream(req, res, url);
@@ -1034,7 +1043,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
   const proxyUrl = new URL(`http://127.0.0.1:${port}`);
   proxyUrl.username = "agentrun";
   proxyUrl.password = secret;
-  return { sessionId, port, proxyUrl: proxyUrl.href.replace(/\/$/, ""), caPem: ca.pem, model, close, closed, get paused() { return paused || away?.ended !== undefined; }, get ended() { return away?.ended !== undefined; }, get movedAt() { return away?.movedAt; }, woken: () => wake?.(false), rested, get typedHere() { return typed.size > 0; }, get cut() { return last === "result" && waiting.size > 0; }, refusedHere, get unsent() { return [...held.values()].filter((words) => words !== undefined); }, get unsure() { return doubted; }, note };
+  return { sessionId, port, proxyUrl: proxyUrl.href.replace(/\/$/, ""), caPem: ca.pem, model, close, closed, get opened() { return opened; }, get paused() { return paused || away?.ended !== undefined; }, get ended() { return away?.ended !== undefined; }, get movedAt() { return away?.movedAt; }, woken: () => wake?.(false), rested, get typedHere() { return typed.size > 0; }, get cut() { return last === "result" && waiting.size > 0; }, refusedHere, get unsent() { return [...held.values()].filter((words) => words !== undefined); }, get unsure() { return doubted; }, note };
 }
 
 /** The TUI's dummy login: valid at the shim alone, which never checks it. In the env, not a credentials file: on macOS

@@ -94,6 +94,23 @@ console. Its next dial with the old token is refused at the upgrade with `401`.
 A machine paired again (a reinstalled app, a wiped keychain) gets a new id and token. Its old entry shows offline
 until the owner removes it.
 
+### A computer that belongs to one person
+
+A server that serves many people can pair a computer for one of them (`AGENTRUN_OWNED_COMPUTERS`). The code then comes
+from the product the person signed in to, and the driver takes two steps with it, so the person sees whose the computer
+becomes before it does:
+
+1. `POST /v2/owned-computers/pairings/owner` with `{"code":"K7PD-W3QX"}` answers `{"owner":"…","account":"ada@example.com",
+   "place":"Team One"}`. The code stays good. The driver shows the account and the place and waits for the person's yes.
+2. `POST /v2/owned-computers/pair` takes the pairing request of [step 2](#2-the-app-submits-it) with that `owner` added,
+   and answers `computer`, `token`, `account` and `place`. An `owner` that is not the code's is refused with `422`, and the
+   code stays good.
+
+The driver keeps showing the account and the place while it is paired. A wrong, used or expired code gets one same `401`, and so
+does any code after ten tries in a minute from one address: the person asks for a new one, or waits a minute.
+The socket, the token and the close codes are those of any paired computer. `503` at the upgrade says the server has the
+feature switched off now: the driver dials again later.
+
 ### A Linux box
 
 `computerd` is the driver on Linux: `computerd init` serves the protocol on its socket, `computerd pair` trades the
@@ -272,6 +289,10 @@ A person's installed app updates on its own schedule, so it can lag the server. 
 A Stop pressed while the line is down is told at the next contact: the driver dials once more and closes that socket
 with `4410` before it answers `hello`, or anything else. A driver that quits, or that has no Stop, closes with `1001` as
 before, and its run goes on.
+
+A driver that has a Stop ends more than its socket. At a Stop, and when the server closes with `4401`, it breaks off the
+step under way and ends every program a run started there, with its children, as far as the system still knows them as its
+own; a program handed to the system to start may go on. A line that only dropped ends nothing.
 
 An upgrade the server refuses before the socket opens is taken as its code: `401` as `4401`, `426` as `4426`.
 
