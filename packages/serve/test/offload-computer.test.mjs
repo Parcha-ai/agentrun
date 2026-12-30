@@ -302,6 +302,25 @@ test("the run is stopped, or its host's yes is too old, once the dev box image c
   }
 });
 
+test("the run is stopped while the provider never answers what its plain image is: refused in words at once, with no second try and nothing held", async (t) => {
+  const stop = new AbortController();
+  const one = await setUp(t, { on: { create: async () => NO_IMAGE } });
+  let heldThen;
+  one.account.provider.prepareImage = () => {
+    heldThen = one.run.held();
+    setImmediate(() => stop.abort());
+    return new Promise(() => {});
+  };
+  const claim = await one.claim();
+  let late;
+  const said = await Promise.race([claim.offload.take(4, stop.signal), new Promise((resolve) => (late = setTimeout(resolve, 10_000, "still waiting")))]);
+  clearTimeout(late);
+  assert.deepEqual(said, { ok: false, words: "The run was stopped before its second computer was made." });
+  assert.ok(heldThen > 0);
+  assert.deepEqual([one.account.specs().length, await one.rows(), one.run.held()], [1, [], 0]);
+  await claim.release();
+});
+
 test("no image can be had: refused in words of its own, with no row, no hold and nothing in the way of the next try", async (t) => {
   const answers = [NO_IMAGE, NO_IMAGE];
   const one = await setUp(t, { on: { create: async (make) => answers.shift() ?? make() } });

@@ -361,7 +361,7 @@ export function offloadComputers(launch: ClaimLaunch, store: ClaimStore, deps: C
     if (!ahead && priced.some((resource) => resource.usdPerSecond > 0)) return none("The run's spend cap can't judge a second computer yet, so none was made. Try again.");
     if (signal.aborted || !(await holds())) return none("The run was stopped before its second computer was made.");
     if (now() - allowedAt >= OFFLOAD_YES_MS) return none("The second computer took too long to be allowed, so none was made. Try again.");
-    // One bound for both tries, so its row says until when either may land.
+    // One bound for both tries and what is between them, so its row says until when either may land.
     const until = AbortSignal.any([signal, AbortSignal.timeout(OFFLOAD_CREATE_MS)]);
     const createFrom = (from: string) => provider.create({ ...spec, image: from }, { requestId: request, signal: until }).catch((error: unknown) => fail("unreachable", error instanceof Error ? error.message : String(error)));
     let created = await createFrom(image);
@@ -369,7 +369,9 @@ export function offloadComputers(launch: ClaimLaunch, store: ClaimStore, deps: C
     // A release publishes the dev box image last, so a server can be there before it: the plain one then, which the
     // provider's own computers start from. The first try made nothing (noImage), so its row and its hold stand for this one.
     if (!created.ok && created.error.noImage && spec.image === undefined) {
-      const plain = await provider.prepareImage?.().catch(() => undefined);
+      // Never waited for past that bound or a stop, whether its provider hears either.
+      const over = new Promise<undefined>((resolve) => (until.aborted ? resolve(undefined) : until.addEventListener("abort", () => resolve(undefined), { once: true })));
+      const plain = await Promise.race([over, provider.prepareImage?.({ signal: until }).catch(() => undefined)]);
       if (signal.aborted || !(await holds())) return none("The run was stopped before its second computer was made.");
       if (plain?.ok && now() - allowedAt < OFFLOAD_YES_MS) {
         log(`run ${runId}'s second computer starts from the plain box image: ${redactedProviderText(created.error, secrets)}`);
