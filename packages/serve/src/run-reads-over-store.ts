@@ -15,15 +15,14 @@ import { GRAPH_CACHE_BYTES, PartCache, servedGraphView } from "./graph-served.js
 import { runGraph } from "./graph-view.js";
 import { checkedPath, decodedPath } from "./home-path.js";
 import { CUT_MS, cutInWorker, CutUnserved } from "./cut-pool.js";
-import { fileUnderCut, WITHHELD_UNCOUNTED } from "./file-under-cut.js";
-import { type CheckDeps, checkedFile, UNCOUNTED, unlessCounting } from "./run-file-checked.js";
+import { fileUnderCut } from "./file-under-cut.js";
 import { cutFileText } from "./run-file-cut.js";
 import { type RunCut, underCut } from "./run-cut.js";
 import { graphPaused } from "./run-pause-state.js";
 import { CANCEL_PHASE_ID, usageWordsOf, WITHHELD_SIGN_IN } from "./run-view.js";
 import { ChangeClock, type Page, RowLog } from "./rows.js";
 import { logLine } from "./log-line.js";
-import { cutsAsText, fileEntry, FILE_LIST_CAP, fileListOf, listFiles, RUN_FILE_CUT_MAX, sendFile, type SentFrom, type FileView } from "./run-files.js";
+import { cutsAsText, fileEntry, FILE_LIST_CAP, fileListOf, listFiles, RUN_FILE_CUT_MAX, sendFile, type FileView } from "./run-files.js";
 import { typeOf } from "./file-types.js";
 import { readLaunchBody } from "./run-launch.js";
 import { costIsBooked } from "./runner/metrics.js";
@@ -31,7 +30,6 @@ import { runEntries, runTimeline } from "./store-reads/journal.js";
 import type { RunStated } from "./store-view.js";
 import { StoreLaunchMissing, type Store } from "./store/index.js";
 import { isUnavailable, type Plane, recheckPlane, whyUnavailable } from "./tool-plane.js";
-import type { FolderMounted } from "./workspace/folder-mounted.js";
 import { isWorkspaceError, type Workspace } from "./workspace/index.js";
 import { RECORDINGS } from "./workspace/paths.js";
 
@@ -75,13 +73,6 @@ export interface RunReadsDeps {
   /** What makes a cut read's cut: the server's cut worker (cutInWorker) unless a test names another, to see that the read
    *  answers the worker's text and refuses what the worker refuses. */
   readonly cut?: typeof cutInWorker;
-  /** Whether the run's folder was mounted in its computer (workspace/folder-mounted.ts): its files are then checked for
-   *  the run's held values as they are read (run-file-checked.ts). Unset: none was. */
-  mounted?(store: RunReadsStore, runId: string): Promise<FolderMounted>;
-  /** What that check searches and cuts with, and its time, where a test names its own. */
-  readonly search?: CheckDeps["search"];
-  readonly cutHeld?: CheckDeps["cutHeld"];
-  readonly checkMs?: number;
   /** The server's log: each list of a run's files says what it cost there. */
   readonly log?: (line: string) => void;
 }
@@ -101,7 +92,10 @@ export async function listRunFiles(store: RunReadsStore, runId: string, deps: Ru
   const { files, deep } = await unlessPurged(store, runId, deps, async () => {
     const workspace = await deps.runWorkspace(store, runId);
     // A folder the run made named recordings is not listed: the route's recordings/ is the run's recordings.
-    if (!workspace) return { files: [] as FileView[], deep: false };
+    if (!workspace) {
+      deps.log?.(logLine("run_files_list", { run: runId, pages: 0, ms: 0 }));
+      return { files: [] as FileView[], deep: false };
+    }
     const began = performance.now();
     const found = await listFiles(workspace, FILE_LIST_CAP, { owned: (name) => name === RECORDINGS });
     deps.log?.(logLine("run_files_list", { run: runId, pages: found.pages, ms: Math.round(performance.now() - began) }));
@@ -122,8 +116,7 @@ export async function listRunFiles(store: RunReadsStore, runId: string, deps: Ru
 /** One of a run's files, through its Workspace (readRunFile): streamed to `res` as the route streams it, with the route's
  *  path check and its 404 words; a withheld run refuses (403) before anything is streamed. A path under recordings/ is
  *  one of the run's recordings (its recordings folder, beside its Workspace's), never a file the run made. With
- *  `?cut=run`, the file's text under the run's own cut instead (cutRunFile). A file of a run whose folder was mounted is
- *  sent as checked (runFileSource). */
+ *  `?cut=run`, the file's text under the run's own cut instead (cutRunFile). */
 export async function readRunFile(store: RunReadsStore, runId: string, rawPath: string, req: IncomingMessage, res: ServerResponse, url: URL, deps: RunReadsDeps): Promise<void> {
   const cut = url.searchParams.get("cut");
   if (cut !== null && cut !== "run") throw new ApiError("bad_request", `cut must be "run", not ${JSON.stringify(cut)}`);
@@ -137,17 +130,8 @@ export async function readRunFile(store: RunReadsStore, runId: string, rawPath: 
     if (res.destroyed) return;
     if (!workspace) throw new ApiError("not_found", "no such file");
     if (cut === "run") return cutRunFile(store, runId, workspace, recording ?? rel, req, res, deps);
-    return sendFile(req, res, url, recording === undefined ? await runFileSource(store, runId, workspace, rel, deps) : workspace, recording ?? rel, "a tool in the run's box");
+    return sendFile(req, res, url, workspace, recording ?? rel, "a tool in the run's box");
   });
-}
-
-/** What file `rel` of run `runId`'s folder `workspace` is sent from: the folder as it is, or, where the run's folder was
- *  mounted in its computer, the file as checked (run-file-checked.ts checkedFile). */
-export async function runFileSource(store: RunReadsStore, runId: string, workspace: Workspace, rel: string, deps: RunReadsDeps): Promise<SentFrom> {
-  const mounted = await deps.mounted?.(store, runId);
-  if (!mounted) return workspace;
-  const { sealKey, search, cutHeld, checkMs } = deps;
-  return checkedFile(store, runId, workspace, rel, { cutValues: (id) => deps.cutValues(store, id), sealKey, ...(mounted === "before" ? { uncounted: true } : {}), ...(search ? { search } : {}), ...(cutHeld ? { cutHeld } : {}), ...(checkMs === undefined ? {} : { checkMs }) });
 }
 
 /** `read` of run `runId`'s files, as a purge of it allows (GREP-3P2): refused with the purge's 410 (deps.gone) when one
@@ -177,7 +161,7 @@ export async function unlessPurged<T>(store: RunReadsStore, runId: string, deps:
  *  place, and the text "[redacted]" whole when a value still shows in another form. A long run with no whitespace
  *  (compact JSON) is never blanked for its length. Once an end erased what its caller handed it, the run's census says
  *  where those sat (run-census.ts censusCut): a file still as counted is cut there too, and any other is withheld (403,
- *  WITHHELD_UNCOUNTED), or 503 while it is still being checked. The cut is read again after the text is cut (underCut), so a value saved meanwhile is cut too. An unreadable cut (the run withheld) is 403; a type that isn't text, or bytes that
+ *  WITHHELD_UNCOUNTED). The cut is read again after the text is cut (underCut), so a value saved meanwhile is cut too. An unreadable cut (the run withheld) is 403; a type that isn't text, or bytes that
  *  aren't UTF-8 or hold a NUL, 415; a file over RUN_FILE_CUT_MAX, 413. A Range header is not read: the answer is the
  *  whole file. */
 async function cutRunFile(store: RunReadsStore, runId: string, workspace: Workspace, rel: string, req: IncomingMessage, res: ServerResponse, deps: RunReadsDeps): Promise<void> {
@@ -229,8 +213,7 @@ async function cutRunFile(store: RunReadsStore, runId: string, workspace: Worksp
   const shown = await Promise.race([made, late]).finally(() => clearTimeout(deadline));
   if (res.destroyed) return;
   if ("notText" in shown) throw new ApiError("unsupported_media_type", shown.notText === "not UTF-8" ? "a cut read answers UTF-8 text, and this file's bytes are not" : "a cut read answers text, and this file holds a NUL byte");
-  if ("withheld" in shown && shown.withheld === WITHHELD_UNCOUNTED) await unlessCounting(store, runId, rel, deps.sealKey);
-  if ("withheld" in shown) throw new ApiError("forbidden", shown.withheld === WITHHELD_UNCOUNTED && await deps.mounted?.(store, runId) ? UNCOUNTED : shown.withheld);
+  if ("withheld" in shown) throw new ApiError("forbidden", shown.withheld);
   const body = Buffer.from(shown.text);
   res.writeHead(200, {
     "content-type": "text/plain; charset=utf-8",

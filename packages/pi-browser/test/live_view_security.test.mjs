@@ -548,9 +548,10 @@ test("queued scrolls are combined only when they are at the same point with the 
   c.ws.sendJson({ type: "wheel", x: 420, y: 350, deltaX: 0, deltaY: 9 });           // same y, another x: its own
   c.ws.sendJson({ type: "wheel", x: 420, y: 350, deltaX: 0, deltaY: 5, modifiers: 2 });  // same point, Control held (a zoom): its own
   c.ws.sendJson({ type: "wheel", x: 420, y: 350, deltaX: 0, deltaY: 4, modifiers: 2 });  // and that one sums with its twin
-  await new Promise((x) => setTimeout(x, 300));
+  c.ws.sendRaw([0x89, 0x80, 0, 0, 0, 0]);  // a ping: its pong comes once every message before it is queued
+  assert.equal((await c.ws.until((m) => m.type === "pong", 20_000)).item?.type, "pong", "waited 20 s for the scrolls to be queued");
   release();
-  await new Promise((x) => setTimeout(x, 300));
+  for (let i = 0; i < 2_000 && got.length < 6; i += 1) await new Promise((x) => setTimeout(x, 10));
   assert.deepEqual(got.slice(1).map((m) => [m.x, m.y, m.deltaY, m.modifiers ?? 0]), [[10, 10, 150, 0], [400, 300, 30, 0], [400, 350, 7, 0], [420, 350, 9, 0], [420, 350, 9, 2]], "five scrolls, each where and as it was made");
   assert.equal(c.ws.closedWith(), null);
   c.ws.destroy();

@@ -100,6 +100,7 @@ import { type RunToolSettings, withRunToolSettings } from "../run-tool-settings.
 import { ClaimRelease, type Reservation } from "./claim-release.js";
 import { loadToolSettings } from "../tool-plane.js";
 import { computerDeniedWords, computerStillOffWords } from "../refusal-words.js";
+import { LET_GO_ASK_MS } from "../runner/loop-contract.js";
 import type { LazySandbox, RunComputer, RunHold } from "./run-tools.js";
 import { logLine } from "../print.js";
 import type { DialHandover } from "../dial-handover.js";
@@ -484,22 +485,22 @@ export interface ClaimComputer {
   release(why?: ViewEnd): Promise<void>;
   /** The claim's release at the run's park, for `cause`: a computer it `keeps` is kept for KEEP_MS (computer-kept.ts),
    *  its live view closed with the park's cause and the keep's time (ParkedEnd) and its hold ended, but the machine left
-   *  running and its mount credential left in place, and true is answered; any other is released as `release` does, and
-   *  false. A synced folder's delta lands first: one that does not keeps nothing, and the park throws as `release` does.
-   *  A shutdown's (`shutdown`) keeps it for another runner's claim, so one only this runner reaches (pinnedOf) is
-   *  released as `release` does, and one whose last sync failed or has not answered is kept: that claim pulls its folder whole.
-   *  Idempotent with `release`. */
-  park?(cause: ParkCause): Promise<boolean>;
+   *  running and its mount credential left in place, and true is answered; any other is released as `release` does, once
+   *  `beforeLetGo` is done, and false. A synced folder's delta lands first: one that does not keeps nothing, and the park
+   *  throws as `release` does. A shutdown's (`shutdown`) keeps it for another runner's claim, so one only this runner
+   *  reaches (pinnedOf) is released as `release` does, and one whose last sync failed or has not answered is kept: that
+   *  claim pulls its folder whole. Idempotent with `release`. */
+  park?(cause: ParkCause, beforeLetGo?: BeforeLetGo): Promise<boolean>;
   /** The claim's release at the run's end where `finalSync.keepUnsaved` kept its computer: true, and nothing goes but the
    *  claim's hold on it. False where it kept none: nothing is done, and `release` is still to come. */
   parkUnsaved?(): Promise<boolean>;
   /** The claim's release at a claim its runner lost while it goes on claiming (LoopDeps.claimLost): a computer it `keeps`
    *  is left running for LEFT_MS for the same runner's next claim of the run (computer-left.ts), its live view and hold
    *  ended, its connection closed and its meter stopped, but the machine and its mount credential left as they are, and
-   *  true is answered; with no runner named on the claim (ClaimLaunch.holder), it is released as `release` does, and
-   *  false. One no claim takes back is deleted at LEFT_MS, its interval ended and its credential removed. Idempotent
-   *  with `release`. */
-  leave?(): Promise<boolean>;
+   *  true is answered; with no runner named on the claim (ClaimLaunch.holder), it is released as `release` does, once
+   *  `beforeLetGo` is done, and false. One no claim takes back is deleted at LEFT_MS, its interval ended and its
+   *  credential removed. Idempotent with `release`. */
+  leave?(beforeLetGo?: BeforeLetGo): Promise<boolean>;
   /** The park's keep written ahead of the park, before the run's timeline says it (adapter-loop.ts keepAtPark): the
    *  folder's delta landed, then the row (computer-kept.ts keepKept), once; true when the park will keep the computer.
    *  False: the park keeps nothing (nothing to keep, a delta that did not land, no clock read, another runner's row still
@@ -508,6 +509,19 @@ export interface ClaimComputer {
    *  host's clock (`now`: a fal delivery's park, its own end); absent, KEEP_MS from the stamp, and never longer. */
   keepRow?(deadline?: number): Promise<boolean>;
 }
+
+/** What a park or a leave that keeps nothing runs while the computer still answers, before it is let go: the run's
+ *  tools' end and checkout removal (spec-holds.ts), which reject past BEFORE_LET_GO_MS (loop-contract.ts), or a little
+ *  before the close's releaseBy, so the folder's last save, the delete and the booking still have their time. It answers
+ *  what it found of the computer (LetGoFound), and a rejection of its own holds that as `found`. Not run where another
+ *  release is letting the computer go already, nor where the run's next claim has it. */
+export type BeforeLetGo = () => Promise<LetGoFound | void>;
+
+/** What that step found of the computer, for the sign of life its release asks it for to book its time (silentFor).
+ *  `silent`: a call of the step, or of the run's end before it, ran out of its own time or found its connection gone, so
+ *  none is asked for and, unless it answered within the last FRESH_MS, its time is booked to its last answer. `askMs`: in
+ *  a close, how long at most that sign of life is waited for. */
+export type LetGoFound = { readonly silent?: boolean; readonly askMs?: number };
 
 /** Where a computer reaches, where that is less than the internet: "none", nowhere; a list, those hosts alone. */
 export type Reach = "none" | { readonly allow: readonly string[] };
@@ -1652,6 +1666,8 @@ type Renewal = {
   renewed(held: ProviderComputer, how: Renewed, ms: number): void;
   /** Told `held` is the claim's current one, and how to ask how long it has been silent (0 while it answers). */
   timed(held: ProviderComputer, silentFor: () => Promise<number>): void;
+  /** What the step before the claim's computer was let go found of it: nothing before it ran, or where none does. */
+  letGoFound(): LetGoFound;
   /** Told a call of `held`'s has gone unanswered for two asks of the computer, once for all unanswered at the same time,
    *  and whether it answered them, which touch no file (silentFor); then the same call's end, `then`. */
   quiet(held: ProviderComputer, said: Quiet): void;
@@ -1932,13 +1948,17 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
     return cutError();
   };
   /** How long `held` has been silent, in ms: 0 while it answers, asked with a call of its own, so a quiet connection or a
-   *  long command never reads as dead; else since its last answer. Its time is booked up to then and no further. */
+   *  long command never reads as dead; else since its last answer. Its time is booked up to then and no further. After the
+   *  step before the let go (LetGoFound): one found silent is not asked, and in a close the answer is waited for a shorter
+   *  time. */
   const silentFor = async (held: ProviderComputer): Promise<number> => {
     const { line } = held;
     const since = (): number => Math.max(0, Date.now() - line.answeredAt());
     if (letGoAlive.has(held)) return 0;
     if (lost.has(held) || cutOf(held)) return since();
     if (since() < FRESH_MS) return 0;
+    const { silent, askMs } = renewal.letGoFound();
+    if (silent) return since();
     const turn = line.turn();
     // One ask serves all who ask at once, or soon after it went unanswered: the run's end asks more than once.
     let sign = signs.get(held);
@@ -1946,6 +1966,8 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
       sign = { at: Date.now(), heard: line.answeredAt(), answer: within(held.client.call("ping", {}).catch(() => undefined), [], renewal.bounds.pingMs) };
       signs.set(held, sign);
     }
+    // A shorter wait after that step in a close, kept with the ask, so no later one waits for it again.
+    if (askMs !== undefined) signs.set(held, (sign = { ...sign, answer: within(sign.answer, [], askMs) }));
     const answered = await sign.answer;
     if (answered?.ok || line.turn() !== turn || since() < FRESH_MS) return 0;
     if (answered && !answered.ok && answered.error.code === "gone" && !kept && !state.released && !state.spent && !superseded(state, held)) recover(held, answered.error);
@@ -2696,6 +2718,8 @@ export async function computerForClaim(
   /** How long each sandbox has been silent (lostAware's silentFor), by provider and id: one with none here is booked up
    *  to now, as any computer is. */
   const signs = new Map<string, () => Promise<number>>();
+  /** What the step before this claim's computer was let go found of it (BeforeLetGo). */
+  let letGoFound: LetGoFound = {};
   const signOf = (provider: string, providerId: string): string => `${provider}\u0000${providerId}`;
   /** When each lost one last answered, for a provider that never says a computer's size: no meter prices its time, so its
    *  interval is the one measure of it, and ends there, never at the delete that came after the wait for it. */
@@ -3012,6 +3036,7 @@ export async function computerForClaim(
     renewed: (held, how, ms) => (deps.log ?? stderrLog)(logLine("computer_line_renewed", { run: launch.runId, provider: entry.id, computer: held.ref.name, line: how, ms })),
     quiet: (held, said) => (deps.log ?? stderrLog)(logLine("then" in said ? "computer_silent_over" : "computer_silent", { run: launch.runId, provider: entry.id, computer: held.ref.name, ...said, ...("box" in said && said.box === "silent" ? { level: "warn" } : {}) })),
     timed: (held, silentFor) => void signs.set(signOf(entry.id, held.ref.id), silentFor),
+    letGoFound: () => letGoFound,
     untimed: async (held) => {
       if (unsized(entry.id)) lastHeard.set(signOf(entry.id, held.ref.id), now() - Math.max(0, Date.now() - held.line.answeredAt()));
       await meter?.stop(entry.id, held.ref.id);
@@ -3786,7 +3811,7 @@ export async function computerForClaim(
     const own = row?.id === reserved.row.id && row.until === reserved.row.until && row.taking === undefined;
     return own ? to : Math.min(to, reserved.stamped);
   };
-  const release = (why: ViewEnd = "released"): Promise<void> =>
+  const letGo = (why: ViewEnd, beforeLetGo?: BeforeLetGo): Promise<void> =>
     closing.release(async () => {
       // A row written for a park that never followed (the run's timeline refused its keep line: a lost claim) is taken
       // off, only while it reads as written: its machine goes here, and a row naming this live runner would keep a later
@@ -3795,6 +3820,15 @@ export async function computerForClaim(
       const reserved = await closing.reserved();
       if (reserved && store.settings && (await nextHasIt(reserved.row))) return leftToNext(why);
       if (!reserved && beside && !(await beside.off())) return leftToNext(why);
+      // Here, and no sooner: the computer is this release's to let go, and still answers. A step that fails (one past its
+      // limit, a run's process that is gone) never keeps it.
+      if (typeof beforeLetGo === "function") {
+        letGoFound = (await beforeLetGo().catch((error: unknown) => {
+          (deps.log ?? stderrLog)(`run ${launch.runId}'s step before its computer was let go failed: ${error instanceof Error ? error.message : String(error)}`);
+          // One that failed with no word of the computer (a run's process that is gone): its sign of life says.
+          return (error as { found?: LetGoFound } | undefined)?.found ?? (deps.close?.closing() ? { askMs: LET_GO_ASK_MS } : {});
+        })) ?? {};
+      }
       await Promise.all(recordings.map((one) => one.stop(typeof why === "object" ? "parked" : why)));
       await Promise.resolve(view?.close(why)).catch(() => undefined);
       endHold();
@@ -3811,6 +3845,7 @@ export async function computerForClaim(
         await Promise.all(recordings.map((one) => one.kept()));
       }
     });
+  const release = (why: ViewEnd = "released"): Promise<void> => letGo(why);
   // A park keeps the desktop, phone or sandbox this claim made or took back, while the claim still holds it (park(): one its
   // release already let go is not). A sandbox made at the run's first call of it is keepable once made: before, a park
   // keeps nothing, and the run's next claim starts its sandbox at its first call again. One that was lost, or is not this
@@ -4034,11 +4069,11 @@ export async function computerForClaim(
     async keepRow(deadline?: number): Promise<boolean> {
       return (await landedAfter(await keepRow(deadline), "shutdown", deadline)) !== undefined;
     },
-    async leave(): Promise<boolean> {
+    async leave(beforeLetGo?: BeforeLetGo): Promise<boolean> {
       const holder = launch.holder;
       const keeps = closing.available(keepsNow());
       if (!keeps || !holder) {
-        await release();
+        await letGo("released", beforeLetGo);
         return false;
       }
       keeps.computer.keep?.();
@@ -4075,12 +4110,12 @@ export async function computerForClaim(
       leaveComputer({ runId: launch.runId, server: launch.server, startedAt: launch.startedAt, holder, epoch: keeps.epoch, provider: keeps.entry, kind: keeps.kind, id: ref.id, name: ref.name, ...(resolved.folder ? { folder: resolved.folder } : {}), ...(disk ? { disk } : {}), ...(region ? { region } : {}), ...(daemons.has(ref.id) ? { daemon: daemons.get(ref.id)! } : {}), ...stillUntold(keeps.computer), drop }, undefined, deps.log ?? stderrLog);
       return true;
     },
-    async park(cause: ParkCause): Promise<boolean> {
+    async park(cause: ParkCause, beforeLetGo?: BeforeLetGo): Promise<boolean> {
       // A shutdown hands the run to another runner: a computer only this one reaches is no use to that claim.
       // One that dials is handed over instead, where this runner does so (dial-handover.ts).
       const handover = cause === "shutdown" ? handoverOf(closing.available(keepsNow())) : undefined;
       if (cause === "shutdown" && closing.available(keepsNow())?.pinned && !handover) {
-        await release();
+        await letGo("released", beforeLetGo);
         return false;
       }
       // A command still running would go on in the kept computer behind the run's next claim: ended already by the release's
@@ -4093,7 +4128,7 @@ export async function computerForClaim(
       const keeps = closing.available(keepsNow());
       // A row an earlier keep of this claim wrote pins it to this runner, which is no use to the next one.
       if (!kept || !keeps || !settings || (handover && !kept.row.from)) {
-        await release();
+        await letGo("released", beforeLetGo);
         return false;
       }
       // Another runner saves the folder from here on, once this claim is let go: what this one still has out is cut first.

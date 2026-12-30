@@ -14,7 +14,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { closeOpenSessions, scriptedOrigin } from "./conformance-pi-adapter.mjs";
-import { release, stores, until } from "./runner-support.mjs";
+import { release, runsOfLoops, stores, until } from "./runner-support.mjs";
 import { follow, scratch, serve, startInProcessRunner } from "./support.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
 
@@ -44,14 +44,19 @@ async function setup(t) {
   const { server, runners: [storeA, storeB] } = await stores({ runners: 2 });
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-tool-hand-back-"));
   const started = [];
+  const runs = runsOfLoops();
   // The run's folder, made below: a test that fails before its own release lets the held bash finish here, before its
   // runners close (a killed runner's close does nothing, and its sandbox's command would hold on).
   let folder;
   t.after(async () => {
     if (folder) await writeMark(folder, "release");
     for (const runner of started) await runner.close().catch(() => {});
-    await release({ server });
-    rmSync(dir, { recursive: true, force: true });
+    try {
+      await runs.ended();
+    } finally {
+      await release({ server });
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
   await server.agents.create({ id: "agent-bash", name: "Bash" }, { id: "rev-bash", kind: "agentic", body: { instructions: "Run it, then say done.", tools: ["bash"] } });
   await server.runs.create({ id: RUN, agentId: "agent-bash", revisionId: "rev-bash" }, { body: { input: { content: "Go." }, title: "t", place: { mode: "runner" }, harness: "pi", model: { provider: "anthropic", modelId: "claude-sonnet-5-5" } } });
@@ -72,7 +77,7 @@ async function setup(t) {
         return sandbox;
       },
     };
-    const runner = startRunner({ store, name, ...timing, live: false, createLoop: createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (_name, given) => createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(given, run, deps, claim)) }) });
+    const runner = startRunner({ store, name, ...timing, live: false, createLoop: runs.of(createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (_name, given) => createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(given, run, deps, claim)) })) });
     started.push(runner);
     return runner;
   };
