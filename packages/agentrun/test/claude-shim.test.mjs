@@ -2768,9 +2768,9 @@ const WHICH_SAID = `agentrun: the run asks you: ${WHICH} Your next message here 
 const heldAsk = (asked_at = AT, text = WHICH) => ({ question: { text, asked_at } });
 /** A shim on a line that stays up, whose run names its questions: `typed` sends a turn and answers with what the TUI got
  *  once the run answered its frame (`refused`: the ack's error). */
-async function heldShim(t, history = HELD) {
+async function heldShim(t, history = HELD, options = {}) {
   const hub = standIn(history);
-  const made = await shimOf(t, hub);
+  const made = await shimOf(t, hub, options);
   const notices = async () => (await made.events("limit=500&sort_order=asc")).data.map((event) => event.payload).filter((payload) => payload.subtype === "informational").map((payload) => payload.content);
   let turns = 0;
   const typed = async (content, refused) => {
@@ -2802,7 +2802,7 @@ test("a question whose session is held: the run's frame becomes the sentence of 
 });
 
 test("words typed before a held question was shown never answer it: sent before it they name none, and not yet sent they come back with the question", async (t) => {
-  const { hub, post, notices, typed } = await heldShim(t);
+  const { hub, post, notices, typed } = await heldShim(t, HELD, { redialMs: 500 });
   // Sent as it was typed, the question not here yet: it names none, and the run's refusal is what the TUI says.
   const early = post(typedTurn("run the tests"));
   await until(() => hub.got.length === 1);
@@ -2818,9 +2818,9 @@ test("words typed before a held question was shown never answer it: sent before 
   // Typed while the line was cut, before the next question came with it.
   hub.history = undefined;
   hub.drop(1006);
-  await until(() => hub.attaches === 2);
   const waiting = post(typedTurn("carry on", "0b0b0b0b-1111-4222-8333-444444444444"));
-  await sleep(50);
+  await until(() => hub.attaches === 2);
+  await sleep(20);
   hub.send(HELD);
   hub.send(heldAsk(LATER_AT, "Sure?"));
   const back = await waiting;

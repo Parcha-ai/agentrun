@@ -283,11 +283,19 @@ export const CLAUDE = {
         if (run?.pending?.kind === "question") return { asks: printable(run.pending.question).slice(0, 500), id: run.pending.asked_at ?? run.pending.question, at: run.pending.asked_at };
         return { waits: waitingOn(run?.pending, (tool) => printable(String(tool ?? "")).slice(0, 100)) };
       };
+      // The messages that went as a word to a run working again: sent again under their keys, they say so again.
+      const steers = new Set();
       const post = async (content, key, was) => {
-        const said = await call(cli, target, io, "POST", `/runs/${encodeURIComponent(runId)}/messages`, { content, ...(was.at ? { question_asked_at: was.at } : {}) }, { headers: { "idempotency-key": key }, signal: AbortSignal.timeout(POST_MS) }).catch(() => undefined);
+        // An answer names its question. A message to go on after an end names its mode, so that a run which asks by now
+        // refuses it rather than take it for the answer.
+        const mode = was.asks ? undefined : steers.has(key) ? "steer" : "follow_up";
+        const said = await call(cli, target, io, "POST", `/runs/${encodeURIComponent(runId)}/messages`, { content, ...(was.at ? { question_asked_at: was.at } : {}), ...(mode ? { expect_mode: mode } : {}) }, { headers: { "idempotency-key": key }, signal: AbortSignal.timeout(POST_MS) }).catch(() => undefined);
         if (said?.answer) return { id: said.answer.message_id };
-        // The run is past the question the person saw: these words never answer another.
-        if (said?.refused?.status === 412) return { moved: true };
+        // The run takes it otherwise by now. One that works again takes it as a word to it.
+        const takes = said?.refused?.status === 412 ? said.refused.details?.mode : undefined;
+        if (takes === "steer" && mode === "follow_up") return steers.add(key), post(content, key, was);
+        // The run is past the question the person saw, or asks one they haven't: these words never answer another.
+        if (said?.refused?.status === 412) return { moved: true, ...(takes === "answer" ? { asks: true } : {}) };
         const later = notYet(said?.refused);
         if (said?.refused?.status < 500 || later) return { refused: printable(said.refused.message), ...later };
         return { refused: "the server did not answer, and may have your message: send the same words again, and it is still one message", unsure: true, ...(said?.refused ? { words: printable(said.refused.message) } : {}) };

@@ -328,6 +328,7 @@ const LOST_WORDS = "agentrun: the connection to the run was lost before it answe
 const BEHIND_WORDS = "agentrun: your message was not sent: the one before it did not go in";
 /** The answers to a second sending that are no refusal: it goes again in a moment. */
 const BUSY = new Set(["idempotency_in_progress", "rate_limited"]);
+const ASKS_NOW = "your message was not sent: the run waits on a question. Read it here, then send your answer";
 /** What the run puts above a new day's first message. */
 const DAY_LINE = /^Today is [^\n]+ \([^()\n]+\)\.\n\n/;
 /** Whether `shown`, a message's text as its timeline row has it (a long one cut, ending in "..."), is that of the message `whole`. */
@@ -365,7 +366,7 @@ const WORK_MS = 2_000;
  * (nothing more comes: final) or `{}` (its session is not up yet). The TUI stays through all but `over`, and through `cap`
  * only where the run was paused before it. `post(text, key, was)` sends the run a message without a session, as the answer
  * to the question `was` (`state`'s answer) names, or to go on after its end: `{ id }`, `{ moved: true }` when the run
- * no longer waits on that question, or `{ refused }` in words, with `unsure` when no answer came and the run may have the
+ * no longer waits on that question (`asks` with it: a run read as ended waits on one now), or `{ refused }` in words, with `unsure` when no answer came and the run may have the
  * message (`words`: what the server did say), or with pane.mjs notYet's fields when it is refused for now: with `ms`, the
  * message is kept that long and sent once more. The same key twice is one message.
  */
@@ -420,6 +421,13 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
   // What the run was last read as while it has no session (`state`), with what was said of it; undefined while it has one.
   let away;
   let answered; // the question answered here, by its id: a read from before the answer names it once more
+  // The last question said here, `{ at, typed, words, open }`: when it was asked, `typings` as it was said, and whether the
+  // next message typed is its answer. A session held on it tells it by a frame of its own, on a run that `namesQuestions`
+  // (its history said so): there each turn says which question it answers, as `marks` has it from when it was typed.
+  let question;
+  let namesQuestions = false;
+  const marks = new WeakMap(); // a typed turn, `{ at, mine }`: the question it answers (null for none), and `typings` then
+  const questionWords = (text) => `the run asks you: ${text} Your next message here is the answer.`;
   let keeping; // while a message is kept for the server's wait: resolves once it went in or was given back
   let doubted; // a kept message's first words, when an earlier send of it got no answer: the run may have it
   let givenBack = 0; // `typings` when a message sent with no session up was last given back: what was typed up to then does not go in
@@ -549,6 +557,8 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       uuids.add(message.uuid);
     }
     const { text, words } = saidIn(message);
+    // The run goes on past the question: the model says more, or a person's message came.
+    if (question && !message.parent_tool_use_id && (message.type === "assistant" || (message.type === "user" && !toolOutput(message)))) question.open = false;
     // One typed here is known since it was sent.
     if (text && !typed.has(message.uuid)) known.push({ type: message.type, text: words });
     const drawn = copyIn(here, message);
@@ -602,6 +612,8 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       lost = undefined;
       if (typeof frame.error === "string") return started ? note(frame.error) : settleFirst.reject(new Error(frame.error));
       takesAgain = frame.again === true;
+      namesQuestions = frame.questions === true;
+      if (frame.open === true && question) question.open = false;
       // A later history cut at its start is whole here when it begins within what was served: only a gap is said.
       if (frame.truncated === true && !frame.history.some((message) => uuids.has(message?.uuid))) note(started ? "agentrun: more was said while this terminal was away than it can show: here is the latest part" : "agentrun: only the latest part of this run's conversation is shown");
       // The TUI keeps a person's message back until an answer names it, or its turn ends: one answered while the line was
@@ -664,9 +676,21 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       if (writing && frame.message.message?.id === writing.id) written();
       return;
     }
+    // The session is held on a question: said as at a parked run, once, however often it is told.
+    if (isObject(frame.question)) {
+      const { text, asked_at: at } = frame.question;
+      if (typeof text !== "string" || typeof at !== "string" || at === answered) return;
+      if (question?.at !== at) {
+        question = { at, typed: typings, words: questionWords(printable(text).slice(0, 500)) };
+        note(`agentrun: ${question.words}`), idle();
+      }
+      question.open = true;
+      return;
+    }
     if (isObject(frame.live)) {
       // Unlike a message, never sent again after a history: the turn works now.
       works = true;
+      if (question) question.open = false;
       return frame.live.starts === true ? starts() : write(frame.live);
     }
     if (typeof frame.ack === "string") acks.get(frame.ack)?.(frame);
@@ -690,7 +714,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     if (lost !== true) lost = undefined;
     const asks = now.asks !== undefined && now.id !== answered;
     const over = now.ended === "stopped" ? "was stopped from outside this terminal" : "ended while this terminal was away";
-    const words = asks ? `the run asks you: ${now.asks} Your next message here is the answer.` : now.ended ? `the run ${over}. Its conversation is kept, and your next message here goes on with it.` : now.waits && `the run ${now.waits}`;
+    const words = asks ? questionWords(now.asks) : now.ended ? `the run ${over}. Its conversation is kept, and your next message here goes on with it.` : now.waits && `the run ${now.waits}`;
     // A later end than the one said: the run went on and ended again before this terminal joined it. Said as well.
     const again = Boolean(now.end && away?.end && now.end !== away.end);
     const isOne = (one, { type, text }) => one.type === type && isTextOf(one.text, text);
@@ -720,7 +744,12 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     }
     // An answer the talk could not be placed for is drawn alone.
     here.push(...before, ...(placed ? missed : missed.map((one) => ({ ...one, alone: true }))));
-    if (words && (again || words !== away?.words)) note(`agentrun: ${words}`), idle();
+    if (words && (again || words !== away?.words)) {
+      // One its held session already told here is not said again.
+      if (!(asks && now.at && now.at === question?.at)) note(`agentrun: ${words}`);
+      idle();
+    }
+    if (asks && now.at) question = { ...(question?.at === now.at ? question : { at: now.at, typed: typings, words }), open: true };
     away = { ...now, end: now.end ?? away?.end, asks, words };
     // Paused before, and gone on without this terminal: what was typed for the wake is answered by what the run is now.
     paused = false;
@@ -856,6 +885,9 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     if (Array.isArray(payload.message?.content) && payload.message.content.some((block) => block?.type !== "text")) return TEXT_ONLY;
     if (Buffer.byteLength(JSON.stringify(payload)) > MAX_EVENT) return "agentrun: too large to send";
     const mine = (typings += 1);
+    // It answers the question on the screen as it was typed, and no message after it does.
+    marks.set(payload, { at: question?.open ? question.at : null, mine });
+    if (question) question.open = false;
     if (typeof payload.uuid === "string") typedAt.set(payload.uuid, Date.now());
     const by = Date.now() + holdMs;
     return keeping ? answeredBy(behind(payload, mine, by), by) : turn(payload, mine, by);
@@ -940,15 +972,16 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     held.set(payload, again ? undefined : firstWords(payload.message?.content));
     let settle;
     keeping = new Promise((resolve) => (settle = () => ((keeping = undefined), resolve())));
-    const { id, moved, refused, unsure: lostAnswer } = await post(text, key, {});
+    const { id, moved, asks, refused, unsure: lostAnswer } = await post(text, key, {});
     held.delete(payload);
     if (moved || refused) givenBack = typings;
     // Its line closed meanwhile and the end was read: the run goes on with this message, and what was typed after it waits
     // for that session.
     else if (away?.ended) (away = { end: away.end }), wake?.(false);
+    if (moved && away?.ended) wake?.(false);
     setImmediate(settle); // once this one's words are said
     if (!moved) unsure = lostAnswer ? { text, key, to: undefined } : undefined;
-    if (moved || refused) return `agentrun: ${refused ?? "your message was not sent: the run has gone on meanwhile. See where it is now, then send it again"}`;
+    if (moved || refused) return `agentrun: ${refused ?? (asks ? ASKS_NOW : "your message was not sent: the run has gone on meanwhile. See where it is now, then send it again")}`;
     if (id) typed.set(id, firstWords(payload.message?.content));
     known.push({ type: "user", text: text.trim() });
     here.push({ type: "user", text: text.trim(), uuid: payload.uuid });
@@ -956,10 +989,11 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     return undefined;
   };
   // A turn typed while the run has no session: its answer to the run's question (never one typed `before` it was shown), or
-  // the message an ended run goes on with.
+  // the message an ended run goes on with. One that waited answers only the question it was typed for.
   const sayAway = async (payload, before = false) => {
     const was = away;
-    if (before ? !was.ended : !was.asks && !was.ended) return `agentrun: your message was not sent: ${was.words}`;
+    const typedFor = was.asks && was.at && marks.get(payload)?.at === was.at;
+    if (before ? !was.ended && !typedFor : !was.asks && !was.ended) return `agentrun: your message was not sent: ${was.words}`;
     const text = textOf(payload.message?.content);
     // Meant for the terminal, never an answer or a message. While a session is up the run's own door says so.
     const [command] = /^\/(?:mcp|agents|compact(?: .+)?)$/.exec(text.trim()) ?? [];
@@ -1002,7 +1036,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       else if (away) away = was;
       answered = undefined;
       for (const resolve of live.splice(0)) resolve();
-      return `agentrun: ${refused ?? `your message was not sent${again ? " a second time: the run has gone on meanwhile, maybe with it" : ": the run has gone on meanwhile, or could not be read"}. See where it is now, then send it again`}`;
+      return `agentrun: ${refused ?? (sent.asks ? ASKS_NOW : `your message was not sent${again ? " a second time: the run has gone on meanwhile, maybe with it" : ": the run has gone on meanwhile, or could not be read"}. See where it is now, then send it again`)}`;
     }
     if (id) typed.set(id, firstWords(payload.message?.content));
     known.push({ type: "user", text: text.trim() });
@@ -1013,6 +1047,9 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
   // A turn handed to the run: undefined once its door took it; `{ lost }` when it may go once more; `{ next }` when the run
   // ended before it; `{ busy }` when this second sending is to wait that long; else why not.
   const hand = async (payload, again = false) => {
+    const mark = marks.get(payload);
+    // Typed before the question now on the screen was shown: never its answer.
+    if (!again && question?.open && mark && mark.mine <= question.typed) return `agentrun: your message was not sent: ${question.words}`;
     const ack = ACK_ID();
     // The server it goes to must know it by its id too: else a second sending could be written twice.
     const takes = takesAgain && UUID.test(payload.uuid);
@@ -1022,14 +1059,18 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     const answer = await new Promise((resolve) => {
       const timer = setTimeout(() => resolve({ error: { message: "agentrun: the run did not answer in time; it may still take this message" } }), ackMs);
       acks.set(ack, (frame) => (clearTimeout(timer), resolve(frame)));
-      if (!sendFrame({ event: payload, ack, ...(again ? { again } : {}) })) acks.get(ack)({ error: { message: "agentrun: not connected to the run: send it again in a moment" } });
+      if (!sendFrame({ event: payload, ack, ...(again ? { again } : {}), ...(namesQuestions && mark ? { question_asked_at: mark.at } : {}) })) acks.get(ack)({ error: { message: "agentrun: not connected to the run: send it again in a moment" } });
     });
     acks.delete(ack);
     if (answer.lost && takes) return { lost: true };
+    // Not taken, its question stands for the next message, unless the run says it is past it.
+    const details = answer.error?.data?.error?.details;
+    if (answer.error && mark?.at && question?.at === mark.at && !(details?.reason === "question_not_pending" && details.question_asked_at !== mark.at)) question.open = true;
     // Not written: the run ended first, and only its host starts its next turn. Once the line has closed it goes that way.
     if (!again && answer.error?.data?.error?.details?.reason === "mode_not_expected") return { next: true };
     if (answer.error && again) return BUSY.has(answer.error.data?.error?.code) ? { busy: answer.error.data.error.retry_after_ms ?? 0 } : LOST_WORDS;
-    if (answer.error) return typeof answer.error.message === "string" && answer.error.message ? answer.error.message : "agentrun: the run refused the message";
+    if (answer.error) return typeof answer.error.message === "string" && answer.error.message ? printable(answer.error.message) : "agentrun: the run refused the message";
+    if (mark?.at) answered = mark.at;
     if (typeof payload.uuid === "string") uuids.add(payload.uuid);
     return undefined;
   };
