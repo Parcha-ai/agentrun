@@ -68062,7 +68062,7 @@
           },
           "existing_computer": {
             "type": "boolean",
-            "description": "Whether POST /agents/{agent_id}/runs and POST /runs take `computer` (RunCreate `computer`: a sandbox that exists already) from a server token the operator lists: true only where AGENTRUN_EXISTING_COMPUTER_TOKENS lists one, a launch hook is set, this server has a key for the sandboxes' provider, and every runner seen in the last 30 seconds runs release 0.1.0-beta.1665 or later or a canary of this server's own build. While an earlier runner is present, a start with it, and a message to such a run, is 503 `unavailable`, nothing written. Earlier servers omit this feature and refuse the field (422).",
+            "description": "Whether POST /agents/{agent_id}/runs and POST /runs take `computer` (RunCreate `computer`: a sandbox that exists already) from a server token the operator lists: true only where AGENTRUN_EXISTING_COMPUTER_TOKENS lists one, a launch hook is set, this server has a key for the sandboxes' provider, and every runner seen in the last 30 seconds runs release 0.1.0-beta.1670 or later or a canary of this server's own build. While an earlier runner is present, a start with it, and a message to such a run, is 503 `unavailable`, nothing written. Earlier servers omit this feature and refuse the field (422).",
             "x-agentrun-serve": "existingcomputer/1"
           },
           "run_mcp_grants": {

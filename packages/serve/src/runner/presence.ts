@@ -689,9 +689,9 @@ export async function refuseLoginEgressUnkept(runners: Pick<Runners, "live">, se
  *  existingComputer), in the region its launch names. It keeps such a run from a runner of an earlier release while a
  *  server and its runners are updated: one that reads the launch without `computer` would give the run another computer,
  *  and one that reads it without the region would look for the computer in the wrong one. It is no feature switch:
- *  AGENTRUN_EXISTING_COMPUTER_TOKENS is. A few releases past the newest tag when it landed (v0.1.0-beta.1655), by
+ *  AGENTRUN_EXISTING_COMPUTER_TOKENS is. A few releases past the newest tag when it landed (v0.1.0-beta.1660), by
  *  OPENCODE_LOGIN_FLOOR's rule. */
-export const EXISTING_COMPUTER_FLOOR = "0.1.0-beta.1665";
+export const EXISTING_COMPUTER_FLOOR = "0.1.0-beta.1670";
 
 /** The runners started in this process (server.ts beside): their code is this process's, whatever version it says. */
 const ownRunners = new Set<string>();
