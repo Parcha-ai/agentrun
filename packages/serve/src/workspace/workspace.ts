@@ -13,6 +13,7 @@
 //   what its service requires (Archil: an exec's checkout of the folder blocks writes, so execs run one at a time and
 //   writes wait for them); callers' queues still own their own ordering.
 
+import { inspect, type InspectOptions } from "node:util";
 import type { MountSpec } from "@parcha/agentrun-computer";
 import type { AttachableComputer, MountCheck, Processes } from "./attach.js";
 import type { FolderStore } from "./synced-folder.js";
@@ -42,12 +43,35 @@ export class WorkspaceError extends Error {
   /** What happened, naming no path, when the code's line (WORKSPACE_ERRORS) would say less or say wrong: what
    *  workspaceErrorWords gives after the code. */
   readonly words: string | undefined;
-  constructor(code: WorkspaceErrorCode, message: string, options?: { path?: string; cause?: unknown; words?: string }) {
+  /** An exec's whose command was followed to its end and whose folder was then not saved (attach.ts): what it answers
+   *  when the save is good. An own field only where there is one, and enumerable, so it crosses the run's channel. It
+   *  holds the command's output as written, so no print of the error shows it (`unprinted`). What reads the field, as
+   *  JSON.stringify or a spread does, still has it. */
+  declare readonly ran?: ExecResult;
+  /** The fields no print of the error may show: each is an accessor, made so by the constructor, and by the run's channel
+   *  on the side it hands the error to (run-channel.ts). */
+  static readonly unprinted: readonly string[] = ["ran"];
+  constructor(code: WorkspaceErrorCode, message: string, options?: { path?: string; cause?: unknown; words?: string; ran?: ExecResult }) {
     super(message, options?.cause === undefined ? undefined : { cause: options.cause });
     this.name = "WorkspaceError";
     this.code = code;
     this.path = options?.path;
     this.words = options?.words;
+    const ran = options?.ran;
+    // An accessor, which no print reads: Node's crash report asks no error for its own print.
+    if (ran !== undefined) Object.defineProperty(this, "ran", { get: () => ran, enumerable: true });
+  }
+
+  /** The error's own print (util.inspect): as Node prints any error, without `ran`. */
+  [inspect.custom](_depth: number, options: InspectOptions): unknown {
+    // Itself: Node prints it as it would have.
+    if (this.ran === undefined) return this;
+    const fields: Record<string, PropertyDescriptor> = Object.getOwnPropertyDescriptors(this);
+    delete fields.ran;
+    // V8's own `stack` accessor reads nothing on a copy.
+    fields.stack = { value: this.stack, writable: true, configurable: true };
+    // The copy asks for no print of its own; an error among its causes still does.
+    return inspect(Object.create(Object.getPrototypeOf(this), { ...fields, [inspect.custom]: { value: undefined } }), options);
   }
 }
 

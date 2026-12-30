@@ -31,11 +31,11 @@ export const ALONE = named({ "answer-at-question": 66, "message-at-stop": 110, "
  *  files at a time (the tests' own times in the job's log, by name). */
 const SLOW = named({
   "final-sync-early-answer": 595, "message-at-cancel": 485, "stop-past-message": 464, "own-key-wakes": 416, "codex-run-attach": 407,
-  "goes-on-ends": 400, "run-team": 319, "claude-run-attach": 311, "usage-pause-wake": 292, "fal-meter": 265, "model-key-spent": 201,
+  "run-team": 319, "claude-run-attach": 311, "usage-pause-wake": 292, "fal-meter": 265, "model-key-spent": 201,
   "run-end-inflight": 183, "view-build-outside-snapshot": 176, "run-team-who": 169, "run-wake-hosted": 165,
   "workspace-computer-reconnect": 161, "phone-calls-pg": 159, "host-model-login": 150, "pi-run-attach": 146, "runner-hand-back-pg": 144,
   "stopped-answer-told": 135, "stop-ends-while-copying": 129, "run-wake-restart": 121, "sign-ins": 113, "server-postgres": 108,
-  "decisions-operator-child": 104, "background-end-tells-agent": 101, "run-goal-ends": 101, "runner-close-releases": 100,
+  "decisions-operator-child": 104, "background-end-tells-agent": 101, "runner-close-releases": 100,
   "taken-over-cli-run": 100, "run-wake-connection-gather": 97, "message-lower-cap": 96, "workflow-cap": 92, "store-postgres": 86,
   "stop-right-after-a-message": 81, "server-shared-pg": 76, "webhooks-outbox": 76, "run-news": 74, "pi-message-row-late": 73,
   "stop-before-recovery": 73, "workflow-read-restart": 67, "runner-ask-browser-wait": 65, "media-chain": 63, "run-stop-wake-store": 63,

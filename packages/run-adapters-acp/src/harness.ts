@@ -227,7 +227,7 @@ export interface AcpHarnessOptions {
   resultBudget?: ResultBudget;
   /** Proxy billing: what each agent process gets to reach the host's model proxy (its variables, and `files` written
    *  into its HOME once the proxy is up), closed with it. `halt` ends the drive the process serves. */
-  proxy?: (drive: { halt(reason: unknown): void; step: StepTold; server: string; runId?: string }) => Promise<{ env: Record<string, string>; files?: Readonly<Record<string, string>>; close(): Promise<void>; failed?(): string | undefined; begin?(kept?: StepTries): void; nothing?(): string | undefined; admit?(pid: number): void }>;
+  proxy?: (drive: { halt(reason: unknown): void; step: StepTold; server: string; said(): readonly string[]; runId?: string }) => Promise<{ env: Record<string, string>; files?: Readonly<Record<string, string>>; close(): Promise<void>; failed?(): string | undefined; begin?(kept?: StepTries): void; nothing?(): string | undefined; admit?(pid: number): void }>;
   /** Run before every start of the agent's process, a restart included: the host's check of the binary it runs. A throw
    *  refuses that start, so a binary replaced after the adapter was made is checked before it ever runs. `start` is its
    *  HOME, the session's kept files already back in it, its work folder, and the signal that ends it: once that aborts,
@@ -471,6 +471,19 @@ function unheardNotes(state: SessionState): string[] {
   const entries = transcriptOf(state).map((record) => record.data);
   const since = entries.findLastIndex((entry) => entry?.type === "turn" && entry.status === "completed");
   return entries.slice(since + 1).flatMap((entry) => (entry?.type === "message" && entry.role === "user" && entry.synthetic === HOST_NOTE ? [entry.text] : []));
+}
+
+/** The messages placed so far, oldest first, whole: the first, whoever started the session with it, and each later one the
+ *  person wrote. One the host or somebody else wrote (its `origin`, but for the person's own trigger, `owner`) is never
+ *  among them, nor one taken back before its agent had it, whose words the next one carries (`unsent`). */
+function saidSoFar(state: SessionState): string[] {
+  const back = new Set(state.submissions.flatMap((each) => (each.kind === "withdraw" && each.unsent && each.target ? [each.target] : [])));
+  const placed = new Set(state.effectOrder.flatMap((effect) => (effect.name.startsWith("tool.") || effect.name === "chaos" ? [] : effect.placed)));
+  const given = [...placed].flatMap((id) => {
+    const each = state.submissions.find((submission) => submission.id === id);
+    return each?.text && each.kind !== "withdraw" && !back.has(id) ? [{ text: each.text, theirs: each.origin === undefined || each.origin.owner === true }] : [];
+  });
+  return given.filter((each, at) => at === 0 || each.theirs).map((each) => each.text);
 }
 
 /** The ACP harness. `control` is told of each drive call's stop hook while it runs. */
@@ -1155,7 +1168,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
             void now.journal.flush().catch(() => {});
           },
         };
-        proxy = await options.proxy({ halt, step, server: serverName, runId: ctx.runId });
+        proxy = await options.proxy({ halt, step, server: serverName, said: () => saidSoFar(ctx.state()), runId: ctx.runId });
         rt.unanswered = proxy.failed;
         rt.begin = proxy.begin;
         rt.nothing = proxy.nothing;

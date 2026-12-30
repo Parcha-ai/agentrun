@@ -60,11 +60,13 @@ export const continueRan = (entries: readonly Row[]): boolean => {
 export const continueCut = (entries: readonly Row[], paused: (entry: Row) => boolean): boolean =>
   continueWritten(entries) && !continueRan(entries) && !entries.slice(continueAt(entries) + 1).some(paused);
 
-/** How the newest turn on a CLI run's record ended, for a claim that finds the run with no end of its own: as the claim
+/** How the newest turn on a run's record ended, for a claim that finds the run with no end of its own: as the claim
  *  that ran it had it. Undefined where the record does not say: no turn ended since the newest one opened, the run's end
  *  or a pause (`paused`) came after it, or the host stopped it (`stop`: the refusal's words are not on the record). */
-export const recordedTurnEnd = (entries: readonly Row[], paused: (entry: Row) => boolean): Pick<TurnRecordData, "status" | "error" | "keySpent" | "usageStale"> | undefined => {
-  const last = entries.findLast((entry) => entry.kind === KINDS.turnStart || entry.kind === KINDS.turnEnd || entry.kind === KINDS.end || paused(entry));
+export const recordedTurnEnd = (entries: readonly Row[], paused: (entry: Row) => boolean, pi = false): Pick<TurnRecordData, "status" | "error" | "keySpent" | "usageStale"> | undefined => {
+  const last = entries.findLast((entry) =>
+    entry.kind === KINDS.turnStart || entry.kind === KINDS.turnEnd || entry.kind === KINDS.end || paused(entry) ||
+    (pi && (entry.kind === "pi.user" || entry.kind === KINDS.input)));
   if (last?.kind !== KINDS.turnEnd) return undefined;
   const { status, error, keySpent, usageStale, stop } = last.data as TurnRecordData;
   return stop ? undefined : { status, ...(error === undefined ? {} : { error }), ...(keySpent ? { keySpent } : {}), ...(usageStale ? { usageStale } : {}) };

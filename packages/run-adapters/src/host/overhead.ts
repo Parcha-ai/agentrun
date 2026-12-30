@@ -929,11 +929,32 @@ const GEMINI_UNBILLED_FIELDS: ReadonlySet<string> = new Set(["generationConfig",
  */
 export function geminiInputAfter(earlier: BilledRequest, body: Record<string, unknown>): number | undefined {
   const added = geminiAdded(earlier, body);
-  if (added === undefined) return undefined;
+  return added === undefined ? undefined : geminiBoundAfter(earlier.inputTokens, added);
+}
+
+/** `geminiInputAfter`'s figure: the bill `inputTokens`, and the contents `added` after the request it was billed for. */
+function geminiBoundAfter(inputTokens: number, added: readonly unknown[]): number {
   const margin = LOCAL_COUNT_MARGIN.perItem * added.length + LOCAL_COUNT_MARGIN.perRequest;
-  const every = earlier.inputTokens + Buffer.byteLength(JSON.stringify(added), "utf8") + margin;
-  const visible = Math.ceil(GEMINI_VISIBLE_MARGIN * (earlier.inputTokens + Buffer.byteLength(JSON.stringify(geminiVisible(added)), "utf8") + margin));
+  const every = inputTokens + Buffer.byteLength(JSON.stringify(added), "utf8") + margin;
+  const visible = Math.ceil(GEMINI_VISIBLE_MARGIN * (inputTokens + Buffer.byteLength(JSON.stringify(geminiVisible(added)), "utf8") + margin));
   return Math.min(every, visible);
+}
+
+/** The mark of a Gemini `body` up to its first `count` contents (all of them by default), read as `geminiInputAfter`
+ *  compares two bodies: every field that bills input and each content, byte for byte. No hash without the system
+ *  instruction: under another one the body is another conversation (`geminiConversation`), whose record this is not. */
+export function geminiInputMark(body: Record<string, unknown>, count = list(body.contents).length): InputMark | undefined {
+  const fields = Object.keys(body).filter((name) => name !== "contents" && !GEMINI_UNBILLED_FIELDS.has(name)).map((name) => [name, JSON.stringify(body[name])] as const);
+  const mark = markOf("systemInstruction", fields, list(body.contents), count, (content) => JSON.stringify(content));
+  return mark && { items: mark.items, hash: mark.hash };
+}
+
+/** `geminiInputAfter` for a request an earlier process sent, known by its record: undefined unless `body` carries every
+ *  content of it, unchanged and first, under the same fields, and adds no image or file. */
+export function geminiInputAfterMark(recorded: RecordedRequest, body: Record<string, unknown>): number | undefined {
+  if (!tokens(recorded.inputTokens) || geminiInputMark(body, recorded.mark.items)?.hash !== recorded.mark.hash) return undefined;
+  const added = list(body.contents).slice(recorded.mark.items);
+  return geminiMediaIn(added) ? undefined : geminiBoundAfter(recorded.inputTokens, added);
 }
 
 /**
@@ -993,8 +1014,12 @@ function geminiAdded(earlier: BilledRequest, body: Record<string, unknown>): unk
   if (laterContents.length < earlierContents.length) return undefined;
   for (let k = 0; k < earlierContents.length; k++) if (JSON.stringify(earlierContents[k]) !== JSON.stringify(laterContents[k])) return undefined;
   const added = laterContents.slice(earlierContents.length);
-  if (added.some((content) => !plain(content) || list(content.parts).some((part) => !plain(part) || geminiMedia(part)))) return undefined;
-  return added;
+  return geminiMediaIn(added) ? undefined : added;
+}
+
+/** Whether `contents` carry an image or a file, or hold what cannot be read for one. */
+function geminiMediaIn(contents: readonly unknown[]): boolean {
+  return contents.some((content) => !plain(content) || list(content.parts).some((part) => !plain(part) || geminiMedia(part)));
 }
 
 /** Whether a Gemini content part is an image or a file, or a tool result that carries one in its own parts

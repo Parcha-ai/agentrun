@@ -32,7 +32,7 @@
 // The proxy asks the session's booking (`AcpProxySession.models`) before each paid request and books it once it answers,
 // priced by the host's `price`: the hooks every proxy-billed harness's proxy takes, so the run's cap and books hold.
 import { randomBytes } from "node:crypto";
-import { estimatedTokens, gatewayBudgetSpent, geminiAfterParts, geminiConversation, geminiInputAfter, imageInputOf, LOCAL_COUNT_MARGIN, peerModeOf, providerInputOverhead, ProxyRefusal, startModelProxy, type CapCutSaid, type CapRefusalSaid, type ImageInput, type ModelProxyOptions, type ProviderPolicy, type ProxyRoute, type ProxyUsage, type StoppedInputCounter } from "@parcha/agentrun-kernel/host";
+import { estimatedTokens, gatewayBudgetSpent, geminiAfterParts, geminiConversation, geminiInputAfter, geminiInputAfterMark, geminiInputMark, imageInputOf, LOCAL_COUNT_MARGIN, peerModeOf, providerInputOverhead, ProxyRefusal, startModelProxy, type CapCutSaid, type CapRefusalSaid, type ImageInput, type ModelProxyOptions, type ProviderPolicy, type ProxyRoute, type ProxyUsage, type StoppedInputCounter } from "@parcha/agentrun-kernel/host";
 import type { CapCut, CapCutAgain } from "@parcha/agentrun-kernel";
 import { capCutAgain } from "@parcha/agentrun-kernel/process";
 import type { AcpProxy } from "../adapter.js";
@@ -985,6 +985,9 @@ export function geminiPolicy(options: GeminiPolicyOptions): ProviderPolicy {
     // input bound is that bill and the bytes it adds (geminiInputAfter), where its own bytes bound every earlier step
     // again. Gemini through a gateway counts nothing, and no local count reads its tokenizer.
     inputAfter: geminiInputAfter,
+    // The same, for a process with no answer of its own yet, from the records' last one.
+    inputMark: geminiInputMark,
+    inputAfterMark: geminiInputAfterMark,
     // agy's turn, its title and its tool rater go on one model, interleaved, each with its own system instruction and
     // tools: each step reads the last bill of its own conversation.
     conversationOf: geminiConversation,
