@@ -843,6 +843,40 @@ for (const ends of ['stopped', 'closed']) test(`a message that comes while the t
   assert.equal(saw.at(-1).split('and this?').length - 1, 1, `the model has the message, once: ${JSON.stringify(saw)}`);
 });
 
+for (const act of ['stopCalls', 'settleOpenTurn', 'stopUnread']) for (const by of ['steer', 'send']) for (const first of ['the stop', 'the message']) {
+  // A steer there before the settle belongs to the turn it settles, and is dropped with it.
+  if (act === 'settleOpenTurn' && by === 'steer' && first === 'the message') continue;
+  test(`${act} and a message (${by}) together after a stop, ${first} first: the message has its turn, once`, { timeout: 30_000 }, async (t) => {
+    const spec = { key: 'step:both', label: 'both', system: [], tools: [], context: 'fresh' };
+    const store = memorySessionStore();
+    const inner = await store.open(spec.key);
+    // A slow store, so that each is in the middle of its write when the other comes.
+    let ms = 0;
+    const writer = { key: inner.key, sync: () => inner.sync(), read: () => inner.read(), append: async (records) => {
+      if (ms) await new Promise((resolve) => setTimeout(resolve, ms));
+      return inner.append(records);
+    } };
+    const { adapter: codex, provider: model } = adapter(['idle after lookup']);
+    const lookup = { name: 'lookup', description: 'Look a thing up.', inputSchema: { type: 'object', properties: {} }, replay: 'safe', call: async () => ({ text: 'found' }) };
+    let ended;
+    const looked = new Promise((resolve) => { ended = resolve; });
+    const a = await codex.open({ ...spec, tools: [lookup] }, { store, writer, models: MODELS, signal: new AbortController().signal, onEvent: (e) => { if (e.type === 'tool_end') ended(); } });
+    t.after(() => a.close());
+    await a.send('go');
+    await looked;
+    await a.interrupt();
+    assert.equal((await a.turnEnd()).status, 'interrupted');
+    ms = 3;
+    const both = [() => a[act](act === 'stopUnread' ? ['none'] : { stopped: true }), () => (by === 'steer' ? a.steer('and now?', 'second') : a.send('and now?'))];
+    await Promise.all((first === 'the stop' ? both : both.reverse()).map((one) => one()));
+    // A steer starts nothing in a turn a stop left open: the host goes on with it.
+    if (a.state === 'open_turn') await a.recover();
+    assert.equal((await a.turnEnd()).status, 'completed');
+    await a.close();
+    assert.equal(seenBy(model).filter((text) => text.includes('and now?')).length, 1);
+  });
+}
+
 test('a message sent again after settling the stopped turn reaches the model once', { timeout: 30_000 }, async (t) => {
   const spec = { key: 'step:while-stopping-settled', label: 'stopping', system: [], tools: [], context: 'fresh' };
   const store = memorySessionStore();

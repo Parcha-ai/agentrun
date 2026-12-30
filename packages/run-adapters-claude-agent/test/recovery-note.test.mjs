@@ -153,6 +153,33 @@ for (const late of [true, false]) test(`a message a person stops once the CLI re
   assert.equal(users.at(-1), late ? `${words}\n\n(The message above was stopped before any work on it began.)\n\nwhat is new` : 'what is new');
 });
 
+// Between turns two may write at once: what settles the stopped turn, and the message that starts the next. The store is
+// slow, so that each is in the middle of its write when the other comes.
+for (const act of ['stopCalls', 'settleOpenTurn', 'stopUnread']) for (const by of ['steer', 'send']) for (const first of ['the stop', 'the message']) test(`${act} and a message (${by}) together after a stop, ${first} first: the message has its turn, once`, async (t) => {
+  const store = memorySessionStore();
+  const search = paidSearch(60_000);
+  const { adapter, systems, users } = await claude(t, { script: (text) => (text.includes('what is new') ? 'say ok' : 'call search {"q":"x"}'), sessionsDir: join(mkdtempSync(join(ROOT, 't-')), 'sessions') });
+  const spec = { key: 'chat:both', label: 'chat', system: [], tools: [search.tool], context: 'fresh' };
+  const inner = await store.open(spec.key);
+  let ms = 0;
+  const writer = { key: inner.key, sync: () => inner.sync(), read: () => inner.read(), append: async (records) => {
+    if (ms) await new Promise((resolve) => setTimeout(resolve, ms));
+    return inner.append(records);
+  } };
+  const session = await adapter.open(spec, { store, writer, models: { beforeRequest: async () => {}, afterRequest: async () => {} }, signal: new AbortController().signal, onEvent: () => {} });
+  t.after(() => session.close());
+  await session.send('go');
+  await search.started;
+  await session.interrupt();
+  assert.equal((await session.turnEnd()).status, 'interrupted');
+  ms = 3;
+  const both = [() => session[act](act === 'stopUnread' ? ['none'] : { stopped: true }), () => (by === 'steer' ? session.steer('what is new', 'second') : session.send('what is new'))];
+  await Promise.all((first === 'the stop' ? both : both.reverse()).map((one) => one()));
+  assert.deepEqual(await session.turnEnd(), { status: 'completed' });
+  assert.equal(users.filter((text) => text.includes('what is new')).length, 1);
+  assert.equal(systems.length, 2, 'one start of the CLI for each turn');
+});
+
 test('a tool output that reads as instructions reaches no system prompt and no user message after a crash: only the statuses do', async (t) => {
   const dir = join(mkdtempSync(join(ROOT, 't-')), 'sessions');
   const store = memorySessionStore();

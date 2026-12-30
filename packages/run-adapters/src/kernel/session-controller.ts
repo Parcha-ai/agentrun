@@ -36,6 +36,7 @@ export function createSessionController(options: SessionControllerOptions) {
   let closing: Promise<void> | undefined;
   let haltEpoch = 0;
   let active: symbol | undefined;
+  let line: Promise<unknown> = Promise.resolve();
 
   // The public state records what the log owes. Closing withdraws the port
   // immediately while the last drive can still report an open turn.
@@ -51,6 +52,15 @@ export function createSessionController(options: SessionControllerOptions) {
     get running() { return running; },
     /** Compare across a drive rebuild to detect an interrupt or close during the read. */
     get haltEpoch() { return haltEpoch; },
+
+    /** One at a time, in the order asked: what writes to the session between turns, and what starts a turn. Two at once on
+     *  one drive would take the same place in its journal. `work` reads the session's state when it comes up: the one before
+     *  it may have started a turn, or settled the one that was open. */
+    inLine<T>(work: () => Promise<T>): Promise<T> {
+      const mine = line.then(work);
+      line = mine.catch(() => {});
+      return mine;
+    },
 
     start(run: (finish: (next: "idle" | "open_turn") => void) => Turn) {
       const turn = Symbol();
