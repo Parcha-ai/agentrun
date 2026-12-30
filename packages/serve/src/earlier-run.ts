@@ -88,10 +88,11 @@ export function earlierRuns({ store, sealKey, signIns, outOfScope }: { readonly 
     carried: async (runId, from, sealed) => {
       const cut = await runCutValues({ serverSecrets: () => [], ...(signIns ? { signIns } : {}), sealKey }, store, from.run);
       if (cut === "unreadable") return { census: CENSUS_UNSCANNED };
+      // Files of a last copy that did not land in its time may still have come after the count.
       const census = carriedCensus(await store.runs.launchWithCensus(from.run).then((row) => row.census, (error: unknown) => {
         if (error instanceof StoreLaunchMissing) return null;
         throw error;
-      }));
+      }), from.missing ? undefined : from.epoch);
       const said = [...new Set(cut.values)];
       if (!said.length) return census !== undefined ? { census } : {};
       if (!sealKey) return { census: CENSUS_UNSCANNED };

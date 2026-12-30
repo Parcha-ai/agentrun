@@ -335,12 +335,13 @@ test("what cuts the earlier run's files cuts them in the new run from its first 
   assert.equal(JSON.stringify((await store.runs.launch(id)).body).includes(secret), false, "never in the launch's body");
 });
 
-test("an earlier end's count goes along unless it read every file and cut nothing", () => {
+test("an earlier end's count goes along unless it says it counted every file for every turn, and cut nothing", () => {
   const file = (cut) => ({ mac: "m", cut });
   const census = (files, more = {}) => JSON.stringify({ v: 1, files, ...more });
-  assert.equal(carriedCensus(null), undefined);
-  assert.equal(carriedCensus(census({ a: file([]) })), undefined);
-  for (const kept of [census({ a: file([[0, 4]]) }), census({ a: file("whole") }), census({ a: file([]) }, { partial: true }), JSON.stringify("unscanned")]) assert.equal(carriedCensus(kept), kept);
+  assert.equal(carriedCensus(null, 3), undefined);
+  const every = 3;
+  assert.equal(carriedCensus(census({ a: file([]) }, { every }), 3), undefined);
+  for (const kept of [census({ a: file([[0, 4]]) }, { every }), census({ a: file("whole") }, { every }), census({ a: file([]) }), census({ a: file([]) }, { every: 2 }), census({ a: file([]) }, { partial: true }), JSON.stringify("unscanned")]) assert.equal(carriedCensus(kept, 3), kept);
 });
 
 test("an end that could not count its files withholds them in the new run too", async (t) => {
@@ -357,6 +358,20 @@ test("an end that could not count its files withholds them in the new run too", 
   const wrote = [];
   await writeLaunch({ run: async (_sql, ...values) => void wrote.push(values) }, "new", { body: null, census: marker }, 1);
   assert.equal(wrote.at(-1)[3], marker);
+});
+
+test("a clean count of every file is left behind only when nothing can have come into the folder after it: not where the run went on since, nor where its last files may still have been on their way", async (t) => {
+  const { ended, store } = await world(t, { runner: false });
+  const first = await ended();
+  const { epoch } = await store.runs.get(first);
+  const count = JSON.stringify({ v: 1, files: { a: { mac: "m", cut: [] } }, every: epoch });
+  const real = store.runs.launchWithCensus.bind(store.runs);
+  const runs = new Proxy(store.runs, { get: (target, name) => name === "launchWithCensus" ? async (id) => ({ ...(await real(id)), census: count }) : typeof target[name] === "function" ? target[name].bind(target) : target[name] });
+  const over = new Proxy(store, { get: (target, name) => name === "runs" ? runs : typeof target[name] === "function" ? target[name].bind(target) : target[name] });
+  const { carried } = earlierRuns({ store: over, sealKey: randomBytes(32), outOfScope: async () => false });
+  assert.deepEqual(await carried("new", { run: first, epoch }, null), {});
+  assert.deepEqual(await carried("new", { run: first, epoch: epoch + 1 }, null), { census: count });
+  assert.deepEqual(await carried("new", { run: first, epoch, missing: true }, null), { census: count });
 });
 
 test("what belongs to one run alone stays behind, and nothing else", () => {
