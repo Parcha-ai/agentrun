@@ -1182,6 +1182,7 @@ export type Run = {
   }>;
   input?: Record<string, unknown> | null;
   file_ids?: Array<string>;
+  not_exportable?: string;
   warnings?: Array<InputIssue>;
   claim?: {
     runner: string;
@@ -2300,6 +2301,7 @@ export type Features = {
   egress_open?: boolean;
   files_from_run?: boolean;
   existing_computer?: boolean;
+  run_files_incomplete?: boolean;
   run_mcp_grants?: boolean;
   media_program?: boolean;
   inline_media_program?: boolean;

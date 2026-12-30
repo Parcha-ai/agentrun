@@ -36,6 +36,7 @@ import { BOARD_EVENT } from "./trigger-board.js";
 import { TRIGGER_ADAPTERS } from "./trigger-adapters.js";
 import { CORRECTIONS_CAP } from "./learn/index.js";
 import { API_KEY_NAME_MAX, API_KEY_PREFIX } from "./api-keys.js";
+import { FILES_INCOMPLETE } from "./earlier-run.js";
 import { ERROR_STATUS } from "./errors.js";
 import { NEVER_SHED } from "./load-shed.js";
 import { COMPUTER_UNAVAILABLE_CODE } from "./computer-lost.js";
@@ -5844,7 +5845,7 @@ function withDeviceAnswers(schemas: Record<string, Json>, offers: readonly Offer
   }
   if (kinds.some((kind) => kindSpec(kind).stays)) {
     // Every kind there is: a run keeps what it was given when a kind is switched off again.
-    run.not_exportable = { type: "string", enum: [...STAYING], description: "What a person gave the run, or a run of its team, from their device that stays with it, the first one found: GET /runs/{run_id}/export answers 409 `not_exportable`, and nothing is learned from the run. A client that shares a run in another way must not share this one.", ...mark };
+    run.not_exportable = { type: "string", enum: [...STAYING, FILES_INCOMPLETE], description: "Why GET /runs/{run_id}/export answers 409 `not_exportable` for this run, as its `details.reason` says it. What a person gave the run, or a run of its team, from their device that stays with it, the first one found: nothing is learned from the run then. Or `files_incomplete`: it was started with `files_from_run` and does not have all those files, or not yet. Absent for any other run. A client that shares a run, or hands its files on, in another way must do neither with this one, whatever word stands here.", ...mark };
     fields.push("Run.not_exportable");
   }
   return [...fields, "Features.device_answers"];
@@ -6493,6 +6494,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       "x-agentrun-serve": "runinput/1",
     },
     file_ids: { type: "array", items: { type: "string" }, description: "On the run read, never a list's: the uploaded files the run was started with (RunCreate `file_ids`), in order; empty for none.", "x-agentrun-serve": "runinput/1" },
+    not_exportable: { type: "string", examples: [FILES_INCOMPLETE], description: "Why GET /runs/{run_id}/export answers 409 `not_exportable` for this run, as its `details.reason` says it: `files_incomplete`, it was started with `files_from_run` and does not have all those files, or not yet; any other word, a reason this server no longer gives a new run. Absent for any other run. A client that shares a run, or hands its files on, in another way must do neither with this one, whatever word stands here.", "x-agentrun-serve": "filesfromrun/1" },
     warnings: { type: "array", items: ref("schemas/InputIssue"), description: "On a create's answer alone (POST /agents/{agent_id}/runs, POST /runs), never a read's: what the run's start lacks, the run started all the same. `file_ids` (reason `no_file_tool`): its files are attached, but its agent has no tool that reads files (read, bash), so its model is told their names and can't open them. `files_from_run` (reason `files_may_be_missing`): the earlier run's last files could not all be saved (its `folder_sync_failed`), so files it wrote last may be missing here too.", "x-agentrun-serve": "runwarnings/1" },
     claim: {
       type: ["object", "null"],
@@ -7200,6 +7202,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     egress_open: { type: "boolean", description: "Whether POST /agents/{agent_id}/runs and POST /runs take `egress: \"open\"` from a server token (RunCreate `egress`) and it opens anything here: true only where this server's list (AGENTRUN_BOX_ALLOW) is not `none` and a computer provider set up here, with no run refused it (`runs_refused`), makes an open network through its egress proxy for a computer the list would not leave open already: a sandbox under any list, a desktop or Local Chrome only under a list the operator set. Where it is false a start that sends it is still taken, and its computer keeps the list or no network. A runner from before it ignores the field and holds the run to the list, which reaches less. Earlier servers omit this feature and refuse the field (422).", "x-agentrun-serve": "runegress/1" },
     files_from_run: { type: "boolean", description: `Whether POST /agents/{agent_id}/runs and POST /runs take \`files_from_run\` (RunCreate \`files_from_run\`: an earlier run's whole folder to start with) from a server token: true while every runner seen in the last ${RUNNER_STALE_MS / 1000} seconds runs release ${FILES_FROM_RUN_FLOOR} or later. Earlier servers omit this feature and refuse the field (422).`, "x-agentrun-serve": "filesfromrun/1" },
     existing_computer: { type: "boolean", description: `Whether POST /agents/{agent_id}/runs and POST /runs take \`computer\` (RunCreate \`computer\`: a sandbox that exists already) from a server token the operator lists: true only where AGENTRUN_EXISTING_COMPUTER_TOKENS lists one, a launch hook is set, this server has a key for the sandboxes' provider, and every runner seen in the last ${RUNNER_STALE_MS / 1000} seconds runs release ${EXISTING_COMPUTER_FLOOR} or later or a canary of this server's own build. While an earlier runner is present, a start with it, and a message to such a run, is 503 \`unavailable\`, nothing written. Earlier servers omit this feature and refuse the field (422).`, "x-agentrun-serve": "existingcomputer/1" },
+    run_files_incomplete: { type: "boolean", description: "Whether a run read's `not_exportable` says `files_incomplete` (Run `not_exportable`). Absent on an earlier server, whose run read says nothing of it.", "x-agentrun-serve": "filesfromrun/1" },
     run_mcp_grants: { type: "boolean", description: "Whether a server token can add saved MCP servers to a pane with `mcp_grants` on POST /agents/{agent_id}/runs.", "x-agentrun-serve": "runmcpgrants/1" },
     media_program: { type: "boolean", description: "Whether run creation accepts a versioned media_program.", "x-agentrun-serve": "mediaprogram/1" },
     inline_media_program: { type: "boolean", description: "Whether the backend can start a media program without a saved agent in a workspace.", "x-agentrun-serve": "inlinemedia/1" },

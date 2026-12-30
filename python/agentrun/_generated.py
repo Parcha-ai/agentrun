@@ -8474,6 +8474,7 @@ class Run(_RunRequired, total=False):
     recordings: list[RunRecordingsItem]
     input: dict[str, Any] | None
     file_ids: list[str]
+    not_exportable: str
     warnings: list[InputIssue]
     claim: RunClaim | None
     computer: RunComputer
@@ -12623,6 +12624,7 @@ class Features(_FeaturesRequired, total=False):
     egress_open: bool
     files_from_run: bool
     existing_computer: bool
+    run_files_incomplete: bool
     run_mcp_grants: bool
     media_program: bool
     inline_media_program: bool
