@@ -157,6 +157,49 @@ test("a line typed is a command for the run (a prompt; while it works a steer; w
   assert.equal(NEW_RUN, "agentrun: a new conversation is a new run: start one with agentrun pi");
 });
 
+test("this terminal's own commands run only as the whole line: with more on it, the line goes to the run as typed", () => {
+  for (const name of ["help", "hotkeys", "copy", "session", "quit", "exit"]) {
+    assert.deepEqual(commandFor(`  /${name} \n`), { local: name === "exit" ? "quit" : name }, name);
+    for (const line of [`/${name} is what the button should say`, `/${name}\nand a second line`]) {
+      assert.deepEqual(commandFor(line), { send: { type: "prompt", message: line } }, line);
+      assert.deepEqual(commandFor(line, { working: true }), { send: { type: "steer", message: line } }, line);
+      assert.deepEqual(commandFor(line, { followUp: true }), { send: { type: "follow_up", message: line } }, line);
+    }
+  }
+});
+
+test("a line that begins with /quit is sent to the run and the terminal stays", async () => {
+  const sent = [];
+  const screen = new PiScreen({ terminal: terminal(), runId: "run-1", send: async (event) => (sent.push(event), {}), quit: () => assert.fail("left") });
+  screen.frame({ history: [] });
+  await typeIn(screen.editor, "/quit is what the button should say\r");
+  assert.deepEqual(sent, [{ type: "prompt", message: "/quit is what the button should say" }]);
+});
+
+test("a long paste reaches the run whole, however it is sent", async () => {
+  const lines = Array.from({ length: 30 }, (_, i) => `line ${i + 1}`).join("\n");
+  const paste = `\x1b[200~${lines}\x1b[201~`;
+  const rows = [
+    ["Enter", [paste, "\r"], [lines]],
+    ["Alt+Enter", [paste, "\x1b\r"], [lines]],
+    ["recalled with the up arrow", [paste, "\x1b\r", "\x1b[A", "\r"], [lines, lines]],
+    ["in the editor while an earlier message is refused", ["first", "\r", paste, "refuse", "\r"], ["first", `first\n${lines}`]],
+  ];
+  for (const [name, keys, messages] of rows) {
+    const sent = [];
+    let refuse;
+    const send = (event) => new Promise((resolve) => (sent.push(event.message), (refuse ??= resolve)));
+    const screen = new PiScreen({ terminal: terminal(), runId: "run-1", send });
+    screen.frame({ history: [] });
+    for (const key of keys) {
+      if (key === "refuse") refuse({ error: { message: "agentrun: refused" } });
+      else screen.editor.handleInput(key);
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    assert.deepEqual(sent, messages, name);
+  }
+});
+
 test("every pi built-in has an explicit local action or a refusal", async () => {
   // pi's own list, from the pinned pi: a command a later pi adds is sent as text only once someone decided it should be.
   const { BUILTIN_SLASH_COMMANDS } = await import(new URL("./core/slash-commands.js", import.meta.resolve("@earendil-works/pi-coding-agent")).href);
@@ -2484,3 +2527,74 @@ test("a message refused as the run ends stays in the editor without sending itse
   assert.equal(posts[0].text, "finish the report");
   assert.equal(hub.got.length, 1, "not sent again over WebSocket");
 });
+
+const MAYBE = "it may still have taken this message";
+const HAS_IT = "agentrun: the run has your message.";
+const goOn = { role: "user", content: "go on", timestamp: 9 };
+const ended = { type: "message_end", message: goOn };
+for (const [name, { before = [], sends = 1, after = [], live = [], warned, has }] of Object.entries({
+  "the next conversation holds it": { after: [goOn], warned: 0, has: 1 },
+  "it arrives live after the next conversation": { live: [ended, ended], warned: 1, has: 1 },
+  "only an earlier message has the words": { before: [goOn], warned: 1, has: 0 },
+  "the words came in through a trigger": { after: [{ ...goOn, origin: "trigger" }], live: [{ type: "message_end", message: { ...goOn, origin: "server" } }], warned: 1, has: 0 },
+  "it only waits in the queue": { live: [{ type: "queue_update", steering: ["go on"], followUp: [] }], warned: 1, has: 0 },
+  "one of two with the same words is there": { sends: 2, after: [goOn], warned: 1, has: 1 },
+})) {
+  test(`a message whose answer the cut took: ${name}`, async (t) => {
+    let attaches = 0;
+    const hub = await hubOf(t, () => ({ history: [...HISTORY, ...before, ...(attaches++ ? [...after, assistant([{ type: "text", text: "Drawn again." }])] : [])], open: false }));
+    hub.acks = false;
+    const { term } = await tuiOf(t, hub);
+    await until(async () => (await term.screen()).includes("Fixed add"), "the history");
+    for (let n = 1; n <= sends; n++) {
+      await term.type("go on");
+      await term.type("\r");
+      await until(() => hub.got.length === n, "sent");
+    }
+    hub.drop(1006);
+    await until(async () => (await term.screen()).includes("Drawn again."), "the second history");
+    if (live.length) hub.live(...live);
+    await settle();
+    const screen = (await term.screen()).replace(/\s+/g, " ");
+    assert.deepEqual([count(screen, MAYBE), count(screen, HAS_IT)], [warned, has]);
+    // Typed again, it goes on the socket as any message does.
+    await term.type("go on");
+    await term.type("\r");
+    await until(() => hub.got.length === sends + 1, "sent again");
+  });
+}
+
+test("a conversation drawn before the lost answer is told says the run has the message, with no warning", async () => {
+  let lose;
+  const screen = new PiScreen({ terminal: terminal(), runId: "run-1", send: () => new Promise((resolve) => (lose = resolve)) });
+  screen.frame({ history: [] });
+  screen.submit("go on");
+  screen.frame({ history: [goOn] });
+  lose({ disconnected: true, lostAck: true, error: { message: MAYBE } });
+  await settle(0);
+  assert.deepEqual([count(chatText(screen), MAYBE), count(chatText(screen), HAS_IT)], [0, 1]);
+});
+
+const lose = { disconnected: true, lostAck: true, error: { message: MAYBE } };
+const refuse = { error: { message: "agentrun: refused" } };
+const old = { history: [goOn] };
+for (const [name, steps] of Object.entries({
+  "a refused one ahead of it is not waited for": [{ history: [] }, "send", "send", [0, refuse], [1, lose], old, [0, 1]],
+  "one already told as lost is not ahead of it": [{ history: [] }, "send", [0, lose], { history: [] }, "send", [1, lose], old, [0, 1]],
+  "sent under an unread history, an earlier copy is not it": [old, { error: "unread" }, "send", [0, lose], old, [1, 0], { message: ended }, [1, 1]],
+})) {
+  test(`a message whose answer was lost: ${name}`, async () => {
+    const answers = [];
+    const screen = new PiScreen({ terminal: terminal(), runId: "run-1", send: () => new Promise((resolve) => answers.push(resolve)) });
+    for (const step of steps) {
+      if (step === "send") screen.submit("go on");
+      else if (!Array.isArray(step)) screen.frame(step);
+      else if (typeof step[1] === "number") assert.deepEqual([count(chatText(screen), MAYBE), count(chatText(screen), HAS_IT)], step);
+      else {
+        if (step[1] === lose) screen.detached("reconnecting");
+        answers[step[0]](step[1]);
+        await settle(0);
+      }
+    }
+  });
+}
