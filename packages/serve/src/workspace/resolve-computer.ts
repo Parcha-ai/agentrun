@@ -41,7 +41,7 @@ import type { Recording, RecordWatch } from "../computer-record.js";
 import type { MountCheck, ReadBackOptions } from "./attach.js";
 import type { AgentComputer, LazySandbox, RunComputer } from "./run-tools.js";
 import { within } from "./computer-reconnect.js";
-import { COPY_SAY_MS, type SyncHow, type CopyLost, emptyMeta, FINAL_SYNC_MS, finalSyncWords, folderSaveFailedLine, type FolderStore, earlyAnswers, finalGuarded, type HeldFolder, holdSynced, lostOf, notingStore, type PushFigures, pullFolder, recordMeta, recordMetaOnDisk, recordWords, releaseCopy, type ReleaseCopyBounds, type StoredFolder, storedFolder, syncOf } from "./synced-folder.js";
+import { COPY_SAY_MS, type SyncHow, type CopyLost, emptyMeta, FINAL_SYNC_MS, finalSyncWords, folderSaveFailedLine, type FolderStore, earlyAnswers, finalGuarded, type HeldFolder, holdSynced, lostOf, notingStore, type PushFigures, pullFolder, recordMeta, recordMetaOnDisk, recordWords, releaseCopy, savedBeside, type ReleaseCopyBounds, type StoredFolder, storedFolder, syncOf } from "./synced-folder.js";
 import { type Workspace, WorkspaceError } from "./workspace.js";
 import { ArchilClaimRefused } from "./archil-claim.js";
 import { openCommands, type OpenCommands, type RunnerClose } from "./open-commands.js";
@@ -233,9 +233,10 @@ export type ClaimSide = {
    *  and a new one in place of it, once its provider loses it, holds the same. `saving`: told each time the copy of the run's
    *  folder out of it got further, so it is kept for as long as that goes on; `saved`: told once the run's
    *  folder is saved whole out of it, and false where a later claim has it by then; `putBack`: for a claim that could not
-   *  save it, the computer left to the run's next claim, or to the run's end where there is none. All absent where the
+   *  save it, the computer left to the run's next claim, or to the run's end where there is none. `beside`: that copy
+   *  is made while the turn goes on in the computer (synced-folder.ts savedBeside). All absent where the
    *  folder is not copied out of it. Never throws. Absent: always a launch. */
-  reattach?(entry: ProviderEntry, spec: { readonly kind: ComputerSettingKind; readonly keys: Readonly<Record<string, string>>; readonly configuration: KindCapabilities; readonly image?: CallerImage; readonly folder?: MountKind; readonly gpu?: GpuSpec; readonly volumes?: Readonly<Record<string, string>>; readonly size?: ComputerSize; readonly persistent?: true; readonly signal?: AbortSignal }): Promise<(LaunchedComputer & { readonly epoch: number; saving?(): void; saved?(): Promise<boolean>; putBack?(): Promise<void> }) | undefined>;
+  reattach?(entry: ProviderEntry, spec: { readonly kind: ComputerSettingKind; readonly keys: Readonly<Record<string, string>>; readonly configuration: KindCapabilities; readonly image?: CallerImage; readonly folder?: MountKind; readonly gpu?: GpuSpec; readonly volumes?: Readonly<Record<string, string>>; readonly size?: ComputerSize; readonly persistent?: true; readonly signal?: AbortSignal }): Promise<(LaunchedComputer & { readonly epoch: number; beside?: true; saving?(): void; saved?(): Promise<boolean>; putBack?(): Promise<void> }) | undefined>;
 };
 
 /** A narrow port of the kernel's hands a computer fills: files, exec and processes where the folder is mounted; a
@@ -834,7 +835,15 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
         try {
           const at = stepNow();
           let pushed: PushFigures | undefined;
-          if (again) Object.assign(held, await pullFolder(noted, own, signal, again.saving));
+          if (again) {
+            const pulled = await pullFolder(noted, own, signal, () => {
+              held.moves = (held.moves ?? 0) + 1;
+              held.moved?.();
+              again.saving?.();
+            });
+            // One saved beside the turn may have been lost, and another computer hold the folder by now.
+            if (!again.beside || held.folder === undefined) Object.assign(held, pulled);
+          }
           else held.folder = await holdSynced(noted, own, stored!, signal, (figures) => (pushed = figures));
           mark("computer.folder", at, { vendor: entry.id, ...(pushed ? { files: pushed.files, bytes: pushed.bytes, largest: pushed.largest, disk_ms: pushed.diskMs, computer_ms: pushed.computerMs } : {}) });
         } catch (error) {
@@ -875,9 +884,10 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
       const unmade = async (): Promise<boolean> => launched.lazy !== undefined && !(await launched.lazy.made());
       // One that can't hold the folder lets the computer go.
       let sync: ((asked?: SyncAsked, how?: SyncHow) => Promise<Result<void>>) | undefined;
+      let besideTurn: ReturnType<typeof savedBeside> | undefined;
       const own = launched.own ?? launched.client;
       if (store && own) {
-        if (!launched.lazy) {
+        if (!launched.lazy && !again?.beside) {
           try {
             await holds(store, own);
             if (again?.saved && !(await again.saved())) throw unavailable(`${entry.label} could not start a ${kind} computer: the run's computer is in use by a later claim of it`);
@@ -894,13 +904,27 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
         }
         // Each sync a step mark (computer.sync), with the call that asked it.
         const synced = syncOf(held, mark, told.runId, (code) => told.log(folderSaveFailedLine({ run: told.runId, provider: entry.id, code })));
-        sync = launched.lazy ? async (asked, how) => ((await unmade()) ? { ok: true, value: undefined } : synced(asked, how)) : synced;
+        // Its first save is made beside the turn: one that fails is said on the log as any sync's is, and made again. The
+        // computer's row is over with the first, whatever came of it: from there on it is this claim's as any other.
+        besideTurn = again?.beside ? savedBeside(synced, held, async () => {
+          try {
+            await holds(store, own);
+          } catch (error) {
+            told.log(folderSaveFailedLine({ run: told.runId, provider: entry.id, code: String((error as { code?: unknown } | null)?.code ?? "failed") }));
+            throw error;
+          } finally {
+            await again.saved?.().catch(() => false);
+          }
+        }) : undefined;
+        sync = launched.lazy ? async (asked, how) => ((await unmade()) ? { ok: true, value: undefined } : synced(asked, how)) : besideTurn?.sync ?? synced;
       }
       // The final delta and every sync after it (synced-folder.ts finalGuarded): a sync asked while the final one has not
       // answered, or a copy before a look-back is past its deadline, fails at once, never queued behind one its hook left.
       const guarded = sync ? finalGuarded(sync) : undefined;
       const early = guarded && folder === "sync" ? earlyAnswers(guarded.sync, held, copyBounds?.openStillMs) : undefined;
       sync = early?.sync ?? guarded?.sync;
+      // The run's end and park wait for it as for the files of a command answered early.
+      if (besideTurn) early!.behind(besideTurn.save);
       const checked = mounts ? { ...check, ...(again ? { epoch: again.epoch } : {}), ...(folder === "sync" ? { sync: true as const } : {}) } : undefined;
       // The commands the run's calls start in it, noted under the folder's sync: ending them waits for no copy.
       const commands = launched.client && close ? openCommands(launched.client, () => launched.id, close) : undefined;

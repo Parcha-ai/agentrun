@@ -316,6 +316,9 @@ export interface ComputerForClaimDeps {
   /** This runner's part in handing a dialing computer from a runner that stops to the run's next one (dial-handover.ts).
    *  Absent: such a computer ends with its runner's stop. */
   readonly dialHandover?: DialHandover;
+  /** A run whose folder's last save failed keeps its sandbox for its next message (AGENTRUN_KEEP_UNSAVED_FILES). Absent: it
+   *  goes with the run's end. */
+  readonly keepsUnsaved?: boolean;
   /** How long the release waits for a last copy of a synced folder it makes itself, and how long the syncs behind a
    *  command answered early may stand still (`openStillMs`). Default releaseCopy's and earlyAnswers' (synced-folder.ts). */
   readonly releaseCopy?: ReleaseCopyBounds;
@@ -459,6 +462,9 @@ export interface ClaimComputer {
   /** The id of the kept computer this claim took back, its synced folder pulled whole at the claim's start: a note that a
    *  copy out of that computer did not land holds no longer (runner/final-sync.ts landedNote). */
   readonly savedWhole?: string;
+  /** The id of the kept computer this claim took back for the files the run's last save left, its folder saved while the
+   *  turn goes on in it: that note holds until a final sync out of the same computer lands (runner/final-sync.ts). */
+  readonly savedBeside?: string;
   /** Opens `port` of the claim's computer through its provider's own tunnel (ComputerProvider.port): its URL and how the
    *  provider guards it. Only a desktop, a phone or a sandbox this claim made or took back through its provider opens one;
    *  a sandbox not made yet, or one whose provider opens no port, is refused unsupported in words. Absent: the claim's
@@ -2736,6 +2742,10 @@ export async function computerForClaim(
   let takenBack: string | undefined;
   /** Its row, where an earlier end of the run kept it for files its last save left. */
   let takenUnsaved: Kept | undefined;
+  /** That computer's row while its folder is saved beside the turn. `off`: the row taken off, once, as the save is over or
+   *  this claim keeps the computer or lets it go; false where a later claim has it. `putBack`: a start undone before
+   *  that, the computer left to the run's next claim; false where the row is off. */
+  let beside: { off(): Promise<boolean>; putBack(): Promise<boolean> } | undefined;
   /** Starts its meter. */
   let meterTakenBack: (() => Promise<void>) | undefined;
   /** What a park of this claim keeps (ClaimComputer.park): a desktop, a phone or a sandbox it made through its provider, or took
@@ -3352,21 +3362,34 @@ export async function computerForClaim(
         let mark = saving;
         let [stampedAt, stamping] = [now(), Promise.resolve()];
         const stampAgain = async (): Promise<void> => void (mark = await restampKept(settings, launch.runId, mark!, (await storeClock()) + SAVE_KEPT_MS, fence));
-        return { ...again, epoch: record.epoch, ...(mark ? {
+        // One kept for files the run's last save left is worked in at once, its folder saved beside the turn: the person
+        // has waited for that save already. Its row stays until then, so a runner lost meanwhile leaves the computer.
+        let off: Promise<boolean> | undefined;
+        const savedRow = (): Promise<boolean> => (off ??= stamping.then(() => keptTaken(settings, launch.runId, mark!)));
+        const putRowBack = async (): Promise<void> => {
+          await stamping;
+          await untakeKept(settings, launch.runId, mark!, fence, (await storeClock()) + KEEP_MS).catch(() => false);
+          await taken.close().catch(() => undefined);
+        };
+        if (mark && takenUnsaved) {
+          beside = {
+            off: () => savedRow().catch(() => false),
+            putBack: async () => {
+              if (off) return false;
+              folderHeld.cut?.abort(new Error("the claim's start was undone"));
+              await putRowBack();
+              return true;
+            },
+          };
+        }
+        return { ...again, epoch: record.epoch, ...(beside ? { beside: true as const } : {}), ...(mark ? {
           saving: () => {
             if (now() - stampedAt < SAVE_STAMP_MS) return;
             stampedAt = now();
             stamping = stamping.then(stampAgain).catch(() => undefined);
           },
-          saved: async () => {
-            await stamping;
-            return keptTaken(settings, launch.runId, mark!);
-          },
-          putBack: async () => {
-            await stamping;
-            await untakeKept(settings, launch.runId, mark!, fence, (await storeClock()) + KEEP_MS).catch(() => false);
-            await taken.close().catch(() => undefined);
-          },
+          saved: savedRow,
+          putBack: putRowBack,
         } : {}) };
       } catch (error) {
         await saidWaiting;
@@ -3626,10 +3649,14 @@ export async function computerForClaim(
     await startFailed(error);
     throw error;
   }
+  /** A start that fails once its computer is there: the computer goes, but for one whose folder is still to be saved. */
+  const undone = async (): Promise<void> => {
+    if (!(await beside?.putBack())) await started.release().catch(() => undefined);
+  };
   try {
     await meterTakenBack?.();
   } catch (error) {
-    await started.release().catch(() => undefined);
+    await undone();
     await meter?.stopAll().catch(() => undefined);
     await revoke().catch(() => undefined);
     throw error;
@@ -3642,7 +3669,7 @@ export async function computerForClaim(
     // A sandbox setting whose start gave no sandbox is no box to check: refused as one that could not be asked.
     const answer = computer?.kind === "sandbox" ? await missingNeeds(computer.computer.client, needs, deps.signal) : { unchecked: "its start gave no sandbox" };
     if ("unchecked" in answer || answer.missing.length > 0) {
-      await started.release().catch(() => undefined);
+      await undone();
       await meter?.stopAll().catch(() => undefined);
       await revoke().catch(() => undefined);
       throw unavailable(needsWords(answer, needs, kinds.PROVIDERS.find((one) => one.id === resolved.provider)));
@@ -3727,6 +3754,7 @@ export async function computerForClaim(
       // One no longer this claim's (the next claim has the machine) lets nothing go.
       const reserved = await closing.reserved();
       if (reserved && store.settings && (await nextHasIt(reserved.row))) return leftToNext(why);
+      if (!reserved && beside && !(await beside.off())) return leftToNext(why);
       await Promise.all(recordings.map((one) => one.stop(typeof why === "object" ? "parked" : why)));
       await Promise.resolve(view?.close(why)).catch(() => undefined);
       endHold();
@@ -3763,6 +3791,8 @@ export async function computerForClaim(
       // takes it back pulls the folder whole (pullFolder).
       // One kept for what that sync left (keepUnsaved) is kept as it is.
       if (cause === "unsaved") return true;
+      // Nor is one taken back for such files let go before they are saved.
+      if (beside && folderHeld.folder === undefined) return true;
       const cut = cause === "shutdown" && finalTaken !== undefined && finalTaken.answered !== "ok";
       if (finalTaken && finalTaken.answered !== "ok" && !cut) return false;
       // A synced folder's own sync at the keep (what was written since its final sync landed) has the final sync's bound
@@ -3807,6 +3837,8 @@ export async function computerForClaim(
       if (cause !== "shutdown" && !(await landed(cause))) return undefined;
       const keeps = closing.available(keepsNow());
       if (!keeps) return undefined;
+      // Its own row, where the folder's save beside the turn is still to come, makes way for the keep's.
+      if (beside && !(await beside.off())) return undefined;
       try {
         const at = await storeClock();
         const stamped = now();
@@ -3905,7 +3937,7 @@ export async function computerForClaim(
     timer.unref?.();
   };
   if (takenUnsaved && settings) {
-    // Taken back, its folder saved whole where it is synced: the note has said what it had to.
+    // Taken back: the note has said what it had to.
     (deps.log ?? stderrLog)(unsavedKeepOver(launch.runId, takenUnsaved, "taken_back", await storeClock().catch(() => now())));
     await settings.remove(unsavedKeepKeyOf(launch.agentId!, launch.runId)).catch(() => undefined);
   }
@@ -3919,7 +3951,7 @@ export async function computerForClaim(
     ...launchFields(outcome, runComputer),
     ...(paired.some((row) => row.id === resolved.provider) ? { paired: true as const } : {}),
     ...(keepsKind ? { keeps: keepsKind } : {}),
-    ...(takenBack !== undefined && folderHeld.whole ? { savedWhole: takenBack } : {}),
+    ...(takenBack === undefined ? {} : beside ? { savedBeside: takenBack } : folderHeld.whole ? { savedWhole: takenBack } : {}),
     ...(meter ? { settle: async () => {
       await meter.stopAll();
       await bookOwedTime(false);
@@ -3940,7 +3972,7 @@ export async function computerForClaim(
       return started.endCommands!();
     } } : {}),
     ...(started.lookAtLeft ? { lookAtLeft: started.lookAtLeft } : {}),
-    ...(started.final && resolved.provider ? { finalSync: finalSyncOf({ final: started.final, copy: started.copy, copyLeft: started.copyLeft, open: started.open, moves: started.moves, lostAtKeep: () => lostAtKeep, computer: () => keepable?.computer.ref.id }, resolved.provider, closing, (taken) => void (finalTaken = taken), keepUnsaved) } : {}),
+    ...(started.final && resolved.provider ? { finalSync: finalSyncOf({ final: started.final, copy: started.copy, copyLeft: started.copyLeft, open: started.open, moves: started.moves, lostAtKeep: () => lostAtKeep, computer: () => keepable?.computer.ref.id }, resolved.provider, closing, (taken) => void (finalTaken = taken), deps.keepsUnsaved ? keepUnsaved : undefined) } : {}),
     async syncProject(signal) {
       const cancellation = signal && deps.signal ? AbortSignal.any([signal, deps.signal]) : signal ?? deps.signal;
       cancellation?.throwIfAborted();
@@ -3977,7 +4009,7 @@ export async function computerForClaim(
       const close = closing.publish((async () => {
         // A park row written ahead of a park that never followed (keepRow) is taken off, as the release does.
         const reserved = await closing.reserved();
-        if (reserved && settings && (await nextHasIt(reserved.row))) {
+        if ((reserved && settings && (await nextHasIt(reserved.row))) || (!reserved && beside && !(await beside.off()))) {
           gone = true;
           return leftToNext("released");
         }
@@ -4054,7 +4086,7 @@ type FinalTaken = { answered: "pending" | "ok" | "failed" };
 
 /** A claim's final sync of its synced folder (ClaimComputer.finalSync): made unless its release began already (its
  *  computer let go, or going: nothing to sync). `taken`: told once it is made, its answer filled in when it comes. */
-function finalSyncOf({ final, copy, copyLeft, open, moves, lostAtKeep, computer }: { final(how?: SyncHow): Promise<Result<void>>; copy: (() => Promise<Result<void>>) | undefined; copyLeft: (() => void) | undefined; open: (() => Promise<void>) | undefined; moves: (() => number) | undefined; lostAtKeep(): LostCopy | undefined; computer(): string | undefined }, provider: string, closing: ClaimRelease, taken: (made: FinalTaken) => void, keepUnsaved: () => Promise<boolean>): NonNullable<ClaimComputer["finalSync"]> {
+function finalSyncOf({ final, copy, copyLeft, open, moves, lostAtKeep, computer }: { final(how?: SyncHow): Promise<Result<void>>; copy: (() => Promise<Result<void>>) | undefined; copyLeft: (() => void) | undefined; open: (() => Promise<void>) | undefined; moves: (() => number) | undefined; lostAtKeep(): LostCopy | undefined; computer(): string | undefined }, provider: string, closing: ClaimRelease, taken: (made: FinalTaken) => void, keepUnsaved: (() => Promise<boolean>) | undefined): NonNullable<ClaimComputer["finalSync"]> {
   let made: FinalTaken | undefined;
   return {
     provider,
@@ -4073,6 +4105,6 @@ function finalSyncOf({ final, copy, copyLeft, open, moves, lostAtKeep, computer 
     ...(moves ? { moves } : {}),
     lostAtKeep: async () => lostAtKeep(),
     computer: async () => computer(),
-    keepUnsaved: async () => (made ? keepUnsaved() : false),
+    ...(keepUnsaved ? { keepUnsaved: async () => (made ? keepUnsaved() : false) } : {}),
   };
 }

@@ -5645,6 +5645,21 @@ runner that token is for, in one step with the run's own record, so two runners 
 - **Turning it on and off.** Set it on every runner once all of them and every server run this version. A runner without
   it, or of an earlier version, never uses a computer that was let go for it: the run gets a new one.
 
+#### A sandbox kept for files that could not be saved: `AGENTRUN_KEEP_UNSAVED_FILES=1`
+
+Off by default: a run's sandbox goes with the run's end, and where the last save of its folder failed, the run says that
+files may be missing (`folder_sync_failed`).
+
+With the switch on, that sandbox stays for ten minutes instead, after a turn that completed or one a person stopped. The
+run's next message goes on in it at once, and its files are saved while it works; until they are, the run goes on saying
+that files may be missing. The turn's end waits for them as for any save.
+
+- **What it doesn't cover.** A sandbox that does not answer, or whose programs can't all be ended, goes as ever, and so
+  does one no message comes for in the ten minutes. An agent's runs keep three at once at most.
+- **What it costs.** The provider bills the kept time to its account; it is counted to no run.
+- **Turning it on and off.** Set it on every runner. One that is kept when it is turned off is still taken back, or
+  ended at its time.
+
 #### Conversations: one run per sender thread
 
 `conversation: true` makes each request an event in a sender's thread (a chat thread, a ticket, an email chain), and

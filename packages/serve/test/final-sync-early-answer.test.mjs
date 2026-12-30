@@ -246,7 +246,7 @@ async function started(t, { where = "runner", files, putMs, commands = 1, park =
   const beforeEnd = { at: undefined };
   const log = (line) => void lines.push(String(line));
   const env = { PATH: process.env.PATH, TMPDIR: dir, ANTHROPIC_BASE_URL: gw.url, NODE_TEST_CONTEXT: process.env.NODE_TEST_CONTEXT ?? "1", ...PRICES };
-  const computerDeps = { kinds: KINDS, providers: { daytona: () => box.provider }, spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 600_000, network: "none", cpus: 2, memoryMb: 4096 }), check: { readBackOf }, log, ...more };
+  const computerDeps = { kinds: KINDS, providers: { daytona: () => box.provider }, spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 600_000, network: "none", cpus: 2, memoryMb: 4096 }), check: { readBackOf }, keepsUnsaved: true, log, ...more };
   // A child calls the host's finalSync.open across its channel. Observe the same wait
   // here that the local loop reports through its beforeEnd hook.
   const computerForClaim = async (...args) => {

@@ -3912,13 +3912,13 @@ async function closingFirst(launch = {}, deps = {}, ran = 0) {
   return { one, a };
 }
 
-test("the time a computer is kept past its run's end for files that end could not save is in no interval: it counts again from when the next message's claim has them saved", async () => {
+test("the time a computer is kept past its run's end for files that end could not save is in no interval: it counts again from when the next message's claim takes it back", async () => {
   const { runnerCloseOf } = await import("../dist/workspace/open-commands.js");
   const { ledger } = ledgerOf();
   const env = { AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_DAYTONA: "0.00001", AGENTRUN_COMPUTE_USD_PER_GIB_SECOND_DAYTONA: "0.000002" };
   const [first, next] = [ticker(), ticker()];
   const one = await syncedServer();
-  const claim = (epoch, every, holder) => one.claim(epoch, { hadComputer: async () => epoch > 3, close: runnerCloseOf(new AbortController().signal), spec: SIZED, compute: { ledger, env, every } }, { holder, agentId: "agent-1" });
+  const claim = (epoch, every, holder) => one.claim(epoch, { hadComputer: async () => epoch > 3, close: runnerCloseOf(new AbortController().signal), keepsUnsaved: true, spec: SIZED, compute: { ledger, env, every } }, { holder, agentId: "agent-1" });
   const records = async () => (await intervalsOf(one)).map((row) => [row.providerId, row.startedAt, row.endedAt, row.bookedMs]);
   const a = await claim(3, first.every, RUNNER_A);
   one.account.computer.plant.file("/workspace/last.txt", "whole\n");
@@ -3934,7 +3934,8 @@ test("the time a computer is kept past its run's end for files that end could no
   one.disk.putObject = put;
   one.clock.now += 6 * 60_000;
   const b = await claim(5, next.every, RUNNER_B);
-  assert.equal(b.savedWhole, "c1");
+  assert.equal(b.savedBeside, "c1");
+  await b.finalSync.open();
   assert.equal(text(one.disk.files.get(`${RUN_ROOT}/last.txt`)), "whole\n");
   one.clock.now += 2 * 60_000;
   await b.settle();
