@@ -208,7 +208,7 @@ class Slots {
 }
 
 /** What a sync is asked with (FolderSync.sync). */
-type SyncOptions = { unkept?: (unkept: Unkept) => string; signal?: AbortSignal; listed?: (entries: number) => void; taken?: (bytes: number) => void; moved?: () => void; moving?: (files: number, bytes: number) => void };
+type SyncOptions = { last?: boolean; unkept?: (unkept: Unkept) => string; signal?: AbortSignal; listed?: (entries: number) => void; taken?: (bytes: number) => void; moved?: () => void; moving?: (files: number, bytes: number) => void };
 
 /** Files not saved, in one sentence: each by its name, quoted where it holds what would break the line. */
 function unsavedWords(paths: readonly string[]): string {
@@ -635,6 +635,8 @@ export class FolderSync {
 	/** The directories the last sync found empty by a listing of their own, by the mode and time each had then: one is asked
 	 *  for again once either moved, as whatever is made in it moves its time. */
 	#empty = new Map<string, string>();
+	/** Whether a folder the last sync's listing had nothing in held something by the time it was looked at (#look). */
+	#filled = false;
 	/** Told each time the sync under way got further (sync's `moved`); one sync at a time, so one is held. */
 	#moved: (() => void) | undefined;
 	/** Whether the daemon pages a listing by offset alone: one from before `after` refused it. */
@@ -765,7 +767,7 @@ export class FolderSync {
 	 * `quiet`: those tries tell `moved` nothing, so a caller that waits while the sync moves waits for them all as for one
 	 * stand-still.
 	 */
-	async sync(options: SyncOptions & { last?: boolean; quiet?: boolean } = {}): Promise<Result<SyncCounts>> {
+	async sync(options: SyncOptions & { quiet?: boolean } = {}): Promise<Result<SyncCounts>> {
 		const stood = options.last ? [...this.#unsaved].sort(([, a], [, b]) => a.size - b.size) : [];
 		let synced = await this.#sync(options);
 		for (const [path, was] of stood) {
@@ -775,21 +777,28 @@ export class FolderSync {
 			this.#unsaved.delete(path);
 			synced = await this.#sync(options.quiet ? { ...options, moved: undefined } : options);
 		}
+		// What a folder filled since the listing holds is saved by the next sync. After the last there is none, so it is made
+		// here, once.
+		const missing = () => options.last === true && this.#filled && !options.signal?.aborted && (synced.ok || synced.error.unsaved !== undefined);
+		if (missing()) synced = await this.#sync(options);
+		if (missing()) return fail("refused", "a folder was still being filled at the last save, so files in it may be missing");
 		return synced;
 	}
 
 	async #sync(options: SyncOptions): Promise<Result<SyncCounts>> {
 		const { signal } = options;
 		this.#moved = options.moved;
+		this.#filled = false;
 		const at = this.#now();
 		const got = await this.#list(signal, true);
 		if (!got.ok) return got;
 		const listed = got.value.listing;
 		options.listed?.(listed.size);
 		const manifest = this.#manifest;
-		// The folder itself is no entry of its listing: one listed with nothing in it that held something is looked at too.
+		// The folder itself is no entry of its listing: one listed with nothing in it that held something is looked at too, and
+		// at the last sync one that held nothing, so that what is in it is never passed over.
 		let rootFilled = false;
-		if (listed.size === 0 && got.value.unkept.length === 0 && manifest.size > 0) {
+		if (listed.size === 0 && got.value.unkept.length === 0 && (manifest.size > 0 || options.last)) {
 			const root = await this.#look("", undefined, signal);
 			if (!root.ok) return root;
 			if (root.value === "shut") return fail("denied", "the run's folder itself can't be read by the computer's user, so nothing is saved: chmod u+rx it");
@@ -833,6 +842,7 @@ export class FolderSync {
 		// One that holds something by now was listed before that came or while it was shut, and what it holds is not listed:
 		// this sync deletes nothing, as where a listed file went before it was read.
 		const { filled } = found.value;
+		this.#filled = rootFilled || filled.size > 0;
 		for (const path of [...unreadable, ...filled]) emptied.delete(path);
 		this.#empty = emptied;
 		const lost: Lost[] = [...got.value.unkept, ...unreadable.map((path) => ({ path, dir: true, reason: "unreadable" as const, inside: 0, bytes: 0 }))];
@@ -1275,7 +1285,7 @@ export class FolderSync {
 	}
 
 	/** What `dir` ("" the synced folder itself), listed with nothing under it, is by a files.list of its own: `filled`, it
-	 *  holds something; `empty`, nothing, as one gone since the listing (not_found, not_dir); `shut`, the computer's user can't
+	 *  holds something a listing keeps; `empty`, nothing, as one gone since the listing (not_found, not_dir); `shut`, the computer's user can't
 	 *  read it. That user is answered `denied`, no other code, or, where they may read its names but not enter it, a list
 	 *  with nothing in it. So where the list is empty and `mode` (absent: unknown) shuts someone out, a name that is not there
 	 *  is asked for in it: `not_found`, it is empty; `denied`, it is shut. A provider that turns the call itself down answers
@@ -1288,7 +1298,8 @@ export class FolderSync {
 		const wentSince = (code: ComputerErrorCode) => code === "not_found" || code === "not_dir";
 		for (let asked = 1; ; asked++) {
 			const page = await this.#client.call("files.list", { path, depth: 1, offset: 0 }, options);
-			if (page.ok && page.value.entries.some((entry) => entry.path.startsWith(`${path}/`))) return ok("filled");
+			// A socket or a fifo is not the folder's (#list), so one that holds those alone is empty.
+			if (page.ok && page.value.entries.some((entry) => entry.type !== "other" && entry.path.startsWith(`${path}/`))) return ok("filled");
 			if (page.ok && mode !== undefined && !shutsOut(mode)) return ok("empty");
 			const answer = page.ok ? await this.#client.call("files.stat", { path: `${path}/.not-there-${randomUUID()}`, follow: false }, options) : page;
 			if (answer.ok) return ok("filled");
