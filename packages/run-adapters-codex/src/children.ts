@@ -14,6 +14,7 @@ import { untilLogged } from './barrier.js';
 import { CallLine } from './call-line.js';
 import { codeMode, type CodeModeDeps, endedTurnSince, NESTED_STREAM } from './code-mode.js';
 import { CUT_CALL_TEXT, repairOutput } from './harness.js';
+import type { CutSpan } from '@parcha/agentrun-kernel';
 import type { Drive } from '@parcha/agentrun-kernel/kernel';
 import type { DriveContext, HostTool } from './host/kernel.js';
 import { type ExtrasBridge, type MachineTail, Mutex, NativeJournal, recoveryNote, type ResultBudget, resumeUnstartedCalls, type SessionMachine, stoppedCalls, toolBridges, toolKey } from './host/process.js';
@@ -64,6 +65,7 @@ export interface ChildrenDeps {
   tools: HostTool[];
   gate?: (call: GateCall) => Promise<GateAnswer>;
   budget?: ResultBudget;
+  crosses?: CutSpan;
   /** The CODEX_HOMEs a rollout's path may be under. */
   homes(): readonly string[];
   rpc: CodeModeDeps['rpc'];
@@ -286,6 +288,7 @@ export class Children {
         return answer === 'allow' && this.cut(turn) ? { deny: CUT_CALL_TEXT } : answer;
       } } : {}),
       ...(deps.budget ? { budget: deps.budget } : {}),
+      ...(deps.crosses ? { crosses: deps.crosses } : {}),
       outsideTurn: (callId) => NESTED_CALL.test(callId),
     }).fan;
     const logged = new Set(lines.flatMap((line) => callIdOf(line) ?? []));

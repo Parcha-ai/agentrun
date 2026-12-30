@@ -104,7 +104,7 @@ export const CLAUDE_AGENT_ID = "claude-agent";
 
 /** The pinned CLI's sha256, per platform package, where it is recorded; any other platform is checked by its version. */
 export const CLAUDE_AGENT_DIGESTS: Readonly<Record<string, string>> = Object.freeze({
-  "linux-x64": "74c5538dddbdbacc701f55ada9b49f5b28790929678fcefe7e2e0c0331e48eb2",
+  "linux-x64": "b4867406bbf4053e627d466a46dde08b509962e4f0cd240deefc08ed440617d5",
 });
 
 /** A tool name the Agent SDK's in-process MCP server takes (the CLI calls it `mcp__hands__<name>`). */
@@ -455,7 +455,7 @@ const withoutDateLine = (line: TranscriptLine, dated: ReadonlyMap<string, string
   return line;
 };
 
-/** Root keywords the pinned CLI (2.1.355) drops a tool for, with no word to the model or the host: measured, a root
+/** Root keywords the pinned CLI (2.1.358) drops a tool for, with no word to the model or the host: measured, a root
  *  `{ "type": "object", "anyOf": [...] }` (or allOf, oneOf) never reaches the model while the session's other tools do. */
 const CLI_DROPS_ROOT = ["anyOf", "allOf", "oneOf"] as const;
 
@@ -642,6 +642,7 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
         ...(io.models.cutRequest ? { cut: (text: string) => io.models.cutRequest!(text) } : {}),
         // The host's gate, asked about each host-tool call and each WebSearch before it is written or run.
         ...(io.gate ? { gate: (call: GateCall) => io.gate!(call) } : {}),
+        ...(io.crosses ? { crosses: io.crosses } : {}),
         ...(io.hostNotes ? { hostNotes: io.hostNotes } : {}),
       });
 

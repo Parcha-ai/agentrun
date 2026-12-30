@@ -97,7 +97,7 @@ export function roomIn(root, variable) {
   }
 }
 
-/** The version `--version` of the program at `file` says, its first (`codex-cli 0.172.0`, `2.1.355 (Claude Code)`), or
+/** The version `--version` of the program at `file` says, its first (`codex-cli 0.172.0`, `2.1.358 (Claude Code)`), or
  *  undefined when it says none. */
 export function versionOf(file, env) {
   const said = spawnSync(file, ["--version"], { env: versionEnv(env), encoding: "utf8", timeout: VERSION_MS, stdio: ["ignore", "pipe", "ignore"] });

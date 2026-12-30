@@ -11,6 +11,7 @@ import { cutAt, maybeIn, merged } from "../redact/match.js";
 import { heldSpans } from "../secret-rules.js";
 import { handedSecret, hostSecrets, keptSecrets, offeredHostSecrets, SECRET_NAMES } from "../secrets.js";
 import { planOf } from "../chatgpt-plan.js";
+import type { CutSpan } from "@parcha/agentrun-kernel";
 import { BLOB_RECORD } from "@parcha/agentrun-kernel/kernel";
 import { ClaimRefused } from "./loop-contract.js";
 import { ROLLOUT } from "./pane-rollout.js";
@@ -173,6 +174,41 @@ function cutOf(text: string, values: readonly string[], left: (text: string) => 
   if (left(cut)) return undefined;
   const reads = decodedReads(cut, budget, binaryMin);
   return reads === undefined || reads.some(left) ? undefined : cut;
+}
+
+/** The finder a tool result's cut asks (SessionIO.crosses): the span of `text` covering place `at` that a value `redact`
+ *  holds stands in, so the cut can move off it. It reads a window of widestForm of those values each side of `at`, never
+ *  the whole text. A form cut in place (heldSpans) is named by its own span. A form only requestCut's whole-text readers
+ *  see (valueMatcher, decodedReads) has no span, so the window itself is named when one stands in it; "unread" when the
+ *  window's decodings come to more than READ_BUDGET. A redactor that does not know its values names nothing. */
+export function heldCrossing(redact: Redact): CutSpan {
+  let values: readonly string[] = [];
+  let wide = 0;
+  let binaryMin = BINARY_PIECE_MIN;
+  let left: (text: string) => boolean = () => false;
+  const ready = (now: readonly string[]): void => {
+    if (now.length === values.length && now.every((value, at) => value === values[at])) return;
+    const held = [...now];
+    wide = widestForm(held);
+    binaryMin = binaryMinOf(shortestForm(heldNeedles(held)));
+    left = valueMatcher(held);
+    // Last, as requestCut's: values that could not be made ready are made again for the next place asked.
+    values = held;
+  };
+  return (text, at) => {
+    // Asked each time: a value can join while the run goes on.
+    ready(redact.heldValues?.() ?? []);
+    if (values.length === 0) return undefined;
+    const from = Math.max(0, at - wide);
+    const window = text.slice(from, at + wide);
+    const spans = merged(heldSpans(window, values));
+    const span = spans.find(([start, end]) => from + start < at && at < from + end);
+    if (span) return [from + span[0], from + span[1]];
+    const rest = spans.length ? cutAt(window, spans) : window;
+    const reads = left(rest) ? [rest] : decodedReads(rest, READ_BUDGET, binaryMin);
+    if (reads === undefined) return "unread";
+    return reads.some(left) ? [from, from + window.length] : undefined;
+  };
 }
 
 /** The most percent escapes requestCut reads in one text: the whole-text matcher reads each one decoded (~2.5 s for a
