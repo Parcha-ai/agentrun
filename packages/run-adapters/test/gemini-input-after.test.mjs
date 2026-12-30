@@ -6,7 +6,7 @@
 // turn appended, its thought text and thought signatures in place. No network, no model.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { GEMINI_VISIBLE_MARGIN, geminiAfterParts, geminiConversation, geminiInputAfter, LOCAL_COUNT_MARGIN, o200kTokens } from '@parcha/agentrun-kernel/host';
+import { GEMINI_VISIBLE_MARGIN, geminiAfterParts, geminiConversation, geminiInputAfter, geminiInputAfterMark, geminiInputMark, LOCAL_COUNT_MARGIN, o200kTokens } from '@parcha/agentrun-kernel/host';
 
 const bytes = (value) => Buffer.byteLength(JSON.stringify(value), 'utf8');
 const margin = (added) => LOCAL_COUNT_MARGIN.perItem * added + LOCAL_COUNT_MARGIN.perRequest;
@@ -164,4 +164,55 @@ test("of what a later step adds, the bytes of its thought text and of its though
   assert.deepEqual(geminiAfterParts({ body: step2, inputTokens: 8_100 }, step3), { thoughtBytes: bytes(added[0].text), signatureBytes: bytes(added[1].thoughtSignature) });
   assert.deepEqual(geminiAfterParts({ body: step1, inputTokens: 7_800 }, step2), { thoughtBytes: 0, signatureBytes: bytes(call(1).parts[0].thoughtSignature) });
   assert.equal(geminiAfterParts({ body: step2, inputTokens: 8_100 }, { ...step3, systemInstruction: { parts: [{ text: 'other' }] } }), undefined);
+});
+
+// A new process has no earlier body, only its record: a count of its contents and a hash of them and of the fields
+// that bill input (geminiInputMark), read back with its bill.
+const recordedOf = (of, inputTokens) => JSON.parse(JSON.stringify({ mark: geminiInputMark(of), inputTokens }));
+
+test('the mark is a count and a hash, never text; a body with no contents has none', () => {
+  const mark = geminiInputMark(step2);
+  assert.deepEqual(Object.keys(mark).sort(), ['hash', 'items']);
+  assert.equal(mark.items, step2.contents.length);
+  assert.match(mark.hash, /^[A-Za-z0-9+/]{43}=$/);
+  assert.equal(geminiInputMark(body([])), undefined);
+  assert.equal(geminiInputMark({ ...step2, contents: 'x' }), undefined);
+});
+
+test('a later request that carries the recorded one whole is bounded as in the process that sent it: the same margins, and what Gemini reads of what it adds', () => {
+  const cut = { role: 'model', parts: [{ text: 'Planning. '.repeat(300), thought: true }, { text: 'Words. '.repeat(100), thoughtSignature: signature('cut', 90_000) }] };
+  for (const [from, to, bill] of [[step1, step2, 7_800], [step2, step3, 8_100], [step1, step3, 7_800], [step3, step3, 9_000], [step3, body([...step3.contents, cut, ask('Go on.')]), 21_150]]) {
+    const figure = geminiInputAfterMark(recordedOf(from, bill), to);
+    assert.equal(figure, geminiInputAfter({ body: from, inputTokens: bill }, to));
+    assert.ok(figure >= bill);
+  }
+  // The order the fields are written in, and those that bill no input, say nothing of what it is billed.
+  const moved = Object.fromEntries(Object.entries({ ...step3, generationConfig: { maxOutputTokens: 7 }, safetySettings: [] }).reverse());
+  assert.equal(geminiInputAfterMark(recordedOf(step2, 8_100), moved), geminiInputAfter({ body: step2, inputTokens: 8_100 }, step3));
+  // An image or a file the recorded contents held is in their bill: the figure stands.
+  const seen = body([...step1.contents, { role: 'user', parts: [{ inlineData: { mimeType: 'image/png', data: 'iVBORw0KGgo=' } }] }]);
+  assert.equal(geminiInputAfterMark(recordedOf(seen, 9_000), body([...seen.contents, answer(1)])), after(9_000, [answer(1)]));
+});
+
+test('a history cut, edited or moved since, another field that bills input, an added image or file, or no figure says nothing', () => {
+  const recorded = recordedOf(step2, 8_100);
+  const edited = structuredClone(step3);
+  edited.contents[0].parts[0].text = edited.contents[0].parts[0].text.replace('figures', 'numbers');
+  const image = { role: 'user', parts: [{ inlineData: { mimeType: 'image/png', data: 'iVBORw0KGgo=' } }] };
+  const file = { role: 'user', parts: [{ fileData: { mimeType: 'application/pdf', fileUri: 'https://files.invalid/f' } }] };
+  const cases = {
+    'an earlier message edited': edited,
+    'an earlier content dropped': body([step3.contents[0], ...step3.contents.slice(2)]),
+    'two earlier contents moved': body([step3.contents[0], step3.contents[2], step3.contents[1], ...step3.contents.slice(3)]),
+    'fewer contents': body(step2.contents.slice(0, 2)),
+    'its system instruction': { ...step3, systemInstruction: { role: 'user', parts: [{ text: 'You write titles.' }] } },
+    'its tools': { ...step3, tools: [{ functionDeclarations: tools[0].functionDeclarations.slice(1) }] },
+    'a tool config': { ...step3, toolConfig: { functionCallingConfig: { mode: 'NONE' } } },
+    'a field of its own': { ...step3, cachedContent: 'cachedContents/abc' },
+    'an added image': body([...step2.contents, image]),
+    'an added file': body([...step2.contents, file]),
+    'no contents': { ...step3, contents: undefined },
+  };
+  for (const [what, later] of Object.entries(cases)) assert.equal(geminiInputAfterMark(recorded, later), undefined, what);
+  for (const inputTokens of [0, -1, 1.5, null]) assert.equal(geminiInputAfterMark({ ...recorded, inputTokens }, step3), undefined, String(inputTokens));
 });

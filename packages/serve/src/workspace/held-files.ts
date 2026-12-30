@@ -243,6 +243,14 @@ function pooledCuts(redact: Redact, cuts: ReturnType<typeof heldCuts>, owner: ob
   };
 }
 
+/** The checks of `redact` for bytes that go somewhere other than the run's folder: pooledCuts', with whether a path holds a
+ *  held value, and how many of a stream's last bytes its next piece is read joined to (`reach`). */
+export const heldChecks = (redact: Redact, said?: (words: string) => void) => {
+  const cuts = heldCuts(redact);
+  return { path: cuts.path, reach: () => tailOf(redact), ...pooledCuts(redact, cuts, {}, said) };
+};
+export type HeldChecks = ReturnType<typeof heldChecks>;
+
 /** `ws` with what it sends cut of every value `redact` holds: its writes, creates and appends cut, a file that is not
  *  text and holds one refused, a path that holds one refused, and the same of the Workspace its attach hands back and of
  *  the store its syncStore hands. Reads, lists, exec and the rest go to `ws` as they are. */

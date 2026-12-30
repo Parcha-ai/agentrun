@@ -55,10 +55,13 @@ export class TurnTooLarge extends RangeError {
   override name = "TurnTooLarge";
 }
 
+/** An error class made again on the receiving side. `unprinted`: those of its own fields no print of it may show. */
+type CrossingError = (abstract new (...args: never[]) => Error) & { readonly unprinted?: readonly string[] };
+
 /** The error classes made again by name on the receiving side, so instanceof holds across the channel. Each side
  *  registers the ones it may receive (registerErrors). */
-const ERRORS = new Map<string, abstract new (...args: never[]) => Error>();
-export function registerErrors(classes: Record<string, abstract new (...args: never[]) => Error>): void {
+const ERRORS = new Map<string, CrossingError>();
+export function registerErrors(classes: Record<string, CrossingError>): void {
   for (const [name, type] of Object.entries(classes)) ERRORS.set(name, type);
 }
 
@@ -711,7 +714,14 @@ export class Channel {
       Object.defineProperty(error, "message", { value: String(message ?? ""), writable: true, configurable: true });
       Object.defineProperty(error, "name", { value: typeof name === "string" ? name : "Error", writable: true, configurable: true });
       if (typeof stack === "string") Object.defineProperty(error, "stack", { value: stack, writable: true, configurable: true });
-      if (fields && typeof fields === "object") for (const [key, member] of Object.entries(fields)) own(error as unknown as Record<string, unknown>, key, this.#decode(member));
+      if (fields && typeof fields === "object") {
+        for (const [key, member] of Object.entries(fields)) {
+          const made = this.#decode(member);
+          // An accessor, which no print reads, a crash report's among them.
+          if (type?.unprinted?.includes(key)) Object.defineProperty(error, key, { get: () => made, enumerable: true, configurable: true });
+          else own(error as unknown as Record<string, unknown>, key, made);
+        }
+      }
       return error;
     }
     throw new ChannelRefused("a value carries a tag the channel does not know");

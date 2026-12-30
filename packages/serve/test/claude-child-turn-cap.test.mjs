@@ -16,6 +16,10 @@ import { capRun, quiet, specCap } from "./adapter-pi-cap-support.mjs";
 import { hostTools } from "./conformance-pi-adapter.mjs";
 
 const { journalSessions } = await import("../dist/runner/sessions.js");
+const { monidForClaim } = await import("../dist/runner/monid-run.js");
+const { runUsageOverStore } = await import("../dist/run-usage.js");
+const { localWorkspace } = await import("../dist/workspace/index.js");
+const { KEY, calls: monidCalls } = await import("./fixtures/faux-monid.mjs");
 
 let problem;
 try { verifyClaudeAgent({}); } catch (error) { problem = `${error.name}: ${error.message}`; }
@@ -76,6 +80,67 @@ test("the main conversation and two sub-agents reading five long results at once
   assert.ok(ran.asked.length >= bills.length && ran.asked.every(({ answer }) => answer.refuse !== undefined || answer.holdUsd <= capUsd), "each was held first, no hold past the cap");
   assert.ok(spend.spentUsd <= capUsd, `$${spend.spentUsd} booked on a $${capUsd} cap`);
 });
+
+test("a sub-agent stopped while its paid call runs: the call ends, what it used is booked once on the run, and nothing stays held", { skip, timeout: 120_000 }, async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "agentrun-claude-child-paid-"));
+  process.env.AGENTRUN_TEST_FAUX_MONID_WIND_DOWN_MS = "2000";
+  t.after(() => delete process.env.AGENTRUN_TEST_FAUX_MONID_WIND_DOWN_MS);
+  const bodies = [];
+  const provider = await fakeAnthropic({
+    reply: (request) => {
+      const who = /CHILD-0/.test(JSON.stringify(request.messages[0])) ? "CHILD-0" : "main";
+      const first = !bodies.some((one) => one.who === who);
+      bodies.push({ who, text: JSON.stringify(request.messages) });
+      if (!first) return { text: `${who} goes on` };
+      return who === "main" ? { tools: [{ name: "Agent", input: { description: "one", prompt: "CHILD-0 look it up", subagent_type: "general-purpose", run_in_background: true } }] } : { tool: { name: "mcp__hands__lookup", input: {} } };
+    },
+  });
+  const { tools: [monid] } = monidForClaim({ "monid:faux/winds-down": { description: "A run monid winds down.", input: { type: "object" }, usd: 0.003 } }, { AGENTRUN_SERVE_FAUX: "1", AGENTRUN_SERVE_FAUX_MONID: new URL("./fixtures/faux-monid.mjs", import.meta.url).pathname, MONID_API_KEY: KEY }, () => localWorkspace(root));
+  const lookup = { name: "lookup", replaySafe: false, run: async (_args, signal) => (await monid.call({ body: { name: "Ada" } }, { signal, attempt: 0 })).text };
+  const adapter = claudeAgentAdapter({ model: MODEL, provider: { origin: provider.url, credential: () => "provider-secret" }, sessionsDir: root, price, attach: true, subagents: { maxThreads: 4, maxDepth: 1 } });
+  let session;
+  const specOf = () => () => ({
+    adapter: { ...adapter, open: async (...args) => (session = await adapter.open(...args)) },
+    session: { key: "root", label: "root", system: ["Answer briefly."], tools: hostTools({ lookup }), context: "fresh", contextWindow: 128_000 },
+    input: "Look it up.",
+    hooks: quiet,
+    gate: () => "allow",
+  });
+  const from = monidCalls.length;
+  const answers = [];
+  let stoppedAt;
+  const during = async () => {
+    const id = () => /agentId: (\w+)/.exec(bodies.filter((one) => one.who === "main").at(-1)?.text ?? "")?.[1];
+    for (const until = Date.now() + 60_000; !(id() && monidCalls.slice(from).some((call) => call.path === "/v1/run")); await new Promise((r) => setTimeout(r, 20))) assert.ok(Date.now() < until, "the paid call never went out");
+    const client = session.attach({ send: (frame) => void answers.push(frame) }, { submit: async () => {}, interrupt: async () => {} });
+    stoppedAt = Date.now();
+    client.receive({ event: { type: "control_request", request_id: "stop", request: { subtype: "stop_task", task_id: id() } } });
+  };
+  const ran = await capRun(t, { specOf, during, runCap: { capUsd: () => 5, modelOf: () => CAP }, ms: 60_000 })
+    .finally(() => t.after(async () => {
+      await provider.close();
+      rmSync(root, { recursive: true, force: true });
+    }));
+  assert.equal(ran.row.state, "ended", JSON.stringify(ran.row));
+  assert.equal(answers.find((one) => one.message?.response?.request_id === "stop")?.message.response.subtype, "success", JSON.stringify(answers).slice(0, 600));
+  assert.ok(Date.now() - stoppedAt < 30_000, "the run did not wait for the call's own end");
+  const lines = (await runUsageOverStore(ran.store, "run-1")).lines;
+  assert.deepEqual(lines.filter((line) => line.meter === "tools").map((line) => [line.charged_by, line.usd, line.billable, line.absorbed]), [["monid", 0.001, true, undefined]], JSON.stringify(lines));
+  const paid = await recordsOf(ran.store, "paid-tools");
+  assert.deepEqual(paid.map((record) => record.kind).toSorted(), ["runner.request", "runner.turn"], "one hold, one settle");
+  assert.equal(paid.find((record) => record.kind === "runner.turn").data.usd, 0.001);
+});
+
+/** The records of run-1's session `key`. */
+async function recordsOf(store, key) {
+  const row = await store.runs.get("run-1");
+  const harness = await Harness.open(store.journal({ runId: "run-1", runner: "test-reader", epoch: row.epoch, until: 0, from: row.state }), { models: createModels(), registry: createRegistry(), onReport: () => {} }, ctx);
+  try {
+    return await journalSessions(harness, ctx, store).read(key);
+  } finally {
+    await harness.close(ctx);
+  }
+}
 
 /** The run's spend as its records count it: its total, and each request's own figure. */
 async function spendOf(store) {

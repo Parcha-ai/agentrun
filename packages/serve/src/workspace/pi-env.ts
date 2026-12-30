@@ -86,6 +86,13 @@ let envs = 0;
 /** Where a path is: the Workspace that holds it, its path there, and the model's absolute path of it. */
 type Place = { readonly workspace: Workspace; readonly rel: string; readonly abs: string };
 
+/** How a command ended, said beside why its folder was not saved: bash's exit code (128 + n for signal n). */
+const endWords = (ran: NonNullable<WorkspaceError["ran"]>, timeoutS: number): string => {
+  if (ran.timedOut) return `The command ran past its limit of ${timeoutS} seconds.`;
+  const code = exitCodeOf({ exitCode: ran.code, signal: ran.signal, timedOut: false });
+  return code === undefined ? "The command's exit code is not known." : `Command exited with code ${code}.`;
+};
+
 /** pi's ExecutionEnv over `workspace`, the run's folder named `options.cwd`. */
 export function piEnv(workspace: Workspace, options: PiEnvOptions): ExecutionEnv {
   const id = `workspace-${++envs}`;
@@ -291,16 +298,33 @@ export function piEnv(workspace: Workspace, options: PiEnvOptions): ExecutionEnv
     const line = typeof command === "string" ? `${options.prelude ?? ""}exec 2>&1; ${command}` : undefined;
     const argvs = line !== undefined ? [["bash", "-c", line], ["sh", "-c", line]] : [[...command]];
     let ran: Awaited<ReturnType<typeof run>> | undefined;
+    // What the stream decoders still hold, and what was lost on the way, after the output.
+    const outputEnd = (result: Awaited<ReturnType<typeof run>>): void => {
+      emit(decoders.stdout.decode(), "stdout");
+      emit(decoders.stderr.decode(), "stderr");
+      // Said in the log too, which else reads as the whole output.
+      if (result.lost !== undefined) {
+        const said = noteLine(`${result.lost} bytes of this command's output were lost: it wrote faster than they could be read. Send the output to a file to keep all of it.`);
+        emit(said, "stderr");
+        keep(Buffer.from(said));
+      }
+      if (result.note !== undefined) emit(noteLine(result.note), "stderr");
+    };
     try {
       for (const argv of argvs) {
         try {
           ran = await run(argv);
           break;
         } catch (error) {
-          if (!(error instanceof WorkspaceError && error.code === "NOT_FOUND" && argv !== argvs.at(-1))) throw error;
+          // Only a program that was not found: a command that ran and whose save failed is never run again.
+          if (!(error instanceof WorkspaceError && error.code === "NOT_FOUND" && error.ran === undefined && argv !== argvs.at(-1))) throw error;
         }
       }
     } catch (error) {
+      // A command whose folder was not saved: its output went to onOutput as any command's does, and the failure's words
+      // say how it ended. pi puts them after the output, where no cut of a long one reaches (bash's keeps its end).
+      const unsaved = error instanceof WorkspaceError ? error.ran : undefined;
+      if (unsaved !== undefined) outputEnd(unsaved);
       flush();
       await flushing;
       if (context.abortSignal?.aborted) {
@@ -308,17 +332,12 @@ export function piEnv(workspace: Workspace, options: PiEnvOptions): ExecutionEnv
         if (spillRel !== undefined) aborted.spillPath = `${own.at}/${spillRel}${unsure()}`;
         return err(aborted);
       }
-      return err(new ExecutionError("spawn_error", (error as Error)?.message ?? String(error), error as Error));
+      const words = (error as Error)?.message ?? String(error);
+      const failed = new ExecutionError("spawn_error", unsaved === undefined ? words : `${words}\n${endWords(unsaved, timeoutS)}`, error as Error);
+      if (unsaved !== undefined && spillRel !== undefined) failed.spillPath = `${own.at}/${spillRel}${unsure()}`;
+      return err(failed);
     }
-    emit(decoders.stdout.decode(), "stdout");
-    emit(decoders.stderr.decode(), "stderr");
-    // Said in the log too, which else reads as the whole output.
-    if (ran!.lost !== undefined) {
-      const said = noteLine(`${ran!.lost} bytes of this command's output were lost: it wrote faster than they could be read. Send the output to a file to keep all of it.`);
-      emit(said, "stderr");
-      keep(Buffer.from(said));
-    }
-    if (ran!.note !== undefined) emit(noteLine(ran!.note), "stderr");
+    outputEnd(ran!);
     flush();
     await flushing;
     if (callbackError) return err(callbackError);
