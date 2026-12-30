@@ -446,6 +446,8 @@ export interface AdapterRunSpec {
     promised?(): void;
     /** The run's background commands alive now, for its terminal's list. */
     tasks?(tasks: readonly { task_id: string; description: string }[]): boolean | void;
+    /** A notice that holds for the rest of this session: sent once to every joined terminal and to each that joins later. */
+    say?(words: string): void;
   };
   /** The run's hands (a CLI's, record "loop", and pi's on a run that takes a terminal or works on a machine's own disk):
    *  the runner looks at the run's background processes through them while one may run, and tells the model when one ends
@@ -1672,6 +1674,14 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // A message left for the run's next claim (steer): no turn here takes it, so the run parks for it, unless something
     // that keeps the idle bound from parking keeps the run.
     const leftToClaim = (): boolean => leftForNextTurn && heldNow === undefined && computerNow === undefined && specNow?.neverWaits === undefined && attached.pauses !== false && !attached.busy?.();
+    const waitingNotice = (): string => {
+      const busy = attached.busy?.() === true;
+      const stays = attached.pauses === false || heldNow !== undefined || computerNow !== undefined || specNow?.neverWaits !== undefined;
+      const computer = heldNow !== undefined || computerNow !== undefined ? " If someone has taken over the computer, that has to end first." : "";
+      if (busy && stays) return `A message that connects a tool server waits. It runs, with everything sent after it, once the running command has ended and every terminal on this run is closed.${computer}`;
+      if (busy) return "A message that connects a tool server waits. It runs, with everything sent after it, once the running command has ended.";
+      return `A message that connects a tool server waits. It runs, with everything sent after it, once every terminal on this run is closed.${computer}`;
+    };
     try {
       // Under `holding`: a message placed while this reads or commits is the next turn's.
       stands = turnOver && !heldBefore && root !== undefined && heldSince(await entriesOf(gate!.journal, root.id, context)) !== undefined;
@@ -1693,6 +1703,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             markHold = undefined;
           }
           if (go) tell();
+          if (go && leftForNextTurn) attached.say?.(waitingNotice());
           // At rest once the turn's end and its hold are on their way to the record, a message placed since not waiting.
           rests("clients", go);
           return go;
