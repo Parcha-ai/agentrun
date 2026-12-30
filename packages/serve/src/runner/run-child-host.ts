@@ -37,6 +37,9 @@ import { CALENDAR_EVENTS } from "../calendar/names.js";
 import { hostKeyNow } from "../goal-says.js";
 import { goalWakeOf, needsOwnKey, serverWakeOf } from "../run-wakes.js";
 import { WAKE_TOOL } from "../wake-names.js";
+import { OFFLOAD_NOT_HERE, OFFLOAD_TOOL, offloadFor } from "../offload-names.js";
+import { offloadCheckOf } from "../offload-check.js";
+import type { OffloadComputers } from "../workspace/offload-computer.js";
 import { guardResult } from "../result-guard.js";
 import { TEAM_TOOL } from "../team.js";
 import { grantedWithTeam } from "../team-stop.js";
@@ -82,7 +85,7 @@ import { childLearningOf } from "./child-learning.js";
 import { linkBelow, refuseLinkedFolders } from "../workspace/folder-links.js";
 import { mountRefused, openedAtUse, openRunWorkspace } from "../workspace/run-workspace.js";
 import { type ArchilClaim, archilClaim, archilMount, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
-import { agentDirName, recordingsFolder, runFolder, scratchFolder } from "../workspace/paths.js";
+import { agentDirName, COMPUTER_ROOT, recordingsFolder, runFolder, scratchFolder } from "../workspace/paths.js";
 import { paneHarnessOf } from "../attach-clis.js";
 import { diskRecordings } from "../recordings-disk.js";
 import { scratchHold } from "../store/scratch-hold.js";
@@ -1452,6 +1455,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   const mailbox = async (name: string) => EMAIL_TOOLS.includes(name) && mayUse(name) && (await emailMode()) === "account";
   let accountGate: HeldCallCheck | undefined;
   let wakeLine: Promise<void> = Promise.resolve();
+  let claimedComputer: (ClaimComputer & { readonly offload?: OffloadComputers }) | undefined;
   let teamLine: Promise<void> = Promise.resolve();
   const accountCall = async (name: string, input: unknown, callId: unknown, execute: (args: Record<string, unknown>) => Promise<ToolExecutionResult>, signals?: readonly AbortSignal[]) => {
     const args = dataOnly(input);
@@ -1862,6 +1866,24 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       teamLine = call.then(() => undefined, () => undefined);
       return call;
     },
+    offloadOffered: async () => mayUse(OFFLOAD_TOOL) && offloadFor(deps.env, await store.runs.workspace(claim.runId)),
+    offloadCall: async (input, callId, signal) => {
+      if (!(await held.offloadOffered())) throw new ClaimRefused(OFFLOAD_NOT_HERE);
+      const signals = [reads.signal, signal].filter((one) => one instanceof AbortSignal);
+      return accountCall(OFFLOAD_TOOL, input, callId, async (args) => {
+        const { offloadAsk, offloadRun } = await import("../workspace/offload-run.js");
+        const no = (words: string) => forModel(`${OFFLOAD_TOOL}: ${words}`, { isError: true });
+        const ask = offloadAsk(args);
+        if (typeof ask === "string") return no(ask);
+        // The run's own computer, whatever it is, by its protocol client and the run's folder there.
+        const own = claimedComputer?.computer;
+        if (!claimedComputer?.offload || !own || (own.kind !== "sandbox" && (own.kind !== "desktop" || own.exec === false))) return no("this run has no computer with a folder to copy from.");
+        const workspace = await store.runs.workspace(claim.runId);
+        const check = offloadCheckOf(store.settings, sealKey, deps.data, { run_id: claim.runId, ...(workspace ? { workspace } : {}), ...(launch.caller ? { caller: launch.caller } : {}), ...(typeof callId === "string" ? { call_id: callId } : {}) });
+        const said = await offloadRun({ check, own: own.computer.client, root: (own.kind === "sandbox" ? own.machine?.folder : undefined) ?? COMPUTER_ROOT, second: claimedComputer.offload, redact: cut, log: (line) => log(cut(line)), ...(signals.length ? { signal: AbortSignal.any(signals) } : {}) }, ask);
+        return forModel(said.text, said.isError ? { isError: true } : {});
+      });
+    },
     // After the claim's wake calls that came before it, so a wake one of them sets stands.
     wakeStands: () => wakeLine.then(async () => runWakes(deps.env) && (await import("./wake-rows.js")).wakeStands(store, { runId: claim.runId, agentId: run.agentId }, Date.now())),
     goalAside: async () => ({
@@ -1927,6 +1949,9 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
           ...(folderFound ? { folderFound: true as const } : {}),
         } as never,
       );
+      // The second computers stay the runner's: the run's process is handed the claim's own computer without them.
+      claimedComputer = got ? { ...(got as ClaimComputer) } : undefined;
+      if (got) delete (got as { offload?: unknown }).offload;
       // The run's computer had by this runner (none included), its parts the computer.* marks inside it.
       stepMarks(claim.runId, log)("computer.claim", at);
       // A Mode 2 computer that mounts the run's folder holds the disk's write delegation: what the claim's MCP files then

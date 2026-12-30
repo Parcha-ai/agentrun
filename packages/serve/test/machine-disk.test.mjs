@@ -191,7 +191,7 @@ test("each tool that runs apart from the machine never asks for the run's files"
 
 test("the tools such a run is not offered, by name: a new one is refused only when someone says so here", () => {
   assert.deepEqual(refusedOnMachine(Object.keys(TOOL_LIST)).sort(), [
-    "browser", "calendar_events", "codemode", "email_draft", "email_file", "email_read", "email_search", "email_send", "fal", "learned_workflow", "pdf_pages", "team", "wake", "web_save",
+    "browser", "calendar_events", "codemode", "email_draft", "email_file", "email_read", "email_search", "email_send", "fal", "learned_workflow", "offload", "pdf_pages", "team", "wake", "web_save",
   ]);
   assert.deepEqual(refusedOnMachine(["read", "mcp__crm__lookup", "browser"]), ["browser"], "an MCP server's tool has no row, and is not refused by it");
 });

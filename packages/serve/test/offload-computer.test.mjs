@@ -9,6 +9,7 @@ import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 import { storeOn, T0 } from "./store-helpers.mjs";
 
 const { apartFromOffload, letGoLeft, OFFLOAD_LEFT_MS, OFFLOAD_LIFE_MS, OFFLOAD_PER_WORKSPACE, sweepOffload } = await import("../dist/workspace/offload-computer.js");
+const { startJanitor } = await import("../dist/workspace/computer-janitor.js");
 const { computeMeter } = await import("../dist/compute-cost.js");
 const { intervalWrites } = await import("../dist/workspace/computer-intervals.js");
 const { runEndComputers } = await import("../dist/workspace/run-end-computers.js");
@@ -98,6 +99,23 @@ test("the run's own computer and its second one at once: both billed whole, and 
   const priced = lines.reduce((sum, line) => sum + line.quantity * rate[line.resource], 0);
   assert.ok(Math.abs(priced - one.run.spent()) < 1e-9, "the lines' quantities at their prices are what the ledger booked");
   assert.deepEqual(lines.map((line) => [line.provider, line.resource, line.quantity, line.unheld_quantity]).sort(), [["daytona", "memory", 960, 0], ["daytona", "vcpu", 480, 0], ["modal", "memory", 3840, 0], ["modal", "vcpu", 960, 0]]);
+});
+
+test("a run with no cap: an hour of 16 processors goes through, its whole time booked", async (t) => {
+  const one = await setUp(t, { cap: Infinity });
+  const claim = await one.claim();
+  const computer = await taken(claim, 16);
+  for (let at = 0; at < 12; at++) {
+    one.clock.at += 5 * MINUTE;
+    const booked = one.run.booked.length;
+    if (at < 11) {
+      one.time.tick();
+      await until(() => one.run.booked.length > booked, "the stretch is booked");
+    }
+  }
+  assert.equal(computer.gone.aborted, false);
+  await claim.offload.letGo("done");
+  assert.ok(Math.abs(one.run.spent() - usd(16, 64, 3600)) < 1e-6, `${one.run.spent()}`);
 });
 
 test("a next stretch the cap has no room for lets the second computer go, and the run is not paused", async (t) => {
@@ -202,6 +220,13 @@ test("a run whose runner and whose next claim never come: the janitor ends it on
   await sweepOffload(one.left());
   assert.equal(one.account.machines.size, 0);
   assert.notEqual((await one.rows())[0].endedAt, null, "so the run's bill waits for it no longer");
+
+  const other = await cutInCreate(t);
+  other.holds["run-1"] = { epoch: 1, runner: null, state: "ended" };
+  const janitor = startJanitor(other.left({ log: () => {} }));
+  await janitor.first;
+  await janitor.close();
+  assert.equal(other.account.machines.size, 0, "the server's own janitor does it on its pass");
 });
 
 test("a row with no end holds the bill at most 70 minutes, whatever the provider says; what no claim booked is nobody's to pay", async (t) => {

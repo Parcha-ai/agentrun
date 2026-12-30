@@ -10,6 +10,7 @@
 // itself at OFFLOAD_LIFE_MS whatever happens here.
 import { type ComputerClient, type ComputerConnection, type ComputerProvider, epochOf, fail, ok, type ProviderEntry, type Result, RUN_LABEL, RUN_ROLE_LABEL, RUN_SERVER_LABEL, RUN_START_LABEL, runLabels } from "@parcha/agentrun-computer";
 import { type ComputeLedger, computeMeter, ComputeRefused, pricedOf, teeMeter } from "../compute-cost.js";
+import { OFFLOAD_YES_MS, type OffloadCheck } from "../offload-check.js";
 import { FINAL_STATES, type Claim, type ComputerIntervalRow, type Store } from "../store/index.js";
 import { serverIdOf } from "./agent-computer.js";
 import { type ClaimComputer, type ClaimLaunch, claimRequestId, type ComputerForClaimDeps } from "./computer-for-claim.js";
@@ -177,8 +178,8 @@ export interface OffloadComputer {
   readonly gone: AbortSignal;
 }
 export interface OffloadComputers {
-  /** A second computer of `size`; its words where there is none to have. One at a time. */
-  take(size: OffloadSize, signal?: AbortSignal): Promise<{ readonly ok: true; readonly computer: OffloadComputer } | { readonly ok: false; readonly words: string }>;
+  /** A second computer of `size`, once `check` allows it; its words where there is none to have. One at a time. */
+  take(size: OffloadSize, signal?: AbortSignal, check?: OffloadCheck): Promise<{ readonly ok: true; readonly computer: OffloadComputer } | { readonly ok: false; readonly words: string }>;
   /** Lets it go, if there is one (`why`: what its command's answer says), within OFFLOAD_LET_GO_MS. Whether there was. */
   letGo(why: string): Promise<boolean>;
 }
@@ -216,7 +217,7 @@ export function offloadComputers(launch: ClaimLaunch, store: ClaimStore, deps: C
     return true;
   };
 
-  const make = async (size: OffloadSize, one: Standing, signal: AbortSignal): Promise<OffloadComputer | string> => {
+  const make = async (size: OffloadSize, one: Standing, signal: AbortSignal, check: OffloadCheck | undefined): Promise<OffloadComputer | string> => {
     const { compute, spec: specOf } = deps;
     const intervals = store.computerIntervals;
     if ((await first) > 0 && (await look()) > 0) return "The run's earlier second computer is not known to be gone yet. Try again in a few minutes.";
@@ -255,7 +256,10 @@ export function offloadComputers(launch: ClaimLaunch, store: ClaimStore, deps: C
     /** Nothing was made, or it is not known: the row goes, or stays for whoever looks next. */
     const none = async (words: string, sure: boolean): Promise<string> => {
       await ahead?.drop();
-      if (sure) await intervals.made!(entry.id, placeholder, null).catch(() => undefined);
+      if (sure) {
+        await intervals.made!(entry.id, placeholder, null).catch(() => undefined);
+        check?.ended(entry.id);
+      }
       return words;
     };
     const openedAt = now();
@@ -267,7 +271,12 @@ export function offloadComputers(launch: ClaimLaunch, store: ClaimStore, deps: C
       const mine = (await Promise.all(before.map((row) => store.runs.workspace!(row.runId)))).filter((one) => one === workspace);
       if (mine.length >= OFFLOAD_PER_WORKSPACE) return none(`This workspace has ${OFFLOAD_PER_WORKSPACE} second computers already, the most it may. Try again once one is done.`, true);
     }
+    // The host's yes last, so it is fresh at the create: it is for this one alone, and an old one is no yes.
+    const refused = await check?.ask({ provider: entry.id, cpus: size, memory_mb: memoryMb(size), max_seconds: OFFLOAD_LIFE_MS / 1000 });
+    if (refused !== undefined) return none(refused, true);
+    const allowedAt = now();
     if (signal.aborted || !(await holds())) return none("The run was stopped before its second computer was made.", true);
+    if (now() - allowedAt >= OFFLOAD_YES_MS) return none("The second computer took too long to be allowed, so none was made. Try again.", true);
     const created = await provider.create({ ...spec, image }, { requestId: request, signal: AbortSignal.any([signal, AbortSignal.timeout(OFFLOAD_CREATE_MS)]) }).catch((error: unknown) => fail("unreachable", error instanceof Error ? error.message : String(error)));
     if (!created.ok) {
       log(`run ${runId}'s second computer was not made: ${redactedProviderText(created.error, secrets)}`);
@@ -282,8 +291,10 @@ export function offloadComputers(launch: ClaimLaunch, store: ClaimStore, deps: C
       // A claim the run moved past sends nothing more, not even this: the claim that has it lets it go.
       const released = (await holds()) ? await within(OFFLOAD_LET_GO_MS, provider.release(ref, "delete")) : undefined;
       await within(OFFLOAD_LET_GO_MS, meter.stop(entry.id, ref.id).then(() => ok(undefined)));
-      if (released && goneBy(released)) await written.ended(entry.id, ref.id);
-      else log(`run ${runId}'s second computer ${ref.name} is not known to be gone (${released && !released.ok ? redactedProviderText(released.error, secrets) : "a later claim holds the run"}): the run's next claim, its end or the janitor lets it go`);
+      if (released && goneBy(released)) {
+        await written.ended(entry.id, ref.id);
+        check?.ended(entry.id);
+      } else log(`run ${runId}'s second computer ${ref.name} is not known to be gone (${released && !released.ok ? redactedProviderText(released.error, secrets) : "a later claim holds the run"}): the run's next claim, its end or the janitor lets it go`);
     };
     // Its row by its own id before anything else: with none, no one could find what it costs.
     const named = await intervals.made(entry.id, placeholder, ref.id, figures).catch(() => false);
@@ -301,11 +312,11 @@ export function offloadComputers(launch: ClaimLaunch, store: ClaimStore, deps: C
 
   return {
     letGo,
-    async take(size, signal) {
+    async take(size, signal, check) {
       if (standing) return { ok: false, words: "The run has a second computer already: one at a time." };
       const one: Standing = { stop: new AbortController(), end: undefined, over: Promise.resolve() };
       standing = one;
-      const making = make(size, one, signal ? AbortSignal.any([signal, one.stop.signal]) : one.stop.signal).catch((error: unknown) => {
+      const making = make(size, one, signal ? AbortSignal.any([signal, one.stop.signal]) : one.stop.signal, check).catch((error: unknown) => {
         if (error instanceof ComputeRefused) return `No second computer was made: ${error.message}`;
         log(`run ${runId}'s second computer was not made: ${redactedProviderText(error instanceof Error ? error : String(error), [])}`);
         return "No second computer could be made.";

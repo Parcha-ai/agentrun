@@ -5576,6 +5576,36 @@ on their sign-in by none: its ends count as unread, and the wake comes. A key a 
 unless what brought it says that the host made it (`goal.host_key`). After three ends in a row that nobody could read the
 server says so in the run's `review` and sets no more wakes.
 
+#### One heavy command on a second computer: `AGENTRUN_OFFLOAD_WORKSPACES`
+
+The setting lists the workspaces, by id and separated by commas, whose runs may take a second computer for one heavy
+command. Unset or empty, none may. Set it on the server and on each runner. The server needs a Modal key and Modal's prices, `AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_MODAL`
+and `AGENTRUN_COMPUTE_USD_PER_GIB_SECOND_MODAL`: with no price the call is refused. An agent of a listed workspace that has the tool `offload` calls it so:
+
+```json
+{ "command": "pnpm install && pnpm test", "size": 16, "files": ["reports/junit.xml"] }
+```
+
+`size` is 4, 8 or 16 processors, with 4 GiB of memory each. The git repository the run's folder is in is copied to the
+computer: the files git tracks and the new ones it does not ignore, at most 300 MB and 50,000 files, and git's history
+where it fits. Git's settings and hooks, files whose names say they hold secrets (`.env*`, `*.pem`, `id_*`, `.npmrc`,
+`.netrc` and the like), files that hold a value the server keeps secret, and links that lead out of the repository stay
+behind, and the answer names them. The computer has the network the run's launch holds, or none, and none of the run's keys.
+
+The answer is the exit code and the end of the output. The whole log (its first 16 MB) and the `files` asked for, at most
+50 MB, are written into a new folder under `offload/` in the run's folder, as plain files. The computer is let go once the command ends, and at the run's rest,
+end, stop or cap; it lives 60 minutes at most. A run has one at a time, a workspace five. Its time is on the run's cap and in
+its usage lines beside its own computer's: where the cap has no room for more of both, the second one is let go and the run
+goes on. A command whose computer is lost is said to be lost and never run again.
+
+On a server with a launch hook its host is asked before each one is made, signed as the hook's other requests are:
+`{"kind": "computer_check", "event_id", "run_id", "workspace", "caller", "call_id", "provider", "cpus", "memory_mb",
+"max_seconds"}`, what the server doesn't know left out. It answers 200 with `{"verdict": "allow"}`, a yes for that one
+computer within 60 seconds, or `{"verdict": "refuse", "message"}`, whose words the agent is given. Any other answer, or none
+within the hook's time, is no computer. Once the computer is gone the host is told, once:
+`{"kind": "computer_ended", "event_id", "run_id", "workspace", "call_id", "provider"}`. A server that was lost tells nothing,
+so count one as taken until `max_seconds` have passed. The command and the names of files are in neither.
+
 #### Runs that lead a team: `AGENTRUN_RUN_TEAMS=1`
 
 Off by default, and it needs `AGENTRUN_RUN_WAKES=1`: a lead hears of its workers by its wake. A run then starts runs of

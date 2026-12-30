@@ -113,7 +113,7 @@ const CATEGORY = /^[a-z0-9_]{1,64}$/;
 /** The most characters of the host's words for a refusal that are kept. */
 export const MAX_HOST_WORDS = 500;
 /** The word the host answers yes with, by the ask's kind. */
-const YES: Readonly<Record<HostQuestion["kind"], string>> = { learning_correction: "keep", learning_workflow: "keep", tool_check: "allow", connector_result: "allow", learning_served: "keep", email_send: "sent", github_token: "token", pull_request: "claimed", connection: "claimed", message_check: "allow", model_login: "envelope", phone_call: "keep" };
+const YES: Readonly<Record<HostQuestion["kind"], string>> = { learning_correction: "keep", learning_workflow: "keep", tool_check: "allow", connector_result: "allow", learning_served: "keep", email_send: "sent", github_token: "token", pull_request: "claimed", connection: "claimed", message_check: "allow", model_login: "envelope", phone_call: "keep", computer_check: "allow", computer_ended: "allow" };
 /** The most items one `learning_served` answer is read for. */
 const SERVED_ITEMS_MAX = 256;
 
@@ -161,9 +161,14 @@ export type ModelLoginQuestion = { readonly kind: "model_login"; readonly run_id
  *  came from (`attach`, a Codex client's turn; `api`, POST /runs/{id}/messages) and its text, cut of what the run holds.
  *  `probe`: no message, only whether the host answers now (an attach's check, message-check.ts messageCheckProbe). */
 export type MessageCheckQuestion = { readonly kind: "message_check"; readonly agent_id: string; readonly run_id: string; readonly workspace: string | null; readonly caller: string | null; readonly labels: Readonly<Record<string, string>>; readonly source: "attach" | "api"; readonly text: string; readonly probe?: true };
+/** A second computer a run would take for one heavy command, put to the host before it is made (offload-check.ts): its
+ *  provider and size, and the longest it lives. A workspace, caller or call this server doesn't know is left out. */
+export type ComputerCheckQuestion = { readonly kind: "computer_check"; readonly run_id: string; readonly workspace?: string; readonly caller?: string; readonly call_id?: string; readonly provider: string; readonly cpus: number; readonly memory_mb: number; readonly max_seconds: number };
+/** That computer is gone: a note, its answer read by nobody. */
+export type ComputerEndedQuestion = Pick<ComputerCheckQuestion, "run_id" | "workspace" | "call_id" | "provider"> & { readonly kind: "computer_ended" };
 /** Any question the host is asked: a learning end's, a tool check's, what a run is about to be given, a send, a run's
  *  GitHub token, or a person's message. */
-export type HostQuestion = PhoneCallQuestion | LearningQuestion | ToolCheckQuestion | ConnectorResultQuestion | ServedQuestion | EmailSendQuestion | GithubTokenQuestion | PullRequestQuestion | ConnectionQuestion | MessageCheckQuestion | ModelLoginQuestion;
+export type HostQuestion = PhoneCallQuestion | LearningQuestion | ToolCheckQuestion | ConnectorResultQuestion | ServedQuestion | EmailSendQuestion | GithubTokenQuestion | PullRequestQuestion | ConnectionQuestion | MessageCheckQuestion | ModelLoginQuestion | ComputerCheckQuestion | ComputerEndedQuestion;
 /** One ask as it is sent: its question and `event_id`, which is its `webhook-id` too. */
 export type HostAsk = HostQuestion & { readonly event_id: string };
 export type LearningAsk = LearningQuestion & { readonly event_id: string };
@@ -373,6 +378,7 @@ const verdictKey = (sealKey: Buffer): Buffer => createHmac("sha256", sealKey).up
  *  its answer is judged as what it became, and its verdict opens for no other. */
 const askDigest = (ask: HostAsk): string => {
   if (ask.kind === "model_login") return createHash("sha256").update(JSON.stringify([ask.event_id, ask.kind, ask.run_id, ask.epoch, ask.turn, ask.provider, ask.connection_id, ask.generation, ask.worker_public_key, ask.refused_fingerprint ?? null])).digest("hex");
+  if (ask.kind === "computer_check") return createHash("sha256").update(canonicalJson(ask)).digest("hex");
   const one = ask as MessageCheckQuestion & { readonly event_id: string };
   const labels = Object.entries(one.labels ?? {}).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
   return createHash("sha256").update(JSON.stringify([one.event_id, one.run_id, one.agent_id, one.workspace, one.caller, labels, one.source, one.text, one.probe ?? null])).digest("hex");
@@ -392,7 +398,7 @@ const canonicalJson = (value: unknown): string => {
 };
 
 /** The kinds whose verdicts the server seals for a runner (sealVerdict). */
-const SEALED_KINDS: ReadonlySet<HostQuestion["kind"]> = new Set(["message_check", "model_login"]);
+const SEALED_KINDS: ReadonlySet<HostQuestion["kind"]> = new Set(["message_check", "model_login", "computer_check"]);
 
 /** `verdict` to ask `ask` as the server writes it for a runner: a `message_check` or `model_login` verdict sealed
  *  (HMAC-SHA256 over its ask's id, its ask's digest and its fields, under a key made from `sealKey`), so a runner takes
@@ -400,7 +406,7 @@ const SEALED_KINDS: ReadonlySet<HostQuestion["kind"]> = new Set(["message_check"
  *  with no key, unjudged. Any other kind as it is. */
 export function sealVerdict(verdict: HostVerdict, ask: HostAsk, sealKey: Buffer | undefined): HostVerdict {
   if (!SEALED_KINDS.has(ask.kind)) return verdict;
-  if (!sealKey) return { unjudged: `the server has no key to seal a ${ask.kind === "model_login" ? "model login's answer" : "message check's verdict"} with` };
+  if (!sealKey) return { unjudged: `the server has no key to seal a ${ask.kind === "model_login" ? "model login's answer" : ask.kind === "computer_check" ? "computer check's verdict" : "message check's verdict"} with` };
   const { seal: _seal, ...plain } = verdict as HostVerdict & Record<string, unknown>;
   return { ...(plain as HostVerdict), seal: createHmac("sha256", verdictKey(sealKey)).update(verdictText(ask, plain as HostVerdict)).digest("base64") };
 }
@@ -441,8 +447,8 @@ export async function askHost(hook: LaunchHook, ask: HostAsk, until: number, sto
     // A host from before the model login kind refuses it 422 `{"code": "unknown_kind"}`: a refusal of its own, read
     // from a bounded body, so the run's failure says the host does not supply model logins yet.
     if (ask.kind === "model_login" && res.status === 422) return await unknownKindOf(res);
-    // A GitHub token, a claimed wake and a model login come on 200 alone (githuboperator/1, modellogin/1); every other kind takes any 2xx.
-    if (res.status < 200 || res.status > 299 || ((ask.kind === "github_token" || ask.kind === "pull_request" || ask.kind === "connection" || ask.kind === "model_login") && res.status !== 200)) {
+    // A GitHub token, a claimed wake, a model login and a second computer come on 200 alone (githuboperator/1, modellogin/1); every other kind takes any 2xx.
+    if (res.status < 200 || res.status > 299 || ((ask.kind === "github_token" || ask.kind === "pull_request" || ask.kind === "connection" || ask.kind === "model_login" || ask.kind === "computer_check") && res.status !== 200)) {
       await res.body?.cancel().catch(() => undefined);
       return { unjudged: `the host answered ${res.status}` };
     }
