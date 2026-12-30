@@ -432,6 +432,27 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     writing.text += text;
     streamed({ type: "content_block_delta", index: at, delta: { type: "text_delta", text } });
   };
+  // What `message` says, as it is matched: none for a tool's output; DAY_LINE stays in `text`, not in `words`.
+  const saidIn = (message) => {
+    const text = toolOutput(message) ? "" : textOf(message.message?.content).trim();
+    return { text, words: text.replace(DAY_LINE, "") };
+  };
+  /** Where in `list` (as `here`) the one is that `message` is the copy of, else -1. */
+  const copyIn = (list, message) => {
+    const { text, words } = saidIn(message);
+    return text ? list.findIndex((one) => one.type === message.type && isTextOf(one.text, words)) : -1;
+  };
+  // What the model's message says of the run, drawn or not: its model, and that the calls before it are done.
+  const heard = (message) => {
+    if (message?.type !== "assistant") return;
+    if (typeof message.message?.model === "string" && MODEL_NAME.test(message.message.model)) {
+      model = message.message.model;
+      nameModel();
+    }
+    // The model's next answer: the calls before it are done, those whose result was never sent here too.
+    if (message.message?.id !== answer) waiting.clear();
+    answer = message.message?.id;
+  };
   // One of the run's messages, once: a uuid already served is dropped (a reconnect's history repeats them).
   const serve = (message, isLive = false) => {
     if (!isObject(message) || typeof message.type !== "string" || message.type === "stream_event") return;
@@ -446,11 +467,10 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       if (uuids.has(message.uuid)) return;
       uuids.add(message.uuid);
     }
-    const text = toolOutput(message) ? "" : textOf(message.message?.content).trim();
-    const words = text.replace(DAY_LINE, "");
+    const { text, words } = saidIn(message);
     // One typed here is known since it was sent.
     if (text && !typed.has(message.uuid)) known.push({ type: message.type, text: words });
-    const drawn = text ? here.findIndex((one) => one.type === message.type && isTextOf(one.text, words)) : -1;
+    const drawn = copyIn(here, message);
     if (drawn >= 0) {
       // Sent as an answer or to an ended run, it comes back under the run's own id.
       const [mine] = here.splice(drawn, 1);
@@ -478,14 +498,8 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
         turnTook.clear();
       }
     }
-    if (shown.type === "assistant" && typeof shown.message?.model === "string" && MODEL_NAME.test(shown.message.model)) {
-      model = shown.message.model;
-      nameModel();
-    }
+    heard(shown);
     if (shown.type === "assistant") {
-      // The model's next answer: the calls before it are done, those whose result was never sent here too.
-      if (shown.message?.id !== answer) waiting.clear();
-      answer = shown.message?.id;
       if (writing && writing.id === answer) writing.cut = false; // it is whole
       for (const block of blocksOf(shown, "tool_use")) waiting.add(block.id);
     }
@@ -513,13 +527,31 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       // cut, typed here or not, would be drawn under that answer.
       let taken = [];
       let lastUser;
-      for (const message of frame.history) {
+      // Where words drawn after an end stand in it (`here` with no uuid: one typed alone marks nothing), the turns up to the
+      // last copy are drawn: of what is not yet served there, only the result of a call already drawn is shown.
+      let copied = -1;
+      if (here.some((one) => !one.uuid)) {
+        const left = [...here];
+        for (const [at, message] of frame.history.entries()) {
+          const n = isObject(message) && !uuids.has(message.uuid) ? copyIn(left, message) : -1;
+          if (n >= 0) left.splice(n, 1), (copied = at);
+        }
+      }
+      for (const [at, message] of frame.history.entries()) {
         const text = message?.type === "user" && !toolOutput(message);
         if (text) lastUser = message;
         if (text && started && typeof message.uuid === "string") taken.push(message.uuid);
         const names = message?.type === "assistant" && taken.length > 0;
-        serve(names ? { ...message, user_message_uuid: taken.at(-1), user_message_uuids: taken } : message);
+        const ids = taken;
         if (names) taken = [];
+        if (at <= copied && isObject(message) && !uuids.has(message.uuid)) {
+          heard(message);
+          if (copyIn(here, message) < 0 && message.subtype !== "background_tasks_changed" && !blocksOf(message, "tool_result").some((block) => tools.has(block.tool_use_id))) {
+            if (typeof message.uuid === "string") uuids.add(message.uuid);
+            continue;
+          }
+        }
+        serve(names ? { ...message, user_message_uuid: ids.at(-1), user_message_uuids: ids } : message);
       }
       // Of an answer cut with the line no more pieces come: it is in the history, or comes whole.
       written();

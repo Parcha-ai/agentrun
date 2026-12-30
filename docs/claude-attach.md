@@ -147,7 +147,9 @@ A run that waits for a person, was stopped or has ended has no session, so a dia
 then reads the run once for why, says it in the TUI and stays open. After an end it draws what was said in the run since
 the last message the terminal has, read from the run's timeline: the messages sent from elsewhere and the answers, in
 order, the last answer whole and one before it up to 2,000 characters. When none of the terminal's messages is there, or
-the timeline can't be read, it draws the last answer alone. A later end is drawn the same way. At a question, and after
+the timeline can't be read, it draws the last answer alone. A later end is drawn the same way. The tool calls of turns
+drawn this way are not drawn when the run's history comes later: under a message typed here stand only the calls made
+for it. At a question, and after
 a run that completed or was stopped, the next message typed goes in as `POST /v2/runs/{run_id}/messages` with the
 message's own id as its Idempotency-Key, and the terminal dials until the run's session is up. An answer names its
 question (`question_asked_at`), and after an end the run is read once more before the message is sent: when the run has
