@@ -11126,7 +11126,7 @@
           "local"
         ],
         "summary": "Remove every computer of a person in the workspace",
-        "description": "Only with AGENTRUN_OWNED_COMPUTERS=1, and a server token listed in AGENTRUN_WORKSPACE_TOKENS, with AgentRun-Workspace and AgentRun-Caller `user:<name>`: the computers are that person's in that workspace. For a person who may no longer have them here. Ends each one's token, its connection and a run's hold on it, and a code not used yet.",
+        "description": "With AGENTRUN_OWNED_COMPUTERS on or off. Only for a server token listed in AGENTRUN_WORKSPACE_TOKENS, with AgentRun-Workspace and AgentRun-Caller `user:<name>`: the computers are that person's in that workspace. For a person who may no longer have them here. Ends each one's token, its connection and a run's hold on it, and a code not used yet. What each computer said of itself, its name too, is not kept.",
         "responses": {
           "200": {
             "description": "The computers removed.",
