@@ -49,8 +49,8 @@ export interface RecoveryOptions {
    * the message was in the log).
    */
   prompts?: boolean;
-  /** The most bytes (UTF-8) the note takes in all, but for the messages it carries (`pending`). Its prompts are quoted whole
-   *  within half of it (wholeMessages), then its newest calls; of the older ones, those that ended are counted, not told.
+  /** The most bytes (UTF-8) the note takes in all, but for the messages it carries (`pending`). Its prompts are quoted
+   *  within three quarters of it (promptLines), then its newest calls; of the older ones, those that ended are counted, not told.
    *  Absent: every call is told, and each prompt within `clipChars`. */
   maxBytes?: number;
   /** How much of a tool's output, input or error to quote. Default 1500 characters. */
@@ -73,12 +73,49 @@ export interface RecoveryNote {
 /** Whether the user wrote every one of `given`. */
 const allTheirs = (given: readonly Submission[]): boolean => given.every((s) => writerOf(s.origin) === 'user');
 /** The line above each of `given`: whose it is, the user's own too, so none reads as the writer's above it. None when all are the user's. */
-const writerLines = (given: readonly Submission[]): string[][] =>
-  given.map((s) => {
-    if (allTheirs(given)) return [];
+const writerLines = (given: readonly Submission[]): string[][] => {
+  const unnamed = allTheirs(given);
+  return given.map((s) => {
+    if (unnamed) return [];
     const writer = writerOf(s.origin);
     return [`(${writer === 'user' ? 'from the user' : writer}:)`];
   });
+};
+
+/** The most bytes of a line that says how many messages are left out in a place (`promptLines`): at most one follows each told. */
+const LEFT_OUT_BYTES = 70;
+
+/** `given` (messages with text) as the note quotes them, each under its writer's line: with `maxBytes`, whole within half of it
+ *  (wholeMessages), then the others in part within a quarter, the user's own first and the newer before the older; how many are
+ *  left out is said in their place. */
+function promptLines(given: readonly Submission[], max: number, options: RecoveryOptions): string[] {
+  const texts = given.map((s) => s.text!);
+  const writers = writerLines(given);
+  const part = (at: number) => [...writers[at]!, quote(clip(texts[at]!, max, options.crosses))];
+  if (options.maxBytes === undefined) return texts.flatMap((_, at) => part(at));
+  const size = (some: readonly string[]) => some.reduce((sum, line) => sum + Buffer.byteLength(line) + 1, 0);
+  const frame = 3 + (texts.length > 1 ? LEFT_OUT_BYTES : 0) + Math.max(0, ...writers.map(size));
+  const whole = wholeMessages(texts, Math.min(NOTE_MESSAGE_BYTES, Math.floor(options.maxBytes / 2)), options.crosses, 2, frame);
+  const told = new Map([...whole].map(([at, text]) => [at, [...writers[at]!, quote(text)]]));
+  let room = Math.floor(options.maxBytes / 4);
+  const rest = [...texts.keys()].reverse().filter((at) => !told.has(at));
+  const own = (at: number) => writerOf(given[at]!.origin) === 'user';
+  for (const at of [...rest.filter(own), ...rest.filter((at) => !own(at))]) {
+    const some = part(at);
+    if ((room -= size(some) + LEFT_OUT_BYTES) < 0) break;
+    told.set(at, some);
+  }
+  const lines: string[] = [];
+  let left = 0;
+  for (const at of texts.keys()) {
+    const some = told.get(at);
+    if (some === undefined) { left += 1; continue; }
+    if (left > 0) lines.push(`(${left} ${left === 1 ? 'message' : 'messages'} of that turn left out here)`);
+    left = 0;
+    lines.push(...some);
+  }
+  return lines;
+}
 
 /** The note for the open turn, or `undefined` if no turn is open. */
 export function recoveryNote(state: SessionState, options: RecoveryOptions = {}): RecoveryNote | undefined {
@@ -92,10 +129,7 @@ export function recoveryNote(state: SessionState, options: RecoveryOptions = {})
   ];
   if (options.prompts) {
     const given = turn.placed.flatMap((id) => state.submissions.find((s) => s.id === id && s.text) ?? []);
-    const texts = given.map((s) => s.text!);
-    const writers = writerLines(given);
-    const whole = options.maxBytes === undefined ? undefined : wholeMessages(texts, Math.min(NOTE_MESSAGE_BYTES, Math.floor(options.maxBytes / 2)), options.crosses, 2, 3);
-    if (texts.length) lines.push('', allTheirs(given) ? 'The user\'s message in that turn:' : 'The messages in that turn:', ...texts.flatMap((t, at) => [...writers[at]!, quote(whole?.get(at) ?? clip(t, max, options.crosses))]));
+    if (given.length) lines.push('', allTheirs(given) ? 'The user\'s message in that turn:' : 'The messages in that turn:', ...promptLines(given, max, options));
   }
   lines.push('');
   if (calls.length === 0) lines.push(options.ownTools ? 'The log records no tool call in that turn.' : 'No tool call had started in that turn.');

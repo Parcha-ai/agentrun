@@ -17,7 +17,9 @@
 //   the run's thread whatever id was sent, and `thread/list` lists it alone.
 // - A few read-only methods pass as asked. Every other is refused.
 // A turn that ended at its question to the person (ask_person) is one the harness cut, so app-server says it was
-// interrupted: clients are told it completed, and read the call back as the agent's question (atQuestion, told).
+// interrupted: clients are told it completed, and read the call back as the agent's question (atQuestion, told). The
+// host says which turns it cut (cutAtQuestion, kept in the run's log), and when it holds the session on one: the
+// question is then told as the agent's message (questionHeld).
 // app-server's notifications go to every client; its requests (a tool call, an approval) are the harness's to answer.
 import { randomUUID } from 'node:crypto';
 import { RpcError } from './app-server.js';
@@ -58,6 +60,8 @@ export interface AttachLink {
    *  the run's turn. */
   interrupt?(): Promise<boolean>;
   request(method: string, params: unknown): Promise<unknown>;
+  /** Kept in the run's log now: the host is about to cut the turn at its question. */
+  keepQuestionTurn?(record: QuestionTurn): Promise<void>;
 }
 
 /** What the harness reads of the hub while it drives (CodexHarnessOptions.attach). */
@@ -76,12 +80,19 @@ export interface AttachPoint {
   turnOver(): void;
   /** The drive started the Codex turn of submission `id` (app-server's answer to its turn/start), or it ended unstarted. */
   started(id: string, answer: unknown): void;
+  /** How the turn just stopped ended, once: a halted drive keeps it with its last lines. */
+  stoppedTurn?(): QuestionTurn | undefined;
 }
 
 /** The message ids the runner and the harness give their own words (a recovery note, "agentrun:continue", a background
  *  process's end, a retry's note), which app-server says back as the user message's `clientId`. Not "agentrun:input" and
  *  "agentrun:command:N": a person's words go in under those. A recovery can also carry submissions (see shown). */
 export const RUNNER_ID = /^(recover:|harness:|agentrun:(?!input$|command:))/;
+
+/** The run's log of how turns were ended early, so a later drive reads them as they were. */
+export const QUESTION_STREAM = 'codex.question';
+/** `stopped`: a stop that was not the question's cut. */
+export type QuestionTurn = { turn: string; stopped?: true };
 
 /** How long a session holds app-server after its last client left. */
 export const ATTACH_GRACE_MS = 30_000;
@@ -191,36 +202,66 @@ function bashCommandItem(raw: unknown): unknown {
 
 /** A thread's item as a client reads it back: a question that was asked, as the agent's message of its words (`asked`).
  *  One whose arguments give no words stays the call. */
-function toldItem(item: unknown, asked: (args: unknown) => string | undefined): unknown {
+function toldItem(item: unknown, reading: Reading): unknown {
   if (!asks(item)) return bashCommandItem(item);
-  const text = asked(item.arguments);
+  const text = reading.asked(item.arguments);
   if (text === undefined) return item;
   const { id, startedAtMs, completedAtMs } = item;
-  return { type: 'agentMessage', id, text, phase: null, memoryCitation: null, startedAtMs, completedAtMs };
+  // `agentrunAsked`: the run still waits on this one here, so `agentrun codex` need not say it again (codex-gap.mjs).
+  return { type: 'agentMessage', id, text, phase: null, memoryCitation: null, startedAtMs, completedAtMs, ...(id === reading.held ? { agentrunAsked: true } : {}) };
+}
+
+/** What a read of a thread needs to know of its questions. */
+interface Reading {
+  asked: (args: unknown) => string | undefined;
+  /** The host cut this turn at its question, whichever of its calls came last. */
+  cut: (turnId: unknown) => boolean;
+  /** A stop ended it: the calls it stopped are not in a read, so its question may look like its last item. */
+  stopped: (turnId: unknown) => boolean;
+  /** The question the session is held on now, by its item. */
+  held: unknown;
 }
 
 /** A turn of app-server's answer as a client reads it: its questions as messages, and one that ended at its question as
  *  completed. A summary view leaves tool calls out, so the last item of an interrupted one is read from app-server. */
-async function toldTurn(raw: unknown, link: AttachLink, threadId: string, asked: (args: unknown) => string | undefined): Promise<unknown> {
+async function toldTurn(raw: unknown, link: AttachLink, threadId: string, reading: Reading): Promise<unknown> {
   const turn = raw as Fields & { items?: unknown[] };
   if (!Array.isArray(turn.items)) return turn;
   const full = turn.itemsView === undefined || turn.itemsView === 'full';
   let items = turn.items;
   let last = items.at(-1);
-  if (turn.status === 'interrupted' && !full) {
-    // Unread (app-server could not say), the turn stays as app-server told it.
-    const read = await link.request('thread/items/list', { threadId, turnId: turn.id, sortDirection: 'desc', limit: 1 }).catch(() => undefined);
-    last = (read as { data?: { item?: unknown }[] } | undefined)?.data?.[0]?.item;
+  // A later app-server may read a cut turn back as still in progress: it ended, whatever it says.
+  const cut = turn.status !== 'completed' && reading.cut(turn.id);
+  if ((turn.status === 'interrupted' || cut) && !full) {
+    // Unread (app-server could not say), the turn stays as app-server told it. A turn the host cut may have calls
+    // after its question: the newest of them are looked through for it.
+    const read = await link.request('thread/items/list', { threadId, turnId: turn.id, sortDirection: 'desc', limit: cut ? QUESTION_BACK : 1 }).catch(() => undefined);
+    const newest = ((read as { data?: { item?: unknown }[] } | undefined)?.data ?? []).map((entry) => entry.item);
+    last = newest[0];
+    const question = cut ? newest.find(asks) : asks(last) ? last : undefined;
     // The question is the turn's final message, which a summary holds.
-    if (turn.itemsView === 'summary' && asks(last) && asked(last.arguments) !== undefined) items = [...items, last];
+    if (turn.itemsView === 'summary' && question && reading.asked(question.arguments) !== undefined) items = [...items, question];
   }
-  return { ...turn, items: items.map((item) => toldItem(item, asked)), ...(turn.status === 'interrupted' && asks(last) ? { status: 'completed' } : {}) };
+  return { ...turn, items: items.map((item) => toldItem(item, reading)), ...(cut || (turn.status === 'interrupted' && asks(last) && !reading.stopped(turn.id)) ? { status: 'completed' } : {}) };
 }
 
+/** Whether an answer to a read holds the question of item `id` as the agent's message. */
+function holdsQuestion(answer: unknown, id: unknown): boolean {
+  if (answer === null || typeof answer !== 'object') return false;
+  const one = answer as Fields;
+  return (one.type === 'agentMessage' && one.id === id) || Object.values(one).some((value) => holdsQuestion(value, id));
+}
+
+/** The requests that read a thread back. */
+const READS = new Set(['thread/resume', 'thread/read', 'thread/turns/list', 'thread/items/list']);
+
+/** How far back from its end a cut turn's question is looked for: the calls of one answer of the model's. */
+const QUESTION_BACK = 50;
+
 /** app-server's answer to a client's read of a thread (its turns, a page of them, or its items), as the client is told it. */
-async function told(answer: unknown, link: AttachLink, threadId: string, asked: (args: unknown) => string | undefined): Promise<unknown> {
+async function told(answer: unknown, link: AttachLink, threadId: string, reading: Reading): Promise<unknown> {
   const { thread, initialTurnsPage, data } = (answer ?? {}) as { thread?: { turns?: unknown }; initialTurnsPage?: { data?: unknown }; data?: unknown };
-  const turns = (list: unknown[]) => Promise.all(list.map((turn) => toldTurn(turn, link, threadId, asked)));
+  const turns = (list: unknown[]) => Promise.all(list.map((turn) => toldTurn(turn, link, threadId, reading)));
   return {
     ...(answer as Fields),
     ...(Array.isArray(thread?.turns) ? { thread: { ...thread, turns: await turns(thread.turns) } } : {}),
@@ -228,7 +269,7 @@ async function told(answer: unknown, link: AttachLink, threadId: string, asked: 
     // A page of turns, or of items (`{ turnId, item }`).
     ...(Array.isArray(data) ? { data: await turns(data).then((list) => list.map((one) => {
       const entry = one as { item?: unknown };
-      return entry.item === undefined ? one : { ...entry, item: toldItem(entry.item, asked) };
+      return entry.item === undefined ? one : { ...entry, item: toldItem(entry.item, reading) };
     })) } : {}),
   };
 }
@@ -294,6 +335,18 @@ export class CodexAttachHub implements AttachPoint {
   /** The running turn's last item as its notifications say, and whether it is a question that was asked: app-server's
    *  `turn/completed` carries no items. */
   private last: { turn: unknown; item: unknown; asked: boolean } | undefined;
+  /** The turns the host cut at their question, and those stopped otherwise. */
+  private readonly cuts = new Set<string>();
+  private readonly stops = new Set<string>();
+  /** The last stop, until the halted drive has it for the log. */
+  private stoppedNow: QuestionTurn | undefined;
+  /** The running turn's newest question that was asked. */
+  private question: { turn: unknown; item: Fields } | undefined;
+  /** The turn that ended at its question, and the clients that heard it end and have had no answer with the question
+   *  since: the others have it from their read. */
+  private endedAsking: { threadId: unknown; turn: unknown; item: Fields; clients: Set<AttachClient> } | undefined;
+  /** The item of the question the session is held on. */
+  private held: unknown;
   /** Each client request waiting for a link: what refuses it alone (refuseRequests). */
   private readonly asking = new Set<(error: Error) => void>();
   /** Clients' turns not yet started, by submission id. */
@@ -306,7 +359,7 @@ export class CodexAttachHub implements AttachPoint {
    */
   /** `host`: the session's host signal, whose abort is a stop. `stopping`: a client is stopping the run's turn.
    * `asked`: the words of an ask_person call's question, from its arguments; undefined when they give none. */
-  constructor(private readonly options: { asked?: (args: unknown) => string | undefined; graceMs?: number; linkWaitMs?: number; host?: AbortSignal; wake?: () => void; stopping?: () => void; submissions?: () => readonly { id: string; text?: string }[]; children?: () => readonly string[]; log?: (message: string, fields?: Record<string, unknown>) => void } = {}) {
+  constructor(private readonly options: { questionTurns?: () => readonly QuestionTurn[]; asked?: (args: unknown) => string | undefined; graceMs?: number; linkWaitMs?: number; host?: AbortSignal; wake?: () => void; stopping?: () => void; submissions?: () => readonly { id: string; text?: string }[]; children?: () => readonly string[]; log?: (message: string, fields?: Record<string, unknown>) => void } = {}) {
     this.linked = this.waiting();
   }
 
@@ -429,14 +482,91 @@ export class CodexAttachHub implements AttachPoint {
     return warning(content.map((one) => (one?.type === 'text' ? String(one.text) : '')).join('\n'));
   }
 
+  /** The host is about to stop the running turn because it stands at its question (never for a person's stop). */
+  async cutAtQuestion(): Promise<void> {
+    const turn = this.turnId;
+    if (turn === undefined || this.stops.has(turn)) return;
+    this.cuts.add(turn);
+    await this.keep({ turn });
+  }
+
+  /** The session is about to be interrupted: unless that is the question's cut, the running turn was stopped. Nothing is
+   *  written here: a write the stop cuts off would end the drive's log before its last lines are kept. */
+  stopping(): void {
+    const turn = this.turnId;
+    if (turn === undefined || this.cuts.has(turn)) return;
+    this.stops.add(turn);
+    this.stoppedNow = { turn, stopped: true };
+  }
+
+  stoppedTurn(): QuestionTurn | undefined {
+    const record = this.stoppedNow;
+    this.stoppedNow = undefined;
+    return record;
+  }
+
+  private async keep(record: QuestionTurn): Promise<void> {
+    try {
+      await this.live?.keepQuestionTurn?.(record);
+    } catch (error) {
+      this.options.log?.('codex attach: how a turn ended could not be kept', { error: String((error as Error)?.message ?? error).slice(0, 200) });
+    }
+  }
+
+  private cut(turn: unknown): boolean {
+    return typeof turn === 'string' && (this.cuts.has(turn) || (this.options.questionTurns?.().some((one) => one.turn === turn && !one.stopped) ?? false));
+  }
+
+  private stopped(turn: unknown): boolean {
+    return typeof turn === 'string' && (this.stops.has(turn) || (this.options.questionTurns?.().some((one) => one.turn === turn && one.stopped === true) ?? false));
+  }
+
+  /** The host holds the session on the turn's question (its browser is open, say), so no client's socket closes and none
+   *  reads the thread again by itself: the question is told now, as the agent's message. Once, to those that heard the
+   *  turn end. */
+  questionHeld(): void {
+    const ended = this.endedAsking;
+    this.endedAsking = undefined;
+    if (!ended) return;
+    this.held = ended.item.id;
+    const item = toldItem(ended.item, this.reading());
+    if (item === ended.item) return;
+    const { startedAtMs, completedAtMs } = ended.item;
+    // No drive may be linked now: the stop ended the one that ran the turn.
+    const on = { threadId: ended.threadId, turnId: ended.turn };
+    const messages = [
+      { method: 'item/started', params: { ...on, item, startedAtMs } },
+      { method: 'item/completed', params: { ...on, item, completedAtMs } },
+    ];
+    // A read still under way may bring it too: twice under one id rather than not at all.
+    for (const client of new Set([...ended.clients, ...this.resuming.keys()])) {
+      // One still resuming is sent it after its resume's answer.
+      const kept = this.resuming.get(client)?.kept;
+      if (kept) kept.push(...messages);
+      else if (this.subscribed.has(client)) for (const message of messages) this.deliver(client, message);
+    }
+  }
+
+  private reading(): Reading {
+    return { asked: this.options.asked ?? (() => undefined), cut: (turn) => this.cut(turn), stopped: (turn) => this.stopped(turn), held: this.held };
+  }
+
   /** A notification of the run's own turn, as clients are told it: one that ended at its question, as completed. */
   private atQuestion(notification: { method: string; params?: unknown }): { method: string; params?: unknown } {
     const { method } = notification;
     const params = notification.params as { turnId?: unknown; item?: { id?: unknown }; turn?: { id?: unknown; status?: unknown } } | undefined;
     if (method === 'item/started') this.last = { turn: params?.turnId, item: params?.item?.id, asked: false };
-    else if (method === 'item/completed' && this.last && this.last.item === params?.item?.id) this.last.asked = asks(params?.item);
-    else if (method === 'turn/completed' && params?.turn?.status === 'interrupted' && this.last?.asked && this.last.turn === params.turn.id) {
-      return { method, params: { ...params, turn: { ...params.turn, status: 'completed' } } };
+    else if (method === 'item/completed') {
+      if (this.last && this.last.item === params?.item?.id) this.last.asked = asks(params?.item);
+      if (asks(params?.item)) this.question = { turn: params?.turnId, item: params!.item as Fields };
+    } else if (method === 'turn/started') this.question = this.endedAsking = this.held = undefined;
+    else if (method === 'turn/completed') {
+      const turn = params?.turn?.id;
+      const atQuestion = params?.turn?.status === 'interrupted' && (this.cut(turn) || (this.last?.asked === true && this.last.turn === turn && !this.stopped(turn)));
+      if (this.question?.turn === turn && this.question && (atQuestion || params?.turn?.status === 'completed')) {
+        this.endedAsking = { threadId: (params as { threadId?: unknown }).threadId, turn, item: this.question.item, clients: new Set([...this.subscribed, ...this.resuming.keys()]) };
+      }
+      if (atQuestion) return { method, params: { ...params, turn: { ...params!.turn, status: 'completed' } } };
     }
     return notification;
   }
@@ -547,6 +677,9 @@ export class CodexAttachHub implements AttachPoint {
         void this.answer(method, message.params, door, own, took).then(
           (result) => {
             if (open) this.deliver(client, { id, result });
+            // A client that was sent the question by a read is not told it live too.
+            const ended = this.endedAsking;
+            if (ended && child === undefined && READS.has(method) && holdsQuestion(result, ended.item.id)) ended.clients.delete(client);
             settled(method === 'thread/resume' && (this.unsubscribes.get(client) ?? 0) === asOf);
           },
           (error: unknown) => {
@@ -678,7 +811,7 @@ export class CodexAttachHub implements AttachPoint {
     if (method !== 'initialize' && !CLIENT_METHODS.includes(method)) throw new Refused(METHOD_NOT_FOUND, `agentrun: ${method.slice(0, 80)} is not offered to an attached client`);
     const link = await this.whenLinked(true);
     const threadId = this.childOf(params) ?? link.threadId;
-    const readBack = async (answered: unknown) => shortOutputs(await told(answered, link, threadId, this.options.asked ?? (() => undefined)));
+    const readBack = async (answered: unknown) => shortOutputs(await told(answered, link, threadId, this.reading()));
     switch (method) {
       case 'initialize':
         return link.init;

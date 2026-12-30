@@ -55,6 +55,8 @@ export interface AttachableSession {
   readonly turning?: boolean;
   /** A Claude session's background commands alive now (the hub's `background`): each list replaces the last. */
   background?(tasks: readonly { task_id: string; description: string }[]): void;
+  /** A Claude session's own notice to every client (the hub's `said`): `keep` also sends it once to each client that joins later. */
+  said?(words: string, options?: { readonly keep?: boolean }): void;
 }
 
 /** The run's ways in for a client: its message (the run's next turn, under the client's id, from the person the server
@@ -129,6 +131,9 @@ export interface RunFront {
   busy(): boolean;
   /** The notice (RunFrontOptions.notice), read now and sent to a client whose thread was answered, if one is attached. */
   tell(): void;
+  /** A notice that holds for the rest of this front: sent once to every client attached now and to each that joins later.
+   *  Calling it again once set does nothing. */
+  say(words: string): void;
   /** Whether a client's stop is kept for the message of this id, whose turn has not begun (unbegun-messages.ts). */
   stopped(id: string): boolean;
   /** The turn of a client's message has begun, or none will. True when a stop was kept for it: the turn is stopped at once. */
@@ -342,6 +347,15 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
     telling = undefined;
     tellNotice();
   };
+  /** A notice that holds for the rest of this front (RunFront.say): sent once to every joined client and to each that
+   *  joins later. */
+  let heldWords: string | undefined;
+  const toldHeld = new WeakSet<WebSocket>();
+  const tellHeld = (ws: WebSocket, sendOne: (words: string, sent: () => void) => boolean): void => {
+    if (heldWords === undefined || toldHeld.has(ws)) return;
+    toldHeld.add(ws);
+    sendOne(heldWords, () => {});
+  };
   const openedAt = Date.now();
   let joined = false;
   let leftAt = opts.heldSinceEnd ? openedAt : -Infinity;
@@ -461,8 +475,10 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
       // Its thread answered: the notice goes on that thread, after the answer.
       const threadId = answers === "thread/start" || answers === "thread/resume" ? (message.result as { thread?: { id?: unknown } } | undefined)?.thread?.id : undefined;
       if (typeof threadId === "string") {
-        noticed.set(ws, (words, sent) => toClient({ method: "warning", params: { threadId, message: words }, emittedAtMs: Date.now() }, sent));
+        const tellOne = (words: string, sent: () => void) => toClient({ method: "warning", params: { threadId, message: words }, emittedAtMs: Date.now() }, sent);
+        noticed.set(ws, tellOne);
         tellNotice();
+        tellHeld(ws, tellOne);
       }
     } }, caller === undefined ? opts.door : { submit: (text, id) => opts.door.submit(text, id, caller), interrupt: (named) => opts.door.interrupt(named) });
     let gone = false;
@@ -702,6 +718,15 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
     promised: () => void (promised = true),
     idle: (now = Date.now()) => idleMs !== Infinity && shells.size === 0 && !working() && (opts.woken === true && !joined ? !waited(now) || now - usedAt >= idleMs : now - usedAt >= idleMs && present(now)),
     tell: tellNotice,
+    say: (words: string) => {
+      if (heldWords !== undefined) return;
+      heldWords = words;
+      if (opts.screen) {
+        opts.session.said?.(words, { keep: true });
+        return;
+      }
+      for (const [ws, tellOne] of noticed) tellHeld(ws, tellOne);
+    },
     stopped: unbegun.stopped,
     begun: unbegun.begun,
     close: async (end = SESSION_GONE) => {

@@ -1544,12 +1544,12 @@ function codexMessages(data) {
 }
 
 /** The lines of Codex's rollout that the run's session holds in its mirror, read from the run's journal. */
-async function mirroredLines(store, runId) {
+async function mirroredLines(store, runId, of = "rollout:") {
   const lines = [];
   for await (const entries of rawConversations(store.readJournal(runId), BACKGROUND_CONTEXT)) {
     for (const { kind, data } of entries) {
       if (kind !== "kernel.start" || data?.name !== "journal") continue;
-      for (const [name, stream] of Object.entries(data.input?.streams ?? {})) if (name.startsWith("rollout:")) lines.push(...stream.entries);
+      for (const [name, stream] of Object.entries(data.input?.streams ?? {})) if (name.startsWith(of)) lines.push(...stream.entries);
     }
   }
   return lines;
@@ -1590,6 +1590,9 @@ test("an attached TUI's Esc early in a run's first turn keeps its thread: the ne
   assert.equal((await tui.ask("thread/resume", { threadId: "any" })).result?.thread?.id, thread, "the same thread, resumed");
   // The mirror's reader above sees lines where there are some: the 0 before the stop was no blind look.
   assert.ok((await mirroredLines(store, id)).length > 0, "the mirror, after the stop");
+  const stops = await mirroredLines(store, id, "codex.question");
+  assert.equal(stops.length, 1, "the stop is in the run's log, once");
+  assert.ok(JSON.stringify(stops[0]).includes(turnId) && JSON.stringify(stops[0]).includes('"stopped":true'), JSON.stringify(stops[0]));
   await tui.close();
 });
 
@@ -2347,6 +2350,112 @@ test("a runner closing on a codex run in its own process with a TUI attached, a 
   assert.equal(askedWith(gw, "and now"), 1);
   assert.equal(gw.seen.length, 3);
 });
+
+// A question asked while the run's session is held open: the faux browser keeps the claim for the person's answer.
+const FAUX_BROWSER = new URL("./fixtures/faux-browser.mjs", import.meta.url).pathname;
+const toolCall = (name, args, n) => ({ type: "function_call", id: `fc_${n}`, call_id: `call_${n}`, name, arguments: JSON.stringify(args), status: "completed" });
+const answers = (n, calls) => [
+  { type: "response.created", response: { id: `resp_${n}`, object: "response", status: "in_progress" } },
+  ...calls.map((item, output_index) => ({ type: "response.output_item.done", output_index, item })),
+  { type: "response.completed", response: { id: `resp_${n}`, object: "response", status: "completed", output: calls, usage: USAGE } },
+].map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join("");
+const WHICH = { questions: [{ question: "Which colour?", options: [{ label: "Blue" }, { label: "Green" }] }] };
+const WORDS = "Which colour? [Blue, Green]";
+const ask = () => toolCall("ask_person", WHICH, "ask");
+const look = () => toolCall("snapshot", {}, "look");
+// A call that cannot end by itself: it waits for a person.
+const slow = () => toolCall("browser_request_handoff", { request_id: randomUUID(), instruction: "Sign in.", completion_condition: "The page is shown." }, "slow");
+
+/** A run whose model opens a browser, then answers with `calls`, and after that in words; two clients on it. */
+async function held(t, calls, clients = 1, more = {}) {
+  let requests = 0;
+  const gw = createServer(async (req, res) => {
+    if (stranger(req, res, { own: (path) => path.startsWith("/v1/") })) return;
+    for await (const _ of req);
+    const n = ++requests;
+    res.writeHead(200, { "content-type": "text/event-stream" }).end(n === 1 ? answers(1, [toolCall("snapshot", {}, "open")]) : n === 2 ? answers(2, calls) : said(n));
+  });
+  await new Promise((resolve) => gw.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => gw.close(resolve)));
+  const log = join(await scratch(t), "browser.jsonl");
+  withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), AGENT_MODEL_BASE_URL: `http://127.0.0.1:${gw.address().port}`, AGENT_MODEL: "gpt-test", AGENT_MODEL_API_KEY: GATEWAY_KEY, AGENT_MODEL_PRICE: "1,2,0.5", BROWSERBASE_API_KEY: "fake-test-key", BROWSERBASE_PROJECT_ID: "fake-project", FAUX_BROWSER_LOG: log }, ["AGENTRUN_EXPERIMENTAL_CODEX_TUI", "AGENTRUN_CODEX_STANDIN", "AGENTRUN_SERVE_CODEX_STANDIN"]);
+  // The runner's own switches load the faux browser; the server's model stays the gateway.
+  const { api, url, token } = await serve(t, { faux: undefined, ...more, envWith: { AGENTRUN_SERVE_FAUX: new URL("./fixtures/faux-browse-ask-browse.mjs", import.meta.url).pathname, AGENTRUN_SERVE_FAUX_BROWSER: FAUX_BROWSER } });
+  assert.equal((await api("POST", "/agents", agent("coder", { harness: "codex", tools: ["browser", "ask_person"] }))).status, 201);
+  const run = await api("POST", "/agents/coder/runs", { input: { content: "" } });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  const id = run.body.run_id;
+  const join_ = async () => {
+    const tui = await attachWhenUp(t, url, token, id);
+    await tui.ask("initialize", { clientInfo: { name: "codex-tui", version: "0" } });
+    tui.thread = (await tui.ask("thread/resume", { threadId: "any" })).result.thread;
+    return tui;
+  };
+  const tuis = [];
+  for (let n = 0; n < clients; n++) tuis.push(await join_());
+  const threadId = tuis[0].thread.id;
+  await tuis[0].ask("turn/start", { threadId, clientUserMessageId: "tui-1", input: [{ type: "text", text: "paint it" }] });
+  return { api, id, tuis, join: join_, threadId };
+}
+
+const told = (tui) => tui.got.filter((m) => m.method === "item/completed" && m.params.item.type === "agentMessage" && m.params.item.text === WORDS);
+const ends = (tui) => tui.got.filter((m) => m.method === "turn/completed").map((m) => m.params.turn.status);
+const readBack = async (tui, threadId) => (await tui.ask("thread/read", { threadId, includeTurns: true })).result.thread.turns;
+const wordsIn = (turns) => turns.flatMap((turn) => turn.items).filter((item) => item.text === WORDS).length;
+
+for (const [name, calls, clients, more] of [
+  ["one client", () => [ask()], 1],
+  ["two clients", () => [ask()], 2],
+  ["the question first and another call later", () => [ask(), look()], 1],
+  ["another call first and the question later", () => [look(), ask()], 1],
+  ["in a run's own process", () => [ask()], 1, { childRuns: {} }],
+]) {
+  test(`the pinned Codex: a question asked while the session is held open is told as the agent's message, once, and read back once (${name})`, { timeout: 180_000, skip: noCodex }, async (t) => {
+    const w = await held(t, calls(), clients, more);
+    for (const tui of w.tuis) await until(() => ends(tui).length >= 1, "the turn ends", 60_000);
+    await until(async () => (await w.api("GET", `/runs/${w.id}`)).body.status === "input_required", "the run waits on its question", 60_000);
+    for (const tui of w.tuis) {
+      assert.deepEqual(ends(tui), ["completed"]);
+      assert.equal(told(tui).length, 1, "told once");
+      assert.equal(told(tui)[0].params.item.agentrunAsked, true);
+    }
+    const later = await w.join();
+    assert.equal(wordsIn(later.thread.turns), 1);
+    const turns = await readBack(w.tuis[0], w.threadId);
+    assert.deepEqual([turns.map((turn) => turn.status), wordsIn(turns)], [["completed"], 1]);
+    for (const itemsView of ["summary", "full"]) {
+      const listed = (await later.ask("thread/turns/list", { threadId: w.threadId, itemsView })).result.data;
+      assert.deepEqual([listed.map((turn) => turn.status), wordsIn(listed)], [["completed"], 1], itemsView);
+    }
+    assert.equal(told(w.tuis[0]).length, 1, "a read says nothing again live");
+    if (name !== "the question first and another call later") return;
+    // A later session reads the turn from the run's log as this one did.
+    for (const tui of [...w.tuis, later]) await tui.close();
+    assert.equal((await w.api("POST", `/runs/${w.id}/messages`, { content: "blue" })).status, 202);
+    await until(async () => (await w.api("GET", `/runs/${w.id}`)).body.status === "completed", "the answer ends the run", 60_000);
+    assert.equal((await w.api("POST", `/runs/${w.id}/messages`, { content: "again" })).status, 202);
+    const after = await w.join();
+    const again = await readBack(after, w.threadId);
+    assert.deepEqual([again[0].status, wordsIn([again[0]])], ["completed", 1]);
+    assert.ok(!again[0].items.some((item) => item.agentrunAsked), "answered: no longer marked as waited on");
+  });
+}
+
+test("the pinned Codex: a person's stop while a call beside the question still runs reads as interrupted, live and read back", { timeout: 180_000, skip: noCodex }, async (t) => {
+  const w = await held(t, [ask(), slow()]);
+  const [tui] = w.tuis;
+  const started = () => tui.got.find((m) => m.method === "item/started" && m.params.item.tool === "browser_request_handoff");
+  await until(() => started() && tui.got.some((m) => m.method === "item/completed" && m.params.item.tool === "ask_person"), "the question asked, the other call running", 60_000);
+  await tui.ask("turn/interrupt", { threadId: w.threadId, turnId: started().params.turnId });
+  await until(() => ends(tui).length >= 1, "the turn ends", 60_000);
+  assert.deepEqual(ends(tui), ["interrupted"]);
+  assert.equal(told(tui).length, 0);
+  assert.equal((await tui.ask("turn/start", { threadId: w.threadId, clientUserMessageId: "tui-2", input: [{ type: "text", text: "go on" }] })).error, undefined);
+  await until(() => ends(tui).length >= 2, "the next turn ends", 60_000);
+  const turns = await readBack(tui, w.threadId);
+  assert.deepEqual(turns.map((turn) => turn.status), ["interrupted", "completed"], JSON.stringify(turns[0].items));
+});
+
 
 test("a joined terminal can interrupt the run while its bash command is on screen", async (t) => {
   const stops = [];
