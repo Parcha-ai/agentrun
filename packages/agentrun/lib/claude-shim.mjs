@@ -567,7 +567,8 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     last = "starts";
     streamed({ type: "message_start", message: begun(randomUUID(), []) });
   };
-  // The messages whose turn this terminal saw end, or whose stopped answer it was given: a history names that answer again.
+  // The messages whose stopped answer is not to be drawn from a history: this terminal saw their turn end, or was given the
+  // answer, or something typed here stands below them.
   // `drewCut`: the answers drawn as stopped here since the last turn's end, as far as their pieces came.
   const ended = new Set();
   const drewCut = [];
@@ -1118,6 +1119,8 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       return void sendFrame({ event: payload });
     }
     if (payload.type !== "user") return undefined;
+    // The TUI draws it below all that is on the screen: an answer stopped in a turn up there has no place left.
+    for (const id of [...uuids, ...typed.keys()]) ended.add(id);
     if (CLEARS.test(textOf(payload.message?.content).trim())) return CLEAR_REFUSAL;
     // Before anything wakes or reaches the run.
     if (Array.isArray(payload.message?.content) && payload.message.content.some((block) => block?.type !== "text")) return TEXT_ONLY;
