@@ -831,8 +831,10 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         // As close: a held drive's cleanup is in before the interrupt returns (the drive it halted, not one a client wakes after).
         async interrupt() {
           const held = driving;
-          await hub?.stopping();
+          // Beside the interrupt, not ahead of it: from this call on the session is stopping, and a message waits for its end.
+          const kept = hub?.stopping();
           await session.interrupt();
+          await kept;
           await held?.done.catch(() => {});
         },
         close: session.close,
