@@ -457,6 +457,10 @@ export interface ModelPort {
    *  body the session's model proxy forwards, given here before the body is measured or sent, comes back with every
    *  secret the host holds cut out of it. Absent: the body goes as its policy shaped it. */
   cutRequest?(text: string): string;
+  /** The host's cut of a value that a message says over several of a CLI's transcript records, one to a block under the
+   *  message's one id: `records`, handed over in the order they are written, with what each holds of it cut, from the
+   *  second on where the first went before. Each string is still `cutRequest`'s to cut. Absent: each record is cut alone. */
+  cutRecords?<T>(records: readonly T[]): readonly T[];
 }
 
 /** A request about to take its host's note, as its client sent it: its input bound (the provider's count or the local
@@ -533,7 +537,18 @@ export interface SessionIO {
   /** What the host has to say to the model beside the session's next message. A harness that keeps its own conversation
    *  reads it whenever it sends one (a person's, or its own that takes a cut turn up again). Absent: nothing. */
   hostNotes?: HostNotes;
+  /** Where no cut of a tool result may stand (CutSpan): inside the values the host keeps secret. A harness's tool bridge
+   *  takes it (ToolBridgeOptions.crosses). Absent: a result is cut at its bound. */
+  crosses?: CutSpan;
+  /** Asked when the harness's own process failed a turn with nobody stopping it: whether the host closes, or begins to at
+   *  once. A platform that stops a machine may signal every process in it, the harness's beside the host's. Yes: the host
+   *  hands the session on, so the turn is left open for its next opening to recover, never ended failed. Absent: no. */
+  hostCloses?(): Promise<boolean>;
 }
+
+/** The span of `text` no cut may stand inside that covers place `at` (its start < `at` < its end), undefined when none
+ *  does, or 'unread' when the host could not read there. */
+export type CutSpan = (text: string, at: number) => readonly [number, number] | undefined | 'unread';
 
 /** The host's own words to the model, said once and kept in the conversation (SessionIO.hostNotes). */
 export interface HostNotes {
@@ -790,6 +805,9 @@ export interface AdapterFacts {
    *  holds the turn, and only its model calls again (a CLI). Absent: a restart reruns a replay-safe call, by the
    *  kernel's rule. */
   readonly rerunsStarted?: false;
+  /** An answer a stop cuts while it is written is not in its conversation afterwards: a host tells the model what it had
+   *  written. Absent: it keeps the cut answer, or nothing says it drops it. */
+  readonly dropsCutAnswer?: true;
   /** Its own sub-agents, which the host counts, checks, saves and shows. Absent: it has none, and the host offers none. */
   readonly subagents?: SubagentFacts;
   /** How many times the harness resumes an answer its model's output limit cut, itself, inside one turn (a CLI's own

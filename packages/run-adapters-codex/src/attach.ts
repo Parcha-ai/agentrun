@@ -16,6 +16,8 @@
 // - `thread/start` and `thread/fork` are refused: a new conversation is a new run. `thread/resume` and `thread/read` name
 //   the run's thread whatever id was sent, and `thread/list` lists it alone.
 // - A few read-only methods pass as asked. Every other is refused.
+// A turn that ended at its question to the person (ask_person) is one the harness cut, so app-server says it was
+// interrupted: clients are told it completed, and read the call back as the agent's question (atQuestion, told).
 // app-server's notifications go to every client; its requests (a tool call, an approval) are the harness's to answer.
 import { randomUUID } from 'node:crypto';
 import { RpcError } from './app-server.js';
@@ -84,6 +86,10 @@ export const ATTACH_GRACE_MS = 30_000;
 export const LINK_WAIT_MS = 120_000;
 /** A client's message id kept as the submission's id when it is one of these; else the hub makes one. */
 export const CLIENT_ID = /^[A-Za-z0-9_-]{1,64}$/;
+/** The submission's id of a client's message sent again as a turn of its own (adapter.ts): the client's id, then a new one. */
+const SENT_AGAIN = /^([A-Za-z0-9_-]{1,64}):[0-9a-f-]{36}$/;
+/** The id a client gave the message of submission `id`: a TUI takes a message off its waiting list by it. */
+const givenId = (id: string) => SENT_AGAIN.exec(id)?.[1] ?? id;
 /** The words a new conversation is refused with. */
 /** A stop or a correction naming a turn that is not the one running. */
 export const NOT_RUNNING = 'agentrun: that turn is not running';
@@ -134,6 +140,58 @@ export function shortOutputs(answer: unknown): unknown {
     return item;
   };
   return short(answer);
+}
+
+type Fields = Record<string, unknown>;
+
+/** A question to the person that was asked: an ask_person call that finished, and was not refused. */
+function asks(item: unknown): item is Fields {
+  const call = item as { type?: unknown; tool?: unknown; status?: unknown; success?: unknown } | null | undefined;
+  return call?.type === 'dynamicToolCall' && call.tool === 'ask_person' && call.status === 'completed' && call.success !== false;
+}
+
+/** A thread's item as a client reads it back: a question that was asked, as the agent's message of its words (`asked`).
+ *  One whose arguments give no words stays the call. */
+function toldItem(item: unknown, asked: (args: unknown) => string | undefined): unknown {
+  if (!asks(item)) return item;
+  const text = asked(item.arguments);
+  if (text === undefined) return item;
+  const { id, startedAtMs, completedAtMs } = item;
+  return { type: 'agentMessage', id, text, phase: null, memoryCitation: null, startedAtMs, completedAtMs };
+}
+
+/** A turn of app-server's answer as a client reads it: its questions as messages, and one that ended at its question as
+ *  completed. A summary view leaves tool calls out, so the last item of an interrupted one is read from app-server. */
+async function toldTurn(raw: unknown, link: AttachLink, threadId: string, asked: (args: unknown) => string | undefined): Promise<unknown> {
+  const turn = raw as Fields & { items?: unknown[] };
+  if (!Array.isArray(turn.items)) return turn;
+  const full = turn.itemsView === undefined || turn.itemsView === 'full';
+  let items = turn.items;
+  let last = items.at(-1);
+  if (turn.status === 'interrupted' && !full) {
+    // Unread (app-server could not say), the turn stays as app-server told it.
+    const read = await link.request('thread/items/list', { threadId, turnId: turn.id, sortDirection: 'desc', limit: 1 }).catch(() => undefined);
+    last = (read as { data?: { item?: unknown }[] } | undefined)?.data?.[0]?.item;
+    // The question is the turn's final message, which a summary holds.
+    if (turn.itemsView === 'summary' && asks(last) && asked(last.arguments) !== undefined) items = [...items, last];
+  }
+  return { ...turn, items: items.map((item) => toldItem(item, asked)), ...(turn.status === 'interrupted' && asks(last) ? { status: 'completed' } : {}) };
+}
+
+/** app-server's answer to a client's read of a thread (its turns, a page of them, or its items), as the client is told it. */
+async function told(answer: unknown, link: AttachLink, threadId: string, asked: (args: unknown) => string | undefined): Promise<unknown> {
+  const { thread, initialTurnsPage, data } = (answer ?? {}) as { thread?: { turns?: unknown }; initialTurnsPage?: { data?: unknown }; data?: unknown };
+  const turns = (list: unknown[]) => Promise.all(list.map((turn) => toldTurn(turn, link, threadId, asked)));
+  return {
+    ...(answer as Fields),
+    ...(Array.isArray(thread?.turns) ? { thread: { ...thread, turns: await turns(thread.turns) } } : {}),
+    ...(Array.isArray(initialTurnsPage?.data) ? { initialTurnsPage: { ...initialTurnsPage, data: await turns(initialTurnsPage.data) } } : {}),
+    // A page of turns, or of items (`{ turnId, item }`).
+    ...(Array.isArray(data) ? { data: await turns(data).then((list) => list.map((one) => {
+      const entry = one as { item?: unknown };
+      return entry.item === undefined ? one : { ...entry, item: toldItem(entry.item, asked) };
+    })) } : {}),
+  };
 }
 
 const METHOD_NOT_FOUND = -32601;
@@ -190,6 +248,9 @@ export class CodexAttachHub implements AttachPoint {
   private graceTimer: ReturnType<typeof setTimeout> | undefined;
   /** The Codex turn running, as app-server's notifications say (`turn/started` to its end). */
   private turnId: string | undefined;
+  /** The running turn's last item as its notifications say, and whether it is a question that was asked: app-server's
+   *  `turn/completed` carries no items. */
+  private last: { turn: unknown; item: unknown; asked: boolean } | undefined;
   /** Each client request waiting for a link: what refuses it alone (refuseRequests). */
   private readonly asking = new Set<(error: Error) => void>();
   /** Clients' turns not yet started, by submission id. */
@@ -200,8 +261,9 @@ export class CodexAttachHub implements AttachPoint {
    * repeated id is replaced, as the session would replace it, before its start is waited on.
    * `children`: the sub-agents' threads the session's log holds, known before a drive links.
    */
-  /** `host`: the session's host signal, whose abort is a stop. `stopping`: a client is stopping the run's turn. */
-  constructor(private readonly options: { graceMs?: number; linkWaitMs?: number; host?: AbortSignal; wake?: () => void; stopping?: () => void; submissions?: () => readonly { id: string; text?: string }[]; children?: () => readonly string[]; log?: (message: string, fields?: Record<string, unknown>) => void } = {}) {
+  /** `host`: the session's host signal, whose abort is a stop. `stopping`: a client is stopping the run's turn.
+   * `asked`: the words of an ask_person call's question, from its arguments; undefined when they give none. */
+  constructor(private readonly options: { asked?: (args: unknown) => string | undefined; graceMs?: number; linkWaitMs?: number; host?: AbortSignal; wake?: () => void; stopping?: () => void; submissions?: () => readonly { id: string; text?: string }[]; children?: () => readonly string[]; log?: (message: string, fields?: Record<string, unknown>) => void } = {}) {
     this.linked = this.waiting();
   }
 
@@ -279,7 +341,8 @@ export class CodexAttachHub implements AttachPoint {
     if (method === 'warning') return [];
     const params = notification.params as { threadId?: unknown; item?: { type?: unknown; id?: string; clientId?: unknown; content?: unknown } } | undefined;
     const item = params?.item;
-    if ((method !== 'item/started' && method !== 'item/completed') || item?.type !== 'userMessage' || typeof item.clientId !== 'string' || !RUNNER_ID.test(item.clientId)) return [{ method, ...(notification.params === undefined ? {} : { params: notification.params }) }];
+    if ((method !== 'item/started' && method !== 'item/completed') || item?.type !== 'userMessage' || typeof item.clientId !== 'string') return [{ method, ...(notification.params === undefined ? {} : { params: notification.params }) }];
+    if (!RUNNER_ID.test(item.clientId)) return [{ method, params: { ...params, item: { ...item, clientId: givenId(item.clientId) } } }];
 
     const content = Array.isArray(item.content) ? (item.content as { type?: unknown; text?: unknown }[]) : [];
     const warning = (message: string) => method === 'item/started' ? [] : [{ method: 'warning', params: { threadId: params?.threadId, message } }];
@@ -296,11 +359,23 @@ export class CodexAttachHub implements AttachPoint {
           const text = words[i]!;
           if (RUNNER_ID.test(clientId)) return warning(text);
           const id = i === 0 ? item.id : `${item.id}:${i}`;
-          return [{ method, params: { ...params, item: { ...item, id, clientId, content: [{ ...content[0], text }] } } }];
+          return [{ method, params: { ...params, item: { ...item, id, clientId: givenId(clientId), content: [{ ...content[0], text }] } } }];
         });
       }
     }
     return warning(content.map((one) => (one?.type === 'text' ? String(one.text) : '')).join('\n'));
+  }
+
+  /** A notification of the run's own turn, as clients are told it: one that ended at its question, as completed. */
+  private atQuestion(notification: { method: string; params?: unknown }): { method: string; params?: unknown } {
+    const { method } = notification;
+    const params = notification.params as { turnId?: unknown; item?: { id?: unknown }; turn?: { id?: unknown; status?: unknown } } | undefined;
+    if (method === 'item/started') this.last = { turn: params?.turnId, item: params?.item?.id, asked: false };
+    else if (method === 'item/completed' && this.last && this.last.item === params?.item?.id) this.last.asked = asks(params?.item);
+    else if (method === 'turn/completed' && params?.turn?.status === 'interrupted' && this.last?.asked && this.last.turn === params.turn.id) {
+      return { method, params: { ...params, turn: { ...params.turn, status: 'completed' } } };
+    }
+    return notification;
   }
 
   notify(notification: { method: string; params?: unknown }, child = false): void {
@@ -309,7 +384,7 @@ export class CodexAttachHub implements AttachPoint {
       // The run's turn is the main thread's alone.
     } else if (notification.method === 'turn/started' && typeof turn === 'string') this.turnId = turn;
     else if (notification.method === 'turn/completed' && turn === this.turnId) this.turnId = undefined;
-    for (const message of this.shown(notification)) {
+    for (const message of this.shown(child ? notification : this.atQuestion(notification))) {
       for (const resume of this.resuming.values()) resume.kept.push(message);
       // A client still resuming gets these after the answer.
       for (const client of this.subscribed) if (!this.resuming.has(client)) this.deliver(client, message);
@@ -532,6 +607,7 @@ export class CodexAttachHub implements AttachPoint {
     if (method !== 'initialize' && !CLIENT_METHODS.includes(method)) throw new Refused(METHOD_NOT_FOUND, `agentrun: ${method.slice(0, 80)} is not offered to an attached client`);
     const link = await this.whenLinked(true);
     const threadId = this.childOf(params) ?? link.threadId;
+    const readBack = async (answered: unknown) => shortOutputs(await told(answered, link, threadId, this.options.asked ?? (() => undefined)));
     switch (method) {
       case 'initialize':
         return link.init;
@@ -541,13 +617,13 @@ export class CodexAttachHub implements AttachPoint {
         if (threadId !== link.threadId && !link.children?.().get(threadId)) throw new Refused(INVALID_REQUEST, 'agentrun: that sub-agent is not working now: read its thread');
         // The run's thread as the session's app-server holds it: a client's own model, folder, policy or config are not
         // the run's to change. What it asks of the answer's shape (turns left out, its first page) it keeps.
-        return shortOutputs(await link.request('thread/resume', {
+        return readBack(await link.request('thread/resume', {
           ...(params.excludeTurns === true ? { excludeTurns: true } : {}),
           ...(params.initialTurnsPage && typeof params.initialTurnsPage === 'object' ? { initialTurnsPage: params.initialTurnsPage } : {}),
           threadId,
         }));
       case 'thread/read':
-        return shortOutputs(await link.request('thread/read', { ...withoutPaths(params), threadId }));
+        return readBack(await link.request('thread/read', { ...withoutPaths(params), threadId }));
       case 'thread/list': {
         // The run's thread, whatever the client filters on: a TUI's `resume --last` asks app-server's index only, for its
         // own sources and account, and the harness's thread is in neither. Read from the thread itself. A list of
@@ -565,7 +641,7 @@ export class CodexAttachHub implements AttachPoint {
       }
       case 'thread/turns/list':
       case 'thread/items/list':
-        return shortOutputs(await link.request(method, { ...withoutPaths(params), threadId }));
+        return readBack(await link.request(method, { ...withoutPaths(params), threadId }));
       default:
         // A folder a client names is on the runner, not in the run's computer: the session's own are used.
         return link.request(method, withoutPaths(params));

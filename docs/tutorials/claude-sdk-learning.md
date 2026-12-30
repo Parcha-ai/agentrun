@@ -2,7 +2,7 @@
 
 Wrap your existing `query` function, keep its options and tools, and give the backend agent a stable AgentRun id. Each fresh session receives the agent's learning (its owner's corrections, and promoted workflows through the bridge) before its first task. The application still starts the work and handles the stream.
 
-The published beta of `@parcha/agentrun-client` exports `/claude`. For this tested setup, [build and start the server](platform-sdk-runs.md#start-a-matching-server) and use the client from the same reviewed checkout. In your backend, run `npm install /path/to/agentrun/packages/client` with the path to that checkout. Keep your native SDK credentials and configure the server model before using `learning: true`. The executable example is tested against `@anthropic-ai/claude-agent-sdk` 0.3.355.
+The published beta of `@parcha/agentrun-client` exports `/claude`. For this tested setup, [build and start the server](platform-sdk-runs.md#start-a-matching-server) and use the client from the same reviewed checkout. In your backend, run `npm install /path/to/agentrun/packages/client` with the path to that checkout. Keep your native SDK credentials and configure the server model before using `learning: true`. The executable example is tested against `@anthropic-ai/claude-agent-sdk` 0.3.358.
 
 ## Change the call site
 

@@ -227,6 +227,7 @@ export function openCodeAdapter(options: OpenCodeAdapterOptions): AgentAdapter {
         ...(forward ? { fetch: forward } : {}),
         // The host's gate, asked by the kernel's tool bridge before anything of a call is written.
         ...(io.gate ? { gate: (call: GateCall) => io.gate!(call) } : {}),
+        ...(io.crosses ? { crosses: io.crosses } : {}),
         ...(io.hostNotes ? { hostNotes: io.hostNotes } : {}),
       }, (c) => void (control = c));
 
@@ -345,6 +346,8 @@ export function openCodeAdapter(options: OpenCodeAdapterOptions): AgentAdapter {
           const folded = drive.state();
           const sent = sentSubmissions(folded);
           const unsent = (recoveryNote(folded)?.turn.placed ?? []).filter((id) => !sent.has(id));
+          // Before the turn's end: lost in between, the turn is still open, and the next settle answers what is left.
+          if (options.stopped) await answerStoppedCalls(drive);
           await settleTurn(drive, { unsent, ...(options.opening === undefined ? {} : { host: options.opening }) });
           session.settled();
         },

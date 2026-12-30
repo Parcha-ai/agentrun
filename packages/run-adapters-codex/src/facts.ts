@@ -28,6 +28,9 @@ export const facts: AdapterFacts = Object.freeze<AdapterFacts>({
   // A call that started and ended is answered from the log on a resume, never run again. One cut off before its end runs
   // again only when it is replay-safe (the kernel released it: resumeUnstartedCalls); one that may not run twice is
   // answered interrupted. So rerunsStarted is not false.
+  // A `turn/interrupt` while an answer is written leaves none of it in the thread: the next request holds the message
+  // before it and then the next one (the pinned binary).
+  dropsCutAnswer: true,
   // An answer its output limit cut ends the turn: the harness ends it there, before Codex asks for the answer again.
   recoversCutAnswers: 0,
   // One run's memory, measured with the server's (serve's host.ts): Codex's app-server beside the run's process, which

@@ -708,7 +708,7 @@ export type ServeOptions = {
   feedsAt?: (url: string) => string | null | undefined;
   /** The server's store (store/index.ts), where the triggers and their firings live, with the agents they run as. Without
    *  it the trigger routes answer unavailable and nothing fires. */
-  store?: Pick<Store, "triggers" | "runs" | "agents" | "commands" | "runOfOrigin"> & Partial<Pick<Store, "liveViewers">>;
+  store?: Pick<Store, "triggers" | "runs" | "agents" | "commands" | "runOfOrigin" | "readJournal"> & Partial<Pick<Store, "liveViewers">>;
   /** A test's seam: the trigger sources this server has (default the registry, trigger-adapters.ts). */
   triggerAdapters?: readonly TriggerAdapter[];
   /** A test's seam: GitHub's API, which Connect GitHub converts its code with and asks of the App's installations
@@ -2709,9 +2709,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   });
   const pinnedOf = runRevisionSelector(agents.revision);
   const startDeps: StartDeps = {
-    heldNetwork: (kind, provider) => {
+    heldNetwork: (kind, provider, rule) => {
       const entry = claimRegistry().PROVIDERS.find(one => one.id === provider);
-      const policy = networkPolicy(kind, entry, boxAllow, explicitNetwork);
+      const policy = networkPolicy(kind, entry, rule.boxAllow, rule.boxAllowSet === true);
       if (policy.mode === "unknown") return undefined;
       return policy.managed_by === "vendor" ? "vendor" : policy.mode;
     },
@@ -5535,6 +5535,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         throw new Error("Incomplete held computer usage binding.");
       }
       return { hostScope: launch.hostScope, digest: launch.heldUsageDigest };
+    },
+    startedWith: async (runId) => {
+      const launch = await store.runs.launch(runId).then(row => readLaunchBody(row.body),
+        (error: unknown) => error instanceof StoreLaunchMissing ? undefined : Promise.reject(error));
+      return launch?.boxAllow === undefined ? undefined : { boxAllow: launch.boxAllow, set: launch.boxAllowSet === true };
     },
     launchNetwork: async (runId) => {
       const launch = await store.runs.launch(runId).then(row => readLaunchBody(row.body),

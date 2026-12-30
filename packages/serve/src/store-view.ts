@@ -1,3 +1,4 @@
+import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import {cliPolicyOf} from "./sdk/runs.js";
 // A run's served view, built from the one store (design 2.1): the same object GET /runs/{id} answered from the per-run
 // files, now composed from the store's row (store-reads/runs.ts), its journal (store-reads/journal.ts) and its learning end
@@ -6,6 +7,7 @@ import {cliPolicyOf} from "./sdk/runs.js";
 // onto. viewOverStore answers the run read, summaryOverStore the run list, momentOverStore the one acceptance each act reads.
 import { type DeviceKind, kindSpec } from "./device-kinds/index.js";
 import { showsPlace } from "./given-place.js";
+import { ASK_TOOL } from "./tools.js";
 import { idlePaused } from "./idle-pause.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { budgetStopOf, cutTurnRowOf, keptFailureCause, loginStopOf, planLimitBody, recordedCapRow, rootModelError, showsCapAnswer, type StopEvidence, stopEvidenceOf, wentOnFrom, withFailureReason } from "./end-evidence.js";
@@ -821,10 +823,15 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   // A run parked at its cap counts its raises not taken yet the same way: raised, it reads as going on from the raise's
   // row, never input_required again until its runner takes it (and parks it anew if the raise falls short). A message
   // counts for nothing there, nor at any park it was marked to wait out (`wakes: false`, as claimableIn reads it).
+  // A run opened again since a turn of it was stopped or broke off asks nobody, so there a trigger's message counts too: it
+  // is the one that opened it. Not once it parked since, for what no message answers. A subagent's entries, which come after
+  // the root's, say nothing here.
+  const lastOfRoot = records.entries.findLast(({ kind, conversationId }) => conversationId === ROOT_CONVERSATION_ID && (kind === KINDS.end || startsTurn(kind)));
+  const openedAgain = stored.state === "running" && lastOfRoot?.kind === KINDS.end && (lastOfRoot.data as { state?: unknown } | undefined)?.state === "stopped";
   const pending = (command: { kind: string; takenAt: number | null; refused: string | null; body: unknown }) => {
     const body = command.body as { answers?: unknown; wakes?: unknown } | null;
     return command.takenAt === null && command.refused === null &&
-    ((command.kind === "steer" && budget?.kind !== "budget" && (idlePaused(stored) || (body?.answers !== false && body?.wakes !== false))) || (command.kind === "raise" && budget?.kind === "budget"));
+    ((command.kind === "steer" && budget?.kind !== "budget" && (idlePaused(stored) || ((openedAgain || body?.answers !== false) && body?.wakes !== false))) || (command.kind === "raise" && budget?.kind === "budget"));
   };
   const submitted = terminal || row.kind !== "agentic" || working ? 0 : (await commandsNow()).filter(pending).length;
   const outcome = terminal ? STATUS_OF[row.state as Exclude<RunReadState, "running">] : undefined;
@@ -1650,7 +1657,7 @@ export function summaryOfView(view: Record<string, unknown>): Record<string, unk
  *  the clock alone (the ask it waits on expires, or LISTING_RETRY_MS after a build that could not read a sign-in
  *  or a tool report);
  *  and what outside the run it read (LISTING_HELD, LISTING_KEYED). Undefined for an unknown run. */
-export async function listingOverStore(store: Store, runId: string, deps: ViewDeps): Promise<RunListing | undefined> {
+export async function listingOverStore(store: Store, runId: string, deps: ViewDeps): Promise<(RunListing & { readonly questionInFlight?: true }) | undefined> {
   // Read before the passing ones: a token made between the two is then in the second list alone, which changes no digest.
   const lasting = deps.serverSecrets();
   const cut = listingDigest(lasting, deps.passingSecrets?.() ?? []);
@@ -1669,7 +1676,13 @@ export async function listingOverStore(store: Store, runId: string, deps: ViewDe
   // A report can recover the known subtotal while the total stays unknown, leaving the row's mark unchanged.
   const expiries = read.withheld || run.checked?.reports === null ? [...asks, (deps.now ?? Date.now)() + LISTING_RETRY_MS] : asks;
   const flags = (run.shownEnd && holdsForOk(run.shownEnd as Learning) ? LISTING_HELD : 0) | (status === "failed" && run.row.kind !== "workflow" ? LISTING_KEYED : 0);
+  // The result can precede settlement of the input, even while other calls in its round are still running.
+  // Settlement alone can then expose the question without a new entry. Only the in-memory lister needs this hint.
+  const questionInFlight = status === "working" && run.rows.findLast((row) =>
+    isMessageRow(row) || (row.kind === "tool_result" && row.tool_name === ASK_TOOL && row.tool_status === "success"),
+  )?.tool_name === ASK_TOOL;
   return {
+    ...(questionInFlight ? { questionInFlight: true } : {}),
     item: { ...summary, console_url: null, archived_at: null },
     cut,
     status,

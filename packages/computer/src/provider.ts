@@ -1,10 +1,10 @@
 // The provisioner: one per vendor. It makes, finds and ends computers; the daemon inside does the work.
-import type { ArchilTakeOver } from "./mount-archil.js";
+import type { ArchilForce, ArchilTakeOver } from "./mount-archil.js";
 import type { ImageSpec } from "./image-spec.js";
 import { createHash } from "node:crypto";
 import type { MountKind, MountReadBack, MountSpec } from "./mount.js";
 import type { ComputerClient, ComputerKind, ComputerOs, Group, HelloResult, NetworkFence } from "./protocol.js";
-import type { Result } from "./result.js";
+import type { ComputerErrorCode, Result } from "./result.js";
 import type { ScreenWatch, ScreenWatchHandlers, WatchOptions } from "./screen-watch.js";
 
 export type NetworkSpec = "none" | "open" | { allow: string[] };
@@ -574,6 +574,8 @@ export interface CreateContext extends CallContext {
 	/** EXPERIMENTAL. An agent's workspace on a workspace disk (a mount with view) found held at its mount: the server's
 	 *  takeover of a dead box's hold (mount-archil.ts ArchilTakeOver). None, and such a held folder is refused. */
 	archilTakeOver?: ArchilTakeOver;
+	/** What hears of a mount of the run's Archil folder by force (mount-archil.ts ArchilForce). */
+	archilForce?: ArchilForce;
 	/** Asks create to begin attach's read of the computer it makes, beside its own checks (CreatedComputer.attached). */
 	attachAhead?: true;
 	/**
@@ -635,7 +637,11 @@ export interface AttachContext extends CallContext {
 }
 
 /** connect's context: daemonVersion as attach's. */
-export type ConnectContext = Pick<AttachContext, "daemonVersion">;
+export interface ConnectContext extends Pick<AttachContext, "daemonVersion"> {
+	/** Told the code of each save of a mounted folder that failed (syncingClient's, after a call that may change it), once,
+	 *  where the provider's client makes them. The call's own answer says it as before. */
+	onSaveFailed?: (code: ComputerErrorCode) => void;
+}
 
 /**
  * How release ends or lets go of a computer. stop: stopped and kept, until deleted. delete: gone. detach: an agent's
@@ -843,6 +849,11 @@ export interface ComputerProvider {
 	 * whose vendor bills afterwards, or doesn't say, has none.
 	 */
 	credit?(context?: CallContext): Promise<Result<{ cents: number }>>;
+	/**
+	 * Whether the vendor says that the computer `ref`, released before, is gone: one read, which spends nothing. For a
+	 * vendor that answers a delete before the computer has ended, whose list() leaves a released one out at once.
+	 */
+	gone?(ref: ComputerRef, context?: CallContext): Promise<Result<boolean>>;
 	/**
 	 * The values Settings offers for a key a person picks rather than types (its descriptor key's `picked`), by the
 	 * create() option it fills, read from the vendor with the provider's other keys and never making a computer: Orgo's

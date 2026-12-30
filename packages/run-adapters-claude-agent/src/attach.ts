@@ -11,7 +11,8 @@
 //   it began, so a TUI draws it as it comes, as it does with a local loop. The whole message follows in their place.
 // - A client's `user` event is the run's next message, through the host's door (the console's own way in), under the
 //   client's id. Its `interrupt` is the host's stop of the run's turn. Its `stop_task` is the host's stop of one
-//   background command, where the door has one. `get_context_usage` and `list_models` are answered
+//   background command, where the door has one. Its `file_suggestions` (what follows `@`) is answered with names of the
+//   run's files, where the door lists them. `get_context_usage` and `list_models` are answered
 //   (the context by the run's program, the run's one model). Every other control request is refused in words.
 // The host applies the run's redactor to every frame it sends a client: the CLI's messages come as it wrote them, and
 // only the host holds the run's secrets. The frames are the ones docs/claude-attach.md lists.
@@ -43,6 +44,9 @@ export interface AttachDoor {
   /** A client's stop of one background command, by the id the terminal's list names it by. Resolves once it has ended;
    *  a rejection is the client's answer. Absent: a client is told to ask the agent. */
   stopTask?(id: string): Promise<void>;
+  /** The names of the run's files that answer what a client typed after `@`: paths from the run's folder (`cwd`), a
+   *  folder's ending in `/`. Absent: a client is told the run does not offer it. */
+  files?(query: string): Promise<{ readonly suggestions: readonly { readonly path: string }[]; readonly cwd: string }>;
 }
 
 /** A client joined: the host hands it each frame the client sent, and closes it when the client goes. */
@@ -584,6 +588,15 @@ export class ClaudeAttachHub implements AttachTap {
         void (this.context?.() ?? Promise.reject(new Error('no program to ask')))
           .then((usage) => reply(undefined, fullness(usage, this.source.model)), () => reply(CONTEXT_LATER))
           .catch(() => reply(NOT_OFFERED)).then(done);
+        return false;
+      }
+      if (subtype === 'file_suggestions' && door.files) {
+        const query = (request as { query?: unknown }).query;
+        // Not waited for, as above. A list that fails is an empty one: the terminal draws no error for it.
+        void Promise.resolve()
+          .then(() => door.files!(typeof query === 'string' ? query : ''))
+          .then((found) => reply(undefined, found), () => reply(undefined, { suggestions: [] }))
+          .then(() => done());
         return false;
       }
       if (subtype === 'list_models' && this.source.model) return (reply(undefined, { models: [{ value: this.source.model, displayName: this.source.model, description: "The run's model. For another one, start another run" }] }), done(), false);

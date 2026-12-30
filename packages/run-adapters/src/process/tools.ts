@@ -1,8 +1,8 @@
 // Copyright 2026 Vercel Inc. Licensed under the Apache License, Version 2.0; see LICENSE in this package.
 // From github.com/vercel-labs/durable-harness, packages/harness-process/src/tools.ts at ea8aa4060c (UPSTREAM.json records its blob and sha256).
 // Changed by Parcha, and AgentRun's own since the port from upstream froze on 2026-11-07.
-import { type DriveContext, EffectFailure, type EffectError, type HostTool, hostToolIO, type ReplayPolicy, type ToolOutput } from '../kernel/index.js';
-import { type EditHunk, type GateAnswer, type GateCall, HOST_RESULT_MAX_CHARS, type HostTool as AdapterTool, type JsonValue, type NestedCalls, type ToolImage } from '../types.js';
+import { type DriveContext, EffectFailure, type EffectError, type HostTool, hostToolIO, type ReplayPolicy, type SessionState, type ToolOutput } from '../kernel/index.js';
+import { type CutSpan, type EditHunk, type GateAnswer, type GateCall, HOST_RESULT_MAX_CHARS, type HostTool as AdapterTool, type JsonValue, type NestedCalls, type ToolImage } from '../types.js';
 import { hostToolDefs, keepsEnd } from '../kernel/registry/defs.js';
 import { TurnBudget } from './turn-budget.js';
 
@@ -85,6 +85,8 @@ export interface ToolBridgeOptions {
   /** What the harness's model can take of one result (its context window): every result is held to `resultMaxChars` of
    *  it, and, with its turn, a call the model made to its share of what the turn has left. Absent: HOST_RESULT_MAX_CHARS alone. */
   budget?: ResultBudget;
+  /** The host's finder of spans no cut of a result may stand inside (CutSpan): the values it keeps secret. */
+  crosses?: CutSpan;
   /** The turn budget a call claims on, read at each call, in place of `budget.turn`: a sub-agent's own (ChildTurns), which
    *  comes with its first answer. None at a call: the per-result bound alone. */
   turnNow?: () => TurnBudget | undefined;
@@ -136,6 +138,39 @@ const lineSchemas = new Set(hostToolDefs({ shell: 'none', maxExecS: 0 }).filter(
 export interface CutRule {
   firstLine?: number;
   end?: true;
+  /** The host's finder of spans no cut may stand inside (CutSpan). */
+  crosses?: CutSpan;
+}
+
+/** A budget with the host's finder of spans no cut may stand inside: what a result told again from the log is cut by. */
+export type CutBudget = ResultBudget & { crosses?: CutSpan };
+
+/** The most spans a cut is moved past before that side's piece is dropped. */
+const CUT_MOVES = 8;
+
+const inPair = (text: string, at: number): boolean => (text.charCodeAt(at - 1) & 0xfc00) === 0xd800 && (text.charCodeAt(at) & 0xfc00) === 0xdc00;
+
+/** `at`, or the nearest place from it that shows less and stands inside no span of `crosses`: earlier for a kept start,
+ *  later for a kept `end`. Each new place is asked about again; past CUT_MOVES, or unread, the piece is dropped whole. */
+function freeAt(text: string, at: number, crosses: CutSpan | undefined, end?: true): number {
+  if (!crosses) return at;
+  for (let moves = 0; at > 0 && at < text.length; moves++) {
+    const span = crosses(text, at);
+    if (span === undefined) break;
+    const next = span === 'unread' || moves === CUT_MOVES ? undefined : span[end ? 1 : 0];
+    if (next === undefined || (end ? next <= at : next >= at)) return end ? text.length : 0;
+    at = next;
+  }
+  return at;
+}
+
+/** freeAt, then off the middle of a surrogate pair, until the place is both. */
+export function cutPlace(text: string, at: number, crosses: CutSpan | undefined, end?: true): number {
+  for (;;) {
+    const free = freeAt(text, at, crosses, end);
+    if (!inPair(text, free)) return free;
+    at = free + (end ? 1 : -1);
+  }
 }
 
 export function cutRuleOf(schema: object | undefined, args: unknown): CutRule {
@@ -210,7 +245,7 @@ export function toolBridge(ctx: DriveContext, tools: HostTool[], options: ToolBr
     const claims = known || script ? undefined : options.turnNow ? options.turnNow() : turn;
     if (claims) await claims.ready();
     const max = known ? known.max : Math.min(resultMaxChars(options.budget), script ? Infinity : charsWithin(whole, options.budget?.maxBytes, keep.end), claims ? claims.claim(callId, options.budget?.contextWindow) : HOST_RESULT_MAX_CHARS);
-    const { text, truncated, bound } = boundTo(whole, max, { script, error: Boolean(error), firstLine: keep.firstLine, end: keep.end });
+    const { text, truncated, bound } = boundTo(whole, max, { script, error: Boolean(error), firstLine: keep.firstLine, end: keep.end, crosses: options.crosses, most: known?.kept });
     claims?.settle(callId, text.length);
     await claims?.kept();
     if (bound && !known) await ctx.effect(key, { name: 'bound', replay: 'safe', input: null }, async () => bound);
@@ -275,7 +310,7 @@ export function toolBridge(ctx: DriveContext, tools: HostTool[], options: ToolBr
         if (err instanceof EffectFailure) {
           let bounded: { text: string; truncated?: true };
           try {
-            bounded = await deliver(callId, failureText(err.error, options.partialChars), nested, true, cutRuleOf(tool.inputSchema, args));
+            bounded = await deliver(callId, failureText(err.error, options.partialChars, options.crosses), nested, true, cutRuleOf(tool.inputSchema, args));
           } catch (error) {
             ctx.halt?.(error);
             throw error;
@@ -356,13 +391,13 @@ export function toolBridge(ctx: DriveContext, tools: HostTool[], options: ToolBr
  * interrupted one, what the kernel recorded ("may or may not have taken
  * effect") plus the last progress it reported.
  */
-export function failureText(error: EffectError, partialChars = 2000): string {
+export function failureText(error: EffectError, partialChars = 2000, crosses?: CutSpan): string {
   const message = error.message || 'the tool failed with no message';
   if (!error.interrupted) return message;
   const last = error.partial?.at(-1);
   if (last === undefined) return message;
   const text = typeof last === 'string' ? last : JSON.stringify(last);
-  return `${message}\nPartial output before the interruption:\n${clip(text, partialChars)}`;
+  return `${message}\nPartial output before the interruption:\n${clip(text, partialChars, crosses)}`;
 }
 
 /** What a harness's model can take of one tool result: its context window, and what every request of the session already
@@ -462,24 +497,26 @@ function refusedNote(total: number, max: number): string {
  * the tool takes an offset). Where the bound leaves less than RESULT_LEAST_KEPT_CHARS beside its note, the result is
  * refused in a short line of words instead (which may itself pass a bound that small; it carries none of the result).
  * A text of at most RESULT_ALWAYS_WHOLE_CHARS is whole under any budget, so bounding a bound changes nothing. The
- * original oversized text is never returned. `truncated` when cut or refused.
+ * original oversized text is never returned. `truncated` when cut or refused. `budget.crosses`: no cut stands inside a span
+ * it names. `known`: the cut recorded of this result (`boundKey`), which it keeps no more than.
  */
-export function boundResult(text: string, budget?: ResultBudget): { text: string; truncated?: true } {
-  const { text: bounded, truncated } = boundTo(text, resultMaxChars(budget));
+export function boundResult(text: string, budget?: CutBudget, known?: Omit<ResultBound, 'max'> & { max?: number }): { text: string; truncated?: true } {
+  const { text: bounded, truncated } = known?.whole === text.length
+    ? boundTo(text, Math.min(resultMaxChars(budget), known.max ?? Infinity), { firstLine: known.firstLine, end: known.end, crosses: budget?.crosses, most: known.kept })
+    : boundTo(text, resultMaxChars(budget), { crosses: budget?.crosses });
   return truncated ? { text: bounded, truncated } : { text: bounded };
 }
 
 /** What a failed call's error too large for a window too small to cut it in reads as: its first line (what went wrong),
  *  as much of it as fits beside the note in RESULT_ALWAYS_WHOLE_CHARS, then that the rest is not shown. Within that
  *  length, so bounding it again (pi bounds a result twice) leaves it as it is. */
-function errorRefusedNote(text: string, max: number): { text: string; kept: number } {
+function errorRefusedNote(text: string, max: number, crosses?: CutSpan, most = Number.POSITIVE_INFINITY): { text: string; kept: number } {
   const rest = `\n[the rest of this error (${text.length} characters in all) is not shown: this model's context window leaves room for at most ${max} characters of a tool result.]`;
   const line = text.split('\n', 1)[0] ?? '';
   const room = RESULT_ALWAYS_WHOLE_CHARS - rest.length;
-  if (line.length <= room) return { text: `${line}${rest}`, kept: line.length };
+  if (line.length <= Math.min(room, most) && cutPlace(text, line.length, crosses) === line.length) return { text: `${line}${rest}`, kept: line.length };
   // Cut before a character written as a surrogate pair rather than between its halves, and mark the cut.
-  let kept = room - 1;
-  if ((line.charCodeAt(kept - 1) & 0xfc00) === 0xd800 && (line.charCodeAt(kept) & 0xfc00) === 0xdc00) kept -= 1;
+  const kept = cutPlace(text, Math.min(line.length, room - 1, most), crosses);
   return { text: `${line.slice(0, kept)}…${rest}`, kept };
 }
 
@@ -505,33 +542,39 @@ function isJsonDocument(text: string): boolean {
  *  when it was. The window's note wherever `max` is under HOST_RESULT_MAX_CHARS. `script`: a code-mode script's read,
  *  which computes on what it is handed: a JSON document past the bound is handed as a note alone (scriptCutNote).
  *  `end`: the result keeps its end, its note before it.
- *  `error`: a failed call's error, which a refusal never hides whole: its first line stays (errorRefusedNote). */
-export function boundTo(text: string, max: number, how: { script?: boolean; error?: boolean } & CutRule = {}): { text: string; truncated?: true; bound?: ResultBound } {
+ *  `error`: a failed call's error, which a refusal never hides whole: its first line stays (errorRefusedNote).
+ *  `crosses`: no cut stands inside a span it names; it moves so that less is kept (cutPlace).
+ *  `most`: a recorded cut made again keeps no more than this. */
+export function boundTo(text: string, max: number, how: { script?: boolean; error?: boolean; most?: number } & CutRule = {}): { text: string; truncated?: true; bound?: ResultBound } {
   if (text.length <= max || text.length <= RESULT_ALWAYS_WHOLE_CHARS) return { text };
   if (how.script && !how.error && isJsonDocument(text)) return { text: scriptCutNote(text.length, max, max < HOST_RESULT_MAX_CHARS), truncated: true, bound: { kept: 0, whole: text.length, max } };
   const windowed = max < HOST_RESULT_MAX_CHARS;
-  const { firstLine } = how;
+  const { firstLine, crosses, most = Number.POSITIVE_INFINITY } = how;
   if (how.end) {
     const kept = max - endNote(max, text.length, windowed).length;
     if (kept >= RESULT_LEAST_KEPT_CHARS) {
-      let from = text.length - kept;
-      // From the start of a line where one begins in the first half, so no word of the text is read by its end alone.
+      let from = cutPlace(text, text.length - Math.min(kept, most), crosses, true);
+      // From the start of a line where one begins in the first half, so no word of the text is read by its end alone. A
+      // recorded cut keeps its recorded place.
       const line = text.indexOf('\n', from - 1) + 1;
-      if (line > 0 && line <= from + kept / 2) from = line;
-      // Never between the halves of a character written as a surrogate pair.
-      else if ((text.charCodeAt(from - 1) & 0xfc00) === 0xd800 && (text.charCodeAt(from) & 0xfc00) === 0xdc00) from += 1;
+      if (how.most === undefined && line > from && line <= from + (text.length - from) / 2) from = cutPlace(text, line, crosses, true);
       const last = text.length - from;
       return { text: `${endNote(last, text.length, windowed)}${text.slice(from)}`, truncated: true, bound: { kept: last, whole: text.length, max, end: true } };
     }
   }
+  // The line end paging keeps to with no span: what is kept instead of it is never longer.
+  let lineEnd = Number.POSITIVE_INFINITY;
   if (firstLine !== undefined && !how.error) {
     const why = windowed ? " to fit this model's context window" : '';
     const prefix = text.slice(0, max);
     let next = firstLine + (prefix.match(/\n/g)?.length ?? 0);
-    for (let end = prefix.lastIndexOf('\n'); end >= 0; end = prefix.lastIndexOf('\n', end - 1)) {
+    let passed = 0;
+    for (let end = prefix.lastIndexOf('\n'); end >= 0 && passed <= CUT_MOVES; end = prefix.lastIndexOf('\n', end - 1)) {
       const note = `[kept lines ${firstLine}-${next - 1}: the rest was cut${why}. Use offset=${next} to continue.]`;
-      if (end + 1 + note.length <= max) {
-        return { text: prefix.slice(0, end + 1) + note, truncated: true, bound: { kept: end + 1, whole: text.length, max, firstLine } };
+      // A line end inside a span is passed over for an earlier one.
+      if (end + 1 + note.length <= max && end + 1 <= most) {
+        if (crosses?.(text, end + 1) === undefined) return { text: prefix.slice(0, end + 1) + note, truncated: true, bound: { kept: end + 1, whole: text.length, max, firstLine } };
+        if (passed++ === 0) lineEnd = end + 1;
       }
       if (end === 0) break;
       next--;
@@ -540,18 +583,34 @@ export function boundTo(text: string, max: number, how: { script?: boolean; erro
   // The note's own length counted at the bound: what is kept is never longer than that, so neither is its note.
   let kept = max - cutNote(max, text.length, windowed).length;
   if (kept < RESULT_LEAST_KEPT_CHARS) {
-    const result = how.error ? errorRefusedNote(text, max) : { text: refusedNote(text.length, max), kept: 0 };
+    const result = how.error ? errorRefusedNote(text, max, crosses, most) : { text: refusedNote(text.length, max), kept: 0 };
     return { text: result.text, truncated: true, bound: { kept: result.kept, whole: text.length, max } };
   }
-  if ((text.charCodeAt(kept - 1) & 0xfc00) === 0xd800 && (text.charCodeAt(kept) & 0xfc00) === 0xdc00) kept -= 1;
+  // A piece the move leaves short is kept short, with its note.
+  kept = cutPlace(text, Math.min(kept, most, lineEnd), crosses);
   return { text: `${text.slice(0, kept)}${cutNote(kept, text.length, windowed)}`, truncated: true, bound: { kept, whole: text.length, max } };
 }
 
-/** At most `max` characters, with a marker when cut: before a character written as a surrogate pair, never between its halves. */
-export function clip(text: string, max: number): string {
+/** At most `max` characters, with a marker when cut: before a character written as a surrogate pair, never between its
+ *  halves, and inside no span of `crosses`. */
+export function clip(text: string, max: number, crosses?: CutSpan): string {
   if (text.length <= max) return text;
-  const kept = (text.charCodeAt(max - 1) & 0xfc00) === 0xd800 && (text.charCodeAt(max) & 0xfc00) === 0xdc00 ? max - 1 : max;
+  const kept = cutPlace(text, max, crosses);
   return `${text.slice(0, kept)}… [${text.length - kept} more characters]`;
+}
+
+/** At most `max` characters of what call `callId` answered (`shown`, its record `output` as a note words it), for a note a
+ *  session is told: where the bridge recorded a cut of it (`boundKey`), nothing beside what that cut kept. */
+export function clipAnswer(state: SessionState, callId: string, output: unknown, shown: string, max: number, crosses?: CutSpan): string {
+  const recorded = state.effects.get(boundKey(callId));
+  const bound = recorded?.status === 'completed' && isBound(recorded.output) ? recorded.output : undefined;
+  if (!bound) return clip(shown, max, crosses);
+  // The record measures the text the bridge handed on: an output's own, where the note words more of it.
+  const own = (output as { text?: unknown } | null | undefined)?.text;
+  const whole = [shown, own].find((one): one is string => typeof one === 'string' && one.length === bound.whole);
+  if (whole === undefined || bound.kept === 0) return `[${bound.whole} characters, left out here]`;
+  if (bound.end) return `[${bound.whole - bound.kept} characters before this, left out here]\n${clip(whole.slice(bound.whole - bound.kept), max, crosses)}`;
+  return clip(whole, Math.min(max, bound.kept), crosses);
 }
 
 /** A call's recorded output as a model may be told it: without an edit's hunks (display only), and so the text alone, as

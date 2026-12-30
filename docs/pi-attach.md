@@ -28,7 +28,11 @@ The frames are Claude's envelope with pi's own shapes inside; the hub's header s
 conversation's user, assistant and tool result messages from the journal. Then, live to every client, pi's events:
 `agent_start`, `message_end`, `tool_execution_start`, `tool_execution_end`, `queue_update` and `agent_settled`; and
 `background`, the run's background commands (below). A turn from another terminal, the console, the API or a trigger
-looks the same as one's own. No streamed text: a message reaches a client once its entry is committed.
+looks the same as one's own. While a pi assistant answer is being written (`pi.live`), its text blocks stream ahead as
+`{live: {id, at, text}}` deltas to the clients present when the answer began (never thinking or tool input), cleared
+with `{live: {id, clear: true}}` on retry, reset, or settle without a final message, and replaced by the whole redacted
+message at `message_end`. A client that joins mid-answer waits for `message_end`. Record-backed runs (Grok, Muse) send
+no `{live}` frames.
 
 ## The door
 
@@ -50,10 +54,12 @@ looks the same as one's own. No streamed text: a message reaches a client once i
 The run's front (`runner/codex-run-front.ts`) screens each pi client with the rules in `runner/pi-run-screen.ts`, read
 by the same code as Claude's (`runner/claude-run-screen.ts`, whose rules are unchanged).
 
-- **Out.** The hub's three frames alone, each built again from its own fields. Only the events above, and only user,
+- **Out.** The hub's frames alone (`history`, `message`, `ack`, and `live`), each built again from its own fields. Only the events above, and only user,
   assistant and tool result messages. Every message is redacted whole by the run's redactor, each one apart, and a
-  history is checked whole once more: one a held value runs across goes as no history, with an error saying so. A
-  message the redactor leaves no longer JSON, or a live frame past 4 MiB, goes in its shape with its words withheld,
+  history is checked whole once more: one a held value runs across goes as no history, with an error saying so. Live
+  answer pieces pass through `liveAnswer` (`runner/live-answer.ts`) per client, answer and text block so held values and
+  partial secret shapes are redacted or held back before sending, and dropped on clear or answer end. A message the
+  redactor leaves no longer JSON, or a live frame past 4 MiB, goes in its shape with its words withheld,
   keeping only `type`, `role`, `toolCallId`, `toolName`, `id`, `stopReason` and `isError`.
 - **In.** `{event, ack}` alone. A turn needs an ack and is its text alone (else refused: the run takes text alone from a
   terminal) of at most 20,000 characters, the door's own bound. `abort` goes with or without an ack. Any other command

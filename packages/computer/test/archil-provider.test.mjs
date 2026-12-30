@@ -1088,6 +1088,48 @@ for (const foreignEpoch of [1, 3]) {
 	});
 }
 
+test("a new claim's computer beside an older one that runs: the older one saves and lets the folder go, is deleted and read gone, and only then is the folder mounted; one the vendor does not end stops the mount", async () => {
+	const { vendor, provider } = await setup({ timeouts: { requestMs: 300, pollMs: 10, goneMs: 300 } }, QUIET);
+	const older = made(await create(provider, archilSpec()));
+	made(await older.tripwire);
+	const told = [];
+	const next = (epoch) => provider.create(archilSpec({ labels: runLabels(RUN, epoch) }), { requestId: `req-order-${epoch}`, archilForce: { told: (said) => told.push(said) } });
+	const statusAtMount = [];
+	const runs = vendor.fake.rootRuns;
+	const push = runs.push.bind(runs);
+	runs.push = (ran) => {
+		if (ran.verb === "revoke" || ran.verb === "mount") statusAtMount.push(vendor.records.get(older.id).status);
+		return push(ran);
+	};
+	const current = made(await next(2));
+	// One that runs saves through its own daemon (archilRelease), so its helper is asked for the checkin alone.
+	assert.deepEqual(letGoSteps(vendor, older), { helper: ["checkin"], asked: ["stop", "delete"] });
+	assert.deepEqual(statusAtMount, ["deleted"], "read gone before the one mount");
+	assert.deepEqual(told.map(({ pausing, released, mounted }) => [pausing, released.map((ref) => ref.id), mounted]), [[[], [older.id], true]]);
+	const before = runs.filter(({ verb }) => verb === "revoke" || verb === "mount").length;
+	vendor.holdDeletes = true;
+	const stopped = await next(3);
+	assert.equal(stopped.ok, false);
+	assert.match(stopped.error.message, /nothing was revoked or mounted/);
+	assert.equal(runs.filter(({ verb }) => verb === "revoke" || verb === "mount").length, before, "not read gone, so not mounted beside");
+	assert.equal(told.length, 1);
+	vendor.holdDeletes = false;
+	vendor.records.get(current.id).status = "deleted";
+});
+
+test("a new claim's computer beside an older one still being paused mounts by force and says which one it was", async () => {
+	const { vendor, provider } = await setup({ timeouts: { requestMs: 300, pollMs: 10 } }, QUIET);
+	const older = made(await create(provider, archilSpec()));
+	vendor.holdPauses = true;
+	made(await provider.release(older, "stop"));
+	const told = [];
+	const current = made(await provider.create(archilSpec({ labels: runLabels(RUN, 2) }), { requestId: "req-beside", archilForce: { held: async () => true, told: (said) => told.push(said) } }));
+	assert.deepEqual(told.map(({ pausing, released, held, mounted }) => [pausing.map((ref) => ref.id), released, held, mounted]), [[[older.id], [], true, true]]);
+	vendor.endPause(older.id);
+	made(await provider.release(older, "delete"));
+	made(await provider.release(current, "delete"));
+});
+
 test("Archil can force a mount while another server holds a different run's folder", async () => {
 	const { vendor, provider } = await setup({}, QUIET);
 	const otherRun = "r9876543210";
@@ -1130,15 +1172,17 @@ test("create with an agent's workspace on a workspace disk (view): the helper mo
 	noToken(attached.spec, "the attached spec");
 	made(await provider.release(computer, "delete"));
 
-	// A box of the same folder made without the view (before it, or apart from it) still holds the folder: boxGone is
-	// false while it is listed, whatever its label says of /ws.
-	let tries = 0;
-	const { provider: p3 } = await setup({}, { host: { ...QUIET.host, archil: { mount: () => (tries++ === 1 ? { exitCode: 1, output: `mount failed: ${DISK}:/agents/a1/workspace has an outstanding delegation` } : { exitCode: 0, output: "" }) } } });
+	// A box of the same folder made without the view (before it, or apart from it) still holds the folder: while it is
+	// listed, whatever its label says of /ws, nothing is mounted beside it.
+	const { vendor: v3, provider: p3 } = await setup({}, { host: { ...QUIET.host, archil: { mount: { exitCode: 0, output: "" } } } });
 	const { view: _view, viewToken: _viewToken, ...bare } = PANE;
 	const older = made(await p3.create(archilSpec({ mount: bare, labels: runLabels("r9876543210", 1) }), { requestId: `req-${++requests}` }));
-	const seen = [];
-	made(await p3.create(spec, { requestId: `req-${++requests}`, archilTakeOver: async ({ boxGone }) => (seen.push(await boxGone()), { ok: true, value: undefined }) }).then(async (one) => (one.ok ? (await p3.release(one.value, "delete"), one) : one)));
-	assert.deepEqual(seen, [false], "the box without the view is listed as a holder");
+	const mountsOf = (fake) => fake.rootRuns.filter(({ verb }) => verb === "mount").length;
+	const before = mountsOf(v3.fake);
+	const beside = await p3.create(spec, { requestId: `req-${++requests}`, archilTakeOver: async () => ({ ok: true, value: undefined }) });
+	assert.match(beside.error.message, /another computer may still be using this terminal's folder, so this one was not started and no file was changed/);
+	assert.ok(beside.error.message.includes(older.id), "the box without the view is listed as a holder");
+	assert.equal(mountsOf(v3.fake), before, "no mount beside it");
 	made(await p3.release(older, "delete"));
 
 	// No takeover given: a held folder is refused, and nothing is forced.
@@ -1162,7 +1206,8 @@ for (const [status, opens] of [["running", false], ["paused", false], ["stopping
 			requestId: `req-${++requests}`,
 			archilTakeOver: async ({ boxGone }) => (seen.push(await boxGone()), seen[0] ? { ok: true, value: undefined } : { ok: false, error: { code: "refused", message: "not taken" } }),
 		});
-		assert.deepEqual(seen, [opens]);
+		assert.deepEqual(seen, opens ? [true] : [], "one that keeps it: refused before any mount, so no takeover is asked");
+		assert.equal(tries, opens ? 3 : 1);
 		assert.equal(next.ok, opens);
 		if (!opens) assert.ok(next.error.message.includes(older.id), next.error.message);
 		assert.equal(vendor.records.get(older.id)?.status ?? "deleted", opens ? "deleted" : status, "only one that ended is deleted");
@@ -1170,3 +1215,17 @@ for (const [status, opens] of [["running", false], ["paused", false], ["stopping
 		assert.equal(listed.some(({ ref }) => ref.id === older.id), ["running", "paused", "stopping"].includes(status), "list() answers as before");
 	});
 }
+
+test("two terminals of one folder started at the same moment: exactly one starts, and the other's computer is deleted", async () => {
+	const PANE = { ...ARCHIL_MOUNT, folder: "agents/a1/workspace", view: true, viewToken: "tok-archil-view-ro-fedcba9876543210" };
+	const { vendor, provider } = await setup({}, { goneMs: 5_000, host: { ...QUIET.host, archil: { mount: { exitCode: 0, output: "" } } } });
+	for (let round = 0; round < 3; round++) {
+		const both = await Promise.all([1, 2].map((n) => provider.create(archilSpec({ mount: PANE, labels: runLabels(`r98765432${round}${n}`, 1) }), { requestId: `req-${++requests}` })));
+		const started = both.filter((one) => one.ok);
+		assert.equal(started.length, 1, both.map((one) => (one.ok ? "started" : one.error.message)).join(" | "));
+		assert.match(both.find((one) => !one.ok).error.message, /no file was changed/);
+		assert.deepEqual(made(await provider.list({})).map(({ ref }) => ref.id), [started[0].value.id]);
+		made(await provider.release(started[0].value, "delete"));
+	}
+	assert.ok(!vendor.fake.rootRuns.some(({ verb }) => verb === "revoke"), "never a revoke");
+});

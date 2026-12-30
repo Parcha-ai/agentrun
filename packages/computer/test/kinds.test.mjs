@@ -30,6 +30,7 @@ import {
 import * as computer from "../dist/index.js";
 import { Agent37Provider } from "../dist/agent37.js";
 import { ArchilProvider } from "../dist/archil.js";
+import { ArchilBrowserProvider } from "../dist/archil-browser.js";
 import { fakeArchil, KEY as ARCHIL_KEY, REGION } from "./fake-archil-sandbox.mjs";
 import { MorphProvider } from "../dist/morph.js";
 import { BoxdProvider } from "../dist/boxd.js";
@@ -152,7 +153,7 @@ test("PROVIDERS is one entry per descriptor, in the registry's order, with the d
 	assert.deepEqual(PROVIDERS.find((one) => one.id === "orgo").capabilities.map((one) => one.image), ["linux"]);
 	// Who declares each of these, pinned once per field, in the registry's order: no other provider does.
 	const declaring = (field) => PROVIDERS.filter((entry) => entry[field] !== undefined).map((entry) => entry.id);
-	assert.deepEqual(declaring("settings"), ["daytona", "modal", "e2b", "archil"]);
+	assert.deepEqual(declaring("settings"), ["daytona", "modal", "e2b", "archil", "archil-browser"]);
 	// The image made ready before the first create: Docker's built on this host; the box image registered, pulled or
 	// built as a snapshot in the key's account by the hosted ones (Cloudflare's is the one its relay was deployed FROM).
 	assert.deepEqual(declaring("prepareImage"), ["docker", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "smolcloud", "groundbox", "vercel", "northflank", "maritime", "freestyle", "archil"]);
@@ -174,7 +175,18 @@ test("PROVIDERS is one entry per descriptor, in the registry's order, with the d
 	const mounts = Object.fromEntries(PROVIDERS.map((entry) => [entry.id, entry.mounts]));
 	assert.deepEqual(mounts.docker, ["bind"]);
 	for (const id of ["morph", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank", "freestyle", "tensorlake"]) assert.deepEqual(mounts[id], ["sync"], id);
-	for (const id of ["orgo", "phone-harness", "browserbase", "kernel", "local-chrome", "smolcloud"]) assert.deepEqual(mounts[id], [], id);
+	for (const id of ["orgo", "phone-harness", "browserbase", "kernel", "local-chrome", "smolcloud", "archil-browser"]) assert.deepEqual(mounts[id], [], id);
+});
+
+test("a kind a provider serves but gives no agent is not among its entry's kinds, so nothing offers it", () => {
+	const browser = { id: "listed", label: "Listed", keys: [], metered: false, mounts: [], network: ["allow"], capabilities: [{ kind: "browser", groups: ["cdp"], isolation: "microvm" }], load: async () => ({}) };
+	assert.deepEqual(entryOf(browser).kinds, ["browser"]);
+	assert.deepEqual(entryOf({ ...browser, unserved: { browser: "no setting gives it a list" } }).kinds, []);
+	// The one that ships so: its capabilities are a browser's, and nothing offers it.
+	const shipped = PROVIDERS.find((one) => one.id === "archil-browser");
+	assert.equal(serves(shipped.capabilities[0], "browser"), true);
+	assert.deepEqual([shipped.kinds, shipped.network], [[], ["allow"]]);
+	assert.match(shipped.unserved.browser, /the hosts of a list alone/);
 });
 
 test("PROVIDERS' default images: each kind is one of the entry's own, and each value is its descriptor's constant", async () => {
@@ -233,9 +245,9 @@ test("PROVIDERS' default images: each kind is one of the entry's own, and each v
 
 test("each entry's kinds are derived by serves() from its static capabilities, never written beside them", () => {
 	for (const entry of PROVIDERS) {
-		const derived = SETTINGS.filter((kind) => entry.capabilities.some((one) => serves(one, kind)));
-		assert.deepEqual(entry.kinds, derived, entry.id);
-		assert.ok(entry.kinds.length > 0, `${entry.id} serves some kind`);
+		const served = SETTINGS.filter((kind) => entry.capabilities.some((one) => serves(one, kind)));
+		assert.ok(served.length > 0, `${entry.id} serves some kind`);
+		assert.deepEqual(entry.kinds, served.filter((kind) => entry.unserved?.[kind] === undefined), entry.id);
 	}
 });
 
@@ -389,6 +401,7 @@ const BUILT = {
 	tensorlake: [() => new TensorlakeProvider({ apiKey: "fake-test-key", ssh2: AGENT37_SSH2, fetch: async () => new Response(null, { status: 500 }) })],
 	// The box image's sandbox, and the dev box image's (box "dev").
 	archil: [() => new ArchilProvider({ apiKey: ARCHIL_KEY, region: REGION, Archil: fakeArchil().Archil }), () => new ArchilProvider({ apiKey: ARCHIL_KEY, region: REGION, Archil: fakeArchil().Archil, box: "dev" })],
+	"archil-browser": [() => new ArchilBrowserProvider({ apiKey: ARCHIL_KEY, region: REGION, Archil: fakeArchil().Archil })],
 	orgo: PROVIDERS.find((one) => one.id === "orgo").capabilities.map(({ options }) => () => createOrgo({ ...options, apiKey: "fake-test-key", workspaceId: "ws-test", fetch: async () => new Response(null, { status: 500 }) })),
 	cloudflare: PROVIDERS.find((one) => one.id === "cloudflare").capabilities.map(({ options }) => () => new CloudflareProvider({ ...options, relayUrl: "https://agentrun-relay.example.workers.dev", relayToken: "fake-test-key-relay-not-a-secret", fetch: async () => new Response(null, { status: 500 }) })),
 	fly: PROVIDERS.find((one) => one.id === "fly").capabilities.map(({ options }) => () => new FlyProvider({ ...options, apiToken: "fake-test-key", app: "agentrun-test", fetch: async () => new Response(null, { status: 500 }) })),
