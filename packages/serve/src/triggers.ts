@@ -2813,6 +2813,8 @@ export class Triggers {
     if (this.ticking) return;
     const turn = ++this.arming;
     let soonest = Infinity;
+    // The times kept before the reads below: one kept since may be of a firing they did not see.
+    const kept = [...this.passed.keys()];
     try {
       soonest = (await this.store.triggers.soonest()) ?? Infinity;
       // On a server that wakes no run, what has come may be a wake it leaves.
@@ -2840,7 +2842,7 @@ export class Triggers {
           soonest = Math.min(soonest, state.retryAt === null ? this.lookAt(f.key, "due") : Math.max(state.retryAt, this.passed.get(f.key)?.at ?? 0));
         }
       }
-      for (const key of this.passed.keys()) if (!open.has(key)) this.passed.delete(key);
+      for (const key of kept) if (!open.has(key)) this.passed.delete(key);
       // Asked last, and only where it brings the look forward: it reads the enabled triggers with no next time.
       if (this.deps.wakes && soonest > this.clock.now() + TEAM_LOOK_MS && (await this.store.triggers.awaited())) soonest = this.clock.now() + TEAM_LOOK_MS;
     } catch {

@@ -1287,3 +1287,45 @@ test("nothing is kept for firings that are over: started here, settled by anothe
   await triggers.update(other.id, { name: "all over" });
   assert.equal(triggers.passed.size, 0);
 });
+
+test("a time kept while the timer's read of the store was already out is not forgotten by that read", async (t) => {
+  const opened = await shared(t, past(0));
+  const [read, ...turn] = [held(), held(), held()];
+  let holding = false, stale = false, turns = 0;
+  const store = through(opened.store, {
+    triggers: {
+      pending: async (call, id) => {
+        const rows = await call();
+        if (holding && id === undefined) {
+          holding = false;
+          stale = true;
+          await read.promise;
+        }
+        return rows;
+      },
+      // The first two events' turns are held until the test lets each go: all three are in before the first ends, and while
+      // the third stays in line no newer arm takes the read's place.
+      hold: async (call, _id, hold) => {
+        if (hold.kind === "drive" && hold.holder !== "other") await turn[turns++]?.promise;
+        return call();
+      },
+    },
+  });
+  const { triggers } = await engine(t, {}, { on: { ...opened, store } });
+  const made = await triggers.create(hookBody);
+  const other = await triggers.create(daily);
+  const events = ["evt-1", "evt-2", "evt-3"];
+  const keys = events.map((event) => firingKey("webhook", made.id, event));
+  for (const key of keys) await handOf(opened.store, made.id, key, 61);
+  holding = true;
+  const edit = triggers.update(other.id, { name: "edited" });
+  await until(() => stale, "the timer's read is out");
+  for (const event of events) await triggers.receive(made.id, event, "{}");
+  turn[0].resolve();
+  await until(() => turns === 2, "the first event passed over, the second in its turn");
+  read.resolve();
+  await edit;
+  assert.ok(triggers.passed.has(keys[0]));
+  turn[1].resolve();
+  await still(triggers);
+});
