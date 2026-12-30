@@ -425,7 +425,7 @@ const WORK_MS = 2_000;
  * message (`words`: what the server did say), or with pane.mjs notYet's fields when it is refused for now: with `ms`, the
  * message is kept that long and sent once more. The same key twice is one message.
  */
-export async function startClaudeShim({ runId, attach, started: startedOn, log = () => {}, keepaliveMs = 15_000, ackMs = 25_000, redialMs = 1_000, quietMs = 5_000, folderMs = 1_000, firstMs = 60_000, holdMs = 20_000, silentMs = silentMsOf(), awayMs = 2_000, endingMs = 8_000, state = async () => ({}), post }) {
+export async function startClaudeShim({ runId, attach, started: startedOn, log = () => {}, keepaliveMs = 15_000, ackMs = 25_000, redialMs = 1_000, quietMs = 5_000, folderMs = 1_000, firstMs = 60_000, holdMs = 20_000, nextMs = 2_000, silentMs = silentMsOf(), awayMs = 2_000, endingMs = 8_000, state = async () => ({}), post }) {
   const sessionId = sessionIdOf(runId);
   const ca = localCa();
   const secret = randomBytes(24).toString("base64url");
@@ -457,6 +457,12 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
   let takesAgain = false; // this connection's history said the server takes a second sending of a message
   let works = false; // a `live` frame on this connection (a turn's start, an answer's piece), and no result of the run's since
   let stopping; // the request id of an Esc pressed in that turn, until it has ended or the run refused the stop
+  let joined = false; // this connection's history ended in a turn that runs, and no `live` frame of it has come yet
+  let stopped = false; // Esc stopped the last turn that the server said began
+  // The messages the run was sent from here, by id, oldest first, that have no turn yet and no Esc was of. The first is the
+  // next turn's.
+  const unbegun = new Set();
+  let nextLate; // ends the sign of work given for them after a stopped turn
   let typings = 0; // the messages and stops typed here
   let shut = false;
   // The run paused with nothing to do: nothing dials it until a turn typed here (`wake(true)`) or a message has woken it
@@ -561,7 +567,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     push({ type: "user", message: { role: "user", content: [{ type: "text", text: STOPPED }] }, parent_tool_use_id: null, uuid: randomUUID() });
   };
   const write = ({ id, at, text }) => {
-    if (typeof id !== "string" || !Number.isSafeInteger(at) || typeof text !== "string") return;
+    if (typeof id !== "string" || !Number.isSafeInteger(at) || typeof text !== "string" || id === stoppedAt?.id) return;
     if (writing?.id !== id || writing.at !== at) {
       written();
       streamed({ type: "message_start", message: begun(id, []) });
@@ -570,6 +576,30 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     }
     writing.text += text;
     streamed({ type: "content_block_delta", index: at, delta: { type: "text_delta", text } });
+  };
+  // The next Esc is of the message that waits behind the turn just stopped. The TUI sends none on until it has seen that
+  // turn end, which the run says only once it is over: it is told so at once, and that work goes on. At that end it draws
+  // the message that waits. So an answer that is being written is drawn as stopped before it, and no more pieces of it are.
+  let stoppedAt; // that answer, its text so far
+  const stopsNext = () => {
+    stoppedAt = writing ?? stoppedAt;
+    written();
+    idle();
+    works ? starts() : awaitsNext();
+  };
+  /** What is drawn of `shown`: all, but of that answer, where it ended whole all the same, the rest, or nothing. */
+  const restOf = (shown) => {
+    if (shown.type !== "assistant" || shown.message?.id !== stoppedAt?.id || !Array.isArray(shown.message.content)) return shown;
+    const had = stoppedAt.text;
+    const content = shown.message.content.map((block) => (block.type === "text" && block.text.startsWith(had) ? { ...block, text: block.text.slice(had.length) } : block)).filter((block) => block.type !== "text" || block.text.trim());
+    return content.length ? { ...shown, message: { ...shown.message, content } } : undefined;
+  };
+  // The stopped turn has ended, and that message's has not begun: the sign of work stays between the two, for `nextMs`.
+  const awaitsNext = () => {
+    starts();
+    clearTimeout(nextLate);
+    nextLate = setTimeout(idle, nextMs);
+    nextLate.unref();
   };
   // What `message` says, as it is matched: none for a tool's output; DAY_LINE stays in `text`, not in `words`.
   const saidIn = (message) => {
@@ -625,7 +655,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       if (named.length > 0) {
         turnBegan ??= typedAt.get([...typedAt.keys()].find((id) => named.includes(id)));
         const last = [...typedAt.keys()].findLastIndex((id) => named.includes(id));
-        for (const id of [...typedAt.keys()].slice(0, last + 1)) typedAt.delete(id);
+        for (const id of [...typedAt.keys()].slice(0, last + 1)) typedAt.delete(id), unbegun.delete(id);
         for (const id of named) turnTook.add(id);
       }
       if (shown.type === "result") {
@@ -643,7 +673,8 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       for (const block of blocksOf(shown, "tool_use")) waiting.add(block.id);
     }
     if (shown.type === "user") for (const block of blocksOf(shown, "tool_result")) waiting.delete(block.tool_use_id);
-    push(shown, shown.type === "user" && !toolOutput(shown) ? "client" : "worker");
+    const rest = isLive && stoppedAt ? restOf(shown) : shown;
+    if (rest) push(rest, shown.type === "user" && !toolOutput(shown) ? "client" : "worker");
   };
 
   const onFrame = (data) => {
@@ -707,6 +738,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
         turnBegan = frame.open === true ? (typedAt.get(lastUser?.uuid) ?? timestampMs(lastUser?.timestamp)) : undefined;
         turnTook.clear();
       }
+      joined = frame.open === true;
       started = true;
       paused = false;
       atCap = away = unsure = undefined;
@@ -715,17 +747,24 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     }
     if (isObject(frame.message)) {
       // Before the result: a stream's event after it would set the spinner going again.
-      if (frame.message.type === "result") written(), (works = false), (stopping = undefined);
+      if (frame.message.type === "result") written(), (works = joined = false), (stopping = undefined), clearTimeout(nextLate);
       // A stop the run refused: the turn goes on.
       const { response } = frame.message;
       if (frame.message.type === "control_response" && response?.subtype === "error" && response.request_id === stopping) stopping = undefined;
       serve(frame.message, true);
       if (writing && frame.message.message?.id === writing.id) written();
+      if (frame.message.type === "result" && stopped && unbegun.size > 0) awaitsNext();
       return;
     }
     if (isObject(frame.live)) {
       // Unlike a message, never sent again after a history: the turn works now.
+      if (!works && !joined) {
+        clearTimeout(nextLate);
+        stopped = false;
+        unbegun.delete([...unbegun][0]);
+      }
       works = true;
+      joined = false;
       return frame.live.starts === true ? starts() : write(frame.live);
     }
     if (typeof frame.ack === "string") acks.get(frame.ack)?.(frame);
@@ -898,6 +937,9 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       socket = undefined;
       works = false;
       stopping = undefined;
+      joined = stopped = false;
+      unbegun.clear();
+      clearTimeout(nextLate);
       for (const settle of acks.values()) settle({ lost: REDIAL.has(code), error: { message: LOST_WORDS } });
       takesAgain = false;
       if (shut) return;
@@ -929,8 +971,13 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     if (payload.type === "control_request") {
       if (payload.request?.subtype === "interrupt") {
         typings += 1;
-        if (works) stopping = payload.request_id;
+        // Each is of one thing: the turn, then the messages behind it one by one.
+        if (!works || stopping) unbegun.delete([...unbegun][0]);
+        if (works) stopping ??= payload.request_id;
         if (writing) writing.cut = true;
+        // A server that never says when a turn begins says nothing of what waits behind one either.
+        stopped ||= works;
+        if (stopped && unbegun.size > 0) stopsNext();
       }
       if (payload.request?.subtype === "get_session_cost") {
         push({ type: "control_response", response: { subtype: "error", request_id: payload.request_id, error: `agentrun: see the run's cost with \`agentrun runs get ${runId}\`` } });
@@ -1117,7 +1164,10 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     // The server it goes to must know it by its id too: else a second sending could be written twice.
     const takes = takesAgain && UUID.test(payload.uuid);
     // Kept before it is sent: one whose answer is lost may still have reached the run, and be refused there.
-    if (typeof payload.uuid === "string") typed.set(payload.uuid, firstWords(payload.message?.content));
+    if (typeof payload.uuid === "string") {
+      typed.set(payload.uuid, firstWords(payload.message?.content));
+      unbegun.add(payload.uuid);
+    }
     known.push({ type: "user", text: textOf(payload.message?.content).trim() });
     const answer = await new Promise((resolve) => {
       const timer = setTimeout(() => resolve({ error: { message: "agentrun: the run did not answer in time; it may still take this message" } }), ackMs);
@@ -1125,6 +1175,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       if (!sendFrame({ event: payload, ack, ...(again ? { again } : {}) })) acks.get(ack)({ error: { message: "agentrun: not connected to the run: send it again in a moment" } });
     });
     acks.delete(ack);
+    if (answer.error) unbegun.delete(payload.uuid);
     if (answer.lost && takes) return { lost: true };
     // Not written: the run ended first, and only its host starts its next turn. Once the line has closed it goes that way.
     if (!again && answer.error?.data?.error?.details?.reason === "mode_not_expected") return { next: true };
@@ -1295,6 +1346,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     if (shut) return;
     shut = true;
     clearInterval(working);
+    clearTimeout(nextLate);
     clearTimeout(lost);
     clearTimeout(settling);
     clearTimeout(naming);

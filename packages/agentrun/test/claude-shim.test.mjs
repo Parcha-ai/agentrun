@@ -568,6 +568,27 @@ test("Esc in the middle of an answer: what was drawn of it stays, said to be int
   await until(() => text.includes('"u-3"'));
   assert.deepEqual(drawn("m-3").slice(-2), ["assistant: Nearly done.", "u-3"]);
   assert.equal(drawn("m-3").filter((one) => one.startsWith("assistant")).length, 1);
+  // With a message waiting it is drawn as stopped at once, before the end that has the program draw that message: no more
+  // pieces of it are, and of one that ends all the same the rest.
+  await pieces("m-4", "Half of ");
+  await typeOne({ hub, post }, "waits-4");
+  await post({ ...esc, request_id: "esc-4" });
+  await until(() => drawn("m-4").at(-2) === "user: [Request interrupted by user]");
+  assert.equal(drawn("m-4").at(-3), "assistant: Half of ");
+  const before = drawn("m-4").length;
+  hub.send({ live: { id: "m-4", at: 0, text: "an answer" } });
+  ended("u-4");
+  await until(() => text.includes('"u-4"'));
+  assert.deepEqual(drawn("m-4").slice(before), ["u-4"]);
+  assert.equal(text.includes("an answer"), false);
+  await pieces("m-5", "Nearly ");
+  await typeOne({ hub, post }, "waits-5");
+  await post({ ...esc, request_id: "esc-5" });
+  hub.send({ message: { type: "assistant", uuid: "u-whole-5", message: { id: "m-5", role: "assistant", content: [{ type: "text", text: "Nearly done." }] } } });
+  ended("u-5");
+  await until(() => text.includes('"u-5"'));
+  assert.deepEqual(drawn("m-5").slice(-2), ["assistant: done.", "u-5"]);
+  assert.deepEqual(drawn("m-5").filter((one) => one.startsWith("assistant")), ["assistant: Nearly ", "assistant: done."]);
 });
 
 test("the TUI's header: the box's folder in a system/init of the shim's own on its first stream, once the TUI has had time to take the folder a plain name, then the run's model; a run with no reply yet names its model at the first", async (t) => {
@@ -1403,6 +1424,42 @@ test("the pinned TUI joined while a call runs: the call is drawn at work, and Es
   assert.equal(out.failed, undefined, `${out.failed}\n${out.caps?.failed}`);
   assert.match(out.caps.joined, /Bash\(npm test\)\s*\n\s*⎿\s+Running/);
   assert.equal(out.caps.joined.match(/Bash\(npm test\)/g).length, 1, "the call once");
+});
+
+test("the pinned TUI, Esc twice while the stopped turn is still ending and a message waits behind it: both reach the run, and the message is drawn under what was stopped", { skip: CONTRACT_SKIP, timeout: 120_000 }, async (t) => {
+  for (const writes of [undefined, "Half of an answer.\n\nThe other"]) await t.test(writes ? "in the middle of an answer" : "at a call", () => {
+    const steps = [
+      ["wait", "please run the tests", 40_000],
+      ["sleep", 1500],
+      ["type", "one to cut short"],
+      ["key", "Enter"],
+      ["wait", `one to cut short[\\s\\S]*${writes ? "Half of an answer" : "Bash\\(npm test\\)"}`],
+      ["sleep", 500],
+      ["type", "the one behind it"],
+      ["key", "Enter"],
+      ["sleep", 1000],
+      ["key", "Escape"],
+      ["sleep", 400],
+      ["key", "Escape"],
+      ["sleep", 3000],
+      ["rested"],
+      ["wait", "Interrupted"],
+      ["sleep", 500],
+      ["cap", "end"],
+      ["key", "C-c"],
+      ["sleep", 300],
+      ["key", "C-c"],
+      ["sleep", 1000],
+    ];
+    const ran = spawnSync("unshare", ["-rn", process.execPath, fileURLToPath(new URL("./claude-shim-tui.mjs", import.meta.url)), PINNED, scratch(), JSON.stringify(steps), JSON.stringify({ endsMs: 2_000, writes })], { encoding: "utf8", timeout: 55_000, env: { ...process.env, HOME: scratch(), TMPDIR: scratch() } });
+    const out = JSON.parse(ran.stdout.trim().split("\n").at(-1) || "{}");
+    assert.equal(out.failed, undefined, `${out.failed}\n${out.caps?.failed ?? ran.stderr}`);
+    const sent = out.got.flatMap(({ event }) => (event?.type === "user" ? [event.message.content] : event?.request?.subtype === "interrupt" ? ["Esc"] : []));
+    assert.deepEqual(sent, ["one to cut short", "the one behind it", "Esc", "Esc"], out.caps.end);
+    assert.equal(out.caps.end.match(/❯ the one behind it/g)?.length, 1, `once\n${out.caps.end}`);
+    assert.doesNotMatch(out.caps.end, /esc to interrupt/, "at rest once both have ended");
+    assert.match(out.caps.end, writes ? /❯ one to cut short\s+● Half of an answer\.\s+The other\s+\S+\s+Interrupted[^\n]*\s+❯ the one behind it/ : /Bash\(npm test\)\s+⎿\s+Interrupted[^\n]*\s+❯ the one behind it/, out.caps.end);
+  });
 });
 
 test("the pinned TUI at a question with several choices: its own picker takes the picks and words of the person's own, and they reach the run as its answer, each whole", { skip: CONTRACT_SKIP, timeout: 60_000 }, () => {
@@ -2814,7 +2871,12 @@ async function watched(t, make = () => shimOf(t)) {
   t.after(() => res.destroy());
   let text = "";
   res.on("data", (chunk) => (text += chunk));
-  const starts = () => [...text.matchAll(/^data: (.*)$/gm)].map((m) => JSON.parse(m[1]).payload).filter((one) => one?.type === "stream_event" && one.event.type === "message_start");
+  const all = () => [...text.matchAll(/^data: (.*)$/gm)].map((m) => JSON.parse(m[1]).payload);
+  const isStart = (one) => one?.type === "stream_event" && one.event.type === "message_start";
+  const starts = () => all().filter(isStart);
+  /** The starts and the ends of turns the terminal has had since the history, in order: an end the run sent by its id, one
+   *  of the shim's own "end". */
+  const turns = () => all().flatMap((one) => (isStart(one) ? ["starts"] : one?.type === "result" ? [one.uuid.startsWith("r-") ? one.uuid : "end"] : [])).slice(1);
   let marks = 0;
   // A notice of the shim's own behind what the time made: once it is on the stream, so is all before it.
   const passes = async (ms) => {
@@ -2827,7 +2889,7 @@ async function watched(t, make = () => shimOf(t)) {
   // The shim and the stream clear their timers a moment after they close. That has to happen under this test's mocked
   // clock: a later one would take such a timer for one of its own.
   t.after(() => new Promise((resolve) => setTimeout(resolve, 20)));
-  return { ...shim, starts, passes };
+  return { ...shim, starts, turns, passes };
 }
 
 test("while a turn works the terminal is given the sign of work again every 2 seconds: a dialog closed in it takes the sign away, and nothing says so", async (t) => {
@@ -2955,6 +3017,149 @@ test("an Esc that stopped no turn, only a message not begun, leaves the next tur
   hub.send({ live: { starts: true } });
   assert.equal(await passes(0), 1);
   assert.equal(await passes(2_000), 2);
+});
+
+const pressEsc = ({ post }, id) => post({ type: "control_request", request_id: id, request: { subtype: "interrupt" } });
+/** Types a message, which the run takes, or refuses with `refusal`. */
+const typeOne = async ({ hub, post }, uuid, refusal) => {
+  const at = hub.got.length;
+  const sent = post({ type: "user", uuid, message: { role: "user", content: `typed as ${uuid}` } });
+  await until(() => hub.got.length > at);
+  hub.send({ ack: hub.got.at(-1).ack, ...(refusal ? { error: { message: refusal } } : {}) });
+  await sent;
+};
+
+test("a message waits behind the turn Esc stops: the terminal is told at once that the turn ended, so that it sends the next Esc on, and is shown at work until that message has ended too", async (t) => {
+  for (const early of [true, false]) await t.test(early ? "Esc again before the turn has ended" : "Esc again after it", async (t) => {
+    const w = await watched(t);
+    const { hub, turns, passes } = w;
+    hub.send({ live: { starts: true } });
+    hub.send({ message: callOf("t-1") });
+    await typeOne(w, "two");
+    await passes(0);
+    assert.deepEqual(turns(), ["starts"]);
+    await pressEsc(w, "esc-1");
+    await passes(0);
+    assert.deepEqual(turns(), ["starts", "end", "starts"]);
+    if (early) await pressEsc(w, "esc-2");
+    hub.send({ message: ended("r-1") });
+    await passes(0);
+    assert.deepEqual(turns().slice(3), early ? ["r-1"] : ["r-1", "starts"]);
+    if (!early) await pressEsc(w, "esc-2");
+    hub.send({ message: ended("r-2") });
+    await passes(10_000);
+    assert.deepEqual(turns().slice(3), early ? ["r-1", "r-2"] : ["r-1", "starts", "r-2"]);
+    assert.deepEqual(hub.got.flatMap(({ event }) => (event.type === "control_request" ? [event.request_id] : [])), ["esc-1", "esc-2"]);
+  });
+});
+
+test("one Esc with a message waiting: the terminal is shown at work until that message's turn begins, and no longer than a moment when it does not", async (t) => {
+  for (const begins of [true, false]) await t.test(begins ? "it begins" : "it does not", async (t) => {
+    const w = await watched(t, () => shimOf(t, standIn(), { nextMs: 60 }));
+    const { hub, turns, passes } = w;
+    hub.send({ live: { starts: true } });
+    await typeOne(w, "two");
+    await pressEsc(w, "esc-1");
+    hub.send({ message: ended("r-1") });
+    if (begins) hub.send({ live: { starts: true } });
+    await passes(0);
+    const had = ["starts", "end", "starts", "r-1", "starts"];
+    assert.deepEqual(turns(), begins ? [...had, "starts"] : had);
+    await sleep(120);
+    await passes(2_000);
+    assert.deepEqual(turns().slice(had.length), begins ? ["starts", "starts"] : ["end"]);
+  });
+});
+
+test("a message typed while there was no line waits behind the turn that went on: the terminal sends the second Esc on as well", async (t) => {
+  const hub = standIn();
+  const w = await watched(t, () => shimOf(t, hub));
+  hub.send({ live: { starts: true } });
+  hub.history = undefined;
+  hub.drop(1006);
+  await until(() => hub.sockets.length === 2);
+  const sent = typeOne(w, "two");
+  await sleep(150); // it waits in the shim
+  hub.send({ history: [], open: true });
+  await sent;
+  hub.send({ live: { starts: true } });
+  await w.passes(0);
+  const had = w.turns().length;
+  await pressEsc(w, "esc-1");
+  await w.passes(0);
+  assert.deepEqual(w.turns().slice(had), ["end", "starts"]);
+});
+
+test("two messages wait, and Esc is pressed after the stopped turn has ended: the terminal is shown at work for the second as long as for the first, never for good", async (t) => {
+  const w = await watched(t, () => shimOf(t, standIn(), { nextMs: 300 }));
+  const { hub, turns, passes } = w;
+  hub.send({ live: { starts: true } });
+  await typeOne(w, "two");
+  await typeOne(w, "three");
+  await pressEsc(w, "esc-1");
+  hub.send({ message: ended("r-1") });
+  await passes(0);
+  await sleep(200);
+  await pressEsc(w, "esc-2");
+  await sleep(200);
+  await passes(0);
+  const had = ["starts", "end", "starts", "r-1", "starts", "end", "starts"];
+  assert.deepEqual(turns(), had);
+  await pressEsc(w, "esc-3");
+  await sleep(200);
+  await passes(0);
+  assert.deepEqual(turns().slice(had.length), ["end"]);
+});
+
+test("a stop the run refuses after a second Esc leaves the turn its sign of work", async (t) => {
+  const w = await watched(t);
+  const { hub, passes } = w;
+  hub.send({ live: { starts: true } });
+  await typeOne(w, "two");
+  await pressEsc(w, "esc-1");
+  await pressEsc(w, "esc-2");
+  assert.equal(await passes(2_000), 2);
+  hub.send({ message: { type: "control_response", response: { subtype: "error", request_id: "esc-1", error: "agentrun: not stopped" } } });
+  assert.equal(await passes(2_000), 3);
+});
+
+test("no message waits behind the turn Esc stops: the terminal hears of its end from the run alone", async (t) => {
+  const cases = {
+    "the one typed is the turn's own": async (w) => {
+      await typeOne(w, "one");
+      w.hub.send({ live: { starts: true } });
+    },
+    "an answer has taken the one typed": async (w) => {
+      w.hub.send({ live: { starts: true } });
+      await typeOne(w, "two");
+      w.hub.send({ message: { ...callOf("t-1"), user_message_uuids: ["two"] } });
+    },
+    "the run refused the one typed": async (w) => {
+      w.hub.send({ live: { starts: true } });
+      await typeOne(w, "two", "agentrun: refused here");
+    },
+    "an Esc before stopped the one typed": async (w) => {
+      w.hub.send({ live: { starts: true } });
+      await typeOne(w, "two");
+      await pressEsc(w, "esc-a");
+      await pressEsc(w, "esc-b");
+      for (const id of ["r-a", "r-b"]) w.hub.send({ message: ended(id) });
+      await typeOne(w, "three");
+      w.hub.send({ live: { starts: true } });
+    },
+  };
+  for (const [name, plays] of Object.entries(cases)) await t.test(name, async (t) => {
+    const w = await watched(t);
+    await plays(w);
+    await w.passes(0);
+    const had = w.turns().length;
+    await pressEsc(w, "esc-1");
+    await w.passes(0);
+    assert.deepEqual(w.turns().slice(had), []);
+    w.hub.send({ message: ended("r-1") });
+    await w.passes(10_000);
+    assert.deepEqual(w.turns().slice(had), ["r-1"]);
+  });
 });
 
 test("a typed message refused late ends the terminal's wait, not the run's turn: the sign of work is given again", async (t) => {
