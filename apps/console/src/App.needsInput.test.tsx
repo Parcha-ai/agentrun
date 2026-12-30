@@ -23,7 +23,7 @@ const STATS = {
   per_agent: [{ agent_id: "calc", name: "Calculator", runs: 2 }], cost: { usd: null, basis: null, unknown_runs: 2 }, archived: { agents: 0, runs: 0 }, analytics: ANALYTICS,
 };
 
-function serve({ askingFails = false, paused = false } = {}) {
+function serve({ askingFails = false, paused = false, pausedFails = false } = {}) {
   vi.stubGlobal("fetch", async (url: string) => {
     const u = new URL(url, "http://serve.test");
     if (u.pathname === "/v2/auth/session") return json(200, { password_set: true, signed_in: true });
@@ -34,6 +34,7 @@ function serve({ askingFails = false, paused = false } = {}) {
     if (u.pathname === "/v2/runs") {
       const status = u.searchParams.get("status");
       if (askingFails && status === "input_required") return json(500, { error: { code: "internal", message: "The store could not be read.", retryable: false } });
+      if (pausedFails && status === "paused") return json(500, { error: { code: "internal", message: "The store could not be read.", retryable: false } });
       return json(200, { runs: !status || status === "input_required" ? [STOPPED, ASKING] : paused && status === "paused" ? [PAUSED] : [], next_cursor: null });
     }
     return json(404, { error: { code: "not_found", message: `no route ${u.pathname}`, retryable: false } });
@@ -72,6 +73,17 @@ describe("Mission Control's Needs input", () => {
     await wait(() => !!host.querySelector('[data-asking] [data-run="p1"]'), "Mission Control with the paused workflow");
     expect(host.querySelector('[data-run="p1"]')!.textContent).toContain("No new step starts until somebody resumes it.");
     expect(tile(host, "Needs input")).toBe("2");
+  });
+
+  it("a read of the paused runs that fails hides no question, is said, and leaves the count unknown", async () => {
+    serve({ pausedFails: true });
+    location.hash = "#/";
+    const host = document.body.appendChild(document.createElement("div"));
+    root = createRoot(host);
+    act(() => root!.render(createElement(App)));
+    await wait(() => !!host.querySelector('[data-asking] [data-run="q1"]'), "Mission Control with its question");
+    expect(host.textContent).toContain("The paused runs could not be read");
+    expect(tile(host, "Needs input")).toBe("–");
   });
 
   it("a first read of the questions that fails leaves the tile unknown, never a definite 0", async () => {

@@ -405,8 +405,7 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
           {cli && <CliLearningRun cli={cli} ended={view.final} />}
           {run.status === "failed" && run.error && <RunError error={run.error} title={isEscalated(run.status, run.error) ? "The run escalated" : undefined} />}
           {run.status === "cancelled" && (
-            <section className="border border-border-strong/60 p-4"><p className="caps text-label text-muted-foreground">Cancelled</p>
-              <p className="mt-2 text-lead text-muted-foreground">This run was cancelled. It keeps what it did before; it takes no more messages.</p></section>
+            <section className="border border-border-strong/60 p-4"><p className="text-lead text-muted-foreground">This run was cancelled. It keeps what it did before; it takes no more messages.</p></section>
           )}
           {run.review && (
             <section className="border border-warning/50 bg-warning/10 p-4" aria-label={run.status === "completed" ? "Needs review" : "Review"}><p className="caps text-label text-warning-text">{run.status === "completed" ? "Needs review" : "Review"}</p>

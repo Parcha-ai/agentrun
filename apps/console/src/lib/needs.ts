@@ -80,7 +80,7 @@ export function pollSettled(read: () => Promise<unknown>, every: number): () => 
   return () => { stopped = true; clearTimeout(timer); };
 }
 
-export type Needs = { asking: Run[]; failed: Run[]; live: Run[] };
+export type Needs = { asking: Run[]; failed: Run[]; live: Run[]; paused: Run[] };
 /** Whether a run asks a person for something: its served `pending` names what it waits on (any kind the server sends
  *  counts but a stop's, none is named here). A run the person stopped (input_required, idle, pending kind stopped) asks
  *  nothing. */
@@ -92,12 +92,12 @@ export const stoppedRun = (run: Pick<Run, "status" | "state" | "pending">) => ru
  *  or its model login is used up and nothing wakes it. Mission Control lists exactly these, and its Needs input tile counts them. */
 export const needsPerson = (run: Run) =>
   asksPerson(run) || ((run.status === "input_required" || run.status === "paused") && runState(run.status, run.state, run.kind, NO_MESSAGES, true, run.error, run.review, run.computer, run.pending, run).label === "Needs you");
-const SECTIONS = [["asking", "The runs asking a question"], ["failed", "The failed runs"], ["live", "The running runs"]] as const;
+const SECTIONS = [["asking", "The runs asking a question"], ["failed", "The failed runs"], ["live", "The running runs"], ["paused", "The paused runs"]] as const;
 
-/** The strip's three reads, landed apart: each that landed is taken, one that failed keeps the section's last answer,
+/** The strip's four reads, landed apart: each that landed is taken, one that failed keeps the section's last answer,
  *  and `problem` names what could not be read (null when all landed). */
 export function mergeNeeds(prev: Needs | null, reads: readonly PromiseSettledResult<Run[]>[]): { needs: Needs; problem: string | null } {
-  const needs = { asking: prev?.asking ?? [], failed: prev?.failed ?? [], live: prev?.live ?? [] };
+  const needs = { asking: prev?.asking ?? [], failed: prev?.failed ?? [], live: prev?.live ?? [], paused: prev?.paused ?? [] };
   const problems: string[] = [];
   SECTIONS.forEach(([key, name], i) => {
     const read = reads[i];

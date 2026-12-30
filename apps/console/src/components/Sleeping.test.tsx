@@ -138,6 +138,11 @@ it("the run page links the pull request a run waits for, in a new tab; the list,
   expect(links(renderToStaticMarkup(createElement(RunsList, { runs: [waits], agentName: () => "Fixer", onOpen: () => {} })))).toEqual([]);
 });
 
+it.each([["the run page", header], ["the runs list", list]])("%s says that a run was cancelled, or waits for a place, beside its word", (_name, shown) => {
+  expect(shown(run({ status: "cancelled" }))).toContain("It was cancelled.");
+  expect(shown(run({ status: "queued", state: "working", ended_at: null }))).toContain("Waits for a free place.");
+});
+
 it.each([["the run page", header], ["the runs list", list]])("%s says how a run goes on whose wake didn't run", (_name, shown) => {
   expect(shown(run({ wake_missed: { at: MISSED, reason: "wakes_off" } }))).toContain(`It couldn't be woken at ${when(MISSED)}. Write to it to go on.`);
   expect(shown(run({ wake: WAKE, wake_missed: { at: MISSED, reason: "wakes_off" } }))).not.toContain("Write to it");
