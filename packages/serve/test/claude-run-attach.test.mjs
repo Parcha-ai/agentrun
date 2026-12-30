@@ -1497,7 +1497,7 @@ for (const late of [false, true]) {
 }
 
 for (const [stopped, lost] of [[false, false], [true, false], [true, true]]) test(`a claude-agent run paused idle after ${stopped ? `an Esc${lost ? " whose runner was lost" : ""}: its own wake waits for the person's next turn, and comes once after it` : "a turn that completed: its own wake opens it, one turn"}`, { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
-  withEnv(t, { AGENTRUN_RUN_WAKES: "1" }, ["AGENTRUN_RUN_GOES_ON"]);
+  withEnv(t, { AGENTRUN_RUN_WAKES: "1" });
   const run = await idleClaude(t, {}, { tools: ["wake"], childRuns: {} });
   const tui = await attachClaude(t, run.url, run.token, run.id);
   run.send(tui, "set a wake");

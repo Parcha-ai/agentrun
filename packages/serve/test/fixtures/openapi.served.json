@@ -67968,7 +67968,7 @@
           },
           "run_goes_on": {
             "type": "boolean",
-            "description": "Whether a run's start, a message and PATCH /runs/{run_id} take `goal` (RunCreate `goal`). Absent on an earlier server, which refuses the field (422).",
+            "description": "Whether a run's start and a message take `goal` (RunCreate `goal`), and a stop `by_host`. Absent on an earlier server, which refuses the field (422).",
             "x-agentrun-serve": "rungoeson/1"
           },
           "model_key_spent_wait": {

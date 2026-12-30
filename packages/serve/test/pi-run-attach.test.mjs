@@ -1148,7 +1148,7 @@ test("pi front: abort mid-stream drops held-back tail and sends no live pieces a
 for (const [stopped, lost] of [[false, false], [true, false], [true, true]]) test(`a pi run paused idle after ${stopped ? `an Esc${lost ? " whose runner was lost" : ""}: its own wake waits for the person's next turn, and comes once after it` : "a turn that completed: its own wake opens it, one turn"}`, { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
   const file = join(mkdtempSync(join(tmpdir(), "pi-wakes-")), "requests");
   t.after(() => rmSync(join(file, ".."), { recursive: true, force: true }));
-  withEnv(t, { AGENTRUN_RUN_WAKES: "1", [REQUESTS_ENV]: file }, ["AGENTRUN_RUN_GOES_ON"]);
+  withEnv(t, { AGENTRUN_RUN_WAKES: "1", [REQUESTS_ENV]: file });
   const served = await sandboxServe(t, { childRuns: {}, faux: new URL("./fixtures/faux-wake.mjs", import.meta.url).pathname, envWith: { AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify(lost ? { attachIdleMs: IDLE } : PAUSE_BOUNDS) } });
   await releasedRunners(served);
   const id = await blankRun(served.api, served.store, "goer");

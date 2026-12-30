@@ -109,10 +109,9 @@ export const wakeStands = async (store: Parameters<typeof wakesOf>[0], run: Pick
 /** Whether `run`, whose turn is over, goes on by itself: a wake of its own stands. Of a failed or broken-off end, one
  *  that opens it (run-wake-view.ts). */
 export async function sleeps(store: Pick<Store, "triggers" | "commands" | "runs" | "runOfOrigin">, run: Pick<RunRow, "id" | "agentId" | "state" | "outcome">, now: number): Promise<boolean> {
-  if (run.state === "ended" && (await wakeStands(store, { runId: run.id, agentId: run.agentId }, now))) return true;
-  const status = run.state === "ended" ? "completed" : run.state === "stopped" && run.outcome === "stopped" ? "input_required" : run.state;
-  const shown = await wakesOfRun(store, { run_id: run.id, agent_id: run.agentId, status });
-  return run.state !== "ended" && shown?.wake !== undefined;
+  if (run.state === "ended") return await wakeStands(store, { runId: run.id, agentId: run.agentId }, now);
+  const status = run.state === "stopped" && run.outcome === "stopped" ? "input_required" : run.state;
+  return (await wakesOfRun(store, { run_id: run.id, agent_id: run.agentId, status }))?.wake !== undefined;
 }
 
 /** What run `runId`'s journal does not say of its goal (going-on.ts Aside). `stopped`: when a person last stopped it as it
