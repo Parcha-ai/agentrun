@@ -9,8 +9,9 @@ import { test } from "node:test";
 import { teamCall } from "../dist/runner/team-rows.js";
 import { readLaunchBody } from "../dist/run-launch.js";
 import { startRowId, TEAM_STOPPED } from "../dist/team.js";
+import { endTeam } from "../dist/team-stop.js";
 import { ensureTeamWake, teamWakeGoesOn, teamWakeId } from "../dist/team-workers.js";
-import { OFF_BY_PERSON, WAKE_RESTS } from "../dist/run-wakes.js";
+import { OFF_BY_PERSON, REMOVED_BY_PERSON, WAKE_RESTS } from "../dist/run-wakes.js";
 import { LAUNCH_HOOK_LATE_START_MS } from "../dist/trigger-launch-hook.js";
 import { Triggers } from "../dist/triggers.js";
 import { isMessageRow } from "../dist/timeline/index.js";
@@ -398,6 +399,45 @@ test("a person who turns a team's wake off, or stops its lead, as the server tur
   t.after(() => engine.close());
   await engine.restWakes("lead", at.lead, "It was stopped.");
   assert.deepEqual(await at.stands(), [false, OFF_BY_PERSON]);
+});
+
+for (const [what, act, reason] of [["turned off", (at, path) => at.api("PATCH", path, { enabled: false }), OFF_BY_PERSON], ["removed", (at, path) => at.api("DELETE", path), REMOVED_BY_PERSON]]) {
+  test(`a team's wake that a person ${what} while its host was asked stays so when the host then refuses for good, and their next message does not bring it back`, { timeout: 200_000 }, async (t) => {
+    const at = await leading(t, ["a", "b"]);
+    const { id } = await at.wake();
+    let refused = false;
+    at.host.news = async (res) => {
+      const { status, body } = await act(at, `/triggers/${id}`);
+      assert.ok(status < 300, JSON.stringify(body));
+      REST(res);
+      refused = true;
+    };
+    await at.end("a");
+    await until(async () => (await at.tick(), refused), 60_000, "the host refused");
+    await until(async () => (await at.store.triggers.firings(id)).every((one) => one.status !== "due"), 60_000, "that wake is over");
+    assert.deepEqual(await at.stands(), [false, reason]);
+    assert.equal(await at.write(), 202);
+    assert.deepEqual(await at.stands(), [false, reason]);
+  });
+}
+
+test("a worker's own wake that a person turns off as its team is stopped keeps that; one nobody touched rests", { timeout: 200_000 }, async (t) => {
+  const at = await hosted(t);
+  const run = await at.worker("a");
+  await follow(at.api, run, ["completed"], { deadlineMs: 60_000 });
+  const { triggers } = at.store;
+  const day = Date.now() + 86_400_000;
+  for (const id of ["wake-off", "wake-on"]) {
+    await triggers.create({ id, name: id, agentId: "w1", enabled: true, nextAt: day, catchupWindowS: 0, source: { kind: "schedule", at: new Date(day).toISOString() },
+      target: { kind: "message_run", run_id: run, input: { content: "Look again." }, wake: { by: "run", reason: "To look." } } });
+  }
+  const off = { at: new Date().toISOString(), reason: OFF_BY_PERSON };
+  const over = (of, own) => new Proxy(of, { get: (_, key) => own[key] ?? (typeof of[key] === "function" ? of[key].bind(of) : of[key]) });
+  // It lands right after the stop read the worker's wakes.
+  const list = async (...of) => { const rows = await triggers.list(...of); await triggers.update("wake-off", { enabled: false, disabled: off }); return rows; };
+  await endTeam(over(at.store, { triggers: over(triggers, { list }) }), at.lead, Date.now());
+  assert.deepEqual((await triggers.get("wake-off")).disabled, off);
+  assert.equal((await triggers.get("wake-on")).disabled?.reason, WAKE_RESTS);
 });
 
 test("a stopped lead's wake rests until its person writes, and brings the news of the worker it starts then", { timeout: 200_000 }, async (t) => {

@@ -1950,8 +1950,8 @@ export class Triggers {
     if (due.length === 0) return;
     const rest = async (detail: string, firings: readonly FiringRow[] = due) => {
       for (const id of new Set(firings.map((f) => f.triggerId))) {
-        await this.store.triggers.update(id, { enabled: false, nextAt: null, disabled: { at: iso(now), reason: WAKE_RESTS, detail } });
-        this.deps.say({ condition: "trigger_wake_rests", trigger: id, run: runId });
+        // Over the row as it was read: one a person turned off or removed while its host was asked keeps that word.
+        if (await this.store.triggers.update(id, { enabled: false, nextAt: null, disabled: { at: iso(now), reason: WAKE_RESTS, detail } }, undefined, { ifDisabled: rows.get(id)!.disabled })) this.deps.say({ condition: "trigger_wake_rests", trigger: id, run: runId });
       }
       await skip(firings, detail);
     };
