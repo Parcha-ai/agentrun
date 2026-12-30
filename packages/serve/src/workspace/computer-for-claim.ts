@@ -105,6 +105,7 @@ import { logLine } from "../print.js";
 import type { DialHandover } from "../dial-handover.js";
 import { comeBack, dialedBack, type Ended, type Line, lineOf, RECONNECT, type ReconnectBounds, type Renewed, type Tried, within } from "./computer-reconnect.js";
 import type { CutCommand, LeftCommand, LeftEnd, RunnerClose } from "./open-commands.js";
+import { earlierFolderKey, folderUnmade } from "./earlier-folder-row.js";
 import { claimHolds, type CopyLost, FINAL_SYNC_MS, fencedStore, folderSaveFailedLine, type FolderStore, type HeldFolder, holdSynced, type StoredFolder, storedFolder, finalSyncFailedLine, type LostCopy, lostWithin, type ReleaseCopyBounds, type SyncHow } from "./synced-folder.js";
 import { asOwnWords, downAnswered, isOwnWords, isProviderError, ownWords, providerError, type ProviderAt, providerErrorClass, providerErrorWords, providerFailed, type ProviderTell, redactedProviderText, reworded } from "./provider-error-words.js";
 import { stepFrom, stepLine, stepMarks, stepNow } from "../step-marks.js";
@@ -162,6 +163,8 @@ export interface ClaimLaunch extends ClaimIdentity {
  *  operator set that; and what the provider declares it makes (its capabilities()): its networks and its longest
  *  lifetime. Absent, the spec asks as the run allows. */
 export interface ComputerRun {
+  /** The held start's stored lifetime cap, including a server default. */
+  readonly holdSeconds?: number;
   readonly boxAllow?: readonly string[] | "none";
   readonly boxAllowSet?: true;
   readonly egress?: RunEgress;
@@ -296,6 +299,10 @@ export interface ComputerForClaimDeps {
    *  a new one started in its place (computer-lost.ts lostRecreatedWords). The run's caller says it on the run's
    *  timeline. */
   readonly onComputerNote?: (words: string) => void;
+  /** Told as the claim begins to wait for the pause of the run's kept computer to end (true), and as that wait is over,
+   *  before the computer is sent anything (false). Meanwhile the claim holds nothing that is at work, so a runner that
+   *  drains hands the run on (LoopDeps.heldForClients). Absent: nothing is told. */
+  readonly onPauseWait?: (waiting: boolean) => void;
   /** Told each time the claim's current sandbox is found lost, with serve's words for the loss (never the provider's).
    *  A caller whose calls come from outside the run's tool calls, where no new one is started in its place (lostAware), lets
    *  the claim go here and makes another: a Codex pane's sandbox (pane-loop.ts). Absent: nothing is told. */
@@ -2323,7 +2330,7 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
 /** The computer an earlier claim of the run kept at its park (`kept`), attached again through `provider` and connected;
  *  `refused`, the provider's words, when it refuses to attach it or reads it gone though there (a vendor's stop); or undefined when its provider no longer has it or it
  *  does not connect (one that does not is deleted). */
-async function keptLaunch(provider: ComputerProvider, kept: Pick<Kept, "id" | "name">, signal: AbortSignal | undefined, ended: EndInterval, attaches?: AttachMarks, wait?: Pick<AttachContext, "onParking" | "onWake">, handed?: { readonly withinMs: number; readonly awayMs: () => number; readonly bounds: ReconnectBounds }): Promise<ProviderComputer | { readonly refused: string } | undefined> {
+async function keptLaunch(provider: ComputerProvider, kept: Pick<Kept, "id" | "name">, signal: AbortSignal | undefined, ended: EndInterval, attaches?: AttachMarks, wait?: Pick<AttachContext, "onParking" | "onParkingRead" | "onWake">, handed?: { readonly withinMs: number; readonly awayMs: () => number; readonly bounds: ReconnectBounds }): Promise<ProviderComputer | { readonly refused: string } | undefined> {
   const ref = { id: kept.id, name: kept.name };
   // Handed over by a runner that stopped: it dials here once its daemon tries again, so it is waited for, then held to
   // what any computer that comes back is (comeBack): the provider still has it, and it did not start again meanwhile.
@@ -2372,6 +2379,9 @@ function savesTold(provider: ComputerProvider, failed: (code: string) => void): 
     },
   });
 }
+
+/** How long a claim waits for a computer's pause to end before the log says that it still does, and what was read last. */
+const LONG_PAUSE_SECONDS = 60;
 
 /** How long a closing runner waits for the row that keeps its computer before it goes on to end the run's commands. */
 const KEEP_FIRST_MS = 2_000;
@@ -3222,6 +3232,9 @@ export async function computerForClaim(
       /** When the wait for a pause still under way began, and its end said on the log: the same machine, a new one, or
        *  the wait cut by the claim's signal. */
       let pausedAt: number | undefined;
+      /** What the last read of that wait said (AttachContext.onParkingRead), and whether the log was told it goes on. */
+      let lastRead: string | undefined;
+      let toldLong = false;
       /** The write that says on the row that this claim waits, while it is under way; the claim found lost by it or by
        *  the one before the wake-up; and whether the row was no longer this claim's then, so the machine was sent nothing. */
       let saidWaiting: Promise<void> | undefined;
@@ -3229,9 +3242,17 @@ export async function computerForClaim(
       let overtaken = false;
       /** Whether this claim began to take the mark off its row (keptTaken). */
       let tookOff = false;
+      /** Told once each way (ComputerForClaimDeps.onPauseWait). */
+      let toldWait = false;
+      const tellWait = (waiting: boolean): void => {
+        if (toldWait === waiting) return;
+        toldWait = waiting;
+        deps.onPauseWait?.(waiting);
+      };
       const waited = (then: "same" | "new" | "stopped") => {
+        tellWait(false);
         if (pausedAt === undefined) return;
-        (deps.log ?? stderrLog)(logLine("paused_computer_waited", { run: launch.runId, provider: entry.id, seconds: Math.round((Date.now() - pausedAt) / 1000), then, ...(then === "new" ? { level: "warn" } : {}) }));
+        (deps.log ?? stderrLog)(logLine("paused_computer_waited", { run: launch.runId, provider: entry.id, seconds: Math.round((Date.now() - pausedAt) / 1000), then, ...(lastRead === undefined ? {} : { last: lastRead }), ...(then === "new" ? { level: "warn" } : {}) }));
         pausedAt = undefined;
       };
       // Taken and not used here: the row turns ending (restoreKept), whoever is there: this claim goes on on a new
@@ -3290,7 +3311,15 @@ export async function computerForClaim(
           saidWaiting = waitingKept(settings, launch.runId, mark, fence).then((row) => void (taking = row), (error: unknown) => void (lost = error instanceof Fenced ? error : undefined));
           (deps.log ?? stderrLog)(logLine("paused_computer_wait", { run: launch.runId, provider: entry.id }));
           deps.onComputerNote?.(returningWords(record.kind));
+          tellWait(true);
+        }, onParkingRead: (last) => {
+          lastRead = last;
+          const seconds = Math.floor((Date.now() - pausedAt!) / 1000);
+          if (toldLong || seconds < LONG_PAUSE_SECONDS) return;
+          toldLong = true;
+          (deps.log ?? stderrLog)(logLine("paused_computer_waiting", { run: launch.runId, provider: entry.id, seconds, last, level: "warn" }));
         }, onWake: async () => {
+          tellWait(false);
           await saidWaiting;
           saidWaiting = undefined;
           if (!lost && taking) {
@@ -3407,7 +3436,11 @@ export async function computerForClaim(
             const paused = await vendor.release({ id: record.id, name: record.name }, "stop").catch((failed: unknown) => ({ ok: false as const, error: { message: failed instanceof Error ? failed.message : String(failed) } }));
             if (!paused.ok) (deps.log ?? stderrLog)(`the ${record.kind} kept for run ${launch.runId} was left running, as its pause failed: ${paused.error.message}`);
           }
-          await untakeKept(settings, launch.runId, taking, fence, ownUntil(record)).catch(() => false);
+          // One held past its own end while this claim took it (takeKept) has at least a whole keep from now, for the run's
+          // next claim: its own end may be long over.
+          const own = ownUntil(record);
+          const until = taking.taker === undefined ? own : await storeClock().then((at) => Math.max(own, at + KEEP_MS), () => own);
+          await untakeKept(settings, launch.runId, taking, fence, until).catch(() => false);
           // The row names this runner's listener now: let go, so its next claim is dialed and not this one.
           if (taking.from !== undefined) deps.dialHandover?.letGo(record.name);
           throw error;
@@ -3644,7 +3677,11 @@ export async function computerForClaim(
   try {
     // The mount check carries the claim's epoch (a disk read-back under another epoch is refused) unless it names one.
     const disk = diskOf();
-    started = await resolved.start({ ...(deps.folderMounted ? { mounted: deps.folderMounted } : {}), workspace: deps.workspace, check: { ...deps.check, epoch: deps.check.epoch ?? launch.epoch }, ...(disk ? { store: disk } : {}), held: folderHeld, tell, ...(lazy ? { lazy: true as const } : {}), ...(deps.mode === 2 && deps.noExec === undefined ? { metaOnDisk: true as const } : {}), ...(lazy ? { signal: deps.signal ? AbortSignal.any([deps.signal, startCut.signal]) : startCut.signal } : deps.signal ? { signal: deps.signal } : {}), ...(deps.releaseCopy ? { copyBounds: deps.releaseCopy } : {}), ...(deps.onCopyLost ? { copyLost: deps.onCopyLost } : {}), ...(deps.close ? { close: deps.close } : {}) });
+    // Links and modes an earlier run's folder brought that this disk could not make itself (runner/earlier-folder.ts).
+    const { settings } = store;
+    const copied = settings && deps.mode === 2 && deps.noExec !== undefined ? await settings.get(earlierFolderKey(launch.runId)) : undefined;
+    const unmade = settings && folderUnmade(copied) ? async () => { await settings.replaceIf(earlierFolderKey(launch.runId), copied, { ...(copied as object), unmade: false }, fence); } : undefined;
+    started = await resolved.start({ ...(unmade ? { unmade } : {}), ...(deps.folderMounted ? { mounted: deps.folderMounted } : {}), workspace: deps.workspace, check: { ...deps.check, epoch: deps.check.epoch ?? launch.epoch }, ...(disk ? { store: disk } : {}), held: folderHeld, tell, ...(lazy ? { lazy: true as const } : {}), ...(deps.mode === 2 && deps.noExec === undefined ? { metaOnDisk: true as const } : {}), ...(lazy ? { signal: deps.signal ? AbortSignal.any([deps.signal, startCut.signal]) : startCut.signal } : deps.signal ? { signal: deps.signal } : {}), ...(deps.releaseCopy ? { copyBounds: deps.releaseCopy } : {}), ...(deps.onCopyLost ? { copyLost: deps.onCopyLost } : {}), ...(deps.close ? { close: deps.close } : {}) });
   } catch (error) {
     await startFailed(error);
     throw error;

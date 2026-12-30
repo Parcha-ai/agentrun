@@ -1,11 +1,12 @@
 // A run's `wake` (runwake/1): the next wake a completed run set on itself, so a reader tells a run that sleeps from one
 // that is done; and its `wake_missed`: its newest wake's time came and no turn did, its wait for a pull request ended
-// with no news, or its agent was archived while it slept. Both read from the triggers at each
+// with no news, or its agent was archived while it slept; and `wake_held`: its turn was interrupted, and no wake
+// of its own opens it until a person writes. All read from the triggers at each
 // answer, never kept with the run's view or its listing: a wake is set, removed or spent with no change of the run.
 import type { Json } from "./validate.js";
 import type { RunCut } from "./run-cut.js";
 import { redacted } from "./key-refusal.js";
-import { AGENT_ARCHIVED, lastOf, OFF_BY_PERSON, offReason, REMOVED_BY_PERSON, RUN_STOPPED, WAKE_AGENT_ARCHIVED, WAKE_ARCHIVED, WAKE_CANCELLED, WAKE_GATHERS, WAKE_KEPT_TOO_LONG, WAKE_MOVED, WAKE_REMOVED, WAKE_TURNED_OFF, WAKE_UNHEARD, wakeEndedAt, wakeOf, WAKES_SPENT_KEPT, wakeToldWith } from "./run-wakes.js";
+import { AGENT_ARCHIVED, lastOf, OFF_BY_PERSON, offReason, REMOVED_BY_PERSON, RUN_STOPPED, WAKE_AGENT_ARCHIVED, WAKE_ARCHIVED, WAKE_CANCELLED, WAKE_KEPT_TOO_LONG, WAKE_MOVED, WAKE_REMOVED, WAKE_TURNED_OFF, WAKE_UNHEARD, wakeEndedAt, wakeOf, WAKES_SPENT_KEPT, wakeToldWith } from "./run-wakes.js";
 import { hostKeptUntil, WAKE_UNDELIVERED } from "./run-wakes-host.js";
 import type { Store } from "./store/index.js";
 import type { FiringRow, TriggerRow } from "./store/store.js";
@@ -25,10 +26,17 @@ export async function shownReason(reason: string, runId: string, cut: ((runId: s
   return read === undefined || read === "unreadable" ? WHY_WITHHELD : redacted(reason, read.values);
 }
 
-type Shown = { readonly run_id?: unknown; readonly agent_id?: unknown; readonly status?: unknown; readonly archived_at?: unknown };
+type Shown = { readonly run_id?: unknown; readonly agent_id?: unknown; readonly status?: unknown; readonly archived_at?: unknown; readonly pending?: unknown };
+/** Whether the turn `run` waits after was interrupted: it is not known to have broken off by itself, nor to want a model key or login. */
+export function interrupted({ status, pending }: Pick<Shown, "status" | "pending">): boolean {
+  const wait = pending as { kind?: unknown; reason?: unknown; broke_off?: unknown } | null | undefined;
+  return status === "input_required" && wait?.kind === "stopped" && wait.reason === undefined && wait.broke_off === undefined;
+}
+/** Whether the wake `row` has a time or an event to come, or one that came and is not told yet (`due`). */
+export const stands = (row: TriggerRow, due: boolean): boolean => row.disabled === null && (due || (row.enabled && lastOf(wakeOf(row.target)!) > Date.now()));
 /** `wake` and `wake_missed` of each of `runs` that is completed and has them, by run id. Of an archived run, only the wake
  *  that its agent's archive turned off, and only where nobody archived the run itself. `wake` is said of a
- *  failed or broken-off end too, where that wake opens it. */
+ *  failed or broken-off end too, where that wake opens it; `wake_held` of an interrupted one, where none does. */
 export async function runWakesOf(store: Pick<Store, "triggers" | "commands" | "runs">, runs: readonly Json[], cut: (runId: string) => Promise<RunCut>): Promise<Map<string, WakesShown>> {
   const over = new Set<unknown>(["completed", "failed", "input_required"]);
   const completed = new Set((runs as readonly Shown[]).filter((run) => run.status === "completed").map((run) => String(run.run_id)));
@@ -51,31 +59,34 @@ export async function runWakesOf(store: Pick<Store, "triggers" | "commands" | "r
   const comes = toCome(due);
   const open = await Promise.all(wakes.map(async (row) => !itself.has(runOf(row)) && (completed.has(runOf(row)) || (comes(row) && (await store.triggers.opensEnd(row.id, runOf(row)))))));
   const rows = wakes.filter((_, i) => open[i]);
+  const cutShort = new Set((runs as readonly Shown[]).filter(interrupted).map((run) => String(run.run_id)));
+  const waiting = new Set(due.map((firing) => firing.triggerId));
+  const held = new Set(wakes.filter((row, i) => !open[i] && cutShort.has(runOf(row)) && !itself.has(runOf(row)) && stands(row, waiting.has(row.id))).map(runOf));
   const [next, missed] = await Promise.all([nextWakes(rows.filter((row) => row.disabled === null), due, cut), missedWakes(store, rows.filter((row) => completed.has(runOf(row))), due, cut)]);
-  return new Map([...new Set([...next.keys(), ...missed.keys()])].map((id) => [id, { ...(next.has(id) ? { wake: next.get(id)! } : {}), ...(missed.has(id) ? { wake_missed: missed.get(id)! } : {}) }]));
+  return new Map([...new Set([...next.keys(), ...missed.keys(), ...held])].map((id) => [id, { ...(next.has(id) ? { wake: next.get(id)! } : {}), ...(missed.has(id) ? { wake_missed: missed.get(id)! } : {}), ...(held.has(id) ? { wake_held: true as const } : {}) }]));
 }
 
-export type WakesShown = { wake?: NextWake; wake_missed?: MissedWake };
+export type WakesShown = { wake?: NextWake; wake_missed?: MissedWake; wake_held?: true };
 /** What the ended run `run` shows of its wakes, no reason among it (runWakesOf). */
 export const wakesOfRun = async (store: Pick<Store, "triggers" | "commands" | "runs">, run: { readonly run_id: string; readonly agent_id: string; readonly status: string }): Promise<WakesShown | undefined> =>
   (await runWakesOf(store, [run], () => Promise.reject(new Error("no reason is read")))).get(run.run_id);
 
 /** The next of the wakes `rows` of each run: the soonest by time, else one that waits on an event. One whose time has come
- *  and that has not reached the run yet counts, at that time; one whose events are still gathered, when they are told. The
- *  last day of a wake on a connection is no time it comes at. */
+ *  and that has not reached the run yet counts, at that time, or at its next try's while that is ahead: its events are
+ *  still gathered, or its host keeps it. The last day of a wake on a connection is no time it comes at. */
 async function nextWakes(rows: readonly TriggerRow[], waiting: readonly FiringRow[], cut: (runId: string) => Promise<RunCut>): Promise<Map<string, NextWake>> {
   const next = new Map<string, NextWake>();
   const now = Date.now();
   const due = new Map<string, number>();
   for (const firing of waiting) {
-    const at = firing.reason === WAKE_GATHERS ? (firing.retryAt ?? firing.nominalAt) : firing.nominalAt;
+    const at = firing.status === "due" && firing.retryAt !== null && firing.retryAt > now ? firing.retryAt : firing.nominalAt;
     due.set(firing.triggerId, Math.min(due.get(firing.triggerId) ?? Infinity, at));
   }
   const soonest = new Map<string, { id: string; why: string; at: number }>();
   const pulls = new Map<string, WatchedPull[]>();
   for (const row of rows) {
-    const at = due.get(row.id) ?? (row.enabled && lastOf(wakeOf(row.target)!) > now ? ((connectionOf(row.source) ? null : row.nextAt) ?? Infinity) : undefined);
-    if (at === undefined) continue;
+    if (!stands(row, due.has(row.id))) continue;
+    const at = due.get(row.id) ?? (connectionOf(row.source) ? null : row.nextAt) ?? Infinity;
     const runId = (row.target as { run_id: string }).run_id;
     const pull = row.enabled ? watchedPull((row.source as { pull_request?: unknown }).pull_request) : undefined;
     if (pull) pulls.set(runId, [...(pulls.get(runId) ?? []), pull]);

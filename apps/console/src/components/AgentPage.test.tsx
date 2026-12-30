@@ -426,7 +426,7 @@ describe("AgentPage freshness and pagination", () => {
     await page.focus();
     expect(page.rows().map((row) => row.querySelector("a")?.getAttribute("href"))).toEqual([7, 6, 5, 4, 3, 2].map((id) => `#/runs/run-${id}`));
     expect(cursors).toEqual([null, "2", "4"]);
-    expect(page.rows().find((row) => row.querySelector('a[href="#/runs/run-4"]'))?.textContent).toContain("Completed");
+    expect(page.rows().find((row) => row.querySelector('a[href="#/runs/run-4"]'))?.textContent).toContain("Resting");
     expect([...page.host.querySelectorAll('[aria-label="Live jobs"] a')].map((link) => link.getAttribute("href"))).toEqual(["#/runs/run-3"]);
     await page.click("Load more");
     expect(cursors.at(-1)).toBe("6");
@@ -498,7 +498,7 @@ describe("AgentPage freshness and pagination", () => {
       expect(page.rows().map((row) => row.querySelector("a")?.getAttribute("href"))).toEqual([20, 19, 18, 16].map((id) => `#/runs/run-${id}`));
       expect(page.host.querySelector('[role="alert"]')).toBeNull();
     }
-    expect(page.rows()[2].textContent).toContain("Completed");
+    expect(page.rows()[2].textContent).toContain("Resting");
     expect([...page.host.querySelectorAll('[aria-label="Live jobs"] a')].map((link) => link.getAttribute("href"))).not.toContain("#/runs/run-17");
     await page.click("Load more");
     expect(cursors.at(-1)).toBe("4");

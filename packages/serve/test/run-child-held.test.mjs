@@ -1270,3 +1270,75 @@ for (const [name, atRest] of [["at rest with a client attached is handed on at o
     assert.deepEqual([row.state, row.runner], ["running", null], "released still running, for the next claim");
   });
 }
+
+/** A run's process whose claim asks its runner for the run's computer before any turn (channel "held"), and whose turn
+ *  begins once it has it; the turn ends once the file `rest` names is there. A stop ends it to resume. */
+const ASKS = `
+  import { existsSync, writeFileSync } from "node:fs";
+  import { Socket } from "node:net";
+  import { Channel } from ${JSON.stringify(new URL("../dist/runner/run-channel.js", import.meta.url).href)};
+  const [started, rest] = process.argv.slice(-2);
+  const channel = new Channel(new Socket({ fd: 4, readable: true, writable: true }), { onClose: () => process.exit(0) });
+  let ended;
+  const end = new Promise((resolve) => (ended = resolve));
+  const cut = new AbortController();
+  let at = "waiting";
+  channel.expose("loop", async (method, [reason]) => {
+    if (method === "stop") {
+      channel.post("runner", "log", ["stopped for " + reason.kind + " " + at]);
+      cut.abort(new Error("stopped"));
+      return void ended();
+    }
+    if (method !== "start") return;
+    const got = channel.call("held", "computer", [{ hadComputer: async () => true, signal: cut.signal }]).then(() => {
+      at = "at work";
+      setInterval(() => existsSync(rest) && ended(), 20);
+    }, () => {});
+    writeFileSync(started, "");
+    await Promise.race([got.then(() => end), end]);
+    return { state: "interrupted" };
+  });
+`;
+
+for (const [name, back] of [["whose claim waits for its paused computer is handed on at once", false], ["whose computer came back is drained, as any run at work", true]]) {
+  test(`as its runner closes, a run ${name}`, { timeout: 90_000 }, async (t) => {
+    const { startRunner } = await import("../dist/runner/runner.js");
+    const { launchBody } = await import("../dist/run-launch.js");
+    const { store, dir } = await storeOn(t);
+    const [started, rest] = [join(dir, "started"), join(dir, "rest")];
+    await agentWithRevision(store);
+    await store.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: launchBody({ input: { content: "Work." }, title: "Work", place: { mode: "runner" }, harness: "pi", maxCostUsd: 4 }) });
+    const lines = [];
+    const events = [];
+    let waits = false;
+    let had = false;
+    const computerForClaim = async (_launch, _store, { onPauseWait, signal }) => {
+      onPauseWait(true);
+      waits = true;
+      if (!back) await new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+      onPauseWait(false);
+      had = true;
+      return { release: async () => {} };
+    };
+    const deps = { store, data: dir, sealKey: KEY, env: { PATH: process.env.PATH, TMPDIR: dir }, computerForClaim };
+    const loops = host.childLoops({ deps, isolation: { kind: "process", why: "a test's runner" }, log: (line) => lines.push(line), argv: [process.execPath, "--input-type=module", "-e", ASKS, "--", started, rest] });
+    const runner = startRunner({ store, name: "runner-a", leaseMs: 60_000, stopMarginMs: 5_000, drainMs: 45_000, createLoop: loops, onEvent: (event) => events.push(event) });
+    t.after(() => runner.close().catch(() => {}));
+    const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    for (const by = Date.now() + 30_000; !(back ? had : waits); await wait(20)) assert.ok(Date.now() < by, `the run asked for its computer: ${lines.join("\n")}`);
+    await wait(300);
+    const from = Date.now();
+    const closing = runner.close();
+    if (back) {
+      await wait(500);
+      assert.ok(!lines.some((line) => line.includes("stopped for")), "nothing stops it while its turn works");
+      writeFileSync(rest, "");
+    }
+    await closing;
+    assert.ok(Date.now() - from < 30_000, `not at the drain's bound: ${Date.now() - from} ms`);
+    assert.deepEqual(lines.flatMap((line) => /stopped for .*$/.exec(line)?.[0] ?? []), back ? [] : ["stopped for shutdown waiting"]);
+    assert.deepEqual(events.filter((event) => event.type === "drained").map(({ held, left }) => [held, left]), back ? [[1, 0]] : []);
+    const row = await store.runs.get("run-1");
+    assert.deepEqual([row.state, row.runner], ["running", null], "released still running, for the next claim");
+  });
+}

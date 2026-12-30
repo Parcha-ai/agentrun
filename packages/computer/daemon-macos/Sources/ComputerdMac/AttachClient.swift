@@ -26,9 +26,6 @@ public final class AttachClient: NSObject, URLSessionWebSocketDelegate, @uncheck
 		session = URLSession(configuration: .default, delegate: self, delegateQueue: nil)
 	}
 
-	/// How a status begins after which this Mac has to be added anew, or the program updated.
-	public static let over = "Stopped: "
-
 	private var stopped = false
 	private var current: URLSessionWebSocketTask?
 	/// While paused only an untold Stop is dialed for, and nothing the server sends is answered.
@@ -52,6 +49,18 @@ public final class AttachClient: NSObject, URLSessionWebSocketDelegate, @uncheck
 		let task = current
 		lock.unlock()
 		task?.cancel(with: .goingAway, reason: nil)
+	}
+
+	/// The person quits the program: what an agent does here ends as at a Stop, with what it left behind. The server is told
+	/// nothing, its line goes. Answers once all of it has ended.
+	public func quit() async {
+		let (work, task) = lock.withLock { () -> (AsyncStream<Line>.Continuation?, URLSessionWebSocketTask?) in
+			stopped = true
+			return (self.work, current)
+		}
+		work?.finish()
+		task?.cancel(with: .goingAway, reason: nil)
+		await Leftovers.end()
 	}
 
 	/// The person pressed Stop: every step and command under way ends at once, and nothing more is taken or answered. The
@@ -80,8 +89,8 @@ public final class AttachClient: NSObject, URLSessionWebSocketDelegate, @uncheck
 		return started
 	}
 
-	/// Whether the server is not to be answered: stopped, or a Stop is still to be told.
-	private var silent: Bool { lock.withLock { paused || untold } }
+	/// Whether the server is not to be answered: stopped, or a Stop is still to be told, or this line is given up.
+	private var silent: Bool { lock.withLock { paused || untold || stopped } }
 
 	var isStopped: Bool {
 		lock.lock()
@@ -125,14 +134,14 @@ public final class AttachClient: NSObject, URLSessionWebSocketDelegate, @uncheck
 			}
 			if let why = Attach.stop(code) {
 				log("attach: stopped (\(code)): \(why)")
-				onStatus(Self.over + why)
+				onStatus(why)
 				return
 			}
 			if Date().timeIntervalSince(started) * 1000 >= Double(Attach.steadyMs) { attempt = 0 }
 			let delay = Attach.redialDelayMs(attempt)
 			attempt += 1
 			log("attach: closed (\(code)), dialing again in \(delay) ms")
-			onStatus("Offline: dialing \(settings.server) again in \(max(1, delay / 1000)) s")
+			onStatus("Not connected. Trying again…")
 			let sleep = Task { _ = try? await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000) }
 			// A Stop pressed since the dial ended does not wait.
 			if lock.withLock({ () -> Bool in nap = sleep; return hurry }) { sleep.cancel() }

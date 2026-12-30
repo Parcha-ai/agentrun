@@ -294,10 +294,11 @@ for (const by of [undefined, "child-a"]) {
   });
 }
 
-test("a child sets, lists and stops no wake, says nothing done and leads no team: each is refused and runs nothing; the main conversation's own wake runs, and its question still asks", async (t) => {
+test("a child reads no place the person shares, sets, lists and stops no wake, says nothing done and leads no team: each is refused and runs nothing; the main conversation's own wake runs, and its question still asks", async (t) => {
   const wake = "Not done: only the run's main agent can set a wake; tell it what to wait for.";
   const team = "Not done: only the run's main agent can lead a team; tell it what another agent should do.";
-  const asked = [["wake", "set", wake], ["wake", "list", wake], ["wake", "remove", wake], ["wake", "done", wake], ["team", "start", team], ["team", "list", team]];
+  const place = "Not read: only the run's main agent can read where the person is; work without it, or tell it what you need.";
+  const asked = [["person_location", "read", place], ["wake", "set", wake], ["wake", "list", wake], ["wake", "remove", wake], ["wake", "done", wake], ["team", "start", team], ["team", "list", team]];
   const gated = [];
   const turn = async (io, spec) => {
     const call = async (tool, callId, action, conversation) => {
@@ -308,6 +309,7 @@ test("a child sets, lists and stops no wake, says nothing done and leads no team
     io.onEvent({ type: "child", id: "child-a", callId: "spawn", state: "running" });
     for (const [tool, action, words] of asked) assert.deepEqual(await call(tool, `${tool}-${action}`, action, "child-a"), { deny: words });
     assert.deepEqual(await io.gate({ callId: "script/call", tool: "wake", args: { action: "set" }, nested: true, conversation: "child-a" }), { deny: wake }, "nor through a script");
+    assert.deepEqual(await io.gate({ callId: "script/place", tool: "person_location", args: {}, nested: true, conversation: "child-a" }), { deny: place }, "nor a place through one");
     io.onEvent({ type: "child", id: "child-a", state: "idle" });
     assert.equal(await call("wake", "own", "set"), "allow");
     assert.equal(await call(ASK_TOOL, "ask"), "allow");
@@ -315,7 +317,7 @@ test("a child sets, lists and stops no wake, says nothing done and leads no team
   };
   const { ran, of, moment } = await runOf(t, { turn, state: "parked", gate: ({ callId }) => (gated.push(callId), "allow") });
   assert.deepEqual([ran, gated], [["own", "ask"], ["own", "ask"]], "nobody is asked about a child's");
-  assert.deepEqual(of("child-a"), asked.flatMap(([tool, action]) => [`start ${tool}-${action}`, `refused ${tool}-${action}`]).concat("start script/call", "refused script/call"), "each stands on the child's own conversation");
+  assert.deepEqual(of("child-a"), asked.flatMap(([tool, action]) => [`start ${tool}-${action}`, `refused ${tool}-${action}`]).concat("start script/call", "refused script/call", "start script/place", "refused script/place"), "each stands on the child's own conversation");
   assert.equal(moment.awaitingAnswer, true);
 });
 

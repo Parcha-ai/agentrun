@@ -2066,7 +2066,7 @@ export function startRunner(options: RunnerOptions): Runner {
       // A reopen since this end's commit (the run's release) has moved the epoch: this release has nothing left to write.
       const refusedAtPark = await release(claim, {
         // Parked again with nothing written (LoopEnd `again`): the release parks the row, its words left as they stood.
-        ...(end.state === "parked" && end.again ? { state: "parked" as const } : {}),
+        ...(end.state === "parked" && end.again ? { state: "parked" as const, ...(end.sharesOn ? { sharesOn: true as const } : {}) } : {}),
         ...(end.state === "parked" && end.messagesWait ? { messagesWait: true as const } : {}),
         ...(end.state === "parked" && end.forMessage ? { forMessage: true as const } : {}),
         ...(wakeAt !== undefined ? { wakeAt }
@@ -2145,7 +2145,7 @@ export function startRunner(options: RunnerOptions): Runner {
         await release(claim, { state: "parked", ...wakeAt });
       } else {
         await store.flush();
-        await release(claim, { state: "parked", ...wakeAt, backoffUntil: now() + resumeBackoffMs * 2 ** (tries - 1) });
+        await release(claim, { state: "parked", sharesOn: true, ...wakeAt, backoffUntil: now() + resumeBackoffMs * 2 ** (tries - 1) });
       }
     } else {
       await store.flush();

@@ -14,10 +14,12 @@ const owner = "calc";
 const run = "run-4";
 const sdk = "sdk-run:run-4";
 const disk = "archil.run.run-4";
+const from = "run_folder_from:run-4";
+const going = "run_folder_going:run-4";
 const work = "learning_work:run-4";
 const grades = "learning.grades.calc";
 const promotions = "learning.promotions.calc";
-const runKeys = [sdk, disk, work];
+const runKeys = [sdk, disk, from, work];
 const agentKeys = [grades, promotions];
 const hold = "agent_computer_hold:calc";
 const membership = "agent.run_learning.calc.run-4";
@@ -83,6 +85,8 @@ function neighbors() {
     ["sdk-run:run-40", { run_id: "run-40" }],
     ["archil.run.run-40", { diskId: "dsk-ffffffffffffffff" }],
     ["learning_work:run-40", { children: [] }],
+    ["run_folder_from:run-40", { v: 1, from: "run-3", epoch: 1, own: [], done: true }],
+    ["run_folder_going:run-40", true],
     ["learning.grades.calc.other", { items: [{ run: "run-40" }] }],
     ["learning.promotions.calc.other", { items: [] }],
     ["agent.run_learning.calc.other.run-40", { run: "run-40", at: T0 }],
@@ -100,6 +104,7 @@ async function seed(settings, extra) {
   const at = new Date(T0).toISOString();
   const entries = [
     [sdk, { run_id: run }],
+    [from, { v: 1, from: "run-3", epoch: 1, own: [], done: true }],
     [work, { children: [{ kind: "replay", run: "child", at: T0 }] }],
     [membership, { run, at: T0 }],
     [browser[0], { session: "session", epoch: 1, at }],
@@ -113,10 +118,11 @@ async function seed(settings, extra) {
 
   // Recompute each checkpoint from the original rows, independent of the
   // previous checkpoint and of which removals the server actually attempted.
-  return async function checkSettings(gone, purging = false) {
+  return async function checkSettings(gone, purging = false, folderGoing = false) {
     const expected = new Map([...baseline, ...entries]);
     for (const key of gone) expected.delete(key);
     if (purging) expected.set(marker, true);
+    if (folderGoing) expected.set(going, true);
     const sorted = [...expected].sort(([a], [b]) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
     assert.deepEqual(await rows(settings), sorted);
     assert.deepEqual(await settings.get(receiptKey), receipt);
@@ -189,7 +195,7 @@ test("agent DELETE stops at each failed removal and resumes on the correct side 
 
   // Now the run commits. Its browser rows disappear in that transaction,
   // followed by the membership removal. Agent cleanup has yet to succeed.
-  await attempt([hold, ...runKeys, membership, place, grades], grades);
+  await attempt([hold, ...runKeys, membership, place, going, grades], grades);
   const committed = [...runKeys, ...browser, membership];
   await checkSettings(committed, true);
   const tomb = await tombstone(api);
@@ -217,18 +223,20 @@ test("external agent DELETE removes the run outright and retries legacy cleanup 
     [disk, { diskId: "dsk-0123456789abcdef" }],
     [source[0], { agent_id: owner }],
     [source[1], { agent_id: owner }],
+    // A DELETE of the run alone stopped part way before.
+    [going, true],
   ]);
   const attempt = observe(t, api, store.settings, path);
 
   // Membership goes with the agent after the legacy pair. A failed promotion
   // delete leaves it named even though the external run is already gone.
-  await attempt([hold, ...runKeys, place, ...agentKeys], promotions);
-  await checkSettings([...runKeys, ...browser, grades]);
+  await attempt([hold, ...runKeys, place, going, ...agentKeys], promotions);
+  await checkSettings([...runKeys, ...browser, going, grades]);
   assert.equal(await store.runs.get(run), undefined);
   assert.equal((await api("GET", `/runs/${run}`)).status, 404);
 
   await attempt([hold, ...agentKeys, membership, ...source]);
-  const gone = [...runKeys, ...browser, ...agentKeys, membership, ...source];
+  const gone = [...runKeys, ...browser, going, ...agentKeys, membership, ...source];
   await checkSettings(gone);
   assert.equal((await api("DELETE", path)).status, 404);
   await checkSettings(gone);
@@ -240,16 +248,17 @@ test("standalone DELETE attempts even an absent disk pin, retries from the inbox
   const before = await usage(api);
   const attempt = observe(t, api, store.settings, `/runs/${run}`);
 
+  // Part of its folder may be gone by now, so the run says so until its delete is done.
   await attempt([sdk, disk], disk);
-  await checkSettings([sdk]);
+  await checkSettings([sdk], false, true);
   assert.equal((await store.runs.get(run)).purgedAt, null);
   assert.deepEqual(await usage(api), before);
 
-  await attempt([...runKeys, membership, place]);
-  const removed = [sdk, work, ...browser, membership];
+  await attempt([...runKeys, membership, place, going]);
+  const removed = [sdk, from, work, ...browser, membership];
   await checkSettings(removed);
   const tomb = await tombstone(api);
-  await attempt([membership, place]);
+  await attempt([membership, place, going]);
   await checkSettings(removed);
   assert.deepEqual(await tombstone(api), tomb);
   assert.deepEqual(await usage(api), before);

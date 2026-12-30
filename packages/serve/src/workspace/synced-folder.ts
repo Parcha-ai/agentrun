@@ -508,7 +508,9 @@ export function fencedStore(store: FolderStore, holds: () => Promise<boolean>): 
 
 /** How a sync is made: `last`, the folder's last before its computer is let go for good (FolderSync.sync). */
 export type SyncHow = { readonly last?: true; readonly quiet?: true };
-type FolderSyncs = (asked?: SyncAsked, how?: SyncHow) => Promise<Result<void>>;
+/** The longest a large file being written stays out of the saved copy once a sync left it, where no other sync comes. */
+export const MOVING_LEFT_MS = 60_000;
+type FolderSyncs = (asked?: SyncAsked, how?: SyncHow & { readonly own?: true }) => Promise<Result<void>>;
 
 /** The sync of the folder `held` holds when it runs, one at a time (syncingClient's after each change, and the final one
  *  at release), as syncingClient takes it. `held` is set before the first. `mark`: the run's step marks, told each sync
@@ -518,20 +520,41 @@ type FolderSyncs = (asked?: SyncAsked, how?: SyncHow) => Promise<Result<void>>;
  *  bytes it read out of the computer with the time it waited for them, the tries of its store calls that broke off and the
  *  time its large files' checks took (SyncTally.fields). `runId`: each sync is open under it while it runs (open-steps.ts),
  *  with the bytes it has taken of its budget, for a runner's stall profile. `failed`: told the code of each sync that
- *  failed, its second try included, once. */
-export function syncOf(held: HeldFolder, mark?: StepMarks, runId?: string, failed?: (code: string) => void): FolderSyncs {
+ *  failed, its second try included, once. A sync that programs' starts alone asked may leave a large file being written
+ *  (FolderSync.sync's `moving`), so a start's answer waits for no copy that is old before it is whole: the program's end, a
+ *  later call or the last sync saves it, and where none did within MOVING_LEFT_MS a sync of its own does (`own`: nothing is
+ *  sent where, by its turn, another saved it or the folder was let go). The mark says how many it left (`moving`) and their
+ *  bytes (`moving_bytes`). */
+export function syncOf(held: HeldFolder, mark?: StepMarks, runId?: string, failed?: (code: string) => void, movingMs: number = MOVING_LEFT_MS): FolderSyncs {
   let before: Promise<unknown> = Promise.resolve();
-  return (asked, how) => {
+  // Whether a sync left a file being written and none that may leave none has answered since; `later` makes one meanwhile.
+  let owed = false;
+  let later: NodeJS.Timeout | undefined;
+  const inAWhile = (): void => {
+    later ??= setTimeout(() => {
+      later = undefined;
+      void made({ why: "process.start", calls: 1 }, { own: true }).catch(() => undefined);
+    }, movingMs).unref();
+  };
+  const letGo = (): boolean => held.folder === undefined || held.cut?.signal.aborted === true;
+  const made: FolderSyncs = (asked, how) => {
     const run = before
       .then(async () => {
+        if (how?.own && (!owed || letGo())) return ok(undefined);
         const at = stepNow();
         const why = asked?.why ?? "claim";
         const coalesced = (asked?.calls ?? 1) > 1 ? 1 : 0;
         let listed = 0;
+        const left = { files: 0, bytes: 0 };
+        const mayLeave = asked?.starts === true;
+        if (!mayLeave) {
+          clearTimeout(later);
+          later = undefined;
+        }
         const tally = new SyncTally(held.cut?.signal);
         const open = runId === undefined ? undefined : openStep(runId, "computer.sync");
         try {
-          const once = () => syncTally.run(tally, () => held.folder!.sync({ ...(how?.last ? { last: true } : {}), ...(how?.quiet ? { quiet: true } : {}), ...(mark ? { listed: (entries) => void (listed = entries) } : {}), ...(open ? { taken: (bytes) => void (open.bytes = bytes) } : {}), moved: () => { held.moves = (held.moves ?? 0) + 1; held.moved?.(); } }));
+          const once = () => (left.files = 0, syncTally.run(tally, () => held.folder!.sync({ ...(how?.last ? { last: true } : {}), ...(how?.quiet ? { quiet: true } : {}), ...(mark ? { listed: (entries) => void (listed = entries) } : {}), ...(open ? { taken: (bytes) => void (open.bytes = bytes) } : {}), ...(mayLeave ? { moving: (files, bytes) => { left.files = files; left.bytes = bytes; } } : {}), moved: () => { held.moves = (held.moves ?? 0) + 1; held.moved?.(); } })));
           // One that failed is made again, once, while its computer is there: what landed is not sent again. After a
           // connection that died under it, its calls wait for the connection first (computer-for-claim.ts lostAware's
           // ownOf), and fail at once where the computer was lost. A folder over a cap, or a file refused until it changes,
@@ -539,9 +562,15 @@ export function syncOf(held: HeldFolder, mark?: StepMarks, runId?: string, faile
           const folder = held.folder;
           let synced = await once();
           if (!synced.ok && synced.error.code !== "limit" && !synced.error.unsaved && held.folder === folder) synced = await once();
-          mark?.("computer.sync", at, synced.ok ? { why, listed, put: synced.value.put + synced.value.mkdir, coalesced, ...tally.fields() } : { why, listed, coalesced, failed: 1, ...(synced.error.unsaved ? { unsaved: synced.error.unsaved.paths.length } : {}), ...tally.fields() });
+          if (mayLeave) owed ||= left.files > 0;
+          // One that failed whole left it unsaved still; one over a cap, or that only skipped files, saved what it could.
+          else if (synced.ok || synced.error.code === "limit" || synced.error.unsaved) owed = false;
+          if (owed && !letGo() && !(!synced.ok && synced.error.code === "gone")) inAWhile();
+          const leftOut = left.files > 0 ? { moving: left.files, moving_bytes: left.bytes } : undefined;
+          mark?.("computer.sync", at, synced.ok ? { why, listed, put: synced.value.put + synced.value.mkdir, coalesced, ...leftOut, ...tally.fields() } : { why, listed, coalesced, failed: 1, ...leftOut, ...(synced.error.unsaved ? { unsaved: synced.error.unsaved.paths.length } : {}), ...tally.fields() });
           return synced;
         } catch (error) {
+          if (owed && !letGo()) inAWhile();
           mark?.("computer.sync", at, { why, listed, coalesced, failed: 1, ...tally.fields() });
           throw error;
         } finally {
@@ -554,6 +583,7 @@ export function syncOf(held: HeldFolder, mark?: StepMarks, runId?: string, faile
     if (failed) void run.then((synced) => void (synced.ok || failed(String(synced.error.code)))).catch(() => undefined);
     return run;
   };
+  return made;
 }
 
 /** The syncs (`sync`, syncOf's) of a kept computer's folder whose first save (`first`: the folder pulled whole, `held` set)

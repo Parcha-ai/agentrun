@@ -55,9 +55,10 @@ function asking() {
  *  202 with `idempotent-replayed: true`. `answers`: what the first POSTs get in place of the 202, `{ status, body }` (a
  *  refusal, the message not taken), `{ drop: true }` (the message taken, then the connection closed with no answer) or
  *  `{ hold: true }` (taken, and never answered); a key whose message was taken is answered as a replay. `slow`: how long the
- *  first timeline read after the message waits for its answer, in ms. `requests` lists what was asked, `messages` each POST's key and
+ *  first timeline read after the message waits for its answer, in ms. `runReads`: how many reads of the run are answered,
+ *  each later one a 503. `requests` lists what was asked, `messages` each POST's key and
  *  body, `taken` the key of every message the run got. */
-async function hosted(t, views, { stale = 3, reset = false, restart = false, replayed = false, answers = [], slow = 0 } = {}) {
+async function hosted(t, views, { stale = 3, reset = false, restart = false, replayed = false, answers = [], slow = 0, runReads = Infinity } = {}) {
   const requests = [];
   const messages = [];
   const taken = [];
@@ -98,6 +99,7 @@ async function hosted(t, views, { stale = 3, reset = false, restart = false, rep
       return void json(res, 200, { run_id: "r1", status: at.status, state: at.state, reset: all, rows, drop: [], next_after: at.cursor, unchanged: !all && rows.length === 0, has_more: false, final: at.final, cost: { usd: null, basis: "unpriced" }, poll_after_ms: 10 });
     }
     if (url.pathname === "/runs/r1") {
+      if (requests.filter((r) => r === "GET /runs/r1").length > runReads) return void json(res, 503, { error: { code: "unavailable", retryable: true } });
       const at = now();
       return void json(res, 200, { run_id: "r1", status: at.status, state: at.state, result: at.answer === null ? null : { final_answer: at.answer }, pending: at.pending, ...(typeof at.read === "function" ? at.read() : at.read) });
     }
@@ -404,6 +406,29 @@ test("a message the run refused ends both waits at once: its reason on stderr, e
   assert.equal((await run(server.base, ...SEND_AND_WAIT, "10")).code, 6);
   const [, , ...reads] = server.requests.map((r) => (r.includes("/timeline") ? "page" : "run"));
   assert.deepEqual(reads, ["page", "page", "page", "page", "run", "run"]);
+});
+
+test("--timeout: a refusal first seen as the time is up ends both waits as one seen before it: its reason on stderr, exit 6, nothing printed; another message's refusal does not", { timeout: 60_000 }, async (t) => {
+  const [old, working] = answered("0:e9");
+  // The run works on, on another message's turn, so the wait does not read the run itself before its time is up.
+  const busy = { ...working, rows: old.rows };
+  const waits = (read, first = busy, options = {}) => bothWaits(t, [first, { ...first, read }], "5", { stale: 0, ...options });
+  const [late, unread, other] = await Promise.all([
+    waits(refusals([MESSAGE_ID])),
+    // The one read that is answered lists the refusal, and none after it is, the last one at the time-out among them.
+    waits(refusals([MESSAGE_ID]), old, { runReads: 1 }),
+    waits(refusals(["cont_other"])),
+  ]);
+  for (const [name, both] of Object.entries({ "read at the time-out": late, "read before it, then no more": unread })) {
+    for (const [wait, got] of Object.entries(both)) {
+      assert.deepEqual([got.code, got.out, got.err], [6, "", REFUSED_LINE], `${name}, ${wait}`);
+      assert.ok(got.took >= 4_900, `${name}, ${wait}: at the time-out, not after ${got.took} ms`);
+    }
+  }
+  for (const [wait, got] of Object.entries(other)) {
+    assert.deepEqual([got.code, JSON.parse(got.out).status], [1, "working"], wait);
+    assert.match(got.err, /^Run r1 is still working after [\d.]+ s; it goes on: wait again with `agentrun runs wait r1 --message cont_7f3a`\.\n$/, wait);
+  }
 });
 
 test("two messages, the first refused and the second answered: the wait for the second prints its answer as ever, the wait for the first says it was refused", { timeout: 60_000 }, async (t) => {

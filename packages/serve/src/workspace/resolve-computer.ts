@@ -28,7 +28,7 @@
 import { NO_SHELL_WORDS } from "../archil-settings.js";
 import { missingSettings, missingSettingsWords, type ProviderSettings } from "../computer-keys.js";
 import { hostToolDefs, type ShellPlace } from "@parcha/agentrun-kernel/kernel";
-import { archilSync, asksSize, type BrowserFeatures, type BrowserFile, type BrowserSessionUsage, type BrowserSpec, type CallerImage, callerImageKey, type CdpTarget, type ComputerClient, type ComputerSettingKind, connectOf, dialImages, dialVolumes, type GpuSpec, type Group, type HelloResult, imageChoice, imageChoicesOf, type KindCapabilities, type MountKind, type MountReadBack, type MountSpec, mountsOf, offerOf, type ProviderEntry, type Result, type SettingKindSpec, type SizeAsk, type SizeFit, type SyncAsked, startingImage, syncingClient, withConfiguredImage } from "@parcha/agentrun-computer";
+import { archilSync, asksSize, type BrowserFeatures, type BrowserFile, type BrowserSessionUsage, type BrowserSpec, type CallerImage, callerImageKey, type CdpTarget, type ComputerClient, type ComputerSettingKind, connectOf, dialImages, dialVolumes, type GpuSpec, type Group, type HelloResult, imageChoice, imageChoicesOf, type KindCapabilities, type MountKind, type MountReadBack, type MountSpec, mountsOf, offerOf, type ProviderEntry, type Result, type SettingKindSpec, type SizeAsk, type SizeFit, type SyncAsked, startingImage, syncingClient, withConfiguredImage, WORKSPACE } from "@parcha/agentrun-computer";
 
 /** A sandbox's or a desktop's size as its create takes it (ComputerSpec.cpus, ComputerSpec.memoryMb). */
 export type ComputerSize = { readonly cpus?: number; readonly memoryMb?: number };
@@ -41,6 +41,7 @@ import type { Recording, RecordWatch } from "../computer-record.js";
 import type { MountCheck, ReadBackOptions } from "./attach.js";
 import type { AgentComputer, LazySandbox, RunComputer } from "./run-tools.js";
 import { within } from "./computer-reconnect.js";
+import { makeMeta } from "./copy-folder.js";
 import { COPY_SAY_MS, type SyncHow, type CopyLost, emptyMeta, FINAL_SYNC_MS, finalSyncWords, folderSaveFailedLine, type FolderStore, earlyAnswers, finalGuarded, type HeldFolder, holdSynced, lostOf, notingStore, type PushFigures, pullFolder, recordMeta, recordMetaOnDisk, recordWords, releaseCopy, savedBeside, type ReleaseCopyBounds, type StoredFolder, storedFolder, syncOf } from "./synced-folder.js";
 import { type Workspace, WorkspaceError } from "./workspace.js";
 import { ArchilClaimRefused } from "./archil-claim.js";
@@ -463,7 +464,7 @@ export type ResolvedComputer = {
    *  `copyBounds`: how long the release waits for a last copy it makes itself (default releaseCopy's), and how long
    *  the syncs behind an early answer may stand still (`openStillMs`, default earlyAnswers'). `copyLost`: told of
    *  one that did not land. `close`: the runner's close, as the claim's commands are ended by it. */
-  start(run: { readonly workspace: Workspace; readonly check: MountCheck; readonly store?: FolderStore; readonly held: HeldFolder; readonly tell?: ProviderTell; readonly lazy?: true; readonly metaOnDisk?: true; readonly signal?: AbortSignal; readonly copyBounds?: ReleaseCopyBounds; readonly copyLost?: CopyLost; readonly close?: RunnerClose; /** Told once a new computer has the run's folder mounted (an Archil mount). */ readonly mounted?: () => void }): Promise<StartedComputer>;
+  start(run: { readonly workspace: Workspace; readonly check: MountCheck; readonly store?: FolderStore; readonly held: HeldFolder; readonly tell?: ProviderTell; readonly lazy?: true; readonly metaOnDisk?: true; readonly signal?: AbortSignal; readonly copyBounds?: ReleaseCopyBounds; readonly copyLost?: CopyLost; readonly close?: RunnerClose; /** The folder holds links and modes in sync.json alone (earlier-folder-row.ts folderUnmade): a computer that mounts it makes them before anything else runs there, then this is told. */ readonly unmade?: () => Promise<void>; /** Told once a new computer has the run's folder mounted (an Archil mount). */ readonly mounted?: () => void }): Promise<StartedComputer>;
 };
 
 const SETTINGS = "Settings → Computers";
@@ -732,7 +733,7 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
     provider: entry.id,
     ...(folder ? { folder } : {}),
     ports,
-    async start({ workspace, check, store: disk, held, tell, lazy, metaOnDisk, signal, copyBounds, copyLost, close, mounted: folderMounted }) {
+    async start({ workspace, check, store: disk, held, tell, lazy, metaOnDisk, signal, copyBounds, copyLost, close, unmade: metaUnmade, mounted: folderMounted }) {
       // A failure at the start, after `lead`: serve's own words as they are; a provider's (the computer's, or the run's
       // disk's, Archil) in serve's sentence for its class, the provider's own words on one log line with the run's id and
       // `site`, the provider's keys cut from it.
@@ -751,12 +752,27 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
       }
       // An Archil mount's sync.json emptied, for a computer about to write the folder.
       const emptied = async (): Promise<void> => {
-        if (folder !== "archil" || !disk) return;
+        if (folder !== "archil" || !disk || metaUnmade) return;
         try {
           await emptyMeta(disk);
         } catch (error) {
           await again?.release().catch(() => undefined);
           throw failure(error, `${entry.label} could not start a ${kind} computer`, "claim-disk", "Archil", "disk");
+        }
+      };
+      // What sync.json alone has of the folder made in the mount, then sync.json emptied.
+      const madeInMount = async (own: ComputerClient | undefined): Promise<void> => {
+        if (folder !== "archil" || !disk || !metaUnmade || !own) return;
+        try {
+          const meta = await disk.readMeta(signal);
+          if (meta) await makeMeta(meta, async (argv) => {
+            const ran = await own.call("exec.run", { argv, cwd: WORKSPACE, timeoutMs: 60_000 }, signal ? { signal } : undefined);
+            return ran.ok && ran.value.exitCode === 0;
+          });
+          await emptyMeta(disk);
+          await metaUnmade();
+        } catch (error) {
+          throw unavailable(`${entry.label} could not start a ${kind} computer: the links and modes of the files this run was started with could not be made in its folder: ${(error as Error)?.message ?? error}`);
         }
       };
       // The start's step marks (step-marks.ts) on the claim's log, where it was told one.
@@ -860,7 +876,7 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
       // A sandbox the claim asks to start at the run's first call of it: its folder's steps run then (LazyStart), none now.
       // One that holds no run's folder is made now: nothing of a folder waits for its first call.
       const later: LazyStart | undefined = lazy && !again && kind === "sandbox" && folder !== undefined
-        ? { ...(folder ? { folder } : {}), mount: readied, failure: launchFailure, hold: async (own) => { if (folder === "archil") folderMounted?.(); if (store) await holds(store, own); } }
+        ? { ...(folder ? { folder } : {}), mount: readied, failure: launchFailure, hold: async (own) => { if (folder === "archil") folderMounted?.(); await madeInMount(own); if (store) await holds(store, own); } }
         : undefined;
       let launched: LaunchedComputer;
       if (again) {
@@ -886,6 +902,14 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
       let sync: ((asked?: SyncAsked, how?: SyncHow) => Promise<Result<void>>) | undefined;
       let besideTurn: ReturnType<typeof savedBeside> | undefined;
       const own = launched.own ?? launched.client;
+      if (!launched.lazy) {
+        try {
+          await madeInMount(own);
+        } catch (error) {
+          await (again?.putBack ? again.putBack() : launched.release()).catch(() => undefined);
+          throw error;
+        }
+      }
       if (store && own) {
         if (!launched.lazy && !again?.beside) {
           try {
