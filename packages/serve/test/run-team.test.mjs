@@ -1363,3 +1363,12 @@ test("a worker is never offered a place shared while it works, and takes none", 
   await one.is(asks);
   assert.equal((await one.store().settings.all({ prefix: "run_live_" })).length, 0);
 });
+
+test("model downloads let a lead read a worker's OBJ under the worker's cut", { timeout: 240_000 }, async (t) => {
+  const one = await handedWorker(t);
+  await one.put("mesh.obj", `# ${HANDED}\nv 1 2 3\n`);
+  await one.hand();
+  one.end();
+  await one.ended();
+  assert.equal(await one.read("mesh.obj"), "# [redacted]\nv 1 2 3\n");
+});

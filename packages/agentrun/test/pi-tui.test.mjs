@@ -738,7 +738,23 @@ test("adding a last line keeps the preceding line as context", () => {
 
 test("a line added after a line break takes no empty line away", () => {
   assert.deepEqual(drawnEdit({ edits: [{ oldText: "foo\n", newText: "foo\nbar" }] }), ["edit example.txt", "foo", "+ bar"]);
-  assert.deepEqual(drawnEdit({ edits: [{ oldText: "foo\nbar", newText: "foo\n" }] }), ["edit example.txt", "foo", "- bar"]);
+  assert.deepEqual(drawnEdit({ edits: [{ oldText: "foo\n\n", newText: "bar" }] }), ["edit example.txt", "- foo", "-", "+ bar"]);
+});
+
+test("a trailing line break after a mid-line old text shows as an empty line", async (t) => {
+  const shown = (oldText, newText) => drawnEdit({ edits: [{ oldText, newText }] });
+  await t.test("appended line with trailing break", () => {
+    assert.deepEqual(shown("import a", "import a\nimport b\n"), ["edit example.txt", "import a", "+ import b", "+"]);
+  });
+  await t.test("replaced line with trailing break", () => {
+    assert.deepEqual(shown("import a", "import c\n"), ["edit example.txt", "- import a", "+ import c", "+"]);
+  });
+  await t.test("replaced line with two trailing breaks", () => {
+    assert.deepEqual(shown("import a", "import c\n\n"), ["edit example.txt", "- import a", "+ import c", "+", "+"]);
+  });
+  await t.test("removed trailing line replaced by break", () => {
+    assert.deepEqual(shown("foo\nbar", "foo\n"), ["edit example.txt", "foo", "- bar", "+"]);
+  });
 });
 
 test("line breaks alone added or taken away at the end each show", () => {
@@ -1399,6 +1415,179 @@ test("a joiner in a refusal, an agent's name or a waiting tool's name is still c
   assert.doesNotMatch(runTuiState.waits, JOINER, JSON.stringify(runTuiState));
 });
 
+const askCall = (args, id = "ask") => ({ type: "toolCall", name: "ask_person", id, arguments: args });
+const askedResult = (question, id = "ask") => result(id, "ask_person", `Asked the person: ${question} Waiting for their answer.`);
+const color = { question: "Which color?" };
+const choices = {
+  ...color, multiSelect: true,
+  options: [{ label: "Green", description: "Like moss", preview: "not shown" }, { label: "Blue" }],
+};
+
+function questionScreen(history = []) {
+  const screen = new PiScreen({ terminal: terminal(), runId: "run-1" });
+  screen.frame(inert({ history }));
+  return screen;
+}
+
+const chatText = (screen, width = 110) => screen.chat.render(width).map((line) => stripVTControlCharacters(line).trim()).filter(Boolean).join("\n");
+const showQuestion = (screen, pending) => screen.pause("question", parkOf({ pending: { kind: "question", asked_at: "now", ...pending } }));
+
+test("a live question replaces the call and result once, below the streamed words, then shrinks above the accepted answer", () => {
+  const screen = questionScreen();
+  const text = "One last detail.";
+  screen.frame({ live: { id: "a", at: 0, text } });
+  assert.match(chatText(screen), /One last detail/);
+  screen.event({ type: "message_end", message: assistant([{ type: "text", text }, askCall(color)], "toolUse") });
+  screen.event({ type: "tool_execution_start", toolCallId: "ask", toolName: "ask_person", args: color });
+  screen.event({ type: "tool_execution_end", toolCallId: "ask", toolName: "ask_person", result: askedResult(color.question), isError: false });
+  screen.event({ type: "agent_settled" });
+  showQuestion(screen, color);
+  showQuestion(screen, color);
+  assert.equal(chatText(screen), "One last detail.\nagentrun: the run asks you: Which color? Your next message here is the answer.");
+  screen.outgoing("Ochre", screen.park);
+  screen.setLink("sending", { sent: true });
+  assert.equal(chatText(screen), "One last detail.\nWhich color?\nOchre");
+});
+
+test("a cut and a fresh history leave just the waiting notice for the call", async (t) => {
+  let controls;
+  const hub = await hubOf(t, { history: [user("Pick a paint.")] });
+  const { term } = await tuiOf(t, hub, { pausing: (value) => (controls = value) });
+  await until(async () => (await term.screen()).includes("Pick a paint."), "initial history");
+  hub.history = { history: [assistant([{ type: "text", text: "Checking again." }, askCall(color)], "toolUse"), askedResult(color.question)] };
+  hub.drop(1006);
+  await until(async () => (await term.screen()).includes("Checking again."), "new history");
+  controls.looking()({ pending: { kind: "question", ...color } });
+  await until(async () => (await term.screen()).includes("waiting for your answer"), "waiting notice");
+  const drawn = await term.screen();
+  assert.equal(count(drawn, color.question), 1);
+  assert.match(drawn, /the run asks you: Which color\?/);
+  assert.doesNotMatch(drawn, /ask_person|Asked the person/);
+});
+
+test("history keeps a past question and its labels above the answer even when the same question waits again", () => {
+  const args = { questions: [choices] };
+  const screen = questionScreen([
+    assistant([askCall(args)], "toolUse"), askedResult(color.question), user("Both"),
+    assistant([askCall(color, "again")], "toolUse"), askedResult(color.question, "again"),
+  ]);
+  showQuestion(screen, color);
+  assert.equal(chatText(screen), "Which color? [Green, Blue]\nBoth\nagentrun: the run asks you: Which color? Your next message here is the answer.");
+});
+
+test("several questions in a call stay readable without a notice or result, one line each", () => {
+  const args = { question: "How many?", questions: [choices, { question: "What size?" }] };
+  const screen = questionScreen([assistant([askCall(args)], "toolUse")]);
+  assert.equal(chatText(screen), "How many?\nWhich color? [Green, Blue]\nWhat size?");
+  showQuestion(screen, { question: "Which room?" });
+  assert.match(chatText(screen), /How many\?\nWhich color\? \[Green, Blue\]\nWhat size\?\n.*Which room\?/);
+});
+
+test("a plain notice can already include labels, and covers only the questions it names", () => {
+  const screen = questionScreen([assistant([askCall({ questions: [choices, { question: "Which room?" }] })], "toolUse")]);
+  showQuestion(screen, { question: "Which color? [Green, Blue]" });
+  assert.equal(chatText(screen), "Which room?\nagentrun: the run asks you: Which color? [Green, Blue] Your next message here is the answer.");
+});
+
+for (const [name, end] of [["dots", "..."], ["an ellipsis", "…"]]) {
+  test(`a long question the run read cut with ${name} stands once, whole, and stays whole above the answer`, () => {
+    const question = `Which color for ${"the long wall and ".repeat(40)}the door?`;
+    const screen = questionScreen([assistant([askCall({ question })], "toolUse")]);
+    showQuestion(screen, { question: question.slice(0, 486) + end });
+    const drawn = chatText(screen).replace(/\s+/g, " ");
+    assert.equal(drawn, `agentrun: the run asks you: ${question} Your next message here is the answer.`);
+    screen.addMessage(user("Green"));
+    assert.equal(chatText(screen).replace(/\s+/g, " "), `${question} Green`);
+  });
+}
+
+test("two long questions of one round stand once each, and one the notice does not name stays", () => {
+  const long = (what) => `${what} ${"and what goes with it ".repeat(30)}?`;
+  const [wall, door] = [long("Which wall"), long("Which door")];
+  const screen = questionScreen([assistant([askCall({ question: wall }, "a"), askCall({ question: door }, "b"), askCall({ question: "Which room?" }, "c")], "toolUse")]);
+  showQuestion(screen, { question: [wall, door].map((q) => `${q.slice(0, 486)}...`).join("\n\n") });
+  const drawn = chatText(screen).replace(/\s+/g, " ");
+  assert.equal(drawn, `Which room? agentrun: the run asks you: ${wall} ${door} Your next message here is the answer.`);
+});
+
+test("a question over several lines stands once, also where the run read has it on one line", () => {
+  const question = "Which color?\n- for the door\n- for the wall";
+  for (const said of [question, question.replaceAll("\n", " ")]) {
+    const screen = questionScreen([assistant([askCall({ question })], "toolUse")]);
+    showQuestion(screen, { question: said });
+    assert.equal(count(chatText(screen), "for the wall"), 1);
+  }
+});
+
+test("a short question that ends in dots is no cut one: another that begins like it stays", () => {
+  const screen = questionScreen([assistant([askCall({ question: "Which color do you want?" })], "toolUse")]);
+  showQuestion(screen, { question: "Which color..." });
+  assert.match(chatText(screen), /^Which color do you want\?\nagentrun: the run asks you: Which color\.\.\. /);
+});
+
+test("a failed or stopped question keeps its error alongside a successful ask", () => {
+  const screen = questionScreen([
+    assistant([askCall({ question: "Try again?" }, "bad")], "toolUse"),
+    result("bad", "ask_person", "Question refused", true),
+    assistant([askCall({ question: "Continue?" }, "stop")], "aborted"),
+  ]);
+  screen.event({ type: "tool_execution_start", toolCallId: "live", toolName: "ask_person", args: { question: "Ready?" } });
+  screen.event({ type: "agent_settled", aborted: true });
+  screen.event({ type: "tool_execution_start", toolCallId: "ask", toolName: "ask_person", args: color });
+  screen.event({ type: "tool_execution_end", toolCallId: "ask", toolName: "ask_person", result: askedResult(color.question), isError: false });
+  showQuestion(screen, color);
+  const drawn = chatText(screen);
+  assert.match(drawn, /Try again\?[\s\S]*Question refused/);
+  assert.equal(count(drawn, "Operation aborted"), 2);
+  assert.equal(count(drawn, color.question), 1);
+});
+
+test("a tool end on its own keeps the question until the notice arrives and still reports a live error", () => {
+  const screen = questionScreen();
+  screen.event({ type: "tool_execution_end", toolCallId: "bad", toolName: "ask_person", result: result("bad", "ask_person", "Bad options"), isError: true });
+  screen.event({ type: "tool_execution_end", toolCallId: "ask", toolName: "ask_person", result: askedResult(color.question), isError: false });
+  assert.match(chatText(screen), /Bad options[\s\S]*\nWhich color\?$/);
+  showQuestion(screen, color);
+  assert.equal(count(chatText(screen), color.question), 1);
+  assert.doesNotMatch(chatText(screen), /Asked the person/);
+});
+
+test("choices show labels and optional descriptions once, with controls removed and no previews", () => {
+  const screen = questionScreen();
+  const questions = [{ question: "Which\x07 color?", options: [
+    { label: "Gr\u200been", description: "Like\x1b moss 👩\u200d💻", preview: "not shown" }, { label: "Blue" },
+  ] }];
+  showQuestion(screen, { question: "Which color? [Green, Blue]", questions });
+  assert.equal(chatText(screen), "agentrun: the run asks you: Which color?\nGreen — Like moss 👩\u200d💻\nBlue\nYour next message here is the answer.");
+});
+
+test("a mixed list gives the multi-select hint only to the question with choices and collapses after the answer", () => {
+  const questions = [choices, { question: "What size?" }];
+  const screen = questionScreen([assistant([askCall({ questions })], "toolUse"), askedResult("Which color? What size?")]);
+  showQuestion(screen, { question: "1. Which color? [Green, Blue]\n\n2. What size?", questions });
+  assert.equal(chatText(screen), "agentrun: the run asks you: 1. Which color? (choose one or more)\nGreen — Like moss\nBlue\n2. What size?\nYour next message here is the answer.");
+  screen.addMessage(user("Both, large"));
+  assert.equal(chatText(screen), "Which color? [Green, Blue]\nWhat size?\nBoth, large");
+});
+
+test("a narrow terminal wraps the entire choice description", () => {
+  const screen = questionScreen();
+  const description = "compare every shade ".repeat(12) + "through the last sample";
+  showQuestion(screen, { question: "Which color? [Green, Blue]", questions: [{ ...color, options: [{ label: "Green", description }, { label: "Blue" }] }] });
+  assert.ok(chatText(screen, 24).replace(/\s+/g, " ").includes(description));
+});
+
+test("the timeline of a run without a session shows an earlier question and folds the current one", () => {
+  const screen = questionScreen();
+  screen.drawTalk({ rows: [
+    { kind: "tool_use", tool_name: "ask_person", summary: "Asked you: Which color?", questions: [choices] },
+    { kind: "user_message", text: "Both" },
+    { kind: "tool_use", tool_name: "ask_person", summary: "Asked you: Which room?" },
+  ] });
+  showQuestion(screen, { question: "Which room?" });
+  assert.equal(chatText(screen), "Which color? [Green, Blue]\nBoth\nagentrun: the run asks you: Which room? Your next message here is the answer.");
+});
+
 test("a question the run waits on keeps U+200C and U+200D, as a message does, and is still cut of its controls", () => {
   const question = "می\u200cروم 👩\u200d💻?";
   const screen = new PiScreen({ terminal: terminal(), send: async () => ({}), quit: () => undefined, runId: "run-1" });
@@ -1623,6 +1812,80 @@ test("Esc with no socket keeps one stop and sends it only after the next history
   assert.deepEqual(hub.got.map(({ event }) => event), [{ type: "abort" }]);
   assert.equal(count(waiting, keptStop), 1);
   assert.doesNotMatch(await term.screen(), /not connected to the run/);
+});
+
+for (const acks of [true, false]) test(`a second Esc while the stopped turn winds down stops the message that waits, once${acks ? "" : ", also before the first is answered"}`, async (t) => {
+  const hub = await hubOf(t, { history: [user("first")], open: true });
+  const { term } = await tuiOf(t, hub);
+  await until(async () => (await term.screen()).includes("Working."), "working");
+  const types = () => hub.got.map(({ event }) => event.type);
+  await term.type("second");
+  await term.type("\r");
+  await until(() => hub.got.length === 1, "the message");
+  hub.acks = acks;
+  await term.type("\x1b");
+  await until(() => hub.got.length === 2, "the turn's stop");
+  await settle();
+  await term.type("\x1b");
+  await until(() => hub.got.length === 3, "the message's stop, the turn not yet over");
+  await term.type("\x1b");
+  await settle();
+  assert.deepEqual(types(), ["steer", "abort", "abort"], "nothing is left to stop");
+  hub.live({ type: "agent_settled", aborted: true });
+  hub.live({ type: "message_end", message: user("second") });
+  hub.live({ type: "agent_start" });
+  await until(async () => (await term.screen()).includes("Working."), "its turn seen to begin");
+  await term.type("\x1b");
+  await settle();
+  assert.equal(hub.got.length, 3, "it was stopped already");
+});
+
+test("a refused stop of the message that waits leaves the turn stopped: the next Esc is the message's again", async (t) => {
+  const hub = await hubOf(t, { history: [user("first")], open: true });
+  const { term } = await tuiOf(t, hub);
+  await until(async () => (await term.screen()).includes("Working."), "working");
+  await term.type("second");
+  await term.type("\r");
+  await until(() => hub.got.length === 1, "the message");
+  await term.type("\x1b");
+  await until(() => hub.got.length === 2, "the turn's stop");
+  await settle();
+  hub.acks = false;
+  await term.type("\x1b");
+  await until(() => hub.got.length === 3, "the message's stop");
+  hub.send({ ack: hub.got.at(-1).ack, error: { message: "agentrun: not now" } });
+  await until(async () => (await term.screen()).includes("agentrun: not now"), "the refusal");
+  hub.acks = true;
+  await term.type("\x1b");
+  await until(() => hub.got.length === 4, "the message's stop once more");
+  await settle();
+  await term.type("\x1b");
+  await settle();
+  assert.equal(hub.got.length, 4, "the turn was stopped already, and now the message is");
+});
+
+test("a second Esc while the stopped turn winds down sends nothing with no message waiting, or one the turn has read", async (t) => {
+  const hub = await hubOf(t, { history: [user("first")], open: true });
+  const { term } = await tuiOf(t, hub);
+  await until(async () => (await term.screen()).includes("Working."), "working");
+  await term.type("\x1b");
+  await until(() => hub.got.length === 1, "the turn's stop");
+  await term.type("\x1b");
+  await settle();
+  assert.equal(hub.got.length, 1, "nothing waits");
+  hub.live({ type: "agent_settled", aborted: true });
+  hub.live({ type: "agent_start" });
+  await until(async () => (await term.screen()).includes("Working."), "another turn");
+  await term.type("read in it");
+  await term.type("\r");
+  await until(() => hub.got.length === 2, "the message");
+  hub.live({ type: "message_end", message: user("read in it") });
+  await settle();
+  await term.type("\x1b");
+  await until(() => hub.got.length === 3, "that turn's stop");
+  await term.type("\x1b");
+  await settle();
+  assert.equal(hub.got.length, 3, "the message went with its turn");
 });
 
 test("Esc for a just-sent message stays one stop when its turn starts before settling", async (t) => {

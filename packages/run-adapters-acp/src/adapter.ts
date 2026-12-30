@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { toolSchemaProblems } from "@parcha/agentrun-kernel";
 import type { AdapterEvent, AgentAdapter, CapCut, CutSpan, GateCall, ModelPort, TurnStatus } from "@parcha/agentrun-kernel";
 import { abortedOutcome, createSessionController, openDrive, pendingSubmissions, SessionHalt, type Drive } from "@parcha/agentrun-kernel/kernel";
-import { bridgeTool, eachResultBudget, keptCapCuts, recoveryNote, settleTurn, transcriptOf, type TurnBudget, windowBudget } from "@parcha/agentrun-kernel/process";
+import { bridgeTool, eachResultBudget, keptCapCuts, recoveryNote, settleTurn, settleUnread, transcriptOf, type TurnBudget, windowBudget } from "@parcha/agentrun-kernel/process";
 import { serialWriter, type ParentWatch } from "@parcha/agentrun-kernel/host";
 import { acpHarness, answerStoppedCalls, sentSubmissions, type DriveControl } from "./harness.js";
 import { recipeProblems, type AcpRecipe } from "./recipe.js";
@@ -270,6 +270,12 @@ export function acpAdapter(options: AcpAdapterOptions): AgentAdapter {
           if (session.state !== "open_turn") throw new Error("acp: there is no open turn");
           await ready();
           await answerStoppedCalls(drive);
+          // A message the agent was never sent is over with its turn, its words carried into the next; else the turn stays
+          // open, also with another message waiting (a new agent session holds none of what it did), and its log says a
+          // person stopped it (stoppedOpen: the note the next message goes with).
+          const folded = drive.state();
+          const sent = sentSubmissions(folded);
+          if (await settleUnread(drive, (recoveryNote(folded)?.turn.placed ?? []).filter((id) => !sent.has(id)), { sentStays: true })) session.settled();
         },
         turnEnd: session.turnEnd,
         async interrupt() {

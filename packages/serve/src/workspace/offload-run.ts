@@ -23,6 +23,8 @@ export const OFFLOAD_BACK_BYTES = 50 * 1024 * 1024;
 const BACK_MS = 5 * 60_000;
 /** How long one step on the run's own computer may take. */
 const STEP_MS = 5 * 60_000;
+/** How long a command stopped at its limit has to be seen ended: its last output is in its log and streams only then. */
+const STOPPED_MS = 10_000;
 const TAIL_BYTES = 24 * 1024;
 const TAIL_LINES = 400;
 /** The most names one line of the answer lists, and the most characters of one. */
@@ -43,7 +45,7 @@ export type OffloadRunDeps = {
   readonly say?: (words: string) => void;
   /** Where the repository goes on the second computer. */
   readonly there?: string;
-  readonly limits?: { readonly bytes?: number; readonly files?: number; readonly back?: number; readonly runMs?: number };
+  readonly limits?: { readonly bytes?: number; readonly files?: number; readonly back?: number; readonly runMs?: number; readonly stoppedMs?: number };
 };
 export type OffloadAnswer = { readonly text: string; readonly isError?: true };
 
@@ -329,6 +331,7 @@ export async function offloadRun(deps: OffloadRunDeps, ask: OffloadAsk): Promise
 
     deps.say?.("Waiting for the command on the second computer to end…");
     const ranAt = Date.now();
+    let overAt: number | undefined;
     const logFile = `${there}.log`;
     started = true;
     const run = value(await client.call("process.start", { argv: ["sh", "-c", 'exec "$@" 2>&1', "sh", "bash", "-lc", ask.command], cwd: there, log: logFile }, { signal: until }), "the command could not be started");
@@ -338,6 +341,11 @@ export async function offloadRun(deps: OffloadRunDeps, ask: OffloadAsk): Promise
       if (left <= 0) {
         await client.call("process.signal", { id: run.id, signal: "KILL" }, { signal: until });
         ended = { code: null, signal: "KILL", cut: true };
+        overAt = Date.now();
+        // process.wait answers an end only once all the program wrote is in its log and streams: read before it, they may be short.
+        const stoppedMs = deps.limits?.stoppedMs ?? STOPPED_MS;
+        const over = await client.call("process.wait", { id: run.id, timeoutMs: stoppedMs }, { signal: until });
+        if (!over.ok || over.value.running) notes.push(`The end of its output may be missing: the command was not seen to end within ${stoppedMs / 1000} s of its stop.`);
         break;
       }
       const waited = await client.call("process.wait", { id: run.id, timeoutMs: Math.min(left, 50_000) }, { signal: until });
@@ -348,7 +356,7 @@ export async function offloadRun(deps: OffloadRunDeps, ask: OffloadAsk): Promise
       } else if (!waited.value.running) ended = { code: waited.value.exitCode, signal: waited.value.signal };
       else misses = 0;
     }
-    const seconds = Math.round((Date.now() - ranAt) / 1000);
+    const seconds = Math.round(((overAt ?? Date.now()) - ranAt) / 1000);
 
     const into = await newBackFolder(own, root, until);
     const output = await tailOf(async (method, params) => value(await client.call(method as "process.read", params as never, { signal: until }), "its output could not be read") as never, run.id, "stdout", TAIL_BYTES);
