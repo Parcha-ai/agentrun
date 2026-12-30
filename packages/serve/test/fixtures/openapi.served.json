@@ -71010,6 +71010,11 @@
                                 "minimum": 0,
                                 "description": "What the refused request needs by itself: its input counted without this run's earlier answers and uncached, and the least output a run that has seen none needs. It is what a new run that carries the same input needs. Never below `needs_usd`, which this run's earlier answers can set lower. A figure to read: nothing is held at it. Absent when it is not known, and for a paid call."
                               },
+                              "work_needs_usd": {
+                                "type": "number",
+                                "minimum": 0,
+                                "description": "Room under the cap assuming uncached input and the least output for the standalone request. At that cost the request goes without a wrap-up note and its first tool call passes the wrap-up gate whether the answer is booked before or after the call. A more expensive answer can raise the typical cost further, so the gate may still refuse the call. Never below `fresh_needs_usd`. Add spent and held amounts. Also allow for any computer hold renewed on wake, and for the extra input of the raise message at three times its uncached cost, since the request, a typical step and the answer kept back each count it. Absent when unknown, for paid tool refusals and on a plan."
+                              },
                               "least_cap_usd": {
                                 "type": "number",
                                 "exclusiveMinimum": 0,
@@ -75636,6 +75641,11 @@
                     "minimum": 0,
                     "description": "What the refused request needs by itself: its input counted without this run's earlier answers and uncached, and the least output a run that has seen none needs. It is what a new run that carries the same input needs. Never below `needs_usd`, which this run's earlier answers can set lower. A figure to read: nothing is held at it. Absent when it is not known, and for a paid call."
                   },
+                  "work_needs_usd": {
+                    "type": "number",
+                    "minimum": 0,
+                    "description": "Room under the cap assuming uncached input and the least output for the standalone request. At that cost the request goes without a wrap-up note and its first tool call passes the wrap-up gate whether the answer is booked before or after the call. A more expensive answer can raise the typical cost further, so the gate may still refuse the call. Never below `fresh_needs_usd`. Add spent and held amounts. Also allow for any computer hold renewed on wake, and for the extra input of the raise message at three times its uncached cost, since the request, a typical step and the answer kept back each count it. Absent when unknown, for paid tool refusals and on a plan."
+                  },
                   "least_cap_usd": {
                     "type": "number",
                     "exclusiveMinimum": 0,
@@ -78450,6 +78460,11 @@
                     "type": "number",
                     "minimum": 0,
                     "description": "What the refused request needs by itself: its input counted without this run's earlier answers and uncached, and the least output a run that has seen none needs. It is what a new run that carries the same input needs. Never below `needs_usd`, which this run's earlier answers can set lower. A figure to read: nothing is held at it. Absent when it is not known, and for a paid call."
+                  },
+                  "work_needs_usd": {
+                    "type": "number",
+                    "minimum": 0,
+                    "description": "Room under the cap assuming uncached input and the least output for the standalone request. At that cost the request goes without a wrap-up note and its first tool call passes the wrap-up gate whether the answer is booked before or after the call. A more expensive answer can raise the typical cost further, so the gate may still refuse the call. Never below `fresh_needs_usd`. Add spent and held amounts. Also allow for any computer hold renewed on wake, and for the extra input of the raise message at three times its uncached cost, since the request, a typical step and the answer kept back each count it. Absent when unknown, for paid tool refusals and on a plan."
                   },
                   "least_cap_usd": {
                     "type": "number",

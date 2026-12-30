@@ -154,7 +154,7 @@ import type { ParkCause } from "../workspace/computer-kept.js";
 import type { LeftCommand, LeftEnd } from "../workspace/open-commands.js";
 import type { ScriptComputer } from "../workspace/run-tools.js";
 import { journalSessions } from "./sessions.js";
-import { allowanceRefusal, allowanceRoomOf, CAP_TOLERANCE, capReachOf, centsMoney, DECISION_SESSION, EndReports, FIT_TOLERANCE, freeLimitNearest, freeRequestsIn, freeWrapUpDue, freeWrapUpWords, localRequestsIn, noteFor, OVER_CAP_END, overCapEnd, overCapOf, paidRefusal, type PricedRequest, requestFigures, roomLeftUsd, runCap, SPEND_CAP_REACHED, typicalCost, wrapUpWords, type RunCap, type RunCapOptions, type RunDecisions, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
+import { allowanceRefusal, allowanceRoomOf, CAP_TOLERANCE, capReachOf, centsMoney, DECISION_SESSION, EndReports, FIT_TOLERANCE, freeLimitNearest, freeRequestsIn, freeWrapUpDue, freeWrapUpWords, localRequestsIn, noteFor, OVER_CAP_END, overCapEnd, overCapOf, paidRefusal, type PricedRequest, requestFigures, roomLeftUsd, runCap, SPEND_CAP_REACHED, typicalCost, typicalForWork, workNeedsFor, wrapUpWords, type RunCap, type RunCapOptions, type RunDecisions, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { everWoke, goesOnAfter, mayOpenAgain, pauseTakesWakes, startsTurn, wokenInVain } from "../going-on.js";
 import { PORT_PROVIDER, portModels, type PortModels, refusedForItsWindow, tierProvider } from "../port-models.js";
 
@@ -2639,6 +2639,20 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           try {
             const answer = await theCap().before(request);
             staleReads = 0;
+            if (answer && "refuse" in answer && answer.figures?.freshStep0Usd !== undefined && answer.figures.freshNeedsUsd !== undefined) {
+              // A new claim reads the journal again. A late report or a stopped request can make its
+              // priced answers differ from the live events. Cover both readings of the same request.
+              const { freshStep0Usd: step0Usd, freshNeedsUsd: leastUsd, spentUsd, heldUsd = 0 } = answer.figures;
+              const { workNeedsUsd: _initial, ...figures } = answer.figures;
+              // The figure is only there to be read. When this second read fails, the refusal stands as it came, without
+              // it: the first reading alone may name too little.
+              const recovered = await capSessions.read(spec.session.key).then(pricedAnswers, () => undefined);
+              if (recovered === undefined) return { ...answer, figures };
+              const fresh = { leastUsd, step0Usd };
+              const typical = Math.max(typicalForWork(capNote.costs, fresh), typicalForWork(recovered, fresh));
+              const work = workNeedsFor(fresh, typical, spentUsd, heldUsd);
+              return { ...answer, figures: work === undefined ? figures : { ...figures, workNeedsUsd: work } };
+            }
             return answer;
           } catch (error) {
             if (spec.runCap.turnBudget && error instanceof FalCostLost) {
@@ -2836,13 +2850,14 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // its booking's capRate), as the reserve's other figures (requestFigures) are.
         const claimRateOf = specNow?.runCap?.rateOf;
         const costRecords = claimRateOf ? ratedRecords(claimRecords, claimRateOf, specNow?.runCap?.servedBy) : claimRecords;
+        const pricedAnswers = (records: readonly SessionRecord[]) => records.flatMap((record) => {
+          if (record.kind !== RUNNER_RECORDS.turn) return [];
+          const data = (record.data ?? {}) as { turn?: number; usd?: unknown; cut?: unknown; unsent?: unknown; givenBack?: unknown; estimated?: unknown; stopped?: unknown; rule?: unknown };
+          const own = typeof data.usd === "number" && data.usd > 0 && !data.cut && !data.unsent && !data.givenBack && !data.stopped && data.rule !== "owed";
+          return own && (data.turn === undefined || !notOwn.has(data.turn)) ? [data.usd as number] : [];
+        });
         const capNote: { costs: number[]; restUsd: number | null; live?: true; lastFigures?: RequestFigures; lastModel?: string; lastEffort?: string; lastRate?: number } = {
-          costs: costRecords.flatMap((record) => {
-            if (record.kind !== RUNNER_RECORDS.turn) return [];
-            const data = (record.data ?? {}) as { turn?: number; usd?: unknown; cut?: unknown; unsent?: unknown; givenBack?: unknown; estimated?: unknown; stopped?: unknown; rule?: unknown };
-            const own = typeof data.usd === "number" && data.usd > 0 && !data.cut && !data.unsent && !data.givenBack && !data.stopped && data.rule !== "owed";
-            return own && (data.turn === undefined || !notOwn.has(data.turn)) ? [data.usd as number] : [];
-          }),
+          costs: pricedAnswers(costRecords),
           restUsd: await restOf(),
         };
         /** A main-model request as the run's cap prices it at admission (RunCap.asked: its model, its input as the cap
