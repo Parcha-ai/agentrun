@@ -469,7 +469,7 @@ export async function message(
     await refuseNeverFits(store, moment, env);
     await refuseReopen();
     try {
-      await store.runs.reopen(moment.id, { kind: "steer", body }, { ...moves, ...named, ...(firing ? { firing } : {}), ...(launchSealed ? { launchSealed } : {}), ...(receipt ? { receipt: receipt("follow_up", messageId) } : {}) });
+      await askedAnew(() => store.runs.reopen(moment.id, { kind: "steer", body }, { ...moves, ...named, ...(firing ? { firing } : {}), ...(launchSealed ? { launchSealed } : {}), ...(receipt ? { receipt: receipt("follow_up", messageId) } : {}) }));
       return { mode: "follow_up", messageId };
     } catch (error) {
       if (error instanceof TurnConflict) throw staleTurn();
@@ -533,6 +533,26 @@ export async function message(
   // Answered as what happened: a steer whose run had ended since `moment` was read opened it again, a follow-up.
   const { skipped, reopened } = await steerOrReopen(store, moment, { kind: "steer", body }, launchSealed, firing, queue, steerOnly, receipt && ((as) => receipt(as ?? mode, messageId)), questionMark, anyMode, afterMessageId, env, refuseReopen, settings, by, unshared && { ...body, text: unshared.content, answers: unshared.answers });
   return { mode: reopened ? "follow_up" : mode, messageId, ...(skipped !== undefined ? { skipped } : {}) };
+}
+
+/** A turn of the run ended since its move was asked, so nothing was written. `again` asks up to that end: it throws the
+ *  move's refusal, or lets it be written. */
+export class TurnSince extends Error {
+  constructor(readonly again: () => Promise<void>) { super("a turn ended since the move was asked"); }
+}
+
+/** Writes a move with `write`, asked again by itself where a turn ended meanwhile: whoever sent it sees nothing of that. */
+async function askedAnew(write: () => Promise<unknown>): Promise<void> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await write();
+      return;
+    } catch (error) {
+      if (!(error instanceof TurnSince)) throw error;
+      if (attempt === 3) throw new ApiError("unavailable", "The run moved on while this message was written, so nothing was: send it again.", { retry_after_ms: 1000 });
+      await error.again();
+    }
+  }
 }
 
 const revisionMovedOn = (): ApiError => new ApiError("unavailable", "Not sent: the run moved to another version of its agent while this message was written. Send it again.", { retry_after_ms: 1000 });

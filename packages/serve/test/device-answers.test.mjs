@@ -11,7 +11,7 @@ import { openapiDocument } from "../dist/openapi.js";
 import { askParameters, fitQuestions, prepareAsk, questionsOf, unaskable } from "../dist/questions.js";
 import { launchBody, readLaunchBody } from "../dist/run-launch.js";
 import { revisionMoveOf } from "../dist/run-revision-move.js";
-import { prepareLaunch } from "../dist/runs-over-store.js";
+import { prepareLaunch, TurnSince } from "../dist/runs-over-store.js";
 import { traceOf } from "../dist/runner/learning-end.js";
 import { askPerson, askPersonWith } from "../dist/tools.js";
 import { hostToolsOf } from "./host-tools-of.mjs";
@@ -422,8 +422,16 @@ test("a run that may hold what stays with it is not moved to a version whose com
   const { deviceAnswers: _, ...unsaid } = launch;
   const relaunched = async (computer, afterTurn = "3.70") => (await move(unsaid, computer)).relaunch(launchBody(unsaid), { messageId: "m", afterTurn, at: 80 }).device_answers;
   assert.deepEqual([await relaunched(kept), await relaunched(box)], [[], undefined]);
-  // But not over a turn that ended since that was read, in which it may have asked and been answered.
-  await assert.rejects(relaunched(kept, "4.75"), (error) => error.name === "RunFinal");
+  // Not over a turn that ended since that was read, in which it may have asked and been answered, until asked again.
+  let held;
+  const since = await move(unsaid, kept, async () => held);
+  const write = (afterTurn) => since.relaunch(launchBody(unsaid), { messageId: "m", afterTurn, at: 80 }).device_answers;
+  const turnSince = (afterTurn) => { try { write(afterTurn); } catch (error) { assert.ok(error instanceof TurnSince); return error; } assert.fail("written"); };
+  await turnSince("4.75").again();
+  assert.deepEqual(write("4.75"), []);
+  held = "location";
+  await assert.rejects(turnSince("5.80").again(), (error) => error.code === "not_continuable");
+  turnSince("5.80");
   assert.equal(await relaunched(box, "4.75"), undefined);
   // Nor where what it was given does not read.
   await assert.rejects(move(unsaid, kept, async () => { throw new Error("no store"); }), /no store/);

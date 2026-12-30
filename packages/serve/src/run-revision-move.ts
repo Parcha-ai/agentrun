@@ -12,7 +12,6 @@ import type { Revision } from "./agent-rows.js";
 import { type ComputerSetting, computerOfPlace, type Definition, outlastsRun, type PlaceView, sameComputer, settingOfDefinition } from "./computer-setting.js";
 import { ApiError, type InputIssue, invalid } from "./errors.js";
 import { type DeviceKind, stays } from "./device-kinds/index.js";
-import { RunFinal } from "./store/index.js";
 import { existingComputerBody } from "./existing-computer-start.js";
 import { harnessOfBody } from "./harness.js";
 import { harnessOf } from "./harness-table.js";
@@ -23,7 +22,7 @@ import { launchBody, readRevisionMoves, revisionMovesBody, type RunLaunch } from
 import { limitsBody } from "./run-limits.js";
 import type { ModelKeyTarget } from "./run-model-key.js";
 import type { MonidPinBody } from "./store/agent-body.js";
-import { prepareLaunch, type StartDeps } from "./runs-over-store.js";
+import { prepareLaunch, type StartDeps, TurnSince } from "./runs-over-store.js";
 import { sourceSyncOf } from "./source-sync/types.js";
 import { isObject, type Json } from "./validate.js";
 
@@ -160,7 +159,12 @@ export async function revisionMoveOf(
   // A launch that does not say what it was offered may have been read by what the server offered since.
   const unsaid = outlasts && launch.deviceAnswers === undefined;
   // And one that was offered no such thing may hold one all the same: a worker of its team was given it.
-  if (outlasts && (launch.deviceAnswers?.some(stays) || (await holds()) !== undefined)) throw refused(REVISION_CODES.computer, "This run stays on the version it is on: that version's computer keeps files after a run, and this run may hold, or ask for, things from a person's device that must not outlast it. Go on with the version it has, or start a new run on the new version.");
+  const refuseOutlasting = async (): Promise<void> => {
+    if (outlasts && (launch.deviceAnswers?.some(stays) || (await holds()) !== undefined)) throw refused(REVISION_CODES.computer, "This run stays on the version it is on: that version's computer keeps files after a run, and this run may hold, or ask for, things from a person's device that must not outlast it. Go on with the version it has, or start a new run on the new version.");
+  };
+  await refuseOutlasting();
+  // The end that was asked up to: a turn since then may have been given one.
+  let askedTo = `${run.epoch}.${run.endedAt}`;
 
   const moves = from.id !== next.id;
   // What its host asked of its learning at its start is the run's own; any other is its version's, and ends with it. A run
@@ -173,8 +177,10 @@ export async function revisionMoveOf(
     target: { kind: "agentic", model: moves ? prepared.model : launch.model },
     relaunch: (was, { messageId, afterTurn, at }) => {
       if (!isObject(was)) throw new ApiError("unavailable", `Run ${run.id}'s launch could not be read just now: send it again.`);
-      // Given nothing up to the end `run` was read at: a turn since then may have asked, so the move is read anew.
-      if (outlasts && afterTurn !== `${run.epoch}.${run.endedAt}`) throw new RunFinal(run.id);
+      if (outlasts && afterTurn !== askedTo) throw new TurnSince(async () => {
+        await refuseOutlasting();
+        askedTo = afterTurn;
+      });
       // The same version again: only the effort a person picked is new.
       if (!moves) return effort === undefined || fresh.effort === undefined ? was : { ...was, effort: fresh.effort };
       const own = Object.fromEntries(Object.entries(was).filter(([key]) => !(OF_VERSION as readonly string[]).includes(key) && !(key === "learning" && !learns)));

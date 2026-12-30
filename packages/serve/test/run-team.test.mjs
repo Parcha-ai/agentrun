@@ -27,6 +27,7 @@ import { openStore } from "../dist/store/index.js";
 import { moneyOf } from "../dist/host-cap.js";
 import { readLaunchBody } from "../dist/run-launch.js";
 import { revisionMoveOf } from "../dist/run-revision-move.js";
+import { TurnSince } from "../dist/runs-over-store.js";
 import { Triggers } from "../dist/triggers.js";
 import { stopMarkerOf } from "../dist/webhooks.js";
 import { armed, fakeClock, hookServer, until } from "./trigger-support.mjs";
@@ -1398,7 +1399,7 @@ test("a lead offered nothing that stays with it is not moved to a computer that 
   const moved = await move(free);
   assert.deepEqual(moved(), ["confirm"], "what it may ask for is as it was");
   // A turn since that was read may have given a worker one.
-  assert.throws(() => moved("9999.1"), { name: "RunFinal" });
+  assert.throws(() => moved("9999.1"), TurnSince);
   // To a computer that ends with the run it moves whatever its team holds.
   assert.deepEqual((await move(one.lead, agentOf({ computer: box, instructions: "Ask again." }, "r2").revision))("9999.1"), ["confirm"]);
 });
