@@ -8701,7 +8701,9 @@ route. Use `needs_person` for unarchived runs waiting for input, broken turns, p
 and completed runs whose latest wake was missed. A person's stop or a wake that can still open the run keeps it out.
 If the server cannot check an individual wake, `wake_unreadable` lists the omitted run IDs. Retry that page.
 The `needs_person` scope checks at most five batches per request. Follow `next_cursor` until it is null, even after
-a short or empty page. Cursors are bound to scope, agent, revision and label.
+a short or empty page. Cursors are bound to scope, agent, revision, label and `failed_since`.
+With `needs_person`, `failed_since=<RFC 3339 date-time with its zone>` (`runfailedsince/1`) leaves out failed runs that
+ended before that instant (one with no end time: created before it); everything else in the scope stays, whatever its age.
 Do not combine scope with `status` or `archived`. Scoped summaries add `factory` source/control, observation,
 activity, GitHub provenance and reported-child metadata. A lifecycle version captured inside each run snapshot
 orders overlapping observations across scopes. A run's summary is built once per change of the run and
