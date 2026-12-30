@@ -352,8 +352,9 @@ for (const wait of [[], ["--wait"], ["--wait", "--timeout", "60"]]) {
   }
 
   // This server counts only what comes under its own random path: a program on the same machine may send `GET /` to each
-  // new port, and the row sends one itself while the command waits for its read. The command's own limit is what ends a
-  // read never answered, so that half runs on the wall's clock: on the fast one, fetch's headers timeout ends it first.
+  // new port, and the row sends one itself while the command waits for its read. The command limits this read in one place
+  // for all three forms, so the plain form alone holds that limit: there alone, a read never answered runs on the wall's
+  // clock. With --wait it stays on the fast clock, where fetch's headers timeout ends it first.
   test(`${how}: a read never answered, or cut off, leaves the server's words as they are`, { timeout: 60_000 }, async (t) => {
     t.after(fastClock(SPEED));
     for (const cut of [false, true]) {
@@ -372,7 +373,7 @@ for (const wait of [[], ["--wait"], ["--wait", "--timeout", "60"]]) {
       await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
       t.after(() => new Promise((resolve) => (server.closeAllConnections(), server.close(resolve))));
       const origin = `http://127.0.0.1:${server.address().port}`;
-      const running = start("a1", `${origin}${prefix}/v2`, cut ? {} : { FAST_CLOCK_SPEED: "1" });
+      const running = start("a1", `${origin}${prefix}/v2`, cut || wait.length ? {} : { FAST_CLOCK_SPEED: "1" });
       const socket = await Promise.race([read.promise, running.then(() => undefined)]);
       // Not fetch: this process is on the fast clock too, which shortens fetch's own timeouts.
       get(`${origin}/`, (res) => res.resume()).on("error", () => {});
