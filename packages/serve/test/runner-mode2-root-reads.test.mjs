@@ -242,27 +242,27 @@ for (const [name, harness, build] of [["pi's spec", undefined, adapterRunSpecFro
   test(`${name} in Mode 2 with a computer that mounts the folder: one mount credential minted at the claim, named for the run and its epoch, and removed at the run's end`, async (t) => {
     const { spec, control, outbound } = await mode2Spec(t, { harness, build, computer: mountingComputer });
     const disk = `/api/disks/${ARCHIL_SETTINGS.diskId}`;
-    assert.deepEqual(callsOf(control), [`GET ${disk}`, `GET ${disk}`, `POST ${disk}/users`], "the disk read at the claim, an earlier claim's credentials looked for, then one minted");
-    assert.equal(control.requests[2].authorization, "Bearer fake-test-key-api-0001", "minted with the account key");
-    assert.match(control.requests[2].body?.nickname ?? "", new RegExp(RUN), "named for the run");
-    assert.equal(control.requests[2].body?.ttl, "86400s", "its safety-net lifetime, MOUNT_TTL_MS: no longer than its computer can live (COMPUTER_LIFETIME_MS, 24 h), in case the removal never comes");
+    assert.deepEqual(callsOf(control), [`GET ${disk}`, `POST ${disk}/users`], "the disk read at the claim, then one minted");
+    assert.equal(control.requests[1].authorization, "Bearer fake-test-key-api-0001", "minted with the account key");
+    assert.match(control.requests[1].body?.nickname ?? "", new RegExp(RUN), "named for the run");
+    assert.equal(control.requests[1].body?.ttl, "86400s", "its safety-net lifetime, MOUNT_TTL_MS: no longer than its computer can live (COMPUTER_LIFETIME_MS, 24 h), in case the removal never comes");
     await spec.release();
-    assert.deepEqual(callsOf(control).slice(3), [`DELETE ${disk}/users/token?identifier=tok-1`, `GET ${disk}`], "removed once at the end (the computer's release and the run's end revoke it, idempotently), then the run's earlier epochs looked for");
+    assert.deepEqual(callsOf(control).slice(2), [`DELETE ${disk}/users/token?identifier=tok-1`, `GET ${disk}`], "removed once at the end (the computer's release and the run's end revoke it, idempotently), then the run's earlier epochs looked for");
     assert.deepEqual(outbound, [], "nothing left this machine");
   });
 
-  test(`${name} in Mode 2: a lost claim (its signal aborted) removes the run's mount credential at once, before the run's release`, async (t) => {
+  test(`${name} in Mode 2: a lost claim (its signal aborted) whose computer mounted nothing yet removes the run's mount credential at once, before the run's release`, async (t) => {
     const claimSignal = new AbortController();
     const { control } = await mode2Spec(t, { harness, build, computer: mountingComputer, signal: claimSignal.signal });
     const disk = `/api/disks/${ARCHIL_SETTINGS.diskId}`;
-    assert.deepEqual(callsOf(control), [`GET ${disk}`, `GET ${disk}`, `POST ${disk}/users`], "the disk read, then minted at the claim");
+    assert.deepEqual(callsOf(control), [`GET ${disk}`, `POST ${disk}/users`], "the disk read, then minted at the claim");
     claimSignal.abort(new Error("claim lost (fenced)"));
     // The lost claim's revoke settles with its list read for an earlier epoch's, after its remove: awaited, then read.
     const swept = control.seen((one, index, all) => one.method === "GET" && all.slice(0, index).some((before) => before.method === "DELETE"));
     let timer;
     const bound = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`the lost claim's token was never removed: ${JSON.stringify(callsOf(control))}`)), 20_000); });
     await Promise.race([swept, bound]).finally(() => clearTimeout(timer));
-    assert.deepEqual(callsOf(control).slice(3), [`DELETE ${disk}/users/token?identifier=tok-1`, `GET ${disk}`], "removed when the claim was lost, with no release yet, then the run's earlier epochs looked for");
+    assert.deepEqual(callsOf(control).slice(2), [`DELETE ${disk}/users/token?identifier=tok-1`, `GET ${disk}`], "removed when the claim was lost, with no release yet, then the run's earlier epochs looked for");
   });
 
   test(`${name}: a claim that waits on its computer's image says one phase on the run's timeline, in main's words with the computer's noun`, async (t) => {
@@ -302,7 +302,7 @@ for (const [name, harness, build] of [["pi's spec", undefined, adapterRunSpecFro
     };
     const { error, control, outbound } = await mode2Spec(t, { harness, build, computer: failing, fails: true });
     assert.equal(error, refused, "the build throws the computer step's own error, unchanged");
-    assert.deepEqual(callsOf(control).slice(0, 3), [`GET ${DISK_PATH}`, `GET ${DISK_PATH}`, `POST ${DISK_PATH}/users`], "the disk read, then minted at the claim");
+    assert.deepEqual(callsOf(control).slice(0, 2), [`GET ${DISK_PATH}`, `POST ${DISK_PATH}/users`], "the disk read, then minted at the claim");
     assert.deepEqual(deletesOf(control), [`DELETE ${DISK_PATH}/users/token?identifier=tok-1`], "the credential removed, once, though no spec was handed to the loop");
     assert.deepEqual(outbound, []);
   });
@@ -390,7 +390,7 @@ for (const [name, harness, build] of [["pi's spec", undefined, adapterRunSpecFro
 // The sweep by name removes the run's users of this claim's epoch and earlier, never a later one: a run reclaimed at a
 // higher epoch keeps its credential when an older claim's cleanup runs late. Here the old claim (epoch 1) loses its
 // mint's answer and cleans up while the run's next claim (epoch 2) already holds a user, and another run holds one too.
-test("pi's spec in Mode 2: the cleanup of a mint never heard of removes the run's users of its own epoch and earlier, never a later epoch's or another run's", async (t) => {
+test("pi's spec in Mode 2: the cleanup of a mint never heard of removes the run's users of its own epoch, never another epoch's or another run's", async (t) => {
   const existing = [
     { identifier: "tok-newer", nickname: `agentrun:${RUN}:2`, token: "fake-test-key-newer" },
     { identifier: "tok-older", nickname: `agentrun:${RUN}:0`, token: "fake-test-key-older" },
@@ -410,7 +410,7 @@ test("pi's spec in Mode 2: the cleanup of a mint never heard of removes the run'
   const minted = control.requests.find((one) => one.method === "POST");
   assert.equal(minted?.body?.nickname, `agentrun:${RUN}:1`, "this claim is epoch 1");
   const left = [...control.users.values()].map((user) => user.identifier).sort();
-  assert.deepEqual(left, ["tok-newer", "tok-other"], "the run's later epoch's user and another run's stay; this epoch's and the earlier one's are gone");
+  assert.deepEqual(left, ["tok-newer", "tok-older", "tok-other"], "this epoch's is gone; the earlier epoch's stays for its computer's last save (archil-claim.ts OLDER_CREDENTIAL_MS)");
 });
 
 // Each resource is held the moment it exists: the CLI spec makes its harness folder after the computer is made, and a
@@ -441,14 +441,11 @@ test("the CLI spec (opencode) in Mode 2: its harness folder's mkdir failing afte
 // A lost mint's user is removed even when the first sweep at the revoke found another of the run's users: that one is an
 // older claim's, missing from the list read before the mint and listed by the revoke; the lost mint's own is listed
 // only on the read 2 s later.
-test("pi's spec in Mode 2: a lost mint's user that appears only on the later read is removed, though the first sweep removed an older claim's user", async (t) => {
-  let lists = 0;
+test("pi's spec in Mode 2: a lost mint's user that appears only on the later read is removed, and an older claim's user is left to its wait", async (t) => {
   const controlOptions = {
     existing: [{ identifier: "tok-older", nickname: `agentrun:${RUN}:0`, token: "fake-test-key-older" }],
-    // After the claim's read of its disk (run-disk.ts), the list read before the mint misses the older user (Archil's list
-    // lags); the revoke's first read, right after the mint, misses the minted one (lagging); the read 2 s later holds it.
+    // The revoke's first read, right after the mint, misses the minted user (Archil's list lags); the read 2 s later holds it.
     lagging: true,
-    answer: ({ method, path }) => (method === "GET" && /^\/api\/disks\/[^/]+$/.test(path) && lists++ === 1 ? { status: 200, body: { success: true, data: { authorizedUsers: [] } } } : undefined),
   };
   const losing = (fetch) => async (input, init) => {
     const answer = await fetch(input, init);
@@ -461,8 +458,8 @@ test("pi's spec in Mode 2: a lost mint's user that appears only on the later rea
   };
   const { error, control } = await mode2Spec(t, { build: adapterRunSpecFromLaunch, computer: minting, controlFetch: losing, controlOptions, fails: true });
   assert.match(error.message, /the connection closed before the answer/);
-  assert.deepEqual(deletesOf(control), [`DELETE ${DISK_PATH}/users/token?identifier=tok-older`, `DELETE ${DISK_PATH}/users/token?identifier=tok-1`], "the older claim's user on the first read, the lost mint's on the later one");
-  assert.deepEqual([...control.users.keys()], [], "no user of the run is left");
+  assert.deepEqual(deletesOf(control), [`DELETE ${DISK_PATH}/users/token?identifier=tok-1`], "the lost mint's user, on the later read");
+  assert.deepEqual([...control.users.keys()], ["tok-older"]);
 });
 
 // The claim itself goes to computerForClaim, not only its run and epoch: a desktop's or a phone's live view is put under
