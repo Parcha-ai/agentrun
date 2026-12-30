@@ -3717,8 +3717,7 @@ follow `subagents` without it. A run on its host's model login has none.
 
 In a headless run with them on:
 
-- **Tools and model.** A sub-agent has the run's tools, but can't ask the person or read a place they share, and works on
-  the run's model. The tool
+- **Tools and model.** A sub-agent has the run's tools, but can't ask the person, and works on the run's model. The tool
   settings, not the definition's `tools` alone, decide on `web_search`, `web_fetch` and `browser`: they are
   [on by default](#tools), named or not, until a setting turns one off.
 - **The cap and approval.** Its requests count under the run's cap, and its calls go through the same approval as the
@@ -7897,8 +7896,8 @@ command the agent left in the background has ended is the run's own and ends not
 answer sends or ends it (behind a backend, with the same `AgentRun-Caller`): to any other the run is `404`. The store
 holds the newest point alone, until the end. No timeline row, run read, list, notification or log line has one, and a
 worker of a team is never offered this. Nor is a run whose harness calls its tools from scripts of its own (Codex on a model
-it runs in its code mode) or sends its model requests past the server (Cursor): there a question can ask for one place
-alone. A sub-agent's call of `person_location` is refused. The place in the answer itself stays in the run, as one given once does, and the
+it runs in its code mode), that has [sub-agents of its harness's own](#codex-and-claude-code-sub-agents), or whose model
+requests go past the server (Cursor): there a question can ask for one place alone. The place in the answer itself stays in the run, as one given once does, and the
 model keeps what it read in its own context: such a run is not exported and not learned from. The harness's own session
 files in the run's folder may hold what the tool answered.
 

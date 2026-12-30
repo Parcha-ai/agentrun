@@ -592,9 +592,9 @@ test("a codex run on auto is handed agentrun's own web_search in its session's t
   assert.equal(search[0].description, WEB_SEARCH_DESCRIPTION, "agentrun's own web_search, its description the web package's, not the model provider's search");
 });
 
-test("a place that changes is read by the model's own call alone: on a Codex model run in Codex's own code mode there is no tool for it, and no question asks for it", async (t) => {
-  for (const [modelId, follows] of [["gpt-6-sol", false], ["gpt-5.5", true]]) {
-    const { spec: built } = await specOn(t, "codex", { model: { provider: "openai", modelId }, body: { tools: ["ask_person"] }, launch: { deviceAnswers: ["location", "live_location"] }, prepare: (data) => linkHarnesses(data) });
+test("a place that changes is read by the model's own call alone: on a Codex model run in Codex's own code mode, and beside sub-agents, there is no tool for it, and no question asks for it", async (t) => {
+  for (const [modelId, follows, launch] of [["gpt-6-sol", false], ["gpt-5.5", true], ["gpt-5.5", false, { subagentsOffered: true }]]) {
+    const { spec: built } = await specOn(t, "codex", { model: { provider: "openai", modelId }, env: { AGENTRUN_SUBAGENTS_HARNESSES: "codex" }, body: { tools: ["ask_person"] }, launch: { deviceAnswers: ["location", "live_location"], ...launch }, prepare: (data) => linkHarnesses(data) });
     const [ask, place] = ["ask_person", "person_location"].map((name) => built.session.tools.find((tool) => tool.name === name));
     const { wants, live } = ask.inputSchema.properties.questions.items.properties;
     assert.deepEqual([place !== undefined, live !== undefined, wants.enum], [follows, follows, ["location"]], modelId);

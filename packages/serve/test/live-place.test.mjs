@@ -826,24 +826,29 @@ for (const harness of Object.keys(PROGRAMS)) test(`${harness}: a question in bet
   assert.equal(await kept(), undefined);
 });
 
-test("a server that does not offer it goes on until no place is left: after a store that failed, and a point that came meanwhile", async (t) => {
-  t.mock.timers.enable({ apis: ["setInterval"] });
-  const rows = new Map([[liveKey("run-left"), { by: "token:a", exact: false, since: 0, heard: 0, received: 0, point: gate() }]]);
-  let looks = 0, fails = 1;
-  const settings = {
-    all: async () => { looks += 1; if (fails-- > 0) throw new Error("the store is not there"); return [...rows].map(([key, value]) => ({ key, value })); },
-    // The first try finds another row than it read.
-    removeIf: async (key) => (looks > 2 ? rows.delete(key) : false),
+test("a server that does not offer it goes on until no place is left in the store: after a store that failed, and a point that came meanwhile", async (t) => {
+  const { store } = await serve(t, { ...ON, runner: false });
+  await begin(store, "run-left", "token:a", { ...gate(), live: true }, Date.now());
+  let looks = 0;
+  const all = async (of) => {
+    if ((looks += 1) === 1) throw new Error("the store is not there");
+    const rows = await store.settings.all(of);
+    // Beside the first pass that reads, a point changes the row it is about to remove.
+    if (looks === 2) await store.settings.put(liveKey("run-left"), { ...rows[0].value, put: 1 });
+    return rows;
   };
-  const stop = startLiveSweep({ settings, runs: { get: async () => undefined } }, false);
-  const minute = async () => { t.mock.timers.tick(60_000); await new Promise(setImmediate); };
-  await new Promise(setImmediate);
-  assert.deepEqual([looks, rows.size], [1, 1]);
-  for (let more = 0; more < 3; more += 1) await minute();
-  assert.equal(rows.size, 0);
-  const gone = looks;
-  for (let more = 0; more < 3; more += 1) await minute();
-  assert.equal(looks, gone, "and then looks no more");
+  const settings = { all, get: (key) => store.settings.get(key), removeIf: (...args) => store.settings.removeIf(...args) };
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const stop = startLiveSweep({ settings, runs: store.runs }, false);
+  const passed = (n) => until(() => looks >= n);
+  await passed(1);
+  assert.ok(await store.settings.get(liveKey("run-left")), "the first pass failed");
+  t.mock.timers.tick(60_000);
+  await passed(3);
+  assert.ok(await store.settings.get(liveKey("run-left")), "the second one met a new point");
+  t.mock.timers.tick(60_000);
+  await passed(5);
+  assert.deepEqual(await store.settings.all({ prefix: liveKey("") }), []);
   await stop();
 });
 
