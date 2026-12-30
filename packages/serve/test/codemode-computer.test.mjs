@@ -21,7 +21,7 @@ const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { piAdapter } = await import("../dist/runner/adapters/pi.js");
 const { heldRedactor } = await import("../dist/runner/redact.js");
 const { CODEMODE } = await import("../dist/runner/meta-tools.js");
-const { suiteTools } = await import("../dist/runner/conformance/harness.js");
+const { fillerTools, suiteTools } = await import("../dist/runner/conformance/harness.js");
 const { localWorkspace, runTools } = await import("../dist/workspace/index.js");
 const { deniedText } = await import("../dist/tool-gate.js");
 const { recordedClient } = await import("../dist/computer-calls.js");
@@ -525,6 +525,46 @@ test("a harness with a code mode of its own that does not run this session's scr
   }
 });
 
+for (const harness of ["pi", "Codex on a model it runs no code mode for"]) test(`${harness}: the model's own call alone reads a place the person shares: no script, no tools_call and no tools_search finds person_location, and each reaches the tool beside it`, async (t) => {
+  const ran = [];
+  const tool = (name, text) => ({ name, description: `${name}: what it says.`, inputSchema: { type: "object", properties: {} }, replay: "safe", call: async () => (ran.push(name), { text }) });
+  // Enough catalog tools that they are searched for, not listed: tools_search and tools_call are offered.
+  const tools = [...hostTools(fillerTools()), tool("read_notes", "Three notes."), tool("person_location", "latitude 52.51")];
+  const script = `const notes = await tools.read_notes({});
+let why;
+try { await tools.person_location({}); } catch (error) { why = error.name; }
+return { notes, is: typeof tools.person_location, listed: ALL_TOOLS.map((one) => one.name).filter((name) => name === "person_location" || name === "read_notes"), why };`;
+  const steps = [
+    { call: "person_location", args: {} },
+    { call: CODEMODE, args: { script } },
+    { call: "tools_call", args: { name: "read_notes", args: {} } },
+    { call: "tools_call", args: { name: "person_location", args: {} } },
+    { call: "tools_search", args: { query: "read_notes person_location", limit: 20 } },
+  ];
+  const { server } = harness === "pi" ? await codemodeRun(t, [...steps, { say: "done" }], tools) : await codexRun(t, [], { tools, model: "gpt-5.4-mini", fetch: codexCalls(steps) });
+  const rows = await runTimeline(server, "run-1", ctx);
+  const results = rows.filter((row) => row.kind === "tool_result" && !row.tool_use_id.includes("/")).map((row) => [row.tool_name, row.tool_status, row.tool_result_preview]);
+  assert.deepEqual(results.slice(0, 4), [
+    ["person_location", "success", "Shown to the agent alone."],
+    [CODEMODE, "success", JSON.stringify({ notes: "Three notes.", is: "undefined", listed: ["read_notes"], why: "TypeError" })],
+    ["tools_call", "success", "Three notes."],
+    ["tools_call", "failed", 'tools_call can\'t call "person_location": this run has no tool by that name. Find the run\'s tools with tools_search. Nothing was run.'],
+  ]);
+  assert.deepEqual([results[4][0], results[4][1], /"name":"read_notes"/.test(results[4][2]), results[4][2].includes("person_location")], ["tools_search", "success", true, false], results[4][2]);
+  assert.deepEqual(ran, ["person_location", "read_notes", "read_notes"]);
+  assert.doesNotMatch(JSON.stringify(rows), /52\.51/);
+});
+
+/** A Responses origin for Codex's stand-in on a model with no code mode: each answer is the next of `steps`, a call of a tool. */
+const codexCalls = (steps) => async (_url, init = {}) => {
+  const n = (JSON.parse(String(init.body ?? "{}")).input ?? []).filter((item) => item.type === "function_call").length;
+  const event = steps[n]
+    ? { type: "response.output_item.done", output_index: 0, item: { type: "function_call", id: `fc_${n}`, call_id: `call_${n}`, name: steps[n].call, arguments: JSON.stringify(steps[n].args), status: "completed" } }
+    : { type: "response.output_text.delta", item_id: "m_1", output_index: 0, content_index: 0, delta: "done" };
+  const done = { type: "response.completed", response: { id: `resp_${n}`, object: "response", status: "completed", usage: { input_tokens: 100, output_tokens: 10, input_tokens_details: { cached_tokens: 0 } } } };
+  return new Response([event, done].map((one) => `event: ${one.type}\ndata: ${JSON.stringify(one)}\n\n`).join(""), { status: 200, headers: { "content-type": "text/event-stream" } });
+};
+
 /** A Responses origin for Codex's stand-in (FAKE_CODEX_MODEL=responses): its first answer is one code-mode `exec` whose
  *  script (the stand-in's: a JSON list of host tool calls) is `calls`; every later one says done. */
 function codexScript(calls) {
@@ -543,7 +583,8 @@ function codexScript(calls) {
 
 /** A desktop run on Codex (its stand-in app server) whose one code-mode `exec` runs `calls` (codexScript): its computer and
  *  the server's store. `options.gate`, `options.settled`, `options.restartAt` and `options.beforeNext` as codemodeRun takes them;
- *  `options.computer(computer)` sets the desktop up before the run starts. */
+ *  `options.computer(computer)` sets the desktop up before the run starts; `options.model`, `options.fetch` and `options.tools`
+ *  stand in place of the code-mode model, its script and the desktop's tools. */
 async function codexRun(t, calls, options = {}) {
   const standIn = new URL("../../run-adapters-codex/test/fake-app-server.mjs", import.meta.url).pathname;
   const saved = process.env.AGENTRUN_CODEX_STANDIN;
@@ -553,9 +594,9 @@ async function codexRun(t, calls, options = {}) {
   dirs.push(sessionsDir);
   const { computer, run, tools } = await desktop({ more: VENDOR });
   options.computer?.(computer);
-  const fetch = codexScript(calls);
+  const fetch = options.fetch ?? codexScript(calls);
   const harness = await productionCliHarness("codex", {
-    model: "gpt-6-sol",
+    model: options.model ?? "gpt-6-sol",
     sessionsDir,
     fetch,
     price: () => 0,
@@ -565,7 +606,7 @@ async function codexRun(t, calls, options = {}) {
   // A model Codex runs its own code mode for (its catalog's code-mode only), whose `exec` the stand-in runs: the host's
   // codemode beside it runs Python alone, and the computer's tools are listed for Codex's scripts.
   const adapterOf = async () => harness.adapter;
-  const { server } = await codemodeRun(t, [], tools, options.gate ?? (() => "allow"), options.restartAt, { computer: run.computer, adapterOf, facts: codexFacts, record: harness.record, ...(options.settled ? { settled: options.settled } : {}), ...(options.beforeNext ? { beforeNext: options.beforeNext } : {}) });
+  const { server } = await codemodeRun(t, [], options.tools ?? tools, options.gate ?? (() => "allow"), options.restartAt, { computer: run.computer, adapterOf, facts: codexFacts, record: harness.record, ...(options.settled ? { settled: options.settled } : {}), ...(options.beforeNext ? { beforeNext: options.beforeNext } : {}) });
   return { computer, server };
 }
 
