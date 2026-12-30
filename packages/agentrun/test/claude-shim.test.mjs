@@ -1521,6 +1521,15 @@ test("the pinned TUI through the shim, loopback only: history, a turn, live mess
   assert.deepEqual(readdirSync(tmp), [], "nothing left in its temp folder: the TUI's files were in its launch folder, removed once it had exited");
 });
 
+test("the pinned TUI opened after an answer was stopped: what was written of it and Interrupted stand under its message, above the next one", { skip: CONTRACT_SKIP, timeout: 60_000 }, () => {
+  const stopped = { asked: "tell me the story", text: "The keeper climbed the stairs at dusk.", after: "what happened next" };
+  const steps = [["wait", "what happened next", 30_000], ["sleep", 1500], ["cap", "joined"]];
+  const ran = spawnSync("unshare", ["-rn", process.execPath, fileURLToPath(new URL("./claude-shim-tui.mjs", import.meta.url)), PINNED, scratch(), JSON.stringify(steps), JSON.stringify({ stopped })], { encoding: "utf8", timeout: 55_000, env: { ...process.env, HOME: scratch(), TMPDIR: scratch() } });
+  const out = JSON.parse(ran.stdout.trim().split("\n").at(-1) || "{}");
+  assert.equal(out.failed, undefined, `${out.failed}\n${out.caps?.failed ?? ran.stderr}`);
+  assert.match(out.caps.joined, /❯ tell me the story\s*\n\s*● The keeper climbed the stairs at dusk\.\s*\n\s*[∷⎿]\s*Interrupted[\s\S]*❯ what happened next/);
+});
+
 test("the pinned TUI joined while a call runs: the call is drawn at work, and Esc is sent on to the run", { skip: CONTRACT_SKIP, timeout: 60_000 }, () => {
   const steps = [["wait", "Bash\\(npm test\\)[\\s\\S]*esc to interrupt", 30_000], ["cap", "joined"], ["key", "Escape"], ["wait", "Bash\\(npm test\\)\\s*\\n\\s*⎿\\s+Waiting"], ["rested"], ["wait", "Bash\\(npm test\\)\\s*\\n\\s*⎿\\s+Interrupted"], ["cap", "stopped"]];
   const ran = spawnSync("unshare", ["-rn", process.execPath, fileURLToPath(new URL("./claude-shim-tui.mjs", import.meta.url)), PINNED, scratch(), JSON.stringify(steps), JSON.stringify({ running: true })], { encoding: "utf8", timeout: 55_000, env: { ...process.env, HOME: scratch(), TMPDIR: scratch() } });

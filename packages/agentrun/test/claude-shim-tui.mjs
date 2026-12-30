@@ -55,7 +55,7 @@ const got = [];
 // stopped turn takes to end, and `writes` what it writes instead of its call; `refuses`, which Esc the run refuses, counted from 1, and it stops nothing; `asks`, the questions the run waits on from the step ["ask"] on, its session gone; the rest
 // the shim's.
 let escs = 0;
-const { effort, running, endsMs, writes, refuses, asks, ...options } = JSON.parse(optionsJson ?? "{}");
+const { effort, running, endsMs, writes, refuses, asks, stopped, ...options } = JSON.parse(optionsJson ?? "{}");
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** One WebSocket frame from the server: unmasked, whole. */
@@ -93,7 +93,11 @@ front.on("upgrade", (req, sock) => {
   const send = (frame) => sock.write(wsFrame(1, Buffer.from(JSON.stringify(frame))));
   // Joined while the turn's first call runs: it stays at it until an interrupt ends it.
   if (running) cut = () => ((cut = undefined), send({ message: { ...fresh().at(-1), subtype: "error_during_execution", is_error: true, result: undefined } }));
-  send(running ? { history: history.slice(0, 3), open: true } : { history, open: false });
+  // `stopped`, an answer stopped before this terminal opened: `{ asked, text, after }`, the message its turn began with and
+  // one typed after the stop.
+  const typedThen = (content) => ({ type: "user", uuid: randomUUID(), message: { role: "user", content }, session_id: history[0].session_id, parent_tool_use_id: null });
+  const [began, after] = stopped ? [typedThen(stopped.asked), typedThen(stopped.after)] : [];
+  send(running ? { history: history.slice(0, 3), open: true } : stopped ? { history: [...history, began, after], stopped: [{ id: began.uuid, text: stopped.text }], open: false } : { history, open: false });
   // Use the hub for the prompt echo and the harness notice. The recorded history and replies stay with the stand-in.
   const hub = new ClaudeAttachHub({ history: async () => ({ lines: [], submissionOf: () => undefined }), open: () => false });
   hub.join({ send: ({ message }) => {
