@@ -459,6 +459,8 @@ export type RunViewMeta = {
   max_cost_usd?: number;
   /** The budgets `max_cost_usd` is split into, as they stand (run-limits.ts limitsNowOf); absent for a run without. */
   limits?: RunLimits;
+  /** What each allowance of `limits` has paid so far (metrics.ts allowancesUsedOf); absent for a run without `limits`. */
+  allowances_used?: readonly { readonly provider: string; readonly usd: number | null }[];
   approvals?: Record<string, ApprovalAnswer>;
   stopped_after?: number;
   /** The stop's end is written: no runner has it left to take. */

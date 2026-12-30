@@ -837,6 +837,10 @@ export type Cost = {
     }>;
     rates?: Record<string, number>;
   };
+  allowances_used?: Array<{
+    provider: string;
+    usd: number | null;
+  }>;
   unknown?: "booking_unread" | "job_unsplit";
   repair?: "pending" | "gave_up";
   cut_at_end?: number;
@@ -2002,6 +2006,7 @@ export type Capabilities = {
     limits: boolean;
     ceiling?: boolean;
     pane_ceiling?: boolean;
+    allowances_used?: boolean;
     rates?: boolean;
     cap_pricing?: boolean;
     raises?: boolean;
