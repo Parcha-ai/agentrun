@@ -2,7 +2,7 @@
 packages: @parcha/agentrun-computer, @parcha/agentrun-serve
 kind: fix
 ---
-A file whose name can't be stored no longer keeps the rest of a run's folder from being saved. One name with a backslash, or one folder with saved files that the computer's user could no longer read, stopped every later save of the folder. Now that entry alone is left out:
+A file whose name can't be stored no longer keeps the rest of a run's folder from being saved. An entry whose name holds a backslash, or a folder with saved files that the computer's user can't read, is left out alone:
 
 - A name the store can't take is left out, with everything under it if it is a folder. A folder that can't be read keeps what was saved of it. Everything else is saved.
 - Nothing is deleted from the saved copy while an entry is left out. Once it is renamed, removed or readable again, the next save is whole and the waiting deletes land.
