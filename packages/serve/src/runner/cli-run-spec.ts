@@ -1330,11 +1330,12 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   /** The browser's prompt text for the session's tool names (browserHostTools `section`): none without the browser. */
   let browserText: (tools: readonly string[]) => string | undefined = () => undefined;
   let life: ReturnType<typeof hostLifecycle> | undefined;
+  // The names a failed sync says on the run (final-sync.ts lostNote), cut as the run's own words are.
+  const namesCut = (text: string) => held(cut(text));
   // The claim's synced folder's final sync, then its computers' time booked up to now, before the run's end or park is
   // written (final-sync.ts, compute-cost.ts): under the live claim, so a failed sync is said on the run, and the end's cost
   // holds the time; at the end, the booking comes after the project capture, so the capture's time is the run's too. The
   // release that deletes them comes after the end.
-  const namesCut = (text: string) => held(cut(text));
   if (computer.endCommands || computer.finalSync || computer.settle) {
     life = hostLifecycle();
     registerComputerRelease(life.register, computer, { runId: claim.runId, log, redact: namesCut });

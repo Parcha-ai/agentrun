@@ -32,6 +32,7 @@
 // file whole, under a grant of its size (cut to the budget, so it runs alone).
 import { createHash } from "node:crypto";
 import { pullTarStream, pushTar } from "./files.js";
+import { readFromCopy } from "./hosted/copied-read.js";
 import { WORKSPACE } from "./mount.js";
 import { type ComputerClient, type FileEntry, MAX_CHUNK_BYTES, MAX_LIST_DEPTH, MAX_OUTPUT_BYTES } from "./protocol.js";
 import { type ComputerError, type ComputerErrorCode, fail, failAs, ok, type Result } from "./result.js";
@@ -60,6 +61,8 @@ const CUT_CALLS = 3;
 const ENDS_TAR: ReadonlySet<ComputerErrorCode> = new Set(["not_found", "denied", "invalid"]);
 /** What a files.list of a directory the computer's user can't read answers. */
 const SHUT: ReadonlySet<ComputerErrorCode> = new Set(["denied", "refused"]);
+/** How often a directory's tar that stopped as a downloaded copy is pulled anew (#pullTree) before its files are read singly. */
+const COPIES_AGAIN = 2;
 /** A file whose mtime is within this of the newest in its listing may be rewritten unseen in the same millisecond. */
 const RACY_MS = 1000;
 /** From how many bytes in all the files due their second read are first summed in the computer (#summed): fewer are as soon read. */
@@ -834,6 +837,15 @@ export class FolderSync {
 			files.push(...again);
 			again = [];
 		}
+		// One that can't be read ends such an archive too where nothing of it was saved, so it is looked for beside what is
+		// read. Only one whose mode shuts someone out is asked for: any other can be read.
+		const beside = new Set([...files, ...again].flatMap(([path]) => ancestorsOf(path)));
+		const hidden = [...listing].filter(([path, entry]) => entry.type === "dir" && !holdsNow.has(path) && !heldBefore.has(path) && (closed.has(path) || (entry.mode & 0o555) !== 0o555) && ancestorsOf(path).some((dir) => beside.has(dir))).map(([path]) => path);
+		if (hidden.length > 0) {
+			const found = await this.#unreadable(hidden, closed, signal);
+			// Not told, an archive above one stops at it, and what it did not reach is read file by file.
+			if (found.ok) cut = new Set([...cut, ...found.value.flatMap((path) => [path, ...ancestorsOf(path)])]);
+		}
 		// A new directory whose parent is no new one is pulled whole, as one tar, where it holds a file: each file is filed
 		// under every such directory above it, in the files' order.
 		// One something was left out of is never read whole: what of it is saved is read apart.
@@ -1244,9 +1256,10 @@ export class FolderSync {
 				release();
 			}
 		}
-		let held = Math.min(entry.size, SYNC_WINDOW_BYTES);
-		let release = await this.#grant(held, signal);
-		if (release === undefined) return aborted();
+		// Granted at its first entry, never while the pull waits to begin: a hosted computer's pulls wait for each other
+		// (hosted/download.ts TREE_PULLS), and those under way wait for grants.
+		let held = 0;
+		let release: Release | undefined;
 		const pulled = pullTarStream(this.#client, at, signal ? { signal } : {});
 		let body: Uint8Array | undefined;
 		let streamed = false;
@@ -1265,7 +1278,7 @@ export class FolderSync {
 				// It grew since the listing: what is held of it is granted anew, the grant before let go first.
 				const need = whole ? size : SYNC_WINDOW_BYTES;
 				if (need > held) {
-					release();
+					release?.();
 					held = need;
 					release = await this.#grant(need, signal);
 					if (release === undefined) {
@@ -1314,7 +1327,9 @@ export class FolderSync {
 	 * in pieces (`pieces`, where the sink takes them) under a grant of SYNC_WINDOW_BYTES before the tar reads on. Each
 	 * entry takes its bytes (`take`) at its header, before they are held; one past what is left of the sync's bytes fails
 	 * it, kind limit. A listed file the tar does not hold went since the listing (`went`). Answers the listed files a tar
-	 * that stopped did not reach, for the caller to read each on its own.
+	 * that stopped did not reach, for the caller to read each on its own. One that stopped as a downloaded copy, which a new
+	 * one may bring whole (hosted/copied-read.ts), is pulled again first, COPIES_AGAIN times at most: what was handed to a
+	 * put before (`before`) is passed over in the new one.
 	 */
 	async #pullTree(
 		dir: string,
@@ -1327,11 +1342,14 @@ export class FolderSync {
 		take: (bytes: number) => boolean,
 		giveBack: (bytes: number) => void,
 		signal?: AbortSignal,
+		before: ReadonlyMap<string, number> = new Map(),
+		copiesAgain = COPIES_AGAIN,
 	): Promise<[string, FileEntry][]> {
 		const pulled = pullTarStream(this.#client, `${this.#root}/${dir}`, signal ? { signal } : {});
 		const writing: Promise<void>[] = [];
-		/** The listed files the tar reached, each handed to a put. */
-		const taken = new Set<string>();
+		/** The listed files handed to a put, by the bytes each was, and those of `before` this tar has not reached. */
+		const taken = new Map(before);
+		const unmet = new Map(before);
 		/** The bytes this tar's headers took, and those of the bodies handed to a put. */
 		let charged = 0;
 		let kept = 0;
@@ -1351,6 +1369,11 @@ export class FolderSync {
 				// Only a file the listing has, of a confined path: one made since is the next sync's.
 				if (entry === undefined || folderPathProblem(path) !== undefined) continue;
 				const size = one.size ?? 0;
+				if (before.has(path)) {
+					unmet.delete(path);
+					kept += size;
+					continue;
+				}
 				const whole = size <= SYNC_WINDOW_BYTES || pieces === undefined;
 				const release = await this.#grant(whole ? size : SYNC_WINDOW_BYTES, signal);
 				if (release === undefined) {
@@ -1363,7 +1386,7 @@ export class FolderSync {
 					} finally {
 						release();
 					}
-					taken.add(path);
+					taken.set(path, size);
 					kept += size;
 					continue;
 				}
@@ -1374,7 +1397,7 @@ export class FolderSync {
 					release();
 					throw error;
 				}
-				taken.add(path);
+				taken.set(path, body.length);
 				kept += body.length;
 				const slot = await puts(body.length).acquire();
 				writing.push(
@@ -1395,7 +1418,13 @@ export class FolderSync {
 			// there: the bytes its headers took for bodies never handed to a put are given back, and each listed file it
 			// did not reach is the caller's to read on its own, where one gone writes nothing and one unreadable fails alone.
 			if (!done.ok && ENDS_TAR.has(done.error.code)) {
+				if (copiesAgain > 0 && readFromCopy(done)) {
+					// The new tar takes the bytes of each file anew, those passed over too.
+					giveBack(charged);
+					return this.#pullTree(dir, wanted, puts, put, pieces, failed, went, take, giveBack, signal, taken, copiesAgain - 1);
+				}
 				giveBack(charged - kept);
+				for (const size of unmet.values()) take(size);
 				return [...wanted].filter(([path]) => !taken.has(path));
 			}
 			failed(done.ok ? "refused" : done.error.code, `${dir}/: ${error instanceof Error ? error.message : String(error)}`);

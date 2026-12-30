@@ -1187,6 +1187,22 @@ test("a folder that can't be read rules out every archive above it: what is besi
 	assert.deepEqual(written(sink, "remove"), []);
 });
 
+test("a folder that can't be read and held nothing saved rules out the archives above it too; one anybody may read is not asked for", async () => {
+	const { state, sink, client, sync } = overCap([]);
+	assert.equal((await sync.baseline()).ok, true);
+	const { call } = client;
+	const asked = [];
+	client.call = (method, params) => {
+		if (method !== "files.list" || params.path === "/workspace") return call(method, params);
+		asked.push(params.path);
+		return params.path === "/workspace/n/shut" ? { ok: false, error: { code: "denied", message: "permission denied" } } : { ok: true, value: { entries: [], truncated: false } };
+	};
+	state.entries = sorted([dir("n"), dir("n/empty"), dir("n/own", 0o700), dir("n/shut", 0), ...many("n/src", 6), dir("alone", 0)]);
+	assert.equal((await sync.sync()).ok, true, "nothing saved is hidden by it");
+	assert.deepEqual([asked.sort(), state.tars], [["/workspace/n/own", "/workspace/n/shut"], ["/workspace/n/src"]]);
+	assert.equal(written(sink).length, 6);
+});
+
 test("a folder that can't be read at the depth a listing ends at is left out alone too, though its own listing is refused", async () => {
 	const deep = Array.from({ length: 16 }, (_, i) => `d${i}`).join("/");
 	const parents = Array.from({ length: 16 }, (_, i) => dir(deep.split("/").slice(0, i + 1).join("/")));
