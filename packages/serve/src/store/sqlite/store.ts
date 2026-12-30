@@ -3972,13 +3972,17 @@ class SqliteStore implements Store, LeaseStore {
         return (result?.changes ?? 0) === 1;
       },
       // The code first: a pairing under way holds it, so its computer is there to be removed once the delete returns.
-      withdraw: (owner) =>
-        db.transaction(async (tx) => {
-          await tx.run("DELETE FROM owned_pairing_codes WHERE workspace = ? AND person = ?", owner.workspace, owner.person);
-          const rows = await tx.all<{ id: string; name: string }>("SELECT id, name FROM owned_computers WHERE workspace = ? AND person = ? AND revoked_at IS NULL", owner.workspace, owner.person);
-          await tx.run("UPDATE owned_computers SET revoked_at = ? WHERE workspace = ? AND person = ? AND revoked_at IS NULL", now(), owner.workspace, owner.person);
-          return rows;
-        }),
+      // A purge: what it clears stays in no file of the store either.
+      withdraw: async (owner) => {
+        let rows: { id: string; name: string }[] = [];
+        await this.#purging(() => db.transaction(async (tx) => {
+          const codes = await tx.runCounted("DELETE FROM owned_pairing_codes WHERE workspace = ? AND person = ?", owner.workspace, owner.person);
+          rows = await tx.all<{ id: string; name: string }>("SELECT id, name FROM owned_computers WHERE workspace = ? AND person = ? AND revoked_at IS NULL", owner.workspace, owner.person);
+          const cleared = await tx.runCounted("UPDATE owned_computers SET revoked_at = COALESCE(revoked_at, ?), name = '', hello = '{}', driver = '', labels = '{}' WHERE workspace = ? AND person = ?", now(), owner.workspace, owner.person);
+          return codes + cleared > 0;
+        }));
+        return rows;
+      },
     };
 
     const MINTED = "SELECT machine, kind, os, arch, expires_at, revoked_at, created_at, runner, incarnation, run, refused FROM minted_tokens";

@@ -1,7 +1,7 @@
 // Start a run on the faux model through the agent page's API playground option and follow it to its end: its page reads Resting, and its
 // Timeline shows the answer the model gave. The faux model (packages/serve/test/fixtures/faux-model.mjs) answers a message it
 // has no rule for with "On <the message>: done.", so the answer is known before the run starts.
-import { check } from "../harness.mjs";
+import { check, endedRun } from "../harness.mjs";
 
 const PROMPT = "Name three primes above 100.";
 const ANSWER = `On ${PROMPT}: done.`;
@@ -37,7 +37,7 @@ export default {
     await page.getByText(ANSWER, { exact: true }).first().waitFor();
 
     // What the page showed is the run's own end.
-    const run = await api("GET", `/runs/${encodeURIComponent(runId)}`);
+    const run = await endedRun(api, runId);
     check(run.body.status === "completed", `the run is ${run.body.status}, not completed`);
   },
 };

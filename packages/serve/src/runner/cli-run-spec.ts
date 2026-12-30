@@ -23,7 +23,8 @@ import { widestForm } from "../held-form.js";
 import { basename, dirname, join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
-import { type CapModel, type CapRefused, checkRaise, followUpOf, freeRequestLimitOf, maxRequestsOf, parkOf, planCapModel } from "@parcha/agentrun-kernel/kernel/cap";
+import { raisedWords } from "../host-cap.js";
+import { type CapModel, type CapRefused, checkRaise, freeRequestLimitOf, maxRequestsOf, parkOf, planCapModel } from "@parcha/agentrun-kernel/kernel/cap";
 import { type AdapterFacts, type HarnessWire, type HostTool, PLAN_LIMIT_WORDS, type Refusal, type SessionIO, type SessionSpec, TURN_UNANSWERED, type TurnStatus } from "@parcha/agentrun-kernel";
 import { backgroundLost, backgroundWatched, exitCodeOf, stopBackground } from "@parcha/agentrun-kernel/kernel";
 import { modelWire, routed, wireOf } from "../wires.js";
@@ -90,7 +91,7 @@ import type { ModelRoute } from "./model-route.js";
 import { signInReads } from "../sign-ins-store.js";
 import { isWebHostTool } from "../tool-list.js";
 import { hostToolOf } from "../host-tools.js";
-import { LIVE, LIVE_TOOL } from "../device-kinds/index.js";
+import { LIVE_TOOL } from "../device-kinds/index.js";
 import { liveRegistration, readsLive } from "../live-place-tool.js";
 import { ASK_TOOL, askPersonWith, type ToolHost } from "../tools.js";
 import { fakedPlane } from "../web-fake.js";
@@ -1261,7 +1262,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     ...turnAdmission(launch, deps.store, claim),
   };
   const cap = launch.features?.turn_budget_v1
-    ? { ...turnPolicy(launch, revisionRow.body), followUpOf }
+    ? { ...turnPolicy(launch, revisionRow.body), followUpOf: raisedWords(launch, () => deps.store.commands(claim.runId, 0)) }
     : capUsd === undefined
     ? undefined
     : {
@@ -1269,7 +1270,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
         // A park names the cap the loop holds the run to then (a raise's, else this one).
         park: (refusal: { message: string; forGood: boolean; figures?: CapRefused["figures"] }, capNow: number) => parkOf(refusal as CapRefused, capNow),
         checkRaise,
-        followUpOf: (raised: number) => followUpOf(raised),
+        followUpOf: raisedWords(launch, () => deps.store.commands(claim.runId, 0)),
         lowering: async (entries: Parameters<typeof loweringOf>[1]) => loweringOf(await deps.store.commands(claim.runId, 0), entries),
         // No raise will come (RunLaunch.raises): a tool's paid step refused for room answers the call.
         ...(launch.raises === "never" ? { raises: "never" as const } : {}),
@@ -1438,11 +1439,10 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // A place that changes is for the main agent's own call alone. Where the harness runs the model's scripts itself, every
   // call is a script's, whose output is a row of its own; a sub-agent of its own can begin with all the main agent has read;
   // and where its requests reach no proxy of ours, nothing tells its sub-agents' calls apart. There the tool is not given
-  // and no question asks for it: one place is all a person can give.
+  // and no question asks for it: one place is all a person can give. So too on a runner not told that its server offers it.
   const ownScripts = facts.ownCodemode === true && (built.ownCodemode?.({ key: `run:${claim.runId}`, label: runRow.agentId, system: [], tools: [], context: "fresh" }) ?? true);
-  const follows = !ownScripts && !children?.enabled && facts.wire !== "plan";
-  const offers = launch.deviceAnswers ?? [];
-  const askTool = granted.includes(ASK_TOOL) ? hostToolOf(ASK_TOOL, askPersonWith(follows ? offers : offers.filter((offer) => offer !== LIVE), !follows && offers.includes(LIVE)) as never, ctx) : undefined;
+  const follows = !ownScripts && !children?.enabled && facts.wire !== "plan" && deps.serverFacts?.()?.livePlaces === true;
+  const askTool = granted.includes(ASK_TOOL) ? hostToolOf(ASK_TOOL, askPersonWith(launch.deviceAnswers ?? [], follows) as never, ctx) : undefined;
   const liveTool = follows && readsLive(launch, granted) ? hostToolOf(LIVE_TOOL, liveRegistration(), ctx) : undefined;
   /** What this claim gives the run's thread of what its agent learned, by digest (servedDigests): its corrections, and each
    *  workflow its learned_workflow tool runs, which the tool's description names and describes. For every claim of a run

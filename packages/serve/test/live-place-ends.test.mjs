@@ -148,6 +148,23 @@ test("a message that would open a run at work is refused, and the place shared i
   assert.deepEqual(await run.left(), shared);
 });
 
+test("while a stop waits, a message that opens no run again and an answer that shares are refused, and one for the next turn is taken: whoever writes, the sharing is over by the stop", { timeout: 60_000 }, async (t) => {
+  const { begin, server } = await sides(t);
+  const run = await begin("run-stopping", true);
+  await run.stop();
+  const over = async () => assert.deepEqual([await run.left(), await run.why()], [undefined, "stop"]);
+  await over();
+  const send = (by, more) => server.command("run-stopping", { kind: "steer", body: { text: "Where are they?", message_id: `m-${by}`, ...more } }, { by });
+  for (const by of ["ada", "bob"]) await assert.rejects(send(by, { reopens: false }), RunFinal);
+  await assert.rejects(run.answer(), RunFinal);
+  assert.deepEqual((await server.commands("run-stopping", 0)).map((one) => one.kind), ["stop"]);
+  await over();
+  for (const by of ["ada", "bob"]) await send(by);
+  await over();
+  await run.end();
+  await over();
+});
+
 test("an event that brings the run a message ends the shared place in the same write", { timeout: 60_000 }, async (t) => {
   const { begin, server } = await sides(t);
   const run = await begin("run-event", true);
@@ -223,10 +240,10 @@ test("shared, ended and shared again by the server's own routes, then parked by 
       await follow(api, id, ["input_required", "failed"]);
       const { pending } = (await api("GET", `/runs/${id}`)).body;
       await answered(api("POST", `/runs/${id}/messages`, { answers: [{ question: 0, given: { ...place, live: true } }], question_asked_at: pending.asked_at }), 202);
-      // Taken up again: a runner has the run.
+      // Taken up again: a runner has the run, and the answer with it. One still to be taken would open the parked run at once.
       for (const end = Date.now() + 30_000; ; await new Promise((resolve) => setTimeout(resolve, 20))) {
         const row = await store.runs.get(id);
-        if (row.state === "running" && row.runner !== null) return row;
+        if (row.state === "running" && row.runner !== null && (await store.commands(id, 0)).every((one) => one.takenAt !== null)) return row;
         assert.ok(Date.now() < end, `the run works again: ${row.state}`);
       }
     };

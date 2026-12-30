@@ -163,6 +163,20 @@ function pass(to, from, bytes) {
   }
 }
 
+/** The adapter sends a question live or in a thread read (turns, a page of turns, or a page of items). */
+function shownQuestion({ method, params, result }) {
+  const marked = (item) => item?.type === "agentMessage" && item.agentrunAsked === true && typeof item.text === "string" && item.text.length > 0;
+  if (method === "item/completed" && marked(params?.item)) return params.item;
+  for (const page of [result?.thread?.turns, result?.initialTurnsPage?.data, result?.data]) {
+    if (!Array.isArray(page)) continue;
+    for (const entry of page) {
+      if (marked(entry?.item)) return entry.item;
+      const item = Array.isArray(entry?.items) && entry.items.find(marked);
+      if (item) return item;
+    }
+  }
+}
+
 /** The gaps of one TUI. `dialSession(signal)`: one dial of the run's session, `"up"`, `"away"` (dial again), `"over"`
  *  (the run ended or the attach is refused; the caller closes the TUI), or what the run waits for (dial again):
  *  `{ words, takes }`, its words for the TUI and, when the next message typed is what it waits for, `takes`, handed to
@@ -202,9 +216,8 @@ export function codexGaps({ dialSession, post, over, atEnd = () => undefined, ra
     // only counts in its footer.
     let threadId;
     let openedAt;
-    // Whether the session showed this TUI the question the run waits on (attach.ts `agentrunAsked`), and which wait that was.
-    let shown = false;
-    let shownAt;
+    // Only the first wait after this item can be the question already on screen.
+    let shown;
     const note = (step, message) => tell({ method: `modelProvider/authRecovery${step}`, params: { threadId, turnId: "agentrun", provider: "agentrun", message } });
     // Codex draws "Completed" with a check mark, so a line that is no good news goes as "Started", a plain one.
     const say = (message) => {
@@ -234,10 +247,14 @@ export function codexGaps({ dialSession, post, over, atEnd = () => undefined, ra
         // Codex's own reconnect takes it from here, at once.
         if (found === "up") return void ((waits = sent = undefined), local.destroy());
         if (found === "away") sayAway();
-        else if (found.words !== waits?.words && !posting) {
-          const at = found.takes?.at;
-          if (shown && at) (shownAt = at), (shown = false);
-          note("Started", at && at === shownAt ? found.short : found.words);
+        else if (!posting && (found.words !== waits?.words || found.takes?.at !== waits?.takes?.at || found.question?.id !== waits?.question?.id)) {
+          const { question } = found;
+          // A question asked after the item appeared can repeat its words even on the first read.
+          const same = shown && question && (shown.id && question.id
+            ? shown.id === question.id
+            : shown.text === question.text && Date.parse(found.takes.at) <= shown.when);
+          note("Started", same ? found.short : found.words);
+          shown = undefined;
           away = true;
         }
         if (!posting) waits = found === "away" ? undefined : found;
@@ -276,8 +293,11 @@ export function codexGaps({ dialSession, post, over, atEnd = () => undefined, ra
     const serverText = messages((text) => {
       const message = parsed(text);
       // A turn under way is past any question shown before it.
-      if (message?.method === "turn/started") shown = false;
-      else if (text.includes('"agentrunAsked":true')) shown = true;
+      if (message?.method === "turn/started") shown = undefined;
+      else if (message && text.includes('"agentrunAsked"')) {
+        const item = shownQuestion(message);
+        if (item) shown = { id: item.id, text: item.text, when: Date.now() };
+      }
       if (!message || message.method !== undefined || message.id === undefined) return;
       const request = asked.get(JSON.stringify(message.id));
       asked.delete(JSON.stringify(message.id));

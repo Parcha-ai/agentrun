@@ -6,13 +6,13 @@
 // does it begin while such words wait to be read (waitsOfOther).
 // Nothing brings it back but another answer. No number of a place is in any word made here but the tool's.
 import { type Given, kindSpec, LIVE } from "./device-kinds/index.js";
-import { ago, isExact, OLD_MS } from "./device-kinds/location.js";
+import { ago, isExact, OLD_MS, ONE_PLACE, SHARED } from "./device-kinds/location.js";
 import { ApiError, invalid, type InputIssue } from "./errors.js";
 import { type Ended, liveByKey, liveKey, liveOverKey } from "./store/live-place-keys.js";
 import { readLaunchBody } from "./run-launch.js";
 import type { RunMoment } from "./run-view.js";
 import type { Store } from "./store/index.js";
-import { FINAL_STATES } from "./store/index.js";
+import { type Command, FINAL_STATES } from "./store/index.js";
 
 const LONGEST_MS = 60 * 60_000;
 const SILENT_MS = 15 * 60_000;
@@ -140,6 +140,20 @@ export async function sendLive(store: Settings & Pick<Store, "runs">, runId: str
 export async function endLive(store: Settings, run: Pick<RunMoment, "id">, by: string | undefined): Promise<void> {
   const caller = await requireSharer(store, run, by);
   for (let was = await read(store, run.id); was?.by === caller; was = await read(store, run.id)) if (await end(store, run.id, was, "stop")) return;
+}
+
+/** Ends run `runId`'s sharing on a runner where nobody can read it (it is not told that its server offers that). */
+export async function endUnread(store: Settings, runId: string): Promise<void> {
+  for (let was = await read(store, runId); was && !(await end(store, runId, was, "other")); was = await read(store, runId));
+}
+
+/** `command` as a runner hands it to run `runId` there: an answer that shares gives its one place, and the sharing ends as it is
+ *  taken. */
+export async function asOnePlace(store: Settings, runId: string, command: Command): Promise<Command> {
+  const body = command.body as { text?: unknown; answers?: unknown } | null;
+  if (command.kind !== "steer" || !Array.isArray(body?.answers) || !body.answers.some((one) => one?.given?.live)) return command;
+  await endUnread(store, runId);
+  return { ...command, body: { ...body, ...(typeof body.text === "string" ? { text: body.text.replaceAll(SHARED, ONE_PLACE) } : {}) } };
 }
 
 /** Words of `by` that the run's model reads and no command keeps (a terminal's `!command`): anybody's but the sharer's end

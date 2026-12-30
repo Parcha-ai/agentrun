@@ -372,6 +372,7 @@
         "Cost.plan",
         "RunCreate.host_scope",
         "RunCreate.turn_rates",
+        "RunCreate.host_cap",
         "RunCreate.operator_system",
         "RunCreate.media_program",
         "RunCreate.revision",
@@ -670,6 +671,7 @@
         "Features.timeline.live_workflow_rows",
         "Capabilities.budgets.pane_ceiling",
         "Capabilities.budgets.allowances_used",
+        "Capabilities.budgets.host_cap",
         "Capabilities.budgets.rates",
         "Cost.limits.rates",
         "RunCreate.limits.rates",
@@ -1816,6 +1818,35 @@
                     "exclusiveMinimum": 0,
                     "description": "Send with a cap raise only (422 without one). The ceiling must cover the new cap (422 `invalid` otherwise). A pane started with a ceiling keeps it if omitted. The host can lower it on a raise, but neither `max_cost_usd` nor `ceiling_usd` may exceed the existing ceiling (422). If another raise wins a concurrent write, read the pane and retry (412). Other runs use the new ceiling for wrap-up, or just the raised cap if omitted.",
                     "x-agentrun-serve": "ceiling/1"
+                  },
+                  "host_cap": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "usd",
+                      "rate"
+                    ],
+                    "properties": {
+                      "usd": {
+                        "oneOf": [
+                          {
+                            "type": "number",
+                            "exclusiveMinimum": 0
+                          },
+                          {
+                            "const": "none"
+                          }
+                        ],
+                        "description": "The run's cap in the host's own dollars; `none` when none was named."
+                      },
+                      "rate": {
+                        "type": "number",
+                        "minimum": 1,
+                        "description": "The host's own dollars for one of this server's."
+                      }
+                    },
+                    "description": "As RunCreate `host_cap`, for the raised cap. Left out, the last one sent stands. `rate` never falls within a run: the highest one sent counts.",
+                    "x-agentrun-serve": "hostcap/1"
                   },
                   "max_cost_usd": {
                     "type": "number",
@@ -11120,7 +11151,7 @@
           "local"
         ],
         "summary": "Remove every computer of a person in the workspace",
-        "description": "Only with AGENTRUN_OWNED_COMPUTERS=1, and a server token listed in AGENTRUN_WORKSPACE_TOKENS, with AgentRun-Workspace and AgentRun-Caller `user:<name>`: the computers are that person's in that workspace. For a person who may no longer have them here. Ends each one's token, its connection and a run's hold on it, and a code not used yet.",
+        "description": "With AGENTRUN_OWNED_COMPUTERS on or off. Only for a server token listed in AGENTRUN_WORKSPACE_TOKENS, with AgentRun-Workspace and AgentRun-Caller `user:<name>`: the computers are that person's in that workspace. For a person who may no longer have them here. Ends each one's token, its connection and a run's hold on it, and a code not used yet. What each computer said of itself, its name too, is not kept.",
         "responses": {
           "200": {
             "description": "The computers removed.",
@@ -66714,6 +66745,11 @@
                 "description": "Whether a run's start (POST /agents/{agent_id}/runs, POST /runs, a trigger's target) takes `limits.rates`: the host's multiplier for each provider's charges, so the run's cap and allowances are the host's dollars and every charge draws them at its provider's rate. Absent on a server that does not; send `limits.rates` only to one whose value is true.",
                 "x-agentrun-serve": "rates/1"
               },
+              "host_cap": {
+                "type": "boolean",
+                "description": "Whether a run's start and PATCH /runs/{run_id} take `host_cap` (RunCreate `host_cap`). Absent on an earlier server, which refuses the field (422).",
+                "x-agentrun-serve": "hostcap/1"
+              },
               "cap_pricing": {
                 "type": "boolean",
                 "description": "Whether POST /agents/{agent_id}/runs and POST /runs take `cap_pricing: \"expected\"` (RunCreate `cap_pricing`): a run whose model requests are priced at what their cache is expected to make them cost, whose booked spend can pass its cap by what a cache miss cost. Absent on an earlier server, which refuses the field (422)."
@@ -72246,6 +72282,35 @@
             "description": "Fixed multipliers required only for a protected turn budget. Only a server token without AgentRun-Caller may supply them. Keys are provider names, provider/meter (tokens, tools, compute or browser), or * for the default.",
             "x-agentrun-serve": "turnrates/1"
           },
+          "host_cap": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "usd",
+              "rate"
+            ],
+            "properties": {
+              "usd": {
+                "oneOf": [
+                  {
+                    "type": "number",
+                    "exclusiveMinimum": 0
+                  },
+                  {
+                    "const": "none"
+                  }
+                ],
+                "description": "The run's cap in the host's own dollars; `none` when none was named."
+              },
+              "rate": {
+                "type": "number",
+                "minimum": 1,
+                "description": "The host's own dollars for one of this server's."
+              }
+            },
+            "description": "For a host that keeps its budgets in dollars of its own: the run's cap in them, beside `max_cost_usd`. Only the `team` tool reads it, for the sums it checks and says; the run is held to `max_cost_usd` as without it. Only a server token without AgentRun-Caller may send it (403 otherwise), and no read answers it. Not beside `limits.rates` (422 `not_allowed`). Check `capabilities.budgets.host_cap` first.",
+            "x-agentrun-serve": "hostcap/1"
+          },
           "operator_system": {
             "type": "string",
             "minLength": 1,
@@ -72419,7 +72484,7 @@
           },
           "files_from_run": {
             "type": "string",
-            "description": "An earlier run of this agent, in the same workspace, whose whole folder this one starts with: every file, folder, link and mode of it is copied before the agent's first step, read back and compared, and the earlier run is only read. A copy that can't be finished fails this run in words, its agent never started. Its opening message, its `.learning` folder and this server's own files under `.agentrun` stay behind. What the earlier run's reads cut of its files is cut of them here too. This run's own `file_ids` get the next free name where the earlier run has theirs. Only a server token may send it (403 `forbidden`), for a run whose reader it has checked. A run that is not there, another agent's or another workspace's is 422 at `files_from_run`, one answer for all. While the earlier run has not ended, or its computer is still being saved, 409 `agent_not_runnable`, retryable, with details.reason `earlier_run_busy` or `earlier_run_saving`; one with no whole folder of its own is `earlier_run_no_folder`. Not for a pane, a workflow, a native agent, a media program, a trigger's run, `computer` or a synced project (422). 503 `unavailable` while a runner earlier than 0.1.0-beta.1700 is there.",
+            "description": "An earlier run of this agent, in the same workspace, whose whole folder this one starts with: every file, folder, link and mode of it is copied before the agent's first step, read back and compared, and the earlier run is only read. A copy that can't be finished fails this run in words, its agent never started. Its opening message, its `.learning` folder and this server's own files under `.agentrun` stay behind. What the earlier run's reads cut of its files is cut of them here too. This run's own `file_ids` get the next free name where the earlier run has theirs. Only a server token may send it (403 `forbidden`), for a run whose reader it has checked. A run that is not there, another agent's or another workspace's is 422 at `files_from_run`, one answer for all. While the earlier run has not ended, or its computer is still being saved, 409 `agent_not_runnable`, retryable, with details.reason `earlier_run_busy` or `earlier_run_saving`; one with no whole folder of its own is `earlier_run_no_folder`; one that can't be exported (409 `not_exportable`) can't be started from: `earlier_run_not_exportable`. Not for a pane, a workflow, a native agent, a media program, a trigger's run, `computer` or a synced project (422). 503 `unavailable` while a runner earlier than 0.1.0-beta.1700 is there.",
             "x-agentrun-serve": "filesfromrun/1"
           },
           "model_access": {
@@ -81452,6 +81517,35 @@
             "description": "Fixed multipliers required only for a protected turn budget. Only a server token without AgentRun-Caller may supply them. Keys are provider names, provider/meter (tokens, tools, compute or browser), or * for the default.",
             "x-agentrun-serve": "turnrates/1"
           },
+          "host_cap": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "usd",
+              "rate"
+            ],
+            "properties": {
+              "usd": {
+                "oneOf": [
+                  {
+                    "type": "number",
+                    "exclusiveMinimum": 0
+                  },
+                  {
+                    "const": "none"
+                  }
+                ],
+                "description": "The run's cap in the host's own dollars; `none` when none was named."
+              },
+              "rate": {
+                "type": "number",
+                "minimum": 1,
+                "description": "The host's own dollars for one of this server's."
+              }
+            },
+            "description": "For a host that keeps its budgets in dollars of its own: the run's cap in them, beside `max_cost_usd`. Only the `team` tool reads it, for the sums it checks and says; the run is held to `max_cost_usd` as without it. Only a server token without AgentRun-Caller may send it (403 otherwise), and no read answers it. Not beside `limits.rates` (422 `not_allowed`). Check `capabilities.budgets.host_cap` first.",
+            "x-agentrun-serve": "hostcap/1"
+          },
           "operator_system": {
             "type": "string",
             "minLength": 1,
@@ -81620,7 +81714,7 @@
           },
           "files_from_run": {
             "type": "string",
-            "description": "An earlier run of this agent, in the same workspace, whose whole folder this one starts with: every file, folder, link and mode of it is copied before the agent's first step, read back and compared, and the earlier run is only read. A copy that can't be finished fails this run in words, its agent never started. Its opening message, its `.learning` folder and this server's own files under `.agentrun` stay behind. What the earlier run's reads cut of its files is cut of them here too. This run's own `file_ids` get the next free name where the earlier run has theirs. Only a server token may send it (403 `forbidden`), for a run whose reader it has checked. A run that is not there, another agent's or another workspace's is 422 at `files_from_run`, one answer for all. While the earlier run has not ended, or its computer is still being saved, 409 `agent_not_runnable`, retryable, with details.reason `earlier_run_busy` or `earlier_run_saving`; one with no whole folder of its own is `earlier_run_no_folder`. Not for a pane, a workflow, a native agent, a media program, a trigger's run, `computer` or a synced project (422). 503 `unavailable` while a runner earlier than 0.1.0-beta.1700 is there.",
+            "description": "An earlier run of this agent, in the same workspace, whose whole folder this one starts with: every file, folder, link and mode of it is copied before the agent's first step, read back and compared, and the earlier run is only read. A copy that can't be finished fails this run in words, its agent never started. Its opening message, its `.learning` folder and this server's own files under `.agentrun` stay behind. What the earlier run's reads cut of its files is cut of them here too. This run's own `file_ids` get the next free name where the earlier run has theirs. Only a server token may send it (403 `forbidden`), for a run whose reader it has checked. A run that is not there, another agent's or another workspace's is 422 at `files_from_run`, one answer for all. While the earlier run has not ended, or its computer is still being saved, 409 `agent_not_runnable`, retryable, with details.reason `earlier_run_busy` or `earlier_run_saving`; one with no whole folder of its own is `earlier_run_no_folder`; one that can't be exported (409 `not_exportable`) can't be started from: `earlier_run_not_exportable`. Not for a pane, a workflow, a native agent, a media program, a trigger's run, `computer` or a synced project (422). 503 `unavailable` while a runner earlier than 0.1.0-beta.1700 is there.",
             "x-agentrun-serve": "filesfromrun/1"
           },
           "model_access": {

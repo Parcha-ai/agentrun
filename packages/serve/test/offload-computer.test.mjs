@@ -474,7 +474,223 @@ test("a create that timed out and then lands is let go by the same claim, and no
   // This one never lands: its row stands until it no longer can.
   one.clock.at += OFFLOAD_LAND_MS;
   await claim.offload.take(4);
+  assert.equal(creates(one), 2, "one list without it is no proof");
+  one.clock.at += MINUTE;
+  await claim.offload.take(4);
   assert.equal(creates(one), 3);
+});
+
+test("a create whose answer was lost: one list without its computer closes nothing, and one seen after it starts the count again; two in a row close its row", async (t) => {
+  let land;
+  let hidden = true;
+  const one = await setUp(t, { on: { create: async (make) => ((land = make), { ok: false, error: { code: "timeout", message: "no answer" } }) } });
+  const list = one.account.provider.list;
+  one.account.provider.list = async (labels) => (hidden ? (await list(labels), { ok: true, value: [] }) : list(labels));
+  assert.equal((await (await one.claim()).offload.take(4)).ok, false);
+  const look = async (more = {}) => letGoLeft(one.left(more), { runId: "run-1", startedAt: (await one.real.runs.get("run-1")).startedAt, below: 2, may: async () => true });
+  one.clock.at += OFFLOAD_LAND_MS;
+  assert.equal(await look(), 1, "the first list that misses it closes nothing");
+  assert.equal(await look(), 1, "nor does one a moment later");
+  land();
+  hidden = false;
+  one.account.provider.releaseById = async () => ({ ok: false, error: { code: "timeout", message: "no answer" } });
+  one.clock.at += MINUTE;
+  assert.equal(await look(), 1, "seen, and its delete not answered");
+  hidden = true;
+  one.clock.at += MINUTE;
+  assert.equal(await look(), 1, "the count starts again: a first miss");
+  assert.deepEqual((await one.rows()).map((row) => row.endedAt), [null]);
+  one.clock.at += MINUTE;
+  assert.equal(await look(), 0, "the second in a row closes it");
+  assert.deepEqual(await one.rows(), []);
+});
+
+test("one made and never reached is not billed: nothing booked, held or owed, its usage lines at $0 and the host told 0 s; one that worked is billed from its create's answer, its connecting too", async (t) => {
+  let reached = false;
+  const ended = [];
+  const check = { ask: async () => undefined, ended: (provider, seconds) => ended.push([provider, seconds]) };
+  const one = await setUp(t);
+  const connect = one.account.provider.connect;
+  one.account.provider.connect = async (ref) => {
+    one.clock.at += 2 * MINUTE;
+    one.time.tick();
+    await new Promise((resolve) => setImmediate(resolve));
+    return reached ? connect(ref) : { ok: false, error: { code: "unreachable", message: "no answer" } };
+  };
+  const claim = await one.claim();
+  const none = await claim.offload.take(4, undefined, check);
+  assert.equal(none.ok, false);
+  assert.match(none.words, /could not be reached, so the command was not run\. Its time is not billed to this run\./);
+  assert.deepEqual([one.run.spent(), one.run.held(), one.account.machines.size], [0, 0, 0]);
+  assert.deepEqual((await one.rows()).map((row) => [row.bookedMs, row.endedAt - row.startedAt]), [[0, 2 * MINUTE]]);
+  assert.deepEqual(await usageOf(one), [["modal", "vcpu", 480, 480, "estimate", 0], ["modal", "memory", 1920, 1920, "estimate", 0]]);
+  assert.deepEqual(ended, [["modal", 0]]);
+  reached = true;
+  assert.equal((await claim.offload.take(4, undefined, check)).ok, true);
+  one.clock.at += MINUTE;
+  await claim.offload.letGo("its command is over");
+  assert.ok(Math.abs(one.run.spent() - usd(4, 16, 180)) < 1e-9, `connecting and all: ${one.run.spent()}`);
+  assert.equal(one.run.held(), 0);
+  assert.deepEqual(ended[1], ["modal", 180]);
+});
+
+test("let go while it is being reached: what was held for it goes back at once, and none of its time is billed", async (t) => {
+  let answer;
+  const one = await setUp(t);
+  const connect = one.account.provider.connect;
+  one.account.provider.connect = (ref) => new Promise((resolve) => (answer = () => resolve(connect(ref))));
+  const claim = await one.claim();
+  const taking = claim.offload.take(4);
+  await until(() => answer !== undefined, "it is being reached");
+  assert.ok(one.run.held() > 0, "its first stretch is held meanwhile");
+  one.clock.at += MINUTE;
+  await claim.offload.pay("the run is ending");
+  assert.equal(one.run.held(), 0);
+  answer();
+  assert.equal((await taking).ok, false);
+  assert.deepEqual([one.run.spent(), one.run.held(), one.account.machines.size], [0, 0, 0]);
+  assert.deepEqual((await one.rows()).map((row) => [row.bookedMs, row.endedAt === null]), [[0, false]]);
+});
+
+const unreached = (one) => one.lines.filter((line) => line.includes("event=second_computer_unreached")).map((line) => line.replace(/^at=\S+ event=\S+ /, ""));
+/** How often each hold that was taken was given back. */
+const givenBack = (ledger) => {
+  const { admit, settle } = ledger.paid;
+  const back = new Map();
+  ledger.paid.admit = async (request) => (request.hold === true && back.set(request.id, 0), admit(request));
+  ledger.paid.settle = async (id, ...more) => (back.has(id) && back.set(id, back.get(id) + 1), settle(id, ...more));
+  return () => [...back.values()];
+};
+const lookAt = async (one, below = 2) => letGoLeft(one.left(), { runId: "run-1", startedAt: (await one.real.runs.get("run-1")).startedAt, below, may: async () => true });
+
+test("a create whose answer was lost: a list that fails, or never comes whole, is no miss; only a whole list without its computer is", async (t) => {
+  const lists = [];
+  const whole = { ok: true, value: [] };
+  const cut = { ok: false, error: { code: "timeout", message: "list read 3 sandboxes, and did not finish within 30 s" } };
+  const failed = { ok: false, error: { code: "unreachable", message: "no answer" } };
+  const one = await setUp(t, { on: { create: async () => ({ ok: false, error: { code: "timeout", message: "no answer" } }), list: async () => lists.shift() } });
+  assert.equal((await (await one.claim()).offload.take(4)).ok, false);
+  one.clock.at += OFFLOAD_LAND_MS;
+  const open = [];
+  for (const answer of [failed, cut, failed, whole, failed, cut, whole]) {
+    lists.push(answer);
+    open.push(await lookAt(one));
+    one.clock.at += MINUTE;
+  }
+  assert.deepEqual(open, [1, 1, 1, 1, 1, 1, 0], "the second whole list that misses it closes its row, and no other");
+  assert.deepEqual([await one.rows(), unreached(one)], [[], []], "nothing was made: no line of one never reached");
+});
+
+test("a create whose answer was lost: the first list misses its computer and the second has it: it is deleted, its row ended, and a later one's count begins anew", async (t) => {
+  let land;
+  let hidden = true;
+  const one = await setUp(t, { on: { create: async (make) => ((land = make), { ok: false, error: { code: "timeout", message: "no answer" } }) } });
+  const list = one.account.provider.list;
+  one.account.provider.list = async (labels) => (hidden ? { ok: true, value: [] } : list(labels));
+  const claim = await one.claim();
+  assert.equal((await claim.offload.take(4)).ok, false);
+  land();
+  one.clock.at += OFFLOAD_LAND_MS;
+  assert.equal(await lookAt(one), 1);
+  hidden = false;
+  one.clock.at += MINUTE;
+  assert.equal(await lookAt(one), 0);
+  assert.deepEqual([one.account.machines.size, one.run.spent(), one.run.held()], [0, 0, 0]);
+  assert.deepEqual((await one.rows()).map((row) => [row.providerId, row.bookedMs, row.endedAt - T0]), [["sb-1", 0, OFFLOAD_LAND_MS + MINUTE]]);
+  assert.deepEqual(unreached(one), ["run=run-1 workspace=ws-1 provider=modal computer=sb-1 seconds=660 why=create_unanswered"]);
+  hidden = true;
+  assert.equal((await claim.offload.take(4)).ok, false);
+  one.clock.at += OFFLOAD_LAND_MS;
+  assert.equal(await lookAt(one), 1, "one miss is not enough for the next either");
+});
+
+test("let go while its meters still wait for their start to be written: its time is booked once, before the settle goes on, on the run's ledger and on the runner's, and its start's record is closed", async (t) => {
+  for (const both of [false, true]) {
+    const one = await setUp(t);
+    const custody = [];
+    let write;
+    one.store.computerIntervals.custody = (claim, provider, id, from, to) => (custody.push([id, from, to]), to === undefined ? new Promise((resolve) => (write = () => resolve(true))) : Promise.resolve(true));
+    const runner = ledgerOf();
+    const compute = { ledger: one.run.ledger, ...(both ? { runner: runner.ledger } : {}), env: PRICES, every: one.time.every };
+    const claim = await claimOf(one.store, one.account, { ledger: one.run.ledger, clock: one.clock, lines: one.lines, more: { compute } });
+    const taking = claim.offload.take(4);
+    await until(() => write !== undefined, "the start is being written");
+    one.clock.at += MINUTE;
+    await claim.offload.pay("the run is ending");
+    const ledgers = both ? [one.run, runner] : [one.run];
+    for (const ledger of ledgers) {
+      assert.ok(Math.abs(ledger.spent() - usd(4, 16, 60)) < 1e-9, `booked by the time the settle goes on: ${ledger.spent()}`);
+      assert.equal(ledger.held(), 0);
+    }
+    write();
+    assert.equal((await taking).ok, false);
+    await claim.offload.letGo("the run is ending");
+    await until(() => custody.length === 2, "the record is closed");
+    assert.deepEqual(custody, [["sb-1", T0, undefined], ["sb-1", T0, T0 + MINUTE]]);
+    for (const ledger of ledgers) assert.equal(ledger.booked.length, 2, "one booking for each resource");
+    assert.deepEqual((await one.rows()).map((row) => [row.bookedMs, row.endedAt]), [[MINUTE, T0 + MINUTE]]);
+    assert.deepEqual(unreached(one), []);
+  }
+});
+
+test("a runner that died while it reached its second computer: the next claim deletes it, closes its row with nothing booked, and says so once", async (t) => {
+  let reaching = false;
+  const one = await setUp(t);
+  one.account.provider.connect = () => ((reaching = true), new Promise(() => {}));
+  void (await one.claim()).offload.take(4);
+  await until(() => reaching, "it is being reached");
+  one.clock.at += 2 * MINUTE;
+  one.holds["run-1"] = { epoch: 2, runner: "runner-2" };
+  await one.claim();
+  await until(async () => (await one.rows())[0].endedAt !== null, "its row is closed");
+  assert.deepEqual([one.account.machines.size, one.run.spent(), one.run.booked.length], [0, 0, 0]);
+  assert.deepEqual((await one.rows()).map((row) => [row.bookedMs, row.endedAt]), [[0, T0 + 2 * MINUTE]]);
+  assert.equal(await lookAt(one, 3), 0);
+  assert.deepEqual(unreached(one), ["run=run-1 workspace=ws-1 provider=modal computer=sb-1 seconds=120 why=unknown"]);
+});
+
+test("one that was reached is counted from its create's answer, once: the wait for that answer is not in it, its connecting is", async (t) => {
+  const one = await setUp(t, { on: { create: async (make) => ((one.clock.at += MINUTE), make()) } });
+  const connect = one.account.provider.connect;
+  one.account.provider.connect = async (ref) => ((one.clock.at += 2 * MINUTE), connect(ref));
+  const claim = await one.claim();
+  await taken(claim);
+  one.clock.at += MINUTE;
+  await claim.offload.pay("the run is ending");
+  await claim.offload.letGo("the run is ending");
+  await claim.release();
+  assert.ok(Math.abs(one.run.spent() - usd(4, 16, 180)) < 1e-9, `${one.run.spent()}`);
+  assert.equal(one.run.booked.length, 2, "one booking for each resource");
+  assert.deepEqual((await one.rows()).map((row) => [row.bookedMs, row.endedAt - row.startedAt]), [[3 * MINUTE, 4 * MINUTE]]);
+  assert.deepEqual(unreached(one), []);
+});
+
+test("what was held is given back exactly once: for one never reached, for one stopped while it is reached, and for one that worked; the first two say so on one line each", async (t) => {
+  for (const how of ["no_connection", "stopped", "worked"]) {
+    const one = await setUp(t);
+    const back = givenBack(one.run.ledger);
+    const connect = one.account.provider.connect;
+    let answer;
+    if (how === "no_connection") one.account.provider.connect = async () => ((one.clock.at += MINUTE), { ok: false, error: { code: "unreachable", message: "no answer" } });
+    if (how === "stopped") one.account.provider.connect = (ref) => new Promise((resolve) => (answer = () => resolve(connect(ref))));
+    const claim = await one.claim();
+    const taking = claim.offload.take(4);
+    if (how === "stopped") {
+      await until(() => answer !== undefined, "it is being reached");
+      one.clock.at += MINUTE;
+      const ending = claim.release();
+      answer();
+      await ending;
+    }
+    assert.equal((await taking).ok, how === "worked");
+    one.clock.at += MINUTE;
+    await claim.offload.letGo("done");
+    await claim.release();
+    assert.deepEqual(back(), how === "worked" ? [1, 1] : [1], how);
+    assert.equal(one.run.held(), 0);
+    const said = { no_connection: ["why=no_connection"], stopped: ['why=stopped said="the run ended or was stopped"'], worked: [] }[how];
+    assert.deepEqual(unreached(one), said.map((why) => `run=run-1 workspace=ws-1 provider=modal computer=sb-1 seconds=60 ${why}`));
+  }
 });
 
 test("a delete that fails once is asked again by the same claim: gone, closed and billed once", async (t) => {
