@@ -165,14 +165,11 @@ test("QA 7.4: under a $1 cap with $0.004 spent, a clamped request stopped before
   assert.equal(spent, eight(1_024 * PER_TOKEN), "nothing streamed and the allowance: $0.1024");
 });
 
-test("the same on a model that thinks by itself also counts what it can have thought unseen while the request was open, never the rest of the cap", async (t) => {
-  const from = performance.now();
-  const { asked, sent, spent } = await stoppedRun(t, { capUsd: 1, spentUsd: 0.004, text: "" });
-  // The run took longer than its request was open, and a stop counts at most 3,000 tokens for each second of that.
-  const most = 1_024 + 3 * Math.ceil(performance.now() - from) + 3;
+test("the same on a model whose request names its thinking only to ask for the drop: the same figure", async (t) => {
+  const { sent, spent } = await stoppedRun(t, { capUsd: 1, spentUsd: 0.004, text: "" });
   assert.equal(sent[0].thinking.type, "adaptive");
-  assert.ok(spent > eight(1_024 * PER_TOKEN), `more than the allowance alone: $${spent}`);
-  assert.ok(spent <= Math.min(eight(most * PER_TOKEN), asked[0].answer.holdUsd), `bounded by the time it was open, and by its hold: $${spent}`);
+  assert.equal(sent[0].thinking.block_binding.prefix_mismatch_behavior, "drop_block");
+  assert.equal(spent, eight(1_024 * PER_TOKEN), "nothing streamed and the allowance: $0.1024");
 });
 
 test("a stopped request whose stream and allowance pass what it was held for counts at its hold, never more", async (t) => {

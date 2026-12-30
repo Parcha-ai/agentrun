@@ -358,12 +358,19 @@ export async function openTierProxies(tiers: ReadonlyMap<string, TierModel>, hoo
  *  dropped, and a request that offers the session's tools is the turn's answer request. `auth`: how the provider takes
  *  its credential (default x-api-key). */
 export function piPolicy(model: string, tools: readonly string[], auth?: "bearer" | "x-api-key", webSearch = false): ProviderPolicy {
-  const policy = anthropicPolicy({ model, tools: [], builtins: tools, betas: [THINKING_BINDING_BETA], ...(auth ? { auth } : {}), ...(webSearch ? { webSearch: true, webSearchAllowance: HOSTED_SEARCH_ALLOWANCE_TOKENS } : {}) });
+  const messages = anthropicPolicy({ model, tools: [], builtins: tools, betas: [THINKING_BINDING_BETA], ...(auth ? { auth } : {}), ...(webSearch ? { webSearch: true, webSearchAllowance: HOSTED_SEARCH_ALLOWANCE_TOKENS } : {}) });
+  // Thinking named only to carry the drop (port-models.ts droppingOldThinking) counts as a request that names none: pi
+  // sets how its own is shown.
+  const policy: ProviderPolicy = { ...messages, reasoningHidden: (body) => namedForTheDrop(body.thinking) ? 0 : messages.reasoningHidden?.(body) ?? 0 };
   if (!webSearch) return policy;
   // The hosted search's fees held with its tokens: each use its tool's max_uses allows, at the search's fee. One with no
   // max_uses has no bound, and its worst case is unknown (the proxy's feeMaxUsd).
   return { ...policy, feeMaxUsd: (body) => searchesAllowed(body, (tool) => typeof tool.type === "string" && tool.type.startsWith("web_search_"), "max_uses") * NATIVE_SEARCH_USD } as ProviderPolicy;
 }
+
+/** Whether a body's `thinking` is adaptive with no `display`, which pi's own always has. */
+const namedForTheDrop = (thinking: unknown): boolean =>
+  typeof thinking === "object" && thinking !== null && (thinking as { type?: unknown }).type === "adaptive" && !("display" in thinking);
 
 /** The most searches `body` allows its hosted search tool (the one `isSearch` picks): its `limit` (the tool's own key, or
  *  the body's on Responses), Infinity when it states none, 0 when the body offers no search. */
