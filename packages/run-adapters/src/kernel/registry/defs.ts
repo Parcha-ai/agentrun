@@ -80,7 +80,9 @@ const EDIT_PARAMETERS = {
 };
 const BASH_WORDS = "Execute a bash command in the current working directory. Returns combined stdout and stderr. Output is truncated to last 2000 lines or 50KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds.";
 /** Said only on a computer, which ends what a command leaves running when the command ends. */
-const BASH_LEFT_RUNNING_SENTENCE = " A program the command leaves running (with &, nohup or setsid) is ended with it: start one that should keep running, such as a server, with bash_background.";
+const leftRunningSentence = (background: boolean): string =>
+  " A program the command leaves running (with &, nohup or setsid) is ended with it" +
+  (background ? ": start one that should keep running, such as a server, with bash_background." : ".");
 
 /** bash's timeout, said: the default and this run's ceiling, and, where background processes run, where longer work goes. */
 export function bashTimeoutWords(maxExecS: number, background: boolean): { sentence: string; parameter: string } {
@@ -156,20 +158,29 @@ const host = (name: string, toolkit: "fs" | "shell", description: string, parame
   ...(toolkit === "shell" ? { shell: { family: "bash" as const, watcher: watcher === true } } : {}),
 });
 
+type HostToolOptions = { maxExecS: number; shell: ShellPlace; grep?: boolean; folders?: RunFolders };
+
 /** The model-visible host tools of a run, in the order the model sees them: read, write and edit always, grep where
  *  the host offers server-side search, bash where
  *  the run has a shell, its words bounded by `maxExecS`; and the five background tools on a computer. `folders`: the run's
  *  two folders where it works on a machine's own disk (RunFolders); absent, its one folder, called work/. */
-export function hostToolDefs(options: { maxExecS: number; shell: ShellPlace; grep?: boolean; folders?: RunFolders }): readonly ToolDef[] {
+export function hostToolDefs(options: HostToolOptions): readonly ToolDef[] {
+  return hostToolSet(options).defs;
+}
+
+/** The full catalog assumes every available tool. For a session, use its grants for both bash's
+ *  instructions and its timeout answers. The host still selects which tools to bind. */
+export function hostToolSet(options: HostToolOptions, granted?: readonly string[]) {
   const { maxExecS, shell, folders } = options;
+  const background = shell === "computer" && (granted?.includes("bash_background") ?? true);
   const defs: ToolDef[] = [
     { ...host("read", "fs", shell === "computer" ? `${READ_WORDS}${readImageSentence(folders)}` : READ_WORDS, READ_PARAMETERS, true), lineOffset: true },
     host("write", "fs", WRITE_WORDS, WRITE_PARAMETERS, false),
     host("edit", "fs", EDIT_WORDS, EDIT_PARAMETERS, false),
   ];
   if (options.grep) defs.push(host("grep", "fs", GREP_WORDS, GREP_PARAMETERS, true));
-  if (shell === "none") return defs;
-  const words = bashTimeoutWords(maxExecS, shell === "computer");
+  if (shell === "none") return { defs, background };
+  const words = bashTimeoutWords(maxExecS, background);
   const bashParameters = {
     type: "object",
     properties: {
@@ -179,10 +190,10 @@ export function hostToolDefs(options: { maxExecS: number; shell: ShellPlace; gre
     required: ["command"],
   };
   END_KEPT.add(bashParameters);
-  defs.push(host("bash", "shell", `${BASH_WORDS}${shell === "computer" ? BASH_LEFT_RUNNING_SENTENCE : ""}${words.sentence}`, bashParameters, false));
-  if (shell === "local") return defs;
+  defs.push(host("bash", "shell", `${BASH_WORDS}${shell === "computer" ? leftRunningSentence(background) : ""}${words.sentence}`, bashParameters, false));
+  if (shell === "local") return { defs, background };
   for (const tool of backgroundDefs(folders)) defs.push(host(tool.name, "shell", tool.description, tool.parameters, tool.replaySafe, tool.name === "bash_output" || tool.name === "bash_list" || tool.name === "bash_signal"));
-  return defs;
+  return { defs, background };
 }
 
 /** The kinds whose computer brings the computer's tools, each under its own settings key. */

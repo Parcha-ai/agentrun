@@ -934,6 +934,13 @@ test("off, the tools, the routes, the capabilities and the document are as witho
   assert.deepEqual(fields(["location", "live_location"]).wants, fields(["location"]).wants);
 });
 
+test("a question that names the live place as what it wants is asked in words", async () => {
+  const tool = askPersonWith(["location", "live_location"]);
+  const input = tool.prepareArguments({ questions: [{ ...live, wants: "live_location" }, live] });
+  assert.deepEqual(input, { questions: [{ question: live.question, multiSelect: false }, { ...live, multiSelect: false }] });
+  for (const wants of ["live_location", "location"]) assert.ok(!(await tool.execute({ questions: [{ ...live, wants }] })).isError);
+});
+
 test("the setting is 1 or 0, and only with location; a launch keeps it beside location alone", () => {
   assert.deepEqual([undefined, "", "0", " 1 "].map((text) => liveLocationFrom(text, ["location"])), [false, false, false, true]);
   assert.throws(() => liveLocationFrom("1", []), /AGENTRUN_LIVE_LOCATION=1 needs location in AGENTRUN_DEVICE_ANSWERS/);
