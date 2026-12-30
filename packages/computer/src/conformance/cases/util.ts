@@ -1,4 +1,8 @@
 // What the cases share.
+import type { NetworkForm, NetworkSpec } from "../../provider.js";
+
+/** The network a run asks a provider for: none, never wider, where it makes one, else open; one host for a provider that takes a list alone. */
+export const testedNetwork = (forms: readonly NetworkForm[]): NetworkSpec => (forms.includes("none") ? "none" : forms.includes("open") || !forms.includes("allow") ? "open" : { allow: ["example.com"] });
 export const decode = (base64: string) => Buffer.from(base64, "base64").toString("utf8");
 export const b64 = (text: string | Uint8Array) => Buffer.from(text).toString("base64");
 export const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));

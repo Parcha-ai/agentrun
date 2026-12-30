@@ -2145,7 +2145,8 @@ export class Triggers {
    *  progress until it starts or its startBy passes (the store's roomTaken and held): with a cap, a firing waits on it (on
    *  its key while the trigger has no run), and the overlap check skips for it. So does a firing mid-hand on this server
    *  (handing) or in another server's hand before this one (`others`), other than `firing`: one whose hook has not
-   *  answered yet, or whose host's start is being written. */
+   *  answered yet, or whose host's start is being written. `firing` itself never stands in its own way: its host may start
+   *  it as the hook's 2xx is written, which makes it one its host took since it was read. */
   private async busy(given: Trigger, firing: FiringRow, others: readonly FiringHold[]): Promise<{ skipped: string } | { waitsOn: string; reason: string } | undefined> {
     const now = this.clock.now();
     // Read before the store: a firing whose hand ends meanwhile is in the store by then, so it is counted, and counted
@@ -2158,19 +2159,19 @@ export class Triggers {
     if (trigger.maxActiveRuns !== null) {
       // Each run in progress once, however it is reached, and each held firing (the store's roomTaken); then each firing
       // mid-hand that is none of their keys.
-      const taken = await this.store.triggers.roomTaken(trigger.id, now);
+      const taken = (await this.store.triggers.roomTaken(trigger.id, now)).filter(({ id }) => id !== firing.key);
       const counted = new Set(taken.flatMap((one) => one.keys));
       const active = taken.length + mid.filter((key) => !counted.has(key)).length;
       if (active < trigger.maxActiveRuns) return undefined;
       // Never room at the cap: a firing started after the trigger's read is waited on by its key.
-      const on = trigger.lastRunId ?? (await this.store.triggers.held(trigger.id, now)) ?? mid[0] ?? taken[0]!.id;
+      const on = trigger.lastRunId ?? (await this.store.triggers.held(trigger.id, now, firing.key)) ?? mid[0] ?? taken[0]!.id;
       return { waitsOn: on, reason: noRoom(active, trigger.maxActiveRuns) };
     }
     if (this.adapter(trigger.source)?.concurrent?.(trigger.source)) return undefined;
     const earlier = (await this.store.triggers.pending(trigger.id)).some((f) => f.status === "due" && f.key !== firing.key && f.at < firing.at);
     if (earlier) return { skipped: "An earlier firing is still waiting to start its run." };
     if (mid.length) return { skipped: `The firing ${mid[0]} is being handed to the launch hook's host, or started by it.` };
-    const held = await this.store.triggers.held(trigger.id, now);
+    const held = await this.store.triggers.held(trigger.id, now, firing.key);
     if (held) return { skipped: `The last firing, ${held}, was handed to the launch hook's host, which may still start its run.` };
     const last = trigger.lastRunId;
     if (!last) return undefined;

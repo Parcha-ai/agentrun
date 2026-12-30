@@ -914,6 +914,8 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     res.on("close", () => (streams.delete(res), clearInterval(beat)));
   };
 
+  // Whether the TUI has asked for its session: one that never did showed nobody the run.
+  let opened = false;
   const app = (req, res) => {
     const url = new URL(req.url, `https://${req.headers.host ?? "localhost"}`);
     const path = url.pathname;
@@ -935,6 +937,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       if (own) {
         if (own[1] !== ownSession) return notFound(res);
         const rest = own[2] ?? "";
+        opened = true;
         if (rest === "" && req.method === "GET") return json(res, 200, { session: session() });
         if (rest === "/events" && req.method === "GET") return json(res, 200, page(url));
         if (rest === "/events/stream" && req.method === "GET") return stream(req, res, url);
@@ -1034,7 +1037,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
   const proxyUrl = new URL(`http://127.0.0.1:${port}`);
   proxyUrl.username = "agentrun";
   proxyUrl.password = secret;
-  return { sessionId, port, proxyUrl: proxyUrl.href.replace(/\/$/, ""), caPem: ca.pem, model, close, closed, get paused() { return paused || away?.ended !== undefined; }, get ended() { return away?.ended !== undefined; }, get movedAt() { return away?.movedAt; }, woken: () => wake?.(false), rested, get typedHere() { return typed.size > 0; }, get cut() { return last === "result" && waiting.size > 0; }, refusedHere, get unsent() { return [...held.values()].filter((words) => words !== undefined); }, get unsure() { return doubted; }, note };
+  return { sessionId, port, proxyUrl: proxyUrl.href.replace(/\/$/, ""), caPem: ca.pem, model, close, closed, get opened() { return opened; }, get paused() { return paused || away?.ended !== undefined; }, get ended() { return away?.ended !== undefined; }, get movedAt() { return away?.movedAt; }, woken: () => wake?.(false), rested, get typedHere() { return typed.size > 0; }, get cut() { return last === "result" && waiting.size > 0; }, refusedHere, get unsent() { return [...held.values()].filter((words) => words !== undefined); }, get unsure() { return doubted; }, note };
 }
 
 /** The TUI's dummy login: valid at the shim alone, which never checks it. In the env, not a credentials file: on macOS

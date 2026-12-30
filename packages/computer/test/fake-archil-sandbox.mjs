@@ -133,7 +133,9 @@ function deferred() {
  * account this provider never made ({ name, labels, status }), which the listing shows; graceMs, how long a shell stays
  * after its exit marks (the command's 3 s, shorter here; only a host that never detaches waits on it); marks, how the
  * marks come: "split" (default: each mark in two chunks, stdout's and stderr's interleaved), "glued" (stdout's mark in
- * one chunk with the output's last stdout bytes) or "whole".
+ * one chunk with the output's last stdout bytes) or "whole"; programs, what an image holds by its path: a function of
+ * { argv, stdin (whole, once closed), sandbox (its record) } that answers { exitCode, stdout, stderr }; keys, the API
+ * keys the account takes, every call of a client made with another refused 401 (default: any key).
  * The answer: Archil (the client class), calls (every client made and every call, in order: ["new", options],
  * ["create", request, options], ["get", id], ["list", options], ["run", id, command, options], ["kill", id, process],
  * ["disconnect", id, process], ["exit", id, process, { attached }], ["stop", id], ["pause", id],
@@ -151,9 +153,10 @@ function deferred() {
  * resume in its passing state until settle. A failed sandbox starts from its disk, as Archil's docs say. lag (a number)
  * has that many reads after each start answer the sandbox as it was before it. onStart (a function) is called with a
  * sandbox's record once its start has been answered for, before anything reads it: what becomes of that start; and
- * onCreate with a new sandbox's, before its create answers. A pending sandbox's rule can't be read, as Archil's reference has it.
+ * onCreate with a new sandbox's, before its create answers. A pending sandbox's rule is answered in full, as Archil does
+ * (live, 12-29).
  */
-export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [], graceMs = 1_000, marks = "split" } = {}) {
+export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [], graceMs = 1_000, marks = "split", programs = {}, keys } = {}) {
 	const calls = [];
 	const records = new Map();
 	const spawned = new Set();
@@ -374,6 +377,27 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 			err.end(stderr);
 			return shell(rec, { output: merged(out, err), code: Promise.resolve(exitCode), sendInput: async () => {}, closeStdin: async () => {}, kill: async () => {} }, mark, undefined);
 		}
+		if (Object.hasOwn(programs, argv[0])) {
+			const [out, err] = [new PassThrough(), new PassThrough()];
+			const written = [];
+			const closed = deferred();
+			const killed = deferred();
+			const code = Promise.race([
+				closed.promise.then(async () => {
+					const { exitCode = 0, stdout = "", stderr = "" } = await programs[argv[0]]({ argv, stdin: Buffer.concat(written).toString("utf8"), sandbox: rec });
+					out.end(stdout);
+					err.end(stderr);
+					return exitCode;
+				}),
+				killed.promise,
+			]);
+			const kill = async () => {
+				out.end();
+				err.end();
+				killed.resolve(undefined);
+			};
+			return shell(rec, { output: merged(out, err), code, sendInput: async (data) => void written.push(Buffer.from(data)), closeStdin: async () => closed.resolve(), kill }, mark, undefined);
+		}
 		if (argv[0] === "cat" && argv.length === 2 && argv[1].startsWith("/")) {
 			// One file of the sandbox's own, read from its machine, never this host's.
 			const bytes = fake.machines.get(rec.machine)?.files.get(argv[1]);
@@ -514,7 +538,6 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 			},
 			async getNetwork() {
 				calls.push(["getNetwork", rec.id]);
-				if (record(rec.id).status === "pending") throw new ArchilApiError(409, "conflict", `Sandbox ${rec.id} is pending`);
 				return structuredClone(record(rec.id).network ?? { egress: { default: "allow" } });
 			},
 			async updateNetwork(network) {
@@ -533,7 +556,7 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 				const now = record(rec.id);
 				const id = randomUUID();
 				now.tokens.set(id, { id, port });
-				return { id, port, hostname: `${port}-${rec.id}.sandboxes.example.com`, token: `port-secret-${id}` };
+				return { id, port, hostname: `${port}-${rec.id}.${region}.archil.app`, token: `port-secret-${id}` };
 			},
 			async listPortTokens() {
 				calls.push(["listPortTokens", rec.id]);
@@ -548,6 +571,8 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 				const now = record(rec.id);
 				if (now.status === "pausing") throw otherIntent();
 				endProcesses(now);
+				// holdDeletes: the delete is taken, and the sandbox reads as it did for as long as the test looks.
+				if (held.deletes) return;
 				now.status = "deleted";
 				const m = fake.machines.get(now.machine);
 				if (m) m.deleted = true;
@@ -571,7 +596,7 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 				}
 				const id = randomUUID();
 				const m = fake.add({ labels: request.labels ?? {}, image: request.baseImage, network: request.network?.egress?.default === "deny" ? "none" : "open" });
-				const rec = { id, name: request.name, labels: { ...(request.labels ?? {}) }, status: "running", vcpuCount: request.vcpuCount ?? 1, memSizeMiB: request.memSizeMiB ?? 2048, createdAt: now(), children: new Set(), machine: m.id, network: request.network, maxTtlSeconds: request.maxTtlSeconds, idleTtlSeconds: request.idleTtlSeconds, onTimeout: request.onTimeout, baseImage: request.baseImage };
+				const rec = { id, name: request.name, labels: { ...(request.labels ?? {}) }, status: "running", vcpuCount: request.vcpuCount ?? 1, memSizeMiB: request.memSizeMiB ?? 2048, createdAt: now(), children: new Set(), machine: m.id, network: request.network, maxTtlSeconds: request.maxTtlSeconds, idleTtlSeconds: request.idleTtlSeconds, onTimeout: request.onTimeout, baseImage: request.baseImage, tokens: new Map() };
 				records.set(id, rec);
 				held.created?.(rec);
 				return sandboxOf(rec);
@@ -589,11 +614,15 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 			}),
 	};
 
+	const denied = async () => {
+		throw new ArchilApiError(401, "unauthorized", "Invalid API key");
+	};
+
 	class Archil {
 		constructor(options = {}) {
 			calls.push(["new", { ...options, apiKey: options.apiKey === undefined ? undefined : "<given>" }]);
 			if (options.region !== region) throw new Error(`the fake account's key is for ${region}, not ${options.region}`);
-			this.sandboxes = sandboxes;
+			this.sandboxes = keys === undefined || keys.includes(options.apiKey) ? sandboxes : { create: denied, get: denied, list: denied };
 		}
 	}
 
@@ -630,6 +659,9 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 		/** A promise each resume waits for before it takes, as one Archil is slow over does. */
 		set slowResume(until) {
 			held.resuming = until;
+		},
+		set holdDeletes(hold) {
+			held.deletes = hold;
 		},
 		set holdPauses(hold) {
 			held.pauses = hold;

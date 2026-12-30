@@ -60,6 +60,10 @@ test("a provider that serves no such kind is skipped with why; its unserved word
 		box: "BOX: kind desktop is a desktop machine, not a linux one; kind desktop needs groups screen, input.pointer, input.keys, which the provider does not declare",
 		nodesk: "NODESK gives no desktop computer: its window manager can't start",
 	});
+	// One whose configuration is of the kind, and which gives no agent one all the same.
+	const listed = entry("listed", [{ kind: "browser", groups: ["cdp"], isolation: "microvm" }], { unserved: { browser: "no setting gives it a list" } });
+	const browser = routeComputer({ kind: "browser", prefer: "fast" }, everyone([listed]), [row("listed", { kind: "browser" })], OPTIONS);
+	assert.deepEqual([browser.picks, reasons(browser.skipped)], [[], { listed: "LISTED gives no browser computer: no setting gives it a list" }]);
 	const none = routeComputer({ kind: "none", prefer: "fast" }, everyone(providers), [], OPTIONS);
 	assert.deepEqual(none.picks, []);
 	assert.equal(none.skipped.length, 3);

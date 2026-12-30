@@ -1321,3 +1321,87 @@ test('a stopped turn that was settled: the terminal gets its drive and its answe
   assert.equal(listed.result?.data.length, 1, JSON.stringify(listed));
   tui.close();
 });
+
+// A question to the person: the run ends Codex's turn itself once it is out, so app-server says the turn was interrupted.
+// The shapes below are the pinned Codex's: its turn/completed carries no items, and a summary view leaves tool calls out.
+const askCall = (id, args = { question: 'Which colour?' }, more = {}) => ({ type: 'dynamicToolCall', id, namespace: null, tool: 'ask_person', arguments: args, status: 'completed', contentItems: [{ type: 'inputText', text: 'Asked the person.' }], success: true, ...more });
+const userSaid = (id, text) => ({ type: 'userMessage', id, content: [{ type: 'text', text }] });
+const agentSaid = (id, text) => ({ type: 'agentMessage', id, text });
+
+/** A client on a hub whose app-server holds `turns` (each `{ id, status, items }`). */
+async function askedHub(turns) {
+  const full = () => structuredClone(turns).map((turn) => ({ error: null, ...turn, itemsView: 'full' }));
+  const summary = () => full().map((turn) => ({ ...turn, itemsView: 'summary', items: turn.items.filter((item) => item.type !== 'dynamicToolCall') }));
+  const hub = new CodexAttachHub({ asked: (args) => (typeof args?.question === 'string' ? `Q: ${args.question}` : undefined) });
+  hub.link({
+    init: {},
+    threadId: 'th',
+    request: async (method, params) => {
+      if (method === 'thread/resume') return { thread: { id: 'th', turns: full() }, initialTurnsPage: { data: summary() } };
+      if (method === 'thread/read') return { thread: { id: 'th', turns: full() } };
+      if (method === 'thread/turns/list') return { data: params.itemsView === 'full' ? full() : summary() };
+      const items = turns.filter((turn) => !params.turnId || turn.id === params.turnId).flatMap((turn) => turn.items.map((item) => ({ turnId: turn.id, item: structuredClone(item) })));
+      return { data: params.sortDirection === 'desc' ? items.reverse().slice(0, params.limit) : items };
+    },
+  });
+  const tui = client({ attach: (one, door) => hub.join(one, door) }, {});
+  await tui.ask('thread/resume', {});
+  return { hub, tui };
+}
+
+/** A turn as app-server says it live; what the client is told of its end. */
+function liveStatus({ hub, tui }, { id, status, items }) {
+  hub.notify({ method: 'turn/started', params: { threadId: 'th', turn: { id, status: 'inProgress', items: [] } } });
+  for (const item of items) {
+    hub.notify({ method: 'item/started', params: { threadId: 'th', turnId: id, item: item.type === 'dynamicToolCall' ? { ...item, status: 'inProgress', success: null } : item } });
+    hub.notify({ method: 'item/completed', params: { threadId: 'th', turnId: id, item } });
+  }
+  hub.notify({ method: 'turn/completed', params: { threadId: 'th', turn: { id, status, items: [], itemsView: 'notLoaded' } } });
+  return tui.got.findLast((m) => m.method === 'turn/completed').params.turn.status;
+}
+
+const askedTurn = { id: 'tu-1', status: 'interrupted', items: [userSaid('u1', 'go'), askCall('c1')] };
+
+test('a turn that ends with a question to the person is told as completed, live, and its question is not said a second time', async () => {
+  const s = await askedHub([]);
+  assert.equal(liveStatus(s, askedTurn), 'completed');
+  assert.ok(!s.tui.got.some((m) => JSON.stringify(m).includes('Q: Which colour?')), "the terminal's own line says the live question");
+});
+
+test('a client that joins after the answer reads the turn completed and the question before the answer', async () => {
+  const s = await askedHub([askedTurn, { id: 'tu-2', status: 'completed', items: [userSaid('u2', 'blue'), agentSaid('a2', 'Blue it is.')] }]);
+  const said = (turns) => turns.flatMap((turn) => turn.items.map((item) => item.text ?? item.content?.[0]?.text ?? item.type));
+  const resumed = (await s.tui.ask('thread/resume', {})).result;
+  const read = (await s.tui.ask('thread/read', { includeTurns: true })).result;
+  const listed = (await s.tui.ask('thread/turns/list', { itemsView: 'full' })).result;
+  for (const turns of [resumed.thread.turns, read.thread.turns, listed.data]) {
+    assert.deepEqual(turns.map((turn) => turn.status), ['completed', 'completed']);
+    assert.deepEqual(said(turns), ['go', 'Q: Which colour?', 'blue', 'Blue it is.']);
+    assert.equal(turns[0].items[1].type, 'agentMessage');
+  }
+  // A summary view holds no tool call: the hub reads the turn's last item.
+  for (const turns of [resumed.initialTurnsPage.data, (await s.tui.ask('thread/turns/list', {})).result.data]) {
+    assert.deepEqual(turns.map((turn) => turn.status), ['completed', 'completed']);
+    assert.deepEqual(said(turns), ['go', 'Q: Which colour?', 'blue', 'Blue it is.']);
+  }
+  const items = (await s.tui.ask('thread/items/list', {})).result.data;
+  assert.deepEqual(said([{ items: items.map((one) => one.item) }]), ['go', 'Q: Which colour?', 'blue', 'Blue it is.']);
+});
+
+for (const [name, turn] of [
+  ['a turn a person stopped', { id: 'tu-s', status: 'interrupted', items: [userSaid('u', 'go'), agentSaid('a', 'Working.')] }],
+  ['a turn stopped after it asked and was answered', { id: 'tu-a', status: 'interrupted', items: [userSaid('u', 'go'), askCall('c'), userSaid('u2', 'blue'), agentSaid('a', 'Working.')] }],
+  ['a turn stopped with its question refused', { id: 'tu-r', status: 'interrupted', items: [userSaid('u', 'go'), askCall('c', undefined, { status: 'failed', success: false })] }],
+  ['a failed turn', { id: 'tu-f', status: 'failed', items: [userSaid('u', 'go'), askCall('c')] }],
+]) test(`${name} is told as it was, live and read back`, async () => {
+  const s = await askedHub([turn]);
+  assert.equal(liveStatus(s, turn), turn.status);
+  for (const params of [{ itemsView: 'full' }, {}]) assert.equal((await s.tui.ask('thread/turns/list', params)).result.data[0].status, turn.status);
+  assert.equal((await s.tui.ask('thread/read', {})).result.thread.turns[0].status, turn.status);
+});
+
+test('an ask_person call whose arguments cannot be read stays as it is', async () => {
+  const call = askCall('c1', { prompt: ['another shape'] });
+  const s = await askedHub([{ id: 'tu-1', status: 'interrupted', items: [call] }]);
+  assert.deepEqual((await s.tui.ask('thread/read', {})).result.thread.turns[0].items, [call]);
+});

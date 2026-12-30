@@ -154,13 +154,21 @@ func EndAll(slack time.Duration) {
 	}
 }
 
+// Allow a busy machine the same 30 seconds as a display launch, just for the guard's first report.
+var startReportWait = 30 * time.Second
+
 // Start starts p under a guard of its own (guard.go), with stdin (nil is /dev/null), stdout and stderr, and returns once
 // the program has started. The caller closes its own copies of the three files. A program that cannot start is an
 // error of the protocol's kinds; once EndAll has begun, every start is refused as unsupported. Should ctx end before the
 // guard reports the program's pid (its exec may hang on a stalled filesystem), the guard and everything under it are
 // killed and reaped: a cancel is an aborted error, a deadline that passed a *startTimedOut. With a holder's ctx
-// (WithHolder) the program is that holder's.
+// (WithHolder) the program is that holder's. A silent guard is ended with its program after startReportWait.
 func Start(ctx context.Context, p Program, stdin, stdout, stderr *os.File) (*Guarded, error) {
+	return start(ctx, p, stdin, stdout, stderr, startReportWait)
+}
+
+// Run supplies its own deadline for the entire command, including startup, and passes zero for reportWait.
+func start(ctx context.Context, p Program, stdin, stdout, stderr *os.File, reportWait time.Duration) (*Guarded, error) {
 	if !admit() {
 		return nil, rpc.Errorf(rpc.KindUnsupported, "the computer is shutting down: it starts no program now")
 	}
@@ -233,7 +241,33 @@ func Start(ctx context.Context, p Program, stdin, stdout, stderr *os.File) (*Gua
 	}
 	started := make(chan struct{})
 	go g.follow(statusReader, started)
-	if err := json.NewEncoder(specWriter).Encode(guardSpec{Path: path, Argv: p.Argv, Env: env, Dir: dir, Credential: cred, Terminal: p.Terminal, WaitGroup: p.WaitGroup, KeepOrphans: p.KeepOrphans}); err != nil {
+	var silent *rpc.Error
+	if reportWait > 0 {
+		silent = rpc.Errorf(rpc.KindTimeout, "the guard did not report the program's start within %v", reportWait)
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeoutCause(ctx, reportWait, silent)
+		defer cancel()
+	}
+	interrupted := func() (*Guarded, error) {
+		err := killGuard(g)
+		g.Close()
+		if err != nil {
+			return nil, err
+		}
+		if silent != nil && context.Cause(ctx) == silent {
+			return nil, silent
+		}
+		code, signal := exitStatus(cmd.ProcessState)
+		return nil, cutShort(ctx, p.Argv[0], code, signal)
+	}
+	// A large spec can fill the pipe before the guard reads it. Interrupt that write too,
+	// then disarm the deadline before the pipe becomes the running program's control pipe.
+	stop := context.AfterFunc(ctx, func() { _ = specWriter.SetWriteDeadline(time.Now()) })
+	err = json.NewEncoder(specWriter).Encode(guardSpec{Path: path, Argv: p.Argv, Env: env, Dir: dir, Credential: cred, Terminal: p.Terminal, WaitGroup: p.WaitGroup, KeepOrphans: p.KeepOrphans})
+	if !stop() {
+		return interrupted()
+	}
+	if err != nil {
 		_ = syscall.Kill(cmd.Process.Pid, syscall.SIGKILL)
 		<-g.done
 		g.Close()
@@ -247,13 +281,7 @@ func Start(ctx context.Context, p Program, stdin, stdout, stderr *os.File) (*Gua
 		return g, nil
 	case <-g.done:
 	case <-ctx.Done():
-		err := killGuard(g)
-		g.Close()
-		if err != nil {
-			return nil, err
-		}
-		code, signal := exitStatus(cmd.ProcessState)
-		return nil, cutShort(ctx, p.Argv[0], code, signal)
+		return interrupted()
 	}
 	g.Close()
 	if g.Pid != 0 {

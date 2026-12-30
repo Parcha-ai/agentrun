@@ -2522,6 +2522,11 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
    *  incomplete stream) is never paid for, whether or not the harness's own stop beat it. */
   let stopTold: string | undefined;
   const brokenCalls = brokenCallCount();
+  /** The conversations one of whose requests carried the host's note to the provider. */
+  const noteSent = new Set<string | undefined>();
+  /** The conversations whose last request the provider answered 400, each with whether a request before that one had
+   *  carried the host's note: said once its client asks again. */
+  const answered400 = new Map<string | undefined, boolean>();
   const inflight = new Set<AbortController>();
   /** The run's requests at the gateway, whose refusal of its key waits for the others open there (ask-again.ts). */
   const atGateway = askLineOf(hooks);
@@ -2872,6 +2877,15 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     } catch (error) {
       say(`model proxy (${policy.id}): whether the request is the turn's could not be read; taken as the turn's`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
     }
+    /** A request of a conversation's own (the turn's, or a child's): no side call, no request of the host's. */
+    const conversational = !route.free && host === undefined && (answering || ofChild);
+    // The client asks again after the provider's 400: said before anything can refuse this request, with no text of the
+    // provider's or the request's.
+    const after400 = conversational ? answered400.get(conversation) : undefined;
+    if (after400 !== undefined) {
+      answered400.delete(conversation);
+      say(`model proxy (${policy.id}): a request the provider answered 400 was tried again`, { status: 400, model: asked === model ? asked : "another", triedAgain: true, noteBefore: after400 });
+    }
     // The turn's answer stopped and the harness was told: its client asking again is refused (no retry), never sent, never
     // admitted or booked, until the harness opens its next turn.
     if (answering && !route.free && stopTold !== undefined) return refuse(res, refusedStatus, `refused: the turn's answer was ${stopTold}, and the turn ends there`, req);
@@ -3122,6 +3136,9 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       if (Buffer.byteLength(limited, "utf8") > Buffer.byteLength(sent, "utf8")) return release(500, "the request's limited body is longer than the one its input was measured on");
       sent = limited;
     }
+    // As it goes: with its note, or without one the admission dropped (plainPair).
+    const noteBefore = noteSent.has(conversation);
+    if (plainPair) noteSent.add(conversation);
     const controller = new AbortController();
     inflight.add(controller);
     const downstream = downstreamOf(res, stallMs, (reason) => controller.abort(reason));
@@ -3419,6 +3436,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       // The provider answered (and a paid request was paid): a host callback that throws must not lose the answer or
       // its booking.
       tellResponse(upstream.status);
+      if (conversational && upstream.status === 400) answered400.set(conversation, noteBefore);
       // An error no retry mends (ProviderPolicy.finalError, a plan's limit reached): its client is answered the policy's
       // words at refusedStatus, a status it never asks again on, in place of the provider's. It was not paid: booked as
       // the provider's error answer is, at nothing.
@@ -3914,6 +3932,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     },
     openTurn: () => {
       stopTold = undefined;
+      answered400.clear();
       brokenCalls.given();
     },
     message: (conversation) => brokenCalls.given(conversation),
