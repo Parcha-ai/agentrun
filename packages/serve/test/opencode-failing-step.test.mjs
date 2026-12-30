@@ -23,7 +23,9 @@ const standIn = { command: process.execPath, args: [fileURLToPath(new URL("./fix
 const cap = "spend_cap_reached (out of budget): the next request exceeds the cap";
 const kinds = ["tool_calls", "unknown", "empty", "partial"];
 
-function answer(kind, n) {
+function answer(scripted, n) {
+  // "full window": the answer's request took nearly all of the context window, so OpenCode asks a summary after it.
+  const kind = scripted.replace(", full window", "");
   const response = { id: `resp_${n}`, object: "response", created_at: 1, model: "gpt-5.5" };
   const events = [{ type: "response.created", response: { ...response, status: "in_progress", output: [] } }];
   if (kind === "broken" || kind === "call" || kind === "Hands_lookup") {
@@ -48,7 +50,7 @@ function answer(kind, n) {
   if (kind !== "empty" && kind !== "partial") {
     const reason = kind === "tool_calls" || kind === "unknown" ? kind : kind.split("completed, ")[1];
     const status = kind === reason ? "incomplete" : "completed";
-    events.push({ type: `response.${status}`, response: { ...response, status, ...(reason && { incomplete_details: { reason } }), usage: { input_tokens: 100, output_tokens: 10, input_tokens_details: { cached_tokens: 0 } } } });
+    events.push({ type: `response.${status}`, response: { ...response, status, ...(reason && { incomplete_details: { reason } }), usage: { input_tokens: kind === scripted ? 100 : 260_000, output_tokens: 10, input_tokens_details: { cached_tokens: 0 } } } });
   }
   return new Response(events.map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
 }
@@ -177,6 +179,12 @@ for (const [name, program] of [["stand-in", standIn], ["pinned", undefined]]) {
     assert.deepEqual([seen.sent, seen.booked.length], [2, 2]);
   });
 }
+
+test("pinned: a blank answer that fills the window ends the turn with nothing said, and no summary is paid for", { skip, timeout: 60_000 }, async (t) => {
+  const { ask, seen } = await open(t, undefined, ["blank, full window"]);
+  assert.deepEqual(await ask(), { status: "completed" });
+  assert.equal(seen.sent, 1);
+});
 
 /** The server's one message to a model whose turn ended with no answer. */
 const CONTINUE = "Your last turn ended without an answer. If the task is not finished, finish it with your tools first. Then reply with your final answer.";
