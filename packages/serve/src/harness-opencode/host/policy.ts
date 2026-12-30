@@ -131,8 +131,9 @@ export function openCodeToolName(name: string, offered: ReadonlySet<string>): st
 }
 
 /** The drive speaks streamed Responses only. OpenCode may add even a broken-off sentence to the next
- *  input, so identify retries by the turn. A whole answer starts a fresh count even on the same input. */
-export function openCodeSteps(isSummary: () => boolean, calls: (kind: "whole" | "cut" | "unrun") => void): StepApi {
+ *  input, so identify retries by the turn. A whole answer starts a fresh count even on the same input. `blank` is told of
+ *  an answer that ended cleanly with no words and no call: it counts as one that gave nothing, and it fails no turn. */
+export function openCodeSteps(isSummary: () => boolean, calls: (kind: "whole" | "cut" | "unrun") => void, blank: () => void): StepApi {
   return {
     isStep: () => !isSummary(),
     inputOf: (body) => body.model,
@@ -180,6 +181,7 @@ export function openCodeSteps(isSummary: () => boolean, calls: (kind: "whole" | 
           if (reason === "max_output_tokens") useful = true;
           else if (reason === "tool_calls") useful = !!called;
           else useful = part.type === "response.completed" && reason == null && (words || !!called);
+          if (part.type === "response.completed" && reason == null && !words && !called) blank();
         }
         return useful;
       };

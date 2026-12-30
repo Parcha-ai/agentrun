@@ -58,7 +58,10 @@ install line. `OPENCODE_BIN` names a binary in place of the platform package's.
   request (`test/opencode-real.test.mjs`).
 - **Unfinished answers.** After five consecutive answers that break off, finish without anything to act on, or
   contain only unreadable calls, the proxy refuses the next request before admission and the turn fails. A whole
-  answer or a new message resets the count. Summaries stay outside it.
+  answer or a new message resets the count. Summaries stay outside it. A turn that ends on an answer that broke off,
+  has an unknown end reason or ends for tool calls with none in it fails too. An answer that ends cleanly with no words
+  and no call (spaces and newlines are no words) counts with the others, but fails no turn: the turn it ends completes
+  with nothing said, and the server decides what follows.
 - **The session's instructions.** They are the prompt of OpenCode's one agent, in place of OpenCode's own. OpenCode
   still adds its environment lines (the model's name, the working directory, the platform and the date). A host's own
   lines (the server's shared date line among them) come in the session's instructions.

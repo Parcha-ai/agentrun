@@ -411,11 +411,14 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
     let summary = false;
     // One of the row's calls named an unavailable tool. Keep its distinct refusal across recovery.
     let unrun = false;
+    // The last answer ended cleanly with no words and no call. OpenCode ends its turn on it, and the turn completes with
+    // nothing said: whether the model is asked to go on is the server's to decide.
+    let blank = false;
     const steps: FailingStep = failingStep({
       api: openCodeSteps(() => summary, (kind) => {
         if (kind === "unrun") unrun = true;
         steps.call(kind === "whole");
-      }),
+      }, () => { blank = true; }),
       told: {
         asked() {},
         waiting() {},
@@ -456,6 +459,8 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
           failTurn(failure);
           throw new Error(failure);
         }
+        // Only here: a turn that ends at its summary, above, still ends on the answer before it.
+        blank = false;
         return options.hooks.beforeRequest(request);
       },
     };
@@ -941,7 +946,7 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
         if (signal.aborted) stop();
         const ended = await current.ended;
         steps.close();
-        const failure = ended.status === "completed" && !ended.stopReason && !summary ? steps.nothing() : undefined;
+        const failure = ended.status === "completed" && !ended.stopReason && !summary && !blank ? steps.nothing() : undefined;
         const outcome: Outcome = failure ? { status: "failed", error: failure } : ended;
         signal.removeEventListener("abort", stop);
         turns.dispatch(current.token, { kind: "release" });
