@@ -998,10 +998,11 @@ test("a desktop's last copy at the run's end, its connection dead: it connects a
 const pingsOf = (seen) => sentAs(seen, "ping");
 const pingSaid = (seen) => seen.lines.map((line) => /step=computer\.sync .*\bping_ms=(\S+)/.exec(line)?.[1]).filter(Boolean);
 
-test("a save whose ping is never answered ends well: the computer is neither silent nor lost for it, nothing is connected again and nothing new is made", { timeout: 40_000 }, async (t) => {
+// Given up once its own time is over while the save goes on, or as the save ends with the ping still out.
+for (const [given, readMs] of [["after its own time", 8_400], ["as the save ends", 4_000]]) test(`a save whose ping is never answered, given up ${given}, ends well: the computer is neither silent nor lost for it, nothing is connected again and nothing new is made`, { timeout: 40_000 }, async (t) => {
   const { seen, answer, call, machine, disk } = await claim(t, { synced: true });
   writeFileSync(join(machine.root, "slow.txt"), "read slowly");
-  machine.hold = (method) => (method === "ping" ? new Promise(() => {}) : method === "files.read" ? pause(8_400) : undefined);
+  machine.hold = (method) => (method === "ping" ? new Promise(() => {}) : method === "files.read" ? pause(readMs) : undefined);
   const connects = seen.connects;
   assert.equal((await answer.finalSync.sync()).ok, true);
   assert.ok(disk.files.has(`${SYNCED}/slow.txt`));
@@ -1009,7 +1010,7 @@ test("a save whose ping is never answered ends well: the computer is neither sil
   machine.hold = undefined;
   assert.equal((await call(...STAT)).ok, true);
   assert.deepEqual([seen.connects, seen.created, seen.released, seen.notes], [connects, ["c1"], [], []]);
-  assert.ok(!seen.lines.some((line) => /computer_(?:quiet|reconnect|lost)/.test(line)), seen.lines.join("\n"));
+  assert.ok(!seen.lines.some((line) => /computer_(?:quiet|silent|reconnect|lost)/.test(line)), seen.lines.join("\n"));
   await answer.release();
 });
 
