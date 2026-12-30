@@ -90,7 +90,7 @@ async function held(t, targets) {
     const rows = await admin(`SELECT trigger_id, status FROM "${d.schema}".trigger_firings`);
     return ids.map((id) => rows.filter((row) => row.trigger_id === id).map(({ status }) => status));
   };
-  const told = async () => (await admin(`SELECT body::json->>'text' AS text FROM "${d.schema}".commands WHERE run_id = $1 AND kind = 'steer'`, [runId])).map(({ text }) => text);
+  const told = async () => (await admin(`SELECT body::json->>'text' AS text FROM "${d.schema}".commands WHERE run_id = $1 AND body::json->>'message_id' IS NOT NULL`, [runId])).map(({ text }) => text);
   return { servers, states, told };
 }
 
@@ -101,7 +101,8 @@ test("two servers whose timers hold the same triggers of a run: at their time ea
   // Long enough for the slower one's timer to have come too.
   await sleep(5_000);
   assert.deepEqual(await states(), words.map(() => ["sent"]));
-  assert.deepEqual((await told()).sort(), words);
+  // Each message ends with a line that says what sent it.
+  assert.deepEqual((await told()).map((text) => text.split("\n")[0]).sort(), words);
 });
 
 test("two servers whose timers hold the wakes a run set itself: at their time one message opens the run, and it tells of each wake at most once", { ...postgresOnly("servers sharing a store"), timeout: 300_000 }, async (t) => {
