@@ -469,7 +469,7 @@ test("a run parked at its cap reads input_required with the budget pending card"
   // One cap mode, the worst case: no overshoot bound on the card or the cost, and no cap_mode on the run.
   // What it spent and what it held for steps still running, apart; the raise covers both (0.3 + 0.1 + 10 x 1, up).
   assert.deepEqual(view.pending, { kind: "budget", cap_usd: 0.5, spent_usd: 0.3, held_usd: 0.1, needs_usd: 1, least_cap_usd: 1.4, suggested_cap_usd: 11, said: "Out of budget. Raise the cap to at least $1.40 to continue.", at: iso(T0 + 1_000) });
-  assert.deepEqual(view.cost, { usd: 0, basis: "unpriced", charge_state: null, cap_usd: 0.5 });
+  assert.deepEqual(view.cost, { usd: 0, basis: "unpriced", charge_state: null, cap_usd: 0.5, cap_spent_usd: 0, cap_spent_can_fall: false });
   assert.equal("cap_mode" in view, false);
   assert.equal(view.result, null);
   assert.equal(view.error, null);
@@ -1059,7 +1059,7 @@ async function expectEnd(t, { entries, summary, reopen = false }, { error, resul
     error,
     review: null,
     pending: null,
-    cost: { usd: 1, basis: "estimate", charge_state: null, cap_usd: 1 },
+    cost: { usd: 1, basis: "estimate", charge_state: null, cap_usd: 1, cap_spent_usd: 1, cap_spent_can_fall: false },
     stopped_for: null,
     budget_refused_calls: refused,
     archived_at: null,

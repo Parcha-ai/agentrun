@@ -80,7 +80,7 @@ async function endedRun(t, steps, { endRead = "read", stored, read: reads = true
   const data = join(dir, "agents");
   const store = await openSqliteStore({ dataDir: data, role: "server" });
   await store.agents.create({ id: "agent-1", name: "Classifier" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", harness: "pi" } });
-  await store.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "Classify this merchant." }, title: "t", place: { mode: "runner" }, maxCostUsd: 5, ...(job !== undefined ? { learning: { given: [], seed: "a".repeat(40), section: "", seedNotes: 0 } } : {}) } });
+  await store.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "Classify this merchant." }, title: "t", place: { mode: "runner" }, max_cost_usd: 5, ...(job !== undefined ? { learning: { given: [], seed: "a".repeat(40), section: "", seedNotes: 0 } } : {}) } });
   const claim = await store.claim("run-1", "runner-a", { leaseMs: 60_000 });
   const journal = store.journal(claim);
   const HARNESS = await journal.mintId();
@@ -97,7 +97,7 @@ async function endedRun(t, steps, { endRead = "read", stored, read: reads = true
   const { costUsd, costUpperBound } = stored !== undefined ? { costUsd: stored, costUpperBound: false } : endRead === "failed" ? { costUsd: null, costUpperBound: false } : endCostOf(runCostOf(await runEntries(store, "run-1", ctx)));
   await commitWrites(journal, [{ type: "entry", value: { id: await journal.mintId(), conversationId: ROOT, kind: "agentrun.end", data: { state: "ended", costUsd, ...(costUpperBound ? { costUpperBound } : {}) } } }], ctx);
   assert.equal((await viewOverStore(store, "run-1", { origin: "", serverSecrets: () => [] })).status, "working", "no completed read before the store's end");
-  const round = job === undefined ? [] : [{ table: "learning_proposals", row: { round: 1, turn: {}, proposal: { state: "dropped", reason: "empty", detail: "d", answered_at: new Date().toISOString(), job_cost_usd: job, look_back_usd: job === null ? null : 0 } } }];
+  const round = job === undefined ? [] : [{ table: "learning_proposals", row: { round: 1, turn: {}, proposal: { state: "dropped", reason: "empty", detail: "d", answered_at: new Date().toISOString(), job_cost_usd: job, look_back_usd: job === null ? null : Math.round((costUsd - job) * 1e9) / 1e9 } } }];
   await store.runs.update(claim, { state: "ended", outcome: "completed", summary: "done", costUsd, costUpperBound, metrics: { path: "agent", workflow: null }, endedAt: Date.now() }, { also: round });
   const row = await store.runs.get("run-1");
   const usageRow = (await runTimeline(store, "run-1", ctx, { settled: true })).findLast((one) => one.kind === "usage")?.usage;
@@ -139,13 +139,14 @@ async function readersOf(api) {
 const near = (got, want) => typeof got === "number" && Math.abs(got - want) < 1e-9;
 
 /** What a reader that bills checks of an ended run's cost beside booked usage: never $0, `all_in_usd` never below `usd`,
- *  and a null never without `unpriced` to say why. */
+ *  and a null never without `unpriced` to say why. No job's bill came in, so what its cap counts of `usd` is `usd`. */
 function billable(cost) {
   const said = JSON.stringify(cost);
   assert.notEqual(cost.usd, 0, `usd never reads $0 beside booked usage: ${said}`);
   assert.notEqual(cost.all_in_usd, 0, `all_in_usd never reads $0 beside booked usage: ${said}`);
   if (typeof cost.all_in_usd === "number") assert.ok(typeof cost.usd === "number" && cost.all_in_usd >= cost.usd, `all_in_usd never below usd: ${said}`);
   if (cost.usd === null) assert.ok((cost.unpriced >= 1 && typeof cost.so_far_usd === "number") || ["booking_unread", "job_unsplit"].includes(cost.unknown), `a null says why: ${said}`);
+  assert.equal(cost.cap_spent_usd, cost.usd, `what the cap counts of it: ${said}`);
 }
 
 test("an ended run with every request booked at a known price reads the booked total, never $0, all_in_usd not below it", { timeout: 60_000 }, async (t) => {
@@ -199,6 +200,12 @@ test("a run that learns whose end split its job's cost reads the job's figure wi
   billable(cost);
   assert.ok(near(cost.usd, 0.23) && near(cost.all_in_usd, 0.23), JSON.stringify(cost));
   assert.deepEqual([cost.compile_usd, cost.unknown], [0, undefined], JSON.stringify(cost));
+});
+
+test("a run that learns reads what its cap counts beside its job's figure, its compile turn in neither", { timeout: 60_000 }, async (t) => {
+  const { cost } = await endedRun(t, [["answered", 0.05], ["answered", 0.07], ["answered", 0.11]], { job: 0.12 });
+  assert.ok(near(cost.usd, 0.12) && near(cost.compile_usd, 0.11), JSON.stringify(cost));
+  assert.equal(cost.cap_spent_usd, cost.usd, JSON.stringify(cost));
 });
 
 // The store heals: an ended run whose end stored its cost unknown while its booking is priced gets the booked figure

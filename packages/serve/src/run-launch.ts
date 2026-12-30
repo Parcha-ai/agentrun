@@ -114,6 +114,9 @@ export interface RunLaunch {
   /** "expected": the start said the run's cap prices its model requests at what their cache is expected to make them
    *  cost (RunCreate `cap_pricing`; kernel cap BeforeRequestOptions.capPricing). Absent: the worst case, as ever. */
   readonly capPricing?: "expected";
+  /** The server that started the run says what its cap counts (Cost `cap_spent_usd`), so a job counted at the most it
+   *  can cost may count at its final cost once that is named. Absent: such a job keeps the count it was booked at. */
+  readonly capSpent?: true;
   /** "operator": the start said each shell command of the run is handed a GitHub installation token its operator's launch
    *  hook gives (RunCreate `github`, runner/operator-github.ts). Kept for the run: every turn and claim of it reads it.
    *  Absent: no command is handed one. */
@@ -413,6 +416,7 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.onModelKeySpent ? { on_model_key_spent: launch.onModelKeySpent } : {}),
     ...(launch.ownKey ? { own_key: true } : {}),
     ...(launch.capPricing ? { cap_pricing: launch.capPricing } : {}),
+    ...(launch.capSpent ? { cap_spent: true } : {}),
     ...(launch.github ? { github: launch.github } : {}),
     ...(launch.modelAccess ? { model_access: modelAccessBody(launch.modelAccess) } : {}),
     ...(launch.modelAccessMoved ? { model_access_moved: modelAccessMovedBody(launch.modelAccessMoved) } : {}),
@@ -575,6 +579,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(stored.on_model_key_spent === "wait" ? { onModelKeySpent: "wait" as const } : {}),
     ...(stored.own_key === true ? { ownKey: true as const } : {}),
     ...(stored.cap_pricing === "expected" ? { capPricing: "expected" as const } : {}),
+    ...(stored.cap_spent === true ? { capSpent: true as const } : {}),
     ...(stored.github === "operator" ? { github: "operator" as const } : {}),
     ...(modelAccess ? { modelAccess } : {}),
     ...(readModelAccessMoved(stored.model_access_moved) ? { modelAccessMoved: readModelAccessMoved(stored.model_access_moved)! } : {}),

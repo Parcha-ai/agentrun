@@ -3,9 +3,14 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { createHash } from "node:crypto";
 import { bookedIn, type PaidBooking } from "../paid-calls.js";
-import type { FalAnswer, FalJobDeps } from "../fal-gateway.js";
+import { FAL_FINAL_COST_MS, falChargeKey, falFinalCost, untilStopped, type FalAnswer, type FalJobDeps } from "../fal-gateway.js";
+import { logFalCounted } from "../fal-price.js";
+import { RESTS } from "./journal-kinds.js";
+import type { BillCharge } from "@parcha/agentrun-kernel";
 
 export const FAL_DELIVERY = "agentrun.fal.delivery";
+/** A job of the run with no price of its own, whose final cost a later step may ask for (FalDelivery.bills). */
+export const FAL_UNPRICED = "agentrun.fal.unpriced";
 /** How the time a computer kept through a delivery park spends between the run's claims is metered, named in this one
  *  place. "absorbed": as at every park, booked by no claim (compute-cost.ts: time no claim holds is on the usage read,
  *  unheld, and in no cap), so keeping the computer adds no charge; each claim books the time it holds the computer, as
@@ -22,6 +27,8 @@ type Pending = {
   expires: number;
 };
 type RecordOfDelivery = Pending & { outcome?: string };
+/** `scope`: the payer and workspace it was submitted under, the only ones its cost is asked for on. */
+export type Unpriced = { run: string; model: string; id: string; scope: string };
 type Read = () => Promise<FalJobDeps> | FalJobDeps;
 type Job = (args: unknown, deps: FalJobDeps) => Promise<FalAnswer>;
 
@@ -38,6 +45,8 @@ export class FalDelivery {
   private readonly completed = new Map<string, { scope: string; outcome: string; answer?: FalAnswer }>();
   private readonly reading = new Map<string, Promise<FalAnswer>>();
   private tool?: { read: Read; job: Job };
+  private readonly unpriced = new Map<string, Unpriced>();
+  private billing?: Promise<boolean>;
 
   constructor(private readonly host: {
     run: string;
@@ -47,6 +56,8 @@ export class FalDelivery {
     shortWait: () => boolean;
     current: () => boolean | Promise<boolean>;
     write: (record: RecordOfDelivery, summary: string) => Promise<void>;
+    /** Keeps a job without a price for the run's later claims; answers false on a run whose cap reads no final cost. */
+    keep?: (record: Unpriced) => Promise<boolean>;
   }) {}
 
   get outstanding(): boolean {
@@ -71,6 +82,11 @@ export class FalDelivery {
         this.pending.clear();
         this.completed.clear();
       }
+      if (RESTS.has(entry.kind)) this.closeBills();
+      if (entry.kind === FAL_UNPRICED) {
+        const job = entry.data as Unpriced | undefined;
+        if (job && job.run === this.host.run && [job.model, job.id, job.scope].every((said) => typeof said === "string" && said)) this.unpriced.set(identity(job.model, job.id), job);
+      }
       if (entry.kind !== FAL_DELIVERY) continue;
       const item = entry.data as RecordOfDelivery | undefined;
       if (!item || item.run !== this.host.run || typeof item.model !== "string" || typeof item.id !== "string" ||
@@ -81,6 +97,55 @@ export class FalDelivery {
         this.completed.set(name, { scope: item.scope, outcome: item.outcome });
       } else if (!this.completed.has(name)) this.pending.set(name, item);
     }
+  }
+
+  /** Asks, all at once, for the final cost of every job of this run that has none yet, and has `count` take each one
+   *  named: whether any job counts at less now. One round at a time: a caller that comes during one gets its answer. A job
+   *  is asked for until its cost is named or closeBills. Never throws, and answers within `ms` and the time `count` takes to write. */
+  bills(count: BillCharge, ms = FAL_FINAL_COST_MS): Promise<boolean> {
+    return (this.billing ??= this.askBills(count, ms).catch(() => false).finally(() => (this.billing = undefined)));
+  }
+
+  /** The run ends or pauses (RESTS): the final cost of no job made so far is asked for, and each keeps the figure
+   *  it counts at. An answer still on its way is dropped. Whether there was such a job. */
+  closeBills(): boolean {
+    const open = this.unpriced.size > 0;
+    this.unpriced.clear();
+    return open;
+  }
+
+  private async askBills(count: BillCharge, ms: number): Promise<boolean> {
+    const { tool } = this;
+    if (!tool || !this.unpriced.size) return false;
+    const stop = AbortSignal.any([this.host.signal, AbortSignal.timeout(ms)]);
+    const deps = await untilStopped(Promise.resolve(tool.read()), stop);
+    const key = deps?.key?.();
+    if (!deps || !key) return false;
+    const mine = scope(deps, key);
+    const asked = [...this.unpriced].filter(([, job]) => job.scope === mine);
+    const fell = await Promise.all(asked.map(async ([name, job]) => {
+      try {
+        const usd = await falFinalCost(deps, key, job.model, job.id, stop);
+        // Closed meanwhile, or the run is on another key by now (scope). What else ends it, the bill's own commit looks at.
+        if (usd === undefined || this.unpriced.get(name) !== job || scope(deps, deps.key?.()) !== mine) return false;
+        const counted = await count(falChargeKey(job.model, job.id), usd);
+        this.unpriced.delete(name);
+        if (!counted || counted.usd >= counted.wasUsd) return false;
+        logFalCounted(this.host.run, "gateway", "final_bill", counted.usd, counted.wasUsd);
+        return true;
+      } catch {
+        // Not read or not written: the job counts as it did, and is asked for again.
+        return false;
+      }
+    }));
+    return fell.includes(true);
+  }
+
+  /** Remembers a job submitted without a price. Kept in memory at least: a write that fails costs only a later claim's ask. */
+  private async keep(job: { model: string; id: string }, scope: string | undefined): Promise<void> {
+    if (!scope || !this.host.keep) return;
+    const record = { run: this.host.run, ...job, scope };
+    if (await this.host.keep(record).catch(() => true)) this.unpriced.set(identity(job.model, job.id), record);
   }
 
   async execute(args: unknown, deps: FalJobDeps, job: Job, call: string): Promise<FalAnswer> {
@@ -97,7 +162,7 @@ export class FalDelivery {
       return item ? this.collect(item, deps, job, false) : job(args, deps);
     }
     const key = deps.key?.();
-    const answer = await job(args, { ...deps, key: () => key });
+    const answer = await job(args, { ...deps, key: () => key, unpriced: (made) => this.keep(made, scope(deps, key)) });
     if (!("pending" in answer) || !answer.request_id) return answer;
     const { run, epoch, now, shortWait, write } = this.host;
     const item = {

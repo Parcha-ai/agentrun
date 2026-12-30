@@ -41,7 +41,7 @@ import {
   type TaskQuery,
   type TaskRecord,
 } from "@earendil-works/pi-durable";
-import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
+import { BILL_RECORD, RUNNER_RECORDS } from "@parcha/agentrun-kernel";
 import { usageWritten, watchesUsage } from "../usage-wake.js";
 import { wakeCommands } from "../command-wake.js";
 import { FINAL_SQL, isFinalRunState } from "../run-states.js";
@@ -591,7 +591,7 @@ export class RunStorage implements Journal {
         // one of them, a record that no other path can have written (an update of an existing task, or a document's change
         // or retire, takes nothing: the command's runner puts a marker entry, freshly minted, in that batch).
         const fresh = this.#freshIds(writes, read.types);
-        await this.#applyBatch(writer, writes, documentActions, seq, read);
+        await this.#applyBatch(writer, await this.#lateBills(tx, writes), documentActions, seq, read);
         // A discovery hint only. The source remains the journal, including
         // when a crash leaves the browser running without a claim.
         for (const write of writes) {
@@ -776,6 +776,17 @@ export class RunStorage implements Journal {
     }
     this.#nextId = Math.max(this.#nextId, candidateNextId);
     return seqs;
+  }
+
+  /** `writes`, each final bill of a job among them marked `late` while a command of the run waits: a stop or a cancel not
+   *  taken yet ends the turn, and a message or a raise not taken yet was worked out from what the run's cap counted without
+   *  that bill. Read in the transaction that writes them. */
+  async #lateBills(tx: SqliteExecutor, writes: readonly StorageWrite[]): Promise<readonly StorageWrite[]> {
+    if (!writes.some((write) => write.type === "entry" && write.value.kind === BILL_RECORD)) return writes;
+    if (!(await tx.get("SELECT 1 AS waits FROM commands WHERE run_id = ? AND taken_at IS NULL AND refused IS NULL LIMIT 1", this.#runId))) return writes;
+    return writes.map((write) => write.type === "entry" && write.value.kind === BILL_RECORD
+      ? { ...write, value: { ...write.value, data: { ...(write.value.data as Record<string, JsonValue>), late: true } } }
+      : write);
   }
 
   async #readMetadata(executor: SqliteExecutor): Promise<{ next_id: string; next_seq: number }> {

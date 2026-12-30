@@ -16,16 +16,18 @@ export type ChargeEvidence = { readonly listedUsd: number; readonly listedUnit: 
  *  so a report read on any claim or after a restart is priced the same. `countUpToUsd`, for a call its
  *  gateway limits to its hold: the most its report counts (countedReport). */
 export type ReceiptLimits = { limitUsd?: number; unitLimit?: number; secondUsd?: number; baseUsd?: number; leastSeconds?: number; countUpToUsd?: number };
-/** A report's price: the figure it counts at, or, where it counts at less than its provider's own figure, both. */
-export type ReportedPrice = number | { readonly usd: number; readonly billedUsd: number };
+/** A report's price: the figure it counts at, or, where it counts at less than its provider's own figure, both.
+ *  `countedUpTo`: no price at all, but the most the call can cost (its `countUpToUsd`), as its result states none. */
+export type ReportedPrice = number | { readonly usd: number; readonly billedUsd?: number; readonly countedUpTo?: true };
 /** What a report of `usd` counts at under `limits`: at most `countUpToUsd` where they name one, its whole figure kept
  *  beside it (`billedUsd`); else `usd`. The one place that figure is taken: the run's cap, the runner's ledger and the
  *  run's reported cost all read what this answers. */
 export const countedReport = (usd: number, limits: ReceiptLimits | undefined): ReportedPrice =>
   limits?.countUpToUsd !== undefined && usd > limits.countUpToUsd ? { usd: limits.countUpToUsd, billedUsd: usd } : usd;
 /** A ReportedPrice's counted figure, and its provider's own where the two differ. */
-export const priceParts = (price: ReportedPrice | undefined): { usd?: number; billedUsd?: number } =>
-  price === undefined ? {} : typeof price === "number" ? { usd: price } : { usd: price.usd, billedUsd: price.billedUsd };
+export const priceParts = (price: ReportedPrice | undefined): { usd?: number; billedUsd?: number; countedUpTo?: true } =>
+  price === undefined ? {} : typeof price === "number" ? { usd: price }
+    : { usd: price.usd, ...(price.billedUsd === undefined ? {} : { billedUsd: price.billedUsd }), ...(price.countedUpTo ? { countedUpTo: true } : {}) };
 /** `evidence` goes with a priced receipt's ceiling alone; `limits` with any receipt that names them. */
 export type AmendCharge = (key: string, price: (unitUsd?: number, receiptKey?: string, ceilingUsd?: number, evidence?: ChargeEvidence, limits?: ReceiptLimits) => ReportedPrice | undefined | Promise<ReportedPrice | undefined>,
   options?: { acknowledge?(key: string, usd: number, signal?: AbortSignal): Promise<boolean> }) => Promise<number | undefined>;
@@ -95,6 +97,29 @@ export const wasAmended = (record: object) => amended.has(record);
  *  cost reads a booked figure first (turnCostOf), so the charge that lowered it must
  *  replace that figure too. A held turn no charge folds into keeps it. */
 type RecordLike = { readonly kind: string; readonly data?: unknown };
+/** The record of a job's final bill (`{ turn, key, usd }`), written once for a job a session counted at more. The run's
+ *  cap counts the job at it (sessionSpendOf's figures); the job's reported cost stays what its charge says. One its store
+ *  marked `late` as it wrote it counts nothing (billsOf). */
+export const BILL_RECORD = "runner.bill";
+/** Each turn's final bill among `records`: the first one that names the turn's own receipt, once the turn has it. */
+export function billsOf(records: readonly RecordLike[]): Map<number, number> {
+  const bills = new Map<number, number>();
+  if (!records.some((r) => r.kind === BILL_RECORD)) return bills;
+  const receipts = new Map<number, string>();
+  for (const { kind, data: given } of records) {
+    const data = given as { turn?: unknown; key?: unknown; usd?: unknown; late?: unknown; awaitingCharge?: AwaitingCharge } | null | undefined;
+    if (typeof data?.turn !== "number") continue;
+    if (kind === "runner.turn" && data.awaitingCharge?.key && !receipts.has(data.turn)) receipts.set(data.turn, data.awaitingCharge.key);
+    if (kind !== BILL_RECORD || data.late === true || bills.has(data.turn) || typeof data.key !== "string" || receipts.get(data.turn) !== data.key) continue;
+    if (typeof data.usd === "number" && Number.isFinite(data.usd) && data.usd >= 0) bills.set(data.turn, data.usd);
+  }
+  return bills;
+}
+/** `records` without their final bills, for a reader of what a run's calls are reported to cost. */
+export const withoutBills = <T extends RecordLike>(records: readonly T[]): T[] => records.filter((r) => r.kind !== BILL_RECORD);
+/** Counts the job of receipt `key` at its final bill `usd` from now on, where that is less than it counts at: what it
+ *  counted at and what it counts at now, or undefined for a receipt this session doesn't hold, or one already billed. */
+export type BillCharge = (key: string, usd: number) => Promise<{ wasUsd: number; usd: number } | undefined>;
 export function reportedTurns<T extends RecordLike>(records: T[]): T[];
 export function reportedTurns<T extends RecordLike>(records: readonly T[]): readonly T[];
 export function reportedTurns<T extends RecordLike>(records: readonly T[]): readonly T[] {

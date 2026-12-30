@@ -25,6 +25,15 @@ test("a retired pane keeps its title, input and cap in the saved launch", () => 
   for (const pane of [null, "", false]) assert.equal(readLaunchBody({ ...body, pane }), undefined);
 });
 
+test("a launch keeps that its server says what the cap counts, and one without it reads without it", () => {
+  const launch = { input: { content: "Check the plan" }, title: "Review", maxCostUsd: 1, place: { mode: "runner" } };
+  const body = launchBody({ ...launch, capSpent: true });
+  assert.equal(body.cap_spent, true);
+  assert.deepEqual(readLaunchBody(body), { ...launch, capSpent: true });
+  for (const cap_spent of [undefined, false, 1, "true"]) assert.deepEqual(readLaunchBody({ ...body, cap_spent }), launch, String(cap_spent));
+  assert.equal("cap_spent" in launchBody(launch), false);
+});
+
 test("mcp_grants keep the pane's exact tools and prices across a wake and reject a damaged or non-pane launch", () => {
   const launch = { input: { content: "" }, title: "Pane", place: { mode: "runner" } };
   const calc = { url: "https://calc.example/mcp", tools: [{ name: "add", inputSchema: { type: "object" } }], prices: { add: 0 } };

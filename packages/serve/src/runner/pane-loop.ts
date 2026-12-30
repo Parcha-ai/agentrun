@@ -206,7 +206,7 @@ export function paneCap(options: RunCapOptions, own: ReadonlySet<string>, modelK
  * sandboxes ran stays owed, for the run's next claim to book. `pause`: the cap has no room for a sandbox's next stretch.
  * `opened` after `never`, or `never` after `opened`, changes nothing.
  */
-export function paneBoxLedger(paid: () => PaidBooking | undefined, pause: (refusal: Refusal) => Promise<void>): { readonly ledger: ComputeLedger; opened(): void; never(): void } {
+export function paneBoxLedger(paid: () => PaidBooking | undefined, pause: NonNullable<ComputeLedger["pause"]>): { readonly ledger: ComputeLedger; opened(): void; never(): void } {
   let open!: () => void;
   let fail!: (error: Error) => void;
   const ready = new Promise<void>((resolve, reject) => {

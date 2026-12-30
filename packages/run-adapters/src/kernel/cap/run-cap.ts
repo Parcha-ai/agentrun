@@ -6,7 +6,7 @@
 // spend of both from the journal: a decision held and never answered counts at its hold, as any request.
 // Decisions book under their own session (DECISION_SESSION), held at their worst case (decisionAsk).
 import { type RateOf, ratedSessions, runBooking, type RunSessions } from "../../run-booking.js";
-import { type AmendCharge, type AwaitingCharge, PendingCharges } from "../../reported-charge.js";
+import { type AmendCharge, type AwaitingCharge, type BillCharge, PendingCharges } from "../../reported-charge.js";
 import { modelMeter, paidMeter, type BeforeRequest, type ModelPortOptions, modelPortFor, RUNNER_RECORDS, type ServedBy, sessionSpendOf, countsAtMost } from "../../runner.js";
 import type { ModelRequest, ModelTicket, SessionRecord, SessionWriter } from "../../types.js";
 import type { Refusal } from "../../runner.js";
@@ -63,6 +63,9 @@ export interface RunCapOptions {
   /** Whether the run has parked (its host's pause): a model request waiting for room (runBooking) leaves the line then,
    *  refused in its own words, so nothing more is sent until a raise. */
   parked?(): boolean;
+  /** Asks for the final bills of jobs the run counts at the most they can cost (RunBookingOptions.bills). Never asked on
+   *  a run with a turn budget, whose spend is its host's own reading, nor before a step that fits. */
+  bills?(signal?: AbortSignal): Promise<boolean>;
   /** How long a request waits for room with nothing it waits on settling (runBooking's WAIT_STALL_MS by default). */
   waitStallMs?: number;
   /** The run's stop: a step waiting for room (a paid call's or a decision's as a model request's) leaves at it, unsent. */
@@ -143,6 +146,8 @@ export interface RunCap {
 export interface RunTools {
   /** Resolve an unknown paid step by its provider receipt, once. */
   amend?: AmendCharge;
+  /** A job's final bill, by its receipt: the cap counts the job at it where that is less, once. */
+  bill?: BillCharge;
   /** Remember the receipt of an open estimate, without ending its hold. */
   rememberCharge?(id: string, receipt: AwaitingCharge): Promise<void>;
   /** Admits the paid request `id` at its price (`holdUsd`): its hold, or CapRefused. `call`: the tool call it runs under,
@@ -332,6 +337,7 @@ export function runCap(options: RunCapOptions): RunCap {
       ...(servedBy && { servedBy }),
       key: (by, meter) => by !== undefined && (options.absorbs?.(by) || options.offModelKey?.(by)) ? 0 : keyRate(by, meter),
     } }),
+    ...(options.bills && !options.turnBudget ? { bills: (signal) => options.bills!(signal) } : {}),
     reports, calling, identifyFlights: !!options.turnBudget, ...(options.parked ? { parked: options.parked } : {}), ...(options.waitStallMs === undefined ? {} : { stallMs: options.waitStallMs }), ...(options.stopped ? { stopped: options.stopped } : {}), ...(options.allowances || options.absorbs || options.offModelKey || options.rateOf ? { charges } : {}), ...((options.allowances || options.rateOf) && servedBy ? { servedBy } : {}), ...(absorbs ? { absorbs } : {}) });
 
   const forget = (key: string) => void deciding.delete(key);
@@ -459,6 +465,8 @@ export async function paidCalls(writer: SessionWriter, before: BeforeRequest, op
         !options.stopped?.aborted && await delivery.acknowledge!(receipt, usd, options.stopped) && !options.stopped?.aborted,
       } : delivery));
     },
+    // An admission reads the sessions only once a bill being written is in.
+    bill: async (key, usd) => (options.stopped?.aborted ? undefined : reports.track(() => steps.bill(key, usd))),
     rememberCharge: steps.rememberCharge,
     settle: (id, usd, options) => steps.settle(id, options?.givenBack ? 0 : usd, options),
     spentUsd: steps.spentUsd,
@@ -534,6 +542,7 @@ async function stepsOn(writer: SessionWriter, before: BeforeRequest, flush: (() 
         return { id, heldUsd: held, ...(fit ? { fitUsd: held } : {}), stoppedUsd: () => held };
       },
       amend: booking.amend,
+      bill: booking.bill,
       async rememberCharge(id: string, receipt: AwaitingCharge) {
         const step = open.get(id);
         if (!step || step.settled) return;

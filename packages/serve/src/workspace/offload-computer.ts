@@ -441,7 +441,7 @@ export function offloadComputers(launch: ClaimLaunch, store: ClaimStore, deps: C
 /** `ledger` with `more` over it, each of its calls still its own. */
 const ledgerWith = (ledger: ComputeLedger, more: Partial<ComputeLedger>): ComputeLedger => ({
   ...(ledger.paid ? { paid: ledger.paid } : {}),
-  ...(ledger.pause ? { pause: (refusal) => ledger.pause!(refusal) } : {}),
+  ...(ledger.pause ? { pause: (refusal, goesOn) => ledger.pause!(refusal, goesOn) } : {}),
   ...(ledger.judges ? { judges: () => ledger.judges!() } : {}),
   ...(ledger.judged ? { judged: () => ledger.judged!() } : {}),
   ...(ledger.holdsAhead ? { holdsAhead: () => ledger.holdsAhead!() } : {}),

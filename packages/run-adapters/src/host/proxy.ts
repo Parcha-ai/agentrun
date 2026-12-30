@@ -912,7 +912,7 @@ export interface ModelProxyHooks {
   /** A note the host has for the session's next main-model request (the spend cap's wrap-up), taken by this call: the
    *  proxy asks only for a paid request on the session's model whose policy can place one (`addNote`), with that request
    *  as its client sent it (NoteRequest: its input bound and output asks, measured before the note is placed). */
-  note?(model: string, request?: NoteRequest): string | undefined;
+  note?(model: string, request?: NoteRequest): string | undefined | Promise<string | undefined>;
   /** The most output a recorded answer of the session's own was billed (ModelPort.outputMost), read for a request on
    *  the session's model. */
   outputMost?(model: string, of: { conversation?: string; thread?: string }): number | undefined;
@@ -2468,7 +2468,7 @@ function retryAndCacheMeasurement({ policy, route, body, host, answering, earlie
 type RequestBody = { readonly body: Record<string, unknown>; readonly sent: string };
 
 /** Prepare the note on the same bounds that admission reads. Keep the plain request for a ticket that drops the note. */
-function prepareNote({
+async function prepareNote({
   policy, hooks, asked, eligible, body, sent, measuring, byteBound, inputTokensMax, inputTokensCached,
   inputTokensCachedUntil, outputTokensAsked, outputTokensLeast, recorded, taken, say,
 }: {
@@ -2491,7 +2491,7 @@ function prepareNote({
   say: MeasureLog;
 }) {
   if (!eligible || !policy.addNote || !hooks.note) return undefined;
-  const note = hooks.note(asked, {
+  const note = await hooks.note(asked, {
     ...(inputTokensMax === undefined ? {} : { inputTokensMax }),
     ...(inputTokensCached === undefined ? {} : { inputTokensCached, ...(inputTokensCachedUntil === undefined ? {} : { inputTokensCachedUntil }) }),
     ...(outputTokensAsked === undefined ? {} : { outputTokensAsked }),
@@ -3023,7 +3023,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     let inputTokensMaxWithoutNote: number | undefined;
     {
       // A note is for the harness's own paid answer, after measuring its request.
-      const prepared = prepareNote({
+      const prepared = await prepareNote({
         policy, hooks, asked, eligible: !route.free && asked === model && host === undefined && answering && !policy.summarises?.(body),
         body, sent, measuring, byteBound, inputTokensMax, inputTokensCached, inputTokensCachedUntil,
         outputTokensAsked, outputTokensLeast, taken, say,

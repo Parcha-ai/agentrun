@@ -157,6 +157,9 @@ export interface RefusalFigures {
   /** A refusal under a ceiling of a request the cap or the key would cut (or refuse at its least), for the least cap
    *  that sends it whole: the raise a park offers is at least that cap, so the host that takes it is not parked again. */
   readonly wholeAsk?: true;
+  /** How many jobs the cap counted at their final cost (reported-charge.ts BILL_RECORD) as it refused, set by a host that
+   *  asks for them: a host that counts more of them now reckons the refusal anew. Absent: none. */
+  readonly finalCosts?: number;
 }
 
 /** What a step may draw on a run with allowances: what is left of the allowance of the provider its charge names (null:

@@ -24,6 +24,10 @@ export const PANE_TURN = "agentrun.pane.turn";
  *  (`{at}`): neither a call nor a message, so readers pass over it. */
 export const HOLD_TURN = "agentrun.turn.held";
 
+/** On the root: the run rests from here with a job of it still without its final cost (adapter-loop.ts restJobs), written
+ *  ahead of a park whose own entry does not say so. Data only: neither a call nor a message, so readers pass over it. */
+export const JOBS_REST = "agentrun.fal.rested";
+
 /** The workspace disk's instruction layers an open-egress pane started with (pane-loop.ts): `{workspace?, agent?}` as
  *  its first claim read them (workspace/pane-folder.ts instructionLayers). Every later claim of that pane (a wake, a move)
  *  is told these, never the disk's files again, so nothing written there after its start reaches it. */
@@ -177,6 +181,10 @@ export const KINDS = {
    *  reopen books it). Neither a call nor a message, so the reader passes over it. */
   releaseCut: "agentrun.release.cut",
 } as const;
+
+/** The root entries at which a run ends, pauses or waits. A job sent before the newest of them keeps the figure the run's cap
+ *  counts it at for good: what the run spent is read there, and the next cap is worked out from it. */
+export const RESTS: ReadonlySet<string> = new Set([KINDS.end, HOLD_TURN, KINDS.budget, KINDS.pause, KINDS.ask, KINDS.personAsked, JOBS_REST]);
 
 /** The run row's summary while it waits on the person's answer to its question (ask_person), parked or in its claim: the
  *  view reads the question from the call, never from here, so the model's text is never copied into the row. The server

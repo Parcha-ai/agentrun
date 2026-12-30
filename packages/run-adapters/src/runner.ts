@@ -10,7 +10,7 @@ import { Compile } from "typebox/compile";
 import { submitParameters } from "@parcha/agentrun-dsl";
 import { HarnessRunError, SessionFenced, TurnParked } from "./errors.js";
 import { amendment, overHold } from "./kernel/cap/ledger.js";
-import { evidenceOf, limitsOf, pricedReceipt, priceParts, reportedTurns, wasAmended, type AmendCharge, type AwaitingCharge } from "./reported-charge.js";
+import { BILL_RECORD, billsOf, evidenceOf, limitsOf, pricedReceipt, priceParts, reportedTurns, wasAmended, type AmendCharge, type AwaitingCharge, type BillCharge } from "./reported-charge.js";
 import { bookRequest, type Ended, type InputRead, inputReadOf, type InputSize, stoppedInputOf } from "./booking.js";
 import { OFFERED_TOTAL_MAX, offeredKey, offeredOf } from "./host/offered.js";
 import { CACHE_WARM_MS, type InputMark, type RecordedRequest } from "./host/overhead.js";
@@ -138,7 +138,7 @@ export type BeforeRequest = (request: {
  *  `waits`: refused only because steps still in flight hold the room it needs, steps that settle on their own (it fits
  *  beside the run's spend with none of them out): a booking that can wait (runBooking) asks again once they settle, and
  *  any other reads it as the refusal it is. */
-export type Refusal = { refuse: string; forGood?: boolean; figures?: { spentUsd: number; heldUsd?: number; needsUsd: number; freshNeedsUsd?: number; freshStep0Usd?: number; workNeedsUsd?: number; leastCapUsd: number; step?: { name: string; holdUsd: number; basis: string }; allowance?: { provider: string | null; allowanceLeftUsd: number | null; poolLeftUsd: number } };
+export type Refusal = { refuse: string; forGood?: boolean; figures?: { spentUsd: number; heldUsd?: number; needsUsd: number; freshNeedsUsd?: number; freshStep0Usd?: number; workNeedsUsd?: number; leastCapUsd: number; step?: { name: string; holdUsd: number; basis: string }; allowance?: { provider: string | null; allowanceLeftUsd: number | null; poolLeftUsd: number }; finalCosts?: number };
   /** Which limit refused the request. Current cap writers always set this; absent only on an older or third-party host. */
   limit?: "usd" | "requests";
   /** The refusal's code, from a host that gives one (a spend cap's: `spend_cap_reached`): carried on the error that ends
@@ -280,7 +280,7 @@ export interface ModelPortOptions {
   /** The host has a final asynchronous check after admission, before it can send the request. */
   deferRequestReady?: true;
   /** A note the host has for the session's next main-model request, taken by the call (ModelPort.note). */
-  note?: (model: string, request?: NoteRequest) => string | undefined;
+  note?: (model: string, request?: NoteRequest) => string | undefined | Promise<string | undefined>;
   /** A note given back by the request that took it, before its admission (ModelPort.noteReturned). */
   noteReturned?: (note: string) => void;
   /** The host's cut of every string a request body carries, before the proxy reads it (ModelPort.cutRequest). */
@@ -368,6 +368,10 @@ export function ratedRecords(records: readonly SessionRecord[], rateOf: RateOf, 
   const meters = metersOf(records, numbered);
   const scaled = (value: unknown, rate: number): unknown => (typeof value === "number" ? value * rate : value);
   return records.map((record) => {
+    if (record.kind === BILL_RECORD) {
+      const bill = record.data as { turn: number; usd: number };
+      return { ...record, data: { ...bill, usd: scaled(bill.usd, rateOf(chargers.get(bill.turn), meters.get(bill.turn))) } } as SessionRecord;
+    }
     if (record.kind !== RUNNER_RECORDS.request && record.kind !== RUNNER_RECORDS.turn) return record;
     const data = (record.data ?? {}) as { turn?: unknown; usd?: unknown; heldUsd?: unknown; bookedUsd?: unknown; stoppedCostUsd?: unknown };
     const turn = record.kind === RUNNER_RECORDS.request ? numbered.get(record) : typeof data.turn === "number" ? data.turn : undefined;
@@ -383,6 +387,8 @@ export function ratedRecords(records: readonly SessionRecord[], rateOf: RateOf, 
 export interface ModelBooking {
   /** A provider's first report for an already settled, unpriced paid step. */
   amend: AmendCharge;
+  /** A job's final bill: the run's cap counts the job at it where that is less (BILL_RECORD). */
+  bill: BillCharge;
   /** The port the adapter's session reports every paid request to (`SessionIO.models`). */
   readonly models: ModelPort;
   /** The host is going to send a request admitted with deferRequestReady. */
@@ -607,6 +613,8 @@ export function sessionSpendOf(records: readonly SessionRecord[]): { turns: numb
   let atMost = 0;
   // Each request's figure for the cap, in the order its spend is summed (`spentUsd` is their sum; null: no figure).
   const figures: { turn: number; usd: number | null }[] = [];
+  // A job's final bill lowers what the cap counts, never the job's own cost below.
+  const bills = billsOf(records);
   for (const r of records) {
     if (r.kind !== RUNNER_RECORDS.turn) continue;
     const data = r.data as { turn?: number; usd?: number | null; heldUsd?: unknown; bookedUsd?: unknown; cut?: unknown; rule?: unknown };
@@ -619,7 +627,9 @@ export function sessionSpendOf(records: readonly SessionRecord[]): { turns: numb
     // else what was held for it.
     const booked = data.bookedUsd === null ? null : heldFigure(data.bookedUsd);
     const cut = data.cut === true && booked === undefined;
-    const figure = booked !== undefined ? (booked ?? undefined) : cut ? worst(turn) : data.usd === null ? (heldFigure(data.heldUsd) ?? held.get(turn)) : (data.usd ?? 0);
+    const counted = booked !== undefined ? (booked ?? undefined) : cut ? worst(turn) : data.usd === null ? (heldFigure(data.heldUsd) ?? held.get(turn)) : (data.usd ?? 0);
+    const bill = bills.get(turn);
+    const figure = counted === undefined || bill === undefined ? counted : Math.min(counted, bill);
     spentUsd = spent(spentUsd, figure);
     figures.push({ turn, usd: figure ?? null });
     // Its own cost (turnCostOf): an answer with no price of its own is unknown, never the hold it counts at for the cap; a
@@ -1526,26 +1536,29 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
         // The rate calculation may be a callback across the runner channel.
         // A priced receipt's evidence (its quote's listed rate, unit and units) goes with its ceiling, as the receipt keeps it;
         // the limits its report is priced within (ReceiptLimits) go with any receipt that names them.
-        const { usd: amount, billedUsd } = priceParts(await price(data.awaitingCharge.unitUsd, undefined, priced ? ceiling : undefined, priced ? evidenceOf(data.awaitingCharge) : undefined, limitsOf(data.awaitingCharge)));
+        const { usd: amount, billedUsd, countedUpTo } = priceParts(await price(data.awaitingCharge.unitUsd, undefined, priced ? ceiling : undefined, priced ? evidenceOf(data.awaitingCharge) : undefined, limitsOf(data.awaitingCharge)));
         if (priced && !(typeof amount === "number" && amount < ceiling)) return;
         const report = amendment(data.awaitingCharge.key, key, amount ?? NaN, hold);
         if (!report) return;
         const { usd } = report;
         // The provider's own figure stays in this record alone, where it counts at less: no reader sums it.
-        const update = { kind: "runner.charge", data: { turn, key, ...report, ...(billedUsd === undefined ? {} : { billedUsd }) } };
+        const update = { kind: "runner.charge", data: { turn, key, ...report, ...(billedUsd === undefined ? {} : { billedUsd }), ...(countedUpTo ? { countedUpTo } : {}) } };
         await append([update]);
+        // A job already counted at its final bill counts at no more than that, whatever its report says.
+        const billed = billsOf(records).get(turn) ?? Infinity;
+        const moved = (from: number) => Math.min(usd, billed) - Math.min(from, billed);
         if (priced) {
           // Counted at its charge until now: the spend moves by what the report took off it.
-          if (spentUsd !== null) spentUsd += usd - ceiling;
-          if (capSpentUsd !== null) capSpentUsd += (usd - ceiling) * rateFor(turn);
+          if (spentUsd !== null) spentUsd += moved(ceiling);
+          if (capSpentUsd !== null) capSpentUsd += moved(ceiling) * rateFor(turn);
         } else if (previous === undefined) {
           // An uncapped step may have no hold. Re-read its previously unknown total.
           const settled = [...records, update];
           spentUsd = sessionSpendOf(settled).chargedUsd;
           if (rateOf) capSpentUsd = sessionSpendOf(ratedRecords(settled, rateOf, options.servedBy)).chargedUsd;
         } else {
-          if (spentUsd !== null) spentUsd += usd - previous;
-          if (capSpentUsd !== null) capSpentUsd += (usd - previous) * rateFor(turn);
+          if (spentUsd !== null) spentUsd += moved(previous);
+          if (capSpentUsd !== null) capSpentUsd += moved(previous) * rateFor(turn);
         }
         await writer.sync();
         if (id) await options.amendReservation?.(id, usd, data.unpricedReservation);
@@ -1555,9 +1568,32 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
     reporting = report.then(() => {}, () => {});
     return report;
   };
+  // In line with the reports above, so a bill and a report of one job never both move the totals from the same figure.
+  const bill: BillCharge = (key, usd) => {
+    const billing = reporting.then(async () => {
+      if (!key || !Number.isFinite(usd) || usd < 0) return;
+      const records = reportedTurns(await writer.read());
+      const turn = records.map((r) => (r.kind === RUNNER_RECORDS.turn ? (r.data as { turn?: number; awaitingCharge?: AwaitingCharge } | null) : null))
+        .find((data) => data?.awaitingCharge?.key === key)?.turn;
+      if (turn === undefined || !paidTurns.has(turn) || billsOf(records).has(turn)) return;
+      const wasUsd = sessionSpendOf(records).figures.find((figure) => figure.turn === turn)?.usd;
+      if (typeof wasUsd !== "number") return;
+      if (usd >= wasUsd) return { wasUsd, usd: wasUsd };
+      await append([{ kind: BILL_RECORD, data: { turn, key, usd } }]);
+      // The session's store decides in its commit whether the bill still counts, so what it wrote is read back.
+      if (!billsOf(reportedTurns(await writer.read())).has(turn)) return;
+      if (spentUsd !== null) spentUsd += usd - wasUsd;
+      if (capSpentUsd !== null) capSpentUsd += (usd - wasUsd) * rateFor(turn);
+      await writer.sync();
+      return { wasUsd, usd };
+    });
+    reporting = billing.then(() => {}, () => {});
+    return billing;
+  };
   return {
     models,
     amend,
+    bill,
     requestReady: (turn) => { pending.delete(turn); },
     withdrawRequest,
     async withdrawPending() {

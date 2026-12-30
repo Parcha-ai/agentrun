@@ -219,6 +219,10 @@ export async function bookOwed(options: { readonly ledger: ComputeLedger; readon
 /** Up to the millionth of a dollar, so the cap's words name a figure never below the hold. */
 const microUsd = (usd: number) => Math.ceil(Math.round(usd * 1e12) / 1e6) / 1e6;
 
+/** Asked of a computer whose refused stretch paused the run, before the run goes on: what it ran since its last booking is
+ *  booked, then its next stretch held. True once it holds one, or needs none; the cap's refusal where there is still no
+ *  room; undefined where neither is known. */
+export type ComputeGoesOn = () => Promise<true | Refusal | undefined>;
 /** The run's ledger as the meter books on it, the run's pause for a refusal of the next stretch, and whether its cap can
  *  judge a step now (`judges`, RunLedger.judges: false while the run's spec, whose cap it is, is still built). `judged`
  *  (RunLedger.judged) settles once `judges` is true: the meter never reads it; a run's own process hands it to its
@@ -227,7 +231,7 @@ const microUsd = (usd: number) => Math.ceil(Math.round(usd * 1e12) / 1e6) / 1e6;
  *  own ledger beside a run's process whose cap cannot judge yet (its spec still built), whose own meter holds nothing
  *  ahead then either. The computer is made, its first stretch held owed once it is (madeFirstStretch), and the run
  *  pauses at its cap rather than failing. */
-export type ComputeLedger = { readonly paid?: PaidBooking; readonly pause?: (refusal: Refusal) => Promise<void>; readonly judges?: () => boolean; readonly judged?: () => Promise<void>; readonly holdsAhead?: () => boolean;
+export type ComputeLedger = { readonly paid?: PaidBooking; readonly pause?: (refusal: Refusal, goesOn?: ComputeGoesOn) => Promise<void>; readonly judges?: () => boolean; readonly judged?: () => Promise<void>; readonly holdsAhead?: () => boolean;
   /** Asked once when the cap refuses a hold: lets go of what stands beside the computer metered here (a run's second
    *  computer) and answers whether there was any, so the run's own next stretch goes before it. */
   readonly makeRoom?: () => Promise<boolean> };
@@ -363,11 +367,13 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
     await options.booked?.(one.provider, one.providerId, ms).catch(() => undefined);
   };
 
-  /** Each stretch: what ran booked, the next stretch held (a refusal pauses the run, once until a hold is taken again). */
-  const tick = async (one: Held): Promise<void> => {
+  /** Each stretch: what ran booked, the next stretch held (a refusal pauses the run, once until a hold is taken again).
+   *  Whether it needs no hold or has it. `goingOn`: asked for a run that would go on past that pause, so a refusal is the
+   *  answer and pauses nothing itself. */
+  const tick = async (one: Held, goingOn = false): Promise<true | Refusal | undefined> => {
     // A stretch that passes while the run's spec is still built (a long image build) waits for the next: what ran is
     // booked from where it was then.
-    if (!judging()) return;
+    if (!judging()) return undefined;
     await book(one, await upToOf(one));
     // The stretch just booked is no longer ahead: its hold is given back, and the ledger has it back, before the next
     // stretch is asked for. Else the cap would count that stretch twice (booked and still held), and refuse a next one
@@ -375,7 +381,7 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
     const last = one.hold;
     one.hold = undefined;
     await last?.drop();
-    if (endingNow || one.from >= until()) return;
+    if (endingNow || one.from >= until()) return true;
     // Time that ran and could not be booked (its computer has not answered since) still counts against the run's cap: it
     // is held beside the next stretch, and booked or given back once it is known.
     const waiting = Math.max(0, now() - one.from) / (COMPUTE_STRETCH_S * 1000);
@@ -383,19 +389,27 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
     // The end began while the ledger answered: a hold given then is let go, and a refusal pauses nothing.
     if (endingNow) {
       if ("hold" in next) await next.hold.drop();
-      return;
+      return true;
     }
     if ("hold" in next) {
       if (one.stopped) await next.hold.drop();
       else one.hold = next.hold;
       // Held again (the run's cap was raised, or room came back): a later refusal pauses the run again.
       one.paused = false;
-      return;
+      return true;
     }
+    if (goingOn) return next.refusal;
     if (!one.paused && next.refusal && ledger.pause) {
       one.paused = true;
-      await ledger.pause(next.refusal).catch(() => undefined);
+      await ledger.pause(next.refusal, () => goesOn(one)).catch(() => undefined);
     }
+    return undefined;
+  };
+  /** ComputeGoesOn for `one`, in line with its stretches. */
+  const goesOn = (one: Held): ReturnType<ComputeGoesOn> => {
+    const answer = one.ticking.then(async () => one.stopped !== undefined || one.hold !== undefined || (await tick(one, true)));
+    one.ticking = answer.then(() => undefined, () => undefined);
+    return answer;
   };
 
   const stop = (provider: string, providerId: string): Promise<void> => {
@@ -474,7 +488,7 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
       if (judging()) one.ticking = first;
       else void first.catch(() => undefined);
       const beat = (): void => {
-        one.ticking = one.ticking.then(() => (one.stopped ? undefined : tick(one))).catch(() => undefined);
+        one.ticking = one.ticking.then(async () => void (one.stopped ? undefined : await tick(one))).catch(() => undefined);
       };
       // One held from before now has part of its first stretch behind it: that stretch ends as much sooner, so no more of
       // its time runs before the cap is asked again than its hold was taken for.

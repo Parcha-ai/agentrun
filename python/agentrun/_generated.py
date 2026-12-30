@@ -4436,6 +4436,8 @@ class Cost(_CostRequired, total=False):
     upper_bound: Literal[True]
     credits_charged: int
     credits_held: int
+    cap_spent_usd: float | None
+    cap_spent_can_fall: bool
     limits: CostLimits
     allowances_used: list[CostAllowancesUsedItem]
     unknown: Literal["booking_unread", "job_unsplit"]
@@ -12919,6 +12921,7 @@ class CapabilitiesBudgets(_CapabilitiesBudgetsRequired, total=False):
     ceiling: bool
     pane_ceiling: bool
     allowances_used: bool
+    cap_spent: bool
     rates: bool
     host_cap: bool
     cap_pricing: bool

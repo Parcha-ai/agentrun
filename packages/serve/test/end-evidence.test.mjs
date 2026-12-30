@@ -68,8 +68,8 @@ function expectBytes([view, item], {
     error,
     review: null,
     pending: null,
-    cost: unpriced ? { usd: null, basis: "unpriced", charge_state: null, cap_usd: 1, so_far_usd: 0, unpriced: 1 }
-      : { usd, basis: "estimate", charge_state: null, cap_usd: 1 },
+    cost: unpriced ? { usd: null, basis: "unpriced", charge_state: null, cap_usd: 1, cap_spent_usd: null, cap_spent_can_fall: false, so_far_usd: 0, unpriced: 1 }
+      : { usd, basis: "estimate", charge_state: null, cap_usd: 1, cap_spent_usd: usd, cap_spent_can_fall: false },
     stopped_for: stopped,
     budget_refused_calls: calls,
   };

@@ -74,7 +74,7 @@ import { besideHostSpend } from "./metrics.js";
 import { rateOfLimits } from "../run-limits.js";
 import { type HeldCallCheck, heldMcpGate, plainlyAllowed } from "./held-mcp-gate.js";
 import { decodedArguments, unshapedFields } from "./unshaped-input.js";
-import type { ComputeLedger } from "../compute-cost.js";
+import type { ComputeGoesOn, ComputeLedger } from "../compute-cost.js";
 import type { Refusal } from "@parcha/agentrun-kernel";
 import { sealHandedLaunch } from "../store/seal.js";
 import { runZone } from "../environment.js";
@@ -2460,7 +2460,7 @@ export function heldComputeLedger(given: unknown): ComputeLedger | undefined {
   const handed = given as { paid?: { admit?: unknown; settle?: unknown }; pause?: unknown; judged?: unknown } | null | undefined;
   if (!handed || typeof handed !== "object" || !handed.paid || typeof handed.paid.admit !== "function" || typeof handed.paid.settle !== "function" || typeof handed.judged !== "function") return undefined;
   const paid = handed.paid as PaidBooking;
-  const pause = typeof handed.pause === "function" ? (handed.pause as (refusal: Refusal) => Promise<void>) : undefined;
+  const pause = typeof handed.pause === "function" ? (handed.pause as NonNullable<ComputeLedger["pause"]>) : undefined;
   let judges = false;
   // Asked once: `judges` reads it as it settles, and `judged` hands it on, so what waits for the cap (the owed time an
   // earlier claim of the run held: compute-cost.ts bookOwed) waits for this spec rather than for none.
@@ -2470,7 +2470,7 @@ export function heldComputeLedger(given: unknown): ComputeLedger | undefined {
       judges = true;
     });
   judged.catch(() => undefined);
-  return { paid: { admit: (request) => paid.admit(request), settle: (id, usd, options) => paid.settle(id, usd, options) }, ...(pause ? { pause: (refusal: Refusal) => pause(refusal) } : {}), judges: () => judges, judged: () => judged };
+  return { paid: { admit: (request) => paid.admit(request), settle: (id, usd, options) => paid.settle(id, usd, options) }, ...(pause ? { pause: (refusal: Refusal, goesOn?: ComputeGoesOn) => pause(refusal, goesOn) } : {}), judges: () => judges, judged: () => judged };
 }
 
 /** The claim's computers' ledgers for computerForClaim: the runner's own (`own`, runner-ledger.ts), which judges at once

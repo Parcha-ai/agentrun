@@ -112,8 +112,8 @@ const external = { source: "fixture", kind: "expert", id: "reader", version: 1 }
 const definition = { name: "Reader", instructions: "Answer.", tools: [] };
 
 for (const [path, day, hash] of [
-  [named, 1, "c650d50bb1cef5bf732aa9ac6d47d566b1753d3d673c28cef1db6cefabbf27f1"],
-  [inline, 2, "aa9235684b12e8406664683c6c990dee77a78553b6c195453870037b5beba944"],
+  [named, 1, "9bf6a08f1f23504a0217411e73391b9466f00960e0067f3a6ba8b68617ae8340"],
+  [inline, 2, "d5ed2d4708011a9ad0267f76883526d136678e8e8ca74c567ea2c409e520b1f2"],
 ]) {
   test(`${path} keeps the full 202 across replay and recovery, including cost, input and warning`, async (t) => {
     const f = fixture(t, day);
@@ -127,7 +127,7 @@ for (const [path, day, hash] of [
     assert.equal(digest(first.text), hash, "full 202 bytes");
     assert.deepEqual(first.json.input, input);
     assert.deepEqual(first.json.warnings, warning);
-    assert.deepEqual(first.json.cost, { usd: 0, basis: "unpriced", charge_state: null, cap_usd: 0.125 });
+    assert.deepEqual(first.json.cost, { usd: 0, basis: "unpriced", charge_state: null, cap_usd: 0.125, cap_spent_usd: 0, cap_spent_can_fall: false });
     assert.equal((await f.post(server, path, body, key, true)).text, first.text);
 
     const data = server.data;

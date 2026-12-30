@@ -5,6 +5,7 @@
 //
 // It is set once per process, at the run's start, and read by the few functions that would open a sealed value: with no
 // seal key (a run's process) they ask it; with one (a runner, a test's in-process runner) they never do.
+import type { ComputeLedger } from "../compute-cost.js";
 import type { Web } from "@parcha/agentrun-web";
 import type { HeldStateSeed } from "@parcha/agentrun-harness-codex";
 import type { PlanReader } from "../chatgpt-plan.js";
@@ -88,7 +89,7 @@ export interface HeldComputerAsk {
    *  channel at once: `judged` says when it turns true): the runner's meter of the claim's computers books their time on
    *  it, as computerForClaim's in-process caller hands it (ComputerForClaimDeps.compute). Absent: a run with no ledger,
    *  whose computers' time is on the usage read alone. */
-  readonly compute?: { readonly paid: PaidBooking; readonly pause?: (refusal: Refusal) => Promise<void>; readonly judged: () => Promise<void> };
+  readonly compute?: { readonly paid: PaidBooking; readonly pause?: ComputeLedger["pause"]; readonly judged: () => Promise<void> };
   /** Stops the run for good in its words (ComputerForClaimDeps.stopRun): a lost sandbox past its bound ends the run from
    *  any caller, one outside a tool call too. */
   readonly stopRun?: (words: string) => Promise<void>;

@@ -441,8 +441,9 @@ export interface ModelPort {
   began?(ticket?: ModelTicket): void;
   /** A note its host has for the session's next main-model request (the spend cap's wrap-up), taken by this call; the
    *  session's model proxy adds it to that request's body (ModelProxyHooks.note). `request`: that request as its client
-   *  sent it, measured before the note is placed (NoteRequest), so the host prices it as its admission will. */
-  note?(model: string, request?: NoteRequest): string | undefined;
+   *  sent it, measured before the note is placed (NoteRequest), so the host prices it as its admission will. A host
+   *  that first asks what a job cost answers later, and the request waits for it. */
+  note?(model: string, request?: NoteRequest): string | undefined | Promise<string | undefined>;
   /** The most output one of the session's own answers was billed, as earlier processes recorded them, on this model,
    *  conversation and thread; none where they recorded none. The session's model proxy takes the least output a request
    *  can be limited to from it until it has read an answer itself. */

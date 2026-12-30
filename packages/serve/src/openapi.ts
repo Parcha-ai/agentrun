@@ -6149,6 +6149,16 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
   Cost: {
     ...SO_FAR,
     ...CREDIT_FIELDS,
+    cap_spent_usd: {
+      type: ["number", "null"], minimum: 0,
+      description: "On a run with a cap: what of `usd` its cap counts. A paid job with no price of its own is in `usd` at the most it can cost; once the run is told the job's final cost, its cap counts the job at that, and this is `usd` less the difference. Equal to `usd` where no job's count fell. Null whenever `usd` is, and the most it can be beside `upper_bound`. In `usd`'s dollars, never at `limits.rates`. Only what is spent: what the cap holds for a request still out is not in it. Time or learning is in it exactly as it is in `usd`, which can differ from what the cap counts them at. A host that raises a run's cap for its next turn starts from this figure. Absent on a run without a cap, and on an earlier server (`capabilities.budgets.cap_spent`).",
+      "x-agentrun-serve": "capspent/1",
+    },
+    cap_spent_can_fall: {
+      type: "boolean",
+      description: "Beside `cap_spent_usd`, from the same read: whether a job counted in it can still fall to its final cost. True while a paid job with no price of its own, sent since the run last ended, paused or waited, has no final cost yet. False once no such job is left: `cap_spent_usd` then falls no further, and a host can work the next cap out from it, whatever the run's state. False on a run that never asks for final costs (one with `limits.rates`, say). Absent where `cap_spent_usd` is.",
+      "x-agentrun-serve": "capspent/1",
+    },
     limits: { ...RUN_LIMITS, description: "The budgets `cap_usd` is split into, as the run's start named them and its newest raise its runner took left them (`allowances` always sent, `[]` for none). Absent on a run started without them. What each allowance has paid is `allowances_used`. Each provider's allowance is enforced beside `cap_usd`; the split of the rest between `time_usd` and `other_usd` is not (`capabilities.budgets.allowances` true, `capabilities.budgets.limits` false)." },
     allowances_used: {
       type: "array",
@@ -6964,6 +6974,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
         ceiling: { type: "boolean", description: "Whether POST /agents/{agent_id}/runs, POST /runs and PATCH /runs/{run_id} take `ceiling_usd` (RunCreate `ceiling_usd`): how far a run's host may raise its cap, which its wrap-up counts to. Absent on an earlier server, which refuses the field (422)." },
         pane_ceiling: { type: "boolean", description: "Whether a pane can start with `ceiling_usd` beside `max_cost_usd` and take raises up to that ceiling. Earlier servers can advertise `budgets.ceiling` for other runs while refusing the field on panes. The pane experiment must also be enabled.", "x-agentrun-serve": "pane-ceiling/1" },
         allowances_used: { type: "boolean", description: "Whether a run's read says what each of its allowances has paid so far (`cost.allowances_used`). Absent on an earlier server, whose read never says it.", "x-agentrun-serve": "allowancesused/1" },
+        cap_spent: { type: "boolean", description: "Whether a run's read says what its cap counts of its cost (`cost.cap_spent_usd`). A run started on such a server asks its fal gateway what its finished jobs cost for good. Absent on an earlier server, whose read never says it.", "x-agentrun-serve": "capspent/1" },
         rates: { type: "boolean", description: "Whether a run's start (POST /agents/{agent_id}/runs, POST /runs, a trigger's target) takes `limits.rates`: the host's multiplier for each provider's charges, so the run's cap and allowances are the host's dollars and every charge draws them at its provider's rate. Absent on a server that does not; send `limits.rates` only to one whose value is true.", "x-agentrun-serve": "rates/1" },
         host_cap: { type: "boolean", description: "Whether a run's start and PATCH /runs/{run_id} take `host_cap` (RunCreate `host_cap`). Absent on an earlier server, which refuses the field (422).", "x-agentrun-serve": "hostcap/1" },
         cap_pricing: { type: "boolean", description: "Whether POST /agents/{agent_id}/runs and POST /runs take `cap_pricing: \"expected\"` (RunCreate `cap_pricing`): a run whose model requests are priced at what their cache is expected to make them cost, whose booked spend can pass its cap by what a cache miss cost. Absent on an earlier server, which refuses the field (422)." },
@@ -7569,6 +7580,8 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   fields.push("Capabilities.budgets.pane_ceiling");
   // allowancesused/1: what each allowance has paid, on Cost, and the capability that says so.
   fields.push("Capabilities.budgets.allowances_used");
+  // capspent/1: what a run's cap counts of its cost, on Cost, and the capability that says so.
+  fields.push("Capabilities.budgets.cap_spent");
   // rates/1: a run's rates, inside its budgets (RUN_LIMITS, on RunCreate and Cost), and the capability that says so.
   fields.push("Capabilities.budgets.host_cap");
   fields.push("Capabilities.budgets.rates", "Cost.limits.rates", "RunCreate.limits.rates");

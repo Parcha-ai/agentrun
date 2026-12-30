@@ -77,6 +77,9 @@ export interface RunBookingOptions {
   keyPricing?: { turn: RateOf; key: RateOf; servedBy?: ServedBy };
   /** Include the journal identity when reconciling local holds with a saved cut. */
   readonly identifyFlights?: boolean;
+  /** Asks for the final bills of jobs the run counts at the most they can cost, before a step is refused for the cap's
+   *  dollars: true when one counts at less now, and the step is then judged again, once. Bounded in time by its host. */
+  bills?(signal?: AbortSignal): Promise<boolean>;
   /** Reports on this cap that must land before reading the sessions for an admission. */
   reports?: PendingCharges;
   /** The conversations (`paid.within`) of each paid call asked for and not yet admitted or refused, one waiting behind
@@ -388,9 +391,19 @@ export function runBooking(sessions: RunSessions, before: BeforeRequest, options
       let quietSince = Date.now();
       let sharedUntil: number | undefined;
       let waitedOn: Set<string> | undefined;
+      let billed = false;
+      /** Whether the refusal about to be handed on is to be judged again: a job of the run counts at its bill now. */
+      const again = async (verdict: Awaited<ReturnType<BeforeRequest>>): Promise<boolean> => {
+        if (billed || !options.bills || !(verdict && "refuse" in verdict) || verdict.limit !== "usd") return false;
+        billed = true;
+        return options.bills(signal).catch(() => false);
+      };
       for (;;) {
         const { verdict, settling } = await ask(request, signal);
-        if (!(verdict && "refuse" in verdict && verdict.waits)) return verdict;
+        if (!(verdict && "refuse" in verdict && verdict.waits)) {
+          if (await again(verdict)) continue;
+          return verdict;
+        }
         // Progress in another session cannot extend this deadline.
         if (verdict.sharedWait) sharedUntil ??= Date.now() + Math.min(stallMs, 5_000);
         // A step it waited on has settled since it last asked: the wait goes on, from the first pause again.
@@ -399,7 +412,10 @@ export function runBooking(sessions: RunSessions, before: BeforeRequest, options
           pause = WAIT_POLL_FIRST_MS;
         }
         waitedOn = settling;
-        if (Date.now() - quietSince >= stallMs) return plain(verdict);
+        if (Date.now() - quietSince >= stallMs) {
+          if (await again(verdict)) continue;
+          return plain(verdict);
+        }
         // It waits first in line: only the first asks again.
         do {
           const left = sharedUntil === undefined ? pause : sharedUntil - Date.now();

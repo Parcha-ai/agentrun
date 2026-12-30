@@ -16,7 +16,7 @@ import { runRecordings } from "../run-recordings-read.js";
 import { rateOfLimits, runLimitsOf } from "../run-limits.js";
 import type { RunChanges } from "../run-changes.js";
 import type { RunTrace } from "../run-trace.js";
-import type { CostWords } from "../runner/metrics.js";
+import { capSpentOf, type CostWords } from "../runner/metrics.js";
 import type { RunUsage } from "../run-usage.js";
 import type { RunMoment } from "../run-view.js";
 import { StoreLaunchMissing, type Store } from "../store/store.js";
@@ -71,8 +71,8 @@ export function runReadRoutes({
    *  An ended job can have an exact bill with absorbed unpriced calls (knownLinesOverStore)
    *  or with a matching bound entirely on excluded lines (billAtBound). While the run
    *  is at work, `atWork` supplies the deduction from the same snapshot as the total. */
-  const allInViewOf = async (from: Store, runId: string, view: Record<string, unknown>, atWork?: number | null, checked?: CheckedReceipts): Promise<Record<string, unknown>> => {
-    const cost = (view.cost ?? {}) as Partial<CostWords> & { repair?: string };
+  const allInViewOf = async (from: Store, runId: string, view: Record<string, unknown>, atWork?: number | null, checked?: CheckedReceipts, billsOff = 0): Promise<Record<string, unknown>> => {
+    const cost = (view.cost ?? {}) as Partial<CostWords> & { repair?: string; cap_spent_usd?: number | null };
     const own = typeof cost.usd === "number" && cost.upper_bound !== true ? cost.usd : null;
     const unpriced = own === null && cost.upper_bound !== true && (cost as { repair?: unknown }).repair !== "pending" && typeof (cost as { unpriced?: unknown }).unpriced === "number";
     const bound = cost.upper_bound && typeof cost.usd === "number" && cost.repair !== "pending" ? { ...cost, usd: cost.usd } : undefined;
@@ -107,6 +107,8 @@ export function runReadRoutes({
       display.usd = null;
       if (exactKnownUsd !== undefined) display.so_far_usd = exactKnownUsd;
     }
+    // Beside the `usd` this read shows, never the view's: the run's learning is in neither.
+    if ("cap_spent_usd" in display) display.cap_spent_usd = capSpentOf(display.usd, billsOff);
     return { cost: { ...display, ...unsplit, tools_usd, billable_usd, learning_usd, all_in_usd, compile_usd, followup_usd, shadow_usd, check_usd, share_usd, learning_spend } };
   };
 
@@ -114,8 +116,8 @@ export function runReadRoutes({
   const runRead = async (runId: string, origin: string, from: ReadSources = readSources, readAgain = true): Promise<Record<string, unknown> | undefined> => {
     const read = await runViewOverStore(from.store, runId, runReadDepsFor(origin, from), readAgain);
     if (!read) return undefined;
-    const { view, absorbedAtWork, withheld } = read;
-    const whole = { ...view, ...(await runComputerRead(from.store, runId, view, { context: ctx })), ...(await allInViewOf(from.store, runId, view, absorbedAtWork, read.checked)) };
+    const { view, absorbedAtWork, billsOff, withheld } = read;
+    const whole = { ...view, ...(await runComputerRead(from.store, runId, view, { context: ctx })), ...(await allInViewOf(from.store, runId, view, absorbedAtWork, read.checked, billsOff)) };
     return { ...whole, learning_receipt: withheld ? null : await learningReceiptOf(runId, whole, from) };
   };
   /** The run read's learning receipt (learning-receipt.ts): what learning did on the run in one line, from the read's own

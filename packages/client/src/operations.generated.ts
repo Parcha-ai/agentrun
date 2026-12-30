@@ -832,6 +832,8 @@ export type Cost = {
   upper_bound?: true;
   credits_charged?: number;
   credits_held?: number;
+  cap_spent_usd?: number | null;
+  cap_spent_can_fall?: boolean;
   limits?: {
     time_usd: number;
     other_usd: number;
@@ -2025,6 +2027,7 @@ export type Capabilities = {
     ceiling?: boolean;
     pane_ceiling?: boolean;
     allowances_used?: boolean;
+    cap_spent?: boolean;
     rates?: boolean;
     host_cap?: boolean;
     cap_pricing?: boolean;

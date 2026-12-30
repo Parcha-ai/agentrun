@@ -1994,7 +1994,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
     place,
     harness: harnessOfBody(revision.body),
     ...(effort !== undefined ? { effort } : {}),
-    ...(cap !== undefined ? { maxCostUsd: cap } : {}),
+    ...(cap !== undefined ? { maxCostUsd: cap, capSpent: true as const } : {}),
     ...(limits ? { limits } : {}),
     // Its host never raises it (RunCreate `raises`, checked with the body's fields): a paid tool call its cap refuses for
     // room answers the agent, and the run goes on.

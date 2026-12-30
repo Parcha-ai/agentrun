@@ -12,9 +12,9 @@
 // checked inside the commit that appends.
 import type { Context } from "@earendil-works/chord/context";
 import { type ConversationId, type Cursor, type Harness, ROOT_CONVERSATION_ID, type Tx } from "@earendil-works/pi-durable";
-import { reportedTurns, SessionFenced, type SessionRecord, type SessionStore, type SessionWriter } from "@parcha/agentrun-kernel";
+import { BILL_RECORD, reportedTurns, RUNNER_RECORDS, SessionFenced, type SessionRecord, type SessionStore, type SessionWriter } from "@parcha/agentrun-kernel";
 import { type Claim, Fenced, type Store } from "../store/store.js";
-import { KINDS, type SessionKeyData } from "./journal-kinds.js";
+import { KINDS, RESTS, type SessionKeyData } from "./journal-kinds.js";
 import { DECISION_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { admittingDecision } from "./decision-ticket.js";
 import { ClaimLost } from "./runner.js";
@@ -98,6 +98,26 @@ export function journalSessions(harness: Harness, context: Context, store: Pick<
     }
   };
 
+  /** The newest entry of `conversation` that `test` takes, above the entry `after`, as `tx` reads it. */
+  const newest = async (tx: Tx, conversationId: ConversationId, test: (entry: EntryLike) => boolean, after = 0): Promise<number | undefined> => {
+    for (let cursor: Cursor | undefined; ; ) {
+      const page = await tx.scanEntries({ conversationId, order: "descending" }, PAGE, cursor);
+      for (const entry of page.items) {
+        if (Number(entry.id) <= after) return undefined;
+        if (test(entry as EntryLike)) return Number(entry.id);
+      }
+      if (page.next === undefined) return undefined;
+      cursor = page.next;
+    }
+  };
+
+  /** Whether the run ended or paused since the request of `turn` in `conversation` was sent (RESTS), or its request is not
+   *  there: its final bill then counts nothing. */
+  const restedSince = async (tx: Tx, conversation: ConversationId, turn: unknown): Promise<boolean> => {
+    const sent = await newest(tx, conversation, ({ kind, data }) => kind === RUNNER_RECORDS.request && (data as { turn?: unknown } | null)?.turn === turn);
+    return sent === undefined || (await newest(tx, ROOT_CONVERSATION_ID, ({ kind }) => RESTS.has(kind), sent)) !== undefined;
+  };
+
   const create = (key: string): Promise<ConversationId> => {
     let made = creating.get(key);
     if (!made) {
@@ -151,6 +171,8 @@ export function journalSessions(harness: Harness, context: Context, store: Pick<
             // Checked in the commit: an open that resolved before it fences this writer, whatever its own timing.
             if (holders.get(key) !== holder) throw new SessionFenced(key);
             for (const record of records) {
+              // Looked at in the commit that would write it, as the store looks for a command that waits (its journal's commit).
+              if (record.kind === BILL_RECORD && (await restedSince(tx, conversation, (record.data as { turn?: unknown } | null)?.turn))) continue;
               const entry = await tx.appendEntry(conversation, { kind: record.kind, data: record.data as never });
               if (key !== DECISION_SESSION || record.kind !== "runner.request") continue;
               const scope = admittingDecision.getStore();

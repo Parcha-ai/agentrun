@@ -6,9 +6,10 @@
 // passes its decisions. `effort` is the level the run ran at and `model`, on a harness other than pi, the model its
 // revision named — both as storedMetrics added them, resolved by the caller from the run's launch and harness.
 import { type DecisionLike, type EntryLike, runMetricsWithDecisions, type RunMetrics, timelineOf } from "../timeline/index.js";
-import { billedToPlan, chargersOf, costOfParts, type CostParts, type RateOf, ratedRecords, rebooked, RUNNER_RECORDS, type SessionRecord, sessionSpendOf, turnCostOf } from "@parcha/agentrun-kernel";
+import { BILL_RECORD, billedToPlan, billsOf, chargersOf, costOfParts, type CostParts, type RateOf, ratedRecords, rebooked, RUNNER_RECORDS, type SessionRecord, sessionSpendOf, turnCostOf, withoutBills } from "@parcha/agentrun-kernel";
 import { DECISION_SESSION, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
-import { KINDS, WORKFLOW_SESSION } from "./journal-kinds.js";
+import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
+import { KINDS, RESTS, WORKFLOW_SESSION } from "./journal-kinds.js";
 import { servedProviderOfHost, servedProviderOn } from "../model-charger.js";
 import { absorbedProviders } from "../absorbed.js";
 import type { RunLimits } from "../run-limits.js";
@@ -161,7 +162,7 @@ export function heldForUnpriced(entries: readonly EntryLike[]): number | null | 
   let held = 0;
   let found = false;
   for (const own of sessions.values()) {
-    const counted = new Map(sessionSpendOf(own as unknown as readonly SessionRecord[]).figures.map(({ turn, usd }) => [turn, usd]));
+    const counted = new Map(sessionSpendOf(withoutBills(own) as unknown as readonly SessionRecord[]).figures.map(({ turn, usd }) => [turn, usd]));
     const booked = new Set<unknown>();
     const unpriced: unknown[] = [];
     for (const e of own) {
@@ -634,7 +635,7 @@ export function bookedListSpend(entries: readonly EntryLike[]): number | null {
   let spent = 0;
   const booking = new Set(entries.filter((e) => e.kind === RUNNER_RECORDS.request || e.kind === RUNNER_RECORDS.turn).map((e) => Number(e.conversationId)));
   for (const conversation of booking) {
-    const read = sessionSpendOf(recordsIn(entries, conversation));
+    const read = sessionSpendOf(withoutBills(recordsIn(entries, conversation)));
     for (const { turn, usd } of read.figures) {
       if (!read.answered.has(turn)) continue;
       if (usd === null) return null;
@@ -643,6 +644,55 @@ export function bookedListSpend(entries: readonly EntryLike[]): number | null {
   }
   return spent;
 }
+
+/** What the final bills of `entries`' jobs took off what the run's cap counts, in the dollars of the run's cost: each
+ *  request's count as the cap's own reader gives it (the kernel's sessionSpendOf), less the same without the bills. Never
+ *  below 0, and 0 where no bill is booked. */
+export function billsOffOf(entries: readonly EntryLike[]): number {
+  const billed = new Set(entries.filter((e) => e.kind === BILL_RECORD).map((e) => Number(e.conversationId)));
+  let off = 0;
+  for (const conversation of billed) {
+    const records = recordsIn(entries, conversation);
+    const counted = new Map(sessionSpendOf(records).figures.map(({ turn, usd }) => [turn, usd]));
+    for (const { turn, usd } of sessionSpendOf(withoutBills(records)).figures) {
+      const now = counted.get(turn);
+      if (usd !== null && typeof now === "number") off += Math.max(0, usd - now);
+    }
+  }
+  return off;
+}
+
+/** Whether a job the run's cap counts now can still fall to its final cost: a fal job booked with no price of its own, at
+ *  more than 0 or at an amount not known yet, with no final bill, its request sent after the newest of RESTS. Read from
+ *  the bookings, so a runner's note of the job that was never written changes nothing. For a run that asks for final costs. */
+export function capSpentCanFall(entries: readonly EntryLike[]): boolean {
+  const jobs = new Set(entries.filter((e) => e.kind === RUNNER_RECORDS.turn && openReceiptOf(e.data) !== undefined).map((e) => Number(e.conversationId)));
+  if (jobs.size === 0) return false;
+  const rested = entries.reduce((newest, e) => (RESTS.has(e.kind) && Number(e.conversationId) === ROOT_CONVERSATION_ID ? Math.max(newest, Number(e.id)) : newest), 0);
+  for (const conversation of jobs) {
+    const own = entries.filter((e) => Number(e.conversationId) === conversation);
+    const records = recordsIn(entries, conversation);
+    const bills = billsOf(records);
+    const counted = new Map(sessionSpendOf(records).figures.map(({ turn, usd }) => [turn, usd]));
+    for (const { kind, data } of records) {
+      const turn = kind === RUNNER_RECORDS.turn ? openReceiptOf(data) : undefined;
+      if (turn === undefined || bills.has(turn) || counted.get(turn) === 0) continue;
+      const sent = own.find((e) => e.kind === RUNNER_RECORDS.request && (e.data as { turn?: unknown } | null)?.turn === turn);
+      if ((sent?.data as { charged_by?: unknown } | null | undefined)?.charged_by !== "fal") continue;
+      if (Number(sent!.id) > rested) return true;
+    }
+  }
+  return false;
+}
+/** The turn of a booking whose charge was not known as it was made and has a receipt; one with a price has a ceiling. */
+const openReceiptOf = (data: unknown): number | undefined => {
+  const booked = data as { turn?: unknown; awaitingCharge?: { key?: unknown; ceilingUsd?: unknown } } | null | undefined;
+  return typeof booked?.turn === "number" && typeof booked.awaitingCharge?.key === "string" && booked.awaitingCharge.ceilingUsd === undefined ? booked.turn : undefined;
+};
+
+/** What a run's cap counts of its cost `usd` once its jobs' bills took `off` off it; null while the cost is. */
+export const capSpentOf = (usd: number | null | undefined, off: number): number | null =>
+  typeof usd !== "number" ? null : off === 0 ? usd : Math.max(0, floatNoiseOff(usd - off));
 
 /** The booking records of `conversation`, as the kernel's session readers take them. */
 const recordsIn = (entries: readonly EntryLike[], conversation: number): SessionRecord[] =>

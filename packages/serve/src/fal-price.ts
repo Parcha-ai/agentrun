@@ -3147,6 +3147,15 @@ export function logFalFractionKept(run: string | undefined, route: "gateway" | "
   errLine(logLine("fal_fractional_units_kept", { run: run ?? "unknown", route, endpoint: FAL_FRACTION_ENDPOINT, reason }), "info", run);
 }
 
+/** One counted line for a job without a price of its own as it is booked, and one more when its count falls: `kind` is
+ *  `reckoned` (a price for the usage its result states), `counted_up_to` (the most it can cost, as its result states no
+ *  usage or none with a price), `unstated` (neither) or `final_bill`; `usd`, what it counts at; `was`, before the bill.
+ *  Never the job's id, its input or anything fal said. */
+export type FalCounted = "reckoned" | "counted_up_to" | "unstated" | "final_bill";
+export function logFalCounted(run: string | undefined, route: "gateway" | "direct" | "mcp", kind: FalCounted, usd: number, was?: number): void {
+  errLine(logLine("fal_counted", { run: run ?? "unknown", route, kind, usd, ...(was === undefined ? {} : { was }) }), "info", run);
+}
+
 export function reportedJobCost(item: Record<string, unknown>, unitUsd?: number): number | undefined {
   if (item.status !== "completed") return;
   const units = item.billable_units ?? (isObject(item.result) ? item.result.billable_units : undefined);

@@ -354,6 +354,8 @@
         "Cost.upper_bound",
         "Cost.credits_charged",
         "Cost.credits_held",
+        "Cost.cap_spent_usd",
+        "Cost.cap_spent_can_fall",
         "Cost.limits",
         "Cost.allowances_used",
         "Cost.unknown",
@@ -674,6 +676,7 @@
         "Features.timeline.live_workflow_rows",
         "Capabilities.budgets.pane_ceiling",
         "Capabilities.budgets.allowances_used",
+        "Capabilities.budgets.cap_spent",
         "Capabilities.budgets.host_cap",
         "Capabilities.budgets.rates",
         "Cost.limits.rates",
@@ -66755,6 +66758,11 @@
                 "description": "Whether a run's read says what each of its allowances has paid so far (`cost.allowances_used`). Absent on an earlier server, whose read never says it.",
                 "x-agentrun-serve": "allowancesused/1"
               },
+              "cap_spent": {
+                "type": "boolean",
+                "description": "Whether a run's read says what its cap counts of its cost (`cost.cap_spent_usd`). A run started on such a server asks its fal gateway what its finished jobs cost for good. Absent on an earlier server, whose read never says it.",
+                "x-agentrun-serve": "capspent/1"
+              },
               "rates": {
                 "type": "boolean",
                 "description": "Whether a run's start (POST /agents/{agent_id}/runs, POST /runs, a trigger's target) takes `limits.rates`: the host's multiplier for each provider's charges, so the run's cap and allowances are the host's dollars and every charge draws them at its provider's rate. Absent on a server that does not; send `limits.rates` only to one whose value is true.",
@@ -73342,6 +73350,20 @@
             "minimum": 0,
             "description": "Set only beside `credits_charged`: the part of it still held, which may settle lower. 0 once nothing is held. Absent on this server.",
             "x-agentrun-serve": "credits/1"
+          },
+          "cap_spent_usd": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "On a run with a cap: what of `usd` its cap counts. A paid job with no price of its own is in `usd` at the most it can cost; once the run is told the job's final cost, its cap counts the job at that, and this is `usd` less the difference. Equal to `usd` where no job's count fell. Null whenever `usd` is, and the most it can be beside `upper_bound`. In `usd`'s dollars, never at `limits.rates`. Only what is spent: what the cap holds for a request still out is not in it. Time or learning is in it exactly as it is in `usd`, which can differ from what the cap counts them at. A host that raises a run's cap for its next turn starts from this figure. Absent on a run without a cap, and on an earlier server (`capabilities.budgets.cap_spent`).",
+            "x-agentrun-serve": "capspent/1"
+          },
+          "cap_spent_can_fall": {
+            "type": "boolean",
+            "description": "Beside `cap_spent_usd`, from the same read: whether a job counted in it can still fall to its final cost. True while a paid job with no price of its own, sent since the run last ended, paused or waited, has no final cost yet. False once no such job is left: `cap_spent_usd` then falls no further, and a host can work the next cap out from it, whatever the run's state. False on a run that never asks for final costs (one with `limits.rates`, say). Absent where `cap_spent_usd` is.",
+            "x-agentrun-serve": "capspent/1"
           },
           "limits": {
             "type": "object",
