@@ -86,6 +86,23 @@ for (const end of ["end", "cap", "hold"]) for (const act of ["answer", "stop"]) 
   });
 }
 
+test("with no place shared, as on every server with the setting off, a stop, a message and the turn's end at once, by two servers, all end: none waits for another in a circle, and nothing is written of a place", { timeout: 60_000 }, async (t) => {
+  const { begin, server } = await sides(t);
+  for (let round = 0; round < 12; round += 1) {
+    const id = `run-off-${round}`;
+    const run = await begin(id, false);
+    const over = ["end", "cap", "hold"][round % 3];
+    const message = () => server.command(id, { kind: "steer", body: { text: "Go on." } });
+    const writes = [run.stop, message, run[over]];
+    const turned = writes.map((_, i) => writes[(i + round) % 3]);
+    const done = await Promise.allSettled(turned.map((write) => write()));
+    // The turn's end is always written; what comes after the run's own is refused for it, and for nothing else.
+    assert.equal(done[turned.indexOf(run[over])].status, "fulfilled", `round ${round}`);
+    for (const { reason } of done) assert.ok(reason === undefined || (over === "end" && reason instanceof RunFinal), `round ${round}: ${reason}`);
+    assert.deepEqual([await run.left(), await run.why()], [undefined, undefined]);
+  }
+});
+
 test("a first answer that shares, beside the turn's end: the end is written, and no place is left", { timeout: 60_000 }, async (t) => {
   const { begin } = await sides(t);
   for (let round = 0; round < 12; round += 1) {
