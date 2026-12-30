@@ -116,9 +116,10 @@ export interface ComputerError {
 	/**
 	 * A sync whose every failure is a file refused `untilChanged`: `paths`, those files, relative to the folder. All else
 	 * landed but deletes, which wait. `found`: one of them was refused by this sync. `links`: the folder holds links, so
-	 * two paths may be one file.
+	 * two paths may be one file. With code limit, a sync of a folder over a cap that saved what fits: `left` answers
+	 * whether a path is of what it left out or holds some of it, `leftEntries` how many are, `found` says it left out more than the sync before.
 	 */
-	readonly unsaved?: { readonly paths: readonly string[]; readonly found?: true; readonly links?: true };
+	readonly unsaved?: { readonly paths: readonly string[]; readonly left?: (path: string) => boolean; readonly leftEntries?: number; readonly found?: true; readonly links?: true };
 	/** With code limit, the concurrent sessions the account allows, when the provider reported it. */
 	readonly sessionLimit?: number;
 }
