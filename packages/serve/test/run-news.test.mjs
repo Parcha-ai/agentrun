@@ -212,9 +212,9 @@ test("which waits of a worker wake its lead: its question and a turn that broke 
   assert.equal(runNewsLine("r", "failed", undefined, true), "Run r ended: failed, at its spend cap.");
 });
 
-test("the news of a lead's wakes as fields: each thing once, in order, or none when a firing of an earlier version is among them", () => {
+test("the news of a lead's wakes as fields: one for each firing, in order, or none when a firing of an earlier version is among them", () => {
   const [capped, asks, gone] = [{ run_id: "r", ended: "failed", capped: true }, { run_id: "s", waits: "question" }, { team: "not_started" }];
-  assert.deepEqual(newsOf([capped, asks, { ...asks }, gone].map(newsAttrs)), [capped, asks, gone]);
+  assert.deepEqual(newsOf([capped, gone, asks, gone].map(newsAttrs)), [capped, gone, asks, gone], "two starts refused are two");
   // A firing written before they were kept holds its line alone.
   for (const earlier of [null, undefined, {}, { closed: "true" }]) assert.equal(newsOf([newsAttrs(capped), earlier]), undefined);
   assert.equal(newsOf([]), undefined);

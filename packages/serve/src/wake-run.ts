@@ -47,11 +47,11 @@ export type RunNews = { readonly run_id: string; readonly ended: string; /** Its
 /** Where a firing keeps it, among its attrs. */
 const NEWS_ATTR = "_news";
 export const newsAttrs = (news: RunNews): Record<string, string> => ({ [NEWS_ATTR]: JSON.stringify(news) });
-/** The news the firings of `attrs` were made with, each once. Undefined when one was written before firings kept it: a list
+/** The news the firings of `attrs` were made with, one for each: two starts refused are two. Undefined when one was written before firings kept it: a list
  *  that is there names every line. */
 export function newsOf(attrs: readonly unknown[]): RunNews[] | undefined {
   const kept = attrs.map((one) => (isObject(one) && typeof one[NEWS_ATTR] === "string" ? one[NEWS_ATTR] : undefined));
-  return kept.length === 0 || kept.includes(undefined) ? undefined : [...new Set(kept as string[])].map((one) => JSON.parse(one) as RunNews);
+  return kept.length === 0 || kept.includes(undefined) ? undefined : (kept as string[]).map((one) => JSON.parse(one) as RunNews);
 }
 
 /** The source as the registry holds it. It has no shape a body may give (`schemas`), so no trigger of it is made through
