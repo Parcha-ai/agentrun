@@ -530,7 +530,7 @@ for (const harness of ["pi", "Codex on a model it runs no code mode for"]) test(
   const ran = [];
   const tool = (name, text) => ({ name, description: `${name}: what it says.`, inputSchema: { type: "object", properties: {} }, replay: "safe", call: async () => (ran.push(name), { text }) });
   // Enough catalog tools that they are searched for, not listed: tools_search and tools_call are offered.
-  const tools = [...hostTools(fillerTools()), tool("read_notes", "Three notes."), tool("person_location", "latitude 52.51")];
+  const tools = [...hostTools(fillerTools()), tool("read_notes", "Three notes."), tool("person_location", "latitude 52.5163")];
   const script = `const notes = await tools.read_notes({});
 let why;
 try { await tools.person_location({}); } catch (error) { why = error.name; }
@@ -555,7 +555,8 @@ return { notes, is: typeof tools.person_location, listed: ALL_TOOLS.map((one) =>
   assert.deepEqual(ran, ["person_location", "read_notes", "read_notes"]);
   // Nor can a learned workflow's step name it.
   assert.ok(!CALL_TOOLS.includes("person_location"));
-  assert.doesNotMatch(JSON.stringify(rows), /52\.51/);
+  // Four decimals: the seconds of a time in the record have three.
+  assert.doesNotMatch(JSON.stringify(rows), /52\.5163/);
 });
 
 /** A Responses origin for Codex's stand-in on a model with no code mode: each answer is the next of `steps`, a call of a tool. */
