@@ -577,8 +577,9 @@ const readOf = (name: string | undefined, value: unknown): string => {
 };
 
 /** What a request's record keeps of its body, so a later process can tell a request that carries it whole: how many items
- *  its input held (`items`), and a hash of them and of every field that bills input (`hash`). Never text. */
-export type InputMark = { readonly items: number; readonly hash: string };
+ *  its input held (`items`), and a hash of them and of every field that bills input (`hash`). Admission records
+ *  whether a host note went with it (`noted`), outside the hash. Older records lack that field. */
+export type InputMark = { readonly items: number; readonly hash: string; readonly noted?: boolean };
 
 /** An answered request as the session's records say it: its mark, and the input its provider billed for it. */
 export interface RecordedRequest { readonly mark: InputMark; readonly inputTokens: number }
@@ -587,9 +588,7 @@ export interface RecordedRequest { readonly mark: InputMark; readonly inputToken
  *  the first `count` of its `items`, each a JSON text: JSON holds no line break of its own, so a line is one part. */
 function markOf(fields: readonly (readonly [string, string | undefined])[], items: readonly unknown[], count: number, read: (item: unknown) => string): InputMark | undefined {
   if (!(Number.isSafeInteger(count) && count > 0) || items.length < count) return undefined;
-  // Older proxies marked even a request that carried a note. Keep the record shape but make those hashes
-  // incomparable with marks from proxies that only record unnoted requests.
-  const hash = createHash("sha256").update("without-note\n");
+  const hash = createHash("sha256");
   for (const [name, value] of [...fields].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) if (value !== undefined) hash.update(`${JSON.stringify(name)}:${value}\n`);
   hash.update("\n");
   for (let i = 0; i < count; i++) hash.update(`${read(items[i])}\n`);
@@ -603,12 +602,28 @@ export function messagesInputMark(body: Record<string, unknown>, count = list(bo
   return markOf(fields, list(body.messages), count, (message) => readOf(undefined, message));
 }
 
+/** A note may have excluded reasoning from the earlier bill. Only an explicit false rules it out on a record.
+ *  Count whole blocks from the matched prefix of the new request, including signatures and encrypted data. */
+function sharedReasoningBytes(api: "messages" | "responses", items: unknown[], shared: number, noted: boolean | undefined): number {
+  if (noted === false) return 0;
+  const prefix = items.slice(0, shared);
+  const blocks = api === "messages" ? messagesBlocks(prefix) : prefix.filter(plain);
+  let bytes = 0;
+  for (const block of blocks) {
+    if (api === "messages" ? block.type === "thinking" || block.type === "redacted_thinking" : block.type === "reasoning") {
+      bytes += Buffer.byteLength(JSON.stringify(block));
+    }
+  }
+  return bytes;
+}
+
 /** `messagesInputAfter` for a request an earlier process sent, known by its record: undefined unless `body` carries every
  *  message of it, unchanged and first, under the same fields. */
 export function messagesInputAfterMark({ mark, inputTokens }: RecordedRequest, body: Record<string, unknown>): number | undefined {
   if (!tokens(inputTokens) || messagesInputMark(body, mark.items)?.hash !== mark.hash) return undefined;
-  const added = messagesAdded(list(body.messages).slice(mark.items), body.model);
-  return added === undefined ? undefined : inputTokens + added;
+  const messages = list(body.messages);
+  const added = messagesAdded(messages.slice(mark.items), body.model);
+  return added === undefined ? undefined : inputTokens + sharedReasoningBytes("messages", messages, mark.items, mark.noted) + added;
 }
 
 /** The most input the messages `added` can be billed for: their bytes, each image at the most it is billed as in place of
@@ -646,15 +661,9 @@ export function messagesInputAfter(earlier: BilledRequest, body: Record<string, 
   let shared = messagesShared(earlier.body, body);
   if (shared === undefined) return undefined;
   const messages = list(body.messages);
-  let thinking = 0;
-  if (plain(earlier.clientBody)) {
-    shared = Math.max(shared, messagesShared(earlier.clientBody, body) ?? 0);
-    for (const block of messagesBlocks(messages.slice(0, shared))) {
-      if (block.type === "thinking" || block.type === "redacted_thinking") thinking += Buffer.byteLength(JSON.stringify(block));
-    }
-  }
+  if (plain(earlier.clientBody)) shared = Math.max(shared, messagesShared(earlier.clientBody, body) ?? 0);
   const added = messagesAdded(messages.slice(shared), body.model);
-  return added === undefined ? undefined : earlier.inputTokens + thinking + added;
+  return added === undefined ? undefined : earlier.inputTokens + sharedReasoningBytes("messages", messages, shared, plain(earlier.clientBody)) + added;
 }
 
 /** How many of `before`'s messages `after` carries unchanged from its first, as the model reads them (`readOf`): undefined
@@ -789,14 +798,8 @@ export function responsesInputAfter(earlier: BilledRequest, body: Record<string,
   if (added === undefined) return undefined;
   const most = responsesAdded(added, body.model);
   if (most === undefined) return undefined;
-  let reasoning = 0;
-  if (plain(earlier.clientBody)) {
-    const input = list(body.input);
-    for (const item of input.slice(0, input.length - added.length)) {
-      if (plain(item) && item.type === "reasoning") reasoning += Buffer.byteLength(JSON.stringify(item));
-    }
-  }
-  return earlier.inputTokens + reasoning + most;
+  const input = list(body.input);
+  return earlier.inputTokens + sharedReasoningBytes("responses", input, input.length - added.length, plain(earlier.clientBody)) + most;
 }
 
 /** The most input the items `added` can be billed for: their bytes, each image at the most it is billed as in place of its
@@ -819,8 +822,9 @@ export function responsesInputMark(body: Record<string, unknown>, count = list(b
  *  input item of it, unchanged and first, under the same fields. */
 export function responsesInputAfterMark({ mark, inputTokens }: RecordedRequest, body: Record<string, unknown>): number | undefined {
   if (!tokens(inputTokens) || responsesInputMark(body, mark.items)?.hash !== mark.hash) return undefined;
-  const added = responsesAdded(list(body.input).slice(mark.items), body.model);
-  return added === undefined ? undefined : inputTokens + added;
+  const input = list(body.input);
+  const added = responsesAdded(input.slice(mark.items), body.model);
+  return added === undefined ? undefined : inputTokens + sharedReasoningBytes("responses", input, mark.items, mark.noted) + added;
 }
 
 /** The conversation a Gemini `generateContent` `body` is a request of (ProviderPolicy.conversationOf): a hash of every

@@ -209,6 +209,8 @@ for (const [name, api] of Object.entries(APIS)) {
     assert.equal(first.asked[0].noted, true);
     assert.equal(await first.send(next), 400);
     assert.equal(pause.code, 'spend_cap_reached');
+    assert.equal(pause.forGood, false);
+    assert.equal(first.bounds()[1].by, 'earlier');
     assert.equal(first.asked[1].inputTokensMax, bound);
     cap = pause.figures.leastCapUsd;
     const resumed = await processOn(t, store, options);
@@ -232,6 +234,18 @@ for (const [name, api] of Object.entries(APIS)) {
     assert.deepEqual(marks, [expected, expected]);
   });
 
+  test(`${name}: the mark reflects a note dropped at admission`, async (t) => {
+    const store = await sentBefore(t, {
+      body, policy, billed, note: () => 'Finish.',
+      admit: () => ({ holdUsd: 1, withoutNote: true }),
+    });
+    const records = await store.read('chat:c');
+    assert.deepEqual(records.find((r) => r.kind === RUNNER_RECORDS.request).data.inputMark, { ...api.mark(body), noted: false });
+    const resumed = await processOn(t, store, { policy });
+    assert.equal(await resumed.send(next), 200);
+    assert.equal(resumed.asked[0].inputTokensMax, base);
+  });
+
   test(`${name}: only an explicit false excludes shared reasoning on restart`, async (t) => {
     const source = await sentBefore(t, { body, policy, billed });
     const mark = api.mark(body);
@@ -239,6 +253,7 @@ for (const [name, api] of Object.entries(APIS)) {
     assert.deepEqual(records.find((r) => r.kind === RUNNER_RECORDS.request).data.inputMark, { ...mark, noted: false });
     for (const noted of [false, true, undefined, null, 'false']) {
       const saved = noted === undefined ? mark : { ...mark, noted };
+      assert.equal(api.afterMark({ mark: saved, inputTokens: billed }, next), noted === false ? base : bound);
       const store = await withMark(source, saved);
       const resumed = await processOn(t, store, { policy });
       assert.equal(await resumed.send(next), 200);

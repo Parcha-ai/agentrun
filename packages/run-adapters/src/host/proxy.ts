@@ -2960,6 +2960,8 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         boundBy = "recorded";
       }
     }
+    // Of the body its client sent, before any note: the note is not in the client's next request.
+    const inputMark = ownModel && !route.free && inputTokensMax !== undefined ? inputMarkOf(policy, body, say) : undefined;
     /** Its place among the session's requests on its own model, for the input bound's log line (below). */
     const ownIndex = ownModel ? ++ownRequests : undefined;
     const { inputTokensAgain, inputTokensCached, inputTokensCachedUntil } = retryAndCacheMeasurement({
@@ -2983,9 +2985,6 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         inputSize = inputSize.by === "local" ? { by: "local", n: inputSize.n + (inputTokensMax! - inputTokensMaxWithoutNote!) } : textInputSize(policy, body, sent, byteBound! + (inputTokensMax! - inputTokensMaxWithoutNote!));
       }
     }
-    // A note can remove reasoning from the bill. Leave no mark for a later process to reuse, even if
-    // admission subsequently drops the note: the request record is made during admission.
-    const inputMark = !plainPair && ownModel && !route.free && inputTokensMax !== undefined ? inputMarkOf(policy, body, say) : undefined;
     // This request's own admission, handed back to its booking (requests may be in flight together).
     let ticket: unknown;
     // The note, if this request carries it, is its admission's from here: given back by a refusal, else told if it is answered.
