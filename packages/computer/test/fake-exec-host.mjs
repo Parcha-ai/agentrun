@@ -94,6 +94,7 @@ export function fakeExecHost(options = {}) {
 			};
 			child.stdout.on("data", toOut);
 			child.stderr.on("data", toErr);
+			const gone = new Promise((done) => child.once("exit", done));
 			const timer = commandTimeoutMs === undefined ? undefined : setTimeout(() => child.kill("SIGKILL"), commandTimeoutMs);
 			const exited = new Promise((done) => {
 				child.on("error", () => done(127));
@@ -130,7 +131,11 @@ export function fakeExecHost(options = {}) {
 				},
 				wait: () => exited,
 				async kill() {
-					if (!killDetaches) child.kill("SIGKILL");
+					// A host's kill() answers once the process has ended.
+					if (!killDetaches) {
+						child.kill("SIGKILL");
+						await gone;
+					}
 					out.end();
 					err.end();
 				},
