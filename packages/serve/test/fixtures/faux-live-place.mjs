@@ -2,7 +2,7 @@
 // many answers it has given: "look" reads the shared place, "script" tries to from a program, "ask" asks in words,
 // "ask live" for the shared place again, "fetch" makes a call the test has set to wait for an approval, and "told" ends
 // with what the last look read, a place of just now or that none is shared, "heard" with what the last
-// message said of the place, and any other text is its last answer. That it was called for a step is a file there too,
+// message said of the place, "words" with each "Word" and its number in any message to it, and any other text is its last answer. That it was called for a step is a file there too,
 // `called-` and the step's name.
 import { readFile, writeFile } from "node:fs/promises";
 
@@ -30,6 +30,7 @@ export default async function reply(context, faux) {
       const said = text(context.messages.findLast((m) => m.role === "user"));
       return faux.message(said.includes("person_location") ? "To read." : /latitude 52\.52.*It is this one place/.test(said) ? "One place." : "Nothing.");
     }
+    if (step === "words") return faux.message(context.messages.filter((m) => m.role === "user").flatMap((m) => text(m).match(/Word \d+/g) ?? []).join(", ") || "No word.");
     if (step) return faux.message(step);
     await new Promise((resolve) => setTimeout(resolve, 20));
   }

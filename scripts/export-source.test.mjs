@@ -483,14 +483,14 @@ test('the inventory reads the pinned OpenCode binaries as MIT, flags nothing for
     await f.run('--inventory-only');
     return readFile(join(f.root, 'docs/dependencies.md'), 'utf8');
   };
-  const pinned = await inventory('1.19.5');
+  const pinned = await inventory('1.19.6');
   assert.deepEqual(
-    [/\| opencode-linux-x64 \| 1\.19\.5 \| MIT \|/.test(pinned), /opencode-linux-x64@1\.19\.5:\*\* UNKNOWN/.test(pinned)],
+    [/\| opencode-linux-x64 \| 1\.19\.6 \| MIT \|/.test(pinned), /opencode-linux-x64@1\.19\.6:\*\* UNKNOWN/.test(pinned)],
     [true, false],
     'the pinned binary reads MIT and is not flagged',
   );
-  const bumped = await inventory('1.19.6');
-  assert.match(bumped, /opencode-linux-x64@1\.19\.6:\*\* UNKNOWN — Missing license metadata/, 'a bumped binary is read as its manifest says, and flagged until checked');
+  const bumped = await inventory('1.19.7');
+  assert.match(bumped, /opencode-linux-x64@1\.19\.7:\*\* UNKNOWN — Missing license metadata/, 'a bumped binary is read as its manifest says, and flagged until checked');
 });
 
 // An auth library names a test runner as an optional peer; the lock records the runner because the repository develops with it,

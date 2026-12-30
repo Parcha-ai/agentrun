@@ -310,16 +310,17 @@ test("fitArgs never makes an argument list longer: one within a marker's length 
 /** A server for finalFilesOf's reads, answering each `?cut=run` path as `answers` says: `stall` sends its head and a
  *  first part, then nothing; `old` the text with no cut mark (a server that doesn't know the cut); a number that status;
  *  any other string the text, marked as the cut. Each request's path is kept in `asked`, and `closed` counts the
- *  requests whose connection the client closed. */
+ *  stalled requests whose connection closed. */
 async function filesServer(t, answers) {
   const asked = [];
   let closed = 0;
   const server = createServer((req, res) => {
     asked.push(req.url);
-    req.socket.on("close", () => { closed++; });
     const name = decodeURIComponent(req.url.replace(/^\/v2\/runs\/r1\/files\//, "").replace(/\?cut=run$/, ""));
     const answer = req.url.endsWith("?cut=run") ? answers[name] : 404;
     if (answer === "stall") {
+      // The stalled ones alone: another connection, kept alive and idle, closes by itself a few seconds later.
+      req.socket.on("close", () => { closed++; });
       res.writeHead(200, { "content-type": "text/plain; charset=utf-8", "x-agentrun-cut": "run" });
       return void res.write("the first part ");
     }
@@ -343,8 +344,8 @@ test("a final file whose server stalls mid-body is cut at the read's bound, and 
   assert.ok(took >= 450 && took < 5_000, `cut at the bound: ${took} ms`);
   assert.deepEqual(files, [{ name: "a-stalls-cut.txt", bytes: 5 }, { name: "b-cut.txt", bytes: 13, text: "the next file" }, { name: "c-cut.txt", bytes: 14 }, { name: "d-cut.json", bytes: 15 }]);
   assert.deepEqual(asked, ["a-stalls.txt", "b.txt", "c.txt", "d.json"].map((name) => `/v2/runs/r1/files/${name}?cut=run`), "every read through the run's cut");
-  await new Promise((resolve) => setTimeout(resolve, 100));
-  assert.ok(closed() >= 1, "the stalled read's connection is closed");
+  for (const end = Date.now() + 20_000; closed() < 1 && Date.now() < end; ) await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.ok(closed() >= 1, "the stalled read's connection is closed (waited up to 20 s for it to close)");
 });
 
 test("the files' budget is in UTF-8 bytes: a text past it in bytes is left out, under it in characters or not, and the next file is read", { timeout: 30_000 }, async (t) => {

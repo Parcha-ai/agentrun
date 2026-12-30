@@ -135,8 +135,8 @@ export interface RunAttemptRow {
   readonly attempt: number;
   /** Why the attempt before was cut; null on a turn's first attempt. */
   readonly cause: AttemptCause | null;
-  /** Why this claim let the run go with its turn unfinished (`drain`, `retry`, `lease_lapse`); null while it holds the
-   *  run, and when it ended the turn (an answer, a park, the run's end) or died without a word. */
+  /** Why this claim let the run go with its turn unfinished (`drain`, `retry`, `lease_lapse`); provisional during a
+   *  shutdown, null when it ended the turn (an answer, a park, the run's end) or died without a word. */
   readonly cut: Exclude<AttemptCause, "crash"> | null;
   readonly runner: string;
   readonly from: RunState;
@@ -155,14 +155,17 @@ export interface HeldClaim {
   readonly leftAt: number | null;
 }
 
-/** Each claim of a run, its turn and attempt (RunAttemptRow): written in the claim's own transaction, its `cut` in its
- *  release's. The source-project recovery read also uses the actual claim identity and journal boundary to report a
+/** Each claim of a run, its turn and attempt (RunAttemptRow): written in the claim's own transaction. A
+ *  release settles any provisional drain cut. The source-project recovery read also uses the actual claim identity and journal boundary to report a
  *  terminal attempt with no checkpoint; it never infers a completed capture or retries work from these rows. */
 export interface RunAttempts {
   /** The claim at `epoch` lost its lease while its runner was there (runner.ts loseClaim): its cut, and the cause of the
    *  claim that took the run over from it if that one was read as a crash. Unfenced and idempotent: a cut already said, or
    *  a claim with no row, is left as it is. */
   lapsed(runId: string, epoch: number): Promise<void>;
+  /** The claims still working at the end of a drain. Record their cut even if shutdown outlasts the
+   *  runner, correcting a takeover that already read a crash. Each claim's own release or end wins. */
+  drained(claims: readonly Pick<Claim, "runId" | "epoch">[]): Promise<void>;
   /** The run's claims, by epoch. */
   forRun(runId: string): Promise<RunAttemptRow[]>;
   /** An ended or stopped run's claims, by epoch; [] for any other run, and for claims that kept no row. */
@@ -505,9 +508,6 @@ export function tombstoneMetrics(metrics: unknown, kept: PurgeKept): Record<stri
   return out;
 }
 
-/** A census as an end writes it (RunPatch.census), and what its launch held when it was made. */
-export type CensusWrite = { readonly json: string } & ({ readonly sealed: Uint8Array } | { readonly sealed: null; readonly before: string });
-
 /** What a runner may change on its run's row, under its claim. A final state with no `endedAt` is stamped now. */
 export interface RunPatch {
   readonly state?: RunState;
@@ -532,9 +532,8 @@ export interface RunPatch {
   readonly keepsEnd?: boolean;
   /** A final patch's census (run-census.ts): where in the run's files the secrets its launch holds sit, made under the
    *  launch's `sealed` bytes as they were then. The end that erases them writes it as the launch's census when its sealed
-   *  bytes are still those, else the marker "unscanned" (refuseLeftovers), as it does for an end with none. `sealed` null:
-   *  one made for a launch that held none, written while it holds none and its census is still `before`. */
-  readonly census?: CensusWrite;
+   *  bytes are still those, else the marker "unscanned" (refuseLeftovers), as it does for an end with none. */
+  readonly census?: { readonly json: string; readonly sealed: Uint8Array };
   /** A final patch whose end could not read its cost or metrics in time (written unknown: loop.ts END_PATCH_UNKNOWN): its
    *  repair's mark (store/end-repair-mark.ts), pending, written in this same commit under endRepairKey at the ended row's
    *  epoch, from the store's clock to `forMs` on. So no reader sees the end without it, and a runner gone before its
@@ -1647,10 +1646,8 @@ export interface Runs {
    *  in one statement: only while the launch's census is still exactly `over.json` and it holds no sealed secrets.
    *  "written"; "waiting" when nothing was written and the launch still holds `over.sealed` (the end that writes the
    *  marker has not landed yet), or that end landed as this looked, so another try writes; "moved" otherwise (a message
-   *  sealed secrets again, a later end or another count wrote the census, the run is gone): a count made for one marker never replaces another census.
-   *  `follows`: `census` is `over.json`, itself a census, with more files counted for the values that end erased, so it is
-   *  written whatever the launch holds sealed since. */
-  recensus(runId: string, census: string, over: { readonly json: string; readonly follows?: true } & (CensusWrite | { readonly sealed?: undefined })): Promise<"written" | "waiting" | "moved">;
+   *  sealed secrets again, a later end or another count wrote the census, the run is gone): a count made for one marker never replaces another census. */
+  recensus(runId: string, census: string, over: { readonly json: string; readonly sealed?: Uint8Array }): Promise<"written" | "waiting" | "moved">;
   /** The learning deadlines (ms) of those of `runIds` that are learning children (a check's replay run, an audit's shadow
    *  run): its launch's replay or audit `deadline_at` (run-launch.ts Replay.deadlineAt). One read for every id, projecting
    *  the deadline and collecting the IDs that opted into live time samples in the same batch. A run that is no
@@ -1701,12 +1698,13 @@ export interface Runs {
    *  `scope` selects, before the limit, the runs the Agent Factory shows, never an imported one: `active`, every
    *  execution still going (a resumable agentic stop and a built-in learning run included); `review`, unarchived ended
    *  escalations and failures. `needs_person` returns unarchived candidates for the page to check against fresh summaries
-   *  and wakes, including completions only for escalations and runs with their own wakes.
+   *  and wakes, including completions only for escalations and runs with their own wakes. `failedSince` (ms), with
+   *  `needs_person` alone: no failed run that ended before it, or, with no end on its row, started before it.
    *  `before` is an exclusive keyset boundary in descending (startedAt, id) order. `workspace`:
    *  only the runs in it (Runs.workspace: the run's own, else its agent's). `caller`: only the runs whose launch body names
    *  that caller (RunLaunch.caller, run-caller.ts), the one read learning makes of an agent's runs; not given, every
    *  caller's and none's. */
-  list(filter: { agentId?: string; revisionId?: string; state?: RunState; archived?: boolean; labels?: RunLabels; disk?: string | null; limit?: number; purged?: boolean; scope?: "active" | "review" | "needs_person"; before?: { startedAt: number; id: string }; workspace?: string; caller?: string }): Promise<RunRow[]>;
+  list(filter: { agentId?: string; revisionId?: string; state?: RunState; archived?: boolean; labels?: RunLabels; disk?: string | null; limit?: number; purged?: boolean; scope?: "active" | "review" | "needs_person"; failedSince?: number; before?: { startedAt: number; id: string }; workspace?: string; caller?: string }): Promise<RunRow[]>;
   /** A page of a runs list, in one read: newest first, `offset` rows on, at most `limit`, and whether more follow (`more`).
    *  Each with its listing as its row keeps it (RUN_LISTING_COLUMNS: null while none has been built), whether that is
    *  behind, and its agent's archive time. `archived` filters on the run's archive or its agent's (true: either; false:
@@ -3011,6 +3009,9 @@ export interface Store {
   /** The run's steer and deny commands that were refused (its end, a cancel that won them, a runner's refusal), in id
    *  order: the rows a person's message wrote among them (store-view.ts refusedMessagesOf). */
   refusedMessages(runId: string): Promise<Command[]>;
+  /** The untaken messages a stop of run `runId`, asked and not yet ended, will open it again for, by id (run-patch.ts
+   *  opensAfterStop). */
+  opensAfterStop(runId: string): Promise<readonly number[]>;
   /** The newest pause or resume request accepted for the run, without reading its command history. */
   pauseRequest(runId: string): Promise<PauseRequest>;
   /** Every run's commands with an id above its own cursor, in id order, in one read: a runner's poll of all it holds. A run

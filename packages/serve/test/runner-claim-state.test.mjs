@@ -31,6 +31,7 @@ for (const [scenario, expected] of cases) {
     const released = Promise.withResolvers();
     let rows = [];
     let lapse;
+    let marked; // The close's write of its drain: real I/O, which the test's clock doesn't wait for.
     const store = {
       ...observed(raw, recorder()),
       renewMany: async () => [{ kind: "busy" }],
@@ -46,6 +47,10 @@ for (const [scenario, expected] of cases) {
           trace.push("lapse");
           lapse = raw.runAttempts.lapsed(id, epoch);
           return lapse;
+        },
+        drained(claims) {
+          marked = raw.runAttempts.drained(claims);
+          return marked;
         },
       },
       async flush() {
@@ -160,8 +165,9 @@ for (const [scenario, expected] of cases) {
       await released.promise;
     }
     await closing;
+    await marked;
     const attempts = await server.runAttempts.forRun("run-1");
-    const cut = scenario === "loss then teardown" ? "lease_lapse" : expected.includes("release:retry") ? "retry" : null;
+    const cut = scenario === "loss then teardown" ? "lease_lapse" : scenario === "silent close" ? "drain" : expected.includes("release:retry") ? "retry" : null;
     assert.deepEqual(attempts.map((a) => [a.epoch, a.cut]), [[1, cut]]);
     assert.deepEqual(trace, expected);
   });

@@ -512,3 +512,21 @@ for (const [whose, how] of [['a person\'s', undefined], ['the host\'s own', { or
   assert.ok(foldSession('cm', await store.read('cm')).placed.has('steer-cm'));
   await a.close();
 });
+
+test('an unidentified user item cannot account for a steer with the same words', async () => {
+  const { NativeJournal } = await import('@parcha/agentrun-kernel/process');
+  const { owedSubmissions } = await import('../dist/harness.js');
+  const { rolloutStream, summarizeRollout } = await import('../dist/rollout.js');
+  const store = memorySessionStore();
+  const drive = await openDrive({ writer: await store.open('k'), signal: new AbortController().signal });
+  await drive.submit({ id: 's1', kind: 'steer', text: 'go on' });
+  await placeSubmissions(drive, drive.pending());
+  const journal = new NativeJournal(drive);
+  const lines = [
+    JSON.stringify({ type: 'session_meta', payload: { id: 'thread' } }),
+    JSON.stringify({ type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'go on' }] } }),
+  ];
+  for (const line of lines) journal.append(rolloutStream('thread'), line);
+  await journal.flush();
+  assert.deepEqual(owedSubmissions(drive.state(), ['s1'], summarizeRollout(lines)).map((s) => s.id), ['s1']);
+});

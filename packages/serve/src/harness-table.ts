@@ -225,7 +225,7 @@ export type HarnessTableModule = { entries(builtins: Readonly<Record<string, Har
 //    pi:           n=1 106, 106; n=3 96, 99 MB a run → 128 (+21%)
 //    codex:        n=1 132, 143; n=3 120, 131 MB a run → 192 (+34%)
 //    claude-agent: n=1 215, 208; n=3 211, 208 MB a run → 288 (+34%)
-//    opencode:     n=1 524, 501; n=3 509, 514 MB a run → 704 (+34%), measured the same way 2026-11-04 on the pinned
+//    opencode:     n=1 524, 501; n=3 509, 514 MB a run → 704 (+34%), measured the same way 2026-11-04 on
 //                  OpenCode 1.19.5 (its own process, a Bun binary, is most of it; at a 1024M limit two runs were
 //                  OOM-killed, and at 512M one short run completed)
 //  The margin covers a longer conversation than the probe's three steps; the CLI harnesses (codex, claude-agent) grow

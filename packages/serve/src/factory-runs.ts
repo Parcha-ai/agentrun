@@ -1,7 +1,7 @@
 // Read-only factory pages over the ordinary run store. Scope is selected in SQL before any journal is read; the
 // keyset cursor is bound to its filters so rows ending or new runs starting cannot shift an offset page.
 import { ApiError } from "./errors.js";
-import { limitOf } from "./http-list-params.js";
+import { failedSinceElsewhere, instantParam, limitOf } from "./http-list-params.js";
 import { labelFilter } from "./run-labels.js";
 import type { RunRow, Store } from "./store/store.js";
 import type { Pending } from "./run-view.js";
@@ -10,8 +10,8 @@ import { interrupted, pageWakes } from "./run-wake-view.js";
 import { ID } from "./validate.js";
 
 export type FactoryScope = NonNullable<Parameters<Store["runs"]["list"]>[0]["scope"]>;
-/** `label`: the `<key>:<value>` the page is narrowed to, as it was asked. */
-type Filters = { scope: FactoryScope; agent?: string; revision?: string; label?: string };
+/** `label`: the `<key>:<value>` the page is narrowed to, as it was asked. `failed_since`: the instant, in ms. */
+type Filters = { scope: FactoryScope; agent?: string; revision?: string; label?: string; failed_since?: number };
 type Cursor = Filters & { version: 1; before: { startedAt: number; id: string } };
 const NEEDS_PERSON_BATCHES = 5;
 const badCursor = () => new ApiError("bad_request", "cursor is not a factory cursor for these filters");
@@ -22,10 +22,10 @@ function cursorOf(text: string | null, filter: Filters): Cursor["before"] | unde
   let value: Cursor;
   try { value = JSON.parse(Buffer.from(text.slice(8), "base64url").toString("utf8")) as Cursor; }
   catch { throw badCursor(); }
-  if (!value || value.version !== 1 || value.scope !== filter.scope || value.agent !== filter.agent || value.revision !== filter.revision || value.label !== filter.label
+  if (!value || value.version !== 1 || value.scope !== filter.scope || value.agent !== filter.agent || value.revision !== filter.revision || value.label !== filter.label || value.failed_since !== filter.failed_since
     || !value.before || !Number.isSafeInteger(value.before.startedAt) || value.before.startedAt < 0
     || typeof value.before.id !== "string" || !ID.test(value.before.id)
-    || Object.keys(value).some((key) => !["version", "scope", "agent", "revision", "label", "before"].includes(key))
+    || Object.keys(value).some((key) => !["version", "scope", "agent", "revision", "label", "failed_since", "before"].includes(key))
     || Object.keys(value.before).some((key) => !["startedAt", "id"].includes(key))) throw badCursor();
   return value.before;
 }
@@ -59,11 +59,13 @@ export async function factoryRunsPage(
   const limit = limitOf(url.searchParams.get("limit"), 50);
   // Once, as the plain list takes it (runListFilters).
   const labels = labelFilter(url.searchParams.getAll("label"));
-  const bound = { ...ids, scope, ...(labels ? { label: url.searchParams.get("label")! } : {}) } satisfies Filters;
+  if (scope !== "needs_person" && url.searchParams.has("failed_since")) throw failedSinceElsewhere();
+  const failedSince = instantParam(url, "failed_since");
+  const bound = { ...ids, scope, ...(labels ? { label: url.searchParams.get("label")! } : {}), ...(failedSince !== undefined ? { failed_since: failedSince } : {}) } satisfies Filters;
   const before = cursorOf(url.searchParams.get("cursor"), bound);
   const observed_at = new Date(now()).toISOString();
   const list = (before: Cursor["before"] | undefined) => store.runs.list({
-    scope, agentId: filter.agent, revisionId: filter.revision, ...(workspace !== undefined ? { workspace } : {}), ...(labels ? { labels } : {}), before, limit: limit + 1,
+    scope, agentId: filter.agent, revisionId: filter.revision, ...(workspace !== undefined ? { workspace } : {}), ...(labels ? { labels } : {}), ...(failedSince !== undefined ? { failedSince } : {}), before, limit: limit + 1,
   });
   const cursor = ({ startedAt, id }: RunRow) =>
     `factory.${Buffer.from(JSON.stringify({ version: 1, ...bound, before: { startedAt, id } } satisfies Cursor)).toString("base64url")}`;
