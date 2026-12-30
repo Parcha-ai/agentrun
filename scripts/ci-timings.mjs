@@ -1,5 +1,5 @@
 // Rewrites scripts/ci-timings.json, the weights scripts/ci-plan.mjs shards by, from CI job logs (Blacksmith runners).
-//   node scripts/ci-timings.mjs <job log>...
+//   node scripts/ci-timings.mjs <job log>... <results>.ndjson...
 // A log is a job's raw log (`gh api repos/<owner>/<repo>/actions/jobs/<id>/logs`): test shards and pi parts, from runs
 // in the merge queue (every test, on the Blacksmith runners a pull request's shards also run on; a log from GitHub's runners
 // would weigh the files for a runner the plan is not balanced for). For each suite a log runs, it reads node --test's TAP or spec
@@ -10,6 +10,10 @@
 // a shard whose wall is one long file reads low), the wall of each suite scripts/ci-shards.json runs whole, and each
 // type-check. A test whose name
 // matches no file, or several, is left out: its file keeps its suite's median weight, as a new file does.
+// The results a shard keeps (the artifacts test-results-<shard>, each suite's <shard>.<suite>.ndjson) name the file of every
+// test, so they set the weight of each file they hold, over the logs' names: a file whose tests are named by a template, or
+// like another file's, had next to none, and message-at-approval and question-beside-a-tool (700 s of tests each) were dealt
+// as if they took a minute.
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { isMain } from './is-main.mjs';
@@ -156,6 +160,34 @@ export function timingsOf(root, texts, { config } = readConfig(root)) {
   return { parallelism: out(parallelism, ninetieth), walls: out(walls), typecheck: out(typecheck), files: out(files) };
 }
 
+/** Each test file's seconds from results files' texts (packages/serve/scripts/test-run-reporter.mjs), the median over the
+ *  texts that hold it: the times of its tests and suites that no other one holds. A suite's time is its own, whatever it
+ *  runs side by side, and a test's has its subtests' in it. */
+export function keptTimes(root, texts) {
+  const runs = new Map(), paths = new Map();
+  // The runner's absolute path, from the first folder this checkout has too.
+  const here = (file) => {
+    if (!paths.has(file)) {
+      const parts = file.split('/').filter(Boolean);
+      paths.set(file, parts.map((_, at) => parts.slice(at).join('/')).find((path) => existsSync(join(root, path))));
+    }
+    return paths.get(file);
+  };
+  for (const text of texts) {
+    const files = new Map();
+    for (const line of text.split('\n').filter(Boolean)) {
+      const { type, of, nesting, ms } = JSON.parse(line);
+      if ((type !== 'pass' && type !== 'fail') || !of) continue;
+      if (nesting === undefined) throw new Error('these results do not say which test holds which (kept before the reporter wrote `nesting`): take a newer run\'s');
+      if (nesting) continue;
+      const path = here(of);
+      if (path) files.set(path, (files.get(path) ?? 0) + ms / 1000);
+    }
+    for (const [path, seconds] of files) runs.set(path, [...(runs.get(path) ?? []), seconds]);
+  }
+  return Object.fromEntries([...runs].map(([path, seconds]) => [path, tenths(median(seconds))]));
+}
+
 /** `measured` file weights, plus each of `previous`'s that the logs did not measure and whose file still exists
  *  (`exists(path)`): a test whose names the logs credit to no file (a name built at run time, say) keeps the weight it
  *  had, never its suite's median, which can be a tenth of it. A file that is gone drops out. */
@@ -166,14 +198,16 @@ export function carriedOver(previous, measured, exists) {
 }
 
 if (isMain(import.meta)) {
-  const logs = process.argv.slice(2);
-  if (!logs.length) { console.error('usage: node scripts/ci-timings.mjs <job log>...'); process.exit(2); }
+  const given = process.argv.slice(2), kept = given.filter((path) => path.endsWith('.ndjson')), logs = given.filter((path) => !kept.includes(path));
+  // The logs alone would put back the weights by name, next to none for a file whose names they cannot credit.
+  if (!logs.length || !kept.length) { console.error('usage: node scripts/ci-timings.mjs <job log>... <results>.ndjson...'); process.exit(2); }
   const root = process.cwd();
   const timings = timingsOf(root, logs.map((path) => readFileSync(path, 'utf8')));
+  Object.assign(timings.files, keptTimes(root, kept.map((path) => readFileSync(path, 'utf8'))));
   const previousPath = join(root, 'scripts', 'ci-timings.json');
   const previous = existsSync(previousPath) ? JSON.parse(readFileSync(previousPath, 'utf8')).files : undefined;
   timings.files = carriedOver(previous, timings.files, (path) => existsSync(join(root, path)));
   const about = 'Seconds on a Blacksmith runner (the merge queue\'s), medians over CI job logs, written by scripts/ci-timings.mjs: files, each test file\'s own time; parallelism, a suite\'s file total over its wall time (90th percentile); walls, a suite run as a whole; typecheck, a workspace\'s type-check in a pi part.';
   writeFileSync(join(root, 'scripts', 'ci-timings.json'), `${JSON.stringify({ about, ...timings }, null, 1)}\n`);
-  console.log(`scripts/ci-timings.json: ${Object.keys(timings.files).length} files, ${Object.keys(timings.parallelism).length} suites, ${Object.keys(timings.typecheck).length} type-checks, from ${logs.length} logs`);
+  console.log(`scripts/ci-timings.json: ${Object.keys(timings.files).length} files, ${Object.keys(timings.parallelism).length} suites, ${Object.keys(timings.typecheck).length} type-checks, from ${logs.length} logs and ${kept.length} results files`);
 }
