@@ -15,6 +15,7 @@ LABEL = {"made-by": "rereview"}  # on every run: the clean-up takes these alone
 TOOLS = ["bash"]  # all the agent may have, and that with the reading policy: a list of what is allowed
 MESSAGE = 19000  # characters; AgentRun takes 20,000 in one message, what is longer goes along as a file
 PART, FILES, BIG, CODE_LINES = 45 << 20, 20, 1 << 20, 3000  # a file's size and the number of files a run takes; past the lines one reader is not enough
+MOST_FOR_AN_APP = 3  # reviews of one commit; each push begins anew
 WRITERS = {"admin", "maintain", "write"}
 SECRET = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY|\b(?:sk|rk|pk)[-_](?:live|test|ant|proj|or)?[-_]?[A-Za-z0-9_-]{20,}|\bgh[pousr]_[A-Za-z0-9]{30,}|\bgithub_pat_\w{30,}|\bxox[abeoprs]-[\w-]{10,}|\bAKIA[0-9A-Z]{16}\b|\bAIza[\w-]{35}|\bey[JK][\w-]{10,}\.[\w-]{10,}\.[\w-]{10,}")
 SKIP = re.compile(r"(^|/)(tests?|__tests__|e2e|evals|fixtures|testdata|generated|dist|docs)/|\.(test|spec|gen|stories)\.|(^|/)test_|_test\.|lock(\.json|\.yaml)?$|\.(md|mdx|snap|svg|lock|json)$")
@@ -623,23 +624,26 @@ def main_run():
     except Stop as s: return print(NOT + ":", s)
     try: signed()
     except Stop as s: tell(gh, repo, n, f"{NOT}: {s}. Commit {head[:12]} has not been looked at."); raise  # a red job: without the key nothing is signed and nothing believed
-    people = People(gh, repo, conf("BOT_APPS").split()); T = voices = None
+    people = People(gh, repo, conf("BOT_APPS").split()); T = voices = None; L = []
     for _ in range(2):
         try:
             T = threads(gh, repo, n)
             for x in T: c = (x["comments"] or [{}])[0]; x["ours"] = stamp_of("finding", repo, n, c["body"], True) if str(c.get("by")) == me else None
+            L = [(y["body"], stamp_of("review", repo, n, y["body"], False)) for y in gh.pages(f"/repos/{repo}/pulls/{n}/reviews") if str(y["user"]["id"]) == me and y["body"]]
             voices = said_by_people(T, readers, people); break
-        except RuntimeError: time.sleep(5)  # without them nothing is "read already"; the job goes on and says so on the pull request
+        except RuntimeError: T = None; time.sleep(5)  # without them nothing is "read already"; the job goes on and says so on the pull request
     checks = [{"id": x["id"], "status": x["status"], "conclusion": x["conclusion"], "external_id": x.get("external_id")} for x in gh.pages(f"/repos/{repo}/commits/{head}/check-runs?filter=all&check_name={urllib.parse.quote(name)}") if x["app"]["id"] == int(conf("BOT_APP_ID"))]
     whole = f"whole:{head}:{onto}:{signed('check', repo, n, head, onto, voices)}"
     if done_already(checks, whole): return print("this commit is read")
+    if sum(bool(o) and o["read"] == head for _, o in L) >= MOST_FOR_AN_APP and _json(env("GITHUB_EVENT_PATH"))["comment"]["user"]["type"] == "Bot":  # two Apps that answer each other would never end
+        return tell(gh, repo, n, f"Commit {head[:12]} has been reviewed {MOST_FOR_AN_APP} times. An App gets no further review of it; a person who can write here does.")
     k = gh("POST", f"/repos/{repo}/check-runs", {"name": name, "head_sha": head, "status": "in_progress", "external_id": f"asked:{head}:{onto}"})["id"]
     with open(env("GITHUB_OUTPUT", os.devnull), "a") as o: o.write(f"check={k}\n")
     try:
         if T is None: raise Stop("GitHub did not list the threads")
         d = env("CODE_DIR"); known = lambda s: _have(d, s); fetch = lambda *s: git(d, "fetch", "-q", "--no-tags", "--no-recurse-submodules", "origin", *s)
         fetch(head, pull["base"]["sha"]); base = git(d, "merge-base", head, pull["base"]["sha"]).strip()
-        L = [(y["body"], stamp_of("review", repo, n, y["body"], False)) for y in gh.pages(f"/repos/{repo}/pulls/{n}/reviews") if str(y["user"]["id"]) == me and y["body"]]; own = [o for _, o in L if o and o["base"] == onto]
+        own = [o for _, o in L if o and o["base"] == onto]
         said = summaries(gh, repo, n, others) + [(o["when"], o["read"]) for o in own]
         ours = {o["read"] for o in own}; was = replaced(gh, repo, n); here = lambda s: known(s) or not _try(fetch, s)
         # One of this pull request's own commits, after a rebase too: in the branch, or read by us, which is signed, or under a head that GitHub says was replaced.

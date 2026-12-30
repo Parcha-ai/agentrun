@@ -243,6 +243,15 @@ class T(unittest.TestCase):
         """Without a limit for the day those that wait ask only for what is under way."""
         w = self.none(under_way=3); self.assertEqual(len(w.runs), 1); self.assertFalse([p for m, p, b in w.log if "/runs?" in p and "&status=" not in p]); self.assertIn(60, w.slept); self.assertNotIn(20, w.slept)
 
+    def test_who_asks_and_how_often(self):
+        """No bot starts a review but the Apps named, never the reviewer itself; and an App gets three of one commit, a person more."""
+        for uid in (ME, GR, 77): w = self.none(kind="Bot", uid=uid); self.assertEqual((w.runs, w.posted, w.closed), ([], [], []))
+        for kind, uid, times, key, runs in (("Bot", 33, 2, "x", 1), ("Bot", 33, 3, "x", 0), ("Bot", 33, 3, "y", 1), ("User", 5, 3, "x", 1), ("User", 5, 9, "x", 1)):
+            with self.subTest(kind=kind, times=times, key=key), tempfile.TemporaryDirectory() as t:
+                w = World(t); w.kind, w.uid = kind, uid; w.reviews = [{"user": {"id": ME}, "body": own_review(w.last), "submitted_at": "2026-03-01T00:00:00Z"}] + [{"user": {"id": ME}, "body": own_review(w.head, key=key), "submitted_at": "2026-03-02T00:00:00Z"}] * times
+                w.answer = A(earlier=[FIXED]); w.go(); self.assertIsNone(w.error); self.assertEqual(len(w.runs), runs)
+                if not runs: self.assertIn("An App gets no further review", w.told[0]); self.assertEqual(w.closed, [])  # the check of the last review stays
+
     def test_how_far_back(self):
         """Every review says from which commit on this reviewer has read, the third one too, and who read what came before."""
         a = self.world(); a.answer = A(earlier=[FIXED]); a.go(); b = a.posted[0]["body"]; self.assertIn(f"from `{a.last[:12]}` on. What came before `{a.last[:12]}` was read by the other reviewer", b); self.assertIn(a.last[:12], a.closed[0]["output"]["summary"]); self.assertEqual(state(b)["first"], a.last)
