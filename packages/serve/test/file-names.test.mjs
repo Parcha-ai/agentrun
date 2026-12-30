@@ -6,18 +6,19 @@ import { existsSync } from "node:fs";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
+import { policyEnv } from "../dist/bash-read-only.js";
 import { secretRedactor } from "../dist/runner/redact.js";
 import { fileNames, fileViews, FILE_NAMES_ANSWERED, FILE_NAMES_BYTES, FILE_NAMES_KEPT_MS, FILE_NAMES_MAX, LIST_COMMAND, namesOf, search } from "../dist/runner/file-names.js";
 import { scratch } from "./support.mjs";
 
-/** A shell in `folder` as the run's hands answer one; `ran` keeps each command. */
-function shell(folder) {
+/** A shell in `folder` as the run's hands answer one, with `env` besides; `ran` keeps each command. */
+function shell(folder, env = {}) {
   const ran = [];
   return {
     ran,
     exec: (command, { onOutput, timeoutS }, signal) => new Promise((resolve, reject) => {
       ran.push(command);
-      const child = spawn("bash", ["-c", command], { cwd: folder, signal, timeout: timeoutS * 1000 });
+      const child = spawn("bash", ["-c", command], { cwd: folder, env: { ...process.env, ...env }, signal, timeout: timeoutS * 1000 });
       for (const stream of ["stdout", "stderr"]) child[stream].setEncoding("utf8").on("data", (data) => onOutput({ stream, data }));
       child.on("error", reject).on("close", (code, killed) => resolve({ exitCode: code, signal: killed, timedOut: false }));
     }),
@@ -262,6 +263,16 @@ test("a filter whose name holds an equals sign is not run either", async (t) => 
   git("config", "filter.a=b.required", "true");
   await put("alpha.ts", "two\n");
   assert.deepEqual((await ask()).hunks[0].hunks[0].lines, ["-one", "+two"]);
+  assert.equal(existsSync(join(cwd, "ran")), false);
+});
+
+test("a run whose shell is held to reading keeps that policy's Git settings, and no filter runs", async (t) => {
+  const { git, put, cwd } = await checkout(t, { ".gitattributes": "*.txt -diff\n*.ts filter=custom\n", "a.txt": "one\n", "b.ts": "one\n" });
+  git("config", "filter.custom.clean", "touch ran; cat");
+  git("config", "filter.custom.required", "true");
+  for (const name of ["a.txt", "b.ts"]) await put(name, "two\n");
+  const { hunks } = await diffOf(shell(cwd, policyEnv("read-only")))();
+  assert.deepEqual(hunks.map(({ path, hunks: [one] }) => [path, one?.lines]), [["a.txt", ["-one", "+two"]], ["b.ts", ["-one", "+two"]]]);
   assert.equal(existsSync(join(cwd, "ran")), false);
 });
 

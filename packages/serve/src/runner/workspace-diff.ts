@@ -27,10 +27,11 @@ const COMMAND = `
 set -eo pipefail
 export LC_ALL=C GIT_OPTIONAL_LOCKS=0 GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ATTR_NOSYSTEM=1
-unset GIT_EXTERNAL_DIFF GIT_DIFF_OPTS GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS
+unset GIT_EXTERNAL_DIFF GIT_DIFF_OPTS GIT_CONFIG_PARAMETERS
 if [ ! -e .git ]; then [ ! -L repo ] && [ -d repo ] && cd repo || exit ${NO_CHECKOUT}; fi
 [ -e .git ] || exit ${NO_CHECKOUT}
-filters=0
+# Counted on after the settings the run's own shell policy gives git this way (bash-read-only.ts policyEnv): they stay.
+filters=\${GIT_CONFIG_COUNT:-0}
 g() {
   git --no-pager -c core.attributesFile=/dev/null -c core.hooksPath=/dev/null -c core.fsmonitor=false -c protocol.allow=never \\
     -c diff.autoRefreshIndex=false -c core.quotePath=true -c diff.submodule=short -c diff.context=3 "$@"
