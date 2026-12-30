@@ -900,6 +900,42 @@ test("a server that does not offer it removes what is left: after a store that f
   await stop();
 });
 
+test("a server that closes waits out a look for shared places that is under way, and looks no more", { timeout: 60_000 }, async (t) => {
+  const said = [];
+  let looking, letGo, closed;
+  const [looked, held, over] = [new Promise((resolve) => (looking = resolve)), new Promise((resolve) => (letGo = resolve)), new Promise((resolve) => (closed = resolve))];
+  const opened = async (options) => {
+    const store = await openStore(options);
+    const [all, close] = [store.settings.all.bind(store.settings), store.close.bind(store)];
+    store.settings.all = async (of) => {
+      if (of?.prefix !== liveKey("")) return all(of);
+      said.push("look");
+      const rows = await all(of);
+      looking();
+      await held;
+      said.push("looked");
+      return rows;
+    };
+    store.close = async () => {
+      said.push("closed");
+      closed();
+      return close();
+    };
+    return store;
+  };
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const server = await serve(t, { ...ON, runner: false, openStore: opened });
+  await looked;
+  const stopped = server.stop();
+  // A close that does not wait is there well before this.
+  await Promise.race([over, new Promise((resolve) => setTimeout(resolve, 2_000))]);
+  letGo();
+  await stopped;
+  t.mock.timers.tick(180_000);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(said, ["look", "looked", "closed"]);
+});
+
 test("another caller is told what one is told of a run there is none of", { timeout: 120_000 }, async (t) => {
   const { start, api } = await setup(t);
   const run = await start(live);

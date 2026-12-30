@@ -2749,7 +2749,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     refusal.cancel();
     await refusal.current;
   });
-  stops.unshift(startLiveSweep(store, liveOn));
+  const stopLiveSweep = startLiveSweep(store, liveOn);
+  stops.unshift(stopLiveSweep);
   const stopRerecord = startLedgerRerecord(store);
   stops.unshift(stopRerecord);
   stops.unshift(startNewRunnerWaits(store));
@@ -6059,6 +6060,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // No more tries at the reopened runs' ledger mark: a pass in flight ends before the store closes, and the next start
     // tries again.
     await stopRerecord();
+    // Nor a look for shared places whose time is over: one in flight ends first.
+    await stopLiveSweep();
     // A ChatGPT renewal OpenAI is answering saves its new pair first (renewalsStopped, above): none started since.
     await renewalsStopped;
     await uploadRetentionStopped;
