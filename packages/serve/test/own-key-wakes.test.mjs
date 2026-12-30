@@ -93,6 +93,8 @@ test("a run that got its first key by a message has one of its own from then on"
   assert.deepEqual([...new Set(at.paid())], ["server"]);
   assert.equal((await at.say({ model_key: KEYS.two })).status, 202);
   await at.turns(1);
+  // As every version wrote it for a person's key, so a wake finds the same on a row from before.
+  assert.deepEqual((await at.store.commands(at.run, 0)).findLast(({ kind }) => kind === "steer").body.goal, { host_key: false });
   const before = at.paid();
   await at.wake("w");
   assert.equal((await at.fired("w"))[0].reason, ERASED);
@@ -172,8 +174,10 @@ test("what counts is a key the run had, by its launch or by a message; never on 
   assert.equal(readLaunchBody(own).ownKey, true);
   assert.ok(!("own_key" in none), "a run without one keeps the launch it always had");
   const keyed = [{ body: { goal: { host_key: null } } }], plain = [{ body: { goal: {} } }, { body: {} }, {}];
+  // What an earlier version's rows hold: a person's key, its host's, and either beside words of its host's own.
+  const before = [{ host_key: false }, { host_key: true }, { host_key: false, by_host: true }, { host_key: true, by_host: true }].map((goal) => [none, [{ body: { goal } }], true]);
   const login = { kind: "host_login", provider: "chatgpt", connection_id: "conn-1", generation: 5 };
-  for (const [body, commands, needs] of [[own, [], true], [none, keyed, true], [none, plain, false], [{ ...own, model_access: login }, keyed, false], [null, keyed, false], [undefined, [], false]]) {
+  for (const [body, commands, needs] of [[own, [], true], [none, keyed, true], [none, plain, false], [{ ...own, model_access: login }, keyed, false], [null, keyed, false], [undefined, [], false], [none, [{ body: { goal: { by_host: true } } }], false], ...before]) {
     assert.equal(needsOwnKey(body, commands), needs, JSON.stringify([body, commands]));
   }
 });

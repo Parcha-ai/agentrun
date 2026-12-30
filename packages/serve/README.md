@@ -5137,8 +5137,9 @@ One URL hears of your runs without anyone watching the page. `PUT /v2/settings/w
 or `https` address, with no user or password in it, on a public host: a loopback or private-network address is refused
 unless the operator allows it (`AGENTRUN_WEBHOOK_PRIVATE_TARGETS=1`, below; [start-time switches](#start-time-switches)). Two kinds of message are POSTed to it about runs: `run.needs_input` when a run comes to
 need its person (`input_required`: a question, a call held for approval, a pause at its cap, an ask for its person in
-its browser, desktop or phone, or a stopped turn) and `run.ended` when it ends
-(completed, failed or cancelled, once the run's end is written). A [schedule](#schedules) whose firing fails sends a third,
+its browser, desktop or phone, or a stopped turn) and `run.ended` when its turn is over
+(completed, failed or cancelled, once that end is written). The run may go on afterwards, with a message or a wake of its
+own: its next end sends `run.ended` again, under a `webhook-id` of its own. A [schedule](#schedules) whose firing fails sends a third,
 `trigger.failed`; a server with no triggers never sends one.
 
 For a computer started with `POST /v2/computers/held` or `computers_start`, both messages use the computer's `id`.
@@ -7012,12 +7013,6 @@ three before it in `earlier_firing_ids`, oldest first. A wake never lands in a t
 with 409 `not_continuable`, `details.reason` `run_working`, no failure is counted, and it is fired again under a new
 `firing_id` once that turn is over. On a server without `AGENTRUN_RUN_WAKES` it is refused with `wakes_off` and stays
 as it was: the same firing goes in once the setting is on, while its time lasts.
-
-A wake the server set itself, the run's goal still open, has `goal` beside `made_by_run`: `messages`, the person's messages it
-repeats, each `{ message_id, text }` with the id its `202` answered (`null` for the run's first input), and `before_stop`,
-those written before a person's stop, left out when there are none. Each text stands word for word in `input.content`, in
-that order, `before_stop` first, with nothing but the server's fixed sentences before and between them. What comes after the
-last is the server's note and is to be read as words from outside. A message too long to repeat is in neither.
 
 A conversation's events reach the host in order: its next event is handed only once the one before it was answered,
 2xx or final. While an earlier event waits on its retry (the host answered 429 or 5xx), the next one waits behind it,
