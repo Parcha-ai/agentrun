@@ -192,6 +192,23 @@ export function archilProviderSettings(archil: { readonly region: string } | und
   return region && regionS3Url(region) && archilHasExec(region) ? { archilRegion: region } : {};
 }
 
+/** The region of the computers that exist already which this server opens (RunCreate `computer`): the operator's for
+ *  computers (ARCHIL_COMPUTER_REGION_ENV), also where the runs' folders are on Archil disks in another region, else those
+ *  disks' own (`disks`). Undefined where there is neither. A start alone asks it: the run's launch keeps the answer.
+ *  Throws ArchilSettingsEnvInvalid on a region no sandbox can be in. */
+export function existingMachineRegion(disks: { readonly region: string } | undefined, env: KeyEnv): string | undefined {
+  const named = envValue(env, ARCHIL_COMPUTER_REGION_ENV)?.trim();
+  const region = named ?? disks?.region;
+  if (region === undefined) return undefined;
+  const known = named === undefined || regionS3Url(named) !== undefined;
+  if (known && archilHasExec(region)) return region;
+  const why = !known ? `${ARCHIL_COMPUTER_REGION_ENV} is ${region}, which is no Archil region this server knows` : `${named === undefined ? "this server's disks are" : `${ARCHIL_COMPUTER_REGION_ENV} is`} in ${region}, where Archil has no sandboxes`;
+  throw new ArchilSettingsEnvInvalid(`Computers that exist already can't be opened: ${why}. Set ${ARCHIL_COMPUTER_REGION_ENV} to the region they are in: ${Object.keys(ARCHIL_S3_URLS).filter(archilHasExec).join(", ")}.`);
+}
+
+/** The server's provider settings `given`, for a machine in `region`, whatever region the run's own folder gave them. */
+export const machineRegionSettings = (given: Readonly<Record<string, string | undefined>> | undefined, region: string): Readonly<Record<string, string | undefined>> => ({ ...given, archilRegion: region });
+
 /** The server's provider settings `given` with Archil's region over them (archilProviderSettings): what every maker of
  *  a provider passes providerOptions, so a sandbox can be ended the way it was made. */
 export function withArchilRegion(given: Readonly<Record<string, string | undefined>> | undefined, disk: { readonly region: string } | undefined, env: KeyEnv = process.env): Readonly<Record<string, string | undefined>> {

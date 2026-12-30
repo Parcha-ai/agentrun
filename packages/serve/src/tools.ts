@@ -73,7 +73,7 @@ import type { Claim, Store } from "./store/store.js";
 import { type RunSignIn, runSignIn, verifyRunSignIn } from "./sign-ins-store.js";
 import { held } from "./runner/held.js";
 import { browserNoPerson, NO_PERSON_WORDS } from "./browser-no-person.js";
-import { askedWords, askParametersWith, type DeviceKind, prepareAsk, questionsOf } from "./questions.js";
+import { askedWords, askParametersWith, type DeviceKind, prepareAsk, questionsOf, unaskable } from "./questions.js";
 
 export const ASK_TOOL = "ask_person";
 /** Under `--faux` only: a module whose default export gives the browser's `{ computer, driver }` for the run's
@@ -98,6 +98,9 @@ const askTool = (kinds: readonly DeviceKind[]) => defineTool({
     const input = args as Record<string, unknown>;
     const questions = questionsOf(input, undefined, kinds);
     if (!questions.length) throw new Error("question is required");
+    // As a failed call this ends no turn: the agent asks again.
+    const wrong = unaskable(input, kinds);
+    if (wrong) return forModel(wrong, { isError: true });
     // With a wake standing the run sleeps rather than wait: the question is not asked, and as a failed call ends no turn.
     // Where that can't be read just now, it is asked.
     if (await held()?.wakeStands().catch(() => false)) return forModel(ASK_WITH_WAKE, { isError: true });

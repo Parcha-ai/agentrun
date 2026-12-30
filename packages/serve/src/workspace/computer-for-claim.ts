@@ -80,13 +80,14 @@ import { type AgentComputerHold, agentComputerOf, type AgentComputerSize, agentC
 import { claimCutClient, tripwireHeld, TripwireRefused, type TripwireWatch, tripwireWatch } from "../computer-calls.js";
 import { type AttachableComputer, type AttachCaller, MOUNT_AT, type MountCheck, type ReadBackOptions } from "./attach.js";
 import { type EmbeddedGrants, grantedDevice, grantsEmbedded } from "./embedded-grant.js";
+import { notOwnedWords, ownedFor, personOf } from "./owned-computers.js";
 import { type AttachedComputers, namesPaired, pairedProvider, scopedPairedWords, withPaired } from "./attached-computers.js";
 import { computerHold, type HeldComputer, heldHands } from "./computer-hold.js";
 import { launchFields, launchResult } from "./claim-launch-result.js";
 import { endingDeletes, figuresOf, type IntervalWrites, intervalWrites, stderrLog } from "./computer-intervals.js";
 import { byProvider, noteStart, type StartNote } from "./provider-last-start.js";
 import { bookOwed, type ComputeLedger, type ComputeMeter, computeMeter, type ComputeMeterOptions, teeMeter, unsized } from "../compute-cost.js";
-import { StoreLaunchMissing } from "../store/index.js";
+import { type OwnedComputerRow, StoreLaunchMissing } from "../store/index.js";
 import { readLaunchBody } from "../run-launch.js";
 import { bounded, capKeepKeyOf, capKeepOf, deleteKept, dropKept, endedOrRevoked, endKept, finishedKept, HANDOVER_KEEP_MS, heldElsewhere, keepKept, KEEP_MS, KEPT_DELETE_MS, type Kept, keptBy, type KeptHolder, keptTaken, KEPT_METHODS, type ParkCause, type ParkedEnd, ownUntil, pinnedOf, readKept, restoreKept, returningWords, stillKept, takeHandedOver, TAKE_PAUSED_MS, takeKept, takenOver, untakeKept, type Untold, waitingKept, wakingKept } from "./computer-kept.js";
 import { expiryResult, keeperResult, type KeptResult, noKeptReason, provesReplacement, replacementOf, restoredResult } from "./kept-result.js";
@@ -103,7 +104,7 @@ import type { LazySandbox, RunComputer, RunHold } from "./run-tools.js";
 import { logLine } from "../print.js";
 import type { DialHandover } from "../dial-handover.js";
 import { comeBack, dialedBack, type Ended, type Line, lineOf, RECONNECT, type ReconnectBounds, type Renewed, type Tried, within } from "./computer-reconnect.js";
-import type { CutCommand, RunnerClose } from "./open-commands.js";
+import type { CutCommand, LeftCommand, LeftEnd, RunnerClose } from "./open-commands.js";
 import { claimHolds, type CopyLost, FINAL_SYNC_MS, fencedStore, folderSaveFailedLine, type FolderStore, type HeldFolder, holdSynced, type StoredFolder, storedFolder, finalSyncFailedLine, type LostCopy, lostWithin, type ReleaseCopyBounds, type SyncHow } from "./synced-folder.js";
 import { asOwnWords, downAnswered, isOwnWords, isProviderError, ownWords, providerError, type ProviderAt, providerErrorClass, providerErrorWords, providerFailed, type ProviderTell, redactedProviderText, reworded } from "./provider-error-words.js";
 import { stepFrom, stepLine, stepMarks, stepNow } from "../step-marks.js";
@@ -352,6 +353,11 @@ export interface ComputerForClaimDeps {
    *  claim's Archil mount credential (Mode 2): the credential is this claim's to remove now (archil-claim.ts inherit),
    *  since this claim mints none. Absent: nothing was minted (Mode 1). */
   readonly inheritMount?: () => void;
+  /** Told before a sandbox its provider lost is made again with the run's folder mounted: the new one mounts under a
+   *  credential of its own, and the lost one's goes once it has (archil-claim.ts renew). Absent: revokeMount. */
+  readonly renewMount?: () => void;
+  /** Told once a new computer has the run's folder mounted (Mode 2): archil-claim.ts mounted. */
+  readonly folderMounted?: () => void;
   /** The kind of the run's computer an earlier claim's deny turned off for the run (runner/computer-journal.ts
    *  computerTurnedOff): this claim starts none, says so, and ends at once the one a park kept, its mount with it.
    *  Absent: the computer is on. */
@@ -429,6 +435,9 @@ export interface ClaimComputer {
    *  5 s at most, once a claim; nothing where the runner isn't closing, or the claim is lost. Absent: a claim with no
    *  computer of its own that runs any. */
   endCommands?(): Promise<readonly CutCommand[]>;
+  /** What became of the commands an earlier claim's runner did not see end (open-commands.ts OpenCommands.look): one still
+   *  running in this computer is ended. Asked once, before the run's model is told of their calls. Absent as `endCommands`. */
+  lookAtLeft?(left: readonly LeftCommand[]): Promise<readonly LeftEnd[]>;
   /** Strict durable folder sync for project checkpoints; distinct from metering settlement. */
   syncProject?(signal?: AbortSignal): Promise<void>;
   /** A synced folder's final sync (`provider`: the computer's), made once before the run's end or park is written (the
@@ -2448,6 +2457,17 @@ async function ownedStart(
   };
 }
 
+/** The person's computer this claim's setting names, where the run may have it: its own workspace and its agent's are the
+ *  owner's, and the owner started it (its launch's caller). Undefined for any other run, and for a held computer. */
+async function ownedForClaim(launch: ClaimLaunch, store: Pick<Store, "agents"> & { readonly runs?: Pick<Store["runs"], "workspace" | "launch"> }, deps: ComputerForClaimDeps): Promise<OwnedComputerRow | undefined> {
+  const owned = deps.attached?.owned;
+  if (owned === undefined || deps.noFolder || store.runs === undefined || launch.agentId === undefined) return undefined;
+  const setting = await settingOf(launch, store);
+  if (!setting || !namesPaired(setting)) return undefined;
+  const [workspace, agentWorkspace, { body }] = await Promise.all([store.runs.workspace(launch.runId), store.agents.workspace(launch.agentId), store.runs.launch(launch.runId)]);
+  return ownedFor(owned, setting.provider, { workspace, agentWorkspace, person: personOf((body as { caller?: string }).caller) });
+}
+
 /** The run's computer for this claim, started and registered; `{ computer: undefined }` for none. Throws with code
  *  computer_unavailable and the server's words when the agent's computer cannot be had here. */
 export async function computerForClaim(
@@ -2472,7 +2492,9 @@ export async function computerForClaim(
   const folderHeld: HeldFolder = { cut: new AbortController() };
   const table = deps.keyTable ?? KEY_TABLE;
   // The paired computers, each one more provider of the registry (attached-computers.ts): a setting names one by its id.
-  const paired = deps.attached ? await deps.attached.rows() : [];
+  // One that belongs to a person is there for that person's own run alone (owned-computers.ts), its row read at each claim.
+  const own = await ownedForClaim(launch, store, deps);
+  const paired = [...(deps.attached ? await deps.attached.rows() : []), ...(own ? [own] : [])];
   const readKey = deps.keyOf ?? (async (name: string) => (deps.sealKey ? await getSealedKey(store, deps.sealKey, name) : undefined));
   const keyOf = withArchilKey(readKey, deps.archilKey);
   const regionOf = (provider: string, folder?: string) => {
@@ -2770,7 +2792,8 @@ export async function computerForClaim(
       const stored = store ? await storedMarked(store) : undefined;
       if (folder === "sync") mount = { kind: "sync" };
       else if (folder !== undefined) {
-        await deps.revokeMount?.();
+        if (deps.renewMount) deps.renewMount();
+        else await deps.revokeMount?.();
         mount = await deps.workspace.mountSpec();
       }
       const call = deps.signal ? { signal: deps.signal } : {};
@@ -2786,6 +2809,7 @@ export async function computerForClaim(
           void ahead?.drop();
           throw createRefusal(created.error, launch.runId, entry.id, deps.log ?? stderrLog, Object.values(keys));
         }
+        if (mount?.kind === "archil") deps.folderMounted?.();
         const ref = { id: created.value.id, name: created.value.name };
         // Its tripwire watched from here, before the connect, as a launch's is (providerLaunch).
         const tripwire = created.value.tripwire ? tripwireWatch(created.value.tripwire, (words) => (deps.stopRun ?? stopRun)(words)) : undefined;
@@ -3387,14 +3411,14 @@ export async function computerForClaim(
   const owner = deps.noFolder && store.runs ? await store.runs.workspace(launch.runId) : null;
   if (owner === undefined) throw unavailable("The held computer's owner could not be read. No computer was started.");
   const labelsOfLaunch = () => ({ ...claimLabels(launch), ...(owner === null ? {} : { "agentrun.workspace": ownerTag(owner) }) });
-  if (setting && namesPaired(setting)) {
+  if (setting && namesPaired(setting) && setting.provider !== own?.id) {
     const workspace = await claimWorkspaceOf(launch, store);
     // A held computer can have a workspace of its own. A grant requires the run and agent to share the owner.
     const agentOwner = launch.agentId === undefined ? undefined : await store.agents.workspace(launch.agentId);
     if ((typeof workspace === "string" || typeof agentOwner === "string" || (store.runs && workspace === undefined)) &&
         (deps.noFolder || agentOwner !== workspace || !grantsEmbedded(deps.embeddedGrant, workspace, setting) ||
          !grantedDevice(deps.embeddedGrant, paired.find(row => row.id === setting.provider)))) {
-      throw unavailable(scopedPairedWords(setting.provider));
+      throw unavailable((deps.attached?.owned ? notOwnedWords : scopedPairedWords)(setting.provider));
     }
   }
   // Programs it needs (computer.needs) are checked in a sandbox's box alone: a setting that needs them and is any other
@@ -3440,7 +3464,7 @@ export async function computerForClaim(
   try {
     // The mount check carries the claim's epoch (a disk read-back under another epoch is refused) unless it names one.
     const disk = diskOf();
-    started = await resolved.start({ workspace: deps.workspace, check: { ...deps.check, epoch: deps.check.epoch ?? launch.epoch }, ...(disk ? { store: disk } : {}), held: folderHeld, tell, ...(lazy ? { lazy: true as const } : {}), ...(deps.mode === 2 && deps.noExec === undefined ? { metaOnDisk: true as const } : {}), ...(lazy ? { signal: deps.signal ? AbortSignal.any([deps.signal, startCut.signal]) : startCut.signal } : deps.signal ? { signal: deps.signal } : {}), ...(deps.releaseCopy ? { copyBounds: deps.releaseCopy } : {}), ...(deps.onCopyLost ? { copyLost: deps.onCopyLost } : {}), ...(deps.close ? { close: deps.close } : {}) });
+    started = await resolved.start({ ...(deps.folderMounted ? { mounted: deps.folderMounted } : {}), workspace: deps.workspace, check: { ...deps.check, epoch: deps.check.epoch ?? launch.epoch }, ...(disk ? { store: disk } : {}), held: folderHeld, tell, ...(lazy ? { lazy: true as const } : {}), ...(deps.mode === 2 && deps.noExec === undefined ? { metaOnDisk: true as const } : {}), ...(lazy ? { signal: deps.signal ? AbortSignal.any([deps.signal, startCut.signal]) : startCut.signal } : deps.signal ? { signal: deps.signal } : {}), ...(deps.releaseCopy ? { copyBounds: deps.releaseCopy } : {}), ...(deps.onCopyLost ? { copyLost: deps.onCopyLost } : {}), ...(deps.close ? { close: deps.close } : {}) });
   } catch (error) {
     await startFailed(error);
     throw error;
@@ -3624,6 +3648,7 @@ export async function computerForClaim(
     ...(lazy || keepable ? { port: (port: number, signal?: AbortSignal): Promise<Result<PortOpen>> => portOf(keepable, outcome.reach, port, signal, deps.onSandbox) } : {}),
     release,
     ...(started.endCommands ? { endCommands: started.endCommands } : {}),
+    ...(started.lookAtLeft ? { lookAtLeft: started.lookAtLeft } : {}),
     ...(started.final && resolved.provider ? { finalSync: finalSyncOf({ final: started.final, copy: started.copy, copyLeft: started.copyLeft, open: started.open, moves: started.moves, lostAtKeep: () => lostAtKeep, computer: () => keepable?.computer.ref.id }, resolved.provider, closing, (taken) => void (finalTaken = taken)) } : {}),
     async syncProject(signal) {
       const cancellation = signal && deps.signal ? AbortSignal.any([signal, deps.signal]) : signal ?? deps.signal;

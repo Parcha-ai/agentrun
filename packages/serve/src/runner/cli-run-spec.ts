@@ -1081,9 +1081,9 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // asks; the runner answers a Codex claim alone). The harness's own log lines are cut by the run's redactor and the
   // runner's own, as everything a client of its front is sent (openFront): in the runner they go to its stderr.
   const codeModeHostJail = scriptJailOf(deps.env, await servesOthers(deps.serverFacts?.() ?? KNOWS_NOTHING));
-  // Its own sub-agents, where the operator lets this harness run them and the run's setting says so: never on
-  // a login its host supplies (model-access.ts).
-  const children = launch.modelAccess === undefined && harnessSubagents(deps.env, name, entry.facts) ? claimSubagents(launch, (body as { subagents?: unknown }).subagents, deps.env) : undefined;
+  // Its own sub-agents, where the operator let this harness run them as the run started and does still, and the run's
+  // setting says so: never on a login its host supplies (model-access.ts).
+  const children = launch.modelAccess === undefined && launch.subagentsOffered && harnessSubagents(deps.env, name, entry.facts) ? claimSubagents(launch, (body as { subagents?: unknown }).subagents, deps.env) : undefined;
   const payer = codexPayerOf(launch);
   const built = await entry.adapter(env, { codeModeHostJail, zone, ...(payer !== undefined ? { payer } : {}), ...(children?.enabled ? { subagents: { maxThreads: children.maxThreads, maxDepth: children.maxDepth, ...(tools.cwd === COMPUTER_ROOT ? { startNote: subagentFolderNote(tools.cwd, scratch) } : {}), ...(computer.replaced ? { resumeNote: computerReplacedNote(computer.replaced) } : {}) } } : {}), redact: (text: string) => run.redact(cut(text)), model: chosen.model, models: chosen.models, unpriced: chosen.unpriced, ...(heldRefusal !== undefined ? { heldRefusal } : {}), ...(confine ? { confine } : {}), ...(native.length ? { skills: native } : {}), ...(skillArgs ? { skillArgs } : {}), ...(now ? { now: () => now } : {}), ...fromLook, ...serverOf, ...(seam ? { codexStateSeed: () => seam.codexStateSeed() } : {}) });
   mark("spec.adapter", adapterAt);
@@ -1557,6 +1557,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     // A computer that replaced an earlier claim's: the model is told once, on its next request (the loop's computer note).
     ...(computer.replaced ? { computerNote: computerReplacedNote(computer.replaced) } : {}),
     ...(computer.savedWhole === undefined ? {} : { savedWhole: computer.savedWhole }),
+    ...(computer.lookAtLeft ? { lookAtLeft: computer.lookAtLeft } : {}),
     // A computer that reaches less than the internet: the model is told once in the run, on its first request, where it
     // reaches (nowhere, or the hosts of its list).
     ...(computer.reach && computer.computer && computer.computer.kind !== "browser" && computer.computer.kind !== "embedded" ? { computerReachNote: computerReachNote({ kind: computer.computer.kind, reach: computer.reach }) } : {}),

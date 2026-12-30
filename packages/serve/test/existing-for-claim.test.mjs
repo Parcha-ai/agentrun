@@ -14,21 +14,22 @@ import { existingComputerKey } from "../dist/workspace/existing-computer.js";
 import { storeOn, T0 } from "./store-helpers.mjs";
 import { API_KEY, FAILED, ID, machineOf, REPO, VENDOR_WORDS } from "./existing-machine.mjs";
 
-const NAMED = { provider: "archil", id: ID, folder: REPO };
+const NAMED = { provider: "archil", id: ID, region: "aws-us-east-1", folder: REPO };
 const until = async (ready) => {
   for (const end = Date.now() + 5_000; !(await ready()) && Date.now() < end;) await new Promise((resolve) => setTimeout(resolve, 5));
   assert.ok(await ready(), "it came in 5 s");
 };
 
 /** A store with a run per id whose launch names the machine, and a claim's computer as the runner asks for it.
- *  `host`: what the server's host answers of a machine that does not run, in turn, the last again and again. */
-async function world(t, { machine = machineOf(), body = {}, ids = ["run-1"], host = ["waiting"], bounds = {}, revision = { tools: ["bash"] } } = {}) {
+ *  `host`: what the server's host answers of a machine that does not run, in turn, the last again and again. `env`: the
+ *  runner's settings; `said.made`: the region and the account key each provider was made with. */
+async function world(t, { machine = machineOf(), body = {}, ids = ["run-1"], host = ["waiting"], bounds = {}, revision = { tools: ["bash"] }, env = { ARCHIL_API_KEY: API_KEY } } = {}) {
   const { store } = await storeOn(t, { clock: { now: Date.now() } });
   await store.agents.create({ id: "agent-1", name: "agent-1" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", ...revision } });
   const launch = launchBody({ input: "Look.", title: "t", place: { mode: "runner" }, existingComputer: NAMED });
   for (const id of ids) await store.runs.create({ id, agentId: "agent-1", revisionId: "rev-1", labels: { team: "red" } }, { body: { ...launch, ...body } });
-  const said = { notes: [], asked: [], stops: [], log: [], sandbox: [] };
-  const { computerForClaim, computerDeps } = computerDepsFrom({ env: { ARCHIL_API_KEY: API_KEY }, store, sealKey: undefined, load: async (id) => (assert.equal(id, "archil"), machine.provider) });
+  const said = { notes: [], asked: [], stops: [], log: [], sandbox: [], made: [] };
+  const { computerForClaim, computerDeps } = computerDepsFrom({ env, store, sealKey: undefined, load: async (id, { region, apiKey }) => (assert.equal(id, "archil"), said.made.push([region, apiKey]), machine.provider) });
   const claimed = async (id = "run-1", runner = "runner-1", more = {}) => {
     const claim = (await store.claim(id, runner, { leaseMs: 60_000 })) ?? assert.fail(`${id} was not claimed`);
     const computer = () => computerForClaim({ runId: id, epoch: claim.epoch, claim, agentId: "agent-1", revisionId: "rev-1", place: { mode: "runner" } }, store, {
@@ -266,13 +267,41 @@ test("a run whose shell and file tools are all denied, or whose computer an earl
 test("a launch keeps the machine as it named it; one whose machine can't be read is no launch, and its run gets no computer", async (t) => {
   const kept = launchBody({ input: "Look.", title: "t", place: { mode: "runner" }, existingComputer: NAMED });
   assert.deepEqual(readLaunchBody(kept).existingComputer, NAMED);
-  for (const damaged of [null, "machine", { ...NAMED, id: "" }, { provider: "archil", id: ID }]) {
+  for (const damaged of [null, "machine", { ...NAMED, id: "" }, { ...NAMED, region: undefined }, { provider: "archil", id: ID }]) {
     const body = { existing_computer: damaged };
     assert.equal(readLaunchBody({ ...kept, ...body }), undefined, JSON.stringify(damaged));
     const { machine, claimed } = await world(t, { body });
     await assert.rejects((await claimed()).computer(), { code: "computer_unavailable" });
     assert.deepEqual(machine.opens, []);
   }
+});
+
+/** A server whose runs' folders are on Archil disks, in a region with no sandboxes and in another: one account key each. */
+const DISKS = { AGENTRUN_ARCHIL_REGION: "gcp-us-central1", AGENTRUN_ARCHIL_PLACEMENT: "workspace=aws-us-east-1,agent=aws-us-east-1", ARCHIL_API_KEY: API_KEY, ARCHIL_API_KEY_AWS_US_EAST_1: "the-east-key" };
+
+test("the machine is opened in the region its run's launch names, with that region's account key, wherever the run's own folder is and whatever the server is set to now", async (t) => {
+  for (const [what, env, settings, made] of [
+    ["the run's folder in the server's region", DISKS, {}, "the-east-key"],
+    ["the run's folder in the machine's region", DISKS, { archilRegion: "aws-us-east-1" }, "the-east-key"],
+    ["the run's folder in a third region", DISKS, { archilRegion: "aws-us-west-2" }, "the-east-key"],
+    ["computers in another region since the run's start", { ...DISKS, AGENTRUN_COMPUTER_ARCHIL_REGION: "aws-eu-west-1", ARCHIL_API_KEY_AWS_EU_WEST_1: "the-eu-key" }, { archilRegion: "aws-eu-west-1" }, "the-east-key"],
+    ["the server's disks in the machine's region", { ...DISKS, AGENTRUN_ARCHIL_REGION: "aws-us-east-1" }, { archilRegion: "aws-us-east-1" }, API_KEY],
+    ["no disks on Archil", { ARCHIL_API_KEY: API_KEY, AGENTRUN_COMPUTER_ARCHIL_REGION: "aws-us-east-1" }, {}, API_KEY],
+  ]) {
+    const { said, claimed } = await world(t, { env });
+    await (await (await claimed("run-1", "runner-1", { settings })).computer()).release("ended");
+    assert.deepEqual(said.made, [["aws-us-east-1", made]], what);
+  }
+});
+
+test("with no key for the machine's region the run ends before the machine is held or opened, and the log alone names the key", async (t) => {
+  const { machine, said, claimed, row } = await world(t, { env: { ...DISKS, ARCHIL_API_KEY_AWS_US_EAST_1: undefined } });
+  const words = await refusedWith((await claimed()).computer(), said);
+  assert.match(words, /can't be opened with what this server is set up with, and its log says what is missing/);
+  assert.doesNotMatch(words, /ARCHIL|east/i);
+  assert.equal(said.log.length, 1);
+  assert.match(said.log[0], /^run run-1's machine could not be opened: Set ARCHIL_API_KEY_AWS_US_EAST_1 /);
+  assert.deepEqual([said.made, machine.opens, await row()], [[], [], undefined]);
 });
 
 test("a folder that is the run's own on the machine, or the disk's root, is refused before the machine is held or opened", async (t) => {

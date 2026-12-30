@@ -13,7 +13,7 @@ import type { McpPin } from "./mcp-gateway.js";
 import type { RunLaunch } from "./run-launch.js";
 import { permissionOf } from "./tool-gate.js";
 import { type RunToolSettings, withRunToolSettings } from "./run-tool-settings.js";
-import { adapterBinds } from "./tool-list.js";
+import { adapterBinds, refusedOnMachine } from "./tool-list.js";
 import { isUnavailable, type Pickable, PICKABLE, planeFor, type Tooling, type ToolSettingsMap, whyUnavailable } from "./tool-plane.js";
 import { mcpToolName, monidWebToolsOf } from "./tool-names.js";
 import { WAKE_TOOL } from "./wake-names.js";
@@ -76,7 +76,7 @@ function movedWhy(body: DefaultOf["body"]): string | undefined {
  * computer is a browser drives it already). Any other is granted where an explicit grant would run here, and left out,
  * with why, where it would not: never a 409 for a tool its agent did not ask for.
  */
-export function defaultTools(env: NodeJS.ProcessEnv, given: DefaultOf, place: { readonly mode: string } | undefined, settings: ToolSettingsMap, { capped = false, runSettings }: { capped?: boolean; /** The run's own denies (RunCreate `tool_settings`): a default one of them names is left out, its record saying so. */ runSettings?: RunToolSettings } = {}): DefaultTools {
+export function defaultTools(env: NodeJS.ProcessEnv, given: DefaultOf, place: { readonly mode: string } | undefined, settings: ToolSettingsMap, { capped = false, runSettings, existing }: { capped?: boolean; /** The run works on a computer that exists already (RunCreate `computer`): a default that can't there (tool-list.ts refusedOnMachine) is left out. */ existing?: true; /** The run's own denies (RunCreate `tool_settings`): a default one of them names is left out, its record saying so. */ runSettings?: RunToolSettings } = {}): DefaultTools {
   if (given.kind !== "agentic") return { granted: [], leftOut: [] };
   const revision = runRevision(given, { ...(runSettings ? { toolSettings: runSettings } : {}) });
   const { body } = revision;
@@ -101,6 +101,10 @@ export function defaultTools(env: NodeJS.ProcessEnv, given: DefaultOf, place: { 
     // tools_left_out, the browser's read).
     if (runSettings && Object.hasOwn(runSettings, tool)) {
       leftOut.push({ tool, why: `${tool} is on by default, and this run has none: its start denied it (tool_settings.${tool})` });
+      continue;
+    }
+    if (existing && refusedOnMachine([tool]).length) {
+      leftOut.push({ tool, why: `${tool} is on by default, and this run has none: it works on files this server holds, and those of a computer that exists already stay there` });
       continue;
     }
     // A monid grant the agent names that does this tool's work (MONID_WEB: a search or a page read) is its choice of web:

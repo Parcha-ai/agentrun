@@ -878,6 +878,7 @@ export interface components {
     model_login_store?: boolean;
     operator_system?: boolean;
     egress_open?: boolean;
+    existing_computer?: boolean;
     run_mcp_grants?: boolean;
     media_program?: boolean;
     inline_media_program?: boolean;
@@ -1384,6 +1385,7 @@ export interface components {
     on_model_key_spent?: "wait";
     raises?: "never";
     idle_paused?: true;
+    takes_wakes?: true;
     wake?: {
       trigger_id: string;
       why: string;
@@ -1451,6 +1453,9 @@ export interface components {
       kind: "sandbox" | "desktop" | "phone" | "browser" | "embedded";
       provider: string;
       state: "starting" | "ready" | "taken_over" | "released" | "ended" | "failed";
+      existing?: true;
+      in_use?: boolean;
+      answered_at?: string;
       image?: string | {
         from: string;
         build?: string[];
@@ -1732,6 +1737,12 @@ export interface components {
     };
     github?: "operator";
     egress?: "open";
+    computer?: {
+      kind: "sandbox";
+      provider: "archil";
+      existing: string;
+      folder: string;
+    };
     model_access?: {
       kind: "host_login";
       provider: "claude" | "chatgpt" | "opencode";
@@ -1841,6 +1852,12 @@ export interface components {
     };
     github?: "operator";
     egress?: "open";
+    computer?: {
+      kind: "sandbox";
+      provider: "archil";
+      existing: string;
+      folder: string;
+    };
     model_access?: {
       kind: "host_login";
       provider: "claude" | "chatgpt" | "opencode";
@@ -2052,6 +2069,9 @@ export interface components {
       kind: "sandbox" | "desktop" | "phone" | "browser" | "embedded";
       provider: string;
       state: "starting" | "ready" | "taken_over" | "released" | "ended" | "failed";
+      existing?: true;
+      in_use?: boolean;
+      answered_at?: string;
       image?: string | {
         from: string;
         build?: string[];
@@ -2966,6 +2986,16 @@ export interface operations {
     body: components["RunCreateMedia"];
     answer: components["Run"];
   };
+  createOwnedPairing: {
+    body: {
+      account: string;
+      place: string;
+    };
+    answer: {
+      code: string;
+      expires_at: string;
+    };
+  };
   createPairing: {
     body: never;
     answer: {
@@ -3526,6 +3556,10 @@ export interface operations {
       };
       problem: string | null;
     };
+  };
+  deleteOwnedComputer: {
+    body: never;
+    answer: never;
   };
   deleteRun: {
     body: never;
@@ -4781,6 +4815,32 @@ export interface operations {
   getOpenapi: {
     body: never;
     answer: Record<string, unknown>;
+  };
+  getOwnedComputer: {
+    body: never;
+    answer: {
+      id: string;
+      name: string;
+      kind: string;
+      os: string;
+      os_version: string | null;
+      device: {
+        maker: string;
+        model: string;
+      } | null;
+      arch: string;
+      screen: {
+        width: number;
+        height: number;
+        scale: number;
+      } | null;
+      groups: string[];
+      driver: string;
+      online: boolean;
+      held_by_run: string | null;
+      created_at: string;
+      seen_at: string | null;
+    };
   };
   getPrices: {
     body: never;
@@ -7546,6 +7606,34 @@ export interface operations {
       }[];
     };
   };
+  listOwnedComputers: {
+    body: never;
+    answer: {
+      computers: {
+        id: string;
+        name: string;
+        kind: string;
+        os: string;
+        os_version: string | null;
+        device: {
+          maker: string;
+          model: string;
+        } | null;
+        arch: string;
+        screen: {
+          width: number;
+          height: number;
+          scale: number;
+        } | null;
+        groups: string[];
+        driver: string;
+        online: boolean;
+        held_by_run: string | null;
+        created_at: string;
+        seen_at: string | null;
+      }[];
+    };
+  };
   listRemoteConnectors: {
     body: never;
     answer: {
@@ -8346,6 +8434,27 @@ export interface operations {
       token: string;
     };
   };
+  pairOwnedComputer: {
+    body: {
+      code: string;
+      name: string;
+      hello: {
+        protocol: string;
+        version: string;
+        os: "linux" | "windows" | "macos" | "android" | "ios";
+        kind: "linux" | "desktop" | "android" | "ios" | "browser";
+        arch: string;
+        groups: string[];
+      };
+      owner: string;
+    };
+    answer: {
+      computer: string;
+      token: string;
+      account: string;
+      place: string;
+    };
+  };
   pauseRun: {
     body: never;
     answer: {
@@ -8728,6 +8837,16 @@ export interface operations {
   readLearningFile: {
     body: never;
     answer: unknown;
+  };
+  readOwnedPairing: {
+    body: {
+      code: string;
+    };
+    answer: {
+      owner: string;
+      account: string;
+      place: string;
+    };
   };
   readRunFile: {
     body: never;
@@ -10920,6 +11039,12 @@ export interface operations {
           target_id: string;
         };
       };
+    };
+  };
+  withdrawOwnedComputers: {
+    body: never;
+    answer: {
+      removed: string[];
     };
   };
   writeHomeFile: {

@@ -49,11 +49,19 @@ export function createRunNotices(deps: NoticeDeps) {
     // An ended run's summary stays true, so one that comes late is told from on a later round (late-reads.ts).
     const summary = row && (await lateEnds.of(id, () => deps.summary(id), row.endedAt === null ? undefined : `${row.epoch} ${row.endedAt}`));
     if (!row || !summary) return null;
+    const status = String(summary.status);
+    // The view is read after the row. A run that went on in between is no end: it is read again on a later round, and its
+    // later end has its own time. One whose row stands is said, and tried again: no end is told with a status that is none.
+    if (row.endedAt !== null && (status === "working" || status === "queued")) {
+      const now = await store.runs.get(id);
+      if (now?.endedAt !== row.endedAt || now.epoch !== row.epoch) throw new ReadLater();
+      throw new Error(`its row says that it ended, its view that it is ${status}`);
+    }
     // This read also runs during webhook catch-up. Save the computer's notices before run.ended
     // so an interrupted write is retried on the next read, including after a restart.
     if (row.endedAt !== null && row.labels[COMPUTER_LABEL.key] === COMPUTER_LABEL.value && webhooks.hears("computer.released")) {
       const at = new Date(row.endedAt).toISOString();
-      const end = await deps.endComputer({ run_id: id, labels: row.labels, status: String(summary.status), ...await deps.computer(id, summary) });
+      const end = await deps.endComputer({ run_id: id, labels: row.labels, status, ...await deps.computer(id, summary) });
       if (end) {
         for (const { process_id, exit_code, signal, ended_by } of end.processes) {
           const exited = { id, process_id, exit_code, signal, ended_by };
@@ -62,7 +70,6 @@ export function createRunNotices(deps: NoticeDeps) {
         if (await webhooks.emitComputer("computer.released", end.released, at) === "unsaved") throw new Error("its computer.released is not saved yet");
       }
     }
-    const status = String(summary.status);
     return { ...endOf(row), notice: { run_id: id, agent_id: row.agentId, agent_name: await agentNameOf(row.agentId), status, title: typeof summary.title === "string" ? summary.title : "", ...(final(row) && (await deps.goesOn?.({ run_id: id, agent_id: row.agentId, status })) ? { goes_on: true as const } : {}) } };
   });
   const toldEnds = new Map<string, string>();

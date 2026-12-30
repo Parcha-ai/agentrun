@@ -141,6 +141,10 @@ export const KINDS = {
    *  the root by the runner's look that found it ended so, never with the command's words. The model is told with the next
    *  message (loop/computer-notes.ts). Neither a call nor a message, and never on the Timeline. */
   backgroundStopped: "agentrun.background.stopped",
+  /** A command of a call's that the run's runner ended in the run's computer as it stopped, with what became of it
+   *  (loop/cut-commands.ts CutCommandData), on the root: what a later claim tells the model of that call. Neither a call nor
+   *  a message, and never on the Timeline. */
+  commandCut: "agentrun.command.cut",
   /** A grade's feedback round (runner/feedback-round.ts): the run opened again on a grade's words, asked no turn of the
    *  job's; its next end's end-of-run turn reads them (`text`, the `round`, whether the grade said right, the workflow a
    *  revision is asked of). Written on the root by the commit that takes the round's steer row. Neither a call nor a
