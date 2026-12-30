@@ -117,6 +117,8 @@ async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", starting
     if (req.headers.authorization !== `Bearer ${TOKEN}`) return res.writeHead(401).end();
     // What the server says it can do, when a test gives it; else no such route.
     if (req.method === "GET" && req.url === "/v2/capabilities" && capabilities) return (seen.capabilityReads = (seen.capabilityReads ?? 0) + 1), res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(capabilities));
+    // Read for the least cap when --max-cost-usd is given: a server with no such route states none.
+    if (req.method === "GET" && req.url === "/v2/capabilities") return res.writeHead(404).end();
     // The agent named, read before its run (codex.mjs): Codex's harness on a sandbox unless a test says otherwise.
     if (req.method === "GET" && req.url === `/v2/agents/${agent}` && agentRead) return (seen.agentReads += 1), res.writeHead(agentRead.status, { "content-type": agentRead.type ?? "application/json" }).end(agentRead.body);
     if (req.method === "GET" && req.url === `/v2/agents/${agent}`) return (seen.agentReads += 1), res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ agent_id: agent, definition }));
@@ -882,7 +884,7 @@ test("--run on a run that waits for a person with no session: what it waits for 
   writeFileSync(ahead, "0");
   writeFileSync(join(dir, "clock.mjs"), `import { readFileSync } from "node:fs";\nconst real = Date.now;\nDate.now = () => real() + Number(readFileSync(${JSON.stringify(ahead)}, "utf8"));\n`);
   let ended = false;
-  const running = cli({ ...env, AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json"), NODE_OPTIONS: `--import=${join(dir, "clock.mjs")}` }, ["codex", "--run", "run-7", "--base-url", base, "--codex", codex], { cwd: dir, timeout: 30_000 }).finally(() => (ended = true));
+  const running = cli({ ...env, AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json"), NODE_OPTIONS: `${env.NODE_OPTIONS} --import=${join(dir, "clock.mjs")}` }, ["codex", "--run", "run-7", "--base-url", base, "--codex", codex], { cwd: dir, timeout: 30_000 }).finally(() => (ended = true));
   for (let n = 1; n <= 3; n++) {
     while (seen.reads < n && !ended) await new Promise((resolve) => setTimeout(resolve, 20));
     writeFileSync(ahead, String(n * 11 * 60_000));
@@ -2030,7 +2032,7 @@ test("a codex of another version: the pinned one runs from the cache; a package 
   assert.equal(ran.code, 0, ran.err);
   assert.equal(JSON.parse(readFileSync(join(dir, "saw.json"), "utf8")).self, join(pinned, "codex"));
   assert.equal(asked.length, 1);
-  assert.deepEqual(seen.requests, ["GET /v2/agents/coder", "POST /v2/agents/coder/runs"]);
+  assert.deepEqual(seen.requests, ["GET /v2/agents/coder", "GET /v2/agents/coder", "POST /v2/agents/coder/runs"], "the refused start's read, then this start's");
 
   // --codex and CODEX_BIN are run as given: neither version read nor fetched.
   const given = await cli({ ...env, CODEX_BIN: join(bin, "codex") }, ["codex", "--agent", "coder", "--base-url", base], { cwd: dir });
@@ -2773,7 +2775,7 @@ test("agentrun codex off a terminal (stdin, stdout or both) is refused in one se
     const preload = `data:text/javascript,${encodeURIComponent(tty.map((stream) => `process.${stream}.isTTY=true`).join(";"))}`;
     const out = await run(["--agent", "coder", "--task", "fix it"], { NODE_OPTIONS: `--import=${preload}` });
     assert.equal(out.code, 2, `${off}: ${out.err}`);
-    assert.equal(out.err, `agentrun codex: a terminal is needed (stdin and stdout), so no run was started; without one, start a run with \`agentrun runs start AGENT_ID --body '{"input":{"content":"TASK"}}' --base-url ${base}\`.\n`);
+    assert.equal(out.err, `agentrun codex: a terminal is needed (stdin and stdout), so no run was started; without one, start a run with \`agentrun runs start coder --body '{"input":{"content":"TASK"}}' --base-url ${base}\`.\n`);
     const named = await run(["--run", "run-7", "--task", "fix it"], { NODE_OPTIONS: `--import=${preload}` });
     assert.equal(named.code, 2, `${off}: ${named.err}`);
     assert.equal(named.err, `agentrun codex: a terminal is needed (stdin and stdout), so no run was started and nothing was sent; without one, send the run a message with \`agentrun runs message run-7 --content TEXT --base-url ${base}\`.\n`);
@@ -2784,7 +2786,7 @@ test("agentrun codex off a terminal (stdin, stdout or both) is refused in one se
 test("resume and fork on a new run are refused, before anything is fetched or asked; after --, or on a run named with --run, they go to Codex", { timeout: 60_000 }, async (t) => {
   const { asked, seen, base, run } = await unfetched(t, "codex-resume-new");
   for (const word of ["resume", "fork"]) {
-    const out = await run(["--agent", "coder", word, "--", "--all"]);
+    const out = await run(["--agent", "coder", word]);
     assert.equal(out.code, 2, out.err);
     assert.equal(out.err, `agentrun codex: ${word} would start a new run whose list holds only that run, so no run was started; to go back to a run use \`agentrun codex --run RUN_ID --base-url ${base}\` (\`agentrun runs list --base-url ${base}\` lists yours).\n`);
   }
