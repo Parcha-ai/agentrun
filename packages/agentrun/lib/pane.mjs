@@ -1014,8 +1014,7 @@ export async function startPane({ cli, target, io, say, agent, body, missing, ag
  *  server's code and message, when it returns a string. */
 export async function startPaneRun({ cli, target, io, values, env, name, harness, label, variable, model, madeOn, extra = {}, beforeStart, refusedWords }) {
   const say = `agentrun ${name}`;
-  const creating = () => io.stderr.write(`${say}: creating a run\n`);
-  if (!beforeStart) creating();
+  io.stderr.write(`${say}: creating a run\n`);
   const repo = values.agent === undefined ? githubRepo(originOf(env)) : undefined;
   const fallback = env[variable] || name;
   const hosted = values.agent === undefined && (repo || !env[variable]) ? await hostedCapabilities({ cli, target, io }) : undefined;
@@ -1034,10 +1033,7 @@ export async function startPaneRun({ cli, target, io, values, env, name, harness
   };
   const ownMessages = values.task?.replace(/\uFEFF/g, "").trim() ? 1 : 0;
   const body = await bodyOf();
-  if (beforeStart) {
-    await beforeStart();
-    creating();
-  }
+  await beforeStart?.();
   const started = await startPane({ cli, target, io, say, agent, body, missing, again: bodyOf, ownMessages, cancelMs: cancelMsOf(env), flags: targetFlags(values), refusedWords });
   const limit = Number.isFinite(started.cap) ? `, spend cap $${started.cap.toFixed(2)} (use --max-cost-usd to set a different cap)` : "";
   io.stderr.write(`${say}: run ${started.runId}${limit}\n`);

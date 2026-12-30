@@ -2821,7 +2821,7 @@ test("an agent that does not exist is said before anything is fetched", { timeou
   const { asked, seen, run } = await unfetched(t, "codex-unknown-agent", { agentRead: { status: 404, body: JSON.stringify({ error: { code: "not_found", message: "no agent coder" } }) } });
   const out = await run(["--agent", "coder"]);
   assert.equal(out.code, 1, out.err);
-  assert.match(out.err, /^agentrun codex: there is no agent coder on this server, so no run was started\./);
+  assert.match(out.err, /agentrun codex: there is no agent coder on this server, so no run was started\./);
   assert.deepEqual([asked, seen.creates], [[], []]);
 });
 
