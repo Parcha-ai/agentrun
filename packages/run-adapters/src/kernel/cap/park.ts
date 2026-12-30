@@ -20,7 +20,7 @@ export type PendingAllowance = { provider: string | null; allowance_left_usd: nu
  *  running when it was refused, the least the refused step needs, the least cap that sends it, the raise it is offered,
  *  and on a run with allowances what the step could draw (`allowance`). `whole_ask`: a park under a ceiling for the cap
  *  that sends a cut request whole (RefusalFigures.wholeAsk), whose offered raise is never below its least cap. */
-export type BudgetPending = { kind: "budget"; cap_usd: number; spent_usd: number; held_usd: number; needs_usd: number; least_cap_usd: number; suggested_cap_usd: number; allowance?: PendingAllowance; whole_ask?: true };
+export type BudgetPending = { kind: "budget"; cap_usd: number; spent_usd: number; held_usd: number; needs_usd: number; fresh_needs_usd?: number; work_needs_usd?: number; least_cap_usd: number; suggested_cap_usd: number; allowance?: PendingAllowance; whole_ask?: true };
 
 /** A suggested raise (a whole dollar) made at least `leastCapUsd` (whole cents, within the host's ceiling, as the park
  *  was made only where its ceiling reaches it): what a park for the cap that sends a cut request whole offers
@@ -41,7 +41,7 @@ export const pendingAllowance = (room: AllowanceRoom): PendingAllowance => ({
 /** The run's end for `refusal` under `capUsd`. */
 export function parkOf(refusal: CapRefused, capUsd: number): Park {
   if (refusal.forGood || !refusal.figures) return { outcome: "failed", error: refusal.message };
-  const { spentUsd, heldUsd = 0, needsUsd, freshNeedsUsd, leastCapUsd, allowance, wholeAsk } = refusal.figures;
+  const { spentUsd, heldUsd = 0, needsUsd, freshNeedsUsd, workNeedsUsd, leastCapUsd, allowance, wholeAsk } = refusal.figures;
   const suggested = suggestedRaise(capUsd, spentUsd + heldUsd, needsUsd);
   // Its words without the refusal's code: a model request's ("spend_cap_reached (out of budget): ") or a paid step's
   // ("spend_cap_reached: "), so a pause reads its sentence alone, whichever step was refused.
@@ -50,7 +50,7 @@ export function parkOf(refusal: CapRefused, capUsd: number): Park {
     outcome: "parked",
     // What it spent is what it spent, never a hold of a step still running (those settle at what they cost); the raise it
     // is offered counts the holds too, so it covers them whatever they settle at.
-    pending: { kind: "budget", cap_usd: capUsd, spent_usd: micro(spentUsd), held_usd: micro(heldUsd), needs_usd: micro(needsUsd), ...(freshNeedsUsd === undefined ? {} : { fresh_needs_usd: micro(freshNeedsUsd) }), least_cap_usd: leastCapUsd, suggested_cap_usd: wholeAsk ? coveringRaise(suggested, leastCapUsd) : suggested, ...(allowance ? { allowance: pendingAllowance(allowance) } : {}), ...(wholeAsk ? { whole_ask: true as const } : {}) },
+    pending: { kind: "budget", cap_usd: capUsd, spent_usd: micro(spentUsd), held_usd: micro(heldUsd), needs_usd: micro(needsUsd), ...(freshNeedsUsd === undefined ? {} : { fresh_needs_usd: micro(freshNeedsUsd) }), ...(workNeedsUsd === undefined ? {} : { work_needs_usd: workNeedsUsd }), least_cap_usd: leastCapUsd, suggested_cap_usd: wholeAsk ? coveringRaise(suggested, leastCapUsd) : suggested, ...(allowance ? { allowance: pendingAllowance(allowance) } : {}), ...(wholeAsk ? { whole_ask: true as const } : {}) },
     words,
     event: { kind: "pause", text: words },
   };

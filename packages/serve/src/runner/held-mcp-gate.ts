@@ -47,6 +47,13 @@ const cardOf = (command: { readonly body: unknown } | undefined): string | undef
   return typeof card === "string" ? card : undefined;
 };
 
+/** Whether the run may use its own tool `name` with no ask, as its revision and the server's settings say now; settings
+ *  that can't be read are no yes. */
+export async function plainlyAllowed(store: Pick<Store, "settings">, claim: Claim, revision: { readonly kind: string; readonly body: Record<string, unknown> }, name: string): Promise<boolean> {
+  const [settings, approvers] = [await storeSettings(store), await readApprovers(store.settings)];
+  return runGate({ root: COMPUTER_ROOT, work: COMPUTER_ROOT, facts: undefined }, claim.runId, revision as never, () => settings, approvers).policy(name) === "allow";
+}
+
 export function heldMcpGate(options: { readonly store: Pick<Store, "settings" | "commands" | "readJournal">; readonly claim: Claim; readonly revision: { readonly kind: string; readonly body: Record<string, unknown> }; readonly effectOf: (name: string) => ToolEffect | undefined; readonly argumentsOf: ArgumentsOf; readonly workflows?: () => readonly LearnedWorkflow[]; readonly log?: (line: string) => void }): HeldCallCheck {
   const { store, claim, revision } = options;
   const key = runnerApprovalsKey(claim.runId);

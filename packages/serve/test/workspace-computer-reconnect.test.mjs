@@ -115,6 +115,8 @@ async function claim(t, { signal, reconnect = BOUNDS, kind = "sandbox", synced =
       let dead = false;
       let stays = false;
       const live = machine.socket;
+      // Which connection this is, from 1: `hold` may keep back the calls of one alone.
+      const nth = seen.connects;
       let using = live;
       const pending = new Set();
       let why = {};
@@ -131,7 +133,7 @@ async function claim(t, { signal, reconnect = BOUNDS, kind = "sandbox", synced =
           return new Promise((resolve) => {
             pending.add(resolve);
             options?.signal?.addEventListener("abort", () => resolve(err("aborted")), { once: true });
-            Promise.resolve(machine.hold?.(method)).then(() => machine.computer.client.call(method, params)).then(resolve);
+            Promise.resolve(machine.hold?.(method, nth)).then(() => machine.computer.client.call(method, params)).then(resolve);
           });
         },
         close() {},
@@ -607,6 +609,128 @@ test("a connection that hangs is asked for a sign of life once at the run's end,
   await answer.release();
   assert.equal(seen.sent.filter(([, method]) => method === "ping").length, 1);
   assert.deepEqual(seen.released, ["c1"]);
+});
+
+/** Bounds under which a call unanswered for 30 ms has its computer asked for a sign of life. */
+const SILENT = { ...BOUNDS, quietMs: 30, pingMs: 20 };
+/** A first connection that stands and answers nothing `but` these methods, until `free`; every later one answers. */
+function hush(machine, ...but) {
+  let free;
+  const never = new Promise((resolve) => (free = resolve));
+  machine.hold = (method, nth) => (nth === 1 && !but.includes(method) ? never : undefined);
+  return free;
+}
+const sentAs = (seen, name) => seen.sent.filter(([, method, params]) => method === name || params.argv?.[0] === name).length;
+
+for (const [when, step, ...before] of [["while a command runs", "process.read", "process.start"], ["as a finished command's exit code is asked for", "process.wait", "process.start", "process.read"]])
+test(`a connection that stands and answers nothing ${when}: a second one takes its place, the command's output and end come over it once, and it is never run a second time`, { timeout: 20_000 }, async (t) => {
+  const { seen, answer, as, client, root, pass, machine } = await claim(t, { reconnect: SILENT });
+  const free = hush(machine, ...before);
+  const command = as("command", () => attachedWorkspace(localWorkspace(root), { id: "c", client, readBack: async () => ok({}) }).exec(["sh", "-c", "build secret-name"], { timeoutMs: 15_000 }));
+  await until(() => sentAs(seen, step) > 0);
+  pass(5_000);
+  const ran = await command;
+  assert.equal(Buffer.from(ran.stdout).toString(), "out", "its output once");
+  assert.equal(ran.code, 0);
+  // What the first one still answers now is nobody's.
+  free();
+  await pause(40);
+  assert.equal(sentAs(seen, "process.start"), 1, "started once");
+  assert.deepEqual([seen.connects, seen.closed, seen.created, seen.released], [2, 1, ["c1"], []], "the first one closed, the computer the same");
+  assert.ok(seen.lines.some((line) => /computer_silent /.test(line) && line.includes("box=silent")), seen.lines.join("\n"));
+  assert.ok(seen.lines.some((line) => /computer_silent_over /.test(line) && line.includes("then=reconnected")));
+  assert.ok(!seen.lines.join().includes("secret-name"), "never the command's words");
+  await answer.release();
+});
+
+test("two calls on a connection that answers nothing, one that looks and one that changes: the look is asked again on the second one, the change is not, and says that it may have run", { timeout: 20_000 }, async (t) => {
+  const { seen, answer, call, pass, machine } = await claim(t, { reconnect: SILENT });
+  hush(machine);
+  const [look, change, start] = [call(...STAT), call(...RUN), call("process.start", { argv: ["begun"] })];
+  await until(() => seen.sent.length >= 3);
+  pass(5_000);
+  assert.equal((await look).ok, true);
+  for (const one of [await change, await start]) assert.match(one.error.message, /^No answer to this call came back .* may have run to its end, it may still be running, and it was not run again/);
+  assert.deepEqual([sentAs(seen, "true"), sentAs(seen, "begun"), sentAs(seen, "files.stat")], [1, 1, 2]);
+  assert.deepEqual([seen.connects, seen.created, seen.released], [2, ["c1"], []]);
+  assert.equal((await call(...RUN)).ok, true, "the next call goes on");
+  await answer.release();
+});
+
+test("a computer that answers on no second connection either is not given up for its silence: nothing is lost or deleted, and the call has its answer when it comes", { timeout: 20_000 }, async (t) => {
+  const { seen, answer, call, pass, machine } = await claim(t, { reconnect: SILENT });
+  let free;
+  const never = new Promise((resolve) => (free = resolve));
+  machine.hold = () => never;
+  const long = call(...RUN);
+  await until(() => sentAs(seen, "true") === 1);
+  pass(400_000);
+  await until(() => seen.connects >= 3);
+  assert.deepEqual([seen.created, seen.released, seen.notes], [["c1"], [], []]);
+  machine.hold = undefined;
+  free();
+  const said = await long;
+  assert.ok(said.ok || /may have run to its end/.test(said.error.message), said.error?.message);
+  assert.equal(sentAs(seen, "true"), 1);
+  assert.deepEqual([seen.created, seen.released], [["c1"], []]);
+  await answer.release();
+});
+
+test("a computer under heavy load that answers each ask too late is left alone: no second connection, and the command ends as it would", { timeout: 20_000 }, async (t) => {
+  const { seen, answer, call, pass, machine } = await claim(t, { reconnect: { ...SILENT, quietMs: 80 } });
+  let finish;
+  machine.hold = (method) => (method === "ping" ? pause(45) : method === "exec.run" ? new Promise((resolve) => (finish = resolve)) : undefined);
+  const long = call(...RUN);
+  await until(() => finish);
+  const time = setInterval(() => pass(3_000), 10);
+  t.after(() => clearInterval(time));
+  await until(() => sentAs(seen, "ping") >= 5);
+  assert.equal(seen.connects, 1, seen.lines.join("\n") + JSON.stringify(seen.sent.map(([, m]) => m)));
+  finish();
+  assert.equal((await long).ok, true);
+  clearInterval(time);
+  await answer.release();
+});
+
+test("the time of a connection that answered nothing: whole and charged once where a second one brought the computer back, up to the last answer where none did", { timeout: 20_000 }, async (t) => {
+  await t.test("back", async (t) => {
+    const { answer, call, pass, machine, booked, charges, paid } = await claim(t, { reconnect: SILENT });
+    pass(10_000);
+    await call("files.list", { path: "/workspace" });
+    hush(machine);
+    const look = call(...STAT);
+    pass(290_000);
+    assert.equal((await look).ok, true);
+    pass(5_000);
+    await answer.settle();
+    assert.deepEqual(await booked(), { c1: 305_000 });
+    assert.equal((await charges()).length, 1);
+    assert.ok(Math.abs(paid.spentUsd() - 0.61) < 1e-9, String(paid.spentUsd()));
+    await answer.release();
+  });
+  await t.test("not back", async (t) => {
+    const { seen, answer, call, pass, machine, booked } = await claim(t, { reconnect: SILENT });
+    pass(10_000);
+    await call(...STAT);
+    machine.hold = () => new Promise(() => {});
+    void call(...RUN);
+    pass(290_000);
+    await until(() => seen.connects >= 2);
+    await answer.settle();
+    assert.deepEqual(await booked(), { c1: 10_000 });
+    await answer.release();
+  });
+});
+
+test("a claim that is ending makes no second connection for a silent computer", { timeout: 20_000 }, async (t) => {
+  const { seen, answer, call, pass, machine } = await claim(t, { reconnect: SILENT });
+  machine.hold = () => new Promise(() => {});
+  void call(...RUN);
+  await until(() => sentAs(seen, "true") === 1);
+  pass(5_000);
+  await answer.release();
+  await pause(150);
+  assert.equal(seen.connects, 1);
 });
 
 test("a stop ends a waiting call at once, and time not yet charged counts against the run's limit", async (t) => {
@@ -1395,7 +1519,8 @@ test("a phone left while it is waited for and taken back by the runner's next cl
 });
 
 test("a phone its vendor has ended is not connected to again: lost at once, and no new one", async (t) => {
-  const { seen, answer, call, machine } = await phone(t);
+  const { seen, answer, call, machine, pass, lived } = await phone(t);
+  pass(10_000);
   assert.equal((await call(...SHOT)).ok, true);
   machine.connect = err("gone", { goneReason: "provider_deleted" });
   machine.cut();
@@ -1403,7 +1528,10 @@ test("a phone its vendor has ended is not connected to again: lost at once, and 
   const tries = seen.connects;
   assert.equal((await call(...SHOT)).error.code, "gone");
   assert.deepEqual([seen.connects, seen.created], [tries, ["c1"]]);
+  pass(60_000);
+  await answer.settle();
   await answer.release();
+  assert.deepEqual(await lived(), { c1: 10_000 });
 });
 
 for (const standing of ["failed", "stopped"]) {
@@ -1645,6 +1773,25 @@ test("a last copy cut while it moves, the connection back: the same copy goes on
   await one.answer.release();
   assert.deepEqual(one.seen.released, ["c1"]);
 });
+
+for (const step of ["files.list", "files.read"])
+  test(`a save whose connection goes silent at ${step}: a second connection takes its place, the save never counts as done with a file missing, and the next one holds every file`, { timeout: 20_000 }, async (t) => {
+    const { seen, answer, machine, disk, pass } = await desktop(t, { reconnect: { ...SILENT, withinMs: 60_000 } });
+    const names = Array.from({ length: 12 }, (_, n) => `f${n}.txt`);
+    for (const name of names) writeFileSync(join(machine.root, name), name);
+    const landed = () => [...disk.files.keys()].filter((key) => /\/f\d+\.txt$/.test(key)).length;
+    let hung = false;
+    machine.hold = (method, nth) => (nth === 1 && (hung ||= method === step) ? new Promise(() => {}) : undefined);
+    const save = answer.finalSync.sync();
+    await until(() => hung);
+    pass(5_000);
+    const first = await save;
+    assert.ok(!first.ok || landed() === names.length, `said done with ${landed()} of ${names.length}`);
+    assert.equal((await answer.finalSync.sync()).ok, true);
+    assert.equal(landed(), names.length);
+    assert.deepEqual([seen.connects, seen.created, seen.released], [2, ["c1"], []]);
+    await answer.release();
+  });
 
 test("a last copy cut while it moves, the connection never back: given up once it stood still for the copy's own time, never held for a call's longer wait, said once, and the computer goes", async (t) => {
   const one = await desktop(t, { reconnect: { ...BOUNDS, withinMs: 600_000 } });

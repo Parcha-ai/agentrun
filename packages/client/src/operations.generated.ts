@@ -57,6 +57,7 @@ export type Agent = {
         held_usd?: number;
         needs_usd?: number;
         fresh_needs_usd?: number;
+        work_needs_usd?: number;
         least_cap_usd?: number;
         suggested_cap_usd?: number;
         allowance?: {
@@ -359,6 +360,9 @@ export type DefinitionInput = {
     team?: {
       permission?: "allow" | "ask" | "deny";
       agents?: Array<string>;
+    };
+    offload?: {
+      permission?: "allow" | "ask" | "deny";
     };
     browser?: {
       provider?: "auto" | "browserbase" | "kernel" | "chrome";
@@ -747,6 +751,7 @@ export type RunSummary = {
     held_usd?: number;
     needs_usd?: number;
     fresh_needs_usd?: number;
+    work_needs_usd?: number;
     least_cap_usd?: number;
     suggested_cap_usd?: number;
     allowance?: {
@@ -834,6 +839,10 @@ export type Cost = {
     }>;
     rates?: Record<string, number>;
   };
+  allowances_used?: Array<{
+    provider: string;
+    usd: number | null;
+  }>;
   unknown?: "booking_unread" | "job_unsplit";
   repair?: "pending" | "gave_up";
   cut_at_end?: number;
@@ -1263,6 +1272,7 @@ export type Run = {
     held_usd?: number;
     needs_usd?: number;
     fresh_needs_usd?: number;
+    work_needs_usd?: number;
     least_cap_usd?: number;
     suggested_cap_usd?: number;
     allowance?: {
@@ -1514,6 +1524,7 @@ export type RunCreateInline = {
     existing: string;
     folder: string;
   };
+  files_from_run?: string;
   model_access?: {
     kind: "host_login";
     provider: "claude" | "chatgpt" | "opencode";
@@ -1709,6 +1720,7 @@ export type RunCreate = {
     existing: string;
     folder: string;
   };
+  files_from_run?: string;
   model_access?: {
     kind: "host_login";
     provider: "claude" | "chatgpt" | "opencode";
@@ -1933,6 +1945,7 @@ export type TimelineRow = {
   };
   computer_calls_dropped?: number;
   tool_input?: Record<string, unknown>;
+  tool_input_described?: true;
   tool_result_cut?: {
     kept: number;
     whole: number;
@@ -1999,6 +2012,7 @@ export type Capabilities = {
     limits: boolean;
     ceiling?: boolean;
     pane_ceiling?: boolean;
+    allowances_used?: boolean;
     rates?: boolean;
     cap_pricing?: boolean;
     raises?: boolean;
@@ -2272,6 +2286,7 @@ export type Features = {
   model_login_store?: boolean;
   operator_system?: boolean;
   egress_open?: boolean;
+  files_from_run?: boolean;
   existing_computer?: boolean;
   run_mcp_grants?: boolean;
   media_program?: boolean;
@@ -4685,6 +4700,15 @@ export type UploadFileResponse = File;
 export interface ReadWorkspaceDiskFileParams {
   download?: 0 | 1;
 }
+
+/** EXPERIMENTAL: delete the workspace's own Archil disk, and everything on it (DELETE /workspace/disk). */
+export type DeleteWorkspaceDiskResponse = {
+  on: boolean;
+  workspace_disk: null;
+  removed: {
+    disk_id: string;
+  } | null;
+};
 
 /** EXPERIMENTAL: the workspace's own Archil disk, once it is made (GET /workspace/disk). */
 export type GetWorkspaceDiskResponse = {
@@ -8787,6 +8811,9 @@ export type PutToolSettingsBody = {
   team?: {
     permission?: "allow" | "ask" | "deny";
   };
+  offload?: {
+    permission?: "allow" | "ask" | "deny";
+  };
   browser?: {
     provider?: "auto" | "browserbase" | "kernel" | "chrome";
     permission?: "allow" | "deny";
@@ -10466,6 +10493,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   listFiles: {"method":"GET","path":"/files","pathParams":[],"multiSegment":[],"query":["limit","cursor"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   uploadFile: {"method":"PUT","path":"/files/{file_id}","pathParams":["file_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/octet-stream"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   readWorkspaceDiskFile: {"method":"GET","path":"/workspace/disk/files/{path}","pathParams":["path"],"multiSegment":["path"],"query":["download"],"headers":[],"body":null,"answer":"bytes","secret":false,"publicFields":[],"tagged":false},
+  deleteWorkspaceDisk: {"method":"DELETE","path":"/workspace/disk","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getWorkspaceDisk: {"method":"GET","path":"/workspace/disk","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listWorkspaceDiskFiles: {"method":"GET","path":"/workspace/disk/files","pathParams":[],"multiSegment":[],"query":["under"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   deleteWorkspaceDiskFile: {"method":"DELETE","path":"/workspace/disk/files/{path}","pathParams":["path"],"multiSegment":["path"],"query":[],"headers":[],"body":null,"answer":"none","secret":false,"publicFields":[],"tagged":false},
@@ -10814,6 +10842,8 @@ export function resources(call: Call) {
     fs: {
       /** EXPERIMENTAL: one file of the workspace's own disk, raw (GET /workspace/disk/files/{path}). */
       cat: <S extends boolean = false>(path: string, params?: ReadWorkspaceDiskFileParams, options?: DownloadOptions<S>): Promise<S extends true ? Response : Uint8Array> => call("readWorkspaceDiskFile", [path], undefined, params, options),
+      /** EXPERIMENTAL: delete the workspace's own Archil disk, and everything on it (DELETE /workspace/disk). */
+      deleteDisk: (options?: RequestOptions): Promise<DeleteWorkspaceDiskResponse> => call("deleteWorkspaceDisk", [], undefined, undefined, options),
       /** EXPERIMENTAL: the workspace's own Archil disk, once it is made (GET /workspace/disk). */
       disk: (options?: RequestOptions): Promise<GetWorkspaceDiskResponse> => call("getWorkspaceDisk", [], undefined, undefined, options),
       /** EXPERIMENTAL: files on the workspace's own disk (GET /workspace/disk/files). */

@@ -12,7 +12,7 @@ import { typeOf } from "../file-types.js";
 import { checkedPath, checkPathLength, checkPlainSegments, checkWriteDepth } from "../home-path.js";
 import { forModel, forModelBlocks } from "../result.js";
 import { hooked } from "../learning-judge.js";
-import { needsOwnKey, offReason, WAKE_SETTLE_MS } from "../run-wakes.js";
+import { LEAD_SETTLE_MS, needsOwnKey, offReason } from "../run-wakes.js";
 import { WAKE_UNDELIVERED } from "../run-wakes-host.js";
 import { momentOverStore } from "../store-view.js";
 import { KINDS } from "./journal-kinds.js";
@@ -48,7 +48,7 @@ const NO_LIST = "your agent lists no agent you may start (its definition's tool_
 const UNREAD = "not started: your own rights can't be read just now.";
 /** Said of a file the run's cut withholds (file-under-cut.ts). It promises nothing: a later end of the worker
  *  counts no file written or changed since an earlier one (run-census.ts censusAfter). */
-const FILE_WITHHELD = "that file can't be shown or saved: this server can't tell what has to be cut from it. Reading it again won't change that.";
+const FILE_WITHHELD = "This file can't be read here. Reading it again won't change that. Ask the worker for its branch or pull request, or for the change in words.";
 /** The most of a worker's extra rights a refusal names. */
 const MORE_SHOWN = 10;
 const FIELDS: Readonly<Record<string, readonly string[]>> = { start: ["action", "agent_id", "name", "content", "max_cost_usd"], list: ["action"], read: ["action", "name", "path", "from", "save"], message: ["action", "name", "to", "content"], stop: ["action", "name"] };
@@ -406,7 +406,7 @@ async function tellLead(store: Store, lead: string, runId: string, callId: strin
   if (!wake) return false;
   const key = `fir_${hash("wrote", wake.id, runId, callId).slice(0, 32)}`;
   const made = await store.triggers.record(wake.id, [{ key, by: "run", nominalAt: Math.floor(now / 1000) * 1000, status: "due", payload: `Run ${runId} wrote to you.` }]);
-  if (made?.created[0]) await store.triggers.settle(wake.id, key, { retryAt: now + WAKE_SETTLE_MS });
+  if (made?.created[0]) await store.triggers.settle(wake.id, key, { retryAt: now + LEAD_SETTLE_MS });
   return true;
 }
 

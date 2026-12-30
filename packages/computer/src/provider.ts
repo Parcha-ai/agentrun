@@ -624,6 +624,9 @@ export interface AttachContext extends CallContext {
 	claim?: ComputerClaim;
 	/** Told once when the computer is still being paused, before attach waits for the pause to end and resumes it. */
 	onParking?: () => void;
+	/** Told after each read of that wait, the one that ends it too: the pause still under way or over, or the code of a
+	 *  read that failed or found no computer. */
+	onParkingRead?: (last: "pausing" | "paused" | ComputerErrorCode) => void;
 	/**
 	 * Asked after onParking, once that pause has ended and before anything is sent to the computer: false when the caller
 	 * no longer has it (another claim took it meanwhile). Attach then answers aborted and leaves the computer untouched.
@@ -799,6 +802,12 @@ export interface ComputerProvider {
 	 * context.claim: a delete under that claim alone (ReleaseContext).
 	 */
 	release(ref: ComputerRef, how: ReleaseHow, context?: ReleaseContext): Promise<Result<void>>;
+	/**
+	 * Deletes a run's computer whose id alone is known, once the machine's own labels are read and carry every one of
+	 * `labels` (RUN_LABEL among them): any other machine is refused and left as it is. ok is proof that it is gone: none
+	 * found twice running, before or after the delete. None found once and then one there is no answer: code not_ready.
+	 */
+	releaseById?(id: string, labels: Record<string, string>, context?: CallContext): Promise<Result<void>>;
 	/**
 	 * Sets the deadline to now + ttlMs: never earlier than the current deadline, never past created + maxLifetimeMs. A
 	 * ttlMs that would move it earlier, or past that cap, is refused in words with the deadline unchanged: an extend

@@ -17,27 +17,8 @@ import { BUDGET_NOT_A_REASON, centsMoney, leastMoney, money } from "@parcha/agen
  *  stands). */
 export const WRAP_UP_TEXT = `Budget nearly spent: stop calling tools and answer now from what you have. This call was not done. ${BUDGET_NOT_A_REASON}`;
 
-/** A main-model request's figures as the cap prices them (kernel cap requestFigures, its whole input uncached): its
- *  answer at its least, and its step-0 typical cost. */
-export type RequestFigures = { readonly leastUsd: number; readonly step0Usd: number };
-
-/** What a run keeps back of its cap so it can still answer: one typical step and one final answer at its least. The
- *  typical step is the run's own priced answers' typical cost (the wrap-up note's figure, kernel cap typicalCost; before
- *  any is priced, the step-0 cost of the request), the answer the cap's least for the main model's next request.
- *  Undefined when the request cannot be priced. The rule's one place. */
-export const reserveFor = (figures: RequestFigures | undefined, typical: (step0Usd: number) => number): number | undefined =>
-  figures === undefined ? undefined : typical(figures.step0Usd) + figures.leastUsd;
-
-/** Whether a run under `capUsd` that has taken `takenUsd` wraps up. `takenUsd` (wrapUpTaken): its spend, each request in
- *  flight in any of its sessions at the lesser of its hold and one typical step + the least answer, plus, while any is
- *  out, one typical step + the least answer for the conversation waiting on it, never more than their holds at worst
- *  case; a step that stays held (hold-only or pending) at its hold (null: unknown). It wraps up once what it keeps back to answer (`reserveUsd`, reserveFor) no longer
- *  fits on top: a fan-out keeps room for each conversation still streaming to take one more step and answer and for the
- *  one waiting on them to answer after, never for the whole room admission lent it, and a simple run uses its cap up to
- *  its last step and answer. No cap, a figure no one knows (the cap refuses the next request for that), or no reserve yet
- *  (no main-model request priced on this claim) is no. */
-export const wrappingUp = (capUsd: number | undefined, takenUsd: number | null, reserveUsd: number | undefined): boolean =>
-  capUsd !== undefined && takenUsd !== null && reserveUsd !== undefined && Number.isFinite(takenUsd) && Number.isFinite(reserveUsd) && takenUsd + reserveUsd > capUsd;
+import { reserveFor, stepAndAnswerFor, wrappingUp, type RequestFigures } from "@parcha/agentrun-kernel/kernel/cap";
+export { reserveFor, stepAndAnswerFor, wrappingUp, type RequestFigures };
 
 /** What the requests in flight (`holdsUsd`, their holds) count at together for the wrap-up: each at the lesser of
  *  its hold and the run's reserve (reserveFor), plus, while any is out, one reserve for the conversation waiting on it,
@@ -80,12 +61,6 @@ export function wrapUpTaken(sessions: readonly WrapUpRead[], besideUsd: number |
   }
   return taken + inFlightAt(flying, reserveUsd);
 }
-
-/** What the run's model needs of a cap for one more step and an answer, by the wrap-up's own rule: a step in flight at
- *  its least (the least the cap can send it with), and what the run keeps back to answer (reserveFor) on top. A cap below
- *  it wraps up at the run's first tool call, whatever was spent. Undefined when the request cannot be priced. */
-export const stepAndAnswerFor = (figures: RequestFigures | undefined, typical: (step0Usd: number) => number): number | undefined =>
-  figures === undefined ? undefined : figures.leastUsd + reserveFor(figures, typical)!;
 
 /** The sentence that says a cap (`capUsd`) is below what `model`, at `effort` when its request named one, needs for one
  *  more step and an answer (`needUsd`, stepAndAnswerFor), of a run's cap or of an agent's (`whose`); undefined when it is
