@@ -564,7 +564,7 @@ export const FRAGMENT_MIN = MIN_SECRET;
  *  characters or more, and its head where it is such a tail. A whole value is the in-place cut's; this reads a text's two
  *  ends alone, so text inside it is never touched. A text it cuts ends and starts with "[redacted]", which no value's
  *  piece is, so a second pass changes nothing. */
-function endsCut(values: readonly string[]): (text: string) => string {
+export function endsCut(values: readonly string[]): (text: string) => string {
   const forms = [...new Set(values.flatMap((value) => [value, encodeURIComponent(value)]))].filter((form) => form.length > FRAGMENT_MIN);
   if (!forms.length) return (text) => text;
   return (text) => {

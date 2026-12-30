@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { WebSocket } from "ws";
-import { clientStreams, startRunFront, STREAM_MAX, STREAM_WINDOW, streamScreen, WITHHELD_ANSWER } from "../dist/runner/codex-run-front.js";
+import { clientStreams, pageAsked, startRunFront, STREAM_MAX, STREAM_WINDOW, streamScreen, WITHHELD_ANSWER } from "../dist/runner/codex-run-front.js";
 import { heldRedactor, secretRedactor } from "../dist/runner/redact.js";
 
 const S1 = `Qz7Lk2Wm${"9Xp4Rt8Vb3Nc"}`;
@@ -415,4 +415,71 @@ test("a thread's answer and what comes live after it are read as one conversatio
   assert.deepEqual(saidIn(screen, redact, "th", "i3", `${S1.slice(16)} end`, 3), ["[redacted] end", "[redacted] end"]);
   const plain = { id: 2, result: { thread: { id: "th", turns: [turn("one"), turn("two")] } } };
   assert.equal(clientStreams(redact, held)(plain)[0], plain);
+});
+
+// What the pinned Codex asks a thread's history with, and the live frames that carry a whole text.
+const SPLIT = `Qz7Lk2Wm${"9Xp4Rt8Vb3NcHd6Jy1Ts5Gf0"}`;
+const [ONE, TWO, THREE] = [SPLIT.slice(0, 11), SPLIT.slice(11, 22), SPLIT.slice(22)];
+const COVERED = "[redacted]";
+const said = (text, id = text) => ({ id, type: "agentMessage", text });
+const historyOf = (method, params, result) => {
+  const screen = clientStreams((text) => text, () => [SPLIT]);
+  const [out] = screen({ id: 1, result }, pageAsked(method, { threadId: "t", ...params }));
+  return { screen, result: out.result };
+};
+const entries = (...texts) => texts.map((text) => ({ turnId: "tu", item: said(text) }));
+const itemTexts = (result) => result.data.map(({ item }) => item.text);
+
+for (const [order, turned] of [["desc", (list) => [...list].reverse()], ["asc", (list) => list], [undefined, (list) => list]]) {
+  test(`a page of a thread's items reads as one text, ${order ?? "the default order"}`, () => {
+    const user = { turnId: "tu", item: { id: "u", type: "userMessage", content: [] } };
+    const data = turned([entries(`It is ${ONE}`)[0], user, ...entries(TWO, `${THREE} as said.`, "Plain words.")]);
+    const { result } = historyOf("thread/items/list", { sortDirection: order }, { data, nextCursor: null });
+    assert.deepEqual(turned(result.data).map(({ item }) => item.text), [`It is ${COVERED}`, undefined, COVERED, `${COVERED} as said.`, "Plain words."]);
+    assert.equal(turned(result.data)[1], user, "every other item is the one given");
+  });
+}
+
+test("a page of a thread's turns reads as one text, and so does the first page a resume asks for", () => {
+  const turns = [{ id: "2", items: [said(TWO), said(`${THREE} as said.`)] }, { id: "1", items: [said("Hello."), said(`It is ${ONE}`)] }];
+  const shown = [[COVERED, `${COVERED} as said.`], ["Hello.", `It is ${COVERED}`]];
+  const texts = (list) => list.map(({ items }) => items.map(({ text }) => text));
+  assert.deepEqual(texts(historyOf("thread/turns/list", {}, { data: turns, nextCursor: null }).result.data), shown);
+  assert.deepEqual(texts(historyOf("thread/resume", { excludeTurns: true, initialTurnsPage: {} }, { thread: { id: "t", turns: [] }, initialTurnsPage: { data: turns, nextCursor: null } }).result.initialTurnsPage.data), shown);
+});
+
+test("each page of one item reads as a part of its thread", () => {
+  const pages = [`It is ${ONE}`, TWO, `${THREE} as said.`, "Plain words."].map((text) => itemTexts(historyOf("thread/items/list", { sortDirection: "desc", limit: 1, cursor: "c" }, { data: entries(text), nextCursor: "n" }).result)[0]);
+  assert.deepEqual(pages, [`It is ${COVERED}`, COVERED, `${COVERED} as said.`, "Plain words."]);
+});
+
+test("a thread read as a page of items goes on from its end", () => {
+  const { screen } = historyOf("thread/items/list", { sortDirection: "desc" }, { data: entries(TWO, `It is ${ONE}`), nextCursor: null });
+  const params = { threadId: "t", turnId: "tu" };
+  const live = (method, more) => screen({ method, params: { ...params, ...more } });
+  const turn = (items) => ({ turn: { id: "tu", items } });
+  live("turn/started", turn([]));
+  const [started] = live("item/started", { item: said(`${THREE} as said.`, "3") });
+  screen.sent(started);
+  assert.equal(started.params.item.text, `${COVERED} as said.`);
+  assert.equal(live("item/completed", { item: said(`${THREE} as said.`, "3") }).at(-1).params.item.text, `${COVERED} as said.`);
+  assert.deepEqual(live("turn/completed", turn([said(`${THREE} as said.`, "3"), said("Done.", "4")])).at(-1).params.turn.items.map(({ text }) => text), [`${COVERED} as said.`, "Done."]);
+});
+
+test("a history with nothing to cover is the one given", () => {
+  const data = entries("Plain words.", "And more.");
+  assert.equal(historyOf("thread/items/list", { sortDirection: "desc" }, { data, nextCursor: null }).result.data, data);
+});
+
+test("a client's own request for a thread's items is answered as one text", { timeout: 30_000 }, async (t) => {
+  let client;
+  const session = { attach: (to) => ((client = to), { receive: ({ id, method }) => queueMicrotask(() => client.send({ id, result: method === "thread/items/list" ? { data: entries(`${THREE} as said.`, TWO, `It is ${ONE}`), nextCursor: null } : {} })), close: () => {} }) };
+  const front = await startRunFront({ session, door: { submit: async () => {}, interrupt: async () => {} }, listen: { bind: "127.0.0.1" }, redact: (text) => text, held: () => [SPLIT] });
+  t.after(() => front.close());
+  const ws = new WebSocket(`ws://127.0.0.1:${front.port}`, { headers: { authorization: `Bearer ${front.token}` } });
+  t.after(() => ws.terminate());
+  await new Promise((resolve, reject) => ws.once("open", resolve).once("error", reject));
+  const answered = new Promise((resolve) => ws.on("message", (data) => { const message = JSON.parse(String(data)); if (message.id === 7) resolve(message); }));
+  ws.send(JSON.stringify({ id: 7, method: "thread/items/list", params: { threadId: "t", cursor: null, limit: 100, sortDirection: "desc" } }));
+  assert.deepEqual(itemTexts((await answered).result), [`${COVERED} as said.`, COVERED, `It is ${COVERED}`]);
 });

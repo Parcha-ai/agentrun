@@ -37,7 +37,7 @@ import { PI_SCREEN } from "./pi-run-screen.js";
 import { codexCapWords } from "./cap-terminal.js";
 import { type CutAhead, frameQueue } from "./run-front-queue.js";
 import { MIN_SECRET } from "../redact/secrets.js";
-import { coveredEdges } from "./redact.js";
+import { coveredEdges, endsCut, FRAGMENT_MIN } from "./redact.js";
 import { ATTACH_BACKGROUND_HOLD_MS } from "./loop/background-ended.js";
 import { unbegunMessages } from "./unbegun-messages.js";
 import type { FileSuggestions } from "./file-names.js";
@@ -367,6 +367,8 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
     const active = new Set<string>();
     /** The methods of this client's requests still unanswered, by id: an answer is screened by what it answers. */
     const asked = new Map<unknown, string>();
+    /** What each unanswered request asks of a thread's history. */
+    const pages = new Map<unknown, PageAsked>();
     /** The folder each of its config/read requests still unanswered asks about (trustedFolder), by id. */
     const folders = new Map<unknown, string>();
     // Never throws: a message its redactor fails on is dropped, never sent as it is. One the redactor cut so it is no
@@ -432,13 +434,15 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
       // corrects it. A list's entries (hooks/list's are the client's own folders) never set it.
       const answers = message.method === undefined ? asked.get(message.id) : undefined;
       sessionFolder = sessionFolderOf(message, answers) ?? sessionFolder;
+      const page = answers === undefined ? undefined : pages.get(message.id);
+      if (answers !== undefined) pages.delete(message.id);
       const shown = screenOut(message, asked, folders);
       if (!shown) return;
       // A model request the run's cap refused is shown as a pause, with none of the engine's figures.
       const screened = codexCapWords(shown);
       // An item streams to this client only once its start was sent to it (clientStreams' sent).
       // Read in its turn: what it streams depends on what was sent before it.
-      const pieces = () => (streams ? streams(screened) : [screened]);
+      const pieces = () => (streams ? streams(screened, page) : [screened]);
       const chars = charsOf(screened);
       if (!queue.waits(chars)) for (const one of pieces()) toClient(one, () => streams?.sent(one));
       else queue.add(chars, async () => { for (const one of pieces()) await inTurn(one, () => streams?.sent(one)); });
@@ -498,12 +502,14 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
         if (own) return void toClient({ id, ...own() });
         if (request && asked.size + active.size >= ATTACH_ASKED_MAX) return void refuse(id, `at most ${ATTACH_ASKED_MAX} requests may be unanswered at once`);
         if (request) (asked.set(id, method as string), (took = true));
+        const page = request ? pageAsked(method, (message as RpcMessage).params) : undefined;
+        if (page) pages.set(id, page);
         const folder = method === "config/read" ? trustedFolder((message as RpcMessage).params) : undefined;
         if (request && folder !== undefined) folders.set(id, folder);
         attached.receive(message as RpcMessage);
       } catch (error) {
         opts.log?.(`codex-run-front: a frame was dropped: ${error instanceof Error ? error.name : "failure"}`);
-        if (took) (asked.delete(id), folders.delete(id));
+        if (took) (asked.delete(id), folders.delete(id), pages.delete(id));
         if (request) toClient({ id, error: { code: -32603, message: "agentrun: the request failed on the run's side and was dropped" } });
       }
     });
@@ -945,39 +951,100 @@ export function streamScreen(redact: (text: string) => string, held: () => reado
  *  covered in it (redact.ts coveredEdges). */
 const wentOn = (before: string, text: string, values: readonly string[]): string => coveredEdges([before, text], values.filter((one) => one.length >= MIN_SECRET), true)?.[1] ?? text;
 
-/** One client's view of what each thread said, its messages read as one text: in a thread's answer, and as they come live.
- *  `end`: the end of what a thread said, shorter than the longest value, in memory alone. Each thread is read by itself. */
-function threadSeams(held: () => readonly string[]): { covered(message: RpcMessage): RpcMessage; end(threadId: unknown): string } {
-  const ends = new Map<unknown, string>();
-  const end = (threadId: unknown): string => ends.get(threadId) ?? "";
-  const keep = (threadId: unknown, said: string): void => {
+/** What a client asked of a thread's history: which thread, whether its list comes newest first, and whether it is asked
+ *  from its end (no cursor). */
+export type PageAsked = { readonly threadId: unknown; readonly newestFirst: boolean; readonly fromEnd: boolean };
+/** The history `params` asks for with `method` (app-server's defaults: items oldest first, turns newest first). */
+export function pageAsked(method: unknown, params: unknown): PageAsked | undefined {
+  if (method !== "thread/items/list" && method !== "thread/turns/list" && method !== "thread/resume") return undefined;
+  const { threadId, initialTurnsPage, ...rest } = (params ?? {}) as Record<string, unknown>;
+  const page = (method === "thread/resume" ? (initialTurnsPage ?? {}) : rest) as { sortDirection?: unknown; cursor?: unknown };
+  return { threadId, newestFirst: method === "thread/items/list" ? page.sortDirection === "desc" : page.sortDirection !== "asc", fromEnd: (page.cursor ?? null) === null };
+}
+
+type Said = { type?: unknown; text?: unknown };
+const says = (item: unknown): item is Said & { text: string } => (item as Said | null)?.type === "agentMessage" && typeof (item as Said).text === "string";
+/** An entry of a thread's history: a turn with its items, or one item (thread/items/list). */
+type Entry = { items?: unknown; item?: unknown } | null;
+const textsOf = (entry: Entry): string[] => (Array.isArray(entry?.items) ? entry.items : [entry?.item]).filter(says).map((item) => item.text);
+function withTexts(entry: Entry, texts: readonly string[]): Entry {
+  let at = 0;
+  const one = (item: unknown): unknown => (says(item) ? { ...item, text: texts[at++]! } : item);
+  return Array.isArray(entry?.items) ? { ...entry, items: entry.items.map(one) } : entry?.item === undefined ? entry : { ...entry, item: one(entry.item) };
+}
+
+/** One client's view of what each thread said, its messages read as one text: in a thread's history, and as they come live.
+ *  `end`: the end of what a thread said, shorter than the longest value, in memory alone, and `turn`, the same as its turn
+ *  began. Each thread is read by itself. */
+function threadSeams(held: () => readonly string[]): { covered(message: RpcMessage, asked?: PageAsked): RpcMessage; end(threadId: unknown): string } {
+  const ends = new Map<unknown, { end: string; turn: string }>();
+  const end = (threadId: unknown): string => ends.get(threadId)?.end ?? "";
+  const keep = (threadId: unknown, said: string, turn = ends.get(threadId)?.turn ?? ""): void => {
     const longest = held().reduce((most, one) => Math.max(most, one.length), 0);
     ends.delete(threadId);
-    if (longest > 1) ends.set(threadId, said.slice(1 - longest));
+    if (longest > 1) ends.set(threadId, { end: said.slice(1 - longest), turn });
     if (ends.size > THREADS_KEPT) ends.delete(ends.keys().next().value);
   };
-  type Item = { type?: unknown; text?: unknown };
-  const says = (item: unknown): item is Item & { text: string } => (item as Item | null)?.type === "agentMessage" && typeof (item as Item).text === "string";
-  const covered = (message: RpcMessage): RpcMessage => {
-    const params = message.params as { item?: unknown; threadId?: unknown } | undefined;
-    if (message.method === "item/completed" && says(params?.item)) {
+  /** `list`, entries of a thread's history, covered, and what they say, oldest first. `before`: what was said before
+   *  them. `part`: more was said before or after them than they show, so a piece of a value a text begins or ends with,
+   *  or is, is covered by itself too. */
+  const read = (list: readonly Entry[], { newestFirst = false, before = "", part = false }): { list: readonly Entry[]; said: string } => {
+    const inOrder = newestFirst ? [...list].reverse() : list;
+    const own = inOrder.map(textsOf);
+    const texts = own.flat();
+    if (!texts.length) return { list, said: "" };
+    const values = held().filter((one) => one.length >= MIN_SECRET);
+    const ends = part ? endsCut(values) : (text: string) => text;
+    const inside = (text: string): boolean => part && text.length >= FRAGMENT_MIN && values.some((one) => one.length > text.length && one.includes(text));
+    const seams = coveredEdges([before, ...texts], values, true)?.slice(1) ?? texts;
+    const shown = seams.map((text) => (inside(text) ? "[redacted]" : ends(text)));
+    if (shown.every((text, n) => text === texts[n])) return { list, said: texts.join("") };
+    let at = 0;
+    const covered = inOrder.map((entry, n) => (own[n]!.length ? withTexts(entry, shown.slice(at, (at += own[n]!.length))) : entry));
+    return { list: newestFirst ? covered.reverse() : covered, said: texts.join("") };
+  };
+  /** An answer's history covered: a thread's turns, a page of them, a page of items. */
+  const history = (message: RpcMessage, asked?: PageAsked): RpcMessage => {
+    const result = message.result as { thread?: { id?: unknown; turns?: unknown }; initialTurnsPage?: { data?: unknown } | null; data?: unknown; nextCursor?: unknown } | null | undefined;
+    if (!result || typeof result !== "object") return message;
+    let out: Record<string, unknown> = result;
+    if (Array.isArray(result.thread?.turns)) {
+      const { list, said } = read(result.thread.turns as Entry[], {});
+      if (said) keep(result.thread.id, said);
+      if (list !== result.thread.turns) out = { ...out, thread: { ...result.thread, turns: list } };
+    }
+    if (!asked) return out === result ? message : { ...message, result: out };
+    const { threadId, newestFirst, fromEnd } = asked;
+    if (Array.isArray(result.initialTurnsPage?.data)) {
+      const { list, said } = read(result.initialTurnsPage.data as Entry[], { newestFirst, part: true });
+      if (said && newestFirst && fromEnd) keep(threadId, said);
+      if (list !== result.initialTurnsPage.data) out = { ...out, initialTurnsPage: { ...result.initialTurnsPage, data: list } };
+    }
+    if (Array.isArray(result.data)) {
+      const { list, said } = read(result.data as Entry[], { newestFirst, part: true });
+      if (said && (newestFirst ? fromEnd : (result.nextCursor ?? null) === null)) keep(threadId, said);
+      if (list !== result.data) out = { ...out, data: list };
+    }
+    return out === result ? message : { ...message, result: out };
+  };
+  const covered = (message: RpcMessage, asked?: PageAsked): RpcMessage => {
+    const { method } = message;
+    if (method === undefined) return history(message, asked);
+    const params = message.params as { item?: unknown; turn?: Entry; threadId?: unknown } | undefined;
+    if ((method === "item/started" || method === "item/completed") && says(params?.item)) {
       const { item, threadId } = params;
       const before = end(threadId);
       const text = before ? wentOn(before, item.text, held()) : item.text;
-      keep(threadId, before + item.text);
+      if (method === "item/completed") keep(threadId, before + item.text);
       return text === item.text ? message : { ...message, params: { ...params, item: { ...item, text } } };
     }
-    const result = message.result as { thread?: { id?: unknown; turns?: unknown } } | undefined;
-    const turns = message.method === undefined && Array.isArray(result?.thread?.turns) ? (result.thread.turns as ({ items?: unknown } | null)[]) : undefined;
-    if (!turns) return message;
-    const texts = turns.flatMap((turn) => (Array.isArray(turn?.items) ? turn.items.filter(says).map((item) => item.text) : []));
-    if (!texts.length) return message;
-    keep(result!.thread!.id, texts.join(""));
-    const shown = coveredEdges(texts, held().filter((one) => one.length >= MIN_SECRET), true);
-    if (!shown) return message;
-    let at = 0;
-    const thread = { ...result!.thread, turns: turns.map((turn) => (Array.isArray(turn?.items) ? { ...turn, items: turn.items.map((item) => (says(item) ? { ...item, text: shown[at++]! } : item)) } : turn)) };
-    return { ...message, result: { ...result, thread } };
+    if ((method === "turn/started" || method === "turn/completed") && params?.turn) {
+      const { turn, threadId } = params;
+      if (method === "turn/started") keep(threadId, end(threadId), end(threadId));
+      const { list } = read([turn], { before: ends.get(threadId)?.turn ?? "", part: true });
+      return list[0] === turn ? message : { ...message, params: { ...params, turn: list[0] } };
+    }
+    return message;
   };
   return { covered, end };
 }
@@ -988,7 +1055,7 @@ const THREADS_KEPT = 32;
  *  it, its withheld shape included) stream to it, through streamScreen; one it joined in the middle of (a TUI that
  *  reconnects), or whose start was dropped, streams nothing, its end (`item/completed`, the whole text, redacted whole) its
  *  first word of it, so no piece of a held value split before then reaches it. */
-export function clientStreams(redact: (text: string) => string, held: () => readonly string[]): ((message: RpcMessage) => RpcMessage[]) & { sent(message: RpcMessage): void } {
+export function clientStreams(redact: (text: string) => string, held: () => readonly string[]): ((message: RpcMessage, asked?: PageAsked) => RpcMessage[]) & { sent(message: RpcMessage): void } {
   const seams = threadSeams(held);
   const screen = streamScreen(redact, held, seams.end);
   /** Each item's thread, by thread and item id: two threads' items may have one id. */
@@ -998,12 +1065,12 @@ export function clientStreams(redact: (text: string) => string, held: () => read
     const params = message.params as { item?: { id?: unknown }; threadId?: unknown } | undefined;
     if (message.method === "item/started") started.set(keyOf(params?.threadId, params?.item?.id), params?.threadId);
   };
-  return Object.assign((message: RpcMessage) => {
+  return Object.assign((message: RpcMessage, asked?: PageAsked) => {
     const { method } = message;
     const params = (message.params ?? {}) as Record<string, unknown>;
     const streamed = typeof method === "string" && STREAMED.some(([pattern, field]) => pattern.test(method) && typeof params[field] === "string");
     if (streamed && !started.has(keyOf(params.threadId, params.itemId))) return [];
-    const out = screen(seams.covered(message));
+    const out = screen(seams.covered(message, asked));
     if (method === "item/completed") started.delete(keyOf(params.threadId, (params.item as { id?: unknown } | undefined)?.id));
     if (method === "turn/completed") for (const [key, thread] of started) if (thread === params.threadId) started.delete(key);
     return out;
