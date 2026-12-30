@@ -4002,14 +4002,15 @@ for (const [how, says] of [["stops", "that stops"], ["lost", "that loses the run
   assert.deepEqual(deletes(one.account), ["c1"]);
 });
 
-test("the time a computer waits after a runner ended while it saved the folder is booked to nobody: 40 minutes later the next claim books from when it holds the folder", async () => {
+for (const [how, says] of [["killed", "ended"], ["lost", "lost the run"]]) test(`the time a computer waits after a runner ${says} while it saved the folder is booked to nobody: 40 minutes later the next claim books from when it holds the folder`, async () => {
   const { ledger, admits } = ledgerOf();
   const env = { AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_DAYTONA: "0.00001", AGENTRUN_COMPUTE_USD_PER_GIB_SECOND_DAYTONA: "0.000002" };
   const every = ticker();
   const compute = { ledger, env, every: every.every };
-  const one = await saveCut("killed", { spec: SIZED, compute });
+  const one = await saveCut(how, { spec: SIZED, compute });
   const atStop = bookings(admits);
   const before = (await intervalsOf(one)).map((row) => row.bookedMs);
+  assert.equal(one.store.computerIntervals.owed.size, 0);
   one.clock.now = T0 + 48 * 60_000;
   const c = await one.claim(7, { hadComputer: async () => true, spec: SIZED, compute }, { holder: RUNNER_A });
   assert.deepEqual([c.savedWhole, creates(one.account)], ["c1", ["c1"]]);

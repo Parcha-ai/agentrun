@@ -2559,13 +2559,13 @@ export async function computerForClaim(
   /** When each lost one last answered, for a provider that never says a computer's size: no meter prices its time, so its
    *  interval is the one measure of it, and ends there, never at the delete that came after the wait for it. */
   const lastHeard = new Map<string, number>();
-  /** Its time on the run's ledger (compute-cost.ts), while this claim holds it; none with no ledger here. */
   /** Up to when time this claim's ledger refused, run to `to`, is owed: `to` itself until a keep can be written. */
   let owedTo = async (_providerId: string, to: number): Promise<number> => to;
   const owed: IntervalWrites["owed"] = async (provider, providerId, from, to, priced) => {
     const until = await owedTo(providerId, to);
     if (until > from) await written.owed(provider, providerId, from, until, priced);
   };
+  /** Its time on the run's ledger (compute-cost.ts), while this claim holds it; none with no ledger here. */
   const meterOn = (ledger: ComputeLedger, intervals?: Pick<IntervalWrites, "booked" | "owed" | "custody">) => computeMeter({ env: deps.compute!.env, ledger, runId: launch.runId, ...(intervals ? { booked: intervals.booked, owed, custody: intervals.custody } : {}), now, silentFor: async (provider, providerId) => signs.get(signOf(provider, providerId))?.(), ...(deps.compute!.every ? { every: deps.compute!.every } : {}), ...(deps.log ? { log: deps.log } : {}) });
   // The interval's booked and owed time is the run's ledger's meter's to write, as it was; the runner's own meter books on
   // its ledger alone.
