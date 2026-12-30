@@ -144,9 +144,10 @@ test("pi: a person's message that joins the running turn leaves it owing an answ
   const rows = (await api("GET", `/runs/${runId}/timeline`)).body.rows;
   assert.equal(run.status, "completed", JSON.stringify(run.error));
   assert.equal(continuesOf(rows).length, 1, "one question for the turn, however many messages joined it");
+  assert.equal(rows.filter((row) => row.summary === "The model gave no answer to the last message.").length, 1, JSON.stringify(rows.map((row) => [row.kind, row.summary])));
 });
 
-test("pi: a person's message that joins the running turn, its cap leaving no room to ask again: the run ends as it is", { timeout: 120_000 }, async (t) => {
+test("pi: a person's message that joins the running turn, its cap leaving no room to ask again: the run ends as it is, with the line that says so", { timeout: 120_000 }, async (t) => {
   const { api } = await serve(t, { faux: OUTPUT_PRICED });
   assert.equal((await api("POST", "/agents", agent("joined"))).status, 201);
   const gate = join(await scratch(t), "go");
@@ -160,7 +161,7 @@ test("pi: a person's message that joins the running turn, its cap leaving no roo
   const rows = (await api("GET", `/runs/${runId}/timeline`)).body.rows;
   assert.equal(run.status, "completed", JSON.stringify(run.error ?? run.pending));
   assert.equal(continuesOf(rows).length, 0);
-  assert.equal(noRoomOf(rows).length, 0, JSON.stringify(rows.map((row) => [row.kind, row.summary])));
+  assert.equal(noRoomOf(rows).length, 1, JSON.stringify(rows.map((row) => [row.kind, row.summary])));
 });
 
 test("pi: a turn a person stops is not asked to go on: the run ends stopped as before", { timeout: 120_000 }, async (t) => {
