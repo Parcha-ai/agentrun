@@ -270,9 +270,12 @@ test("an earlier run that can't be exported any more once the start is on its wa
 test("a run whose copy never came to its end can't be exported, whatever became of the earlier run; one that has all its files is exported", async (t) => {
   const { api, start, ended, store, claimed } = await world(t, { runner: false });
   const exported = async (id) => { const { status, body } = await api("GET", `/runs/${id}/export`); return [status, body.error?.code, body.error?.details?.reason]; };
+  // The run's view says the same word, before its end too.
+  const said = async (id) => (await api("GET", `/runs/${id}`)).body.not_exportable;
   for (const meanwhile of ["nothing", "marked", "deleted"]) {
     const first = await ended({ "a.txt": "a", "b.txt": "b" });
     const id = (await start({ files_from_run: first })).body.run_id;
+    assert.equal(await said(id), "files_incomplete", "not yet");
     const { take, claim } = await claimed(id);
     // Stopped once its copy was begun, as a person's stop or a runner that is killed does.
     const stop = new AbortController();
@@ -283,6 +286,7 @@ test("a run whose copy never came to its end can't be exported, whatever became 
     if (meanwhile === "marked") await store.settings.put(`run_holds_place:${first}`, "location");
     if (meanwhile === "deleted") assert.equal((await api("DELETE", `/runs/${first}`)).status, 204);
     await store.runs.update(claim, { state: "failed", error: { code: "run_failed", message: "x" } });
+    assert.equal(await said(id), "files_incomplete", meanwhile);
     assert.deepEqual(await exported(id), [409, "not_exportable", "files_incomplete"], meanwhile);
     assert.deepEqual(refusal(await start({ files_from_run: id })), [409, "agent_not_runnable", "earlier_run_no_folder"], meanwhile);
   }
@@ -290,10 +294,18 @@ test("a run whose copy never came to its end can't be exported, whatever became 
   const next = (await start({ files_from_run: whole })).body.run_id;
   const { take, claim } = await claimed(next);
   await take();
+  assert.equal(await said(next), undefined, "its copy is done, the run is not");
   await store.runs.update(claim, { state: "ended" });
-  assert.deepEqual(await exported(next), [200, undefined, undefined]);
+  assert.deepEqual([await said(next), ...(await exported(next))], [undefined, 200, undefined, undefined]);
   // One with files of its own alone, as ever.
-  assert.deepEqual(await exported(whole), [200, undefined, undefined]);
+  assert.deepEqual([await said(whole), ...(await exported(whole))], [undefined, 200, undefined, undefined]);
+  // What a person gave comes first, in both.
+  const both = (await start({ files_from_run: whole })).body.run_id;
+  await store.settings.put(`run_holds_place:${both}`, "location");
+  const ends = await claimed(both);
+  await store.runs.update(ends.claim, { state: "failed", error: { code: "run_failed", message: "x" } });
+  assert.deepEqual([await said(both), (await exported(both))[2]], ["location", "location"]);
+  assert.equal((await api("GET", "/capabilities")).body.features.run_files_incomplete, true);
 });
 
 test("a deleted run is not found, and one whose DELETE stopped part way has no folder to take", async (t) => {

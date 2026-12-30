@@ -258,6 +258,86 @@ test("a copy that breaks off part way is made anew for what it did not bring, tw
 	}
 });
 
+test("a piece whose call lost its answer is asked for again, twice at most, and the tar goes on from it; a tar whose first call lost it is begun anew, twice at most, before the daemon's line is taken", async (t) => {
+	const lostCall = async () => { throw new Error("socket hang up"); };
+	// A vendor whose stream of the command broke: its exit was never read.
+	const lostExit = async (proc) => {
+		await proc.wait();
+		return { ...proc, wait: async () => -1 };
+	};
+	for (const lost of [lostCall, lostExit]) for (const [what, lose, tars, line = false] of [
+		["one call", (k, n) => k === 3 && n === 1, 1],
+		["two in a row", (k, n) => k === 3 && n <= 2, 1],
+		["three in a row", (k, n) => k === 3 && n <= 3, 2],
+		["the call that starts the tar", (k, n) => k === 1 && n === 1, 2],
+		["that call twice", (k, n) => k === 1 && n <= 2, 3],
+		["that call each time", (k) => k === 1, 3, true],
+	]) {
+		const files = many();
+		const { fake, m, connection, notes, slow } = await world(t, files);
+		const exec = fake.host.exec.bind(fake.host);
+		const asked = new Map();
+		fake.host.exec = async (id, argv, ctx) => {
+			const kind = /# agentrun-computer: (tree-pieces|tree-next)/.exec(argv.join("\n"))?.[1];
+			if (kind === undefined) return exec(id, argv, ctx);
+			const k = kind === "tree-pieces" ? 1 : Number(argv.at(-1));
+			asked.set(k, (asked.get(k) ?? 0) + 1);
+			const proc = await exec(id, argv, ctx);
+			return lose(k, asked.get(k)) ? lost(proc) : proc;
+		};
+		const { sync, puts, reads } = await folder(connection, files);
+		assert.equal((await sync.sync()).ok, true, what);
+		assert.deepEqual(puts().sort(), names(files), what);
+		assert.equal(fake.trees.length, tars, what);
+		assert.deepEqual([reads, slow() > 0, notes.length], [[], line, line || what === "three in a row" ? 1 : 0], `${what}: ${notes}`);
+		assert.deepEqual(await left(m), [], what);
+	}
+});
+
+test("a first piece that is still being made is asked for again where the call that looks for it lost its answer: the tar is not begun anew", async (t) => {
+	for (const lost of [1, 2, 3]) {
+		const files = many();
+		const { fake, m, connection, slow } = await world(t, files, { treePieces: { waits: 1 } });
+		const exec = fake.host.exec.bind(fake.host);
+		let looked = 0;
+		fake.host.exec = async (id, argv, ctx) => {
+			const kind = /# agentrun-computer: (tree-pieces|tree-next)/.exec(argv.join("\n"))?.[1];
+			const proc = await exec(id, argv, ctx);
+			if (kind === "tree-next" && Number(argv.at(-1)) === 1 && ++looked <= lost) throw new Error("socket hang up");
+			return proc;
+		};
+		const { sync, puts, reads } = await folder(connection, files);
+		assert.equal((await sync.sync()).ok, true, `${lost}`);
+		assert.deepEqual(puts().sort(), names(files), `${lost}`);
+		assert.deepEqual([fake.trees.length, reads, slow() > 0], [1, [], lost === 3], `${lost}`);
+		assert.deepEqual(await left(m), [], `${lost}`);
+	}
+});
+
+test("a sync stopped in the pause before a piece is asked for again asks for nothing more and leaves no piece", async (t) => {
+	for (const k of [1, 3]) {
+		const files = many();
+		const { fake, m, connection } = await world(t, files);
+		const exec = fake.host.exec.bind(fake.host);
+		const stop = new AbortController();
+		let after = 0;
+		fake.host.exec = async (id, argv, ctx) => {
+			const kind = /# agentrun-computer: (tree-pieces|tree-next)/.exec(argv.join("\n"))?.[1];
+			if (kind === undefined) return exec(id, argv, ctx);
+			if (stop.signal.aborted) after++;
+			const proc = await exec(id, argv, ctx);
+			if (k !== (kind === "tree-pieces" ? 1 : Number(argv.at(-1)))) return proc;
+			setTimeout(() => stop.abort(), 20);
+			throw new Error("socket hang up");
+		};
+		const { sync } = await folder(connection, files);
+		assert.equal((await sync.sync({ signal: stop.signal })).ok, false);
+		await new Promise((done) => setTimeout(done, 700));
+		assert.equal(after, 0, `piece ${k}`);
+		assert.deepEqual(await left(m), [], `piece ${k}`);
+	}
+});
+
 test("a copy anew counts each file's bytes once against what a sync reads", async (t) => {
 	const files = many();
 	const { connection } = await world(t, files, { treePieces: (n) => (n < 3 ? { failsAt: n + 1 } : "ok") });
@@ -382,6 +462,25 @@ test("a folder saved while it was filled, more than half of every directory of i
 	assert.deepEqual(await left(m), []);
 });
 
+test("the last of a folder saved while it was filled, one file in thirteen of every directory, comes by one tar too", async (t) => {
+	const all = evenly(0, 1570, 12_700);
+	const { connection, m, slow } = await world(t, all, { tree: { pieceBytes: 8 * 1024 * 1024 } });
+	const { sync, asked, reads, puts, list } = await folder(connection, evenly(0, 1449, 12_700));
+	assert.equal((await sync.sync()).ok, true);
+	// What was saved has had its second look (a file as new as its listing), so only what is new is read.
+	await new Promise((done) => setTimeout(done, 1_100));
+	assert.equal((await sync.sync()).ok, true);
+	asked.length = 0;
+	reads.length = 0;
+	list(all);
+	const before = puts().length;
+	assert.equal((await sync.sync()).ok, true);
+	assert.deepEqual([asked, reads], [["/work/tree"], []]);
+	assert.deepEqual(puts().slice(before).sort(), names(evenly(1449, 1570)));
+	assert.equal(slow(), 0);
+	assert.deepEqual(await left(m), []);
+});
+
 test("where no copy of such a folder can be made, its new files alone are read, and the daemon's own tar of it is not", async (t) => {
 	for (const how of ["fail", { failsAt: 2 }]) {
 		const all = evenly(0, 1500);
@@ -468,7 +567,7 @@ test("where the new files are all in one of two folders, that one is the tar, an
 });
 
 test("a hundred small files changed in a large saved folder are read on their own", async (t) => {
-	const saved = { ...evenly(0, 1500), "/work/tree/saved.bin": Buffer.alloc(16_000_000, 7) };
+	const saved = { ...evenly(0, 1500), "/work/tree/saved.bin": Buffer.alloc(80_000_000, 7) };
 	const { connection, m } = await world(t, saved);
 	const { sync, asked, reads, puts, list } = await folder(connection, saved);
 	assert.equal((await sync.sync()).ok, true);

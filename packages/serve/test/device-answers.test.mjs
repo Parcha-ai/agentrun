@@ -111,7 +111,7 @@ test("off, the tool, the questions, an answer and the document are as without it
   // A document served with it leaves the next one without it as it was.
   const before = JSON.stringify(openapiDocument(() => undefined));
   const on = JSON.stringify(openapiDocument(() => undefined, undefined, ["location"]));
-  assert.ok(["deviceanswers/1", "not_exportable\":{", "latitude"].every((word) => on.includes(word)));
+  assert.ok(["deviceanswers/1", "latitude"].every((word) => on.includes(word)));
   assert.equal(JSON.stringify(openapiDocument(() => undefined)), before);
   assert.ok(!before.includes("deviceanswers/1"));
 });
@@ -208,7 +208,7 @@ test("an entry that was added is said as that, and its run is exported as every 
   refused(await run.post([{ question: 0, given: { added: true, title: "Other" } }]), "answers[0].given", "not_allowed");
   assert.equal((await run.post([{ question: 0, given: { added: true } }])).status, 202);
   const row = (await follow(api, run.id, ["completed"])).rows.findLast(one => one.kind === "user_message");
-  assert.ok(row.text.includes('Given: they say they added "Lunch" to their calendar; they may have changed it first'), row.text);
+  assert.ok(row.text.includes('Given: you proposed "Lunch" and they say they added it to their calendar. They may have changed its day, hour or place first, and what stands there now isn\'t known: say that they added it, not when or where it stands'), row.text);
   assert.ok(!("not_exportable" in (await api("GET", `/runs/${run.id}`)).body));
   assert.equal((await api("GET", `/runs/${run.id}/export`)).status, 200);
 });
@@ -228,6 +228,8 @@ test("a question nobody could answer goes back to the agent, and no person sees 
   const wrong = [
     noDay, { ...free, to: "2027-01-03" }, { ...free, from: "2027-02-31" }, { ...free, to: "2027-02-04" }, { ...free, to: "2036-12-31" },
     { ...free, from: "2027-01-04T09:00:00Z", to: "2027-02-04T09:00:01Z" }, { ...entry, title: "Lunch\nand more" }, { ...entry, end: "2027-01-04T11:00:00+01:00" }, { ...entry, start: "noon" },
+    // One by the person's own clock and one not: which moment the entry ends at would be a guess.
+    { ...entry, start: "2027-01-04T12:00:00" }, { ...entry, start: "2027-01-04T12:00:00", end: "2027-01-04T11:59:59" }, { ...entry, start: "2027-02-30T12:00:00", end: "2027-03-01T12:00:00" }, { ...entry, start: "2027-01-04T12:00:00.5", end: "2027-01-04T13:00:00" },
   ];
   const tool = askPersonWith(["free_times", "calendar_entry"]);
   const said = async (...questions) => { const input = tool.prepareArguments({ questions }); return JSON.stringify(await tool.execute(input)); };
@@ -248,16 +250,28 @@ test("a question nobody could answer goes back to the agent, and no person sees 
   assert.ok(JSON.stringify(openapiDocument(() => undefined, undefined, ["free_times"])).includes('"maxItems":200'));
 });
 
+test("an entry's hour without an offset is served as it was written, for the person's own clock, and the tool asks for that", () => {
+  const read = (start, end) => { const { wants, start: from, end: to } = questionsOf({ questions: [{ ...entry, start, end }] }, undefined, ["calendar_entry"])[0]; return [wants, from, to]; };
+  assert.deepEqual(read("2027-01-04T12:30:00", "2027-01-04T13:30:00"), ["calendar_entry", "2027-01-04T12:30:00", "2027-01-04T13:30:00"]);
+  // Without seconds it is the same hour; over midnight, and on the day the clocks change, it stays what was written.
+  assert.deepEqual(read("2027-01-04T23:30", "2027-01-05T00:30"), ["calendar_entry", "2027-01-04T23:30:00", "2027-01-05T00:30:00"]);
+  assert.deepEqual(read("2027-03-28T02:30", "2027-03-28T03:30"), ["calendar_entry", "2027-03-28T02:30:00", "2027-03-28T03:30:00"]);
+  assert.deepEqual(read(entry.start, entry.end), ["calendar_entry", entry.start, entry.end]);
+  const { wants, start } = askPersonWith(["calendar_entry"]).parameters.properties.questions.items.properties;
+  assert.match(wants.description, /as the person's own clock shows them, without an offset: 12:30 is T12:30:00, also when you have the time from their free times\./);
+  assert.match(start.description, /only for a time you know in another zone/);
+});
+
 test("the tool tells the agent never to say more than the calendars do", () => {
   assert.match(askPersonWith(["free_times"]).parameters.properties.questions.items.properties.wants.description, /others may not have been looked at\. So say "by your calendar you're free", never "you're free"\./);
 });
 
 test("the served document names every kind a run can hold, whichever is on now", () => {
   const held = (...kinds) => openapiDocument(() => undefined, undefined, kinds).components.schemas.Run.properties.not_exportable;
-  for (const on of [["location"], ["contact"], ["location", "contact"], ["free_times"]]) assert.deepEqual(held(...on).enum, ["location", "contact", "free_times"]);
+  for (const on of [["location"], ["contact"], ["location", "contact"], ["free_times"]]) assert.deepEqual(held(...on).enum, ["location", "contact", "free_times", "files_incomplete"]);
   // An entry that was added holds nothing the agent did not write itself.
-  assert.equal(held("calendar_entry"), undefined);
-  assert.equal(held(), undefined);
+  // With no kind on that stays with a run, one given earlier still reads as it did: any word is allowed, this one is named.
+  for (const none of [held("calendar_entry"), held()]) assert.deepEqual([none.type, none.enum, none.examples], ["string", undefined, ["files_incomplete"]]);
 });
 
 const pay = { question: "Send the letter to Lakeside?", wants: "confirm" }, yes = { yes: true, at: "2026-12-29T20:03:00Z" };

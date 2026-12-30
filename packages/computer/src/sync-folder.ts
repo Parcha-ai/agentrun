@@ -52,8 +52,10 @@ const SMALL_BYTES = 256 * 1024;
 /** The fewest files worth one tar of their directory: a tar takes three requests, a file read on its own takes one. */
 const TREE_FILES = 4;
 /** Where a tar comes as a downloaded copy: what a file read on its own costs, in bytes such a tar brings in that time, beside
- *  twice its own. Some thirty come in a second, and a copy's tar brings 4 MB and more. */
-const FILE_AS_BYTES = 128 * 1024;
+ *  twice its own. Reckoned as 16 files a second on their own against 8 MB a second by a copy, the middle of what hosted
+ *  computers do. Where files come fastest and the copy slowest, a tar just worth it by this takes up to about twice as long
+ *  as its files on their own. */
+const FILE_AS_BYTES = 512 * 1024;
 /** What one such tar costs beside its bytes: it is made in the computer, cut and asked for. */
 const COPY_AS_BYTES = 4 * 1024 * 1024;
 /** A tree of more calls than this is cut into several tars (treesOf), so more than one of its pieces is on its way at once. */

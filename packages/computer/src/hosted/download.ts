@@ -56,6 +56,12 @@ export interface TreeBounds {
 }
 const TREE_BOUNDS: TreeBounds = { pieceBytes: TREE_PIECE_BYTES, placeMs: 60_000, pieceMs: 5 * 60_000 };
 
+/** How often a piece of a tar is asked for again where the call for it failed and said nothing of the tar: the piece stays in
+ *  the machine until the one after it is asked for. For the first, whose call starts the tar, the tar is begun anew. */
+const PIECE_AGAIN = 2;
+/** The pause before it is asked for again, times the tries made. */
+const PIECE_PAUSE_MS = 250;
+
 /** How long a tar's pieces stay in the machine with no one asking for the next, in seconds: a runner that is gone. */
 const TREE_IDLE_S = 1800;
 
@@ -99,6 +105,9 @@ interface TreeCopy {
 	/** Its pieces' directory in the machine and the number of the piece held, once its copy began. */
 	dir?: string;
 	k: number;
+	/** How often its tar was begun, and whether the call that began it last failed and said nothing of the tar. */
+	begun: number;
+	lost?: boolean;
 	/** What of the piece held is not read yet, and whether no piece comes after it. */
 	left: Uint8Array;
 	last: boolean;
@@ -257,14 +266,18 @@ export function downloadingConnection(
 		};
 	};
 
-	/** tree's copy ended: its place let go, and its pieces taken from the machine, without waiting for that. */
-	const treeOver = (tree: TreeCopy) => {
-		tree.left = new Uint8Array();
-		tree.leave?.();
+	/** tree's pieces taken from the machine, without waiting for that. */
+	const unstaged = (tree: TreeCopy) => {
 		if (tree.dir === undefined) return;
 		const { dir } = tree;
 		tree.dir = undefined;
 		void runToExit(host, id, treeUnstage(dir), { ms: bounds.execMs, what: `removing the tar of ${tree.path}` });
+	};
+	/** tree's copy ended: its place let go, and its pieces taken from the machine. */
+	const treeOver = (tree: TreeCopy) => {
+		tree.left = new Uint8Array();
+		tree.leave?.();
+		unstaged(tree);
 	};
 
 	/** The next piece of tree's tar held, the first one's making begun: whether there is more to read, or undefined where it failed. */
@@ -272,7 +285,8 @@ export function downloadingConnection(
 		const { signal } = tree.stop;
 		if (tree.last) return false;
 		const k = tree.k + 1;
-		const broken = (why: string) => failed(signal, "pull", why, k > 1);
+		// Nothing is said of a first piece that is tried again (treeRead).
+		const broken = (why: string) => (tree.lost && tree.begun <= PIECE_AGAIN ? undefined : failed(signal, "pull", why, k > 1));
 		const what = `making piece ${k} of the tar of ${tree.path}`;
 		// treeOver may take tree.dir while a call here is under way.
 		const dir = tree.dir ?? `${READ_COPIES}/${randomBytes(16).toString("hex")}`;
@@ -285,15 +299,28 @@ export function downloadingConnection(
 			argv = treePieces(who[0], who[1], tree.path, dir, pieceBytes, TREE_IDLE_S);
 		}
 		let answer: string;
+		let lost = 0;
+		// Whether the machine has said that it makes this piece: the first request begins the archive, each after it only asks.
+		let making = k > 1;
 		for (const end = Date.now() + pieceMs; ; argv = treeNext(dir, k)) {
 			const made = await runToExit(host, id, argv, { ms: bounds.execMs, signal, what });
+			// An exit nobody read (-1) is no answer either.
+			const unanswered = !made.ok || made.value.exitCode === -1;
+			if (unanswered && making && lost < PIECE_AGAIN && !signal.aborted && Date.now() < end) {
+				await pause(PIECE_PAUSE_MS * ++lost, signal);
+				if (signal.aborted) return undefined;
+				continue;
+			}
 			if (!made.ok || made.value.exitCode !== 0) {
 				const why = made.ok ? stageWords(made.value) : callWords("the copy", made.error);
-				tree.again = !made.ok || why === CHANGED;
+				tree.again = unanswered || why === CHANGED;
+				// One with no answer in all its time is not made again: the daemon's own line may well answer.
+				tree.lost = !making && unanswered && (made.ok || made.error.code !== "timeout");
 				return broken(why);
 			}
 			answer = made.value.stdout.trim();
 			if (answer !== "wait") break;
+			making = true;
 			if (Date.now() > end) return broken("the copy took too long");
 			// tree-next waits in the machine; one that answers at once is not asked without a pause.
 			await pause(20, signal);
@@ -331,7 +358,16 @@ export function downloadingConnection(
 		if (tree.broke !== undefined) return "broke";
 		if (tree.k === 0) {
 			tree.leave ??= await placeFor(signal);
-			if (tree.leave === undefined || !(await fetched(nextPiece(tree))) || signal.aborted) return treeOver(tree), undefined;
+			if (tree.leave === undefined) return treeOver(tree), undefined;
+			for (;;) {
+				tree.begun++;
+				tree.lost = false;
+				if (await fetched(nextPiece(tree))) break;
+				if (!tree.lost || tree.begun > PIECE_AGAIN || signal.aborted) return treeOver(tree), undefined;
+				unstaged(tree);
+				await pause(PIECE_PAUSE_MS * tree.begun, signal);
+			}
+			if (signal.aborted) return treeOver(tree), undefined;
 			// The daemon's tar is no longer read: its pull is ended, and frees its slot of the daemon's MaxPulls.
 			await client.call("tar.pull.end", { id: pullId }).catch(() => undefined);
 		}
@@ -379,7 +415,7 @@ export function downloadingConnection(
 			const begun = await client.call(method, params, options);
 			const { path } = params as TarPullBeginParams;
 			if (begun.ok && !closed && path.startsWith("/") && !cleaned(path).startsWith("/proc/")) {
-				trees.set((begun.value as TarPullBeginResult).id, { path: cleaned(path), stop: new AbortController(), turn: Promise.resolve(), k: 0, left: new Uint8Array(), last: false });
+				trees.set((begun.value as TarPullBeginResult).id, { path: cleaned(path), stop: new AbortController(), turn: Promise.resolve(), begun: 0, k: 0, left: new Uint8Array(), last: false });
 			}
 			return begun;
 		}
