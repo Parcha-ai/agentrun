@@ -298,14 +298,28 @@ test("exec starts argv as a resumable command under the fifo's sh, its output as
 	await proc.end();
 	assert.deepEqual([await textOf(proc.stdout), await textOf(proc.stderr), await proc.wait()], [`got ${text.trimEnd()} and it's\n`, "to stderr\n", 7]);
 	const writes = calls.filter((call) => call.path === `/v1/sandboxes/${ID}/exec`);
-	// The write's script, its directory and its stdin; what the script takes is tested by sh below.
+	// The write's script, its directory and its bytes, in env alone: Groundbox says it never writes env's values down.
 	assert.deepEqual(
 		writes.map(({ body: { args, ...rest } }) => [args.slice(0, 2), args.slice(3), rest]),
-		[[["sh", "-c"], ["sh", dir], { timeout_s: 60, stdin_base64: Buffer.from(text).toString("base64") }]],
+		[[["sh", "-c"], ["sh", dir], { timeout_s: 60, env: { AGENTRUN_WRITE_B64: Buffer.from(text).toString("base64") } }]],
 	);
 	assert.equal(existsSync(dir), false, "the sh removed its directory, with its fifo and its pid record");
 	assert.doesNotMatch(JSON.stringify(opened.sent), new RegExp(KEY));
 	await assert.rejects(proc.write(Buffer.from("a secret line\n")), (error) => !/secret/.test(error.message));
+});
+
+test("a write of 64 KiB, the most that rides in env, and one byte more, which is stdin, both reach the command whole", async (t) => {
+	for (const [size, inEnv] of [[64 * 1024, true], [64 * 1024 + 1, false]]) {
+		const { calls, host, streams } = hostOf(() => undefined);
+		t.after(streams.stopAll);
+		const bytes = Buffer.alloc(size, "0123456789\n");
+		const proc = await host.exec(ID, ["head", "-c", String(size)], CTX);
+		await proc.write(bytes);
+		const out = Buffer.concat(await Array.fromAsync(proc.stdout, (chunk) => Buffer.from(chunk)));
+		assert.ok(out.equals(bytes), `${size} bytes came back as they were written`);
+		const { body } = calls.find((call) => call.path.endsWith("/exec"));
+		assert.deepEqual([body.env !== undefined, body.stdin_base64 !== undefined], [inEnv, !inEnv]);
+	}
 });
 
 test("a long write goes in calls of at most 256 KiB, one after another, and every byte comes back as it was written", async (t) => {
@@ -318,8 +332,10 @@ test("a long write goes in calls of at most 256 KiB, one after another, and ever
 	const out = Buffer.concat(await Array.fromAsync(proc.stdout, (chunk) => Buffer.from(chunk)));
 	assert.ok(out.equals(bytes), "every byte came back as it was written");
 	assert.equal(await proc.wait(), 0);
-	const sizes = calls.filter((call) => call.path.endsWith("/exec")).map((call) => Buffer.from(call.body.stdin_base64, "base64").length);
+	const sizes = calls.filter((call) => call.path.endsWith("/exec")).map((call) => Buffer.from(call.body.stdin_base64 ?? call.body.env.AGENTRUN_WRITE_B64, "base64").length);
 	assert.deepEqual(sizes, [262_144, 262_144, bytes.length - 524_288]);
+	// One variable holds 128 KiB on Linux: a long write is the command's stdin, a short one its env.
+	assert.deepEqual(calls.filter((call) => call.path.endsWith("/exec")).map((call) => call.body.env === undefined), [true, true, false]);
 });
 
 test("a socket that goes while the command runs is no end: another attaches from the position read to, no output lost or read twice, and writes go on meanwhile", { timeout: 30_000 }, async (t) => {
@@ -714,7 +730,7 @@ async function endedCommand() {
 test("a write and the kill wait for the mark the start's sh puts on stderr once its directory, fifo and pid record are made: none runs before it, the mark is no output, and a stream that ends with none lets them through", async () => {
 	const steps = [];
 	const streams = scriptedSockets();
-	const { host } = hostOf((method, path, body) => (method === "POST" && path.endsWith("/exec") ? (steps.push(body.stdin_base64 === undefined ? "kill" : "write"), [200, { exit_code: 0, timed_out: false }]) : undefined), streams);
+	const { host } = hostOf((method, path, body) => (method === "POST" && path.endsWith("/exec") ? (steps.push(body.env === undefined ? "kill" : "write"), [200, { exit_code: 0, timed_out: false }]) : undefined), streams);
 	const exec = async () => {
 		const starting = host.exec(ID, ["cat"], CTX);
 		const socket = streams.opened.at(-1);
@@ -753,7 +769,7 @@ test("a write and the kill wait for the mark the start's sh puts on stderr once 
 test("the mark is one whole line naming the command's own directory: stderr before it (a wrapper's warning, another command's mark) passes through and lets nothing go; a mark split across chunks, or sharing one with output after it, is taken off whole", async () => {
 	const steps = [];
 	const streams = scriptedSockets();
-	const { host } = hostOf((method, path, body) => (method === "POST" && path.endsWith("/exec") ? (steps.push(body.stdin_base64 === undefined ? "kill" : "write"), [200, { exit_code: 0, timed_out: false }]) : undefined), streams);
+	const { host } = hostOf((method, path, body) => (method === "POST" && path.endsWith("/exec") ? (steps.push(body.env === undefined ? "kill" : "write"), [200, { exit_code: 0, timed_out: false }]) : undefined), streams);
 	const exec = async () => {
 		steps.length = 0;
 		const starting = host.exec(ID, ["cat"], CTX);

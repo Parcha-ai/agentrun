@@ -179,11 +179,20 @@ const ownFile = (name: string) => `[ ! -L ${name} ] && [ "$(stat -c %u ${name})"
  */
 const markOf = (dir: string): Buffer => Buffer.from(`agentrun-ready:${dir.slice(dir.lastIndexOf("-") + 1)}\n`);
 /**
- * One write ($1 the command's directory), sent once START_SCRIPT's mark came: its stdin into the fifo there. With no
+ * The variable a short write's bytes ride in, as base64: a disk's token is one. Groundbox keeps a history of a sandbox's
+ * commands, and says that the values of a command's `env` are never written down; of its stdin it says nothing
+ * (its docs, Sandboxes, Commands; read 2026-12-30).
+ */
+const WRITE_ENV = "AGENTRUN_WRITE_B64";
+/** The most bytes a write sends in WRITE_ENV: as base64 they stay under Linux's 128 KiB for one variable. */
+const WRITE_ENV_BYTES = 64 * 1024;
+/**
+ * One write ($1 the command's directory), sent once START_SCRIPT's mark came: WRITE_ENV's bytes, or with none set its
+ * stdin's, into the fifo there. With no
  * fifo the command has ended (its sh removed it): exit 3. The write opens `in`, which never waits for a reader since
- * START_SCRIPT's sh holds the fifo open to the end, then checks it is still the fifo before cat writes a byte: a fifo
+ * START_SCRIPT's sh holds the fifo open to the end, then checks it is still the fifo before a byte is written: a fifo
  * that went between the checks and the open leaves a file of the write's own, removed with nothing in it, and a command
- * that ends while cat writes leaves it no reader; exit 3 for both. Once cat has put every byte in the fifo the write is
+ * that ends during the write leaves it no reader; exit 3 for both. Once every byte is in the fifo the write is
  * made, though the command may read them, end, and its sh remove the directory before the write answers.
  */
 const WRITE_SCRIPT = [
@@ -192,7 +201,7 @@ const WRITE_SCRIPT = [
 	ownFile("in"),
 	"{",
 	'[ -p in ] || { rm -f in; cd / && rmdir "$d" 2>/dev/null; exit 3; }',
-	"cat >&3 || exit 3",
+	`if [ -n "$${WRITE_ENV}" ]; then printf %s "$${WRITE_ENV}" | base64 -d >&3; else cat >&3; fi || exit 3`,
 	"} 3>in || exit 3",
 ].join("\n");
 /**
@@ -554,12 +563,14 @@ class GroundboxHost implements MachineHost {
 	}
 
 	/**
-	 * One short command beside a running one (POST .../exec), its stdin given whole: its exit code, -1 past its bound.
+	 * One short command beside a running one (POST .../exec), a write's bytes given whole (in WRITE_ENV, or longer ones as its stdin): its exit code, -1 past its bound.
 	 * Never run twice: sent again only on a 429, which Groundbox answers before it runs anything, so its rate limit is
 	 * waited out; no answer, a timeout or a 5xx may have run it, and is never sent again.
 	 */
 	async #step(command: Command, script: readonly string[], stdin?: Uint8Array): Promise<number> {
-		const body = { args: ["sh", "-c", ...script], timeout_s: STEP_S, ...(stdin === undefined ? {} : { stdin_base64: Buffer.from(stdin).toString("base64") }) };
+		const sent = stdin && Buffer.from(stdin).toString("base64");
+		const given = stdin === undefined ? {} : stdin.length <= WRITE_ENV_BYTES ? { env: { [WRITE_ENV]: sent } } : { stdin_base64: sent };
+		const body = { args: ["sh", "-c", ...script], timeout_s: STEP_S, ...given };
 		const ran = await this.#call<{ exit_code?: unknown; timed_out?: unknown }>("POST", `/sandboxes/${encodeURIComponent(command.sandbox)}/exec`, body, { timeoutMs: STEP_MS }, { retry: (status) => status === 429 });
 		return typeof ran?.exit_code === "number" && ran.timed_out !== true ? ran.exit_code : -1;
 	}
