@@ -3864,6 +3864,29 @@ class SqliteStore implements Store, LeaseStore {
     };
 
     this.runAttempts = {
+      drained: async (claims) => {
+        if (claims.length === 0) return;
+        await db.transaction(async (tx) => {
+          // Wait for any claim or end in flight before reading its attempt. Lock in a stable order,
+          // without skipping busy rows. SQLite already holds the writer lock.
+          const ids = claims.map(c => c.runId);
+          await tx.all(`SELECT id FROM runs WHERE id IN (${ids.map(() => "?").join(", ")}) ORDER BY id${d.claimOneLock}`, ...ids);
+          // A direct takeover moves the epoch once. A release or end moves it once before the
+          // next claim, so a late drain cannot mark a finished turn, even after a reopen.
+          const pair = `(?, ${d.bigintParam})`;
+          const marked = await tx.all<{ run_id: string; epoch: number | string }>(
+            `UPDATE run_attempts SET cut = 'drain'
+             WHERE (run_id, epoch) IN (VALUES ${claims.map(() => pair).join(", ")}) AND cut IS NULL
+               AND (EXISTS (SELECT 1 FROM runs r WHERE r.id = run_attempts.run_id AND r.epoch = run_attempts.epoch AND r.state = 'running')
+                 OR EXISTS (SELECT 1 FROM run_attempts next WHERE next.run_id = run_attempts.run_id AND next.epoch = run_attempts.epoch + 1 AND next.cause = 'crash'))
+             RETURNING run_id, epoch`, ...claims.flatMap(c => [c.runId, c.epoch]),
+          );
+          if (marked.length) await tx.run(
+            `UPDATE run_attempts SET cause = 'drain' WHERE cause = 'crash' AND (run_id, epoch) IN (VALUES ${marked.map(() => pair).join(", ")})`,
+            ...marked.flatMap(row => [row.run_id, Number(row.epoch) + 1]),
+          );
+        });
+      },
       lapsed: async (runId, epoch) => {
         await db.transaction(async (tx) => {
           // Held as a claim holds it, from its UPDATE of the run to its attempt row: a takeover in flight writes its row
@@ -4648,7 +4671,12 @@ class SqliteStore implements Store, LeaseStore {
       // never short of a hand-back that landed. A store fault's hand-back says so the same way (run_attempts.fault). One
       // hand-back carries one cause: a death, when given, is the cause, and a fault in a dying process's last commit only
       // its symptom.
-      if (cut !== undefined) await tx.run("UPDATE run_attempts SET cut = ?, died = ?, fault = ? WHERE run_id = ? AND epoch = ? AND cut IS NULL", cut, died ?? null, died === undefined ? (fault ?? null) : null, claim.runId, claim.epoch);
+      // Only this fenced release can replace the shutdown's provisional cut, or clear it for a finished turn.
+      if (cut !== undefined) {
+        await tx.run("UPDATE run_attempts SET cut = ?, died = ?, fault = ? WHERE run_id = ? AND epoch = ? AND (cut IS NULL OR cut = 'drain')", cut, died ?? null, died === undefined ? (fault ?? null) : null, claim.runId, claim.epoch);
+      } else {
+        await tx.run("UPDATE run_attempts SET cut = NULL WHERE run_id = ? AND epoch = ? AND cut = 'drain'", claim.runId, claim.epoch);
+      }
       return refused;
     }, { full: true });
     // The released claim's journal is dead (its epoch moved on): the store keeps it no longer, and refuses it from now.
