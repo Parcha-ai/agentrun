@@ -172,6 +172,9 @@ export type ToolHost = {
   falDelivery?: import("./runner/fal-delivery.js").FalDelivery;
   falWorkspace?: () => Promise<string | undefined>;
   where: RunWhere;
+  /** The run starts in its agent's folder: that folder and the run's own, by their names in its computer
+   *  (workspace/run-places.ts). Absent: the run's folder is where it starts. */
+  places?: import("./workspace/run-places.js").RunPlaces;
   /** The run's environment: the server's, without the server's token. */
   env: NodeJS.ProcessEnv;
   /** Installs an extension in the run's registry, before the run opens. */

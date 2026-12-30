@@ -191,6 +191,7 @@ const NOT_FOR_RUN = {
   AGENTRUN_EMBEDDED_GRANTS: "the installation's list of device reservations, withheld by RUNNER_ONLY like the single grant",
   AGENTRUN_OWNED_COMPUTERS: "the operator's switch for a person's own computers, read by the server and the runner at their start and withheld by RUNNER_ONLY",
   AGENTRUN_KEEP_UNSAVED_FILES: "the operator's switch for a sandbox kept for files its last save left, read by the runner for the claim's computer and withheld by RUNNER_ONLY",
+  AGENTRUN_RUN_FOLDER: "the name a run's own folder has in its commands (run-tools.ts env), set for each command and read from no environment here",
   AGENTRUN_ONE_FILE_SYSTEM: "the operator's switch for runs that work on their agent's one folder, read by the server at a run's start and withheld by RUNNER_ONLY: the run's launch carries it",
   AGENTRUN_SECRETS_FD: "where a run's keys come from: childEnv sets it for the run, never from the runner's",
   AGENTRUN_SECRETS_LEN: "how long a run's keys are: childEnv sets it for the run, never from the runner's",
