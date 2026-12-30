@@ -19,7 +19,7 @@ import { StoreBusy } from "../dist/store/store.js";
 import { ended, entriesOf } from "./learn-support.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { onPostgres, serverStoreOnTarget } from "./store-target.mjs";
-import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
+import { agent, FAST_BEATS, follow, scratch, serve, withEnv } from "./support.mjs";
 import { hookServer, until } from "./trigger-support.mjs";
 import { ofType, PRIVATE_OK, receiver } from "./webhook-support.mjs";
 import { sandboxForClaim } from "./workspace-fake-processes.mjs";
@@ -329,7 +329,7 @@ test("a finished step is kept and not run again, on a new computer, and the seco
 
 test("a second refusal waits again; a blocked team counts; a stop and a cancel still work on a waiting run", { timeout: 200_000 }, async (t) => {
   const hook = await receiver(t);
-  const at = await behindGateway(t, "pi", { server: PRIVATE_OK });
+  const at = await behindGateway(t, "pi", { server: { ...PRIVATE_OK, runnerTiming: FAST_BEATS } });
   assert.equal((await at.api("PUT", "/settings/webhook", { url: hook.url })).status, 201);
   const told = () => ofType(hook.got, "run.needs_input").map((request) => JSON.parse(request.body).data.pending?.kind);
   at.state.refusal = BLOCKED;
@@ -355,8 +355,7 @@ test("a second refusal waits again; a blocked team counts; a stop and a cancel s
   assert.deepEqual([stopped.status, stopped.body.stopped], [200, true], JSON.stringify(stopped.body));
   const run = (await at.api("GET", `/runs/${runId}`)).body;
   assert.deepEqual([run.status, run.pending?.kind], ["input_required", "stopped"], JSON.stringify(run));
-  const beats = at.runnerBeats();
-  await until(() => at.runnerBeats() >= beats + 20, "the runner looked again");
+  await lookedAgain(at);
   assert.equal(at.posts().length, 2);
   assert.deepEqual(told(), ["model_key_spent", "model_key_spent"]);
   const cancelled = await at.api("POST", `/runs/${runId}/cancel`, {});
@@ -548,8 +547,7 @@ test("a waiting run opened by a raise, a resume or a new runner sends nothing on
   assert.ok((await at.api("POST", `/runs/${runId}/resume`, {})).status >= 400);
   // Another runner, on the restarted server: it claims nothing of a waiting run.
   await at.stop();
-  const again = await serve(t, { faux: undefined, data: at.data });
-  await new Promise((resolve) => setTimeout(resolve, 3_000));
+  const again = await restartAndObserve(t, at.data);
   assert.deepEqual([await waits(again.api), at.posts().length], ["model_key_spent", asked]);
   const refused = await again.api("POST", `/runs/${runId}/messages`, { content: "Go on." });
   assert.equal(refused.body.error?.code, "model_key_required", JSON.stringify(refused.body));
@@ -604,21 +602,19 @@ test("a person's stop taken by the spent-key end reads as stopped, and no key st
   const limit = Error.stackTraceLimit;
   Error.stackTraceLimit = 60;
   t.after(() => void (Error.stackTraceLimit = limit));
-  const at = await behindGateway(t, "pi", { server: { watchRunnerStore } });
+  const at = await behindGateway(t, "pi", { server: { runnerTiming: FAST_BEATS, watchRunnerStore } });
   at.state.refusal = SPENT;
   const runId = await at.start({ on_model_key_spent: "wait" });
   await inEnd;
   const stopped = await at.api("POST", `/runs/${runId}/stop`, {});
   assert.equal(stopped.body.stopped, true, JSON.stringify(stopped.body));
-  const beats = at.runnerBeats();
-  await until(() => at.runnerBeats() >= beats + 20, "the runner read the stop");
+  await lookedAgain(at, "the runner read the stop");
   at.state.refusal = undefined;
   release();
   const run = await at.settle(runId);
   assert.deepEqual([run.status, run.pending?.kind], ["input_required", "stopped"], JSON.stringify(run));
   // A host hands a new key only with a message: the stop left nothing that would ask with one.
-  const after = at.runnerBeats();
-  await until(() => at.runnerBeats() >= after + 20, "the runner looked again");
+  await lookedAgain(at);
   assert.deepEqual([at.posts().length, (await at.store.commands(runId, 0)).filter((row) => row.takenAt == null).length], [1, 0]);
 });
 
@@ -645,7 +641,7 @@ test("a person's stop that the spent-key end refuses still reads as stopped, and
       },
     });
   };
-  const at = await behindGateway(t, "pi", { server: { watchRunnerStore } });
+  const at = await behindGateway(t, "pi", { server: { runnerTiming: FAST_BEATS, watchRunnerStore } });
   at.state.refusal = SPENT;
   const runId = await at.start({ on_model_key_spent: "wait" });
   await atCommit;
@@ -657,8 +653,7 @@ test("a person's stop that the spent-key end refuses still reads as stopped, and
   assert.deepEqual([run.status, run.pending?.kind], ["input_required", "stopped"], JSON.stringify(run));
   const listed = (await at.api("GET", "/runs")).body.runs.find((one) => one.run_id === runId);
   assert.equal(listed.pending?.kind, "stopped", JSON.stringify(listed));
-  const beats = at.runnerBeats();
-  await until(() => at.runnerBeats() >= beats + 20, "the runner looked again");
+  await lookedAgain(at);
   assert.equal(at.posts().length, 1, "nothing asked the model");
   assert.equal((await at.api("POST", `/runs/${runId}/messages`, { content: "Go on.", model_key: KEY_TWO })).status, 202);
   const done = await at.settle(runId, () => at.posts().length === 2);
@@ -772,10 +767,21 @@ const pendingOf = async (at, runId) => (await at.api("GET", `/runs/${runId}`)).b
 const commandsOf = async (at, runId) => (await at.store.commands(runId, 0)).length;
 const stopRun = async (at, runId) => (await at.api("POST", `/runs/${runId}/stop`, {})).body.stopped;
 const goOn = async (at, runId) => assert.equal((await at.api("POST", `/runs/${runId}/messages`, { content: "Go on.", model_key: KEY_TWO })).status, 202);
-const lookedAgain = async (at) => {
+// Keep all 20 beats. FAST_BEATS scales the runner's poll and retry backoffs together.
+async function lookedAgain(at, what = "the runner looked again") {
   const beats = at.runnerBeats();
-  await until(() => at.runnerBeats() >= beats + 20, "the runner looked again");
-};
+  await until(() => at.runnerBeats() >= beats + 20, 20_000, what);
+}
+
+// The old three-second quiet window covered three default polls. Keep three poll
+// intervals and require actual progress even if the restarted runner is busy.
+async function restartAndObserve(t, data) {
+  const again = await serve(t, { faux: undefined, data, runnerTiming: FAST_BEATS });
+  const beats = again.runnerBeats();
+  const untilTime = performance.now() + 3 * FAST_BEATS.pollMs;
+  await until(() => again.runnerBeats() >= beats + 3 && performance.now() >= untilTime, 3_000, "the restarted runner looked again");
+  return again;
+}
 /** Model requests, the run's bookings and those of them with no price. */
 const booked = (at, run) => [at.posts().length, run.cost.tokens.requests, run.cost.tokens.unmetered ?? 0];
 /** A server, its one run waiting on its spent key, the gateway taking requests again. */
@@ -805,7 +811,7 @@ for (const harness of ["pi", "claude-agent", "codex"]) {
 
   test(`${harness}: three runs refused at once each wait, their refused tries book nothing, and each goes on once on its new key`, { timeout: 400_000, skip: skipFor(harness) }, async (t) => {
     const gate = held(t);
-    const at = await behindGateway(t, harness, { gateway: { wait: () => gate.promise } });
+    const at = await behindGateway(t, harness, { server: { runnerTiming: FAST_BEATS }, gateway: { wait: () => gate.promise } });
     at.state.refusal = SPENT;
     const runs = [];
     for (let n = 0; n < 3; n++) runs.push(await at.start({ on_model_key_spent: "wait" }));
@@ -868,7 +874,7 @@ for (const harness of ["claude-agent", "codex"]) {
   });
 
   test(`${harness}: a person's stop holds on a run that waits on its key, until the person's next message`, { timeout: 400_000, skip: noSetpriv }, async (t) => {
-    const at = await waitingRun(t, harness);
+    const at = await waitingRun(t, harness, { server: { runnerTiming: FAST_BEATS } });
     assert.equal(await stopRun(at, at.runId), true);
     await lookedAgain(at);
     assert.deepEqual([await pendingOf(at, at.runId), at.posts().length], ["stopped", 1]);
@@ -880,8 +886,7 @@ for (const harness of ["claude-agent", "codex"]) {
   test(`${harness}: a new runner takes nothing of a waiting run, and a message with a new key completes it there`, { timeout: 400_000, skip: noSetpriv }, async (t) => {
     const at = await waitingRun(t, harness);
     await at.stop();
-    const again = await serve(t, { faux: undefined, data: at.data });
-    await new Promise((resolve) => setTimeout(resolve, 3_000));
+    const again = await restartAndObserve(t, at.data);
     assert.deepEqual([await pendingOf(again, at.runId), at.posts().length], ["model_key_spent", 1]);
     await goOn(again, at.runId);
     await follow(again.api, at.runId, ["completed", "failed", "cancelled", "input_required"], { deadlineMs: 150_000, done: () => at.posts().length === 2 });
@@ -891,7 +896,7 @@ for (const harness of ["claude-agent", "codex"]) {
 }
 
 test("a person's stop on a waiting run is written once: the same answer again, nothing starts, and the next message goes on", { timeout: 200_000 }, async (t) => {
-  const at = await waitingRun(t);
+  const at = await waitingRun(t, "pi", { server: { runnerTiming: FAST_BEATS } });
   const read = async () => (await at.api("GET", `/runs/${at.runId}`)).body;
   const stop = async (named = "none", key = "stop-once") => {
     const answered = await at.api("POST", `/runs/${at.runId}/stop?last_message_id=${named}`, {}, { "idempotency-key": key });
@@ -948,7 +953,7 @@ test("a stop of a waiting run sent again under its key to a new server answers a
 
 test("a person's message with a new key that a stop lands under still opens the waiting run, once", { timeout: 200_000 }, async (t) => {
   let stop;
-  const at = await waitingRun(t, "pi", { server: { beforeSubmit: async () => {
+  const at = await waitingRun(t, "pi", { server: { runnerTiming: FAST_BEATS, beforeSubmit: async () => {
     const run = stop;
     stop = undefined;
     await run?.();
@@ -1068,9 +1073,9 @@ test("a message that opens a waiting run between a stop's read and its write com
 });
 
 /** A run whose first request is held and which a second message, "osprey", reaches before the request is refused. */
-async function takenBeforeRefusal(t, options = {}) {
+async function takenBeforeRefusal(t, watchRunnerStore) {
   const gate = held(t);
-  const at = await behindGateway(t, "pi", { gateway: { wait: () => gate.promise }, ...options });
+  const at = await behindGateway(t, "pi", { gateway: { wait: () => gate.promise }, server: { runnerTiming: FAST_BEATS, watchRunnerStore } });
   at.state.refusal = SPENT;
   const runId = await at.start({ on_model_key_spent: "wait" });
   await until(() => at.posts().length === 1, 60_000, "the request is in flight");
@@ -1102,7 +1107,7 @@ for (const when of ["while the run waits", "during the end"]) {
         },
       });
     };
-    const at = await takenBeforeRefusal(t, { server: { watchRunnerStore } });
+    const at = await takenBeforeRefusal(t, watchRunnerStore);
     const stop = async () => assert.equal(await stopRun(at, at.runId), true);
     at.release();
     if (when === "during the end") {
@@ -1154,7 +1159,7 @@ async function twoHeld(t, refuses) {
   let at;
   const order = (request) => at.posts().indexOf(request);
   const gateway = { wait: (request) => gates[order(request)]?.promise, refuse: (request) => (refuses(order(request)) ? SPENT : undefined) };
-  at = await behindGateway(t, "pi", { gateway });
+  at = await behindGateway(t, "pi", { gateway, server: { runnerTiming: FAST_BEATS } });
   const runId = await at.start({ on_model_key_spent: "wait" });
   await until(() => at.posts().length === 1, 60_000, "the request is in flight");
   assert.equal((await at.api("POST", `/runs/${runId}/messages`, { content: "Also name the word osprey." })).status, 202);
@@ -1275,7 +1280,7 @@ for (const harness of ["pi", "claude-agent", "codex"]) {
 
   test(`${harness}: a second refusal in a row waits again, is told once and books nothing`, { timeout: 400_000, skip: skipFor(harness) }, async (t) => {
     const hook = await receiver(t);
-    const at = await behindGateway(t, harness, { server: PRIVATE_OK });
+    const at = await behindGateway(t, harness, { server: { ...PRIVATE_OK, runnerTiming: FAST_BEATS } });
     assert.equal((await at.api("PUT", "/settings/webhook", { url: hook.url })).status, 201);
     const told = () => ofType(hook.got, "run.needs_input").map((request) => JSON.parse(request.body).data.pending?.kind);
     at.state.refusal = ENDPOINT_SPENT;

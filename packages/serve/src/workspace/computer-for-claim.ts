@@ -3492,7 +3492,8 @@ export async function computerForClaim(
   /** This runner's hand-over for what this claim would keep, where it is a machine that dials (never this host's). */
   const handoverOf = (keeps: ReturnType<typeof keepsNow>): DialHandover | undefined => (keeps?.pinned === true && keeps.dials ? deps.dialHandover : undefined);
   /** The park's row written, once: a synced folder's delta landed first (an Archil mount's modes and links recorded; one
-   *  that does not land keeps nothing), then the keep's end stamped on the store's clock (the one the claim rule's pin,
+   *  that does not land keeps nothing, but at a runner's shutdown), then the keep's end stamped on the store's clock (the one
+   *  the claim rule's pin,
    *  every claim's take-back and every janitor judge it by: a runner whose clock is off from the store's never moves it)
    *  and the row written, never over a row pinned to another runner still there (keepKept: that runner's end compares
    *  it). What is written in the folder after the delta landed is the disk's only if a claim takes it back (pullFolder).
@@ -3513,7 +3514,8 @@ export async function computerForClaim(
       // A synced folder's own sync at the keep (what was written since its final sync landed) has the final sync's bound
       // (FINAL_SYNC_MS): one that has not landed by then keeps nothing (a shutdown keeps its computer, as above), and the
       // computer goes as at the run's end, never holding the park. An Archil mount's (its modes and links recorded,
-      // recordMeta) has its own bound (synced-folder.ts RECORD_MS) and is waited for as before.
+      // recordMeta) has its own bound (synced-folder.ts RECORD_MS) and is waited for as before; a shutdown keeps its
+      // computer whatever that answered, since the folder is on it, and the next claim's end records them.
       // One that did not land is logged here, whoever asked for the keep (a shutdown's park comes after its journal's
       // seal, where the run can be told nothing), and answered to the loop's park, which says it on the run
       // (finalSync.lostAtKeep).
@@ -3525,7 +3527,13 @@ export async function computerForClaim(
           (deps.log ?? stderrLog)(finalSyncFailedLine({ run: launch.runId, provider: resolved.provider ?? "none", code: lostAtKeep.code, deadlineMs: FINAL_SYNC_MS }));
           if (cause !== "shutdown") return undefined;
         }
-      } else if (started.sync && !(await started.sync()).ok) return undefined;
+      } else if (started.sync) {
+        const recorded = await started.sync();
+        if (!recorded.ok) {
+          if (cause !== "shutdown") return undefined;
+          (deps.log ?? stderrLog)(logLine("mount_kept_unrecorded", { run: launch.runId, provider: resolved.provider ?? "none", level: "warn", code: recorded.error.code }));
+        }
+      }
       try {
         const at = await storeClock();
         const stamped = now();

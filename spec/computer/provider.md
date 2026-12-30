@@ -206,8 +206,12 @@ the computer's own `files` and `exec` calls, so no FUSE is needed and a GPU host
   racy rule). Bytes that equal the ones last put are not put again. Where half or more of a directory's files and bytes
   are read, the directory is read as one tar. A write that leaves both the size and the mtime as
   they were is not seen.
-- Over `SYNC_MAX_ENTRIES` (20,000) entries or `SYNC_MAX_BYTES` (2 GiB), a sync fails with code `limit`. The entry cap
-  is checked as each page arrives, so no listing past it is held. The byte cap holds for what a sync reads too: each
+- Over `SYNC_MAX_ENTRIES` (20,000) entries or `SYNC_MAX_BYTES` (2 GiB), a sync saves what fits
+  and answers `limit` in words that name what it left out, by folder with its entries and size (`unsaved.left` tells a
+  path of it). What the sink holds stays and comes first, then what is new, a folder at a time, the smallest first; a
+  folder where one entry holds more than half is taken apart. While something is left out nothing is deleted, and the
+  sink never holds more than the caps. Past `SYNC_LIST_MAX` (100,000) entries a sync fails with `limit` and writes
+  nothing: that is checked as each page arrives, so no listing past it is held. The byte cap holds for what a sync reads too: each
   body takes its size (a tar entry's at its header) before it is held, so a file grown since the listing fails the
   sync with `limit` and is never read whole.
 
