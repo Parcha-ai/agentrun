@@ -15,13 +15,18 @@ export const NOTE_RESULT_CHARS = 2_000;
 export const NOTE_BYTES = 80_000;
 /** Of those, the most the messages given take whole (wholeMessages): a longer one, or one past it, is quoted in part. */
 export const NOTE_MESSAGE_BYTES = 40_000;
+/** The most bytes of a line that says what is left out after an entry: at most one follows each entry kept. */
+const NOTE_GAP_BYTES = 70;
+/** The most bytes a message's line takes beside its text: what stands before it, its line end, and such a line after it. */
+const NOTE_FRAME_BYTES = NOTE_GAP_BYTES + 60;
 
 /** Which of `texts` (the messages a session was given, oldest first) are told again whole within `max` bytes (UTF-8), by
  *  their place: the first, mostly the task itself, and the newest, then the newer before the older. One of those two that
  *  has no room keeps its start, cut where no held value stands (`crosses`), and says what it lacks; any other that has none
- *  is not among them. `pad`: the bytes the caller sets before each further line of one, counted with it. */
-export function wholeMessages(texts: readonly string[], max: number, crosses?: CutSpan, pad = 0): Map<number, string> {
-  const bytes = (text: string) => Buffer.byteLength(text, "utf8") + (pad ? pad * (text.split("\n").length - 1) : 0);
+ *  is not among them. `pad`: the bytes the caller sets before each further line of one, and `frame`: the bytes
+ *  each takes beside its text, counted with it. */
+export function wholeMessages(texts: readonly string[], max: number, crosses?: CutSpan, pad = 0, frame = 0): Map<number, string> {
+  const bytes = (text: string) => frame + Buffer.byteLength(text, "utf8") + (pad ? pad * (text.split("\n").length - 1) : 0);
   /** The longest start of `text`, in whole characters, that takes `most` bytes. */
   const startOf = (text: string, most: number): string => {
     const buffer = Buffer.from(text, "utf8");
@@ -99,7 +104,7 @@ export function contextNote(state: SessionState, crosses?: CutSpan, max = NOTE_B
       given.push({ at, text: submission.text });
     }
   });
-  const whole = wholeMessages(given.map((each) => each.text), Math.min(NOTE_MESSAGE_BYTES, max / 2), crosses, 2);
+  const whole = wholeMessages(given.map((each) => each.text), Math.min(NOTE_MESSAGE_BYTES, max / 2), crosses, 2, NOTE_FRAME_BYTES);
   for (const [n, { at, text }] of given.entries())
     lines.push({ at, line: `- user: ${(whole.get(n) ?? clip(text, 2000, crosses)).replace(/\n/g, "\n  ")}`, ...(whole.has(n) ? { given: true } : {}) });
   const records = transcriptOf(state);
@@ -125,7 +130,7 @@ export function contextNote(state: SessionState, crosses?: CutSpan, max = NOTE_B
   // The first line, the messages told whole, and the newest of the rest, up to `max` bytes in all.
   const size = (line: string) => Buffer.byteLength(line) + 1;
   const kept = (each: (typeof lines)[number], at: number) => at === 0 || each.given === true;
-  let bytes = lines.reduce((sum, each, at) => sum + (kept(each, at) ? size(each.line) : 0), 0);
+  let bytes = lines.reduce((sum, each, at) => sum + (kept(each, at) ? size(each.line) + NOTE_GAP_BYTES : 0), 0);
   let from = lines.length;
   for (; from > 1; from -= 1) {
     const each = lines[from - 1]!;

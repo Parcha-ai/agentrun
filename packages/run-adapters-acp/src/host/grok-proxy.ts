@@ -623,6 +623,8 @@ export function grokToolCheck(calls: GrokCalls, refused: (call: GrokRefusedCall)
 /** The most bytes (UTF-8) of the messages a summary carries (grokSpoken), the first and the newest kept before the others:
  *  past about 100,000 in one message, Grok shows its model only the ends (NOTE_BYTES). */
 export const GROK_SPOKEN_BYTES = 60_000;
+/** The most bytes a message takes there beside its text: its tags, and a line after it that says how many are left out. */
+const SPOKEN_FRAME_BYTES = 90;
 const SPOKEN_HEAD = "## The messages you were given in this conversation, word for word, oldest first";
 const SPOKEN_FILES = "They are given here because the files this conversation names under the agent's own home (its transcript, a prompt moved to a file) are not on the computer your tools work on: don't look for them there.";
 
@@ -633,7 +635,7 @@ const SPOKEN_FILES = "They are given here because the files this conversation na
 export function grokSpoken(said: readonly string[], crosses?: CutSpan): string {
   const texts = said.filter((each) => each.trim() !== "");
   if (texts.length === 0) return "";
-  const shown = wholeMessages(texts, GROK_SPOKEN_BYTES, crosses);
+  const shown = wholeMessages(texts, GROK_SPOKEN_BYTES, crosses, 0, SPOKEN_FRAME_BYTES);
   const lines: string[] = [];
   let left = 0;
   const gap = () => {

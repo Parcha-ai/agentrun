@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { openDrive } from "../dist/kernel/index.js";
-import { clip, failureText, placeSubmissions, recoveryNote, toolBridge } from "../dist/process/index.js";
+import { clip, contextNote, failureText, NativeJournal, placeSubmissions, recoveryNote, toolBridge } from "../dist/process/index.js";
 import { memorySessionStore } from "../dist/testing.js";
 
 const FACE = "\u{1F600}";
@@ -23,13 +23,31 @@ test("an interrupted call's partial output ends at a whole character", () => {
 test("a recovery note's prompt and tool output end at whole characters", async () => {
   const store = memorySessionStore();
   const first = await openDrive({ writer: await store.open("cut"), signal: new AbortController().signal });
-  await first.submit({ id: "s1", kind: "prompt", text: `${'p'.repeat(998)}${FACE}qqq` });
+  await first.submit({ id: "s1", kind: "prompt", text: `${'p'.repeat(995)}${FACE}qqq` });
   await placeSubmissions(first, [first.pending()[0]]);
   const read = { name: "read_page", description: "read", inputSchema: { type: "object" }, replay: "safe", execute: async () => `oooo${FACE}rrr` };
   await toolBridge(first, [read], { live: false }).call("read_page", {}, "c1");
   const next = await openDrive({ writer: await store.open("cut"), signal: new AbortController().signal });
   const { text } = recoveryNote(next.state(), { clipChars: 5, prompts: true, maxBytes: 2_000 });
   assert.ok(text.isWellFormed(), JSON.stringify(text));
-  assert.match(text, /> p{998}… \[5 more characters\]/);
+  assert.match(text, /> p{995}… \[5 more characters\]/);
   assert.match(text, /oooo… \[5 more characters\]/);
+});
+
+test("a note of many short messages between long results stays within its bound, what it says is left out counted", async () => {
+  const store = memorySessionStore();
+  const drive = await openDrive({ writer: await store.open("many"), signal: new AbortController().signal });
+  const read = { name: "read_page", description: "read", inputSchema: { type: "object" }, replay: "safe", execute: async () => "o".repeat(1_900) };
+  const tools = toolBridge(drive, [read], { live: false });
+  for (let i = 0; i < 600; i++) {
+    await drive.submit({ id: `s${i}`, kind: "prompt", text: `short ${i}.` });
+    await placeSubmissions(drive, [drive.pending()[0]]);
+    await tools.call("read_page", {}, `c${i}`);
+  }
+  const journal = new NativeJournal(drive);
+  journal.message({ type: "turn", status: "completed" });
+  await journal.flush();
+  const note = contextNote(drive.state());
+  assert.ok(Buffer.byteLength(note) <= 81_000, `${Buffer.byteLength(note)} bytes`);
+  assert.ok(note.includes("- user: short 0.\n") && note.includes("- user: short 599."), "the first and the newest are there");
 });
