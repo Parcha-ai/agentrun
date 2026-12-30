@@ -473,9 +473,22 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
       });
       if (judging()) one.ticking = first;
       else void first.catch(() => undefined);
-      const cancel = every(() => {
+      const beat = (): void => {
         one.ticking = one.ticking.then(() => (one.stopped ? undefined : tick(one))).catch(() => undefined);
-      }, COMPUTE_STRETCH_S * 1000);
+      };
+      // One held from before now has part of its first stretch behind it: that stretch ends as much sooner, so no more of
+      // its time runs before the cap is asked again than its hold was taken for.
+      const stretchMs = COMPUTE_STRETCH_S * 1000;
+      const behind = Math.max(0, now() - since);
+      let cancel = every(beat, stretchMs);
+      if (behind > 0) {
+        cancel();
+        cancel = every(() => {
+          cancel();
+          cancel = every(beat, stretchMs);
+          beat();
+        }, Math.max(1, stretchMs - behind));
+      }
       one.cancel = () => {
         cancel();
         one.cancel = () => {};
