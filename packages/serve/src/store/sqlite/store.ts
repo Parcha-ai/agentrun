@@ -16,7 +16,7 @@ import { jevAllowanceKey } from "../../runner/jev-allowance.js";
 import { COMPUTER_LABEL, heldKeyUsed } from "../../held-key-used.js";
 import { browserHoldKey } from "../../browser-hold.js";
 import { waitEndedKey } from "../../browser-wait-ended.js";
-import { endsLive, liveByKey, liveKey, liveOverKey } from "../live-place-keys.js";
+import { type Ended, endsLive, forgetsRead, liveByKey, liveFromKey, liveFromRows, liveKey, liveOverKey, TERMINAL } from "../live-place-keys.js";
 import { commandMove, remoteCommandOf } from "../../native/remote-command-state.js";
 import { backfillNativeCommandOwners, nativeCommandOwner, NATIVE_COMMAND_PREFIX, validConnectorId } from '../native-command-owner.js';
 import { channelsOver } from "../channel-outbox.js";
@@ -326,6 +326,14 @@ async function endLiveOfOther(tx: Tx, runId: string, by: string | undefined, mov
   if (!live || (by !== undefined && (JSON.parse(live.value) as { by?: string }).by === by)) return;
   await tx.dialect.lockRow(tx, "runs", "id", runId, moves ? "update" : undefined);
   await tx.run(...endsLive(runId, by === undefined ? "other" : "message"));
+}
+/** Why no place of `by`'s can be shared from now on, if so: the model has words to read yet that are not known to be all
+ *  their own, a message that waits or the record of somebody else's command in a terminal. */
+async function waitsOfOther(tx: Tx, runId: string, by: string | undefined): Promise<Ended | undefined> {
+  const rows = liveFromRows(runId);
+  const others = (await tx.all<{ value: string }>(`SELECT value FROM settings WHERE ${rows.clause}`, ...rows.params)).map(({ value }) => JSON.parse(value) as string | null).filter((sender) => by === undefined || sender !== by);
+  if (others.some((sender) => sender !== null)) return "message";
+  return others.length > 0 || (await tx.get("SELECT 1 FROM commands WHERE run_id = ? AND kind = 'steer' AND taken_at IS NULL AND refused IS NULL", runId)) ? "other" : undefined;
 }
 
 /** Which untaken rows wake a parked run, over `commands`; `summary` reads that run's (claimableIn tells the rule). Binds IDLE_PAUSED_WORDS. */
@@ -1267,6 +1275,7 @@ async function dropRunContent(tx: Tx, runId: string, at: number, purge = false):
   await tx.run("DELETE FROM run_live WHERE run_id = ?", runId);
   await tx.run("DELETE FROM computer_viewers WHERE run_id = ?", runId);
   await tx.run("DELETE FROM settings WHERE key IN (?, ?, ?, ?, ?, ?, ?, ?, ?)", NEW_RUNNER_PREFIX + runId, passedOnKey(runId), browserHoldKey(runId), waitEndedKey(runId), jevAllowanceKey(runId), modelLoginKeyOf(runId), liveKey(runId), liveByKey(runId), liveOverKey(runId));
+  await tx.run(`DELETE FROM settings WHERE ${liveFromRows(runId).clause}`, ...liveFromRows(runId).params);
   await tx.run("DELETE FROM agent_attaches WHERE run_id = ?", runId);
   await tx.run("DELETE FROM agent_panes WHERE run_id = ?", runId);
   await tx.run("DELETE FROM agent_named_panes WHERE run_id = ?", runId);
@@ -3028,6 +3037,7 @@ class SqliteStore implements Store, LeaseStore {
               throw new CommandTaken(claim.runId, commandId);
             }
           }
+          if (take.length > 0) await tx.run(...forgetsRead(claim.runId, take));
           // An update that made the run final: its other untaken rows are refused in this transaction, after its own takes.
           await refuseLeftovers(tx, claim.runId, patch.state, at, d, patch.keepsEnd === true, patch.census, undefined, take);
           // The bind's save lease, in this same transaction as the sign_in_handed write just made (applyRunPatch, under
@@ -4659,7 +4669,15 @@ class SqliteStore implements Store, LeaseStore {
     return readReceipt(this.#db, key, this.#now);
   }
 
-  async command(runId: string, { kind, body = null }: { kind: string; body?: unknown }, { launchSealed, after, receipt, wakesParked, turnRaise, questionMark, settings = {}, by, afterMessageId }: CommandWrite = {}) {
+  async wroteBeside(runId: string, by: string | undefined, unread: boolean) {
+    await this.#db.transaction(async (tx) => {
+      await lockCommandsOf(tx, runId);
+      await endLiveOfOther(tx, runId, by);
+      if (unread) await tx.run(PUT_SETTING, liveFromKey(runId, TERMINAL + (by ?? "")), json(by ?? null), null, this.#now());
+    });
+  }
+
+  async command(runId: string, { kind, body = null }: { kind: string; body?: unknown }, { launchSealed, after, receipt, wakesParked, turnRaise, questionMark, settings = {}, unshared, by, afterMessageId }: CommandWrite = {}) {
     if (turnRaise && (kind !== "raise" || receipt)) throw new TurnConflict();
     const slot = turnRaise?.key ?? receipt;
     const result = await this.#db.transaction(async (tx) => {
@@ -4673,6 +4691,8 @@ class SqliteStore implements Store, LeaseStore {
         await tx.run(...endsLive(runId, "stop"));
       }
       if (isWords(kind, body)) await endLiveOfOther(tx, runId, by, afterMessageId !== undefined);
+      const over = liveKey(runId) in settings ? await waitsOfOther(tx, runId, by) : undefined;
+      if (over) [body, settings] = [unshared, { ...settings, [liveKey(runId)]: undefined, [liveOverKey(runId)]: over }];
       if (questionMark !== undefined) {
         // Journal commits, claims, cancellation and every command move list_mark in their
         // own transaction. Lock the version through insert, including across API processes.
@@ -4723,8 +4743,6 @@ class SqliteStore implements Store, LeaseStore {
         if (value === undefined) await tx.run("DELETE FROM settings WHERE key = ?", key);
         else await tx.run(PUT_SETTING, key, json(value), nativeCommandOwner(key, json(value)), this.#now());
       }
-      // A message that waits already, whose sender is not known here, comes to the model after this one: nothing is shared then.
-      if (liveKey(runId) in settings && (await tx.get("SELECT 1 FROM commands WHERE run_id = ? AND kind = 'steer' AND taken_at IS NULL AND refused IS NULL AND id <> ?", runId, Number((inserted.rows[0] as CommandRecord).id)))) await tx.run(...endsLive(runId, "other"));
       if (receipt) await commitReceipt(tx, receipt, Number((inserted.rows[0] as CommandRecord).id), this.#now);
       return inserted;
     }, slot ? { full: true } : {});
@@ -4830,6 +4848,7 @@ class SqliteStore implements Store, LeaseStore {
     await this.#db.transaction(async (tx) => {
       const now = await underClaim(tx, claim, this.#now);
       await tx.run(`UPDATE commands SET taken_at = ?, refused = ?, ${settledBody(this.#db.dialect)} WHERE id = ? AND run_id = ? AND taken_at IS NULL`, now, outcome === "refused" ? (reason ?? "refused") : null, commandId, claim.runId);
+      await tx.run(...forgetsRead(claim.runId, outcome === "refused" ? [] : [commandId]));
     });
     wakeCommands(this.where, { runId: claim.runId, what: "answered" });
   }

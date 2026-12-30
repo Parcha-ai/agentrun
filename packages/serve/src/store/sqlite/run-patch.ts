@@ -3,7 +3,7 @@
 // runs.update and for the journal's commit (store/journal), which stages the patch and calls this inside its own
 // transaction: the run's end and its outbox rows commit with the journal's last entry, or none of them do. The fence is
 // the first statement: `WHERE id = ? AND epoch = ?` changing no row throws Fenced, and the caller's transaction rolls back.
-import { endsLive } from "../live-place-keys.js";
+import { endsLive, forgetsRead } from "../live-place-keys.js";
 import { CapFenced, CENSUS_UNSCANNED, endedReason, Fenced, lastMessageId, NEVER_DELIVERED, RUNNER_STALE_MS, STOPPED_WHILE_SENDING, UNANSWERED_AT_CANCEL, GOAL_WAKE_OPENS, WAKE_OPENS, WITHDRAWN_BY_STOP, type AlsoRow, type Claim, type ImportedFrom, type RunOutcome, type RunLabels, type RunPatch, type RunRow, type RunState } from "../store.js";
 import { NOT_A_LEARNING_RUN, reopenableRun } from "../run-life-sql.js";
 import { FINAL_SQL, isFinalRunState } from "../run-states.js";
@@ -384,6 +384,7 @@ export async function refuseLeftovers(tx: Pick<SqliteExecutor, "run" | "get" | "
       await tx.run("UPDATE commands SET taken_at = ? WHERE run_id = ? AND taken_at IS NULL AND refused IS NULL AND kind = 'cancel'", now, runId);
       await nameUntaken(tx, runId, now);
       await tx.run("UPDATE commands SET taken_at = ?, refused = ? WHERE run_id = ? AND taken_at IS NULL", now, endedReason("stopped"), runId);
+      await tx.run(...forgetsRead(runId));
       await eraseLaunchSecrets(tx, runId, census);
       return "cancelled";
     }
@@ -412,6 +413,7 @@ export async function refuseLeftovers(tx: Pick<SqliteExecutor, "run" | "get" | "
     }
   }
   await tx.run(`UPDATE commands SET taken_at = ?, refused = ?, ${settledBody(dialect)} WHERE run_id = ? AND taken_at IS NULL`, now, endedReason(state), runId);
+  await tx.run(...forgetsRead(runId));
   // The run is over: the secrets its launch held for its life go with this same commit. A message that opens it again
   // hands its own (runs.reopen).
   await eraseLaunchSecrets(tx, runId, census);

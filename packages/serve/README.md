@@ -7690,13 +7690,16 @@ pause at its cap), with a stop or a cancel, when anybody but the person who shar
 trigger, a wake, a worker's news, a sender not known) and before the agent reads that, an hour after the answer, after
 15 minutes without a point, with `DELETE /v2/runs/{id}/location`, and with the run; only a new answer begins another.
 `"over"` comes with `ended_by`: `message` (another person wrote), `stop` (a stop, a cancel or the person's own
-`DELETE`), `hour`, `done` or `other`. The text that a command the agent left in the background has ended is the run's
-own and ends nothing. Only the credential that gave the answer sends or ends it (behind a backend, with the same
-`AgentRun-Caller`): to any other the run is `404`. The store holds the newest point alone, until the end. No timeline
-row, run read, list, notification or log line has one, and a worker of a team is never offered this. The place in the
-answer itself stays in the run, as one given once does, and the model keeps what it read in its own context: such a run
-is not exported and not learned from. The harness's own session files in the run's folder may hold what the tool
-answered.
+`DELETE`), `hour`, `done` or `other`. Nor does a sharing begin while a message that answers no question waits for the
+agent (a trigger's, a wake's), or before the agent has read its next message after another person's command in an
+attached terminal: the answer then gives its one place, the agent is told that no more is shared, and the first `PUT`
+answers `"over"`. To tell, the server keeps who ran such a command until then, in no read of the run. The text that a
+command the agent left in the background has ended is the run's own and ends nothing. Only the credential that gave the
+answer sends or ends it (behind a backend, with the same `AgentRun-Caller`): to any other the run is `404`. The store
+holds the newest point alone, until the end. No timeline row, run read, list, notification or log line has one, and a
+worker of a team is never offered this. The place in the answer itself stays in the run, as one given once does, and the
+model keeps what it read in its own context: such a run is not exported and not learned from. The harness's own session
+files in the run's folder may hold what the tool answered.
 
 A run names up to `limits.max_files_per_run`, 20, ready files in `file_ids`: an unknown, pending or repeated one is
 `422` at `file_ids` before anything starts. Each is copied, never linked, into the run's `work/inputs/` at its `path`,

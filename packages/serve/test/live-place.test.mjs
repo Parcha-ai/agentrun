@@ -5,16 +5,18 @@ import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { servedApiOnly, servedScoped } from "../dist/api-only.js";
 import { liveLocationFrom } from "../dist/device-answers.js";
 import { holdsPlace } from "../dist/given-place.js";
 import { LIVE_ROUTES, ROUTES } from "../dist/http-routes.js";
-import { liveByKey, liveKey, liveOverKey } from "../dist/store/live-place-keys.js";
-import { endLive, liveRows, liveWords, putLive, sendLive, sweepLive } from "../dist/live-place.js";
+import { liveByKey, liveFromKey, liveKey, liveOverKey, TERMINAL } from "../dist/store/live-place-keys.js";
+import { endLive, liveRows, liveWords, putLive, sendLive, sweepLive, takesLive } from "../dist/live-place.js";
 import { openapiDocument } from "../dist/openapi.js";
 import { answerText } from "../dist/question-answers.js";
 import { callerProof } from "../dist/run-caller.js";
-import { attachCheck, attachMessage } from "../dist/runner/codex-run-front.js";
+import { attachCheck, attachMessage, attachWrote } from "../dist/runner/codex-run-front.js";
 import { launchBody, readLaunchBody } from "../dist/run-launch.js";
 import { timelineOf } from "../dist/timeline/index.js";
 import { askPersonWith } from "../dist/tools.js";
@@ -552,10 +554,148 @@ test("a terminal's turn and its command end it too, unless the server names the 
   };
   for (const [road, go] of Object.entries(roads)) for (const [name, why] of [["token:t/ada"], ["token:t/bob", "message"], [undefined, "other"]]) {
     const id = `run-${road}-${why}`;
-    await store.runs.create({ id, agentId: "one", revisionId: "rev-one" }, { body: { input: { content: "" }, title: "t", place: { mode: "runner" }, harness: "codex" } });
+    await store.runs.create({ id, agentId: "one", revisionId: "rev-one" }, { body: { input: { content: "" }, title: "t", place: { mode: "runner" }, harness: "codex", device_answers: ["location", "live_location"] } });
     await begin(store, id, "token:t/ada", { ...gate(), live: true }, Date.now());
     await go(id, name && { caller: name, proof: callerProof(key, id, name) });
     assert.deepEqual([(await store.settings.get(liveKey(id))) === undefined, await store.settings.get(liveOverKey(id))], [why !== undefined, why], id);
+  }
+});
+
+/** Whom the store names for words the agent has not read yet. */
+const senders = async (store, id) => (await store.settings.all({ prefix: liveFromKey(id, "") })).map((row) => row.value);
+test("a terminal's command that began before the sharing ends it as it ends, unless it is the sharer's own; one begins again once the agent has read its next message", { timeout: 120_000 }, async (t) => {
+  const { store, data } = await serve(t, { ...ON, runner: false });
+  const key = Buffer.alloc(32, 7);
+  await store.agents.create({ id: "one", name: "One" }, { id: "rev-one", kind: "agentic", body: { instructions: "Answer.", harness: "codex" } });
+  const ada = "token:t/ada";
+  for (const [name, why] of [[ada], ["token:t/bob", "message"], [undefined, "other"]]) {
+    const id = `run-long-${why}`;
+    const launch = { input: { content: "" }, title: "t", place: { mode: "runner" }, harness: "codex", device_answers: ["location", "live_location"] };
+    await store.runs.create({ id, agentId: "one", revisionId: "rev-one" }, { body: launch });
+    assert.equal(await takesLive(store, id), true);
+    const moment = { id, terminal: false, paused: false, waitsOnPerson: false, awaitingAnswer: false };
+    const sender = name && { caller: name, proof: callerProof(key, id, name) };
+    await attachCheck(store, key, id, "sleep 60", async () => {}, sender, data);
+    await begin(store, id, ada, { ...gate(), live: true }, Date.now());
+    await attachWrote(store, key, id, sender);
+    assert.equal(await said(putLive(store, moment, ada, gate({ at: at(10) }), Date.now())), why ? `over ${why}` : "on");
+    assert.match(await liveWords(store, id, Date.now()), why ? /^The person no longer shares/ : /latitude 52\.52/);
+    // Nor does one begin while the record is still to be read.
+    await store.command(id, { kind: "steer", body: { text: "Here." } }, { by: ada, settings: await liveRows(store, id, ada, { ...gate(), live: true }, Date.now()), unshared: { text: "Here, once." } });
+    assert.equal(await said(putLive(store, moment, ada, gate({ at: at(20) }), Date.now())), why ? `over ${why}` : "on");
+    assert.deepEqual((await store.commands(id, 0)).map((one) => one.body.text), [why ? "Here, once." : "Here."]);
+    // Once the model has read its next message one can, and not for a command that brings it none.
+    const claim = await store.claim(id, "runner-a", { leaseMs: 30_000 });
+    const other = await store.command(id, { kind: "allow", body: {} });
+    await store.take(claim, other.id);
+    assert.deepEqual(await senders(store, id), [name ?? null]);
+    await store.take(claim, (await store.commands(id, 0))[0].id);
+    assert.deepEqual(await senders(store, id), []);
+    await store.command(id, { kind: "steer", body: { text: "Again." } }, { by: ada, settings: await liveRows(store, id, ada, { ...gate(), live: true }, Date.now()), unshared: { text: "Again, once." } });
+    assert.equal((await store.commands(id, 0)).at(-1).body.text, "Again.");
+    assert.ok(await store.settings.get(liveKey(id)));
+  }
+});
+
+test("whose terminal command the agent has still to read about is in no read, list, share or log line, and is gone once it is read, with the run's end and with the run", { timeout: 120_000 }, async (t) => {
+  const lines = [];
+  for (const stream of [process.stdout, process.stderr]) {
+    const write = stream.write.bind(stream);
+    t.mock.method(stream, "write", (chunk, ...rest) => { lines.push(String(chunk)); return write(chunk, ...rest); });
+  }
+  const { api, start, store } = await setup(t);
+  const run = await start();
+  await run.works();
+  const write = (content) => answered(api("POST", `/runs/${run.id}/messages`, { content }, ADA), 202);
+  const reads = async () => [await run.view(), (await api("GET", "/runs")).body, await run.rows(), (await api("GET", `/runs/${run.id}/timeline?calls=whole`)).body];
+  await store.wroteBeside(run.id, "token:t/bob", true);
+  await write("Come to me.");
+  assert.deepEqual(await senders(store, run.id), ["token:t/bob"]);
+  const seen = await reads();
+  await run.step("First.");
+  await until(async () => (await senders(store, run.id)).length === 0);
+  await run.step("Second.");
+  await follow(api, run.id, ["completed"]);
+  seen.push(...await reads(), (await answered(api("GET", `/runs/${run.id}/export`), 200)).body);
+  for (const body of seen) assert.doesNotMatch(JSON.stringify(body), /t\/bob|run_live/);
+  assert.doesNotMatch(lines.join(""), /t\/bob|run_live/);
+  // One that nothing took goes with the run's end, and any left with the run.
+  const stopped = await start();
+  await stopped.works();
+  await store.wroteBeside(stopped.id, "token:t/bob", true);
+  assert.equal((await senders(store, stopped.id)).length, 1);
+  assert.equal((await api("POST", `/runs/${stopped.id}/stop`)).status, 200);
+  await until(async () => (await senders(store, stopped.id)).length === 0);
+  await store.settings.put(liveFromKey(run.id, TERMINAL), "token:t/bob");
+  assert.equal((await api("DELETE", `/runs/${run.id}`)).status, 204);
+  assert.deepEqual(await senders(store, run.id), []);
+});
+
+test("a person's message closes the question, their own too: an answer that shares comes too late then, and shares nothing", { timeout: 120_000 }, async (t) => {
+  const server = await setup(t);
+  const { api, start } = server;
+  for (const sender of [ADA, BOB]) {
+    const run = await start(live);
+    await follow(api, run.id, ["input_required"]);
+    const { pending } = await run.view();
+    await answered(api("POST", `/runs/${run.id}/messages`, { content: "Come to me." }, sender), 202);
+    const late = await api("POST", `/runs/${run.id}/messages`, { answers: [{ question: 0, given: { ...gate(), live: true } }], question_asked_at: pending.asked_at }, ADA);
+    assert.deepEqual([late.status, late.body.error?.details?.reason], [412, "question_not_pending"], JSON.stringify(late.body));
+    assert.equal(await run.kept(), undefined);
+    assert.equal((await run.put({ at: at(10) }, ADA)).status, 404);
+  }
+});
+
+test("a message that answers no question (a trigger's) waits as the person shares: nothing is shared, both sides are told, and the same answer sent again is the same", { timeout: 120_000 }, async (t) => {
+  const server = await setup(t);
+  const { api, store, start } = server;
+  const run = await start(live);
+  await follow(api, run.id, ["input_required"]);
+  const { pending } = await run.view();
+  await server.closeRunner();
+  await store.command(run.id, { kind: "steer", body: { text: "The hour is over.", message_id: "m-none", answers: false } });
+  const given = { ...gate(), live: true };
+  const send = (key) => api("POST", `/runs/${run.id}/messages`, { answers: [{ question: 0, given }], question_asked_at: pending.asked_at }, { ...ADA, "idempotency-key": key });
+  const first = await answered(send("here"), 202);
+  const [again, anew] = [await send("here"), await send("here-anew")];
+  assert.deepEqual([again.status, again.body], [202, first.body]);
+  assert.deepEqual([anew.status, anew.body.error?.details?.reason], [412, "question_not_pending"], JSON.stringify(anew.body));
+  const kept = (await store.commands(run.id, 0)).filter((one) => one.body.answers?.length);
+  assert.equal(kept.length, 1);
+  assert.match(kept[0].body.text, /It is this one place: they do not share where they go from there$/);
+  assert.equal(kept[0].body.answers[0].given.live, undefined);
+  await over(run.put({ at: at(10) }, ADA), "other");
+  assert.match(await liveWords(store, run.id, Date.now()), /^The person no longer shares/);
+});
+
+test("a stored result with no name shows no text until its call comes, to who follows the stream and to a GET in between; then a place's says so, and any other's shows its own", { timeout: 60_000 }, async (t) => {
+  const { store, api, baseUrl, token } = await serve(t, { ...ON, runner: false });
+  await store.agents.create({ id: "one", name: "One" }, { id: "rev-one", kind: "agentic", body: { instructions: "Answer." } });
+  const read = "The newest, from 12 seconds ago: where they were at 2026-12-30T12:00:00.000Z: latitude 52.52, longitude 13.38, within about 39 m";
+  for (const [tool, text, shows] of [["person_location", read, "Shown to the agent alone."], ["read_notes", "Three notes.", "Three notes."]]) {
+    const id = `run-nameless-${tool}`;
+    await store.runs.create({ id, agentId: "one", revisionId: "rev-one" }, { body: { input: { content: "Where am I?" }, title: "t", place: { mode: "runner" }, device_answers: ["location", "live_location"] } });
+    const journal = store.journal(await store.claim(id, "runner-a", { leaseMs: 30_000 }));
+    const write = async (...entries) => commitWrites(journal, await Promise.all(entries.map(async ({ kind, model }) => ({ type: "entry", value: { id: await journal.mintId(), conversationId: 1, kind, model } }))), BACKGROUND_CONTEXT);
+    await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }], BACKGROUND_CONTEXT);
+    await write(stored.user("Where am I?", 0));
+    const ended = new AbortController();
+    t.after(() => ended.abort());
+    const stream = await fetch(`${baseUrl}/runs/${id}/timeline`, { headers: { accept: "text/event-stream", authorization: `Bearer ${token}` }, signal: ended.signal });
+    assert.match(stream.headers.get("content-type"), /event-stream/);
+    let followed = "";
+    void (async () => { for await (const chunk of stream.body) followed += Buffer.from(chunk).toString("utf8"); })().catch(() => {});
+    const result = async () => (await api("GET", `/runs/${id}/timeline?calls=whole`)).body.rows.find((row) => row.kind === "tool_result");
+    await write(stored.result("p1", undefined, text, 1));
+    await until(() => followed.includes("tool_result"));
+    const [between, sent] = [await result(), followed];
+    assert.deepEqual([between.tool_result_preview, between.tool_result_text ?? null], [null, null]);
+    assert.doesNotMatch(JSON.stringify(between) + sent, /52\.52|13\.38|Three notes/);
+    await write(stored.assistant([stored.call("p1", tool)], 2));
+    await until(() => followed.slice(sent.length).includes(shows));
+    assert.deepEqual([(await result()).tool_name, (await result()).tool_result_preview], [tool, shows]);
+    assert.doesNotMatch(followed, /52\.52|13\.38/);
+    ended.abort();
   }
 });
 
@@ -771,12 +911,14 @@ test("no point in the run, its lists, the export's refusal or the log", { timeou
 });
 
 test("off, the tools, the routes, the capabilities and the document are as without it", { timeout: 120_000 }, async (t) => {
-  const { api, start } = await setup(t, { faux, deviceAnswers: "location" });
+  const { api, start, store } = await setup(t, { faux, deviceAnswers: "location" });
   const features = (await api("GET", "/capabilities")).body.features;
   assert.ok(!("live_location" in features) && !JSON.stringify(features).includes("RunLocation"));
   const run = await start(live);
   refused(await run.post([{ question: 0, given: { ...gate(), live: true } }]), "answers[0].given", "not_allowed");
   assert.deepEqual((await run.view()).pending.questions, [{ question: live.question, multiSelect: false, wants: "location" }]);
+  await attachWrote(store, Buffer.alloc(32, 7), run.id, undefined);
+  assert.deepEqual(await senders(store, run.id), [], "nor is it kept who ran a command in a terminal");
   for (const method of ["PUT", "DELETE"]) assert.equal((await api(method, `/runs/${run.id}/location`, method === "PUT" ? gate() : undefined)).body.error.message, `no route /runs/${run.id}/location`);
   const all = [...ROUTES, ...LIVE_ROUTES];
   const served = (routes) => [servedApiOnly(routes, "PUT", "/v2/runs/r1/location"), servedScoped(routes, "DELETE", "/v2/runs/r1/location")];

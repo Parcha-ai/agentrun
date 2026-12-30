@@ -70,6 +70,8 @@ export interface AttachDoor {
   stopTask?(id: string): Promise<void>;
   files?(query: string): Promise<FileSuggestions>;
   check?(text: string, caller?: AttachCaller): Promise<string>;
+  /** The record of `caller`'s `!command` goes to the model next (attachWrote). */
+  wrote?(caller?: AttachCaller): Promise<void>;
 }
 
 /** The run's shell in its computer, for a person's `!command`: the run's folder there (`cwd`), and a command run in it
@@ -221,6 +223,8 @@ export const ATTACH_SEND_MAX = 8 << 20;
 export const NO_COMPUTER = "agentrun: this run has no computer with bash granted, so a ! command has nowhere to run: give its agent a computer (a sandbox) and the bash tool";
 /** The most `!command`s one client runs at once: one past it is refused in words until one ends. */
 export const USER_SHELLS_MAX = 4;
+/** What the client of a person's `!command` is told when its record did not reach the model. */
+export const SHELL_NOT_READ = "agentrun: the agent was not given this command or its output. Tell it what it needs to know.";
 /** What a person's client is told once, the first time a `!command` of theirs is on the run's timeline: a line Codex's TUI
  *  shows as a warning (app-server's `warning` notification, `{ threadId, message }`). It is the client's alone: never in
  *  the thread's record, the timeline or the run's messages, and no turn. */
@@ -287,7 +291,7 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
     await stopTold(() => given.interrupt());
     return turning === true;
   };
-  opts = { ...opts, door: { submit: (text, id, caller, again) => (again ? unsure(given.submit(text, id, caller, again)) : unbegun.took(id, () => unsure(given.submit(text, id, caller)))), interrupt, ...(given.stopTask ? { stopTask: (id) => given.stopTask!(id) } : {}), ...(given.files ? { files: (query) => given.files!(query) } : {}), ...(given.check ? { check: (text, caller) => given.check!(text, caller) } : {}) } };
+  opts = { ...opts, door: { submit: (text, id, caller, again) => (again ? unsure(given.submit(text, id, caller, again)) : unbegun.took(id, () => unsure(given.submit(text, id, caller)))), interrupt, ...(given.stopTask ? { stopTask: (id) => given.stopTask!(id) } : {}), ...(given.files ? { files: (query) => given.files!(query) } : {}), ...(given.check ? { check: (text, caller) => given.check!(text, caller) } : {}), ...(given.wrote ? { wrote: (caller) => given.wrote!(caller) } : {}) } };
   const graceMs = opts.graceMs ?? ATTACH_HOLD_GRACE_MS;
   const idleMs = opts.idleMs ?? Infinity;
   const { heartbeatMs, silentMs, sendMax = ATTACH_SEND_MAX } = opts.liveness ?? { heartbeatMs: ATTACH_HEARTBEAT_MS, silentMs: ATTACH_IDLE_MS };
@@ -587,7 +591,14 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
         // Cut by the run's redactor before the record keeps its first RECORD_CHARS, so no held value is cut in two there.
         const shown = opts.redact(output);
         const ms = completedAt - startedAt;
-        if (opts.session.record) await opts.session.record(opts.redact(userShellRecord(toRun, exitCode, ms, shown))).catch((error: unknown) => opts.log?.(`codex-run-front: a person's command's record did not reach the thread: ${error instanceof Error ? error.name : "failure"}`));
+        // The thread is the harness's own, not the store's: what the record ends is written just before it, or it is not given.
+        if (opts.session.record) await (async () => {
+          await opts.door.wrote?.(caller);
+          await opts.session.record!(opts.redact(userShellRecord(toRun, exitCode, ms, shown)));
+        })().catch((error: unknown) => {
+          opts.log?.(`codex-run-front: a person's command's record did not reach the thread: ${error instanceof Error ? error.name : "failure"}`);
+          toClient({ method: "warning", params: { threadId, message: SHELL_NOT_READ }, emittedAtMs: Date.now() });
+        });
         // The row takes the record's own parts, cut as the record is: never the output as it came.
         const onTimeline = opts.shellRow
           ? await opts.shellRow({ command: opts.redact(toRun), exitCode, durationMs: ms, output: opts.redact(recordOutput(shown)) }).then(() => true, (error: unknown) => (opts.log?.(`codex-run-front: a person's command's row did not reach the run's timeline: ${error instanceof Error ? error.name : "failure"}`), false))
@@ -1150,3 +1161,7 @@ async function checkOf(store: Store, sealKey: Buffer, runId: string, text: unkno
   await (await import("../live-place.js")).otherWrote(store, runId, caller);
   return checked;
 }
+
+/** Before the record of a person's `!command` goes to the model: a place somebody else shares with the run by then is
+ *  shared no longer (live-place.ts otherWrote), though it was not when the command began. */
+export const attachWrote = async (store: Store, sealKey: Buffer, runId: string, said?: unknown): Promise<void> => (await import("../live-place.js")).otherWrote(store, runId, provenCaller(sealKey, runId, said), true);

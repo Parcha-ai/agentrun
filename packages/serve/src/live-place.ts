@@ -2,12 +2,14 @@
 // sent by their device, read by the one run that asked. One row in the store's settings holds the newest point alone, so
 // every server on the store reads the same. It goes when the agent is done, in that commit (TURN_OVER, store/), an hour
 // after the answer, a quarter of an hour after the last point, when the person ends it, and with words from anybody else,
-// in the write that keeps them for the run (endLiveOfOther, store/): nobody can ask an agent where another person is.
+// in the write that keeps them for the run (endLiveOfOther, store/): nobody can ask an agent where another person is. Nor
+// does it begin while such words wait to be read (waitsOfOther).
 // Nothing brings it back but another answer. No number of a place is in any word made here but the tool's.
-import { type Given, kindSpec } from "./device-kinds/index.js";
+import { type Given, kindSpec, LIVE } from "./device-kinds/index.js";
 import { ago, isExact, OLD_MS } from "./device-kinds/location.js";
 import { ApiError, invalid, type InputIssue } from "./errors.js";
 import { type Ended, liveByKey, liveKey, liveOverKey } from "./store/live-place-keys.js";
+import { readLaunchBody } from "./run-launch.js";
 import type { RunMoment } from "./run-view.js";
 import type { Store } from "./store/index.js";
 import { FINAL_STATES } from "./store/index.js";
@@ -31,6 +33,9 @@ const timeOver = (live: Live, now: number): Ended | undefined => (now >= live.si
 const end = ({ settings }: Settings, runId: string, was: unknown, why: Ended): Promise<boolean> => settings.removeIf(liveKey(runId), was, { key: liveOverKey(runId), value: why });
 const read = async ({ settings }: Settings, runId: string): Promise<Live | undefined> => (await settings.get(liveKey(runId))) as Live | undefined;
 const sharers = async ({ settings }: Settings, runId: string): Promise<string[]> => ((await settings.get(liveByKey(runId))) as string[] | undefined) ?? [];
+
+/** Whether run `id` was started with a tool that reads a place as it changes. */
+export const takesLive = async (store: Pick<Store, "runs">, id: string): Promise<boolean> => readLaunchBody((await store.runs.launch(id)).body)?.deviceAnswers?.includes(LIVE) === true;
 
 /** The rows with which the answer that gave `given` begins it for run `runId`, written by the message's own commit
  *  (CommandWrite.settings): no answer that is refused leaves one. That write is refused too once another message came since
@@ -96,9 +101,10 @@ export async function endLive(store: Settings, run: RunMoment, by: string | unde
   for (let was = await read(store, run.id); was?.by === caller; was = await read(store, run.id)) if (await end(store, run.id, was, "stop")) return;
 }
 
-/** Words of `by` that the run's model reads and no command keeps (a terminal's `!command`): anybody's but the sharer's end it. */
-export async function otherWrote(store: Settings, runId: string, by: string | undefined): Promise<void> {
-  for (let was = await read(store, runId); was && was.by !== by; was = await read(store, runId)) if (await end(store, runId, was, by === undefined ? "other" : "message")) return;
+/** Words of `by` that the run's model reads and no command keeps (a terminal's `!command`): anybody's but the sharer's end
+ *  it (Store.wroteBeside). `unread`: its record goes to the model now, so no other person's sharing begins before its next message. */
+export async function otherWrote(store: Pick<Store, "runs" | "wroteBeside">, runId: string, by: string | undefined, unread = false): Promise<void> {
+  if (await takesLive(store, runId)) await store.wroteBeside(runId, by, unread);
 }
 
 /** What the agent of run `runId` reads. A place is as old as its own time says, never younger than its arrival does. One
