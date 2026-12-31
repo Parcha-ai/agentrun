@@ -8,6 +8,8 @@ import { join } from 'node:path';
 import { after, test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { FileTail } from '@parcha/agentrun-kernel/process';
+import { Children } from '../dist/children.js';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { codexAdapter } from '@parcha/agentrun-harness-codex';
 
@@ -79,4 +81,86 @@ test("a tool call that waits for its own line while the file is looked at takes 
   const lines = await logged(store, 's2');
   assert.deepEqual(lines.map((line) => line.ordinal), lines.map((_, at) => at), 'every line, in order, once');
   assert.equal(lines.filter((line) => line.payload.type === 'function_call').length, turns);
+});
+
+const message = (text) => JSON.stringify({ type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text }] } });
+const receipt = (id) => JSON.stringify({ type: 'event_msg', payload: { type: 'item_completed', item: { type: 'UserMessage', client_id: id } } });
+
+/** Keep the stand-in's turn notifications, but control the lines visible from its first user message on. */
+async function readTurn(t, looks, close = false) {
+  const read = FileTail.prototype.read;
+  let started = false;
+  t.mock.method(FileTail.prototype, 'read', function () {
+    if (started) return looks.shift() ?? [];
+    const lines = read.call(this);
+    const at = lines.findIndex((line) => JSON.parse(line).payload?.role === 'user');
+    if (at < 0) return lines;
+    started = true;
+    return lines.slice(0, at).concat(looks.shift());
+  });
+  const adapter = codexAdapter({
+    model: 'luna-test',
+    provider: { origin: 'https://provider.invalid', credential: () => 'k' },
+    sessionsDir: mkdtempSync(join(ROOT, 'turn-')),
+    standIn: { command: process.execPath, args: [FAKE] },
+  });
+  const store = memorySessionStore();
+  const session = await adapter.open({ key: 'turn', label: 'root', system: [], tools: [], context: 'fresh' }, {
+    writer: await store.open('turn'), models: { beforeRequest: async () => {}, afterRequest: async () => {} }, signal: new AbortController().signal, onEvent: () => {},
+  });
+  t.after(() => session.close());
+  await session.send(close ? 'busy lines' : 'Go.');
+  if (close) {
+    for (let i = 0; i < 500 && !started; i++) await delay(20);
+    assert.ok(started);
+    await session.close();
+  } else assert.equal((await session.turnEnd()).status, 'completed');
+  const batches = (await store.read('turn')).filter((r) => r.kind === 'kernel.start' && r.data.name === 'journal').map((r) => r.data.input.streams);
+  const end = batches.findIndex((batch) => batch.transcript?.entries.some(({ data }) => data.type === 'turn'));
+  if (!close) assert.ok(end >= 0);
+  return (close ? batches : batches.slice(0, end + 1)).map((batch) => Object.entries(batch).filter(([name]) => name.startsWith('rollout:')).flatMap(([, stream]) => stream.entries));
+}
+
+test('the turn ends with its last user message in the log even without a receipt or an end line', async (t) => {
+  const batches = await readTurn(t, [[message('alone')]]);
+  assert.equal(batches.flat().filter(({ data }) => data === message('alone')).length, 1);
+});
+
+test('closing an open turn keeps consecutive user messages without receipts once in order', async (t) => {
+  const batches = await readTurn(t, [[message('one'), message('two')]], true);
+  const users = batches.flat().map(({ data }) => data).filter((line) => JSON.parse(line).payload?.role === 'user');
+  assert.deepEqual(users, [message('one'), message('two')]);
+});
+
+test('two messages split from their receipts are logged once in order, each with its own receipt', async (t) => {
+  const batches = await readTurn(t, [[message('one')], [], [receipt('a'), message('two')], [receipt('b'), JSON.stringify({ type: 'event_msg', payload: { type: 'task_complete' } })]]);
+  const pairs = batches.map((batch) => batch.filter(({ data }) => ['message', 'item_completed'].includes(JSON.parse(data).payload?.type))).filter((batch) => batch.length);
+  assert.deepEqual(pairs.map((batch) => batch.map(({ data }) => data)), [[message('one'), receipt('a')], [message('two'), receipt('b')]]);
+  assert.match(pairs[0][0].id, /:a$/);
+  assert.match(pairs[1][0].id, /:b$/);
+});
+
+test('each worker waits for its own receipt and keeps a last message without one at its turn end', async () => {
+  const kept = [];
+  const children = new Children({ journal: { append: (stream, line) => kept.push([stream, line]), flush: async () => {} }, ctx: { live() {} }, changed() {} });
+  const add = (threadId, looks) => {
+    const child = {
+      record: { threadId, agentPath: '/root/' + threadId }, lines: [], entry: { wrote() {} }, code: { note() {} },
+      tail: { read: () => looks.shift() ?? [], sync: async () => {} },
+    };
+    children.known.set(threadId, child);
+    children.all.set(threadId, Promise.resolve(child));
+  };
+  add('left', [[message('one')], [], [receipt('a'), message('two')], [receipt('b')]]);
+  add('right', [[message('alone')]]);
+  children.mirror();
+  children.mirror();
+  assert.deepEqual(kept, []);
+  children.mirror();
+  assert.deepEqual(kept, [['rollout:left', message('one')], ['rollout:left', receipt('a')]]);
+  children.note('right', { method: 'turn/completed', params: { turn: { id: 'done', status: 'completed' } } });
+  await children.settled();
+  assert.deepEqual(kept.at(-1), ['rollout:right', message('alone')]);
+  children.mirror();
+  assert.deepEqual(kept.filter(([stream]) => stream === 'rollout:left').map(([, line]) => line), [message('one'), receipt('a'), message('two'), receipt('b')]);
 });

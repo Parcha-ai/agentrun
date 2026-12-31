@@ -33,23 +33,22 @@
 // in neither. Reads, stats, lists, greps, removes and exec go as they are: exec must, since a checkout hands a token's
 // header to its command on stdin (pr-checkout.ts).
 import { fail, type FolderMeta, type Result } from "@parcha/agentrun-computer";
-import { bytesHold, fileReadBudget, type HeldRedact, HeldLeft, type Redact, requestCut } from "../runner/redact.js";
+import type { HeldRedact, Redact } from "../runner/redact.js";
 import { serveFile } from "../serve-file.js";
 import { WorkerPool } from "../worker-pool.js";
 import { APART_BYTES, checkApart } from "./checks-apart.js";
+import { heldCuts } from "./held-cuts.js";
 import type { HeldCutJob, HeldCutReply, HeldCutSpec } from "./held-cut-worker.js";
 import type { FolderStore } from "./synced-folder.js";
 import { type Workspace, WorkspaceError } from "./workspace.js";
+
+export { HELD_BINARY_WORDS, HELD_LEFT_WORDS, heldCuts } from "./held-cuts.js";
 
 /** What a write to a path that holds a held value is refused in. It does not repeat the path. */
 export const HELD_PATH_WORDS = "the path names a value the runner keeps secret, so nothing was written there: name the file without it";
 /** How a refusal names the file it refuses: by position, never by its path, which may hold a value in a form no check
  *  reads. */
 export const REFUSED_FILE = "the file being written";
-/** What a write of a file that is not UTF-8 text and holds a held value is refused in, after REFUSED_FILE. */
-export const HELD_BINARY_WORDS = "is not UTF-8 text and holds a value the runner keeps secret, so it was not written to the run's folder";
-/** What a write of text that holds a held value no cut in place covers is refused in, after REFUSED_FILE. */
-export const HELD_LEFT_WORDS = "holds a value the runner keeps secret in a form that can't be cut where it stands, so it was not written to the run's folder";
 /** What a synced file streamed in pieces that holds a held value is refused in, after REFUSED_FILE. */
 export const HELD_STREAM_WORDS = "is too large to cut where it stands and holds a value the runner keeps secret, so it was not written to the run's folder";
 /** What a write whose cut was not made in time (heldCutMs), or whose worker failed, is refused in, after REFUSED_FILE. */
@@ -70,18 +69,6 @@ const tailOf = (redact: Redact): number => {
 const TAILS_KEPT = 1024;
 /** What a run's folder's Workspace and those attached from it share: each file's kept last bytes, and its last call. */
 type HeldFolder = { readonly tails: Map<string, Buffer>; readonly turns: Map<string, Promise<unknown>> };
-const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-
-/** `data` as text when it is UTF-8 with no NUL, else undefined. */
-function textOf(data: Uint8Array): string | undefined {
-  if (data.includes(0)) return undefined;
-  try {
-    return utf8.decode(data);
-  } catch {
-    return undefined;
-  }
-}
-
 /** The most bytes (or characters) of one write, or one streamed piece joined to the bytes before it, cut on the event
  *  loop: a cut of that many takes a few ms. Past it, in the worker. */
 export const HELD_INLINE_BYTES = 64 * 1024;
@@ -156,44 +143,6 @@ function specOf(redact: Redact): HeldCutSpec | undefined {
 
 /** `data` as its own bytes: a view of part of a larger buffer is copied, so the worker is handed only these. */
 const ownBytes = (data: Uint8Array): Uint8Array => (data.byteOffset === 0 && data.byteLength === data.buffer.byteLength ? data : data.slice());
-
-/** The cuts of one redactor for what a run writes: `path` when a path holds a held value, `data` for what is written. */
-export function heldCuts(redact: Redact) {
-  const text = requestCut(redact, { keep: false, left: "throw", readBudget: fileReadBudget });
-  const bytes = bytesHold(redact);
-  const none = (): boolean => redact.heldValues?.().length === 0;
-  /** `cut(of)`, or undefined when it holds a value no cut in place covers. */
-  const cutOr = (cut: (of: string) => string, of: string): string | undefined => {
-    try {
-      return cut(of);
-    } catch (error) {
-      if (error instanceof HeldLeft) return undefined;
-      throw error;
-    }
-  };
-  return {
-    /** True when bytes read one to a character hold a held value (bytesHold). */
-    holds: (latin1: string): boolean => !none() && bytes(latin1),
-    /** True when `path` holds a held value. */
-    path: (path: string): boolean => !none() && cutOr(text, path) !== path,
-    /** `data` cut, or the words it is refused in. */
-    data: (data: Uint8Array | string): { readonly data: Uint8Array | string } | { readonly refused: string } => {
-      if (none()) return { data };
-      const left = { refused: HELD_LEFT_WORDS };
-      if (typeof data === "string") {
-        const cut = cutOr(text, data);
-        return cut === undefined ? left : { data: cut };
-      }
-      const asText = textOf(data);
-      if (asText !== undefined) {
-        const cut = cutOr(text, asText);
-        return cut === undefined ? left : { data: cut === asText ? data : Buffer.from(cut, "utf8") };
-      }
-      const latin1 = Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString("latin1");
-      return bytes(latin1) ? { refused: HELD_BINARY_WORDS } : { data };
-    },
-  };
-}
 
 /** heldCuts' `data` and `holds`, made in the worker past HELD_INLINE_BYTES when `redact`'s layers are known, else here.
  *  A check the worker does not make is refused in HELD_UNSERVED_WORDS (`data`), or answers "unserved" (`holds`): never
