@@ -46,6 +46,7 @@ import { putSealedKey, removeSealedKey } from "./server-keys.js";
 import { clearLastStart } from "./workspace/provider-last-start.js";
 import type { RunState, Store } from "./store/index.js";
 import { ID, unknownFields } from "./validate.js";
+import type { RunCopyPlace } from "./workspace/run-copies.js";
 import { externalKey } from "./agents-store.js";
 import { uuidv7 } from "./ids.js";
 import { stands } from "./run-wake-view.js";
@@ -422,6 +423,13 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
     }
   }
 
+  /** Delete the copy of run `runId`'s folder that an import made at `place` (workspace/run-copies.ts), and nothing else of
+   *  that agent's. It is refused and retried as removeRunFolder's; a disk that is gone needs no more work. */
+  async function removeRunCopy(runId: string, { diskId, region, agentId }: RunCopyPlace): Promise<void> {
+    await removeOnDisk(`The copy of the run ${runId}'s folder on the Archil disk ${diskId}`, diskId, async () => region,
+      (on) => on(`agents/${agentDirName(agentId)}/runs`).remove(runId, { recursive: true, force: true }));
+  }
+
   /** Delete agents/<agent> and everything under it on a workspace's disk: `named` (a run's launch recorded it), else the
    *  disk of the agent's workspace, when it has one. A computer that still holds a folder in it is never forced off: the
    *  delete is refused, as an unreachable disk's is, and the next DELETE finishes it. Only on a server set to
@@ -777,7 +785,7 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
       const agentId = mapped?.id ?? reserved ?? uuidv7();
       const hasWake = !close && (!sources || sources.groups.length > 0) && await wakeSet();
       const job = {
-        disk, fromAgent: fromAgentId, agentId, workspace, settings: store.settings,
+        disk, region, fromAgent: fromAgentId, agentId, workspace, settings: store.settings,
         move: move as string, dry: dry === true, close: close === true, cursor: cursor as string,
         reserve: async () => {
           if (!mapped && await reserveImportAgent(store.settings, refKey, workspace, agentId) !== agentId) throw missing();
@@ -791,7 +799,7 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
     });
   }
 
-  return { view, save, off, test, agentView, removeAgentDisk, launchDiskRegion, checkLaunchDisk, removeRunFolder, removeAgentFolder, workspaceDiskView,
+  return { view, save, off, test, agentView, removeAgentDisk, launchDiskRegion, checkLaunchDisk, removeRunFolder, removeRunCopy, removeAgentFolder, workspaceDiskView,
     ensureWorkspaceDisk: (workspace: string | null, agents: readonly string[], signal?: AbortSignal) => inTurn(workspaceDiskKey(workspace), () => ensureWorkspaceDiskNow(workspace, agents, signal)),
     deleteWorkspaceDisk, workspaceDiskFiles, importAgentFolder };
 }

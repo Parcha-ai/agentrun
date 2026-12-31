@@ -168,6 +168,7 @@ import { usageRoute } from "./routes/usage.js";
 import { heldAccess } from "./runner/login-egress.js";
 import { earlierRuns } from "./earlier-run.js";
 import { earlierFolderKey, folderGoingKey } from "./workspace/earlier-folder-row.js";
+import { runCopies } from "./workspace/run-copies.js";
 import { existingComputerKnown, filesFromRunKnown, noteOwnRunner, sandboxCapabilities, harnessBehind, loginEgressUnkept, mediaRunnersReady, messageCheckKnown, messageFieldsKnown, messageFilesKnown, MESSAGE_FILES_ENV, modelLoginKnown, modelLoginProvidersKnown, offersRunnersRun, operatorSystemKnown, refuseHarnessSharingUser, refuseLoginEgressUnkept, refuseLoginMoveWhileEarlierRunner, refuseRevisionMoveWhileEarlierRunner, revisionMoveKnown, refuseModelLoginWhileEarlierRunner, refuseModelLoginWhileShared, refuseRunKeyWaitWhileEarlierRunner, refuseRunOnePasswordWhileEarlierRunner, refuseRunToolDeniesWhileEarlierRunner, runnersIsolation, runnersRefused, runOnePasswordKnown, runToolDeniesKnown } from "./runner/presence.js";
 import { openRoundsOf } from "./learning-rounds.js";
 import { archiveRun, cancel, cancelStart, type HostDriven, hostDrivenOf, prepareLaunch, raiseBudgets, raiseCap, openRunStatus, refuseOpenRun, refuseReplayedOpenRun, runExists, type StartDeps, type StartedRun, type StartOptions, startRun } from "./runs-over-store.js";
@@ -3682,9 +3683,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     forgetRun: async (agentId, runId, alone) => {
       await requestEnd(store.settings, runId, "deleted");
       await keepPlace(store, runId);
-      // From here on its folder may be there in part: no start takes its files (earlier-run.ts folderGone).
-      if (alone) await store.settings.put(folderGoingKey(runId), true);
+      // From here on its folder may be there in part: no start takes its files and no import copies them (earlier-run.ts
+      // folderGone). The copies are read after the mark (workspace/run-copies.ts).
+      await store.settings.put(folderGoingKey(runId), true);
       const again = alone ? RUN_AGAIN : AGAIN;
+      let copies: Awaited<ReturnType<typeof runCopies>> = [];
+      await notYetWith(async () => { copies = await runCopies(store.settings, runId); }, undefined, again);
       // Its own folder on a disk its launch named (the caller's disk, which stays): read from its launch record, which goes
       // with the run's rows after this, so a failure or a stop here leaves the record that names the disk for the next
       // DELETE. A run on its agent's own disk: with its agent's delete that disk went whole (removeDisk), its folder with
@@ -3701,6 +3705,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
           if (alone || disk.kind !== "workspace" || !(await archil.removeAgentFolder(agentId, disk))) await archil.removeRunFolder(agentId, runId, disk, disk.kind);
         }, ["unavailable", "upstream_failed"], again);
       }
+      for (const { place } of copies) await notYetWith(() => archil.removeRunCopy(runId, place), ["unavailable", "upstream_failed"], again);
       // The run's folder (its work and what sits beside it), its scratch and its native context, on this machine, each
       // removed through a held folder (removeFolderHeld): a computer kept for the run may still share work/ and swap a
       // folder in it for a link while this runs, and the removal follows none.
@@ -3716,6 +3721,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // longer there and then the row: removed here, the computer would have nothing left to reach it.
       await forgetSdkInbox(store.settings, runId);
       await forgetRunDisk(store.settings, runId);
+      for (const { key } of copies) await store.settings.remove(key);
       await store.settings.remove(earlierFolderKey(runId));
       await forgetLearningWork(store.settings, runId);
       await forgetKept("run", runId);

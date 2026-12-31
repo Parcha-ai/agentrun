@@ -75,9 +75,10 @@ export interface AgentDeleteHost {
   removeDisk(agentId: string): Promise<void>;
   /** A final run's things outside its rows: its folders (its own folder on an Archil disk its launch named, read from its
    *  launch record, which goes with its rows after; an ApiError (503 unavailable) while that folder is not deleted
-   *  there), its settings, the answers kept under its idempotency keys. `alone`: its agent's Archil disk stays (a run's
-   *  purge, or its agent's), so its own folder on that disk is deleted there too; with an external agent's delete that
-   *  disk went whole. */
+   *  there), the copies an import made of it on other disks (refused in the same way, and while one is being written), its
+   *  settings, the answers kept under its idempotency keys. The run is marked first (folderGoingKey). `alone`: its agent's
+   *  Archil disk stays (a run's purge, or its agent's), so its own folder on that disk is deleted there too; with an
+   *  external agent's delete that disk went whole. */
   forgetRun(agentId: string, runId: string, alone: boolean): Promise<void>;
   /** Run `runId`'s mark that a claim left something behind (runner/cli-run-spec.ts markLeft), once its purge committed:
    *  until then the run can take a follow-up, whose claim reads it. */
@@ -126,9 +127,9 @@ export async function deleteExternalAgent(host: AgentDeleteHost, agentId: string
   for (const run of await host.store.runs.every(agentId)) {
     await host.forgetRun(agentId, run.id, false);
     await forgetPlace(host.store, run.id);
-    // The mark a DELETE of the run alone left when it stopped part way.
-    await host.store.settings.remove(folderGoingKey(run.id));
     await host.store.runs.remove(run.id);
+    // forgetRun's mark, or one a DELETE of the run alone left. It goes after the run: an import takes no run without a row.
+    await host.store.settings.remove(folderGoingKey(run.id));
     forgetServed(host.store, run.id);
     if (first) await host.at?.("in_step_3", agentId);
     first = false;
