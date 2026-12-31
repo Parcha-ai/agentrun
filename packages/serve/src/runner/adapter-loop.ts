@@ -168,7 +168,7 @@ import { endedOnModelLogin, MODEL_LOGIN_FAILURES, modelLoginStop } from "../mode
 import { answerText, REFLECT_PREFIX, reflectRequestId } from "./end-of-run.js";
 import { END_CUT_FIELD } from "./metrics.js";
 import { createSessionIO } from "./loop/session-io.js";
-import { agentEntriesOf, approvalOf, asksWords, BOOKING_WRITE_MS, CLOSE_MS, END_PATCH_MS, END_SIBLINGS_MS, END_PATCH_UNKNOWN, endRepairMs, REAL_TIMER, type BoundTimer, readAgain, settleRace, STOP_SETTLE_MS, commandRequest, cutOf, cutWords, DEFAULT_RESTART_LIMIT, entriesOf, findData, Gate, heldReporter, INPUT_REQUEST, Interrupted, joinedTurn, KernelFault, lastAnswerText, Parked, placesSubmission, plainCut, quiet, restartLimited, saidNothing, cutBlank, writesEntry, writesSubmission } from "./loop.js";
+import { agentEntriesOf, approvalOf, asksWords, BOOKING_WRITE_MS, CLOSE_MS, END_PATCH_MS, END_SIBLINGS_MS, END_PATCH_UNKNOWN, endRepairMs, REAL_TIMER, type BoundTimer, readAgain, settleRace, STOP_SETTLE_MS, commandRequest, cutOf, cutWords, DEFAULT_RESTART_LIMIT, entriesOf, findData, Gate, heldReporter, INPUT_REQUEST, Interrupted, joinedTurn, KernelFault, lastAnswerText, Parked, placesSubmission, plainCut, plainStop, quiet, restartLimited, saidNothing, cutBlank, writesEntry, writesSubmission } from "./loop.js";
 import { outputMiss, outputRetryWords } from "../answer-json.js";
 import { namesLanded, notLanded, withNotLanded } from "../landed.js";
 import { journalEntries } from "./journal-reader.js";
@@ -3691,7 +3691,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
                 if (loss) answer = { ...answer, text: answer.text + loss.text, endsRead: [...(answer.endsRead ?? []), ...loss.keys] };
               }
               // A person's stop, or the agent gone, as its tool told it: in plain words, for the record and the model alike.
-              const stoppedSaid = await plainCut(answer.text, stopAbort.signal.reason, deps.closing);
+              const stoppedSaid = await plainCut(answer.text, stopAbort.signal.reason, toolContext.signal, deps.closing);
               if (stoppedSaid !== answer.text) answer = { ...answer, text: stoppedSaid };
               // A call a stop cut answers whatever its tool said of the abort: it ends interrupted, never as its outcome.
               // A nesting tool that ended at a refused nested call (a script stopped there) ends refused, as that call did.
@@ -3709,7 +3709,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               // journal is sealed now), which ends it interrupted.
               if (record && !(error instanceof KernelFault) && !gate!.sealed) await record.end(toolContext.callId, "interrupted").catch(() => undefined);
               // A tool that threw its abort's reason: the model is told of it in the same plain words.
-              if ((error as Error)?.message === CLIENT_GONE) throw new Error(await plainCut(CLIENT_GONE, stopAbort.signal.reason, deps.closing), { cause: error });
+              if ((error as Error)?.message === CLIENT_GONE) throw new Error(await plainCut(CLIENT_GONE, stopAbort.signal.reason, toolContext.signal, deps.closing), { cause: error });
               throw error;
             }
           },
@@ -4764,7 +4764,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             let got: Awaited<ReturnType<typeof tool.call>>;
             try {
               got = await tool.call(args, { callId, signal: own ? AbortSignal.any([stopAbort.signal, own]) : stopAbort.signal });
-              got = { ...got, text: await plainCut(got.text, stopAbort.signal.reason, deps.closing) };
+              got = { ...got, text: await plainCut(got.text, stopAbort.signal.reason, own, deps.closing) };
             } catch (error) {
               if (onRecord && !gate?.sealed) await onRecord.end(callId, "interrupted").catch(() => undefined);
               throw error;
@@ -4823,7 +4823,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               // A CLI's record takes the call's start and end inside the wrapper; pi's step record here.
               if (!record) await rec.start(WORKFLOW_FIRST_CALL, LEARNED_WORKFLOW_TOOL, args, false);
               const got = await learned.call(args, { callId: WORKFLOW_FIRST_CALL, signal: stopAbort.signal, nested: servedNested(WORKFLOW_FIRST_CALL, record ? undefined : rec) } as never);
-              answer = { text: await plainCut(got.text, stopAbort.signal.reason, deps.closing), isError: got.isError === true };
+              answer = { text: plainStop(got.text, stopAbort.signal.reason), isError: got.isError === true };
               if (!record) await rec.end(WORKFLOW_FIRST_CALL, stopAbort.signal.aborted ? "interrupted" : answer.isError ? "failed" : "done", answer.text);
             }
           }

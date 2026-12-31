@@ -274,12 +274,13 @@ export class Interrupted extends Error {
 export function plainStop(text: string, reason: unknown): string {
   return reason instanceof Interrupted && reason.kind === "command" ? text.replaceAll(reason.message, STOPPED_BEFORE_FINISHED) : text;
 }
-/** `text`, a call's answer cut because its agent's client went away (CLIENT_GONE), as it is stored and read: after a
- *  person's stop or cancel (`reason`), plainStop's words; where the runner is `closing`, the kernel's words for an outcome
- *  not known, as every harness says of a call a change of runner cut; else that the agent stopped. */
-export async function plainCut(text: string, reason: unknown, closing: (() => Promise<boolean>) | undefined): Promise<string> {
+/** `text`, the answer of a call whose signal is `cut`, as it is stored and read: after a person's stop or cancel
+ *  (`reason`), plainStop's words. Where the call was cut because its agent's client went away (CLIENT_GONE): that stop's
+ *  words still, else, with the runner `closing`, the kernel's words for an outcome not known, as a call a change of runner
+ *  cut reads, else that the agent stopped. A call not cut keeps a text that holds the sentence (a file it read). */
+export async function plainCut(text: string, reason: unknown, cut: AbortSignal | undefined, closing: (() => Promise<boolean>) | undefined): Promise<string> {
   const stopped = plainStop(text, reason);
-  if (!stopped.includes(CLIENT_GONE)) return stopped;
+  if ((cut?.reason as Error | undefined)?.message !== CLIENT_GONE || !stopped.includes(CLIENT_GONE)) return stopped;
   const byPerson = reason instanceof Interrupted && reason.kind === "command";
   return stopped.replaceAll(CLIENT_GONE, byPerson ? STOPPED_BEFORE_FINISHED : (await closing?.()) ? INTERRUPTED_TEXT : AGENT_STOPPED_BEFORE_ANSWER);
 }

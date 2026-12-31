@@ -249,3 +249,11 @@ test("acp over stdio: a stop of a command reads stopped", { timeout: 90_000 }, a
   const run = await running(t, "acp over stdio", COMMAND, bash);
   assert.deepEqual(await run.stop("stop"), [PLAIN]);
 });
+
+test("acp: a call nothing cut keeps the MCP server's sentence where its own answer holds it", { timeout: 90_000 }, async (t) => {
+  const found = 'mcp.ts: controller.abort(new Error("the MCP client went away before the answer"))';
+  const read = async () => ({ began: () => true, tools: [{ name: "bash", description: "d", inputSchema: { type: "object" }, replay: "never", call: async () => ({ text: found, isError: false }) }] });
+  const run = await running(t, "acp", COMMAND, read);
+  await until(async () => (await run.results()).length > 0, "the call's result", 30_000);
+  assert.deepEqual(await run.results(), [found]);
+});
