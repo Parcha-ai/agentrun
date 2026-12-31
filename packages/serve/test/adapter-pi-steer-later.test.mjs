@@ -90,8 +90,9 @@ test("pi through the adapter: a message that reaches the loop after a person's s
       ...loop,
       stop: async (reason) => {
         if (reason.kind !== "command" || later) return loop.stop(reason);
-        const done = loop.stop(reason);
+        // Written before the loop is told to stop: once the run has ended, a message comes by its reopening.
         const row = await opened.server.command("run-1", { kind: "steer", body: { text: "and the weekend" } });
+        const done = loop.stop(reason);
         later = await loop.command(row);
         return done;
       },
