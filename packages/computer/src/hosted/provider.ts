@@ -1025,6 +1025,8 @@ export class HostedProvider implements ComputerProvider {
 	readonly #forces = new Map<string, ArchilForce>();
 	/** Who is told how far each create in flight is from its files (CreateContext.mountDistance), by its computer's name. */
 	readonly #distances = new Map<string, (distance: MountDistance) => void>();
+	/** The measurements still under way, by their computer's id: ended where this provider lets the computer go. */
+	readonly #measuring = new Map<string, AbortController>();
 
 	/** The names of the computers whose create in flight was asked to begin attach's read (CreateContext.attachAhead). */
 	readonly #asksAhead = new Set<string>();
@@ -1939,7 +1941,14 @@ export class HostedProvider implements ComputerProvider {
 		else {
 			// Mounted and read back: measured beside what the caller does next, never waited for.
 			const told = this.#distances.get(ref.name);
-			if (told !== undefined) void mountDistance(root, this.#archilEgress ? { egress: this.#archilEgress } : {}).then(told).catch(() => undefined);
+			if (told !== undefined) {
+				const letGo = new AbortController();
+				this.#measuring.set(ref.id, letGo);
+				void mountDistance(root, { ...(this.#archilEgress ? { egress: this.#archilEgress } : {}), ended: letGo.signal })
+					.then(told)
+					.catch(() => undefined)
+					.finally(() => this.#measuring.delete(ref.id));
+			}
 		}
 		return done;
 	}
@@ -3523,6 +3532,7 @@ export class HostedProvider implements ComputerProvider {
 			return found;
 		}
 		if (found.value === undefined) {
+			this.#measuring.get(ref.id)?.abort();
 			// Gone already (deleted by hand, or the vendor's timer): its token and socket still go.
 			await this.#revoke(ref.name);
 			return ok(undefined);
@@ -3564,6 +3574,7 @@ export class HostedProvider implements ComputerProvider {
 	}
 
 	async #delete(ref: ComputerRef, machine: Machine, signal?: AbortSignal): Promise<Result<void>> {
+		this.#measuring.get(ref.id)?.abort();
 		this.#end(ref.name);
 		const { letGo, gone: done } = await this.#remove(ref, machine, signal);
 		if (letGo.ok) return done;
@@ -3594,6 +3605,7 @@ export class HostedProvider implements ComputerProvider {
 		// Only Archil pauses a computer with a folder of an Archil disk mounted.
 		const folder = recordedFolder(machine.labels);
 		if (folder !== undefined && folder.mount?.kind !== "sync" && this.id !== ARCHIL_VENDOR) return this.#fail("refused", `${ref.name} mounts a folder of an Archil disk, so ${this.#label} does not pause it: only Archil does`);
+		this.#measuring.get(ref.id)?.abort();
 		const paused = await this.#call(`the pause of ${ref.name}`, (ctx) => this.host.pause!(ref.id, ctx), this.#timeouts.requestMs, signal);
 		if (paused.ok) return ok(undefined);
 		// A pause can outlast the request, and goes on at the vendor: what the machine reads says whether it took.

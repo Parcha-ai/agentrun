@@ -82,6 +82,10 @@ test("mountDistance reads the script's one word, bounds it, and measures nothing
 	assert.deepEqual(await mountDistance(said(127, "timeout: not found")), { why: "no_connection" });
 	assert.deepEqual(await mountDistance(root(() => ({ ok: false, error: { code: "timeout", message: `connect ${HOST}` } }))), { why: "timeout" });
 	assert.deepEqual(await mountDistance(root(() => Promise.reject(new Error(`connect ${HOST}`)))), { why: "no_connection" });
+	// A computer let go while it is measured: its own word, however its root channel answers from then on.
+	for (const code of ["gone", "not_found"]) assert.deepEqual(await mountDistance(root(() => ({ ok: false, error: { code, message: "no machine" } }))), { why: "ended" });
+	const letGo = new AbortController();
+	assert.deepEqual(await mountDistance(root(() => (letGo.abort(), { ok: true, value: { exitCode: 0, output: "why=no_connection\n" } })), { ended: letGo.signal }), { why: "ended" });
 	asked.length = 0;
 	assert.deepEqual(await mountDistance(said(0, "ms=1\n"), { egress: { gateway: "192.0.2.40", mountLane: 18100, dataLane: 42050 } }), { why: "no_connection" });
 	assert.equal(asked.length, 0);

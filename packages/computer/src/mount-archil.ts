@@ -281,7 +281,7 @@ export const VIEW = [
  * How far a mounted computer is from its files: the middle one of three TCP connects, in whole ms, to the address the
  * archil client is connected to; or why that could not be measured.
  */
-export type MountDistance = { ms: number } | { why: "no_connection" | "timeout" | "refused" };
+export type MountDistance = { ms: number } | { why: "no_connection" | "timeout" | "refused" | "ended" };
 
 /** How long the measurement may take before it is given up. */
 export const MOUNT_DISTANCE_MS = 3_000;
@@ -334,15 +334,16 @@ export const MOUNT_DISTANCE = [
 /**
  * MOUNT_DISTANCE run in a computer with an Archil mount, given up after MOUNT_DISTANCE_MS. It never fails: what kept it
  * from measuring is its `why`. Through an egress gateway the client's connections are redirected to the relay on the
- * computer's own loopback, so a connect would measure that and none is made.
+ * computer's own loopback, so a connect would measure that and none is made. A computer let go before an answer (`ended`
+ * fires, or its root channel finds no machine) is `ended`, whatever the connects read by then.
  */
-export async function mountDistance(root: ArchilRoot, { egress }: { egress?: ArchilEgress } = {}): Promise<MountDistance> {
+export async function mountDistance(root: ArchilRoot, { egress, ended }: { egress?: ArchilEgress; ended?: AbortSignal } = {}): Promise<MountDistance> {
 	if (egress !== undefined) return { why: "no_connection" };
 	const read = async (): Promise<MountDistance> => {
 		// The computer's own bound too (timeout kills at 3 s), so a connect that never answers leaves no process behind.
 		const argv = ["timeout", "-s", "KILL", String(MOUNT_DISTANCE_MS / 1000), "bash", "-c", MOUNT_DISTANCE, "bash", "/proc/net/tcp", "/proc/net/tcp6"];
-		const ran = await root.run(argv, { timeoutMs: MOUNT_DISTANCE_MS });
-		if (!ran.ok) return { why: ran.error.code === "timeout" ? "timeout" : "no_connection" };
+		const ran = await root.run(argv, { timeoutMs: MOUNT_DISTANCE_MS, ...(ended ? { signal: ended } : {}) });
+		if (!ran.ok) return { why: ran.error.code === "gone" || ran.error.code === "not_found" ? "ended" : ran.error.code === "timeout" ? "timeout" : "no_connection" };
 		if (ran.value.exitCode === 124 || ran.value.exitCode === 137) return { why: "timeout" };
 		const ms = /^ms=(\d{1,6})$/m.exec(ran.value.output)?.[1];
 		if (ms !== undefined) return { ms: Number(ms) };
@@ -351,7 +352,17 @@ export async function mountDistance(root: ArchilRoot, { egress }: { egress?: Arc
 	};
 	let timer: NodeJS.Timeout | undefined;
 	const late = new Promise<MountDistance>((resolve) => (timer = setTimeout(resolve, MOUNT_DISTANCE_MS, { why: "timeout" })));
-	return Promise.race([read().catch((): MountDistance => ({ why: "no_connection" })), late]).finally(() => clearTimeout(timer));
+	let onEnded = () => {};
+	const letGo = new Promise<MountDistance>((resolve) => {
+		onEnded = () => resolve({ why: "ended" });
+		ended?.addEventListener("abort", onEnded, { once: true });
+	});
+	const answer = await Promise.race([read().catch((): MountDistance => ({ why: "no_connection" })), late, letGo]).finally(() => {
+		clearTimeout(timer);
+		ended?.removeEventListener("abort", onEnded);
+	});
+	// Its release checks the folder in first, so a script that ran meanwhile found no connection.
+	return "why" in answer && ended?.aborted ? { why: "ended" } : answer;
 }
 
 /** What Archil answers a mount of a folder another client holds. */

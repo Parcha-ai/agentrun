@@ -170,6 +170,19 @@ test("a measurement that never answers holds no create back, and is given up aft
 	assert.deepEqual(told, { why: "timeout" });
 });
 
+test("a computer let go while it is measured says why=ended, at once", async () => {
+	for (const how of ["delete", "stop"]) {
+		const { provider } = await setup({}, { host: { ...QUIET.host, archil: { distance: "hang" } } });
+		let tell;
+		const said = new Promise((resolve) => (tell = resolve));
+		const computer = made(await provider.create(archilSpec(), { requestId: `req-${++requests}`, mountDistance: tell }));
+		const from = Date.now();
+		made(await provider.release(computer, how));
+		assert.deepEqual(await said, { why: "ended" }, how);
+		assert.ok(Date.now() - from < 2_500, `${how}: ${Date.now() - from} ms`);
+	}
+});
+
 test("create with an Archil mount: the image's root helper mounts the folder with the token on stdin alone, before init; create sends Archil no mounts; every exec detached before its shell ended, so init, the mount and sync-serve outlive it; release checks in, stops, then deletes", async () => {
 	const { vendor, provider } = await setup({}, QUIET);
 	const spec = archilSpec();
