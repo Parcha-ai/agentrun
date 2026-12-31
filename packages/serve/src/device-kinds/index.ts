@@ -44,6 +44,11 @@ export const STAYING: readonly DeviceKind[] = DEVICE_KINDS.filter((kind) => kind
 /** Whether what is given to a question that `offer` allows stays with the run: a place shared while it works does too. */
 export const stays = (offer: Offer): boolean => offer === LIVE || (STAYING as readonly Offer[]).includes(offer);
 
+/** The kinds a run on its agent's one folder may ask for, where its agent's other runs read what it is given: each is
+ *  named here, so a kind made later is not asked for there until somebody has said that it may be. */
+const FOR_ONE_FOLDER: readonly Offer[] = ["calendar_entry", "confirm"];
+export const forOneFolder = (offer: Offer): boolean => FOR_ONE_FOLDER.includes(offer);
+
 /** The first kind a run of `messages` (its command rows) was given that stays with it. */
 export function holdsWhatStays(messages: readonly { readonly body?: unknown }[]): DeviceKind | undefined {
   for (const one of messages) {

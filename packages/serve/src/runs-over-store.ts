@@ -1,6 +1,8 @@
+import { type TeamBounds, TEAM_USUAL } from "./env-switch.js";
 import { createHash } from "node:crypto";
+import type { Mounts } from "./workspace/run-places.js";
 import { deviceKindsOf } from "./device-answers.js";
-import { LIVE, type Offer, stays } from "./device-kinds/index.js";
+import { forOneFolder, LIVE, type Offer, stays } from "./device-kinds/index.js";
 import { namesPaired } from "./workspace/attached-computers.js";
 import { turnRatesOf } from "./turn-rates.js";
 import { dayAtStart, type Starter } from "./person-zone.js";
@@ -91,8 +93,9 @@ import { paneDiskRefusal } from "./workspace/pane-folder.js";
 import { paneLimitRefusal, paneMaxOf } from "./pane-names.js";
 import { clip } from "@parcha/agentrun-web/server";
 import { plainOtherwise } from "./question-answers.js";
-import { BY_TEAM } from "./team.js";
+import { BY_TEAM, TEAM_TOOL } from "./team.js";
 import { type PausedFor, pausedRun } from "./host-pause.js";
+import { teamListOf } from "./team-list.js";
 import { blankInputIssue, IDEMPOTENCY_TTL_S, inputIssues, isObject, type Json } from "./validate.js";
 import { KEY_BROUGHT } from "./run-wakes.js";
 
@@ -914,6 +917,11 @@ export interface StartDeps {
   /** Whether the server lets a run on this harness start sub-agents of its own (subagents-setting.ts harnessSubagents),
    *  written on each run's launch. */
   readonly subagentsOffered?: (harness: string) => boolean;
+  /** The one file system: `gives`, what a run started here is given of it (env-switch.ts oneFileSystemOn), written on its
+   *  launch; `takes`, whether agent `agentId`'s runs can have it at all, asked for a worker's agent too. */
+  readonly oneFileSystem?: { readonly gives?: Mounts; takes(agentId: string): Promise<boolean> };
+  /** The server's team numbers (env-switch.ts teamBoundsFrom), written on the launch of a run whose agent leads a team. */
+  readonly teamBounds?: TeamBounds;
   /** A new run id; defaults to a UUIDv7. */
   readonly newRunId?: () => string;
   /** newRunId names an id the caller chose (a create's `run_id`), which another start may be asking for at once: the start
@@ -1050,6 +1058,9 @@ export interface StartOptions {
   readonly labels?: Readonly<Record<string, string>>;
   /** A trigger's run whose repository is its revision's `repo`, and never one its first message names: a lead's worker. */
   readonly ownRepo?: boolean;
+  /** What a lead's worker is given of the one file system (RunLaunch's), where its own agent's runs can have it: what its
+   *  lead was, whatever the server is set to since. */
+  readonly oneFileSystem?: Mounts | false;
   /** The run's launch secrets, sealed for its id once it has one (the create body's mcp_auth and model_key, server.ts),
    *  given the launch the start prepared and where its model requests go (run-model-key.ts keyTargetOf), which the sealer
    *  may refuse (a model key where the run's model takes none). */
@@ -1413,7 +1424,7 @@ async function liveOfCli(store: Store, runId: string, cli: string): Promise<Star
   return { ...live, existing: true };
 }
 
-export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry, body: Json, { trigger, origin, from, title, sealed, keys, firing, ownModelKey, learningNeedsCap, fetchGroup, browserSends, person, serverToken, still, labels: own, ownRepo }: StartOptions = {}): Promise<StartedRun> {
+export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry, body: Json, { trigger, origin, from, title, sealed, keys, firing, ownModelKey, learningNeedsCap, fetchGroup, browserSends, person, serverToken, still, labels: own, ownRepo, oneFileSystem }: StartOptions = {}): Promise<StartedRun> {
   if (sourceSyncOf(entry.revision?.body)) {
     // Re-delivery of a firing that already admitted a run is not a new start and needs no new project preparation.
     if (origin) {
@@ -1451,7 +1462,7 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
       return joined;
     }
   }
-  const { launch: prepared, revision } = await prepareLaunch(deps, entry, body, { ...(trigger ? { trigger } : {}), ...(from ? { from } : {}), ...(title !== undefined ? { title } : {}), ...(keys ? { keys } : {}), ...(ownModelKey ? { ownModelKey } : {}), ...(learningNeedsCap ? { learningNeedsCap } : {}), ...(ownRepo ? { ownRepo } : {}) });
+  const { launch: prepared, revision } = await prepareLaunch(deps, entry, body, { ...(trigger ? { trigger } : {}), ...(from ? { from } : {}), ...(title !== undefined ? { title } : {}), ...(keys ? { keys } : {}), ...(ownModelKey ? { ownModelKey } : {}), ...(learningNeedsCap ? { learningNeedsCap } : {}), ...(ownRepo ? { ownRepo } : {}), ...(oneFileSystem !== undefined ? { oneFileSystem } : {}) });
   const launch: RunLaunch = { ...prepared, ...(browserSends ? { browserSends } : {}), ...(ownRepo && prepared.deviceAnswers ? await asLeadIs(store, own?.[STARTED_BY], prepared) : {}), ...dayAtStart(prepared, revision.kind, person) };
   const target = keyTargetOf(launch, revision);
   keyedOrRefused(deps, target, sealed);
@@ -1769,13 +1780,19 @@ async function asLeadIs(store: Store, lead: string | undefined, { deviceAnswers 
   };
 }
 
+/** Whether a run of `revision` leads a team, and `bounds` are not the usual numbers, which no launch needs to say. */
+const leadsOtherThanUsual = (revision: Revision, { open, starts }: TeamBounds): boolean => {
+  const body = revision.body as { tools?: string[]; toolSettings?: unknown };
+  return (open !== TEAM_USUAL.open || starts !== TEAM_USUAL.starts) && body.tools?.includes(TEAM_TOOL) === true && teamListOf(body.toolSettings).length > 0;
+};
+
 /** A run's launch from its create body, with every check the old start made before a run started, in the same order and
  *  words: the body's fields, the revision it pins, the input against its schema, the cap rules, the plane this host
  *  resolves, whether the revision can run here; then its title, plane, model and learning start. Nothing is written: the
  *  caller INSERTs the run with it (startRun; an inline agent's run, which writes its agent and revision in the same
  *  transaction). `revision`: the revision the run starts on, given (an inline agent's, not yet stored), in place of the
  *  one the body pins or the agent's current (deps.pinnedOf). */
-export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Json, { trigger, from, title: given, revision: onRevision, keys, ownModelKey, learningNeedsCap, ownRepo, agentless: internal }: Omit<StartOptions, "origin"> & { readonly revision?: Revision } = {}): Promise<{ launch: RunLaunch; revision: Revision }> {
+export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Json, { trigger, from, title: given, revision: onRevision, keys, ownModelKey, learningNeedsCap, ownRepo, oneFileSystem, agentless: internal }: Omit<StartOptions, "origin"> & { readonly revision?: Revision } = {}): Promise<{ launch: RunLaunch; revision: Revision }> {
   const pinnedOf = onRevision ? async () => ({ revision: onRevision, version: entry.version }) : () => deps.pinnedOf(entry, body);
   const issues = deps.runBodyIssues(body);
   if (issues.length) {
@@ -2042,14 +2059,21 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   // Who it is started for (run-caller.ts): a trigger's run is its trigger's, whoever fired it; any other the request's.
   const startedFor = trigger ? triggerCaller(trigger.id) : callerNow();
   const caller = startedFor !== undefined ? { caller: startedFor } : {};
+  // On its agent's one folder: an agent's run on a computer this server makes. A host's caller may be a stranger to the
+  // agent's workspace, which this server can't tell, so such a run keeps to its own folder. A synced project's run has
+  // copies of its project beside its folder, which no computer is to be given.
+  const folderGiven = oneFileSystem ?? deps.oneFileSystem?.gives;
+  const oneFolder = folderGiven && revision.kind === "agentic" && !native && !internal && !agentless && !mediaProgram && !existing && pane === undefined && !hostScope && !sourceSyncOf(revision.body) && (await deps.oneFileSystem?.takes(entry.agent.id)) ? folderGiven : undefined;
   // Where a person is, a contact, when they are free: where what the run writes may outlast it, for others to read, the
-  // question says so first. On a computer that is a person's own, or that was there before the run, none is asked for.
+  // question says so first. On a computer that is a person's own, or that was there before the run, none is asked for, nor on its agent's one
+  // folder, where the agent's other runs read what it is given. A run with no computer works in a folder of its own.
   const persons = pane !== undefined || existing !== undefined || namesPaired(setting);
   // A run's folder stays on its disk, whatever its computer does; one with none yet is given its agent's at its claim.
   const onDisk = !agentless && (archilDisk !== undefined || await deps.keepsOnDisks?.() === true);
-  const outlasts = persons || onDisk || outlastsRun(rbody as { computer?: unknown });
-  const deviceAnswers = (deps.deviceAnswers ?? []).filter((offer) => !(ownRepo && offer === LIVE) && !(outlasts && stays(offer)));
-  const toldAnswers = outlasts && !persons && filesAreWorkspaces(rbody as { computer?: unknown; place?: unknown }) ? (deps.deviceAnswers ?? []).filter((offer) => stays(offer) && !(ownRepo && offer === LIVE)) : [];
+  const shared = oneFolder !== undefined && setting?.kind !== "none";
+  const outlasts = persons || onDisk || shared || outlastsRun(rbody as { computer?: unknown });
+  const deviceAnswers = (deps.deviceAnswers ?? []).filter((offer) => !(ownRepo && offer === LIVE) && !(outlasts && stays(offer)) && !(shared && !forOneFolder(offer)));
+  const toldAnswers = outlasts && !persons && !shared && filesAreWorkspaces(rbody as { computer?: unknown; place?: unknown }) ? (deps.deviceAnswers ?? []).filter((offer) => stays(offer) && !(ownRepo && offer === LIVE)) : [];
   const launch: RunLaunch = {
     ...(nativeLaunch ? { native: nativeLaunch } : {}),
     ...(turnRates && { turnRates }),
@@ -2085,6 +2109,9 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
     ...(subagentsSettingOf(body.subagents) ? { subagents: subagentsSettingOf(body.subagents)! } : {}),
     ...(deps.subagentsDefault ? { subagentsDefault: deps.subagentsDefault } : {}),
     ...(pane === undefined && deps.subagentsOffered?.(harnessOfBody(revision.body)) ? { subagentsOffered: true as const } : {}),
+    ...(oneFolder ? { oneFileSystem: oneFolder } : {}),
+    // A worker (`ownRepo`) leads nobody.
+    ...(deps.teamBounds && !ownRepo && leadsOtherThanUsual(revision, deps.teamBounds) ? { teamBounds: deps.teamBounds } : {}),
     // How far its host may raise its cap (RunCreate `ceiling_usd`, checked with the body's fields: at or above the cap).
     ...(typeof body.ceiling_usd === "number" ? { ceilingUsd: body.ceiling_usd } : {}),
     // The cap in its host's dollars (RunCreate `host_cap`, checked with the body's fields).

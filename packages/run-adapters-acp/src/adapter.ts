@@ -67,6 +67,8 @@ export interface AcpProxySession {
   readonly models: ModelPort;
   /** The host's tools, by the names the session has them under. */
   readonly tools: readonly string[];
+  /** The names and descriptions this start actually lists over MCP, in order. */
+  readonly listing?: readonly { name: string; description: string }[];
   /** Our MCP server's name at this start (mcpServerName): the agent names each tool `<server>__<tool>`. */
   readonly server?: string;
   /** Ends the agent's drive: its turn ends failed in `reason`'s words. */
@@ -163,7 +165,7 @@ export function acpAdapter(options: AcpAdapterOptions): AgentAdapter {
         ...(options.confine ? { confine: options.confine } : {}),
         ...(options.parentWatch ? { parentWatch: options.parentWatch } : {}),
         ...(options.env ? { env: options.env } : {}),
-        ...(options.proxy ? { proxy: (drive: { halt(reason: unknown): void; step: StepTold; server: string; said(): readonly string[]; runId?: string }) => options.proxy!({ models: capCuts.hooks, tools: spec.tools.map((tool) => tool.name), server: drive.server, halt: drive.halt, step: drive.step, said: drive.said, ...(io.crosses ? { crosses: io.crosses } : {}), ...(turn ? { turn } : {}), ...(budget.resultBudget?.contextWindow ? { contextWindow: budget.resultBudget.contextWindow } : {}), ...(drive.runId !== undefined ? { runId: drive.runId } : {}) }) } : {}),
+        ...(options.proxy ? { proxy: (drive) => options.proxy!({ listing: drive.listing, models: capCuts.hooks, tools: spec.tools.map((tool) => tool.name), server: drive.server, halt: drive.halt, step: drive.step, said: drive.said, ...(io.crosses ? { crosses: io.crosses } : {}), ...(turn ? { turn } : {}), ...(budget.resultBudget?.contextWindow ? { contextWindow: budget.resultBudget.contextWindow } : {}), ...(drive.runId !== undefined ? { runId: drive.runId } : {}) }) } : {}),
         ...(options.beforeStart ? { beforeStart: options.beforeStart } : {}),
         ...(options.callIdWaitMs !== undefined ? { callIdWaitMs: options.callIdWaitMs } : {}),
         ...(options.startMs !== undefined ? { startMs: options.startMs } : {}),

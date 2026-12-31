@@ -10,6 +10,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { FileTail, NativeJournal } from "@parcha/agentrun-kernel/process";
+import { AppServer } from "../../run-adapters-codex/dist/app-server.js";
 import { closeOpenSessions } from "./conformance-pi-adapter.mjs";
 import { stranger } from "./fixtures/stranger.mjs";
 import { release, runsOfLoops, stores } from "./runner-support.mjs";
@@ -142,12 +144,13 @@ async function row(t, harness, options) {
 
 /** What became of the waiting message. `handed`: the model had it in a request before the Stop. `alone`: sent for the turn
  *  in flight alone (`expect_mode` steer), so it never opens the run again. `second`: another message waits behind it.
- *  `atTaken`: the Stop comes the moment the row says taken, before the request that holds the message. `lost`: no Stop,
- *  the runner is lost instead and the next one goes on. `failed`: no Stop, the model refuses the turn's request while the
- *  message waits behind it. `capped`: the message is too long for what the run's cap leaves.
+ *  `atTaken`: the Stop comes the moment the row says taken, before the request that holds the message.
+ *  `recovery`: lose the runner, hand over cleanly or kill Codex in the same runner.
+ *  `failed`: no Stop, the model refuses the turn's request while the message waits behind it.
+ *  `capped`: the message is too long for what the run's cap leaves.
  *  `event`: a trigger's, not a person's: one that goes on with the run's conversation, or one that answers nothing.
  *  `samePass`: the Stop is written right behind it, for the runner to read both at once. */
-async function play(t, harness, { handed, alone, kind = "stop", second = false, atTaken = false, lost = false, failed = false, capped = false, event, samePass = false }) {
+async function play(t, harness, { handed, alone, kind = "stop", second = false, atTaken = false, recovery, failed = false, capped = false, event, samePass = false, beforeLoss }) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "message-at-stop-"));
   const opened = await stores({ runners: 2, t });
   const { server } = opened;
@@ -194,7 +197,8 @@ async function play(t, harness, { handed, alone, kind = "stop", second = false, 
       },
     };
   };
-  const lease = lost ? LOST_LEASE : { leaseMs: 30_000, renewEveryMs: 5_000, stopMarginMs: 5_000 };
+  const starts = recovery === "codex" ? t.mock.method(AppServer.prototype, "initialize").mock : undefined;
+  const lease = recovery === "runner" ? LOST_LEASE : { leaseMs: 30_000, renewEveryMs: 5_000, stopMarginMs: 5_000 };
   const startOne = (name, store) => runners.push(startRunner({ store, name, ...POLL, ...lease, createLoop: runs.of(createDispatchLoop({ launchOf: (id) => store.runs.launch(id), resolve: (name, given) => (name === harness ? watchLoop(createAdapterLoop((claim, run) => specOf(given, run, store, claim)), { delivered, onLive: (read) => (readLive = read) }) : undefined) })) }));
   startOne("runner-a", opened.runners[0]);
   const state = async () => JSON.stringify([await server.runs.get(RUN), llm.seen.length]);
@@ -230,10 +234,18 @@ async function play(t, harness, { handed, alone, kind = "stop", second = false, 
     // A cancel before the answer's first word names the message (message-at-cancel.test.mjs): here the words are read first.
     if (kind === "cancel") await until(() => streamed.includes("Half") || Boolean(readLive?.()?.partial?.text?.includes("Half")), "the answer's first word reached the runner");
   }
-  if (lost) {
-    runners[0].kill();
-    opened.clock.skewMs += LOST_LEASE.leaseMs + 1;
-    startOne("runner-b", opened.runners[1]);
+  if (recovery) {
+    await beforeLoss?.();
+    if (starts) {
+      starts.calls.at(-1).this.proc.kill("SIGKILL");
+    } else {
+      if (recovery === "handover") await runners[0].close();
+      else {
+        runners[0].kill();
+        opened.clock.skewMs += LOST_LEASE.leaseMs + 1;
+      }
+      startOne("runner-b", opened.runners[1]);
+    }
     const end = await settled();
     const last = llm.seen.at(-1);
     return { end: end.state, booked: await booked(), sent: llm.seen.length, inLastRequest: last.split(WORDS).length - 1, taken: await isTaken(), refused: refusedMessagesOf((await server.commands(RUN, 0)).filter((one) => one.refused !== null), (text) => text).map((one) => one.reason) };
@@ -476,10 +488,49 @@ for (const harness of ["pi", "codex"]) {
   });
 
   for (const handed of [false, true]) test(`${harness}: a runner lost ${handed ? "after the model had" : "while"} a message ${handed ? "" : "waits "}leaves it to the next runner once`, { timeout: 180_000 }, async (t) => {
-    const seen = await row(t, harness, { handed, alone: false, lost: true });
+    const seen = await row(t, harness, { handed, alone: false, recovery: "runner" });
     assert.deepEqual([seen.end, seen.inLastRequest, seen.taken, seen.refused.length], ["ended", 1, true, 0]);
   });
 }
+
+for (const [recovery, what] of [
+  ["runner", "a runner lost"],
+  ["codex", "Codex killed"],
+  ["handover", "a clean handover"],
+]) test(`codex: ${what} between reading a message and its receipt leaves it in the next request once`, { timeout: 180_000 }, async (t) => {
+  const appends = t.mock.method(NativeJournal.prototype, "append").mock;
+  const read = FileTail.prototype.read;
+  let first;
+  let pending = [];
+  let receipt;
+  t.mock.method(FileTail.prototype, "read", function () {
+    // Only the first drive stops here. Its replacement reads its own restored rollout.
+    if (this === first) {
+      receipt ??= pending[0] ?? read.call(this)[0];
+      return [];
+    }
+    const lines = read.call(this);
+    if (first) return lines;
+    const at = lines.findIndex((line) => line.includes(WORDS) && JSON.parse(line).payload?.role === "user");
+    if (at < 0) return lines;
+    first = this;
+    pending = lines.slice(at + 1);
+    return lines.slice(0, at + 1);
+  });
+  const seen = await row(t, "codex", {
+    handed: true, alone: false, recovery,
+    beforeLoss: async () => {
+      await until(() => receipt, "the receipt waits for the next read");
+      assert.equal(JSON.parse(receipt).payload.item.client_id, "m-waiting");
+      // Let everything the first read queued reach the log before the cut.
+      const rollout = appends.calls.find((call) => call.arguments[0].startsWith("rollout:"));
+      await rollout.this.flush();
+    },
+  });
+  assert.equal(seen.end, "ended");
+  assert.equal(seen.sent, 3, "one new request followed the interrupted one");
+  assert.equal(seen.inLastRequest, 1);
+});
 
 // The Stop falls between the program's word that it placed the message and its request: taken, so never named as refused.
 for (const harness of ["pi", "claude-agent", "codex"]) test(`${harness}: a message placed the moment a Stop comes is in the next request once, never named as refused`, { timeout: 180_000 }, async (t) => {

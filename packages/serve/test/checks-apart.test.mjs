@@ -3,16 +3,19 @@
 // starts only with room in the container and is ended when that room is gone, before any run is ended for memory, and a
 // check that gives no whole answer refuses the write. The values are made up; no network.
 import assert from "node:assert/strict";
+import { fork } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { once } from "node:events";
 import { beforeEach, test } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const { heldRedactorOf } = await import("../dist/runner/redact.js");
 const { heldCutTime, heldCutMs, heldFilesWorkspace, heldFolderStore, HELD_LATE_WORDS, HELD_UNSERVED_WORDS } = await import("../dist/workspace/held-files.js");
 const { APART_BYTES, apartWith, endCheckApart, sharedMemory, machineMemory } = await import("../dist/workspace/checks-apart.js");
+const { heldCutAnswer } = await import("../dist/workspace/held-cut-worker.js");
 const { localWorkspace } = await import("../dist/workspace/index.js");
 const { memoryEnder } = await import("../dist/runner/memory-pressure.js");
 
@@ -64,6 +67,64 @@ test("the check apart is the same check: a big text has its values cut in place,
   bytes.write(HELD, MIB);
   await assert.rejects(a.write("held.bin", bytes), (error) => error.code === "REFUSED" && !error.message.includes(HELD_UNSERVED_WORDS));
   assert.equal(a.has("held.bin"), false);
+});
+
+/** The check's process as it is started (checks-apart.ts), `flags` its own; `ask` one job's answer, the next message. */
+function started(t, flags = []) {
+  const child = fork(fileURLToPath(REAL.file()), [], { execArgv: flags, env: {}, serialization: "advanced", stdio: ["ignore", "ignore", "ignore", "ipc"] });
+  t.after(() => child.kill("SIGKILL"));
+  return child;
+}
+const SPEC = { base: [CANARY], held: [HELD] };
+
+test("the check's process loads the check alone: of packages the kernel's, and of this one no model, provider, harness or store", { timeout: 60_000 }, async (t) => {
+  const child = started(t, ["--import", pathToFileURL(join(import.meta.dirname, "fixtures/loads-told.mjs")).href]);
+  const told = [];
+  child.on("message", (message) => message.loaded && told.push(message.loaded));
+  // One of each kind, a value in it, so what a check loads as it goes is counted too.
+  for (const job of [{ kind: "data", data: `${words}${CANARY}` }, { kind: "data", data: Buffer.from(`\0${HELD}`) }, { kind: "holds", bytes: Buffer.from(HELD) }]) {
+    child.send({ id: 1, spec: SPEC, ...job });
+    const before = told.length;
+    while (told.length === before) await once(child, "message");
+  }
+  const files = told.at(-1).map((url) => fileURLToPath(url));
+  const serve = join(import.meta.dirname, "../dist/");
+  const own = files.filter((file) => file.startsWith(serve)).map((file) => file.slice(serve.length));
+  assert.ok(own.includes("workspace/held-cut-worker.js"));
+  assert.deepEqual(own.filter((file) => /^(store|model|provider|harness|key-refusal|chatgpt-plan\.)|^runner\/loop|^workspace\/(?!held-cut)/.test(file)), []);
+  const others = files.filter((file) => !file.startsWith(serve) && !file.endsWith("/fixtures/loads-told.mjs"));
+  assert.deepEqual(others.filter((file) => !/\/(run-adapters|agentrun-kernel)\/dist\//.test(file)), [], "no package but the kernel");
+});
+
+test("the check's process answers as the same check does in the runner, where everything is loaded: each form of a value, across a piece's edge and at the end, and none", { timeout: 120_000 }, async (t) => {
+  const child = started(t);
+  const size = 64 * 1024;
+  const forms = [(v) => v, (v) => Buffer.from(v).toString("base64"), (v) => Buffer.from(v).toString("hex"), (v) => [...Buffer.from(v)].map((one) => `%${one.toString(16)}`).join(""), (v) => Buffer.from(v, "utf16le")];
+  const seen = new Set();
+  const same = async (job) => {
+    child.send({ id: 1, spec: SPEC, ...job });
+    const [answer] = await once(child, "message");
+    const here = heldCutAnswer({ id: 1, spec: SPEC, ...job });
+    const plain = (one) => (one.data instanceof Uint8Array ? { ...one, data: Buffer.from(one.data).toString("latin1") } : one);
+    assert.deepEqual(plain(answer), plain(here));
+    seen.add("holds" in here ? `holds ${here.holds}` : Object.keys(here).at(-1));
+  };
+  for (const form of forms) {
+    const value = Buffer.from(form(CANARY));
+    for (const at of [0, 8192 - 5, size - value.length]) {
+      for (const text of [true, false]) {
+        const data = Buffer.from(words.repeat(Math.ceil(size / words.length)).slice(0, size));
+        if (!text) data[size / 2] = 0;
+        value.copy(data, at);
+        await same({ kind: "data", data });
+        await same({ kind: "holds", bytes: data });
+      }
+    }
+  }
+  await same({ kind: "data", data: Buffer.from(words.repeat(1_000)) });
+  await same({ kind: "holds", bytes: Buffer.from(words.repeat(1_000)) });
+  await same({ kind: "data", data: 7 });
+  assert.deepEqual([...seen].sort(), ["data", "failed", "holds false", "holds true", "refused", "same"]);
 });
 
 test("one check at a time, and runs take turns: a run with many big files does not go first with all of them", { timeout: 60_000 }, async () => {

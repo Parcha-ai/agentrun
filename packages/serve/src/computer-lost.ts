@@ -24,10 +24,11 @@ const NEW_ONE = "Check your files. What lay outside your folder or ran in the ba
 const NO_NEW_ONE = "Its windows and logins are gone with it, and no new one starts in this run.";
 
 /** The answer of the call in flight when its computer was found lost. `replaced`: a new one starts at the next call. Why it
- *  was lost is the log's or the Timeline's. Its code is gone, never not_found, so no caller reads it as a file or a program
+ *  was lost is the log's or the Timeline's. `stays`: it is no longer this run's, and the folder mounted in it lets no new
+ *  one start in this turn. Its code is gone, never not_found, so no caller reads it as a file or a program
  *  that is not there (a shell's fallback from bash to sh would send the command again, to the new sandbox). */
-export const lostInCallWords = (replaced: boolean): string =>
-  `The computer was lost while this call ran. ${MAY_HAVE_RUN} ${replaced ? "The next call gets a new computer." : NO_NEW_ONE} ${CHECK_FIRST}${replaced ? ` ${NEW_ONE}` : ""}`;
+export const lostInCallWords = (replaced: boolean, stays = false): string =>
+  stays ? `The computer was lost while this call ran. ${MAY_HAVE_RUN} ${CHECK_FIRST} ${FOREIGN_STAYS_WORDS}` : `The computer was lost while this call ran. ${MAY_HAVE_RUN} ${replaced ? "The next call gets a new computer." : NO_NEW_ONE} ${CHECK_FIRST}${replaced ? ` ${NEW_ONE}` : ""}`;
 
 /** The answer of a tool call that had nothing sent to the computer before its connection died and it was then lost. One
  *  that had something sent answers lostInCallWords. */
@@ -36,6 +37,17 @@ export const lostBeforeCallWords = (why: string, replaced: boolean): string =>
 
 /** The answer of a call for which a new computer in place of the lost one could not be started. */
 export const noneInPlaceWords = (why: string): string => `The computer was lost, and a new one could not be started. This call did not run. Why: ${why}`;
+
+/** Why no new computer starts yet, or in this turn, once `failed` starts of one failed in a row (workspace/lost-starts.ts). */
+export const startPausedWords = (failed: number, seconds: number): string => `${failed} starts in a row failed. The next one may begin in ${seconds} s, and a call before then starts none.`;
+export const startsSpentWords = (failed: number): string => `${failed} starts in a row failed, so no more are tried in this turn. The next message or wake tries again.`;
+/** Why a computer that came back was given up: its connection stands, and the run's folder does not read in it. */
+export const FOLDER_UNREAD_WORDS = "its connection was cut, and when it came back the run's folder could not be read in it. Try again, and a new one starts.";
+/** Why one that is not this run's any more was left alone, and what follows where the run's folder is mounted. */
+export const FOREIGN_MOUNTED_WORDS = "its connection was cut, and the computer is no longer this run's, so it was left as it is. The folder is used by one computer at a time, so no new one starts in this turn.";
+export const FOREIGN_STAYS_WORDS = "The lost computer is no longer this run's, so it was left as it is. The folder is used by one computer at a time, so no new one starts in this turn.";
+/** Why no new computer starts while the lost one, which had the run's folder mounted, may still be there. */
+export const LOST_ONE_STAYS_WORDS = "The lost computer has not ended yet, and the folder is used by one computer at a time. Try again shortly.";
 
 /** The answer of a call in flight when the connection to its computer died, while the computer itself may still be there: the
  *  claim connects to it again (workspace/computer-reconnect.ts), and the call is never sent twice. */
