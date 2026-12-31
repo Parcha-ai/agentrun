@@ -61,7 +61,7 @@ import { forModel } from "./result.js";
 import { extensionFor, MEDIA_DIR, SAVED_EXTENSIONS, SAVED_OUTPUTS, type SaveSlots, webSave, WORDS_MAX_CHARS } from "./web-save.js";
 import { isObject } from "./validate.js";
 import { falVoicesFor } from "./workspace/fal-voices.js";
-import type { Workspace } from "./workspace/index.js";
+import { toldPath, type Workspace } from "./workspace/index.js";
 
 export { FAL_TOOL } from "./fal-gateway-models.js";
 
@@ -1342,7 +1342,7 @@ async function collect(deps: FalJobDeps, key: string, model: string, id: string,
       const kept = await keptOutput(deps.work, named, extension);
       if (kept) {
         const { path, before } = kept;
-        files.push({ path, bytes: before.size, content_type: clip(typeOf(path) ?? file.content_type ?? "application/octet-stream", TYPE_SHOWN_MAX), url: clip(file.url, URL_SHOWN_MAX), kept: true });
+        files.push({ path: toldPath(deps.work, path), bytes: before.size, content_type: clip(typeOf(path) ?? file.content_type ?? "application/octet-stream", TYPE_SHOWN_MAX), url: clip(file.url, URL_SHOWN_MAX), kept: true });
         continue;
       }
       await deps.checkDelivery?.();

@@ -32,12 +32,18 @@ function dataDir() {
   return dir;
 }
 
+/** A sandbox made at the run's first call of it. */
+function madeAtUse() {
+  let made = false;
+  return { made: () => made, make: async () => ((made = true), "box"), starting: async () => {}, setUp: () => {} };
+}
+
 /** A run's hands on a computer that binds what its Workspace says it mounts. */
-async function handsOf(data, runId, { sync } = {}) {
+async function handsOf(data, runId, { sync, lazy } = {}) {
   const opened = await openRunWorkspace({ mode: 1, agentId: "helper", runId, data, log: () => {}, mounts: "agent" });
   const mount = await opened.workspace.mountSpec();
   const computer = realProcesses(fakeComputer(mount.path), mount.path);
-  const run = await runHands(opened.workspace, { kind: "sandbox", computer, check: { readBackOf, ...(sync ? { sync } : {}) } }, { mode: 1, context: ctx, places: opened.places });
+  const run = await runHands(opened.workspace, { kind: "sandbox", computer, check: { readBackOf, ...(sync ? { sync } : {}) }, ...(lazy ? { lazy: madeAtUse() } : {}) }, { mode: 1, context: ctx, places: opened.places });
   return { ...run, computer, mount, places: opened.places, sh: async (command) => answerText(await run.executors.bash({ command }, {})), read: async (path) => run.executors.read({ path }, {}) };
 }
 
@@ -82,6 +88,21 @@ test("two runs of one agent start in its folder, each with a folder of its own: 
   assert.ok(existsSync(join(runFolder(data, "helper", "r2"), full.slice("/workspace/runs/r2/work/".length))), "the other run's output stays");
   assert.ok(existsSync(join(agentFolder(data, "helper"), "notes.md")), "and what the agent keeps");
 });
+
+for (const lazy of [false, true]) {
+  test(`a background command starts in the agent's folder and is told the run's own, as any command is, in a sandbox that ${lazy ? "starts at the first call" : "is there"}`, async () => {
+    const data = dataDir();
+    const run = await handsOf(data, "r1", { lazy });
+    const start = async (cwd) => {
+      const { handle } = await run.hands.processes.start({ argv: ["bash", "-c", "echo \"$PWD $AGENTRUN_RUN_FOLDER $TMPDIR $GIT_CEILING_DIRECTORIES\""], cwd });
+      void handle;
+      return run.computer.calls.findLast(([method]) => method === "process.start")[1];
+    };
+    const started = await start(".");
+    assert.equal(started.cwd, "/workspace");
+    assert.deepEqual(started.env, { TMPDIR: "/workspace/runs/r1/work/.agentrun/tmp", ...placesEnv(run.places) });
+  });
+}
 
 test("git called in a run's folder takes no repository lying above it; in a folder of the agent's it finds the agent's own", async () => {
   const data = dataDir();

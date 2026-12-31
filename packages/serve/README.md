@@ -5704,6 +5704,9 @@ as they do for any run. The agent is told both paths, and its commands have the 
   with a synced project, and runs a host starts for a caller of its own (`host_scope`).
 - **What it asks a person's device for.** An entry for their calendar and a yes, and nothing else: what the run writes stays
   in the folder its agent's other runs read.
+- **Who may share it.** A run started with it can read all of its agent's folder, and the folders of the agent's other
+  runs are in there: those started before the switch too, and those a host starts for a caller of its own. Turn it on only
+  where all of an agent's runs may read each other's files.
 - **No locks.** Two runs that change one file at once don't wait for each other: the last one to write it wins.
 - **Turning it on and off.** Set it on every server once they and every runner run this version. A run keeps what it was
   started with; a team's worker does as its lead. A run started with it that goes on under an earlier version starts in
