@@ -187,7 +187,6 @@ import { metaTools } from "./meta-tools.js";
 import { Fenced } from "../store/index.js";
 import { storeFault } from "../store/fault.js";
 import type { ClaimMcp } from "./mcp-run.js";
-import { DEFAULT_HARNESS } from "../harness.js";
 import { inFlightAt, type RequestFigures, reserveFor, stepAndAnswerFor, type WrapUpRead, wrappingUp, wrapUpTaken, wrapUpText } from "../wrap-up.js";
 import { LEARNED_CARD_FIELDS, LEARNED_WORKFLOW_TOOL, learnedCardCovers, learnedCardTools } from "../learned-workflow.js";
 import { failedRecord, LEARNED_ALLOWED, LEARNED_NODES, learnedCallRan, refusedRecord } from "../learned-nodes.js";
@@ -3001,8 +3000,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           if (!next || next.leastUsd > last.admitted.leastUsd || next.step0Usd > last.admitted.step0Usd) return last.admitted;
           return next;
         };
-        // Count the host's upper bound immediately. Only pi and the tool bridge guarantee that
-        // even a truncated end carries the text handed to the model. A recorded copy cannot reduce it.
+        // Count the host's upper bound immediately. Only a call that promises to report the text
+        // handed to the model can lower it at tool_end, even when that text was cut.
         const countHostResult = (callId: string, text: string | undefined, reportsModelText: boolean) => {
           const last = lastRequest;
           if (last?.pending.get(callId) !== null) return;
@@ -3021,10 +3020,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           last.pending.delete(callId);
           if (hostBytes !== null) {
             if (text !== undefined) last.resultBytes -= Math.max(0, hostBytes - Buffer.byteLength(text));
-          } else if (text === undefined || truncated || spec.adapter.id === DEFAULT_HARNESS) {
-            // A pi-native event is a content trace. Even with text, it can omit images.
-            last.unknownResultSize = true;
-          } else last.resultBytes += Buffer.byteLength(text);
+          } else if (text === undefined || truncated) last.unknownResultSize = true;
+          else last.resultBytes += Buffer.byteLength(text);
         };
         /** A main-model request's figures as the run's cap prices them (kernel cap requestFigures), for what it keeps back. */
         const figuresOf = (model: string, asked?: Omit<PricedRequest, "model">): RequestFigures | undefined => {
@@ -3492,7 +3489,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               // as pi's ends here (TurnCut), once the other calls of the same answer have finished.
               if (ofMain && endsTurn(tool.name) && !answer.isError && !stopAbort.signal.aborted) askCut.arm(toolContext.callId);
               else if (ofMain && !mainAsked) askCut.disarm();
-              countHostResult(toolContext.callId, answer.images?.length ? undefined : answer.text, spec.adapter.id === DEFAULT_HARNESS || !!toolContext.reportsModelText);
+              countHostResult(toolContext.callId, answer.images?.length ? undefined : answer.text, toolContext.reportsModelText === true);
               if (marking) observation.toolReturned();
               return answer;
             } catch (error) {
@@ -3915,11 +3912,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         const permission = spec.gate?.sessionPermission ?? spec.gate?.permission;
         // After a CLI's question to the person (TurnCut armed): what its model says is not on the record, as pi's turn says
         // nothing after the question; a call of another tool lets the turn go on.
-        const onEvent = (event: Parameters<PiSessionIO["onEvent"]>[0]) => {
+        const onEvent = (...[event, resultSource]: Parameters<PiSessionIO["onEvent"]>) => {
           if (event.type === "tool_end") {
             innerCalls.delete(event.callId);
             scriptParents.delete(event.callId);
-            countResult(event.callId, event.result, event.truncated);
+            countResult(event.callId, resultSource === "trace" ? undefined : event.result, event.truncated);
           }
           // Trace every harness event before the optional CLI record sees it.
           observation.event(event);

@@ -5,6 +5,7 @@ import { sessionSpendOf } from "@parcha/agentrun-kernel";
 import { fauxAdapter } from "@parcha/agentrun-kernel/testing";
 import { codeMode } from "../../run-adapters-codex/dist/code-mode.js";
 import { createAdapterLoop } from "../dist/runner/adapter-loop.js";
+import { piTool } from "../dist/runner/adapters/pi.js";
 import { sendCommand } from "../dist/runner/commands.js";
 import { startRunner } from "../dist/runner/runner.js";
 import { WRAP_UP_TEXT } from "../dist/wrap-up.js";
@@ -25,7 +26,7 @@ const finish = (input = 9_500) => ({
   tokens: { input, output: 100 }, usd: input / 1e5 + 0.04,
 });
 
-async function run(t, { capUsd, actions = [start, command, finish()], rates = price, book, late, cached, move, raise, turnBudget, adapterRead, beforeCommand, reading, harness }) {
+async function run(t, { capUsd, actions = [start, command, finish()], rates = price, book, late, cached, move, raise, turnBudget, adapterRead, beforeCommand, reading, bridge, reportsModelText }) {
   const { server, runners, clock } = await stores({ runners: 2 });
   const gates = [], calls = [], held = [], notes = [], said = [], spend = [];
   let earlier, offered;
@@ -41,7 +42,7 @@ async function run(t, { capUsd, actions = [start, command, finish()], rates = pr
     },
   }));
   const loop = createAdapterLoop(() => ({
-    adapter: { ...adapter, ...(harness ? { id: harness } : {}), answersScript: (id) => /^exec-[0-9a-f-]{36}$/.test(id), open: (session, io) => adapter.open({
+    adapter: { ...adapter, answersScript: (id) => /^exec-[0-9a-f-]{36}$/.test(id), open: (session, io) => adapter.open({
       ...session,
       // An adapter's own read goes through the gate but bypasses the host's tool wrapper.
       tools: session.tools.map((tool) => adapterRead && tool.name === "read" ? tools[0] : tool),
@@ -82,10 +83,10 @@ async function run(t, { capUsd, actions = [start, command, finish()], rates = pr
               return answer;
             };
             const end = (callId, report) => io.onEvent({ type: "tool_end", name: "read", callId, isError: false, ...report });
-            const callRead = (callId, args) => harness === "bridge"
+            const callRead = (callId, args) => bridge
               ? bridgeTool(read).execute(args, { stepId: "tool:" + callId + "#0", signal: io.signal })
-              : read.call(args, { callId, signal: io.signal });
-            await beforeCommand({ io, gate, end, read: callRead });
+              : read.call(args, { callId, signal: io.signal, reportsModelText });
+            await beforeCommand({ io, gate, end, hostRead: read, read: callRead });
           }
           spend.push(sessionSpendOf(await io.writer.read()).spentUsd);
         },
@@ -283,11 +284,31 @@ test("a tool_end alone with text counts its bytes and allows a command when they
   assert.deepEqual(room.calls, ["read", "command"]);
 });
 
-for (const [name, harness, report, allowed] of [
-  ["pi's bounded answer", "pi", { result: "short", truncated: true }, true],
-  ["the bridge's bounded answer", "bridge", { result: "short", truncated: true }, true],
-  ["no text in the end", "pi", {}, false],
-  ["a shortened record alone", "other", { result: "short", truncated: true }, false],
+test("a trace of a native result can omit images and keeps the admitted reserve", async (t) => {
+  const beforeCommand = async ({ gate, io }) => {
+    assert.equal(await gate("native"), "allow");
+    io.onEvent({ type: "tool_end", name: "read", callId: "native", isError: false, result: "short" }, "trace");
+  };
+  const got = await run(t, { capUsd: 1, beforeCommand });
+  assert.deepEqual(got.calls, []);
+  assert.match(got.gates.at(-1).deny, /about \$1\.84\.$/);
+});
+
+test("pi's bounded answer after a long host result", async (t) => {
+  const beforeCommand = async ({ gate, io, hostRead }) => {
+    assert.equal(await gate("a"), "allow");
+    const tool = piTool(hostRead, io, undefined, undefined, undefined, () => 1_024);
+    const answer = await tool.execute({ bytes: 10_000 }, { callId: "a", agent: async () => ({}) }, {});
+    assert.ok(answer.output[0].text.length <= 768);
+  };
+  const got = await run(t, { capUsd: 1, beforeCommand });
+  assert.deepEqual(got.calls, ["read", "command"]);
+});
+
+for (const [name, options, report, allowed] of [
+  ["the bridge's bounded answer", { bridge: true }, { result: "short", truncated: true }, true],
+  ["no text in the end", { reportsModelText: true }, {}, false],
+  ["a shortened record alone", {}, { result: "short", truncated: true }, false],
 ]) {
   test(name + " after a long host result", async (t) => {
     const beforeCommand = async ({ gate, read, end }) => {
@@ -295,7 +316,7 @@ for (const [name, harness, report, allowed] of [
       await read("a", { bytes: 10_000 });
       end("a", report);
     };
-    const got = await run(t, { capUsd: 1, harness, beforeCommand });
+    const got = await run(t, { capUsd: 1, ...options, beforeCommand });
     assert.deepEqual(got.calls, allowed ? ["read", "command"] : ["read"]);
     if (!allowed) assert.match(got.gates.at(-1).deny, /about \$1\.42\.$/);
   });
@@ -363,7 +384,7 @@ for (const order of ["ab", "ba"]) {
         end(id, { result: "duplicate" });
       }
     };
-    const got = await run(t, { capUsd: 1, harness: "pi", beforeCommand });
+    const got = await run(t, { capUsd: 1, reportsModelText: true, beforeCommand });
     assert.deepEqual(got.calls, ["read", "read"]);
     assert.match(got.gates.at(-1).deny, /about \$1\.42\.$/);
   });
