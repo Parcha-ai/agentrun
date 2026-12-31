@@ -11,4 +11,4 @@ export function asAsking<T extends Pick<Run, "state" | "pending">>(run: T): T {
 }
 
 /** A page of runs, each as the pages show it. */
-export const allAsAsking = <T extends { runs: Run[] }>(page: T): T => ({ ...page, runs: page.runs.map(asAsking) });
+export const allAsAsking = <T extends { runs: Pick<Run, "state" | "pending">[] }>(page: T): T => ({ ...page, runs: page.runs.map(asAsking) });
