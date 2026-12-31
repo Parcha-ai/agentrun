@@ -832,3 +832,46 @@ test("acquiring the same box twice starts Codex with separate homes and no login
   }
   assert.notEqual(calls[0].env.HOME, calls[1].env.HOME);
 });
+
+import { codexCommands, shellBudgetTests } from "./fixtures/shell-budget.mjs";
+
+shellBudgetTests("Codex in a pane", async (t, { shellBudget, run }) => {
+  const sessionToken = token();
+  const app = await standInAppServer(t);
+  const front = await startCodexFront({ upstream: app.upstream, token: sessionToken, bind: "127.0.0.1", cwd: "/workspace", shellBudget, run });
+  t.after(() => front.close());
+  const client = await frontClient(front.port, sessionToken);
+  t.after(() => client.ws.terminate());
+  let id = 0;
+  return codexCommands({
+    got: client.got, until: check => client.until(check),
+    send: (method, params) => client.send({ id: ++id, method, params }),
+  }, () => [app.got.filter(m => m.method === "thread/inject_items").length]);
+}, false);
+
+test("a spent pane still refuses an invalid token at the socket and runs a view's git without reading the limit", async t => {
+  const app = await standInAppServer(t);
+  const sessionToken = token();
+  const calls = [];
+  const front = await startCodexFront({
+    upstream: app.upstream, token: sessionToken, bind: "127.0.0.1", cwd: "/workspace",
+    shellBudget: {
+      runId: "run-1",
+      judged: async () => { calls.push("wait"); },
+      read: async () => (calls.push("read"), { capUsd: 1, spentUsd: 1 }),
+    },
+    run: async ({ argv }) => (calls.push(argv), { exitCode: 0, stdout: "diff", stderr: "", timedOut: false }),
+  });
+  t.after(() => front.close());
+  const denied = new WebSocket(`ws://127.0.0.1:${front.port}`, { headers: { authorization: "Bearer wrong" } });
+  const [, response] = await once(denied, "unexpected-response");
+  response.resume();
+  assert.equal(response.statusCode, 401);
+  assert.deepEqual(calls, []);
+  const client = await frontClient(front.port, sessionToken);
+  t.after(() => client.ws.terminate());
+  client.send({ id: 1, method: "command/exec", params: { command: ["git", "diff"] } });
+  await client.until(() => client.got.some(m => m.id === 1));
+  assert.equal(client.got.find(m => m.id === 1).result.stdout, "diff");
+  assert.deepEqual(calls, [["git", "diff"]]);
+});

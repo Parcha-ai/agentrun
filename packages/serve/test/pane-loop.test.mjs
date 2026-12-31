@@ -2276,3 +2276,29 @@ test("a pane that needs a second sandbox in the same claim creates it under a re
   await sendCommand(server, RUN, { kind: "stop" });
   await until(async () => (await server.runs.get(RUN)).state === "stopped", `the session stopped: ${said()}`);
 });
+
+test("Codex in a pane checks model and sandbox spend together and sees a raise on the open socket", { timeout: 120_000 }, async t => {
+  const { WebSocket } = await import("ws");
+  const { server, entries, sandbox } = await paneRun(t, { launched: { max_cost_usd: 1 } });
+  const hand = await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), "the session handed over");
+  const ws = new WebSocket(`ws://127.0.0.1:${hand.port}`, { headers: { authorization: `Bearer ${hand.token}` } });
+  t.after(() => ws.terminate());
+  const got = [];
+  ws.on("message", data => got.push(JSON.parse(data.toString())));
+  await once(ws, "open");
+  const command = async id => {
+    ws.send(JSON.stringify({ id, method: "thread/shellCommand", params: { threadId: "thread", command: "pwd" } }));
+    return until(() => got.filter(m => m.method === "item/completed")[id - 1]?.params.item, "the command ended");
+  };
+  const bookings = async () => (await entries()).filter(e => e.kind === RUNNER_RECORDS.turn);
+  await until(async () => (await bookings()).length && sandbox.made.compute, "model booked and sandbox open");
+  const { paid } = sandbox.made.compute.ledger;
+  // The first model answer costs 0.00014. Fill the rest with computer time.
+  await paid.admit({ id: "time", name: "computer", tool: "compute", holdUsd: 0.99986, basis: "time", hold: true });
+  await paid.settle("time", 0.99986);
+  const before = await bookings();
+  assert.match((await command(1)).aggregatedOutput, /spending limit is used up/);
+  assert.deepEqual(await bookings(), before);
+  assert.equal((await paneRaise(server, { capUsd: 2 })).refused, null);
+  assert.equal((await command(2)).exitCode, 0);
+});

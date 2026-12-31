@@ -67,6 +67,7 @@ export type PaneSession = { stop(end?: SessionEnd): Promise<void>; readonly ende
 
 /** What every session is started with, whatever its CLI: the claim's sandbox maker, booking, handover and clock. */
 export type PaneCommon = {
+  readonly shellBudget: import("./shell-budget.js").ShellBudget;
   readonly serverFacts: AdapterSpecDeps["serverFacts"];
   readonly paneSlot?: PaneSlot;
   /** The runner's claim, checked on the store's clock. The signal ends access even while the session drains. */

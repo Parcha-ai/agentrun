@@ -27,6 +27,7 @@
 // app-server listens on nothing (it runs in the pane's jail, on its stdin and stdout), so the front is the one check.
 // Every TUI let in shares app-server's one connection (codex-upstream.ts), each screened here first, the same way.
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
+import { shellLimit, type ShellBudget } from "./shell-budget.js";
 import { createServer, type IncomingMessage } from "node:http";
 import type { AddressInfo } from "node:net";
 import type { Duplex } from "node:stream";
@@ -51,6 +52,7 @@ const commandFailure = (error: unknown) => error instanceof CommandOutcomeUnknow
   : `agentrun: the command did not run in the box: ${(error as Error).message}`;
 
 export type CodexFrontOptions = {
+  readonly shellBudget?: ShellBudget;
   /** app-server's one connection (codex-upstream.ts), which every TUI let in shares. */
   readonly upstream: Upstream;
   /** The session's token: a caller is let in only on `Authorization: Bearer <token>`. */
@@ -326,11 +328,17 @@ export async function startCodexFront(opts: CodexFrontOptions): Promise<CodexFro
       shells.set(turnId, stop);
       let exitCode: number | null | undefined;
       let output = "";
+      let ran = false;
       try {
-        const ran = await opts.run({ argv: ["bash", "-c", command], cwd, timeoutMs, signal: stop.signal });
-        const both = `${ran.stdout}${ran.stderr}`;
-        exitCode = ran.exitCode;
-        output = ran.timedOut ? `${both}${both.endsWith("\n") || !both ? "" : "\n"}[timed out after ${Math.round(timeoutMs / 1000)} s]\n` : both;
+        const limit = opts.shellBudget && await shellLimit(opts.shellBudget, stop.signal);
+        if (limit) output = `${limit}\n`;
+        else {
+          ran = true;
+          const result = await opts.run({ argv: ["bash", "-c", command], cwd, timeoutMs, signal: stop.signal });
+          const both = `${result.stdout}${result.stderr}`;
+          exitCode = result.exitCode;
+          output = result.timedOut ? `${both}${both.endsWith("\n") || !both ? "" : "\n"}[timed out after ${Math.round(timeoutMs / 1000)} s]\n` : both;
+        }
       } catch (error) {
         output = stop.signal.aborted ? "[interrupted: the command was stopped in the box]\n" : `${commandFailure(error)}\n`;
       } finally {
@@ -343,6 +351,7 @@ export async function startCodexFront(opts: CodexFrontOptions): Promise<CodexFro
       toClient({ method: "item/completed", params: { item: { ...item, status: exitCode === 0 ? "completed" : "failed", aggregatedOutput: output, exitCode: exitCode ?? null, durationMs: completedAt - startedAt, startedAtMs: startedAt, completedAtMs: completedAt }, threadId, turnId, contentTokenCount: null, completedAtMs: completedAt }, emittedAtMs: Date.now() });
       toClient({ method: "thread/status/changed", params: { threadId, status: { type: "idle" } }, emittedAtMs: Date.now() });
       toClient({ method: "turn/completed", params: { threadId, turn: turn(status, completedAt) }, emittedAtMs: Date.now() });
+      if (!ran) return;
       if (upstream.open) {
         const text = userShellRecord(command, exitCode, completedAt - startedAt, output);
         upstream.send({ id: `${OWN}${++own}`, method: "thread/inject_items", params: { threadId, items: [{ type: "message", role: "user", content: [{ type: "input_text", text }] }] } });

@@ -47,7 +47,7 @@ const redact = (text) => text.replaceAll(SECRET, "[redacted]");
 /** A front on a session that answers every request it is sent and keeps each record put into its thread, and each row it
  *  writes for the run's timeline (`rows`); `shell` (none: a run with no computer) and the door's `check` as a row gives
  *  them. `submit`: a turn's door, the row's own. */
-async function front(t, { shell, check, wrote, submit = async () => {}, shellRow } = {}) {
+async function front(t, { shellBudget, shell, check, wrote, submit = async () => {}, shellRow } = {}) {
   const records = [];
   const rows = [];
   const reached = [];
@@ -60,6 +60,7 @@ async function front(t, { shell, check, wrote, submit = async () => {}, shellRow
     door: { submit, interrupt: async () => void interrupts.push(Date.now()), ...(check ? { check } : {}), ...(wrote ? { wrote } : {}) },
     listen: { bind: "127.0.0.1" },
     redact,
+    shellBudget,
     ...(shell ? { shell } : {}),
     shellRow: shellRow ?? (async (row) => void rows.push(row)),
   });
@@ -89,6 +90,34 @@ const commandTurn = (got) => {
   const ofTurn = got.filter((m) => m.params?.turnId === turnId || m.params?.turn?.id === turnId);
   return { turnId, methods: ofTurn.map((m) => m.method), completed: got.find((m) => m.method === "item/completed")?.params.item, ended: got.find((m) => m.method === "turn/completed")?.params.turn };
 };
+
+import { codexCommands, shellBudgetTests } from "./fixtures/shell-budget.mjs";
+
+shellBudgetTests("Codex on a run", async (t, { shellBudget, check, admit, run }) => {
+  const client = await front(t, { shellBudget, check, shell: { cwd: "/workspace", maxMs: 1000, admit, run } });
+  return codexCommands({ ...client, until }, () => [client.rows.length, client.records.length]);
+});
+
+test("Codex on a run reads the computer's ledger and a live raise before taking the bash quota", { timeout: 120_000 }, async t => {
+  const { sendCommand } = await import("../dist/runner/commands.js");
+  let paid;
+  const { localFolderOf } = await import("../dist/workspace/local.js");
+  const { folder, shell, server, id } = await servedShell(t, {
+    runBody: { max_cost_usd: 1, tool_quotas: [{ tools: ["bash"], most: 1 }] },
+    more: { computerForClaim: async (_launch, _store, deps) => {
+      paid = deps.compute.ledger.paid;
+      return streamingSandbox(localFolderOf(deps.workspace));
+    } },
+  });
+  await paid.admit({ id: "time", name: "computer", tool: "compute", holdUsd: 1, basis: "time", hold: true });
+  await paid.settle("time", 1);
+  assert.match((await shell("touch before")).aggregatedOutput, /spending limit is used up/);
+  assert.equal(existsSync(join(folder, "before")), false);
+  const raise = await sendCommand(server.store, id, { kind: "raise", body: { capUsd: 2 } });
+  await until(async () => (await server.store.commands(id, 0)).some(row => row.id === raise.id && row.takenAt !== null), "raise committed");
+  assert.equal((await shell("touch after")).exitCode, 0);
+  assert.ok(existsSync(join(folder, "after")));
+});
 
 test("a person's !command runs in the run's computer, is told the client as Codex tells one, and its record goes into the thread", async (t) => {
   const ran = [];
