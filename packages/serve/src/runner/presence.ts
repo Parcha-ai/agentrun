@@ -731,7 +731,7 @@ export async function filesFromRunKnown(runners: Pick<Runners, "live">, build: s
 }
 
 /** A disk with a separate server folder needs a runner that reads its mark. */
-export const SERVER_FILES_FLOOR = "0.1.0-beta.1800";
+export const SERVER_FILES_FLOOR = "0.1.0-beta.1850";
 export const knowsServerFiles = (row: Pick<RunnerRow, "runner" | "incarnation" | "version">): boolean =>
   knowsSince(SERVER_FILES_FLOOR, row.version, RUNNER_VERSION) || ownRunners.has(runnerKeyOf(row));
 

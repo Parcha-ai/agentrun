@@ -116,7 +116,7 @@ test(title, async t => {
   assert.equal(await store.claim("r", "earlier"), null);
   assert.deepEqual(await store.runs.claimMany("earlier", 3), []);
   assert.equal(await store.claim("r", "unregistered"), null);
-  await store.runners.put({ runner: "current", incarnation: "two", refused: null, version: "0.1.0-beta.1800" });
+  await store.runners.put({ runner: "current", incarnation: "two", refused: null, version: "0.1.0-beta.1850" });
   assert.ok(await store.claim("r", "current"));
 });
 
