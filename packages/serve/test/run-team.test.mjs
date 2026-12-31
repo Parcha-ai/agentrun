@@ -20,6 +20,7 @@ import { saved } from "../dist/team-tool.js";
 import { localWorkspace } from "../dist/workspace/index.js";
 import { sourceSnapshotsFolder } from "../dist/workspace/paths.js";
 import { isMessageRow } from "../dist/timeline/index.js";
+import { fakeDesktopProvider } from "./computer-live-support.mjs";
 import { agentOf, box } from "./revision-move-support.mjs";
 import { onPostgres, raw, serverStoreOnTarget } from "./store-target.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
@@ -27,6 +28,7 @@ import { runEntries } from "./goes-on-support.mjs";
 import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
 import { mintSecret } from "../dist/standard-webhooks.js";
 import { openStore } from "../dist/store/index.js";
+import { TOLD_AT_NEXT_OPENING } from "../dist/store/store.js";
 import { moneyOf } from "../dist/host-cap.js";
 import { readLaunchBody } from "../dist/run-launch.js";
 import { revisionMoveOf } from "../dist/run-revision-move.js";
@@ -254,6 +256,49 @@ test("without a launch hook a lead with browser send limits starts nobody", asyn
   await one.is(body.run_id);
   assert.match(await one.call({ action: "start", agent_id: "w1", name: "a", content: "x" }, { run: body.run_id }), /holds limits a worker would not/);
   assert.ok(!(await one.store().triggers.get(startRowId(body.run_id, "a"))));
+});
+
+test("a worker ends while its lead rests for want of a computer: the lead is told of it once, with its person's next message", { timeout: 240_000 }, async (t) => {
+  const desktop = fakeDesktopProvider({ resources: { cpus: 2, memoryMb: 4096 } });
+  const computer = { kind: "desktop", provider: "e2b" };
+  const provider = await desktop.load();
+  let none = false;
+  let refused = 0;
+  const made = [];
+  const create = async (spec, context) => {
+    if (none) return (refused++, { ok: false, error: { code: "limit", message: "none free" } });
+    const got = await provider.create(spec, context);
+    made.push(context.requestId);
+    return got;
+  };
+  const one = await teamed(t, {
+    env: { E2B_API_KEY: "fake-test-key" }, agents: { lead: { computer }, w1: { computer } },
+    options: { computers: { load: async () => ({ ...provider, create }) }, runnerTiming: { computerBackoffMs: 5 } },
+  });
+  const hold = join(one.dir, "worker-goes-on");
+  await one.say(calls([["wake", { action: "set", reason: "look again", in_s: 86_400 }], team({ action: "start", agent_id: "w1", name: "a", content: calls([team({ action: "list" })], `Hold until ${hold}.`) })]));
+  const worker = await one.started("a");
+  await one.is(one.lead);
+  await until(() => made.some((request) => request.includes(worker)), 60_000, "the worker has its computer");
+  none = true;
+  writeFileSync(hold, "");
+  await one.is(worker);
+  const firings = async () => (await one.store().triggers.firings(teamWakeId(one.lead))).map(({ status, reason }) => [status, reason]);
+  await until(async () => (await one.tick(), (await firings()).some(([status]) => status === "skipped")), 60_000, "the lead rests, its news kept");
+  const rests = (await one.api("GET", `/runs/${one.lead}`)).body;
+  assert.deepEqual([rests.status, rests.pending.broke_off, refused >= 4], ["input_required", true, true]);
+  assert.deepEqual(await firings(), [["skipped", TOLD_AT_NEXT_OPENING]]);
+  const ends = async () => (await one.messages(one.lead)).filter((text) => text.includes(`Run ${worker} ended`)).length;
+  assert.equal(await ends(), 0, "not told yet");
+  none = false;
+  await one.say("How is it going?");
+  await one.is(one.lead);
+  await until(async () => (await ends()) > 0, 60_000, "the lead is told");
+  for (let n = 0; n < 3; n++) await one.tick();
+  await one.is(one.lead);
+  assert.equal(await ends(), 1);
+  assert.equal((await one.messages(one.lead)).filter((text) => text.includes("How is it going?")).length, 1);
+  assert.deepEqual(await firings(), [["sent", null]]);
 });
 
 test("a lead starts a worker, is told of its end and its message by id alone, and reads both", { timeout: 240_000 }, async (t) => {

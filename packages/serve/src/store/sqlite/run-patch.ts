@@ -15,6 +15,7 @@ import { personSteer, restoreWorkerStart } from "./team-start.js";
 import { readableJson, readLaunch, writeLaunch } from "./run-launch.js";
 import { record, runEndOfLaunch } from "../../learn/ledger.js";
 import { logLine } from "../../print.js";
+import { wakeToldWith } from "../../run-wakes.js";
 import { HOLD_TURN, KINDS } from "../../runner/journal-kinds.js";
 import { endRepairKey, pendingEndRepairMark } from "../end-repair-mark.js";
 
@@ -467,36 +468,47 @@ export async function refuseLeftovers(tx: Pick<SqliteExecutor, "run" | "get" | "
   await eraseLaunchSecrets(tx, runId, census);
 }
 
-/** The firing that brought a wake's or a team's message, by its row's `body`. */
-const firingOf = (body: string): readonly [string, string] | undefined => {
-  const { origin } = JSON.parse(body) as { origin?: { trigger_id?: unknown; key?: unknown } | null };
-  return typeof origin?.trigger_id === "string" && typeof origin.key === "string" ? [origin.trigger_id, origin.key] : undefined;
+/** The firing that brought a wake's or a team's message, by its row's `body`: its trigger, and its key, the message's id. */
+const broughtBy = (body: string): readonly [trigger: string, key: string] => {
+  const { message_id: key, origin } = JSON.parse(body) as { message_id?: string; origin?: { trigger_id?: string } };
+  return [origin?.trigger_id ?? "", key ?? ""];
 };
 
 /** The untaken messages of the run's own wakes, and its team's, kept for its next opening (tellHeld): each one's firing says
- *  that the run was not told. Of a wake that comes by the clock only the newest is kept, however long the run rests. */
+ *  that the run was not told. Of a wake that comes by the clock only the newest is kept, however long the run rests, but for
+ *  one that tells of other wakes too. */
 async function holdWakes(tx: Pick<SqliteExecutor, "run" | "get" | "all">, runId: string, now: number, dialect: Dialect): Promise<void> {
-  for (const { id, body } of await tx.all<{ id: number; body: string }>(`SELECT id, body FROM commands WHERE run_id = ? AND taken_at IS NULL AND refused IS NULL AND kind = 'steer' AND ${wakeOrTeamMessage(dialect)} ORDER BY id`, runId, WAKE_OPENS)) {
+  const waiting = await tx.all<{ id: number; body: string }>(`SELECT id, body FROM commands WHERE run_id = ? AND taken_at IS NULL AND refused IS NULL AND kind = 'steer' AND ${wakeOrTeamMessage(dialect)} ORDER BY id`, runId, WAKE_OPENS);
+  if (!waiting.length) return;
+  for (const { id, body } of waiting) {
     await tx.run("UPDATE commands SET taken_at = ?, refused = ? WHERE id = ? AND run_id = ?", now, TOLD_AT_NEXT_OPENING, id, runId);
-    const firing = firingOf(body);
-    if (!firing) continue;
-    await tx.run("UPDATE trigger_firings SET status = 'skipped', reason = ? WHERE trigger_id = ? AND key = ? AND status = 'sent'", TOLD_AT_NEXT_OPENING, ...firing);
-    const source = await tx.get<{ source: string }>("SELECT source FROM triggers WHERE id = ?", firing[0]);
+    await tx.run("UPDATE trigger_firings SET status = 'skipped', reason = ? WHERE trigger_id = ? AND key = ? AND status = 'sent'", TOLD_AT_NEXT_OPENING, ...broughtBy(body));
+  }
+  const newest = new Set<string>();
+  for (const { id, body } of await tx.all<{ id: number; body: string }>("SELECT id, body FROM commands WHERE run_id = ? AND refused = ? ORDER BY id DESC", runId, TOLD_AT_NEXT_OPENING)) {
+    const [trigger, key] = broughtBy(body);
+    const source = await tx.get<{ source: string }>("SELECT source FROM triggers WHERE id = ?", trigger);
     if (!source || (JSON.parse(source.source) as { kind?: unknown }).kind !== "schedule") continue;
-    await tx.run(`UPDATE commands SET refused = ? WHERE run_id = ? AND id < ? AND refused = ? AND ${dialect.jsonText(readableJson(dialect, "commands.body"), ["origin", "trigger_id"])} = ?`, NEVER_DELIVERED, runId, id, TOLD_AT_NEXT_OPENING, firing[0]);
-    await tx.run("UPDATE trigger_firings SET reason = ? WHERE trigger_id = ? AND key <> ? AND status = 'skipped' AND reason = ?", NEVER_DELIVERED, ...firing, TOLD_AT_NEXT_OPENING);
+    if (newest.has(trigger) && !(await tx.get(`SELECT 1 AS there FROM trigger_firings f JOIN triggers t ON t.id = f.trigger_id WHERE ${dialect.jsonText("t.target", ["run_id"])} = ? AND f.status = 'skipped' AND f.reason = ? LIMIT 1`, runId, wakeToldWith(key)))) {
+      await dropHeld(tx, runId, id, [trigger, key], NEVER_DELIVERED);
+    }
+    newest.add(trigger);
   }
 }
 
+/** A message kept for the run is told no more, for `reason`: its row and its firing's say so. */
+async function dropHeld(tx: Pick<SqliteExecutor, "run">, runId: string, id: number, firing: readonly [string, string], reason: string): Promise<void> {
+  await tx.run("UPDATE commands SET refused = ? WHERE id = ? AND run_id = ?", reason, id, runId);
+  await tx.run("UPDATE trigger_firings SET reason = ? WHERE trigger_id = ? AND key = ? AND status = 'skipped' AND reason = ?", reason, ...firing, TOLD_AT_NEXT_OPENING);
+}
+
 /** The run goes on: the messages kept for it (holdWakes) wait untaken again, before the one that opens it. One whose wake was
- *  put to rest or removed meanwhile (a person's stop, a removal) is told no more. */
+ *  put to rest meanwhile (a person's stop) or removed is told no more. */
 export async function tellHeld(tx: Pick<SqliteExecutor, "run" | "get" | "all">, runId: string): Promise<void> {
   for (const { id, body } of await tx.all<{ id: number; body: string }>("SELECT id, body FROM commands WHERE run_id = ? AND refused = ? ORDER BY id", runId, TOLD_AT_NEXT_OPENING)) {
-    const firing = firingOf(body);
-    const stands = firing && (await tx.get("SELECT 1 AS there FROM triggers WHERE id = ? AND disabled IS NULL", firing[0]));
-    if (!stands) {
-      await tx.run("UPDATE commands SET refused = ? WHERE id = ? AND run_id = ?", endedReason("stopped"), id, runId);
-      if (firing) await tx.run("UPDATE trigger_firings SET reason = ? WHERE trigger_id = ? AND key = ? AND status = 'skipped' AND reason = ?", endedReason("stopped"), ...firing, TOLD_AT_NEXT_OPENING);
+    const firing = broughtBy(body);
+    if (!(await tx.get("SELECT 1 AS there FROM triggers WHERE id = ? AND disabled IS NULL", firing[0]))) {
+      await dropHeld(tx, runId, id, firing, endedReason("stopped"));
       continue;
     }
     await tx.run("UPDATE commands SET taken_at = NULL, refused = NULL, tries = 0 WHERE id = ? AND run_id = ?", id, runId);

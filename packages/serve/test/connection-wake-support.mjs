@@ -15,7 +15,7 @@ export const inDays = (days) => new Date(Date.now() + days * 86_400_000).toISOSt
 export const CALENDAR = { name: "googlecalendar", event: "calendar_change" };
 export const setConnection = (more = {}, connection = CALENDAR) => ["wake", { action: "set", reason: "See what moved.", connection, until: inDays(10), ...more }];
 
-export async function connected(t, { wakes = true } = {}) {
+export async function connected(t, { wakes = true, ...more } = {}) {
   withEnv(t, { AGENTRUN_RUN_WAKES: wakes ? "1" : "" });
   const token = randomBytes(24).toString("hex");
   const as = (workspace, more = {}) => ({ authorization: `Bearer ${token}`, "agentrun-workspace": workspace, ...more });
@@ -29,7 +29,7 @@ export async function connected(t, { wakes = true } = {}) {
     void up.then((now) => now.api("POST", `/runs/${sent.run_id}/messages`, { content: sent.input.content, trigger_firing: { trigger_id: sent.trigger_id, firing_id: sent.firing_id } }, as("org:one")));
   });
   const clock = fakeClock(new Date().toISOString());
-  const options = { data: join(await scratch(t), "agents"), triggerClock: clock, faux: FAUX_WAKE, childRuns: {}, apiOnly: true, launchHook: { url: hook.url, secret: mintSecret() }, tokens: [{ id: "host", token }], workspaceTokens: ["host"] };
+  const options = { data: join(await scratch(t), "agents"), triggerClock: clock, faux: FAUX_WAKE, childRuns: {}, apiOnly: true, launchHook: { url: hook.url, secret: mintSecret() }, tokens: [{ id: "host", token }], workspaceTokens: ["host"], ...more };
   server = await (up = serve(t, options));
   const api = (method, path, body, headers = as("org:one")) => server.api(method, path, body, headers);
   const messages = () => hook.got.map((one) => one.sent).filter((sent) => sent.kind === "message");
@@ -48,9 +48,9 @@ export async function connected(t, { wakes = true } = {}) {
       if (down) clock.to(new Date(clock.now() + down).toISOString());
       server = await (up = serve(t, options));
     },
-    start: async (calls, name = "planner") => {
+    start: async (calls, name = "planner", more = {}) => {
       const words = `Calls ${JSON.stringify(calls)}\nGo.`;
-      const made = await api("POST", "/agents", agent(name, { instructions: words, tools: ["wake"] }));
+      const made = await api("POST", "/agents", agent(name, { instructions: words, tools: ["wake"], ...more }));
       assert.equal(made.status, 201, JSON.stringify(made.body));
       const began = await api("POST", `/agents/${name}/runs`, { input: { content: words }, labels: { job: "j1" } });
       assert.ok(began.status < 300, JSON.stringify(began.body));

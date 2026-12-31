@@ -376,7 +376,7 @@ const wake = async (run, n, id = `own-${n}`) => {
   const key = `own-${n}`, at = Date.now();
   if (!(await run.server.triggers.get(id))) await run.server.triggers.create({ id, agentId: "agent-1", name: id, enabled: true, source: { kind: "schedule", at: new Date(at).toISOString() }, target: wakeTarget(RUN, { by: "run", reason: "Look again." }), nextAt: at, catchupWindowS: 3_600 });
   await run.server.triggers.record(id, [{ key, by: "schedule", nominalAt: at, status: "due", attrs: {} }], { patch: { enabled: false, nextAt: null } });
-  await run.server.runs.reopen(RUN, { kind: "steer", body: { text: `Wake ${n}.`, message_id: key, origin: { kind: "trigger", trigger_id: id, key } } }, { firing: { triggerId: id, key, completedOnly: true } });
+  await run.server.runs.reopen(RUN, { kind: "steer", body: { text: `Wake ${n}.`, message_id: key, origin: { kind: "trigger", trigger_id: id, source: "schedule", owner: false } } }, { firing: { triggerId: id, key, completedOnly: true } });
 };
 
 test("a wake whose turn is refused its computer twice is told once and answered once", { timeout: 120_000 }, async (t) => {

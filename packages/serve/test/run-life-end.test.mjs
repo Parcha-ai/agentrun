@@ -11,6 +11,7 @@ import { storeOver } from "../dist/store/sqlite/store.js";
 import { agentWithRevision, storeOn, T0 } from "./store-helpers.mjs";
 import { PG_URL, raw, schemaOf } from "./store-target.mjs";
 import { forgetsRead } from "../dist/store/live-place-keys.js";
+import { TOLD_AT_NEXT_OPENING } from "../dist/store/store.js";
 
 const runId = "run-1";
 const message = { kind: "steer", body: { text: "one more" } };
@@ -107,6 +108,7 @@ const TAKEN = "(state = 'ended' OR (state = 'stopped' AND outcome = 'stopped')";
 const LAUNCH_READ = "SELECT run_id, body, sealed, created_at FROM run_launch WHERE run_id = ?";
 const LAUNCH_READ_FIRST = "SELECT run_id, body, sealed, census, created_at FROM run_launch WHERE run_id = ?";
 const WORKER_READ = "SELECT labels FROM runs WHERE id = ?";
+const HELD_READ = "SELECT id, body FROM commands WHERE run_id = ? AND refused = ? ORDER BY id";
 
 // Digests of the calls with only completed turns taken, no failed end and the launch read with its census, as they first were (each is asserted apart, exact), including SQL whitespace, ordered binds,
 // the read of the live runners' versions (new-runner-wait.ts), both turn guards alone and together, a receipt, a lost claim race, the usage head read and transaction boundaries.
@@ -167,7 +169,10 @@ for (const [dialect, expected] of [
     // read, asserted apart too.
     const workers = calls.flatMap((call, i) => (call[1] === WORKER_READ ? [i] : []));
     assert.deepEqual(workers.map((i) => calls[i]), Array(4).fill(["get", WORKER_READ, runId]));
-    const before = calls.filter((_, i) => !forgets.includes(i) && !workers.includes(i)).map((call) => call.map((part) => (typeof part === "string" ? part.replace(FOLLOWABLE, "state = 'ended'").replace(MACHINE_FAILED, "").replace(LAUNCH_READ, LAUNCH_READ_FIRST) : part)));
+    // Each reopen that lands reads the messages kept for it (store/sqlite/run-patch.ts tellHeld), none here: one read, apart too.
+    const held = calls.flatMap((call, i) => (call[1] === HELD_READ ? [i] : []));
+    assert.deepEqual(held.map((i) => calls[i]), Array(4).fill(["all", HELD_READ, runId, TOLD_AT_NEXT_OPENING]));
+    const before = calls.filter((_, i) => !forgets.includes(i) && !workers.includes(i) && !held.includes(i)).map((call) => call.map((part) => (typeof part === "string" ? part.replace(FOLLOWABLE, "state = 'ended'").replace(MACHINE_FAILED, "").replace(LAUNCH_READ, LAUNCH_READ_FIRST) : part)));
     assert.equal(digest(before), expected, JSON.stringify(calls, null, 2));
   });
 }

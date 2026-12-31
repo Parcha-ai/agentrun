@@ -3,23 +3,28 @@
 import assert from "node:assert/strict";
 import { setTimeout as sleep } from "node:timers/promises";
 import { test } from "node:test";
+import { join } from "node:path";
 import { fakeDesktopProvider } from "./computer-live-support.mjs";
-import { asleep, read, serverOn, setIn } from "./run-wake-tool-support.mjs";
+import { connected, setConnection } from "./connection-wake-support.mjs";
+import { notedRequests, REQUESTS_ENV } from "./fixtures/faux-requests.mjs";
+import { asleep, messages, PRICED, read, serverOn, setIn, wakesOf } from "./run-wake-tool-support.mjs";
+import { wakeToldWith } from "../dist/run-wakes.js";
+import { TOLD_AT_NEXT_OPENING } from "../dist/store/store.js";
 import { serverStoreOnTarget } from "./store-target.mjs";
-import { agent, withEnv } from "./support.mjs";
+import { agent, follow, scratch, withEnv } from "./support.mjs";
 import { until } from "./trigger-support.mjs";
 
 const server = serverOn(serverStoreOnTarget);
 const DESKTOP = { kind: "desktop", provider: "e2b" };
 /** A server whose provider refuses its first `refuse` desktops, asked for again after `waitMs`. `asked`: when each was. */
-async function refusing(t, refuse, waitMs) {
-  withEnv(t, { E2B_API_KEY: "fake-test-key", AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_E2B: "0.01", AGENTRUN_COMPUTE_USD_PER_GIB_SECOND_E2B: "0.001" });
+async function refusing(t, refuse, waitMs, { usd = "0.01", on: open = server, ...options } = {}) {
+  withEnv(t, { E2B_API_KEY: "fake-test-key", AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_E2B: usd, AGENTRUN_COMPUTE_USD_PER_GIB_SECOND_E2B: `${usd / 10}` });
   const desktop = fakeDesktopProvider({ resources: { cpus: 2, memoryMb: 4096 } });
   const provider = await desktop.load();
-  const asked = [];
-  const create = async (spec) => (asked.push(Date.now()) > refuse ? provider.create(spec) : { ok: false, error: { code: "limit", message: "none free" } });
-  const { api } = await server(t, { computers: { load: async () => ({ ...provider, create }) }, runnerTiming: { computerBackoffMs: waitMs } });
-  return { api, asked };
+  const asked = Object.assign([], { refuse });
+  const create = async (spec) => (asked.push(Date.now()) > asked.refuse ? provider.create(spec) : { ok: false, error: { code: "limit", message: "none free" } });
+  const opened = await open(t, { ...options, computers: { load: async () => ({ ...provider, create }) }, runnerTiming: { computerBackoffMs: waitMs } });
+  return { ...opened, asked };
 }
 
 test("no computer time is booked while a run waits for a computer that was refused", { timeout: 180_000 }, async (t) => {
@@ -46,4 +51,84 @@ test("a stop while a run waits for a computer that was refused ends the wait at 
   assert.deepEqual([stopped.pending.kind, "computer_wait" in stopped], ["stopped", false]);
   await sleep(500);
   assert.equal(asked.length, 1, "nothing asks for a computer after it");
+});
+
+test("a cap used up at the wakes that waited for a computer leaves the person's message behind them waiting: once it is raised, it is answered once", { timeout: 400_000 }, async (t) => {
+  const file = join(await scratch(t), "requests");
+  withEnv(t, { [REQUESTS_ENV]: file });
+  const { api, asked, on, store } = await refusing(t, 0, 5, { faux: PRICED, usd: "0.000001" });
+  // Each turn costs $1.64, a wake's too (faux-wake-priced.mjs): after the first and the two wakes', less is left than a request costs.
+  const set = [setIn(60, "Look at the first."), ["wake", { action: "set", reason: "Look at the second.", every_s: 3_600 }]];
+  const run = await asleep(api, "desk", set, { cap: 4.98, computer: DESKTOP, say: "\nAwake at length." });
+  const wakes = await wakesOf(api, run);
+  assert.equal(wakes.length, 2);
+  const firings = async () => (await Promise.all(wakes.map(({ id }) => store.triggers.firings(id)))).flat().map(({ status, reason }) => [status, reason]);
+  const slept = notedRequests(file).length;
+  asked.refuse = 1_000;
+  for (const [n, seconds] of [[1, 75], [2, 3_600]]) {
+    await on(seconds);
+    await until(async () => (await firings()).filter(([status, reason]) => status === "skipped" && reason === TOLD_AT_NEXT_OPENING).length === n, 150_000, `wake ${n} waits as the run rests`);
+  }
+  assert.equal(notedRequests(file).length, slept, "no request while the computer is refused");
+  asked.refuse = 0;
+  const PERSON = "And how is it going?";
+  assert.equal((await api("POST", `/runs/${run}/messages`, { content: PERSON })).status, 202);
+  await until(async () => (await read(api, run)).pending?.kind === "budget", 150_000, "the cap is used up");
+  assert.equal(notedRequests(file).length, slept + 2, "one request for each wake, none for the person's message");
+  assert.deepEqual(await firings(), [["sent", null], ["sent", null]]);
+  assert.deepEqual((await read(api, run)).refused_messages, [], "the message waits");
+  assert.equal((await api("PATCH", `/runs/${run}`, { max_cost_usd: 20 })).status, 200);
+  await follow(api, run, ["completed"], { deadlineMs: 150_000 });
+  const said = await messages(api, run, 4);
+  assert.deepEqual(["Look at the first.", "Look at the second.", PERSON].map((words) => said.slice(1).filter((text) => text.includes(words)).length), [1, 1, 1], JSON.stringify(said));
+  assert.equal(notedRequests(file).length, slept + 3, "answered once, in the same run");
+});
+
+test("an event that comes while the computer is refused is told once, at the run's next opening; its firing's key is in nothing the model or a reader is given", { timeout: 300_000 }, async (t) => {
+  const file = join(await scratch(t), "requests");
+  withEnv(t, { [REQUESTS_ENV]: file });
+  const one = await refusing(t, 0, 5, { on: async (t, options) => (await serverStoreOnTarget(), connected(t, options)) });
+  const run = await one.start([setConnection()], "desk", { computer: DESKTOP });
+  const { wake: { trigger_id: wake } } = await one.read(run);
+  const firings = async () => (await one.store().triggers.firings(wake)).map(({ status, reason }) => [status, reason]);
+  const slept = notedRequests(file).length;
+  one.asked.refuse = 1_000;
+  assert.equal(await one.taken(run, one.event(wake, { about: "moved-1" })), true);
+  await one.pass(61_000);
+  await until(async () => (await firings()).some(([status]) => status === "skipped"), 90_000, "the event waits as the run rests");
+  assert.deepEqual(await firings(), [["skipped", TOLD_AT_NEXT_OPENING]]);
+  assert.equal(notedRequests(file).length, slept, "no request while the computer is refused");
+  const moved = async () => (await one.store().commands(run, 0)).find(({ body }) => body?.text?.includes("moved-1")).body;
+  const kept = await moved();
+  one.asked.refuse = 0;
+  assert.equal((await one.api("POST", `/runs/${run}/messages`, { content: "How is it going?" })).status, 202);
+  const said = await one.told(run, 3);
+  assert.deepEqual(["moved-1", "How is it going?"].map((words) => said.filter((text) => text.includes(words)).length), [1, 1], JSON.stringify(said));
+  assert.deepEqual(await firings(), [["sent", null]]);
+  assert.deepEqual(await moved(), kept, "the runner is handed the message as it came");
+  const [{ key }] = await one.store().triggers.firings(wake);
+  const exported = await one.api("GET", `/runs/${run}/export`);
+  assert.equal(exported.status, 200);
+  const given = { told: said, read: await one.read(run), rows: (await one.api("GET", `/runs/${run}/timeline`)).body, export: exported.body };
+  for (const [where, what] of Object.entries(given)) assert.ok(!JSON.stringify(what).includes(key) && !JSON.stringify(what).includes(TOLD_AT_NEXT_OPENING), where);
+});
+
+test("two wakes told in one message while the computer is refused are both told at the run's next opening, though one of them has come again since", { timeout: 300_000 }, async (t) => {
+  const { api, asked, on, store } = await refusing(t, 0, 5, { usd: "0.000001" });
+  const set = [["wake", { action: "set", reason: "Look at the first.", every_s: 3_600 }], setIn(3_601, "Look at the second.")];
+  const run = await asleep(api, "desk", set, { computer: DESKTOP, say: "\nAwake at length." });
+  const [first, second] = ["first", "second"].map((which) => async (wakes) => store.triggers.firings(wakes.find(({ target }) => JSON.stringify(target).includes(which)).id));
+  const wakes = await store.triggers.list("desk");
+  const waits = async () => (await first(wakes)).filter(({ status, reason }) => status === "skipped" && reason === TOLD_AT_NEXT_OPENING).length;
+  asked.refuse = 1_000;
+  await on(3_700);
+  await until(async () => (await waits()) === 1, 90_000, "both wait as the run rests");
+  const [{ key }] = await first(wakes);
+  assert.deepEqual((await second(wakes)).map(({ status, reason }) => [status, reason]), [["skipped", wakeToldWith(key)]], "in one message");
+  await on(3_600);
+  await until(async () => (await waits()) === 2, 90_000, "it has come again");
+  asked.refuse = 0;
+  assert.equal((await api("POST", `/runs/${run}/messages`, { content: "How is it going?" })).status, 202);
+  const said = await messages(api, run, 4);
+  assert.deepEqual(["Look at the first.", "Look at the second."].map((words) => said.slice(1).filter((text) => text.includes(words)).length), [2, 1], JSON.stringify(said));
 });
