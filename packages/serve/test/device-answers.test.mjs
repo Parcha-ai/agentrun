@@ -971,7 +971,10 @@ test("a yes in words to a question that wants confirm is told to the agent as no
   const typed = await ask(long);
   assert.equal((await api("POST", `/runs/${typed.id}/messages`, { content: "Yes" })).status, 202);
   await follow(api, typed.id, ["completed"]);
-  assert.ok((await read(typed)).endsWith(NOT_CONFIRMED), await read(typed));
+  assert.equal(await read(typed), `Yes\n\n${NOT_CONFIRMED}\n${why}`);
+  assert.equal((await follow(api, typed.id, ["completed"])).rows.findLast(one => one.kind === "user_message").text, "Yes");
+  assert.equal((await heardIn(store, typed.id)).text, "Yes", "the learning's grader hears their words alone");
+  assert.deepEqual(messagesOf(await store.commands(typed.id, 0)).map(one => one.said), ["Yes"]);
 
   // An app that knows no such question sends a message in plain words. The agent is told the same; the person sees their words alone.
   const plain = await ask(pay);
@@ -1003,7 +1006,7 @@ test("a yes in words to a question too long to be read whole is not confirmed af
   }, 60_000, "the message to be taken");
   const read = async (run) => { await follow(api, run.id, ["completed"]); return (await api("GET", `/runs/${run.id}`)).body.result.final_answer; };
   await send(typed, { content: "Yes" });
-  assert.equal(await read(typed), `Yes\n\n${NOT_CONFIRMED}`);
+  assert.equal(await read(typed), `Yes\n\n${NOT_CONFIRMED}\n${LONG}`);
   await send(picked, { answers: [{ question: 0, text: "Yes" }], question_asked_at: picked.pending.asked_at });
   assert.ok((await read(picked)).endsWith(`\nText: "Yes"\n${NOT_CONFIRMED}`));
 });
@@ -1027,14 +1030,15 @@ test("a long answer in plain words with a file still names the file in its row, 
   const { api, ask, baseUrl, token, store } = await setup(t, { faux, deviceAnswers: "confirm", messageFiles: true });
   const sent = await fetch(`${baseUrl}/files?path=plan.md`, { method: "POST", body: "# Plan\n", headers: { authorization: `Bearer ${token}`, "content-type": "application/octet-stream" } });
   const { file } = await sent.json(), words = "Yes, delete both. ".repeat(200).slice(0, 1_799) + "!";
-  for (const content of ["Yes.", words]) {
-    const run = await ask(pay);
+  const long = { ...pay, question: `${"Send it. ".repeat(250)}Shall I?` };
+  for (const [content, question] of [["Yes.", pay], [words, pay], ["Yes.", long], [words, long]]) {
+    const run = await ask(question);
     const { body } = await answered(api("POST", `/runs/${run.id}/messages`, { content, file_ids: [file.file_id] }), 202);
     const { rows } = await follow(api, run.id, ["completed"]);
     const { text } = rows.findLast(one => one.kind === "user_message");
-    assert.ok(text.startsWith(`${content}\n\nFiles `) && text.includes(`inputs/${body.message_id}/plan.md`) && !text.includes("Not confirmed"), text.slice(-300));
+    assert.ok(text.startsWith(`${content}\n\nFiles `) && text.includes(`inputs/${body.message_id}/plan.md`) && !text.includes("Not confirmed") && !text.includes(SERVER), text.slice(-300));
     const heard = (await heardIn(store, run.id)).text;
-    assert.ok(heard.startsWith(`${content}\n\nFiles `) && !heard.includes("Not confirmed"), heard.slice(-300));
+    assert.ok(heard.startsWith(`${content}\n\nFiles `) && !heard.includes("Not confirmed") && !heard.includes(SERVER), heard.slice(-300));
   }
 });
 
@@ -1061,6 +1065,10 @@ test("words that quote the server's line stay as the person wrote them, but for 
   same(`You wrote:\n\n${NOT_CONFIRMED} I don't follow.`);
   same(`You wrote:\n\n${NOT_CONFIRMED}\n\nI don't follow.`);
   assert.equal(withoutOtherwise(`You wrote:\n\n${NOT_CONFIRMED}\n\nWell, yes.\n\n${NOT_CONFIRMED}`), `You wrote:\n\n${NOT_CONFIRMED}\n\nWell, yes.`);
+  // With the reasons under it, and those alone.
+  assert.equal(withoutOtherwise(`Yes.\n${LONG}\n\n${NOT_CONFIRMED}\n${LONG}\n${COVERED}`), `Yes.\n${LONG}`);
+  same(`${NOT_CONFIRMED}\n${LONG}`);
+  same(`Yes.\n\n${NOT_CONFIRMED}\n${LONG} Really.`);
 });
 
 test("the same message sent twice under one key, and one a server takes up again, carry the line once", { timeout: 120_000 }, async t => {
