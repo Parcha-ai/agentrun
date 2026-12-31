@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { PRICES, unsavedRun } from "./workspace-unsaved-run.mjs";
 import { heldRedactorOf } from "../dist/runner/redact.js";
+// Named so the Postgres job runs this file too (scripts/test-pg-files.mjs).
+import {} from "./store-target.mjs";
 
 const id = "run-1", agent = "agent-1", key = "held-in-the-runner-12345";
 async function world(t, { metered, shared, id = "run-1", mount, releaseCopy, seconds = 1200, count = 1, marker = "agentrun-background", result = "ended", crash, worker, extra = [] } = {}) {
