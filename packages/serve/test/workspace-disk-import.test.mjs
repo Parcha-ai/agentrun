@@ -2816,3 +2816,36 @@ test(recordTitle, async t => {
   assert.ok(owned);
   noFolder(run, serverFolder(to, agentId));
 });
+
+test("A copy of an agent's folder has the links and modes on record for its home and workspace.", async t => {
+  const { disk, disks, diskOf, store, run, put, send, base } = await preview(t);
+  await put("home/file", "data");
+  await put("home.exec-out/.sync-lock", "held");
+  await put(`runs/${run}/work/file`, "work");
+  const check = async () => {
+    const result = await send(automatic);
+    assert.equal(result.status, 200, result.text);
+    assert.deepEqual(result.body.sources[0].parts.map(p => p.run_id ?? p.part), ["home", run]);
+    assert.equal(result.body.left_out.unlisted, undefined);
+    assert.equal(result.body.refused.count, 0);
+    assert.deepEqual(result.body.counts.file, { count: 2, bytes: 8 });
+    assert.ok(!result.text.includes(".sync-lock"));
+    return result.body;
+  };
+  assert.equal((await check()).left_out["home.exec-out"], 1);
+  const walked = await takeServerFiles(store, volumeDisk(disk.root, disk.id), 30_000);
+  assert.equal(walked.done, true);
+  assert.equal(walked.unknownFolders, 0);
+  assert.equal(readFileSync(join(disk.root, "server", base, "home.exec-out/.sync-lock"), "utf8"), "held");
+  // Reflect the mounted walk's removal in the fake file API.
+  disk.files.delete(base + "home.exec-out/.sync-lock");
+  disk.dirs.delete(base + "home.exec-out");
+  await check();
+  const to = disks.get(await diskOf(W1));
+  const moved = await send({ ...automatic, dry: false });
+  assert.equal(moved.status, 200, moved.text);
+  assert.equal(moved.body.refused.count, 0);
+  assert.equal(moved.body.left_out.unlisted, undefined);
+  assert.equal(moved.body.counts.file.count, 2);
+  assert.ok(!readdirSync(to.root, { recursive: true }).some(path => path.includes(".sync-lock")));
+});

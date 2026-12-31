@@ -454,7 +454,7 @@ test("a run's folder on the Archil disk its launch named (the caller's) is delet
   // caller's own and another agent's run.
   const own = `agents/${agentDir(agentId)}`;
   const its = [`${own}/runs/${runId}/work/notes.md`, `${own}/runs/${runId}/work/deep/out.json`, `${own}/runs/${runId}/exec-out/spill.txt`,
-    `${own}/learning/corrections.md`, `${own}/learning.exec-out/spill.txt`, `${own}/source-snapshots/old`, `${own}/workspace.sync.json`,
+    `${own}/learning/corrections.md`, `${own}/learning.exec-out/spill.txt`, `${own}/source-snapshots/old`, `${own}/workspace.sync.json`, `${own}/home.exec-out/.sync-lock`,
     `server/${own}/source-snapshots/new`, `server/${own}/runs/${runId}/sync.json`];
   const theirs = ["shared/customers.csv", `agents/${agentDir("another-agent")}/runs/run-other/work/kept.md`];
   for (const key of [...its, ...theirs]) await disk.putObject(key, Buffer.from("bytes"));
@@ -547,6 +547,7 @@ for (const [name, value, switched] of [["unset", undefined], ["0", "0"], ["switc
     if (switched) {
       await store.settings.put("archil.server-files." + earlier.id, { owned: true, switched: true, done: true });
       await earlier.putObject(`server/${own}/source-snapshots/private`, Buffer.from("snapshot"));
+      await earlier.putObject(`server/${own}/home.exec-out/.sync-lock`, Buffer.from("held"));
       await earlier.putObject(`server/${own}/left/file`, Buffer.from("changed"));
     }
     // A computer that holds the agent's folder holds up nothing: that folder is not asked for.

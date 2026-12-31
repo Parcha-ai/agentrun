@@ -48,6 +48,7 @@
 // A computer that takes no Archil mount holds the root as a synced folder (synced-folder.ts): syncStore() is the root
 // through the file API as the runner keeps it, its files and `dir/` markers, and its modes and links in sync.json beside
 // the root (syncMetaOf), and attach() with check.sync reads back a synced folder under the claim's epoch instead.
+import { randomUUID } from "node:crypto";
 import { posix } from "node:path";
 import { type FolderMeta, folderPathProblem, type MountSpec, type Result } from "@parcha/agentrun-computer";
 import { type ArchilDisk, ArchilDiskMissing, type ArchilImage, type ArchilListPage, DENY_EGRESS, pinnedImage, type UploadedPart } from "./archil-disk.js";
@@ -1089,8 +1090,14 @@ class ArchilWorkspace implements Workspace {
     const at = posix.relative(places.cwd, places.run);
     const list = serverKey(`${key}/${posix.dirname(at)}/copy.json`, this.#serverFiles);
     const meta = serverKey(`${key}/${AGENT_META}`, this.#serverFiles);
-    return sharedStore({ ...withOwnMeta(agents.#syncStore(meta), own, at), entries: (onPage) => agents.#partEntries(at, partOf(runId), onPage) }, runId, {
+    const parts = ["home", "workspace"].map(name => ({
+      at: name, own: agents.#syncStore(serverKey(syncMetaOf(`${key}/${name}`), this.#serverFiles)),
+    }));
+    const folder = withOwnMeta(agents.#syncStore(meta), own, at, parts);
+    const lock = serverKey(`${spillFolderOf(key + "/home")}/.sync-lock`, this.#serverFiles);
+    return sharedStore({ ...folder, entries: (onPage) => agents.#partEntries(at, partOf(runId), onPage) }, runId, {
       own,
+      updating: (save) => agents.#updatingMeta(lock, save),
       isGone: (error) => error instanceof WorkspaceError && error.code === "NOT_FOUND",
       look: (path) => agents.#nowAt(path),
       create: (path, body) => agents.#createdAt(path, body),
@@ -1104,6 +1111,71 @@ class ArchilWorkspace implements Workspace {
         remove: () => this.#disk.deleteObject(list),
       },
     });
+  }
+
+  /** Only create-if-absent is conditional, so the read-back stays even while the record is held. */
+  async #updatingMeta(key: string, save: () => Promise<Result<void>>): Promise<Result<void>> {
+    const token = randomUUID();
+    const duration = 30_000;
+    // Leave room for the save itself within the final sync's stillness limit.
+    const deadline = Date.now() + 5_000;
+    let warned = false;
+    const warn = (action: string) => {
+      if (warned) return;
+      warned = true;
+      this.#tell.log(`run ${this.#tell.runId}: could not ${action} the folder's metadata hold`);
+    };
+    // Include the disk calls in the wait.
+    const until = async <T>(end: number, call: () => Promise<T>): Promise<T> => {
+      const left = end - Date.now();
+      if (left <= 0) throw new Error();
+      let timer: NodeJS.Timeout | undefined;
+      const timeout = new Promise<never>((_, reject) => { timer = setTimeout(reject, left); });
+      try {
+        return await Promise.race([call(), timeout]);
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+    const take = async () => {
+      for (;;) {
+        const expires = Date.now() + duration;
+        const body = Buffer.from(`${expires} ${token}`);
+        const made = await until(deadline, () => this.#put(key, () => this.#disk.createObject(key, body), true, 0))
+          .catch(() => { warn("confirm"); return undefined; });
+        if (made) return expires;
+        try {
+          const got = await until(deadline, () => this.#disk.getRange(key, "bytes=0-127"));
+          const [time, owner] = Buffer.from(got.body).toString().split(" ");
+          // Recognize our own hold by its token.
+          if (owner === token) return Number(time);
+          if (made === undefined) return 0;
+          if (!(Number(time) > Date.now())) await until(deadline, () => this.#disk.deleteObject(key));
+        } catch (error) {
+          // Try the create again when the hold has gone.
+          if (made === undefined || statusOf(error) !== 404) throw error;
+        }
+        await pause(Math.min(50, Math.max(0, deadline - Date.now())));
+      }
+    };
+    let expires: number;
+    try {
+      expires = await take();
+    } catch {
+      warn("take");
+      return save();
+    }
+    try {
+      return await save();
+    } finally {
+      if (Date.now() < expires) {
+        try {
+          await until(Math.min(Date.now() + 2_000, expires), () => this.#disk.deleteObject(key));
+        } catch {
+          warn("release");
+        }
+      }
+    }
   }
 
   /** The file at `path` as the disk lists it now, with the mark a listing of the folder gives it (StoredEntry.mark). */

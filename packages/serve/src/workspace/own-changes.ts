@@ -118,6 +118,12 @@ const withChanges = <T>(on: Readonly<Record<string, T>>, changes: readonly (read
   return Object.fromEntries([...next].sort(([a], [b]) => (a < b ? -1 : 1)));
 };
 
+/** Keep the paths the run changed through the read-back of both records. */
+export interface ChangingStore extends FolderStore {
+  updating?(save: () => Promise<Result<void>>): Promise<Result<void>>;
+  meta(meta: FolderMeta, changed?: ReadonlySet<string>): Promise<Result<void>>;
+}
+
 /** What ownChangesStore asks of the disk beside its FolderStore. */
 export interface DiskNow {
   /** The file at `path` as a listing has it now, or undefined where none is. */
@@ -140,7 +146,7 @@ const READ_TO_COMPARE = 256 * 1024;
  * while the disk still has the bytes this run knew; a folder, only while nothing is in it (`empty`). Of the modes and links, one record for the whole folder, only what this run changed is written into
  * what stands there, and once more where a write beside it took them out again. `had` is kept to each write.
  */
-export function ownChangesStore(store: FolderStore, had: Had, { look, create, empty, isGone }: Omit<DiskNow, "kind">): FolderStore {
+export function ownChangesStore(store: ChangingStore, had: Had, { look, create, empty, isGone }: Omit<DiskNow, "kind">): FolderStore {
   const { putStream } = store;
   const refused = (error: unknown): Result<void> => fail((error as { code?: unknown } | null)?.code === "limit" ? "limit" : "refused", error instanceof Error ? error.message : String(error));
   async function* summed(chunks: AsyncIterable<Uint8Array>, told: (held: Held) => void): AsyncGenerator<Uint8Array> {
@@ -258,12 +264,21 @@ export function ownChangesStore(store: FolderStore, had: Had, { look, create, em
     meta: async (meta) => {
       const modes = entryChanges(had.meta.modes, meta.modes);
       const links = entryChanges(had.meta.links, meta.links);
-      try {
+      const changed = new Set([...modes, ...links].map(([path]) => path));
+      const save = async (): Promise<Result<void>> => {
         for (let tries = 0; tries < 2; tries++) {
           const on = (await store.readMeta()) ?? { modes: {}, links: {} };
           const next = { modes: withChanges(on.modes, modes), links: withChanges(on.links, links) };
-          if (entryChanges(on.modes, next.modes).length === 0 && entryChanges(on.links, next.links).length === 0) break;
-          const wrote = await store.meta(next);
+          // Compare each record separately on a shared save.
+          if (!store.updating && !entryChanges(on.modes, next.modes).length && !entryChanges(on.links, next.links).length) break;
+          const wrote = await store.meta(next, changed);
+          if (!wrote.ok) return wrote;
+        }
+        return ok(undefined);
+      };
+      try {
+        if (changed.size) {
+          const wrote = await (store.updating ? store.updating(save) : save());
           if (!wrote.ok) return wrote;
         }
       } catch (error) {

@@ -10,7 +10,8 @@ import { after, test } from "node:test";
 import { agentKey } from "../dist/workspace/paths.js";
 import { openRunWorkspace } from "../dist/workspace/run-workspace.js";
 import { folderBack, holdFolder, partOf, readList } from "../dist/workspace/shared-copy.js";
-import { storedFolder } from "../dist/workspace/synced-folder.js";
+import { finalSyncRelease } from "../dist/runner/final-sync.js";
+import { finalGuarded, storedFolder, syncOf } from "../dist/workspace/synced-folder.js";
 import { FakeArchilDisk, FakeDiskError } from "./fixtures/archil-fake.mjs";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 
@@ -22,12 +23,11 @@ const dirs = [];
 after(() => { for (const dir of dirs) rmSync(dir, { recursive: true, force: true }); });
 
 /** The agent's folder on a disk with `files`, and run r1's copy of it in a computer. `list`: the server's record. */
-async function copied(files, { own = false } = {}) {
+async function copied(files, { own = false, disk = new FakeArchilDisk(), switched = false, runId = RUN } = {}) {
   // With `own`: the run's own folder alone, as a run that shares none has it.
-  const AT = own ? `${AGENT}/runs/${RUN}/work` : AGENT;
+  const AT = own ? `${AGENT}/runs/${runId}/work` : AGENT;
   const root = realpathSync(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-shared-")));
   dirs.push(root);
-  const disk = new FakeArchilDisk();
   let clock = Date.UTC(2026, 0, 1);
   const put = (path, body) => {
     const key = `${AT}/${path}`;
@@ -53,13 +53,13 @@ async function copied(files, { own = false } = {}) {
     return { ok: true, value: { data: spawnSync("tar", ["-cf", "-", "-C", computer.plant.at(params.id), "."], { maxBuffer: 64 * 1024 * 1024 }).stdout.toString("base64"), eof: true } };
   };
   const logs = [];
-  const LIST = `${AGENT}/runs/${RUN}/copy.json`;
+  const LIST = (switched ? "server/" : "") + `${AGENT}/runs/${runId}/copy.json`;
   const kept = {
     get list() { return JSON.parse(Buffer.from(disk.files.get(LIST)).toString()); },
     set list(list) { list === undefined ? disk.files.delete(LIST) : disk.files.set(LIST, Buffer.from(JSON.stringify(list))); },
   };
   // A claim of the run: what it knows of the last one is on the disk.
-  const claim = async (serverFiles = false) => (await openRunWorkspace({ mode: 2, ...(own ? {} : { copies: true }), agentId: "acme", runId: RUN, redact: KEEP_FILES, archil: { disk, serverFiles, region: "aws-us-east-1", token: async () => "fake" }, log: (line) => void logs.push(line) })).workspace.syncStore();
+  const claim = async (serverFiles = switched) => (await openRunWorkspace({ mode: 2, ...(own ? {} : { copies: true }), agentId: "acme", runId, redact: KEEP_FILES, archil: { disk, serverFiles, region: "aws-us-east-1", token: async () => "fake" }, log: (line) => void logs.push(line) })).workspace.syncStore();
   const store = await claim();
   const run = { root, disk, computer, kept, put, store, logs };
   /** The run in a new computer, the first one gone. */
@@ -765,3 +765,366 @@ test("An import reads and writes a folder's modes and links where the disk keeps
   assert.equal(run.here("home.sync.json"), undefined);
   assert.equal(run.here("home.exec-out/out"), undefined);
 });
+
+let copyNumber = 0;
+const copyRow = () => `A copy of an agent's folder has the links and modes on record for its home and workspace. (${++copyNumber})`;
+const parts = ["home", "workspace"];
+const program = JSON.stringify({ modes: { tool: 0o755 }, links: { go: "tool" } });
+const checkProgram = (run, part, mode, target) => {
+  assert.equal(statSync(join(run.root, part, "tool")).mode & 0o777, mode);
+  assert.equal(linkAt(join(run.root, part, "go")), target);
+};
+
+async function imported(t, switched) {
+  const { storeOn } = await import("./store-helpers.mjs");
+  const { store } = await storeOn(t);
+  const { ImportDisk } = await import("./fixtures/import-disk.mjs");
+  const { copyAgentFolder } = await import("../dist/workspace/disk-import.js");
+  const disks = new Map();
+  const source = new ImportDisk(t, disks, "source"), disk = new ImportDisk(t, disks, "target");
+  for (const one of [source, disk]) disks.set(one.id, one);
+  await disk.putObject(AGENT + "/", Buffer.alloc(0));
+  for (const part of parts) {
+    await source.putObject(agentKey("old") + "/" + part + "/tool", Buffer.from("script"));
+    await source.putObject(agentKey("old") + "/" + part + ".sync.json", Buffer.from(program));
+    const report = await copyAgentFolder({
+      disk, region: "aws-us-east-1", fromDisk: source.id, fromAgent: "old", agentId: "acme", workspace: "one",
+      settings: store.settings, part, runs: [], move: part, cursor: "", dry: false, close: false,
+      reserve: async () => {}, runReason: async () => undefined,
+      page: { deadline: Date.now() + 60_000, switched: new Set(switched ? [disk.id] : []) },
+    });
+    assert.equal(report.same, true);
+  }
+  await disk.listPage(AGENT + "/", { recursive: true });
+  return disk;
+}
+
+for (const switched of [false, true]) {
+  const key = name => (switched ? "server/" : "") + AGENT + "/" + name + ".sync.json";
+  const record = (disk, name) => JSON.parse(Buffer.from(disk.files.get(key(name))).toString());
+  for (const moved of [false, true]) test(copyRow(), async t => {
+    const disk = moved ? await imported(t, switched) : new FakeArchilDisk();
+    if (!moved) for (const part of parts) {
+      await disk.putObject(AGENT + "/" + part + "/tool", Buffer.from("script"));
+      await disk.putObject(key(part), Buffer.from(program));
+    }
+    const run = await copied({}, { disk, switched });
+    for (const part of parts) checkProgram(run, part, 0o755, "tool");
+    await run.back();
+    for (const part of parts) checkProgram(run, part, 0o755, "tool");
+    for (const part of parts) {
+      const other = parts.find(name => name !== part);
+      const before = disk.files.get(key(other));
+      chmodSync(join(run.root, part, "tool"), 0o750);
+      rmSync(join(run.root, part, "go"));
+      if (part === "home") symlinkSync("next", join(run.root, part, "go"));
+      await run.save();
+      assert.equal(disk.files.get(key(other)), before);
+      assert.equal(record(disk, "agent").modes[part + "/tool"], 0o750);
+      assert.equal(record(disk, "agent").links[part + "/go"], part === "home" ? "next" : undefined);
+      assert.equal(disk.files.has((switched ? "server/" : "") + AGENT + "/runs/r1/sync.json"), false);
+      assert.deepEqual(record(disk, part), { modes: { tool: 0o750 }, links: part === "home" ? { go: "next" } : {} });
+    }
+    await run.back();
+    for (const copy of [run, await copied({}, { disk, switched, runId: "r2" })]) {
+      checkProgram(copy, "home", 0o750, "next");
+      checkProgram(copy, "workspace", 0o750, undefined);
+    }
+  });
+
+  test(copyRow(), async () => {
+    const disk = new FakeArchilDisk();
+    await disk.putObject(key("agent"), Buffer.from(JSON.stringify({
+      modes: { "home/tool": 0o755, "workspace/tool": 0o700 },
+      links: { "home/go": "tool", "workspace/go": "old" },
+    })));
+    await disk.putObject(key("workspace"), Buffer.from(program));
+    const run = await copied({ "home/tool": "script", "workspace/tool": "script" }, { disk, switched });
+    for (const part of parts) checkProgram(run, part, 0o755, "tool");
+    symlinkSync("tool", join(run.root, "outside"));
+    await run.save();
+    assert.equal(disk.files.has(key("home")), false);
+    const put = disk.putObject.bind(disk);
+    disk.putObject = async (path, bytes) => {
+      if (path === key("agent")) throw new FakeDiskError(500, "Failed", "interrupted");
+      return put(path, bytes);
+    };
+    symlinkSync("tool", join(run.root, "home/more"));
+    assert.equal((await run.folder.sync()).ok, false);
+    assert.deepEqual(record(disk, "home"), { modes: { tool: 0o755 }, links: { go: "tool", more: "tool" } });
+    assert.equal(record(disk, "agent").links["home/go"], "tool");
+    disk.putObject = put;
+    await run.save();
+    assert.deepEqual(record(disk, "agent"), {
+      modes: { "home/tool": 0o755, "workspace/tool": 0o755 },
+      links: { "home/go": "tool", "home/more": "tool", "workspace/go": "tool", outside: "tool" },
+    });
+    checkProgram(run, "home", 0o755, "tool");
+    for (const path of ["home/tool", "home/go", "workspace/tool", "workspace/go"]) rmSync(join(run.root, path));
+    await run.save();
+    assert.deepEqual(record(disk, "agent"), { modes: {}, links: { outside: "tool", "home/more": "tool" } });
+    for (const part of parts) {
+      assert.deepEqual(record(disk, part).modes, {});
+      assert.equal(record(disk, part).links.go, undefined);
+    }
+    await run.back();
+    const fresh = await copied({}, { disk, switched, runId: "r2" });
+    for (const copy of [run, fresh]) for (const part of parts) {
+      assert.equal(linkAt(join(copy.root, part, "go")), undefined);
+      assert.equal(copy.here(part + "/tool"), undefined);
+    }
+  });
+
+  test(copyRow(), async () => {
+    const disk = new FakeArchilDisk();
+    await disk.putObject(key("agent"), Buffer.from(JSON.stringify({ modes: { "home/go": 0o755 }, links: { "home/tool": "old" } })));
+    await disk.putObject(key("home"), Buffer.from(program));
+    const run = await copied({ "home/tool": "script" }, { disk, switched });
+    assert.deepEqual(await run.store.readMeta(), { modes: { "home/tool": 0o755 }, links: { "home/go": "tool" } });
+  });
+
+  test(copyRow(), async () => {
+    const one = await copied({ "home/tool": "script" }, { switched });
+    const { disk } = one;
+    const two = await copied({}, { disk, switched, runId: "r2" });
+    symlinkSync("tool", join(one.root, "home/a"));
+    symlinkSync("tool", join(two.root, "home/b"));
+    // Hold the first put open while the other computer saves its copy.
+    const put = disk.putObject.bind(disk);
+    const started = Promise.withResolvers();
+    disk.putObject = async (path, bytes) => {
+      if (path === key("home")) {
+        started.resolve();
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+      return put(path, bytes);
+    };
+    const saving = one.save();
+    await Promise.race([started.promise, saving]);
+    await Promise.all([saving, two.save()]);
+    disk.putObject = put;
+    assert.deepEqual(record(disk, "home").links, { a: "tool", b: "tool" });
+    symlinkSync("a", join(one.root, "home/c"));
+    symlinkSync("b", join(two.root, "home/d"));
+    await two.save();
+    // A competing put lands between this run's write and its read-back.
+    disk.putObject = async (path, bytes) => {
+      await put(path, bytes);
+      if (path === key("home")) {
+        disk.putObject = put;
+        await put(path, Buffer.from(JSON.stringify({ links: { a: "tool", b: "tool", d: "b", e: "tool" }, modes: {} })));
+      }
+    };
+    await one.save();
+    assert.deepEqual(record(disk, "home").links, { a: "tool", b: "tool", c: "a", d: "b", e: "tool" });
+    assert.equal(disk.files.has(key("workspace")), false);
+    assert.deepEqual(record(disk, "agent").links, { "home/a": "tool", "home/b": "tool", "home/c": "a", "home/d": "b", "home/e": "tool" });
+  });
+
+  const lock = (switched ? "server/" : "") + AGENT + "/home.exec-out/.sync-lock";
+  test(copyRow(), async () => {
+    const disk = new FakeArchilDisk();
+    await disk.putObject(lock, Buffer.from("1 abandoned"));
+    const run = await copied({ "home/tool": "script", "workspace/tool": "script" }, { disk, switched });
+    assert.equal(existsSync(join(run.root, "home.exec-out")), false);
+    for (const store of [run.store, run.store.shared.own]) {
+      for await (const entry of store.entries()) assert.doesNotMatch(entry.path, /exec-out|sync-lock/);
+    }
+    for (const part of parts) {
+      chmodSync(join(run.root, part, "tool"), 0o755);
+      symlinkSync("tool", join(run.root, part, "go"));
+    }
+    await run.save();
+    for (const part of parts) {
+      assert.deepEqual(record(disk, part), JSON.parse(program));
+      disk.files.delete(key(part));
+    }
+    const older = await copied({}, { disk, switched, runId: "r2" });
+    for (const part of parts) checkProgram(older, part, 0o755, "tool");
+  });
+
+  test(copyRow(), async () => {
+    const disk = new FakeArchilDisk();
+    await disk.putObject(key("home"), Buffer.from(program));
+    await disk.putObject(key("agent"), Buffer.from(JSON.stringify({ links: { "home/go": "tool" }, modes: { "home/tool": 0o755 } })));
+    const run = await copied({ "home/tool": "script" }, { disk, switched });
+    rmSync(join(run.root, "home/go"));
+    const put = disk.putObject.bind(disk);
+    disk.putObject = async (path, bytes) => {
+      if (path === key("agent")) throw new FakeDiskError(503, "Failed", "interrupted");
+      await put(path, bytes);
+    };
+    assert.equal((await run.folder.sync()).ok, false);
+    assert.deepEqual(record(disk, "home").links, {});
+    assert.equal(record(disk, "agent").links["home/go"], "tool");
+    disk.putObject = put;
+    await run.save();
+    assert.deepEqual(record(disk, "agent").links, {});
+    assert.deepEqual(record(disk, "agent").modes, { "home/tool": 0o755 });
+    const fresh = await copied({}, { disk, switched, runId: "r2" });
+    checkProgram(fresh, "home", 0o755, undefined);
+  });
+
+  test(copyRow(), async () => {
+    const disk = new FakeArchilDisk();
+    await disk.putObject(key("agent"), Buffer.from(JSON.stringify({ links: { "home/file": "target" } })));
+    const run = await copied({ "home/file": "bytes" }, { disk, switched });
+    assert.equal(run.here("home/file"), "bytes");
+    symlinkSync("file", join(run.root, "home/new"));
+    await run.save();
+    assert.equal(run.there("home/file"), "bytes");
+    assert.equal((await copied({}, { disk, switched, runId: "r2" })).here("home/file"), "bytes");
+  });
+
+  for (const overlap of ["read", "delete", "invalid time"]) test(copyRow(), async t => {
+    const run = await copied({ "home/tool": "script" }, { switched });
+    const { disk } = run;
+    const start = Date.now();
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: start });
+    const expiry = overlap === "read" ? start + 30_000 : overlap === "delete" ? start - 1 : "unknown";
+    await disk.putObject(lock, Buffer.from(expiry + " another"));
+    const get = disk.getRange.bind(disk), remove = disk.deleteObject.bind(disk), put = disk.putObject.bind(disk);
+    const create = disk.createObject.bind(disk);
+    const attempts = [], writes = [];
+    let mine;
+    disk.createObject = async (path, body) => {
+      if (path === lock) attempts.push(Date.now() - start);
+      const made = await create(path, body);
+      if (path === lock && made) mine = body.toString();
+      return made;
+    };
+    disk.getRange = async (path, ...args) => {
+      if (path === lock && overlap === "read" && !mine) await remove(lock);
+      return get(path, ...args);
+    };
+    disk.deleteObject = async path => {
+      await remove(path);
+      if (path === lock && overlap === "delete" && !mine) throw new FakeDiskError(404, "NoSuchKey", "gone");
+    };
+    disk.putObject = async (path, body) => {
+      if (path === key("home") || path === key("agent")) {
+        writes.push([path, !!mine && Buffer.from(disk.files.get(lock) ?? []).toString() === mine]);
+      }
+      return put(path, body);
+    };
+    const saved = run.store.meta({ modes: {}, links: { "home/go": "tool" } });
+    await new Promise(resolve => setImmediate(resolve));
+    t.mock.timers.tick(50);
+    const answer = await Promise.race([saved, new Promise(resolve => setImmediate(() => resolve("still waiting")))]);
+    assert.deepEqual(answer, { ok: true, value: undefined }, overlap);
+    assert.deepEqual(writes, [[key("home"), true], [key("agent"), true]], overlap);
+    assert.deepEqual(attempts, [0, 50], overlap);
+    assert.equal(disk.files.has(lock), false);
+    assert.deepEqual(run.logs, []);
+  });
+
+  test(copyRow(), async () => {
+    const run = await copied({ "home/tool": "script" }, { switched });
+    await run.disk.putObject(lock, Buffer.from((Date.now() + 30_000) + " another"));
+    symlinkSync("tool", join(run.root, "home/go"));
+    const { final } = finalGuarded(syncOf({ folder: run.folder }));
+    const said = [], lines = [];
+    const root = { commit: async write => write({ appendEntry: async (_id, entry) => void said.push(entry) }) };
+    try {
+      await finalSyncRelease({ provider: "daytona", sync: () => final({ last: true }) },
+        { runId: RUN, log: line => lines.push(line), redact: text => text })(root);
+      assert.deepEqual(said, []);
+      assert.deepEqual(lines, []);
+      assert.equal(record(run.disk, "home").links.go, "tool");
+      assert.equal(record(run.disk, "agent").links["home/go"], "tool");
+      assert.equal(run.logs.filter(line => line.includes("hold")).length, 1);
+    } finally {
+      await run.disk.deleteObject(lock);
+    }
+  });
+
+  test(copyRow(), async t => {
+    const run = await copied({ "home/tool": "script" }, { switched });
+    const { disk } = run;
+    const start = Date.now();
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: start });
+    await disk.putObject(lock, Buffer.from((start + 30_000) + " another"));
+    const remove = disk.deleteObject.bind(disk), put = disk.putObject.bind(disk);
+    const released = [];
+    disk.putObject = async (path, body) => {
+      if (path === key("agent")) t.mock.timers.setTime(start + 5_050);
+      return put(path, body);
+    };
+    disk.deleteObject = async path => {
+      await remove(path);
+      if (path === lock) {
+        released.push(Date.now() - start);
+        // Keep the delete pending after it lands.
+        return new Promise(() => {});
+      }
+    };
+    const saved = run.store.meta({ modes: {}, links: { "home/go": "tool" } });
+    await new Promise(resolve => setImmediate(resolve));
+    await remove(lock);
+    t.mock.timers.tick(4_950);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(released, [5_050]);
+    assert.equal(disk.files.has(lock), false);
+    t.mock.timers.tick(2_000);
+    const answer = await Promise.race([saved, new Promise(resolve => setImmediate(() => resolve("still waiting")))]);
+    assert.deepEqual(answer, { ok: true, value: undefined });
+    assert.equal(run.logs.filter(line => line.includes("hold")).length, 1);
+  });
+
+  for (const fault of ["busy", "lost", "thrown", "create", "read", "release", "expired", "silent", "silent release", "both"]) test(copyRow(), async t => {
+    const run = await copied({ "home/tool": "script" }, { switched });
+    const { disk } = run;
+    const start = Date.now();
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: start });
+    const create = disk.createObject.bind(disk), get = disk.getRange.bind(disk), remove = disk.deleteObject.bind(disk);
+    const failure = new FakeDiskError(503, "Unavailable", "interrupted");
+    let attempts = 0;
+    if (fault === "busy" || fault === "read") await disk.putObject(lock, Buffer.from((start + 60_000) + " another"));
+    disk.createObject = async (path, body) => {
+      if (path !== lock) return create(path, body);
+      attempts++;
+      assert.ok(Number(body.toString().split(" ")[0]) <= Date.now() + 30_000);
+      if (fault === "create") throw failure;
+      if (fault === "silent") return new Promise(() => {});
+      if (fault === "lost" || fault === "thrown") {
+        await create(path, Buffer.from((start + 29_999) + " " + body.toString().split(" ")[1]));
+        if (fault === "thrown") throw failure;
+        return false;
+      }
+      return create(path, body);
+    };
+    disk.getRange = async (path, ...args) => {
+      if (path === lock && fault === "read") throw failure;
+      if (path === key("home") && fault === "expired" && attempts) t.mock.timers.setTime(start + 30_001);
+      return get(path, ...args);
+    };
+    disk.deleteObject = async path => {
+      if (path === lock && fault === "silent release") return new Promise(() => {});
+      if (path === lock && (fault === "release" || fault === "both")) throw failure;
+      return remove(path);
+    };
+    if (fault === "both") {
+      const put = disk.putObject.bind(disk);
+      disk.putObject = async (path, bytes) => {
+        if (path === key("home")) throw new FakeDiskError(413, "TooLarge", "large");
+        return put(path, bytes);
+      };
+    }
+    const saved = run.store.meta({ modes: {}, links: { "home/go": "tool" } });
+    await new Promise(resolve => setImmediate(resolve));
+    if (fault === "busy" || fault.startsWith("silent")) t.mock.timers.tick(fault === "silent release" ? 2_000 : 5_000);
+    const answer = await Promise.race([saved, new Promise(resolve => setImmediate(() => resolve("still waiting")))]);
+    if (fault === "both") {
+      assert.equal(answer.ok, false);
+      assert.equal(answer.error.code, "limit");
+      assert.equal(run.logs.filter(line => line.includes("hold")).length, 1);
+      return;
+    }
+    assert.deepEqual(answer, { ok: true, value: undefined }, fault);
+    assert.equal(attempts, 1, fault);
+    assert.equal(record(disk, "home").links.go, "tool");
+    assert.equal(record(disk, "agent").links["home/go"], "tool");
+    assert.equal(disk.files.has(lock), ["busy", "read", "release", "silent release", "expired"].includes(fault), fault);
+    assert.equal(run.logs.filter(line => line.includes("hold")).length, ["expired", "lost"].includes(fault) ? 0 : 1, fault);
+  });
+}

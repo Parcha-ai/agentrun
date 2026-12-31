@@ -6,7 +6,7 @@ import { posix } from "node:path";
 import { type ComputerClient, fail, type FileEntry, folderPathProblem, FolderSync, ok, type Result, type SyncKnown, WORKSPACE } from "@parcha/agentrun-computer";
 import { besideOf, besideStore } from "./beside.js";
 import { ownWords } from "./provider-error-words.js";
-import { backOf, besideName, type DiskNow, type Had, type Held, type Here, nothingHad, type OnDisk, ownChangesStore, sameBytes, type Shared as SharedEntry } from "./own-changes.js";
+import { backOf, besideName, type ChangingStore, type DiskNow, type Had, type Held, type Here, nothingHad, type OnDisk, ownChangesStore, sameBytes, type Shared as SharedEntry } from "./own-changes.js";
 import { type FolderStore, holdSynced, type Pulled, pulledBy, pullFolder, type PushFigures, putInto, type StoredEntry, type StoredFolder, storedFolder } from "./synced-folder.js";
 
 const RUNS = "runs";
@@ -24,7 +24,7 @@ export const partOf = (runId: string) => (path: string): boolean => {
 
 /** `store`, an agent's folder, as run `runId` has it copied: the rest is neither listed nor written, and a file the run
  *  makes there is refused, so its save says that the file is kept nowhere. */
-export function runPart(store: FolderStore, runId: string): FolderStore {
+export function runPart(store: ChangingStore, runId: string, updating?: ChangingStore["updating"]): ChangingStore {
   const takes = partOf(runId);
   const stand = new Set([RUNS, `${RUNS}/${runId}`, `${RUNS}/${runId}/work`]);
   const { putStream } = store;
@@ -34,6 +34,7 @@ export function runPart(store: FolderStore, runId: string): FolderStore {
   };
   const pick = <T>(record: Readonly<Record<string, T>>, keep: (path: string) => boolean): Record<string, T> => Object.fromEntries(Object.entries(record).filter(([path]) => keep(path)));
   return {
+    ...(updating ? { updating } : {}),
     async *entries(onPage) {
       for await (const entry of store.entries(onPage)) if (takes(entry.path)) yield entry;
     },
@@ -51,11 +52,12 @@ export function runPart(store: FolderStore, runId: string): FolderStore {
     mkdir: (path) => only(path, () => store.mkdir(path)),
     // The folders every run's own lies in stand, whatever a run deletes.
     remove: async (path, type) => (stand.has(path) ? ok(undefined) : only(path, () => store.remove(path, type))),
-    // One record for the whole folder: what is not this run's part stays in it.
-    meta: async (meta) => {
-      const others = (path: string): boolean => !takes(path);
+    // Apply the changed paths to a fresh read.
+    meta: async (meta, changed) => {
+      const ours = (path: string): boolean => takes(path) && (!changed || changed.has(path));
+      const others = (path: string): boolean => !ours(path);
       const on = (await store.readMeta()) ?? { modes: {}, links: {} };
-      return store.meta({ modes: { ...pick(on.modes, others), ...pick(meta.modes, takes) }, links: { ...pick(on.links, others), ...pick(meta.links, takes) } });
+      return store.meta({ modes: { ...pick(on.modes, others), ...pick(meta.modes, ours) }, links: { ...pick(on.links, others), ...pick(meta.links, ours) } }, changed);
     },
   };
 }
@@ -127,44 +129,63 @@ export interface Shared {
 /** How many of a listing's empty files are looked at at once: each is one short request. */
 const LOOKS = 32;
 
-/** `store`, an agent's folder, with the modes and links below `at`, a run's own folder in it, kept where any run's are:
- *  in the record of `own`, that folder's store. A record that stands as it was read is not written again. */
-export function withOwnMeta(store: FolderStore, own: FolderStore, at: string): FolderStore {
-  const under = `${at}/`;
+/** Each part wins at its own paths. The run keeps its own record alone. Readers of the agent record alone
+ *  also need every home and workspace entry, so save those parts first and then the combined record. */
+export function withOwnMeta(store: FolderStore, own: FolderStore, at: string, mirrored: readonly { at: string; own: FolderStore }[] = []): ChangingStore {
   type Meta = Had["meta"];
+  const empty: Meta = { modes: {}, links: {} };
+  const parts = [{ at, own }, ...mirrored].map(({ at, own }) => ({ prefix: at + "/", own }));
   const each = (meta: Meta, of: <T>(record: Readonly<Record<string, T>>) => Record<string, T>): Meta => ({ modes: of(meta.modes), links: of(meta.links) });
-  const pick = (meta: Meta, inside: boolean): Meta => each(meta, (record) => Object.fromEntries(Object.entries(record).filter(([path]) => path.startsWith(under) === inside).map(([path, value]) => [inside ? path.slice(under.length) : path, value])));
-  const words = (meta: Meta | undefined): string => JSON.stringify([meta?.modes ?? {}, meta?.links ?? {}].map((record) => Object.entries(record).sort(([a], [b]) => (a < b ? -1 : 1))));
-  let read: readonly (Meta | undefined)[] = [];
+  const below = (meta: Meta, prefix: string): Meta => each(meta, record => Object.fromEntries(Object.entries(record)
+    .filter(([path]) => path.startsWith(prefix)).map(([path, value]) => [path.slice(prefix.length), value])));
+  const words = (meta: Meta): string => JSON.stringify([meta.modes, meta.links].map(record => Object.entries(record).sort(([a], [b]) => a < b ? -1 : 1)));
+  let parent = empty, combined = empty;
+  let records: Meta[] = [];
   return {
     ...store,
-    readMeta: async (signal) => {
-      const [all, mine] = read = await Promise.all([store.readMeta(signal), own.readMeta(signal)]);
-      if (!all && !mine) return undefined;
-      const rest = pick(all ?? { modes: {}, links: {} }, false);
-      const inside = each(mine ?? { modes: {}, links: {} }, (record) => Object.fromEntries(Object.entries(record).map(([path, value]) => [under + path, value])));
-      return { modes: { ...rest.modes, ...inside.modes }, links: { ...rest.links, ...inside.links } };
+    readMeta: async signal => {
+      const [all, ...read] = await Promise.all([store.readMeta(signal), ...parts.map(part => part.own.readMeta(signal))]);
+      parent = all ?? empty;
+      records = read.map(record => record ?? empty);
+      const modes = new Map(Object.entries(parent.modes)), links = new Map(Object.entries(parent.links));
+      for (const [i, { prefix }] of parts.entries()) {
+        for (const [path, mode] of Object.entries(records[i]!.modes)) {
+          links.delete(prefix + path);
+          modes.set(prefix + path, mode);
+        }
+        for (const [path, target] of Object.entries(records[i]!.links)) {
+          modes.delete(prefix + path);
+          links.set(prefix + path, target);
+        }
+      }
+      combined = { modes: Object.fromEntries(modes), links: Object.fromEntries(links) };
+      return all || read.some(Boolean) ? combined : undefined;
     },
-    meta: async (meta) => {
-      for (const [to, next, was] of [[store, pick(meta, false), read[0]], [own, pick(meta, true), read[1]]] as const) {
-        if (words(next) === words(was)) continue;
-        const wrote = await to.meta(next);
+    meta: async (meta, changed) => {
+      for (const [i, { prefix, own }] of parts.entries()) {
+        if (changed && ![...changed].some(path => path.startsWith(prefix))) continue;
+        const next = below(meta, prefix);
+        if (!changed && words(next) === words(below(combined, prefix))) continue;
+        if (words(next) === words(records[i] ?? empty)) continue;
+        const wrote = await own.meta(next);
         if (!wrote.ok) return wrote;
       }
-      return ok(undefined);
+      const agent = each(meta, record => Object.fromEntries(Object.entries(record).filter(([path]) => !path.startsWith(at + "/"))));
+      return words(agent) === words(parent) ? ok(undefined) : store.meta(agent);
     },
   };
 }
 
 /** `store`, an agent's folder on the disk, as run `runId`'s computer keeps a copy of it: its part, and of that the run's
  *  own changes. Every other layer goes over this one, so what is known of a file is what landed. */
-export function sharedStore(store: FolderStore, runId: string, { list, own, isLink, leftOut, ...now }: Pick<Shared, "list" | "own"> & DiskNow & {
+export function sharedStore(store: ChangingStore, runId: string, { list, own, isLink, leftOut, updating, ...now }: Pick<Shared, "list" | "own"> & DiskNow & {
+  updating: NonNullable<ChangingStore["updating"]>;
   /** Whether the file the disk lists at `path` is a link there. */
   isLink(path: string): Promise<boolean>;
   /** Told how many links no record names, where there are any. */
   leftOut(count: number): void;
 }): FolderStore & { readonly shared: Shared } {
-  const part = runPart(store, runId);
+  const part = runPart(store, runId, updating);
   const had = nothingHad();
   const takes = partOf(runId);
   // A link the disk lists as a file takes no file's bytes.
