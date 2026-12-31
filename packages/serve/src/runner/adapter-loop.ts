@@ -62,7 +62,7 @@ import { landedNote } from "./final-sync.js";
 import { cliStoppedAnswer, type ComputerNote, computerNoteRow, dueComputerNotes, lostNote, piComputerNote, piStoppedAnswer, rowWords, stoppedNote } from "./loop/computer-notes.js";
 import { cutWordsOf, lookAtLeftCommands } from "./loop/cut-commands.js";
 import { observeTrace } from "./loop/observe.js";
-import { codexPromptAtTakeover } from "./loop/codex-prompt.js";
+import { codexAnswerAtTakeover, codexPromptAtTakeover } from "./loop/codex-prompt.js";
 import { messageEntries, unansweredMessages } from "./loop/unanswered.js";
 import { createTurnMessages, deferUntilRunEnd, deliveryRace, openAsk, orderedSteers, steerFailure, writesCliMessage, type TurnEnd } from "./loop/turn-messages.js";
 import { answeredPauseOf, foldCapRaiseState } from "./cap-raise-state.js";
@@ -4809,6 +4809,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         if (recorded?.keySpent) spentKey = recorded.keySpent;
         if (recorded?.usageStale) staleReads = 1;
         const fromRecord = recorded ? Promise.resolve(recorded) : undefined;
+        if (ownTurn && !recorded && record?.openTurn()) {
+          const answer = await codexAnswerAtTakeover(atOpen, spec.session.key, session!, gate.journal, context);
+          if (answer !== undefined) record.onEvent({ type: "text", delta: answer, found: true });
+        }
         holding = fromRecord !== undefined;
         /** The claim takes up a turn an earlier one began: what was pressed in it is not known here. */
         const takenUp = recorded !== undefined || (!followedUp && session!.state === "open_turn");
