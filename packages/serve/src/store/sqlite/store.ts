@@ -47,7 +47,7 @@ import {
   RevisionMoved, SignInHandedTo, SignInMissing, type SignIns, type SignInRow, type SignInTombstoneRow, type ViewerKind,
   type AttemptCause, type ComputerIntervalRow, type ComputerIntervals, type ComputerOwedRow, type OwedPrice, type RunAttemptRow, type RunAttempts, type ComputerLedger, type ComputerLedgerRow, type PairedComputerRow, type PairedComputers, type DeviceOwner, type OwnedComputerRow, type OwnedComputers, RUN_CHANGES_PAGE, type RunChangeCursor,
   OBSERVATION_MEASUREMENT_PREFIX, type ImportedTemplates, type MintedTokenRow, type MintedTokens, type SecureRewrite, type SettingsGuard, type McpGuard,
-  DRAIN_HAND_BACK_HELD_MS, KEPT_PREFIX, UNSAVED_PREFIX, KEEP_FOR, KEEP_END, SAVE_TIME, type KeepReasons, remaining, RUNNER_DRAIN_PREFIX, RUNNER_ROWS_KEPT_MS, RUNNER_STALE_MS, type RunnerRow, type Runners, tombstoneMetrics,
+  DRAIN_HAND_BACK_HELD_MS, KEPT_PREFIX, UNSAVED_PREFIX, atOnceKey, KEEP_FOR, KEEP_END, SAVE_TIME, type KeepReasons, remaining, RUNNER_DRAIN_PREFIX, RUNNER_ROWS_KEPT_MS, RUNNER_STALE_MS, type RunnerRow, type Runners, tombstoneMetrics,
   type RenewResult, agentComputerHoldKey, agentComputerRecordKey, endedReason, stopHolds,
 } from "../store.js";
 import { dropToolContent, toolAdmissions } from "../tool-admission.js";
@@ -1322,7 +1322,7 @@ async function eraseSaveLaunch(tx: Tx, runId: string): Promise<void> {
  *  (Runs.remove) both drop. A table added for a run's content goes here, so neither path leaves it behind. */
 async function dropRunContent(tx: Tx, runId: string, at: number, purge = false): Promise<void> {
   await eraseSaveLaunch(tx, runId);
-  await tx.run("DELETE FROM settings WHERE key IN (?, ?, ?)", KEEP_FOR + runId, KEEP_END + runId, SAVE_TIME + runId);
+  await tx.run("DELETE FROM settings WHERE key IN (?, ?, ?, ?)", KEEP_FOR + runId, KEEP_END + runId, SAVE_TIME + runId, atOnceKey(runId));
   await dropToolContent(tx, runId, purge);
   for (const table of PI_TABLES) await tx.run(`DELETE FROM ${table} WHERE run_id = ?`, runId);
   await dropTimeEvidence(tx, runId);

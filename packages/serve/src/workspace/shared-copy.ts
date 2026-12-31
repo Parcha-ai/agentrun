@@ -62,6 +62,7 @@ export function runPart(store: FolderStore, runId: string): FolderStore {
 export interface HadList {
   read(): Promise<unknown>;
   write(list: string): Promise<void>;
+  remove?(): Promise<void>;
 }
 type Listed = { readonly v: 1; readonly known: SyncKnown; readonly files: readonly (readonly [string, Held])[]; readonly dirs: readonly string[]; readonly meta: Had["meta"] };
 
@@ -156,6 +157,7 @@ export function sharedStore(store: FolderStore, runId: string, { list, own, ...n
   const { putStream } = mine;
   return {
     ...mine,
+    ...(store.removeMeta ? { removeMeta: store.removeMeta.bind(store) } : {}),
     put: (path, body) => (takes(path) ? mine : part).put(path, body),
     ...(putStream === undefined ? {} : { putStream: (path: string, size: number, chunks: AsyncIterable<Uint8Array>) => (takes(path) ? putStream : part.putStream!).call(part, path, size, chunks) }),
     remove: (path, type) => (takes(path) ? mine : part).remove(path, type),

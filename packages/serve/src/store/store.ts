@@ -2604,6 +2604,8 @@ export type SaveTime = { id: string; provider: string; since: number; resumed?: 
 export const remaining = (note: KeepReasons, at: number, early: boolean) =>
   Object.fromEntries(Object.entries(note.for).filter(([name, until]) => (!early || name === "files") && Number.isSafeInteger(until) && until > at));
 export const UNSAVED_PREFIX = "computer_unsaved_keep:";
+export const besideNoteOf = (runId: string): string => `computer_unsaved_beside:${runId}:`;
+export const atOnceKey = (runId: string): string => `${besideNoteOf(runId)}now`;
 
 /** Every runner's word that it is there (runner/presence.ts). */
 export interface Runners {

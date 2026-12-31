@@ -364,7 +364,7 @@ test("a legacy keep survives cleanup until its original deadline", async t => {
   assert.deepEqual(one.account.calls.at(-1), ["delete", id]);
 });
 
-async function sharedKeep(t) {
+async function sharedKeep(t, initial = {}) {
   const { saveArchilSettings, storeAgentDisk } = await import("../dist/archil-settings.js");
   const { runFolderStore } = await import("../dist/workspace/server-run-workspace.js");
   const { agentKey } = await import("../dist/workspace/paths.js");
@@ -372,6 +372,7 @@ async function sharedKeep(t) {
   await saveArchilSettings(store, { region: "aws-us-east-1", s3Url: "https://s3.example.org" });
   await storeAgentDisk(store, "acme", { diskId: "dsk-0000000000000fa0" });
   const root = agentKey("acme") + "/", put = (path, value) => disk.files.set(root + path, Buffer.from(value));
+  for (const [path, body] of Object.entries(initial)) put(path, body);
   put("changed", "old");
   put("gone", "old");
   put("runs/other/work/private", "other");
@@ -447,4 +448,66 @@ test("shared copy stays not_saved when this run's own write fails", async t => {
   assert.ok(folderSyncFailedOf(await one.entries()));
   assert.equal((await one.row()).id, "c1");
   assert.deepEqual(one.files().slice(1, 5), ["newer", undefined, "other", "person"]);
+});
+
+for (const [owner, path, how] of [
+  ["run", "plan.txt", "remove"], ["run", "runs/run-1/work/plan.txt", "remove"],
+  ["run", "runs/run-1/sync.json", "remove"], ["run", "runs/run-1/copy.json", "remove"],
+  ["run", "agent.sync.json", "remove"], ["agent", "plan.txt", "remove"], ["agent", "agent.sync.json", "remove"],
+  ["run", "plan.txt", "purge"], ["agent", "plan.txt", "purge"],
+]) test(`shared late write of ${path} during ${owner} ${how} respects file ownership`, async t => {
+  const { chmodSync } = await import("node:fs");
+  const { agentKey } = await import("../dist/workspace/paths.js");
+  const own = "runs/run-1/work/plan.txt", root = agentKey("acme") + "/";
+  const one = await sharedKeep(t, { "plan.txt": "before", [own]: "before" });
+  const { account, disk, store } = one, put = disk.putObject.bind(disk);
+  for (const name of ["plan.txt", own]) {
+    account.plant.file("/workspace/" + name, "landed");
+    chmodSync(account.plant.at("/workspace/" + name), 0o755);
+  }
+  const sync = root + "runs/run-1/sync.json", copy = root + "runs/run-1/copy.json";
+  disk.files.set(sync, Buffer.from('{"modes":{},"links":{}}'));
+  let landed;
+  t.mock.method(disk, "putObject", async (key, bytes) => {
+    if (key !== root + path) return put(key, bytes);
+    await store.runs[how]("run-1");
+    if (owner === "agent") {
+      await store.agents[how]("acme");
+      disk.files.clear();
+    }
+    await put(key, bytes);
+    landed = Buffer.from(disk.files.get(key)).toString();
+  });
+  await one.save();
+  assert.ok(landed, "the target write landed after deletion");
+  if (owner === "agent") assert.deepEqual([...disk.files.keys()], []);
+  else {
+    if (path === "plan.txt") assert.equal(Buffer.from(disk.files.get(root + path) ?? []).toString(), "landed");
+    if (path === "agent.sync.json") assert.equal(Buffer.from(disk.files.get(root + path) ?? []).toString(), landed);
+    if (path === own) assert.equal(disk.files.has(root + own), false);
+    assert.equal(one.files()[3], "other");
+    assert.deepEqual([disk.files.has(sync), disk.files.has(copy)], [false, false]);
+  }
+});
+
+test("a refused list cleanup cannot block undoing a late run file", async t => {
+  const path = "runs/run-1/work/plan.txt", one = await sharedKeep(t, { [path]: "before" });
+  const { disk, store } = one, put = disk.putObject.bind(disk), remove = disk.deleteObject.bind(disk);
+  one.account.plant.file("/workspace/" + path, "landed");
+  let file, refused = false;
+  t.mock.method(disk, "putObject", async (key, bytes) => {
+    if (key.endsWith("/" + path)) await store.runs.remove("run-1");
+    await put(key, bytes);
+    if (key.endsWith("/" + path)) file = key;
+  });
+  t.mock.method(disk, "deleteObject", async key => {
+    if (key.endsWith("/sync.json")) {
+      refused = true;
+      throw new Error("disk unavailable");
+    }
+    return remove(key);
+  });
+  await one.save();
+  assert.ok(file && refused);
+  assert.equal(disk.files.has(file), false);
 });

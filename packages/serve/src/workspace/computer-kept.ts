@@ -54,7 +54,7 @@
 // by its id (an exec vendor's sandbox, a phone) is not pinned, and moves.
 import { createHash, randomUUID } from "node:crypto";
 import { type ComputerProvider, connectOf, DAEMON_METHODS, type MountKind, type ProviderEntry } from "@parcha/agentrun-computer";
-import { type Claim, FINAL_STATES, KEPT_PREFIX, UNSAVED_PREFIX, KEEP_FOR, KEEP_END, SAVE_TIME, type SaveTime, type KeepReasons, remaining, RUNNER_STALE_MS, type Runners, type RunRow, type Settings, type Store } from "../store/store.js";
+import { type Claim, FINAL_STATES, KEPT_PREFIX, UNSAVED_PREFIX, besideNoteOf, atOnceKey, KEEP_FOR, KEEP_END, SAVE_TIME, type SaveTime, type KeepReasons, remaining, RUNNER_STALE_MS, type Runners, type RunRow, type Settings, type Store } from "../store/store.js";
 import type { DialHandover } from "../dial-handover.js";
 import { logLine } from "../print.js";
 import { type KeptEndDecision, keptEvents } from "./run-computer-event.js";
@@ -230,7 +230,6 @@ export async function unsavedSealed(settings: Pick<KeptSettings, "get">, key: st
 
 /** What is kept beside that note, each under its own key: a path of the folder a person wrote or removed on the disk
  *  since (leftToPerson). */
-const besideNoteOf = (runId: string): string => `computer_unsaved_beside:${runId}:`;
 const LEFT = "left:";
 
 /** Takes the note off, and what is beside it: that keep is over. */
@@ -316,11 +315,10 @@ export async function keptPastEnd(settings: Pick<KeptSettings, "get">, run: RunR
 export const savedByRunner = (kept: Kept): boolean => kept.taking === kept.epoch && kept.taker?.saving === true;
 
 /** Immediate cancellation applies only to this run's start. */
-const nowKeyOf = (runId: string): string => `${besideNoteOf(runId)}now`;
-export const askAtOnce = (run: Pick<RunRow, "id" | "startedAt">) => ({ [nowKeyOf(run.id)]: { started: run.startedAt } });
+export const askAtOnce = (run: Pick<RunRow, "id" | "startedAt">) => ({ [atOnceKey(run.id)]: { started: run.startedAt } });
 export const endsAtOnce = async (settings: Pick<KeptSettings, "get">, runId: string, startedAt: number | undefined): Promise<boolean> =>
-  ((await settings.get(nowKeyOf(runId))) as { started?: unknown } | null | undefined)?.started === startedAt && startedAt !== undefined;
-export const forgetAtOnce = (settings: Pick<KeptSettings, "remove">, runId: string): Promise<unknown> => settings.remove(nowKeyOf(runId));
+  ((await settings.get(atOnceKey(runId))) as { started?: unknown } | null | undefined)?.started === startedAt && startedAt !== undefined;
+export const forgetAtOnce = (settings: Pick<KeptSettings, "remove">, runId: string): Promise<unknown> => settings.remove(atOnceKey(runId));
 
 /** Fence the saver without interrupting the next claim. */
 export async function endUnsavedNow(settings: Pick<KeptSettings, "get" | "replaceIf">, run: Pick<RunRow, "agentId" | "id" | "epoch" | "startedAt">): Promise<void> {

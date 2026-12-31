@@ -14,7 +14,7 @@ import { folderBack } from "./shared-copy.js";
 import { fencedStore, FINAL_SYNC_MS, type FolderStore, leavingStore, quotedName } from "./synced-folder.js";
 export type KeptSaved = "saved" | "not_saved" | "taken_back" | "none";
 export interface KeptSaveDeps {
-  readonly store: { readonly settings: KeptSettings; readonly triggers?: Pick<Store["triggers"], "list" | "pending" | "wakesAtHost">; readonly runs: Pick<Store["runs"], "get" | "folderSavedAfterEnd" | "endKeptSave">; readonly sealedKeys: Pick<Store["sealedKeys"], "clock">; readonly runners?: Pick<Store["runners"], "live"> };
+  readonly store: { readonly agents?: Pick<Store["agents"], "get">; readonly settings: KeptSettings; readonly triggers?: Pick<Store["triggers"], "list" | "pending" | "wakesAtHost">; readonly runs: Pick<Store["runs"], "get" | "folderSavedAfterEnd" | "endKeptSave">; readonly sealedKeys: Pick<Store["sealedKeys"], "clock">; readonly runners?: Pick<Store["runners"], "live"> };
   readonly providerOf: (id: string, region?: string) => Promise<ComputerProvider | undefined>;
   readonly folderOf: (run: RunRow) => Promise<FolderStore | undefined>;
   /** Combine runner secrets and sealed launch values. Refuse a save if either is unreadable. */
@@ -193,22 +193,36 @@ async function copied(deps: KeptSaveDeps, run: RunRow, kept: Kept, provider: Com
       const [now, ours] = await Promise.all([runs.get(run.id), stillKept(settings, run.id, kept)]);
       return ours && over(now) && now.epoch === run.epoch && now.startedAt === run.startedAt;
     };
-    // A write sent before a purge can finish after the disk was cleared. Undo just that
-    // object, including streamed files and sync metadata. A reopened run owns its files.
-    const sent = async (write: ReturnType<FolderStore["put"]>, undo: () => Promise<unknown>) => {
+    // A late write belongs to the run in a private copy. In a shared copy only its own subtree
+    // and the two run records go with it. Never infer an agent deletion from a missing run.
+    const { shared, putStream } = disk;
+    const undo = async (path: string | undefined, type: "file" | "dir") => {
+      if (shared && !path?.startsWith(`runs/${run.id}/`)) {
+        const { agents } = deps.store;
+        if (!agents) return;
+        const agent = await agents.get(run.agentId);
+        if (agent && agent.purgedAt == null) return;
+      }
+      if (path === undefined) await disk.removeMeta?.();
+      else await disk.remove(path, type);
+    };
+    const sent = async <T extends { readonly ok: boolean } | void>(write: Promise<T>, path?: string, type: "file" | "dir" = "file"): Promise<T> => {
       const result = await write;
-      if (result.ok && gone(await runs.get(run.id))) await undo();
+      if (result?.ok === false || !gone(await runs.get(run.id))) return result;
+      // Finish each independent removal even if another one fails.
+      const removed = await Promise.allSettled([undo(path, type), shared?.own.removeMeta?.(), shared?.list.remove?.()]);
+      const failed = removed.find(one => one.status === "rejected");
+      if (failed) throw failed.reason;
       return result;
     };
-    const { putStream } = disk;
     const guarded: FolderStore = {
       entries: (page) => disk.entries(page), read: (...args) => disk.read(...args), readMeta: signal => disk.readMeta(signal),
-      ...(disk.shared ? { shared: disk.shared } : {}),
-      put: (path, body) => sent(disk.put(path, body), () => disk.remove(path, "file")),
-      ...(putStream && { putStream: (path, size, chunks) => sent(putStream.call(disk, path, size, chunks), () => disk.remove(path, "file")) }),
-      mkdir: path => sent(disk.mkdir(path), () => disk.remove(path, "dir")),
+      ...(shared ? { shared: { ...shared, list: { read: shared.list.read, write: (list: string) => sent(shared.list.write(list)) } } } : {}),
+      put: (path, body) => sent(disk.put(path, body), path),
+      ...(putStream && { putStream: (path, size, chunks) => sent(putStream.call(disk, path, size, chunks), path) }),
+      mkdir: path => sent(disk.mkdir(path), path, "dir"),
       remove: (path, type) => disk.remove(path, type),
-      meta: meta => sent(disk.meta(meta), async () => disk.removeMeta?.()),
+      meta: meta => sent(disk.meta(meta)),
     };
     // Reconciling a shared copy can change the computer too. A new turn may already be working there.
     const computer: ComputerClient = disk.shared ? {

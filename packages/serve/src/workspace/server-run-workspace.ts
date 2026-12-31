@@ -146,7 +146,10 @@ export async function runFolderStore(store: Pick<Store, "runs" | "settings" | "s
   if (!location) return undefined;
   const { disk, tell } = await serverDiskOf(store, run.id, location, settings, options);
   const copies = launch.oneFileSystem && { key: agentKey(run.agentId), runId: run.id, places: copiedPlaces(run.agentId, run.id) };
-  return archilWorkspace(disk, runKey(run.agentId, run.id), { tell, ...(copies ? { copies } : {}) }).syncStore();
+  return archilWorkspace(disk, runKey(run.agentId, run.id), {
+    tell,
+    ...(copies ? { copies } : {}),
+  }).syncStore();
 }
 
 /** The server's handle on disk `diskId` for reads of run `runId`'s files: the account key by the one resolver
