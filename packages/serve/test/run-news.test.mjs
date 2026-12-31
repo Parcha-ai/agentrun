@@ -547,6 +547,19 @@ test("a lead at rest says how many workers wait for their person, once none is a
   assert.deepEqual(await shown(), { workers: 2 });
 });
 
+test("a lead at rest counts a worker its host paused at its question among those that wait, until that worker is cancelled", { timeout: 200_000 }, async (t) => {
+  const one = await leading(t, asking);
+  const asks = await one.worker([["ask_person", { question: "Which colour?" }]], { tools: ["ask_person"] });
+  await follow(one.api, asks, ["input_required"], { deadlineMs: 60_000 });
+  const waiting = async () => (await one.read()).team.waiting;
+  await until(async () => (await waiting()) === 1, 60_000, "it asks");
+  assert.equal((await one.api("POST", `/runs/${asks}/stop?pause=question`)).body.stopped, true);
+  await until(async () => (await one.store().runs.get(asks)).state === "stopped", 60_000, "its turn is over");
+  assert.equal(await waiting(), 1);
+  assert.ok((await one.owner("POST", `/runs/${asks}/cancel`)).status < 300);
+  await until(async () => (await waiting()) === undefined, 60_000, "it asks nobody any more");
+});
+
 test("a worker stopped as it stands at its spend cap is told as that wait, once, and its list says it waits", { timeout: 300_000 }, async (t) => {
   const one = await leading(t, { faux: FAUX_PRICED, leadCap: 0, cap: 0.05 });
   const gate = join(await scratch(t), "go");
