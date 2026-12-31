@@ -220,9 +220,9 @@ async function lostClaimRun(t, { capped }) {
     gone.abort();
     ended = true;
     for (const letGo of hung.splice(0)) letGo();
-    await b?.close();
     try {
-      await runs.ended();
+      // A killed already is closed: its close then does nothing and waits for nothing.
+      await Promise.all([a.close(), b?.close()]).finally(() => runs.ended());
     } finally {
       await release(opened);
       rmSync(work, { recursive: true, force: true });
