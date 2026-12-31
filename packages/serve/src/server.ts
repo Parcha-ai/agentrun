@@ -171,6 +171,7 @@ import { existingComputerKnown, filesFromRunKnown, noteOwnRunner, sandboxCapabil
 import { openRoundsOf } from "./learning-rounds.js";
 import { archiveRun, cancel, cancelStart, type HostDriven, hostDrivenOf, prepareLaunch, raiseBudgets, raiseCap, openRunStatus, refuseOpenRun, refuseReplayedOpenRun, runExists, type StartDeps, type StartedRun, type StartOptions, startRun } from "./runs-over-store.js";
 import { hostCapIssues, hostCapOf } from "./host-cap.js";
+import { PAUSES } from "./host-pause.js";
 import { capOfBody, ceilingIssues, type KnownProviders, limitsBody, limitsIssues } from "./run-limits.js";
 import { warnSchemaUnread } from "./store-schema-warning.js";
 import { factsOverStore, lookingBackEnd, momentOverStore, summaryOverStore, timelineOverStore, type ViewDeps, statusOverStore, viewOverStore, withheldOverStore } from "./store-view.js";
@@ -1303,6 +1304,8 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
      *  takes `limits.rates` (rates/1, run-limits.ts rateOfLimits), the host's multiplier for each provider's charges, so
      *  its cap and allowances are the host's dollars. */
     budgets: { limits: false, allowances: true, tool_providers: [...TOOL_PROVIDERS], raises: true, cap_pricing: true, ceiling: true, pane_ceiling: true, rates: true, allowances_used: true, host_cap: true, host_cap_with_caller: true },
+    /** What the server's host may pause a run for (host-pause.ts): it sends no other. */
+    runs: { host_pause: [...PAUSES] },
     regions: [{ id: "local", jurisdiction: null, state: "live" }],
     /** This server's own: where its OpenAPI document is, beside this one. */
     links: { openapi: "/v2/openapi.json" },
@@ -2526,7 +2529,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // An unscoped read or start uses the agent's workspace, just as the pane's claim does.
   const workspaceDiskForAgent = async (agentId: string, defaultRegion: string) =>
     workspaceDiskOf(store, workspaceNow() ?? (await store.agents.workspace(agentId)) ?? null, defaultRegion, archilRegions);
-  const archil = createArchilRoutes({ store, sealKey, env: archilEnv, ...(options.archilControl ? { control: options.archilControl } : {}) });
+  const archil = createArchilRoutes({ store, sealKey, signIns: () => signIns, env: archilEnv, ...(options.archilControl ? { control: options.archilControl } : {}) });
   /** Where a run of `revision` has its shell (shellOf): its computer setting as the claim reads it (computer-for-claim.ts
    *  settingOf), else its place's computer, else the place its run would resolve to (fallbackPlace). The agent's tool
    *  list reads it, so a tool of bash's family the run would not have shows unavailable (tool-plane.ts shellUnavailable). */
