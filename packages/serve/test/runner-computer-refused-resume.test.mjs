@@ -24,7 +24,7 @@ const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
 const { RUN_COMPUTER_REFUSED_RESUMES } = await import("../dist/runner/run-death.js");
 const { claimComputer } = await import("../dist/workspace/index.js");
-const { viewOverStore } = await import("../dist/store-view.js");
+const { refusedMessagesOf, viewOverStore } = await import("../dist/store-view.js");
 const { cancel, stop } = await import("../dist/runs-over-store.js");
 const { setHeld } = await import("../dist/runner/held.js");
 const { wakeTarget } = await import("../dist/run-wakes.js");
@@ -405,7 +405,7 @@ test("a wake whose turn is refused its computer twice at the claim is told once 
   const entries = await journalEntries(run.server.readJournal(RUN), BACKGROUND_CONTEXT);
   const refusals = entries.filter((entry) => refusalOf(entry));
   assert.deepEqual(refusals.map(({ kind, data }) => [kind, data.summary, data.refused]), [1, 2].map(() => ["agentrun.phase", OURS, { reason: "capacity" }]));
-  assert.deepEqual([...new Set(entries.map(({ kind }) => kind))].filter((kind) => /computer/.test(kind)), ["agentrun.computer.made"]);
+  assert.deepEqual([...new Set(entries.map(({ kind }) => kind))].filter((kind) => /computer/.test(kind)).sort(), ["agentrun.computer.made", "agentrun.computer_note"]);
   assert.equal(JSON.stringify(requests[1].messages).split("Wake 1.").length - 1, 1);
   assert.equal((await served(run)).status, "completed");
 });
@@ -448,7 +448,7 @@ async function restingRun(t, script) {
 }
 
 test("a run that wakes itself rests once its computer stays refused; its wakes in that outage ask no model, and the first with a computer goes on", { timeout: 120_000 }, async (t) => {
-  const { run, requests } = await restingRun(t, [{ say: "looked" }, { say: "looked again" }]);
+  const { run, requests } = await restingRun(t, [1, 2, 3, 4, 5, 6].map((n) => ({ say: `looked ${n}` })));
   for (let n = 1; n <= 5; n += 1) {
     const asked = run.docker.asked.length;
     await wake(run, n);
@@ -462,21 +462,21 @@ test("a run that wakes itself rests once its computer stays refused; its wakes i
   await new Promise((resolve) => setTimeout(resolve, 300));
   assert.equal((await run.server.runs.get(RUN)).state, "stopped");
   assert.deepEqual(await refusedOf(), [...[1, 2, 3, 4, 5].map((n) => [`own-${n}`, TOLD_AT_NEXT_OPENING]), ["person-1", NEVER_DELIVERED]]);
-  assert.deepEqual((await served(run)).refused_messages.map((one) => one.message_id), ["person-1"], "a wake that waits is no message to send again");
+  assert.deepEqual(refusedMessagesOf(await run.server.refusedMessages(RUN), (words) => words).map((one) => one.message_id), ["person-1"], "a wake that waits is no message to send again");
   assert.deepEqual(await firingOf(run, 1), ["skipped", TOLD_AT_NEXT_OPENING], "the wake's own row says that the run was not told");
   run.docker.refuse = 0;
   await wake(run, 6);
   await run.settled("ended");
   assert.equal((await served(run)).status, "completed");
-  assert.equal(requests.length, 3, "one request once the computer was there");
-  const told = JSON.stringify(requests[2].messages);
+  const told = JSON.stringify(requests.at(-1).messages);
   assert.deepEqual([...told.matchAll(/Wake (\d)\./g)].map(([, n]) => n), ["1", "2", "3", "4", "5", "6"], "each wake is told once, in order");
+  assert.equal(requests.length, 8, "one request for each, as for any messages that wait");
   assert.doesNotMatch(told, /And now/, "a message that was refused is not told later");
   assert.deepEqual(await firingOf(run, 1), ["sent", null]);
 });
 
 test("of a wake by the clock only the newest waits for the run's next opening, and one put to rest meanwhile is told no more", { timeout: 120_000 }, async (t) => {
-  const { run, requests } = await restingRun(t, [{ say: "looked" }]);
+  const { run, requests } = await restingRun(t, [{ say: "looked" }, { say: "looked again" }]);
   const refusedAgain = async (n, of) => {
     const asked = run.docker.asked.length;
     await wake(run, n, of);

@@ -475,7 +475,7 @@ const firingOf = (body: string): readonly [string, string] | undefined => {
 
 /** The untaken messages of the run's own wakes, and its team's, kept for its next opening (tellHeld): each one's firing says
  *  that the run was not told. Of a wake that comes by the clock only the newest is kept, however long the run rests. */
-async function holdWakes(tx: Pick<SqliteExecutor, "run" | "all">, runId: string, now: number, dialect: Dialect): Promise<void> {
+async function holdWakes(tx: Pick<SqliteExecutor, "run" | "get" | "all">, runId: string, now: number, dialect: Dialect): Promise<void> {
   for (const { id, body } of await tx.all<{ id: number; body: string }>(`SELECT id, body FROM commands WHERE run_id = ? AND taken_at IS NULL AND refused IS NULL AND kind = 'steer' AND ${wakeOrTeamMessage(dialect)} ORDER BY id`, runId, WAKE_OPENS)) {
     await tx.run("UPDATE commands SET taken_at = ?, refused = ? WHERE id = ? AND run_id = ?", now, TOLD_AT_NEXT_OPENING, id, runId);
     const firing = firingOf(body);
