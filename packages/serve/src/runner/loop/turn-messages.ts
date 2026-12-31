@@ -2,11 +2,10 @@ import type { Context } from "@earendil-works/chord/context";
 import type { Conversation, EntryRecord, Harness, SubmissionRecord } from "@earendil-works/pi-durable";
 import type { AdapterSession, ModelRequest } from "@parcha/agentrun-kernel";
 import { IDLE_PAUSED_WORDS } from "../../idle-pause.js";
-import type { JournalReads } from "../../store/store.js";
 import { HOST_PHASE, type MessageOrigin, REQUEST_STARTED } from "../../timeline/index.js";
 import { durableWait } from "../../workflow/pi-versions.js";
 import { type AnswerData, type AskData, KINDS, type RaiseData } from "../journal-kinds.js";
-import { journalConversations, journalRecords } from "../journal-reader.js";
+import { journalConversations, journalEntries, journalTasks, type RecordReads } from "../journal-reader.js";
 import { commandRequest, type entriesOf, findData, type Gate, settleRace, writesEntry, writesSubmission } from "../loop.js";
 import type { Command, CommandOutcome } from "../loop-contract.js";
 
@@ -65,12 +64,12 @@ const endsOnPause = (entries: readonly EntryRecord[], questions: ReadonlySet<str
 /** Whether the run rests, by its record: it ends on a pause, and no call of pi's has begun and not ended. A call that waits
  *  for its answer is not at work, nor is any call it is nested in, nor the call of the sub-agent that made it. At its cap,
  *  a sub-agent waits as its run does, and so does the call it is of. */
-export async function restsAtPause(journal: JournalReads, context: Context): Promise<boolean> {
-  const { entries, tasks } = await journalRecords(journal, context);
+export async function restsAtPause(journal: RecordReads, context: Context): Promise<boolean> {
+  const entries = await journalEntries(journal, context);
   const questions = openQuestions(entries);
   const pause = endsOnPause(entries, questions);
   if (!pause) return false;
-  const calls = tasks.filter(({ kind }) => kind === "pi.tool");
+  const calls = (await journalTasks(journal, context)).filter(({ kind }) => kind === "pi.tool");
   const waits = new Set<number>();
   const asked = new Set([...questions, ...entries.flatMap(({ kind, data }) => (kind === KINDS.ask ? [(data as unknown as AskData).callId] : []))]);
   for (const { kind, data } of entries) if (kind === KINDS.answer) asked.delete((data as unknown as AnswerData).callId);

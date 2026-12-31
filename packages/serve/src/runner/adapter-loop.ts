@@ -6443,7 +6443,6 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // (neverWaits): the ask its park wrote is withdrawn with it.
     const byPerson = data.state === "stopped" || loopStop.snapshot.reason?.kind === "command" || specNow?.neverWaits !== undefined;
     // A cancel's calls read cancelled with their run; a stop's, withdrawn.
-    const atWorkNow = !cliRecord && stoppedByPerson(data) && !(await restsAtPause(theGate.journal, context));
     const unfinished = byPerson ? withdrawnAnswers(await entriesOf(theGate.journal, conversation.id, context), isoNow(), loopStop.snapshot.reason?.kind === "command" && loopStop.snapshot.reason.cancel ? "canceled" : "withdrawn") : [];
     // A CLI's call on the record from its gate and never sent (parked, or its runner gone before its send): its record ends
     // with the run's, in the same commit, saying it was not run (never interrupted: it never left). pi's nested calls
@@ -6469,13 +6468,15 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     /** A stop or a cancel of the run ends it here, so what this end cuts, it cut. */
     const { reason: endedOn } = loopStop.snapshot;
     const cutByAsk = data.state === "stopped" && endedOn?.kind === "command";
-    if (cutByAsk) data = { ...data, stopped: true, ...(!cliRecord && stoppedByPerson(data) && !endedOn.notByPerson ? { byPerson: true } : {}), ...(atWorkNow ? { atWork: true } : {}) };
+    if (cutByAsk) data = { ...data, stopped: true, ...(!cliRecord && stoppedByPerson(data) && !endedOn.notByPerson ? { byPerson: true } : {}) };
     if ((data.brokeOff || data.byItself) && (late?.kind === "command" || pressedNow())) data = { ...data, brokeOff: undefined, byItself: undefined };
     const ended = theGate.expect(writesEntry(KINDS.end), { run, ...(also.length ? { also } : {}), ...(take.length ? { take } : {}) });
     // A seal while the end is committed fails it before it is awaited: handled here, read by the await below.
     ended.catch(() => undefined);
     try {
       await on.commit(async (tx) => {
+        // Asked in the end's own commit, ahead of its writes: a message placed until then is on the record.
+        if (cutByAsk && !cliRecord && stoppedByPerson(data) && !(await restsAtPause(tx, context))) data = { ...data, atWork: true };
         for (const answer of withdrawn) await tx.appendEntry(conversation.id, { kind: KINDS.answer, data: answer as unknown as JsonValue });
         for (const callId of recordEnds) await tx.appendEntry(ends.conversationOf(callId), { kind: KINDS.callEnd, data: { callId, status: "refused", output: notRun, at: now() } as unknown as JsonValue });
         for (const callId of cutOpen) await tx.appendEntry(ends.conversationOf(callId), { kind: KINDS.callEnd, data: { callId, status: "interrupted", withRun: true, ...(cutByAsk && ends.startedHere(callId) ? { stopped: true } : {}), at: now() } as unknown as JsonValue });

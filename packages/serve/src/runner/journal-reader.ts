@@ -62,10 +62,17 @@ async function scanAll<T>(scan: (cursor: unknown) => Promise<{ items: readonly T
   }
 }
 
+/** The reads of a run's conversations, entries and tasks: a journal's, or those of a commit under way (Tx). */
+export type RecordReads = Pick<JournalReads, "scanConversations" | "scanEntries" | "scanTasks">;
+
+/** Every task of the run, in id order. */
+export const journalTasks = (journal: Pick<RecordReads, "scanTasks">, context: Context): Promise<TaskRecord<unknown, unknown, unknown>[]> =>
+  scanAll<TaskRecord<unknown, unknown, unknown>>((cursor) => journal.scanTasks({ order: "ascending" } as never, PAGE, cursor as never, context) as never);
+
 /** Every entry and task of the run: conversations in id order, each one's entries oldest first; tasks in id order. */
 export async function journalRecords(journal: JournalReads, context: Context): Promise<JournalRecords> {
   const entries = await journalEntries(journal, context);
-  const tasks = await scanAll<TaskRecord<unknown, unknown, unknown>>((cursor) => journal.scanTasks({ order: "ascending" } as never, PAGE, cursor as never, context) as never);
+  const tasks = await journalTasks(journal, context);
   const submissions = await journalSubmissions(journal, context);
   return { entries, tasks, submissions, ...(journal.keep !== undefined ? { keep: journal.keep } : {}) };
 }
@@ -93,18 +100,18 @@ export async function journalSubmissions(journal: JournalReads, context: Context
 
 /** Every entry of the run (the CLI record and pi's entries alike): its conversations and their entries, no task and no
  *  submission read, for a reader of entries alone (an ask, an answer). */
-export async function journalEntries(journal: JournalReads, context: Context): Promise<EntryRecord[]> {
+export async function journalEntries(journal: Pick<RecordReads, "scanConversations" | "scanEntries">, context: Context): Promise<EntryRecord[]> {
   const entries: EntryRecord[] = [];
   for await (const records of rawConversations(journal, context)) entries.push(...reportedTurns(records));
   return entries;
 }
 
 /** The run's conversations, in id order. */
-export const journalConversations = (journal: JournalReads, context: Context): Promise<ConversationRecord[]> =>
+export const journalConversations = (journal: Pick<RecordReads, "scanConversations">, context: Context): Promise<ConversationRecord[]> =>
   scanAll<ConversationRecord>((cursor) => journal.scanConversations({ order: "ascending" } as never, PAGE, cursor as never, context));
 
 /** Keep conversation boundaries, including across pages. A charge only corrects a turn of its own conversation. */
-export async function* rawConversations(journal: JournalReads, context: Context) {
+export async function* rawConversations(journal: Pick<RecordReads, "scanConversations" | "scanEntries">, context: Context) {
   for (const conversation of await journalConversations(journal, context)) {
     yield scanAll<EntryRecord>((cursor) => journal.scanEntries({ conversationId: conversation.id as ConversationId, order: "ascending" }, PAGE, cursor as never, context));
   }

@@ -27,8 +27,8 @@ after(closeOpenSessions);
  *  program could not use yet, sent while the turn worked ("before"), as the run went to rest ("park") or once it rested ("after"). `lost`: the runner
  *  the message woke is lost. `atOnce`: the answer comes right behind the message. `second`: another message waits behind it, sent at once or, `second: "rested"`, when the run has parked again. Then what the rest waits
  *  for comes (`refuses`: the program never takes the first message as a steer): an `answer` (approve, deny), a cancel or a stop, a raise, the next message. A run its stop ended has one more message (`next`), with
- *  `other` from another runner. `behind`: that message is sent right behind the stop. */
-async function restPlay(t, harness, { rest, when, lost = false, atOnce = false, second = lost, answer = "approve", refuses = false, other = false, behind = false }) {
+ *  `other` from another runner. `behind`: that message is sent right behind the stop. `slow`: the store takes its time over the first message. */
+async function restPlay(t, harness, { rest, when, lost = false, atOnce = false, second = lost, answer = "approve", refuses = false, other = false, behind = false, slow = false }) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "message-at-approval-"));
   const opened = await stores({ runners: 2, t });
   const { server } = opened;
@@ -53,8 +53,35 @@ async function restPlay(t, harness, { rest, when, lost = false, atOnce = false, 
   await server.flush?.();
   let shut = rest === "stale" || rest === "cap";
   let claims = 0;
+  let slowed = 0;
   const startOne = (n) => {
     const store = opened.runners[n];
+    // The message's write is under way until the run's record has been read once more after it, three seconds at most.
+    if (slow && n === 0) {
+      const open = store.journal.bind(store);
+      store.journal = (claim) => {
+        const journal = open(claim);
+        const read = Promise.withResolvers();
+        return new Proxy(journal, { get(target, key) {
+          const value = Reflect.get(target, key, target);
+          if (typeof value !== "function") return value;
+          if (key === "commit") return async (batches, ...rest) => {
+            if (!slowed && batches.flat().some((one) => one.type === "entry" && one.value.kind === "pi.user" && JSON.stringify(one.value).includes(WORDS))) {
+              slowed = 1;
+              await Promise.race([read.promise, new Promise((resolve) => setTimeout(resolve, 3_000))]);
+              slowed = 2;
+            }
+            return target.commit(batches, ...rest);
+          };
+          if (key === "scanTasks") return async (...args) => {
+            const page = await target.scanTasks(...args);
+            if (slowed === 1) read.resolve();
+            return page;
+          };
+          return value.bind(target);
+        } });
+      };
+    }
     const deps = {
       env: { ...program.env(llm.url), [DATA_ENV]: dir }, data: dir, store, sealKey: Buffer.alloc(32, 7), journal: (claim) => store.journal(claim),
       routeOf: async () => ({ model: "faux-1", provider: { api: "anthropic-messages", origin: llm.url, credential: () => `routecredential${"r".repeat(12)}` }, fetch: globalThis.fetch, price: () => 0.1, cost: { input: 0, output: 50, cacheRead: 0, cacheWrite: 0 }, outputCeiling: 1_000 }),
@@ -115,7 +142,7 @@ async function restPlay(t, harness, { rest, when, lost = false, atOnce = false, 
     const booked = new Set(turns("runner.turn"));
     const has = (words) => llm.seen.map((body) => body.split(words).length - 1);
     return {
-      sent: llm.seen.length, booked: booked.size, held: turns("runner.request").filter((turn) => !booked.has(turn)).length, words: has(WORDS).at(-1), second: has(SECOND).at(-1),
+      ...(slow ? { slowed } : {}), sent: llm.seen.length, booked: booked.size, held: turns("runner.request").filter((turn) => !booked.has(turn)).length, words: has(WORDS).at(-1), second: has(SECOND).at(-1),
       // What a message of a turn stopped at work is marked with: none at a run that rested.
       marked: has("stopped before any work").at(-1),
       rows: (await server.commands(RUN, 0)).filter((one) => one.kind === "steer").map((one) => (one.takenAt === null ? "waiting" : one.refused === null ? "taken" : "named")),
@@ -256,6 +283,11 @@ for (const harness of Object.keys(PROGRAMS)) describe(`${harness}: a parked run 
     assert.deepEqual([then.end, then.sent, then.booked, then.held, then.rows], ["stopped", 1, 1, 0, [had ? "taken" : "named"]]);
     assert.deepEqual([next.end, next.sent, next.booked, next.held, next.words, next.second, next.marked, next.rows.at(-1)], ["ended", 2, 2, 0, had, 1, had, "taken"]);
     if (had) assert.ok(next.order, "the stopped message stands before the next one");
+  });
+  if (harness === "pi") test("question, a stop right behind a message the store is slow to take: the message stays stopped, and the next one's request carries it, once, as stopped", { timeout: 120_000 }, async (t) => {
+    const { then, next } = await restPlay(t, harness, { rest: "question", when: "after", atOnce: true, answer: "stop", slow: true });
+    assert.deepEqual([then.end, then.sent, then.booked, then.held, then.rows, then.slowed], ["stopped", 1, 1, 0, ["taken"], 2]);
+    assert.deepEqual([next.end, next.sent, next.booked, next.held, next.words, next.second, next.marked, next.order, next.rows], ["ended", 2, 2, 0, 1, 1, 1, true, ["taken", "taken"]]);
   });
   if (harness === "pi") test("question, a stop right behind the message and another message right behind the stop: one request, the first as stopped and the second as it was sent", { timeout: 120_000 }, async (t) => {
     const { then } = await restPlay(t, harness, { rest: "question", when: "after", atOnce: true, answer: "stop", behind: true });
