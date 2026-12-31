@@ -81,6 +81,7 @@ denied tool touch /second/lost
 sh /helper checkin
 [ -z "$(ls -A /workspace)" ]
 `;
-	const ran = spawnSync("docker", ["run", "-i", "--rm", "--network", "none", "--cap-add", "SYS_ADMIN", "python:3.12-slim", "sh"], { input, encoding: "utf8", timeout: 60000 });
+	// Docker's default AppArmor profile refuses every mount, SYS_ADMIN or not.
+	const ran = spawnSync("docker", ["run", "-i", "--rm", "--network", "none", "--cap-add", "SYS_ADMIN", "--security-opt", "apparmor=unconfined", "python:3.12-slim", "sh"], { input, encoding: "utf8", timeout: 60000 });
 	assert.equal(ran.status, 0, ran.stdout + ran.stderr);
 });
