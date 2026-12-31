@@ -89,6 +89,7 @@ import { activeRun, costAgentic, costPersonStop, followableTurn, idleStoppedTurn
 import { personSteer, restoreWorkerStart, teamStarts } from "./team-start.js";
 import { applyRunPatch, BY_HAND_BEFORE, EXACT_COST_USD, ledgerPasses, nameUnanswered, opensAfterStop, recordLedger, refuseLeftovers, refuseMovedOn, RUN_COLUMNS, runOf, SIGN_IN_HANDED_LOCK, type RunRecord, waitAtPark } from "./run-patch.js";
 import { readOpenedAgain } from "./opened-again.js";
+import { withJournalPlace } from "./answer-at-stop.js";
 import { readableJson, readLaunch, readLaunchWithCensus, readLaunchWithCensusDigest, readLearningStarts, readSeededBefore, readUsageMetadata, rewriteLaunch, writeLaunch, writeKeptSealed, writeLaunchLearning, writeRecensus, writeLaunchSealed } from "./run-launch.js";
 import { canonical } from "../agent-body.js";
 import { fenced, transitionRunIn } from "../run-transition.js";
@@ -5081,6 +5082,7 @@ class SqliteStore implements Store, LeaseStore {
       // A keyed steer is for a run that is going: none lands on a parked one, save a run paused idle (idle-pause.ts),
       // which any message wakes. One sent as whatever the run takes (wakesParked) answers a parked run.
       const unparked = receipt && !wakesParked && kind !== "raise" && questionMark === undefined;
+      body = await withJournalPlace(tx, runId, kind, body);
       const inserted = await tx.step({
         // The run row read under the share lock: a command never lands while the run's end is in flight, to be left untaken
         // by an end that refused the run's leftover rows before it (the end waits for it, or it waits for the end).

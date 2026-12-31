@@ -36,6 +36,17 @@ describe("a run's page, the messages its run did not take", () => {
     expect(items[1]).toMatch(new RegExp(`${when("2026-11-11T10:00:11Z")}$`));
   });
 
+  it("shows the words of one a stop withdrew, to be sent again", () => {
+    const section = open(run([{ message_id: "m-1", reason: "The run was stopped, so it did not run.", content: "The north room.", refused_at: "2026-11-11T10:00:10Z" }]))!;
+    expect(section.textContent).toMatch(/so it did not run\..*The north room\..*m-1/);
+  });
+
+  it("shows only the reason, message id and time for a withdrawn device answer", () => {
+    const message = { message_id: "m-1", reason: "The run was stopped, so it did not run.", refused_at: "2026-11-11T10:00:10Z" };
+    const item = open(run([message]))!.querySelector("li")!;
+    expect(item.textContent).toBe(`${message.reason}Message ${message.message_id}, ${when(message.refused_at)}`);
+  });
+
   it.each([["none", []], ["no list, from an older server", undefined]])("says nothing with %s", (_, refused) => {
     expect(open(run(refused))).toBeNull();
   });

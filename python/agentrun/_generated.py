@@ -8917,10 +8917,14 @@ class RunFolderSyncFailed(_RunFolderSyncFailedRequired, total=False):
     left_out: int
 
 
-class RunRefusedMessagesItem(TypedDict):
+class _RunRefusedMessagesItemRequired(TypedDict):
     message_id: str
     reason: str
     refused_at: str
+
+
+class RunRefusedMessagesItem(_RunRefusedMessagesItemRequired, total=False):
+    content: str
 
 
 class RunComputerSilent(TypedDict):
