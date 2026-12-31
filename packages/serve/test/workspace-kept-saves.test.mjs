@@ -319,3 +319,28 @@ for (const [state, outcome] of [["ended", "completed"], ["failed"], ["stopped", 
     assert.equal(JSON.stringify(await one.entries()), before);
     assert.deepEqual([one.account.calls, await one.notes(), await one.row()], [GONE, [], undefined]);
   });
+
+for (const action of ["purge", "remove", "delete agent"]) test(`${action} ends another runner's busy save on its next look`, async t => {
+  const { storeOn } = await import("./store-helpers.mjs"), { sweepKept } = await import("../dist/workspace/computer-kept.js");
+  const target = await storeOn(t), one = await kept(t, { target, watchMs: KEEP_MS });
+  const { store } = await storeOn(t, { ...target, role: "runner" });
+  const sent = t.mock.method(one.disk, "putObject").mock, removed = t.mock.method(one.disk, "deleteObject").mock;
+  const last = call => call.arguments[0].endsWith("/last.txt");
+  const land = holding(t, one), saves = await runnerOf(t, one, "runner-b", {
+    store, sweep: only => sweepKept({ ...store, only, now: one.clock.now, providerOf: async () => one.account.provider }),
+  });
+  await until(async () => sent.calls.some(last) && (await one.row())?.taker?.saving, "no file sent");
+  assert.equal(await saver(one), "runner-b");
+  if (action === "delete agent") {
+    const { deleteExternalAgent } = await import("../dist/agent-delete.js"), empty = async () => {};
+    await deleteExternalAgent({ store: one.store, refuse: id => one.store.agents.archive(id, true), deleteLearning: empty,
+      forgetSignIns: empty, removeOwnComputer: empty, removeDisk: empty, forgetRun: empty, forgetAgent: empty }, "agent-1");
+    assert.equal(await one.store.agents.get("agent-1"), undefined);
+  } else await one.store.runs[action]("run-1");
+  assert.ok((await one.row()).until > one.clock.now);
+  await saves.look();
+  assert.deepEqual([one.account.calls, await one.row(), await one.notes()], [GONE, undefined, []]);
+  land();
+  await until(() => removed.calls.some(last), "no undo of the late write");
+  assert.equal(one.text("last.txt"), undefined);
+});

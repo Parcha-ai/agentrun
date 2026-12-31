@@ -6,6 +6,7 @@ import { logLine } from "../print.js";
 import { lostNote } from "../runner/final-sync.js";
 import type { Redact } from "../runner/redact.js";
 import { FINAL_STATES, RUNNER_STALE_MS, type RunRow, type Store } from "../store/index.js";
+import { KEEP_FOR } from "../store/store.js";
 import type { CopyLostNote } from "../store/journal/storage.js";
 import { bounded, deleteKept, dropUnsaved, endedOrRevoked, endingSave, endKept, type Kept, KEPT_DELETE_MS, KEPT_METHODS, keptBy, type KeptHolder, type KeptMountRevoke, type KeptSettings, keptPastEnd, leftPaths, readKept, recordedDaemon, savedByRunner, stillKept, takeForSave, type UnsavedNote, unsavedKeepKeyOf, unsavedKeepOver, unsavedRuns, unsavedSealed, unsavedSince, untakeKept } from "./computer-kept.js";
 import { heldFolderStore } from "./held-files.js";
@@ -261,6 +262,8 @@ export function startKeptSaves(deps: KeptSavesDeps): { look(): Promise<void>; cl
     for (const runId of again.keys()) if (!runs.has(runId)) again.delete(runId);
     for (const [runId, edited] of runs) {
       if (cut.signal.aborted) return;
+      // A purge clears the reasons even during a save. A pickup-only keep also lacks them, so check the run.
+      if (!await settings.get(KEEP_FOR + runId) && gone(await deps.store.runs.get(runId))) { await deps.sweep(runId); continue; }
       if (under.has(runId)) continue;
       const kept = await readKept(settings, runId);
       if (kept && (kept.ending || kept.until <= await deps.store.sealedKeys.clock())) await deps.sweep(runId);

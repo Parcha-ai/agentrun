@@ -5776,7 +5776,7 @@ A runner can finish saving a sandbox folder after a turn completes, fails, stops
 - Workspace disk edits take precedence. A private copy saves the other files. An edited mount stays unsynced until pickup or expiry. Both report `changed_on_disk` once. Retry a disk edit that returns 409 `home_busy` after the save.
 - The server's own token without a caller can request immediate release with `POST /v2/runs/{run_id}/cancel?at_once=true`. Check `features.cancel_at_once` for support.
 - For a copy of the agent's shared folder, the background save and a message taking the sandbox back use the same rules. Only this run's changes are saved. When both versions changed, the disk version keeps its name and the run's version is saved beside it.
-- Each agent can keep three sandboxes for saves and each workspace ten, for ten minutes each or two with a GPU. Each runner saves two at a time. Runs with `live_usage_v1` keep none. The sandbox must respond, its programs must end and its time must be measurable separately. A save with only unsupported or oversized entries left keeps none.
+- Each agent can keep three sandboxes for saves and each workspace ten, for ten minutes each or two with a GPU. Each runner saves two at a time. Runs with `live_usage_v1` keep none. The sandbox must respond and its programs must end. If its time cannot be priced separately, a failed final save leaves the sandbox for the next message until the deadline. A save with only unsupported or oversized entries left keeps none.
 - The runner logs the decision, each save and the elapsed seconds. Enable runners first and disable servers first. A cancel with the switch off releases an existing keep.
 
 #### Runs that start in their agent's folder: `AGENTRUN_ONE_FILE_SYSTEM=1`

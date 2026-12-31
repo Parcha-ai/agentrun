@@ -226,7 +226,7 @@ function finalSyncHooks(final: Pick<FinalSync, "provider" | "mounted" | "sync" |
         // takes those either.
         if (!how || lost.leftOut !== undefined || !final.keepUnsaved) return;
         room?.extend(KEEP_UNSAVED_MS);
-        await final.keepUnsaved().catch(() => false);
+        await final.keepUnsaved("pickup").catch(() => false);
       };
       const under = room && { extend: (ms: number) => room.extend(ms), leaving: () => mine.cut || room.leaving?.() === true, left: () => room.left?.() ?? Infinity };
       try {

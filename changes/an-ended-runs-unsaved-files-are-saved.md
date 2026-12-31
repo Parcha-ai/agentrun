@@ -6,5 +6,5 @@ With `AGENTRUN_KEEP_UNSAVED_FILES=1` (off by default), a runner can finish savin
 - A new message or due wake can take the sandbox back. While a due wake waits, the folder is saved once and the sandbox stays available until its deadline.
 - A private copy saves around workspace edits. An edited mount waits for pickup or expiry. Both report `changed_on_disk` once.
 - A shared copy saves only this run's changes. When both versions changed, the run's version is kept beside the disk's on a background save or pickup.
-- Deleting a run clears its own files and copy records while preserving writes to its agent's shared files.
+- Purging or deleting a run or deleting its agent releases the sandbox on the next save pass. Deleting a run clears its own files and copy records while preserving writes to its agent's shared files.
 - Sandboxes stay for up to ten minutes, or two with a GPU. The host can request immediate release with `POST /v2/runs/{run_id}/cancel?at_once=true`. Runs with `live_usage_v1` keep none for saving.

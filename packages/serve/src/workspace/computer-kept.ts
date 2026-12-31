@@ -188,19 +188,21 @@ async function reserveSlot(settings: Pick<KeptSettings, "all" | "putIfAbsent" | 
   return JSON.stringify(await settings.putIfAbsent(key, note, { prefix, limit }, claim)) === JSON.stringify(note);
 }
 /** Reserve both slots under the claim, returning the first limit reached. */
-export async function noteUnsaved(settings: Pick<KeptSettings, "all" | "putIfAbsent" | "removeIf" | "replaceIf" | "get">, { agentId, runId, workspace, sealed }: RunOf & { readonly workspace: string | null; readonly sealed: Uint8Array | null }, kept: Kept, now: number, claim?: Claim): Promise<"agent" | "workspace" | undefined> {
+export async function noteUnsaved(settings: Pick<KeptSettings, "all" | "putIfAbsent" | "removeIf" | "replaceIf" | "get">, { agentId, runId, workspace, sealed }: RunOf & { readonly workspace: string | null; readonly sealed: Uint8Array | null | undefined }, kept: Kept, now: number, claim?: Claim): Promise<"agent" | "workspace" | undefined> {
   const places = placesOf(workspace), place = capKeepOf(kept);
-  const note: UnsavedNote = { ...place, since: now, place: `${places}${runId}`, sealed: Buffer.from(sealed ?? []).toString("base64") };
+  // Without a price the final save leaves the original pickup note, with no launch or background save.
+  const note = { ...place, place: `${places}${runId}`, ...(sealed === undefined ? {} : { since: now, sealed: Buffer.from(sealed ?? []).toString("base64") }) };
   if (!(await reserveSlot(settings, places, note.place, place, UNSAVED_KEEPS_IN_WORKSPACE, now, claim))) return "workspace";
   if (await reserveSlot(settings, unsavedKeepsOf(agentId), unsavedKeepKeyOf(agentId, runId), note, UNSAVED_KEEPS, now, claim)) {
-    const { id, epoch, until } = place, key = KEEP_FOR + runId, reasons = { id, epoch, for: { files: until } };
+    const { id, epoch, until } = place, time = SAVE_TIME + runId, was = await settings.putIfAbsent(time, [], undefined, claim) as SaveTime[];
+    if (!await settings.replaceIf(time, was, [...was, { id, provider: kept.provider, since: now }], claim)) throw new Error("The interval changed.");
+    if (sealed === undefined) return undefined;
+    const key = KEEP_FOR + runId, reasons = { id, epoch, for: { files: until } };
     const previous = await settings.putIfAbsent(key, reasons, undefined, claim) as KeepReasons;
     if (previous.id !== id || previous.epoch !== epoch || previous.for.files !== until) {
       const value = previous.id === id && previous.epoch === epoch ? { ...previous, for: { ...previous.for, files: until } } : reasons;
       if (!await settings.replaceIf(key, previous, value, claim)) throw new Error("The keep changed.");
     }
-    const time = SAVE_TIME + runId, was = await settings.putIfAbsent(time, [], undefined, claim) as SaveTime[];
-    if (!await settings.replaceIf(time, was, [...was, { id, provider: kept.provider, since: now }], claim)) throw new Error("The interval changed.");
     return undefined;
   }
   await settings.removeIf(note.place, place);
