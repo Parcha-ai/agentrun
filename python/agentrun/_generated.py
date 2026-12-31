@@ -11954,11 +11954,15 @@ class StartRunResponseHeld(TypedDict):
 StopRunResponse: TypeAlias = "StopResult"
 
 
-class StopResult(TypedDict):
+class _StopResultRequired(TypedDict):
     run_id: Id
     stopped: bool
     status: RunStatus
     state: RunState
+
+
+class StopResult(_StopResultRequired, total=False):
+    wakes_ended: int
 
 
 TakeOverRunComputerBody: TypeAlias = "dict[str, Any]"

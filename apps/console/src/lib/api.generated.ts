@@ -2392,6 +2392,7 @@ export interface components {
     stopped: boolean;
     status: components["RunStatus"];
     state: components["RunState"];
+    wakes_ended?: number;
   };
   TimelineEnd: {
     reason: "terminal" | "reconnect";

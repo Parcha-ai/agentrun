@@ -162,11 +162,11 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     let { stopped, replayed } = await stopRunOverStore(store, run, request);
     // The run may be asleep, completed until a wake of its own: a person's stop ends those too. Sent again, it ends the
     // ones a try that broke off left, and none set since.
-    await triggers.restWakes(run.agentId, run.id, RUN_STOPPED, replayed?.sentAt);
+    const wakesEnded = await triggers.restWakes(run.agentId, run.id, RUN_STOPPED, replayed?.sentAt);
     // A lead's workers end with it (team-stop.ts).
     await endTeam(store, run.id, Date.now(), sealKey, replayed?.sentAt);
     if (!stopped) ({ stopped, replayed } = (await endWoken(run, request, (now, asked) => stopRunOverStore(store, now, asked))) ?? { stopped, replayed });
-    return { stopped, replayed };
+    return { stopped, replayed, wakesEnded };
   }
 
   /** A Stop pressed at the computer run `id` holds (computer-attach.ts personStopped): the page's own stop, with no request.
@@ -179,9 +179,9 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
   async function stop(req: IncomingMessage, res: ServerResponse, url: URL, id: string) {
     const run = await needRun(id);
     return endOnce(req, res, url, run, "stop", async (request) => {
-      const { stopped, replayed } = await stopRun(run, request);
+      const { stopped, replayed, wakesEnded } = await stopRun(run, request);
       const { status, state } = await runStatusState(run.id);
-      return { status: 200, body: { run_id: run.id, stopped, status, state }, replayed };
+      return { status: 200, body: { run_id: run.id, stopped, status, state, ...(wakesEnded > 0 ? { wakes_ended: wakesEnded } : {}) }, replayed };
     });
   }
 
