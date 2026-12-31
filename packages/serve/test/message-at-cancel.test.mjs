@@ -3,12 +3,13 @@
 // request held is never named. The same rows for every program, through the API against a stand-in gateway on loopback
 // that refuses the run's key as LiteLLM does.
 import assert from "node:assert/strict";
+import { join } from "node:path";
 import { test } from "node:test";
 import { boundary } from "./fixtures/codex-send-table.mjs";
 import { RunStorage } from "../dist/store/journal/storage.js";
 import { entriesOf } from "./learn-support.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
-import { serverStoreOnTarget } from "./store-target.mjs";
+import { onPostgres, raw, serverStoreOnTarget } from "./store-target.mjs";
 import { agent, serve, withEnv } from "./support.mjs";
 import { until } from "./trigger-support.mjs";
 
@@ -19,10 +20,14 @@ const NAMED = "The run was cancelled before this message was answered: send it i
 // The runner polls for claims and for a run's new messages every 100 ms, not its own 1 s and 500 ms: no row is about
 // those intervals.
 const TIMING = { leaseMs: 6_000, stopMarginMs: 2_000, renewEveryMs: 1_000, cleanupMs: 1_000, releaseMarginMs: 500, pollMs: 100, commandPollMs: 100 };
-// A row that loses its runner waits for the lost claim's lease to lapse, so it takes a shorter one: no row is about its length.
+// A row that loses its runner takes a shorter lease: no row is about its length. One that calls `lapse` does not wait it
+// out; one that loses it at a session write (loseAtMessage) does.
 const LOST_TIMING = { ...TIMING, leaseMs: 3_000, stopMarginMs: 1_000, renewEveryMs: 500 };
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const PROGRAMS = ["pi", "claude-agent", "codex", "opencode"];
+// What a row's server has installed (linkHarnesses): its own program alone. A server checks each install at its start (its
+// sha256, then `--version`), and each row's is a new one. pi and OpenCode need none.
+const INSTALLED = { "claude-agent": { codex: false }, codex: { cli: "/nowhere" } };
 const all = (name, body, programs = PROGRAMS) => { for (const harness of programs) test(`${harness}: ${name}`, { timeout: 300_000 }, (t) => body(t, harness)); };
 
 /** A run on KEY_ONE. Its first `rounds` requests each get a tool call once `letGo(n)` is called; every later one is refused
@@ -56,7 +61,7 @@ async function running(t, harness, { lost = false, second = "answer", rounds = 1
   t.after(() => gw.close());
   // Codex runs the bigger models in code mode, where the read tool is not one of the request's own tools.
   withEnv(t, { AGENT_MODEL_BASE_URL: gw.url, AGENT_MODEL: harness === "claude-agent" ? "claude-sonnet-5-5" : harness === "codex" ? "gpt-5.4-mini" : "gpt-6.1-terra", AGENT_MODEL_PRICE: output ? "1,50" : "1,2", ...(opened ? { AGENT_MODEL_API_KEY: KEY_ONE } : {}) }, MODEL_ENV);
-  const at = await serve(t, { faux: undefined, harnessTable, runnerTiming: lost || first ? LOST_TIMING : TIMING });
+  const at = await serve(t, { faux: undefined, harnesses: INSTALLED[harness] ?? false, harnessTable, runnerTiming: lost || first ? LOST_TIMING : TIMING });
   // The row each run's commands were last read from past. The runner moves past a message only once the run's loop has
   // answered for it: a program that takes one into its working turn holds it by then, another has left it to the next.
   const past = new Map();
@@ -66,6 +71,16 @@ async function running(t, harness, { lost = false, second = "answer", rounds = 1
     for (const { runId, after } of wanted) past.set(runId, Math.max(past.get(runId) ?? 0, after));
     return commandsOf.call(this, wanted);
   });
+  // The claim of the runner beside the server, once that one is lost, runs out on the store's clock at once: its claim
+  // alone, never the next runner's. A row calls it when the run holds all that the next runner is to find.
+  const lapse = async () => {
+    const db = await raw(onPostgres ? `pg:${process.env.AGENTRUN_STORE_SCHEMA}` : join(at.data, "store.sqlite"));
+    try {
+      await db.run("UPDATE runs SET claimed_until = 0 WHERE id = ? AND runner = ?", id, at.beside.runner);
+    } finally {
+      await db.close();
+    }
+  };
   let armed = lost;
   let died = false;
   if (lost) {
@@ -157,7 +172,8 @@ async function running(t, harness, { lost = false, second = "answer", rounds = 1
   };
   return {
     ...at, id, read, say, taken, recorded, saved, posts, held, settled, bookings,
-    died: () => died,
+    lapse,
+    died: () => until(() => died, 60_000, "the loss"),
     letGo: (n = 1) => gates[n - 1].resolve(),
     request: (n) => until(() => posts().length >= n, 60_000, `request ${n}`),
     waiting: () => until(async () => { const run = await read(); return run.pending?.kind === "model_key_spent" && (await at.store.runs.get(id)).runner === null; }, 90_000, "the wait for a key"),
@@ -181,6 +197,10 @@ async function waitingAfterACall(t, harness, options) {
   // The program holds it before its first answer comes.
   await at.taken(crane);
   at.letGo();
+  if (options?.lost) {
+    await at.died();
+    await at.lapse();
+  }
   await at.waiting();
   assert.deepEqual((await at.read()).refused_messages ?? [], [], "nothing is named while the run waits");
   return { ...at, crane };
@@ -287,13 +307,14 @@ for (const verb of ["stop", "cancel"]) for (const first of ["answered", "refused
     await at.taken(crane);
     if (first === "refused") {
       at.letGo();
-      await until(at.died, 60_000, "the loss");
+      await at.died();
     } else {
       await at.saved("word crane");
       await at.crashRunner();
     }
     const count = at.posts().length;
     assert.equal((await at.api("POST", `/runs/${at.id}/${verb}`, {})).status, verb === "stop" ? 200 : 202);
+    await at.lapse();
     if (verb === "cancel") return at.cancelled(count, [crane]);
     await at.request(count + 1);
     await until(async () => (await at.store.runs.get(at.id)).runner === null && ["completed", "input_required"].includes((await at.read()).status), 90_000, "the message's turn");
@@ -469,6 +490,7 @@ for (const wake of [false, true]) {
     assert.equal((await saved.promise).status, "completed");
     assert.equal(at.posts().length, 2);
     assert.equal(times(at.posts()[1], words), 1);
+    await at.lapse();
     await completed();
     const rows = (await at.api("GET", `/runs/${at.id}/timeline`)).body.rows;
     assert.deepEqual(rows.filter((row) => row.text === words).map((row) => row.origin ?? row.kind), [wake ? "trigger" : "user_message"]);
@@ -533,6 +555,7 @@ for (const [when, late] of [["before the runner was lost", false], ["once the ne
   await at.crashRunner();
   lost.reject(new Error("the runner died"));
   at.letGo(2);
+  await at.lapse();
   await at.request(3);
   at.letGo(3);
   await completed("the answer to the message that waited");
@@ -570,6 +593,7 @@ test("codex: a follow-up whose stop came to its row alone, with nothing behind i
   await at.crashRunner();
   lost.reject(new Error("the runner died"));
   at.letGo(2);
+  await at.lapse();
   await rested("stopped", "the run at rest as stopped");
   assert.equal(at.posts().length, 2, "nothing asked after the stop");
   const next = "Say the word stork.";
@@ -622,6 +646,7 @@ async function stoppedFollowUp(t, next) {
   await at.crashRunner();
   lost.reject(new Error("the runner died"));
   at.letGo(2);
+  await at.lapse();
 
   const run = await until(async () => {
     const row = await at.store.runs.get(at.id);

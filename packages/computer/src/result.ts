@@ -105,6 +105,8 @@ export interface ComputerError {
 	 * A machine this create made may still be running: the provider gave up on it (gone, not found, a step that failed) and
 	 * its delete did not take, so it ends at its deadline. A caller never starts another machine for the same request on
 	 * this answer: a vendor's listing can show the first a moment late, and two would run and bill at once.
+	 * On an attach or a delete: a running computer on a shared disk could not save, so files in it may be nowhere else. It
+	 * was not deleted, and a caller neither ends it nor starts another on the same folder: a later delete saves first.
 	 */
 	readonly left?: true;
 	/**
@@ -161,10 +163,11 @@ export interface ComputerError {
 	readonly undeleted?: readonly Undeleted[];
 }
 
-/** A computer whose delete failed, with `code`. */
+/** A computer whose delete failed, with `code`. `left`: it was held back, as files in it are not saved (ComputerError.left). */
 export interface Undeleted {
 	readonly ref: ComputerRef;
 	readonly code: ComputerErrorCode;
+	readonly left?: true;
 }
 
 export const ok = <T>(value: T): Result<T, never> => ({ ok: true, value });

@@ -266,7 +266,7 @@ export async function releaseOlder(provider: ComputerProvider, run: string, epoc
 		else if (leaveStarting && starting) leftStarting.push(ref);
 		else {
 			firstError ??= result.error;
-			if (!owned) undeleted.push({ ref, code: result.error.code });
+			if (!owned) undeleted.push({ ref, code: result.error.code, ...(result.error.left ? { left: true as const } : {}) });
 			failed.push(`${ref.name} (${was === undefined ? "no epoch" : `epoch ${was}`}): ${result.error.message}`);
 		}
 	}
