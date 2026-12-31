@@ -683,3 +683,12 @@ test("Orgo primary sync: the script ends a process whose whole command line is O
 	for (const pid of others) assert.ok(lines.includes(`runs on ${pid}`), `${pid} is not Orgo's PRIMARY autocutsel and runs on: ${ran.stdout}`);
 	assert.deepEqual(words("again"), ["0", "none"], ran.stdout);
 });
+
+test("Orgo list says when each computer was made, by Orgo's record, and nothing where the record says none", async () => {
+	const fakes = setup();
+	const createdAt = "2026-11-10T00:00:00.000Z";
+	seeded(fakes).record.created_at = createdAt;
+	delete seeded(fakes).record.created_at;
+	const listed = (await fakes.provider.list({})).value;
+	assert.deepEqual(listed.map((one) => one.createdAt), [new Date(createdAt), undefined]);
+});

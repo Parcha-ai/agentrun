@@ -74,6 +74,7 @@ ${RUNNER_USAGE_LINES.map((line) => `       ${line}`).join("\n")}
        agentrun-serve migrate [--plan] [--json] [--data DIR]
        agentrun-serve scrub RUN [--data DIR] [--json]
        agentrun-serve recensus RUN [--data DIR] [--values FILE] [--timeout-ms N]
+       agentrun-serve end-computers --made-since TIME [--even-unsaved] [--agents-own] [--data DIR]
        agentrun-serve workspace-backfill FILE [--data DIR] [--apply]
        agentrun-serve native discover|connect --project PATH [--runtime claude-code|codex] [--agent NAME|--profile NAME] [--url URL] [--data DIR] [--no-sync]
 
@@ -143,6 +144,15 @@ ${RUNNER_USAGE_LINES.map((line) => `       ${line}`).join("\n")}
                     runner beside it can use one: separate runners refuse a run whose agent names one. OpenCode
                     (harness opencode) is off on such a server and on separate runners, as it is on a server that
                     serves others (API-only, a public URL, or a listener past loopback)
+
+\`agentrun-serve end-computers\` ends the computers this server made, with the server's own store and keys (run it as
+the server is started, its runners stopped). It is for a server that is being taken down for good, not for use beside a
+server that goes on. It does nothing unless AGENTRUN_END_OWN_COMPUTERS=1. --made-since TIME (with its zone, such as
+2026-01-31T09:30:00Z) is required: a computer made before it, or whose making can't be read, is left. So is one whose
+labels don't name this store's server id. The computer of a copied folder whose run is still open or unknown to the
+store, or whose last save failed, is counted and left: --even-unsaved ends it too, its unsaved files lost. An agent's own
+computer is counted and left: --agents-own ends it too, what is on its disk lost. It saves nothing. Exit 1 when refused
+or when anything failed.
 
 Without --faux, a revision's model ("provider/model-id", or AGENT_MODEL when it names none; a workflow node's tier maps
 to AGENT_MODEL_FAST or AGENT_MODEL_STRONG, each falling back to AGENT_MODEL; a codex agent's to AGENT_MODEL_CODEX and a pi
@@ -623,6 +633,11 @@ if (process.argv[2] === "eval-template") {
   if (process.argv[2] === "recensus") {
     const { recensusMain } = await import("./recensus-command.js");
     process.exit(await recensusMain(process.argv.slice(3), commandUsage));
+  }
+
+  if (process.argv[2] === "end-computers") {
+    const { endComputersMain } = await import("./end-computers.js");
+    process.exit(await endComputersMain(process.argv.slice(3), commandUsage));
   }
 
   if (process.argv[2] === "scrub") {

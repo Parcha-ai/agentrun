@@ -121,6 +121,7 @@ test("every E2B computer has its system paths made root's alone at create, befor
 	for (const kind of ["desktop", "linux"]) {
 		const { provider } = setup({ kind });
 		assert.deepEqual(provider.host.facts.rootOnly, ["/usr/local", "/usr/bin/envd", "/etc/inittab"], kind);
+		assert.equal(provider.host.facts.createdIsStart, true, "E2B lists a sandbox's last start, never its making");
 	}
 });
 

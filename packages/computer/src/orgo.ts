@@ -18,6 +18,7 @@ import { networkRefusal } from "./hosted/network.js";
 import { type DaemonRead, daemonAt, gzWithin } from "./hosted/provider.js";
 import { httpsBase } from "./hosted/rest.js";
 import { childCommands, type DaemonExpected, daemonDrift } from "./hosted/scripts.js";
+import { createdOf } from "./browser.js";
 import { DaemonClient, UnaskedTries } from "./client.js";
 import { ORGO, ORGO_BASE_IMAGE } from "./descriptors/orgo.js";
 import { DESKTOP_GROUPS } from "./desktop.js";
@@ -1346,7 +1347,7 @@ export class OrgoProvider implements ComputerProvider {
 			if (parts.owner !== undefined) {
 				const view = ownedListing(owned.value.get(record.id), labels);
 				if (view === undefined) continue;
-				infos.push({ ref, deadline: undefined, state: running ? "running" : "stopped", network: "none", ...view });
+				infos.push({ ref, deadline: undefined, state: running ? "running" : "stopped", network: "none", ...view, ...createdOf(record.created_at) });
 				continue;
 			}
 			if (labels[OWNER_LABEL] !== undefined || labels[OWNER_SERVER_LABEL] !== undefined) continue;
@@ -1363,7 +1364,7 @@ export class OrgoProvider implements ComputerProvider {
 				if (!named.unproved.every((key) => file.value.labels[key] === labels[key])) continue;
 				read = { ...file.value.labels };
 			}
-			infos.push({ ref, labels: read, deadline, state: running ? "running" : "stopped", network: "none" });
+			infos.push({ ref, labels: read, deadline, state: running ? "running" : "stopped", network: "none", ...createdOf(record.created_at) });
 		}
 		return ok(infos);
 	}

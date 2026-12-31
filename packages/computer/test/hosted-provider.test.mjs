@@ -666,6 +666,15 @@ test("a host with no file API gets the daemon through exec's stdin", async () =>
 	assert.deepEqual(only(fake).daemon.bytes, DAEMON_BYTES);
 });
 
+test("list says when each machine was made, as the host read it, and nothing on a host whose createdAt is its last start", async () => {
+	for (const createdIsStart of [false, true]) {
+		const { fake, provider } = setup({}, { facts: createdIsStart ? { createdIsStart: true } : {} });
+		made(await create(provider));
+		const [listed] = made(await provider.list({}));
+		assert.deepEqual(listed.createdAt, createdIsStart ? undefined : new Date(only(fake).createdAt), `createdIsStart ${createdIsStart}`);
+	}
+});
+
 test("create answers with what the vendor's read of the running machine says it was given (resources), and with none where it says none", async () => {
 	const { provider, fake } = setup();
 	const given = { cpus: 2, memoryMb: 4096, diskGb: 10 };

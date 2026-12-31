@@ -289,6 +289,7 @@ class E2BHost implements MachineHost {
 			daemon: "child",
 			isolation: "microvm",
 			lifetime: "vendor",
+			createdIsStart: true,
 			maxLifetimeMs: PRO_MAX_MS,
 			arch: "amd64",
 			vendorAgentPorts: [ENVD_PORT],
