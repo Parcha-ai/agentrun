@@ -1110,7 +1110,8 @@ export type FiringState =
  *  `startBy`: a sent firing's deadline for the host to start a run or deliver to its recipient. The typed state keeps
  *  each window apart from a retry, including after it expires. `hooked`: what the launch hook told the host of the firing's
  *  run, written at its first hand (Triggers.hooked) and lowered by any later hand that told less: the lowest cap the
- *  host was told, which that run never passes; null for a firing never handed (or handed by a build that kept none). */
+ *  host was told, which that run never passes; with it, when the host first asked for a moment. Null for a firing never
+ *  handed (or handed by a build that kept none). */
 export interface FiringRow {
   readonly triggerId: string;
   readonly key: string;
@@ -1141,6 +1142,13 @@ export interface FiringRow {
 export interface FiringHooked {
   readonly max_cost_usd: number | null;
   readonly under_default?: true;
+  /** When (the triggers' clock) its host first asked for a moment (a 503 with a Retry-After: triggers.ts failedTry). */
+  readonly asked_later_at?: number;
+  /** A person turned its trigger off while it was due, and not on again since (triggers.ts markOff). */
+  readonly off_by_person?: boolean;
+  /** Kept for `asked_later_at` or `off_by_person` alone, on a firing no hand told a cap: its null is no told one, and the
+   *  first cap told takes its place. */
+  readonly no_cap_told?: true;
 }
 /** A trigger's conversation (trigger_conversations): a sender's thread, by the key the sender gives it, and the run its
  *  events reach. `runId`: null until a run is kept for it. `opener`: the key of the firing opening it, whose run has not
@@ -1474,7 +1482,8 @@ export interface Triggers {
   firings(triggerId: string): Promise<FiringRow[]>;
   /** What the launch hook tells the host of firing `key`'s run, given its target's cap `now`: `now` at its first hand,
    *  else the lower of the kept cap and `now`, kept and answered, so every hand names the lowest cap told so far and a
-   *  raised target never raises it. Undefined when there is no such firing. */
+   *  raised target never raises it. With `asked_later_at` (the first one given stands) or `off_by_person` (the last one
+   *  does), that alone is kept and no cap is told. Undefined when there is no such firing. */
   hooked(triggerId: string, key: string, now: FiringHooked): Promise<FiringHooked | undefined>;
   /** The firing changed (with its trigger's last_run_id moved to a newer run it names, and `streak`), in one transaction:
    *  undefined when the firing is gone (its trigger deleted), or is no longer the change's `from`. `paused`: this failure

@@ -7135,6 +7135,19 @@ the last try, the streak stays unchanged and the notice has `auto_paused: false`
 made the firing's, `started`, while its trigger has room for it. A start that lands just as the server records the
 hook's answer keeps the firing `started` with its run: the answer doesn't set it back to `sent`, fail it or count it.
 
+A `503` with a `Retry-After` header, in seconds or as an HTTP-date, asks for a moment. The firing is asked again after
+that time, 5 minutes later at most, and it isn't counted as a try. That holds for an hour from the first such answer for
+the firing, a restart included; after it, the same answer is a failed try as above. A `Retry-After` that can't be read,
+or names no wait (zero, a past date), is as none. Meanwhile the firing reads `due` with `retry_at`, and holds back what
+a firing waiting on a retry does: later firings of its trigger are skipped where the overlap check applies, a
+conversation's later events wait behind it, and it is one of the trigger's firings due. It holds for a message too, a
+run's own wake included, unless the host answers the wake with a `wake` word, which is read as before.
+
+A person who turns the trigger off (`PATCH` with `enabled: false`) while a firing waits this way has nothing start by it:
+at its next turn it is `skipped`, `A person turned it off before it started.`, and the host isn't asked again. Turned on
+again before that turn, it goes on. A trigger the server turned off (after failures, or a one-time schedule that fired)
+keeps its waiting firing.
+
 A host that took a firing and will start no run for it releases it, so the trigger's room is free at once and not at
 `start_by`: `POST /v2/triggers/{trigger_id}/firings/{firing_id}/release` with `error`, its words (1 to 500 characters),
 and optionally `reason`, what ended its job.
@@ -7169,7 +7182,7 @@ opens a completed run again. The firing is the message's key: a second delivery 
 `message_id` (`idempotent-replayed: true`), the request takes no `Idempotency-Key`, `said` or `learn`, and a firing not
 handed for that run is refused with 422 `not_due`. The host can deliver it before it answers or after: a 2xx records
 the firing `sent` to `run_id` with a `start_by` 10 minutes on, until which it takes that one delivery. A 429, a 5xx or
-no answer is a failed try, as for a start. Any other answer is final: the firing is `skipped`, its `reason` the `code`
+no answer is a failed try, as for a start, and a 503 with a `Retry-After` waits as a start's does. Any other answer is final: the firing is `skipped`, its `reason` the `code`
 of the host's JSON answer (`{"code": "blocked"}`), else `hook_failed` and the status. A host that does not know
 `kind: "message"` answers 4xx (`unknown_kind`, say), so the event is skipped and never delivered past it.
 

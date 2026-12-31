@@ -15,6 +15,7 @@
 // start), and so is one mid-hand on this server: its hook not answered yet, or its host's start being written.
 // One retry policy, kept in the store: a failed try (a full server, a thrown error, a store that could not read) keeps
 // the firing due with its next try in retry_at, after the wait BACKOFF_MS gives for its attempts; past the table it fails.
+// A launch hook's 503 with a Retry-After is no try for HOST_ASKS_MS from the first one (failedTry).
 // A failed firing counts once unless the launch hook last answered 429. FAILURES_TO_PAUSE counted failures in a row
 // turn the trigger off. A firing past its trigger's max_active_runs is no failure: it waits (waits_on, no try counted) and
 // is driven again once a run of the trigger ends, read from the store by one query per tick for every waiting firing (the runner is another process: the
@@ -121,6 +122,10 @@ export const CATCHUP_WINDOW_S = 3600;
 export const FAILURES_TO_PAUSE = 5;
 /** The one backoff table: the wait before a due firing's next try, by its failed tries so far. Past it, the firing fails. */
 export const BACKOFF_MS = [5_000, 15_000, 60_000, 300_000] as const;
+/** How long from its first such answer a firing whose launch hook's host asks for a moment (a 503 with a Retry-After)
+ *  waits with no try counted, and the most one such wait is. */
+const HOST_ASKS_MS = 60 * 60_000;
+const HOST_ASKS_WAIT_MAX_MS = 5 * 60_000;
 /** The answers a try is retried on: the server or its store busy for now. Any other failure ends the firing failed. */
 const RETRYABLE = new Set(["rate_limited", "home_busy", "unavailable"]);
 /** How often the store is read for the waiting firings whose trigger has room again: one read for all of them. One behind a
@@ -1236,6 +1241,9 @@ export class Triggers {
     if (!row) throw new ApiError("not_found", `no trigger ${id}`);
     // A wake turned off wakes nobody, and a worker's start starts none: not with a time that came before and still waits.
     if ((wake || teamOf(was.target)) && body.enabled === false) await this.dropDue(id, wake ? WAKE_TURNED_OFF : START_TURNED_OFF);
+    // Any other trigger's due firings stay: each is marked, and unmarked when turned on again, for drive to read at the
+    // turn of one that waits for its host.
+    else if (typeof body.enabled === "boolean") await this.markOff(id, !body.enabled);
     // Moved to another agent, its conversations were forgotten in the store's same write (Triggers.update): its next
     // event that opens starts a run of the agent it moved to.
     // Turned on again, a polled source forgets its cursor and last check, so its first poll watches from now, and is
@@ -1248,6 +1256,14 @@ export class Triggers {
     // Turned on or off by the owner: the same at its sender, once it holds here; what could not be done there is said.
     const said = upstream && enabled !== trigger.enabled ? await upstream.turned(row.source as Source, id, enabled) : undefined;
     return { ...(await this.view(asTrigger(row))), ...said };
+  }
+
+  /** Each due firing of `id` marked as a person turned its trigger off (`off`), or the mark taken back (hooked
+   *  `off_by_person`): the server's own offs leave none. */
+  private async markOff(id: string, off: boolean): Promise<void> {
+    for (const f of await this.store.triggers.pending(id)) {
+      if (f.status === "due" && (off || f.hooked?.off_by_person)) await this.store.triggers.hooked(id, f.key, { max_cost_usd: null, off_by_person: off });
+    }
   }
 
   /** The trigger deleted, and what its sender keeps of it removed after (said, when it could not be: the delete holds).
@@ -1855,6 +1871,11 @@ export class Triggers {
       // A host start since the reads above owns the firing: still writing here, or done (past due, so the store refuses a due event).
       if (this.starting.has(key)) return;
       if (archived) return void (await this.store.triggers.settle(triggerId, key, { status: "skipped", reason: archived }));
+      // One that waits because its host asked for a moment can wait an hour: a person who turned its trigger off meanwhile
+      // has nothing start by it. The mark is read again, as it may have been written since the firing was.
+      if (!trigger.enabled && firing.hooked?.asked_later_at !== undefined && (await this.store.triggers.firing(triggerId, key))?.hooked?.off_by_person) {
+        return void (await this.store.triggers.settle(triggerId, key, { status: "skipped", reason: START_TURNED_OFF }));
+      }
       // What a team sends waits while its lead's host has the lead paused, looked at again as a message is whose run asks its
       // person. A person's stop meanwhile calls it off (team-stop.ts).
       const team = this.deps.launchHook ? teamOf(trigger.target) : undefined;
@@ -2357,6 +2378,9 @@ export class Triggers {
 
   /** A failed try: kept due with its next try after the backoff table's wait (an answer's own Retry-After when longer), or,
    *  past the table, failed. Only the last answer decides whether the failure counts toward the streak.
+   *  A launch hook's host that asks for a moment (HookFailed `retryAfterMs`) is no try for HOST_ASKS_MS from the first
+   *  time it did for this firing, kept with it (hooked `asked_later_at`): due again after the wait it asks, at most
+   *  HOST_ASKS_WAIT_MAX_MS.
    *  A throw that is not a target's answer (a store or a run's status that did not read, a programming
    *  error) is a failed try like a busy server's. */
   private async failedTry(triggerId: string, key: string, error: unknown): Promise<void> {
@@ -2364,6 +2388,14 @@ export class Triggers {
     try {
       const firing = await this.store.triggers.firing(triggerId, key);
       if (!firing || firing.status !== "due") return;
+      if (error instanceof HookFailed && error.retryAfterMs !== undefined) {
+        const now = this.clock.now();
+        const since = (await this.store.triggers.hooked(triggerId, key, { max_cost_usd: null, asked_later_at: now }))?.asked_later_at ?? now;
+        if (now - since < HOST_ASKS_MS) {
+          await this.store.triggers.settle(triggerId, key, { retryAt: now + Math.min(error.retryAfterMs, HOST_ASKS_WAIT_MAX_MS), reason: errorOf(error).message, waitsOn: null });
+          return;
+        }
+      }
       const attempts = firing.attempts + 1;
       if (attempts <= BACKOFF_MS.length) {
         const wait = Math.max(BACKOFF_MS[attempts - 1]!, error instanceof ApiError ? (error.extra.retry_after_ms ?? 0) : 0);
@@ -2485,7 +2517,7 @@ export class Triggers {
         try {
           run = await start({
             key, admittedAt: room.admittedAt, trigger: { id: triggerId, firing_key: key, name: trigger.name, ...(attrs && Object.keys(attrs).length ? { attrs } : {}) }, from: this.originOf(trigger), title: this.titleOf(trigger, room.firing),
-            target: trigger.target, ...(room.firing.hooked ? { told: room.firing.hooked } : {}), previous: carriesPrevious(this.adapter(trigger.source)),
+            target: trigger.target, ...(room.firing.hooked && !room.firing.hooked.no_cap_told ? { told: room.firing.hooked } : {}), previous: carriesPrevious(this.adapter(trigger.source)),
           });
         } catch (error) {
           // The run's write found the firing moved since its room was checked (its host released it): nothing was
