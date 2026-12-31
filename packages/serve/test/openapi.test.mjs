@@ -270,7 +270,7 @@ test("the contract's operations are as vendored; this server's own are added and
       assert.match(op.description, /dedupe by `run_id`/);
       assert.deepEqual(op.parameters.slice(0, -3), original.parameters);
       assert.deepEqual(op.parameters.slice(-3).map((p) => [p.name, p.in, p.required]), [["scope", "query", false], ["failed_since", "query", false], ["label", "query", false]]);
-      assert.deepEqual(op.parameters.at(-3).schema, { enum: ["active", "review", "needs_person"] });
+      assert.deepEqual(op.parameters.at(-3).schema, { enum: ["active", "review", "needs_person", "wake_missed"] });
       assert.deepEqual(doc.paths["/runs"].get.parameters.find((p) => p.name === "scope").schema, op.parameters.at(-3).schema);
       assert.deepEqual(doc.components.schemas.RunList.properties.scope.enum, op.parameters.at(-3).schema.enum);
       const failedSince = op.parameters.at(-2);
@@ -1109,7 +1109,7 @@ test("every operation says who it is for, from one table that names no other; on
   const ids = ops.map(({ op }) => op.operationId);
   assert.deepEqual(ops.filter(({ op }) => !AUDIENCES.includes(op["x-agentrun-audience"])).map(({ op }) => op.operationId), [], "each has an audience of the four");
   assert.deepEqual(Object.keys(AUDIENCE).filter((id) => !ids.includes(id)), [], "the table names only operations the document has");
-  assert.deepEqual(ops.filter(({ op }) => op["x-agentrun-audience"] === "operator").map(({ op }) => op.operationId), ["createMediaRun", "getLiveRunUsage", "getEmbeddedDevice", "listEmbeddedReservations", "listOwnedComputers", "withdrawOwnedComputers", "createOwnedPairing", "getOwnedComputer", "deleteOwnedComputer", "createEmbeddedPairing", "deleteEmbeddedDevice", "readSealedModelLogin", "writeSealedModelLogin", "deleteSealedModelLogin", "importWorkspaceDiskFolder", "quoteFalJob", "startScript", "answerScript", "stopScript"], "only the operator can start a media run, read live usage, manage devices, keep a sealed model login, import onto a workspace's disk, quote fal prices or answer the script protocol");
+  assert.deepEqual(ops.filter(({ op }) => op["x-agentrun-audience"] === "operator").map(({ op }) => op.operationId), ["createMediaRun", "extendKeptComputer", "getLiveRunUsage", "getEmbeddedDevice", "listEmbeddedReservations", "listOwnedComputers", "withdrawOwnedComputers", "createOwnedPairing", "getOwnedComputer", "deleteOwnedComputer", "createEmbeddedPairing", "deleteEmbeddedDevice", "readSealedModelLogin", "writeSealedModelLogin", "deleteSealedModelLogin", "importWorkspaceDiskFolder", "quoteFalJob", "startScript", "answerScript", "stopScript"], "only the operator can start a media run, extend a kept computer, read live usage, manage devices, keep a sealed model login, import onto a workspace's disk, quote fal prices or answer the script protocol");
   for (const [id, reason] of Object.entries(BROWSER_ONLY)) {
     const { op } = ops.find(({ op }) => op.operationId === id) ?? {};
     assert.equal(op?.["x-agentrun-audience"], "owner", `${id} is the owner's`);

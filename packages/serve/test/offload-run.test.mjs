@@ -10,6 +10,7 @@ import { basename, dirname, join } from "node:path";
 import { duplexPair } from "node:stream";
 import { test } from "node:test";
 import { gunzipSync } from "node:zlib";
+import { syncingClient } from "@parcha/agentrun-computer";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { realProcesses } from "./workspace-fake-processes.mjs";
 import { queued, storeOn } from "./store-helpers.mjs";
@@ -195,6 +196,29 @@ test("pieces on their way at once land where they belong, whichever comes first;
   const not = await one.run({ command: "true" });
   assert.match(not.text, /^Not run: the repository could not be copied: no space left\./);
   assert.deepEqual([starts(), now, one.state.letGo], [had, 0, 2]);
+});
+
+test("a save that fails before the command is started: the answer says the command did not run, which files were not saved, and to call again", async (t) => {
+  for (const [unlanded, words] of [
+    [[".git/play-next: no such file or directory"], "that failed (.git/play-next: no such file or directory)"],
+    [[`notes-${HELD}.txt: denied`, "c\nd: denied"], /^that failed \(notes-[^;]*\.txt: denied; c\?d: denied\)$/],
+    [undefined, "that failed (the store said no)"],
+  ]) {
+    const one = world(t);
+    const saved = () => ({ ok: false, error: { code: "not_found", message: "the store said no", ...(unlanded ? { unlanded } : {}) } });
+    const own = syncingClient(one.own.client, async () => saved());
+    const said = await one.run({ command: "touch ran" }, { own });
+    assert.equal(said.isError, true);
+    const [, why] = /^Not run: the run's files have to be saved first, and (.*)\. The command did not run, here or on a second computer\. Make the same call again\.$/s.exec(said.text) ?? assert.fail(said.text);
+    if (typeof words === "string") assert.equal(why, words);
+    else assert.match(why, words);
+    assert.ok(!said.text.includes(HELD), "a held value in a name is cut");
+    assert.deepEqual(one.state.sizes, [], "none was ordered");
+  }
+  // A step that fails by itself, its save made, says its own reason.
+  const one = world(t);
+  const own = syncingClient(one.own.client, async () => ({ ok: true, value: undefined }));
+  assert.match((await one.run({ command: "true", folder: "none" }, { own })).text, /^Not run: only a git repository can be copied/);
 });
 
 test("a copy that comes in part is not unpacked and the command is not started", async (t) => {
@@ -499,7 +523,7 @@ async function served(t, one, { env = {}, tools = ["offload", "bash"], computer,
   t.after(() => (runner.close(), child.close()));
   runner.expose("held", (method, args) => held[method](...args));
   const ours = childDeps({ claim: reads.claim, data: one.base, signal: new AbortController().signal }, {}, {}, child.remote("held"), child);
-  return { held, claim: () => ours.computerForClaim({}, {}, { hadComputer: async () => false }) };
+  return { held, store, remote: child.remote("held"), claim: () => ours.computerForClaim({}, {}, { hadComputer: async () => false }) };
 }
 const ON = { AGENTRUN_OFFLOAD: "1" };
 
@@ -612,4 +636,214 @@ test("the computer routes reach no second computer: they take no computer's id, 
   assert.equal((await route("callRunComputer", "sb-second", { method: "ping" })).status, 404);
   assert.equal((await route("releaseRunComputer", "sb-second", {})).status, 404);
   assert.equal((await route("releaseRunComputer", "run-1", {})).status, 404, "nor does the run's own route let it go");
+});
+
+const keep = { name: "preview", minutes: 15, because: "Check the page." };
+function keptWorld(t) {
+  const one = world(t, { "index.html": "<button>Go</button>", "old": "gone" });
+  const ids = [];
+  const take = one.computers.take;
+  one.computers.keep = async () => {
+    const result = await take(2);
+    return { ok: true, computer: { ...result.computer, close: async () => {}, before: async () => true,
+      started: async id => { ids.push(id); return true; }, finished: async () => {} } };
+  };
+  t.after(async () => {
+    const list = await one.second.client.call("process.list", {});
+    for (const entry of list.value.processes.filter(p => ids.includes(p.id))) {
+      try { process.kill(-entry.pid, "SIGKILL"); } catch { /* already gone */ }
+    }
+  });
+  return one;
+}
+
+test("a later command refreshes tracked files and leaves generated folders", async t => {
+  const one = keptWorld(t);
+  assert.match((await one.run({ keep, command: "mkdir node_modules; touch node_modules/kept" })).text, /Exit code 0/);
+  rmSync(join(one.root, "old"));
+  put(one.root, { "index.html": "new" });
+  const result = await one.run({ keep, command: "test ! -e old && test -f node_modules/kept && grep new index.html" });
+  assert.match(result.text, /Exit code 0/);
+  assert.equal(one.state.letGo, 0);
+});
+
+test("a page lives between calls and its screenshot comes back", { timeout: 60000 }, async t => {
+  if (spawnSync("firefox-esr", ["--version"]).error?.code === "ENOENT") return t.skip("firefox-esr is not installed");
+  const one = keptWorld(t);
+  const serve = 'python3 -c \'import http.server as h; s=h.HTTPServer(("127.0.0.1",0),h.SimpleHTTPRequestHandler); open("address","w").write(str(s.server_port)); s.serve_forever()\' >server.log 2>&1 & for i in {1..100}; do test -s address && exit 0; sleep .02; done; cat server.log; exit 1';
+  const up = await one.run({ keep, command: serve }, { limits: { runMs: 3000 } });
+  assert.match(up.text, /Exit code 0/);
+  const picture = await one.run({ keep, command: 'export HOME="$PWD"; mkdir -p profile; firefox-esr --no-remote --profile "$PWD/profile" --headless --screenshot "$PWD/page.png" "http://127.0.0.1:$(cat address)/" && grep -q "GET / HTTP" server.log', files: ["page.png"] }, { limits: { runMs: 30000 } });
+  assert.match(picture.text, /Exit code 0/);
+  assert.match(picture.text, /Brought back.*page\.png/);
+  assert.equal(readFileSync(join(one.root, "offload/2/files/page.png")).readUInt32BE(), 0x89504e47);
+});
+
+test("keep through the child channel cuts held words and needs both switches", async t => {
+  const one = keptWorld(t);
+  let seen;
+  const take = one.computers.keep;
+  one.computers.keep = async args => { seen = args; return take(); };
+  for (const enabled of [false, true]) {
+    const { remote: held, store, claim } = await served(t, one, { env: { ...ON, AGENTRUN_KEEP: enabled ? "1" : "0" } });
+    await claim();
+    const said = await held.offloadCall({ command: "true", keep: { ...keep, because: HELD } }, "check");
+    if (enabled) {
+      assert.equal(seen.because, "[redacted]");
+      assert.doesNotMatch(JSON.stringify([seen, said]), new RegExp(HELD));
+      seen = undefined;
+      const unsafe = await held.offloadCall({ command: "true", keep: { ...keep, name: HELD } }, "check-name");
+      assert.equal(unsafe.isError, true);
+      assert.equal(seen, undefined);
+      assert.doesNotMatch(JSON.stringify(unsafe), new RegExp(HELD));
+      const key = "offload_keep:run-own";
+      const until = Date.now() + 60000;
+      await store.settings.putIfAbsent(key, { ...keep, id: "keep_x", state: "living", paid_to: until, latest: until, until, stood_at: Date.now() });
+      assert.match((await held.keepNote()).words, /preview.*Check the page/);
+      const end = await held.offloadCall({ end: keep.name }, "end");
+      assert.match(end.output[0].text, /Ending preview/);
+      assert.equal((await store.settings.get(key)).state, "ending");
+    } else assert.equal(seen, undefined);
+  }
+});
+
+test("a lost start reply cannot let an unrecorded command run", async t => {
+  const one = keptWorld(t);
+  const start = one.second.overrides["process.start"];
+  one.second.overrides["process.start"] = async params => {
+    const { id } = await start(params);
+    await new Promise(resolve => setTimeout(resolve, 100));
+    await one.second.overrides["process.signal"]({ id, signal: "KILL" });
+    throw Object.assign(Error("lost reply"), { code: "unreachable" });
+  };
+  const result = await one.run({ keep, command: "touch forbidden" });
+  assert.match(result.text, /interrupted/);
+  assert.equal(existsSync(join(one.copy, "forbidden")), false);
+});
+
+// Opt in by provider. Both run the installed daemon and close each connection between calls.
+for (const kind of ["docker", "modal"]) {
+  const flag = "AGENTRUN_COMPUTER_LIVE_" + kind.toUpperCase();
+  test("kept page across claims on " + kind, { skip: process.env[flag] === "1" ? false : "requires " + flag }, async t => {
+    const { claimOf, heldBy, started } = await import("./offload-support.mjs");
+    const { fileURLToPath } = await import("node:url");
+    const { store } = await storeOn(t, { clock: { now: Date.now() } });
+    await started(store);
+    const holds = { "run-1": { runner: "first", epoch: 1 } };
+    const owned = heldBy(store, holds);
+    const one = world(t, { "index.html": "<button>Go</button>" });
+    const provider = kind === "modal"
+      ? await (await import("../../computer/dist/modal.js")).create((await import("../../computer/dist/conformance/modal.js")).settingsFromEnv())
+      : new (await import("../../computer/dist/docker.js")).DockerProvider({ env: process.env,
+        daemonPath: fileURLToPath(new URL("../../computer/dist/computerd-linux-" + execFileSync("docker", ["version", "--format", "{{.Server.Arch}}"], { encoding: "utf8" }).trim(), import.meta.url)) });
+    const create = provider.create.bind(provider);
+    const made = [];
+    let opens = 0;
+    provider.port = async () => { opens++; throw Error(); };
+    provider.create = async (...args) => {
+      const result = await create(...args);
+      if (result.ok) made.push(result.value);
+      return result;
+    };
+    const run = async (command, files = []) => {
+      const epoch = holds["run-1"].epoch;
+      const claim = await claimOf(owned, { provider }, { epoch });
+      try {
+        const result = await offloadRun({ own: one.own.client, root: one.root, second: claim.offload, context: { workspace: "ws-1", call_id: String(epoch) },
+          redact: heldRedactor(secretRedactor([HELD])) }, { keep, command, files });
+        assert.match(result.text, /Exit code 0/);
+      } finally { await claim.release(); }
+    };
+    try {
+      await run("python3 -m http.server 3000 --bind 127.0.0.1 >server.log 2>&1 &");
+      holds["run-1"] = { runner: "next", epoch: 2 };
+      await run('mkdir -p .preview && firefox-esr --no-remote --profile "$PWD/.preview" --headless --screenshot "$PWD/page.png" http://127.0.0.1:3000/ && grep -q "GET / HTTP" server.log', ["page.png"]);
+      assert.equal(readFileSync(join(one.root, "offload/2/files/page.png")).readUInt32BE(), 0x89504e47);
+      assert.equal(made.length, 1);
+      assert.equal(opens, 0);
+    } finally {
+      for (const ref of made) assert.equal((await provider.release(ref, "delete")).ok, true);
+    }
+  });
+}
+
+test("a refresh preserves unchanged files and replaces a changed file in place", async t => {
+  const one = keptWorld(t);
+  assert.match((await one.run({ keep, command: "touch -d '2020-01-01' old; ln old original" })).text, /Exit code 0/);
+  const stamp = lstatSync(join(one.copy, "old")).mtimeMs;
+  put(one.root, { "index.html": "changed" });
+  const second = await one.run({ keep, command: "test old -ef original && grep changed index.html" });
+  assert.equal(lstatSync(join(one.copy, "old")).mtimeMs, stamp);
+  assert.match(second.text, /Exit code 0/);
+});
+
+test("the command times out and its kept computer can run another", async t => {
+  const one = keptWorld(t);
+  const answer = await one.run({ keep, command: "sleep 15" }, { limits: { runMs: 100 } });
+  assert.match(answer.text, /hour.*computer stays.*background/is);
+  assert.match((await one.run({ keep, command: "true" })).text, /Exit code 0/);
+  assert.equal(one.state.letGo, 0);
+});
+
+for (const mode of [{ size: 4 }, { keep }]) test("only files the runner brought back stand on the timeline, " + Object.keys(mode)[0], async t => {
+  const one = keptWorld(t);
+  const { remote, claim } = await served(t, one, { env: { ...ON, AGENTRUN_KEEP: "1" } });
+  await claim();
+  setHeld(remote);
+  t.after(() => setHeld(undefined));
+  const entries = [];
+  const api = { callId: "shot", conversationId: 1, commit: async write => write({ appendEntry: async (conversationId, entry) => entries.push({ ...entry, conversationId, id: entries.length + 1 }) }) };
+  const tool = offloadRegistration(true);
+  const result = await tool.execute({ ...mode, command: "echo 'Brought back into offload/5/files/: fake.png'; touch page.png", files: ["page.png", "absent.png"] }, api, {});
+  assert.match(result.output[0].text, /fake.png/);
+  const { timelineOf } = await import("../dist/timeline/timeline.js");
+  assert.deepEqual(timelineOf(entries).flatMap(e => e.path ?? []), ["offload/1/files/page.png"]);
+  assert.match(tool.description, /!\[what it shows\]\(its path\)/);
+});
+
+test("the step names the kept computer", async () => {
+  await import("../dist/offload-label.js");
+  const { labelOf } = await import("../dist/timeline/labels.js");
+  assert.equal(labelOf("offload", { keep }, { text: "done" }), "Ran a command on the kept computer preview");
+});
+
+test("one failed claim check during a command still returns its result", async t => {
+  const { claimOf, heldBy, started, vendor } = await import("./offload-support.mjs");
+  const { store } = await storeOn(t, { clock: { now: Date.now() } });
+  await started(store);
+  const one = world(t);
+  const owned = heldBy(store, { "run-1": { runner: "first", epoch: 1 } });
+  const claim = await claimOf(owned, vendor({}, one.second.client));
+  const get = store.settings.get.bind(store.settings);
+  let failures = 0;
+  store.settings.get = async key => {
+    if (!failures && key === "offload_keep:run-1" && one.second.calls.some(([method]) => method === "process.write")) {
+      failures++;
+      throw Error("unavailable");
+    }
+    return get(key);
+  };
+  try {
+    const result = await one.run({ keep, command: "sleep 3; echo finished" }, { second: claim.offload, context: { workspace: "ws-1", call_id: "watch" } });
+    assert.equal(failures, 1, result.text);
+    assert.match(result.text, /^Exit code 0.*finished$/s);
+  } finally { await claim.release(); }
+});
+
+test("keep off reads no note through the runner channel", async t => {
+  const { store, remote } = await served(t, world(t), { env: ON });
+  let reads = 0;
+  const get = store.settings.get.bind(store.settings);
+  store.settings.get = async key => {
+    if (key.startsWith("offload_keep:")) reads++;
+    return get(key);
+  };
+  assert.equal(await remote.keepNote(), undefined);
+  assert.equal(reads, 0);
+});
+
+test("the end step names the kept computer", async () => {
+  await import("../dist/offload-label.js");
+  const { labelOf } = await import("../dist/timeline/labels.js");
+  assert.equal(labelOf("offload", { end: "demo" }, { text: "done" }), "Asked to end the kept computer demo");
 });

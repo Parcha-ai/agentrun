@@ -2,8 +2,8 @@
 // program started in its own process group, with /workspace/<path> mapped onto the bound host folder (its cwd, and each
 // argument that is such a path); stdout and stderr kept whole and read by offset, a read waiting up to waitMs for bytes
 // or the end; the end itself only once all the program wrote is in its streams and its log; a signal to the program's
-// group; and, as computerd's guard does, every process the program left killed once it ends, so nothing it started
-// outlives it. What the attached Workspace's exec calls: start, write (stdin, for a process started with `stdin`), read,
+// group. The daemon's guard kills children on exit unless the call explicitly keeps orphans.
+// What the attached Workspace's exec calls: start, write (stdin, for a process started with `stdin`), read,
 // signal, wait. On a computer with its own folders (fakeComputer's `folders`), a process started with a `log` (a
 // background tool's) also writes both its streams there, is read by its "log" stream, and is the only kind process.list
 // lists; on any other, `log` is passed by.
@@ -41,7 +41,7 @@ export function realProcesses(computer, root, { tmp, late } = {}) {
 
   // An argument that is a path in /workspace (a pi pane's file tool names its file so) is the same path on the bound folder.
   const inBox = (arg) => placed(arg) ?? (tmp && (arg === "/tmp" || arg.startsWith("/tmp/")) ? join(tmp, arg.slice("/tmp".length)) : arg);
-  computer.overrides["process.start"] = ({ argv, cwd = "/workspace", env = {}, stdin = false, log }) => new Promise((resolve, reject) => {
+  computer.overrides["process.start"] = ({ argv, cwd = "/workspace", env = {}, stdin = false, log, orphans }) => new Promise((resolve, reject) => {
     const child = spawn(argv[0], argv.slice(1).map(inBox), { cwd: host(cwd), env: { ...BASE_ENV, ...env }, detached: true, stdio: [stdin ? "pipe" : "ignore", "pipe", "pipe"] });
     child.stdin?.on("error", () => {});
     const id = `p${next++}`;
@@ -59,6 +59,7 @@ export function realProcesses(computer, root, { tmp, late } = {}) {
     child.on("error", (error) => reject(error.code === "ENOENT" ? fail("ENOENT", `${argv[0]}: not found`) : error));
     child.on("spawn", () => { table.set(id, entry); resolve({ id, pid: child.pid }); });
     child.on("exit", () => {
+      if (orphans === "keep") return;
       try { process.kill(-child.pid, "SIGKILL"); } catch { /* the group is gone */ }
     });
     // The end, as computerd's: once the streams are read to theirs, never at the exit, which may come before the last bytes.

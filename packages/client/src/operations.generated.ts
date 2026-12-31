@@ -502,7 +502,7 @@ export type RunList = {
   runs: Array<RunSummary>;
   next_cursor: string | null;
   wake_unreadable?: Array<Id>;
-  scope?: "active" | "review" | "needs_person";
+  scope?: "active" | "review" | "needs_person" | "wake_missed";
   observed_at?: string;
   working?: Array<{
     run_id: string;
@@ -1507,6 +1507,19 @@ export type Run = {
     kind: string;
     id: string;
     version: string;
+  };
+  kept_computer?: {
+    id: string;
+    name: string;
+    because: string;
+    state: "making" | "living" | "ending" | "ended";
+    made_at: number;
+    until: number;
+    cpus: number;
+    memory_mb: number;
+    usd_per_hour: number | null;
+    why?: "agent" | "person" | "time" | "balance" | "limit" | "refused" | "archived" | "deleted" | "lost" | "failed";
+    ended_at?: number;
   };
 };
 
@@ -3404,7 +3417,7 @@ export interface ListRunsParams {
   limit?: number;
   cursor?: string;
   status?: "queued" | "working" | "paused" | "input_required" | "completed" | "failed" | "cancelled";
-  scope?: "active" | "review" | "needs_person";
+  scope?: "active" | "review" | "needs_person" | "wake_missed";
   failed_since?: string;
   label?: string;
 }
@@ -3898,6 +3911,24 @@ export type GetHeldComputerExecResponse = {
     encoding: "base64";
   };
   unread?: true;
+};
+
+/** List computers kept between turns (GET /kept-computers). */
+export type ListKeptComputersResponse = {
+  kept_computers: Array<{
+    id: string;
+    name: string;
+    because: string;
+    state: "making" | "living" | "ending" | "ended";
+    made_at: number;
+    until: number;
+    cpus: number;
+    memory_mb: number;
+    usd_per_hour: number | null;
+    run_id: Id;
+    why?: "agent" | "person" | "time" | "balance" | "limit" | "refused" | "archived" | "deleted" | "lost" | "failed";
+    ended_at?: number;
+  }>;
 };
 
 /** The computers held for you now, and those let go in the last day (GET /computers/held). */
@@ -7325,6 +7356,24 @@ export type CreateRunComputerViewerResponse = {
 
 /** Purge a run's content and keep its cost (DELETE /runs/{run_id}). */
 
+/** End a kept computer (POST /runs/{run_id}/kept-computer/end). */
+export type EndKeptComputerBody = {
+  id: string;
+};
+export type EndKeptComputerResponse = {
+  id: string;
+  name: string;
+  because: string;
+  state: "making" | "living" | "ending" | "ended";
+  made_at: number;
+  until: number;
+  cpus: number;
+  memory_mb: number;
+  usd_per_hour: number | null;
+  why?: "agent" | "person" | "time" | "balance" | "limit" | "refused" | "archived" | "deleted" | "lost" | "failed";
+  ended_at?: number;
+};
+
 /** An ended run as a share bundle, every string cut (GET /runs/{run_id}/export). */
 export interface GetRunExportParams {
   restore?: string;
@@ -7642,7 +7691,7 @@ export interface ListAllRunsParams {
   agent?: string;
   revision?: string;
   status?: "queued" | "working" | "paused" | "input_required" | "completed" | "failed" | "cancelled";
-  scope?: "active" | "review" | "needs_person";
+  scope?: "active" | "review" | "needs_person" | "wake_missed";
   failed_since?: string;
   archived?: boolean;
   label?: string;
@@ -10577,6 +10626,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   execHeldComputer: {"method":"POST","path":"/computers/held/{id}/exec","pathParams":["id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getHeldComputer: {"method":"GET","path":"/computers/held/{id}","pathParams":["id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getHeldComputerExec: {"method":"GET","path":"/computers/held/{id}/exec/{process_id}","pathParams":["id","process_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  listKeptComputers: {"method":"GET","path":"/kept-computers","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listHeldComputers: {"method":"GET","path":"/computers/held","pathParams":[],"multiSegment":[],"query":["name","lookup_only"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   openHeldComputerPort: {"method":"POST","path":"/computers/held/{id}/ports","pathParams":["id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listComputerProviders: {"method":"GET","path":"/computers/providers","pathParams":[],"multiSegment":[],"query":["kind","prefer","region","image","isolation","live","gpu_type","gpu_count","size","cpus","memory_gb","volumes"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -10718,6 +10768,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   createInlineRun: {"method":"POST","path":"/runs","pathParams":[],"multiSegment":[],"query":[],"headers":["Idempotency-Key","AgentRun-Replay-Only","AgentRun-Fetch-Group","AgentRun-Browser-Sends","AgentRun-Browser-Sends-Note"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   createRunComputerViewer: {"method":"POST","path":"/runs/{run_id}/computer/viewer","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":false,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   deleteRun: {"method":"DELETE","path":"/runs/{run_id}","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"none","secret":false,"publicFields":[],"tagged":false},
+  endKeptComputer: {"method":"POST","path":"/runs/{run_id}/kept-computer/end","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getRunExport: {"method":"GET","path":"/runs/{run_id}/export","pathParams":["run_id"],"multiSegment":[],"query":["restore"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listRunFiles: {"method":"GET","path":"/runs/{run_id}/files","pathParams":["run_id"],"multiSegment":[],"query":["cut"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getRun: {"method":"GET","path":"/runs/{run_id}","pathParams":["run_id"],"multiSegment":[],"query":["claims"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -10895,6 +10946,8 @@ export function resources(call: Call) {
       get: (id: string, options?: RequestOptions): Promise<GetHeldComputerResponse> => call("getHeldComputer", [id], undefined, undefined, options),
       /** A command a held computer ran in the background, or its kept end (GET /computers/held/{id}/exec/{process_id}). */
       getHeldComputerExec: (id: string, processId: string, options?: RequestOptions): Promise<GetHeldComputerExecResponse> => call("getHeldComputerExec", [id, processId], undefined, undefined, options),
+      /** List computers kept between turns (GET /kept-computers). */
+      kept: (options?: RequestOptions): Promise<ListKeptComputersResponse> => call("listKeptComputers", [], undefined, undefined, options),
       /** The computers held for you now, and those let go in the last day (GET /computers/held). */
       list: (params?: ListHeldComputersParams, options?: RequestOptions): Promise<ListHeldComputersResponse> => call("listHeldComputers", [], undefined, params, options),
       /** Open a port of a held computer through its provider's tunnel (POST /computers/held/{id}/ports). */
@@ -11185,6 +11238,8 @@ export function resources(call: Call) {
       createRunComputerViewer: (runId: string, body?: CreateRunComputerViewerBody, options?: RequestOptions): Promise<CreateRunComputerViewerResponse> => call("createRunComputerViewer", [runId], body, undefined, options),
       /** Purge a run's content and keep its cost (DELETE /runs/{run_id}). */
       delete: (runId: string, options?: RequestOptions): Promise<void> => call("deleteRun", [runId], undefined, undefined, options),
+      /** End a kept computer (POST /runs/{run_id}/kept-computer/end). */
+      endKeptComputer: (runId: string, body: EndKeptComputerBody, options?: RequestOptions): Promise<EndKeptComputerResponse> => call("endKeptComputer", [runId], body, undefined, options),
       /** An ended run as a share bundle, every string cut (GET /runs/{run_id}/export). */
       export: (runId: string, params?: GetRunExportParams, options?: RequestOptions): Promise<GetRunExportResponse> => call("getRunExport", [runId], undefined, params, options),
       /** The files the run wrote (GET /runs/{run_id}/files). */
