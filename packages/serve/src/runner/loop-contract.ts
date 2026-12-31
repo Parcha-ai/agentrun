@@ -166,18 +166,7 @@ export type StopReason =
   /** The runner is closing: the loop stops where it can resume, and the run is released to another runner. */
   | { readonly kind: "shutdown" };
 
-/** A claim its spec builder refuses before anything of the run runs (a handed sign-in that won't read back, an MCP pin
- *  that can't be made): the loop ends the run failed in these words, with nothing sent. Its message names no secret. */
-export class ClaimRefused extends Error {
-  override name = "ClaimRefused";
-  /** The failure's class (failure-cause.ts): `harness_signin` for a sign-in the run's harness needs that is not there or
-   *  will not read back, else `refused`. */
-  readonly failure: "refused" | "harness_signin";
-  constructor(message?: string, options: ErrorOptions & { readonly failure?: "refused" | "harness_signin" } = {}) {
-    super(message, options.cause === undefined ? undefined : { cause: options.cause });
-    this.failure = options.failure ?? "refused";
-  }
-}
+export { ClaimRefused } from "./claim-refused.js";
 
 /** A pane's CLI that could not be put in place on its runner before its session (PaneDriver.prepare: Codex's pinned
  *  build fetched, Claude Code installed, agy found): the run never reached its model, so it ends failed as the harness

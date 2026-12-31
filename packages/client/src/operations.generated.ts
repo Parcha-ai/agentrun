@@ -1190,6 +1190,7 @@ export type Run = {
   }>;
   input?: Record<string, unknown> | null;
   file_ids?: Array<string>;
+  one_file_system?: string;
   not_exportable?: string;
   warnings?: Array<InputIssue>;
   claim?: {

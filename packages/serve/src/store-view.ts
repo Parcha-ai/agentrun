@@ -1542,6 +1542,7 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
     // value offers no input back), for a withheld run, and for one whose launch holds no input object.
     input: served && !unshown && isObject(launch?.input) && (await inputWhole(store, runId, launch?.input, values, run.since)) && (await personClean(store, runId, launch?.input, run.since)) ? launch?.input : null,
     file_ids: [...(launch?.files ?? [])],
+    ...(launch?.oneFileSystem ? { one_file_system: launch.oneFileSystem } : launch?.oneFileSystemUnread ? { one_file_system: "unknown" as const } : {}),
     ...(holds ? { not_exportable: holds } : {}),
     place: launch?.place ?? { mode: "runner" },
     // The runner holding the run now, when one does (a running run with a live claim): its id, the claim's count (up one each

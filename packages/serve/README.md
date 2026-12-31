@@ -5705,6 +5705,29 @@ that files may be missing. The turn's end waits for them as for any save.
 - **Turning it on and off.** Set it on every runner. One that is kept when it is turned off is still taken back, or
   ended at its time.
 
+#### Runs that start in their agent's folder: `AGENTRUN_ONE_FILE_SYSTEM=1`
+
+Experimental, and off by default: a run starts in a folder of its own and sees no other.
+
+With the switch on, a new run starts in its agent's folder, which stays between runs and which every run of the agent
+shares. The run keeps a folder of its own inside it, `runs/<run>/work`, for what is only about that run: the files it is
+given, its temporary files and what it hands to a person. `GET /runs/{id}/files`, a share and a delete go by that folder,
+as they do for any run. The agent is told both paths, and its commands have the second as `AGENTRUN_RUN_FOLDER`.
+
+- **What it covers.** Runs whose Docker computer mounts the folder from the server's own disk. On an Archil disk, and on a
+  computer that has a copy of the folder, a run starts in its own folder as before.
+- **What it leaves out.** Workflows, terminals, media programs, runs on a computer that is there already, runs of an agent
+  with a synced project, and runs a host starts for a caller of its own (`host_scope`).
+- **What it asks a person's device for.** An entry for their calendar and a yes, and nothing else: what the run writes stays
+  in the folder its agent's other runs read.
+- **Who may share it.** A run started with it can read all of its agent's folder, and the folders of the agent's other
+  runs are in there: those started before the switch too, and those a host starts for a caller of its own. Turn it on only
+  where all of an agent's runs may read each other's files.
+- **No locks.** Two runs that change one file at once don't wait for each other: the last one to write it wins.
+- **Turning it on and off.** Set it on every server once they and every runner run this version. A run keeps what it was
+  started with; a team's worker does as its lead. A run started with it that goes on under an earlier version starts in
+  its own folder there: its agent's files stay, and that run doesn't see them.
+
 #### Conversations: one run per sender thread
 
 `conversation: true` makes each request an event in a sender's thread (a chat thread, a ticket, an email chain), and

@@ -13,7 +13,7 @@ import { CALENDAR_EVENTS, CALENDAR_SUMMARY } from "./calendar/names.js";
 // calendar_events' timeline line (registerLabel), registered as this module loads.
 import "./calendar/labels.js";
 import { RUN_WAKES_ENV, runTeams, runWakes, teamBoundsFrom } from "./env-switch.js";
-import { ASK_WITH_WAKE, WAKE_SUMMARY, WAKE_TOOL } from "./wake-names.js";
+import { askWithWake, WAKE_SUMMARY, WAKE_TOOL } from "./wake-names.js";
 import "./wake-label.js";
 import "./team-label.js";
 import "./offload-label.js";
@@ -27,7 +27,7 @@ import { pathToFileURL } from "node:url";
 import { defineExtension, defineTask, defineTool, type Extension, GenerationTask, type Harness, hook, hookTask, ROOT_CONVERSATION_ID, ToolResultEntry, type ToolRegistration, type Tx } from "@earendil-works/pi-durable";
 import type { Revision } from "./agent-rows.js";
 import { registerTurnEnding, webCut } from "./timeline/index.js";
-import { isWorkspaceError, localWorkspace, workspaceErrorWords, type Workspace } from "./workspace/index.js";
+import { isWorkspaceError, localWorkspace, toldPath, workspaceErrorWords, type Workspace } from "./workspace/index.js";
 import type { PlaneBrowsers } from "./runner/plane-browser.js";
 import type { ClaimBrowser } from "./workspace/resolve-computer.js";
 import { HTML_READ_CHARS, PAGE_MAX_BYTES, TEXT_CAP } from "@parcha/agentrun-web/server";
@@ -98,7 +98,7 @@ const ASK_ONCE = "Nobody was asked: this run can't follow where the person is. A
 
 const asksLive = (input: unknown, kinds: readonly Offer[]): boolean =>
   questionsOf({ questions: (input as { questions?: unknown } | null)?.questions }, undefined, [...kinds, LIVE]).some((q) => q.live);
-const askTool = (offers: readonly Offer[], once = false) => {
+const askTool = (offers: readonly Offer[], once = false, folder?: string) => {
   // The agent writes `wants` alone: what the person is told beside it is the server's to say, where it serves the question.
   const kinds = offers.filter((offer) => offer !== TOLD);
   return defineTool({
@@ -120,7 +120,7 @@ const askTool = (offers: readonly Offer[], once = false) => {
     if (wrong) return forModel(wrong, { isError: true });
     // With a wake standing the run sleeps rather than wait: the question is not asked, and as a failed call ends no turn.
     // Where that can't be read just now, it is asked.
-    if (await held()?.wakeStands().catch(() => false)) return forModel(ASK_WITH_WAKE, { isError: true });
+    if (await held()?.wakeStands().catch(() => false)) return forModel(askWithWake(folder), { isError: true });
     // Fits `questions` too, as the details keep them.
     const question = askedWords(input, questions)!;
     if (input.questions !== undefined) {
@@ -134,10 +134,11 @@ export const askPerson = askTool([]);
 /** ask_person, on a run whose questions may want `offers` from the person's device: the one tool where there are none.
  *  `follows` false: its launch may offer to follow the person, and here nobody could read where they are (a harness that
  *  can't be given that, cli-run-spec.ts; a runner not told that its server offers it). Then no question can ask for it, and
- *  one that does all the same is not asked. */
-export const askPersonWith = (offers: readonly Offer[], follows = true) => {
+ *  one that does all the same is not asked. `folder`: the run's own, where it sees its whole workspace
+ *  (ToolHost.places). */
+export const askPersonWith = (offers: readonly Offer[], follows = true, folder?: string) => {
   const kinds = follows ? offers : offers.filter((offer) => offer !== LIVE);
-  return offers.length ? askTool(kinds, kinds.length < offers.length) : askPerson;
+  return offers.length || folder !== undefined ? askTool(kinds, kinds.length < offers.length, folder) : askPerson;
 };
 // ask_person ends its turn (control.terminate), so the run waits on the person after it. Registered here, where the tool
 // is defined, so every reader of it agrees: the view reads a question row by this (run-view withAsks), and the runner's
@@ -152,9 +153,9 @@ const EndAfterQuestion = defineTask<Record<string, never>, { phase: "end" }, { t
   abort: async (_task, runtime, context) => void (await runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context)),
 });
 /** ask_person on pi: the tool, and the turn's end after a round that holds an answered one, beside whatever other calls. */
-const askExtension = (offers: readonly Offer[], follows?: boolean): Extension => defineExtension({
+const askExtension = (offers: readonly Offer[], follows?: boolean, folder?: string): Extension => defineExtension({
   name: "ask_person",
-  tools: [askPersonWith(offers, follows)],
+  tools: [askPersonWith(offers, follows, folder)],
   tasks: [EndAfterQuestion],
   hooks: [hook(GenerationTask, {
     afterTools: async (_assistant, results, api, context) => {
@@ -167,7 +168,7 @@ const askExtension = (offers: readonly Offer[], follows?: boolean): Extension =>
   })],
 });
 export const askPersonExtension = askExtension([]);
-export const askPersonExtensionWith = (offers: readonly Offer[], follows?: boolean): Extension => (offers.length ? askExtension(offers, follows) : askPersonExtension);
+export const askPersonExtensionWith = (offers: readonly Offer[], follows?: boolean, folder?: string): Extension => (offers.length || folder !== undefined ? askExtension(offers, follows, folder) : askPersonExtension);
 
 /** Where a run's tools are bound: the run, by its id, its folder and the folder its tools work in. */
 export type RunWhere = { readonly ref: { readonly id: string }; readonly root: string; readonly work: string };
@@ -177,6 +178,9 @@ export type ToolHost = {
   falDelivery?: import("./runner/fal-delivery.js").FalDelivery;
   falWorkspace?: () => Promise<string | undefined>;
   where: RunWhere;
+  /** The run starts in its agent's folder: that folder and the run's own, by their names in its computer
+   *  (workspace/run-places.ts). Absent: the run's folder is where it starts. */
+  places?: import("./workspace/run-places.js").RunPlaces;
   /** The run's environment: the server's, without the server's token. */
   env: NodeJS.ProcessEnv;
   /** Installs an extension in the run's registry, before the run opens. */
@@ -492,6 +496,7 @@ export const downloadsInto = (work: Workspace): DownloadsWorkspace | undefined =
     write: (path, data) => work.write(path, data),
     writeNew,
     remove: (path, options) => work.remove(path, options),
+    ...(work.at === undefined ? {} : { at: work.at }),
   };
 };
 
@@ -500,10 +505,12 @@ export const downloadsInto = (work: Workspace): DownloadsWorkspace | undefined =
  *  folder is ever read; a file must be a regular one of at most `maxBytes`. `mime` names its media type by its name.
  *  `write` is where a browser screenshot's save_as goes: the Workspace's own write, the one the agent's write tool makes
  *  (pi-env.ts writeFile), refusing a path that would leave the folder as that tool is refused, its folders made and a
- *  file already there replaced. */
+ *  file already there replaced. Where the model reaches the Workspace by an absolute path (Workspace.at), a file is
+ *  chosen by that path too, and a saved one is told by it. */
 export const uploadsFrom = (work: Workspace, maxBytes: number, mime: (name: string) => string) => ({
-  async resolve(rel: string): Promise<{ bytes: Uint8Array; name: string; mime: string } | { refused: string }> {
-    if (typeof rel !== "string" || !rel.trim()) return { refused: "path must name a file in the workspace" };
+  async resolve(given: string): Promise<{ bytes: Uint8Array; name: string; mime: string } | { refused: string }> {
+    if (typeof given !== "string" || !given.trim()) return { refused: "path must name a file in the workspace" };
+    const rel = work.at !== undefined && given.startsWith(`${work.at}/`) ? given.slice(work.at.length + 1) : given;
     const refusal = (error: unknown) => (isWorkspaceError(error, "ESCAPE") ? `${rel} resolves outside the workspace` : isWorkspaceError(error, "NOT_FOUND") ? `no file at ${rel} in the workspace` : `${rel} cannot be opened`);
     try {
       const info = await work.stat(rel);
@@ -524,7 +531,7 @@ export const uploadsFrom = (work: Workspace, maxBytes: number, mime: (name: stri
     if (typeof rel !== "string" || !rel.trim()) return { refused: "path must name a file in the workspace" };
     try {
       await work.write(rel, bytes);
-      return { path: rel };
+      return { path: toldPath(work, rel) };
     } catch (error) {
       // A refusal's own words name the path relative to the folder; an unavailable folder's may name it on this machine.
       const said = isWorkspaceError(error, "REFUSED") || isWorkspaceError(error, "EXISTS") || isWorkspaceError(error, "NOT_FOUND") ? `: ${(error as Error).message}` : "";
@@ -1090,7 +1097,7 @@ export const TOOLS: Readonly<Record<string, ToolEntry>> = Object.freeze({
     summary: "Ask the person who started the run; the turn ends until a message answers.",
     needs: [],
     nodes: false,
-    bind: async (host) => installTool(host, "person", askPerson as ToolRegistration),
+    bind: async (host) => installTool(host, "person", askPersonWith([], true, host.places?.run) as ToolRegistration),
   },
   // web_fetch and web_search, like the browser, are on for every agentic run unless its agent denies them (default-tools.ts):
   // each paid call books on the run's ledger as a named grant's does, and a run that never reads the web spends nothing.
