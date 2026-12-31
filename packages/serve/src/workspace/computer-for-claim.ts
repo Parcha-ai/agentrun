@@ -1788,10 +1788,16 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
   const deleted = new WeakSet<ProviderComputer>();
   const lettingGo = new WeakMap<ProviderComputer, Promise<boolean>>();
   /** `gone` let go: whether its delete answered ok and its interval ended. One delete at a time. */
-  const letGoOf = (gone: ProviderComputer): Promise<boolean> => {
+  const letGoOf = (gone: ProviderComputer, asked?: true): Promise<boolean> => {
     let going = lettingGo.get(gone);
     if (!going) {
       going = (async () => {
+        // `asked`: whose it is was read just now.
+        if (!asked && (await leftToOthers(gone))) {
+          unfreed.delete(gone);
+          lettingGo.delete(gone);
+          return false;
+        }
         // An overlapping release can still win the race to end the interval. Publish the receipt only after the delete,
         // meter stop and store write have finished.
         let ended = false;
@@ -1808,8 +1814,8 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
   };
   /** `gone` let go with no call waiting for it. A new one may be the current one by then, with a loss of its own, which
    *  this says nothing of. */
-  const letGoAside = async (gone: ProviderComputer): Promise<void> => {
-    if ((await letGoOf(gone)) && state.current === gone) record({ type: "let-go", ended: gone });
+  const letGoAside = async (gone: ProviderComputer, asked?: true): Promise<void> => {
+    if ((await letGoOf(gone, asked)) && state.current === gone) record({ type: "let-go", ended: gone });
   };
   /** The wait before the failed deletes are asked again: one for all, and none once the claim ends or leaves its
    *  computer, which the release or a later claim takes on from there. */
@@ -1870,11 +1876,25 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
     await renewal.untimed(held).catch(() => undefined);
     // Given up with no word of what became of it: it may run on, so it goes now, not at the next call. One that is not
     // replaced has no next call to let it go, whatever its provider said of it.
-    if (end.is === "lost" && (end.gaveUp || !renewal.replaces || refused)) void letGoAside(held);
+    if (end.is === "lost" && (end.gaveUp || !renewal.replaces || refused)) void letGoAside(held, true);
     if (spent && !refused) await renewal.stop(state.spent!.message);
   };
   const lost = new WeakSet<ProviderComputer>();
   const foreign = new WeakSet<ProviderComputer>();
+  /** Those whose folder alone did not read back at a try to reach them again, until one is back. */
+  const unread = new WeakSet<ProviderComputer>();
+  /** Told each answer of a try to reach `held` again. */
+  const answeredTry = (held: ProviderComputer, tried: Tried, ms: number): void => {
+    if (tried.is === "back") unread.delete(held);
+    else if (tried.error.folderOnly) unread.add(held);
+    renewal.asked(held, tried, ms);
+  };
+  /** Whether `held` is not this claim's to end. One whose folder alone did not read back is ended by the claim that made
+   *  or took it, and by no other: a later claim of the run may have mounted the folder in it anew. */
+  const leftToOthers = async (held: ProviderComputer): Promise<boolean> => {
+    if (!foreign.has(held) && unread.has(held) && !(await renewal.holds())) foreign.add(held);
+    return foreign.has(held);
+  };
   /** Those whose wait ended without the connection back: never shown to be the machine they were. */
   const unproven = new WeakSet<ProviderComputer>();
   /** The wait for the current one's connection, while one goes on: `done` settles once it is back (true), or the claim
@@ -1949,11 +1969,11 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
       const refused = held.line.over();
       const found: Ended = why.goneReason === "provider_deleted" || refused
         ? { is: "lost", error: why }
-        : await comeBack(held.line, { bounds, signal: stop.signal, resume: (signal) => renewal.provider.attach({ id: held.ref.id }, { signal }), asked: (tried, ms) => renewal.asked(held, tried, ms), renewed: (how, ms) => renewal.renewed(held, how, ms) });
+        : await comeBack(held.line, { bounds, signal: stop.signal, resume: (signal) => renewal.provider.attach({ id: held.ref.id }, { signal }), asked: (tried, ms) => answeredTry(held, tried, ms), renewed: (how, ms) => renewal.renewed(held, how, ms) });
       clearTimeout(noted);
-      // One whose folder alone does not read back is ended by the claim that made or took it, and by no other: a later
-      // claim of the run may have mounted the folder in it anew.
-      const end: Ended = found.is === "lost" && found.error.folderOnly && !(await renewal.holds()) ? { is: "foreign", error: found.error } : found;
+      // Also where the wait was stopped: the release that stopped it deletes no other's.
+      const theirsNow = found.is !== "back" && !kept && (await leftToOthers(held));
+      const end: Ended = found.is === "lost" && theirsNow ? { is: "foreign", error: found.error } : found;
       if (end.is !== "back") unproven.add(held);
       if (kept) {
         cut = undefined;
@@ -2031,7 +2051,7 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
       const signal = renewal.signal ? AbortSignal.any([renewal.signal, bound]) : bound;
       const tried = await within(held.line.reconnect(signal).catch((error: unknown): Tried => ({ is: "again", error: { code: "unreachable", message: String(error) } })), [signal]);
       if (tried === undefined) return false;
-      renewal.asked(held, tried, Date.now() - at);
+      answeredTry(held, tried, Date.now() - at);
       if (tried.is === "back") {
         for (const one of [...flying]) if (one.held === held && one.turn !== held.line.turn()) one.cut();
         return true;
@@ -2178,7 +2198,7 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
     // The lost one's resources go first: a vendor's delete of one it no longer has is done already.
     if (!state.loss?.letGo) record({ type: "let-go", ended: (await letGoOf(gone)) ? gone : undefined });
     // One whose delete failed is tried again before another is made beside it.
-    else await Promise.all([...unfreed].map(letGoOf));
+    else await Promise.all([...unfreed].map((one) => letGoOf(one)));
     if (renewal.mounts && !deleted.has(gone)) return { code: "gone", message: noneInPlaceWords(foreign.has(gone) ? FOREIGN_STAYS_WORDS : LOST_ONE_STAYS_WORDS) };
     let fresh: ProviderComputer;
     try {
@@ -2361,8 +2381,8 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
       // A first start still under way lets its computer go and ends its interval before release returns.
       await starting?.catch(() => undefined);
       // Its own ask of each, never a wait for one under way that may hang, as for the current one below.
-      const others = [...unfreed].filter((one) => one !== held).map((one) => one.release().catch(() => undefined));
-      await (held === undefined || foreign.has(held) || (state.loss && state.loss.ended === held) ? undefined : held.release());
+      const others = [...unfreed].filter((one) => one !== held).map(async (one) => ((await leftToOthers(one)) ? undefined : one.release().catch(() => undefined)));
+      await (held === undefined || (state.loss && state.loss.ended === held) || (await leftToOthers(held)) ? undefined : held.release());
       await Promise.all(others);
     },
     ...(first === undefined
