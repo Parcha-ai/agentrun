@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { agentHash } from "@/components/AgentPage";
 import { LearningChips } from "@/components/LearningChips";
 import { RunKind } from "@/components/RunKind";
-import { capWords, leastCap, RaiseCap, suggestedCap } from "@/components/NeedsYou";
+import { atTurnFigure, capWords, leastCap, RaiseCap, suggestedCap } from "@/components/NeedsYou";
 import { ScheduleChip } from "@/components/ScheduleChip";
 import { Face } from "@/components/Face";
 import { StatusBadge } from "@/components/StatusBadge";
@@ -193,7 +193,7 @@ export function RunHeader({ run, agentName, embedded = false, actions = {}, cost
       {raisable && raising && !raiseBelow && (
         <div className="mt-3 max-w-xl">
           {/* Keyed on the pause, as the banner's form is: a new pause (or the first, on a working run) brings its suggestion. */}
-          <RaiseCap key={budget ? `${run.run_id}:${budget.at}` : `${run.run_id}:working`} cap={cap!} suggested={suggestedCap(budget)} least={leastCap(budget)} paused={!!budget} onRaise={actions.onRaiseCap!} />
+          <RaiseCap key={budget ? `${run.run_id}:${budget.at}` : `${run.run_id}:working`} cap={cap!} suggested={suggestedCap(budget)} least={leastCap(budget)} paused={!!budget && !atTurnFigure(budget)} onRaise={actions.onRaiseCap!} />
         </div>
       )}
       </div>
