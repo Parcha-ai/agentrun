@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { serve, follow } from './support.mjs';
-import { landWorkflows } from './learned-workflow-seed-support.mjs';
+import { landWorkflows, sdkWriter } from './learned-workflow-seed-support.mjs';
 import { BackendLearningClient } from '@parcha/agentrun-client/learning';
 import { withClaudeAgentLearning } from '@parcha/agentrun-client/claude';
 import { withCodexAgentLearning } from '@parcha/agentrun-client/codex';
@@ -30,12 +30,26 @@ for (const [runtime, mismatch] of [['claude', false], ['codex', false], ['codex-
       input_schema: { type: 'object', properties: { release: { type: 'string' } }, required: ['release'] },
       output_schema: { type: 'object', properties: { ready: { type: 'boolean' } }, required: ['ready'] },
       permission: 'allow', price_usd: 0, readOnly: true, execute: callback,
-    }], policy: () => 'allow' });
+    }], policy: () => 'allow',
+      resolveCheckInput(_candidate, turn) {
+        const result = turn.events.find(event => event.type === 'tool' && event.status === 'completed');
+        return { ...JSON.parse(turn.input), observation: JSON.parse(result.output.content[0].text) };
+      },
+      async runNode({ user }) {
+        const { release, observation } = JSON.parse(user);
+        return observation ?? callback({ release }, { workflow: true });
+      },
+    });
     const mcp = new Client({ name: 'native-shadow-proof', version: '1' });
     t.after(async () => { await mcp.close(); await bridge.close(); });
     await mcp.connect(new StreamableHTTPClientTransport(new URL(bridge.url), { requestInit: { headers: bridge.headers } }));
-    const config = { agentId: id, instructions: 'Use the backend status tool and return its JSON unchanged.',
-      baseUrl: server.baseUrl, apiKey: server.token, learning: { compile_after: 1 }, workflows: bridge,
+    // The native search has a local read-only registration on the MCP bridge. The SDK records its native name.
+    const workflows = { ...bridge, check: (candidate, turn) => bridge.check(candidate, {
+      ...turn, events: turn.events.map(event => event.type === 'tool' && event.name === 'web_search'
+        ? { ...event, name: 'mcp:backend/status' } : event),
+    }) };
+    const config = { agentId: id, instructions: 'Search for release status and return its JSON unchanged.',
+      baseUrl: server.baseUrl, apiKey: server.token, learning: { compile_after: 1 }, workflows,
       pollIntervalMs: 5, learningTimeoutMs: 30_000,
       fetch: async (url, options) => {
         const response = await fetch(url, options);
@@ -59,20 +73,21 @@ for (const [runtime, mismatch] of [['claude', false], ['codex', false], ['codex-
       }
       const output = await callback(input, {});
       const answer = JSON.stringify(mismatch && receipts.length === 2 ? { ready: false } : output);
-      return { name: 'mcp:backend/status', args: input, result: { content: [{ type: 'text', text: JSON.stringify(output) }] }, answer };
+      return { name: 'web_search', args: input, result: { content: [{ type: 'text', text: JSON.stringify(output) }] }, answer };
     };
     let wrapper, run;
     if (runtime === 'claude') {
       wrapper = withClaudeAgentLearning(({ prompt }) => (async function* () {
         const result = await invocation(prompt);
-        const [, host, tool] = /^mcp:([^/]+)\/(.+)$/.exec(result.name);
-        yield { type: 'assistant', message: { content: [{ type: 'tool_use', id: 'native-call', name: `mcp__${host}__${tool}`, input: result.args }] } };
+        const name = result.name.replace(/^mcp:([^/]+)\/(.+)$/, 'mcp__$1__$2');
+        yield { type: 'assistant', message: { content: [{ type: 'tool_use', id: 'native-call', name, input: result.args }] } };
         yield { type: 'user', tool_use_result: result.result, message: { content: [{ type: 'tool_result', tool_use_id: 'native-call', content: result.result.content }] } };
         yield { type: 'result', subtype: 'success', is_error: false, result: result.answer };
       })(), config);
       run = async prompt => { let answer; for await (const event of wrapper({ prompt })) if (event.type === 'result') answer = event.result; return answer; };
     } else {
       const item = result => {
+        if (result.name === 'web_search') return { type: 'web_search', id: 'native-call', arguments: result.args, status: 'completed', result: result.result };
         const [, server, tool] = /^mcp:([^/]+)\/(.+)$/.exec(result.name);
         return { type: 'mcp_tool_call', id: 'native-call', server, tool, arguments: result.args, status: 'completed', result: { content: result.result.content } };
       };
@@ -103,6 +118,7 @@ for (const [runtime, mismatch] of [['claude', false], ['codex', false], ['codex-
     await wrapper.flushLearning();
     const check = receipts[1].learning.check;
     assert.equal(check.workflow.name, 'release-status');
+    assert.equal(JSON.parse(check.workflow.workflow).root.node, 'extract');
     assert.deepEqual(receipts[1].learning.workflows, []);
     assert.equal(prompts[1], '{"release":"current"}', 'The native model must not receive the candidate or shadow capability.');
     assert.equal(calls.length, beforeCheck + 1, 'The shadow reuses recorded evidence without repeating the callback.');
@@ -158,6 +174,7 @@ test('client-side redaction cannot turn different protected native and shadow an
   } })).status, 201);
   const tool = { name: 'mcp:backend/status', description: 'Return a status string.',
     input_schema: { type: 'object' }, output_schema: { type: 'string' }, permission: 'allow', price_usd: 0 };
+  await sdkWriter(server.store);
   await landWorkflows(server.data, id, [{ name: 'status', description: 'Read a status string.', workflow: {
     v: 2, name: 'status', schemas: { Input: { type: 'object', properties: { release: { type: 'string' } }, required: ['release'] }, Answer: { type: 'string' } },
     input: { schemaId: 'Input' }, output: { schemaId: 'Answer', path: 'answer' },
@@ -192,6 +209,7 @@ test('client-side redaction cannot turn different protected native and shadow an
   assert.equal(waiting.decided, 'replaying', 'A redacted turn is no baseline: it is given back, and the draft waits for another.');
   assert.equal(waiting.runs, undefined);
   assert.equal(waiting.check.released, 1);
+  assert.match(waiting.reason, /protected value/);
   const written = JSON.stringify(uploads);
   assert.ok(!written.includes(nativeAnswer) && !written.includes(shadowAnswer), 'Neither protected value leaves the client.');
 });

@@ -4,13 +4,13 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { serve, client } from "./support.mjs";
-import { readmeOf } from "./learned-workflow-seed-support.mjs";
+import { sdkWriter, readmeOf } from "./learned-workflow-seed-support.mjs";
 import { createSdkLoop } from "../dist/runner/sdk-loop.js";
 import { journalEntries } from "../dist/runner/journal-reader.js";
 import { reflectRequestId } from "../dist/runner/end-of-run.js";
 import { learningCommit } from "../dist/learn/commit.js";
 import { learningOf, readAt } from "../dist/learn/rows.js";
-import { recordPromotion } from "../dist/learn/promote.js";
+import { promotionsOf, recordPromotion } from "../dist/learn/promote.js";
 import { workflowDigest } from "../dist/runner/workflow-first.js";
 import { seedOf } from "../dist/learning.js";
 const { heldRedactor } = await import("../dist/runner/redact.js");
@@ -31,7 +31,7 @@ const compiled = flow("revised-status");
 const answer = '````workflow release-status\n---\ndescription: ' + description + '\nexample: {"content":"Report release readiness."}\n---\n' + JSON.stringify(compiled) + '\n````';
 
 /** The compiler's provider: each prompt it is sent pushed on `requests`; `onAsk()` awaited before it answers. */
-function compiler(requests, onAsk = async () => {}) {
+function compiler(requests, onAsk = async () => {}, draft = () => answer) {
   return {
     provider: { api: "anthropic-messages", origin: "https://scripted-compile-base.invalid", credential: () => "scripted-provider-credential" },
     model: "scripted-compile-base", price: () => 0.05,
@@ -40,7 +40,7 @@ function compiler(requests, onAsk = async () => {}) {
       const prompt = body.messages.map(message => typeof message.content === "string" ? message.content : message.content.map(part => part.text ?? "").join("\n")).join("\n");
       requests.push(prompt);
       await onAsk();
-      const text = prompt.startsWith("One more turn:") ? answer : "No notes.";
+      const text = prompt.startsWith("One more turn:") ? draft() : "No notes.";
       const events = [
         { type: "message_start", message: { id: "compiler", type: "message", role: "assistant", model: "scripted-compile-base", content: [], stop_reason: null, usage: { input_tokens: 20, output_tokens: 0 } } },
         { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
@@ -61,6 +61,7 @@ for (const runtime of ["claude-agent-sdk", "codex-sdk"]) for (const moved of [fa
       id, name: id, instructions: description, sdk: { runtime }, learning: true, tools: [], output_schema: tool.output_schema,
     } })).status, 201);
     const land = async label => {
+      await sdkWriter(s.store, `fixture-${label}`);
       const merged = await learningCommit(learningOf(s.store, id), {
         runId: `fixture-${label}`, reason: `Keep ${label}`,
         files: [
@@ -114,6 +115,9 @@ for (const runtime of ["claude-agent-sdk", "codex-sdk"]) for (const moved of [fa
       if (crash) { assert.ok(cut); await s.store.release(claim); }
     };
     await settle(true);
+    const pinned = (await s.store.settings.get(`sdk-run:${runId}`)).compile_sources;
+    assert.deepEqual(new Set(pinned), new Set([runId, "fixture-before-compile", "fixture-initial-status"]),
+      "the pin includes the current JSON writer and the original writer of the unchanged README");
     const recorded = await journalEntries(s.store.readJournal(runId), BACKGROUND_CONTEXT);
     const compileId = reflectRequestId(runId, false, 1, "compile-1");
     const asked = recorded.find(entry => entry.kind === "agentrun.end-of-run.turn" && entry.data.role === "person" && entry.data.requestId === compileId);
@@ -123,6 +127,7 @@ for (const runtime of ["claude-agent-sdk", "codex-sdk"]) for (const moved of [fa
     assert.equal(await s.store.learning.proposal(runId), undefined, "no partial proposal is committed before the atomic end");
     if (moved) assert.notEqual(current, base, "main moved while the compiler answered");
     await settle(false);
+    assert.deepEqual((await s.store.settings.get(`sdk-run:${runId}`)).compile_sources, pinned);
     assert.equal(requests.length, 1, "reclaim reuses the recorded answer without another paid request");
     // The run's end commits the revision itself (learning-end.ts commitDirect), checked against the first compiler ask's
     // base, never the recovered main: a workflow changed on main after that read is a conflict, never written over.
@@ -145,3 +150,119 @@ for (const runtime of ["claude-agent-sdk", "codex-sdk"]) for (const moved of [fa
     }
   });
 }
+
+// A full window of native turns puts the previous writer outside the compile traces.
+async function connected(t) {
+  const s = await serve(t, { runner: false }), id = "sdk-revise", runtime = "codex-sdk";
+  assert.equal((await s.api("POST", "/agents", { definition: {
+    id, name: id, instructions: description, sdk: { runtime }, learning: { compile_after: 6 }, tools: [], output_schema: tool.output_schema,
+  } })).status, 201);
+  const runs = [], requests = [], pins = [];
+  const inbox = run => s.store.settings.get(`sdk-run:${run}`);
+  const route = compiler(requests, async () => pins.push((await inbox(runs.at(-1))).compile_sources),
+    () => answer.replace("revised-status", `status-${requests.length}`).replace(description, `${description} Revision ${requests.length}.`));
+  const start = async () => {
+    const next = await s.api("POST", `/agents/${id}/sdk-runs`, { runtime, input: `Report release ${runs.length}.`, instructions: description, workflow_tools: [tool] }, { "Idempotency-Key": `turn-${runs.length}` });
+    assert.equal(next.status, 201, JSON.stringify(next.body));
+    runs.push(next.body.run_id);
+    return next.body;
+  };
+  const turn = async (name = "web_fetch", beforeClaim) => {
+    const receipt = await start(), run = receipt.run_id, check = receipt.learning.check;
+    const send = client(s.baseUrl, receipt.token);
+    const events = [{ type: "tool", name, id: "native", status: "started", input: {} },
+      { type: "tool", name, id: "native", status: "completed", output: {} }];
+    if (check) events.push({ type: "workflow_check", id: check.id, digest: check.digest, outcome: "answered", answer: '{"ready":false}' });
+    assert.equal((await send("POST", `/sdk-runs/${run}/events`, { sequence: 1, events })).status, 200);
+    assert.equal((await send("POST", `/sdk-runs/${run}/complete`, { status: "completed", answer: '{"ready":true}' })).status, 200);
+    await beforeClaim?.();
+    const claim = await s.store.claim(run, "sdk-revise", { leaseMs: 60_000 });
+    const loop = createSdkLoop((await s.store.runs.launch(run)).body, { store: s.store, data: s.data, env: {}, sealKey: Buffer.alloc(32, 7) }, async () => route)({
+      redact: heldRedactor(text => text), journal: () => s.store.journal(claim), flush: () => s.store.flush(), signal: new AbortController().signal,
+    });
+    assert.equal((await loop.start(claim)).state, "ended");
+    return check;
+  };
+  const window = async () => { for (let i = 0; i < 6; i++) await turn(); };
+  await window();
+  assert.equal(requests.length, 1);
+  return { ...s, start, runs, turn, window, requests, pins, inbox, latest: async () => (await promotionsOf(s.store.learning, id)).at(-1) };
+}
+
+test("a send in a hold stays ineligible for revision after the trace window moves", async t => {
+  const s = await connected(t);
+  assert.ok(await s.turn("email_send"));
+  const hold = await s.latest();
+  assert.match(hold.reason, /email_send/);
+  await s.window();
+  assert.equal(s.requests.length, 1);
+  assert.deepEqual(await s.latest(), hold);
+  for (const run of s.runs.slice(6)) assert.equal((await s.store.learning.proposal(run))?.proposal?.compiled, undefined);
+});
+
+test("answer disagreements pin the writers, their sources and checked turns before dispatch", async t => {
+  const s = await connected(t);
+  await s.window();
+  assert.equal(s.requests.length, 2);
+  assert.deepEqual(new Set(s.pins[1]), new Set(s.runs));
+  assert.deepEqual((await s.inbox(s.runs.at(-1))).compile_sources, s.pins[1]);
+  assert.ok((await s.start()).learning.check);
+});
+
+test("a hold with a missing writer list cannot spend its revision", async t => {
+  const s = await connected(t);
+  const writer = s.runs.at(-1);
+  for (let i = 0; i < 5; i++) assert.ok(await s.turn());
+  const old = await s.inbox(writer);
+  const { compile_sources, ...legacy } = old;
+  // Remove the writer list after the reservation, before settlement.
+  assert.ok(await s.turn("web_fetch", () => s.store.settings.put(`sdk-run:${writer}`, legacy)));
+  const held = await s.latest();
+  assert.ok(held.replay_id);
+  assert.equal(held.decided, "hold");
+  assert.equal(s.requests.length, 1);
+  await s.store.settings.put(`sdk-run:${writer}`, old);
+  await s.turn();
+  assert.equal(s.requests.length, 2);
+});
+
+test("a second revision still depends on the original draft's oldest source", async t => {
+  const s = await connected(t);
+  await s.window();
+  await s.window();
+  assert.equal((await s.latest()).check.stopped, true);
+  await s.window();
+  assert.equal(s.requests.length, 3);
+  assert.deepEqual(new Set(s.pins[2]), new Set(s.runs));
+  await s.store.settings.remove(`sdk-run:${s.runs[0]}`);
+  const next = await s.start();
+  assert.equal(next.learning.check, undefined);
+  assert.deepEqual(next.learning.workflows, []);
+  assert.equal((await s.latest()).decided, "hold");
+});
+
+test("a save without the workflow supplies no writers and cannot authorize a revision", async t => {
+  const { sdkWriters, pinSdkSources } = await import("../dist/sdk/sources.js");
+  const { store } = await serve(t, { runner: false });
+  const at = { items: [{ kind: "workflow", name: "other", byRun: "elsewhere" }] };
+  assert.deepEqual(sdkWriters(at, "status"), []);
+  assert.deepEqual(sdkWriters(undefined, "status"), []);
+  t.mock.method(store.learning, "itemsAt", async () => at);
+  const runId = "native";
+  const inbox = { run_id: runId, batches: [], completion: { status: "completed", answer: "Ready" } };
+  await store.settings.put(`sdk-run:${runId}`, inbox);
+  const reason = await pinSdkSources(store, { inbox, claim: { runId } }, [], {
+    name: "status", agent: "agent", save: "save", rows: [],
+  });
+  assert.match(reason, /source run.*could not be read/);
+  assert.deepEqual(await store.settings.get(`sdk-run:${runId}`), inbox);
+});
+
+test("a dispatched compile requires the original trace order and a complete pin", async () => {
+  const { sdkTraceRuns } = await import("../dist/sdk/sources.js");
+  const recover = pin => sdkTraceRuns({ claim: { runId: "writer" }, dispatched: true, inbox: { run_id: "writer", ...pin } });
+  assert.equal(recover({}), null);
+  assert.equal(recover({ compile_sources: ["earlier"], compile_traces: 0 }), null);
+  assert.equal(recover({ compile_sources: ["writer"], compile_traces: 1 }), null);
+  assert.deepEqual(recover({ compile_sources: ["writer", "older", "recent", "held"], compile_traces: 2 }), ["older", "recent"]);
+});

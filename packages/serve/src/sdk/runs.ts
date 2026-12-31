@@ -1,5 +1,6 @@
 // Backend SDK calls remain in their application. This inbox only records their evidence and immutable completion;
 // the ordinary fenced runner owns journals, reflection, checking and learning commits.
+import { sdkRunKey, sdkWriters } from "./sources.js";
 import { runTeams } from "../env-switch.js";
 import { cliCaptureOf } from "../source-sync/capture.js";
 import { captureRevisionGuard } from "../source-sync/store.js";
@@ -87,6 +88,11 @@ export type SdkInbox = {
   /** The runs whose text learning_workflows and learning_check's draft are, every file's writer (a README.md's as well
    *  as a workflow.json's): a receipt sent again after one of them is purged answers 410 purged (receipt). */
   learning_writers?: string[];
+  /** Flat list of runs used by this writer, pinned before the first compile request. */
+  compile_sources?: string[];
+  /** The first entries after the writer are its traces, in prompt order. A revision also pins its read. */
+  compile_traces?: number;
+  compile_base?: string;
   /** Legacy: a server before learning rows wrote this (the save each workflow was read at) and no learning_writers. */
   learning_commits?: Record<string, string>;
   /** The learned workflow a learned_workflow start names, by its call's id as stored, where its input is stored withheld (a held
@@ -103,9 +109,9 @@ export type SdkInbox = {
   /** Internal terminal admission fence. No later evidence can be newly acknowledged after this CAS wins. */
   closed?: "expired" | "failed" | "cancelled";
 };
-const keyOf = (id: string) => `sdk-run:${id}`;
+const keyOf = sdkRunKey;
 /** The settings key an SDK run's record is kept under (the run's delete with its agent's: agent-delete.ts). */
-export const sdkRunKey = keyOf;
+export { sdkRunKey };
 
 /** Remove only this run's inbox. Other inboxes that copied its learning are scrubbed by forgetSdkCopies. */
 export function forgetSdkInbox(settings: Pick<Settings, "remove">, runId: string): Promise<void> {
@@ -466,7 +472,7 @@ export class SdkRuns {
       // draft takes (sdkTakes). A prose turn whose input the client cannot resolve is given back (releaseSdkCheck).
       const takes = (flow: LearnedWorkflow) => !redacted && sdkTakes(flow, input, resolveSchemaForWorkflow as never);
       const checkDeps = { store: this.store, agentId: entry.agent.id, log: () => {}, shown: async () => secretsShown(this.secrets(), { local: true }) };
-      const check = learning && expected ? await reserveSdkCheck(checkDeps, { runId, agentDigest: expected, revision: learning.seed, learning: revisionBody.learning, flows: selected.candidates, takes }) : undefined;
+      const check = learning && expected ? await reserveSdkCheck(checkDeps, { runId, agentDigest: expected, revision: learning.seed, learning: revisionBody.learning, flows: selected.candidates, writers: selected.drafts, takes }) : undefined;
       // A shadow check needs the original agent's own answer, not an answer produced by its existing champion.
       const workflows = check ? [] : selected.workflows;
       const writers = [...new Set([...workflows.flatMap((flow) => selected.writers.get(flow) ?? []), ...(check ? (selected.drafts[check.workflow.name] ?? []) : [])])];
@@ -596,9 +602,7 @@ export class SdkRuns {
     // Every run whose file of workflow `name` save `save` holds: its README.md's (the description delivered) as well as
     // its workflow.json's (the item's run), and any other file's, so a purge of any of them refuses the receipt.
     const writersAt = async (name: string, save: string | null): Promise<string[]> => {
-      const item = save === null ? undefined : (await readSave(save))?.items.find((one) => one.kind === "workflow" && one.name === name);
-      if (!item) return [];
-      return [...new Set([item.byRun, ...Object.values(item.writers ?? {})].filter((run): run is string => typeof run === "string"))];
+      return save === null ? [] : sdkWriters(await readSave(save), name);
     };
     const seed = await seedAt(learning, revision);
     const { flows } = chooseWorkflows(seed, secretsShown(this.secrets(), { local: true }));

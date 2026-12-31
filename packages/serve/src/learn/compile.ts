@@ -168,6 +168,8 @@ export function heldNamesOf(records: readonly PromotionRecord[]): Set<string> {
   return new Set([...new Set(records.map(({ workflow }) => workflow))].filter((name) => {
     const champion = championOf(records, name)?.digest;
     const newest = records.findLast((one) => one.workflow === name && one.digest !== champion && !one.step_down);
+    // No native turn was reserved. A revise cannot change the source calls the shadow cannot verify.
+    if (newest?.via === "sdk" && !newest.replay_id) return false;
     return newest?.decided === "hold" && !newest.check?.stopped && !newest.audit?.stopped;
   }));
 }

@@ -244,8 +244,8 @@ test("the SDK compiler's request carries the owner's standing corrections, a rul
   assert.equal(result.status, 201, JSON.stringify(result.body));
   const sdk = client(server.baseUrl, result.body.token), path = `/sdk-runs/${result.body.run_id}`;
   assert.equal((await sdk("POST", `${path}/events`, { sequence: 1, events: [
-    { type: "tool", id: "status", name: tool.name, status: "started", input: { release: "current" } },
-    { type: "tool", id: "status", name: tool.name, status: "completed", output: { ready: true } },
+    { type: "tool", id: "status", name: "web_search", status: "started", input: { release: "current" } },
+    { type: "tool", id: "status", name: "web_search", status: "completed", output: { ready: true } },
   ] })).status, 200);
   assert.equal((await sdk("POST", `${path}/complete`, { status: "completed", answer: '{"ready":true}' })).status, 200);
   await follow(api, result.body.run_id, ["completed"]);
@@ -265,15 +265,17 @@ for (const [runtime, priced] of [["claude-agent-sdk", true], ["codex-sdk", true]
   assert.equal((await api("POST", "/agents", { definition: { id, name: id, instructions: body.instructions, sdk: { runtime }, learning: { compile_after: 5 }, tools: [] } })).status, 201);
   const manifest = priced ? tool : { ...tool, price_usd: undefined };
   const start = (input, key, extra = {}) => api("POST", `/agents/${id}/sdk-runs`, { ...body, workflow_tools: [manifest], runtime, input, ...extra }, { "Idempotency-Key": key });
+  const runs = [];
   let learned;
   for (let n = 0; n <= 4; n++) {
     const result = await start(n === 0 ? "Teach release status: follow the backend status procedure for future releases." : `Check release status ${n}.`, `workflow-${n}`);
     assert.equal(result.status, 201, JSON.stringify(result.body));
+    runs.push(result.body.run_id);
     assert.deepEqual(result.body.learning.workflows, [], "no workflow is learned yet");
     const sdk = client(server.baseUrl, result.body.token), path = `/sdk-runs/${result.body.run_id}`;
     assert.equal((await sdk("POST", `${path}/events`, { sequence: 1, events: [
-      { type: "tool", id: "status", name: tool.name, status: "started", input: { release: "current" } },
-      { type: "tool", id: "status", name: tool.name, status: "completed", output: { ready: true } },
+      { type: "tool", id: "status", name: "web_search", status: "started", input: { release: "current" } },
+      { type: "tool", id: "status", name: "web_search", status: "completed", output: { ready: true } },
     ] })).status, 200);
     assert.equal((await sdk("POST", `${path}/complete`, { status: "completed", answer: '{"ready":true}' })).status, 200);
     await follow(api, result.body.run_id, ["completed"]);
@@ -283,6 +285,8 @@ for (const [runtime, priced] of [["claude-agent-sdk", true], ["codex-sdk", true]
     if (n === 4) assert.equal(learned.learning.state, "merged", JSON.stringify(learned));
     else assert.deepEqual([learned.learning.state, learned.learning.detail], ["dropped", said.empty], JSON.stringify(learned));
   }
+  const writer = await store.settings.get(`sdk-run:${runs.at(-1)}`);
+  assert.deepEqual(writer.compile_sources, [runs.at(-1), ...runs.slice(0, -1)]);
   const next = await start("Check release readiness.", "next-workflow");
   assert.equal(next.status, 201, JSON.stringify(next.body));
   if (!priced) {
@@ -325,4 +329,26 @@ for (const [runtime, priced] of [["claude-agent-sdk", true], ["codex-sdk", true]
   const protectedNow = new SdkRuns(store, data, server.token, () => ["mcp:backend/status"]);
   await assert.rejects(protectedNow.receipt(next.body.run_id, "https://console.example"), (error) => error.code === "unavailable");
   for (const receipt of [promoted.body, off.body, incompatible.body]) await client(server.baseUrl, receipt.token)("POST", `/sdk-runs/${receipt.run_id}/complete`, { status: "cancelled", answer: "" });
+});
+
+test("a completed native action asks for no first draft", async t => {
+  const { client, follow } = await import("./support.mjs");
+  const server = await serve(t, { faux: new URL("./fixtures/sdk-workflow-model.mjs", import.meta.url).pathname });
+  const requests = globalThis.sdkModelRequests = [];
+  t.after(() => { delete globalThis.sdkModelRequests; });
+  const id = "acting-source";
+  assert.equal((await server.api("POST", "/agents", { definition: {
+    id, name: id, instructions: body.instructions, sdk: { runtime: body.runtime }, learning: { compile_after: 1 }, tools: [],
+  } })).status, 201);
+  const result = await server.api("POST", `/agents/${id}/sdk-runs`, body, { "Idempotency-Key": "acting" });
+  assert.equal(result.status, 201);
+  const sdk = client(server.baseUrl, result.body.token), path = `/sdk-runs/${result.body.run_id}`;
+  assert.equal((await sdk("POST", `${path}/events`, { sequence: 1, events: [
+    { type: "tool", id: "status", name: tool.name, status: "started", input: {} },
+    { type: "tool", id: "status", name: tool.name, status: "completed", output: { ready: true } },
+  ] })).status, 200);
+  assert.equal((await sdk("POST", `${path}/complete`, { status: "completed", answer: '{"ready":true}' })).status, 200);
+  await follow(server.api, result.body.run_id, ["completed"]);
+  assert.equal(requests.length, 0);
+  assert.deepEqual((await server.api("GET", `/agents/${id}/learning`)).body.workflows, []);
 });

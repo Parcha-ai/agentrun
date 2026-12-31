@@ -52,6 +52,7 @@
 // alone); its champion meanwhile, and once it is held, is the revision it stepped down from, whose text then goes back
 // to the folder. A step-down serves no run its audit can't rebuild, nor any once the setting is off: the revision it
 // stepped down from serves those (servingNow's pick).
+import { sdkSourceProblem } from "../sdk/sources.js";
 import { sourceSyncOf } from "../source-sync/types.js";
 import type { AuxiliaryAdmitter } from "../source-sync/auxiliary.js";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
@@ -1458,7 +1459,7 @@ export const sdkInputText = (launch: RunLaunch | undefined): string => {
  *  concurrent starts. First each SDK check of a candidate's workflow is moved on: one whose turn is past
  *  REPLAY_DEADLINE_MS is one failed row of its turns (sdkCheckDeadline), and one waiting at a revision the folder moved
  *  past is set aside. A managed replay's record (no `via`) is never touched here. */
-export async function reserveSdkCheck(deps: DecideDeps, turn: { readonly runId: string; readonly agentDigest: string; readonly revision: string | null; readonly learning: unknown; readonly flows: readonly LearnedWorkflow[]; readonly takes: (flow: LearnedWorkflow) => boolean }): Promise<SdkWorkflowCheck | undefined> {
+export async function reserveSdkCheck(deps: DecideDeps, turn: { readonly runId: string; readonly agentDigest: string; readonly revision: string | null; readonly learning: unknown; readonly flows: readonly LearnedWorkflow[]; readonly writers: Readonly<Record<string, readonly string[]>>; readonly takes: (flow: LearnedWorkflow) => boolean }): Promise<SdkWorkflowCheck | undefined> {
   if (!turn.revision) return;
   const now = deps.now ?? Date.now;
   for (const flow of turn.flows) {
@@ -1484,11 +1485,19 @@ export async function reserveSdkCheck(deps: DecideDeps, turn: { readonly runId: 
     // Turns are independent only within the same start definition.
     const previous = waitingSdk(same) ? same?.check : undefined;
     const check = previous ?? { ...loopOf(turn.learning), attempt: attemptOf(records, flow.name, digest) };
+    const still = (was: PromotionRecord | undefined, current: readonly PromotionRecord[]) =>
+      (recheck ? was?.decided === "promote" && was.at === own.at && was.agent_digest === own.agent_digest : own ? waitingSdk(was) && was!.replay_id === own.replay_id : was === undefined) && blocking(current, flow.name, digest).length === 0;
+    const problem = await sdkSourceProblem(deps.store, Object.hasOwn(turn.writers, flow.name) ? turn.writers[flow.name]! : []);
+    if (problem) {
+      await holdUnchecked(deps, flow.name, digest, check, `Held because ${excerptShown(problem, await deps.shown(), CHECK_TEXT_MAX)}. The agent answers the run.`, still,
+        { extra: { via: "sdk", agent_digest: turn.agentDigest, commit: revision } });
+      continue;
+    }
     const reserved = await recordPromotion(deps.store.learning, deps.agentId, {
       workflow: flow.name, digest, at: iso(now()), decided: "replaying", via: "sdk", agent_digest: turn.agentDigest,
       reason: `Checking it in the connected agent against an independent native turn before it can be reused: ${sdkTurnsWords(check)}.`,
       replay_id: id, runs: [turn.runId], inputs: [turn.runId], commit: revision, check,
-    }, (was, current) => (recheck ? was?.decided === "promote" && was.at === own.at && was.agent_digest === own.agent_digest : own ? waitingSdk(was) && was!.replay_id === own.replay_id : was === undefined) && blocking(current, flow.name, digest).length === 0);
+    }, still);
     if (reserved.won) return { id, revision, digest, workflow: flow };
   }
 }

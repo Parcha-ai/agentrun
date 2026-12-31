@@ -74,6 +74,7 @@ import { fits, sdkTakes, workflowDigest } from "./workflow-first.js";
 import { pendingFeedbackOf } from "./feedback-round.js";
 import type { EndOfRunTurn } from "./loop-contract.js";
 import { type Committed, createReflectHook, type DraftCommit } from "./reflect-hook.js";
+import { pinSdkSources, sdkTraceRuns, type SdkCompile } from "../sdk/sources.js";
 import { sdkDraftTools, type SdkWorkflowTool } from "../sdk/workflows.js";
 import { runnerSecrets } from "./redact.js";
 import { mcpNameOf } from "../tool-names.js";
@@ -85,6 +86,7 @@ import { revisionWithheld, withheldWorkflowsOf } from "./learning-served.js";
  *  a correction is refused for), and what the run was handed (its claim's keys, its sign-in's pointers through
  *  `signIns`), which it never learns. */
 export interface LearningEndDeps {
+  readonly sdkCompile?: SdkCompile;
   readonly store: Store;
   readonly data: string;
   readonly env?: NodeJS.ProcessEnv;
@@ -1180,6 +1182,11 @@ export async function compileAskOf(deps: LearningEndDeps, input: { runId: string
   let read: { workflows: number; current?: string; description?: string; held?: PromotionRecord; main?: string };
   // Whether the held workflow a revise would be asked of was withheld by a claim's host (`withheld`).
   let withheldAtClaim = false;
+  const sdk = input.sdkTask === undefined ? undefined : deps.sdkCompile;
+  const pinned = sdk && sdkTraceRuns(sdk);
+  if (input.sdkTask !== undefined && (sdk?.claim.runId !== input.runId || pinned === null))
+    return skip({ outcome: "errored", reason: "the original compile sources could not be read" });
+  const baseSave = sdk?.inbox.compile_base;
   try {
     const readFrom = async ({ view, text: textAt }: LearningRead) => {
       const workflows = (view?.workflows ?? []).filter(({ status }) => status === "active" || status === "pending");
@@ -1211,7 +1218,9 @@ export async function compileAskOf(deps: LearningEndDeps, input: { runId: string
     // turn is decided again as that merge read it (the save before it), and the replayed answer lands on the merge it
     // made (learn/commit.ts learningCommit: a round merges once), never a drop that leaves its save unrecorded.
     const own = await runMergeOf(learning, input.runId, input.round);
-    const before = own ? (own.parent ? await readAt(learning, own.parent) : readOf(undefined)) : undefined;
+    const before = baseSave ? await readAt(learning, baseSave)
+      : own ? (own.parent ? await readAt(learning, own.parent) : readOf(undefined)) : undefined;
+    if (baseSave && !before) return skip({ outcome: "errored", reason: "the original revision could not be read" });
     read = before ? await readFrom(before) : await readLearning(learning, readFrom);
   } catch (error) {
     return skip({ outcome: "errored", reason: `the agent's learning could not be read: ${error instanceof Error ? error.message : String(error)}` });
@@ -1267,12 +1276,20 @@ export async function compileAskOf(deps: LearningEndDeps, input: { runId: string
   if (await holdsPlace(deps.store, input.runId)) return sayLeftOut(), skip({ outcome: "not_due" });
   // An earlier run's trace is cut of each value it held (traceFrom); one that still holds a secret (a value in a call's
   // input spelled in JSON escapes, a shape the cut does not take) is left out whole.
-  const traces = (await Promise.all((await learnedRuns(deps.store, done, COMPILE_TRACES)).reverse().map((run) => traceOf(deps.store, run.id, input.refuse).catch(() => undefined)))).filter((one): one is CompileTrace => {
-    if (one === undefined) return false;
-    if (!holds(one)) return true;
-    leftOut.traces += 1;
-    return false;
-  });
+  const recent = pinned ?? (await learnedRuns(deps.store, done, COMPILE_TRACES)).reverse().map(run => run.id);
+  const traceRuns: string[] = [];
+  const traces: CompileTrace[] = [];
+  const selected = await Promise.all(recent.map(id => traceOf(deps.store, id, input.refuse).catch(() => undefined)));
+  for (const [index, trace] of selected.entries()) {
+    if (!trace) {
+      if (sdk) return skip({ outcome: "errored", reason: "a compile trace could not be read" });
+      continue;
+    }
+    if (holds(trace)) { leftOut.traces += 1; continue; }
+    traceRuns.push(recent[index]!);
+    traces.push(trace);
+  }
+  if (pinned && traces.length !== pinned.length) return skip({ outcome: "errored", reason: "the original compile traces could not be read" });
   const { tools, decisions, outputSchema, workflowAdapters, described: sdkCatalog } = await draftTools(deps, input.runId);
   const allowed = draftDecisionProviders(decisions);
   const judges = workflowAdapters !== undefined ? workflowAdapters.includes("runJudge") : allowed.length > 0;
@@ -1298,6 +1315,15 @@ export async function compileAskOf(deps: LearningEndDeps, input: { runId: string
   if (holds(compilePrompt(ask))) {
     deps.log?.(`learning: run ${input.runId}: the compile turn asked nothing: its prompt holds a secret`);
     return skip({ outcome: "refused", reason: "secret_in_prompt" });
+  }
+  if (sdk) {
+    const reason = await pinSdkSources(deps.store, sdk, traceRuns, held ? {
+      name: held.workflow, agent: agentId, save: read.main!,
+      // Include the whole check even when its disagreements were filtered for this caller.
+      rows: [...(read.held?.check?.of ?? []), ...(read.held?.check?.turns?.of ?? []),
+        ...(read.held?.check?.disagreements ?? []).map(one => one.run)],
+    } : undefined);
+    if (reason) return skip({ outcome: "errored", reason: excerptShown(reason, shown, CHECK_TEXT_MAX) });
   }
   return ask;
 }

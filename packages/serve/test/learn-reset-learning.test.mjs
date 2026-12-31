@@ -33,7 +33,7 @@ import { startRunner } from "../dist/runner/runner.js";
 import { openSqliteStore, RunFinal } from "../dist/store/index.js";
 import { closeOpenSessions, piAdapterSpec } from "./conformance-pi-adapter.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
-import { landWorkflows, currentDigest, putPromotions, startAt } from "./learned-workflow-seed-support.mjs";
+import { landWorkflows, sdkWriter, currentDigest, putPromotions, startAt } from "./learned-workflow-seed-support.mjs";
 import { learningAt, putLearning } from "./learn-support.mjs";
 import { raw } from "./store-target.mjs";
 import { agent, cookieOf, follow, serve, withEnv } from "./support.mjs";
@@ -323,6 +323,7 @@ async function sdkAgent(t, id) {
   const server = await serve(t, { learning: "on", runner: false });
   assert.equal((await server.api("POST", "/agents", { definition: { id, name: id, instructions: "Report readiness.", sdk: { runtime: "eve" }, learning: { compile_after: 200 }, tools: [] } })).status, 201);
   await landWorkflows(server.store, id, [SDK_FLOW]);
+  await sdkWriter(server.store);
   const entry = await getAgent(server.store, id);
   const sdk = new SdkRuns(server.store, server.data, "s".repeat(32));
   /** An SDK start of the agent through SdkRuns.start, as POST /agents/{id}/sdk-runs makes it, `afterSeed` called once its
