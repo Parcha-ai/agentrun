@@ -794,6 +794,8 @@ export interface RunMoment {
   readonly modelLogin?: HostLoginProvider;
   /** It works on a computer that exists already (run.existingComputer): waits for the same. */
   readonly existingComputer?: true;
+  /** This run can open a turn on command exit even with scheduled wakes off. */
+  readonly commandSeconds?: number;
   /** Where an imported run came from (run.imported?.source); absent for a run started here. An imported run takes no act. */
   readonly importedSource?: string;
   /** A cancel is in flight (run.cancel), whether or not its end is written yet. */

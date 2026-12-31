@@ -1,3 +1,4 @@
+import { commandWake, stopCommands } from "./workspace/command-watch.js";
 // Triggers: what starts a run with no caller. A trigger is a source (one of the registry's adapters,
 // trigger-adapters.ts: a schedule on a clock, a signed webhook pushed to the server) and a target (a run of an agent,
 // under its own or its agent's cap when it has one, or a message to one run). They live in the store (store.triggers):
@@ -284,7 +285,7 @@ export type TriggerDeps = {
    *  ordered on this server alone. */
   onStore?: StoreTurn;
   /** Where the triggers and their firings live, and the agents they run as (an archived agent's turn off with it). */
-  store: Pick<Store, "triggers" | "runs" | "agents" | "commands" | "runOfOrigin" | "readJournal"> & Partial<Pick<Store, "pairedComputers" | "runAttempts">>;
+  store: Pick<Store, "triggers" | "runs" | "agents" | "commands" | "runOfOrigin" | "readJournal"> & Partial<Pick<Store, "pairedComputers" | "runAttempts" | "settings">>;
   /** The refusal of `agentId`'s trigger of source `kind` made or turned on here, when it cannot be (the connection it
    *  needs is not there, or not that agent's: GitHub not connected). Undefined, or no such dep, when it can. */
   unavailable?(kind: string, agentId: string): ApiError | undefined | Promise<ApiError | undefined>;
@@ -796,6 +797,9 @@ export class Triggers {
   async agentArchived(agentId: string): Promise<{ id: string; name: string }[]> {
     const name = (await this.store.agents.get(agentId))?.name ?? agentId;
     const off = await this.store.agents.archive(agentId, true, { at: iso(this.clock.now()), reason: "agent_archived", detail: archivedDetail(name) });
+    if (this.store.settings) {
+      for (const run of await this.store.runs.every(agentId)) await stopCommands(this.store as Store, run.id, "stop");
+    }
     for (const t of off) this.deps.say({ condition: "trigger_agent_archived", trigger: t.id, agent: agentId });
     if (off.length) await this.arm();
     await this.offThere((await Promise.all(off.map((t) => this.find(t.id)))).filter((t): t is Trigger => t !== undefined));
@@ -2039,7 +2043,7 @@ export class Triggers {
     if (conversation !== undefined) return this.converse(trigger, firing, conversation);
     if (trigger.target.kind !== "message_run") return;
     if (await this.store.runs.diskHeld?.(trigger.target.run_id)) return void this.passOver(firing.key, "due");
-    if (wakeOf(trigger.target)) return this.wake(trigger.target.run_id, firing.key);
+    if (wakeOf(trigger.target)) return this.wake(trigger.target.run_id, firing.key, commandWake(trigger.target));
     const { target } = trigger;
     if (!(await this.store.runs.get(target.run_id))) {
       await this.store.triggers.update(trigger.id, { enabled: false, nextAt: null, disabled: { at: iso(this.clock.now()), reason: "source_unreadable", detail: RUN_DELETED } });
@@ -2067,9 +2071,9 @@ export class Triggers {
 
   /** Firing `key` of a wake of run `runId`, and every other wake of that run due by now, in one message: one at a time for
    *  a run, here and across the servers of the store. */
-  private wake(runId: string, key: string): Promise<void> {
+  private wake(runId: string, key: string, command: boolean): Promise<void> {
     // Off here: the firing stays due as it is (asleep).
-    if (!this.deps.wakes) return Promise.resolve();
+    if (!this.deps.wakes && !command) return Promise.resolve();
     const work = () => this.wakeRun(runId, key);
     return inLine(this.waking, runId, () => (this.deps.onStore ? this.deps.onStore(`wake.${runId}`, work) : work()));
   }
@@ -2101,7 +2105,7 @@ export class Triggers {
   private async wakeRun(runId: string, key: string): Promise<void> {
     if (this.closed) return;
     const now = this.clock.now();
-    const rows = new Map((await this.all(runId)).filter((t) => wakeOf(t.target) && (t.target as { run_id: string }).run_id === runId).map((t) => [t.id, t]));
+    const rows = new Map((await this.all(runId)).filter((t) => (this.deps.wakes || commandWake(t.target)) && wakeOf(t.target) && (t.target as { run_id: string }).run_id === runId).map((t) => [t.id, t]));
     const all = (await Promise.all([...rows.keys()].map((id) => this.store.triggers.pending(id)))).flat().filter((f) => f.status === "due").sort((a, b) => a.nominalAt - b.nominalAt || (a.key < b.key ? -1 : 1));
     // Told with another wake while it waited its turn, or put off with one.
     const own = all.find((f) => f.key === key);
@@ -2668,7 +2672,7 @@ export class Triggers {
     // One the run did not set opens nothing, taken by its host or not (wakeRun puts it to rest).
     if (own?.goal) throw notDue("trigger_firing.firing_id", `${what}: ${WAKE_NOT_ITS_OWN}`);
     // Left as it is for a server that wakes runs (TriggerDeps.wakes): the same firing goes in there.
-    if (own && !this.deps.wakes) throw new ApiError("not_continuable", "This server wakes no run.", { details: { reason: "wakes_off" } });
+    if (own && !this.deps.wakes && !commandWake(trigger.target)) throw new ApiError("not_continuable", "This server wakes no run.", { details: { reason: "wakes_off" } });
     // A stop of the lead turns its team's rows off, this one with the host or not (team-stop.ts endWorker).
     const team = teamOf(trigger.target);
     const stopped = () => notDue("trigger_firing.firing_id", `${what}, and its team was stopped: nothing is delivered for it.`);
@@ -3123,7 +3127,7 @@ export class Triggers {
     const due: Trigger[] = [];
     for (let after: TriggerRow | undefined; ; ) {
       const read = await this.store.triggers.due(until, most, after);
-      due.push(...read.filter((row) => this.deps.wakes || !wakeOf(row.target)).map(asTrigger));
+      due.push(...read.filter((row) => this.deps.wakes || commandWake(row.target) || !wakeOf(row.target)).map(asTrigger));
       if (due.length >= most || read.length < most) return due.slice(0, most);
       after = read.at(-1);
     }
@@ -3131,7 +3135,10 @@ export class Triggers {
 
   /** The wakes a host took and has not delivered: none on a server that wakes no run, or hands none over. */
   private async wakesAtHost(): Promise<FiringRow[]> {
-    return this.deps.wakes && this.deps.launchHook ? this.store.triggers.wakesAtHost() : [];
+    if (!this.deps.launchHook) return [];
+    const waiting = await this.store.triggers.wakesAtHost();
+    const asleep = await this.asleep(waiting);
+    return waiting.filter(row => !asleep.has(row.triggerId));
   }
 
   private async teamAtHost(): Promise<FiringRow[]> {
@@ -3140,7 +3147,7 @@ export class Triggers {
 
   /** The wakes `firings` may be of, on a server that wakes no run. None on one that does. */
   private async asleep(firings: readonly FiringRow[]): Promise<ReadonlySet<string>> {
-    return this.deps.wakes || firings.length === 0 ? new Set() : new Set((await this.all('"wake"')).filter((t) => wakeOf(t.target)).map((t) => t.id));
+    return this.deps.wakes || firings.length === 0 ? new Set() : new Set((await this.all('"wake"')).filter((t) => wakeOf(t.target) && !commandWake(t.target)).map((t) => t.id));
   }
 
   private async all(about?: string): Promise<Trigger[]> {

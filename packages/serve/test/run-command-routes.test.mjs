@@ -190,8 +190,9 @@ test("archive and unarchive return the full view, change list visibility and wri
   await visible(server, false);
 
   const archived = await post(server, "saved/archive", 200);
-  assert.equal(digest(archived), "117eb41c3d176982244dc310a1816f92c211b0d5e6304b21de92fa73a2ca5288");
+  assert.equal(digest(archived), "d2e250c60da6271fd396f053b84d7ec800c6418537fa799c9cac20ff4907c4f6");
   assert.equal(JSON.parse(archived).archived_at, "2026-07-01T00:00:00.000Z");
+  assert.equal(JSON.parse(archived).archived_with, "run");
   assert.equal(JSON.parse(archived).console_url, "http://127.0.0.1:7340/#/runs/saved");
   await visible(server, true);
 

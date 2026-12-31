@@ -47,6 +47,8 @@ export type LeftEnd = { readonly ended?: "stopped" | "itself"; readonly exitCode
 const START_SLACK_MS = 60_000;
 
 export type OpenCommands = {
+  /** Includes starts that never answered and programs that exited during a copy. */
+  untouched(): boolean;
   /** The computer's client for the run's calls: each command they start noted. Once `end` was asked, it starts nothing. */
   readonly client: ComputerClient;
   /** Ends every command still running, all at once, and answers what became of each, within `COMMANDS_END_MS`. Once a
@@ -83,6 +85,7 @@ export function openCommands(client: ComputerClient, machine: () => string | und
   let ending: Promise<readonly CutCommand[]> | undefined;
   /** Set by `quiet`: nothing is started any more, by its owner neither. */
   let shut = false;
+  let touched = false;
   const refused = (method: string): Result<never> => ({ ok: false, error: { code: "aborted", message: `${method} was not sent: the run's runner is stopping` } });
 
   /** Sends a call the daemon ends when it is cancelled, by its caller's signal or by `cancel`. `over` is told what the
@@ -136,6 +139,7 @@ export function openCommands(client: ComputerClient, machine: () => string | und
     const { owners, ...options } = given ?? {};
     const starts = method === "process.start" || method === "exec.run";
     if (shut && starts) return refused(method);
+    if (starts) touched = true;
     if (owners) return await send(method, params, options);
     if (ending && starts) return refused(method);
     if (method === "process.start") {
@@ -240,6 +244,7 @@ export function openCommands(client: ComputerClient, machine: () => string | und
       for (let from = 0; ; ) {
         const page = await ask("process.list", from === 0 ? {} : { from });
         if (!page) return false;
+        if (page.processes.length) touched = true;
         const ends = await Promise.all(page.processes.filter(({ running: runs }) => runs).map(({ id }) => kill(id)));
         if (ends.some(({ ended }) => ended === undefined)) return false;
         if (!page.truncated) break;
@@ -254,6 +259,7 @@ export function openCommands(client: ComputerClient, machine: () => string | und
   };
 
   return {
+    untouched: () => !touched,
     client: { call: call as ComputerClient["call"], close: () => client.close() },
     end: () => {
       if (ending) return ending;

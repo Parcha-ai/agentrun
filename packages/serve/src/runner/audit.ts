@@ -109,8 +109,11 @@ const auditedAnswer = (deps: Pick<AuditDeps, "store" | "context">, row: Pick<Aud
 export async function auditLoopOfAgent(store: Pick<Store, "agents" | "runs" | "settings">, agentId: string, revisionId: string): Promise<AuditLoop> {
   try {
     const revision = await store.agents.revision(revisionId);
-    const current = (await store.agents.get(agentId))?.currentRevision;
-    const savedAt = !current || current === revisionId ? revision?.createdAt : (await store.agents.revision(current))?.createdAt;
+    const savedAt = async () => {
+      const current = (await store.agents.get(agentId))?.currentRevision;
+      if (!current || current === revisionId) return revision?.createdAt;
+      return (await store.agents.revision(current))?.createdAt ?? revision?.createdAt;
+    };
     return auditLoopOf(await learningOfAgentNow(store, agentId, revision, savedAt));
   } catch {
     return auditLoopOf(undefined);

@@ -110,8 +110,9 @@ export type RunMcpEntry = ({ readonly headers: Readonly<Record<string, string>> 
 export type RunMcpAuth = Readonly<Record<string, RunMcpEntry>>;
 
 /** A run's own model key (`model_key` at its start or with a message): the key its model requests carry, and the origin
- *  of the gateway it was handed for (AGENT_MODEL_BASE_URL's then), so a gateway moved since never receives it. */
-export type RunModelKey = { readonly key: string; readonly origin: string };
+ *  of the gateway it was handed for (AGENT_MODEL_BASE_URL's then), so a gateway moved since never receives it.
+ *  Only a message sets fromMessage. Older seals and launch keys omit it. */
+export type RunModelKey = { readonly key: string; readonly origin: string; readonly fromMessage?: true };
 
 /** A run's own tool keys (`keys` at its start or with a message, run-keys.ts), by name. */
 export type RunToolKeys = Readonly<Record<string, string>>;
@@ -146,8 +147,8 @@ const toolKeysOf = (keys: unknown): RunToolKeys | undefined => {
 export function openRunLaunch(key: Buffer, runId: string, sealed: Uint8Array | null): RunLaunchSecrets | undefined {
   if (sealed === null) return {};
   try {
-    const opened = JSON.parse(unsealColumn(key, sealedAt.runLaunch(runId), sealed).toString("utf8")) as { mcp?: RunMcpAuth; model?: { key?: unknown; origin?: unknown }; keys?: unknown; onepassword?: unknown; retired?: unknown; lost?: unknown };
-    const model = typeof opened.model?.key === "string" && typeof opened.model.origin === "string" ? { key: opened.model.key, origin: opened.model.origin } : undefined;
+    const opened = JSON.parse(unsealColumn(key, sealedAt.runLaunch(runId), sealed).toString("utf8")) as { mcp?: RunMcpAuth; model?: { key?: unknown; origin?: unknown; fromMessage?: unknown }; keys?: unknown; onepassword?: unknown; retired?: unknown; lost?: unknown };
+    const model = typeof opened.model?.key === "string" && typeof opened.model.origin === "string" ? { key: opened.model.key, origin: opened.model.origin, ...(opened.model.fromMessage === true ? { fromMessage: true as const } : {}) } : undefined;
     const keys = toolKeysOf(opened.keys);
     const retired = Array.isArray(opened.retired) ? opened.retired.filter((value): value is string => typeof value === "string") : [];
     const onepassword = typeof opened.onepassword === "string" && opened.onepassword ? opened.onepassword : undefined;
@@ -160,13 +161,13 @@ export function openRunLaunch(key: Buffer, runId: string, sealed: Uint8Array | n
 /** What a run the runner starts from run `from` (a check's replay, an audit's shadow) takes of `from`'s launch secrets
  *  (`sealed`, its launch's sealed column), sealed for run `id` alone (AAD run_launch|<id>|sealed): its handed MCP
  *  credentials, and, when `keyed` (the claim of `from` holds its own model key now), that model key with the origin it was
- *  handed for, so the child spends on the key its run brought and never on the server's. Never its tool keys, its
+ *  handed for, as the child's own launch key even if a message gave it to the parent. Never its tool keys, its
  *  1Password token, nor a value a message retired. The child's copy is erased at the child's own end, as any run's launch secrets are. Undefined when
  *  it takes nothing, or the bytes do not open for `from`. */
 export function sealHandedLaunch(key: Buffer, from: string, sealed: Uint8Array | null, id: string, keyed: boolean): Uint8Array | undefined {
   const opened = openRunLaunch(key, from, sealed);
   if (!opened) return undefined;
-  return sealRunLaunch(key, id, { ...(opened.mcp ? { mcp: opened.mcp } : {}), ...(keyed && opened.model ? { model: opened.model } : {}) }) ?? undefined;
+  return sealRunLaunch(key, id, { ...(opened.mcp ? { mcp: opened.mcp } : {}), ...(keyed && opened.model ? { model: { key: opened.model.key, origin: opened.model.origin } } : {}) }) ?? undefined;
 }
 
 /** Seals a run's handed MCP credentials alone as its launch's sealed column (AAD run_launch|<run_id>|sealed). */

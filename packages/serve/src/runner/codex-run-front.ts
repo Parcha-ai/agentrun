@@ -189,8 +189,9 @@ export interface RunFrontOptions {
    *  the last client, not `graceMs`. */
   readonly alive?: () => boolean;
   readonly backgroundMs?: number;
-  /** Called as a client asks for a stop of the run's turn, before the turn is stopped. */
-  readonly pressed?: () => Promise<void>;
+  /** Called as a client asks for a stop of the run's turn, before the turn is stopped. What it answers puts the stop on the
+   *  run's record, called once the cut is out: the client's answer waits for it too. */
+  readonly pressed?: () => Promise<() => Promise<void>>;
   /** The hold ends that long after a turn, clients attached or not, and reads `idle`. None: no bound. */
   readonly idleMs?: number;
   /** A claim that woke a run paused idle: its clients are not attached yet, so it holds `firstMs` from its last turn for
@@ -328,8 +329,10 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
     }
     stopping += 1;
     try {
-      await opts.pressed?.();
-      await stopTold(() => given.interrupt());
+      const keep = await opts.pressed?.();
+      // The cut waits for nothing. A stop not on the record in time is answered as none, and still holds once it is there.
+      const cut = stopTold(() => given.interrupt());
+      await Promise.all([cut, keep && inTime(keep(), opts.stopWaitMs ?? STOP_ANSWER_MS)]);
     } finally {
       stopping -= 1;
     }
@@ -1310,9 +1313,22 @@ async function refusalForClient(error: unknown): Promise<boolean> {
 export const STOP_FAILED = "agentrun: the run's turn was not stopped: stop it again";
 /** What a client is told of a stop of its waiting message that could not be written on it. */
 export const STOP_NOT_KEPT = "agentrun: the message may not be stopped yet: stop it again";
-/** How long a client's stop of its waiting message is unanswered: the message's check may still be out, and what the client
- *  sends next waits for the answer. */
+/** How long a client's stop is unanswered: of the turn, until it is on the run's record; of its waiting message, whose check
+ *  may still be out. What the client sends next waits for the answer. */
 const STOP_ANSWER_MS = 10_000;
+/** What a client is told of a stop of the turn that is not on the run's record: the turn is cut here, and may be taken up. */
+export const STOP_NOT_SURE = "agentrun: the turn may not be stopped yet: stop it again";
+/** `kept`, a stop's write on the run's record, for `ms` at most: one that comes later still holds. */
+async function inTime(kept: Promise<void>, ms: number): Promise<void> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    await Promise.race([kept, new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Error(`not within ${ms} ms`)), ms)))]);
+  } catch (error) {
+    throw new Error(STOP_NOT_SURE, { cause: error });
+  } finally {
+    clearTimeout(timer);
+  }
+}
 async function stopTold(interrupt: () => Promise<boolean | void>): Promise<void> {
   try {
     await interrupt();
