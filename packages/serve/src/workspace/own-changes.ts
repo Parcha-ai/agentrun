@@ -9,6 +9,7 @@
 import { createHash } from "node:crypto";
 import { posix } from "node:path";
 import { fail, type FileEntry, type FolderMeta, ok, type Result } from "@parcha/agentrun-computer";
+import type { Beside } from "./beside.js";
 import type { FolderStore } from "./synced-folder.js";
 
 /** An entry of the computer's copy, as its listing gives it. */
@@ -78,9 +79,10 @@ export function besideName(path: string, taken: (path: string) => boolean): stri
 /** One file as this run last had it in common with the disk: its bytes by their sum, and the listing's own words for it
  *  (`mark`), where one has listed it since. */
 export type Held = { readonly size: number; readonly sum: string; readonly mark?: string };
-/** What the disk holds of the folder for this run: files by path, the folders, and the modes and links. */
-export type Had = { files: Map<string, Held>; dirs: Set<string>; meta: FolderMeta };
-export const nothingHad = (): Had => ({ files: new Map(), dirs: new Set(), meta: { modes: {}, links: {} } });
+/** What the disk holds of the folder for this run, by its paths there: files, the folders, and the modes and links; and
+ *  what of the run's lies beside its name there (beside.ts). */
+export type Had = { files: Map<string, Held>; dirs: Set<string>; meta: FolderMeta; beside: Beside };
+export const nothingHad = (): Had => ({ files: new Map(), dirs: new Set(), meta: { modes: {}, links: {} }, beside: new Map() });
 
 const sumOf = (body: Uint8Array): string => createHash("sha256").update(body).digest("hex");
 
@@ -120,6 +122,8 @@ export interface DiskNow {
   create(path: string, body: Uint8Array): Promise<boolean>;
   /** Whether folder `path` holds nothing. */
   empty(path: string): Promise<boolean>;
+  /** What stands at `path`. */
+  kind(path: string): Promise<"file" | "dir" | undefined>;
   isGone(error: unknown): boolean;
 }
 
@@ -132,7 +136,7 @@ const READ_TO_COMPARE = 256 * 1024;
  * while the disk still has the bytes this run knew; a folder, only while nothing is in it (`empty`). Of the modes and links, one record for the whole folder, only what this run changed is written into
  * what stands there, and once more where a write beside it took them out again. `had` is kept to each write.
  */
-export function ownChangesStore(store: FolderStore, had: Had, { look, create, empty, isGone }: DiskNow): FolderStore {
+export function ownChangesStore(store: FolderStore, had: Had, { look, create, empty, isGone }: Omit<DiskNow, "kind">): FolderStore {
   const { putStream } = store;
   const refused = (error: unknown): Result<void> => fail((error as { code?: unknown } | null)?.code === "limit" ? "limit" : "refused", error instanceof Error ? error.message : String(error));
   async function* summed(chunks: AsyncIterable<Uint8Array>, told: (held: Held) => void): AsyncGenerator<Uint8Array> {
