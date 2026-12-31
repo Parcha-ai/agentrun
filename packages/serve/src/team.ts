@@ -46,6 +46,9 @@ export const WORKERS_STOP_WITH_LEAD = true;
 
 /** What a stop's command holds where the worker's team stopped it. Only the server writes it. */
 export const BY_TEAM = { by_team: true } as const;
+/** What a stop's command holds where its person pressed Stop at the run's paired computer, `pressedAt` the time the server
+ *  was told of it (ms). Only the server writes it. */
+export const atComputer = (pressedAt: number): { readonly at_computer: true; readonly pressed_at: number } => ({ at_computer: true, pressed_at: pressedAt });
 /** Whether what stopped a run, by its command rows, is its team alone: every stop that no message or raise went on after
  *  is the team's, and one of them reached its turn. A stop that found the turn over is refused: it stopped nothing, so it
  *  neither makes a turn that ended by itself the team's stop nor takes that from one the team stopped before. A message
@@ -56,6 +59,15 @@ export function stoppedByTeam(commands: readonly StopRow[]): boolean {
   const all = stopsStanding(commands);
   const stops = all.filter(({ body }) => !(isObject(body) && body.pause !== undefined));
   return stops.length > 0 && stops.every(({ body }) => isObject(body) && body.by_team === true) && all.some(({ refused }) => !refused);
+}
+
+/** When the Stop pressed at its computer that stopped the run was told (ms), undefined where none stopped it. By
+ *  stoppedByTeam's rules, but it need not be the only stop: one pressed on the page beside it does not take it away. */
+export function stoppedAtComputer(commands: readonly StopRow[]): number | undefined {
+  const stops = stopsStanding(commands);
+  if (!stops.some(({ refused }) => !refused)) return undefined;
+  const there = stops.map(({ body }) => body).find((body) => isObject(body) && body.at_computer === true);
+  return (there as { pressed_at?: number } | undefined)?.pressed_at;
 }
 
 /** What the server keeps on a trigger of a team, beside its target: written by the lead's runner alone, and refused from

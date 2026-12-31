@@ -632,6 +632,7 @@ test("a computer its person removes while a run types on it hears nothing more, 
   // Stopped as a Stop pressed at the computer stops one, and no model is asked from then on.
   const read = async () => (await hers("GET", `/runs/${run.body.run_id}`)).body;
   assert.ok(await until(async () => ((one) => one.state === "idle" && one.pending?.kind === "stopped")(await read()), 10_000), JSON.stringify(await read()).slice(0, 600));
+  assert.deepEqual((await read()).pending, { kind: "stopped" }, "nobody pressed Stop at it: no at_computer");
   const spent = readFileSync(asked, "utf8");
   await sleep(1_500);
   assert.equal(readFileSync(asked, "utf8"), spent, "no model call once it is stopped");
