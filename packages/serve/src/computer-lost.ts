@@ -48,6 +48,8 @@ export const FOREIGN_MOUNTED_WORDS = "its connection was cut, and the computer i
 export const FOREIGN_STAYS_WORDS = "The lost computer is no longer this run's, so it was left as it is. The folder is used by one computer at a time, so no new one starts in this turn.";
 /** Why no new computer starts while the lost one, which had the run's folder mounted, may still be there. */
 export const LOST_ONE_STAYS_WORDS = "The lost computer has not ended yet, and the folder is used by one computer at a time. Try again shortly.";
+/** The same once it has been so for minutes (computer-reconnect.ts LOST_STAYS). */
+export const LOST_ONE_STAYS_LONG_WORDS = "The lost computer has not ended for more than five minutes, and the folder is used by one computer at a time. Don't keep trying now: say so in your answer, and go on when you are asked again.";
 
 /** The answer of a call in flight when the connection to its computer died, while the computer itself may still be there: the
  *  claim connects to it again (workspace/computer-reconnect.ts), and the call is never sent twice. */

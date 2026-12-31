@@ -13,8 +13,15 @@ import { COMPUTER_ROOT } from "./paths.js";
  *  computer that was asked for a sign of life has to give one (`pingMs`), how long after a failed delete of one the
  *  claim is done with its provider is asked again (`deleteAgainMs`), and how long a call goes unanswered before the
  *  computer is asked for a sign of life, and between two asks (`quietMs`; computer-for-claim.ts SIGN_MS unless given). */
-export type ReconnectBounds = { readonly withinMs: number; readonly pausesMs: readonly number[]; readonly sayMs: number; readonly pingMs: number; readonly deleteAgainMs: number; readonly quietMs?: number };
+export type ReconnectBounds = { readonly withinMs: number; readonly pausesMs: readonly number[]; readonly sayMs: number; readonly pingMs: number; readonly deleteAgainMs: number; readonly quietMs?: number; readonly stays?: LostStays };
 export const RECONNECT: ReconnectBounds = { withinMs: 90_000, pausesMs: [500, 1_000, 2_000, 4_000, 5_000], sayMs: 5_000, pingMs: 5_000, deleteAgainMs: 180_000 };
+
+/** How long a call waits before it answers that the lost computer has not ended yet, where no new one may start beside it:
+ *  the first such call the first pause, each later one the next, and the last repeats. A call that waits so answers within
+ *  `answerMs`, with the delete's own tries before and after the pause: a stock Claude Code gives one that sends nothing
+ *  60 s, and a delete may take minutes to fail. After `longMs` the answer says how long it has been. */
+export type LostStays = { readonly pausesMs: readonly number[]; readonly answerMs: number; readonly longMs: number };
+export const LOST_STAYS: LostStays = { pausesMs: [5_000, 10_000, 20_000, 40_000], answerMs: 55_000, longMs: 300_000 };
 
 /** What one try found. back: connected to the same computer again. again: not reached now, so asked again. paused: there,
  *  and an attach runs it again. lost: its vendor no longer has it, says it failed, or stopped it; or it started again,

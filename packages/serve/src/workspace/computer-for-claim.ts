@@ -68,7 +68,7 @@ import { type RecordInput, type Recording, type RecordWatch, startRecording } fr
 import { computerOfPlace, type ComputerSetting as RevisionComputer, type PlaceView } from "../computer-setting.js";
 import { KEY_TABLE, type KeyTable, type ProviderSettings, providerOptions, settingOptions } from "../computer-keys.js";
 import { capacityEndMessage, createRefusal, NO_SCREEN_LEFT_WORDS, NO_SCREEN_WORDS, startRefusedEnd, startRefusedEndMessage, unreachedEndMessage } from "../computer-capacity.js";
-import { backLookAgainWords, CONNECTION_BACK, connectionCutWords, connectionLostWords, cutInCallWords, FILES_MAY_MISS, FOLDER_UNREAD_WORDS, FOREIGN_MOUNTED_WORDS, FOREIGN_STAYS_WORDS, FOREIGN_WORDS, gaveUpWords, keptWords, LOST_ONE_STAYS_WORDS, LOST_RECREATES, lostBeforeCallWords, lostEnd, lostInCallWords, lostRecreatedWords, noneInPlaceWords, noNewOneWords, RESTARTED_WORDS, UNASKED_LOSS_WORDS, waitingWords, unansweredInCallWords } from "../computer-lost.js";
+import { backLookAgainWords, CONNECTION_BACK, connectionCutWords, connectionLostWords, cutInCallWords, FILES_MAY_MISS, FOLDER_UNREAD_WORDS, FOREIGN_MOUNTED_WORDS, FOREIGN_STAYS_WORDS, FOREIGN_WORDS, gaveUpWords, keptWords, LOST_ONE_STAYS_LONG_WORDS, LOST_ONE_STAYS_WORDS, LOST_RECREATES, lostBeforeCallWords, lostEnd, lostInCallWords, lostRecreatedWords, noneInPlaceWords, noNewOneWords, RESTARTED_WORDS, UNASKED_LOSS_WORDS, waitingWords, unansweredInCallWords } from "../computer-lost.js";
 import { missingNeeds, needsNoSandboxWords, needsWords } from "../computer-needs.js";
 import { answerRead, callConversation, callExecution, inToolCall, paidCallId, stopRun } from "../paid-calls.js";
 import { archilBoxRegion, archilRegionsEnabled } from "../archil-settings.js";
@@ -104,7 +104,7 @@ import { LET_GO_ASK_MS } from "../runner/loop-contract.js";
 import type { LazySandbox, RunComputer, RunHold } from "./run-tools.js";
 import { logLine } from "../print.js";
 import type { DialHandover } from "../dial-handover.js";
-import { comeBack, dialedBack, type Ended, type Line, lineOf, RECONNECT, type ReconnectBounds, type Renewed, type Tried, within } from "./computer-reconnect.js";
+import { comeBack, dialedBack, type Ended, type Line, lineOf, LOST_STAYS, RECONNECT, type ReconnectBounds, type Renewed, type Tried, within } from "./computer-reconnect.js";
 import type { CutCommand, LeftCommand, LeftEnd, RunnerClose } from "./open-commands.js";
 import { earlierFolderKey, folderUnmade } from "./earlier-folder-row.js";
 import { claimHolds, type CopyLost, FINAL_SYNC_MS, fencedStore, folderSaveFailedLine, type FolderStore, type HeldFolder, holdSynced, type StoredFolder, storedFolder, finalSyncFailedLine, type LostCopy, lostWithin, type ReleaseCopyBounds, type SyncHow } from "./synced-folder.js";
@@ -1711,6 +1711,9 @@ const FOR_THE_SCREEN = /^(?:input|ui|apps)\./;
 /** How long an unanswered ask for a sign of life stands before the computer is asked again. */
 const SIGN_MS = 30_000;
 
+/** `work` within a call's time, and no longer than `ms`: undefined once either passed, or the claim is over. */
+type InTime = <T>(work: Promise<T>, ms?: number) => Promise<T | undefined>;
+
 /**
  * `first`, a sandbox the claim made through its provider (or took back from the run's park), held so its loss is not the
  * run's. A gone answer with reason provider_deleted marks it lost at once. Any other gone answer is a dead connection, and
@@ -1926,9 +1929,12 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
   let kept = false;
   /** The run's next claim has it already (leftToNext): nothing is asked of it, not even whether it answers. */
   let theirs = false;
+  /** Aborted as the claim lets its computer go or leaves it: a call that waits for the lost one's end waits no more. */
+  const leaving = new AbortController();
   const keep = (nextHasIt?: true): void => {
     kept = true;
     if (nextHasIt) theirs = true;
+    leaving.abort();
     askNoMore();
     cut?.stop.abort();
   };
@@ -2193,13 +2199,36 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
     }
     return undefined;
   };
+  /** For each lost one that had not ended: since when the run's calls wait for it, and how many did. */
+  const stayed = new WeakMap<ProviderComputer, { readonly since: number; readonly calls: number }>();
+  /** Whether nothing may be started any more: the run was stopped, or the claim is done with its computer. */
+  const claimOver = (): boolean => renewal.signal?.aborted === true || leaving.signal.aborted;
+  /** `gone`'s delete has no answer, and no new one may start beside it: the call that began at `from` waits, longer than the
+   *  one before, and asks for the delete once more; then its words, where it still stands. Each such answer is a turn of
+   *  the model's, so it never comes at once. Calls made meanwhile share the wait (share), and a stop ends it. */
+  const stayedOut = async (gone: ProviderComputer, from: number, inTime: InTime): Promise<string> => {
+    const { pausesMs, longMs } = renewal.bounds.stays ?? LOST_STAYS;
+    const { since, calls } = stayed.get(gone) ?? { since: from, calls: 0 };
+    stayed.set(gone, { since, calls: calls + 1 });
+    await inTime(new Promise<never>(() => {}), pausesMs[Math.min(calls, pausesMs.length - 1)]);
+    if (!claimOver()) await inTime(letGoAside(gone));
+    return performance.now() - since < longMs ? LOST_ONE_STAYS_WORDS : LOST_ONE_STAYS_LONG_WORDS;
+  };
   /** A new one in place of the lost one, or why the run has none now. */
   const renew = async (why: ComputerError, gone: ProviderComputer): Promise<ComputerError | undefined> => {
+    const from = performance.now();
+    /** `work` for as long as the call may wait for the lost one's end. A delete it leaves goes on behind it. */
+    const inTime: InTime = (work, ms = Infinity) =>
+      renewal.mounts ? within(work, [renewal.signal, leaving.signal], Math.max(0, Math.min(ms, from + (renewal.bounds.stays ?? LOST_STAYS).answerMs - performance.now()))) : work;
     // The lost one's resources go first: a vendor's delete of one it no longer has is done already.
-    if (!state.loss?.letGo) record({ type: "let-go", ended: (await letGoOf(gone)) ? gone : undefined });
+    if (!state.loss?.letGo) await inTime(letGoOf(gone).then((ended) => void (state.current === gone && record({ type: "let-go", ended: ended ? gone : undefined }))));
     // One whose delete failed is tried again before another is made beside it.
-    else await Promise.all([...unfreed].map((one) => letGoOf(one)));
-    if (renewal.mounts && !deleted.has(gone)) return { code: "gone", message: noneInPlaceWords(foreign.has(gone) ? FOREIGN_STAYS_WORDS : LOST_ONE_STAYS_WORDS) };
+    else await inTime(Promise.all([...unfreed].map((one) => letGoOf(one))));
+    if (renewal.mounts && (!deleted.has(gone) || claimOver())) {
+      const stays = foreign.has(gone) ? FOREIGN_STAYS_WORDS : await stayedOut(gone, from, inTime);
+      // Nothing is started for a call whose wait ended with the claim, whether or not the lost one ended with it.
+      if (!deleted.has(gone) || claimOver()) return { code: "gone", message: noneInPlaceWords(foreign.has(gone) ? FOREIGN_STAYS_WORDS : stays) };
+    }
     let fresh: ProviderComputer;
     try {
       fresh = await renewal.remake(state.made + 1, ownOf);
@@ -2264,7 +2293,11 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
           // A loss no call was answered (found between two, or after the cut call had answered) is this one's to say.
           if (untold?.held === gone && untold.told !== "lost") return { ok: false, error: unsentAnswer(gone, why.message, untold) };
           if (!renewal.replaces) return { ok: false, error: unsentAnswer(gone, why.message) };
-          const failed = await (state.pending ?? share(renew(why, gone).finally(() => record({ type: "settled" }))));
+          // A call that is stopped while it waits answers at once; the new one comes for the others and the next call.
+          const stopped = { ok: false, error: { code: "aborted", message: `${method} was aborted while it waited for a new computer. It did not run.` } } as const;
+          if (options?.signal?.aborted) return stopped;
+          const failed = await within(state.pending ?? share(renew(why, gone).finally(() => record({ type: "settled" }))), [options?.signal]);
+          if (options?.signal?.aborted) return stopped;
           if (failed) return { ok: false, error: failed };
           continue;
         }
@@ -2372,6 +2405,7 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
       const starting = held === undefined ? state.pending : undefined;
       const waiting = held && cutOf(held);
       record({ type: "released" });
+      leaving.abort();
       askNoMore();
       renewal.silent(undefined);
       // The wait ends with the claim: nothing connects to the computer again, and its delete goes out now.

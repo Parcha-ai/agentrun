@@ -369,6 +369,8 @@ const savedCopy = ({ kind, folder }: Replaced): boolean => kind === "sandbox" &&
 
 /** The run's folder where the computer before was still being paused as the new one took it (Replaced.unsaved). */
 const KEPT_AS_SAVED = "The run folder is kept as it was last saved; the newest changes made on the one before may be missing.";
+/** What a mounted folder may miss: it is let go of before its computer is ended, and a program at work there wrote on. */
+const LAST_WRITES = " What a program you had left running wrote last may be missing.";
 
 /** The run's timeline phase once its claim's computer is connected (computerForClaim's onConnected): what it says it
  *  is, in its hello's own facts, such as "The phone is ready: Android 15 (arm64), from Phone harness." A computer that
@@ -427,7 +429,7 @@ export const computerReplacedNote = (replaced: Replaced, places?: RunPlaces): st
       ? "The new one starts with the run folder as it was last saved; anything outside it is gone."
       : replaced.unsaved
         ? `${KEPT_AS_SAVED} Anything outside it is gone. Check its files again before relying on them.`
-        : `${places ? `Everything under ${places.root} is kept` : "The run folder is kept"}; anything outside it is gone.${replaced.found ? " Check its files again before relying on them." : ""}`;
+        : `${places ? `Everything under ${places.root} is kept` : "The run folder is kept"}; anything outside it is gone.${folder === "archil" ? LAST_WRITES : ""}${replaced.found ? " Check its files again before relying on them." : ""}`;
   return `${gone} files and processes. ${left}`;
 };
 
