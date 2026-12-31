@@ -784,6 +784,7 @@
         "ErrorCode.runs_in_flight",
         "ErrorCode.learning_busy",
         "ErrorCode.agent_not_archived",
+        "ErrorCode.run_has_copies",
         "ErrorCode.kept_computer_changed",
         "ErrorCode.run_not_final",
         "ErrorCode.run_learning",
@@ -1303,6 +1304,19 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/AgentId"
+          },
+          {
+            "name": "copies",
+            "in": "query",
+            "required": false,
+            "description": "`delete`: the copies an import made of the deleted runs' folders on other disks are deleted too. Left out, a run with such a copy is `409 run_has_copies`, the run in `details.runs`.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "delete"
+              ]
+            },
+            "x-agentrun-serve": "runcopies/1"
           }
         ],
         "responses": {
@@ -1806,6 +1820,19 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/RunId"
+          },
+          {
+            "name": "copies",
+            "in": "query",
+            "required": false,
+            "description": "`delete`: the copies an import made of the deleted runs' folders on other disks are deleted too. Left out, a run with such a copy is `409 run_has_copies`, the run in `details.runs`.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "delete"
+              ]
+            },
+            "x-agentrun-serve": "runcopies/1"
           }
         ],
         "responses": {
@@ -67150,6 +67177,7 @@
           "runs_in_flight",
           "learning_busy",
           "agent_not_archived",
+          "run_has_copies",
           "kept_computer_changed",
           "run_not_final",
           "run_learning",

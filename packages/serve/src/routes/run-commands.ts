@@ -95,7 +95,8 @@ interface RunCommandDeps<Handed> extends MessageGuards {
   deviceAnswersOn: boolean;
   needRun(id: string): Promise<RunMoment>;
   runStatusState(id: string): Promise<{ status: Status; state: State }>;
-  purgeInTurn(agentId: string, id: string): Promise<void>;
+  /** `copies`: the DELETE says that the copies an import made of the run go too. */
+  purgeInTurn(agentId: string, id: string, copies: boolean): Promise<void>;
   readView(req: IncomingMessage, id: string): Promise<Record<string, unknown> | undefined>;
   idempotent(req: IncomingMessage, path: string, body: Json, work: (origin?: RunOrigin) => Promise<Answer>): Promise<Answer>;
   send(res: ServerResponse, status: number, body: unknown, headers?: Record<string, string>): void;
@@ -247,7 +248,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     return void res.end();
   }
 
-  async function deleteRun(res: ServerResponse, id: string) {
+  async function deleteRun(res: ServerResponse, id: string, copies: boolean) {
     // In its agent's delete turn (an agent's delete or purge, or another purge of one of its runs, finishes first), the
     // run read in that turn, so a DELETE after one that finished is 204 again (purgeRun: a purged run's only work is
     // its learning rows' delete, again).
@@ -255,7 +256,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     if (!row) throw new ApiError("not_found", `no run ${id}`);
     // API-only (api-only.ts) purges a run wherever its token may delete the run's whole agent, which is any agent:
     // another system's, and one made here once archived. One run is less than all of them, so it is served alike.
-    await purgeInTurn(row.agentId, id);
+    await purgeInTurn(row.agentId, id, copies);
     return empty(res);
   }
 

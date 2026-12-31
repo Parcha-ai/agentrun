@@ -8780,6 +8780,10 @@ An agent made here is purged the same way once archived: `DELETE /v2/agents/{id}
 description, learning, triggers, saved sign-ins, own computer, disk and folders go, and each of its runs is purged.
 Its row stays as its tombstone (id, archive and purge times): every route of it is `410 purged`, and no list shows it.
 Not archived: `409 agent_not_archived`. A live run of it: `409 run_not_final`. Purging one agent touches no other.
+
+A run whose folder an import copied to another disk keeps that copy on record. The `DELETE` of the run, or of its agent,
+is `409 run_has_copies` until it is sent with `?copies=delete`, which deletes the copy too.
+
 An unarchive or a write to it sent while its `DELETE` runs waits for it, then is `410 purged`; after a purge stopped
 part way, each is `409 agent_not_runnable` until a `DELETE` finishes it.
 
