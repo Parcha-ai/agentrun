@@ -2271,10 +2271,12 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
 
   /** Whether the turn's tries for a refused computer are used up before this claim (runner.ts computerRefusedBack). */
   const triesUsed = (claim: Claim): boolean => (claim.selfCloses ?? 0) >= RUN_COMPUTER_REFUSED_RESUMES;
+  /** Whether `words` say that the run's computer could not be started, an earlier one that did not end included. */
+  const noComputerIn = (words: string): boolean => computerNotStarted(words) || olderStaysEndMessage(words) !== undefined;
   /** Whether a run whose computer could not be started, in `words`, rests: it has worked in its folder before, or it wakes
    *  itself and the refusal passes. */
   const restsWithout = (words: string, entries: Awaited<ReturnType<typeof entriesOf>>): boolean =>
-    workedBefore(entries) ? computerNotStarted(words) || olderStaysEndMessage(words) !== undefined
+    workedBefore(entries) ? noComputerIn(words)
       : everWoke(entries) && (passingRefusal(words) !== undefined || olderStaysEndMessage(words) !== undefined);
   /** The end of a turn that rests so. */
   const noComputerEnd = (summary: string, entries: Awaited<ReturnType<typeof entriesOf>>): EndData =>
@@ -2636,10 +2638,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           const triedAgain = passing !== undefined || (claim.from === "running" && computerStartRefused(said(error)));
           // Past the time of that wait, or the tries for a refused one, a run that worked before or wakes itself rests, and
           // its next message or wake asks again.
-          const over = triedAgain ? triesUsed(claim) : !waits;
+          const over = triedAgain ? triesUsed(claim) : !waits && noComputerIn(said(error));
           if (over && !stopReason && !gate.sealed && !deps.signal.aborted) {
             await Promise.all([...opening.phaseWrites]);
-            const entries = await entriesOf(gate.journal, ROOT_CONVERSATION_ID, context);
+            const entries = (await harness.conversation(ROOT_CONVERSATION_ID, context)) ? await entriesOf(gate.journal, ROOT_CONVERSATION_ID, context) : [];
             // A turn whose end was kept for its learning has ended: that end stands, at its time, and the learning is left.
             // pi's open request of it is cut first: the next message's claim would go on with it.
             if (jobEndOpen(entries)) {

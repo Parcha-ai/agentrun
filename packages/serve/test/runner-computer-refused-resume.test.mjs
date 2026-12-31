@@ -312,14 +312,17 @@ test("that a turn waits for a computer is said in the run's own read alone: in n
   assert.doesNotMatch(JSON.stringify(tool), said);
 });
 
-test("a first computer refused for its key ends the run at once", { timeout: 120_000 }, async (t) => {
-  const run = await sandboxRun(t);
+for (const [when, needs, asked] of [["at its first call", {}, 1], ["at the claim, before any model was asked", { needs: ["git"] }, 0]])
+test(`a first computer refused for its key ${when} ends the run at once, and its error says so`, { timeout: 120_000 }, async (t) => {
+  const run = await sandboxRun(t, needs);
   run.docker.refuse = 1_000;
   run.docker.refusal = { code: "denied", message: "bad key" };
   const requests = [];
   await run.start("runner-b", scriptedOrigin([BASH, { say: "done" }], requests));
   await run.settled("failed");
-  assert.deepEqual([run.docker.refused, requests.length, run.released("runner-b")], [1, 1, ["failed"]]);
+  assert.deepEqual([run.docker.refused, requests.length, run.released("runner-b")], [1, asked, ["failed"]]);
+  const { error } = await served(run);
+  assert.deepEqual([error.code, error.details], ["computer_unavailable", { reason: "start_refused" }]);
 });
 
 /** The run as the routes hand it to a stop or a cancel. */
