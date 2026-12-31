@@ -76,8 +76,8 @@ export const nameBeside = (path: string, whose: string, n: number): string => {
   return posix.join(dir, `${name} (${whose}${n === 1 ? "" : ` ${n}`})${ext}`);
 };
 /** The name the run's own version of `path` gets where another's stands at it: beside it, and free. */
-export function besideName(path: string, taken: (path: string) => boolean): string {
-  for (let n = 1; ; n++) if (!taken(nameBeside(path, "this run's", n))) return nameBeside(path, "this run's", n);
+export function besideName(path: string, taken: (path: string) => boolean, whose = "this run's"): string {
+  for (let n = 1; ; n++) if (!taken(nameBeside(path, whose, n))) return nameBeside(path, whose, n);
 }
 
 /** One file as this run last had it in common with the disk: its bytes by their sum, and the listing's own words for it
