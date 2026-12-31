@@ -1317,6 +1317,26 @@ export const COMMANDS = [
   {
     "command": [
       "computers",
+      "kept"
+    ],
+    "operationId": "listKeptComputers",
+    "method": "GET",
+    "path": "/kept-computers",
+    "pathParams": [],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "List computers kept between turns"
+  },
+  {
+    "command": [
+      "computers",
       "list"
     ],
     "operationId": "listHeldComputers",
@@ -4426,6 +4446,37 @@ export const COMMANDS = [
     "secretBody": false,
     "raw": false,
     "summary": "Purge a run's content and keep its cost"
+  },
+  {
+    "command": [
+      "runs",
+      "end-kept-computer"
+    ],
+    "operationId": "endKeptComputer",
+    "method": "POST",
+    "path": "/runs/{run_id}/kept-computer/end",
+    "pathParams": [
+      "run_id"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [
+      {
+        "name": "id",
+        "type": "string",
+        "required": true,
+        "description": ""
+      }
+    ],
+    "hasBody": true,
+    "bodyRequired": true,
+    "bodyTypes": [
+      "application/json"
+    ],
+    "secretBody": false,
+    "raw": false,
+    "summary": "End a kept computer"
   },
   {
     "command": [

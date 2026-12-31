@@ -230,6 +230,7 @@ const NOT_FOR_RUN = {
   AGENTRUN_PANE_RUNNER_CWD: "a pane's working folder: its driver sets it for the pane's own process (claude-attach.ts, agy-attach.ts), never from the runner's",
   AGENTRUN_WEBHOOK_URL: "the server's own outbound webhook (webhooks.ts webhookFromEnv), read by the CLI's start alone: a run sends no message",
   AGENTRUN_EMAIL_HOOK_URL: "the server's own email hook (email-hook.ts emailHookFrom), read by the CLI's start alone: a run's sends go to the server, which posts them",
+  AGENTRUN_KEEP: "the runner enables a kept second computer for offload",
   AGENTRUN_OFFLOAD: "the switch for a run's second computer (offload-names.ts): the runner reads it and answers its run whether it may (held.ts offloadOffered)",
   AGENTRUN_MESSAGE_CHECK: "the server's switch for its message check (message-check.ts messageCheckFrom), read by the CLI's start alone: a runner reads whether messages are checked from the server's settings row, never its environment",
   AGENTRUN_TEAM_OPEN: "the most workers a lead may have open, the server's to read at its start and write on the lead's launch (env-switch.ts teamBoundsFrom): a run's process reads it there",

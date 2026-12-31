@@ -394,6 +394,12 @@ A command a held computer ran in the background, or its kept end.
 
 Route: `GET /computers/held/{id}/exec/{process_id}`.
 
+### `agentrun computers kept`
+
+List computers kept between turns.
+
+Route: `GET /kept-computers`.
+
 ### `agentrun computers list`
 
 The computers held for you now, and those let go in the last day.
@@ -1450,6 +1456,16 @@ Route: `POST /runs/{run_id}/computer/viewer`.
 Purge a run's content and keep its cost.
 
 Route: `DELETE /runs/{run_id}`.
+
+### `agentrun runs end-kept-computer RUN_ID`
+
+End a kept computer.
+
+Route: `POST /runs/{run_id}/kept-computer/end`.
+
+- `--id STRING` (string, required)
+- `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
+- `--body-type TYPE` (string): The body's type, one of application/json.
 
 ### `agentrun runs export RUN_ID`
 
