@@ -10,10 +10,12 @@ import { type Json, unknownFields } from "../validate.js";
 import { diskFilePath, LISTED_BY_DEFAULT } from "../workspace-disk-files.js";
 import { workspaceNow } from "../workspace-scope.js";
 import { isWorkspaceError } from "../workspace/index.js";
+import { leftToPerson } from "../workspace/computer-kept.js";
+import { runKey } from "../workspace/paths.js";
 
 interface WorkspaceRouteDeps {
   readonly archil: ArchilRoutes;
-  readonly store: Pick<Store, "runs" | "agents">;
+  readonly store: Pick<Store, "runs" | "agents" | "settings">;
   needAgent(id: string): Promise<AgentEntry>;
   listAgents(options: { archived: boolean | "any" }): Promise<AgentEntry[]>;
   boxesAgain(): Promise<void>;
@@ -31,6 +33,7 @@ function writablePath(first: string, verb: "written" | "removed") {
   return { rel, cut: rel.indexOf("/") };
 }
 
+const FOLDER_BEING_SAVED = "This run's files are being saved right now. Try again in a minute.";
 export function workspaceRoutes({
   archil, store, needAgent, listAgents, boxesAgain, jsonBody, bodyOf, bytesOf, byHost,
 }: WorkspaceRouteDeps) {
@@ -98,6 +101,15 @@ export function workspaceRoutes({
     return sendWorkspaceFile(req, res, url, folder(rel.slice(0, cut)), rel.slice(cut + 1), "a pane");
   }
 
+  async function changedByPerson(rel: string) {
+    const [, folder, runId, path] = /^(agents\/[^/]+\/runs\/([^/]+)\/work)\/(.+)$/s.exec(rel) ?? [];
+    if (!runId || !path) return;
+    const run = await store.runs.get(runId);
+    if (!run || runKey(run.agentId, runId) !== folder || ((await store.runs.workspace(runId)) ?? null) !== (workspaceNow() ?? null)) return;
+    const finish = await leftToPerson(store.settings, run, runId, path);
+    if (finish === "saving") throw new ApiError("home_busy", FOLDER_BEING_SAVED);
+    return finish === "free" ? undefined : finish;
+  }
   async function writeFile(req: IncomingMessage, res: ServerResponse, first: string) {
     // Under desk/ and agents/<agent>/ alone (workspace-disk-files.ts); each write lands whole, and of two at once the
     // last one wins.
@@ -116,9 +128,12 @@ export function workspaceRoutes({
       bytes = Buffer.from((body as { content: string }).content, "utf8");
     } else bytes = await bytesOf(req);
     await folder.checkWrite();
-    await disk.write(rel.slice(cut + 1), bytes).catch((error: unknown) => {
+    const finish = await changedByPerson(rel), path = rel.slice(cut + 1);
+    await disk.write(path, bytes).catch(async (error: unknown) => {
+      if (finish) await disk.read(path).then(data => finish(bytes.equals(data)), e => isWorkspaceError(e, "NOT_FOUND") && finish(false));
       throw new ApiError("upstream_failed", `The workspace's disk did not take ${rel}: ${String((error as Error)?.message ?? error).slice(0, 300)}`);
     });
+    await finish?.(true);
     const written = await entryAt(disk, rel.slice(cut + 1)).catch((error: unknown) => {
       throw new ApiError("upstream_failed", `The workspace's disk took ${rel} but could not be read back: ${String((error as Error)?.message ?? error).slice(0, 300)}`);
     });
@@ -140,10 +155,13 @@ export function workspaceRoutes({
     if (entry?.kind === "dir") throw new ApiError("invalid_file_path", `${rel} is a folder: name a file in it`);
     if (entry === undefined) throw new ApiError("not_found", "no such file");
     await folder.checkWrite();
-    await disk.remove(rel.slice(cut + 1)).catch((error: unknown) => {
+    const finish = await changedByPerson(rel);
+    await disk.remove(rel.slice(cut + 1)).catch(async (error: unknown) => {
+      if (finish) await disk.read(rel.slice(cut + 1), { length: 1 }).then(() => finish(false), e => isWorkspaceError(e, "NOT_FOUND") && finish("removed"));
       if (isWorkspaceError(error, "NOT_FOUND")) throw new ApiError("not_found", "no such file");
       throw new ApiError("upstream_failed", `The workspace's disk did not remove ${rel}: ${String((error as Error)?.message ?? error).slice(0, 300)}`);
     });
+    await finish?.("removed");
     res.writeHead(204, { "cache-control": "no-store", "x-content-type-options": "nosniff" });
     return void res.end();
   }

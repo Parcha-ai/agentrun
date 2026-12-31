@@ -27,7 +27,8 @@ interface AgentWriteDeps {
   needAgent(id: string): Promise<AgentEntry>;
   signIns: Pick<ReturnType<typeof signInsOverStore>, "forget">;
   agentWrite<T>(id: string, work: () => Promise<T>): Promise<T>;
-  deleteAgentInTurn(id: string): Promise<void>;
+  /** `copies`: the DELETE says that the copies an import made of its runs go too. */
+  deleteAgentInTurn(id: string, copies: boolean): Promise<void>;
   dropRemovedUploads(): Promise<void>;
   createAgentOf(body: Json, receipt?: MutationKey): Promise<Saved>;
   reviseAgentOf(entry: AgentEntry, body: Json, options: { contract: boolean; ifCurrent?: string | null }): Promise<Saved>;
@@ -122,11 +123,11 @@ export function agentWriteRoutes({
     return send(res, 200, agentView(moved, linkOrigin(req), await agentExtra(moved)), { etag: etagOf(moved) });
   }
 
-  async function deleteAgent(res: ServerResponse, id: string) {
+  async function deleteAgent(res: ServerResponse, id: string, copies: boolean) {
     // Another system's agent deleted whole; one made here purged once archived (agent-delete.ts). One delete of an agent
     // at a time, the agent read in its turn, so a DELETE after one that finished is 404 (deleted) or 204 (purged).
     try {
-      await deleteAgentInTurn(id);
+      await deleteAgentInTurn(id, copies);
     } finally {
       // An upload its purge took with it is no longer served: also after a purge that committed and then failed, and on
       // the DELETE sent again. A store that cannot answer leaves it to the next DELETE, or the next start's load.

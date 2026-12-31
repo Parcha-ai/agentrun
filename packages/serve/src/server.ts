@@ -48,7 +48,7 @@ import { BROWSER_SENDS_NAME, BROWSER_SENDS_NOTE_NAME, type BrowserSendLimits, br
 import { httpListener } from "./http-listener.js";
 import { outOfScope, outsideWorkspace, slotPath, WORKSPACE_HEADER, WORKSPACE_NAME, workspaceNow, workspaceTokensFrom } from "./workspace-scope.js";
 import { mcpView, requestNames } from "./mcp-workspace.js";
-import { KEEP_ENV, API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, resultGuardFrom, oneFileSystemOn, ownedComputersOn, RUN_KEYS_ENV, runWakes, runTeams, teamBoundsFrom } from "./env-switch.js";
+import { KEEP_ENV, API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, keepsUnsaved, resultGuardFrom, oneFileSystemOn, ownedComputersOn, RUN_KEYS_ENV, runWakes, runTeams, teamBoundsFrom } from "./env-switch.js";
 import { teamListOf } from "./team-list.js";
 import { TEAM_TOOL } from "./team.js";
 import { holdBrowserNoPerson } from "./browser-no-person.js";
@@ -168,7 +168,7 @@ import { usageRoute } from "./routes/usage.js";
 import { heldAccess } from "./runner/login-egress.js";
 import { earlierRuns } from "./earlier-run.js";
 import { earlierFolderKey, folderGoingKey } from "./workspace/earlier-folder-row.js";
-import { runCopies } from "./workspace/run-copies.js";
+import { refuseCopied, runCopies } from "./workspace/run-copies.js";
 import { existingComputerKnown, filesFromRunKnown, noteOwnRunner, sandboxCapabilities, harnessBehind, loginEgressUnkept, mediaRunnersReady, messageCheckKnown, messageFieldsKnown, messageFilesKnown, MESSAGE_FILES_ENV, modelLoginKnown, modelLoginProvidersKnown, offersRunnersRun, operatorSystemKnown, refuseHarnessSharingUser, refuseLoginEgressUnkept, refuseLoginMoveWhileEarlierRunner, refuseRevisionMoveWhileEarlierRunner, revisionMoveKnown, refuseModelLoginWhileEarlierRunner, refuseModelLoginWhileShared, refuseRunKeyWaitWhileEarlierRunner, refuseRunOnePasswordWhileEarlierRunner, refuseRunToolDeniesWhileEarlierRunner, runnersIsolation, runnersRefused, runOnePasswordKnown, runToolDeniesKnown } from "./runner/presence.js";
 import { openRoundsOf } from "./learning-rounds.js";
 import { archiveRun, cancel, cancelStart, type HostDriven, hostDrivenOf, prepareLaunch, raiseBudgets, raiseCap, openRunStatus, refuseOpenRun, refuseReplayedOpenRun, runExists, type StartDeps, type StartedRun, type StartOptions, startRun } from "./runs-over-store.js";
@@ -1214,6 +1214,7 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
        *  limits on some of the run's tools, at most `most` calls and/or a person's approval of each, kept by its gate; its
        *  read serves them with `used`. */
       tool_quotas: true,
+      cancel_at_once: keepsUnsaved(env),
       /** A tool quota takes `check: true` (tool-quotas.ts): each call it covers is put to the launch hook's host, with its
        *  arguments, once it would run, and runs only on the host's allow. Only on a server with a launch hook, which its
        *  answer says (the capabilities route); false here, where no server's options are read. */
@@ -1224,6 +1225,8 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
       /** A stop its launch hook's host sends with `by_host=true` leaves the run's own wakes (hoststopwakes/1,
        *  routes/run-commands.ts): only on a server with a launch hook that wakes runs; false here. */
       host_stop: false as boolean,
+      /** Such a stop of a lead leaves its workers too, and what the team sends waits (hoststopteam/1); false here. */
+      host_stop_team: false as boolean,
       /** A run's start takes `model_access` (modellogin/1, model-access.ts): its model requests go on a model login its host
        *  supplies. Only on a server with a launch hook whose runs are each a user of their own, which its answer says (the
        *  capabilities route); false here. */
@@ -1973,7 +1976,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const resultMode = options.launchHook ? resultGuardFrom(env) : "off";
   const hookSaid = (made: ReturnType<typeof capabilitiesWith>): ReturnType<typeof capabilitiesWith> => ({ ...made,
     result_guard: { mode: resultMode, injection: resultMode === "off" ? "off" : resultInjectionRoute(env) },
-    tools: options.emailHook ? emailHookTools(made.tools) : made.tools, features: { ...made.features, launch_hook: options.launchHook !== undefined, host_stop: options.launchHook !== undefined && runWakes(env), email: { mode: options.emailHook ? "host" : "account" } } });
+    tools: options.emailHook ? emailHookTools(made.tools) : made.tools, features: { ...made.features, launch_hook: options.launchHook !== undefined, host_stop: options.launchHook !== undefined && runWakes(env), host_stop_team: options.launchHook !== undefined && runWakes(env) && runTeams(env), email: { mode: options.emailHook ? "host" : "account" } } });
   const compose = (runner: RunnerShell = false) => hookSaid(askNeeds(offeredOnly(capabilitiesWith(env, maxRuns, offers, learning, needs, settings.get(), boxOffers, toolKeys.refused(), runner, isolation, switched))));
   const recompose = () => void (caps = compose());
   // What the offers held now were made from (offersInputs), and the latest probe: one a later probe overtook is dropped.
@@ -3636,7 +3639,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
    *  learning rows (learn/delete.ts). */
   const learningDelete: DeleteLearning = options.deleteLearning ?? ((given, agentId, options) => deleteLearning(given, agentId, options));
   /** What DELETE /agents/{id} does outside the store's rows, on this server (agent-delete.ts AgentDeleteHost). */
-  const agentDeleteHost: AgentDeleteHost = {
+  const agentDeleteHost = {
     apiOnly: options.apiOnly === true,
     ...(log && { log }),
     store,
@@ -3680,15 +3683,21 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // Archil's failure (424), a live run of another agent on the disk (412) or no key (503): each is retried by the next DELETE.
       await notYetWith(() => archil.removeAgentDisk({ id: agentId, archived: true, external: true, liveOn: (diskId: string) => liveRunsOnDisk(store.runs, agentId, diskId) }), ["upstream_failed", "precondition_failed", "unavailable"]);
     },
-    forgetRun: async (agentId, runId, alone) => {
-      await requestEnd(store.settings, runId, "deleted");
+    forgetRun: async (agentId: string, runId: string, alone: boolean, copiesToo = true) => {
       await keepPlace(store, runId);
       // From here on its folder may be there in part: no start takes its files and no import copies them (earlier-run.ts
       // folderGone). The copies are read after the mark (workspace/run-copies.ts).
+      const begun = copiesToo || await store.settings.get(folderGoingKey(runId)) !== undefined;
       await store.settings.put(folderGoingKey(runId), true);
+      // Copied since the delete looked, or being copied now: its folder and its copies stay.
+      if (!copiesToo) await refuseCopied(store.settings, [runId]).catch(async (error: unknown) => {
+        if (!begun) await store.settings.remove(folderGoingKey(runId));
+        throw error;
+      });
       const again = alone ? RUN_AGAIN : AGAIN;
       let copies: Awaited<ReturnType<typeof runCopies>> = [];
       await notYetWith(async () => { copies = await runCopies(store.settings, runId); }, undefined, again);
+      await requestEnd(store.settings, runId, "deleted");
       // Its own folder on a disk its launch named (the caller's disk, which stays): read from its launch record, which goes
       // with the run's rows after this, so a failure or a stop here leaves the record that names the disk for the next
       // DELETE. A run on its agent's own disk: with its agent's delete that disk went whole (removeDisk), its folder with
@@ -3778,6 +3787,17 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     waitMs: options.agentDeleteWaitMs ?? 30_000,
     pollMs: 200,
     ...(options.agentDeleteAt ? { at: options.agentDeleteAt } : {}),
+  } satisfies AgentDeleteHost;
+  /** The host of one DELETE: without `copies=delete` in its query, it refuses while an import's copy of a run stands. */
+  const deleteHostOf = (copies: boolean): AgentDeleteHost => copies ? agentDeleteHost : {
+    ...agentDeleteHost,
+    refuseCopied: (runIds) => refuseCopied(store.settings, runIds),
+    forgetRun: (agentId, runId, alone) => agentDeleteHost.forgetRun(agentId, runId, alone, false),
+  };
+  const copiesSaid = (url: URL): boolean => {
+    const said = url.searchParams.get("copies");
+    if (said !== null && said !== "delete") throw new ApiError("bad_request", "copies is delete, or left out");
+    return said !== null;
   };
   /** What DELETE /agents/{id}/learning does outside the learning module (learning-reset.ts): the agent delete's learning
    *  step, cancel path and wait, and the agent's learning queue, where a run's start reads its seed. */
@@ -4497,12 +4517,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     createAgentOf: (body, receipt) => createAgentOf(body, undefined, receipt ? { receipt } : {}),
     bodyOf, linkOrigin, agentExtra, keyedMake, send,
     signIns,
-    deleteAgentInTurn: (id) => deleteInTurn(id, async () => {
+    deleteAgentInTurn: (id, copies) => deleteInTurn(id, async () => {
       const { agent } = await needAgent(id);
       if (agent.purgedAt !== null) return;
-      if (ownedElsewhere(agent)) return deleteExternalAgent(agentDeleteHost, id);
+      if (ownedElsewhere(agent)) return deleteExternalAgent(deleteHostOf(copies), id);
       if (agent.archivedAt === null) throw new ApiError("agent_not_archived", `The agent ${id} is not archived: archive it first (POST /v2/agents/${id}/archive), which stops new runs and turns its triggers off, then send the DELETE again. Nothing was purged.`);
-      await purgeAgent(agentDeleteHost, id);
+      await purgeAgent(deleteHostOf(copies), id);
     }),
     dropRemovedUploads: () => dropRemovedUploads({ registry, store }),
   });
@@ -4571,7 +4591,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     },
     beforeSubmit: () => options.beforeSubmit,
     env,
-    purgeInTurn: (agentId, id) => deleteInTurn(agentId, () => purgeRun(agentDeleteHost, id)),
+    purgeInTurn: (agentId, id, copies) => deleteInTurn(agentId, () => purgeRun(deleteHostOf(copies), id)),
     readView: (req, id) => viewOverStore(store, id, runReadDepsFor(linkOrigin(req))),
   });
 
@@ -5060,7 +5080,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         return await agentWrites.setCurrent(req, res, id);
       }
       case "deleteAgent": {
-        return await agentWrites.deleteAgent(res, id);
+        return await agentWrites.deleteAgent(res, id, copiesSaid(url));
       }
       case "archiveAgent":
       case "unarchiveAgent": {
@@ -5165,7 +5185,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         return send(res, 200, { run_id: run.id, max_cost_usd: cap, resumed, ...(messageId ? { message_id: messageId } : {}), ...(note ? { note } : {}), status, state });
       }
       case "deleteRun":
-        return await runCommands.deleteRun(res, id);
+        return await runCommands.deleteRun(res, id, copiesSaid(url));
       case "putRunLocation":
       case "deleteRunLocation": {
         // The run's row was read above (404 for another workspace's, 410 once purged); an id that is none reaches nothing.

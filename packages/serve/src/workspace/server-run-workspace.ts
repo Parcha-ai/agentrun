@@ -13,7 +13,7 @@
 // REFUSED in plain words: only the run's runner writes its folder.
 import { lstat } from "node:fs/promises";
 import { agentDiskOf, archilPlacementEnabled, archilRegionsEnabled, type ArchilSettings, loadArchilSettings, runDiskKept } from "../archil-settings.js";
-import { readLaunchBody } from "../run-launch.js";
+import { readLaunchBody, type RunLaunch } from "../run-launch.js";
 import { type RunRow, type Store, StoreLaunchMissing } from "../store/index.js";
 import type { KeyEnv } from "../key-meta.js";
 import { ArchilClaimRefused } from "./archil-claim.js";
@@ -24,7 +24,8 @@ import type { Processes } from "./attach.js";
 import { type FolderSource, localFolderStore } from "./copy-folder.js";
 import { localWorkspace } from "./local.js";
 import { serverFilesOn } from "../store/server-files.js";
-import { recordingsKey, runFolder, runKey, serverKey } from "./paths.js";
+import { agentKey, recordingsKey, runFolder, runKey, serverKey } from "./paths.js";
+import { copiedPlaces } from "./run-places.js";
 import type { FolderStore } from "./synced-folder.js";
 import type { ProviderTell } from "./provider-error-words.js";
 import { type Workspace, WorkspaceError } from "./workspace.js";
@@ -78,8 +79,8 @@ export function readOnlyWorkspace(workspace: Pick<Workspace, "read" | "list" | "
 
 /** The disk on which the run keeps its folder, or undefined when it has none yet. */
 type DiskLocation = { diskId: string; region: string };
-async function diskForRead(store: Pick<Store, "runs" | "settings">, runId: string, agentId: string, defaults: ArchilSettings, env: KeyEnv | undefined): Promise<DiskLocation | undefined> {
-  const launch = await store.runs.launch(runId).then((row) => readLaunchBody(row.body), (error: unknown) => (error instanceof StoreLaunchMissing ? undefined : Promise.reject(error)));
+async function diskForRead(store: Pick<Store, "runs" | "settings">, runId: string, agentId: string, defaults: ArchilSettings, env: KeyEnv | undefined, known?: RunLaunch): Promise<DiskLocation | undefined> {
+  const launch = known ?? await store.runs.launch(runId).then((row) => readLaunchBody(row.body), (error: unknown) => (error instanceof StoreLaunchMissing ? undefined : Promise.reject(error)));
   // A regional pane can pin a workspace disk at claim time. Single-account reads
   // still follow the launch or, if it named no disk, the agent's current disk.
   const pin = archilRegionsEnabled(env) ? await runDiskKept(store, runId, launch) : launch?.archilDisk;
@@ -133,14 +134,21 @@ export async function runFolderSource(store: Pick<Store, "runs" | "settings" | "
   return { entries, read, readMeta };
 }
 
+export class UnreadableFolderLaunch extends Error {}
 /** Where run `runId`'s folder is kept on its disk, for the save of a computer kept past the run's end alone;
  *  undefined where it is on no disk. */
 export async function runFolderStore(store: Pick<Store, "runs" | "settings" | "sealedKeys">, run: Pick<RunRow, "id" | "agentId">, options: Omit<ServerRunWorkspaceOptions, "data">): Promise<FolderStore | undefined> {
+  const launch = await store.runs.launch(run.id).then(row => readLaunchBody(row.body)).catch(() => undefined);
+  if (!launch || launch.oneFileSystemUnread) throw new UnreadableFolderLaunch("The run's folder could not be determined from its launch.");
   const settings = await loadArchilSettings(store, options.env);
-  const location = settings && (await diskForRead(store, run.id, run.agentId, settings, options.env));
+  const location = settings && (await diskForRead(store, run.id, run.agentId, settings, options.env, launch));
   if (!location) return undefined;
   const { disk, tell } = await serverDiskOf(store, run.id, location, settings, options);
-  return archilWorkspace(disk, runKey(run.agentId, run.id), { tell, serverFiles: await serverFilesOn(store, location.diskId) }).syncStore?.();
+  const copies = launch.oneFileSystem && { key: agentKey(run.agentId), runId: run.id, places: copiedPlaces(run.agentId, run.id) };
+  return archilWorkspace(disk, runKey(run.agentId, run.id), {
+    tell, serverFiles: await serverFilesOn(store, location.diskId),
+    ...(copies ? { copies } : {}),
+  }).syncStore();
 }
 
 /** The server's handle on disk `diskId` for reads of run `runId`'s files: the account key by the one resolver
