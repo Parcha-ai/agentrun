@@ -81,7 +81,7 @@ import { agentImporter, keeperImporter } from "../lease-import.js";
 import { computerLeaseWriter, type LeaseStore } from "../computer-leases.js";
 import { createRunIn } from "../run-create.js";
 import { folderUnsavedKey } from "../folder-unsaved-mark.js";
-import { blockedRuns, DiskBusy, diskStep } from "../server-files.js";
+import { blockedRuns, DiskBusy, diskStep, openImportPage } from "../server-files.js";
 import { lostStartsKeyOf } from "../lost-starts-key.js";
 import { OLDER_COMPUTER_PREFIX, olderComputerKeyOf } from "../older-computer-key.js";
 import { NEW_RUNNER_PREFIX, newRunnerWait, newRunnerWaitsOver, passedOnKey, passOnToNewRunner, waitForNewRunner, waitsForNewRunner } from "../new-runner-wait.js";
@@ -2251,6 +2251,7 @@ class SqliteStore implements Store, LeaseStore {
     this.usageSnapshots = usageSnapshots(db);
     const keepClock = async (tx: Tx) => d.nowSql ? Number((await tx.get<{ at: string | number }>(`SELECT ${d.nowSql} AS at`))!.at) : now();
     this.runs = {
+      openImportPage: (disks, deadline) => openImportPage(db, clock, disks, deadline),
       diskStep: (disk, holder, step, budget) => db.transaction(tx => diskStep(tx, clock, disk, holder, step, budget)),
       // runs.disk records caller-named launches alone. A workspace disk
       // can be selected in the launch body or pinned later by a claim.
