@@ -341,7 +341,7 @@ async function kept(t) {
   await made.store.settings.put(keptKeyOf("run-1"), { provider: "daytona", kind: "sandbox", id: "kept", name: "kept", epoch: 1, until: Date.now() + 600_000, folder: "archil", disk: "dsk-one", region: "aws-us-east-1" });
   await made.store.computerIntervals.opened({ runId: "run-1", provider: "daytona", providerId: "kept", kind: "sandbox", gpuType: null, gpuCount: 0, cpus: 1, memoryMb: 1024, diskGb: 1, startedAt: AFTER.getTime() });
   const control = archilControlFetch({ disks: [{ id: "dsk-one" }], existing: [{ type: "token", identifier: "mount-1", nickname: nicknameOf("run-1", 1), token: "fake-token", disk: "dsk-one" }] });
-  const options = { runEnv: { AGENTRUN_ARCHIL_REGION: "aws-us-east-1", ARCHIL_API_KEY: "fake-archil" }, mountControl: { baseUrl: control.baseUrl, fetch: control.fetch } };
+  const options = { runEnv: { AGENTRUN_ARCHIL_REGION: "aws-us-east-1", ARCHIL_API_KEY: "fake-test-key" }, mountControl: { baseUrl: control.baseUrl, fetch: control.fetch } };
   return { ...made, control, options, account: provider([{ name: "kept", labels: of("run-1", made.id), state: "paused" }]) };
 }
 
