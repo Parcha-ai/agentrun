@@ -18,6 +18,7 @@ function settings() {
   return {
     get: async (key) => structuredClone(rows.get(key)),
     put: async (key, value) => void rows.set(key, structuredClone(value)),
+    remove: async (key) => void rows.delete(key),
     putIfAbsent: async (key, value) => {
       if (!rows.has(key)) rows.set(key, structuredClone(value));
       return structuredClone(rows.get(key));

@@ -12,6 +12,9 @@ import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { readBackOf } from "@parcha/agentrun-computer";
 import { environmentLine, subagentFolderNote } from "../dist/environment.js";
 import { launchBody, readLaunchBody } from "../dist/run-launch.js";
+import { KINDS } from "../dist/runner/journal-kinds.js";
+import { openSqliteStore } from "../dist/store/sqlite/store.js";
+import { runTimeline } from "../dist/store-reads/journal.js";
 import { agentFolder, runFolder, sourceSnapshotsFolder } from "../dist/workspace/paths.js";
 import { mountedKey, mountsOf, placed, placesEnv, placesOf } from "../dist/workspace/run-places.js";
 import { openRunWorkspace } from "../dist/workspace/run-workspace.js";
@@ -251,3 +254,18 @@ for (const on of [undefined, "1"]) {
     }
   });
 }
+
+test("a run's rows name a file in its own folder as its files are listed, and one elsewhere in the agent's folder by its whole path", async (t) => {
+  const store = await openSqliteStore({ dataDir: dataDir(), role: "server" });
+  t.after(() => store.close());
+  await store.agents.create({ id: "helper", name: "Helper" }, { id: "rev-1", kind: "agentic", body: {} });
+  await store.runs.create({ id: "r1", agentId: "helper", revisionId: "rev-1" }, { body: { input: { content: "Save it" } } });
+  const own = "/workspace/runs/r1/work/media/cat.png";
+  const saves = [own, "/workspace/shared/cat.png", "/workspace/runs/r2/work/cat.png", "media/cat.png"];
+  const entries = saves.flatMap((path, at) => [
+    { id: 2 * at + 1, conversationId: 1, kind: KINDS.callStart, data: { callId: `c${at}`, tool: "web_save", input: { url: "https://example.com/cat.png", path }, cwd: "/scratch/r1", at: 1000 * at } },
+    { id: 2 * at + 2, conversationId: 1, kind: KINDS.callEnd, data: { callId: `c${at}`, status: "done", output: JSON.stringify({ ok: true, path }), at: 1000 * at + 1 } },
+  ]);
+  const rows = await runTimeline(store, "r1", ctx, { settled: true }, { entries });
+  assert.deepEqual(rows.filter((row) => row.kind === "phase").map((row) => row.path), ["media/cat.png", ...saves.slice(1)]);
+});

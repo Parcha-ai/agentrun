@@ -12,6 +12,7 @@ import { quiet } from "../dist/runner/loop.js";
 import { startRunner } from "../dist/runner/runner.js";
 import { refusedMessagesOf, viewOverStore } from "../dist/store-view.js";
 import { askPerson, askPersonExtension } from "../dist/tools.js";
+import { Unanswered } from "../dist/store/index.js";
 import { NEVER_DELIVERED } from "../dist/store/store.js";
 import * as claude from "./conformance-claude-agent.mjs";
 import * as codex from "./conformance-codex.mjs";
@@ -192,7 +193,9 @@ async function askingRun(t, [name, specOf, close], asks) {
   };
   await queue(server, "run");
   const events = [];
-  const runner = startRunner({ store, createLoop, name: "runner-a", ...STEADY_LEASE, pollMs: 10, commandPollMs: 10, resumeBackoffMs: 10, onEvent: (event) => events.push(event) });
+  let runner;
+  const start = (name = "runner-a") => { runner = startRunner({ store, createLoop, name, ...STEADY_LEASE, pollMs: 10, commandPollMs: 10, resumeBackoffMs: 10, onEvent: (event) => events.push(event) }); };
+  start();
   t.after(async () => { await runner.close(); await close(); });
   /** The run at rest after its `count`th claim. The claims are read before the run, as in `waiting` above. */
   const rests = (count) => until(async () => { const claims = seen.claims; const now = await server.runs.get("run"); return claims === count && now.state === "parked" && now.runner === null ? now : undefined; }, `the wait after claim ${count}`, 20_000);
@@ -200,7 +203,7 @@ async function askingRun(t, [name, specOf, close], asks) {
   const view = () => viewOverStore(server, "run", VIEW_DEPS);
   await rests(1);
   const refused = async (id) => until(async () => (await commandRow(server, "run", id)).refused ?? undefined, "the refusal", 20_000);
-  return { server, clock, seen, events, ran, rests, final, view, refused, asked: (await view()).pending };
+  return { server, store, clock, seen, events, ran, rests, final, view, refused, asked: (await view()).pending, pause: () => runner.close(), start };
 }
 
 for (const harness of HARNESSES) {
@@ -256,6 +259,97 @@ test("a stop waits for no pause of an answer's", { timeout: 60_000 }, async (t) 
   assert.equal((await final()).state, "stopped");
   assert.ok(Date.now() - began < 4_000, "before the pause was over");
 });
+
+/** A run waiting on a question, one answer of it refused at a pause. `said`: every refusal its runners reported. */
+async function refusedAtPause(t, arrange = () => {}) {
+  const run = await askingRun(t, PI, "question");
+  arrange(run.store);
+  const row = await sendCommand(run.server, "run", steer("Oregon.", { reopens: false }));
+  for (const [i, pause] of PAUSES.entries()) {
+    await run.rests(i + 3);
+    run.clock.skewMs += pause;
+  }
+  assert.equal(await run.refused(row.id), NEVER_DELIVERED);
+  // The store shows the run parked before the runner has reported; "released" comes after the refusals of the same release.
+  await until(() => run.events.filter((event) => event.type === "released").length === 7, "the runner to say it released claim 7", 20_000);
+  const said = () => run.events.filter((event) => event.type === "refused").map(({ commandId, reason }) => [commandId, reason]);
+  assert.deepEqual(said(), [[row.id, NEVER_DELIVERED]]);
+  return { ...run, row, said };
+}
+
+const releaseUnanswered = (store) => {
+  const release = store.release.bind(store);
+  store.release = async (claim, options) => {
+    const refused = await release(claim, options);
+    if (refused.length) throw new Unanswered("its commit", 1);
+    return refused;
+  };
+};
+
+/** The release that refuses (the seventh claim's, at epoch 13) is answered Unanswered, and lands only after the claims are next read. */
+const releaseLandsLate = (store) => {
+  const release = store.release.bind(store);
+  const claimsOf = store.runs.claimsOf.bind(store.runs);
+  let unanswered = false, land;
+  store.release = async (claim, options) => {
+    if (unanswered || claim.epoch !== 13) return release(claim, options);
+    unanswered = true;
+    land = () => release(claim, options);
+    throw new Unanswered("its commit", 1);
+  };
+  store.runs.claimsOf = async (name) => {
+    const held = await claimsOf(name);
+    const late = land;
+    land = undefined;
+    await late?.();
+    return held;
+  };
+};
+
+for (const [title, arrange] of [
+  ["a message refused at a pause is not reported again when the run ends"],
+  ["a message refused by a release that landed unanswered is still reported once", releaseUnanswered],
+  ["a message refused by a release that landed after the claims were read is still reported once", releaseLandsLate],
+]) {
+  test(title, { timeout: 60_000 }, async (t) => {
+    const { server, seen, final, pause, row, said } = await refusedAtPause(t, arrange);
+    seen.shut = false;
+    await sendCommand(server, "run", steer("Virginia.", { reopens: false }));
+    assert.equal((await final()).state, "ended");
+    await pause();
+    assert.deepEqual(said(), [[row.id, NEVER_DELIVERED]]);
+  });
+}
+
+for (const [how, name] of [["its loop", "runner-a"], ["a second runner with no loop", "runner-b"]]) {
+  test(`a run stopped by ${how} reports each refused message once, and not again when it ends after a reopen`, { timeout: 60_000 }, async (t) => {
+    const { server, store, seen, final, pause, start, row, said } = await refusedAtPause(t);
+    await pause();
+    const waiting = await sendCommand(server, "run", steer("Virginia.", { reopens: false }));
+    const stop = await sendCommand(server, "run", { kind: "stop", body: {} });
+    if (name === "runner-b") {
+      // A stop with a failed try only ends its run: the next claim starts no loop.
+      const [claim] = await store.runs.claimMany("runner-c", 1, { leaseMs: 60_000 });
+      await store.retry(claim, stop.id);
+      await store.release(claim, { state: "parked" });
+    }
+    const claims = seen.claims;
+    start(name);
+    assert.equal((await final()).state, "stopped");
+    await pause();
+    assert.equal(seen.claims, claims + (name === "runner-b" ? 0 : 1));
+    const byEnd = (await commandRow(server, "run", waiting.id)).refused;
+    assert.notEqual(byEnd, null);
+    const once = [[row.id, NEVER_DELIVERED], [waiting.id, byEnd]];
+    assert.deepEqual(said(), once);
+    seen.shut = false;
+    start(name);
+    await server.runs.reopen("run", steer("Go on."));
+    assert.equal((await final()).state, "ended");
+    await pause();
+    assert.deepEqual(said(), once);
+  });
+}
 
 test("a wake's message that is refused is shown on the run", { timeout: 60_000 }, async (t) => {
   const { server, clock, waiting, final } = await endedRun(t, PI, () => true);

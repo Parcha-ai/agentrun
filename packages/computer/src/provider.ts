@@ -1,5 +1,5 @@
 // The provisioner: one per vendor. It makes, finds and ends computers; the daemon inside does the work.
-import type { ArchilForce, ArchilTakeOver } from "./mount-archil.js";
+import type { ArchilForce, ArchilTakeOver, MountDistance } from "./mount-archil.js";
 import type { ImageSpec } from "./image-spec.js";
 import { createHash } from "node:crypto";
 import type { MountKind, MountReadBack, MountSpec } from "./mount.js";
@@ -576,6 +576,9 @@ export interface CreateContext extends CallContext {
 	archilTakeOver?: ArchilTakeOver;
 	/** What hears of a mount of the run's Archil folder by force (mount-archil.ts ArchilForce). */
 	archilForce?: ArchilForce;
+	/** Told once how far the computer is from its files (mount-archil.ts mountDistance), after a create that mounted the
+	 *  run's Archil folder. The create never waits for it. Absent: nothing is measured. */
+	mountDistance?: (distance: MountDistance) => void;
 	/** Asks create to begin attach's read of the computer it makes, beside its own checks (CreatedComputer.attached). */
 	attachAhead?: true;
 	/**

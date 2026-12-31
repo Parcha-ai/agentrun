@@ -1910,6 +1910,9 @@ files are copied before the sandbox is deleted. Each try is one line on the runn
 (`ended`): `connection`, the way to the phone, or `program`, the driver on a phone still there, and what turned the try away
 (`refusal`): the `connection`, an adb server that never listed the phone as a `device`, or its `locked` unlock code. This holds while
 the same runner has the run: a run that another runner takes over starts a new sandbox, as before.
+Once a working run's sandbox has given no sign of life for a minute, `GET /v2/runs/{id}` says `computer_silent` with the
+time it last answered, until it answers, another takes its place or the turn ends. It is no progress of the run:
+`last_progress_at` stays as it was.
 A desktop that runs commands is waited for the same way. A click or a key press that was on its way when the connection
 was cut is not sent again, and its answer says that it is not known whether it happened; one made during the wait is not
 sent either: the answer says that the desktop is back and to look at the screen first. A desktop that does not come back is deleted
@@ -5518,10 +5521,10 @@ the run: a spend cap a person set on it holds over all of them, and pauses the r
 can wake itself too.
 
 A wake that came due and opened no turn stands on the run as `wake_missed: {at, reason}`, until the run goes on or a
-newer wake comes due. `reason` is a sentence, or the code the launch hook's host refused it with. One a person removed or
-turned off is not missed. A wake on a pull request whose `until` passes with no news of it is missed too, with that time
-as `at`. When a run's agent is archived while it sleeps, the run says so at once: its wakes are turned off, and stay off
-when the agent is unarchived.
+newer wake comes due. `reason` is a sentence, or the code the launch hook's host refused it with. One a person removed
+or turned off is not missed. A wake on a pull request whose `until` passes with no news of it is missed too, with that
+time as `at`. A lead's, which brings its workers' news, names those workers as `workers`. When a run's agent is archived
+while it sleeps, the run says so at once: its wakes are turned off, and stay off when the agent is unarchived.
 
 **Other wakes.** `at` for a date-time, `every_s` or `cron` for again and again, `pull_request` for a review, a failed
 check, the merge or the close of a pull request, `connection` for an event at a connection, up to a last day. A wake is 60 s away or more. One that repeats goes on until `until`, when
@@ -5647,12 +5650,25 @@ lasting refusal put it to rest, a person's message to the lead (`POST /runs/{run
 typed in the lead's open terminal doesn't. A worker's file is copied into
 the lead's folder under `team/<worker>/`, at a place the server chooses, over nothing and through no link.
 
-At most 5 workers are open at once, 20 are started in all, and a team sends 200 messages. A lead with a spend cap gives
-each worker a cap that fits in what is left of it. A worker may list its team and message it, and starts nobody. A
-person's stop of the lead ends its workers. When a person messages a stopped worker, the lead can message it again.
-A stopped lead hears only about workers that finish after a person messages the lead again.
+**How large a team may be.** At most 5 workers are open at once, 20 are started in all, and a team sends 200 messages.
+Two settings of the server change the first two:
+
+| Setting | Most workers | Unset or empty | Allowed |
+|---|---|---|---|
+| `AGENTRUN_TEAM_OPEN` | open at once | 5 | a whole number from 1 to 30 |
+| `AGENTRUN_TEAM_STARTS` | started in all | 20 | a whole number from 1 to 60 |
+
+A team sends ten messages for each start it may make. With any other value the server starts with the usual number, and
+one line in its log (`event=team_setting`) names the setting, its bounds and the number in force. A run keeps the numbers
+it started with, in its refusals and in its tool's text: a change of a setting reaches runs started after the server's
+restart, and no runner needs the setting. A runner of an earlier version holds a run to 5, 20 and 200.
+
+A lead with a spend cap gives each worker a cap that fits in what is left of it. A worker may list its team and message it,
+and starts nobody. A person's stop of the lead ends its workers. When a person messages a stopped worker, the lead can
+message it again. A stopped lead hears only about workers that finish after a person messages the lead again.
 The lead's run says how many workers it started, as `team: {workers}`, and a
-worker's whose it is, as `team: {lead, name}`, on its own read and in the runs lists; a shared run says neither.
+worker's whose it is, as `team: {lead, name}`, on its own read and in the runs lists; a shared run says neither. A lead
+at rest says `waiting` beside `workers`: how many of them only their person can move on, once no other is at work.
 
 #### A computer that dials in outlives its runner's stop: `AGENTRUN_DIAL_HANDOVER=1`
 
@@ -8958,8 +8974,11 @@ left out: 2 sessions still being written: they come in next time
      told to wrap up near its cap is asked for its answer alone, with no new work, while the cap has room for one more
      step and an answer; with no room, or when it says nothing again, it ends `completed`, `stopped_for` `budget`. A turn
      whose cap leaves no room to ask, one a person stopped or cancelled, one its harness halted or failed, and a run a person or a
-     trigger has written in since its input (a follow-up, a steer, an answer to its question, a trigger's message: a
-     CLI's `/compact` shows nothing by design) are not asked, and end as they did. A run is asked once: a later claim
+     trigger has written in since its input (a follow-up, an answer to its question, a trigger's message: a
+     CLI's `/compact` shows nothing by design) are not asked, and end as they did. A person's message that joined a turn
+     while it ran leaves that turn asked as any: what it said before the message is no answer to it. With nothing again,
+     such a run ends as it is: `completed`, with the files and the output it made and its wakes standing, no
+     `no_answer`, and a line on its timeline that says the message has no answer. A run is asked once: a later claim
      that finds the continue's turn ended on the record never asks again, nor does one that finds the run told to wrap up. A host that bills a run on what it delivered maps this end to no
      delivery. A run whose `max_cost_usd` cannot buy its next request is paused, `input_required` and `waiting`
      with `pending.kind` `budget`; one its cap refuses for a reason no cap fixes ends `failed` (`spend_cap_reached`,

@@ -1,3 +1,4 @@
+import { teamBound, type TeamBounds, TEAM_TOPS } from "./env-switch.js";
 import { personDayOf } from "./person-day.js";
 import { turnRatesOf, type TurnRates } from "./turn-rates.js";
 import { isMounts, type Mounts } from "./workspace/run-places.js";
@@ -155,6 +156,9 @@ export interface RunLaunch {
   readonly oneFileSystem?: Mounts;
   /** The launch says something of it that this version doesn't know: the run keeps to its own folder here. */
   readonly oneFileSystemUnread?: true;
+  /** How many workers this run, whose agent leads a team, may have open and start (env-switch.ts teamBoundsFrom), as the
+   *  server had it at the start: kept for the run, and read by its refusals and its tool's text. Absent: the usual numbers. */
+  readonly teamBounds?: TeamBounds;
   /** How far its host may raise the run's cap without asking anyone (RunCreate `ceiling_usd`), at or above `maxCostUsd`:
    *  the wrap-up counts what is left against it (kernel cap capReachOf). A raise's is on its command row (ceilingNowOf).
    *  On a pane this bounds raises of the cap. A raise can tighten the ceiling and omission keeps it. */
@@ -383,6 +387,13 @@ function readPlace(value: unknown): Place | undefined {
 const readModel = (value: unknown): { provider: string; modelId: string } | undefined =>
   isObject(value) && typeof value.provider === "string" && typeof value.modelId === "string" ? { provider: value.provider, modelId: value.modelId } : undefined;
 
+/** The team's numbers as read back, or undefined when the body holds none. */
+const teamBoundsOf = (value: unknown): TeamBounds | undefined => {
+  if (!isObject(value)) return undefined;
+  const [open, starts] = [teamBound(value.open, TEAM_TOPS.open), teamBound(value.starts, TEAM_TOPS.starts)];
+  return open !== undefined && starts !== undefined ? { open, starts } : undefined;
+};
+
 /** What a box may reach as read back: a list of strings or "none", else undefined. */
 const readBoxAllow = (value: unknown): readonly string[] | "none" | undefined =>
   value === "none" ? "none" : Array.isArray(value) && value.every((host) => typeof host === "string") ? (value as readonly string[]) : undefined;
@@ -438,6 +449,7 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.subagentsDefault ? { subagentsDefault: launch.subagentsDefault } : {}),
     ...(launch.subagentsOffered ? { subagents_offered: true } : {}),
     ...(launch.oneFileSystem ? { one_file_system: launch.oneFileSystem } : {}),
+    ...(launch.teamBounds ? { team_bounds: { ...launch.teamBounds } } : {}),
     ...(launch.ceilingUsd !== undefined ? { ceiling_usd: launch.ceilingUsd } : {}),
     ...(launch.hostCap ? { host_cap: launch.hostCap } : {}),
     ...(launch.plane ? { plane: launch.plane } : {}),
@@ -605,6 +617,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(subagentsSettingOf(stored.subagentsDefault) ? { subagentsDefault: subagentsSettingOf(stored.subagentsDefault)! } : {}),
     ...(stored.subagents_offered === true ? { subagentsOffered: true as const } : {}),
     ...(isMounts(stored.one_file_system) ? { oneFileSystem: stored.one_file_system } : stored.one_file_system === undefined ? {} : { oneFileSystemUnread: true as const }),
+    ...(teamBoundsOf(stored.team_bounds) ? { teamBounds: teamBoundsOf(stored.team_bounds)! } : {}),
     ...(typeof stored.ceiling_usd === "number" && Number.isFinite(stored.ceiling_usd) && stored.ceiling_usd > 0 ? { ceilingUsd: stored.ceiling_usd } : {}),
     ...(hostCapOf(stored.host_cap) ? { hostCap: hostCapOf(stored.host_cap)! } : {}),
     // Jev off for a run on its host's login, whatever plane an earlier start kept (tool-plane.ts planeFor hostLogin).

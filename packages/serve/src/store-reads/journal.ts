@@ -300,11 +300,14 @@ export function openRound(entries: readonly EntryLike[]): { request: number; ask
   return entries.slice(at + 1).some((entry) => entry.kind === KINDS.message) ? undefined : { request };
 }
 
-/** A path as a run's rows name it, for a harness working in `cwd`: one under `cwd` by its name there (`hello.md`), any
- *  other as given. */
-const inWorkspace = (cwd: string) => (path: string): string => {
+/** A path as run `runId`'s rows name it: one in the run's own folder by its name there (`hello.md`), as the run's files are
+ *  listed, one under `cwd`, where its harness works, by its name there, any other as given. */
+const inWorkspace = (runId: string, cwd = "") => (path: string): string => {
+  const own = `/runs/${runId}/work/`;
+  const at = path.startsWith("/") ? path.indexOf(own) : -1;
+  if (at >= 0 && path.length > at + own.length) return path.slice(at + own.length);
   const root = cwd.replace(/\/+$/, "");
-  return path.startsWith(`${root}/`) && path.length > root.length + 1 ? path.slice(root.length + 1) : path;
+  return root && path.startsWith(`${root}/`) && path.length > root.length + 1 ? path.slice(root.length + 1) : path;
 };
 
 /** A grade's feedback round's words (runner/feedback-round.ts, KINDS.feedback) as the reviewer's message: a host's
@@ -378,7 +381,7 @@ export async function runTimeline(store: Store, runId: string, context: Context,
   const side = booked ? undefined : sideOf(entries);
   // A sub-agent's rows say whose they are, in words no label of the server's own is (the title is its model's).
   const labels = new Map([...childrenOf(shown).values()].map(({ facts }) => [facts.conversation, `Sub-agent: ${options.redact?.(facts.title ?? facts.id) ?? facts.title ?? facts.id}`]));
-  const read = { ...options, ...(labels.size ? { agentLabel: (conv: number) => labels.get(conv) } : {}), ...(cwd ? { path: inWorkspace(cwd.cwd) } : {}), ...(!options.settled && turnCutOf(records, reflect) ? { turnCut: true } : {}), ...(side ? { side } : {}) };
+  const read = { ...options, ...(labels.size ? { agentLabel: (conv: number) => labels.get(conv) } : {}), ...(options.path ? {} : { path: inWorkspace(runId, cwd?.cwd) }), ...(!options.settled && turnCutOf(records, reflect) ? { turnCut: true } : {}), ...(side ? { side } : {}) };
   // Shaped on pi too: its own entries pass through as they are, and the calls its tools nested (on the loop's record) read
   // as a CLI's calls do. A grade's feedback round's words read as the reviewer's message (withFeedback), marked as no
   // message of the job's (feedbackMarked).
