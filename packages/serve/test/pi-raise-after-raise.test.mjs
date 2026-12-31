@@ -1,7 +1,6 @@
 // A pi run whose first request its cap refused, raised, goes on: it comes to rest on a question or an approval, takes the
-// answer, raises beside it, a later message, a wake. pi keeps the refused message unanswered for good, so its session
-// reads the run's first turn open on every one of these claims, and none of them may take that turn for its own. A raise
-// at rest changes the cap alone: what the run waits for stands and the model is asked nothing. No key, no network.
+// answer, raises beside it, a later message, a wake. A claim goes by the newest message's turn. A raise at rest changes the
+// cap alone: what the run waits for stands and the model is asked nothing. No key, no network.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { sendCommand } from "../dist/runner/commands.js";
