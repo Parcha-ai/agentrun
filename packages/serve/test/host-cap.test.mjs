@@ -159,10 +159,10 @@ const noSum = "Not sent: the next step doesn't fit what this run may still spend
 const hosted = { maxCostUsd: 0.5, hostCap: { usd: 1, rate: 2 } };
 const step = (id, holdUsd) => ({ id, name: "search", holdUsd, basis: "quote" });
 
-async function refusal(launch, commands = [], { cap = 0.5, paid = false, alone = false, held = 0, spent = 0.45, needs = 0.101 } = {}) {
+async function refusal(launch, commands = [], { cap = 0.5, paid = false, alone = false, held = 0, spent = 0.45, needs = 0.101, turnFigure } = {}) {
   const sessions = memorySessionStore();
   const run = runCap({
-    sessions, capUsd: () => cap, spentUsd: () => spent, heldUsd: () => held,
+    sessions, capUsd: () => cap, spentUsd: () => spent, heldUsd: () => held, turnFigure: () => turnFigure,
     modelOf: () => ({ id: "m", api: "openai", price: { input: 1, output: 0 }, outputCeiling: 1024 }),
     refusalMoney: async () => moneyOf(launch, commands),
   });
@@ -172,6 +172,42 @@ async function refusal(launch, commands = [], { cap = 0.5, paid = false, alone =
   const answer = await run.before({ key: "chat", turn: 1, model: "m", inputTokensMax: Math.round(needs * 1e6), outputTokensAsked: 1024 });
   return { message: answer.refuse, figures: answer.figures, forGood: answer.forGood };
 }
+
+// Of the $0.45 spent, $0.20 preceded this turn. At $0.30 the turn and run have the same room left.
+for (const [kind, usd, hostUsd, shown] of [
+  ["before the run cap", 0.28, 1, "$0.56"],
+  ["tied with the run cap", 0.30, 1, "$0.60"],
+  ["without a named host cap", 0.28, "none", "$0.56"],
+]) test("a turn pause " + kind + " names only the turn in host dollars", async () => {
+  const options = { turnFigure: { usd, fromUsd: 0.2 } };
+  const plain = await refusal(undefined, [], options);
+  const converted = await refusal({ maxCostUsd: 0.5, hostCap: { usd: hostUsd, rate: 2 } }, [], options);
+  const pause = parkOf(converted, 0.5);
+  assert.equal(pause.outcome, "parked");
+  assert.equal(pause.pending.limit, "turn");
+  assert.deepEqual(converted.figures, plain.figures);
+  assert.deepEqual(pause.pending, parkOf(plain, 0.5).pending);
+  assert.equal(pause.words, `Not sent: this turn has spent $0.50 of the ${shown} it may cost, and the next step needs at least $0.21. Send a message to go on; a figure for its turn of at least $0.22 sends this step.`);
+});
+
+test("a turn pause quotes paid steps and outstanding holds in host dollars", async () => {
+  const turnFigure = { usd: 0.28, fromUsd: 0.2 };
+  const paid = await refusal(hosted, [], { turnFigure, paid: true });
+  assert.equal(paid.message, paidCode + "Not sent: this turn has spent $0.50 of the $0.56 it may cost, and the next step, search, could cost up to $0.21 (quote). Send a message to go on; a figure for its turn of at least $0.22 sends this step.");
+  assert.match(unraisedOf(paid), /search could cost up to \$0\.21 .*more than this turn has left/);
+  const alone = await refusal(hosted, [], { turnFigure, alone: true });
+  assert.equal(alone.message, modelCode + "Not sent: this turn has spent $0.50 of the $0.56 it may cost and is holding $0.03 for steps still running, and the next step needs at least $0.21, more than it leaves even once the steps still running settle. Send a message to go on; a figure for its turn of at least $0.22 sends this step.");
+});
+
+test("a turn pause quotes no amounts when the host rate cannot be read", async () => {
+  const cap = runCap({
+    sessions: memorySessionStore(), modelOf, capUsd: () => 0.5, turnFigure: () => ({ usd: 0.05, fromUsd: 0 }),
+    refusalMoney: refusalMoney(hosted, { commands: async () => { throw new Error("command history unavailable"); } }, "run"),
+  });
+  const answer = await cap.before(ask);
+  assert.equal(answer.figures.limit, "turn");
+  assert.equal(answer.refuse, modelCode + noSum);
+});
 
 for (const [kind, options, plain, host] of [
   ["room", { held: 0.011 },

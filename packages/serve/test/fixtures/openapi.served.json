@@ -338,6 +338,7 @@
         "MessageCreate.time_zone",
         "MessageCreate.file_ids",
         "MessageCreate.max_cost_usd",
+        "MessageCreate.max_turn_cost_usd",
         "MessageCreate.after_message_id",
         "MessageCreate.question_asked_at",
         "MessageCreate.follow_up_after",
@@ -681,6 +682,7 @@
         "Features.runs.list",
         "Features.runs.kinds",
         "Features.messages.time_zone",
+        "Features.messages.turn_cost",
         "Features.messages.revision",
         "Features.messages.files",
         "Features.messages.durable_after_message",
@@ -1897,6 +1899,12 @@
                     ],
                     "description": "What the caller last read as the run's `after_message_id`. A run that has taken a message since: 409 `raise_superseded`, nothing written. Once a message lowered the run's cap (MessageCreate `max_cost_usd`), a raise must send it.",
                     "x-agentrun-serve": "lowercap/1"
+                  },
+                  "max_turn_cost_usd": {
+                    "type": "number",
+                    "exclusiveMinimum": 0,
+                    "description": "Only on a run that waits at its cap or at a turn's figure (422 otherwise): the turn the raise opens may cost this at most, as MessageCreate's `max_turn_cost_usd`. End-of-turn learning does not pause the turn at its limit, but its cost counts against that limit if the run later opens a turn on its own. A raise without a new figure keeps the turn limit and its spend. At that limit, including a tie with the cap, the run waits for a message or a raise with a new figure. Beside a raise of the cap, never in its place.",
+                    "x-agentrun-serve": "turncost/1"
                   },
                   "ceiling_usd": {
                     "type": "number",
@@ -69003,6 +69011,11 @@
                 "description": "Whether a start and a message take `time_zone`, the zone of the person who writes.",
                 "x-agentrun-serve": "timezone/1"
               },
+              "turn_cost": {
+                "type": "boolean",
+                "description": "Whether `POST /runs/{run_id}/messages` and `PATCH /runs/{run_id}` take `max_turn_cost_usd`: what the turn they open may cost beside the run's cap. The runner holds the turn to it, not the server: true only while every runner seen in the last 30 seconds runs a release of 0.1.0-beta.1850 or later or is this server's own, or while none is there.",
+                "x-agentrun-serve": "turncost/1"
+              },
               "revision": {
                 "type": "boolean",
                 "description": "Whether `POST /runs/{run_id}/messages` takes `revision`, from the launch hook's host, with `trigger_firing` and without it: the run goes on with another version of its agent. True only while every runner seen in the last 30 seconds takes it too, or while none is there.",
@@ -72023,14 +72036,17 @@
                               },
                               "limit": {
                                 "enum": [
+                                  "turn",
+                                  "run",
                                   "user",
                                   "guard"
-                                ]
+                                ],
+                                "description": "Which limit the refused step met. `turn` or `run` on a run whose turn had a `max_turn_cost_usd`: the turn's figure, or the run's cap. With `turn`, `cap_usd`, `spent_usd`, `needs_usd`, `least_cap_usd` and `suggested_cap_usd` are the turn's, the least and the suggested ones being figures for the next message. `user` or `guard` on a run whose host holds budgets of its own. Absent otherwise."
                               },
                               "cap_usd": {
                                 "type": "number",
                                 "exclusiveMinimum": 0,
-                                "description": "The run's cap (`max_cost_usd`)."
+                                "description": "The run's cap (`max_cost_usd`); with `limit` turn, the turn's figure."
                               },
                               "spent_usd": {
                                 "type": "number",
@@ -72117,7 +72133,7 @@
                                 "x-agentrun-serve": "workflowcap/1"
                               }
                             },
-                            "description": "A run paused at its spend cap (status input_required, state waiting): what is left of the cap cannot buy its next request's least, which was not sent. A message is 409 budget_reached until the cap is raised. Only a refusal for room pauses a run, a paid tool call's as a model request's (its hold is needs_usd); one no cap fixes (an unknown spend, a model with no price or no output ceiling, an input not measured) still ends it failed, spend_cap_reached. A workflow run pauses the same way, each paid step held before it is sent (a model node's request, a call node's paid tool call or `llm` call, a decision at its provider's price): the step waits where it stands, unsent, and the run goes on from it once raised.",
+                            "description": "A run paused at its spend cap (status input_required, state waiting): what is left of the cap cannot buy its next request's least, which was not sent. A message is 409 budget_reached until the cap is raised. With `limit` turn it is the turn's figure that was met: a message goes on (with a figure of its own, or under the cap alone without one), as does a raise with a new figure. A cap-only raise leaves the turn paused. Only a refusal for room pauses a run, a paid tool call's as a model request's (its hold is needs_usd); one no cap fixes (an unknown spend, a model with no price or no output ceiling, an input not measured) still ends it failed, spend_cap_reached. A workflow run pauses the same way, each paid step held before it is sent (a model node's request, a call node's paid tool call or `llm` call, a decision at its provider's price): the step waits where it stands, unsent, and the run goes on from it once raised.",
                             "x-agentrun-serve": "cappause/1"
                           },
                           {
@@ -76901,14 +76917,17 @@
                   },
                   "limit": {
                     "enum": [
+                      "turn",
+                      "run",
                       "user",
                       "guard"
-                    ]
+                    ],
+                    "description": "Which limit the refused step met. `turn` or `run` on a run whose turn had a `max_turn_cost_usd`: the turn's figure, or the run's cap. With `turn`, `cap_usd`, `spent_usd`, `needs_usd`, `least_cap_usd` and `suggested_cap_usd` are the turn's, the least and the suggested ones being figures for the next message. `user` or `guard` on a run whose host holds budgets of its own. Absent otherwise."
                   },
                   "cap_usd": {
                     "type": "number",
                     "exclusiveMinimum": 0,
-                    "description": "The run's cap (`max_cost_usd`)."
+                    "description": "The run's cap (`max_cost_usd`); with `limit` turn, the turn's figure."
                   },
                   "spent_usd": {
                     "type": "number",
@@ -76995,7 +77014,7 @@
                     "x-agentrun-serve": "workflowcap/1"
                   }
                 },
-                "description": "A run paused at its spend cap (status input_required, state waiting): what is left of the cap cannot buy its next request's least, which was not sent. A message is 409 budget_reached until the cap is raised. Only a refusal for room pauses a run, a paid tool call's as a model request's (its hold is needs_usd); one no cap fixes (an unknown spend, a model with no price or no output ceiling, an input not measured) still ends it failed, spend_cap_reached. A workflow run pauses the same way, each paid step held before it is sent (a model node's request, a call node's paid tool call or `llm` call, a decision at its provider's price): the step waits where it stands, unsent, and the run goes on from it once raised.",
+                "description": "A run paused at its spend cap (status input_required, state waiting): what is left of the cap cannot buy its next request's least, which was not sent. A message is 409 budget_reached until the cap is raised. With `limit` turn it is the turn's figure that was met: a message goes on (with a figure of its own, or under the cap alone without one), as does a raise with a new figure. A cap-only raise leaves the turn paused. Only a refusal for room pauses a run, a paid tool call's as a model request's (its hold is needs_usd); one no cap fixes (an unknown spend, a model with no price or no output ceiling, an input not measured) still ends it failed, spend_cap_reached. A workflow run pauses the same way, each paid step held before it is sent (a model node's request, a call node's paid tool call or `llm` call, a decision at its provider's price): the step waits where it stands, unsent, and the run goes on from it once raised.",
                 "x-agentrun-serve": "cappause/1"
               },
               {
@@ -79901,14 +79920,17 @@
                   },
                   "limit": {
                     "enum": [
+                      "turn",
+                      "run",
                       "user",
                       "guard"
-                    ]
+                    ],
+                    "description": "Which limit the refused step met. `turn` or `run` on a run whose turn had a `max_turn_cost_usd`: the turn's figure, or the run's cap. With `turn`, `cap_usd`, `spent_usd`, `needs_usd`, `least_cap_usd` and `suggested_cap_usd` are the turn's, the least and the suggested ones being figures for the next message. `user` or `guard` on a run whose host holds budgets of its own. Absent otherwise."
                   },
                   "cap_usd": {
                     "type": "number",
                     "exclusiveMinimum": 0,
-                    "description": "The run's cap (`max_cost_usd`)."
+                    "description": "The run's cap (`max_cost_usd`); with `limit` turn, the turn's figure."
                   },
                   "spent_usd": {
                     "type": "number",
@@ -79995,7 +80017,7 @@
                     "x-agentrun-serve": "workflowcap/1"
                   }
                 },
-                "description": "A run paused at its spend cap (status input_required, state waiting): what is left of the cap cannot buy its next request's least, which was not sent. A message is 409 budget_reached until the cap is raised. Only a refusal for room pauses a run, a paid tool call's as a model request's (its hold is needs_usd); one no cap fixes (an unknown spend, a model with no price or no output ceiling, an input not measured) still ends it failed, spend_cap_reached. A workflow run pauses the same way, each paid step held before it is sent (a model node's request, a call node's paid tool call or `llm` call, a decision at its provider's price): the step waits where it stands, unsent, and the run goes on from it once raised.",
+                "description": "A run paused at its spend cap (status input_required, state waiting): what is left of the cap cannot buy its next request's least, which was not sent. A message is 409 budget_reached until the cap is raised. With `limit` turn it is the turn's figure that was met: a message goes on (with a figure of its own, or under the cap alone without one), as does a raise with a new figure. A cap-only raise leaves the turn paused. Only a refusal for room pauses a run, a paid tool call's as a model request's (its hold is needs_usd); one no cap fixes (an unknown spend, a model with no price or no output ceiling, an input not measured) still ends it failed, spend_cap_reached. A workflow run pauses the same way, each paid step held before it is sent (a model node's request, a call node's paid tool call or `llm` call, a decision at its provider's price): the step waits where it stands, unsent, and the run goes on from it once raised.",
                 "x-agentrun-serve": "cappause/1"
               },
               {
@@ -81626,6 +81648,12 @@
             "exclusiveMinimum": 0,
             "description": "The cap of the turn the message opens, for the whole run, written with the message and in force before that turn's first request. Today only a lower one is accepted. Only on a message to a run that is input_required, idle, with `pending.kind` stopped or model_key_spent (409 `not_continuable` otherwise, or when the run moved on meanwhile). 422, nothing written, the message included: not below the run's cap (raise it with PATCH), below what it spent, a spend that is not final yet (a bound, an unknown or unpriced cost, a call still held), a run started with `limits` or with no cap. From then on every PATCH of the run's cap sends `after_message_id`.",
             "x-agentrun-serve": "lowercap/1"
+          },
+          "max_turn_cost_usd": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "description": "What the turn this message opens may cost at most, in USD, beside the run's cap (`max_cost_usd`): each step goes out only if it fits both. It counts what the run's cost counts, from this message on: model requests, decisions, priced tool calls, computer time and sub-agents. End-of-turn learning does not pause the turn at its limit, but its cost counts against that limit if the run later opens a turn on its own. Runs this run started as workers have caps of their own and are not counted. At the figure the run waits (`pending.kind` budget, `limit` turn), and the next message goes on. With `answers` it counts from the answer. Turns the run opens by itself (a wake of its own, an ended background command, a worker's news) count to the last figure given. A message without one clears it: the run's cap alone holds. It never raises the cap: a figure above what the cap leaves changes nothing. 422, nothing written: on a run whose turn is at work, a workflow run, a run with no cap, and a run whose spend a budget of its own holds. 503 `unavailable`, retryable, while a runner of an earlier release is there (`features.messages.turn_cost` false).",
+            "x-agentrun-serve": "turncost/1"
           },
           "after_message_id": {
             "type": [

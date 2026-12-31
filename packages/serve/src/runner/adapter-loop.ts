@@ -26,7 +26,7 @@ import type { KernelHooks, ToolCall } from "./conformance/subject.js";
 import { heldForClients, startsTurn as kindStartsTurn } from "../store-view.js";
 import { heldSince } from "./run-front-open.js";
 import type { FailureCause } from "./failure-cause.js";
-import { allowancesNowOf, type AnswerData, type AskData, type BudgetData, capNowOf, ceilingNowOf, endedAnswer, type EndData, HELD_FOR_CLIENTS, HOLD_TURN, keyNowOf, KINDS, loweringOf, MESSAGE_SENT_AGAIN, type RaiseData, type ToolCalls, type TurnRecordData, type TurnStop, toolCalls, withdrawnAnswers } from "./journal-kinds.js";
+import { allowancesNowOf, type AnswerData, type AskData, type BudgetData, capNowOf, ceilingNowOf, endedAnswer, type EndData, HELD_FOR_CLIENTS, HOLD_TURN, keyNowOf, KINDS, loweringOf, MESSAGE_SENT_AGAIN, type RaiseData, type ToolCalls, type TurnRecordData, type TurnStop, toolCalls, withdrawnAnswers, turnBinds, TURN_FIGURE_FIELD, type TurnFigureData, turnFigureDue, turnFigureOf, figuresFor } from "./journal-kinds.js";
 import { nextContinuation, pendingContinuation, joinedAnswers, OUTPUT_CONTINUE, OUTPUT_CONTINUE_WORDS } from "./output-continuation.js";
 import { openRound, piShaped, turnEndedOnAsk, turnStandsAtAsk } from "../store-reads/journal.js";
 import { IDLE_PAUSED_WORDS } from "../idle-pause.js";
@@ -183,8 +183,8 @@ import type { ParkCause } from "../workspace/computer-kept.js";
 import type { LeftCommand, LeftEnd } from "../workspace/open-commands.js";
 import type { ScriptComputer } from "../workspace/run-tools.js";
 import { journalSessions } from "./sessions.js";
-import { saidInMoney } from "../host-cap.js";
-import { SERVER_NOTE_LABEL, allowanceRefusal, allowanceRoomOf, CAP_TOLERANCE, capReachOf, centsMoney, DECISION_SESSION, EndReports, FIT_TOLERANCE, freeLimitNearest, freeRequestsIn, freeWrapUpDue, freeWrapUpWords, localRequestsIn, noteFor, OVER_CAP_END, overCapEnd, overCapOf, paidRefusal, type PricedRequest, requestFigures, roomLeftUsd, runCap, SPEND_CAP_REACHED, typicalCost, typicalForWork, workNeedsFor, wrapUpWords, type RunCap, type RunCapOptions, type RunDecisions, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
+import { type RunMoney, saidInMoney } from "../host-cap.js";
+import { SERVER_NOTE_LABEL, allowanceRefusal, allowanceRoomOf, CAP_TOLERANCE, capReachOf, centsMoney, DECISION_SESSION, EndReports, FIT_TOLERANCE, freeLimitNearest, freeRequestsIn, freeWrapUpDue, freeWrapUpWords, leastFigure, leastMoney, localRequestsIn, money, NO_SUM_REFUSAL, noteFor, OVER_CAP_END, overCapEnd, overCapOf, paidRefusal, type PricedRequest, requestFigures, roomLeftUsd, runCap, SPEND_CAP_REACHED, typicalCost, typicalForWork, workNeedsFor, wrapUpWords, type RunCap, type RunCapOptions, type RunDecisions, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { everWoke, goesOnAfter, mayOpenAgain, pauseTakesWakes, startsTurn, wokenInVain } from "../going-on.js";
 import { PORT_PROVIDER, portModels, type PortModels, refusedForItsWindow, tierProvider } from "../port-models.js";
 
@@ -215,7 +215,7 @@ import { metaTools } from "./meta-tools.js";
 import { Fenced } from "../store/index.js";
 import { storeFault } from "../store/fault.js";
 import type { ClaimMcp } from "./mcp-run.js";
-import { inFlightAt, type RequestFigures, reserveFor, stepAndAnswerFor, type WrapUpRead, wrappingUp, wrapUpTaken, wrapUpText } from "../wrap-up.js";
+import { inFlightAt, type RequestFigures, reserveFor, stepAndAnswerFor, type WrapUpRead, wrappingUp, wrapUpTaken, wrapUpText, TURN_WRAP_UP_TEXT } from "../wrap-up.js";
 import { LEARNED_CARD_FIELDS, LEARNED_WORKFLOW_TOOL, learnedCardCovers, learnedCardTools } from "../learned-workflow.js";
 import { failedRecord, LEARNED_ALLOWED, LEARNED_NODES, learnedCallRan, refusedRecord } from "../learned-nodes.js";
 import { warnHoldShort, warnNoUsage } from "../print.js";
@@ -316,6 +316,9 @@ export interface AdapterRunSpec {
     /** A lower cap a message carried that `entries` has not journaled yet (journal-kinds.ts loweringOf, over the run's
      *  command rows). Absent: the harness takes no such message. */
     lowering?(entries: Parameters<typeof loweringOf>[1]): Promise<ReturnType<typeof loweringOf>>;
+    /** The run's command rows, where a message, a raise or a delivery says what a turn may cost (journal-kinds.ts
+     *  turnFigureDue). Absent: the harness takes no such figure. */
+    figureRows?(): Promise<readonly { readonly id: number; readonly kind: string; readonly body?: unknown; readonly refused?: unknown; readonly takenAt?: unknown }[]>;
     park(refusal: { message: string; forGood: boolean; figures?: Refusal["figures"] }, capUsd: number): { outcome: "parked"; pending: BudgetData["pending"]; words: string } | { outcome: "failed"; error: string };
     /** The kernel cap's raise rule (checkRaise), as E2 hands it in: the loop never imports the cap. Absent: a raise is
      *  refused, the run having no cap rule to raise by. */
@@ -800,7 +803,7 @@ const NO_FIRST_MESSAGE = "No message came while the run waited for its first cli
 export function pendingPauseOf(entries: readonly { readonly kind?: string; readonly data?: unknown }[]): Refusal | undefined {
   for (let at = entries.length - 1; at >= 0; at--) {
     const entry = entries[at]!;
-    if (entry.kind === KINDS.budget || entry.kind === KINDS.end || entry.kind === KINDS.personAsked) return undefined;
+    if (entry.kind === KINDS.budget || entry.kind === KINDS.end || entry.kind === KINDS.personAsked || entry.kind === KINDS.turnFigure) return undefined;
     // A kept refusal, or none: a drop kept as null (the call would since fit, or the turn ended on a question).
     if (entry.kind === KINDS.pausePending) return (entry.data ?? undefined) as Refusal | undefined;
   }
@@ -838,7 +841,7 @@ function answeredByAbort<T>(work: Promise<T>, signal: AbortSignal, marginMs: num
   });
 }
 /** A server note a request may carry: the cap's wrap-up (`cap`) or the free limit's (`freeLimit`). */
-type ServerNote = { words: string } & ({ cap: { leftUsd: number; capUsd: number; nonePriced?: true }; freeLimit?: undefined } | { freeLimit: number; cap?: undefined });
+type ServerNote = { words: string } & ({ cap: { leftUsd: number; capUsd: number; nonePriced?: true; turn?: number }; freeLimit?: undefined } | { freeLimit: number; cap?: undefined });
 
 
 /** `text` cut to at most `max` UTF-16 units, never inside a character: a high surrogate the cut leaves alone goes too. */
@@ -1044,6 +1047,21 @@ function turnStopOf(refusal: Refusal, kind?: string): TurnStop {
     forGood: refusal.forGood ?? true,
     ...(refusal.limit ? { limit: refusal.limit } : {}),
     ...(figures ? { spentUsd: figures.spentUsd, ...(figures.heldUsd === undefined ? {} : { heldUsd: figures.heldUsd }), needsUsd: figures.needsUsd, leastCapUsd: figures.leastCapUsd } : {}),
+  };
+}
+
+/** The pause of a turn whose answer was cut at the output its figure left it: what the figure's turn has spent, and the
+ *  least figure whose turn finishes it (the cut's figure for the step whole, less what is spent). */
+function turnCutPause(figure: { readonly usd: number; readonly fromUsd: number }, spentUsd: number, cut: Extract<NonNullable<ReturnType<typeof cutOf>>, { by: "cap" }>, view?: RunMoney): BudgetData {
+  const micro = (usd: number): number => Math.round(usd * 1e6) / 1e6;
+  const spent = Math.max(0, spentUsd - figure.fromUsd);
+  const needs = Math.max(0, cut.capCut.raiseToUsd - spent);
+  const least = leastFigure(needs);
+  const rate = view?.host ? view.rate : 1;
+  const tokens = cut.outputTokens !== undefined && cut.outputTokens > 0 ? ` at ${cut.outputTokens} tokens` : "";
+  return {
+    pending: { kind: "budget", limit: "turn", cap_usd: figure.usd, spent_usd: micro(spent), held_usd: 0, needs_usd: micro(needs), least_cap_usd: least, suggested_cap_usd: Math.max(figure.usd, least) },
+    words: view?.unavailable ? NO_SUM_REFUSAL : `The ${money(figure.usd * rate)} this turn may cost stopped the model${tokens} before it finished its answer. Send a message to go on; a figure for its turn of at least ${leastMoney(least * rate)} lets it finish.`,
   };
 }
 
@@ -1421,6 +1439,22 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
    *  reaches every admission (runCap's capUsd) and every park (the pending budget's cap), on this claim and any later
    *  one, another runner's included. */
   let raisedCapUsd: number | undefined;
+  /** What the run's turn may cost beside its cap (journal-kinds.ts turnFigureOf), read and kept as raisedCapUsd is. */
+  let figureNow: ReturnType<typeof turnFigureOf>;
+  // Delivery writes a refusal only after command returns. Keep the figure entries alone so the outcome can
+  // restore the latest surviving limit and its original spend synchronously, even for a replayed opener.
+  type ClaimFigures = { kind: string; data?: unknown }[];
+  const refusedHere = new Set<number>();
+  let capEntries = figuresFor([], refusedHere);
+  const readFigures = async () => {
+    const rows = (await specNow?.cap?.figureRows?.()) ?? [];
+    capEntries = figuresFor(rows, refusedHere);
+    return rows;
+  };
+  let lastFigureCommand: number | undefined;
+  /** Takes what a command row says a turn may cost, once, before anything runs under it: set by the pass that can read
+   *  what the run has spent. */
+  let takeFigure: ((said: { readonly id: number; readonly kind: string; readonly usd: number | null }) => Promise<ClaimFigures | undefined>) | undefined;
   /** Set once a raise reaches a claim that resumes a pause at the run's cap, or where the claim owes an earlier raise's
    *  follow-up, until a request of its own passes the cap (`pastCap`): a message behind the raise waits, as one does for
    *  the run's first input. Placed before the claim's follow-up it starts a turn of its own, which a cap still too small
@@ -1512,9 +1546,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
 
   /** The outstanding budget supplies the cap this claim's raise is checked against. */
   async function raiseStateOf(): Promise<RaiseState> {
-    const { budget, lastRaise } = foldCapRaiseState(await entriesOf(gate!.journal, root!.id, context));
+    const { budget, lastRaise } = foldCapRaiseState(capEntries(await entriesOf(gate!.journal, root!.id, context)));
     raising.budget = budget?.data;
-    const capUsd = budget ? budget.data.pending.cap_usd : (lastRaise?.to ?? specNow?.cap?.capUsd);
+    // A pause at a turn's figure names that figure: a raise there is still one of the run's cap.
+    const capUsd = budget && budget.data.pending.limit !== "turn" ? budget.data.pending.cap_usd : (lastRaise?.to ?? specNow?.cap?.capUsd);
     return { capUsd, ...(budget ? { pause: budget.id } : {}), ...(lastRaise ? { lastRaise: { to: lastRaise.to, pause: lastRaise.pause } } : {}) };
   }
 
@@ -1524,8 +1559,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   const raise = async (command: Command): Promise<CommandOutcome> => {
     await ready;
     // Parking at its cap: the pause is (being) journaled with the run parked, and this claim ends parked without a
-    // follow-up. The row is left untaken, so it wakes the run and the next claim resumes it from the pause.
-    if (pausing) return { later: "the run is parking at its cap: the raise resumes it on its next claim" };
+    // follow-up. The next claim applies the raise. At a turn limit only a new figure resumes the turn.
+    if (pausing) return { later: "the run is parking at its cap: the next claim takes the raise" };
     const check = specNow?.cap?.checkRaise;
     if (!check) return { refused: "This run has no cap to raise: a cap is named when a run starts." };
     if (raising.resuming && raising.state?.pause !== undefined) holdAtCap();
@@ -1546,7 +1581,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     if (answer.refused !== undefined) return { refused: answer.refused };
     raising.takes.push(command.id);
     if (answer.raised) {
-      raising.resumes ||= answer.resumes;
+      const replaces = typeof (command.body as Record<string, unknown>)[TURN_FIGURE_FIELD] === "number";
+      raising.resumes ||= answer.resumes && (raising.budget?.pending.limit !== "turn" || replaces);
       raising.capUsd = usd as number;
       // A raise of the run's budgets carries them whole (its `limits`): its allowances, when it names any, hold with its cap.
       raising.allowances = raisedAllowancesOf(command.body) ?? raising.allowances;
@@ -1558,7 +1594,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       const limits = runLimitsOf((command.body as { limits?: unknown } | null)?.limits);
       const keyOf = specNow?.runCap?.keyOf;
       if (named !== undefined && limits && keyOf) raising.keyUsd = keyOf(limits);
-      raising.state = { ...raising.state, capUsd: usd as number, lastRaise: { to: usd as number, pause: raising.state.pause ?? raising.owed } };
+      raising.state = { ...raising.state, capUsd: usd as number, lastRaise: { to: usd as number, pause: (raising.resumes ? raising.state.pause : undefined) ?? raising.owed } };
     }
     if (!raising.resuming) await takeRaises();
     return { taken: true };
@@ -2393,7 +2429,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             if (leastCapUsd !== undefined && claimPhase.reflecting) return false;
             return cap !== undefined && ceiling !== undefined && ceiling > cap + CAP_TOLERANCE && (leastCapUsd === undefined || leastCapUsd <= ceiling + CAP_TOLERANCE);
           };
-          return (capBuilt ??= runCap({ sessions, keepBackUsd: (request, asked) => keepBackOf?.(request, asked), parked: () => pendingPause !== undefined, stopped: AbortSignal.any([deps.signal, stopAbort.signal]), ...config, ...(drainReports && { reportSignal: reports.signal }), ...keyed, keyGrows, judged, capUsd: capNow, learningCeilingUsd, compiling: learnsPastCap, allowances: () => raisedAllowances ?? launched?.(), absorbs }));
+          return (capBuilt ??= runCap({ sessions, keepBackUsd: (request, asked) => keepBackOf?.(request, asked), parked: () => pendingPause !== undefined, stopped: AbortSignal.any([deps.signal, stopAbort.signal]), ...config, ...(drainReports && { reportSignal: reports.signal }), ...keyed, keyGrows, judged, capUsd: capNow, learningCeilingUsd, compiling: learnsPastCap, allowances: () => raisedAllowances ?? launched?.(), absorbs, turnFigure: () => (claimPhase.reflecting ? undefined : figureNow) }));
         };
         const flushed = { flush: () => deps.flush() };
         const decisionsBefore = await sessions.read(DECISION_SESSION);
@@ -2773,7 +2809,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         const landing = async (pending: Refusal): Promise<Refusal | undefined> => {
           const step = pending.figures?.step;
           const cap = capNow();
-          if (spec.runCap.turnBudget || !step || cap === undefined) return pending;
+          // A call refused at the turn's figure stays refused: nothing in this turn raises it.
+          if (spec.runCap.turnBudget || !step || cap === undefined || pending.figures?.limit === "turn") return pending;
           const allowance = pending.figures?.allowance;
           if (allowance && (capAtPause === undefined || cap <= capAtPause)) return pending;
           const allowances = allowance && (raisedAllowances ?? spec.runCap.allowances?.());
@@ -2812,11 +2849,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             const room = allowanceRoomOf(allowances, cap, allowance.provider ?? undefined, spent, held, spentBy, reservations);
             if (step.holdUsd <= roomLeftUsd(room) + FIT_TOLERANCE) return undefined;
             const { text, figures } = saidInMoney(allowanceRefusal(cap, spent, held, room, step.holdUsd, step), await spec.runCap.refusalMoney?.());
-            return { ...pending, refuse: text, figures };
+            return { ...pending, refuse: text, figures: pending.figures?.limit === "run" ? { ...figures, limit: "run" } : figures };
           }
           if (spent + step.holdUsd <= cap + FIT_TOLERANCE) return undefined;
           const { text, figures } = saidInMoney(paidRefusal(cap, spent, 0, step.name, step.holdUsd, step.basis), await spec.runCap.refusalMoney?.());
-          return { ...pending, refuse: text, figures };
+          return { ...pending, refuse: text, figures: pending.figures?.limit === "run" ? { ...figures, limit: "run" } : figures };
         };
         // The proxy can ask a client to retry before a ticket exists. Stop
         // retrying on the third consecutive stale read, even for clients
@@ -2853,6 +2890,30 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             }
             throw error;
           }
+        };
+        /** What the run has spent, as its cap counts it now: its sessions' spend and what was spent beside them, an
+         *  absorbed provider's left out. An unknown figure counts nothing here: the cap refuses an unknown spend itself. */
+        const spentAsCapped = async (): Promise<number> => {
+          const absorbed = runAbsorbed();
+          let total = (await capSessions.beside()) ?? 0;
+          for (const key of await capSessions.keys()) total += sessionSpendOf(withoutAbsorbed(await capSessions.read(key), absorbed)).spentUsd ?? 0;
+          return total;
+        };
+        takeFigure = async (said) => {
+          if (!harness || !gate || gate.sealed) return;
+          const conversation = root ?? (await harness.root(context));
+          const entries = capEntries(await entriesOf(gate.journal, conversation.id, context));
+          const claimFigures: ClaimFigures = entries.filter((entry) => entry.kind === KINDS.turnFigure);
+          const taken = (claimFigures.at(-1)?.data as TurnFigureData | undefined)?.command ?? 0;
+          if (said.id <= taken) return claimFigures;
+          const { budget } = foldCapRaiseState(entries);
+          // A message goes past a pause at a turn's figure; a raise needs a new figure (takeRaises).
+          const opens = said.kind !== "raise" && budget?.data.pending.limit === "turn" ? budget.id : undefined;
+          const data: TurnFigureData = { command: said.id, ...(said.usd === null ? {} : { usd: said.usd, fromUsd: await spentAsCapped() }), ...(opens === undefined ? {} : { opens }) };
+          await harness.commit((tx) => tx.appendEntry(conversation.id, { kind: KINDS.turnFigure, data: data as unknown as JsonValue }), context);
+          claimFigures.push({ kind: KINDS.turnFigure, data });
+          figureNow = turnFigureOf(claimFigures);
+          return claimFigures;
         };
         const beforeRequest: BeforeRequest = async (request) => {
           // A learning child past its deadline (LoopDeps.pastDeadline) sends nothing more on its run's key: the request
@@ -2991,8 +3052,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // answered.
         const wrapUpHarness = harness;
         const wrapUpRoot = root ?? (await harness.root(context));
-        const toldCaps = (await entriesOf(gate.journal, wrapUpRoot.id, context))
-          .filter((entry) => entry.kind === CAP_WRAPUP)
+        const toldEntries = (await entriesOf(gate.journal, wrapUpRoot.id, context)).filter((entry) => entry.kind === CAP_WRAPUP);
+        // The turn figures it was told under (a CAP_WRAPUP row naming `turn`), apart from the caps.
+        const toldTurns = new Set(toldEntries.map((entry) => (entry.data as { turn?: unknown } | undefined)?.turn).filter((turn): turn is number => typeof turn === "number"));
+        const toldCaps = toldEntries
+          .filter((entry) => (entry.data as { turn?: unknown } | undefined)?.turn === undefined)
           .map((entry) => (entry.data as { capUsd?: unknown } | undefined)?.capUsd)
           .filter((capUsd): capUsd is number => typeof capUsd === "number");
         // The free limits it was told under (a CAP_WRAPUP row naming `freeLimit`), read at each claim, so a restart never tells
@@ -3174,10 +3238,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             data = { words: rowWords(told.words), freeLimit: told.freeLimit };
             what = "the free-limit wrap-up's row";
           } else {
-            const { leftUsd, capUsd, nonePriced } = told.cap;
-            if (toldAt(capUsd)) return undefined;
-            toldCaps.push(capUsd);
-            data = { words: rowWords(told.words), leftUsd, capUsd, ...(nonePriced ? { nonePriced } : {}) };
+            const { leftUsd, capUsd, nonePriced, turn } = told.cap;
+            if (turn === undefined ? toldAt(capUsd) : toldTurns.has(turn)) return undefined;
+            if (turn === undefined) toldCaps.push(capUsd);
+            else toldTurns.add(turn);
+            data = { words: rowWords(told.words), leftUsd, capUsd, ...(nonePriced ? { nonePriced } : {}), ...(turn === undefined ? {} : { turn }) };
             what = "the wrap-up's row";
           }
           return async () => {
@@ -3236,7 +3301,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             const due = freeWrapUpDue(near.limit, near.made);
             return due ? { words: freeWrapUpWords(due.left), freeLimit: near.limit } : undefined;
           };
-          if (capUsd === undefined || toldAt(capUsd) || sessionSpent == null || decided === null || paidSpent === null || rest === null || inFlight == null) return freeNote();
+          // The turn's figure where it leaves no more room than the cap: the note counts to it, told once for each figure.
+          const bound = figureNow && turnBinds(capUsd, figureNow) ? figureNow : undefined;
+          if (capUsd === undefined || (bound ? toldTurns.has(bound.command) : toldAt(capUsd)) || sessionSpent == null || decided === null || paidSpent === null || rest === null || inFlight == null) return freeNote();
           // What a provider the server absorbs charged is left out, as the cap's admission leaves it out (absorbedIn: on a
           // run with rates, at their providers' rates, as `decided` and `paidSpent` are).
           const spentUsd = sessionSpent + Math.max(0, decided - absorbedDecided()) + Math.max(0, paidSpent - absorbedPaid()) + rest;
@@ -3244,22 +3311,24 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // refusal.
           const heldUsd = inFlight;
           // Counted against how far the cap may reach (capReachOf): a host that may still raise it is not told to finish.
-          const ceilingUsd = ceilingNow();
-          const reachUsd = capReachOf(capUsd, ceilingUsd)!;
-          const due = noteFor(pricedOf(model, asked), { capUsd, ceilingUsd, spentUsd, heldUsd, costs: capNote.costs, told: false });
+          const ceilingUsd = bound ? undefined : ceilingNow();
+          const limitUsd = bound ? bound.usd : capUsd;
+          const limitSpentUsd = bound ? Math.max(0, spentUsd - bound.fromUsd) : spentUsd;
+          const reachUsd = capReachOf(limitUsd, ceilingUsd)!;
+          const due = noteFor(pricedOf(model, asked), { capUsd: limitUsd, ceilingUsd, spentUsd: limitSpentUsd, heldUsd, costs: capNote.costs, told: false, ...(bound ? { turn: true as const } : {}) });
           // The two wrap-ups read as one story: the note tells the model what is left; once what the run keeps back to
           // answer (wrap-up.ts reserveFor) no longer fits, its tools stop. So the note comes due on that same rule too, if
           // its own has not made it due before: told on the request whose tool call would be refused now, no later than the
           // first refusal. The rule's figure here is the run's spend and holds as they stand at this take, and this request's
           // own reserve. (The gate's reader, wrapUp, reads the records at each call and is async; a reading kept from an
           // admission would count that request's own hold as taken after it answered.)
-          const atLine = wrappingUp(reachUsd, spentUsd + heldUsd, reserveUsd);
-          const leftUsd = reachUsd - spentUsd - heldUsd;
+          const atLine = wrappingUp(reachUsd, limitSpentUsd + heldUsd, reserveUsd);
+          const leftUsd = reachUsd - limitSpentUsd - heldUsd;
           // Before anything is priced the note tells the budget, not a finish (wrapUpWords nonePriced, the rule's words as
           // its own): its row says so, and the run's wind-down (run-view.ts windDownOf) never counts it.
           const nonePriced = capNote.costs.length === 0;
-          const note = due ?? (atLine ? { words: wrapUpWords(leftUsd, nonePriced), leftUsd } : undefined);
-          return note ? { words: note.words, cap: { leftUsd: note.leftUsd, capUsd, ...(nonePriced ? { nonePriced: true as const } : {}) } } : freeNote();
+          const note = due ?? (atLine ? { words: wrapUpWords(leftUsd, nonePriced, bound !== undefined), leftUsd } : undefined);
+          return note ? { words: note.words, cap: { leftUsd: note.leftUsd, capUsd: limitUsd, ...(nonePriced ? { nonePriced: true as const } : {}), ...(bound ? { turn: bound.command } : {}) } } : freeNote();
         };
         // The rule before a side effect for every paid model request, on the path every adapter's requests take: the
         // booking writes the request's record, then awaits request_start before the request leaves, so the flush here
@@ -3385,6 +3454,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           if (capUsd === undefined) return undefined;
           // Snapshot both the gate and its words before reading spend. Another admission or
           // booking during those reads belongs to the next call.
+          const bound = figureNow && turnBinds(capUsd, figureNow) ? figureNow : undefined;
           const last = lastRequest;
           const figures = last && lastFigures(last, callId);
           const reserveUsd = reserveOf(figures);
@@ -3396,15 +3466,20 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // A step a provider the server absorbs charged is left out, spent or in flight, as the cap's admission leaves it.
           const absorbed = runAbsorbed();
           for (const key of await capSessions.keys()) reads.push({ read: sessionSpendOf(withoutAbsorbed(await capSessions.read(key), absorbed)) });
-          return { capUsd, last, needUsd, reserveUsd, takenUsd: wrapUpTaken(reads, beside, reserveUsd) };
+          const takenUsd = wrapUpTaken(reads, beside, reserveUsd);
+          const bill = { last, needUsd, reserveUsd };
+          // The turn's figure where it leaves no more room than the cap: the run's tools are held to it.
+          if (bound) return { ...bill, capUsd: bound.usd, takenUsd: takenUsd === null ? null : Math.max(0, takenUsd - bound.fromUsd), turn: true };
+          return { ...bill, capUsd, takenUsd, turn: false };
         };
         const wrapUpAt = async (callId?: string): Promise<{ words: string; capUsd: number } | undefined> => {
           const read = await wrapUpRead(callId);
           if (read === undefined) return undefined;
           const { capUsd } = read;
           // Against how far the cap may reach (capReachOf): a host that may still raise it keeps the run's tools going.
-          const reachUsd = capReachOf(capUsd, ceilingNow())!;
+          const reachUsd = read.turn ? capUsd : capReachOf(capUsd, ceilingNow())!;
           if (!wrappingUp(reachUsd, read.takenUsd, read.reserveUsd)) return undefined;
+          if (read.turn) return { words: TURN_WRAP_UP_TEXT, capUsd };
           // A cap below what the model needs for one more step and an answer is named in the words, by the same rule.
           return { words: wrapUpText(reachUsd, read.last?.model, read.needUsd, read.last?.effort, read.last?.priced.rate), capUsd };
         };
@@ -4179,7 +4254,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         }
         if (restarts === 0 && spec.record !== "loop" && rootFound && rootEntries && !pendingLookBack) {
           // A raise whose follow-up is not placed yet: that turn reads what is queued.
-          const { budget, lastRaise } = foldCapRaiseState(rootEntries);
+          if (rootEntries.some((entry) => entry.kind === KINDS.turnFigure)) await readFigures();
+          const { budget, lastRaise } = foldCapRaiseState(capEntries(rootEntries));
           const [journalOf, rootId] = [harness, rootFound.id];
           const resumes = budget !== undefined || (lastRaise?.pause !== undefined && (await journalOf.commit((tx) => tx.submissionByRequest(rootId, raiseFollowUpId(lastRaise.pause!)), context)) === undefined);
           const last = await takeBackQueued(harness, rootFound, resumes);
@@ -4263,6 +4339,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           if (up === "lost") return await writeEnd(harness, root, gate, { state: "failed", summary: heldWords.lost, cause: "setup" }, []);
           heldBeforeStart = up === "held";
         }
+        /** A message opens the run from a pause at its turn's figure: its row is the turn this claim runs. */
+        let turnResumed = false;
         // The cap a raise left the run at, before any request of this claim, through the one reader the run view and its
         // budget card read too (capNowOf: the newest raise entry, else the launch's cap): a claim that takes over a raised
         // run (a resume, another runner's, a restarted server's) holds it to the raise, never the launch's cap.
@@ -4280,6 +4358,27 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // Only an explicit launch cap can be restored or raised.
           const launched = spec.runCap.turnBudget ? spec.runCap.capUsd() : spec.cap.capUsd;
           raisedCapUsd = capNowOf(launched, entries) ?? raisedCapUsd;
+          // What the turn may cost, as the newest row said it, kept before any request of this claim; and what it held.
+          const rows = await readFigures();
+          const kept = turnFigureOf(entries);
+          const effective = capEntries(entries);
+          const due = turnFigureDue(rows, effective);
+          if (due) {
+            await takeFigure!(due);
+            entries = await entriesOf(gate.journal, root.id, context);
+          } else if (kept && !turnFigureOf(effective)) {
+            // A stop can withdraw the message after its figure was kept but before placement. Clear it once,
+            // even when the run opens its own next turn and no message brings a replacement or a clear.
+            const rootId = root.id;
+            await harness.commit((tx) => tx.appendEntry(rootId, { kind: KINDS.turnFigure, data: { command: kept.command } }), context);
+            entries = await entriesOf(gate.journal, root.id, context);
+          }
+          const current = capEntries(entries);
+          figureNow = turnFigureOf(current);
+          // A message went past a pause at a turn's figure and no claim has placed it yet: it is this claim's turn.
+          const went = current.findLastIndex((entry) => entry.kind === KINDS.turnFigure && (entry.data as unknown as TurnFigureData).opens !== undefined);
+          const goneBy = went < 0 ? undefined : (current[went]!.data as unknown as TurnFigureData).command;
+          if (went >= 0 && !current.slice(went).some((entry) => entry.kind === KINDS.end || entry.kind === KINDS.budget)) turnResumed = rows.some((row) => row.id === goneBy && row.takenAt == null);
           raisedAllowances = allowancesNowOf(entries) ?? raisedAllowances;
           // Its ceiling and its model key the same way (ceilingNowOf, keyNowOf: the same raise's, else the launch's).
           raisedCeiling = { usd: ceilingNowOf(spec.runCap?.ceilingUsd?.(), entries) };
@@ -4290,7 +4389,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // the run parks for the raise the call needs.
         if (spec.cap && pendingPause === undefined) {
           const entries = await entriesOf(gate.journal, root.id, context);
-          const kept = pendingPauseOf(entries);
+          const kept = pendingPauseOf(capEntries(entries));
           if (kept) {
             pendingPause = kept;
             // Only a raise after this refusal can release its allowance pause.
@@ -4302,7 +4401,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // claim still sends it, and never reads the turn the pause cut as its own.
         if (restarts === 0 && spec.cap?.followUpOf) {
           const entries = await entriesOf(gate.journal, root.id, context);
-          const answered = answeredPauseOf(entries);
+          const answered = answeredPauseOf(capEntries(entries));
           if (answered !== undefined && !pausedSinceRaise(entries)) {
             const [journalOf, rootOf, requestId] = [harness, root, raiseFollowUpId(answered)];
             const sent = cliRecord
@@ -4314,7 +4413,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // A run brought back from a park: the raises its claim has are taken together, once its delivery is done. So is a
         // run whose journal still holds an unanswered budget pause, whatever its row said at the claim: a resumed claim lost
         // before its raise entry landed leaves the run running, its pause unanswered and its raises untaken.
-        if (restarts === 0 && (claim.from === "parked" || (spec.cap?.checkRaise !== undefined && (await raiseStateOf()).pause !== undefined))) {
+        if (restarts === 0 && (turnResumed || claim.from === "parked" || (spec.cap?.checkRaise !== undefined && (await raiseStateOf()).pause !== undefined))) {
           raising.resuming = true;
           raising.state ??= await raiseStateOf();
         }
@@ -4426,8 +4525,12 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             usagePaused = pausedAt > (lastInRoot ? foundEntries.lastIndexOf(lastInRoot) : -1);
             if (usagePaused) reopen = {};
           }
-          // Settled, never recovered: the newest message's turn is this claim's, however it ended (idleTurnOf).
-          if (firstTurnOver && !endsRoot && session!.state === "open_turn") await session!.settleOpenTurn();
+          // A refused first turn superseded by a later input and a turn closed at its figure are both over.
+          // Settle once, never recover. Only a message lifting the turn pause needs a new turn here.
+          if (!endsRoot && !inFlight && (firstTurnOver || turnResumed)) {
+            if (session!.state === "open_turn") await session!.settleOpenTurn();
+            if (turnResumed && session!.state === "idle") reopen = {};
+          }
         }
         // A turn that ended before this claim, its runner lost before the run's end: that end is the run's, also where
         // the session still reads the turn open (its adapter halted it, or a client stopped it), so it is not recovered and
@@ -4444,7 +4547,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // The question a run told to wrap up is asked once (below), its CLI's turn cut before any answer: over too, settled
         // and never recovered, so its request is not sent again and the run ends as one that said nothing. One the cap
         // paused, or a raise or anyone's message came after, goes on as any turn.
-        const questionCut = !reopen && spec.record === "loop" && session!.state === "open_turn" && endOnRecord() === undefined && continueCut(foundEntries, ((entry: EntryRecord) => isUsagePause(entry) || entry.kind === KINDS.raise) as never) && foldCapRaiseState(foundEntries).budget === undefined && !someoneWrote(foundEntries) && windDownOf(foundEntries, capNow()).woundDown;
+        const questionCut = !reopen && spec.record === "loop" && session!.state === "open_turn" && endOnRecord() === undefined && continueCut(foundEntries, ((entry: EntryRecord) => isUsagePause(entry) || entry.kind === KINDS.raise) as never) && foldCapRaiseState(capEntries(foundEntries)).budget === undefined && !someoneWrote(foundEntries) && windDownOf(capEntries(foundEntries), capNow()).woundDown;
         // That turn is over: a message handed over from here on is the next turn's, never a steer.
         holding = questionCut || (!reopen && endOnRecord() !== undefined);
         opened();
@@ -4492,6 +4595,12 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           if (stopReason?.kind === "command") {
             return await writeEnd(harness, root, gate, stopEnd(stopReason.cancel), [stopReason.commandId], await cutRows(claim, spec, "stopped"));
           }
+          // Delivery can refuse the opener after its figure was kept, including on a lost claim.
+          // Park on the original entry so the same pause, amounts and wake are still visible.
+          if (turnResumed && !reopen?.sent && !raising.resumes) {
+            await readFigures();
+            if ((await raiseStateOf()).pause !== undefined) return await parkAgain(harness, gate);
+          }
           const paused = raising.budget;
           const resumes = raising.resumes;
           // Parking again from here (no raise of this claim resumed it, or no follow-up can be sent), decided on what the
@@ -4521,7 +4630,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // one the run has ended since (answeredPauseOf): the turn is the message's that woke the run.
           const state = await raiseStateOf();
           const entries = await entriesOf(gate.journal, root.id, context);
-          const answered = answeredPauseOf(entries);
+          const answered = answeredPauseOf(capEntries(entries));
           if (state.pause === undefined && state.lastRaise && answered !== undefined && !pausedSinceRaise(entries)) {
             const followUp = (await spec.cap.followUpOf(state.lastRaise.to)).text;
             const followUpId = raiseFollowUpId(answered);
@@ -4755,7 +4864,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // Recover the exact saved send before idleTurnOf can close it as empty.
         if (!served && !followedUp && !firstUnplaced && !pendingLookBack && spec.record === "loop" && session!.state === "idle") {
           const pending = pendingContinuation(foundEntries as unknown as EntryLike[]);
-          if (pending && !windDownOf(foundEntries, capNow()).woundDown && !(await wrapUp()) && !loopStop.snapshot.reason && !deps.signal.aborted) {
+          if (pending && !windDownOf(capEntries(foundEntries), capNow()).woundDown && !(await wrapUp()) && !loopStop.snapshot.reason && !deps.signal.aborted) {
             await session!.send(pending.words, { id: pending.id, origin: OUTPUT_CONTINUE });
             await spec.hooks?.afterMessageSent?.();
             followedUp = true;
@@ -5206,7 +5315,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             // does an attached pi run's turn its session's stop cut with no client left to hold for, as a Codex run's does.
             data = { state: "stopped", outcome: "stopped", summary: "the turn was interrupted" };
             // By itself, but for a stop (above), a client's (writeEnd) or its cap.
-            if (record && !windDownOf(settledEntries, capNow()).woundDown) {
+            if (record && !windDownOf(capEntries(settledEntries), capNow()).woundDown) {
               if (turn !== firstTurn) data = { ...(goesOnAfter({ cause: "broke_off", words: cliRecord?.cutError() ?? "" }) ? leftToWakes(data, settledEntries) : data), byItself: true };
             }
           } else if (outcome.status !== "completed" && spec.record === "loop" && modelLoginStop(outcome.error?.trim())) {
@@ -5277,6 +5386,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             const limitCut = answerCut?.by === "limit" ? answerCut : undefined;
             const answerText = () => lastAnswerText(joinedAnswers(piShaped(settledEntries as unknown as EntryLike[])));
             const blankCut = !cut && blank && !answerText().trim() ? blank : undefined;
+            // A cut at the turn's figure never fails the run: it waits, as at any step the figure has no room for.
+            const figureCut = answerCut?.by === "cap" ? answerCut : blankCut?.by === "cap" ? blankCut : undefined;
+            if (figureCut?.capCut.limit === "turn" && figureNow && !loopStop.snapshot.reason && !deps.signal.aborted) {
+              return await parkAtCap(harness, root, gate, turnCutPause(figureNow, await spentAsCapped(), figureCut, await spec.runCap.refusalMoney?.()), "cap");
+            }
             // The rows the runner has not handed on yet (its next poll may be half a second away): handed on now, so a
             // message sent while the turn worked is one of the run's turns below, never refused by its end. Bounded: a
             // command that waits on this loop cannot hold its end.
@@ -5327,7 +5441,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             const stopped = heldForClients(settledEntries);
             // At its cap: wound down under the cap it has now (its model told to wrap up, or a call refused: the view's
             // stopped_for "budget", windDownOf), or wrapping up as its spend reads now.
-            const atCap = (): Promise<boolean> => (windDownOf(settledEntries, capNow()).woundDown ? Promise.resolve(true) : wrapUp().then((words) => words !== undefined));
+            const atCap = (): Promise<boolean> => (windDownOf(capEntries(settledEntries), capNow()).woundDown ? Promise.resolve(true) : wrapUp().then((words) => words !== undefined));
             // Give a queued user message priority. Only a provider limit can ask for
             // another turn. All requests go through the same spend admission and booking.
             if (limitCut && !retryUnsent && !stopNow && !deps.signal.aborted) {
@@ -5343,7 +5457,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             const unanswered = empty && !stopped && stopNow === undefined && !deps.signal.aborted && !someoneWrote(settledEntries);
             // Told to wrap up (or a call refused), the run says so already (windDownOf); only at its cap untold does its
             // end say why it has no answer (NO_ANSWER_AT_CAP).
-            const told = unanswered && (askedAndCut || windDownOf(settledEntries, capNow()).woundDown);
+            const told = unanswered && (askedAndCut || windDownOf(capEntries(settledEntries), capNow()).woundDown);
             const noRoom = unanswered && !told && (await atCap());
             const silent = unanswered && !told && !noRoom;
             // A message or a stop that came while the spend was read goes first (below).
@@ -6445,8 +6559,39 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // never runs the message on the key held before it.
         await specNow?.modelKey?.fresh();
       }
+      // Delivery records a refusal before handing over the next row of this claim. It may carry
+      // no figure of its own, so restore the last surviving one before placing that row.
+      if (lastFigureCommand !== undefined && gate && !gate.sealed && root) {
+        const previous = lastFigureCommand;
+        const rows = await readFigures();
+        if (rows.some((row) => row.id === previous && row.refused)) {
+          figureNow = turnFigureOf(capEntries(await entriesOf(gate.journal, root.id, context)));
+        }
+        lastFigureCommand = undefined;
+      }
+      // What the row says the turn may cost is kept before anything reads the row (takeFigure).
+      const said = command.body as Record<string, unknown> | null | undefined;
+      const hasFigure = (command.kind === "steer" || command.kind === "deny" || command.kind === "raise") && typeof said === "object" && said !== null && TURN_FIGURE_FIELD in said;
+      let claimFigures: ClaimFigures | undefined;
+      if (hasFigure) {
+        await readyOrOver();
+        // The pause is visible before the refused turn finishes. Leave both the message and its figure (null
+        // clears it) for the waking claim. Taking either here can leave a parked run with no message to wake it.
+        if (pausing && command.kind === "steer") return { later: "the run is parking at its cap: the message opens the next turn" };
+        if (command.kind === "steer" && (claimPhase.reflecting || handingBack)) return { later: "the run is ending: the message opens the next turn" };
+        const usd = said[TURN_FIGURE_FIELD];
+        lastFigureCommand = command.id;
+        if (gate && !gate.sealed && command.id !== undefined) claimFigures = await takeFigure?.({ id: command.id, kind: command.kind, usd: typeof usd === "number" ? usd : null });
+      }
+      const finish = (outcome: CommandOutcome): CommandOutcome => {
+        if (claimFigures && "refused" in outcome) {
+          refusedHere.add(command.id);
+          figureNow = turnFigureOf(capEntries(claimFigures));
+        }
+        return outcome;
+      };
       if (command.kind === "steer") {
-        const outcome = await steer(command);
+        const outcome = finish(await steer(command));
         // The reopen's own message refused or left (a trigger's in a session on its owner's sign-in): no message is the
         // claim's turn now, and a message after it is checked as any other, so a reopen of a session still new stops
         // waiting for its first input (firstInputPlaced); a message left meanwhile reopens the run on its next claim.
@@ -6461,7 +6606,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // A message that declines the call may bring files too: they go in first, then the call is looked at again.
         if (waits === true && messageFileIds(command).length) {
           const filed = await withFiles(command);
-          if (!("command" in filed)) return filed;
+          if (!("command" in filed)) return finish(filed);
           command = filed.command;
           waits = await waitsFor(approval);
         }
@@ -6469,13 +6614,13 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         if (!waits) {
           refusals += 1;
           wakeInbox();
-          return { refused: `no call of this run waits for approval ${JSON.stringify(approval ?? "")}` };
+          return finish({ refused: `no call of this run waits for approval ${JSON.stringify(approval ?? "")}` });
         }
         inbox.push(sayPersonDay(command, specNow?.runDays?.()));
         wakeInbox();
         return { taken: true };
       }
-      if (command.kind === "raise") return raise(command);
+      if (command.kind === "raise") return finish(await raise(command));
       if (command.kind === HAND_BACK) return handBack(command);
       if (isComputerCommand(command)) return computerCommand(command);
       if (isHeldCommand(command)) return heldCommand(command);
