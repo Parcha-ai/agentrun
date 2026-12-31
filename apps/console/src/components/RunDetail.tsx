@@ -445,6 +445,7 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
             <section className="border border-warning/50 bg-warning/10 p-4" aria-label="Messages not taken"><p className="caps text-label text-warning-text">Messages not taken</p>
               <ul className="mt-2 space-y-2">{run.refused_messages.map((one) => (
                 <li key={one.message_id}><p className="break-words text-body">{one.reason}</p>
+                  {one.content && <p className="mt-1 whitespace-pre-wrap break-words border-l-2 border-warning/50 pl-3 text-body">{one.content}</p>}
                   <p className="mt-1 break-all font-mono text-small text-muted-foreground">Message {one.message_id}, {when(one.refused_at)}</p></li>))}</ul></section>
           )}
           {approval ? <div key={approval.id} data-still={approval.id}><ApprovalCard pending={approval} onAnswer={(decision, note, confirmed) => (confirmed ? approve(approval.id, decision, note, confirmed) : approve(approval.id, decision, note))} /></div>

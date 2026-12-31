@@ -1468,6 +1468,7 @@ export interface components {
     refused_messages?: {
       message_id: string;
       reason: string;
+      content?: string;
       refused_at: string;
     }[];
     computer_silent?: {

@@ -1214,6 +1214,7 @@ export type Run = {
   refused_messages?: Array<{
     message_id: string;
     reason: string;
+    content?: string;
     refused_at: string;
   }>;
   computer_silent?: {
