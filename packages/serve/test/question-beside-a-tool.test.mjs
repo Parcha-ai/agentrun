@@ -96,6 +96,17 @@ const withoutRequests = (journal, lost, gone = false) => new Proxy(journal, { ge
   };
 } });
 
+/** `journal`, its run's stopped end as an earlier version writes it: not who stopped the run, nor whether it was at work. */
+const endsAsBefore = (journal) => new Proxy(journal, { get(target, property) {
+  const value = Reflect.get(target, property, target);
+  if (property !== "commit") return typeof value === "function" ? value.bind(target) : value;
+  return (batches, ...rest) => value.call(target, batches.map((batch) => batch.map((write) => {
+    if (write.value?.kind !== "agentrun.end") return write;
+    const { byPerson: _byPerson, atWork: _atWork, ...data } = write.value.data;
+    return { ...write, value: { ...write.value, data } };
+  })), ...rest);
+} });
+
 /** `journal`, its reads without the entries of `kind`. */
 const leavingOut = (journal, kind) => new Proxy(journal, { get(target, property) {
   const value = Reflect.get(target, property, target);
@@ -173,8 +184,9 @@ test("a failed removal reports the late file after later cleanups run", async (t
  *  `older`: the first runner's record names no request for its calls, as an earlier version's does not, and that runner is
  *  lost as the first call's end is kept. `beside`: how long a call beside the question may keep its turn waiting.
  *  `stopped`: the first write (with `approval` the first read) goes on until its turn is stopped, and ends well a moment later; the run's terminal is attached
- *  while `here.now`. `unread`: a kind of entry the first runner's reads leave out. */
-async function open(t, harness, round, { approval = false, cap = false, lose = false, hang = false, paid = false, then, origin, held: waitsFor, older = false, stopped = false, beside, settleMs, parkSiblingsMs, copied, unread } = {}) {
+ *  while `here.now`. `unread`: a kind of entry the first runner's reads leave out. `oldEnd`: the first
+ *  runner writes the run's end as an earlier version does. */
+async function open(t, harness, round, { approval = false, cap = false, lose = false, hang = false, paid = false, then, origin, held: waitsFor, older = false, stopped = false, beside, settleMs, parkSiblingsMs, copied, unread, oldEnd = false } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "question-beside-"));
   const opened = await stores({ runners: 2, t });
   const { server } = opened;
@@ -226,6 +238,10 @@ async function open(t, harness, round, { approval = false, cap = false, lose = f
     if (unread && n === 0) {
       const plainJournal = store.journal.bind(store);
       store.journal = (claim) => leavingOut(plainJournal(claim), unread);
+    }
+    if (oldEnd && n === 0) {
+      const plainJournal = store.journal.bind(store);
+      store.journal = (claim) => endsAsBefore(plainJournal(claim));
     }
     if (older && n === 0) {
       const plainJournal = store.journal.bind(store);
@@ -1052,6 +1068,19 @@ describe("pi: a call whose turn was stopped before it began", { concurrency: 4 }
     const after = await run.look("after the next message");
     assert.deepEqual([after.state, after.words, run.ran, await asks(run)], ["ended", [0, 1], [], 1]);
     assert.ok(after.calls.length === 2 && after.calls.every((one) => one.endsWith(":failed")), `shown as not done: ${after.calls}`);
+    assert.equal(told(run, STOPPED_NOT_RUN), 2, "both calls of the stopped turn");
+  });
+  test("stopped by an earlier version, both calls are answered as not run with the next message", { timeout: 120_000 }, async (t) => {
+    const run = await open_(t, behindThePark(["write-1", "write-2"]), { lose: true, oldEnd: true });
+    await run.look("asked");
+    await run.stop();
+    await run.look("stopped");
+    const { data } = (await run.recordOf()).findLast((one) => one.kind === "agentrun.end");
+    assert.deepEqual([data.outcome, data.byPerson, data.atWork], ["stopped", undefined, undefined]);
+    await run.loseRunner();
+    await run.reopen();
+    const after = await run.look("after the next message");
+    assert.deepEqual([after.state, after.words, run.ran, await asks(run)], ["ended", [0, 1], [], 1]);
     assert.equal(told(run, STOPPED_NOT_RUN), 2, "both calls of the stopped turn");
   });
   test("a call of the turn after it is asked about, and runs once approved", { timeout: 120_000 }, async (t) => {

@@ -599,9 +599,9 @@ export interface EndData {
   /** On pi's stopped end, and one written with no loop at work (runner.ts endStopped): a person sent the stop, not the
    *  run's host or its lead. Absent: not known. */
   readonly byPerson?: true;
-  /** On the same ends: the run was parked when it was stopped, and nothing of its turn went on since. What stood in its
-   *  conversation then stays as it was. */
-  readonly atRest?: true;
+  /** On the same ends: the run was at work when it was stopped, so its open turn is over. Absent: it was parked and nothing
+   *  of its turn went on since, or it is not known; what stood in its conversation then stays as it was. */
+  readonly atWork?: true;
   /** Show the cancellation on the timeline if this end's committed outcome is cancelled, including a later
    *  cancel of a stopped turn. Older ends keep their original timeline. */
   readonly cancelPhase?: true;
