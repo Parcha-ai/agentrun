@@ -563,8 +563,8 @@ for (const later of ["raise", "steer"]) {
         const next = await at.store.command(id, { kind: later, body: { ...body, max_turn_cost_usd: TURN } });
         // Put the raise through before delivery records the refusal. A second message waits for that refusal.
         if (later === "raise") {
-          await command(next);
           handedRaiseId = next.id;
+          await command(next);
         }
         return { refused: WITHDRAWN_BY_STOP };
       };
