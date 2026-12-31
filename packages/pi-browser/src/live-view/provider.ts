@@ -17,6 +17,7 @@ export function liveViewProvider(provider: BrowserProvider, host: LiveViewHost):
       return await (target.dial ? host.open(ref.tag, target.sdkCdpUrl, () => openDial(target)) : host.open(ref.tag, target.sdkCdpUrl));
     } catch { return null; }
   };
+  wrapped.liveViewShows = (ref, shows) => host.shows(ref.tag, shows);
   wrapped.release = async (ref, signal) => {
     await host.release(ref.tag);
     await provider.release(ref, signal);

@@ -222,9 +222,10 @@ export const isOwnWords = (error: unknown): error is Error =>
  *  calls with serve's own (its store, its holds) tells the two apart by it. */
 const PROVIDER = Symbol.for("agentrun.serve.providerFailure");
 
-/** A provider's failure (a Result's error) as an error: its words and its code, marked as the provider's. */
-export function providerError(error: { readonly code: string; readonly message: string; readonly status?: number; readonly rateLimited?: true }): Error {
-  const thrown = Object.assign(new Error(error.message), { code: error.code }, typeof error.status === "number" ? { status: error.status } : {}, error.rateLimited === true ? { rateLimited: true } : {});
+/** A provider's failure (a Result's error) as an error: its words and its code, marked as the provider's. `left`: a
+ *  computer of it may still run (ComputerError.left). */
+export function providerError(error: { readonly code: string; readonly message: string; readonly status?: number; readonly rateLimited?: true; readonly left?: true }): Error {
+  const thrown = Object.assign(new Error(error.message), { code: error.code }, typeof error.status === "number" ? { status: error.status } : {}, error.rateLimited === true ? { rateLimited: true } : {}, error.left === true ? { left: true } : {});
   Object.defineProperty(thrown, PROVIDER, { value: true });
   return thrown;
 }
