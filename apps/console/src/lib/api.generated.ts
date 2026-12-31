@@ -6672,8 +6672,8 @@ export interface operations {
       };
     };
     answer: {
-      agent_id: string;
-      disk_id: string;
+      agent_id: string | null;
+      disk_id: string | null;
       counts: {
         file: {
           count: number;
@@ -6704,6 +6704,8 @@ export interface operations {
       };
       done: boolean;
       next: string | null;
+      compared?: false;
+      why?: ("no_workspace_disk" | "other_region")[];
       source_absent?: true;
       closed?: true;
       run_reason?: {
@@ -6745,6 +6747,8 @@ export interface operations {
           done: boolean;
           next: string | null;
           run_id?: string;
+          compared?: false;
+          why?: ("no_workspace_disk" | "other_region")[];
           source_absent?: true;
           closed?: true;
           run_reason?: {

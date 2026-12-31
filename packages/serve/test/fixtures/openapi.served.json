@@ -21622,7 +21622,7 @@
           "agents"
         ],
         "summary": "EXPERIMENTAL: copy an agent's folder from another disk onto the workspace's own",
-        "description": "Import agent folders between disks in the same region. With from_disk, select one part and close each source separately. Without from_disk, the server groups the listed runs by launch disk, run pin or agent disk, in that order, using the region recorded with each disk. Omit part to copy all selected runs and both shared roots. The sources array gives the disk id and part results. The top level combines the current page. Check left_out for foreign_agent, foreign_run, foreign_disk, no_disk and fallback_missing. Runs with no workspace on record are counted there too and stop nothing by themselves: unnamed for listed runs, unnamed_unlisted for others and unnamed_purged for deleted ones. A close leaves these three out. A home or workspace on multiple disks returns ambiguous_home or ambiguous_workspace in left_out without writing or reserving an agent id. Close once for all discovered sources. Copy home, workspace or one listed run's work folder with modes, times, links and empty folders. The source mount is read-only. Use the same move_id for every part and retry. Return next unchanged as cursor until done, then close the move. A missing source agent folder returns a completed empty page with source_absent true in previews and writes. An existing empty folder omits this field. A missing destination is empty in a preview. A write creates a missing destination and gives a root-owned target folder to the run user. Counts and comparisons cover the current page. Omissions and extra target entries are counted by page. An agent with a live wake has left_out.wake_set. An unavailable run returns same false and run_reason. A file that cannot be copied appears in refused and the page continues. Only an open move can replace its own earlier writes, including saved modes and links. A file whose contents or mode changed at the destination is refused. Closing a move removes the partial files of an interrupted page first, and answers a retryable error while it can't. If a new page would exceed the 8 MiB move record limit, HTTP 412 with error.details.reason import_move_full asks you to close the move and continue with a new move_id and the same cursor. Interrupted pages may retry over the limit. A preview reserves no agent id. A copy uses the workspace agent named by external or reserves its id for the first run. Only this server's own token, sent in a workspace (`AgentRun-Workspace`) and for no person: anything else is 403. With an explicit disk, also 403 when `from_disk` is a workspace's own disk, another workspace's agent's own disk or a launch disk another workspace holds, when `from_agent_id` is no agent or another workspace's, when no run of `from_agent_id` ever named `from_disk`, when a run in `runs` is not a run of `from_agent_id`, is another workspace's, or never named `from_disk`, or when any run of `from_agent_id` is another workspace's. A missing disk returns 404. Unsupported imports return 412. Retry an unknown result with the same move and cursor.",
+        "description": "Import agent folders between disks in the same region. With from_disk, select one part and close each source separately. Without from_disk, the server groups the listed runs by launch disk, run pin or agent disk, in that order, using the region recorded with each disk. Omit part to copy all selected runs and both shared roots. The sources array gives the disk id and part results. The top level combines the current page. Check left_out for foreign_agent, foreign_run, foreign_disk, no_disk and fallback_missing. Runs with no workspace on record are counted there too and stop nothing by themselves: unnamed for listed runs, unnamed_unlisted for others and unnamed_purged for deleted ones. A close leaves these three out. A home or workspace on multiple disks returns ambiguous_home or ambiguous_workspace in left_out without writing or reserving an agent id. Close once for all discovered sources. Copy home, workspace or one listed run's work folder with modes, times, links and empty folders. The source mount is read-only. Use the same move_id for every part and retry. Return next unchanged as cursor until done, then close the move. A missing source agent folder returns a completed empty page with source_absent true in previews and writes. An existing empty folder omits this field. With dry true, no workspace disk or a source in another region returns compared false and why. The file API lists the source and reads sync metadata and the first byte of unrecorded zero-byte files. In left_out, not_reachable counts unreachable disks and link_unrecorded counts unrecorded links. A folder with files and missing or empty sync metadata counts once in no_link_record. The unreadable count includes inconclusive file reads and each failed attempt to read sync metadata for a folder, even on later pages. Links stored only in that metadata may be missing from the count. A pending or deleting workspace disk still refuses the preview. A missing folder on a comparable destination disk is empty in a preview. A write creates a missing destination and gives a root-owned target folder to the run user. Counts and comparisons cover the current page. Omissions and extra target entries are counted by page. An agent with a live wake has left_out.wake_set. An unavailable run returns same false and run_reason. A file that cannot be copied appears in refused and the page continues. Only an open move can replace its own earlier writes, including saved modes and links. A file whose contents or mode changed at the destination is refused. Closing a move removes the partial files of an interrupted page first, and answers a retryable error while it can't. If a new page would exceed the 8 MiB move record limit, HTTP 412 with error.details.reason import_move_full asks you to close the move and continue with a new move_id and the same cursor. Interrupted pages may retry over the limit. A preview reserves no agent id. A copy uses the workspace agent named by external or reserves its id for the first run. Only this server's own token, sent in a workspace (`AgentRun-Workspace`) and for no person: anything else is 403. With an explicit disk, also 403 when `from_disk` is a workspace's own disk, another workspace's agent's own disk or a launch disk another workspace holds, when `from_agent_id` is no agent or another workspace's, when no run of `from_agent_id` ever named `from_disk`, when a run in `runs` is not a run of `from_agent_id`, is another workspace's, or never named `from_disk`, or when any run of `from_agent_id` is another workspace's. A missing workspace disk returns 404 for a write or close. Unsupported imports return 412. Retry an unknown result with the same move and cursor.",
         "requestBody": {
           "required": true,
           "content": {
@@ -21714,7 +21714,7 @@
         },
         "responses": {
           "200": {
-            "description": "The part's comparison, omissions and conflicts.",
+            "description": "The source listing or comparison, omissions and conflicts.",
             "content": {
               "application/json": {
                 "schema": {
@@ -21737,12 +21737,18 @@
                   ],
                   "properties": {
                     "agent_id": {
-                      "type": "string",
-                      "description": "The workspace's agent the folder was copied to."
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "The destination agent ID, null when listing the source without a mapped or reserved agent."
                     },
                     "disk_id": {
-                      "type": "string",
-                      "description": "The workspace's disk."
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "The workspace disk ID, null when the workspace has no disk."
                     },
                     "counts": {
                       "type": "object",
@@ -21876,6 +21882,22 @@
                         "string",
                         "null"
                       ]
+                    },
+                    "compared": {
+                      "const": false,
+                      "description": "The source folder was listed and nothing was compared. Neither same flag indicates a match and nothing was copied."
+                    },
+                    "why": {
+                      "type": "array",
+                      "minItems": 1,
+                      "uniqueItems": true,
+                      "items": {
+                        "enum": [
+                          "no_workspace_disk",
+                          "other_region"
+                        ]
+                      },
+                      "description": "Why this preview listed only the source."
                     },
                     "source_absent": {
                       "const": true,
@@ -22087,6 +22109,22 @@
                                 },
                                 "run_id": {
                                   "type": "string"
+                                },
+                                "compared": {
+                                  "const": false,
+                                  "description": "The source folder was listed and nothing was compared. Neither same flag indicates a match and nothing was copied."
+                                },
+                                "why": {
+                                  "type": "array",
+                                  "minItems": 1,
+                                  "uniqueItems": true,
+                                  "items": {
+                                    "enum": [
+                                      "no_workspace_disk",
+                                      "other_region"
+                                    ]
+                                  },
+                                  "description": "Why this preview listed only the source."
                                 },
                                 "source_absent": {
                                   "const": true,
