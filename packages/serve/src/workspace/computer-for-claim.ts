@@ -1,5 +1,5 @@
 import { commandResultKey } from "../store/command-keys.js";
-import { carriedCommands, lostCommands, clearReasons, LEASE, noteReason, runningCommands, watchKeptCommands, type Commands } from "./command-watch.js";
+import { carriedCommands, lostCommands, clearReasons, LEASE, noteReason, runningCommands, sendPending, watchKeptCommands, type Commands } from "./command-watch.js";
 import { heldFolderStore } from "./held-files.js";
 // The run's computer at its claim, the one call both runner specs make (the adapter loop's and the CLI's): the agent's
 // computer setting, resolved in the server's mode against the computer module's kind registry (resolveComputer), started
@@ -2945,7 +2945,7 @@ export async function computerForClaim(
   };
   if (kept?.commands?.finishing) kept = await waitForCommand(kept);
   const original = kept;
-  const previousCommands = kept?.commands;
+  let previousCommands = kept?.commands;
   let interrupted: ClaimComputer["missed"];
   let carried: ReturnType<typeof carriedCommands> | undefined;
   /** The kept computer's time passed before this claim: the new one says so (Replaced.lapsed). */
@@ -3635,6 +3635,10 @@ export async function computerForClaim(
           return undefined;
         }
         marked = true;
+        if (taking.commands) {
+          previousCommands = taking.commands;
+          await sendPending(store as Store, launch.runId, taking, at);
+        }
         const recorded = record.kind === "sandbox" && record.methods === KEPT_METHODS ? record.daemon : undefined;
         if (recorded !== undefined) daemons.set(record.id, recorded);
         const provider = recordedDaemon(savesTold(await vendorProvider(entry, keys, configuration), saveFailed(entry.id)), record.id, recorded);
@@ -4480,7 +4484,7 @@ export async function computerForClaim(
         destroy: async () => {
           if (await deleteKept(keeps.provider, row, row.folder === "archil" ? mountGone(row) : undefined)) await writes.ended(keeps.entry, row.id);
         },
-      });
+      }, await storeClock());
     };
     return true;
   };
@@ -4523,7 +4527,7 @@ export async function computerForClaim(
       }
       return saved;
     } } : {}),
-    ...(previousCommands ? { carriedCommands: async () => carried?.state() ?? { expired: [], told: previousCommands.told ?? [] } } : {}),
+    ...(previousCommands ? { carriedCommands: async () => carried?.state() ?? { expired: [], told: previousCommands?.told ?? [] } } : {}),
     ...(started.endCommands ? { endCommands: async () => {
       // The release's first step, before the folder's last copy: that copy may take all the time the closing runner has.
       // A store that doesn't answer holds up the commands' end by KEEP_FIRST_MS at most, and the row is still written once

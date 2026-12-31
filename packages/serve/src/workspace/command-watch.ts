@@ -2,7 +2,7 @@
 // open line and the cut for this turn. A sweeper can finish a lease, never renew it.
 import { commandResultKey, missedCopyKey as missedKey } from "../store/command-keys.js";
 import { createHash, randomUUID } from "node:crypto";
-import type { ComputerClient } from "@parcha/agentrun-computer";
+import type { ComputerClient, ComputerProvider } from "@parcha/agentrun-computer";
 import { armBackground, lookBackground, type Hands } from "@parcha/agentrun-kernel/kernel";
 import { wakeTarget, wakeOf } from "../run-wakes.js";
 import { KEEP_FOR, type KeepReasons as Note, RunKeyNeeded, type Claim, type RunRow, type Store } from "../store/store.js";
@@ -26,6 +26,7 @@ export type Commands = {
   finishing?: string;
   saved?: boolean;
   told?: string[];
+  pending?: { keys: string[]; reason: string };
 };
 const reasons = (id: string) => KEEP_FOR + id;
 const match = (note: Note | undefined, row: Kept) => note?.id === row.id && note.epoch === row.epoch && note.for;
@@ -107,6 +108,16 @@ async function notify(store: Store, run: RunRow, keys: string[], reason: string,
   }
 }
 
+// The same trigger id settles a partial exit whether the watch, a claim
+// taking its row or a sweep gets to the write first.
+export async function sendPending(store: Store, id: string, row: Kept, now: number) {
+  const pending = row.commands?.pending;
+  if (!pending || row.commands?.stop) return;
+  const run = await store.runs.get(id);
+  if (run && run.startedAt === row.started && !await earlyEnd(store, run))
+    await notify(store, run, pending.keys, pending.reason, now);
+}
+
 function commandsOn(client: ComputerClient) {
   return processesOf({
     list: p => client.call("process.list", p), signal: p => client.call("process.signal", p),
@@ -169,7 +180,7 @@ function drop(w: Watch) {
   const map = watches.get(w.store.settings);
   if (map?.get(w.id) === w) map.delete(w.id);
 }
-export function watchKeptCommands(w: Watch) {
+export function watchKeptCommands(w: Watch, now: number) {
   const settings = w.store.settings;
   const map = watches.get(settings) ?? new Map<string, Watch>();
   const old = map.get(w.id);
@@ -189,9 +200,10 @@ export function watchKeptCommands(w: Watch) {
     w.requests = setTimeout(() => void requests().catch(() => {}).finally(poll), 500).unref();
   };
   poll();
-  schedule(w);
+  schedule(w, now);
 }
-function schedule(w: Watch, delay = BACKGROUND_LOOK_MS) {
+function schedule(w: Watch, now: number) {
+  const delay = Math.min(BACKGROUND_LOOK_MS, Math.max(0, w.row.until - now - 200));
   clearTimeout(w.timer);
   w.timer = setTimeout(() => void lookCommands(w.store.settings, w.id).catch(() => {}), delay);
   w.timer.unref();
@@ -276,11 +288,11 @@ function stopOf(a: Commands["stop"], b: Commands["stop"]): Commands["stop"] {
 // the exact expired row only. It must never follow a renewed lease.
 async function take(store: Store, id: string, row: Kept, now: number, saved?: boolean, stop?: Commands["stop"]) {
   const mark = (current: Kept, commands: Commands, at: number) => ({
-    ...current, until: at + FINISH,
+    ...current, until: at + FINISH + (current.taking !== undefined && current.folder === "archil" ? LEASE : 0),
     commands: { ...commands, finishing: randomUUID(), saved: saved ?? commands.saved, stop: stopOf(stop, commands.stop) },
   });
   if (saved !== undefined) return changeWatch(store, id, row, now, mark);
-  const next = rowOf(mark(row, row.commands!, now));
+  const next = rowOf({ ...mark(row, row.commands!, now), taking: undefined });
   return await store.settings.replaceIf(keptKeyOf(id), row, next) ? next : undefined;
 }
 async function finish(store: Store, id: string, row: Kept, destroy: () => Promise<void>, reason: string, now: number, saved = false) {
@@ -305,6 +317,7 @@ async function finish(store: Store, id: string, row: Kept, destroy: () => Promis
   const after = await readKept(settings, id);
   if (!after?.commands || after.commands.finishing !== commands.finishing || after.taking !== undefined ||
       await store.sealedKeys.clock() >= after.until) return;
+  await sendPending(store, id, after, now);
   const latest = await store.runs.get(id);
   if (after.commands.stop === "host" && latest && latest.startedAt === row.started) {
     await settings.put(commandResultKey(id), { started: latest.startedAt, commands: commands.items.map(programKey), words: reason });
@@ -319,11 +332,44 @@ async function finish(store: Store, id: string, row: Kept, destroy: () => Promis
     if (await settings.replaceIf(key, after, ended)) await settings.removeIf(key, ended);
   }
 }
-export async function recoverCommands(store: Store, id: string, row: Kept, now: number, destroy: () => Promise<void>) {
-  if (row.taking !== undefined || (!row.ending && row.until > now)) return false;
+// An abandoned mount can flush to its own disk without opening the run's
+// launch or reading any output. Only signal the processes recorded on this row.
+async function flushMount(provider: ComputerProvider, row: Kept) {
+  const cut = new AbortController();
+  const { signal } = cut;
+  let saved = false;
+  await bounded(LEASE, (async () => {
+    if (!(await provider.attach({ id: row.id }, { signal })).ok || signal.aborted) return;
+    const connected = await provider.connect({ id: row.id, name: row.name });
+    if (!connected.ok) return;
+    const { client } = connected.value;
+    try {
+      const line = commandsOn(client);
+      const keys = new Set(row.commands!.items.map(programKey));
+      const live = async () => (await listed(line)).filter(p => p.running && keys.has(programKey(p)));
+      if (signal.aborted) return;
+      for (const p of await live()) {
+        signal.throwIfAborted();
+        await line.signal(p.handle, "KILL");
+      }
+      while (!signal.aborted && (await live()).length) await new Promise(resolve => setTimeout(resolve, 25));
+      signal.throwIfAborted();
+      const synced = await client.call("mount.sync", {}, { signal });
+      saved = synced.ok && synced.value.exitCode === 0;
+    } finally { await connected.value.close(); }
+  })()).catch(() => {}).finally(() => cut.abort());
+  return saved;
+}
+
+export async function recoverCommands(store: Store, id: string, row: Kept, now: number, destroy: () => Promise<void>, provider: ComputerProvider) {
+  if (!row.ending && row.until > now) return false;
+  const run = row.taking === undefined ? undefined : await store.runs.get(id);
+  if (run && run.epoch === row.taking && run.runner !== null && (run.claimedUntil ?? Infinity) >= now) return false;
   const marked = await take(store, id, row, now);
   if (!marked) return false;
-  const saved = row.commands?.saved === true;
+  const saved = row.commands?.saved === true || (row.folder === "archil" && run !== undefined && run.epoch === row.taking &&
+    run.startedAt === row.started && row.commands?.stop !== "cancel" && await earlyEnd(store, run) !== "cancel" &&
+    await flushMount(provider, marked));
   let ended = false;
   await finish(store, id, marked, async () => { await destroy(); ended = true; }, interrupted(row.commands!.items) + (saved ? "" : " " + missing), now, saved);
   return ended;
@@ -371,9 +417,12 @@ async function tick(w: Watch, by?: number) {
   const run = await store.runs.get(id);
   if (run && (run.runner !== null || run.state === "running" || run.state === "queued")) return lost();
   const early = await earlyEnd(store, run);
+  if (!w.stop) await sendPending(store, id, row, now);
   const items = row.commands.items;
   const deadline = Math.min(...items.map(p => p.until));
-  const next = await changeWatch(store, id, row, now, (current, _, at) => ({ ...current, until: Math.min(deadline, at + LEASE) }));
+  const next = await changeWatch(store, id, row, now, (current, commands, at) => ({
+    ...current, until: Math.min(deadline, at + LEASE), commands: { ...commands, pending: undefined },
+  }));
   if (!next) return lost();
   w.row = row = next;
   let stop = stopOf(early, stopOf(w.stop, next.commands!.stop));
@@ -386,7 +435,7 @@ async function tick(w: Watch, by?: number) {
   // A timer dispatched at the exact deadline usually runs a few milliseconds
   // late. Reserve the save just before it and wait out the remainder.
   const ending = stop || by !== undefined || deadline - checked <= 300;
-  if (!ending && live.length === items.length) return schedule(w, Math.min(BACKGROUND_LOOK_MS, deadline - checked - 200));
+  if (!ending && live.length === items.length) return schedule(w, checked);
   const marked = await changeWatch(store, id, row, checked, (current, commands, at) => {
     const request = stopOf(stop, commands.stop);
     const saving = items.filter(item => request || by !== undefined || (ending && item.until <= deadline) ||
@@ -457,13 +506,22 @@ async function tick(w: Watch, by?: number) {
       // A stop or a waiting replacement needs this computer released.
       if (commands.stop || commands.waiting !== undefined) return current;
       return { ...current, until: Math.min(clock + LEASE, ...remaining.map(p => p.until)),
-        commands: { ...commands, saving: undefined, items: remaining, told: [...commands.told ?? [], ...done.map(programKey)] } };
+        commands: { ...commands, saving: undefined, items: remaining, told: [...commands.told ?? [], ...done.map(programKey)],
+          pending: { keys: done.map(programKey), reason } } };
     });
     if (!more) return lost();
     w.row = more;
     if (!more.commands!.stop && more.commands!.waiting === undefined) {
-      if (await stillKept(settings, id, more)) await notify(store, run, done.map(programKey), reason, at);
-      return schedule(w, Math.min(BACKGROUND_LOOK_MS, Math.max(0, more.until - at - 200)));
+      // A failed write leaves the redacted exit on the row for the next look.
+      if (await stillKept(settings, id, more)) {
+        try {
+          await sendPending(store, id, more, at);
+          await settings.replaceIf(keptKeyOf(id), more, rowOf({ ...more, commands: { ...more.commands!, pending: undefined } }));
+        } catch {
+          // The claim taking this exact row also retries the same trigger id.
+        }
+      }
+      return schedule(w, await store.sealedKeys.clock());
     }
   }
   if (remaining.length) {

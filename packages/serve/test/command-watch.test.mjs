@@ -300,8 +300,10 @@ for (const race of ["a message taking the computer", "a failed wake write"]) {
     Object.assign(one.list[0], { running: false, exitCode: 7 });
     await one.look();
     assert.ok(hit);
+    assert.equal(!!turn, race.startsWith("a message"));
     if (turn) {
       assert.equal(one.account.calls.length, 1);
+      assert.deepEqual((await turn.got.carriedCommands()).told, ["1@100"]);
       assert.ok(await one.finish(turn));
     }
     await one.look();
@@ -606,6 +608,10 @@ test("a lost follow-up releases its mounted command after the claim expires", as
   assert.equal(next.got.missed.length, 1);
   assert.match(next.got.missed[0].words, /process 1 was cut off/);
   assert.doesNotMatch(next.got.missed[0].words, /missing/);
+  const { dueComputerNotes, piComputerNote } = await import("../dist/runner/loop/computer-notes.js");
+  const notes = dueComputerNotes({ missed: next.got.missed }, []);
+  assert.equal(notes.length, 1);
+  assert.deepEqual(dueComputerNotes(next.got, [piComputerNote(notes[0], clock.now)]).filter(n => n.commands), []);
   await next.got.release();
 });
 

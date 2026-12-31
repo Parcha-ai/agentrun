@@ -966,7 +966,7 @@ export async function sweepKept(deps: {
       })());
       const destroy = () => kept.commands && kept.folder === "archil" ? remove(revoke) : endedOrRevoked(remove, revoke);
       const deleted = kept.commands && deps.store
-        ? await recoverCommands(deps.store, runId, kept, deps.now, destroy)
+        ? await recoverCommands(deps.store, runId, kept, deps.now, destroy, recordedDaemon(provider, kept.id, kept.daemon))
         : await endKept(deps.settings, runId, kept, destroy);
       if (deleted) ended.push(kept.name);
       if (deleted && !kept.commands && unsaved !== undefined) {
