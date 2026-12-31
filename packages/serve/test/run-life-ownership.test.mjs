@@ -1,6 +1,7 @@
 // A claim changes ownership under the lock that picked the run. A release
 // gives it back under the same fence as any other write by that owner.
 import assert from "node:assert/strict";
+import { diskRead } from "./run-life-disk.mjs";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
 import { DAEMON_VERSION } from "@parcha/agentrun-computer";
@@ -77,7 +78,7 @@ async function record(dialect, last = { state: "parked", wakeAt: T0 + 42 }) {
 // Captured before extracting the writes, and again with the wait for a runner of this build (its clause, and its row's
 // delete at a claim) and for one of another daemon (its clause). The claim now also asks that a runner of another build
 // holding a drain hand-back has no drain mark for its incarnation, and takes a released run whose stop or cancel waits beside
-// a message tried before (its clause), and leaves a run opened again to the runner that keeps its computer (its clause).
+// a message tried before, or while the run waits for its last computer (its clause), and leaves a run opened again to the runner that keeps its computer (its clause).
 // A claim also checks for a numeric max_turn_cost_usd on a message that answers nothing. Such a delivery can
 // wake a run paused at its turn limit. The wakes flag still applies.
 // It reads the run's labels in the same SELECT. A release that parks the run ends a place shared with it: one UPDATE of
@@ -85,12 +86,18 @@ async function record(dialect, last = { state: "parked", wakeAt: T0 + 42 }) {
 // wrote: one that names a cut writes over it, any other clears it. Include SQL whitespace, locks, parameters in
 // bind order, fence expectations and transaction options.
 for (const [dialect, expected] of [
-  [SQLITE, "f49f25645eb010a4f8f80f9d166a25421ed95c71ffd739b070d6a882f1ea08d8"],
-  [postgresDialect("ownership"), "6cc7d6e33a461a19af81b91c052f265e20ea373b062797479b227524ac55f622"],
+  [SQLITE, "023d313680051e297f534667bafa52d78cdc99e52b5d81e98f6ed306bbbf7b8b"],
+  [postgresDialect("ownership"), "f0415fc2ef1bf73e589ba5f041563d4e502c99fe822c107beff28cf3842156a0"],
 ]) {
   test(`${dialect.name} claim and release keep the recorded locks, SQL and binds`, async () => {
     const calls = await record(dialect);
-    assert.equal(digest(calls), expected, JSON.stringify(calls, null, 2));
+    const reads = calls.flatMap(([, sql], i) => typeof sql === "string" && sql.startsWith(selection) ? [i + 1] : []);
+    assert.deepEqual(reads.map(i => calls[i]), [
+      ["all", ...diskRead(dialect, runId)],
+      ["all", ...diskRead(dialect, runId, "run-2")],
+    ]);
+    const before = calls.filter((_, i) => !reads.includes(i));
+    assert.equal(digest(before), expected, JSON.stringify(calls, null, 2));
   });
 
   test(`${dialect.name}: a release that parks ends a shared place, one statement, nothing else`, async () => {

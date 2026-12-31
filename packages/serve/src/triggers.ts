@@ -49,18 +49,18 @@ import { API_ONLY_ENV } from "./env-switch.js";
 import { MAX_EVERY_S } from "./trigger-schedule.js";
 import { shownReason, stands } from "./run-wake-view.js";
 import type { RunCut } from "./run-cut.js";
-import { earlierFirings, hostKeptUntil, spentBefore, WAKE_AT_HOST, WAKE_HOST_KEPT_MS, WAKE_HOST_WAITS, WAKE_MAYBE_MISSED, WAKE_SPENT, WAKE_SPENT_GOES_ON, WAKE_SPENT_RESTS, WAKE_UNDELIVERED } from "./run-wakes-host.js";
+import { earlierFirings, hostKeptUntil, spentBefore, WAKE_AT_HOST, WAKE_HOST_KEPT_MS, WAKE_HOST_WAITS, WAKE_MAYBE_MISSED, WAKE_SPENT, WAKE_SPENT_GOES_ON, WAKE_SPENT_RESTS, WAKE_UNDELIVERED, wakeEnds } from "./run-wakes-host.js";
 import { CONNECTION_GATHER_MS, connection, type ConnectionEvent, connectionOf, connectionTold, gatherMs, heard } from "./wake-connection.js";
 import { type HandedEvent, handedNews, newsTold, samePull, type WatchedPull } from "./wake-pull-request.js";
-import { heldUntil, pausedFor, pausedRun } from "./host-pause.js";
-import { isWaitsLine, newsAttrs, newsAsTold, NOT_DELIVERED, NOT_STARTED, RUN, runNewsLine, WAIT_ATTR, waitOverLine, wakesLead, watchedRun, workersIn, workerWaitsLine, workerWaitsNews } from "./wake-run.js";
+import { pausedFor } from "./host-pause.js";
+import { isWaitsLine, newsAttrs, newsAsTold, newsOf, NOT_DELIVERED, NOT_STARTED, RUN, runNewsLine, WAIT_ATTR, waitOverLine, wakesLead, watchedRun, workersIn, workerWaitsLine, workerWaitsNews } from "./wake-run.js";
 import { newestRootEntryOf } from "./runner/journal-reader.js";
-import { type EndData, KINDS, TURN_FIGURE_FIELD } from "./runner/journal-kinds.js";
+import { type EndData, KINDS } from "./runner/journal-kinds.js";
 import { sleeps, wakeStands } from "./runner/wake-rows.js";
 import { type RunNotice, stopMarkerOf } from "./webhooks.js";
-import { fromAgent, LEAD, startRowId, type Team, TEAM_STOPPED, teamOf, WorkerLimitsRefused, WORKER_STOPPED } from "./team.js";
+import { fromAgent, LEAD, LEAD_PAUSED, startRowId, type Team, TEAM_STOPPED, teamOf, WorkerLimitsRefused, WORKER_STOPPED } from "./team.js";
 import { workerOf } from "./team-proof.js";
-import { anyOpen, onlyWaiting, teamWake, teamWakeGoesOn, teamWakeId, waitingWorkers, type Waiting, waitOf } from "./team-workers.js";
+import { anyOpen, endsShown, onlyWaiting, teamWake, teamWakeGoesOn, teamWakeId, waitingWorkers, type Waiting, waitOf } from "./team-workers.js";
 import { WAITS_ON_A_PERSON } from "./runs-over-store.js";
 import { lastOf, LEAD_SETTLE_MS, OFF_BY_PERSON, offReason, REMOVED_BY_PERSON, removedWake, RUN_STOPPED, START_TURNED_OFF, type Wake, WAKE_ARCHIVED, WAKE_BEHIND_TURN, WAKE_CANCELLED, WAKE_GATHERS, WAKE_KEPT_PAST_MS, WAKE_KEPT_TOO_LONG, WAKE_MOVED, WAKE_NOT_ITS_OWN, WAKE_REMOVED, WAKE_RESTS, WAKE_SETTLE_MS, WAKE_TURNED_OFF, defused, wakeInput, wakeOf, type WakeTold, wakeToldWith, WAKE_WAITS_OVER } from "./run-wakes.js";
 import { isFinalRunState } from "./store/run-states.js";
@@ -71,6 +71,7 @@ import { currentSubscription, deviceGuidance, devicePermission, subscription, ty
 import { BOARD_CLAP, isClapBoard } from "./trigger-board.js";
 import type { EmbeddedGrants } from "./workspace/embedded-grant.js";
 import { outsideWorkspace, workspaceNow } from "./workspace-scope.js";
+import { DiskBusy } from "./store/server-files.js";
 import type { StoreTurn } from "./store-turn.js";
 import { BODY_FIELDS } from "./body-fields.js";
 
@@ -278,7 +279,7 @@ export type TriggerDeps = {
    *  ordered on this server alone. */
   onStore?: StoreTurn;
   /** Where the triggers and their firings live, and the agents they run as (an archived agent's turn off with it). */
-  store: Pick<Store, "triggers" | "runs" | "agents" | "commands" | "runOfOrigin" | "readJournal"> & Partial<Pick<Store, "pairedComputers">>;
+  store: Pick<Store, "triggers" | "runs" | "agents" | "commands" | "runOfOrigin" | "readJournal"> & Partial<Pick<Store, "pairedComputers" | "runAttempts">>;
   /** The refusal of `agentId`'s trigger of source `kind` made or turned on here, when it cannot be (the connection it
    *  needs is not there, or not that agent's: GitHub not connected). Undefined, or no such dep, when it can. */
   unavailable?(kind: string, agentId: string): ApiError | undefined | Promise<ApiError | undefined>;
@@ -310,9 +311,6 @@ export type TriggerDeps = {
   statusOf(runId: string): Promise<string | null>;
   /** Whether the turn that run `runId` waits after was interrupted (run-wake-view.ts): its wakes are held. */
   interrupted?(runId: string): Promise<boolean>;
-  /** The id of the pause at a turn's figure run `runId` waits at, undefined when it waits at none. Absent: it takes no
-   *  such figure. */
-  turnPauseOf?(runId: string): Promise<string | undefined>;
   /** The run the store started under origin `key`, if one: a firing left due by a server that went down mid-start. A run
    *  is inserted whole (its row and launch in one transaction), so a found run started. */
   runOf(key: string): Promise<{ run_id: string } | null>;
@@ -582,9 +580,6 @@ export class Triggers {
   private waiting = false;
   /** The triggers whose day-kept keys are at their cap, said once until they are under it again. */
   private readonly seenFull = new Set<string>();
-  /** Waiting firings already checked and wake times handed to the host, scoped to one park of one run. */
-  private readonly pauseWakes = new Map<string, { epoch: number; looked: Set<string>; offered: Set<string> }>();
-  private nextPauseSweep = 0;
   /** The polled triggers whose poll is running, one at a time each: true when it is a kick's (kick), which a time come
    *  meanwhile waits for (the first poll, the watching start, is never the reason a time is lost); false for a time's own,
    *  which a time come meanwhile skips (a server slower than every_s is never polled back to back). */
@@ -1043,6 +1038,32 @@ export class Triggers {
     if (await this.store.triggers.settle(trigger.id, key, { status: "skipped", reason })) await this.teamNews(trigger, key);
   }
 
+  /** The firings of `told`, news of run `lead`'s team wake, that say an end its model was shown (endsShown): the end its
+   *  worker's run stands at, under the key that end is told by. Where they are all there is to tell and no
+   *  worker is open, nothing else would wake the lead: then those a `read` showed alone. None where that can't be read. */
+  private async shownAlready(lead: string, told: readonly FiringRow[]): Promise<FiringRow[]> {
+    const wake = teamWakeId(lead);
+    try {
+      const ends = new Map<string, number>();
+      const about = new Map<FiringRow, string>();
+      for (const firing of told) {
+        const news = firing.triggerId === wake ? newsOf([firing.attrs])?.[0] : undefined;
+        const run = news && "ended" in news ? await this.store.runs.get(news.run_id) : undefined;
+        if (!run || !isFinalRunState(run.state) || run.endedAt === null || firing.key !== firingKey(RUN, wake, `${run.id} ${new Date(run.endedAt).toISOString()}`)) continue;
+        ends.set(run.id, run.endedAt);
+        about.set(firing, run.id);
+      }
+      let shown = ends.size ? await endsShown(this.store, lead, ends) : new Set<string>();
+      // A wait for a person may be over by now, and is then dropped with no turn: it is not counted as news that wakes the lead.
+      const wakes = (firing: FiringRow) => !shown.has(about.get(firing) ?? "") && !(isObject(firing.attrs) && WAIT_ATTR in firing.attrs);
+      if (shown.size && !told.some(wakes) && !(await anyOpen(this.store, lead, this.clock.now()))) shown = await endsShown(this.store, lead, ends, false);
+      return [...about].flatMap(([firing, run]) => (shown.has(run) ? [firing] : []));
+    } catch (error) {
+      this.deps.say({ condition: "triggers_unwritable", run: lead, error: (error as Error).message, level: "warn" });
+      return [];
+    }
+  }
+
   /** receive, for a wake that waits for a pull request (wake-pull-request.ts) or on a connection (wake-connection.ts, with
    *  a time of its own to gather in, and its last event kept however many wait) or for the runs it started (the last open
    *  one's end: LEAD_SETTLE_MS): kept due for WAKE_SETTLE_MS, told with what else comes by then. A push (`moved`) wakes
@@ -1327,7 +1348,6 @@ export class Triggers {
 
   /** The wakes of run `runId`, deleted with it: the removed ones too, whose reasons are the run's own words. */
   async forgetWakes(runId: string): Promise<void> {
-    this.pauseWakes.delete(runId);
     for (const trigger of await this.all(runId)) if (wakeOf(trigger.target) && (trigger.target as { run_id: string }).run_id === runId) await this.store.triggers.remove(trigger.id);
   }
 
@@ -1460,18 +1480,9 @@ export class Triggers {
           await this.notifyFailed(firing.triggerId, firing.key);
         } else if (state.kind === "due" && state.waitsOn === null && (state.retryAt === null || state.retryAt <= now) && !this.tooSoon(firing.key, "due", now)) this.lineUp(firing.triggerId, firing.key);
       }
-      // A separate runner can resume or end the run without another firing here. Check at the ordinary
-      // look interval, not on every tick of a busy server.
-      if (this.pauseWakes.size && now >= this.nextPauseSweep) {
-        for (const [id, kept] of this.pauseWakes) {
-          const run = await this.store.runs.get(id);
-          if (this.pauseWakes.get(id) === kept && (run?.state !== "parked" || run.epoch !== kept.epoch)) this.pauseWakes.delete(id);
-        }
-        this.nextPauseSweep = now + LOOK_MS;
-      }
       const waiting = (await this.store.triggers.waiting(now)).filter((f) => !asleep.has(f.triggerId));
       this.waiting = waiting.some((f) => !f.parked);
-      for (const firing of waiting) if (firing.free || (firing.parked && (await this.parkedAtFigure(firing)))) this.lineUp(firing.triggerId, firing.key);
+      for (const firing of waiting) if (firing.free) this.lineUp(firing.triggerId, firing.key);
     } catch (error) {
       // The store did not answer: the timer tries again after the backoff table's first wait.
       this.deps.say({ condition: "triggers_unreadable", error: String((error as Error)?.message ?? error), level: "error" });
@@ -1481,27 +1492,6 @@ export class Triggers {
       this.ticking = false;
     }
     await this.arm();
-  }
-
-  private wakesAtPause(runId: string, epoch: number) {
-    const kept = this.pauseWakes.get(runId);
-    if (kept?.epoch === epoch) return kept;
-    const fresh = { epoch, looked: new Set<string>(), offered: new Set<string>() };
-    this.pauseWakes.set(runId, fresh);
-    return fresh;
-  }
-
-  /** Whether waiting `firing` is a wake of a run that has since parked at its turn's figure: it waits for the turn's end,
-   *  but its host is handed it there (wakeRun), as one that came due during the pause. */
-  private async parkedAtFigure({ key, state }: FiringRow): Promise<boolean> {
-    const runId = state.kind === "due" && state.waitsOn?.startsWith("turn:") ? state.waitsOn.slice("turn:".length) : undefined;
-    if (runId === undefined || !this.deps.launchHook || !this.deps.turnPauseOf) return false;
-    const run = await this.store.runs.get(runId);
-    if (run?.state !== "parked") return false;
-    const { looked } = this.wakesAtPause(runId, run.epoch);
-    if (looked.has(key)) return false;
-    looked.add(key);
-    return (await this.deps.turnPauseOf(runId)) !== undefined;
   }
 
   /** `work` on trigger `id` once every edit or removal of it asked before has settled (edits). Neither update nor remove
@@ -1659,6 +1649,15 @@ export class Triggers {
     // Every time reckoned before anything is written: a source that throws leaves the trigger as it was.
     const following = nextOf(last);
     const next = wake && following !== null && following > lastOf(wake) ? null : following;
+    // A disk hold delays this turn. Keep one due firing, even across several
+    // ticks, and leave a one-time wake enabled until it can be delivered.
+    if (wake && trigger.target.kind === "message_run" && await this.store.runs.diskHeld?.(trigger.target.run_id)) {
+      const due = (await this.store.triggers.pending(trigger.id)).some(f => f.status === "due");
+      await this.store.triggers.record(trigger.id, due ? [] : [
+        { key: firingKey(by, trigger.id, second(first)), by, nominalAt: first, status: "due" },
+      ], { patch: { nextAt: next }, ifNextAt: first });
+      return;
+    }
     const firings: NewFiring[] = [];
     if (missed > 0) firings.push({ key: firingKey(by, trigger.id, `missed\n${second(first)}`), by, nominalAt: first, status: "missed", count: missed, reason: `The server was down or its timer late: ${missed === 1 && !capped ? "this time was" : `${missed}${capped ? " or more" : ""} times from this one were`} not fired.` });
     // A full trigger skips its time, never queues a 21st.
@@ -1856,6 +1855,10 @@ export class Triggers {
       // A host start since the reads above owns the firing: still writing here, or done (past due, so the store refuses a due event).
       if (this.starting.has(key)) return;
       if (archived) return void (await this.store.triggers.settle(triggerId, key, { status: "skipped", reason: archived }));
+      // What a team sends waits while its lead's host has the lead paused, looked at again as a message is whose run asks its
+      // person. A person's stop meanwhile calls it off (team-stop.ts).
+      const team = this.deps.launchHook ? teamOf(trigger.target) : undefined;
+      if (team && (await this.store.triggers.hostSays(team.lead))) return void (await this.store.triggers.settle(triggerId, key, { retryAt: this.clock.now() + runAsksAgain(this.clock.now() - firing.nominalAt), reason: LEAD_PAUSED }));
       if (trigger.target.kind === "message_run") return void (await this.send(trigger, firing));
       // An event of a conversation, by its conversation's state read now: the row's opener starts its run as any firing
       // does (the run's write links it); on open, it is a message to the conversation's run; on opening, it waits behind
@@ -1977,6 +1980,7 @@ export class Triggers {
   private async send(trigger: Trigger, firing: FiringRow, conversation?: { runId: string; key: string }): Promise<void> {
     if (conversation !== undefined) return this.converse(trigger, firing, conversation);
     if (trigger.target.kind !== "message_run") return;
+    if (await this.store.runs.diskHeld?.(trigger.target.run_id)) return void this.passOver(firing.key, "due");
     if (wakeOf(trigger.target)) return this.wake(trigger.target.run_id, firing.key);
     const { target } = trigger;
     if (!(await this.store.runs.get(target.run_id))) {
@@ -2036,9 +2040,8 @@ export class Triggers {
       const wake = wakeOf(rows.get(f.triggerId)!.target)!;
       return this.deps.launchHook ? hostKeptUntil(wake, f.nominalAt) : lastOf(wake) + WAKE_KEPT_PAST_MS;
     };
-    // One due while its host paused the run at its question waits for the answer, however long that takes, and a day after.
-    const held = all.some((f) => now > keptUntil(f)) ? heldUntil(await this.store.commands(runId, 0)) : undefined;
-    const untilOf = (f: FiringRow) => (held === undefined ? keptUntil(f) : Math.max(keptUntil(f), held + WAKE_KEPT_PAST_MS));
+    const ends = await wakeEnds(all.map(keptUntil), now, () => this.store.commands(runId, 0));
+    const untilOf = (f: FiringRow) => ends(keptUntil(f));
     const settle = async (firings: readonly FiringRow[], reason: string) => {
       const whose = workersIn(firings);
       for (const f of firings) await this.store.triggers.settle(f.triggerId, f.key, { status: "skipped", reason, ...whose });
@@ -2091,19 +2094,8 @@ export class Triggers {
     const run = await this.store.runs.get(runId);
     if (!run || run.purgedAt !== null) return this.forgetWakes(runId);
     const opening = new Set<string>();
-    /** This wake at the pause its run waits at, kept once its host has it. */
-    let offer: { offered: Set<string>; key: string } | undefined;
     if (run.state !== "ended") for (const id of new Set(due.map((f) => f.triggerId))) if (await this.store.triggers.opensEnd(id, runId)) opening.add(id);
-    if (!isFinalRunState(run.state) && opening.size === 0) {
-      // A run paused at a turn's figure is opened by a delivery that brings one, so its host is handed the wake there:
-      // once for each pause and wake time, as one it brings without a figure waits for the turn like any other.
-      const pause = this.deps.launchHook && run.state === "parked" ? await this.deps.turnPauseOf?.(runId) : undefined;
-      if (pause === undefined) return behind();
-      const { offered } = this.wakesAtPause(runId, run.epoch);
-      const offerKey = `${pause}:${own.triggerId}:${own.nominalAt}`;
-      if (offered.has(offerKey)) return behind();
-      offer = { offered, key: offerKey };
-    }
+    if (!isFinalRunState(run.state) && opening.size === 0) return behind();
     if (run.outcome === "cancelled") return rest(WAKE_CANCELLED);
     if (run.state === "stopped" && pausedFor(await this.store.commands(runId, 0))) {
       // Its host paused it: its person is waited for, as with its turn open. No turn of it is there to wait on, so it is
@@ -2117,7 +2109,8 @@ export class Triggers {
       const why = run.state === "stopped" ? RUN_STOPPED : "The run failed: no wake goes on with it.";
       const opener = due.find((f) => opening.has(f.triggerId));
       const resting = due.filter((f) => !opening.has(f.triggerId));
-      if (resting.length) {
+      // Stopped by its host, or by its spent key, and by no person: the host is asked, and says if they are kept.
+      if (resting.length && !(this.deps.launchHook && (await this.store.triggers.hostSays(runId)))) {
         // A message may have opened the run since it was read: then none of them opens it now, and nobody stopped it.
         const now = await this.store.runs.get(runId);
         if (now?.state !== run.state || now.epoch !== run.epoch) return behind();
@@ -2134,6 +2127,13 @@ export class Triggers {
     if (!asked && heard(lead)) {
       const gathered = due[0]!.nominalAt + (await gatherMs(this.store, runId, rows, due[0]!.nominalAt));
       if (now < gathered) return later(due, gathered, WAKE_GATHERS);
+    }
+    // An end the run's model was shown takes no turn of it. A message its host was asked to take stands as written.
+    const known = asked ? [] : await this.shownAlready(runId, [lead, ...others]);
+    if (known.length) {
+      await skip(known, WAKE_WAITS_OVER);
+      const next = due.find((f) => !known.includes(f) && (f.retryAt === null || f.retryAt <= now));
+      return next && this.wakeRun(runId, next.key);
     }
     let waitsTold: readonly Waiting[] | undefined; // the workers its text says wait for their person, where it says so as they stand now
     let waitsOver = false; // its text says of workers alone that they wait no longer
@@ -2219,7 +2219,6 @@ export class Triggers {
       const startBy = Math.min(this.clock.now() + (handed.openMs ?? LAUNCH_HOOK_LATE_START_MS), untilOf(lead));
       await later(others, startBy + 1, with_);
       await this.store.triggers.settle(lead.triggerId, lead.key, { status: "sent", runId, startBy, keepsPayload: true }, { reset: true });
-      offer?.offered.add(offer.key);
       this.deps.say({ condition: "trigger_handed", trigger: lead.triggerId, firing: lead.key, run: runId });
       return;
     }
@@ -2361,6 +2360,7 @@ export class Triggers {
    *  A throw that is not a target's answer (a store or a run's status that did not read, a programming
    *  error) is a failed try like a busy server's. */
   private async failedTry(triggerId: string, key: string, error: unknown): Promise<void> {
+    if (error instanceof DiskBusy) return void this.passOver(key, "due");
     try {
       const firing = await this.store.triggers.firing(triggerId, key);
       if (!firing || firing.status !== "due") return;
@@ -2568,7 +2568,8 @@ export class Triggers {
     // A run's own wake is its host's to bring until the wake's own end, whether or not it is being asked again.
     const own = wakeOf(trigger.target);
     const checkedAt = this.clock.now();
-    if (own && trigger.disabled === null && firing.status !== "skipped" && checkedAt > hostKeptUntil(own, firing.nominalAt)) throw notDue("trigger_firing.firing_id", `Firing ${key} came too late: its wake's time is over.`);
+    const keptUntil = own && trigger.disabled === null && firing.status !== "skipped" ? hostKeptUntil(own, firing.nominalAt) : Infinity;
+    if (checkedAt > (await wakeEnds([keptUntil], checkedAt, () => this.store.commands(runId, 0)))(keptUntil)) throw notDue("trigger_firing.firing_id", `Firing ${key} came too late: its wake's time is over.`);
     const admittedAt = own && state.kind === "awaiting_host_delivery" ? Math.min(checkedAt, state.startBy) : checkedAt;
     const handedTo = state.kind === "awaiting_host_delivery"
       ? admittedAt <= state.startBy ? state.runId : null
@@ -2605,16 +2606,15 @@ export class Triggers {
         // A delivery that named the mode it is sent as (expect_mode) and was refused for it leaves the firing as it was:
         // the host delivers it again as the mode the run takes it as, or as its next turn.
         const modeRefused = error instanceof ApiError && error.code === "precondition_failed" && (error.extra.details as { reason?: unknown } | undefined)?.reason === "mode_not_expected";
-        // So does one refused for the figure it brings (max_turn_cost_usd): the host delivers it again without one.
-        const figureRefused = error instanceof ApiError && (error.extra.fields as { field?: unknown }[] | undefined)?.some((one) => one.field === TURN_FIGURE_FIELD) === true;
-        if (error instanceof ApiError && !RETRYABLE.has(error.code) && !modeRefused && !figureRefused) await this.undelivered(trigger.id, firing, runId, conversation, error);
+        if (error instanceof ApiError && !RETRYABLE.has(error.code) && !modeRefused) await this.undelivered(trigger.id, firing, runId, conversation, error);
         throw error;
       }
     }
     // A wake never lands in a turn under way, as the write found the run, whatever the run does since: no try, no failure,
     // and never at rest. It is fired again under a new key, which waits for that turn's end (wakeRun).
     if (working !== undefined) {
-      const next = await this.fireAgain(trigger.id, key, runId, checkedAt);
+      // On a run that is stopped still, at the next look: its host is asked again then.
+      const next = await this.fireAgain(trigger.id, key, runId, working === RUN_STOPPED ? checkedAt + LOOK_MS : checkedAt);
       if (next !== undefined) this.lineUp(trigger.id, next);
       throw new ApiError("not_continuable", `The run takes no wake now: ${working}`, { details: { reason: "run_working" } });
     }
@@ -2642,10 +2642,7 @@ export class Triggers {
     // A wake its run can't take: at rest, in words, and no failure (wakeRun).
     const row = await this.store.triggers.get(triggerId);
     if (row && wakeOf(row.target)) {
-      const run = await this.store.runs.get(runId);
-      if (!isFinalRunState(run?.state ?? "ended")) return;
-      // A host pause ends the process but leaves the question open. Keep the host's firing for after the answer.
-      if (run?.state === "stopped" && pausedRun(run, await this.store.commands(runId, 0))) return;
+      if (!isFinalRunState((await this.store.runs.get(runId))?.state ?? "ended")) return;
       const detail = typeof why === "string" ? why : why.message;
       // One that came without the model key its run needs is skipped alone, as on a server with no host: the next may bring it.
       const alone = why instanceof ApiError && why.code === "model_key_required";
@@ -3135,7 +3132,7 @@ export class Triggers {
     const [last] = await this.store.triggers.firings(trigger.id);
     const runId = wake && trigger.target.kind === "message_run" ? trigger.target.run_id : undefined;
     // A run that can't be read says nothing of it, and hides no row.
-    const held = runId !== undefined && stands(trigger, last?.status === "due") && (await this.deps.interrupted?.(runId).catch(() => false)) === true && !(await this.store.triggers.opensEnd(trigger.id, runId));
+    const held = runId !== undefined && stands(trigger, last?.status === "due") && (await this.deps.interrupted?.(runId).catch(() => false)) === true && !(await this.store.triggers.opensEnd(trigger.id, runId)) && !(this.deps.launchHook && (await this.store.triggers.hostSays(runId)));
     const adapter = adapterIn(this.adapters, trigger.source.kind);
     const hook = adapter?.push ? `/v2/hooks/${adapter.hookOf?.(trigger.source) ?? (adapter.settings?.scope === "server" ? adapter.id : trigger.id)}` : undefined;
     // A polled source's last check: when, whether it read, in words; null before its first.

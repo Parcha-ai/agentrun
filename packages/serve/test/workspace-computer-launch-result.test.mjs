@@ -145,6 +145,7 @@ test("an eager sandbox uses the rebuilt image and claim labels again after loss"
       return true;
     },
     removeIf: async (key, was) => JSON.stringify(rows.get(key)) === JSON.stringify(was) && rows.delete(key),
+    remove: async (key) => void rows.delete(key),
   };
   const ok = (value) => ({ ok: true, value });
   const calls = [];

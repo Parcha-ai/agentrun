@@ -138,6 +138,11 @@ export const isCatalogTool = (tool: string): boolean => /^(?:mcp|monid)(?::|__)/
 
 /** Files a finished call put in the workspace. */
 export function savedPaths(tool: string, args: Obj, result: ToolResultView): string[] {
+  if (tool === "offload") {
+    const files = obj(result.details)?.offloadSaved;
+    return Array.isArray(files) ? files.filter((p): p is string => typeof p === "string" && /^offload\/[1-9]\d*\/files\//.test(p) &&
+      !p.split("/").some(part => !part || part === "." || part === "..") && !/[\\\x00-\x1f]/.test(p)) : [];
+  }
   if (tool === "write" || tool === "edit") {
     const file = str(args.path) ?? str(args.file_path);
     return file ? [file] : [];

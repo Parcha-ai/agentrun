@@ -332,3 +332,16 @@ test("the two folders are absolute, written one way, and apart; a computer held 
   await assert.rejects(runHands(workspace, claimed, { mode: 1, context: ctx, agentless: true }), { code: "REFUSED" });
   assert.deepEqual(computer.methods(), []);
 });
+
+test("the programs' end asked before a last save asks a machine's own disk nothing: its background programs run on", async () => {
+  const given = setUp();
+  const tools = await bind(given);
+  const call = callOf(tools);
+  await call("bash_background", { command: "sleep 60" });
+  const asked = [];
+  const send = given.computer.client.call.bind(given.computer.client);
+  given.computer.client.call = (method, ...rest) => (asked.push(method), send(method, ...rest));
+  await tools.endPrograms();
+  assert.deepEqual(asked, []);
+  assert.equal(tools.backgroundEnded(), 0);
+});

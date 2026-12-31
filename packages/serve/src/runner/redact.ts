@@ -628,18 +628,40 @@ function rolloutCut(text: string, cut: Redact): string {
     .join("\n");
 }
 
+/** A native journal's record cut with `cut`: a CLI's own line, which the next runner hands it back, stays one it reads. */
+const recordCut = (data: unknown, cut: Redact): unknown => (typeof data === "string" ? rolloutLineCut(data, cut) : cutDeep(data, cut, true));
+
+/** A native journal's batch (run-adapters' journal.ts): the records of each stream. */
+type Batch = { streams: Record<string, { entries: { data?: unknown }[] }> };
+const isBatch = (one: object): one is Batch => {
+  const streams = (one as { streams?: unknown }).streams;
+  return streams !== null && typeof streams === "object" && Object.values(streams).every((stream) => Array.isArray((stream as { entries?: unknown } | null)?.entries));
+};
+
+/** `value` with each line a native journal's batch holds as text put through `text` (its data copied); the rest as it is. */
+function mapLines(value: unknown, text: (line: string) => string): unknown {
+  if (Array.isArray(value)) return value.map((one) => mapLines(one, text));
+  if (value === null || typeof value !== "object" || Object.getPrototypeOf(value) !== Object.prototype) return value;
+  if (!isBatch(value)) return Object.fromEntries(Object.entries(value).map(([key, one]) => [key, mapLines(one, text)]));
+  return { ...value, streams: Object.fromEntries(Object.entries(value.streams).map(([name, stream]) => [name, { ...stream, entries: stream.entries.map((one) => (typeof one?.data === "string" ? { ...one, data: text(one.data) } : one)) }])) };
+}
+
 /** The shortest string of a JSON line rolloutLineCut cuts as a piece of a carried value: one a value was split into
  *  across a record's strings (`["abcd", "efgh", "ijkl"]`), which no string holds whole. */
 const LINE_PIECE_MIN = 4;
+
+/** The names whose text says what a CLI's line is, and which call it is of. */
+const LINE_KIND: ReadonlySet<string> = new Set(["type", "call_id", "timestamp"]);
 
 /** One line of a rollout piece cut with `cut`. A line that is not JSON is cut as the line it is. A JSON line is cut as a
  *  record is (cutDeep: each string, each key and each number, a number by its value too) and read as one text, as the
  *  piece was: a line neither changes anything in is kept byte for byte. Otherwise its cut record is written, with each
  *  string still left that is a piece of a carried value (as written or percent-encoded, LINE_PIECE_MIN characters or
  *  more) cut too, so a value split across a record's strings goes; and that line is read as one text again. Should the
- *  read still find a carried value, every string of the cut record is put as "[redacted]" (its keys as cutDeep cut them,
- *  its shape kept), read again, and failing that the line is the JSON string "[redacted]": every line holds none of a
- *  carried value and still parses. */
+ *  read still find a carried value, every string of the cut record but what kind of line it is (LINE_KIND) is put as
+ *  "[redacted]" (its keys as cutDeep cut them, its shape kept), read again; failing that, every string; failing that, the
+ *  line keeps its number alone, or with none is the JSON string "[redacted]". Every line holds none of a carried value and
+ *  still parses, and a numbered one stays in its place. */
 function rolloutLineCut(line: string, cut: Redact): string {
   let record: unknown;
   try {
@@ -654,8 +676,9 @@ function rolloutLineCut(line: string, cut: Redact): string {
   const piece = (text: string) => text.length >= LINE_PIECE_MIN && forms.some((form) => form.includes(text));
   const pieces = JSON.stringify(mapStrings(deep, (text) => (piece(text) ? "[redacted]" : text)));
   if (holdsNone(pieces, values)) return pieces;
-  const blank = JSON.stringify(mapStrings(deep, () => "[redacted]"));
-  return holdsNone(blank, values) ? blank : JSON.stringify("[redacted]");
+  const { ordinal } = (deep ?? {}) as { ordinal?: unknown };
+  const rest = [mapStrings(deep, (text, key) => (LINE_KIND.has(key ?? "") && !piece(text) ? text : "[redacted]")), mapStrings(deep, () => "[redacted]"), ...(typeof ordinal === "number" ? [{ ordinal, type: "[redacted]" }] : [])];
+  return rest.map((one) => JSON.stringify(one)).find((one) => holdsNone(one, values)) ?? JSON.stringify("[redacted]");
 }
 
 /** Whether `text` holds none of `values` in any form requestCut finds (cutOf: in place, whole, or in its decodings),
@@ -676,12 +699,12 @@ const parses = (text: string): boolean => {
   }
 };
 
-/** `value` with each string in it (never a key) put through `text`; every other part as it is. */
-function mapStrings(value: unknown, text: (one: string) => string): unknown {
-  if (typeof value === "string") return text(value);
+/** `value` with each string in it (never a key) put through `text`, told the name it stands under; the rest as it is. */
+function mapStrings(value: unknown, text: (one: string, key?: string) => string, key?: string): unknown {
+  if (typeof value === "string") return text(value, key);
   if (Array.isArray(value)) return value.map((one) => mapStrings(one, text));
   if (value === null || typeof value !== "object") return value;
-  return Object.fromEntries(Object.entries(value).map(([key, one]) => [key, mapStrings(one, text)]));
+  return Object.fromEntries(Object.entries(value).map(([name, one]) => [name, mapStrings(one, text, name)]));
 }
 
 /** What the runner writes of a commit of run's journal that carries keys (runner.ts carriedOut): cutDeep with `cut`, names
@@ -696,13 +719,19 @@ export function cutCarriedWrites<T>(given: T, cut: Redact): T {
   // Each rollout piece is cut line by line (rolloutCut), then left out of the cut below (put as "", which every cut
   // keeps) and put back in the same order: cut again as one text, it could still be answered whole.
   const rollouts: string[] = [];
-  const outside = mapRollouts(given, (text) => {
+  // So is each line of a native journal's batch, by itself.
+  const lines: string[] = [];
+  const outside = mapLines(mapRollouts(given, (text) => {
     rollouts.push(rolloutCut(text, cut));
     return "";
+  }), (line) => {
+    lines.push(rolloutLineCut(line, cut));
+    return "";
   }) as T;
-  if (!rollouts.length) return blobCut(given, cut);
+  if (!rollouts.length && !lines.length) return blobCut(given, cut);
   let at = 0;
-  return mapRollouts(blobCut(outside, cut), () => rollouts[at++]!) as T;
+  let line = 0;
+  return mapLines(mapRollouts(blobCut(outside, cut), () => rollouts[at++]!), () => lines[line++]!) as T;
 }
 
 /** cutCarriedWrites of a commit whose rollout pieces are already cut: its blobs read whole, the rest cut deep. */
@@ -727,7 +756,7 @@ function blobCut<T>(given: T, cut: Redact): T {
     } catch {
       continue;
     }
-    const again = JSON.stringify(cutDeep(record, cut, true));
+    const again = JSON.stringify(recordCut(record, cut));
     if (again === text) {
       written.set(layout, Array.from({ length: count }, (_, at) => parts.get(at)!));
       continue;
@@ -756,7 +785,9 @@ export function carriedRecordCut(redact: Pick<HeldRedact, "carried">, runId: str
     const missing = unhanded.get(redact)?.get(runId);
     if (missing?.length) throw new Error(`run ${runId} carries ${missing.join(", ")}, which its process was not handed, so its journal cannot be cut of ${missing.length === 1 ? "it" : "them"}: nothing more is written`);
     const carried = redact.carried(runId);
-    return carried ? cutDeep(data, carried, true) : data;
+    if (!carried) return data;
+    // A line the cut leaves as it is, read once: the runner reads each of its strings as it writes it.
+    return typeof data === "string" && carried(data) === data ? data : recordCut(data, carried);
   };
 }
 

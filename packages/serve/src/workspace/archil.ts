@@ -52,12 +52,13 @@ import { posix } from "node:path";
 import { type FolderMeta, folderPathProblem, type MountSpec, type Result } from "@parcha/agentrun-computer";
 import { type ArchilDisk, ArchilDiskMissing, type ArchilImage, type ArchilListPage, DENY_EGRESS, pinnedImage, type UploadedPart } from "./archil-disk.js";
 import { archilExec, COMMAND_MAX_MS, DEFAULT_QUEUE_MS, EXEC_MOUNT, type ExecJob, INLINE_STDIN_MAX, MAX_EXEC_MS, SPILL_MOUNT, spillKeys, spillName } from "./archil-exec.js";
+import { type Beside, besideStore } from "./beside.js";
 import { type AttachableComputer, attachedWorkspace, checkReadBack, type MountCheck, noProcesses } from "./attach.js";
 import { foldedBelow } from "./folded.js";
 import { GLOB_MAX, globMatcher } from "./glob.js";
 import { GrepPatternRefused } from "./archil-grep.js";
 import { stderrLog } from "./computer-intervals.js";
-import { relativeSegments, skipSegments } from "./paths.js";
+import { relativeSegments, serverKey, skipSegments } from "./paths.js";
 import { AGENT_META, partOf, sharedStore, withOwnMeta } from "./shared-copy.js";
 import type { RunPlaces } from "./run-places.js";
 import { asOwnWords, CLASS_CODE, isOwnWords, type ProviderErrorClass, providerErrorLine, type ProviderTell } from "./provider-error-words.js";
@@ -122,6 +123,8 @@ class Parts {
 const GREP_CALL_GRACE_MS = 2_000;
 
 export type ArchilWorkspaceOptions = {
+  /** Where this disk keeps exec output and the synced folder's modes and links. */
+  readonly serverFiles?: boolean;
   /** How long a call waits for another client's hold on the folder (default 60 s). */
   readonly queueMs?: number;
   /** The image every exec runs in, the same for every workspace serve makes (a run's), pinned by
@@ -185,6 +188,12 @@ const sortedAs = new WeakMap<WorkspaceError, ProviderErrorClass>();
 
 /** What a write or an append to a link an exec made fails with, naming no path. */
 const LINK_IN_THE_WAY = "a symbolic link an exec made is in the way: Archil's file API neither writes one nor writes through it";
+/** Whether Archil refused a put (409) in its words for an entry at the name or on the way to it: nobody holds the folder.
+ *  The words are the error's message or, as the call was made, its body. */
+const standsInTheWay = (error: unknown): boolean => {
+  const { message, raw, body } = error as { readonly message?: unknown; readonly raw?: unknown; readonly body?: unknown };
+  return [message, raw, body].some((words) => typeof words === "string" && /names an existing directory|an existing object at .* blocks the path/.test(words));
+};
 /** What a read of a link says. */
 const LINK_NOT_READ = "it is a symbolic link, and a read follows none: read the file it points to";
 
@@ -257,6 +266,8 @@ class ArchilWorkspace implements Workspace {
   readonly #root: string;
   /** The exec spill folder, beside the root (spillFolderOf). */
   readonly #spill: string;
+  readonly #meta: string;
+  readonly #serverFiles: boolean;
   readonly #queueMs: number;
   readonly #image: ArchilImage | undefined;
   readonly #onCleanupFailed: (message: string) => void;
@@ -282,7 +293,9 @@ class ArchilWorkspace implements Workspace {
     }
     this.#disk = disk;
     this.#root = root;
-    this.#spill = spillFolderOf(root);
+    this.#serverFiles = options.serverFiles === true;
+    this.#spill = serverKey(spillFolderOf(root), this.#serverFiles);
+    this.#meta = serverKey(syncMetaOf(root), this.#serverFiles);
     this.#queueMs = options.queueMs ?? DEFAULT_QUEUE_MS;
     this.#image = image;
     this.#onCleanupFailed = options.onCleanupFailed ?? ((message) => process.emitWarning(message, "ArchilWorkspaceCleanup"));
@@ -314,14 +327,15 @@ class ArchilWorkspace implements Workspace {
 
   /** `call`, again while another client holds the path checked out (409), for up to queueMs; a hold that outlasts it
    *  fails FolderHeld. A 409 because a file is on the way to `rel` is no hold, and neither is one for a put (`put`) to a
-   *  link an exec made at `rel`: each is thrown at once. A delete of a link is allowed, so its 409 is a hold. */
+   *  link an exec made at `rel` or to a name where the disk says that an entry stands (standsInTheWay): each is thrown at
+   *  once. A delete of a link is allowed, so its 409 is a hold. */
   async #settle<T>(rel: string, call: () => Promise<T>, put = false, wait = this.#queueMs): Promise<T> {
     const deadline = Date.now() + wait;
     for (let first = true; ; first = false) {
       try {
         return await call();
       } catch (error) {
-        if (statusOf(error) !== 409) throw error;
+        if (statusOf(error) !== 409 || (put && standsInTheWay(error))) throw error;
         if (first && ((await this.#fileOnTheWay(rel).catch(() => undefined)) !== undefined || (put && (await this.#isLink(rel))))) throw error;
         if (Date.now() >= deadline) throw new FolderHeld(wait, error);
         await pause(200);
@@ -904,7 +918,11 @@ class ArchilWorkspace implements Workspace {
       if (!this.#rooted) await this.#makeRoot();
       // This exec's files in the spill folder, beside the workspace's folder: stdin, and the output read back.
       const name = spillName();
-      const files = spillKeys(this.#spill, name);
+      // Never mount the folder that holds other calls. The command itself has no
+      // access even to this mount (archil-exec.ts). Only its drains do.
+      const spill = this.#serverFiles ? `${this.#spill}/${name}` : this.#spill;
+      if (this.#serverFiles) await this.#makeFolder(spill);
+      const files = spillKeys(spill, name);
       try {
         // A small stdin (a token's header) rides in the exec's line, never on the disk (archil-exec.ts INLINE_STDIN_MAX),
         // which other clients of the disk may read.
@@ -918,7 +936,7 @@ class ArchilWorkspace implements Workspace {
         }
         let job: ExecJob = {
           ...(options.network === "deny" ? { network: DENY_EGRESS } : {}),
-          root: this.#root, spill: this.#spill, name, cwd, argv, env, timeoutMs, maxOutput: readBack, queueMs: this.#queueMs,
+          root: this.#root, spill, privateSpill: this.#serverFiles, name, cwd, argv, env, timeoutMs, maxOutput: readBack, queueMs: this.#queueMs,
           stdin: options.stdin !== undefined && inline === undefined, ...(inline === undefined ? {} : { stdinBytes: inline }), tell: this.#tell, ...(this.#image === undefined ? {} : { image: this.#image }),
         };
         if (options.mounts !== undefined) {
@@ -946,6 +964,7 @@ class ArchilWorkspace implements Workspace {
         // Every path (done, timed out, failed): this exec's files go. A delete that fails is tried once more; what
         // still stays is reported, and it (or what a killed exec leaves) the next sweep() takes, or names if it cannot.
         await this.#deleteSpill([files.in, files.out, files.err]);
+        if (this.#serverFiles) await this.#deleteSpill([`${spill}/`]);
       }
     };
     const done = this.#execs.then(run, run);
@@ -1061,12 +1080,16 @@ class ArchilWorkspace implements Workspace {
    *  sync.json beside it (syncMetaOf). A failed write answers in words, kind limit where the disk took too much. */
   syncStore(): FolderStore {
     const own = this.#syncStore();
-    if (this.#copies === undefined) return own;
+    if (this.#copies === undefined) {
+      const beside: Beside = new Map();
+      return besideStore(own, () => beside, { kind: (path) => this.#kindAt(path), empty: (path) => this.#isEmpty(path) });
+    }
     const { key, runId, places } = this.#copies;
-    const agents = new ArchilWorkspace(this.#disk, key, { queueMs: this.#queueMs, tell: this.#tell });
+    const agents = new ArchilWorkspace(this.#disk, key, { serverFiles: this.#serverFiles, queueMs: this.#queueMs, tell: this.#tell });
     const at = posix.relative(places.cwd, places.run);
-    const list = `${key}/${posix.dirname(at)}/copy.json`;
-    return sharedStore({ ...withOwnMeta(agents.#syncStore(`${key}/${AGENT_META}`), own, at), entries: (onPage) => agents.#partEntries(at, partOf(runId), onPage) }, runId, {
+    const list = serverKey(`${key}/${posix.dirname(at)}/copy.json`, this.#serverFiles);
+    const meta = serverKey(`${key}/${AGENT_META}`, this.#serverFiles);
+    return sharedStore({ ...withOwnMeta(agents.#syncStore(meta), own, at), entries: (onPage) => agents.#partEntries(at, partOf(runId), onPage) }, runId, {
       own,
       isGone: (error) => error instanceof WorkspaceError && error.code === "NOT_FOUND",
       look: (path) => agents.#nowAt(path),
@@ -1075,6 +1098,7 @@ class ArchilWorkspace implements Workspace {
       list: {
         read: async () => JSON.parse(Buffer.from((await this.#disk.getRange(list, `bytes=0-${COPY_LIST_MAX - 1}`)).body).toString("utf8")),
         write: async (what) => void (await this.#put(list, () => this.#disk.putObject(list, Buffer.from(what)))),
+        remove: () => this.#disk.deleteObject(list),
       },
     });
   }
@@ -1105,6 +1129,14 @@ class ArchilWorkspace implements Workspace {
     }
   }
 
+  async #kindAt(path: string): Promise<"file" | "dir" | undefined> {
+    try {
+      return await this.#kind(relativeSegments(path).join("/"));
+    } catch (error) {
+      throw this.#failed(error, path, "list");
+    }
+  }
+
   /** Whether folder `path` holds nothing: its listing is read as far as the first entry. */
   async #isEmpty(path: string): Promise<boolean> {
     try {
@@ -1116,7 +1148,7 @@ class ArchilWorkspace implements Workspace {
     }
   }
 
-  #syncStore(meta = syncMetaOf(this.#root)): FolderStore {
+  #syncStore(meta = this.#meta): FolderStore {
     const wrote = async (path: string, what: string, call: (key: string) => Promise<unknown>): Promise<Result<void>> => {
       try {
         const rel = relativeSegments(path).join("/");
@@ -1196,6 +1228,7 @@ class ArchilWorkspace implements Workspace {
       },
       mkdir: (path) => wrote(path, "mkdir", (key) => this.#disk.putObject(`${key}/`, new Uint8Array(0))),
       remove: (path, type) => wrote(path, "remove", (key) => this.#disk.deleteObject(type === "dir" ? `${key}/` : key)),
+      removeMeta: async () => { await this.#disk.deleteObject(meta); },
       meta: async (folder) => {
         try {
           await this.#put(meta, () => this.#disk.putObject(meta, Buffer.from(JSON.stringify(folder))));

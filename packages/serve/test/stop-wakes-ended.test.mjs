@@ -63,6 +63,8 @@ for (const [what, seconds] of [["is still to come", 600], ["came due and waits f
     }
     assert.deepEqual(said(await stop(api, run)), { stopped: true, wakes_ended: 1 });
     await follow(api, run, ["input_required"]);
+    // The run reads stopped from the turn's cut on; until its runner has written the end, a second press is one more stop.
+    await until(async () => (({ state, runner }) => state === "stopped" && runner === null)(await store.runs.get(run)), 30_000, "the stop is taken");
     assert.deepEqual(said(await stop(api, run)), { stopped: false }, "the same press again");
   });
 }

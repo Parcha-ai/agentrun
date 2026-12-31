@@ -22,6 +22,7 @@ import { sealColumn, sealedAt } from "../dist/store/seal.js";
 import { bookedIn } from "../dist/paid-calls.js";
 import { agentDiskStore, archilControlFake } from "./archil-control-fake.mjs";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
+import { RECONNECT } from "../dist/workspace/computer-reconnect.js";
 import { memoryIntervals } from "./memory-intervals.mjs";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { KINDS } from "./workspace-kinds-fixture.mjs";
@@ -69,7 +70,8 @@ async function world(t, how, { control: controlOptions } = {}) {
   const provider = {
     id: vendor, version: "0",
     capabilities: () => ({ lifetime: "janitor", maxLifetimeMs: 86_400_000 }),
-    check: () => [], prepareImage: async () => ok("prepared"), list: async () => ok([]),
+    check: () => [], prepareImage: async () => ok("prepared"), 
+    list: async () => ok(said.lists ? [...live.values()].map(({ id, name, labels }) => ({ ref: { id, name }, labels, state: "running" })) : []),
     create(spec, context) {
       said.requests.push(context.requestId.slice(REQUEST.length));
       said.keys.push(control.users.size);
@@ -82,7 +84,7 @@ async function world(t, how, { control: controlOptions } = {}) {
           if (there) return ok({ id: there.id, name });
           const id = `c${said.made.length + 1}`;
           said.made.push(id);
-          live.set(id, { id, name, computer: machine() });
+          live.set(id, { id, name, labels: spec.labels, computer: machine() });
           return ok({ id, name });
         },
       });
@@ -150,7 +152,7 @@ async function world(t, how, { control: controlOptions } = {}) {
       ...more,
     });
     let calls = 0;
-    const call = () => bookedIn({ call: `call-${++calls}`, pause: async () => {} }, () => answer.computer.computer.client.call(...STAT));
+    const call = (options) => bookedIn({ call: `call-${++calls}`, pause: async () => {} }, () => answer.computer.computer.client.call(...STAT, options));
     return { answer, archil, call };
   };
   return { said, held, control, live, store, settings, clock, claim, intervals };
@@ -268,7 +270,7 @@ test("a runner gone between two starts: the janitor takes the run's mount creden
 test("mounted: no new sandbox before the lost one's delete answered ok; copied: one starts", async (t) => {
   for (const how of ["mounted", "copied"]) {
     const w = await world(t, how);
-    const { call } = await w.claim();
+    const { call } = await w.claim(3, 1, { reconnect: { ...RECONNECT, stays: { pausesMs: [10], answerMs: 60_000, longMs: 60_000 } } });
     let down = true;
     w.said.releases = (id) => (id === "c1" && down ? no("vendor", "busy") : undefined);
     await call();
@@ -298,7 +300,7 @@ function cutOnce(said, attach) {
   return looks;
 }
 const UNREAD = no("refused", "mount: not there", { standing: "other", folderOnly: true });
-const SHORT = { reconnect: { withinMs: 300, pausesMs: [20], sayMs: 200, stepMs: 200, quietMs: 60_000, pingMs: 50 } };
+const SHORT = { reconnect: { withinMs: 300, pausesMs: [20], sayMs: 200, stepMs: 200, quietMs: 60_000, pingMs: 50, stays: { pausesMs: [10], answerMs: 60_000, longMs: 60_000 } } };
 
 test("mounted: a sandbox that comes back with its folder unreadable is asked for the whole wait, then ended by its own run, and only then a new one starts", async (t) => {
   const w = await world(t, "mounted");
@@ -334,6 +336,109 @@ test("mounted: a sandbox with its folder unreadable whose delete is not confirme
   down = false;
   assert.equal((await call()).ok, true);
   assert.deepEqual([w.said.made, w.said.ended], [["c1", "c2"], ["c1"]]);
+});
+
+/** A claim whose first sandbox is lost and whose delete gets no answer while `down`; `stays`: how long its calls wait. */
+async function stuck(t, stays) {
+  const w = await world(t, "mounted");
+  const at = { down: true, asked: 0 };
+  w.said.releases = (id) => (id === "c1" && at.down ? ((at.asked += 1), no("vendor", "busy")) : undefined);
+  const stop = new AbortController();
+  const claimed = await w.claim(3, 1, { reconnect: { ...RECONNECT, stays }, signal: stop.signal });
+  await claimed.call();
+  /** One call: its answer, how long it took and how often it asked for the delete. */
+  const timed = async (options) => {
+    const [from, before] = [performance.now(), at.asked];
+    const answer = await claimed.call(options);
+    return { answer, ms: performance.now() - from, asked: at.asked - before };
+  };
+  return { ...w, ...claimed, at, stop, timed };
+}
+
+test("mounted: while the lost sandbox has not ended each call waits longer than the one before, the last pause repeats, and after a while the answer says how long it has been", async (t) => {
+  const w = await stuck(t, { pausesMs: [100, 300], answerMs: 60_000, longMs: 600 });
+  const booked = JSON.stringify(await w.intervals.forRun("run-1"));
+  const calls = [];
+  for (let n = 0; n < 4; n++) calls.push(await w.timed());
+  for (const [n, least] of [99, 299, 299, 299].entries()) assert.ok(calls[n].ms >= least, `call ${n + 1} took ${calls[n].ms} ms`);
+  assert.deepEqual(calls.map((one) => one.asked), [2, 2, 2, 2]);
+  for (const { answer } of calls) assert.match(answer.error.message, /This call did not run\./);
+  assert.match(calls[0].answer.error.message, /has not ended yet.*Try again shortly/);
+  assert.match(calls[3].answer.error.message, /has not ended for more than five minutes.*Don't keep trying now/);
+  assert.deepEqual(w.said.made, ["c1"]);
+  assert.equal(JSON.stringify(await w.intervals.forRun("run-1")), booked, "no computer's time is booked meanwhile");
+});
+
+test("mounted: calls made together share one wait, and go on in one new sandbox where the lost one ends meanwhile", async (t) => {
+  const w = await stuck(t, { pausesMs: [200], answerMs: 60_000, longMs: 60_000 });
+  const calls = [w.timed(), w.timed(), w.timed()];
+  setTimeout(() => (w.at.down = false), 50);
+  assert.deepEqual((await Promise.all(calls)).map((one) => one.answer.ok), [true, true, true]);
+  assert.deepEqual([w.said.made, w.said.ended], [["c1", "c2"], ["c1"]]);
+});
+
+test("mounted: a stop ends a call's wait for the lost sandbox at once", async (t) => {
+  const w = await stuck(t, { pausesMs: [30_000], answerMs: 60_000, longMs: 60_000 });
+  setTimeout(() => w.stop.abort(), 50);
+  const { answer, ms } = await w.timed();
+  assert.equal(answer.ok, false);
+  assert.ok(ms < 5_000, `it took ${ms} ms`);
+  assert.deepEqual(w.said.made, ["c1"]);
+});
+
+test("mounted: a claim that lets go while a call waits ends the wait at once and starts nothing, though the lost sandbox ends then", async (t) => {
+  const w = await stuck(t, { pausesMs: [30_000], answerMs: 60_000, longMs: 60_000 });
+  let released;
+  setTimeout(() => {
+    w.at.down = false;
+    released = w.answer.release();
+  }, 50);
+  const { answer, ms } = await w.timed();
+  assert.equal(answer.ok, false);
+  assert.ok(ms < 5_000, `it took ${ms} ms`);
+  await released;
+  assert.deepEqual([w.said.made, w.said.ended], [["c1"], ["c1"]]);
+});
+
+test("mounted: a delete that never answers: each call answers in its time all the same, a stop ends one at once, and the delete is asked once", async (t) => {
+  const w = await stuck(t, { pausesMs: [20], answerMs: 300, longMs: 60_000 });
+  let asked = 0;
+  w.said.releases = () => ((asked += 1), new Promise(() => {}));
+  for (let n = 0; n < 2; n++) {
+    const { answer, ms } = await w.timed();
+    assert.match(answer.error.message, /This call did not run\..*has not ended yet/);
+    assert.ok(ms >= 299 && ms < 5_000, `it took ${ms} ms`);
+  }
+  assert.deepEqual([asked, w.said.made], [1, ["c1"]]);
+  const long = await stuck(t, { pausesMs: [20], answerMs: 30_000, longMs: 60_000 });
+  long.said.releases = () => new Promise(() => {});
+  setTimeout(() => long.stop.abort(), 50);
+  const { answer, ms } = await long.timed();
+  assert.equal(answer.ok, false);
+  assert.ok(ms < 5_000, `it took ${ms} ms`);
+});
+
+test("mounted: a call stopped while it waits answers at once, and the wait goes on for the others", async (t) => {
+  const w = await stuck(t, { pausesMs: [500], answerMs: 60_000, longMs: 60_000 });
+  const own = new AbortController();
+  const [stopped, other] = [w.timed({ signal: own.signal }), w.timed()];
+  setTimeout(() => own.abort(), 50);
+  setTimeout(() => (w.at.down = false), 100);
+  const { answer, ms } = await stopped;
+  assert.deepEqual([answer.ok, answer.error.code], [false, "aborted"]);
+  assert.ok(ms < 400, `it took ${ms} ms`);
+  assert.equal((await other).answer.ok, true);
+  assert.deepEqual(w.said.made, ["c1", "c2"]);
+});
+
+test("mounted: a stop as the lost sandbox ends starts nothing for the call that waited", async (t) => {
+  const w = await stuck(t, { pausesMs: [20], answerMs: 60_000, longMs: 60_000 });
+  const before = w.at.asked;
+  // The delete after the wait is answered, and the stop comes with it.
+  w.said.releases = () => ((w.at.asked += 1) > before + 1 ? void w.stop.abort() : no("vendor", "busy"));
+  const { answer } = await w.timed();
+  assert.equal(answer.ok, false);
+  assert.deepEqual([w.said.made, w.said.ended], [["c1"], ["c1"]]);
 });
 
 for (const [whose, found, runs] of [
@@ -416,6 +521,89 @@ test("mounted: a tool call that had sent something to a sandbox that is somebody
     return client.call(...STAT);
   });
   assert.equal(error.message, "The computer was lost while this call ran. The call may have run in part, and it was not run again. Check what was done before you run it again. The lost computer is no longer this run's, so it was left as it is. The folder is used by one computer at a time, so no new one starts in this turn.");
+});
+
+/** What a shared disk that can't save answers an attach. */
+const LEFT = no("refused", "The shared disk save failed (archil sync exited 17).", { left: true });
+const UNSAVED = /[Ff]iles in (it|the lost computer) are not saved yet, so it was left running until its time is up\. The folder is used by one computer at a time, so no new one starts in this turn\. The next message tries again\./;
+for (const [last, attach] of [["at every look", () => LEFT], ["at the first look, and no answer after", (nth) => (nth === 1 ? LEFT : no("timeout", "no answer"))]]) {
+  test(`mounted: a sandbox that can't save its files ${last}: asked for the whole wait, then left running, never ended by this claim, with no second one and words that say so; the next claim's delete ends it`, async (t) => {
+    const w = await world(t, "mounted");
+    w.said.lists = true;
+    const looks = cutOnce(w.said, attach);
+    const { answer, call } = await w.claim(3, 1, SHORT);
+    assert.match((await call()).error.message, UNSAVED);
+    assert.ok(looks.length > 1, "asked again");
+    assert.ok(w.said.notes.some((note) => UNSAVED.test(note)), JSON.stringify(w.said.notes));
+    for (let i = 0; i < 2; i++) assert.match((await call()).error.message, UNSAVED);
+    await answer.release();
+    assert.deepEqual([w.said.made, w.said.ended], [["c1"], []]);
+    // Still not saved: the next claim's own delete of it is refused, and nothing is made beside it.
+    w.said.releases = () => LEFT;
+    await assert.rejects(w.claim(4, 1, SHORT), /could not start a sandbox computer: files in the computer from before are not saved yet, so it was left running until its time is up, and no new one was started\. The next message tries again/);
+    assert.ok(w.said.log.some((line) => /shared disk save failed/.test(line)), "its provider's words are in the log");
+    assert.deepEqual([w.said.made, w.said.ended], [["c1"], []]);
+    w.said.releases = () => undefined;
+    const next = await w.claim(5, 1, SHORT);
+    assert.equal((await next.call()).ok, true);
+    assert.deepEqual([w.said.made, w.said.ended], [["c1", "c2"], ["c1"]]);
+  });
+}
+
+test("mounted: a sandbox that can't save its files for a moment goes on, and is ended with its claim", async (t) => {
+  const w = await world(t, "mounted");
+  cutOnce(w.said, (nth) => (nth < 3 ? LEFT : undefined));
+  const { answer, call } = await w.claim(3, 1, SHORT);
+  await call();
+  assert.equal((await call()).ok, true);
+  assert.deepEqual([w.said.made, w.said.ended], [["c1"], []]);
+  await answer.release();
+  assert.deepEqual(w.said.ended, ["c1"]);
+});
+
+for (const [what, found] of [["its provider no longer has it", no("not_found", "no computer c1")], ["another disk is mounted in it", no("stale", "mount: read back another")]]) {
+  test(`mounted: a sandbox that couldn't save its files, and then ${what}: given up at once, and a new one starts`, async (t) => {
+    const w = await world(t, "mounted");
+    const looks = cutOnce(w.said, (nth) => (nth === 1 ? LEFT : found));
+    const { call } = await w.claim(3, 1, { reconnect: { ...SHORT.reconnect, withinMs: 20_000 } });
+    assert.equal((await call()).ok, false);
+    assert.equal(looks.length, 2, "not asked again");
+    assert.equal((await call()).ok, true);
+    assert.deepEqual([w.said.made, w.said.ended], [["c1", "c2"], ["c1"]]);
+  });
+}
+
+test("mounted: a sandbox that couldn't save its files and is somebody else's by then is said to be", async (t) => {
+  const w = await world(t, "mounted");
+  cutOnce(w.said, (nth) => (nth === 1 ? LEFT : no("refused", "labels", { standing: "other" })));
+  const { call } = await w.claim(3, 1, SHORT);
+  assert.match((await call()).error.message, /no longer this run's, so it was left as it is/);
+});
+
+test("mounted: the claim released while it waits for a sandbox that can't save its files: left as it is", async (t) => {
+  const w = await world(t, "mounted");
+  let looked;
+  const twice = new Promise((resolve) => (looked = resolve));
+  cutOnce(w.said, (nth) => (nth === 3 && looked(), LEFT));
+  const { answer, call } = await w.claim(3, 1, { reconnect: { ...SHORT.reconnect, withinMs: 20_000 } });
+  const cut = call();
+  await twice;
+  await answer.release();
+  assert.equal((await cut).ok, false);
+  assert.deepEqual([w.said.made, w.said.ended], [["c1"], []]);
+});
+
+test("mounted: a lost sandbox whose delete is held back for files that are not saved: no second one, and the call says so until it is ended", async (t) => {
+  const w = await world(t, "mounted");
+  cutOnce(w.said, () => UNREAD);
+  w.said.releases = (id) => (id === "c1" ? LEFT : undefined);
+  const { call } = await w.claim(3, 1, SHORT);
+  await call();
+  assert.match((await call()).error.message, /Files in the lost computer are not saved yet, so it has not been ended, .*Try again shortly/);
+  assert.deepEqual(w.said.made, ["c1"]);
+  w.said.releases = () => undefined;
+  assert.equal((await call()).ok, true);
+  assert.deepEqual([w.said.made, w.said.ended], [["c1", "c2"], ["c1"]]);
 });
 
 test("mounted: the disk refuses every write under the folder once its sandbox is somebody else's: the claim ends all the same, and takes its mount credential back", async (t) => {

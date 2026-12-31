@@ -146,6 +146,9 @@ export interface ProviderPolicy {
    *  turn's are: it takes no note of the host's, which waits for the next answer request. Read once for each, where its
    *  note would be placed. Absent: none is. */
   summarises?(body: Record<string, unknown>): boolean;
+  /** The messages the client sent the model while a turn ran, as `body` holds them, in their words (ModelRequest.sentInto).
+   *  Asked of an answer request alone. Absent: not told apart. */
+  sentInto?(body: Record<string, unknown>): readonly string[];
   /** The answers in a row at the end of the conversation in `body`, as its client sent it, whose tool calls all broke off
    *  (broken-calls.ts): past BROKEN_CALLS_MOST the request is refused unsent, and a turn's ends in BROKEN_CALLS. Absent:
    *  the client does not say which of its calls broke off, and none is counted. */
@@ -356,8 +359,9 @@ export interface ProviderPolicy {
 }
 
 /** A cut answer's figures as its policy ended it in the cut's words (ProviderPolicy.capCutAnswer): the output it
- *  reported at the cut, when it did, the run's cap, and the cap the words name. */
+ *  reported at the cut, when it did, and the limit and amounts named. */
 export interface CapCutSaid {
+  readonly limit?: "turn";
   readonly outputTokens?: number;
   readonly capUsd: number;
   readonly raiseToUsd: number;
@@ -909,6 +913,8 @@ export interface ModelProxyHooks {
   /** When a request's response has completed, with its usage, the ticket its `beforeRequest` returned, and how it ended
    *  (booking.ts), which the runner books it by: one rule for every path. */
   afterRequest(usage: ModelUsageReport, ticket?: unknown, ended?: Ended): Promise<void>;
+  /** As an admitted request leaves (ModelPort.leaves). */
+  leaves?(ticket?: unknown): void;
   /** When a paid request's response headers arrive, before its body: the ids they give it (`providerIdsOf`), so a
    *  request a crash cuts off after this point is known to have reached the provider, under those ids. */
   responded?(ids: Record<string, string>, ticket?: unknown): Promise<void>;
@@ -3063,6 +3069,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     res.once("close", onLeft);
     if (res.destroyed) onLeft();
     const offered = offeredTools(body);
+    const sentInto = answering && host === undefined ? policy.sentInto?.(body) : undefined;
     try {
       if (!route.free) ticket = await hooks.beforeRequest({
         signal: left.signal,
@@ -3091,6 +3098,8 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         ...(host === undefined ? {} : { host }),
         ...(conversation === undefined ? {} : { conversation }),
         ...(offered === undefined ? {} : { offered }),
+        ...(sentInto === undefined ? {} : { sentInto }),
+        ...(hooks.leaves ? { leaves: true as const } : {}),
         ...(options.route === undefined ? {} : { route: options.route }),
       });
     } catch (error) {
@@ -3303,7 +3312,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       // Sent with less output than it asked, limited to what the run's cap left: the cut is the cap's.
       const capCut = limit !== undefined && typeof ticket === "object" && ticket !== null ? capCutOf((ticket as { capCut?: unknown }).capCut) : undefined;
       if (capCut) stop = { ...stop, capCut };
-      say(`model proxy (${policy.id}): the provider cut the answer at its output limit${capCut ? " the run's cap limited it to" : ""}`);
+      say(`model proxy (${policy.id}): the provider cut the answer at its output limit${capCut?.limit === "turn" ? " the turn limited it to" : capCut ? " the run's cap limited it to" : ""}`);
       // The harness ends the turn: until it opens its next, the session's answer requests are refused.
       stopTold = "cut at the model's output limit";
       try {
@@ -3400,6 +3409,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       // A gateway's own fields go on the body only as it leaves: its bound, hold and limit above were fixed without them.
       const send = () => forward(`${origin}${route.upstreamPath ?? route.path}${query ? `?${query}` : ""}`, { method: route.method, headers, body: withGatewayFields(policy, sent, say), signal: controller.signal, heard: downstream.heard, inputRead, answeredError } as RequestInit);
       if (!route.free) atGateway.sent(controller);
+      if (!route.free) hooks.leaves?.(ticket);
       let upstream = await send();
       downstream.waitProvider();
       /** The host's words where it has no credential in a refused one's place (CredentialUnavailable that endsTurn). */
@@ -3507,7 +3517,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
           // the cap and the cap the words name.
           const cutSaid = (said: CapCutSaid) => {
             const figure = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
-            say(`model proxy (${policy.id}): cut`, { request: ownIndex, limit, ...(figure(said?.outputTokens) ? { outputTokens: said.outputTokens } : {}), ...(figure(said?.capUsd) ? { capUsd: said.capUsd } : {}), ...(figure(said?.raiseToUsd) ? { raiseToUsd: said.raiseToUsd } : {}) });
+            say(`model proxy (${policy.id}): cut`, { request: ownIndex, limit, ...(said?.limit === "turn" ? { cutLimit: said.limit } : {}), ...(figure(said?.outputTokens) ? { outputTokens: said.outputTokens } : {}), ...(figure(said?.capUsd) ? { capUsd: said.capUsd } : {}), ...(figure(said?.raiseToUsd) ? { raiseToUsd: said.raiseToUsd } : {}) });
           };
           upstream = policy.capCutAnswer(upstream, capCut, { path: route.path, body: plainPair?.body ?? body, cutSaid });
         } catch (error) {

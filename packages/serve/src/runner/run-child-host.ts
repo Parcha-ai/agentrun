@@ -37,6 +37,7 @@ import { dropLiveViewer, handoverAt, openViewerListener, putLiveViewer, viewerPu
 import { CALENDAR_EVENTS } from "../calendar/names.js";
 import { WAKE_TOOL } from "../wake-names.js";
 import { OFFLOAD_NEEDS_BASH, OFFLOAD_NOT_HERE, OFFLOAD_NOT_PAIRED, OFFLOAD_TOOL, offloadOn } from "../offload-names.js";
+import { KEEP_ENV } from "../env-switch.js";
 import { offloadCheckOf } from "../offload-check.js";
 import type { OffloadComputers } from "../workspace/offload-computer.js";
 import { guardResult } from "../result-guard.js";
@@ -135,7 +136,7 @@ import { logLine } from "../print.js";
 import { IMAGE_ENV } from "../place-offers.js";
 import { needsOwnUser } from "../harness-own-user.js";
 import { stepMarks, stepNow } from "../step-marks.js";
-import { type Held, type HeldComputerAsk, type HeldEmailSend, type HeldProjectCheckpoint, MONID_PART_CHARS } from "./held.js";
+import { keepNotesFor, type Held, type HeldComputerAsk, type HeldEmailSend, type HeldProjectCheckpoint, MONID_PART_CHARS } from "./held.js";
 import { heardComputerHold } from "./computer-journal.js";
 import { stopGrace } from "./process-close.js";
 import { FINAL_SYNC_MAX_MS } from "../workspace/synced-folder.js";
@@ -1898,13 +1899,16 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       });
     },
     offloadOffered: async () => mayUse(OFFLOAD_TOOL) && offloadOn(deps.env),
+    keepOffered: async () => deps.env?.[KEEP_ENV] === "1" && await held.offloadOffered(),
+    ...keepNotesFor(deps.env, store, claim.runId, cut, log),
     offloadCall: async (input, callId, signal, say) => {
       if (!(await held.offloadOffered())) throw new ClaimRefused(OFFLOAD_NOT_HERE);
-      const signals = [reads.signal, signal].filter((one) => one instanceof AbortSignal);
-      return accountCall(OFFLOAD_TOOL, input, callId, async (args) => {
+      const signals = [reads.signal, ...(isObject(input) && "keep" in input ? [reads.claimGone] : []), signal].filter((one) => one instanceof AbortSignal);
+      const clean = isObject(input) && ("keep" in input || "end" in input) ? cutDeep(input, cut) : input;
+      return accountCall(OFFLOAD_TOOL, clean, callId, async (args) => {
         const { offloadAsk, offloadRun } = await import("../workspace/offload-run.js");
         const no = (words: string) => forModel(`${OFFLOAD_TOOL}: ${words}`, { isError: true });
-        const ask = offloadAsk(args);
+        const ask = offloadAsk(args, ("keep" in args || "end" in args) && await held.keepOffered());
         if (typeof ask === "string") return no(ask);
         // A command there is a command of the run's: only where its own shell runs any with no ask and no rule on them.
         if (!mayUse("bash") || bashPolicyOf(revision.body.toolSettings) !== undefined || !(await plainlyAllowed(store, claim, revision, "bash"))) return no(OFFLOAD_NEEDS_BASH);
@@ -1913,9 +1917,17 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
         const own = claimedComputer?.computer;
         if (!claimedComputer?.offload || !own || (own.kind !== "sandbox" && (own.kind !== "desktop" || own.exec === false))) return no("this run has no computer with a folder to copy from.");
         const workspace = await store.runs.workspace(claim.runId);
+        if ("end" in ask) {
+          const { keptRead, requestEnd } = await import("../workspace/keep-computer.js");
+          const row = await keptRead(store.settings, claim.runId);
+          if (!row || row.name !== ask.end) return no(row ? "This run keeps " + row.name + "." : "This run has no kept computer.");
+          if (!await requestEnd(store.settings, claim.runId, "agent", row.id)) return no("The kept computer changed.");
+          return forModel("Ending " + ask.end + ".");
+        }
+        const context = { data: deps.data, workspace: workspace ?? null, call_id: typeof callId === "string" ? callId : "", ...(launch.caller ? { caller: launch.caller } : {}) };
         const check = offloadCheckOf(store.settings, sealKey, deps.data, { run_id: claim.runId, ...(workspace ? { workspace } : {}), ...(launch.caller ? { caller: launch.caller } : {}), ...(typeof callId === "string" ? { call_id: callId } : {}) });
-        const said = await offloadRun({ check, own: own.computer.client, root: (own.kind === "sandbox" ? own.machine?.folder : undefined) ?? COMPUTER_ROOT, second: claimedComputer.offload, redact: cut, ...(typeof say === "function" ? { say: (words: string) => say(words) } : {}), log: (line) => log(cut(line)), ...(signals.length ? { signal: AbortSignal.any(signals) } : {}) }, ask);
-        return forModel(said.text, said.isError ? { isError: true } : {});
+        const said = await offloadRun({ check, context, own: own.computer.client, root: (own.kind === "sandbox" ? own.machine?.folder : undefined) ?? COMPUTER_ROOT, second: claimedComputer.offload, redact: cut, ...(typeof say === "function" ? { say: (words: string) => say(words) } : {}), log: (line) => log(cut(line)), ...(signals.length ? { signal: AbortSignal.any(signals) } : {}) }, ask);
+        return forModel(said.text, { ...(said.isError ? { isError: true } : {}), ...(said.saved ? { details: { offloadSaved: said.saved } } : {}) });
       });
     },
     // After the claim's wake calls that came before it, so a wake one of them sets stands.
@@ -1955,7 +1967,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
         store,
         {
           ...deps.computerDeps, mode, noExec, settings: withArchilRegion(deps.computerDeps?.settings, made ?? (agentless ? await archilSettingsOf() : undefined), claimArchilEnv(deps.env)), workspace, sealKey, redact: cut,
-          recordings: { folder: recordingsFolder(deps.data, run.agentId, claim.runId), say: (words: string) => say?.(cut(words)), ...(made ? { keep: diskRecordings(() => made.disk, run.agentId, claim.runId) } : {}) },
+          recordings: { folder: recordingsFolder(deps.data, run.agentId, claim.runId), say: (words: string) => say?.(cut(words)), ...(made ? { keep: diskRecordings(() => made.disk, run.agentId, claim.runId, undefined, made.serverFiles) } : {}) },
           hadComputer: async () => (await ask.hadComputer()) === true,
           // The claim's computers' time metered by this runner's settings: on the runner's own ledger of the claim, and
           // on the run's ledger in its process beside it (heldComputeLedgers).

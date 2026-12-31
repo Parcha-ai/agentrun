@@ -34,7 +34,9 @@ export const OFFLOAD_SUMMARY = `Run one heavy command on a second, bigger comput
 export const OFFLOAD_DESCRIPTION = `Run one heavy command (a test suite, a build) on a second, bigger computer beside yours, and wait for it.
 Usually: { "size": 16, "command": "pnpm install && pnpm test" }.
 The git repository your folder is in is copied there first: files git tracks and new ones, with your uncommitted changes. What git ignores stays behind, so install dependencies in the command. Git's history goes along, with whatever was ever committed. Files that may hold secrets (.env, keys, .npmrc) stay behind too, and you are told which. The computer has none of your keys and is gone once the command ends, so nothing it changes comes back but what you name in files.
-You get the exit code and the end of the output; the whole log is saved under ${OFFLOAD_DIR}/ in your folder. It lives an hour at most, one at a time. Its time is billed to this run beside your own computer's, so use it for work that is slow here. If it is lost, the command is not run again: you are told.`;
+You get the exit code and the end of the output; the whole log is saved under ${OFFLOAD_DIR}/ in your folder. It lives an hour at most, one at a time. Its time is billed to this run beside your own computer's, so use it for work that is slow here. If it is lost, the command is not run again: you are told.
+To show the person a picture, bring it back with files and put ![what it shows](its path) in the answer.`;
 
 /** One call of it, as its runner reads it. */
-export type OffloadAsk = { readonly command: string; readonly size: OffloadSize; readonly folder?: string; readonly files: readonly string[] };
+export type Keep = { name: string; minutes: number; because: string };
+export type OffloadAsk = ({ readonly size: OffloadSize; readonly keep?: never } | { readonly keep: Keep; readonly size?: never }) & { readonly command: string; readonly folder?: string; readonly files: readonly string[] };

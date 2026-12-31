@@ -641,7 +641,8 @@ export class FolderSync {
 	/** The directories the last sync found empty by a listing of their own, by the mode and time each had then: one is asked
 	 *  for again once either moved, as whatever is made in it moves its time. */
 	#empty = new Map<string, string>();
-	/** Whether the last sync's listing left out what a folder holds, by the look at it since (#look, #goneFrom). */
+	/** Whether the last sync's listing left out what a folder holds, by the look at it since (#look, #goneFrom), or named a
+	 *  file that went before its read. */
 	#behind = false;
 	/** Told each time the sync under way got further (sync's `moved`); one sync at a time, so one is held. */
 	#moved: (() => void) | undefined;
@@ -1181,6 +1182,7 @@ export class FolderSync {
 			}
 		}
 
+		if (went.length > 0) this.#behind = true;
 		// Deletes, once every put landed, no listed file went before its read, no folder listed empty holds something by now,
 		// and no file is skipped: a moved file is never missing from both places.
 		let settledListing = failures.length === 0 && went.length === 0 && moving.size === 0 && filled.size === 0 && !rootFilled;
@@ -1269,7 +1271,8 @@ export class FolderSync {
 		}
 		const [first] = failures as [{ code: ComputerErrorCode; words: string }];
 		const shown = failures.slice(0, 3).map(({ words }) => words);
-		return fail(first.code, `${failures.length} of the folder's changes did not land, and are sent again at the next sync: ${shown.join("; ")}${failures.length > shown.length ? "; ..." : ""}${unkept === undefined ? "" : `; not saved: ${unkeptCount(unkept)}`}${paths.length > 0 ? `; ${unsavedWords(paths)}` : ""}`);
+		const words = `${failures.length} of the folder's changes did not land, and are sent again at the next sync: ${shown.join("; ")}${failures.length > shown.length ? "; ..." : ""}${unkept === undefined ? "" : `; not saved: ${unkeptCount(unkept)}`}${paths.length > 0 ? `; ${unsavedWords(paths)}` : ""}`;
+		return { ok: false, error: { code: first.code, message: words, unlanded: shown } };
 	}
 
 	/** `entries` deleted, SMALL_IN_FLIGHT at once: the files, then the directories a depth at a time, the deepest first. */
@@ -1406,10 +1409,12 @@ export class FolderSync {
 		}
 	}
 
-	/** Whether nothing is at `at` now, never following a link: what a read answered not_found for went since the listing. */
-	async #gone(at: string, signal?: AbortSignal): Promise<boolean> {
+	/** Whether the listed `entry`, for which a read answered not_found, is no longer at `at`, never following a link: nothing
+	 *  is there, or another file is (a program writes it and renames it away, over and over). */
+	async #gone(at: string, entry: FileEntry, signal?: AbortSignal): Promise<boolean> {
 		const stat = await this.#client.call("files.stat", { path: at, follow: false }, signal ? { signal } : {}).catch(() => undefined);
-		return stat !== undefined && !stat.ok && (stat.error.code === "not_found" || stat.error.code === "not_dir");
+		if (stat?.ok) return stat.value.type !== "file" || stat.value.size !== entry.size || stat.value.mtimeMs !== entry.mtimeMs;
+		return stat !== undefined && (stat.error.code === "not_found" || stat.error.code === "not_dir");
 	}
 
 	/** A grant of `bytes` from the budget, or undefined where the signal aborted while it waited. */
@@ -1428,8 +1433,8 @@ export class FolderSync {
 	 * whole, under a grant of its size; a larger one goes to the sink in pieces (`pieces`, where the sink takes them) under
 	 * a grant of SYNC_WINDOW_BYTES. A file gone when it is read (moved or removed since the listing, as a write's temporary
 	 * file is once it is moved into place) is no failure and writes nothing: the manifest keeps what it knew, and the call
-	 * that moved it syncs after it, from a listing of its own. A not_found for a file files.stat still finds fails as any
-	 * read does.
+	 * that moved it syncs after it, from a listing of its own. A not_found for a file files.stat still finds as it
+	 * was listed fails as any read does.
 	 */
 	async #pullFile(
 		path: string,
@@ -1452,7 +1457,7 @@ export class FolderSync {
 			if (release === undefined) return aborted();
 			try {
 				const read = await this.#client.call("files.read", { path: at, offset: 0, length: MAX_CHUNK_BYTES }, signal ? { signal } : {});
-				if (!read.ok) return read.error.code === "not_found" && (await this.#gone(at, signal)) ? went(path) : void failed(read.error.code, `${path}: ${read.error.message}`);
+				if (!read.ok) return read.error.code === "not_found" && (await this.#gone(at, entry, signal)) ? went(path) : void failed(read.error.code, `${path}: ${read.error.message}`);
 				this.#moved?.();
 				const body = Buffer.from(read.value.data, "base64");
 				// One that grew past a chunk since the listing is read as a tar, below.
@@ -1509,7 +1514,7 @@ export class FolderSync {
 		} catch (error) {
 			const done = await pulled.done;
 			if (refused) return void failed("limit", over);
-			if (!done.ok && done.error.code === "not_found" && (await this.#gone(at, signal))) return went(path);
+			if (!done.ok && done.error.code === "not_found" && (await this.#gone(at, entry, signal))) return went(path);
 			return void failed(done.ok ? "refused" : done.error.code, `${path}: ${error instanceof Error ? error.message : String(error)}`);
 		} finally {
 			// Let go before any pull again, which asks a grant of its own.

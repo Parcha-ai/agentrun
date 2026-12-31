@@ -15,14 +15,13 @@ import { streamingSandbox } from "./fixtures/streaming-sandbox.mjs";
 import { runFolder } from "../dist/workspace/index.js";
 import { agent, FAST_BEATS, follow, responsesEndpoint, serve, withEnv } from "./support.mjs";
 import { runEntries } from "./goes-on-support.mjs";
-import { hostedOn, keep, TAKEN } from "./run-wake-host-support.mjs";
-import { armed, fakeClock, LOOK_MS, until } from "./trigger-support.mjs";
+import { hostedOn } from "./run-wake-host-support.mjs";
+import { until } from "./trigger-support.mjs";
 import { momentOverStore } from "../dist/store-view.js";
 import { windDownOf } from "../dist/end-evidence.js";
-import { message, raiseCap, WAITS_ON_A_PERSON } from "../dist/runs-over-store.js";
+import { message, raiseCap } from "../dist/runs-over-store.js";
 import { KINDS } from "../dist/runner/journal-kinds.js";
 import { teamCall } from "../dist/runner/team-rows.js";
-import { teamWakeId } from "../dist/team-workers.js";
 import { startRowId } from "../dist/team.js";
 import { CAP_WRAPUP } from "../dist/timeline/index.js";
 
@@ -162,6 +161,22 @@ test("a message to a run at work takes no figure: 422 and nothing written; a fig
   assert.equal((await at.rows(runId)).length, 1);
 });
 
+test("a message cannot lower the cap of a turn at work", async (t) => {
+  const at = await behindGateway(t);
+  const id = await at.start();
+  const release = Promise.withResolvers();
+  at.state.wait = release.promise;
+  try {
+    assert.equal((await at.send(id)).status, 202);
+    await until(() => at.posts() === 2, 20_000, "turn working");
+    assert.equal((await at.send(id, { max_cost_usd: 4 })).status, 409);
+    assert.equal((await at.rows(id)).length, 1);
+  } finally {
+    release.resolve();
+  }
+  assert.equal((await at.settle(id)).cost.cap_usd, 5);
+});
+
 test("a run with no cap takes no figure", { timeout: 300_000 }, async (t) => {
   const at = await behindGateway(t, { cap: 0 });
   const runId = await at.start();
@@ -227,11 +242,11 @@ for (const paused of [true, false]) {
 }
 
 /** Another server accepted these words at the read, but has yet to write their steer. */
-async function holdMessage(at, runId) {
+async function holdMessage(at, runId, options) {
   const entered = Promise.withResolvers(), write = Promise.withResolvers();
   const content = "Count the green cups.";
   const late = message(at.store, await momentOverStore(at.store, runId), content, {
-    beside: at.beside, beforeSubmit: () => { entered.resolve(); return write.promise; },
+    ...options, beside: at.beside, beforeSubmit: () => { entered.resolve(); return write.promise; },
   });
   await Promise.race([entered.promise, late]);
   return async () => {
@@ -241,12 +256,15 @@ async function holdMessage(at, runId) {
   };
 }
 
-for (const working of [false, true]) {
-  test(`a message read ${working ? "at work" : "at a turn pause"} and written at a new turn pause clears the spent figure`, { timeout: 300_000 }, async (t) => {
-    const at = await behindGateway(t);
+for (const how of ["at a turn pause", "at work", "any mode without a receipt", "steer", "keyed steer", "raise at work"]) {
+  test(`a write racing a new turn pause clears the spent figure only for an opener: ${how}`, { timeout: 300_000 }, async (t) => {
+    const entered = Promise.withResolvers(), write = Promise.withResolvers();
+    const at = await behindGateway(t, { beforeSubmit: (_, text) => {
+      if (text === "Late steer") { entered.resolve(); return write.promise; }
+    } });
     const runId = await at.start();
-    let send;
-    if (!working) {
+    let send, late, moment;
+    if (how === "at a turn pause") {
       assert.equal((await at.send(runId, { max_turn_cost_usd: NONE })).status, 202);
       waitsAtTurn(await at.settle(runId), NONE);
       await until(async () => (await at.store.runs.get(runId)).runner === null, 60_000, "the parking claim released");
@@ -258,12 +276,31 @@ for (const working of [false, true]) {
     try {
       assert.equal((await at.send(runId, { max_turn_cost_usd: TURN })).status, 202);
       await until(() => at.posts() === 2, 60_000, "the new turn at work");
-      if (working) send = await holdMessage(at, runId);
+      if (how.endsWith("steer") || how.startsWith("any")) for (const row of await at.store.runners.live(60_000)) await at.store.runners.put({ ...row, version: "1.0.0" });
+      if (how.endsWith("steer")) {
+        late = at.send(runId, { content: "Late steer", expect_mode: "steer" }, how === "steer" ? {} : { "Idempotency-Key": "late" });
+        await Promise.race([entered.promise, late.then((r) => assert.fail(JSON.stringify(r.body)))]);
+      } else if (how === "raise at work") moment = await momentOverStore(at.store, runId);
+      else send ??= await holdMessage(at, runId, how === "at work" ? {} : { steerOnly: true, anyMode: true });
     } finally {
       answer.resolve();
     }
     waitsAtTurn(await at.settle(runId), TURN);
     await until(async () => (await at.store.runs.get(runId)).runner === null, 60_000, "the parking claim released");
+    if (late || moment) {
+      const before = await at.rows(runId), waiting = await at.read(runId);
+      write.resolve();
+      if (late) {
+        const { status, body } = await late;
+        assert.deepEqual([status, body.error?.details], [412, { reason: "mode_not_expected", mode: "follow_up" }]);
+        assert.deepEqual(await at.rows(runId), before);
+      } else {
+        assert.equal((await raiseCap(at.store, moment, 6)).resumed, false);
+        await stillPaused(at, runId, waiting, 6);
+      }
+      assert.deepEqual((await at.read(runId)).pending, waiting.pending);
+      send = await holdMessage(at, runId);
+    }
     const words = await send();
     assert.equal((await at.rows(runId)).at(-1).max_turn_cost_usd, null);
     assert.equal((await at.settle(runId, () => at.posts() === 3)).status, "completed");
@@ -402,7 +439,7 @@ for (const approval of [false, true]) {
   });
 }
 
-for (const opening of ["the next message", "a delivery", "the run's own turn"]) {
+for (const opening of ["the next message", "a delivery", "the run's own turn", "a turn under an earlier figure"]) {
   test(`a figure kept for a message withdrawn by a stop does not bind ${opening}`, { timeout: 300_000 }, async (t) => {
     const release = Promise.withResolvers();
     let stopped = false;
@@ -434,6 +471,12 @@ for (const opening of ["the next message", "a delivery", "the run's own turn"]) 
       },
     });
     const runId = await at.start();
+    const earlier = opening === "a turn under an earlier figure";
+    if (earlier) {
+      at.state.usage.input = 10_000;
+      assert.equal((await at.send(runId, { max_turn_cost_usd: TURN })).status, 202);
+      assert.equal((await at.settle(runId)).status, "completed");
+    }
     try {
       assert.equal((await at.send(runId, { max_turn_cost_usd: 0.5 })).status, 202);
       await until(async () => (await runEntries(at.store, runId)).some((e) => e.kind === KINDS.turnFigure && e.data.usd === 0.5),
@@ -445,8 +488,16 @@ for (const opening of ["the next message", "a delivery", "the run's own turn"]) 
       release.resolve();
     }
     await until(async () => (await at.store.runs.get(runId)).state === "stopped", 20_000, "stopped before placement");
-    const refused = (await at.store.commands(runId, 0)).find((row) => row.kind === "steer");
+    const refused = (await at.store.commands(runId, 0)).findLast((row) => row.kind === "steer");
     assert.ok(refused.refused);
+    if (earlier) {
+      await message(at.store, await momentOverStore(at.store, runId), "Wake.", { answers: false, own: true });
+      const wake = await at.settle(runId);
+      waitsAtTurn(wake, TURN);
+      assert.ok(wake.pending.spent_usd >= ONE);
+      assert.equal(at.posts(), 2, "the earlier turn spent the room for this request");
+      return;
+    }
     assert.equal(at.posts(), 1);
     // Exercise the runner's restore path too: the run's own message carries no clear.
     at.state.usage.input = 49_900;
@@ -459,6 +510,75 @@ for (const opening of ["the next message", "a delivery", "the run's own turn"]) 
     assert.equal(done.status, "completed", JSON.stringify(done.pending ?? done.error));
     assert.equal(at.posts(), 3, "the second request fits the run cap alone");
     assert.equal((await runEntries(at.store, runId)).findLast((e) => e.kind === KINDS.turnFigure).data.usd, undefined);
+  });
+}
+
+for (const crash of [false, true]) {
+  test(`a refused plain message leaves the turn pause and its spend intact${crash ? " across a lost runner" : ""}`, async (t) => {
+    let lose = crash;
+    const at = await behindGateway(t, {
+      runnerTiming: { leaseMs: 3_000, renewEveryMs: 500, stopMarginMs: 500 },
+      watchRunnerLoop(loop) {
+        const command = loop.command.bind(loop);
+        loop.command = async (row) => {
+          if (row.body.text !== "Missing file") return command(row);
+          // Delivery waits for the session, so the claim has already kept this clear.
+          await until(async () => (await runEntries(at.store, id)).some((e) => e.kind === KINDS.turnFigure && e.data.command === row.id && e.data.opens), 10_000, "clear kept");
+          if (lose) {
+            lose = false;
+            await at.crashRunner();
+            return { later: "lost" };
+          }
+          return { refused: "the message names no such file" };
+        };
+      },
+    });
+    const id = await at.start();
+    at.state.call = UNKNOWN_TOOL;
+    assert.equal((await at.send(id, { max_turn_cost_usd: TURN })).status, 202);
+    const waiting = await at.settle(id);
+    waitsAtTurn(waiting, TURN);
+    await until(async () => (await at.store.runs.get(id)).runner === null, 20_000, "released");
+    assert.equal((await at.send(id, { content: "Missing file" })).status, 202);
+    await until(async () => (await at.store.commands(id, 0)).at(-1).refused && (await at.store.runs.get(id)).runner === null, 20_000, "refused");
+    const after = await at.read(id);
+    assert.deepEqual(after.pending, waiting.pending);
+    assert.equal(at.posts(), 2);
+    assert.equal((await at.send(id)).status, 202);
+    assert.equal((await at.settle(id, () => at.posts() === 3)).status, "completed");
+  });
+}
+
+for (const later of ["raise", "steer"]) {
+  test(`a later ${later} keeps its figure when the first message is refused`, async (t) => {
+    const at = await behindGateway(t, { watchRunnerLoop(loop) {
+      const command = loop.command.bind(loop);
+      loop.command = async (row) => {
+        if (row.body.max_turn_cost_usd !== 0.5) return command(row);
+        await until(async () => (await runEntries(at.store, id)).some((e) => e.kind === KINDS.turnFigure && e.data.command === row.id), 10_000, "first figure kept");
+        const body = later === "raise" ? { capUsd: 6 } : { text: "Second", message_id: "second" };
+        const next = await at.store.command(id, { kind: later, body: { ...body, max_turn_cost_usd: TURN } });
+        // Put the raise through before delivery records the refusal. A second message waits for that refusal.
+        if (later === "raise") await command(next);
+        return { refused: WITHDRAWN_BY_STOP };
+      };
+    } });
+    const id = await at.start();
+    assert.equal((await at.send(id, { max_turn_cost_usd: 1 })).status, 202);
+    assert.equal((await at.settle(id)).status, "completed");
+    at.state.call = UNKNOWN_TOOL;
+    assert.equal((await at.send(id, { max_turn_cost_usd: 0.5 })).status, 202);
+    await until(async () => (await at.store.commands(id, 0)).at(-2)?.refused && (await at.store.runs.get(id)).runner === null, 20_000, "first refused");
+    if (later === "raise") {
+      assert.equal((await at.read(id)).cost.cap_usd, 6);
+      await message(at.store, await momentOverStore(at.store, id), "Wake.", { answers: false, own: true });
+    }
+    const waiting = await at.settle(id);
+    waitsAtTurn(waiting, TURN);
+    assert.equal(at.posts(), 3);
+    const figures = (await runEntries(at.store, id)).filter((e) => e.kind === KINDS.turnFigure);
+    assert.deepEqual(figures.map((e) => e.data.usd), [1, 0.5, TURN]);
+    assert.ok(Math.abs(figures.at(-1).data.fromUsd - 0.2) < 0.00001);
   });
 }
 
@@ -482,6 +602,50 @@ test("pi settles a refused first request and a later turn pause before asking th
   assert.equal(at.gw.requests.filter((r) => r.method === "POST" && r.raw.includes("Answer with the bird now.")).length, 1);
 });
 
+for (const raiseFirst of [true, false]) {
+  test(`queued at a turn pause: ${raiseFirst ? "a raise then a message" : "a message then a raise"}`, { timeout: 300_000 }, async (t) => {
+    const at = await behindGateway(t);
+    const id = await at.start();
+    assert.equal((await at.send(id, { max_turn_cost_usd: NONE })).status, 202);
+    waitsAtTurn(await at.settle(id), NONE);
+    await at.closeRunner();
+
+    const words = "Name the bird in the marsh.";
+    const say = () => at.send(id, { content: words, ...(raiseFirst ? {} : { max_turn_cost_usd: TURN }) });
+    const raise = () => at.raise(id, { max_cost_usd: 6 });
+    for (const act of raiseFirst ? [raise, say] : [say, raise]) {
+      const { status, body } = await act();
+      if (act === say) assert.deepEqual([status, body.mode], [202, "follow_up"]);
+      else assert.deepEqual([status, body.resumed, body.message_id], [200, false, undefined]);
+      const view = await at.read(id);
+      if (raiseFirst && act === raise) waitsAtTurn(view, NONE);
+      else assert.deepEqual([view.status, view.pending], ["working", null]);
+    }
+    const pair = (await at.store.commands(id, 0)).slice(-2);
+    assert.deepEqual(pair.map((row) => row.takenAt), [null, null]);
+    assert.equal(pair.find((r) => r.kind === "steer").body.max_turn_cost_usd, raiseFirst ? null : TURN);
+    assert.ok(!("max_turn_cost_usd" in pair.find((r) => r.kind === "raise").body));
+
+    await at.stop();
+    if (!raiseFirst) at.state.call = UNKNOWN_TOOL;
+    const server = await serve(t, { data: at.data, faux: undefined });
+    const back = acts(server.api, () => server.store);
+    const after = await back.settle(id, () => at.posts() > 1);
+    assert.equal(after.cost.cap_usd, 6);
+    const requests = at.gw.requests.filter((r) => r.method === "POST").slice(1);
+    assert.equal(requests.map((r) => r.raw).join("").split(words).length - 1, 1);
+    if (raiseFirst) {
+      assert.equal(after.status, "completed");
+      assert.equal(requests.length, 1, "only the message opened a turn");
+    } else {
+      waitsAtTurn(after, TURN);
+      assert.equal(requests.length, 1, "the cap-only raise kept the opener's figure");
+    }
+    const taken = (await server.store.commands(id, 0)).slice(-2);
+    assert.ok(taken.every((row) => row.takenAt !== null && row.refused === null));
+  });
+}
+
 test("a raise at the run's cap keeps the turn's figure and what the turn has spent", { timeout: 300_000 }, async (t) => {
   const at = await behindGateway(t);
   const cap = ONE + TURN;
@@ -504,19 +668,14 @@ test("a raise at the run's cap keeps the turn's figure and what the turn has spe
   assert.equal("max_turn_cost_usd" in (await at.rows(runId)).at(-1), false);
 });
 
-test("a raise where both limits meet clears the turn's figure and resumes under the raised cap", { timeout: 300_000 }, async (t) => {
-  const at = await behindGateway(t);
-  const runId = await at.start({ max_cost_usd: TURN });
-  const figure = TURN - (await at.read(runId)).cost.usd;
-  assert.equal((await at.send(runId, { max_turn_cost_usd: figure })).status, 202);
-  waitsAtTurn(await at.settle(runId), figure);
-  assert.equal(at.posts(), 1);
-  const raised = await at.raise(runId, { max_cost_usd: 5 });
-  assert.deepEqual([raised.status, raised.body.resumed], [200, true]);
-  const after = await at.settle(runId, () => at.posts() === 2);
-  assert.deepEqual([after.status, after.cost.cap_usd], ["completed", 5]);
-  assert.equal((await at.rows(runId)).at(-1).max_turn_cost_usd, null);
-});
+async function stillPaused(at, id, waiting, cap) {
+  const retry = await at.raise(id, { max_cost_usd: cap });
+  assert.deepEqual([retry.status, retry.body.resumed, retry.body.message_id], [200, false, undefined]);
+  const view = await at.read(id);
+  assert.deepEqual([view.cost.cap_usd, view.pending], [cap, waiting.pending]);
+  assert.equal((await at.rows(id)).filter((r) => r.capUsd === cap).length, 1);
+  assert.equal(await at.store.claim(id, "another", { leaseMs: 30_000 }), null);
+}
 
 test("a raise at the run's cap can replace the turn's figure", { timeout: 300_000 }, async (t) => {
   const at = await behindGateway(t);
@@ -531,24 +690,30 @@ test("a raise at the run's cap can replace the turn's figure", { timeout: 300_00
   assert.equal(at.posts(), 1, "the replacement figure stops the next request");
 });
 
-for (const [name, body, limit] of [["with a figure holds the turn to it", { max_cost_usd: 6, max_turn_cost_usd: NONE }, "turn"], ["without one holds it to the cap alone", { max_cost_usd: 6 }, undefined]]) {
-  test(`at the turn's figure, a raise ${name}`, { timeout: 300_000 }, async (t) => {
+for (const how of ["with a figure", "without one", "where both limits meet"]) {
+  test(`at the turn's figure, a raise ${how} resumes only with a new figure`, { timeout: 300_000 }, async (t) => {
     const at = await behindGateway(t);
-    const runId = await at.start();
-    assert.equal((await at.send(runId, { max_turn_cost_usd: NONE })).status, 202);
-    waitsAtTurn(await at.settle(runId), NONE);
+    const tie = how === "where both limits meet", replace = how === "with a figure";
+    const id = await at.start(tie ? { max_cost_usd: TURN } : {});
+    const figure = tie ? TURN - (await at.read(id)).cost.usd : NONE;
+    assert.equal((await at.send(id, { max_turn_cost_usd: figure })).status, 202);
+    const waiting = await at.settle(id);
+    waitsAtTurn(waiting, figure);
     assert.equal(at.posts(), 1);
-    const raised = await at.raise(runId, body);
-    assert.deepEqual([raised.status, raised.body.resumed], [200, true], JSON.stringify(raised.body));
-    const after = await at.settle(runId, () => at.posts() === 2 || limit !== undefined);
-    if (limit) {
-      await until(async () => (await at.read(runId)).status === "input_required" && (await at.read(runId)).cost.cap_usd === 6, 60_000, "waits again");
-      waitsAtTurn(await at.read(runId), NONE);
-      assert.equal(at.posts(), 1);
+    await until(async () => (await at.store.runs.get(id)).runner === null, 60_000, "parked");
+    const raised = await at.raise(id, { max_cost_usd: 6, ...(replace ? { max_turn_cost_usd: NONE } : {}) });
+    assert.deepEqual([raised.status, raised.body.resumed], [200, replace]);
+    if (replace) {
+      await until(async () => (await at.read(id)).status === "input_required" && (await at.read(id)).cost.cap_usd === 6, 60_000, "waits again");
+      waitsAtTurn(await at.read(id), NONE);
     } else {
-      assert.equal(after.status, "completed", JSON.stringify(after));
-      assert.equal(after.cost.cap_usd, 6);
+      assert.equal(raised.body.message_id, undefined);
+      await stillPaused(at, id, waiting, 6);
+      assert.equal((await at.raise(id, { max_cost_usd: 7, max_turn_cost_usd: TURN })).body.resumed, true);
+      const after = await at.settle(id, () => at.posts() === 2);
+      assert.deepEqual([after.status, after.cost.cap_usd], ["completed", 7]);
     }
+    assert.equal(at.posts(), replace ? 1 : 2);
   });
 }
 
@@ -648,14 +813,19 @@ for (const harness of ["pi", "claude-agent"]) {
   });
 }
 
-test("a server that takes the field says so", { timeout: 300_000 }, async (t) => {
-  await serverStoreOnTarget();
-  const server = await serve(t);
-  const { body } = await server.api("GET", "/capabilities");
-  assert.equal(body.features.messages.turn_cost, true);
+test("a trigger firing with max_turn_cost_usd writes nothing and leaves the firing available", { timeout: 300_000 }, async (t) => {
+  const at = await asleep(t);
+  const wake = await at.hand();
+  const before = await at.store().commands(at.runId, 0);
+  const fired = await at.fired(wake.trigger_id);
+  const refused = await at.bring(wake, { max_turn_cost_usd: TURN });
+  assert.deepEqual([refused.status, refused.body.error?.fields?.[0]?.field], [422, "max_turn_cost_usd"]);
+  assert.deepEqual(await at.store().commands(at.runId, 0), before);
+  assert.deepEqual(await at.fired(wake.trigger_id), fired);
+  assert.equal((await at.bring(wake)).status, 202);
 });
 
-// A host delivers the run's wakes: the delivery may carry the figure.
+// A host delivers the run's wakes.
 const hosted = hostedOn(serverStoreOnTarget);
 async function asleep(t, { cap = 5, ...options } = {}) {
   const gateway = await gatewayFor(t, { harness: options.definition?.harness });
@@ -671,22 +841,23 @@ async function asleep(t, { cap = 5, ...options } = {}) {
   };
   /** The host's delivery of what it was handed, with `more` beside it. */
   const bring = (sent, more = {}) => at.api("POST", `/runs/${sent.run_id}/messages`, { content: sent.input.content, trigger_firing: { trigger_id: sent.trigger_id, firing_id: sent.firing_id }, ...more });
-  const deliver = async (more) => bring(await hand(), more);
-  return { ...at, ...gateway, ...acts(at.api, at.store, { key: null }), runId, hand, bring, deliver };
+  return { ...at, ...gateway, ...acts(at.api, at.store, { key: null }), runId, hand, bring };
 }
 
 // Hold the claim after the pause is visible, while it can still read commands. Holding release alone misses
 // this window because the runner has already stopped delivery by then.
-function holdTurnPause() {
+function holdTurnPause(beforeCommit = false) {
+  const started = Promise.withResolvers();
   const handed = Promise.withResolvers(), letGo = Promise.withResolvers();
   let parking = false, releasing = false;
   return {
+    started: started.promise,
     releasing: () => releasing,
     watchRunnerLoop(loop) {
       const command = loop.command.bind(loop);
       loop.command = (row) => {
         const outcome = command(row);
-        if (parking && row.kind === "steer") handed.resolve();
+        if (parking && row.kind === (beforeCommit ? "raise" : "steer")) handed.resolve();
         return outcome;
       };
     },
@@ -697,7 +868,11 @@ function holdTurnPause() {
         const commit = opened.commit.bind(opened);
         opened.commit = async (batches, ...rest) => {
           const pause = batches.flat().some((write) => write.type === "entry" && write.value.kind === KINDS.budget);
-          if (pause) parking = true;
+          if (pause) {
+            parking = true;
+            started.resolve();
+            if (beforeCommit) await handed.promise;
+          }
           const result = await commit(batches, ...rest);
           if (pause) await handed.promise;
           return result;
@@ -717,7 +892,35 @@ function holdTurnPause() {
   };
 }
 
-for (const [name, delivery, figure] of [["a message without a figure", false, undefined], ["a message with a figure", false, TURN], ["a delivery that answers nothing", true, TURN]]) {
+test("a cap-only raise while parking wakes one claim which takes it and parks at the same turn figure", { timeout: 300_000, skip: noSetpriv }, async (t) => {
+  const hold = holdTurnPause(true);
+  const at = await asleep(t, { watchRunnerStore: hold.watchRunnerStore, watchRunnerLoop: hold.watchRunnerLoop, definition: { harness: "claude-agent" } });
+  const id = at.runId;
+  const run = () => at.store().runs.get(id);
+  const raise = async () => (await at.store().commands(id, 0)).findLast((row) => row.kind === "raise");
+  const before = at.posts();
+  let epoch;
+  try {
+    assert.equal((await at.send(id, { max_turn_cost_usd: NONE })).status, 202);
+    await hold.started;
+    epoch = (await run()).epoch;
+    const sent = await at.raise(id, { max_cost_usd: 6 });
+    assert.deepEqual([sent.status, sent.body.resumed], [200, false]);
+    await until(hold.releasing, 60_000, "the parking claim reached release");
+    assert.equal((await raise()).takenAt, null);
+  } finally {
+    hold.resume();
+  }
+  await until(async () => (await raise()).takenAt !== null && (await run()).runner === null, 60_000, "raised and parked");
+  const view = await at.read(id);
+  waitsAtTurn(view, NONE);
+  assert.deepEqual([view.cost.cap_usd, view.pending.spent_usd, at.posts()], [6, 0, before]);
+  assert.equal((await run()).epoch, epoch + 3, "release, one claim and its release");
+  assert.equal((await runEntries(at.store(), id)).filter((entry) => entry.kind === KINDS.budget).length, 1);
+  assert.equal(await at.store().claim(id, "another", { leaseMs: 30_000 }), null);
+});
+
+for (const [name, delivery, figure] of [["a message without a figure", false, undefined], ["a message with a figure", false, TURN]]) {
   test(`before the parking claim releases a turn pause, ${name} opens the next turn`, { timeout: 300_000, skip: noSetpriv }, async (t) => {
     const hold = holdTurnPause();
     const at = await asleep(t, { watchRunnerStore: hold.watchRunnerStore, watchRunnerLoop: hold.watchRunnerLoop, definition: { harness: "claude-agent" } });
@@ -748,91 +951,6 @@ for (const [name, delivery, figure] of [["a message without a figure", false, un
   });
 }
 
-test("a wake delivered with a figure is held to it; at a wait at the figure one without it still waits, one with it goes on", { timeout: 300_000 }, async (t) => {
-  const at = await asleep(t);
-  at.state.call = UNKNOWN_TOOL;
-  const first = await at.deliver({ max_turn_cost_usd: TURN });
-  assert.equal(first.status, 202, JSON.stringify(first.body));
-  const waiting = await at.settle(at.runId, async () => (await at.read(at.runId)).pending?.kind === "budget");
-  waitsAtTurn(waiting, TURN);
-  assert.equal(at.posts(), 2);
-  // A wake that comes due while the run waits there is handed to the host too.
-  const wake = await at.hand();
-  const without = await at.bring(wake);
-  assert.equal(without.status, 409, JSON.stringify(without.body));
-  waitsAtTurn(await at.read(at.runId), TURN);
-  assert.equal(at.posts(), 2);
-  const withOne = await at.bring(wake, { max_turn_cost_usd: TURN });
-  assert.equal(withOne.status, 202, JSON.stringify(withOne.body));
-  const done = await at.settle(at.runId, () => at.posts() === 3);
-  assert.equal(done.status, "completed", JSON.stringify(done));
-});
-
-test("a wake that came due while the turn was at work is handed to the host once the run waits at the turn's figure", { timeout: 300_000 }, async (t) => {
-  const at = await asleep(t);
-  let answer;
-  at.state.wait = new Promise((resolve) => (answer = resolve));
-  at.state.call = UNKNOWN_TOOL;
-  assert.equal((await at.send(at.runId, { max_turn_cost_usd: TURN })).status, 202);
-  await until(() => at.posts() === 2, 60_000, "the turn's request is out");
-  await at.wake("during", { due: at.clock.now() + 60_000 });
-  await at.on(at.clock.now() + 60_000);
-  assert.equal(at.hands().length, 0, "a run at work is handed no wake");
-  answer();
-  waitsAtTurn(await at.settle(at.runId, async () => (await at.read(at.runId)).pending?.kind === "budget"), TURN);
-  // The next look at what waits.
-  await at.on(at.clock.now() + LOOK_MS, 1);
-  const brought = await at.bring(at.hands()[0], { max_turn_cost_usd: TURN });
-  assert.equal(brought.status, 202, JSON.stringify(brought.body));
-  assert.equal((await at.settle(at.runId, () => at.posts() === 3)).status, "completed");
-});
-
-test("the same wake goes to the host once at each turn pause", { timeout: 300_000 }, async (t) => {
-  const at = await asleep(t);
-  const pause = async () => {
-    const epoch = (await at.store().runs.get(at.runId)).epoch;
-    assert.equal((await at.send(at.runId, { max_turn_cost_usd: NONE })).status, 202);
-    await until(async () => {
-      const run = await at.store().runs.get(at.runId);
-      return run.epoch > epoch && run.state === "parked" && run.runner === null;
-    }, 60_000, "parked at a fresh pause");
-    waitsAtTurn(await at.read(at.runId), NONE);
-  };
-  await pause();
-  const wake = await at.hand();
-  await until(async () => (await at.fired(wake.trigger_id))[0]?.startBy != null, 10_000, "handed to host");
-  await at.on((await at.fired(wake.trigger_id))[0].startBy + 1);
-  await at.on(at.clock.now() + LOOK_MS);
-  assert.equal(at.hands().length, 1, "expiry does not repeat the offer at this pause");
-  await pause();
-  await at.on(at.clock.now() + LOOK_MS, 2);
-  assert.deepEqual(at.hands().map((hand) => hand.firing_id), [wake.firing_id, wake.firing_id]);
-});
-
-test("a host that could not take the wake at a wait at the figure is asked again", { timeout: 300_000 }, async (t) => {
-  const at = await asleep(t);
-  assert.equal((await at.send(at.runId, { max_turn_cost_usd: NONE })).status, 202);
-  waitsAtTurn(await at.settle(at.runId), NONE);
-  at.host.say = keep(60);
-  await at.wake("kept", { due: at.clock.now() + 60_000 });
-  await at.on(at.clock.now() + 60_000, 1);
-  at.host.say = TAKEN;
-  await at.on(at.clock.now() + 60_000, 2);
-  const brought = await at.bring(at.hands()[1], { max_turn_cost_usd: TURN });
-  assert.equal(brought.status, 202, JSON.stringify(brought.body));
-});
-
-test("a wait at the run's cap is opened by no delivery, a figure or not", { timeout: 300_000 }, async (t) => {
-  const at = await asleep(t, { cap: TURN });
-  // Handed while the run was asleep: a run that waits is handed none.
-  const wake = await at.hand();
-  assert.equal((await at.send(at.runId)).status, 202);
-  assert.equal((await at.settle(at.runId, async () => (await at.read(at.runId)).pending?.kind === "budget")).pending?.kind, "budget");
-  const refused = await at.bring(wake, { max_turn_cost_usd: 1 });
-  assert.equal(refused.status, 409, JSON.stringify(refused.body));
-  assert.equal(at.posts(), 1);
-});
-
 const bird = { name: "ask_person", input: { question: "Which bird?" } };
 const pauseQuestion = (at) => at.api("POST", `/runs/${at.runId}/stop?pause=question`);
 
@@ -848,24 +966,6 @@ async function pausedQuestion(at) {
   assert.deepEqual(pending, { ...asked.pending, kind: "stopped", pause: "question" });
   return pending;
 }
-
-test("a wake with a figure cannot answer a question the host paused", { timeout: 300_000 }, async (t) => {
-  const at = await asleep(t, { definition: { tools: ["ask_person"] } });
-  const wake = await at.hand();
-  const question = await pausedQuestion(at);
-  const before = await at.store().commands(at.runId, 0);
-  const refused = await at.bring(wake, { max_turn_cost_usd: TURN });
-  assert.equal(refused.status, 409, JSON.stringify(refused.body));
-  assert.deepEqual((await at.read(at.runId)).pending, question);
-  assert.deepEqual(await at.store().commands(at.runId, 0), before);
-  assert.equal(at.posts(), 2);
-  assert.deepEqual((await at.fired(wake.trigger_id)).map((f) => f.state.kind), ["awaiting_host_delivery"]);
-  const answer = await at.send(at.runId, { content: "An egret." });
-  assert.deepEqual([answer.status, answer.body.mode], [202, "answer"]);
-  assert.equal((await at.settle(at.runId)).status, "completed");
-  assert.equal((await at.bring(wake, { max_turn_cost_usd: TURN })).status, 202, "the same firing is still deliverable");
-  assert.equal((await at.settle(at.runId, () => at.posts() === 4)).status, "completed");
-});
 
 test("the answer to a question the host paused opens its own turn with its own figure", { timeout: 300_000 }, async (t) => {
   const at = await asleep(t, { definition: { tools: ["ask_person"] } });
@@ -892,104 +992,38 @@ test("the host cannot pause a turn limit as a question", { timeout: 300_000 }, a
   assert.equal(at.posts(), 1);
 });
 
-test("a turn limit then a host pause: only the answer releases the question and its wake", { timeout: 300_000 }, async (t) => {
-  // A stopped run takes no raise. Hold its stop so the raise reaches the store while the pause is visible.
-  const release = Promise.withResolvers();
-  const at = await asleep(t, { definition: { tools: ["ask_person"] }, watchRunnerLoop(loop) {
-    const command = loop.command.bind(loop);
-    loop.command = async (row) => {
-      if (row.kind === "stop") await release.promise;
-      return command(row);
-    };
-  } });
-  const id = at.runId;
-  const first = (await at.read(id)).cost.usd;
-  assert.equal((await at.send(id, { max_turn_cost_usd: NONE })).status, 202);
-  waitsAtTurn(await at.settle(id), NONE);
-  at.state.call = bird;
-  const raise = await at.raise(id, { max_cost_usd: 6, max_turn_cost_usd: 1 });
-  assert.deepEqual([raise.status, raise.body.resumed], [200, true]);
-  const asking = await at.settle(id, () => at.posts() === 2);
-  assert.equal(asking.pending?.kind, "question");
-  try {
-    assert.equal((await pauseQuestion(at)).body.stopped, true);
-    const paused = (await at.read(id)).pending;
-    assert.deepEqual(paused, { ...asking.pending, kind: "stopped", pause: "question" });
-    const later = await at.raise(id, { max_cost_usd: 7 });
-    assert.deepEqual([later.status, later.body.resumed], [200, false]);
-    assert.deepEqual((await at.read(id)).pending, paused, "a raise cannot answer the question");
-  } finally {
-    release.resolve();
-  }
-  await until(async () => (await at.store().runs.get(id)).state === "stopped", 60_000, "the host's pause");
-  await at.wake("between", { due: at.clock.now() + 60_000 });
-  await at.on(at.clock.now() + 60_000);
-  assert.deepEqual((await at.fired("between")).map((f) => f.status), ["due"]);
-  assert.deepEqual([at.hands().length, at.posts()], [0, 2]);
-  assert.equal((await at.read(id)).pending?.pause, "question");
-  const answer = await at.send(id, { content: "An egret.", question_asked_at: asking.pending.asked_at, max_turn_cost_usd: TURN });
-  assert.deepEqual([answer.status, answer.body.mode], [202, "answer"], JSON.stringify(answer.body));
-  const done = await at.settle(id);
-  assert.deepEqual([done.status, at.posts()], ["completed", 3]);
-  const entries = await runEntries(at.store(), id);
-  const figures = entries.filter((e) => e.kind === KINDS.turnFigure).map(({ data }) => [data.usd, Number(data.fromUsd.toFixed(6))]);
-  assert.deepEqual(figures, [[NONE, first], [1, first], [TURN, asking.cost.usd]]);
-  const bills = entries.filter((e) => e.kind === "runner.turn");
-  assert.equal(bills.length, 3);
-  assert.equal(Number(bills.reduce((sum, e) => sum + e.data.bookedUsd, 0).toFixed(6)), done.cost.usd);
-  await at.on(at.clock.now() + LOOK_MS, 1);
-  await at.on(at.clock.now() + LOOK_MS);
-  assert.deepEqual(at.hands().map((h) => h.trigger_id), ["between"]);
-});
-
-test("a delivery with a figure cannot answer a pending approval", { timeout: 300_000 }, async (t) => {
-  const at = await asleep(t, { accounts: true, openSetup: true, definition: { tools: ["read"], tool_settings: { read: { permission: "ask" } } } });
-  const wake = await at.hand();
-  at.state.call = { name: "read", input: { path: "notes.txt" } };
-  assert.equal((await at.send(at.runId)).status, 202);
-  const waiting = await at.settle(at.runId);
-  assert.equal(waiting.pending?.kind, "approval", JSON.stringify(waiting));
-  const before = await at.store().commands(at.runId, 0);
-  const refused = await at.bring(wake, { max_turn_cost_usd: TURN });
-  assert.equal(refused.status, 409, JSON.stringify(refused.body));
-  const after = await at.read(at.runId);
-  assert.equal(after.status, "input_required");
-  assert.deepEqual(after.pending, waiting.pending);
-  assert.deepEqual(await at.store().commands(at.runId, 0), before);
-});
-
-test("a turn the run opens by itself counts to the last figure, with everything spent since", { timeout: 300_000 }, async (t) => {
-  const at = await asleep(t);
-  assert.equal((await at.send(at.runId, { max_turn_cost_usd: ONE + TURN })).status, 202);
-  assert.equal((await at.settle(at.runId, () => at.posts() === 2)).status, "completed");
-  assert.equal((await at.deliver()).status, 202);
-  assert.equal((await at.settle(at.runId, () => at.posts() === 3)).status, "completed", "$0.20 of $0.202 spent");
-  assert.equal((await at.deliver()).status, 202);
-  const waiting = await at.settle(at.runId, async () => (await at.read(at.runId)).pending?.kind === "budget");
-  waitsAtTurn(waiting, ONE + TURN);
-  assert.equal(at.posts(), 3);
-});
-
-test("end-of-turn learning counts against the same figure when the run wakes itself", { timeout: 300_000 }, async (t) => {
-  const at = await asleep(t, { learning: "on", definition: { learning: { draft_after: 1 } } });
-  const before = await at.read(at.runId);
-  const start = at.posts();
-  const figure = ONE + TURN;
-  assert.equal((await at.send(at.runId, { max_turn_cost_usd: figure })).status, 202);
-  const done = await at.settle(at.runId, () => at.posts() > start);
-  assert.equal(done.status, "completed", "learning did not pause the turn");
-  const job = done.cost.usd - before.cost.usd;
-  const learning = done.cost.compile_usd - before.cost.compile_usd;
-  assert.ok(job >= ONE && job < TURN, "the job alone leaves room for another request");
-  assert.ok(learning > 0 && job + learning > figure, "the paid compile takes that room");
-
-  const posts = at.posts();
-  assert.equal((await at.deliver()).status, 202);
-  const wake = await at.settle(at.runId, async () => at.posts() > posts || (await at.read(at.runId)).pending?.kind === "budget");
-  waitsAtTurn(wake, figure);
-  assert.ok(Math.abs(wake.pending.spent_usd - (job + learning)) < 1e-6, "only the job and learning since the message count");
-  assert.equal(at.posts(), posts, "the wake sent no request");
-});
+for (const turn of [5, 3]) {
+  test(`the ${turn === 5 ? "run cap" : "turn figure"} that cut the answer still owns it after a raise in flight`, async (t) => {
+    await serverStoreOnTarget();
+    const release = Promise.withResolvers();
+    const endpoint = await responsesEndpoint(t, "Part of the report", 10_000, {
+      incomplete: true, replies: [{ incomplete: false }], wait: (n) => n === 2 && release.promise,
+    });
+    withEnv(t, { AGENT_MODEL_BASE_URL: endpoint.url, AGENT_MODEL_API_KEY: "not-a-secret", AGENT_MODEL: "particle-1", AGENT_MODEL_PRICE: "0,100" }, NAMES);
+    const server = await serve(t, { faux: undefined });
+    assert.equal((await server.api("POST", "/agents", agent("spender", { max_cost_usd: 5 }))).status, 201);
+    const at = acts(server.api, () => server.store, { key: null });
+    const id = await at.start({ model_key: undefined });
+    assert.equal((await at.read(id)).cost.usd, 1);
+    try {
+      assert.equal((await at.send(id, { max_turn_cost_usd: turn })).status, 202);
+      await until(() => endpoint.bodies.length === 2, 20_000, "answer held");
+      const asked = endpoint.bodies[1].max_output_tokens;
+      assert.ok(asked <= Math.min(4, turn) * 10_000 && asked > (Math.min(4, turn) - 1) * 10_000, String(asked));
+      assert.equal((await at.raise(id, { max_cost_usd: 10 })).status, 200);
+      await until(async () => (await server.store.commands(id, 0)).some((row) => row.kind === "raise" && row.takenAt !== null), 20_000, "raise taken");
+    } finally {
+      release.resolve();
+    }
+    const run = await at.settle(id);
+    assert.equal(run.cost.cap_usd, 10);
+    if (turn === 5) assert.deepEqual([run.status, run.error?.details?.reason], ["failed", "cap_cut"]);
+    else {
+      waitsAtTurn(run, turn);
+      assert.match(run.pending.said, /this turn may cost stopped the model/);
+    }
+  });
+}
 
 for (const host_cap of [undefined, { usd: "none", rate: 2 }]) test("the figure bounds the output a request may ask for, and an answer cut there waits" + (host_cap ? " in host dollars" : ""), { timeout: 300_000 }, async (t) => {
   await serverStoreOnTarget();
@@ -1038,47 +1072,6 @@ async function withTeam(t, triggerClock) {
   return { ...at, ...gateway, lead, store: server.store, call, team, startWorker };
 }
 
-for (const news of [true, false]) {
-  test(`${news ? "a worker's news" : "a team message"} without a figure waits at the turn's figure and is read when the run continues`, { timeout: 300_000 }, async (t) => {
-    const clock = fakeClock(new Date().toISOString());
-    const at = await withTeam(t, clock);
-    // Let the trigger engine finish each look before advancing to the next retry.
-    const waitFor = (check, what) => until(async () => {
-      const next = Math.max(clock.now(), Date.now()) + LOOK_MS + 1000;
-      await armed(clock, next);
-      clock.to(new Date(next).toISOString());
-      await sleep(300);
-      return check();
-    }, 60_000, what);
-    // Hold the worker's answer until its lead is parked. In the other case the worker itself parks.
-    let release;
-    if (news) at.state.wait = new Promise((resolve) => (release = resolve));
-    const worker = await at.startWorker();
-    if (news) await until(() => at.posts() === 2, 60_000, "worker's request");
-    else await at.settle(worker);
-    const run = news ? at.lead : worker;
-    assert.equal((await at.send(run, { max_turn_cost_usd: NONE })).status, 202);
-    waitsAtTurn(await at.settle(run), NONE);
-    const words = news ? `Run ${worker} ended: completed.` : "Check the blue folder.";
-    if (news) {
-      at.state.wait = undefined;
-      release();
-      await at.settle(worker);
-    } else await at.team({ action: "message", name: "h", content: words });
-    const trigger = news ? teamWakeId(at.lead) : (await at.store.triggers.all()).find((row) => row.target.run_id === worker && row.target.team).id;
-    await waitFor(async () => (await at.store.triggers.firings(trigger)).some((f) =>
-      f.status === "due" && (news ? f.waitsOn === `turn:${run}` : f.retryAt !== null && f.reason === WAITS_ON_A_PERSON)), "firing kept for later");
-    waitsAtTurn(await at.read(run), NONE);
-    const heard = () => at.gw.requests.some((request) => request.raw.includes(words));
-    assert.equal(heard(), false);
-    assert.equal((await at.send(run)).status, 202);
-    assert.equal((await at.settle(run)).status, "completed");
-    await waitFor(heard, "the model reads the waiting message");
-    assert.equal((await at.settle(run)).status, "completed");
-    assert.equal((await at.rows(run)).filter((body) => body.text?.includes(words)).length, 1);
-  });
-}
-
 test("a worker run's cost is its own: it does not count on the turn that started it", { timeout: 300_000 }, async (t) => {
   const at = await withTeam(t);
   const { lead, call, team, startWorker } = at;
@@ -1114,4 +1107,188 @@ test("a wrap-up told under one turn's figure is not the next turn's, at the same
   assert.equal(windDownOf([figure(1, 7), told(2, 7)], 5).woundDown, true);
   assert.equal(windDownOf([figure(1, 7), told(2, 7)], 1).woundDown, true, "a tie winds down under the turn's figure");
   assert.equal(windDownOf([figure(1, 7), told(2, 7), figure(3, 9)], 5).woundDown, false);
+});
+
+/** A checked upload lost before placement. The store accepts the row and the runner refuses it after taking its figure. */
+async function missingFile(store, id, figure) {
+  const row = await store.command(id, { kind: "steer", body: { text: "Read it.", message_id: "missing", file_ids: ["lost"], max_turn_cost_usd: figure } });
+  await until(async () => (await store.commands(id, row.id - 1))[0]?.refused, 15_000, "file refused");
+  assert.equal((await runEntries(store, id)).findLast((e) => e.kind === KINDS.turnFigure)?.data.command, row.id);
+}
+
+for (const which of ["higher", "lower", "lower across a lost runner", "without an earlier figure"]) {
+  test(`a message refused during a turn leaves its original limit: ${which}`, async (t) => {
+    const crash = which.includes("lost");
+    const release = Promise.withResolvers();
+    let beforeWrite = false;
+    const at = await behindGateway(t, {
+      cap: 50, price: "100,0", runnerTiming: { leaseMs: 4_000, renewEveryMs: 500, stopMarginMs: 500 },
+      watchRunnerLoop(loop) {
+        if (which !== "lower") return;
+        const command = loop.command.bind(loop);
+        loop.command = async (row) => {
+          const outcome = await command(row);
+          if (row.body.message_id === "missing" && "refused" in outcome) {
+            // The next request must fit before delivery can record the refusal.
+            release.resolve();
+            beforeWrite = await until(() => at.posts() === 4, 10_000);
+          }
+          return outcome;
+        };
+      },
+    });
+    const id = await at.start();
+    // The first tool request books $3. Hold the second while the message is placed.
+    at.state.usage.input = 30_000;
+    at.state.call = UNKNOWN_TOOL;
+    Object.defineProperty(at.state, "wait", { get: () => at.posts() === 3 ? release.promise : undefined });
+    const higher = which === "higher";
+    try {
+      assert.equal((await at.send(id, which.startsWith("without") ? {} : { max_turn_cost_usd: 5 })).status, 202);
+      await until(() => at.posts() === 3, 20_000, "second request held");
+      at.state.usage.input = higher ? 20_000 : 1_000;
+      at.state.call = UNKNOWN_TOOL;
+      await missingFile(at.store, id, higher ? 20 : NONE);
+      if (which === "lower") assert.ok(beforeWrite);
+      if (crash) {
+        await at.crashRunner();
+        await until(() => at.posts() >= 4, 20_000, "the new runner retried the held request");
+      }
+    } finally {
+      release.resolve();
+    }
+    const run = await at.settle(id);
+    if (higher) {
+      waitsAtTurn(run, 5);
+      assert.equal(run.pending.spent_usd, 5);
+      assert.equal(at.posts(), 3);
+    } else {
+      assert.deepEqual([run.status, run.pending], ["completed", null]);
+      assert.equal(at.posts(), crash ? 5 : 4);
+    }
+  });
+}
+
+test("a turn told to wrap up under its restored figure is not asked again", async (t) => {
+  await serverStoreOnTarget();
+  const release = Promise.withResolvers();
+  const endpoint = await responsesEndpoint(t, "A short answer", 10_000, {
+    replies: [{}, { incomplete: true }], wait: (n) => n === 2 && release.promise,
+  });
+  withEnv(t, { AGENT_MODEL_BASE_URL: endpoint.url, AGENT_MODEL_API_KEY: "not-a-secret", AGENT_MODEL: "particle-1", AGENT_MODEL_PRICE: "10,0" }, NAMES);
+  const server = await serve(t, { faux: undefined });
+  assert.equal((await server.api("POST", "/agents", agent("spender", { max_cost_usd: 5 }))).status, 201);
+  const at = acts(server.api, () => server.store, { key: null });
+  const id = await at.start({ model_key: undefined });
+  try {
+    assert.equal((await at.send(id, { max_turn_cost_usd: 0.275 })).status, 202);
+    await until(() => endpoint.bodies.length === 2, 20_000, "answer held");
+    await missingFile(server.store, id, 2);
+  } finally {
+    release.resolve();
+  }
+  const run = await at.settle(id);
+  const notes = (await runEntries(server.store, id)).filter((e) => e.kind === CAP_WRAPUP && e.data.turn);
+  assert.deepEqual(notes.map((e) => e.data.capUsd), [0.275]);
+  assert.equal(endpoint.bodies.length, 2);
+  assert.equal(run.stopped_for, "budget");
+});
+
+test("a message put off during paid learning counts only from its own turn", async (t) => {
+  const release = Promise.withResolvers();
+  let later = false;
+  const at = await behindGateway(t, {
+    learning: "on", definition: { learning: { draft_after: 1 } },
+    watchRunnerLoop(loop) {
+      const command = loop.command.bind(loop);
+      loop.command = async (row) => {
+        const outcome = await command(row);
+        if (row.kind === "steer" && "later" in outcome) later = true;
+        return outcome;
+      };
+    },
+  });
+  Object.defineProperty(at.state, "wait", { get() {
+    if (at.gw.requests.at(-1).raw.includes("next-heron")) at.state.call = UNKNOWN_TOOL;
+    return at.posts() === 2 ? release.promise : undefined;
+  } });
+  const started = await at.api("POST", "/agents/spender/runs", { input: { content: "Remember heron." }, model_key: KEY });
+  const id = started.body.run_id;
+  try {
+    await until(() => at.posts() === 2, 20_000, "learning held");
+    assert.equal((await at.read(id)).status, "completed");
+    const sent = await at.send(id, { content: "next-heron", max_turn_cost_usd: TURN });
+    assert.equal(sent.status, 202, JSON.stringify(sent.body));
+    await until(() => later, 20_000, "message put off");
+  } finally {
+    release.resolve();
+  }
+  const run = await at.settle(id, async () => (await at.read(id)).pending?.kind === "budget");
+  waitsAtTurn(run, TURN);
+  assert.ok(run.cost.usd > 2 * ONE, "the run paid for its answer and learning");
+  assert.ok(run.pending.spent_usd >= ONE && run.pending.spent_usd < TURN, JSON.stringify(run.pending));
+  assert.equal(at.gw.requests.filter((r) => r.raw.includes("next-heron")).length, 1);
+});
+
+for (const limited of [true, false]) {
+  test(`a completed run keeps its limits on a message ${limited ? "with" : "without"} a turn figure`, async (t) => {
+    const at = await behindGateway(t);
+    const limits = { time_usd: 1, other_usd: 4, allowances: [] };
+    const id = await at.start({ limits, max_cost_usd: 5 });
+    at.state.call = UNKNOWN_TOOL;
+    assert.equal((await at.send(id, limited ? { max_turn_cost_usd: TURN } : {})).status, 202);
+    const run = await at.settle(id);
+    assert.deepEqual([run.cost.limits, run.cost.cap_usd], [limits, 5]);
+    if (limited) {
+      waitsAtTurn(run, TURN);
+      for (const [part, cap] of [["other_usd", 6], ["other_usd", 6], ["time_usd", 7]]) {
+        const { status, body } = await at.raise(id, { limits: { [part]: part === "other_usd" ? 5 : 2 } });
+        assert.deepEqual([status, body.resumed, body.message_id], [200, false, undefined]);
+        const view = await at.read(id);
+        assert.deepEqual([view.cost.cap_usd, view.cost.limits.other_usd, view.pending], [cap, 5, run.pending]);
+      }
+    } else assert.equal(run.status, "completed");
+    assert.equal(at.posts(), limited ? 2 : 3);
+  });
+}
+
+for (const park of [false, true]) for (const figure of [TURN, undefined]) {
+  test(`an explicit steer ${park ? "paused idle" : "held between turns"} ${figure ? "sets" : "clears"} the turn limit`, { timeout: 300_000, skip: noSetpriv }, async (t) => {
+    const { at, runId, turn, paused, answers } = await terminalRun(t, park);
+    await turn("First turn");
+    if (park) await paused();
+    else await until(async () => (await momentOverStore(at.store, runId)).heldIdle, 60_000, "between turns");
+    for (const row of await at.store.runners.live(60_000)) await at.store.runners.put({ ...row, version: "1.0.0" });
+    const content = "Count the plates.";
+    const sent = await at.send(runId, { content, expect_mode: "steer", max_turn_cost_usd: figure });
+    assert.deepEqual([sent.status, sent.body.mode], [202, "follow_up"], JSON.stringify(sent.body));
+    assert.equal((await at.rows(runId)).at(-1).max_turn_cost_usd, figure ?? null);
+    await until(() => answers(content), 60_000, "the steer answered");
+    assert.equal((await runEntries(at.store, runId)).findLast((entry) => entry.kind === KINDS.turnFigure).data.usd, figure);
+  });
+}
+
+test("only the same turn figure repeats a pending raise and returns its follow-up id", { timeout: 300_000 }, async (t) => {
+  const at = await behindGateway(t);
+  const id = await at.start();
+  assert.equal((await at.send(id, { max_turn_cost_usd: NONE })).status, 202);
+  waitsAtTurn(await at.settle(id), NONE);
+  await at.closeRunner();
+  const raise = (max_cost_usd, max_turn_cost_usd) => at.raise(id, { max_cost_usd, max_turn_cost_usd });
+  assert.equal((await raise(6)).body.resumed, false);
+  const added = await raise(6, TURN);
+  const paused = await momentOverStore(at.store, id);
+  const first = await raise(7, TURN);
+  assert.deepEqual([first.status, first.body.resumed], [200, true]);
+  assert.ok(first.body.message_id);
+  const again = await raise(7, TURN);
+  const rows = (await at.rows(id)).filter((row) => row.capUsd).length;
+  // Also retry with the raised cap already visible and the pause still awaiting its runner.
+  const retry = await raiseCap(at.store, { ...paused, maxCostUsd: 7 }, 7, undefined, undefined, undefined, undefined, undefined, TURN);
+  const changed = await raise(7, 1);
+  const omitted = await raise(7);
+  assert.deepEqual([added.status, changed.status, omitted.status, again.status, again.body.resumed, again.body.message_id, rows],
+    [422, 422, 422, 200, true, first.body.message_id, 2]);
+  assert.deepEqual(retry, { resumed: true, messageId: first.body.message_id });
+  assert.equal((await at.rows(id)).filter((row) => row.capUsd).length, 2);
 });

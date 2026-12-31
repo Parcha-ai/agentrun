@@ -51,6 +51,8 @@ Delete an agent another system owns, or purge an archived agent made here.
 
 Route: `DELETE /agents/{agent_id}`.
 
+- `--copies delete` (string, one of these): `delete`: the copies an import made of the deleted runs' folders on other disks are deleted too. Left out, a run with such a copy is `409 run_has_copies`, the run in `details.runs`.
+
 ### `agentrun agents delete-agent-archil AGENT_ID`
 
 Remove an agent's own Archil disk, and everything on it.
@@ -183,7 +185,7 @@ Route: `GET /agents/{agent_id}/runs`.
 - `--limit INTEGER` (integer)
 - `--cursor STRING` (string): `next_cursor` from the previous page.
 - `--status queued|working|paused|input_required|completed|failed|cancelled` (string, one of these): Only runs with this status.
-- `--scope active|review|needs_person` (string, one of these): active includes nonterminal executions and continuable stopped turns, including archived runs. review selects unarchived escalations and failures. needs_person lists unarchived waits for input, broken turns, paused workflows, failures, escalations and completed runs with a missed wake. It excludes deliberate stops and runs a wake can still open. With needs_person, `failed_since` leaves out failures from before a time. All scopes exclude imports and use keyset cursors bound to scope, agent, revision, label and `failed_since`. Cannot combine with status or archived. Page limit defaults to 50 (maximum 100). Omit scope for the ordinary history listing.
+- `--scope active|review|needs_person|wake_missed` (string, one of these): active includes nonterminal executions and continuable stopped turns, including archived runs. review selects unarchived escalations and failures. needs_person lists unarchived waits for input, broken turns, paused workflows, failures, escalations and completed runs with a missed wake. It excludes deliberate stops and runs a wake can still open. wake_missed lists the unarchived completed runs whose latest wake was missed (`wake_missed`), and that no wake can still open. needs_person and wake_missed can answer a short or empty page with a `next_cursor`: read on until it is null. With needs_person, `failed_since` leaves out failures from before a time. A server without a scope refuses it with 400. All scopes exclude imports and use keyset cursors bound to scope, agent, revision, label and `failed_since`. Cannot combine with status or archived. Page limit defaults to 50 (maximum 100). Omit scope for the ordinary history listing.
 - `--failed-since STRING` (string): With `scope=needs_person` only: leaves out failed runs that ended before this instant (one with no end time: that were created before it); a run that ended at it is listed. Everything else in the scope stays, whatever its age. An RFC 3339 date-time with its zone, read as `from` is (an offset's `+` sent as `%2B`), to the millisecond. A cursor holds it: send the same instant with each page. Once per request; a second `failed_since`, one that is no instant with its zone, or one with another scope or none, is 400. A server without it ignores it in this scope and lists every failure.
 - `--label STRING` (string): Only runs holding this label: `<key>:<value>`, split at the first `:` (a key holds none). Once per request; a second `label`, or one that does not read as a label, is 400.
 - `--all` (boolean, this CLI's own): every page: follows next_cursor and prints one list, its next_cursor null; stops past 1000 pages, exit 1
@@ -393,6 +395,12 @@ Route: `GET /computers/held/{id}`.
 A command a held computer ran in the background, or its kept end.
 
 Route: `GET /computers/held/{id}/exec/{process_id}`.
+
+### `agentrun computers kept`
+
+List computers kept between turns.
+
+Route: `GET /kept-computers`.
 
 ### `agentrun computers list`
 
@@ -1371,6 +1379,7 @@ End the run.
 Route: `POST /runs/{run_id}/cancel`.
 
 - `--last-message-id STRING` (string): The id of the newest message you know the run holds, or `none` when it has taken no message since its start. When the run holds a newer one, nothing is sent to it: `412 precondition_failed` with `details.reason` `newer_message` and `details.last_message_id`. So a request that arrives late never ends a turn you have not seen.
+- `--at-once` (boolean): Set `true` to release the sandbox immediately, including after the run ends. With `features.cancel_at_once` enabled, a plain cancel lets a runner finish saving files for up to ten minutes. Only the server's own token sent without a caller can request immediate release. Other callers receive `403 forbidden`.
 - `--idempotency-key STRING` (string): Makes a create safe to retry. The same key and body within `limits.idempotency_ttl_s` replays the first answer with `Idempotent-Replayed: true`; another body is `409 idempotency_mismatch`; a retry while the first is in flight is `409 idempotency_in_progress`. Keys are scoped to the credential's account and the route.
 
 ### `agentrun runs changes RUN_ID`
@@ -1451,6 +1460,18 @@ Purge a run's content and keep its cost.
 
 Route: `DELETE /runs/{run_id}`.
 
+- `--copies delete` (string, one of these): `delete`: the copies an import made of the deleted runs' folders on other disks are deleted too. Left out, a run with such a copy is `409 run_has_copies`, the run in `details.runs`.
+
+### `agentrun runs end-kept-computer RUN_ID`
+
+End a kept computer.
+
+Route: `POST /runs/{run_id}/kept-computer/end`.
+
+- `--id STRING` (string, required)
+- `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
+- `--body-type TYPE` (string): The body's type, one of application/json.
+
 ### `agentrun runs export RUN_ID`
 
 An ended run as a share bundle, every string cut.
@@ -1526,7 +1547,7 @@ Route: `GET /runs`.
 - `--agent STRING` (string): Only this agent's runs.
 - `--revision STRING` (string): Only runs of this revision.
 - `--status queued|working|paused|input_required|completed|failed|cancelled` (string, one of these): Only runs with this status.
-- `--scope active|review|needs_person` (string, one of these): active includes nonterminal executions and continuable stopped turns, including archived runs. review selects unarchived escalations and failures. needs_person lists unarchived waits for input, broken turns, paused workflows, failures, escalations and completed runs with a missed wake. It excludes deliberate stops and runs a wake can still open. With needs_person, `failed_since` leaves out failures from before a time. All scopes exclude imports and use keyset cursors bound to scope, agent, revision, label and `failed_since`. Cannot combine with status or archived. Page limit defaults to 50 (maximum 100). Omit scope for the ordinary history listing.
+- `--scope active|review|needs_person|wake_missed` (string, one of these): active includes nonterminal executions and continuable stopped turns, including archived runs. review selects unarchived escalations and failures. needs_person lists unarchived waits for input, broken turns, paused workflows, failures, escalations and completed runs with a missed wake. It excludes deliberate stops and runs a wake can still open. wake_missed lists the unarchived completed runs whose latest wake was missed (`wake_missed`), and that no wake can still open. needs_person and wake_missed can answer a short or empty page with a `next_cursor`: read on until it is null. With needs_person, `failed_since` leaves out failures from before a time. A server without a scope refuses it with 400. All scopes exclude imports and use keyset cursors bound to scope, agent, revision, label and `failed_since`. Cannot combine with status or archived. Page limit defaults to 50 (maximum 100). Omit scope for the ordinary history listing.
 - `--failed-since STRING` (string): With `scope=needs_person` only: leaves out failed runs that ended before this instant (one with no end time: that were created before it); a run that ended at it is listed. Everything else in the scope stays, whatever its age. An RFC 3339 date-time with its zone, read as `from` is (an offset's `+` sent as `%2B`), to the millisecond. A cursor holds it: send the same instant with each page. Once per request; a second `failed_since`, one that is no instant with its zone, or one with another scope or none, is 400. A server without it ignores it in this scope and lists every failure.
 - `--archived` (boolean): true lists only archived runs; false, the default, the others.
 - `--label STRING` (string): Only runs holding this label: `<key>:<value>`, split at the first `:` (a key holds none). Once per request; a second `label`, or one that does not read as a label, is 400.
@@ -1581,7 +1602,7 @@ Raise a run's spend cap.
 Route: `PATCH /runs/{run_id}`.
 
 - `--after-message-id STRING` (string): What the caller last read as the run's `after_message_id`. A run that has taken a message since: 409 `raise_superseded`, nothing written. Once a message lowered the run's cap (MessageCreate `max_cost_usd`), a raise must send it.
-- `--max-turn-cost-usd NUMBER` (number): Only on a run that waits at its cap or at a turn's figure (422 otherwise): the turn the raise opens may cost this at most, as MessageCreate's `max_turn_cost_usd`. End-of-turn learning does not pause the turn at its limit, but its cost counts against that limit if the run later opens a turn on its own. A raise without a new figure keeps the turn's figure at a run-cap pause and clears it at a turn pause, including a tie. Beside a raise of the cap, never in its place.
+- `--max-turn-cost-usd NUMBER` (number): Only on a run that waits at its cap or at a turn's figure (422 otherwise): the turn the raise opens may cost this at most, as MessageCreate's `max_turn_cost_usd`. End-of-turn learning does not pause the turn at its limit, but its cost counts against that limit if the run later opens a turn on its own. A raise without a new figure keeps the turn limit and its spend. At that limit, including a tie with the cap, the run waits for a message or a raise with a new figure. Beside a raise of the cap, never in its place.
 - `--ceiling-usd NUMBER` (number): Send with a cap raise only (422 without one). The ceiling must cover the new cap (422 `invalid` otherwise). A pane started with a ceiling keeps it if omitted. The host can lower it on a raise, but neither `max_cost_usd` nor `ceiling_usd` may exceed the existing ceiling (422). If another raise wins a concurrent write, read the pane and retry (412). Other runs use the new ceiling for wrap-up, or just the raised cap if omitted.
 - `--max-cost-usd NUMBER` (number): The new cap, above the run's current cap. Required without `limits`; beside them, their new sum (422 `invalid` otherwise). A run started with budgets takes no cap alone (422 `not_allowed`: send `limits`).
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
@@ -1678,6 +1699,7 @@ End the current turn; a TUI pane's run ends for good.
 Route: `POST /runs/{run_id}/stop`.
 
 - `--last-message-id STRING` (string): The id of the newest message you know the run holds, or `none` when it has taken no message since its start. When the run holds a newer one, nothing is sent to it: `412 precondition_failed` with `details.reason` `newer_message` and `details.last_message_id`. So a request that arrives late never ends a turn you have not seen.
+- `--by-host` (boolean): The launch hook's host pauses the run, and no person stopped it: the wakes the run set stay, and the host is asked of each as it comes due. Read only from a server token with no `AgentRun-Caller`, on a server whose `features.host_stop` is true; without effect otherwise. A stop without it ends them.
 - `--pause question` (string, one of these): For the server's host alone (a server token that names no caller, `403` otherwise): the turn ends and the run waits for this, one of the capabilities' `runs.host_pause`, any other `422` with nothing stopped. Its wakes stand and its workers work on. `pending` kind `stopped` names it with the question, until the answer starts the run's next turn or somebody stops the run. A run that waits at no question, or whose turns have budgets of their own, is left as it is: `stopped` false.
 - `--idempotency-key STRING` (string): Makes a create safe to retry. The same key and body within `limits.idempotency_ttl_s` replays the first answer with `Idempotent-Replayed: true`; another body is `409 idempotency_mismatch`; a retry while the first is in flight is `409 idempotency_in_progress`. Keys are scoped to the credential's account and the route.
 

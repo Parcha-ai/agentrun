@@ -196,6 +196,8 @@ test('two messages at once right after a stop, one of them the message the stop 
     await stopped;
     assert.equal(s.state, 'open_turn', name);
     await Promise.all(ids.map((id) => (id === 'req-1' ? again(s, events, id) : s.steer(`words of ${id}`, id))));
+    // Neither starts anything in a turn a stop ended: its host takes it up.
+    if (s.state === 'open_turn') await s.recover();
     for (let end = await s.turnEnd(); ; ) {
       assert.equal(end.status, 'completed', name);
       const next = await s.turnEnd();

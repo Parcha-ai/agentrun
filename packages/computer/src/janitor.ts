@@ -2,7 +2,7 @@
 // takeover, the run's computers of an older claim.
 import { epochOf, epochProblem, ownerOf, RUN_LABEL, RUN_ROLE_LABEL, RUN_SERVER_LABEL, runProblem } from "./labels.js";
 import type { CallContext, ComputerCapabilities, ComputerInfo, ComputerOwner, ComputerProvider, ComputerRef } from "./provider.js";
-import { type ComputerError, fail, failAs, ok, type Result } from "./result.js";
+import { type ComputerError, fail, failAs, ok, type Result, type Undeleted } from "./result.js";
 
 export interface SweepOptions {
 	/** Only computers with all of these labels; default every computer the provider made. */
@@ -247,6 +247,7 @@ export async function releaseOlder(provider: ComputerProvider, run: string, epoc
 	const released: ComputerRef[] = [];
 	const detached: ComputerRef[] = [];
 	const failed: string[] = [];
+	const undeleted: Undeleted[] = [];
 	let firstError: ComputerError | undefined;
 	let leftovers: string[] = [];
 	let leftBehind: string | undefined;
@@ -265,6 +266,7 @@ export async function releaseOlder(provider: ComputerProvider, run: string, epoc
 		else if (leaveStarting && starting) leftStarting.push(ref);
 		else {
 			firstError ??= result.error;
+			if (!owned) undeleted.push({ ref, code: result.error.code, ...(result.error.left ? { left: true as const } : {}) });
 			failed.push(`${ref.name} (${was === undefined ? "no epoch" : `epoch ${was}`}): ${result.error.message}`);
 		}
 	}
@@ -278,7 +280,10 @@ export async function releaseOlder(provider: ComputerProvider, run: string, epoc
 			leftBehind = left.error.message;
 		}
 	}
-	if (firstError) return failAs(firstError, `${what} is incomplete: ${done()}`);
+	if (firstError) {
+		const incomplete = failAs(firstError, `${what} is incomplete: ${done()}`);
+		return incomplete.ok || undeleted.length === 0 ? incomplete : { ok: false, error: { ...incomplete.error, undeleted } };
+	}
 	return ok({ released, detached, kept, unproven, leftovers, ...(parking.length > 0 ? { parking } : {}), ...(leftStarting.length > 0 ? { starting: leftStarting } : {}) });
 }
 

@@ -78,6 +78,19 @@ function sleep(ms: number, signal: AbortSignal | undefined): Promise<void> {
   });
 }
 
+/** Unlike a schedule, a message has no fallback zone. Intl accepts numeric offsets too. */
+function writerZone(): string | undefined {
+  try {
+    const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    if (!zone || !/^[A-Za-z]/.test(zone)) return;
+    if (/^Etc\//i.test(zone) || /^(?:UTC|UCT|Universal|Zulu|Greenwich|GMT(?:[+-]?\d+)?)$/i.test(zone)) return;
+    new Intl.DateTimeFormat("en", { timeZone: zone });
+    return zone;
+  } catch {
+    return undefined;
+  }
+}
+
 /** The paths whose 401 is the answer to signing in (a wrong password, a wrong setup code), not a session that ended. */
 const SIGNING_IN = new Set(["/auth/sign-in", "/setup"]);
 
@@ -161,8 +174,34 @@ export function createClient({ fetch: f = globalThis.fetch.bind(globalThis), bas
   // A learning file reads as text (text/markdown), with its version as the ETag; a refusal is still JSON.
   const asFile = (r: { body: string; etag: string | null }): LearningFile => ({ text: r.body, etag: r.etag });
   const fileAccept = { accept: "text/markdown, application/json" };
+  // Use the console's existing reads. Sends never wait for one, and a late response cannot undo a newer read.
+  let latest = 0;
+  let offered = false;
+  async function capabilities() {
+    const read = ++latest;
+    let caps: Capabilities | undefined;
+    try {
+      caps = await call<Capabilities>("GET", "/capabilities");
+      return caps;
+    } finally {
+      if (read === latest) offered = caps?.features?.messages?.time_zone === true;
+    }
+  }
+
+  // A lost response leaves the key with its sender. Keep just the zone (including its absence) until it lands.
+  const pending = new Map<string, string | undefined>();
+  async function postWords<T>(path: string, body: object, key: string, writer: "person" | "generated" = "person") {
+    if (!pending.has(key)) pending.set(key, writer === "person" && offered ? writerZone() : undefined);
+    const result = await callTagged<T>("POST", path, {
+      body: { ...body, time_zone: pending.get(key) },
+      headers: { "idempotency-key": key },
+    });
+    pending.delete(key);
+    return result;
+  }
+
   return {
-    capabilities: () => call<Capabilities>("GET", "/capabilities"),
+    capabilities,
     /** The session, on a server with accounts or without (`accounts`), with whether it may write a secret. */
     session: () => callTagged<SessionSecrets>("GET", "/auth/session").then((r) => ({ status: r.status, body: r.body as unknown })),
     signIn: (password: string) => call<{ signed_in: boolean }>("POST", "/auth/sign-in", { body: { password } }),
@@ -197,9 +236,12 @@ export function createClient({ fetch: f = globalThis.fetch.bind(globalThis), bas
       if (cursor) q.set("cursor", cursor);
       return call<import("./v2").FactoryRunPage>("GET", `/runs?${q}`, { signal }).then(allAsAsking);
     },
-    /** The runs that need a person, newest start first, failures of any age among them (lib/needs `readNeeded`). */
-    listRunsNeedingPerson: (cursor?: string | null) => {
+    /** The runs that need a person, newest start first, without the failed runs that ended before `failedSince`: the same
+     *  instant with each page, since the cursor belongs to it. Without it, or from a server that doesn't know the parameter,
+     *  failures of any age are among them (lib/needs `readNeeded`). */
+    listRunsNeedingPerson: (cursor?: string | null, failedSince?: string) => {
       const q = new URLSearchParams({ scope: "needs_person", limit: "100" });
+      if (failedSince) q.set("failed_since", failedSince);
       if (cursor) q.set("cursor", cursor);
       return call<import("./needs").NeedsPage>("GET", `/runs?${q}`).then(allAsAsking);
     },
@@ -320,8 +362,8 @@ export function createClient({ fetch: f = globalThis.fetch.bind(globalThis), bas
     gradeRun: (id: string, body: GradeBody) => call<GradeAnswer>("PUT", `${run(id)}/grade`, { body }),
     /** Starts a run. The server answers 202 with the run; the same key with the same body answers with that same run.
      *  `labels`: the caller's own, set once here (a race's lane carries its race's). */
-    startRun: async (agentId: string, body: { input: unknown; revision?: string; effort?: string; max_cost_usd?: number; file_ids?: string[]; labels?: Record<string, string> }, idempotencyKey: string) => {
-      const r = await callTagged<Run>("POST", `${agent(agentId)}/runs`, { body, headers: { "idempotency-key": idempotencyKey } });
+    startRun: async (agentId: string, body: { input: unknown; revision?: string; effort?: string; max_cost_usd?: number; file_ids?: string[]; labels?: Record<string, string> }, idempotencyKey: string, writer?: "person" | "generated") => {
+      const r = await postWords<Run>(`${agent(agentId)}/runs`, body, idempotencyKey, writer);
       return { run: r.body, status: r.status };
     },
     getTimeline: (id: string, { after, waitMs, signal }: { after?: number; waitMs?: number; signal?: AbortSignal } = {}) => {
@@ -340,7 +382,7 @@ export function createClient({ fetch: f = globalThis.fetch.bind(globalThis), bas
     /** One send, one key: a retry of the same send reuses its key, so the server keeps the first request's identity. */
     /** `askedAt`: the question this answers, by when it was asked: refused (412) once the run waits on another, or on none. */
     sendMessage: (id: string, content: string, idempotencyKey: string, askedAt?: string) =>
-      call<{ mode: string; message_id: string }>("POST", `${run(id)}/messages`, { body: { content, ...(askedAt ? { question_asked_at: askedAt } : {}) }, headers: { "idempotency-key": idempotencyKey } }),
+      postWords<{ mode: string; message_id: string }>(`${run(id)}/messages`, { content, ...(askedAt ? { question_asked_at: askedAt } : {}) }, idempotencyKey).then((r) => r.body),
     /** A workflow run's graph, live: each node's state, its decisions and tool calls, and the totals. */
     getRunGraph: (id: string, signal?: AbortSignal) => call<RunGraph>("GET", `${run(id)}/graph`, { signal }),
     /** A run's trace: each model request and tool call as a span, with its time, tokens and cost. */

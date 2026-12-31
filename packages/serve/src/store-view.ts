@@ -27,7 +27,7 @@ import { errorOfRow } from "./run-failure.js";
 import { mediaRunError } from "./runner/media-failure.js";
 import { cutAnswerEnd, cutNote, isNoAnswerEnd, OUTPUT_LIMIT, RELEASE_MARGIN_MS } from "./runner/loop-contract.js";
 import { launchOf } from "./handed-values.js";
-import { limitsBody, limitsNowOf, rateOfLimits } from "./run-limits.js";
+import { limitsAfterRaisesOf, limitsBody, limitsNowOf, rateOfLimits } from "./run-limits.js";
 import { turnRate } from "./turn-rates.js";
 import { webRankingOf } from "./tool-plane.js";
 import { modelPayerOf } from "./model-access-move.js";
@@ -85,7 +85,7 @@ import { idleBooking, inFlightBooking } from "./store-reads/cap.js";
 import { booksDecisions, decisionsOverStore, parallelChargedDecisions, receiptIdOf } from "./store-reads/decisions.js";
 import { allowancesUsedOf, type BookedSpend, bookedDecisionsOf, bookedSpend, cliModelWorked, type CostBasis, type CostWords, costBasisOf, costWordsOf, endCostOf, endCutsOf, type RunCost, runCostOf, storedBasisOf } from "./runner/metrics.js";
 import { journalEmpty, journalRecords, recordOf, sessionEntriesOf } from "./runner/journal-reader.js";
-import { capNowOf, type EndData, HELD_FOR_CLIENTS, HOLD_TURN, KINDS, loweringOf, TURN_FIGURE_FIELD, paneBudgetNowOf, PANE_TURN, planLimitNowOf, toolCalls } from "./runner/journal-kinds.js";
+import { capNowOf, type EndData, HELD_FOR_CLIENTS, HOLD_TURN, KINDS, loweringOf, figuresFor, TURN_FIGURE_FIELD, paneBudgetNowOf, PANE_TURN, planLimitNowOf, toolCalls } from "./runner/journal-kinds.js";
 import { type FailureCause, isFailureCause } from "./runner/failure-cause.js";
 import { agentEntriesOf } from "./runner/loop.js";
 import { builtinHarness } from "./harness-table.js";
@@ -128,6 +128,7 @@ import { factoryChildren, factoryGithub, factoryLastActivity, factoryObservation
 import { ByteLru } from "./byte-lru.js";
 import { endRepairKey, endRepairMarkOf, endRepairStateOf } from "./runner/end-repair.js";
 import { appliedPause, pauseState, type PauseState } from "./run-pause-state.js";
+import { savesSince } from "./workspace/computer-kept.js";
 
 /** What the store-backed view needs beside the store: where its console lives, every secret it never shows (read now, so
  *  one rotated is cut at once), and the agents' saved sign-ins (for the handed-pointer cut). The server passes the same it
@@ -811,9 +812,11 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   // run's cost.cap_usd and its budget card, never the old cap.
   const paneBudget = launch?.pane ? paneBudgetNowOf(launch, records.entries) : undefined;
   // A lower cap a message carried reads from that message's write, before the claim journals it.
-  const capUsd = paneBudget ? paneBudget.capUsd : (loweringOf(commands, records.entries)?.capUsd ?? capNowOf(launch?.maxCostUsd, records.entries));
+  // A raise that cannot wake the turn takes effect on the card immediately, before another message can land it.
+  const heldRaise = commands.findLast((c) => c.kind === "raise" && !c.refused && c.takenAt === null && (c.body as { wakes?: boolean })?.wakes === false)?.body as { capUsd: number } | undefined;
+  const capUsd = paneBudget ? paneBudget.capUsd : (loweringOf(commands, records.entries)?.capUsd ?? heldRaise?.capUsd ?? capNowOf(launch?.maxCostUsd, records.entries));
   // The budgets that cap is split into, as its newest raise its runner took left them (read only for a run that has them).
-  const limits = launch?.limits ? limitsNowOf(launch.limits, await commandsNow()) : undefined;
+  const limits = launch?.limits ? (heldRaise ? limitsAfterRaisesOf : limitsNowOf)(launch.limits, await commandsNow()) : undefined;
   // Ended, with a computer's time its ledger refused still to be booked by the run's next claim: who charges it.
   const rest = limits && FINAL_STATES.includes(stored.state) ? { owed: ((await store.computerIntervals?.owedForRun?.(runId)) ?? []).map((one) => one.provider) } : undefined;
   const meta: RunViewMeta = {
@@ -825,15 +828,16 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   };
   // The budget card the run shows while it stands parked at its cap, from its journal's agentrun.budget park (none once a
   // raise clears it). Read over the same meta cap and rows the card's figures and time come from.
-  const budget = budgetOf(records.entries, { meta, rows, updatedAt: iso(updatedAtMs) });
-  const stoppedAtCap = runRow.state === "stopped" && !lookingBack ? stoppedAtCapOf(records.entries, { meta }) : undefined;
+  const capEntries = figuresFor(await commandsNow())(records.entries);
+  const budget = budgetOf(capEntries, { meta, rows, updatedAt: iso(updatedAtMs) });
+  const stoppedAtCap = runRow.state === "stopped" && !lookingBack ? stoppedAtCapOf(capEntries, { meta }) : undefined;
   // How it wound down for its cap (run-view.ts windDownOf), under the cap it has now; its end-of-run turns' entries are
   // learning's, never the job's.
   const reflectTurns = reflectRanges(records.submissions ?? [], records.entries);
-  const windDown = windDownOf(records.entries, capUsd, (id) => inReflect(reflectTurns, id));
+  const windDown = windDownOf(capEntries, capUsd, (id) => inReflect(reflectTurns, id));
   const paidCallsRefused = paidCallsRefusedOf(records.entries, (id) => inReflect(reflectTurns, id));
   const folderSyncFailed = folderSyncFailedOf(records.entries);
-  const budgetPause = activePauseOf(records.entries);
+  const budgetPause = activePauseOf(capEntries);
   const pause = pauseState(withPauseRequest ? await store.pauseRequest(runId) : "none", appliedPause(runRow, records.entries), terminal);
   // The browser hand-over the agent waits on (E2c's reader over the run's hand-over entries and hand-back commands), read
   // against the server's clock. Only a run with a hand-over entry fetches its commands, so a run with none reads none and
@@ -853,7 +857,7 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   // A run paused idle waits on no answer, so there a trigger's message counts too: it wakes the run (claimableIn).
   // A run parked at its cap counts its raises not taken yet the same way: raised, it reads as going on from the raise's
   // row, never input_required again until its runner takes it (and parks it anew if the raise falls short). A message
-  // counts for nothing there, nor at any park it was marked to wait out (`wakes: false`, as claimableIn reads it).
+  // can open a turn limit too, unless marked to wait out this park (`wakes: false`, as claimableIn reads it).
   // A run opened again since a turn of it was stopped or broke off asks nobody, so there a trigger's message counts too: it
   // is the one that opened it. Not once it parked since, for what no message answers. A subagent's entries, which come after
   // the root's, say nothing here.
@@ -866,9 +870,24 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
     if (opens) return opens.has(command.id);
     const body = command.body as { answers?: unknown; wakes?: unknown; max_turn_cost_usd?: unknown } | null;
     return command.takenAt === null && command.refused === null &&
-    ((command.kind === "steer" && (budget?.kind !== "budget" ? idlePaused(stored) || ((openedAgain || body?.answers !== false) && body?.wakes !== false) : budget.limit === "turn" && (body?.answers !== false || typeof body[TURN_FIGURE_FIELD] === "number") && body?.wakes !== false)) || (command.kind === "raise" && budget?.kind === "budget"));
+    ((command.kind === "steer" && (budget?.kind !== "budget" ? idlePaused(stored) || ((openedAgain || body?.answers !== false) && body?.wakes !== false) : budget.limit === "turn" && (body?.answers !== false || typeof body[TURN_FIGURE_FIELD] === "number") && body?.wakes !== false)) || (command.kind === "raise" && budget?.kind === "budget" && (budget.limit !== "turn" || typeof body?.[TURN_FIGURE_FIELD] === "number")));
   };
   const submitted = terminal || row.kind !== "agentic" || (working && !opens) ? 0 : (await commandsNow()).filter(pending).length;
+  // What a person answered that its runner has not taken yet (RunView.answersSent): the one place that says so.
+  const untaken = commands.filter((command) => command.takenAt === null && command.refused === null);
+  // At a turn limit, the first opener decides. A steer left from the refused turn has no figure field
+  // even before release marks it wakes: false. A new opener has a number or an explicit clear (messageAtWrite).
+  const opener = budget?.kind === "budget" && budget.limit === "turn" && !asked
+    ? untaken.find((command) => (command.kind === "raise" && pending(command)) || (command.kind === "steer" && pending(command) && typeof command.body === "object" && command.body !== null && TURN_FIGURE_FIELD in command.body))
+    : undefined;
+  const answersSent = {
+    turnOpened: opener?.kind === "steer",
+    calls: new Set(untaken.flatMap((command) => {
+      const call = command.kind === "approve" || command.kind === "deny" ? (command.body as { approval?: unknown } | null)?.approval : undefined;
+      return typeof call === "string" ? [call] : [];
+    })),
+    raise: budget?.kind === "budget" && untaken.some((command) => command.kind === "raise" && pending(command)),
+  };
   const outcome = terminal ? STATUS_OF[row.state as Exclude<RunReadState, "running">] : undefined;
   // A cancel the person asked for reads cancelled from the 202 on, while the runner is still cutting the turn: its command
   // row (not refused) is the request, so a poll never reads working or completed between the request and the end.
@@ -889,6 +908,8 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
     working,
     ...(!terminal && live && heldForClients(records.entries) ? { held: true } : {}),
     submitted,
+    ...(answersSent.calls.size || answersSent.raise || answersSent.turnOpened ? { answersSent } : {}),
+    ...(untaken.some((command) => command.kind === "steer") ? { messageSent: true as const } : {}),
     updatedAt: iso(updatedAtMs),
     rows,
     ofChild: childRow(records.entries as never),
@@ -1450,6 +1471,7 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
   // while the run's sign-in can't be read back.
   const ownOutput = row.kind === "workflow" || launch?.mediaProgram ? output : status === "completed" && structured && "value" in structured ? structured.value : null;
   const served = part === "view";
+  const savesFrom = served && run.folderSyncFailed ? await savesSince(store.settings, run.runRow, await store.sealedKeys.clock()) : undefined;
   const servedOutput = served && !unshown && ownOutput !== null && ownOutput !== undefined ? outputOnce(store, runId, ownOutput, values, run.since) : null;
   // A run its cap ended once its cost passed it (spend_cap_reached) keeps the answer it paid for, as main kept it: the
   // response that crossed the cap was answered and billed, so its text is the run's answer, cut as it came. So does a run
@@ -1571,6 +1593,7 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
     ...budgetStopOf(status, run.windDown),
     // The paid calls it went on without, on a run no raise will come to (paidrefused/1): no wind-down for its cap.
     paid_calls_refused: run.paidCallsRefused,
+    ...(savesFrom === undefined ? {} : { saving: { state: "saving", since: iso(savesFrom) } }),
     // The newest final copy of its folder that did not land (foldersync/1): its status and result stay the run's own.
     ...(run.folderSyncFailed ? { folder_sync_failed: run.folderSyncFailed } : {}),
     // The messages it refused after their 202 said they were written (refusedMessagesOf), on the run read alone: each reason

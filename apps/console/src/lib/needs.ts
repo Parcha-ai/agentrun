@@ -119,17 +119,20 @@ export type NeedsPage = Pick<FactoryRunPage, "next_cursor" | "scope" | "wake_unr
  *  them. */
 export type Needed = { runs: Run[]; more?: Unlisted; unreadable: string[]; read: Map<string, Run>; failures: string[] };
 
-/** Reads GET /v2/runs?scope=needs_person on by its `next_cursor`, also past a short or an empty page. The server's list
- *  holds failures of any age, so only rows Needs you lists count towards NEEDS_MOST. Null from a server of an earlier
- *  build: it refuses the scope (400), or answers without naming it. */
-export async function readNeeded(page: (cursor: string | null) => Promise<NeedsPage>, now: number): Promise<Needed | null> {
+/** Reads GET /v2/runs?scope=needs_person on by its `next_cursor`, also past a short or an empty page. Every page
+ *  of a round asks to leave out the failures from before the same instant, the start of FAILED_WINDOW_MS at `now`: the
+ *  server's cursor belongs to it. A server that doesn't know `failed_since` reads past it and lists failures of any age, so
+ *  only rows Needs you lists count towards NEEDS_MOST. Null from a server of an earlier build: it refuses the scope (400),
+ *  or answers without naming it. */
+export async function readNeeded(page: (cursor: string | null, failedSince: string) => Promise<NeedsPage>, now: number): Promise<Needed | null> {
+  const failedSince = new Date(now - FAILED_WINDOW_MS).toISOString();
   const runs = new Map<string, Run>(), rows = new Map<string, Run>();
   const unreadable = new Set<string>(), failures = new Set<string>();
   let cursor: string | null = null;
   let over = false;
   for (let i = 0; i < NEEDS_PAGES_MOST; i++) {
     let read: NeedsPage;
-    try { read = await page(cursor); }
+    try { read = await page(cursor, failedSince); }
     catch (e) {
       if (i === 0 && (e as { status?: number } | null)?.status === 400) return null;
       throw e;

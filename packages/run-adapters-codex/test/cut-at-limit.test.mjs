@@ -112,3 +112,10 @@ test("the policy reads a cut from the data's own type and reason, never from an 
   const unnamed = `data: {"response":{"id":"r","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[`;
   assert.equal(cut('', ['event: response.incomplete', unnamed]), undefined, 'an event line alone names no cut');
 });
+
+test("Codex keeps the turn marker in its session and on the turn end read from it", async (t) => {
+  const capCut = { capUsd: 0.5, raiseToUsd: 1.83, limit: "turn" };
+  const { events, records } = await turnOn(t, incomplete("max_output_tokens"), { turn: 0, outputTokensMax: 7, capCut });
+  assert.deepEqual(events.find((event) => event.type === "turn_end").capCut, capCut);
+  assert.ok(JSON.stringify(records).includes(JSON.stringify(capCut)));
+});

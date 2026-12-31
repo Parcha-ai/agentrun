@@ -157,7 +157,17 @@ export const COMMANDS = [
       "agent_id"
     ],
     "multiSegment": [],
-    "query": [],
+    "query": [
+      {
+        "name": "copies",
+        "type": "string",
+        "enum": [
+          "delete"
+        ],
+        "required": false,
+        "description": "`delete`: the copies an import made of the deleted runs' folders on other disks are deleted too. Left out, a run with such a copy is `409 run_has_copies`, the run in `details.runs`."
+      }
+    ],
     "headers": [],
     "bodyFlags": [],
     "hasBody": false,
@@ -641,10 +651,11 @@ export const COMMANDS = [
         "enum": [
           "active",
           "review",
-          "needs_person"
+          "needs_person",
+          "wake_missed"
         ],
         "required": false,
-        "description": "active includes nonterminal executions and continuable stopped turns, including archived runs. review selects unarchived escalations and failures. needs_person lists unarchived waits for input, broken turns, paused workflows, failures, escalations and completed runs with a missed wake. It excludes deliberate stops and runs a wake can still open. With needs_person, `failed_since` leaves out failures from before a time. All scopes exclude imports and use keyset cursors bound to scope, agent, revision, label and `failed_since`. Cannot combine with status or archived. Page limit defaults to 50 (maximum 100). Omit scope for the ordinary history listing."
+        "description": "active includes nonterminal executions and continuable stopped turns, including archived runs. review selects unarchived escalations and failures. needs_person lists unarchived waits for input, broken turns, paused workflows, failures, escalations and completed runs with a missed wake. It excludes deliberate stops and runs a wake can still open. wake_missed lists the unarchived completed runs whose latest wake was missed (`wake_missed`), and that no wake can still open. needs_person and wake_missed can answer a short or empty page with a `next_cursor`: read on until it is null. With needs_person, `failed_since` leaves out failures from before a time. A server without a scope refuses it with 400. All scopes exclude imports and use keyset cursors bound to scope, agent, revision, label and `failed_since`. Cannot combine with status or archived. Page limit defaults to 50 (maximum 100). Omit scope for the ordinary history listing."
       },
       {
         "name": "failed_since",
@@ -1312,6 +1323,26 @@ export const COMMANDS = [
     "secretBody": false,
     "raw": false,
     "summary": "A command a held computer ran in the background, or its kept end"
+  },
+  {
+    "command": [
+      "computers",
+      "kept"
+    ],
+    "operationId": "listKeptComputers",
+    "method": "GET",
+    "path": "/kept-computers",
+    "pathParams": [],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "List computers kept between turns"
   },
   {
     "command": [
@@ -3999,6 +4030,12 @@ export const COMMANDS = [
         "type": "string",
         "required": false,
         "description": "The id of the newest message you know the run holds, or `none` when it has taken no message since its start. When the run holds a newer one, nothing is sent to it: `412 precondition_failed` with `details.reason` `newer_message` and `details.last_message_id`. So a request that arrives late never ends a turn you have not seen."
+      },
+      {
+        "name": "at_once",
+        "type": "boolean",
+        "required": false,
+        "description": "Set `true` to release the sandbox immediately, including after the run ends. With `features.cancel_at_once` enabled, a plain cancel lets a runner finish saving files for up to ten minutes. Only the server's own token sent without a caller can request immediate release. Other callers receive `403 forbidden`."
       }
     ],
     "headers": [
@@ -4416,7 +4453,17 @@ export const COMMANDS = [
       "run_id"
     ],
     "multiSegment": [],
-    "query": [],
+    "query": [
+      {
+        "name": "copies",
+        "type": "string",
+        "enum": [
+          "delete"
+        ],
+        "required": false,
+        "description": "`delete`: the copies an import made of the deleted runs' folders on other disks are deleted too. Left out, a run with such a copy is `409 run_has_copies`, the run in `details.runs`."
+      }
+    ],
     "headers": [],
     "bodyFlags": [],
     "hasBody": false,
@@ -4425,6 +4472,37 @@ export const COMMANDS = [
     "secretBody": false,
     "raw": false,
     "summary": "Purge a run's content and keep its cost"
+  },
+  {
+    "command": [
+      "runs",
+      "end-kept-computer"
+    ],
+    "operationId": "endKeptComputer",
+    "method": "POST",
+    "path": "/runs/{run_id}/kept-computer/end",
+    "pathParams": [
+      "run_id"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [
+      {
+        "name": "id",
+        "type": "string",
+        "required": true,
+        "description": ""
+      }
+    ],
+    "hasBody": true,
+    "bodyRequired": true,
+    "bodyTypes": [
+      "application/json"
+    ],
+    "secretBody": false,
+    "raw": false,
+    "summary": "End a kept computer"
   },
   {
     "command": [
@@ -4723,10 +4801,11 @@ export const COMMANDS = [
         "enum": [
           "active",
           "review",
-          "needs_person"
+          "needs_person",
+          "wake_missed"
         ],
         "required": false,
-        "description": "active includes nonterminal executions and continuable stopped turns, including archived runs. review selects unarchived escalations and failures. needs_person lists unarchived waits for input, broken turns, paused workflows, failures, escalations and completed runs with a missed wake. It excludes deliberate stops and runs a wake can still open. With needs_person, `failed_since` leaves out failures from before a time. All scopes exclude imports and use keyset cursors bound to scope, agent, revision, label and `failed_since`. Cannot combine with status or archived. Page limit defaults to 50 (maximum 100). Omit scope for the ordinary history listing."
+        "description": "active includes nonterminal executions and continuable stopped turns, including archived runs. review selects unarchived escalations and failures. needs_person lists unarchived waits for input, broken turns, paused workflows, failures, escalations and completed runs with a missed wake. It excludes deliberate stops and runs a wake can still open. wake_missed lists the unarchived completed runs whose latest wake was missed (`wake_missed`), and that no wake can still open. needs_person and wake_missed can answer a short or empty page with a `next_cursor`: read on until it is null. With needs_person, `failed_since` leaves out failures from before a time. A server without a scope refuses it with 400. All scopes exclude imports and use keyset cursors bound to scope, agent, revision, label and `failed_since`. Cannot combine with status or archived. Page limit defaults to 50 (maximum 100). Omit scope for the ordinary history listing."
       },
       {
         "name": "failed_since",
@@ -4973,7 +5052,7 @@ export const COMMANDS = [
         "name": "max_turn_cost_usd",
         "type": "number",
         "required": false,
-        "description": "Only on a run that waits at its cap or at a turn's figure (422 otherwise): the turn the raise opens may cost this at most, as MessageCreate's `max_turn_cost_usd`. End-of-turn learning does not pause the turn at its limit, but its cost counts against that limit if the run later opens a turn on its own. A raise without a new figure keeps the turn's figure at a run-cap pause and clears it at a turn pause, including a tie. Beside a raise of the cap, never in its place."
+        "description": "Only on a run that waits at its cap or at a turn's figure (422 otherwise): the turn the raise opens may cost this at most, as MessageCreate's `max_turn_cost_usd`. End-of-turn learning does not pause the turn at its limit, but its cost counts against that limit if the run later opens a turn on its own. A raise without a new figure keeps the turn limit and its spend. At that limit, including a tie with the cap, the run waits for a message or a raise with a new figure. Beside a raise of the cap, never in its place."
       },
       {
         "name": "ceiling_usd",
@@ -5404,6 +5483,12 @@ export const COMMANDS = [
         "type": "string",
         "required": false,
         "description": "The id of the newest message you know the run holds, or `none` when it has taken no message since its start. When the run holds a newer one, nothing is sent to it: `412 precondition_failed` with `details.reason` `newer_message` and `details.last_message_id`. So a request that arrives late never ends a turn you have not seen."
+      },
+      {
+        "name": "by_host",
+        "type": "boolean",
+        "required": false,
+        "description": "The launch hook's host pauses the run, and no person stopped it: the wakes the run set stay, and the host is asked of each as it comes due. Read only from a server token with no `AgentRun-Caller`, on a server whose `features.host_stop` is true; without effect otherwise. A stop without it ends them."
       },
       {
         "name": "pause",

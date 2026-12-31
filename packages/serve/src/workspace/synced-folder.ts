@@ -44,6 +44,7 @@ export type StoredEntry = { readonly path: string; readonly type: "file" | "dir"
 
 /** Where the runner keeps a synced folder: what the delta writes (SyncSink), and what a push and a full pull read. */
 export interface FolderStore extends SyncSink {
+  removeMeta?(): Promise<void>;
   /** Every file and directory of the folder, each once, by path relative to it (one that is no relative path throws).
    *  `onPage`: told each page of the store's listing read, where it lists in pages (storedFolder's mark). */
   entries(onPage?: () => void): AsyncIterable<StoredEntry>;
@@ -538,14 +539,14 @@ export function fencedStore(store: FolderStore, holds: () => Promise<boolean>): 
 /** `store`, on which what a person did stays: the first write or remove at each path of `left` is not sent and answers as if
  *  it had landed, the path then off `left`, since a later one is of a later change; nor is one at a path over or under one
  *  of them. */
-export function leavingStore(store: FolderStore, left: Set<string>): FolderStore {
+export function leavingStore(store: FolderStore, left: Set<string>, removed?: ReadonlySet<string>): FolderStore {
+  if (store.shared) return removed?.size ? { ...store, shared: { ...store.shared, removed } } : store;
   const stays = (path: string): boolean => left.delete(path) || [...left].some((one) => one.startsWith(`${path}/`) || path.startsWith(`${one}/`));
   const { putStream } = store;
   return {
     entries: (onPage) => store.entries(onPage),
     read: (path, size, signal) => store.read(path, size, signal),
     readMeta: (signal) => store.readMeta(signal),
-    ...(store.shared ? { shared: store.shared } : {}),
     put: async (path, body) => (stays(path) ? ok(undefined) : store.put(path, body)),
     ...(putStream === undefined ? {} : { putStream: async (path: string, size: number, chunks: AsyncIterable<Uint8Array>) => {
       if (!stays(path)) return putStream.call(store, path, size, chunks);
@@ -635,7 +636,7 @@ export function syncOf(held: HeldFolder, mark?: StepMarks, runId?: string, faile
           open?.close();
         }
       })
-      .then((synced) => (synced.ok ? ok(undefined) : { ok: false as const, error: { code: synced.error.code, message: synced.error.message, ...(synced.error.unsaved ? { unsaved: synced.error.unsaved } : {}), ...(synced.error.changing ? { changing: true as const } : {}) } }), (error: unknown) => fail("refused", message(error)));
+      .then((synced) => (synced.ok ? ok(undefined) : { ok: false as const, error: { code: synced.error.code, message: synced.error.message, ...(synced.error.unsaved ? { unsaved: synced.error.unsaved } : {}), ...(synced.error.changing ? { changing: true as const } : {}), ...(synced.error.unlanded ? { unlanded: synced.error.unlanded } : {}) } }), (error: unknown) => fail("refused", message(error)));
     before = run;
     // A teller that throws is never the save's failure, nor the run's.
     if (failed) void run.then((synced) => void (synced.ok || failed(String(synced.error.code)))).catch(() => undefined);
@@ -812,6 +813,8 @@ export function earlyAnswers(sync: (asked?: SyncAsked) => Promise<Result<void>>,
  *  an MCP job's hold, a browser's release) keep their room. A sync still running then is left; the release lets the
  *  computer go. A park's keep bounds its own sync by it too (computer-for-claim.ts keepRow). */
 export const FINAL_SYNC_MS = 15_000;
+/** How long a closing runner has to end its claim's commands and see them ended, all of them together, once a claim. */
+export const COMMANDS_END_MS = 5_000;
 /** The most a last copy waits while it keeps moving, so an end is never held without a limit. What it takes past FINAL_SYNC_MS
  *  comes from one allowance a claim, which its copy before a look-back and its final one share. It is more than a folder
  *  of 1,500 small files took, and a stopped run still ends within a minute of its agent's last work. The release's bound,
@@ -888,7 +891,7 @@ const NAME_SHOWN = 80;
 /** `path` as a person reads it, `end` after it (a folder's "/"). The whole of it passes `redact` first, as the computer has
  *  it. Then it is quoted, a line break and every other character not seen as it stands written as its escape, and cut short
  *  last, never inside an escape. */
-function quotedName(path: string, end: string, redact: (text: string) => string): string {
+export function quotedName(path: string, end: string, redact: (text: string) => string): string {
   const escaped = (char: string) => JSON.stringify(char).slice(1, -1).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, (one) => Array.from({ length: one.length }, (_, i) => `\\u${one.charCodeAt(i).toString(16).padStart(4, "0")}`).join(""));
   const all = Array.from(`${redact(path)}${end}`, escaped);
   /** As many of `chars`, from the first on, as `room` characters hold. */

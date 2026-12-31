@@ -80,3 +80,105 @@ test("a message that comes while a stopped message's turn is still ending joins 
   assert.deepEqual(seen, ["turn Go.", "turn drop 2", "stop", "turn say 3"]);
   turns.at(-1).end("completed");
 });
+
+/** A run whose session is a stand-in at work on "Go.", ended by the test. `sent`: told as the first turn began; `steered`: a
+ *  message was handed over. */
+async function atWork(t, { sent = () => {}, steered = () => {}, runCap } = {}) {
+  const at = { opened: await stores({ runners: 1 }), seen: [], state: "new" };
+  const { seen, opened } = at;
+  let here = true;
+  const adapter = {
+    id: "stand-in-cli",
+    check: () => [],
+    async open(_spec, io) {
+      let turn;
+      return {
+        get state() { return at.state; },
+        async send(text) {
+          await io.writer.append([{ kind: "stand-in.sent", data: null }]);
+          at.state = "running";
+          turn = new Promise((resolve) => (at.end = (status) => (io.onEvent({ type: "turn_end", status }), resolve({ status }))));
+          seen.push(`turn ${text}`);
+          if (seen.length === 1) sent(io);
+        },
+        async steer(text, id) {
+          seen.push(`joined ${text}`);
+          steered(io, id);
+        },
+        holds: () => false,
+        async recover() { seen.push("taken up again"); },
+        async stopUnread() {},
+        async settleOpenTurn({ givenBack }) { at.state = "idle"; seen.push(`settled, ${givenBack.length} given back`); },
+        turnEnd: () => turn,
+        async interrupt() {},
+        async close() {},
+      };
+    },
+  };
+  await queue(opened.server, "run-1");
+  const createLoop = createAdapterLoop((_claim, run) => {
+    at.escape = run.escape;
+    return {
+      adapter, hooks: { beforeIntent: async () => {}, beforeResult: async () => {} }, record: "loop", input: "Go.", agentId: "agent-1",
+      session: { key: "root", label: "root", system: [], tools: [], context: "fresh" }, ...(runCap ? { runCap } : {}),
+      attached: { held: () => here, used() {}, idle: () => false, stopped: () => false, begun: () => false },
+    };
+  });
+  const runner = startRunner({ store: observed(opened.runners[0], recorder()), createLoop, name: "runner-0", ...TIMING });
+  t.after(async () => {
+    here = false;
+    await runner.close().catch(() => {});
+    await release(opened);
+  });
+  return at;
+}
+
+for (const [whose, news] of [["a person's message", {}], ["a worker's news", { answers: false, mid_turn: true, origin: { kind: "trigger", trigger_id: "trg_1", source: "run", owner: true } }]]) test(`${whose} that comes while a person's stop ends the turn joins nothing in it: it is one turn, the next`, { timeout: 60_000 }, async (t) => {
+  const at = await atWork(t);
+  const { seen } = at;
+  await until(() => seen.length === 1, "the first turn", 20_000);
+  // The stop cut the turn, and its end is not with the runner yet.
+  await at.escape();
+  at.state = "open_turn";
+  await sendCommand(at.opened.server, "run-1", { kind: "steer", body: { text: "say 3", message_id: NEXT, ...news } });
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  assert.deepEqual(seen, ["turn Go."], "it is not handed over");
+  at.end("interrupted");
+  await until(() => seen.length === 3, "the next turn", 20_000);
+  assert.deepEqual(seen, ["turn Go.", "settled, 0 given back", "turn say 3"]);
+  at.state = "idle";
+  at.end("completed");
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  assert.equal(seen.length, 3, "once");
+});
+
+test("a message handed over while the turn's request waits to be let go is not in it: stopped then, that message is the next turn", { timeout: 60_000 }, async (t) => {
+  const [admitting, letGo] = [Promise.withResolvers(), Promise.withResolvers()];
+  t.after(() => letGo.resolve());
+  const model = { id: "stand-in-model", api: "anthropic-messages", price: { input: 1, output: 1 }, outputCeiling: 4_096 };
+  const at = await atWork(t, {
+    sent: (io) => {
+      const asked = io.models.beforeRequest({ key: "root", label: "root", model: model.id, turn: 1, maxTurns: null, spentUsd: 0, inFlight: [], inputTokensMax: 1_000, outputTokensAsked: 1_000, outputTokensLeast: 1_000 });
+      asked.then(() => at.seen.push("asked"));
+    },
+    steered: (io, id) => io.onEvent({ type: "message_taken", ids: [id], next: true }),
+    runCap: { capUsd: () => 5, modelOf: () => model, async turnBudget() {
+      admitting.resolve();
+      await letGo.promise;
+      return { spentUsd: 0, heldUsd: 0, earlierUsd: 0, earlierHeldUsd: 0, guardUsd: 1000 };
+    } },
+  });
+  const { seen } = at;
+  await admitting.promise;
+  await sendCommand(at.opened.server, "run-1", { kind: "steer", body: { text: "say 3", message_id: NEXT } });
+  await until(() => seen.includes("joined say 3"), "the message is handed over", 20_000);
+  letGo.resolve();
+  await until(() => seen.includes("asked"), "the request leaves", 20_000);
+  await at.escape();
+  at.state = "open_turn";
+  at.end("interrupted");
+  await until(() => seen.length === 5, "the next turn", 20_000);
+  assert.deepEqual(seen, ["turn Go.", "joined say 3", "asked", "settled, 1 given back", "turn say 3"]);
+  at.state = "idle";
+  at.end("completed");
+});

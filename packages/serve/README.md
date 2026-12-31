@@ -5616,6 +5616,69 @@ within the hook's time, is no computer. Once the computer is gone the host is to
 the run is billed for (0 for one made and never reached), left out where that is not final or none was made. A server that was lost tells nothing,
 so count one as taken until `max_seconds` have passed. The command and the names of files are in neither.
 
+#### Keep a second computer between turns
+
+Set both `AGENTRUN_OFFLOAD=1` and `AGENTRUN_KEEP=1` on the server and runners. Both default off.
+The same tool and shell permissions apply to each call. One run can keep one named computer with
+two processors and 4 GiB of memory. It has the run's network restrictions and no run keys or mounted folder.
+The agent reaches it through commands alone.
+
+```json
+{"command":"python3 -m http.server 3000 --bind 127.0.0.1 >server.log 2>&1 &","keep":{"name":"preview","minutes":15,"because":"Check the page."}}
+```
+
+Use the same name to refresh the repository and reset the time within the limits below. Each copy removes
+files left out since the last copy. Unchanged files keep their timestamps. Generated files such as
+dependencies stay. A command runs for up to one hour. Start a server in the background and redirect
+its output so it survives the command and the turn. Stop interrupts the current command. A lost
+command is never replayed.
+To inspect the page on a later turn, save a screenshot and ask for it in `files`.
+Set `PAGE` first, in the same command, to the page's address there: http, localhost and the port the server listens on.
+
+```json
+{"command":"mkdir -p .preview && firefox-esr --no-remote --profile $PWD/.preview --headless --screenshot $PWD/page.png $PAGE","keep":{"name":"preview","minutes":5,"because":"Check the page."},"files":["page.png"]}
+```
+
+The step shows files the runner copied back. To show the picture in the answer, use its returned path
+in Markdown, for example `![The button](offload/2/files/page.png)`. End with `{"end":"preview"}`. Omit `size` with `keep`.
+Use 1–40 lowercase letters, digits or dashes for the name, one sentence of up to 200 characters for
+`because`, and 1–240 whole minutes from the call. The opening note on later turns gives the current
+terms or reports the end once. The provider lifetime is fixed at 24 hours.
+
+Without a launch hook the operator pays and the computer ends by the earlier of the requested time and
+four hours after the last message other than a wake, unless extended by a person. With a launch hook the server and runners use the
+signed requests below. Kept time has no run usage entry. Times are whole UTC milliseconds.
+
+- `computer_keep` carries `kind, event_id, keep_id, run_id, workspace, caller?, call_id, message_id?, wake_id?, name, because, provider,
+  cpus, memory_mb, piece, made_at?, stood_at?, until, alive_at?`. Piece 1 allows one create within 60 seconds.
+  The latest call determines the message id or, for a wake, its trigger id. Both are absent when unknown.
+  Renewals include `stood_at` and `alive_at` from piece 2 on. A retry has a fresh event id and the same
+  keep id and piece. An allow answer gives `verdict, paid_to, latest, usd_per_hour`. A refusal gives
+  `verdict, why, message`. The agent sees “refused by the host” for `refused`, which ends the computer at once.
+  Other renewal refusals retry the same piece each minute until `paid_to`. Without a new allow, the last refusal gives the end reason.
+- `computer_kept_ended` carries `kind, event_id, keep_id, run_id, workspace, stood_at, ended_at, why`.
+  Both times are null if the computer never stood. The server retries each minute until HTTP 200.
+  It retains the acknowledged end for a day or until the run keeps another computer.
+
+The server checks the rows every minute, renewing up to eight at a time before checking providers.
+Archiving a run requests an end. The next pass picks up an archived agent.
+Deletion clears the name and reason immediately. A pending deletion stays visible until confirmed.
+Embedded servers can request cleanup on teardown with `close({ teardown: true })`.
+
+| Request | Answer |
+| --- | --- |
+| `GET /v2/runs/{id}` | `kept_computer` is absent when there is none. Otherwise it has `id, name, because, state, made_at, until, cpus, memory_mb, usd_per_hour, why?, ended_at?`. The hourly price is a number or null. |
+| `GET /v2/kept-computers` | `kept_computers` lists the workspace's rows through `ending`, each with `run_id`. |
+| `POST /v2/runs/{id}/kept-computer/end` | Send `{"id":"..."}`. The answer is 202 with the row, repeatable for that id. A stale id gets 409. |
+
+Only a server token without a delegated caller can send `POST /v2/runs/{id}/kept-computer/until`
+with `{"id":"...","until":1234567890000}`. A stale id or a computer ending or ended gets 409. The answer
+otherwise is 200 with the row. An extension only moves the deadline forward, up to 24 hours from
+creation. It also lifts the local four-hour limit to that time. Later agent requests respect the extension
+and the host's latest limit. The agent can still end the computer by name.
+
+The CLI calls are `agentrun computers kept` and `agentrun runs end-kept-computer RUN_ID --id ID`.
+
 #### Runs that lead a team: `AGENTRUN_RUN_TEAMS=1`
 
 Off by default, and it needs `AGENTRUN_RUN_WAKES=1`: a lead hears of its workers by its wake. A run then starts runs of
@@ -5677,7 +5740,8 @@ it started with, in its refusals and in its tool's text: a change of a setting r
 restart, and no runner needs the setting. A runner of an earlier version holds a run to 5, 20 and 200.
 
 A lead with a spend cap gives each worker a cap that fits in what is left of it. A worker may list its team and message it,
-and starts nobody. A person's stop of the lead ends its workers. When a person messages a stopped worker, the lead can
+and starts nobody. A person's stop of the lead ends its workers. A lead that its host has paused keeps them
+(`features.host_stop_team`). When a person messages a stopped worker, the lead can
 message it again. A stopped lead hears only about workers that finish after a person messages the lead again.
 The lead's run says how many workers it started, as `team: {workers}`, and a
 worker's whose it is, as `team: {lead, name}`, on its own read and in the runs lists; a shared run says neither. A lead
@@ -5707,16 +5771,14 @@ runner that token is for, in one step with the run's own record, so two runners 
 Off by default: a run's sandbox goes with the run's end, and where the last save of its folder failed, the run says that
 files may be missing (`folder_sync_failed`).
 
-With the switch on, that sandbox stays for ten minutes instead, after a turn that completed or one a person stopped. The
-run's next message goes on in it at once, and its files are saved while it works; until they are, the run goes on saying
-that files may be missing. The turn's end waits for them as for any save.
+A runner can finish saving a sandbox folder after a turn completes, fails, stops, is cancelled or pauses. The turn settles immediately. Time spent solely on saving is excluded from usage and charges. The single run read shows `saving` until the save ends. A successful save clears `folder_sync_failed`.
 
-- **What it doesn't cover.** A sandbox that does not answer, or whose programs can't all be ended, goes as ever, and so
-  does one no message comes for in the ten minutes. An agent's runs keep three at once at most. A save that left
-  out only what is over the folder's limits, or can't be saved (`left_out` in `folder_sync_failed`), keeps none.
-- **What it costs.** The provider bills the kept time to its account; it is counted to no run.
-- **Turning it on and off.** Set it on every runner. One that is kept when it is turned off is still taken back, or
-  ended at its time.
+- A message or due wake can take the sandbox back. After workspace edits, the runner saves the copy before work starts. While the wake waits, the runner saves once and leaves the sandbox available until its deadline. A wake first due later starts with the saved files in a new sandbox.
+- Workspace disk edits take precedence. A private copy saves the other files. An edited mount waits for pickup or expiry without showing `saving`. Both report `changed_on_disk` once. Retry a disk edit that returns 409 `home_busy` after the save.
+- The server's own token without a caller can request immediate release with `POST /v2/runs/{run_id}/cancel?at_once=true`. Check `features.cancel_at_once` for support.
+- For a copy of the agent's shared folder, the background save and a message taking the sandbox back use the same rules. Only this run's changes are saved. A file removed through the workspace stays removed. When both versions changed, the disk version keeps its name and the run's version is saved beside it.
+- Each agent can keep three sandboxes for saves and each workspace ten, for ten minutes each or two with a GPU or no computer interval. Each runner saves two at a time. Runs with `live_usage_v1` keep none. The sandbox must respond and its programs must end. If its time cannot be priced separately, a failed final save leaves the sandbox for the next message until the deadline. A save with only unsupported or oversized entries left keeps none.
+- The runner logs the decision, each save and the elapsed seconds. Enable runners first and disable servers first. A cancel with the switch off releases an existing keep.
 
 #### Runs that start in their agent's folder: `AGENTRUN_ONE_FILE_SYSTEM=1`
 
@@ -7153,6 +7215,9 @@ three before it in `earlier_firing_ids`, oldest first. A wake never lands in a t
 with 409 `not_continuable`, `details.reason` `run_working`, no failure is counted, and it is fired again under a new
 `firing_id` once that turn is over. On a server without `AGENTRUN_RUN_WAKES` it is refused with `wakes_off` and stays
 as it was: the same firing goes in once the setting is on, while its time lasts.
+
+A run that its host has paused keeps the wakes it set. The host pauses one with
+`POST /v2/runs/{run_id}/stop?by_host=true`, on a server whose `features.host_stop` is true.
 
 A lead's wake that tells of its workers has `news` beside its `input`, one entry for each thing its text tells, so a
 host needn't read the text: `{"run_id": "...", "ended": "completed"}` (or `failed`, `cancelled`), with `"capped":
@@ -8714,6 +8779,10 @@ An agent made here is purged the same way once archived: `DELETE /v2/agents/{id}
 description, learning, triggers, saved sign-ins, own computer, disk and folders go, and each of its runs is purged.
 Its row stays as its tombstone (id, archive and purge times): every route of it is `410 purged`, and no list shows it.
 Not archived: `409 agent_not_archived`. A live run of it: `409 run_not_final`. Purging one agent touches no other.
+
+A run whose folder an import copied to another disk keeps that copy on record. The `DELETE` of the run, or of its agent,
+is `409 run_has_copies` until it is sent with `?copies=delete`, which deletes the copy too.
+
 An unarchive or a write to it sent while its `DELETE` runs waits for it, then is `410 purged`; after a purge stopped
 part way, each is `409 agent_not_runnable` until a `DELETE` finishes it.
 
@@ -8812,11 +8881,13 @@ the checks' problems, and the seed and merge revisions. Its changed
 files remain available beside the result. The agent's Learning tab refreshes after returning to the console and
 while visible, without replacing an open edit or review.
 
-The visibility API accepts `scope=active`, `scope=review` and `scope=needs_person` on `GET /v2/runs` and an agent's runs
-route. Use `needs_person` for unarchived runs waiting for input, broken turns, paused workflows, failures, escalations
+The visibility API accepts `scope=active`, `scope=review`, `scope=needs_person` and `scope=wake_missed` on
+`GET /v2/runs` and an agent's runs route. Use `needs_person` for unarchived runs waiting for input, broken turns, paused workflows, failures, escalations
 and completed runs whose latest wake was missed. A person's stop or a wake that can still open the run keeps it out.
 If the server cannot check an individual wake, `wake_unreadable` lists the omitted run IDs. Retry that page.
-The `needs_person` scope checks at most five batches per request. Follow `next_cursor` until it is null, even after
+Use `wake_missed` for the unarchived completed runs that carry `wake_missed`, and no others, newest start first,
+whatever their age. A wake that can still open the run keeps it out.
+The `needs_person` and `wake_missed` scopes check at most five batches per request. Follow `next_cursor` until it is null, even after
 a short or empty page. Cursors are bound to scope, agent, revision, label and `failed_since`.
 With `needs_person`, `failed_since=<RFC 3339 date-time with its zone>` (`runfailedsince/1`) leaves out failed runs that
 ended before that instant (one with no end time: created before it); everything else in the scope stays, whatever its age.
@@ -10192,14 +10263,8 @@ A figure above what the cap leaves changes nothing, and no figure raises the cap
 At the figure the run waits as at its cap, never `failed`. `pending` is `{kind: "budget", limit: "turn", ...}`, and its
 `cap_usd`, `spent_usd`, `needs_usd`, `least_cap_usd` and `suggested_cap_usd` are the turn's. On a turn that had a figure,
 a wait at the run's cap says `limit: "run"`.
-A raise without a new figure keeps the turn's figure at a run-cap pause and clears it at a turn pause, including a tie.
-
-A wait at the figure is opened by any of these:
-
-- a message, with a figure of its own or without one (the cap alone then holds);
-- a raise of the cap (`PATCH /runs/{run_id}`), which may carry `max_turn_cost_usd` too;
-- a firing's delivery (`trigger_firing`) that carries a figure. One without a figure is `409 budget_reached`, and a wait
-  at the run's cap is opened by no delivery.
+A raise without `max_turn_cost_usd` keeps the turn's figure and spend. It resumes a wait at the run's cap alone.
+At the turn limit, including a tie, the run waits for a message or a raise with a new figure (`PATCH /runs/{run_id}`).
 
 The figure is kept with the message, so a restarted server and a new process hold the turn to the same figure, with the
 same spend counted. A turn the run opens by itself (a wake the run set, a background command that ended, a worker's
@@ -10208,8 +10273,9 @@ without a figure ends it, and so does another firing's delivery without one.
 
 `422`, nothing written: on a run whose turn is at work (send the figure with the message that opens a turn), on a
 workflow run, on a pane, on a run with no cap, and on a run whose spend a budget of its own holds. The run's own tools
-can neither set a figure nor clear one. Send the field where `GET /capabilities` answers `features.messages.turn_cost`
-true: it is false, and such a message `503 unavailable`, while a runner of an earlier release is there.
+can neither set a figure nor clear one. The server keeps `features.messages.turn_cost`
+false while a delivery with `trigger_firing` cannot take a figure. Such a delivery with a figure returns 422.
+While a runner of an earlier release is there, a message with the field is `503 unavailable`.
 
 ### A workflow run under its cap
 

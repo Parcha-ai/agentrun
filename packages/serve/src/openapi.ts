@@ -182,8 +182,8 @@ const TOOL_QUOTA_FIELDS: Json = {
 
 const FACTORY_SCOPE = {
   name: "scope", in: "query", required: false,
-  description: "active includes nonterminal executions and continuable stopped turns, including archived runs. review selects unarchived escalations and failures. needs_person lists unarchived waits for input, broken turns, paused workflows, failures, escalations and completed runs with a missed wake. It excludes deliberate stops and runs a wake can still open. With needs_person, `failed_since` leaves out failures from before a time. All scopes exclude imports and use keyset cursors bound to scope, agent, revision, label and `failed_since`. Cannot combine with status or archived. Page limit defaults to 50 (maximum 100). Omit scope for the ordinary history listing.",
-  schema: { enum: ["active", "review", "needs_person"] },
+  description: "active includes nonterminal executions and continuable stopped turns, including archived runs. review selects unarchived escalations and failures. needs_person lists unarchived waits for input, broken turns, paused workflows, failures, escalations and completed runs with a missed wake. It excludes deliberate stops and runs a wake can still open. wake_missed lists the unarchived completed runs whose latest wake was missed (`wake_missed`), and that no wake can still open. needs_person and wake_missed can answer a short or empty page with a `next_cursor`: read on until it is null. With needs_person, `failed_since` leaves out failures from before a time. A server without a scope refuses it with 400. All scopes exclude imports and use keyset cursors bound to scope, agent, revision, label and `failed_since`. Cannot combine with status or archived. Page limit defaults to 50 (maximum 100). Omit scope for the ordinary history listing.",
+  schema: { enum: ["active", "review", "needs_person", "wake_missed"] },
 };
 /** runfailedsince/1: the needs_person scope's floor on a failed run's end. */
 const FAILED_SINCE_PARAMETER: Json = {
@@ -1873,6 +1873,13 @@ const COMPUTER_CALL_ANSWER = {
     closed({ ok: { const: false }, error: { type: "object", additionalProperties: true, required: ["code", "message"], properties: { code: { type: "string" }, message: { type: "string" } }, description: "The computer's error: its code, its words and its data." } }),
   ],
 };
+const KEPT_FIELDS = {
+  id: { type: "string" }, name: { type: "string" }, because: { type: "string" },
+  state: { enum: ["making", "living", "ending", "ended"] }, made_at: { type: "integer" }, until: { type: "integer" },
+  cpus: { type: "integer" }, memory_mb: { type: "integer" }, usd_per_hour: { type: ["number", "null"] },
+};
+const KEPT_END = { why: { enum: ["agent", "person", "time", "balance", "limit", "refused", "archived", "deleted", "lost", "failed"] }, ended_at: { type: "integer" } };
+const KEPT_COMPUTER = closedWith(KEPT_FIELDS, KEPT_END);
 /** heldcomputers/1: a computer from the best provider here, held for its caller (computers-held.ts). */
 const HELD_MARK = { "x-agentrun-serve": "heldcomputers/1" };
 const HELD_KIND: Json = { enum: [...HELD_KINDS], description: "The kind of computer: a sandbox (a shell and files), a desktop (a screen, a pointer and keys), or a phone." };
@@ -2079,12 +2086,12 @@ const RUN_WAKE: Json = {
   }, {
     pull_requests: { type: "array", minItems: 1, items: WATCHED_PULL, description: "Every pull request the run's live wakes wait for, as the run named it, also while the next wake is one set for a time. Absent when it waits for none.", "x-agentrun-serve": "runwake/2" },
   }),
-  description: "On a run that will wake by itself, a completed one or one whose turn failed or broke off and that its wake opens again: the next wake it set, the soonest by time, else one that waits on an event. The run opens again with it, under the same id, for one more turn. Absent when it has none (none set, or each spent, removed, or put to rest), and on a server without AGENTRUN_RUN_WAKES.",
+  description: "On a run that will wake by itself, a completed one or one whose turn failed or broke off and that its wake opens again, or one that its launch hook's host paused or whose model key is spent: the next wake it set, the soonest by time, else one that waits on an event. The run opens again with it, under the same id, for one more turn. Absent when it has none (none set, or each spent, removed, or put to rest), and on a server without AGENTRUN_RUN_WAKES.",
   "x-agentrun-serve": "runwake/1",
 };
 /** On Run, RunSummary and Trigger alike (run-wake-view.ts). */
 const WAKE_HELD: Json = { type: "boolean", enum: [true], "x-agentrun-serve": "wakeheld/1" };
-const RUN_WAKE_HELD: Json = { ...(WAKE_HELD as object), description: "`true` on a run whose turn was interrupted (`pending` kind `stopped`, with no `broke_off`, no `reason` and no `pause`) while a wake it set on itself stands: that wake opens nothing until a person writes to the run. Absent otherwise, also once that wake's time has passed." };
+const RUN_WAKE_HELD: Json = { ...(WAKE_HELD as object), description: "`true` on a run whose turn was interrupted (`pending` kind `stopped`, with no `broke_off`, no `reason` and no `pause`), and which no launch hook's host stopped, while a wake it set on itself stands: that wake opens nothing until a person writes to the run. Absent otherwise, also once that wake's time has passed." };
 /** runwake/1: on Run and on RunSummary alike (run-wake-view.ts). */
 const RUN_WAKE_MISSED: Json = {
   ...closedWith({
@@ -2093,7 +2100,7 @@ const RUN_WAKE_MISSED: Json = {
   }, {
     workers: { type: "array", items: { type: "string" }, minItems: 1, description: "Of the wake that brings a lead its workers' news: the names of the workers whose news it held." },
   }),
-  description: "On a completed run whose newest wake came due and opened no turn. Also on one whose newest wake waited for a pull request until its `until` and heard nothing of it: `at` is that time. And, from the archive on, on one whose agent was archived while it slept. Gone once the run goes on, with a person's message or another wake. It may stand beside `wake`, when another one is still to come. Absent when none was missed: one a person removed, turned off, or ended with the run is not. Absent too on a server without AGENTRUN_RUN_WAKES=1.",
+  description: "On a completed run, or one its launch hook's host paused or whose model key is spent, whose newest wake came due and opened no turn. Also on one whose newest wake waited for a pull request until its `until` and heard nothing of it: `at` is that time. And, from the archive on, on one whose agent was archived while it slept. Gone once the run goes on, with a person's message or another wake. It may stand beside `wake`, when another one is still to come. Absent when none was missed: one a person removed, turned off, or ended with the run is not. Absent too on a server without AGENTRUN_RUN_WAKES=1.",
   "x-agentrun-serve": "runwake/1",
 };
 /** runteam/1: on Run and on RunSummary alike (run-team-view.ts). */
@@ -3328,6 +3335,14 @@ const IMPORT_PAGE_OPTIONS = {
   }, "Why the run part was left out."),
 };
 
+/** What the DELETE of an agent and of a run says of the copies an import made (workspace/run-copies.ts). */
+const COPIES: Json = {
+  name: "copies", in: "query", required: false,
+  description: "`delete`: the copies an import made of the deleted runs' folders on other disks are deleted too. Left out, a run with such a copy is `409 run_has_copies`, the run in `details.runs`.",
+  schema: { type: "string", enum: ["delete"] },
+  "x-agentrun-serve": "runcopies/1",
+};
+
 const EXTENSIONS: Record<string, Record<string, Json>> = {
   "/agents/{agent_id}": {
     delete: {
@@ -3335,7 +3350,8 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
       description:
         "An agent made here, once archived (`POST /agents/{agent_id}/archive`), is purged by the rule `DELETE /runs/{run_id}` purges a run by: its revisions' content (instructions, skills, notes), its name and description, its learning, its triggers, its saved sign-ins, its own computer, disk and folders go, and each of its runs is purged (a tombstone, its cost kept, its `GET /runs/{run_id}/usage` answered as it read at the purge). An uploaded package (`upload:<name>`, `POST /templates/import` with `files`) it was applied from goes in the same write when no other agent here, archived or not, was applied from it; a package imported from GitHub stays. The agent's row stays as its tombstone: every route of it answers `410 purged` with `details` {agent_id, archived_at, purged_at}, and no list shows it. What its runs cost stays in `/usage` and `/stats`. `204` when it is purged; a second `DELETE` is `204` too. An agent made here that is not archived is `409 agent_not_archived`, nothing purged; `409 run_not_final` while a run of it is live (`details.runs`), nothing purged; `503 unavailable` as below, the next `DELETE` finishing it. Purging one agent touches no other. Deleting or purging takes the owner's session (the password sign-in, or the console on a server bound to loopback) or the API token: any other console session is `403 forbidden`.\n\n" +
         "An agent made by an inline run (`POST /runs` with `external`) is deleted whole, archived or not: its runs and everything kept of them (journals, launch records, messages, files), its triggers, its learning, its saved sign-ins, its own computer and disk, its revisions and the agent. A run whose launch named an Archil disk (`archil_disk`, the caller's) has its own folder there deleted; the disk and everything else on it are kept, and a disk Archil says is gone has nothing left to delete. The agent's folder on its workspace's disk stays, unless the server is set to delete it (`AGENTRUN_WORKSPACE_DISK_DELETE_AGENT_FOLDERS=1`). Shared things (MCP servers, keys, computers) are kept. In order: the agent refuses new runs (a mark in the store that outlives a restart: a run, an inline run, a trigger's firing, an SDK run or a message that would open one of its runs again is `409 agent_not_runnable`, as is a new trigger of it, off too, a trigger moved to it or turned on, and a write to its home or learning), and its runs still going are cancelled and waited for; then its learning (its saves, its promotions, grades and audits); then the rest. `204` when it is gone; a second `DELETE` is `404`. `409 runs_in_flight` (a run did not end in time, or only its application ends it) and `409 learning_busy` (learning work in flight; each names what in `details.runs`) leave the agent refusing runs, as does `503 unavailable` while something it owns elsewhere is not deleted there yet: a trigger's registration upstream (Composio), a saved sign-in at its vendor, its own computer at its provider, its Archil disk (Archil failing or not reached, a run of another agent on it, or Archil off on this server), or a run's folder on a disk its launch named (Archil failing, a computer still holding the folder, or Archil off), or a trigger that reached the agent after its triggers were removed. Each is deleted there before the record here that names it, so none is left behind: send the `DELETE` again, which also finishes a delete that stopped part way.",
-      parameters: [AGENT_ID],
+      "x-agentrun-options-second": "It shipped as (agent_id, options) before it took `copies`: a call written that way still passes its options.",
+      parameters: [AGENT_ID, COPIES],
       responses: { "204": { description: "Deleted, or purged." }, ...errors(401, 403, 404, 409, 429, 500, 503) },
       "x-agentrun-serve": "agentdelete/1",
     },
@@ -3578,6 +3594,34 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
       "x-agentrun-serve": "wrapped/1",
     },
   },
+  "/kept-computers": {
+    get: {
+      operationId: "listKeptComputers", tags: ["computers"], summary: "List computers kept between turns",
+      description: "The workspace's kept computers through ending. Times are UTC milliseconds.",
+      responses: { "200": json(closed({ kept_computers: { type: "array", items: closedWith({ ...KEPT_FIELDS, run_id: ref("schemas/Id") }, KEPT_END) } }), "Kept computers."), ...errors(401, 403, 429, 500) },
+      "x-agentrun-serve": "keep/1",
+    },
+  },
+  "/runs/{run_id}/kept-computer/until": {
+    post: {
+      operationId: "extendKeptComputer", tags: ["runs"], summary: "Extend a kept computer",
+      description: "Server token alone, without AgentRun-Caller. Move the deadline forward in UTC milliseconds up to 24 hours from creation, subject to the host limit. A stale id or a computer ending or ended gets 409.",
+      parameters: [ref("parameters/RunId")],
+      requestBody: { required: true, content: { "application/json": { schema: closed({ id: { type: "string", minLength: 1 }, until: { type: "integer" } }) } } },
+      responses: { "200": json(KEPT_COMPUTER, "Current terms."), ...errors(400, 401, 403, 404, 409, 410, 429, 500) },
+      "x-agentrun-serve": "keep/1",
+    },
+  },
+  "/runs/{run_id}/kept-computer/end": {
+    post: {
+      operationId: "endKeptComputer", tags: ["runs"], summary: "End a kept computer",
+      description: "Repeat with the same id to read the end again. A different id gets 409 kept_computer_changed.",
+      parameters: [ref("parameters/RunId")],
+      requestBody: { required: true, content: { "application/json": { schema: closed({ id: { type: "string", minLength: 1 } }) } } },
+      responses: { "202": json(KEPT_COMPUTER, "End requested."), ...errors(400, 401, 403, 404, 409, 410, 429, 500) },
+      "x-agentrun-serve": "keep/1",
+    },
+  },
   "/runs/{run_id}/graph": {
     get: {
       operationId: "getRunGraph", tags: ["runs"], summary: "A workflow run's graph, live",
@@ -3814,7 +3858,8 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
       operationId: "deleteRun", tags: ["runs"], summary: "Purge a run's content and keep its cost",
       description:
         "Purges a run that is not live: what it was given and what it did go, what it cost stays. Gone: its launch record (its input and prompt), its journal and timeline, its messages and commands, its outputs and files, the answers kept under its idempotency keys, its folders (on this machine, and its own folder on an Archil disk, its agent's or one its launch named; the disk and everything else on it are kept), its settings, the grades its agent keeps of it, and its kept learning's content (its learning's end, merged or dropped, stays, as `/stats` counts it). Its row stays as its tombstone: every route of it answers `410 purged` with `details` {run_id, agent_id, state, started_at, ended_at, cost_usd, cost_upper_bound, tools_usd, purged_at}, but `GET /runs/{run_id}/usage`, which answers the run's usage as it read at the purge, with `purged: true` (`runusage/8`); no run list shows it. `/usage`, `/stats` and the spend a cap reads sum it as before: no total moves. The runs made from it are purged with it, each the same way: its audit's shadow run, the replay runs of its input and a learning run its kept learning names. Once it is purged, no replay or shadow run of it is started. Its agent, the agent's other runs and what its agent learned are kept: a promotion record keeps its decision, numbers and run ids (the run's among them), and what it copied from the run (a disagreement's input and answers, the grader's words, and the words a hold's reason quoted from them) is blanked. A run's purge deletes its learning rows in the same transaction: each note and workflow version it wrote (each workflow then reads as the version before it, the newest no purged run wrote, or none when it wrote it new), its grades and audits, and the promotion and audit records of each revision only it wrote; its saves stay as facts with no words, and its learning diff goes (a purged run's routes answer `410 purged`). `204` when it is purged; a second `DELETE` is `204` too; a run this server never had is `404`. Live (queued, working, waiting on a person or an approval, or held by a runner): `409 run_not_final` (`details.runs`, the run or each run made from it that is live, or a replay or shadow run of it a check or an audit started while the `DELETE` ran, which the next `DELETE` purges first), nothing purged; cancel it first (`POST /runs/{run_id}/cancel`). A run that ended and takes a follow-up (`idle`), or that a person stopped, is not live; one that reads so before its runner has written it ended is waited for (up to 30 seconds), then purged. `503 unavailable` while its folder on an Archil disk is not deleted there yet (Archil failing or off, a computer still holding the folder): the run is not purged, and the `DELETE` sent again finishes it, as it finishes a purge that stopped part way. Takes the owner's session (the password sign-in, or the console on a server bound to loopback) or the API token: any other console session is `403 forbidden`.",
-      parameters: [ref("parameters/RunId")],
+      "x-agentrun-options-second": "It shipped as (run_id, options) before it took `copies`: a call written that way still passes its options.",
+      parameters: [ref("parameters/RunId"), COPIES],
       responses: { "204": { description: "Purged, now or before. A run's purge removes its diff files and its feedback lines from the folder's current files and puts each learned workflow whose workflow.json it changed last back to the version before it, the newest no purged run wrote (off main when it wrote it new), and the folder's history no longer serves its merge; the bytes stay in the folder's .git until a learning reset (DELETE /v2/agents/{id}/learning) or the agent's purge, which delete the folder whole." }, ...errors(401, 403, 404, 409, 429, 500, 503) },
       "x-agentrun-serve": "purge/1",
     },
@@ -3824,7 +3869,7 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
       parameters: [ref("parameters/RunId")],
       requestBody: { required: true, content: { "application/json": { schema: { type: "object", additionalProperties: false, properties: {
         after_message_id: { type: ["string", "null"], description: "What the caller last read as the run's `after_message_id`. A run that has taken a message since: 409 `raise_superseded`, nothing written. Once a message lowered the run's cap (MessageCreate `max_cost_usd`), a raise must send it.", "x-agentrun-serve": "lowercap/1" },
-        max_turn_cost_usd: { type: "number", exclusiveMinimum: 0, description: "Only on a run that waits at its cap or at a turn's figure (422 otherwise): the turn the raise opens may cost this at most, as MessageCreate's `max_turn_cost_usd`. End-of-turn learning does not pause the turn at its limit, but its cost counts against that limit if the run later opens a turn on its own. A raise without a new figure keeps the turn's figure at a run-cap pause and clears it at a turn pause, including a tie. Beside a raise of the cap, never in its place.", "x-agentrun-serve": "turncost/1" },
+        max_turn_cost_usd: { type: "number", exclusiveMinimum: 0, description: "Only on a run that waits at its cap or at a turn's figure (422 otherwise): the turn the raise opens may cost this at most, as MessageCreate's `max_turn_cost_usd`. End-of-turn learning does not pause the turn at its limit, but its cost counts against that limit if the run later opens a turn on its own. A raise without a new figure keeps the turn limit and its spend. At that limit, including a tie with the cap, the run waits for a message or a raise with a new figure. Beside a raise of the cap, never in its place.", "x-agentrun-serve": "turncost/1" },
         ceiling_usd: { type: "number", exclusiveMinimum: 0, description: "Send with a cap raise only (422 without one). The ceiling must cover the new cap (422 `invalid` otherwise). A pane started with a ceiling keeps it if omitted. The host can lower it on a raise, but neither `max_cost_usd` nor `ceiling_usd` may exceed the existing ceiling (422). If another raise wins a concurrent write, read the pane and retry (412). Other runs use the new ceiling for wrap-up, or just the raised cap if omitted.", "x-agentrun-serve": "ceiling/1" },
         host_cap: {
           type: "object", additionalProperties: false, required: ["usd", "rate"],
@@ -5986,7 +6031,7 @@ const pendingSchema = (listed: boolean): Json => ({
         at: { type: "string", format: "date-time", description: "When the request was refused." },
         node: { type: ["string", "null"], description: "A workflow run's: the label of the node whose step waits at the cap (a model node's request, a call node's call, a decision); null when it is not known. Absent on an agentic run.", "x-agentrun-serve": "workflowcap/1" },
       },
-      description: "A run paused at its spend cap (status input_required, state waiting): what is left of the cap cannot buy its next request's least, which was not sent. A message is 409 budget_reached until the cap is raised. With `limit` turn it is the turn's figure that was met: a message goes on (with a figure of its own, or under the cap alone without one), as does a raise of the cap, or a firing delivered with a figure. Only a refusal for room pauses a run, a paid tool call's as a model request's (its hold is needs_usd); one no cap fixes (an unknown spend, a model with no price or no output ceiling, an input not measured) still ends it failed, spend_cap_reached. A workflow run pauses the same way, each paid step held before it is sent (a model node's request, a call node's paid tool call or `llm` call, a decision at its provider's price): the step waits where it stands, unsent, and the run goes on from it once raised.",
+      description: "A run paused at its spend cap (status input_required, state waiting): what is left of the cap cannot buy its next request's least, which was not sent. A message is 409 budget_reached until the cap is raised. With `limit` turn it is the turn's figure that was met: a message goes on (with a figure of its own, or under the cap alone without one), as does a raise with a new figure. A cap-only raise leaves the turn paused. Only a refusal for room pauses a run, a paid tool call's as a model request's (its hold is needs_usd); one no cap fixes (an unknown spend, a model with no price or no output ceiling, an input not measured) still ends it failed, spend_cap_reached. A workflow run pauses the same way, each paid step held before it is sent (a model node's request, a call node's paid tool call or `llm` call, a decision at its provider's price): the step waits where it stands, unsent, and the run goes on from it once raised.",
       "x-agentrun-serve": "cappause/1",
     },
     {
@@ -6139,7 +6184,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     },
   },
   RunList: {
-    wake_unreadable: { type: "array", items: ref("schemas/Id"), description: "Run IDs omitted from needs_person because a wake could not be checked. When present, the result is incomplete. Retry the request.", "x-agentrun-serve": "factory/1" },
+    wake_unreadable: { type: "array", items: ref("schemas/Id"), description: "Run IDs omitted from needs_person or wake_missed because a wake could not be checked. When present, the result is incomplete. Retry the request.", "x-agentrun-serve": "factory/1" },
     scope: { ...FACTORY_SCOPE.schema, description: "Present only for a scoped factory list.", "x-agentrun-serve": "factory/1" },
     observed_at: { type: "string", format: "date-time", description: "When this scoped read began. Each run is a consistent snapshot; pages are not one frozen snapshot. Re-read from the first page to discover newer admissions.", "x-agentrun-serve": "factory/1" },
     working: {
@@ -6530,6 +6575,14 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       "x-agentrun-serve": "paidrefused/1",
     },
     after_message_id: { type: ["string", "null"], description: "The `message_id` of the newest message that continued or joined the run, null while its start alone has opened its turns. Send it back as `after_message_id` with a message or a raise of the cap, so one written for an earlier turn is refused.", "x-agentrun-serve": "lowercap/1" },
+    saving: {
+      ...closed({
+        state: { const: "saving", description: "`saving`: files are still being copied out of the run's sandbox." },
+        since: { type: "string", format: "date-time", description: "Since when." },
+      }),
+      description: "The run read includes this field while a runner can still save the folder from a kept sandbox. Lists omit it. The run's status, result and cost stay unchanged.",
+      "x-agentrun-serve": "runsaving/1",
+    },
     folder_sync_failed: {
       ...FOLDER_SYNC_FAILED,
       description: "The last copy of the run's files out of its computer, made when the run ends or pauses, did not land, so files written there since the copy before it may be missing from the run's folder. The newest one, when it happened more than once. It changes nothing else: the run's status, result and error are its own, and nothing is run again. Absent when no such copy failed, or when the run's next runner took the same computer back and saved what that copy left. Trust its absence once `ended_at` is set: a copy is made before then. On a run that works on a sandbox that exists already (RunCreate `computer`) it is the copy of `outputs/` after a turn, and `message` names the files that were left out and why. A cancelled run reads `cancelled` before its copy is made, so go by `ended_at`, never by `status` alone. While the run is paused or waits on someone it says nothing yet, as that copy may still be under way (30 seconds at most). A run with learning on makes one more copy after it reads as ended, once its learning is done, so what a background program wrote in between may still be named later; `completed_turn` is there once that is done too.",
@@ -6747,6 +6800,11 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       const: true,
       description: "On the `tool_result` row of a call that was cut off before it ended: the run was stopped or cancelled, or the process running it ended. The call may have done none or part of its work, and it did not fail by itself. Its `summary` ends \"interrupted\", with what it had put out in `tool_result_preview`. Its `tool_status` stays `failed`, or is null on one the run's end closed: a client shows it apart from a call that ran and failed. Never on a call that ended with an error of its own, nor beside `refused`. Also on a `final_answer` row whose turn was stopped while the model was writing, determined from the turn's end record (never from text appearance): `kind` stays `final_answer` and `text` keeps the partial answer whole. Never on an answer finished before Stop arrived, cut at the model's output limit (`result.cut`), or on a host-refused turn. Preserved if a later follow-up turn continues the run. Absent on every other row.",
       "x-agentrun-serve": "interrupted/1",
+    },
+    stopped: {
+      const: true,
+      description: "Beside `interrupted` on a `tool_result` row: a stop or a cancel of the run is what cut the call, so a client can say it was stopped. Never on a call that a lost process, a restart or a limit of the run's own cut, or that waited for an approval (`refused`), nor on a row written before this was kept. It does not say who sent the stop, or why: a person, a team's lead, or the server's host, for a limit of the host's own too. Absent on every other row.",
+      "x-agentrun-serve": "stoppedcall/1",
     },
     reason: {
       enum: [...FAILURE_CAUSES],
@@ -7295,9 +7353,12 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     tool_quotas: { type: "boolean", description: "Whether POST /agents/{agent_id}/runs and POST /runs take `tool_quotas` (RunCreate `tool_quotas`): an operator's limits on some of the run's tools, kept by its gate, served with `used` on the run read. Absent on an earlier server, which refuses the field (422).", "x-agentrun-serve": "toolquotas/1" },
     run_tool_denies: { type: "boolean", description: `Whether POST /agents/{agent_id}/runs and POST /runs take \`tool_settings\` (RunCreate \`tool_settings\`): a deny per settings key for that run alone, read as if its definition denied each, the stored definition unchanged. The runner that claims a run reads them, not the server: true only while every runner seen in the last ${RUNNER_STALE_MS / 1000} seconds runs a release of ${RUN_TOOL_DENIES_FLOOR} or later or a canary of this server's own build, or while none is. While an earlier one is there, a start that denies anything is 503 \`unavailable\`, nothing written. Absent on an earlier server, which refuses the field (422).`, "x-agentrun-serve": "runtooldenies/1" },
     tool_quota_check: { type: "boolean", description: "Whether a tool quota takes `check: true` (RunCreate `tool_quotas[i].check`): each call it covers put to the launch hook's host before it runs. True only on a server with a launch hook. Absent on an earlier server, which refuses the field (422).", "x-agentrun-serve": "toolquotacheck/1" },
+    cancel_at_once: { type: "boolean", description: "Whether a cancelled run's sandbox stays until its files are saved where its last save failed (AGENTRUN_KEEP_UNSAVED_FILES=1), and POST /runs/{run_id}/cancel takes `at_once`, which has it go at once. False, or absent on an earlier server: a cancel always has it go.", "x-agentrun-serve": "cancelatonce/1" },
     message_check: { type: "boolean", description: "Whether a person's message is put to the launch hook's host before it is written (AGENTRUN_MESSAGE_CHECK=1 with the launch hook): each turn a Codex, Claude Code, Grok Build, Muse Code or pi client sends on a run's session (GET /v2/runs/{run_id}/attach/codex, /attach/claude, /attach/pi), and each POST /runs/{run_id}/messages a console key or session sends; never one a server token sends. The host's refusal is 403 `message_refused` in its words; no answer in 10 s, a 4xx or 5xx, or one that is no verdict is 503 `unavailable` (`details.reason` `message_check_unanswered`): nothing is written either way. On a server with a launch hook, a person a server token names (AgentRun-Caller) whose AgentRun-Caller-Role is not `owner` or `staff` (none counts as a member) attaches only while this is true and the host allows a probe for that person: 403 while it is false or the host refuses them, 503 while it does not answer. False on a server without it, where messages are written as they always were. Absent on an earlier server, which doesn't say.", "x-agentrun-serve": "messagecheck/1" },
     run_onepassword: { type: "boolean", description: `Whether POST /agents/{agent_id}/runs, POST /runs and POST /runs/{run_id}/messages take \`onepassword_token\` (RunCreate \`onepassword_token\`): the run's own 1Password service account token, by default handed to its shell commands as \`OP_SERVICE_ACCOUNT_TOKEN\`. The runner that claims a run reads it, not the server: true only while every runner seen in the last ${RUNNER_STALE_MS / 1000} seconds runs a release of ${RUN_ONEPASSWORD_FLOOR} or later or a canary of this server's own build, or while none is. While an earlier one is there, a start or a message that hands one is 503 \`unavailable\`, nothing written. Absent on an earlier server, which refuses the field (422).`, "x-agentrun-serve": "runonepassword/1" },
     empty_run_secrets: { type: "boolean", description: "Whether POST /runs/{run_id}/messages takes an empty `mcp_auth` (`{}`) and an empty `onepassword_token` (`\"\"`) as none of this set: the run is left with none of it from its next claim on, where a field left out keeps what the run holds. True for both together, on every profile. Absent on an earlier server, which refuses them (422).", "x-agentrun-serve": "emptyrunsecrets/1" },
+    host_stop: { type: "boolean", description: "Whether POST /runs/{run_id}/stop takes `by_host=true` from the launch hook's host: the run's own wakes stay set, and the host is asked of each as it comes due. True only on a server with a launch hook and AGENTRUN_RUN_WAKES=1. Absent on an earlier server, where every stop ends them.", "x-agentrun-serve": "hoststopwakes/1" },
+    host_stop_team: { type: "boolean", description: "Whether POST /runs/{run_id}/stop with `by_host=true` leaves a lead's workers too: a start or a message its team still has on the way waits until the lead goes on. True only where `host_stop` is. Absent on an earlier server, where every stop of a lead ends its workers.", "x-agentrun-serve": "hoststopteam/1" },
     github_operator: { type: "boolean", description: "Whether POST /agents/{agent_id}/runs and POST /runs take `github: \"operator\"` (RunCreate `github`): the launch hook's host can give the run a GitHub installation token. Runner policy determines whether commands receive it. True only on a server with a launch hook (`AGENTRUN_LAUNCH_HOOK_URL` and `AGENTRUN_LAUNCH_HOOK_SECRET`). False or absent elsewhere, where the field is refused (422).", "x-agentrun-serve": "githuboperator/1" },
     model_login: { type: "boolean", description: "Whether POST /agents/{agent_id}/runs and POST /runs take `model_access` from a server token (RunCreate `model_access`): the run's model requests go on a model login its host supplies. True only on a server with a launch hook (`AGENTRUN_LAUNCH_HOOK_URL` and `AGENTRUN_LAUNCH_HOOK_SECRET`) whose runs are each a user of their own (`run_isolation` `uid`), while every runner here is of a build that knows the field and none leaves the network of a login's CLI less held than `AGENTRUN_LOGIN_EGRESS` asks. On a server with no runner of its own (`--no-runner`) its live runners say how they keep runs apart; while none is there it is true, and the run queues for a runner, which checks again at its claim. False or absent elsewhere, where the field is refused (422, or 503 while a runner of an earlier build, one that has not said how it keeps runs apart, or one that does not hold that network, is there).", "x-agentrun-serve": "modellogin/1" },
     model_login_move: { type: "boolean", description: "Whether POST /runs/{run_id}/messages takes `model_access` `{\"kind\": \"model_key\"}` from a server token, which moves a run from its host's model login to the message's `model_key` (MessageCreate `model_access`). True where `model_login` is, and also while that is false only because the network of a login's CLI is not held: a run on a key needs no such network. Absent on an earlier server, which refuses the field (422).", "x-agentrun-serve": "modelloginmove/1" },
@@ -7700,7 +7761,7 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   (schemas.Run as { properties: Json }).properties.host_scope = {
     ...runCreate.properties.host_scope, description: "Original run reference on a trusted server-token read without AgentRun-Caller.",
   };
-  fields.push("Run.host_scope");
+  fields.push("Run.host_scope", "Run.kept_computer");
   const agentCreate = schemas.AgentCreate as Json & { properties: Record<string, Json> };
   const { revision: _pinned, trigger_firing: _firing, mcp_grants: _paneGrants, ...runFields } = runCreate.properties;
   schemas.ExternalRef = { ...EXTERNAL_REF, "x-agentrun-serve": "inlineagent/1" };
@@ -7806,6 +7867,7 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   definition.properties.input_schema = { ...definition.properties.input_schema, "x-agentrun-serve-note": "An agentic definition's alone (a workflow's input is its workflow's own schema): a JSON Schema object schema (`type: object`), at most 64 KiB, refused at save when it does not compile. Every run's `input` is checked against it with the full compiler, by POST /agents/{agent_id}/runs, a trigger's start_run target (at save and when it fires) and a template's triggers, and refused 422 `input_invalid` with an issue at each path (`input.company`, `input.topics.1`). `content` is reserved: named, it is `{type: string}`; it is always taken as text (the run's message). It is required when the schema has no field of its own; when the schema's own fields are all optional, a run gives `content` or one of them, and an input with none is refused at `input.content`. The run's first message is `content`, then the other fields as one fenced json block under the line `Input:`. Absent: `{content: string}`. An edit that leaves the field out keeps the agent's. A template's `inputs` are set here at apply." };
   // A run held open between turns for an attached terminal (store-view.ts turnHeld): working and idle, with its turn's answer.
   const runRead = schemas.Run as Json & { properties: Record<string, Json> };
+  runRead.properties.kept_computer = { ...KEPT_COMPUTER, "x-agentrun-serve": "keep/1", description: "On a single run read. Absent means none. Times are UTC milliseconds." };
   runRead.properties.result = { ...runRead.properties.result, "x-agentrun-serve-note": "Also set on a run that is `working` and `idle` while a terminal attached to it keeps it open between turns, once a turn has ended: `output` is null and `final_answer` is that turn's answer, as a completed run's is. It is null again once the next turn starts, and when no runner holds the run. `agentrun runs wait` returns on it." };
   const runResult = schemas.RunResult as Json & { properties: Record<string, Json> };
   runResult.properties.output = { ...runResult.properties.output, "x-agentrun-serve-note": "A workflow run's output, as its workflow ended; an agentic run's, its final answer's json block (its last fenced one, or the whole answer when it is one JSON object) when it meets the agent's output_schema, else null (no schema, no block, not JSON, or a value the schema refuses). The runner gives the model the schema in its instructions on every harness, and asks once more, in the same session under the same cap, when the answer misses it; output_error says why one still missed." };
@@ -7943,16 +8005,17 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   const once = (verb: string) => `Under an \`Idempotency-Key\` a retry answers as the first request did and sends no second ${verb}, so it never ends a turn started since.\n`;
   const optionsSecond = "It shipped as (run_id, options) before it took an Idempotency-Key: a call written that way still passes its options.";
   cancel.description += once("cancel");
-  cancel.parameters = [ref("parameters/IdempotencyKey"), lastMessage];
-  cancel.responses = { ...(cancel.responses as Json), ...errors(409, 412, 422) };
+  const atOnce = query("at_once", "Set `true` to release the sandbox immediately, including after the run ends. With `features.cancel_at_once` enabled, a plain cancel lets a runner finish saving files for up to ten minutes. Only the server's own token sent without a caller can request immediate release. Other callers receive `403 forbidden`.", { type: "boolean" });
+  cancel.parameters = [ref("parameters/IdempotencyKey"), lastMessage, atOnce];
+  cancel.responses = { ...(cancel.responses as Json), ...errors(403, 409, 412, 422) };
   cancel["x-agentrun-options-second"] = optionsSecond;
-  cancel["x-agentrun-serve-changed"] = { description: "turnend/1", parameters: "endonce/1", responses: "endonce/1" };
+  cancel["x-agentrun-serve-changed"] = { description: "turnend/1", parameters: "cancelatonce/1", responses: "cancelatonce/1" };
   changed.push("POST /runs/{run_id}/cancel");
   // A stopped turn says so in the run's read: pending kind stopped, as its run.needs_input does.
   const stop = (doc.paths["/runs/{run_id}/stop"] as Json).post as Json;
   stop.description = `${String(stop.description).trimEnd()}\nHere its status becomes \`input_required\` with state \`idle\` and \`pending\` kind \`stopped\`, in the run's read, in the run list and in its \`run.needs_input\` webhook, until a message starts its next turn.\nA run that waits for a new model key (\`pending\` kind \`model_key_spent\`) has no turn running, yet its stop is kept: it answers \`stopped: true\` and the run reads \`stopped\` until a message starts its next turn.\n`;
   stop.description += once("stop");
-  stop.parameters = [ref("parameters/IdempotencyKey"), lastMessage, query("pause", "For the server's host alone (a server token that names no caller, `403` otherwise): the turn ends and the run waits for this, one of the capabilities' `runs.host_pause`, any other `422` with nothing stopped. Its wakes stand and its workers work on. `pending` kind `stopped` names it with the question, until the answer starts the run's next turn or somebody stops the run. A run that waits at no question, or whose turns have budgets of their own, is left as it is: `stopped` false.", { type: "string", enum: [...PAUSES] })];
+  stop.parameters = [ref("parameters/IdempotencyKey"), lastMessage, query("by_host", "The launch hook's host pauses the run, and no person stopped it: the wakes the run set stay, and the host is asked of each as it comes due. Read only from a server token with no `AgentRun-Caller`, on a server whose `features.host_stop` is true; without effect otherwise. A stop without it ends them.", { type: "boolean" }), query("pause", "For the server's host alone (a server token that names no caller, `403` otherwise): the turn ends and the run waits for this, one of the capabilities' `runs.host_pause`, any other `422` with nothing stopped. Its wakes stand and its workers work on. `pending` kind `stopped` names it with the question, until the answer starts the run's next turn or somebody stops the run. A run that waits at no question, or whose turns have budgets of their own, is left as it is: `stopped` false.", { type: "string", enum: [...PAUSES] })];
   stop.responses = { ...(stop.responses as Json), ...errors(403, 409, 412, 422) };
   stop["x-agentrun-options-second"] = optionsSecond;
   stop["x-agentrun-serve-changed"] = { description: "stoppedpending/1", parameters: "hostpause/1", responses: "hostpause/1" };

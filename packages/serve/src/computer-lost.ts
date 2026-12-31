@@ -24,11 +24,11 @@ const NEW_ONE = "Check your files. What lay outside your folder or ran in the ba
 const NO_NEW_ONE = "Its windows and logins are gone with it, and no new one starts in this run.";
 
 /** The answer of the call in flight when its computer was found lost. `replaced`: a new one starts at the next call. Why it
- *  was lost is the log's or the Timeline's. `stays`: it is no longer this run's, and the folder mounted in it lets no new
+ *  was lost is the log's or the Timeline's. `stays`: why it was left standing, where the folder mounted in it lets no new
  *  one start in this turn. Its code is gone, never not_found, so no caller reads it as a file or a program
  *  that is not there (a shell's fallback from bash to sh would send the command again, to the new sandbox). */
-export const lostInCallWords = (replaced: boolean, stays = false): string =>
-  stays ? `The computer was lost while this call ran. ${MAY_HAVE_RUN} ${CHECK_FIRST} ${FOREIGN_STAYS_WORDS}` : `The computer was lost while this call ran. ${MAY_HAVE_RUN} ${replaced ? "The next call gets a new computer." : NO_NEW_ONE} ${CHECK_FIRST}${replaced ? ` ${NEW_ONE}` : ""}`;
+export const lostInCallWords = (replaced: boolean, stays?: string): string =>
+  stays ? `The computer was lost while this call ran. ${MAY_HAVE_RUN} ${CHECK_FIRST} ${stays}` : `The computer was lost while this call ran. ${MAY_HAVE_RUN} ${replaced ? "The next call gets a new computer." : NO_NEW_ONE} ${CHECK_FIRST}${replaced ? ` ${NEW_ONE}` : ""}`;
 
 /** The answer of a tool call that had nothing sent to the computer before its connection died and it was then lost. One
  *  that had something sent answers lostInCallWords. */
@@ -46,8 +46,16 @@ export const FOLDER_UNREAD_WORDS = "its connection was cut, and when it came bac
 /** Why one that is not this run's any more was left alone, and what follows where the run's folder is mounted. */
 export const FOREIGN_MOUNTED_WORDS = "its connection was cut, and the computer is no longer this run's, so it was left as it is. The folder is used by one computer at a time, so no new one starts in this turn.";
 export const FOREIGN_STAYS_WORDS = "The lost computer is no longer this run's, so it was left as it is. The folder is used by one computer at a time, so no new one starts in this turn.";
+/** The same for one that is this run's and could not save what is in its folder. */
+export const UNSAVED_MOUNTED_WORDS = "its connection was cut, and files in it are not saved yet, so it was left running until its time is up. The folder is used by one computer at a time, so no new one starts in this turn. The next message tries again.";
+export const UNSAVED_STAYS_WORDS = "Files in the lost computer are not saved yet, so it was left running until its time is up. The folder is used by one computer at a time, so no new one starts in this turn. The next message tries again.";
+/** Why no new computer starts while the lost one could not be ended without losing files. */
+export const LOST_ONE_UNSAVED_WORDS = "Files in the lost computer are not saved yet, so it has not been ended, and the folder is used by one computer at a time. Try again shortly.";
+export const LOST_ONE_UNSAVED_LONG_WORDS = "Files in the lost computer are not saved yet, so it has not been ended for more than five minutes, and the folder is used by one computer at a time. Don't keep trying now: say so in your answer, and go on when you are asked again.";
 /** Why no new computer starts while the lost one, which had the run's folder mounted, may still be there. */
 export const LOST_ONE_STAYS_WORDS = "The lost computer has not ended yet, and the folder is used by one computer at a time. Try again shortly.";
+/** The same once it has been so for minutes (computer-reconnect.ts LOST_STAYS). */
+export const LOST_ONE_STAYS_LONG_WORDS = "The lost computer has not ended for more than five minutes, and the folder is used by one computer at a time. Don't keep trying now: say so in your answer, and go on when you are asked again.";
 
 /** The answer of a call in flight when the connection to its computer died, while the computer itself may still be there: the
  *  claim connects to it again (workspace/computer-reconnect.ts), and the call is never sent twice. */
@@ -102,6 +110,18 @@ export const lostRecreatedWords = (name: string): string => `Its computer was lo
  *  the loss, `why`, last. */
 export const lostEnd = (recreates: number, why: string): string =>
   `${LOST_END}${recreates + 1} ${recreates === 0 ? "time" : "times"}, and a run starts at most ${recreates} new ${recreates === 1 ? "one" : "ones"} in place of a lost one: ${why.replace(/[.!?]+$/, "")}.`;
+
+/** What a start fails with while the computer of an earlier claim has not ended (workspace/older-computer.ts): the run
+ *  waits for it, so this is never a run's end. */
+export const OLDER_WAITS_WORDS = "The computer from before has not ended yet. The run goes on as soon as it has.";
+/** What a start fails with where files in that computer are not saved, so that it was not ended. */
+export const OLDER_UNSAVED_WORDS = "files in the computer from before are not saved yet, so it was left running until its time is up, and no new one was started. The next message tries again";
+export const olderWaitsEnd = `${COMPUTER_UNAVAILABLE_CODE}: ${OLDER_WAITS_WORDS}`;
+export const olderWaits = (summary: string | null | undefined): boolean => summary === olderWaitsEnd;
+/** The run's end once that computer is still there after its time. */
+const OLDER_STAYS_WORDS = "The computer from before did not end, so no new one was started. Try again in a few minutes, and check your files then: what was written last may not have been saved.";
+export const olderStaysEnd = `${COMPUTER_UNAVAILABLE_CODE}: ${OLDER_STAYS_WORDS}`;
+export const olderStaysEndMessage = (summary: string | null | undefined): string | undefined => (summary === olderStaysEnd ? OLDER_STAYS_WORDS : undefined);
 
 /** The message of a run's end in lostEnd's words: what follows its code; undefined for any other summary. */
 export const lostEndMessage = (summary: string | null | undefined): string | undefined =>

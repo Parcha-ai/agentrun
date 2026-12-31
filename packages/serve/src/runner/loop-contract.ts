@@ -2,6 +2,7 @@
 // claims, renews, delivers command rows and releases; the loop runs the harness on the run's journal. B2's loop.ts
 // implements `Loop` for pi and the CLI adapters; the runner knows nothing about harnesses.
 
+import type { CapCut } from "@parcha/agentrun-kernel";
 import { RECOVER_MS, recoveriesInFlight } from "@parcha/agentrun-computer";
 import { money } from "@parcha/agentrun-kernel/kernel/cap";
 import { refusedText } from "../refusal-words.js";
@@ -33,7 +34,7 @@ export const cutNote = (tokens?: number): string =>
 
 /** Why a run ends failed when the answer it would end on was cut at the output its cap limited it to (a CLI's turn_end
  *  capCut): the cap stopped it, not the model, so the words name the cap and the least cap that lets it finish. */
-export const cutByCap = (cut: { capUsd: number; raiseToUsd: number }, tokens?: number): string =>
+export const cutByCap = (cut: CapCut, tokens?: number): string =>
   `the run's ${money(cut.capUsd)} cap stopped the model${tokens !== undefined && Number.isSafeInteger(tokens) && tokens > 0 ? ` at ${tokens} tokens` : ""} before it finished its answer: raise the cap to at least $${cut.raiseToUsd.toFixed(2)} to let it finish`;
 
 /** That the answer a run would end on was cut at the output its cap limited it to (loop.ts cutOf `cap`), read from the
@@ -159,8 +160,8 @@ export type LoopEnd =
 
 export type StopReason =
   /** A stop or cancel row: the loop stages that row's take in the commit that ends the run as stopped (`cancel`: a cancel
-   *  row, whose end says so, in main's words). */
-  | { readonly kind: "command"; readonly commandId: number; readonly cancel?: true }
+   *  row, whose end says so, in main's words; `notByPerson`: a stop the run's host or its lead sent). */
+  | { readonly kind: "command"; readonly commandId: number; readonly cancel?: true; readonly notByPerson?: true }
   /** The runner could not renew before the claim ran out (or was fenced): the loop must write nothing more. */
   | { readonly kind: "claim-lost" }
   /** The runner is closing: the loop stops where it can resume, and the run is released to another runner. */
