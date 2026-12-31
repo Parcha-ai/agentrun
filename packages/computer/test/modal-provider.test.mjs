@@ -456,6 +456,13 @@ test("a Modal computer's size is the limit its create set (Modal reads none back
 	assert.deepEqual(machine.resources, { cpus: 2, memoryMb: 4096 });
 	const sized = await host.create(machineRequest({ cpus: 0.5, memoryMb: 512 }), { timeoutMs: 2_000 });
 	assert.deepEqual((await host.get(sized.id, { timeoutMs: 2_000 })).resources, { cpus: 0.5, memoryMb: 512 }, "a spec's sizes are its limits, and its figures");
+	// The sizes of a run's second computer: each one's whole size as hard limits, over the small request.
+	for (const [cpus, memoryMb] of [[4, 16_384], [8, 32_768], [16, 65_536]]) {
+		const one = await host.create(machineRequest({ cpus, memoryMb }), { timeoutMs: 2_000 });
+		const { cpu, cpuLimit, memoryMiB, memoryLimitMiB } = rec.calls.findLast(([name]) => name === "sandboxes.create")[3];
+		assert.deepEqual([cpu, cpuLimit, memoryMiB, memoryLimitMiB], [0.125, cpus / 2, 128, memoryMb]);
+		assert.deepEqual((await host.get(one.id, { timeoutMs: 2_000 })).resources, { cpus, memoryMb });
+	}
 	// A sandbox this provider did not make (another process's, read by its id) has no size this provider knows: none said.
 	rec.sdk.sandboxes.fromId = async (id) => ({ sandboxId: id, poll: async () => null, getTags: async () => ({ [COMPUTER]: "1" }) });
 	assert.equal(Object.hasOwn(await host.get("sb-elsewhere", { timeoutMs: 2_000 }), "resources"), false, "never guessed");
