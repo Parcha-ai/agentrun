@@ -48,7 +48,8 @@
 //
 // runTools is the one call: runHands binds the run's hands and executors, the kernel's createRegistry makes the run's
 // registry over them, and bindTools gives its tools as the kernel's HostTool, through the run's gate. The run's end
-// (end) ends its background processes through the computer (the kernel's endBackground), then sweeps. The sweep removes
+// (end) ends its background processes through the computer (the kernel's endBackground; those of a copied folder's run
+// were ended already, before its last save: endPrograms), then sweeps. The sweep removes
 // through the computer when it mounts the folder: on Archil the run's own Workspace is the disk's file API, which Archil
 // refuses every delete under the folder (409 OperationAborted) while the computer's mount holds its write delegation, and
 // the computer's own calls sync to the disk before they answer. It runs before the run's end commit, never after: a
@@ -797,6 +798,9 @@ export type RunTools = {
    *  `writes`, the gate lets the run write a file, so
    *  computer_screenshot offers save_as; `opsRefused`, the ops computer_op leaves out (bindTools). */
   hostTools(names: readonly string[], options?: { readonly results?: ToolResults; readonly writes?: boolean; readonly opsRefused?: readonly string[] }): HostTool[];
+  /** The run's background processes ended as `end` ends them, asked before its last save of a copied folder
+   *  (runner/final-sync.ts), its calls still cut by the claim's signal. None on a machine's own disk. */
+  endPrograms(): Promise<void>;
   /** The run's end, before the computer is let go: its background processes ended (TERM, then KILL 3 s later; none with
    *  no computer), then bash's full outputs and TMPDIR swept, only where `sweep`, asked once they are ended and again
    *  before each delete, answers true that the claim still holds the run's folder (a lost claim's may be a later claim's by now). Not given, an answer
@@ -812,7 +816,8 @@ export type RunTools = {
    *  as at the end: only where `sweep`, asked once the processes are ended, answers true (a claim lost during their end
    *  may share the run's folder with a later claim). Not given, an answer other than true or a throw: nothing is swept. */
   settleProject(options?: { readonly sweep?: () => boolean | Promise<boolean> }): Promise<readonly string[]>;
-  /** How many running background commands were ended with this run so far (in `settleProject` and `end`). */
+  /** How many running background commands were ended with this run so far, each once (in `settleProject`, `endPrograms`
+   *  and `end`). */
   backgroundEnded(): number;
 };
 
@@ -844,7 +849,7 @@ export async function runTools(workspace: Workspace, computer: RunComputer | und
   };
   const registry = createRegistry(registryOptions);
   const kindTools = registry.list().map((def) => def.name).filter((name) => COMPUTER_BINDINGS.has(name));
-  let endedBackground = 0;
+  const ended = new Set<string>();
   return {
     workspace: run.workspace,
     filed: run.filed,
@@ -864,10 +869,13 @@ export async function runTools(workspace: Workspace, computer: RunComputer | und
       const granted = search ? [...names, "grep"] : names;
       return bindTools(run, createRegistry(registryOptions, granted), granted, options);
     },
-    backgroundEnded: () => endedBackground,
+    backgroundEnded: () => ended.size,
+    async endPrograms() {
+      if (!run.machine) await endBackground(run.hands, ended);
+    },
     async settleProject(settleOptions) {
       const before = await run.hands.processes?.list() ?? [];
-      endedBackground += await endBackground(run.hands);
+      await endBackground(run.hands, ended);
       if ((await run.hands.processes?.list() ?? []).some(process => process.running)) throw new Error("Project processes have not settled.");
       await run.sweep(() => stillSaid(settleOptions?.sweep));
       return before.filter(process => process.argv[3] === "agentrun-background" && /^[1-9][0-9]*$/.test(process.argv[4] ?? "")).map(process => `background/${process.argv[4]}/output.log`);
@@ -879,7 +887,7 @@ export async function runTools(workspace: Workspace, computer: RunComputer | und
       const cuts = [options.endCut?.(), endOptions?.cut, endOptions?.givenUp].filter((one) => one !== undefined);
       run.ending(cuts.length > 1 ? AbortSignal.any(cuts) : cuts[0], endOptions?.givenUp);
       if (run.machine) return;
-      endedBackground += await endBackground(run.hands);
+      await endBackground(run.hands, ended);
       // Asked only now: a claim lost while its background processes were ending is seen.
       await run.sweep(() => stillSaid(endOptions?.sweep));
     },
