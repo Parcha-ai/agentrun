@@ -313,15 +313,19 @@ export type Unanswered = "silent" | "cut";
  *  `unanswered`: what the last of those calls to be over found, where it got no answer (Unanswered): the computer is not
  *  asked for that step again before it is let go (spec-holds.ts). An error it answered is an answer. `waiting`: whether
  *  one of them is still out.
+ *  `givenUp` (release's second): once it aborts, no call is handed to `client` at all, so what is laid over it does
+ *  nothing for one (a synced folder's client saves the folder after a signal, one it refused too).
  *  `signal`: the cut itself, aborted with the claim's until `release(then)` and with `then` after it, for a call of the
  *  computer's that is not the client's (its mount's read-back, AttachableComputer.readBack). */
-export function claimCutClient(client: ComputerClient, signal: AbortSignal): { readonly client: ComputerClient; readonly signal: AbortSignal; release(then?: AbortSignal): void; unanswered(): Unanswered | undefined; waiting(): boolean } {
+export function claimCutClient(client: ComputerClient, signal: AbortSignal): { readonly client: ComputerClient; readonly signal: AbortSignal; release(then?: AbortSignal, givenUp?: AbortSignal): void; unanswered(): Unanswered | undefined; waiting(): boolean } {
   // Bound: a provider's DaemonClient reads its own fields through `this`.
   const send = client.call.bind(client) as (method: string, params: unknown, options?: { signal?: AbortSignal }) => Promise<unknown>;
   const cut = new AbortController();
   let released = false;
   /** What cuts the calls from the release on: the end's own cut, or none. */
   let after: AbortSignal | undefined;
+  /** Once aborted, a call made from the release on is answered here and never handed to `client` (release's `givenUp`). */
+  let dropped: AbortSignal | undefined;
   /** What the last call made from the release on to be over found (unanswered), and how many are still out. */
   let unheard: Unanswered | undefined;
   let out = 0;
@@ -356,6 +360,7 @@ export function claimCutClient(client: ComputerClient, signal: AbortSignal): { r
     client: {
       call: ((method: string, params: unknown, options?: { signal?: AbortSignal }) => {
         if (!released) return send(method, params, cutBy(cut.signal, options));
+        if (dropped?.aborted) return heard(Promise.resolve({ ok: false, error: { code: "aborted", message: `${method} was not sent: the step that asked for it was given up` } }));
         return heard(after ? send(method, params, cutBy(after, options)) : send(method, params, options));
       }) as ComputerClient["call"],
       close: () => client.close(),
@@ -363,9 +368,10 @@ export function claimCutClient(client: ComputerClient, signal: AbortSignal): { r
     signal: cut.signal,
     unanswered: () => unheard,
     waiting: () => out > 0,
-    release: (then?: AbortSignal) => {
+    release: (then?: AbortSignal, givenUp?: AbortSignal) => {
       if (released) return;
       released = true;
+      dropped = givenUp;
       signal.removeEventListener("abort", onAbort);
       if (!then) return;
       after = then;
