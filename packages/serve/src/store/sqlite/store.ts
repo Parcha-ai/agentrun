@@ -82,6 +82,7 @@ import { computerLeaseWriter, type LeaseStore } from "../computer-leases.js";
 import { createRunIn } from "../run-create.js";
 import { folderUnsavedKey } from "../folder-unsaved-mark.js";
 import { lostStartsKeyOf } from "../lost-starts-key.js";
+import { OLDER_COMPUTER_PREFIX, olderComputerKeyOf } from "../older-computer-key.js";
 import { NEW_RUNNER_PREFIX, newRunnerWait, newRunnerWaitsOver, passedOnKey, passOnToNewRunner, waitForNewRunner } from "../new-runner-wait.js";
 import { activeRun, costAgentic, costPersonStop, followableTurn, idleStoppedTurn, liveRun, NOT_A_LEARNING_RUN, NOT_A_SHADOW_RUN } from "../run-life-sql.js";
 import { personSteer, restoreWorkerStart, teamStarts } from "./team-start.js";
@@ -393,10 +394,12 @@ const claimableIn = (d: Dialect, n: StoreNow, claimer?: string): { sql: string; 
   const held = claimer === undefined ? undefined : drainHeld(d, n, claimer);
   const waited = newRunnerWait(d, n, "backoff_until"), woken = newRunnerWait(d, n, "wake_at");
   const backedOff = `(backoff_until IS NULL OR backoff_until <= ${n.sql} OR ${waited.sql})`;
-  // The pause before a message is tried again (run-patch.ts messageWait) holds back no stop or cancel. One an end was refused
+  // The pause before a message is tried again (run-patch.ts messageWait), or before a run asks again whether its last computer
+  // has ended (workspace/older-computer.ts), holds back no stop or cancel. One an end was refused
   // for (its row has tries) keeps the wait of its own (runner.ts endRefused).
   const stopped = `(EXISTS (SELECT 1 FROM commands WHERE commands.run_id = runs.id AND commands.taken_at IS NULL AND commands.kind IN ('stop', 'cancel') AND commands.tries = 0)
-    AND EXISTS (SELECT 1 FROM commands WHERE commands.run_id = runs.id AND commands.taken_at IS NULL AND commands.kind = 'steer' AND commands.tries > 1))`;
+    AND (EXISTS (SELECT 1 FROM commands WHERE commands.run_id = runs.id AND commands.taken_at IS NULL AND commands.kind = 'steer' AND commands.tries > 1)
+      OR EXISTS (SELECT 1 FROM settings WHERE settings.key = '${OLDER_COMPUTER_PREFIX}' || runs.id)))`;
   return {
     sql: `(state = 'queued'
   OR (state = 'running' AND (runner IS NULL OR claimed_until < ${n.sql}) AND (${backedOff} OR ${stopped})${reopened ? `
@@ -1318,7 +1321,7 @@ async function dropRunContent(tx: Tx, runId: string, at: number, purge = false):
   await tx.run("DELETE FROM run_launch WHERE run_id = ?", runId);
   await tx.run("DELETE FROM run_live WHERE run_id = ?", runId);
   await tx.run("DELETE FROM computer_viewers WHERE run_id = ?", runId);
-  await tx.run("DELETE FROM settings WHERE key IN (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", folderUnsavedKey(runId), lostStartsKeyOf(runId), NEW_RUNNER_PREFIX + runId, passedOnKey(runId), browserHoldKey(runId), waitEndedKey(runId), jevAllowanceKey(runId), modelLoginKeyOf(runId), liveKey(runId), liveByKey(runId), liveOverKey(runId));
+  await tx.run("DELETE FROM settings WHERE key IN (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", folderUnsavedKey(runId), lostStartsKeyOf(runId), olderComputerKeyOf(runId), NEW_RUNNER_PREFIX + runId, passedOnKey(runId), browserHoldKey(runId), waitEndedKey(runId), jevAllowanceKey(runId), modelLoginKeyOf(runId), liveKey(runId), liveByKey(runId), liveOverKey(runId));
   await tx.run(`DELETE FROM settings WHERE ${liveFromRows(runId).clause}`, ...liveFromRows(runId).params);
   await tx.run("DELETE FROM agent_attaches WHERE run_id = ?", runId);
   await tx.run("DELETE FROM agent_panes WHERE run_id = ?", runId);
@@ -2419,7 +2422,7 @@ class SqliteStore implements Store, LeaseStore {
         // count, stat or notice names it. A purged run is a tombstone: only the readers that sum or count ask for it.
         // The Agent Factory's active scope alone lists a learning run: there it is an execution like any other. Its review
         // scope keeps the runs list's boundary (listed, below): no learning run and no audit's shadow run.
-        const where: string[] = [...(scope === "active" ? [] : [NOT_A_LEARNING_RUN]), ...(scope === "review" || scope === "needs_person" ? [NOT_A_SHADOW_RUN] : []), ...(purged ? [] : ["purged_at IS NULL"])];
+        const where: string[] = [...(scope === "active" ? [] : [NOT_A_LEARNING_RUN]), ...(scope === "review" || scope === "needs_person" || scope === "wake_missed" ? [NOT_A_SHADOW_RUN] : []), ...(purged ? [] : ["purged_at IS NULL"])];
         const params: SqliteValue[] = [];
         if (agentId !== undefined) (where.push("agent_id = ?"), params.push(agentId));
         if (revisionId !== undefined) (where.push("revision_id = ?"), params.push(revisionId));
@@ -2442,7 +2445,15 @@ class SqliteStore implements Store, LeaseStore {
             where.push("archived_at IS NULL", "NOT EXISTS (SELECT 1 FROM agents WHERE agents.id = runs.agent_id AND agents.archived_at IS NOT NULL)");
             const review = "((state = 'ended' AND outcome = 'escalated') OR state = 'failed')";
             if (scope === "review") where.push(review);
-            else {
+            else if (scope === "wake_missed") {
+              // Ended runs that set themselves a wake, less those with one still on whose time or event is ahead
+              // (run-wake-view.ts stands): the page reads the rest's firings. `until` is kept as toISOString writes it.
+              const wake = (name: string) => d.jsonText(readableJson(d, "target"), ["wake", name]);
+              where.push(`state = 'ended' AND id IN (SELECT ${d.jsonText(readableJson(d, "target"), ["run_id"])} FROM triggers
+                WHERE ${ownWake} AND ${wake("goal")} IS NULL GROUP BY 1
+                HAVING COUNT(CASE WHEN enabled = 1 AND disabled IS NULL AND (${wake("until")} IS NULL OR ${wake("until")} > ?) THEN 1 END) = 0)`);
+              params.push(new Date().toISOString());
+            } else {
               // A current listing knows a wait or pause. Recheck stale unsettled runs, but never rebuild a
               // completion just because its listing is stale. Only a wake's target can have missed that wake.
               const n = clock();
