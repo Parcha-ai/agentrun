@@ -33,7 +33,7 @@ import { revisionMoveOf } from "../dist/run-revision-move.js";
 import { TurnSince } from "../dist/runs-over-store.js";
 import { Triggers } from "../dist/triggers.js";
 import { stopMarkerOf } from "../dist/webhooks.js";
-import { armed, fakeClock, hookServer, until } from "./trigger-support.mjs";
+import { armed, fakeClock, hookServer, looked, until } from "./trigger-support.mjs";
 
 const FAUX_TEAM = new URL("./fixtures/faux-team.mjs", import.meta.url).pathname;
 const calls = (list, more = "") => `Calls ${JSON.stringify(list)}${more ? `\n${more}` : ""}`;
@@ -554,8 +554,7 @@ test("five open at once, twenty starts in all, and no worker past what the lead'
   assert.equal((await one.api("POST", `/runs/${other}/stop`)).status, 200);
   assert.equal((await one.store().triggers.get(startRowId(other, "z"))).disabled.reason, TEAM_STOPPED);
   // Nothing of the stopped starts runs.
-  await one.tick();
-  await sleep(2_000);
+  await looked.atRows(one.store(), (row) => row.target.team, one.tick);
   assert.equal((await one.workers()).length, 0);
   // An agent with a cap of its own gives a capped lead's start its number.
   assert.equal((await one.api("POST", "/agents", agent("w5", { tools: [], max_cost_usd: 0.4 }))).status, 201);
@@ -1214,8 +1213,7 @@ test("a message is read at the worker's next step; one that may ask its person r
       await one.tick();
       return (await one.store().commands(run, 0)).some((row) => row.kind === "steer");
     }, 60_000, `the message to ${name} is on its way`);
-    // The runner hands it to the session within its poll.
-    await sleep(2_000);
+    await looked.atCommands(one.store(), run);
     writeFileSync(go, "");
     await one.is(run);
     await until(async () => (await one.messages(run)).some((text) => text.includes("Leave the rest.")), 60_000, `${name} read it`);
@@ -1244,7 +1242,7 @@ test("after a stop no message opens a worker again: one it had not read, one on 
   await one.store().triggers.create({ id: "trg_late", agentId: "w1", name: "late", enabled: true, source: { kind: "schedule", at: new Date(at).toISOString() }, target: { kind: "message_run", run_id: ended, input: { content: "Late." }, team: { lead: one.lead, name: "ended" } }, nextAt: at, catchupWindowS: 3600 });
   await until(async () => (await one.tick(), (await one.store().triggers.firings("trg_late"))[0]?.status === "skipped"), 60_000, "the late one is skipped");
   writeFileSync(go, "");
-  await sleep(1_000);
+  await looked.atRows(one.store(), (row) => row.target.team, one.tick);
   assert.deepEqual([(await one.store().runs.get(busy)).state, (await one.store().runs.get(ended)).state], ["stopped", "ended"]);
   assert.equal((await one.messages(ended)).length, 1);
 });
