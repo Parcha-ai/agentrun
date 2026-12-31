@@ -2418,7 +2418,7 @@ class SqliteStore implements Store, LeaseStore {
         // count, stat or notice names it. A purged run is a tombstone: only the readers that sum or count ask for it.
         // The Agent Factory's active scope alone lists a learning run: there it is an execution like any other. Its review
         // scope keeps the runs list's boundary (listed, below): no learning run and no audit's shadow run.
-        const where: string[] = [...(scope === "active" ? [] : [NOT_A_LEARNING_RUN]), ...(scope === "review" || scope === "needs_person" ? [NOT_A_SHADOW_RUN] : []), ...(purged ? [] : ["purged_at IS NULL"])];
+        const where: string[] = [...(scope === "active" ? [] : [NOT_A_LEARNING_RUN]), ...(scope === "review" || scope === "needs_person" || scope === "wake_missed" ? [NOT_A_SHADOW_RUN] : []), ...(purged ? [] : ["purged_at IS NULL"])];
         const params: SqliteValue[] = [];
         if (agentId !== undefined) (where.push("agent_id = ?"), params.push(agentId));
         if (revisionId !== undefined) (where.push("revision_id = ?"), params.push(revisionId));
@@ -2441,7 +2441,15 @@ class SqliteStore implements Store, LeaseStore {
             where.push("archived_at IS NULL", "NOT EXISTS (SELECT 1 FROM agents WHERE agents.id = runs.agent_id AND agents.archived_at IS NOT NULL)");
             const review = "((state = 'ended' AND outcome = 'escalated') OR state = 'failed')";
             if (scope === "review") where.push(review);
-            else {
+            else if (scope === "wake_missed") {
+              // Ended runs that set themselves a wake, less those with one still on whose time or event is ahead
+              // (run-wake-view.ts stands): the page reads the rest's firings. `until` is kept as toISOString writes it.
+              const wake = (name: string) => d.jsonText(readableJson(d, "target"), ["wake", name]);
+              where.push(`state = 'ended' AND id IN (SELECT ${d.jsonText(readableJson(d, "target"), ["run_id"])} FROM triggers
+                WHERE ${ownWake} AND ${wake("goal")} IS NULL GROUP BY 1
+                HAVING COUNT(CASE WHEN enabled = 1 AND disabled IS NULL AND (${wake("until")} IS NULL OR ${wake("until")} > ?) THEN 1 END) = 0)`);
+              params.push(new Date().toISOString());
+            } else {
               // A current listing knows a wait or pause. Recheck stale unsettled runs, but never rebuild a
               // completion just because its listing is stale. Only a wake's target can have missed that wake.
               const n = clock();

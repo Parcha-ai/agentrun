@@ -502,7 +502,7 @@ export type RunList = {
   runs: Array<RunSummary>;
   next_cursor: string | null;
   wake_unreadable?: Array<Id>;
-  scope?: "active" | "review" | "needs_person";
+  scope?: "active" | "review" | "needs_person" | "wake_missed";
   observed_at?: string;
   working?: Array<{
     run_id: string;
@@ -3404,7 +3404,7 @@ export interface ListRunsParams {
   limit?: number;
   cursor?: string;
   status?: "queued" | "working" | "paused" | "input_required" | "completed" | "failed" | "cancelled";
-  scope?: "active" | "review" | "needs_person";
+  scope?: "active" | "review" | "needs_person" | "wake_missed";
   failed_since?: string;
   label?: string;
 }
@@ -7642,7 +7642,7 @@ export interface ListAllRunsParams {
   agent?: string;
   revision?: string;
   status?: "queued" | "working" | "paused" | "input_required" | "completed" | "failed" | "cancelled";
-  scope?: "active" | "review" | "needs_person";
+  scope?: "active" | "review" | "needs_person" | "wake_missed";
   failed_since?: string;
   archived?: boolean;
   label?: string;
