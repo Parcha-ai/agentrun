@@ -392,6 +392,7 @@ function thisServers(provider: ComputerProvider, store: JanitorDeps["store"], ou
     if (!settings) return false;
     const row = keptOf(await settings.get(keptKeyOf(run.id)));
     if (!row || row.id !== info.ref.id) return false;
+    if (row.commands && !row.ended) return true; // Only the kept pass recovers a lost watch.
     const now = await store.sealedKeys.clock();
     return (await keptPastEnd(settings, run, run.id, row, now)).until > now;
   };
@@ -662,6 +663,7 @@ export function keptMountRevoke(deps: {
   return async (runId, kept, signal) => {
     const { disk } = kept;
     if (disk === undefined) {
+      if ("commands" in kept && kept.commands) throw new Error("The mounted computer has no recorded disk.");
       deps.log?.(`the computer janitor removed no mount credential of run ${runId}: its kept computer held the run's folder on Archil, but its row names no disk, so the credential lapses at its ttl`);
       return;
     }
@@ -675,7 +677,7 @@ export function keptMountRevoke(deps: {
     const options = { ...account.control, disk }, context = signal ? { signal } : {};
     const removed = await removeRunMountTokens(options, runId, kept.epoch, context);
     const listed = async () => (await listTokenUsers(options, context)).some(user => removed.includes(user.identifier));
-    if (deps.verify && removed.length && await listed()) {
+    if ((deps.verify || ("commands" in kept && kept.commands)) && removed.length && await listed()) {
       await timers.setTimeout(3000, undefined, context);
       if (await listed()) throw new Error("The disk still lists the removed mount credential.");
     }
@@ -738,7 +740,7 @@ export async function sweepKeptComputers(deps: Pick<JanitorDeps, "computers" | "
   const revokeMount = keptMountRevoke({ verify: deps.computers.keepsUnsaved, settings, sealedKeys: store.sealedKeys, env: deps.env, sealKey: deps.sealKey, ...(deps.mountControl ? { mountControl: deps.mountControl } : {}), ...(deps.log ? { log: deps.log } : {}) }, async () => now, secrets);
   const providerOf = keptProviders(deps, secrets);
   const bound = deps.deleteMs === undefined ? {} : { deleteMs: deps.deleteMs };
-  const kept = await sweepKept({ settings, runs: store.runs, now, providerOf, log: deps.log, deleted: (provider, id) => writes.ended(provider, id), revokeMount, ...bound, ...(store.runners ? { runners: store.runners } : {}), ...(deps.self ? { self: deps.self } : {}), ...(deps.only === undefined ? {} : { only: deps.only }) });
+  const kept = await sweepKept({ store: store as Store, settings, runs: store.runs, now, providerOf, log: deps.log, deleted: (provider, id) => writes.ended(provider, id), revokeMount, ...bound, ...(store.runners ? { runners: store.runners } : {}), ...(deps.self ? { self: deps.self } : {}), ...(deps.only === undefined ? {} : { only: deps.only }) });
   if (deps.only !== undefined) return kept;
   // The removes a claim that kept nothing left at its end (mount-revoke-left.ts), by the same remove, its give-up and its
   // bound, so one Archil does not answer never holds the pass from its provider sweep and its next wake.

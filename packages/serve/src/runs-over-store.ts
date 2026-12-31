@@ -241,13 +241,14 @@ async function sendEnd(store: RunsStore, moment: RunMoment, kind: "stop" | "canc
  *  look-back never undoes), has none to stop: `stopped` false, nothing written (and store.command refuses a final run,
  *  RunFinal). `request`: its key and the message it was sent after (sendEnd). `replayed`: when an earlier try under the
  *  key wrote it. `atRest`: the run had ended, so no command of it says that it was stopped. */
-export async function stop(store: RunsStore, moment: RunMoment, request: EndRequest = {}): Promise<{ stopped: boolean; atRest?: true; replayed?: { readonly sentAt: number } }> {
+export async function stop(store: RunsStore, moment: RunMoment, request: EndRequest = {}): Promise<{ stopped: boolean; stale?: true; atRest?: true; replayed?: { readonly sentAt: number } }> {
   if (moment.importedSource !== undefined) return { stopped: false };
   await refuseSdkStop(store, moment.id);
   for (let tries = 1; ; tries++) {
     // The newest message before the stop's condition is checked (sendEnd): a later one makes the write below write nothing.
     const after = (await store.commands(moment.id, 0)).findLast((command) => command.kind === "steer")?.id ?? 0;
     const sent = await sendEnd(store, moment, "stop", request);
+    if (sent === "stale" && moment.commandSeconds) return { stopped: false, stale: true };
     // A run that waits on its spent key, whose turn broke off or that its host paused is final, so no command reaches it: the store keeps the
     // stop on it (stopKeyWait), which judges that itself, since the end may have come after `moment` was read.
     if (sent === "final") {
@@ -270,13 +271,13 @@ export async function stop(store: RunsStore, moment: RunMoment, request: EndRequ
  *  cancel's checks and their result, verbatim: an imported run, or one already ended or ending, has none to cancel (false,
  *  nothing written). A run's first end is its last, so a cancel that races the end is the runner's to drop. `request`: its
  *  key and the message it was sent after (sendEnd). */
-export async function cancel(store: RunsStore & Pick<Store, "settings">, moment: RunMoment, request: EndRequest = {}): Promise<{ requested: boolean; replayed?: { readonly sentAt: number } }> {
+export async function cancel(store: RunsStore & Pick<Store, "settings">, moment: RunMoment, request: EndRequest = {}): Promise<{ requested: boolean; stale?: true; replayed?: { readonly sentAt: number } }> {
   if (moment.importedSource !== undefined) return { requested: false };
   await refuseSdkStop(store, moment.id);
   const was = request.atOnce && await store.runs.get(moment.id);
   const marker = was && !FINAL_STATES.includes(was.state) ? askAtOnce(was) : undefined;
   const sent = await sendEnd(store, moment, "cancel", request, marker);
-  if (sent === "stale") return { requested: false };
+  if (sent === "stale") return moment.commandSeconds ? { requested: false, stale: true } : { requested: false };
   if (typeof sent === "object") return { requested: true, replayed: sent };
   // A person's stop that still stands reads idle, not ended, yet its row is final: no command can be written for it, so
   // the cancel ends it in the store itself (cancelStopped). Any other final run was already ended: false.

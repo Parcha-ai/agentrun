@@ -212,7 +212,10 @@ export const cutAnswers = (call: Dispatch, carried: () => Redact | undefined): D
 };
 
 /** The deps the run's loop runs with in this process: the runner's, with each thing it holds asked over the channel. */
-export function childDeps(init: ChildInit, store: Store, journal: Journal, held: Held, channel: Pick<Channel, "post" | "tryPost" | "call">, carried: () => Redact | undefined = () => undefined): AdapterSpecDeps {
+export function childDeps(init: ChildInit, store: Store, journal: Journal, held: Held, channel: Pick<Channel, "post" | "tryPost" | "call">, carried: () => Redact | undefined = () => undefined, own?: Redact): AdapterSpecDeps {
+  // The initial values came down the runner's pipe. Track later values it
+  // supplies here too. No value or digest is sent back across that boundary.
+  const known = new Set(own?.heldValues?.());
   // What this process hands its runner of the run's own words (a log line, a span, a check's question) is cut of what the
   // run carries (a model login is held here alone), read at each use.
   const said = (line: string): string => carried()?.(line) ?? line;
@@ -244,7 +247,11 @@ export function childDeps(init: ChildInit, store: Store, journal: Journal, held:
       ...(typeof given.onSandboxLost === "function" ? { onSandboxLost: given.onSandboxLost as HeldComputerAsk["onSandboxLost"] } : {}),
       ...(given.startNow === true ? { startNow: true as const } : {}),
     };
-    return await computerHere((await held.computer(ask)) as ClaimComputer, (line) => void channel.tryPost("runner", "log", [said(line)]));
+    const got = await computerHere((await held.computer(ask)) as ClaimComputer, (line) => void channel.tryPost("runner", "log", [said(line)]));
+    if (!got.keepCommands) return got;
+    const keep = got.keepCommands;
+    return { ...got, keepCommands: async (keys: readonly string[]) =>
+      !!own?.heldValues?.().every(value => known.has(value)) && keep(keys) };
   }) as unknown as AdapterSpecDeps["computerForClaim"];
   // A harness's lines (its model proxy's) to the runner's log, as this process's own lines go: its stderr is collected
   // by no log. tryPost: a line past the channel's frame is not logged, never a throw into the writer.
@@ -268,6 +275,7 @@ export function childDeps(init: ChildInit, store: Store, journal: Journal, held:
     // What its provider said of the server's own model key: told to its runner, which keeps it (run-child-host.ts keyHeard).
     keyHeardFor: () => (key, heard) => channel.post("runner", "keyHeard", [key, heard]),
     computerForClaim,
+    knownToRunner: values => values.forEach(value => known.add(value)),
     computerDeps: {} as AdapterSpecDeps["computerDeps"],
     installForClaim: heldInstall as AdapterSpecDeps["installForClaim"],
     // web_save's download slots are the runner's, shared by all its runs (save-slots.ts).

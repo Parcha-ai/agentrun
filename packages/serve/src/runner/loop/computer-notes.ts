@@ -13,6 +13,7 @@ import { backgroundIn, commandLine, idOfKey, lasted, type StoppedData } from "./
 
 /** What this pass's spec says of the run's computer (adapter-loop.ts HarnessRunSpec). */
 export interface ComputerNotesOf {
+  readonly missed?: { commands: string[]; words: string }[];
   readonly computerNote?: string;
   readonly computerReachNote?: string;
   readonly computerFilesNote?: string;
@@ -21,7 +22,7 @@ export interface ComputerNotesOf {
 /** One note: its words as the model reads them, and which it is (the replaced computer's has no field; a stopped command's
  *  names its key, as one lost with its computer does; a stopped answer's, the entry that says it was stopped).
  *  `line`: said as it is, as a CLI's session says it. */
-export interface ComputerNote { readonly words: string; readonly reach?: true; readonly files?: true; readonly stopped?: string; readonly lost?: string; readonly answer?: number; readonly line?: true }
+export interface ComputerNote { readonly commands?: string[]; readonly words: string; readonly reach?: true; readonly files?: true; readonly stopped?: string; readonly lost?: string; readonly answer?: number; readonly line?: true }
 
 /** A person's stop of a background command: the person knows of it, so it asks no turn of its own. */
 export const stoppedNote = ({ key, ranMs }: StoppedData): ComputerNote =>
@@ -141,15 +142,17 @@ export function dueComputerNotes(spec: ComputerNotesOf, entries: readonly Row[])
     ...(computerNote !== undefined && !stands(computerNote) ? [{ words: computerNote }] : []),
     ...(computerReachNote !== undefined && !said.some(({ data }) => data.reach === true) ? [{ words: computerReachNote, reach: true as const }] : []),
     ...(computerFilesNote !== undefined && !said.some(({ data }) => data.files === true) ? [{ words: computerFilesNote, files: true as const }] : []),
+    ...(spec.missed ?? []).filter(note => note.commands.some(key => !told.has(key))).map(note =>
+      ({ ...note, words: SERVER_NOTE_LABEL + note.words.replace(MARKS, "&lt;") })),
     ...[...stopped.values()].filter(({ key }) => !told.has(key)).map(stoppedNote),
   ];
 }
 
 /** The server's row for `note`, now in the conversation; `answered`: the model had spoken to it before the row was written.
  *  A stopped answer's row has no words, so the Timeline shows none: the person has read that answer. */
-export const computerNoteRow = ({ words, reach, files, stopped, lost, answer }: ComputerNote, answered = false) => ({
+export const computerNoteRow = ({ words, reach, files, stopped, lost, answer, commands }: ComputerNote, answered = false) => ({
   kind: COMPUTER_NOTE,
-  data: { ...(answer === undefined ? { words: rowWords(words) } : { answer }), placed: true as const, ...(answered ? { answered: true as const } : {}), ...(reach ? { reach } : {}), ...(files ? { files } : {}), ...(stopped ? { stopped } : {}), ...(lost ? { lost } : {}) },
+  data: { ...(commands ? { commands } : {}), ...(answer === undefined ? { words: rowWords(words) } : { answer }), placed: true as const, ...(answered ? { answered: true as const } : {}), ...(reach ? { reach } : {}), ...(files ? { files } : {}), ...(stopped ? { stopped } : {}), ...(lost ? { lost } : {}) },
 });
 
 /** pi's row for `note`: the row and the user message its model reads, in one entry. */

@@ -1,7 +1,7 @@
 import { useRef, useState } from "react";
 import { ApprovalCard } from "@/components/ApprovalCard";
 import { ComputerAskCard } from "@/components/ComputerAskCard";
-import { leastCap, pausedWords, RaiseCap, suggestedCap } from "@/components/NeedsYou";
+import { leastCap, pausedWords, RaiseCap, suggestedCap, atTurnFigure } from "@/components/NeedsYou";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/field";
 import { approvalRefusal } from "@/lib/approval";
@@ -44,7 +44,8 @@ export function NeedsAnswer({ v2, run, name, mayAnswer, onAnswered }: { v2: Clie
           }} /></div>
         ) : pending?.kind === "budget" ? <>
           <p className="text-lead font-semibold">{pausedWords(pending)}</p>
-          {typeof pending.cap_usd === "number" ? <div className="bg-background text-foreground"><RaiseCap key={pending.at} cap={pending.cap_usd} suggested={suggestedCap(pending)} least={leastCap(pending)} paused
+          {atTurnFigure(pending) ? <p className="text-body">It waits for your next message. {page}</p>
+            : typeof pending.cap_usd === "number" ? <div className="bg-background text-foreground"><RaiseCap key={pending.at} cap={pending.cap_usd} suggested={suggestedCap(pending)} least={leastCap(pending)} paused
             onRaise={async (usd) => { const said = await v2.raiseCap(run.run_id, usd, run.after_message_id); onAnswered(); return said; }} /></div> : <p className="text-body">{page}</p>}
         </> : ask ? <div className="bg-background text-foreground"><ComputerAskCard compact ask={ask} open={page} /></div>
         : <p className="break-words text-lead">{run.review?.reason ?? stateWords(run) ?? "It waits for you."} {page}</p>}

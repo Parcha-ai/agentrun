@@ -212,3 +212,19 @@ test("strict command grants survive a filtered child environment and the runner 
   const values = await leaseFor(claim, deps).grant([ref]);
   assert.deepEqual(values.get(ref), { value: vault.values.shared });
 });
+
+test("a command stays only while the runner can cover every value in the run process", async () => {
+  const { heldRedactorOf } = await import("../dist/runner/redact.js");
+  const cut = heldRedactorOf([], ["initial-held-value"]);
+  const calls = [];
+  const held = { computer: async () => ({ keepCommands: async keys => (calls.push(keys), true) }) };
+  const deps = childDeps(init, {}, {}, held, channel, undefined, cut);
+  const got = await deps.computerForClaim({}, {}, {});
+  const login = "server-login-stand-in";
+  cut.hold([login]);
+  deps.knownToRunner?.([login]);
+  assert.equal(await got.keepCommands(["a"]), true);
+  cut.hold(["private-to-this-process"]);
+  assert.equal(await got.keepCommands(["b"]), false);
+  assert.deepEqual(calls, [["a"]]);
+});

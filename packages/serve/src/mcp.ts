@@ -188,7 +188,7 @@ export const TOOLS: Tool[] = [
     // A caller that declares the Tasks extension gets the run started as a task (mcp-tasks.ts); a refusal is the tool's
     // error either way.
     run: async (args, context) => {
-      const answer = await context.call({ method: "POST", path: `/agents/${id(text(args, "agent_id"))}/runs`, body: without(args, ["agent_id", "idempotency_key"]), headers: keyHeader(args) });
+      const answer = runAnswer(await context.call({ method: "POST", path: `/agents/${id(text(args, "agent_id"))}/runs`, body: without(args, ["agent_id", "idempotency_key"]), headers: keyHeader(args) }));
       return answer.status < 300 && !answer.tooBig && declaresTasks(context.client) ? createdRunTask(json(answer)) : resultOf(answer);
     },
   },
@@ -196,14 +196,7 @@ export const TOOLS: Tool[] = [
     name: "runs_get", title: "Get a run", annotations: READ,
     description: "A run's status and outcome (GET /v2/runs/{run_id}), with console_url, the run's page. pending is what it waits on while its status is input_required, by kind: {kind: \"question\", question} for a question it asked, {kind: \"budget\", cap_usd, spent_usd, needs_usd, suggested_cap_usd, said, at} for a run paused at its spend cap (it waits for its cap to be raised, PATCH /v2/runs/{run_id} {max_cost_usd}, which a person decides; suggested_cap_usd is a raise that resumes it; said is why), else null. status is queued, working, input_required, completed, failed, cancelled or paused. A completed run's answer is result.final_answer (agentic) or result.output (workflow); a failed run's reason is error; cost.usd is null while unknown, never $0.",
     inputSchema: { type: "object", required: ["run_id"], properties: { run_id: RUN_ID } },
-    run: async (args, context) => {
-      const answer = await context.call({ method: "GET", path: `/runs/${id(text(args, "run_id"))}` });
-      if (answer.status >= 300 || answer.tooBig) return resultOf(answer);
-      // That its computer isn't answering, or is waited for, is for the run's page and its host's client: an agent can do
-      // nothing about it.
-      const run = json(answer);
-      return resultOf("computer_silent" in run || "computer_wait" in run ? { ...answer, bytes: Buffer.from(JSON.stringify(without(run, ["computer_silent", "computer_wait"]))) } : answer);
-    },
+    run: async (args, context) => resultOf(runAnswer(await context.call({ method: "GET", path: `/runs/${id(text(args, "run_id"))}` }))),
   },
   {
     name: "runs_events", title: "Read a run's events", annotations: READ,
@@ -253,6 +246,17 @@ export const TOOLS: Tool[] = [
 
 const INSTRUCTIONS =
   "Tools over this AgentRun server's agents and runs. Call whoami first. To run an agent: agents_list (or agents_create, after asking the person), then runs_start, then runs_get every few seconds until its status is completed, failed or cancelled. input_required means it asked a question (runs_get's pending, kind question): answer it with runs_respond, or leave it for the person in the console (console_url). With pending kind budget the run is paused at its spend cap and waits for its cap to be raised: do not answer it (runs_respond is refused 409 budget_reached); tell the person, with its console_url. Read its steps with runs_events and what it wrote with runs_files.";
+
+// Single-run fields for the run's page and its host's client alone (`archived_with`, `computer_silent`, `computer_wait`):
+// an agent tool omits them.
+const RUN_FIELDS_OMITTED = ["archived_with", "computer_silent", "computer_wait"];
+const runAnswer = (answer: Awaited<ReturnType<Context["call"]>>) => {
+  if (answer.status >= 300 || answer.tooBig) return answer;
+  const run = json(answer);
+  return RUN_FIELDS_OMITTED.some((field) => field in run)
+    ? { ...answer, bytes: Buffer.from(JSON.stringify(without(run, RUN_FIELDS_OMITTED))) }
+    : answer;
+};
 
 /** The commit this server was built from, as its host says it: AGENTRUN_COMMIT (an image's build sets it), else Render's
  *  RENDER_GIT_COMMIT; null where neither is set. */

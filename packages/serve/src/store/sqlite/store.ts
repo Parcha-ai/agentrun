@@ -81,6 +81,7 @@ import { agentImporter, keeperImporter } from "../lease-import.js";
 import { computerLeaseWriter, type LeaseStore } from "../computer-leases.js";
 import { createRunIn } from "../run-create.js";
 import { folderUnsavedKey } from "../folder-unsaved-mark.js";
+import { commandResultKey, computerReasonsKey, missedCopyKey } from "../command-keys.js";
 import { blockedRuns, DiskBusy, diskStep, openImportPage } from "../server-files.js";
 import { lostStartsKeyOf } from "../lost-starts-key.js";
 import { OLDER_COMPUTER_PREFIX, olderComputerKeyOf } from "../older-computer-key.js";
@@ -89,6 +90,7 @@ import { activeRun, costAgentic, costPersonStop, followableTurn, idleStoppedTurn
 import { personSteer, restoreWorkerStart, teamStarts } from "./team-start.js";
 import { applyRunPatch, BY_HAND_BEFORE, EXACT_COST_USD, ledgerPasses, nameUnanswered, opensAfterStop, recordLedger, refuseLeftovers, refuseMovedOn, RUN_COLUMNS, runOf, SIGN_IN_HANDED_LOCK, type RunRecord, waitAtPark } from "./run-patch.js";
 import { readOpenedAgain } from "./opened-again.js";
+import { withJournalPlace } from "./answer-at-stop.js";
 import { readableJson, readLaunch, readLaunchWithCensus, readLaunchWithCensusDigest, readLearningStarts, readSeededBefore, readUsageMetadata, rewriteLaunch, writeLaunch, writeKeptSealed, writeLaunchLearning, writeRecensus, writeLaunchSealed } from "./run-launch.js";
 import { canonical } from "../agent-body.js";
 import { fenced, transitionRunIn } from "../run-transition.js";
@@ -1401,7 +1403,7 @@ async function dropRunContent(tx: Tx, runId: string, at: number, purge = false):
   await tx.run("DELETE FROM run_launch WHERE run_id = ?", runId);
   await tx.run("DELETE FROM run_live WHERE run_id = ?", runId);
   await tx.run("DELETE FROM computer_viewers WHERE run_id = ?", runId);
-  await tx.run("DELETE FROM settings WHERE key IN (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", folderUnsavedKey(runId), lostStartsKeyOf(runId), olderComputerKeyOf(runId), NEW_RUNNER_PREFIX + runId, passedOnKey(runId), browserHoldKey(runId), waitEndedKey(runId), jevAllowanceKey(runId), modelLoginKeyOf(runId), liveKey(runId), liveByKey(runId), liveOverKey(runId));
+  await tx.run("DELETE FROM settings WHERE key IN (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", folderUnsavedKey(runId), lostStartsKeyOf(runId), commandResultKey(runId), computerReasonsKey(runId), missedCopyKey(runId), olderComputerKeyOf(runId), NEW_RUNNER_PREFIX + runId, passedOnKey(runId), browserHoldKey(runId), waitEndedKey(runId), jevAllowanceKey(runId), modelLoginKeyOf(runId), liveKey(runId), liveByKey(runId), liveOverKey(runId));
   await tx.run(`DELETE FROM settings WHERE ${liveFromRows(runId).clause}`, ...liveFromRows(runId).params);
   await tx.run("DELETE FROM agent_attaches WHERE run_id = ?", runId);
   await tx.run("DELETE FROM agent_panes WHERE run_id = ?", runId);
@@ -5161,6 +5163,7 @@ class SqliteStore implements Store, LeaseStore {
       // which any message wakes. One sent as whatever the run takes (wakesParked) answers a parked run.
       body = await messageAtWrite(tx, runId, body, { plainMessage, clearTurnAfter, expectSteer });
       const unparked = receipt && !wakesParked && kind !== "raise" && questionMark === undefined;
+      body = await withJournalPlace(tx, runId, kind, body);
       const inserted = await tx.step({
         // The run row read under the share lock: a command never lands while the run's end is in flight, to be left untaken
         // by an end that refused the run's leftover rows before it (the end waits for it, or it waits for the end).

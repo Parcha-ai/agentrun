@@ -663,6 +663,8 @@ export type ReleaseHow = "stop" | "delete" | "detach";
  * deletes it only where no later claim has taken it. A provider with no persistence has no agent's computer to fence.
  */
 export interface ReleaseContext extends CallContext {
+	/** A mounted run's delete can wait for its owner after checkin and before the machine goes. */
+	afterCheckin?: () => Promise<void>;
 	claim?: ComputerClaim;
 	/** Scoped recovery can make one release request under its current terminal-run check. */
 	oneAttempt?: boolean;

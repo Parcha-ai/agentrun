@@ -273,10 +273,11 @@ export const isCliRecord = (entries: readonly EntryLike[]): boolean =>
  *  loop parks a CLI run on exactly the question the view calls waiting, as it does a pi run.
  *  A sub-agent that starts or rests after the question is no step of that turn's. */
 export const turnEndedOnAsk = (entries: readonly EntryLike[]): string | undefined => endedOnTurnEndingTool(asShown(entries));
-const asShown = (entries: readonly EntryLike[]): readonly EntryLike[] => (isCliRecord(entries) ? piShaped(entries.filter((entry) => entry.kind !== KINDS.child)) : entries);
+const asShown = (entries: readonly EntryLike[], cliBefore = false): readonly EntryLike[] => (cliBefore || isCliRecord(entries) ? piShaped(entries.filter((entry) => entry.kind !== KINDS.child)) : entries);
 
-/** The question a run's turn stands at, its other calls through or not (timeline questionAsked), read as turnEndedOnAsk. */
-export const turnStandsAtAsk = (entries: readonly EntryLike[]): ReturnType<typeof questionAsked> => questionAsked(asShown(entries));
+/** The question a run's turn stands at, its other calls through or not (timeline questionAsked), read as turnEndedOnAsk.
+ *  For a suffix, `cliBefore` carries the CLI evidence from the omitted entries. */
+export const turnStandsAtAsk = (entries: readonly EntryLike[], cliBefore = false): ReturnType<typeof questionAsked> => questionAsked(asShown(entries, cliBefore));
 
 /** The question a CLI's open turn already asked, by its call, or undefined: the one it stands at (turnStandsAtAsk), whether
  *  the calls beside it are through or not, where the record names the request it was asked in. The loop cuts the turn there

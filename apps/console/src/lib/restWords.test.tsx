@@ -3,10 +3,11 @@ import { describe, expect, it } from "vitest";
 import { RunDetail } from "@/components/RunDetail";
 import { StatusBadge } from "@/components/StatusBadge";
 import { messageFeatures } from "@/fixtures";
+import { when } from "@/lib/format";
 import { madeRun } from "./team.fixture";
 import { keyOnlyWords, stateWords } from "./runState";
 import type { Run } from "./v2";
-import { TEAM_NEWS } from "./wake";
+import { sleepWords, TEAM_NEWS } from "./wake";
 import teamWorkers from "../../../../packages/serve/src/team-workers.ts?raw";
 
 const run = (over: object) => madeRun("one", over as Partial<Run>);
@@ -70,6 +71,18 @@ describe("a run that takes no more messages", () => {
     expect(stateWords(run({ ...stopped, ...over, status: "completed", pending: null, wake_missed: { at: "2026-11-18T10:39:00Z", reason: "wakes_off" } }))).toMatch(/^It couldn't be woken at [^.]+\.$/);
     expect(stateWords(run({ ...stopped, ...over, pending: { kind: "stopped", broke_off: true } }))).toBe("Its turn broke off, and gave no reason.");
     expect(stateWords(run({ ...stopped, ...over, pending: { kind: "stopped", reason: "plan_limit_reached" } }))).toBe("Its model login could not go on.");
+  });
+});
+
+describe("a lead that missed a wake with a worker's news", () => {
+  const at = "2026-11-18T10:39:00Z";
+  const lead = { status: "completed", state: "idle", pending: null, error: null, review: null, wake_missed: { at, reason: "wakes_off", workers: ["ada"] } };
+  const missed = `It couldn't be woken at ${when(at)} with news of ada.`;
+  it("says whose", () => {
+    expect(stateWords(run({ ...lead, wake: null }))).toBe(`${missed} Write to it to go on.`);
+  });
+  it("says it beside a wake that is still to come", () => {
+    expect(stateWords(run({ ...lead, wake: WAKE }))).toBe(`${missed} ${sleepWords(WAKE)}`);
   });
 });
 
