@@ -208,3 +208,13 @@ test("a file this machine's runner moves to the disk between the look and the re
   const both = recordingsOnBoth(moved, readOnlyWorkspace(archilWorkspace(disk, KEY)));
   assert.equal(Buffer.from(await both.read("c1.mp4")).toString(), "disk-c1");
 });
+
+test("What the server keeps for an agent lies in a folder of its own.", async () => {
+  const disk = new FakeArchilDisk(), path = join(tempDir(), "c1.mp4");
+  const kept = diskRecordings(() => disk, AGENT, RUN, undefined, true);
+  writeFileSync(path, fmp4([[1000]]));
+  await kept.keep("c1.mp4", path);
+  assert.ok(disk.files.has("server/" + KEY + "/c1.mp4"));
+  assert.ok(disk.files.has("server/" + KEY + "/c1.mp4.json"));
+  assert.equal([...disk.files.keys()].some(key => key.startsWith(KEY)), false);
+});

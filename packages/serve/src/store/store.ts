@@ -1564,6 +1564,11 @@ export interface Triggers {
 }
 
 export interface Runs {
+  /** A server-only step on an Archil disk, fenced by its holder and the database clock. */
+  diskStep(disk: string, holder: string, step: import("./server-files.js").DiskStep, budget?: number): Promise<import("./server-files.js").DiskState>;
+  diskHeld(runId: string): Promise<boolean>;
+  /** Live and archived agents, with their own workspace and whether a launch or claim placed a run on this disk. */
+  diskAgents(disk: string): Promise<{ id: string; workspace: string | null; placed: boolean }[]>;
   /** Runs without a claim whose open resources are still accruing time. */
   timeSources(): Promise<readonly Pick<Claim, "runId" | "epoch">[]>;
   turnBudget(claim: Pick<Claim, "runId" | "epoch">): ReturnType<typeof import("./turn-limits.js").readClaimBudget>;

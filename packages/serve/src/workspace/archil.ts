@@ -58,7 +58,7 @@ import { foldedBelow } from "./folded.js";
 import { GLOB_MAX, globMatcher } from "./glob.js";
 import { GrepPatternRefused } from "./archil-grep.js";
 import { stderrLog } from "./computer-intervals.js";
-import { relativeSegments, skipSegments } from "./paths.js";
+import { relativeSegments, serverKey, skipSegments } from "./paths.js";
 import { AGENT_META, partOf, sharedStore, withOwnMeta } from "./shared-copy.js";
 import type { RunPlaces } from "./run-places.js";
 import { asOwnWords, CLASS_CODE, isOwnWords, type ProviderErrorClass, providerErrorLine, type ProviderTell } from "./provider-error-words.js";
@@ -123,6 +123,8 @@ class Parts {
 const GREP_CALL_GRACE_MS = 2_000;
 
 export type ArchilWorkspaceOptions = {
+  /** Where this disk keeps exec output and the synced folder's modes and links. */
+  readonly serverFiles?: boolean;
   /** How long a call waits for another client's hold on the folder (default 60 s). */
   readonly queueMs?: number;
   /** The image every exec runs in, the same for every workspace serve makes (a run's), pinned by
@@ -264,6 +266,8 @@ class ArchilWorkspace implements Workspace {
   readonly #root: string;
   /** The exec spill folder, beside the root (spillFolderOf). */
   readonly #spill: string;
+  readonly #meta: string;
+  readonly #serverFiles: boolean;
   readonly #queueMs: number;
   readonly #image: ArchilImage | undefined;
   readonly #onCleanupFailed: (message: string) => void;
@@ -289,7 +293,9 @@ class ArchilWorkspace implements Workspace {
     }
     this.#disk = disk;
     this.#root = root;
-    this.#spill = spillFolderOf(root);
+    this.#serverFiles = options.serverFiles === true;
+    this.#spill = serverKey(spillFolderOf(root), this.#serverFiles);
+    this.#meta = serverKey(syncMetaOf(root), this.#serverFiles);
     this.#queueMs = options.queueMs ?? DEFAULT_QUEUE_MS;
     this.#image = image;
     this.#onCleanupFailed = options.onCleanupFailed ?? ((message) => process.emitWarning(message, "ArchilWorkspaceCleanup"));
@@ -912,7 +918,11 @@ class ArchilWorkspace implements Workspace {
       if (!this.#rooted) await this.#makeRoot();
       // This exec's files in the spill folder, beside the workspace's folder: stdin, and the output read back.
       const name = spillName();
-      const files = spillKeys(this.#spill, name);
+      // Never mount the folder that holds other calls. The command itself has no
+      // access even to this mount (archil-exec.ts). Only its drains do.
+      const spill = this.#serverFiles ? `${this.#spill}/${name}` : this.#spill;
+      if (this.#serverFiles) await this.#makeFolder(spill);
+      const files = spillKeys(spill, name);
       try {
         // A small stdin (a token's header) rides in the exec's line, never on the disk (archil-exec.ts INLINE_STDIN_MAX),
         // which other clients of the disk may read.
@@ -926,7 +936,7 @@ class ArchilWorkspace implements Workspace {
         }
         let job: ExecJob = {
           ...(options.network === "deny" ? { network: DENY_EGRESS } : {}),
-          root: this.#root, spill: this.#spill, name, cwd, argv, env, timeoutMs, maxOutput: readBack, queueMs: this.#queueMs,
+          root: this.#root, spill, privateSpill: this.#serverFiles, name, cwd, argv, env, timeoutMs, maxOutput: readBack, queueMs: this.#queueMs,
           stdin: options.stdin !== undefined && inline === undefined, ...(inline === undefined ? {} : { stdinBytes: inline }), tell: this.#tell, ...(this.#image === undefined ? {} : { image: this.#image }),
         };
         if (options.mounts !== undefined) {
@@ -954,6 +964,7 @@ class ArchilWorkspace implements Workspace {
         // Every path (done, timed out, failed): this exec's files go. A delete that fails is tried once more; what
         // still stays is reported, and it (or what a killed exec leaves) the next sweep() takes, or names if it cannot.
         await this.#deleteSpill([files.in, files.out, files.err]);
+        if (this.#serverFiles) await this.#deleteSpill([`${spill}/`]);
       }
     };
     const done = this.#execs.then(run, run);
@@ -1074,10 +1085,11 @@ class ArchilWorkspace implements Workspace {
       return besideStore(own, () => beside, { kind: (path) => this.#kindAt(path), empty: (path) => this.#isEmpty(path) });
     }
     const { key, runId, places } = this.#copies;
-    const agents = new ArchilWorkspace(this.#disk, key, { queueMs: this.#queueMs, tell: this.#tell });
+    const agents = new ArchilWorkspace(this.#disk, key, { serverFiles: this.#serverFiles, queueMs: this.#queueMs, tell: this.#tell });
     const at = posix.relative(places.cwd, places.run);
-    const list = `${key}/${posix.dirname(at)}/copy.json`;
-    return sharedStore({ ...withOwnMeta(agents.#syncStore(`${key}/${AGENT_META}`), own, at), entries: (onPage) => agents.#partEntries(at, partOf(runId), onPage) }, runId, {
+    const list = serverKey(`${key}/${posix.dirname(at)}/copy.json`, this.#serverFiles);
+    const meta = serverKey(`${key}/${AGENT_META}`, this.#serverFiles);
+    return sharedStore({ ...withOwnMeta(agents.#syncStore(meta), own, at), entries: (onPage) => agents.#partEntries(at, partOf(runId), onPage) }, runId, {
       own,
       isGone: (error) => error instanceof WorkspaceError && error.code === "NOT_FOUND",
       look: (path) => agents.#nowAt(path),
@@ -1135,7 +1147,7 @@ class ArchilWorkspace implements Workspace {
     }
   }
 
-  #syncStore(meta = syncMetaOf(this.#root)): FolderStore {
+  #syncStore(meta = this.#meta): FolderStore {
     const wrote = async (path: string, what: string, call: (key: string) => Promise<unknown>): Promise<Result<void>> => {
       try {
         const rel = relativeSegments(path).join("/");
