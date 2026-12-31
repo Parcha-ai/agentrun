@@ -82,6 +82,7 @@ export function schemaCheck(schema: unknown): { check: SchemaCheck; misses: (val
  *  (definition.output_schema): the schema itself, so the model is told the shape it answers in, never left to find a file.
  *  Undefined for an agent with none (or a schema that is not an object, which a save refuses). */
 export function outputContract(schema: unknown): string | undefined {
+  // The Codex adapter recognizes this text in scopeAnswerForm.
   if (!isObject(schema)) return undefined;
   return `End your final answer with exactly one \`\`\`json block that matches this JSON Schema:\n\n\`\`\`json\n${JSON.stringify(schema, null, 2)}\n\`\`\``;
 }
