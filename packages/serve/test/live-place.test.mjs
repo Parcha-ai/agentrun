@@ -282,6 +282,16 @@ test("a wait is over once they have moved that far from the starting place, or a
   assert.match(await blurred, /^They have moved: about 222 m/);
 });
 
+test("standing still is no move, though none was asked for and the phone calls its place exact to the metre", { timeout: 60_000 }, async (t) => {
+  const run = await waiting(t, { latitude: 52.51625, longitude: 13.37771, accuracy_m: 0 });
+  await run.ask({ moved_m: 0 });
+  const call = run.ask({ moved_m: 0 });
+  await run.move({});
+  await run.stands(call);
+  run.state.skew += 60_000;
+  assert.match(await call, /^The time ran out: /);
+});
+
 test("the small steps of somebody slow add up over waits that run out or a message ends, and a read that waits for no move starts anew", { timeout: 60_000 }, async (t) => {
   const run = await waiting(t, { latitude: 52.51625, longitude: 13.37771, accuracy_m: 10 });
   const step = 0.00036; // about 40 m

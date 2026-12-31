@@ -188,6 +188,8 @@ export type LiveAsk = { readonly moved_m?: unknown; readonly wait_s?: unknown };
  *  sharing that is of. `told`: the last message a wait came back for. */
 export type StartingPlace = { of?: string; point?: Given; told?: number };
 
+/** Less is no move, whatever was asked for: a phone may call a place exact to the metre, and one that stands still would end every wait. */
+const MOVE_LEAST_M = 1;
 const amount = (value: unknown, most: number): number | undefined => (typeof value === "number" && Number.isFinite(value) ? Math.min(Math.max(value, 0), most) : undefined);
 /** The metres between two places. */
 function metres(a: Given, b: Given): number {
@@ -225,7 +227,7 @@ export async function waitLive(store: Settings & Pick<Store, "commands">, runId:
     }
     const of = `${live.by} ${live.since}`;
     const far = from.of === of && from.point ? metres(from.point, live.point) : undefined;
-    const there = far !== undefined && moved !== undefined && far >= Math.max(moved, withinOf(from.point!), withinOf(live.point));
+    const there = far !== undefined && moved !== undefined && far >= Math.max(moved, MOVE_LEAST_M, withinOf(from.point!), withinOf(live.point));
     const why = far === undefined || wrote || !waits ? wrote
       : there ? `They have moved: about ${Math.round(far)} m from the starting place, and counting starts again from here. `
       : now() < until ? undefined
