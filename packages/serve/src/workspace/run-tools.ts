@@ -76,7 +76,7 @@ import type { Json } from "../validate.js";
 import { within } from "./computer-reconnect.js";
 import { withoutRunToken } from "../onepassword/run-token.js";
 import type { CommandEnv } from "../runner/operator-github.js";
-import { answerText, type PiAnswer, piExecutor, type PiExecutor } from "./executors.js";
+import { answerText, type PiAnswer, type PiCall, piExecutor, type PiExecutor } from "./executors.js";
 import { linkScript } from "./folder-link.js";
 import { ARCHIL_MAX_EXEC_S, type Hands, handsOf, MAX_EXEC_S, shellEnv } from "./hands.js";
 import { policyEnv, policyPrelude } from "../bash-read-only.js";
@@ -695,10 +695,15 @@ export type RegistryDef = { readonly name: string; readonly description: string;
 /** The kernel's registry, as bindTools calls it (run-adapters kernel/registry Registry). */
 export type RunRegistry = {
   list(): readonly RegistryDef[];
-  invoke(name: string, args: unknown, call: { readonly hands: Hands; readonly signal?: AbortSignal; output?(chunk: string): void }): Promise<PiAnswer>;
+  invoke(name: string, args: unknown, call: PiCall & { readonly hands: Hands }): Promise<PiAnswer>;
 };
 /** One call's answer, kept by its call id for the run's timeline (an adapter's tool_end carries none). */
 export type ToolResults = Map<string, { text: string; isError: boolean }>;
+
+/** Only the loop knows when a person's stop cut a command and which values its output must cover. */
+export type WorkspaceCall = Parameters<HostTool["call"]>[1] & {
+  stoppedOutput?(text: string): string;
+};
 
 /** The tools whose answer is pi's own words about a path (`Successfully wrote to <path>`), never a file's text. */
 const SAYS_PATH: ReadonlySet<string> = new Set(["write", "edit"]);
@@ -735,14 +740,20 @@ export function bindTools(run: RunHands, registry: RunRegistry, names: readonly 
       inputSchema: def.parameters as Record<string, unknown>,
       replay: def.replaySafe ? "safe" : "never",
       ...(COMPUTER_BINDINGS.has(name) && scriptsOnly(name, run.surface) ? { deferred: true as const } : {}),
-      async call(args, { callId, signal, model, output }) {
+      async call(args, { callId, signal, model, output, stoppedOutput }: WorkspaceCall) {
         let given: PiAnswer;
+        let interrupted = "";
         try {
           // The calling model and the call's output stream, as the session gave them: pi's read sizes an image by the
           // model, and a running tool's output reaches the run's live view.
-          given = await registry.invoke(name, args, { hands: run.hands, signal, ...(model !== undefined ? { model } : {}), ...(output ? { output } : {}) });
+          given = await registry.invoke(name, args, {
+            hands: run.hands, signal, ...(model !== undefined ? { model } : {}), ...(output ? { output } : {}),
+            ...(stoppedOutput ? { abortedOutput: (text: string) => { interrupted = text; } } : {}),
+          });
         } catch (error) {
-          given = { text: "", isError: true, error: (error as Error)?.message ?? String(error) };
+          // answerText supplies the blank line before the error, including the last line's terminator.
+          const text = interrupted && stoppedOutput ? stoppedOutput(interrupted).replace(/\r?\n$/, "") : "";
+          given = { text, isError: true, error: (error as Error)?.message ?? String(error) };
         }
         const said = answerText(given);
         // A failure is an answer with its words in `error` (the kernel's answerOf sets no isError): an error either way.
