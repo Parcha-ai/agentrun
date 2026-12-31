@@ -196,9 +196,6 @@ export function createTurnMessages(live: {
   const joining = new Map<string, SteerRecord>();
   const tookNow = (ids: readonly string[]): void => {
     for (const id of ids) {
-      // Its entry is asked for at once: the model's first word can be what says it was taken, and stands below it.
-      const steer = cliSteers.get(id);
-      if (steer) void joining.get(id)?.steered(steer.text, steer.requestId, steer.origin).catch(() => undefined);
       joining.delete(id);
       takenIds.add(id);
       handed.delete(id);
@@ -208,8 +205,7 @@ export function createTurnMessages(live: {
     }
   };
 
-  /** Set until the turn's first request leaves: a message its session holds by then (sessionTook) is taken once a request
-   *  carries it (takenAt), so a stop, or a runner lost, before that leaves the message's row untaken. */
+  /** Until the turn's first request leaves: a message its session holds by then is taken as a request carries it (takenAt). */
   let askedNothing = true;
   /** Whether a request holds the run's own conversation: a side call, the host's own and a CLI's sub-agent's do not. */
   const ofRun = (request: Asked): boolean => !request.side && request.host === undefined && request.paid === undefined && !request.unanswered && (live.cliRecord === undefined || request.conversation === undefined);
@@ -224,8 +220,7 @@ export function createTurnMessages(live: {
   /** Those that came while the turn waited on its question: an answer is that turn's, and is stopped with it. */
   const answers = new Set<string>();
   const stoppedWith = new Set<string>();
-  /** The steer that has had a turn of its own last, the one it steered being over (cliSteerAnswered): a stop of that turn
-   *  is its own. */
+  /** The steer that had a turn of its own last (cliSteerAnswered): a stop of that turn is its own. */
   let answering: string | undefined;
   /** Those a stop left in the conversation with no request: each is the run's next turn (cliSteerAnswered). */
   const givenBack = new Set<string>();
@@ -246,8 +241,7 @@ export function createTurnMessages(live: {
       else tookNow([id]);
     }
   };
-  /** A request of the turn is made, and waits to be let go (takenAt "asked"). What this gives is called once it was let go,
-   *  refused, or never will leave. */
+  /** A request of the turn is made. What this gives is called once it was let go (takenAt "asked"), or never will be. */
   const requestMade = (request: Asked): (() => void) => {
     if (!ofRun(request)) return () => {};
     const made = { holds: new Set(unasked), signal: request.signal, left: false };
@@ -296,14 +290,12 @@ export function createTurnMessages(live: {
     tookNow([...answers].filter((id) => unasked.delete(id)));
     await Promise.all([...answers].filter((id) => takenIds.has(id)).map((id) => cliSteers.get(id)?.recorded.catch(() => undefined)));
   };
-  /** The stopped turn is settled in its session: what was given back is each a turn of its own, and what else it never read
-   *  (a trigger's, the runner's own text) went with it, its words to go with the next message. */
+  /** The stopped turn is settled: what it gave back is each a turn of its own; the rest it never read goes with the next. */
   const turnSettled = (left: readonly string[]): void => {
     for (const id of left) if (!takenIds.has(id)) giveBack(id);
     tookNow(steeredIn.filter((id) => !takenIds.has(id) && !givenBack.has(id)));
   };
-  /** Places a message again under its id, which writes nothing twice. One the session says its conversation has already is
-   *  taken, which turn's request carried it being over, or given back where that turn had none. */
+  /** Places a message again under its id, which writes nothing twice. One its conversation has already is taken, or given back. */
   const placeAgain = async (theSession: AdapterSession, id: string, { text, origin }: { readonly text: string; readonly origin?: MessageOrigin }): Promise<void> => {
     // One its person stopped by itself stays so.
     if (theSession.stoppedUnread?.(id)) stoppedWith.delete(id);
@@ -351,7 +343,9 @@ export function createTurnMessages(live: {
         }
       }
       await live.specNow?.hooks?.afterSteerPlaced?.();
-      const recorded = took.then(() => theRecord.steered(text, requestId, origin));
+      // Asked for in the step that counts it as taken: the model's first word can be what says so, and stands below it.
+      const write = async (): Promise<void> => theRecord.steered(text, requestId, origin);
+      const recorded = takenIds.has(steerId) ? took.then(write) : new Promise<void>((done) => takenWaiters.get(steerId)!.push(() => done(write())));
       recorded.catch(() => undefined);
       cliSteers.set(steerId, { ...(commandId === undefined ? {} : { commandId }), text, requestId, ...(origin ? { origin } : {}), recorded });
       // Placed in the turn in flight: the turn's end waits for it to be answered (steeredIn), never ending the run first.

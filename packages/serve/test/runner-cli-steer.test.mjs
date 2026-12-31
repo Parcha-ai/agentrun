@@ -133,8 +133,6 @@ test("a batch wakes all waiters in receipt order and duplicates never repeat a w
   assert.deepEqual(writes, []);
   claim.tookNow([other, id, id]);
   claim.tookNow([id]);
-  assert.deepEqual(writes, []);
-  await drain();
   assert.deepEqual(writes, ["other", "first", "second"]);
   await place(claim, note("already taken"));
   assert.deepEqual(writes, ["other", "first", "second", "already taken"]);
@@ -466,7 +464,7 @@ for (const during of [false, true]) {
       claim.tookNow([id]);
       await drain();
     }
-    const before = during ? ["retry", "end", "record"] : ["end", "record"];
+    const before = during ? ["retry", "end", "record"] : ["record", "end"];
     assert.deepEqual(calls, before);
     write.resolve();
     await drain();
