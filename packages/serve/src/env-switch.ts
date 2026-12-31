@@ -62,6 +62,38 @@ export const RUN_WAKES_ENV = "AGENTRUN_RUN_WAKES";
  *  hears of its workers by its wake. */
 export const RUN_TEAMS_ENV = "AGENTRUN_RUN_TEAMS";
 
+/** How many workers one run may have open at once, and how many it may start in all (team.ts): the server's two numbers,
+ *  which a run keeps as it started with them (RunLaunch.teamBounds). */
+export const TEAM_OPEN_ENV = "AGENTRUN_TEAM_OPEN";
+export const TEAM_STARTS_ENV = "AGENTRUN_TEAM_STARTS";
+export type TeamBounds = { readonly open: number; readonly starts: number };
+/** The numbers where the server sets none, and the most it may set. */
+export const TEAM_USUAL: TeamBounds = { open: 5, starts: 20 };
+export const TEAM_TOPS: TeamBounds = { open: 30, starts: 60 };
+
+/** `value` as one of the two numbers: a whole number from 1 to `top`, else undefined. */
+export const teamBound = (value: unknown, top: number): number | undefined => (Number.isInteger(value) && (value as number) >= 1 && (value as number) <= top ? (value as number) : undefined);
+
+function teamBoundFrom(value: string | undefined, name: string, usual: number, top: number): number {
+  const given = value?.trim() ?? "";
+  if (given === "") return usual;
+  const bound = /^\d+$/.test(given) ? teamBound(Number(given), top) : undefined;
+  if (bound !== undefined) return bound;
+  // Once a value: the tool list reads the setting each time it is asked for.
+  if (!warned.has(`${name}=${given}`)) {
+    warned.add(`${name}=${given}`);
+    process.stderr.write(`at=${new Date().toISOString()} event=team_setting level=warn setting=${name} min=1 max=${top} using=${usual} reason=invalid meaning="a whole number from 1 to ${top}"\n`);
+  }
+  return usual;
+}
+
+/** The two numbers as `env` sets them: unset or empty, the usual one; any other value, the usual one and one line that
+ *  says so. */
+export const teamBoundsFrom = (env: NodeJS.ProcessEnv): TeamBounds => ({
+  open: teamBoundFrom(env[TEAM_OPEN_ENV], TEAM_OPEN_ENV, TEAM_USUAL.open, TEAM_TOPS.open),
+  starts: teamBoundFrom(env[TEAM_STARTS_ENV], TEAM_STARTS_ENV, TEAM_USUAL.starts, TEAM_TOPS.starts),
+});
+
 /** A runner that stops hands a run's computer that dials this server to the run's next runner (dial-handover.ts). On only
  *  when every runner of the store is of a build that knows it; with an earlier one the run goes on on a new computer, as
  *  it does with this off. */

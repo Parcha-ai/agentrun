@@ -31,7 +31,18 @@ test("a going run with a desktop is listed as its run read; one with no computer
     delete globalThis[FIRST];
     delete globalThis[HELD];
   });
-  const server = await serve(t, { accounts: true, openSetup: true, faux: FAUX });
+  // The claim each run's live row was written under; and, once the test says so, since when its computer is silent, on
+  // every row the runner writes.
+  const claims = new Map();
+  let silent = {};
+  const watchRunnerStore = (opened) => {
+    const put = opened.live.put.bind(opened.live);
+    opened.live.put = (rows) => {
+      for (const { claim } of rows) claims.set(claim.runId, claim);
+      return put(rows.map(({ claim, state }) => ({ claim, state: { ...state, ...silent } })));
+    };
+  };
+  const server = await serve(t, { accounts: true, openSetup: true, faux: FAUX, watchRunnerStore });
   const owner = await clientOwnerSession(server);
   const asOwner = (method, path, body) => call(server.port, { method, path, headers: { cookie: owner.cookie, origin: owner.origin, ...(body ? { "content-type": "application/json" } : {}) }, body });
 
@@ -56,6 +67,23 @@ test("a going run with a desktop is listed as its run read; one with no computer
   assert.deepEqual(Object.keys(run).sort(), Object.keys(read).sort(), "every field of the run read");
   assert.deepEqual([run.agent_id, run.title, run.status, run.kind, run.created_at], [read.agent_id, read.title, read.status, read.kind, read.created_at]);
   assert.deepEqual(run.computer, { kind: "desktop", provider: "faux-desktop", state: "ready" });
+
+  // Its computer gives no sign of life: the read of the one run says so, the list and an agent's tool don't.
+  await until(async () => claims.has(desk.body.run_id), "its live row was written");
+  silent = { computerSilentSince: Date.now() - 60_000 };
+  await server.store.live.put([{ claim: claims.get(desk.body.run_id), state: { tools: [], ...silent } }]);
+  assert.ok("computer_silent" in (await server.api("GET", `/runs/${desk.body.run_id}`)).body, "the run read says so");
+  const [quiet] = (await server.api("GET", "/computers/running")).body.runs;
+  assert.deepEqual([quiet.run_id, "computer_silent" in quiet], [desk.body.run_id, false]);
+  const tool = await fetch(`${server.baseUrl}/mcp`, {
+    method: "POST",
+    headers: { "content-type": "application/json", accept: "application/json, text/event-stream", authorization: `Bearer ${server.token}` },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "runs_get", arguments: { run_id: desk.body.run_id } } }),
+  });
+  const got = await tool.text();
+  assert.equal(JSON.parse(got).result.structuredContent.run_id, desk.body.run_id, got);
+  assert.doesNotMatch(got, /computer_?silent/i);
+  assert.ok("computer_silent" in (await server.api("GET", `/runs/${desk.body.run_id}`)).body, "and the run read still does");
 
   // The owner takes the desktop: the list says so, as the run read does.
   assert.equal((await asOwner("POST", `/v2/runs/${desk.body.run_id}/computer/take-over`, {})).status, 200);

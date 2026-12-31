@@ -15,6 +15,7 @@ import { after, test } from "node:test";
 import { readBackOf } from "@parcha/agentrun-computer";
 import { archilControlFetch } from "./archil-control-fake.mjs";
 import { closeOpenSessions, scriptedOrigin } from "./conformance-pi-adapter.mjs";
+import { runsOfLoops } from "./runner-support.mjs";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { KINDS } from "./workspace-kinds-fixture.mjs";
 
@@ -62,10 +63,11 @@ function sandboxes() {
   const hung = { releases: false };
   let waiting = () => {};
   const waits = new Promise((resolve) => (waiting = resolve));
-  /** The image waits still open: a killed runner's claim never ends its own (its start, at a tool call of the run's,
-   *  waits on as the claim's tool call), so the test's end ends them. */
+  /** The image waits and hung releases still open: a killed runner's claim never ends its own (its start, at a tool call
+   *  of the run's, waits on as the claim's tool call), so the test's end ends them, and a release after that is answered. */
   const open = [];
   const unblock = () => {
+    hung.releases = false;
     for (const end of open.splice(0)) end();
   };
   const provider = (prepare = "ok") => ({
@@ -104,7 +106,10 @@ function sandboxes() {
       return { ok: true, value: { ...ref, spec: { image: "i", user: "1000:1000", network: "none", ...(read.ok ? { mount: read.value } : {}) } } };
     },
     async release(ref) {
-      if (hung.releases) return await new Promise(() => {});
+      if (hung.releases) {
+        await new Promise((resolve) => open.push(resolve));
+        return { ok: false, error: { code: "unavailable", message: "the delete was cut" } };
+      }
       held.delete(ref.id);
       return { ok: true, value: undefined };
     },
@@ -119,21 +124,29 @@ async function opened(t) {
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const stores = [server];
   const runners = [];
-  /** The model requests left hanging by a killed runner: cut at the test's end. */
+  /** The model requests left hanging by a killed runner: cut at the test's end, and one asked after it is
+   *  refused for good, so its run ends and asks no more. */
   const cuts = [];
+  let over = false;
+  const runs = runsOfLoops();
+  const docker = sandboxes();
   t.after(async () => {
+    over = true;
     for (const cut of cuts) cut();
     docker.unblock();
     for (const runner of runners) await runner.close().catch(() => {});
-    for (const store of stores.reverse()) await store.close().catch(() => {});
-    rmSync(dir, { recursive: true, force: true });
+    try {
+      await runs.ended();
+    } finally {
+      for (const store of stores.reverse()) await store.close().catch(() => {});
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
   // Its bash is what makes its sandbox: at the run's first call of it.
   await server.agents.create({ id: "agent-1", name: "Box" }, { id: "rev-1", kind: "agentic", body: { instructions: "Work.", tools: ["bash"], computer: { kind: "sandbox", provider: "docker" } } });
   const launch = { input: { content: "Work." }, title: "t", place: { mode: "runner" }, harness: "pi", model: { provider: "anthropic", modelId: "claude-sonnet-5.5" } };
   await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: launch });
   await server.flush?.();
-  const docker = sandboxes();
   const ended = [];
   const logged = [];
   /** A runner named `name` on its own store connection: its model `fetch` (by default a bash at each of the run's first
@@ -150,7 +163,7 @@ async function opened(t) {
     const deps = { env: {}, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim: claimComputer, computerDeps };
     const createLoop = createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (given, body) => (harness && given === "pi" ? createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(body, run, deps, claim)) : undefined) });
     const runner = startRunner({
-      store, name, ...TIMING, createLoop,
+      store, name, ...TIMING, createLoop: runs.of(createLoop),
       runEnded: runEndComputers({ store, computers: computerDeps, log: (line) => logged.push(line), retryMs: 50, ...(endMs ? { timeoutMs: endMs } : {}) }),
       onEvent: (event) => {
         // What the run's computers are when the runner says the run ended.
@@ -170,6 +183,7 @@ async function opened(t) {
     const hanging = async (url, init = {}) => {
       requests += 1;
       if (requests === 1) return opening(url, init);
+      if (over) return Response.json({ type: "error", error: { type: "invalid_request_error", message: "the runner is gone" } }, { status: 400 });
       inFlight();
       return await new Promise((_resolve, reject) => {
         const cut = () => reject(Object.assign(new Error("the runner is gone"), { name: "AbortError" }));

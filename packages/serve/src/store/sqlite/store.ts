@@ -80,6 +80,7 @@ import { agentImporter, keeperImporter } from "../lease-import.js";
 import { computerLeaseWriter, type LeaseStore } from "../computer-leases.js";
 import { createRunIn } from "../run-create.js";
 import { folderUnsavedKey } from "../folder-unsaved-mark.js";
+import { lostStartsKeyOf } from "../lost-starts-key.js";
 import { NEW_RUNNER_PREFIX, newRunnerWait, newRunnerWaitsOver, passedOnKey, passOnToNewRunner, waitForNewRunner } from "../new-runner-wait.js";
 import { activeRun, costAgentic, costPersonStop, followableTurn, idleStoppedTurn, liveRun, NOT_A_LEARNING_RUN, NOT_A_SHADOW_RUN } from "../run-life-sql.js";
 import { personSteer, restoreWorkerStart, teamStarts } from "./team-start.js";
@@ -1290,7 +1291,7 @@ async function dropRunContent(tx: Tx, runId: string, at: number, purge = false):
   await tx.run("DELETE FROM run_launch WHERE run_id = ?", runId);
   await tx.run("DELETE FROM run_live WHERE run_id = ?", runId);
   await tx.run("DELETE FROM computer_viewers WHERE run_id = ?", runId);
-  await tx.run("DELETE FROM settings WHERE key IN (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", folderUnsavedKey(runId), NEW_RUNNER_PREFIX + runId, passedOnKey(runId), browserHoldKey(runId), waitEndedKey(runId), jevAllowanceKey(runId), modelLoginKeyOf(runId), liveKey(runId), liveByKey(runId), liveOverKey(runId));
+  await tx.run("DELETE FROM settings WHERE key IN (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", folderUnsavedKey(runId), lostStartsKeyOf(runId), NEW_RUNNER_PREFIX + runId, passedOnKey(runId), browserHoldKey(runId), waitEndedKey(runId), jevAllowanceKey(runId), modelLoginKeyOf(runId), liveKey(runId), liveByKey(runId), liveOverKey(runId));
   await tx.run(`DELETE FROM settings WHERE ${liveFromRows(runId).clause}`, ...liveFromRows(runId).params);
   await tx.run("DELETE FROM agent_attaches WHERE run_id = ?", runId);
   await tx.run("DELETE FROM agent_panes WHERE run_id = ?", runId);
@@ -1739,6 +1740,12 @@ class SqliteStore implements Store, LeaseStore {
         const rows = await db.all<{ lead: string; workers: number | string }>(`SELECT ${startLead} AS lead, COUNT(DISTINCT t.id) AS workers ${startedRuns} AND ${startLead} IN (${marks(leads)}) GROUP BY ${startLead}`, ...leads);
         return new Map(rows.map((row) => [row.lead, Number(row.workers)]));
       },
+      mayWait: async (leads) => {
+        if (leads.length === 0) return new Set();
+        const rows = await db.all<{ lead: string }>(`SELECT DISTINCT ${startLead} AS lead ${startedRuns} AND ${startLead} IN (${marks(leads)})
+          AND (w.state = 'stopped' OR (w.state NOT IN (${FINAL_SQL}) AND COALESCE(w.list_status, 'input_required') = 'input_required'))`, ...leads);
+        return new Set(rows.map((row) => row.lead));
+      },
       leadsOf: async (runs, starts) => {
         if (starts.length === 0) return new Map();
         const rows = await db.all<{ id: string; lead: string; name: string }>(`SELECT w.id AS id, ${startLead} AS lead, ${startName} AS name ${startedRuns} AND l.purged_at IS NULL AND t.id IN (${marks(starts)}) AND w.id IN (${marks(runs)})`, ...starts, ...runs);
@@ -1871,7 +1878,7 @@ class SqliteStore implements Store, LeaseStore {
             set.push(["status", status], ["retry_at", settledFiringTime(status, startBy)], ["waits_on", null], ["reason", reason ?? null], ["attempts", 0]);
             // A later release of a host receipt has its own trigger.failed notification.
             if (status === "failed") set.push(["notified", null]);
-            if (startBy === undefined) set.push(["attrs", null]);
+            if (startBy === undefined) set.push(["attrs", "workers" in change && change.workers ? json({ workers: change.workers }) : null]);
             if (startBy === undefined || !("keepsPayload" in change)) set.push(["payload", null]);
           } else if ("notified" in change) {
             set.push(["notified", 1]);

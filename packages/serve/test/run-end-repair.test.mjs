@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { closeOpenSessions, scriptedOrigin } from "./conformance-pi-adapter.mjs";
+import { runsOfLoops } from "./runner-support.mjs";
 
 const { openSqliteStore } = await import("../dist/store/index.js");
 const { startRunner } = await import("../dist/runner/runner.js");
@@ -126,11 +127,19 @@ async function opened(t) {
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const stores = [];
   const runners = [];
+  const runs = runsOfLoops();
+  const stalls = new Set();
   t.after(async () => {
+    // A run ends once the store it reads answers again.
+    for (const stall of stalls) stall.release();
     for (const runner of runners) await runner.close().catch(() => {});
-    for (const store of stores) await store.close().catch(() => {});
-    await server.close().catch(() => {});
-    rmSync(dir, { recursive: true, force: true });
+    try {
+      await runs.ended();
+    } finally {
+      for (const store of stores) await store.close().catch(() => {});
+      await server.close().catch(() => {});
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
   await server.agents.create({ id: "agent-1", name: "Agent" }, { id: "rev-1", kind: "agentic", body: { instructions: "Say done.", tools: [] } });
   await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "Say done." }, title: "t", place: { mode: "runner" }, harness: "pi", model: { provider: "anthropic", modelId: MODEL } } });
@@ -139,6 +148,7 @@ async function opened(t) {
   const runnerOn = async ({ stall, over = (spec) => spec, clock, delays = DELAYS, name = "runner-a" }) => {
     const own = await openSqliteStore({ dataDir: dir, role: "runner" });
     stores.push(own);
+    stalls.add(stall);
     const store = stallable(own, stall);
     const route = {
       model: MODEL, provider: { api: "anthropic-messages", origin: "https://api.anthropic.com", credential: () => KEY },
@@ -149,7 +159,7 @@ async function opened(t) {
     const deps = { env: {}, data: dir, journal: (claim) => store.journal(claim), store, sealKey: Buffer.alloc(32, 3), routeOf: async () => route, computerForClaim: async () => ({ release: async () => {} }) };
     const runner = startRunner({
       store, name, ...TIMING, endRepairDelaysMs: delays, endRepairTimer: clock,
-      createLoop: createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (_name, given) => createAdapterLoop(async (claim, run) => over(await adapterRunSpecFromLaunch(given, run, deps, claim))) }),
+      createLoop: runs.of(createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (_name, given) => createAdapterLoop(async (claim, run) => over(await adapterRunSpecFromLaunch(given, run, deps, claim))) })),
     });
     runners.push(runner);
     return runner;
@@ -263,7 +273,6 @@ test("a store that never answers within the repair's bound: it gives up, says so
   t.mock.method(console, "warn", (...args) => warned.push(args.join(" ")));
   const { server, runnerOn } = await opened(t);
   const stall = storeStall();
-  t.after(() => stall.release());
   const endClock = movedClock();
   const repairClock = movedClock();
   await runnerOn({ stall, over: stalledEnd(stall, endClock), clock: repairClock, delays: [1_000, 1_000] });
