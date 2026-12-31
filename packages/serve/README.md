@@ -1910,6 +1910,9 @@ files are copied before the sandbox is deleted. Each try is one line on the runn
 (`ended`): `connection`, the way to the phone, or `program`, the driver on a phone still there, and what turned the try away
 (`refusal`): the `connection`, an adb server that never listed the phone as a `device`, or its `locked` unlock code. This holds while
 the same runner has the run: a run that another runner takes over starts a new sandbox, as before.
+Once a working run's sandbox has given no sign of life for a minute, `GET /v2/runs/{id}` says `computer_silent` with the
+time it last answered, until it answers, another takes its place or the turn ends. It is no progress of the run:
+`last_progress_at` stays as it was.
 A desktop that runs commands is waited for the same way. A click or a key press that was on its way when the connection
 was cut is not sent again, and its answer says that it is not known whether it happened; one made during the wait is not
 sent either: the answer says that the desktop is back and to look at the screen first. A desktop that does not come back is deleted
