@@ -51,6 +51,8 @@ Delete an agent another system owns, or purge an archived agent made here.
 
 Route: `DELETE /agents/{agent_id}`.
 
+- `--copies delete` (string, one of these): `delete`: the copies an import made of the deleted runs' folders on other disks are deleted too. Left out, a run with such a copy is `409 run_has_copies`, the run in `details.runs`.
+
 ### `agentrun agents delete-agent-archil AGENT_ID`
 
 Remove an agent's own Archil disk, and everything on it.
@@ -1456,6 +1458,8 @@ Route: `POST /runs/{run_id}/computer/viewer`.
 Purge a run's content and keep its cost.
 
 Route: `DELETE /runs/{run_id}`.
+
+- `--copies delete` (string, one of these): `delete`: the copies an import made of the deleted runs' folders on other disks are deleted too. Left out, a run with such a copy is `409 run_has_copies`, the run in `details.runs`.
 
 ### `agentrun runs end-kept-computer RUN_ID`
 

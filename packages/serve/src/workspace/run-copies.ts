@@ -41,6 +41,15 @@ export async function openCopyPage(settings: Settings, runId: string, { diskId, 
   };
 }
 
+/** The refusal of a delete that did not say that run `runId`'s copies go too (DELETE's `copies=delete`). */
+const copiesNotSaid = (runId: string): ApiError =>
+  new ApiError("run_has_copies", `An import copied the run ${runId}'s folder to another disk, and that copy is deleted with the run. Send the DELETE with ?copies=delete to delete both.`, { details: { runs: [runId] } });
+
+/** Refuses the delete of the runs `runIds` while one of them has a copy. */
+export async function refuseCopied(settings: Pick<Settings, "all">, runIds: readonly string[]): Promise<void> {
+  for (const runId of runIds) if ((await settings.all({ prefix: prefixOf(runId) })).length) throw copiesNotSaid(runId);
+}
+
 /** The copies of run `runId`'s folder, for its delete, which marked the run first. Refused while a page may still write one. */
 export async function runCopies(settings: Pick<Settings, "all">, runId: string): Promise<{ readonly key: string; readonly place: RunCopyPlace }[]> {
   const rows = (await settings.all({ prefix: prefixOf(runId) })).map(({ key, value }) => ({ key, place: value as RunCopy }));

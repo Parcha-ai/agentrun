@@ -157,7 +157,17 @@ export const COMMANDS = [
       "agent_id"
     ],
     "multiSegment": [],
-    "query": [],
+    "query": [
+      {
+        "name": "copies",
+        "type": "string",
+        "enum": [
+          "delete"
+        ],
+        "required": false,
+        "description": "`delete`: the copies an import made of the deleted runs' folders on other disks are deleted too. Left out, a run with such a copy is `409 run_has_copies`, the run in `details.runs`."
+      }
+    ],
     "headers": [],
     "bodyFlags": [],
     "hasBody": false,
@@ -4437,7 +4447,17 @@ export const COMMANDS = [
       "run_id"
     ],
     "multiSegment": [],
-    "query": [],
+    "query": [
+      {
+        "name": "copies",
+        "type": "string",
+        "enum": [
+          "delete"
+        ],
+        "required": false,
+        "description": "`delete`: the copies an import made of the deleted runs' folders on other disks are deleted too. Left out, a run with such a copy is `409 run_has_copies`, the run in `details.runs`."
+      }
+    ],
     "headers": [],
     "bodyFlags": [],
     "hasBody": false,
