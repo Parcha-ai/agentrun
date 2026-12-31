@@ -395,11 +395,13 @@ async function terminate(processes: Processes, running: readonly ProcessInfo[]):
 }
 
 /** The run's end: TERM to every background process still running, KILL to each one still running 3 s later. How many it
- *  ended; with no computer's processes, none. Call it before the computer is released. */
-export async function endBackground(hands: Hands): Promise<number> {
+ *  ended; with no computer's processes, none. Call it before the computer is released. `ended`: each one it ends is added
+ *  as its end is asked, so a caller that asks twice counts one once. */
+export async function endBackground(hands: Hands, ended?: Set<string>): Promise<number> {
   const processes = hands.processes;
   if (!processes) return 0;
   const running = (await backgrounds(processes)).filter((info) => info.running);
+  for (const info of running) ended?.add(keyOf(info));
   await terminate(processes, running);
   return running.length;
 }

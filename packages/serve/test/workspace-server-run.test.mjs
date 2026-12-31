@@ -181,3 +181,27 @@ test("Mode 2: a run's recordings folder on its disk, beside its folder, read-onl
   await queued(mode1.store, "run-1");
   assert.equal(await serverRecordingsWorkspace(mode1.store, "run-1", { data: mode1.dir, sealKey: undefined }), null, "Mode 1: the folder on this machine is the one");
 });
+
+test("What the server keeps for an agent lies in a folder of its own.", async t => {
+  const { store, disk, options } = await mode2(t);
+  const name = recordingsKey("agent-1", "run-1") + "/c1.mp4";
+  await store.settings.put("archil.server-files." + DISK, { switched: true });
+  disk.files.set(name, Buffer.from("before"));
+  const recordings = await serverRecordingsWorkspace(store, "run-1", options);
+  assert.deepEqual(await recordings.list(""), []);
+  disk.files.set("server/" + name, Buffer.from("after"));
+  assert.equal(Buffer.from(await recordings.read("c1.mp4")).toString(), "after");
+});
+
+test("What the server keeps for an agent lies in a folder of its own.", async t => {
+  const { runFolderStore } = await import("../dist/workspace/server-run-workspace.js");
+  const { store, disk, options } = await mode2(t);
+  const key = runKey("agent-1", "run-1").replace(/work$/, "sync.json");
+  await store.settings.put("archil.server-files." + DISK, { switched: true });
+  disk.files.set(key, Buffer.from("old"));
+  const folder = await runFolderStore(store, await store.runs.get("run-1"), options);
+  const meta = { modes: { file: 0o755 }, links: {} };
+  assert.equal((await folder.meta(meta)).ok, true);
+  assert.deepEqual(JSON.parse(Buffer.from(disk.files.get("server/" + key)).toString()), meta);
+  assert.equal(Buffer.from(disk.files.get(key)).toString(), "old");
+});

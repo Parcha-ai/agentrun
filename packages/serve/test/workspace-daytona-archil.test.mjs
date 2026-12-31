@@ -264,3 +264,12 @@ test("a Mode 2 Daytona sandbox with DAYTONA_ARCHIL_EGRESS and AGENTRUN_DAYTONA_S
 test("a Mode 2 E2B sandbox on the real registry takes the same Archil path, built from its saved key", async (t) => {
   await fullArchilPath(t, "e2b");
 });
+
+test("a claim's final sync says whether the run's folder is mounted in its computer, so the run's end knows which to end its programs before", async (t) => {
+  for (const [provider, mounted] of [["modal", true], ["daytona", undefined]]) {
+    const { run } = await archilSandbox(t, provider);
+    const answer = await run();
+    assert.deepEqual([answer.finalSync?.provider, answer.finalSync?.mounted], [provider, mounted]);
+    await answer.release();
+  }
+});

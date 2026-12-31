@@ -131,6 +131,49 @@ test("a run whose process lacks a carried name refuses every write of its native
   assert.deepEqual(carriedRecordCut(redact, "run-2")({ line: "x" }), { line: "x" });
 });
 
+test("a CLI's own line stays a line of JSON with its number and its kind, whatever form a carried key has in it", () => {
+  const key = madeKey();
+  const redact = heldRedactor(secretRedactor([]));
+  redact.carry("run-1", [key]);
+  const first = carriedRecordCut(redact, "run-1");
+  const encoded = (text, times) => (times ? encoded(Buffer.from(text).toString("base64"), times - 1) : text);
+  const outputs = {
+    "as written": [`A=1\n"${key}"\n`, `A=1\n"[redacted]"\n`],
+    "encoded twice": [`B ${encoded(`x:${key}`, 2)}`, "[redacted]"],
+    "past the read bound": ["%41".repeat(PERCENT_CAP + 1), "[redacted]"],
+  };
+  for (const [what, [output, left]] of Object.entries(outputs)) {
+    const line = { ordinal: 7, type: "response_item", payload: { type: "custom_tool_call_output", call_id: "call_1", output } };
+    const cut = first(JSON.stringify(line));
+    assert.deepEqual(JSON.parse(cut), { ...line, payload: { ...line.payload, output: left } }, what);
+    const commit = [[{ type: "entry", value: { kind: "kernel.start", data: { input: { streams: { "rollout:t": { from: 0, entries: [{ data: cut }] } } } } } }]];
+    assert.deepEqual(cutCarriedWrites(commit, redact.carried("run-1")), commit, `${what}: a second cut changes nothing`);
+  }
+  const line = JSON.stringify({ ordinal: 8, output: rows(300) });
+  assert.equal(first(line), line);
+  // The runner's cut alone, with more to cut than the journal had.
+  const batch = (data) => [[{ type: "entry", value: { kind: "kernel.start", data: { input: { streams: { "rollout:t": { from: 0, entries: [{ data }] } } } } } }]];
+  const numbered = { ordinal: 9, type: "response_item", payload: { output: encoded(`x:${key}`, 2) } };
+  const [[{ value }]] = cutCarriedWrites(batch(JSON.stringify(numbered)), redact.carried("run-1"));
+  assert.deepEqual(JSON.parse(value.data.input.streams["rollout:t"].entries[0].data), { ...numbered, payload: { output: "[redacted]" } });
+});
+
+test("a CLI's line whose value no string of it holds alone keeps its number, and what is left of it holds none", () => {
+  const key = madeKey();
+  const redact = heldRedactor(secretRedactor([]));
+  redact.carry("run-1", [key]);
+  const cut = carriedRecordCut(redact, "run-1");
+  const parts = key.match(/.{1,3}/g);
+  const line = { ordinal: 7, type: "response_item", payload: { type: "function_call", call_id: "call_1", arguments: { parts } } };
+  assert.deepEqual(JSON.parse(cut(JSON.stringify(line))), { ...line, payload: { ...line.payload, arguments: { parts: parts.map(() => "[redacted]") } } });
+  // Split over the names that say what the line is.
+  const spread = { ordinal: 8, type: "response_item", payload: parts.map((type) => ({ type })) };
+  const left = JSON.parse(cut(JSON.stringify(spread)));
+  assert.equal(left.ordinal, 8);
+  assert.equal(typeof left.type, "string");
+  assert.ok(leak(JSON.stringify(left.payload ?? ""), key) < 4);
+});
+
 test("a run that carries nothing has its records written as they come", () => {
   const redact = heldRedactor(secretRedactor([]));
   const data = { output: `${rows(600)} ghp_${"A1b2C3d4".repeat(5)}` };

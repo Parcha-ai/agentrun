@@ -103,6 +103,7 @@ export function workspaceRoutes({
     // last one wins.
     // A workspace with no disk is 404 before the path's rules are said, as a read's is.
     const folder = await archil.workspaceDiskFiles(workspaceNow() ?? null);
+    await folder.checkWrite();
     const { rel, cut } = writablePath(first, "written");
     const disk = folder(rel.slice(0, cut));
     // The raw body is the file; a JSON body is {content}, its text as UTF-8 (the console's, whose writes are JSON).
@@ -114,6 +115,7 @@ export function workspaceRoutes({
       if (issues.length) throw invalid(issues);
       bytes = Buffer.from((body as { content: string }).content, "utf8");
     } else bytes = await bytesOf(req);
+    await folder.checkWrite();
     await disk.write(rel.slice(cut + 1), bytes).catch((error: unknown) => {
       throw new ApiError("upstream_failed", `The workspace's disk did not take ${rel}: ${String((error as Error)?.message ?? error).slice(0, 300)}`);
     });
@@ -128,6 +130,7 @@ export function workspaceRoutes({
     // A file under desk/ or agents/<agent>/ alone, by the write's rules (workspace-disk-files.ts), and a workspace with no
     // disk is 404 before them, as a write's is. A file alone: a folder is 400, as an agent's home file's delete says.
     const folder = await archil.workspaceDiskFiles(workspaceNow() ?? null);
+    await folder.checkWrite();
     const { rel, cut } = writablePath(first, "removed");
     const disk = folder(rel.slice(0, cut));
     // The disk's listing is a call to it as much as the remove is: a failure of either is 424, in words.
@@ -136,6 +139,7 @@ export function workspaceRoutes({
     });
     if (entry?.kind === "dir") throw new ApiError("invalid_file_path", `${rel} is a folder: name a file in it`);
     if (entry === undefined) throw new ApiError("not_found", "no such file");
+    await folder.checkWrite();
     await disk.remove(rel.slice(cut + 1)).catch((error: unknown) => {
       if (isWorkspaceError(error, "NOT_FOUND")) throw new ApiError("not_found", "no such file");
       throw new ApiError("upstream_failed", `The workspace's disk did not remove ${rel}: ${String((error as Error)?.message ?? error).slice(0, 300)}`);

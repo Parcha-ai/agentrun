@@ -122,6 +122,10 @@ export function script(spec, session = {}) {
     const search = spec.tools.some((tool) => tool.name === "web_search") ? [{ call: "web_search", args: { query: research[1], n: 2 }, usd: 0.001 }] : [];
     return [...search, { call: "web_fetch", args: { url: research[2] }, usd: 0.001 }, { call: "write", args: { path: "report.md", content: `# ${research[1]}\n\nThe answer is forty-two (Public page, ${research[2]}).\n` }, usd: 0.001 }, { say: "Wrote report.md.", usd: 0.001 }];
   }
+  // "Start in the background, then wait for the file ready: <JSON command>.": that program in the background, waited for
+  // until it wrote `ready`, then a closing answer.
+  const program = /Start in the background, then wait for the file ready: (".*")\./.exec(text);
+  if (program) return [{ call: "bash_background", args: { command: JSON.parse(program[1]) }, usd: 0.001 }, { call: "bash", args: { command: "until [ -f ready ]; do sleep 0.05; done", timeout: 30 }, usd: 0.001 }, { say: "Started.", usd: 0.001 }];
   // As real harnesses do, a request that goes on calls a tool, and the turn's last request is its answer.
   // One answer that asks for two tools, as a model writing two files in one turn does, then the closing answer.
   // A CLI whose model requests go past the session's model proxy (a route the booking never sees): it answers, booking none.

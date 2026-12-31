@@ -7217,6 +7217,9 @@ with 409 `not_continuable`, `details.reason` `run_working`, no failure is counte
 `firing_id` once that turn is over. On a server without `AGENTRUN_RUN_WAKES` it is refused with `wakes_off` and stays
 as it was: the same firing goes in once the setting is on, while its time lasts.
 
+A run that its host has paused keeps the wakes it set. The host pauses one with
+`POST /v2/runs/{run_id}/stop?by_host=true`, on a server whose `features.host_stop` is true.
+
 A lead's wake that tells of its workers has `news` beside its `input`, one entry for each thing its text tells, so a
 host needn't read the text: `{"run_id": "...", "ended": "completed"}` (or `failed`, `cancelled`), with `"capped":
 true` when the worker's spend cap stopped it; `{"run_id": "...", "waits": "question"}` or `"stopped"`; `{"team":

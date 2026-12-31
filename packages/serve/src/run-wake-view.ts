@@ -7,7 +7,7 @@ import type { Json } from "./validate.js";
 import type { RunCut } from "./run-cut.js";
 import { redacted } from "./key-refusal.js";
 import { AGENT_ARCHIVED, lastOf, OFF_BY_PERSON, offReason, REMOVED_BY_PERSON, RUN_STOPPED, WAKE_AGENT_ARCHIVED, WAKE_ARCHIVED, WAKE_CANCELLED, WAKE_KEPT_TOO_LONG, WAKE_MOVED, WAKE_REMOVED, WAKE_TURNED_OFF, WAKE_UNHEARD, wakeEndedAt, wakeOf, WAKES_SPENT_KEPT, wakeToldWith, WAKE_WAITS_OVER } from "./run-wakes.js";
-import { hostKeptUntil, WAKE_UNDELIVERED } from "./run-wakes-host.js";
+import { hostKeptUntil, WAKE_UNDELIVERED, wakeEnds } from "./run-wakes-host.js";
 import type { Store } from "./store/index.js";
 import type { FiringRow, TriggerRow } from "./store/store.js";
 import { teamWakeId } from "./team-workers.js";
@@ -39,8 +39,9 @@ const runOf = (row: TriggerRow) => (row.target as { run_id: string }).run_id;
 const over = new Set<unknown>(["completed", "failed", "input_required"]);
 /** `wake` and `wake_missed` of each of `runs` that is completed and has them, by run id. Of an archived run, only the wake
  *  that its agent's archive turned off, and only where nobody archived the run itself. `wake` is said of a
- *  failed or broken-off end too, where that wake opens it; `wake_held` of an interrupted one, where none does. */
-export async function runWakesOf(store: Pick<Store, "triggers" | "commands" | "runs">, runs: readonly Json[], cut: (runId: string) => Promise<RunCut>): Promise<Map<string, WakesShown>> {
+ *  failed or broken-off end too, where that wake opens it; `wake_held` of an interrupted one, where none does. `hooked`:
+ *  this server asks a launch hook's host of a wake, so a run its host or its spent key stopped has its own as a completed one. */
+export async function runWakesOf(store: Pick<Store, "triggers" | "commands" | "runs">, runs: readonly Json[], cut: (runId: string) => Promise<RunCut>, hooked = false): Promise<Map<string, WakesShown>> {
   const asleep = new Map((runs as readonly Shown[]).filter((run) => over.has(run.status)).map((run) => [String(run.run_id), String(run.agent_id)]));
   const shelved = new Set((runs as readonly Shown[]).filter((run) => run.archived_at).map((run) => String(run.run_id)));
   if (asleep.size === 0) return new Map();
@@ -53,7 +54,7 @@ export async function runWakesOf(store: Pick<Store, "triggers" | "commands" | "r
     if ((await store.runs.get(id))?.archivedAt != null) itself.add(id);
   }));
   if (wakes.length === 0) return new Map();
-  return shownWakes(store, wakes.filter((row) => !itself.has(runOf(row))), runs, await dueWakes(store), cut);
+  return shownWakes(store, wakes.filter((row) => !itself.has(runOf(row))), runs, await dueWakes(store), cut, hooked);
 }
 
 // Still to come too: one a launch hook's host took and has not brought to the run yet.
@@ -64,7 +65,7 @@ async function dueWakes(store: Pick<Store, "triggers">) {
 
 /** Group the wakes once across all batches of a needs_person page. Check each run independently so an
  *  unreadable firing or command history leaves the other runs readable. */
-export async function pageWakes(store: Pick<Store, "triggers" | "commands">, cut: (id: string) => Promise<RunCut>) {
+export async function pageWakes(store: Pick<Store, "triggers" | "commands">, cut: (id: string) => Promise<RunCut>, hooked = false) {
   const byRun = new Map<string, TriggerRow[]>();
   for (const row of await store.triggers.all('"wake"')) {
     const wake = wakeOf(row.target);
@@ -83,13 +84,15 @@ export async function pageWakes(store: Pick<Store, "triggers" | "commands">, cut
     const rows = byRun.get(id);
     if (!rows || !over.has(run.status)) return;
     const waiting = rows.flatMap((row) => due.get(row.id) ?? []);
-    return (await shownWakes(store, rows, [run], waiting, cut)).get(id);
+    return (await shownWakes(store, rows, [run], waiting, cut, hooked)).get(id);
   };
 }
 
-async function shownWakes(store: Pick<Store, "triggers" | "commands">, wakes: TriggerRow[], runs: readonly Shown[], due: FiringRow[], cut: (id: string) => Promise<RunCut>) {
+async function shownWakes(store: Pick<Store, "triggers" | "commands">, wakes: TriggerRow[], runs: readonly Shown[], due: FiringRow[], cut: (id: string) => Promise<RunCut>, hooked: boolean) {
   const completed = new Set(runs.filter((run) => run.status === "completed").map((run) => String(run.run_id)));
   const comes = toCome(due);
+  const waits = hooked ? [...new Set(runs.filter((run) => run.status === "input_required").map((run) => String(run.run_id)))].filter((id) => wakes.some((row) => runOf(row) === id)) : [];
+  await Promise.all(waits.map(async (id) => void ((await store.triggers.hostSays(id)) && completed.add(id))));
   const open = await Promise.all(wakes.map(async (row) => completed.has(runOf(row)) || (comes(row) && await store.triggers.opensEnd(row.id, runOf(row)))));
   const rows = wakes.filter((_, i) => open[i]);
   const cutShort = new Set(runs.filter(interrupted).map((run) => String(run.run_id)));
@@ -216,16 +219,18 @@ async function missedWakes(store: Pick<Store, "triggers" | "commands">, rows: re
   }));
   const missed = new Map<string, MissedWake>();
   await Promise.all([...newest].map(async ([runId, { row, at, firing, unheard: lost = [], endedAt = at, reason = "" }]) => {
+    const commands = await store.commands(runId, 0);
     if (firing) {
       if (!noTurn(firing)) return;
       // No row keeps when it ended: its trigger says when it was put to rest, its own bound when it was given up.
       // An agent's archive put none of these to rest.
       const restedAt = agentArchived(row) ? NaN : Date.parse(String((row.disabled as { at?: unknown } | null)?.at));
-      const keptUntil = firing.reason === WAKE_KEPT_TOO_LONG ? Math.min(hostKeptUntil(wakeOf(row.target)!, firing.nominalAt), Date.now()) : NaN;
+      const kept = hostKeptUntil(wakeOf(row.target)!, firing.nominalAt);
+      const keptUntil = firing.reason === WAKE_KEPT_TOO_LONG ? Math.min((await wakeEnds([kept], Date.now(), async () => commands))(kept), Date.now()) : NaN;
       endedAt = Math.max(firing.at, ...[restedAt, keptUntil].filter(Number.isFinite));
       reason = firing.reason ?? firing.error?.message ?? "";
     }
-    const said = (await store.commands(runId, 0)).reduce((last, one) => (typeof (one.body as { message_id?: unknown } | null)?.message_id === "string" && one.refused === null ? Math.max(last, one.createdAt) : last), 0);
+    const said = commands.reduce((last, one) => (typeof (one.body as { message_id?: unknown } | null)?.message_id === "string" && one.refused === null ? Math.max(last, one.createdAt) : last), 0);
     if (said > endedAt) return;
     const workers = [...new Set(lost.filter((one) => one.key === firing?.key || one.at > said).sort((a, b) => a.nominalAt - b.nominalAt || a.at - b.at).flatMap(workersOf))];
     missed.set(runId, { at: new Date(at).toISOString(), reason: await shownReason(reason, runId, cut), ...(workers.length ? { workers } : {}) });

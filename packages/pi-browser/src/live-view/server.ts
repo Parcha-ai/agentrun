@@ -1,14 +1,18 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import type { Duplex } from "node:stream";
-import { drivingGates, epochOf, isHeld, isHolding } from "../core/driving.js";
+import { drivingGates, epochOf, handsOn, isHeld, isHolding } from "../core/driving.js";
 import type { LiveView } from "../core/host.js";
-import { CLOSE_CODES, encodeFrame, LIMITS, parseClientMessage, type ClientMessage, type DrivingGate, type DrivingGates, type HoldEnd, type ServerMessage, type Stream, type StreamFactory, type ViewerAssets } from "./protocol.js";
+import { CLOSE_CODES, encodeFrame, LIMITS, parseClientMessage, type ClientMessage, type DrivingGate, type DrivingGates, type HoldEnd, type ServerMessage, type Stream, type StreamFactory, type StreamHandlers, type ViewerAssets } from "./protocol.js";
 import { openStream } from "./stream.js";
 import { newToken, newViewerId, tokenMatches } from "./token.js";
 import { viewerAssets } from "./viewer.js";
 import { acceptWebSocket, type WsConn } from "./ws.js";
 
+/** Where sub-agents have tabs, the view stays on the tab a person acted on for this long after their last input, while
+ *  their viewer is there: the agents do not wait for that, only for the driving window. */
+const STAYS_MS = 60_000;
+const CHANGED_MS = 1_000;
 /** Where the live view's own server listens with no `listen`: this machine alone. */
 const LOOPBACK_HOST = "127.0.0.1"; // key-gate: loopback-rule the default, this machine alone
 
@@ -81,6 +85,9 @@ export type LiveViewHost = {
    *  or at once with none; `ended` once if the browser's socket ends unasked (a release ends the watch with no call). The
    *  answer stops watching; null when the session has no view. */
   watch(tag: string, watcher: Watcher): (() => void) | null;
+  /** Which tabs the session's screen may be of, when its browser's tabs belong to different callers (BrowserProvider.liveViewShows).
+   *  Told again when that changes; kept until the tag's release. */
+  shows(tag: string, shows: NonNullable<StreamHandlers["shows"]>): void;
   /** The token is dead, the viewer's socket closed, the stream and the gate ended. Idempotent. */
   release(tag: string): Promise<void>;
   /** What the host holds, for diagnostics and tests: the sessions with a viewer URL and the opens in flight. Neither grows with the sessions it once released. */
@@ -105,7 +112,7 @@ const BAD_WINDOW_MS = 10_000;
 
 /** A message waiting its turn behind the browser command that is running: `message` is replaced while it waits when a later message of the same kind supersedes it. */
 /** `epoch`: the driving gate's when the message arrived; one delivered after the browser changed hands is dropped. */
-type Queued = { message: Exclude<ClientMessage, { type: "hello" | "take" | "give" }>; started: boolean; epoch: number };
+type Queued = { message: Exclude<ClientMessage, { type: "hello" | "take" | "give" }>; started: boolean; epoch: number; came: number };
 type Viewer = { conn: WsConn; stream: Stream; gate: DrivingGate; unsubscribe: () => void; chain: Promise<void>; bad: number[]; queued: number; tail: Queued | null };
 /** A host's watch of a session's frames (LiveViewHost.watch). */
 export type Watcher = { frame(jpeg: Buffer, page: { w: number; h: number }): void; ended(): void };
@@ -113,7 +120,7 @@ export type Watcher = { frame(jpeg: Buffer, page: { w: number; h: number }): voi
  *  told it, since the browser sends a frame only when the page changes. */
 type Shown = { page?: ServerMessage; dialog?: ServerMessage; frame?: { jpeg: Buffer; page: { w: number; h: number } } };
 /** `stream`: the session's one screencast, open while a viewer or a watcher has it. */
-type Entry = { tag: string; id: string; token: string; cdpUrl: string; connect: (() => WebSocket) | undefined; view: LiveView | null; released: boolean; viewer: Viewer | null; pending: Set<WsConn>; taking?: boolean; stream: Stream | null; watchers: Set<Watcher>; shown: Shown };
+type Entry = { tag: string; id: string; token: string; cdpUrl: string; connect: (() => WebSocket) | undefined; view: LiveView | null; released: boolean; viewer: Viewer | null; pending: Set<WsConn>; taking?: boolean; stream: Stream | null; watchers: Set<Watcher>; shown: Shown; /** The page a stream of this session followed last. */ last?: string; /** Until when the view stays for the viewer's sake (STAYS_MS), and what looks again then. */ stays?: { page: string | undefined; until: number; timer: NodeJS.Timeout }; /** Lets go of the gate the stream listens on. */ unhear?: () => void };
 
 /** A live view's requests and upgrades: false is not this view's. */
 type Routes = { handle(req: IncomingMessage, res: ServerResponse): boolean; upgrade(req: IncomingMessage, socket: Duplex, head: Buffer): boolean };
@@ -148,6 +155,8 @@ export function createLiveView(options: LiveViewOptions): LiveViewHost {
   const maxPending = options.maxPending ?? 8;
   const byTag = new Map<string, Entry>();
   const byId = new Map<string, Entry>();
+  /** By tag, which tabs may be shown: said before or after the tag's view is opened. */
+  const showing = new Map<string, Parameters<LiveViewHost["shows"]>[1]>();
   const mounted = options.baseUrl ? new URL(options.baseUrl) : null;
   let origin = mounted?.origin ?? null;
   const prefix = mounted ? mounted.pathname.replace(/\/+$/, "") : "";
@@ -261,7 +270,18 @@ export function createLiveView(options: LiveViewOptions): LiveViewHost {
   /** The session's one stream, opened at its first viewer or watcher: each frame to every watcher, then to the viewer,
    *  whose send acks it (or at once, with no viewer or a slow one); the rest to the viewer alone. Kept in `shown` while it is
    *  open, for a viewer that joins later. */
-  const streamOf = (entry: Entry): Stream => (entry.stream ??= (options.stream ?? openStream)(entry.cdpUrl, {
+  const streamOf = (entry: Entry): Stream => {
+    if (entry.stream) return entry.stream;
+    const stream = (entry.stream = (options.stream ?? openStream)(entry.cdpUrl, handlersOf(entry), ...(entry.connect ? [entry.connect] as const : [])));
+    // Once a person's hands come off the browser, the stream looks again for the page to show.
+    entry.unhear = (options.gates ?? drivingGates)(entry.tag).onChange(() => entry.stream?.refresh?.());
+    return stream;
+  };
+  const unheard = (entry: Entry): void => {
+    entry.unhear?.();
+    delete entry.unhear;
+  };
+  const handlersOf = (entry: Entry): StreamHandlers => ({
     frame(jpeg, page, ack) {
       for (const watcher of entry.watchers) try { watcher.frame(jpeg, page); } catch { /* a watcher's failure never holds the frame's ack */ }
       entry.shown.frame = { jpeg, page };
@@ -276,8 +296,14 @@ export function createLiveView(options: LiveViewOptions): LiveViewHost {
       tell(entry, "page", { type: "no_page" });
     },
     dialog: (dialog) => tell(entry, "dialog", dialog ? { type: "dialog", ...dialog } : { type: "dialog_closed" }),
+    shows: (pages) => showing.get(entry.tag)?.(pages),
+    hands: () => handsOn(options.gates ?? drivingGates, entry.tag) !== null,
+    kept: () => (entry.stays !== undefined && Date.now() < entry.stays.until ? entry.stays.page : undefined),
+    last: () => entry.last,
+    following: (targetId) => { entry.last = targetId; },
     closed: () => {
       const conn = entry.viewer?.conn;
+      unheard(entry);
       entry.stream = null;
       entry.shown = {};
       if (conn) { send(conn, { type: "ended", reason: "browser_closed" }); conn.close(CLOSE_CODES.browser_closed, "browser_closed"); }
@@ -285,7 +311,7 @@ export function createLiveView(options: LiveViewOptions): LiveViewHost {
       entry.watchers.clear();
       for (const watcher of watchers) try { watcher.ended(); } catch { /* each watcher is told */ }
     },
-  }, ...(entry.connect ? [entry.connect] as const : [])));
+  });
   const tell = (entry: Entry, key: "page" | "dialog", message: ServerMessage): void => {
     entry.shown[key] = message;
     if (entry.viewer) send(entry.viewer.conn, message);
@@ -294,6 +320,7 @@ export function createLiveView(options: LiveViewOptions): LiveViewHost {
   const unused = (entry: Entry): void => {
     if (entry.viewer || entry.watchers.size > 0 || !entry.stream) return;
     const stream = entry.stream;
+    unheard(entry);
     entry.stream = null;
     entry.shown = {};
     try { stream.close(); } catch { /* the stream is gone either way */ }
@@ -335,7 +362,7 @@ export function createLiveView(options: LiveViewOptions): LiveViewHost {
       excess("busy");
       return;
     }
-    const item: Queued = { message, started: false, epoch };
+    const item: Queued = { message, started: false, epoch, came: Date.now() };
     viewer.tail = item;
     viewer.queued += 1;
     viewer.chain = viewer.chain.then(async () => {
@@ -348,6 +375,13 @@ export function createLiveView(options: LiveViewOptions): LiveViewHost {
       if (takeOver && (!isHolding(viewer.gate) || epochOf(viewer.gate) !== item.epoch)) { send(viewer.conn, { type: "held", reason: "not_taken" }); viewer.queued -= 1; return; }
       // Messages wait their turn behind a slow command, so the gate is asked again at delivery: the model may have taken the browser since the message arrived.
       if (viewer.gate.input() === "agent_acting") { send(viewer.conn, { type: "held", reason: "agent_acting" }); viewer.queued -= 1; return; }
+      // A click or a key on its way as the view changed tab was meant for the page before. (A move or a scroll is not.)
+      const aimed = !(message.type === "wheel" || (message.type === "mouse" && message.action === "move"));
+      if (aimed && (viewer.stream.changedAt?.() ?? -Infinity) > item.came - CHANGED_MS) { viewer.queued -= 1; return; }
+      clearTimeout(entry.stays?.timer);
+      const timer = setTimeout(() => entry.stream?.refresh?.(), STAYS_MS);
+      timer.unref();
+      entry.stays = { page: entry.last, until: Date.now() + STAYS_MS, timer };
       // The gate knows the command runs: a hand-back meanwhile wakes the agent only once it returns (or is let go, `live` false from then on).
       const command = viewer.gate.command?.();
       const live = (): boolean => command?.live() ?? true;
@@ -414,10 +448,14 @@ export function createLiveView(options: LiveViewOptions): LiveViewHost {
     const viewer = entry.viewer;
     if (!viewer) return;
     entry.viewer = null;
+    clearTimeout(entry.stays?.timer);
+    delete entry.stays;
     viewer.unsubscribe();
     if (takeOver) viewer.gate.setPresent?.(false);
     else if (!options.readOnly) viewer.gate.setViewing(false);
     unused(entry);
+    // A watcher keeps the stream: with the viewer gone, it looks again.
+    entry.stream?.refresh?.();
   };
 
   const routes: Routes = { handle: (req, res) => handle(req, res), upgrade: (req, socket, head) => upgrade(req, socket, head) };
@@ -449,6 +487,7 @@ export function createLiveView(options: LiveViewOptions): LiveViewHost {
 
   const release = async (tag: string): Promise<void> => {
     for (const mark of opening.get(tag) ?? []) mark.cancelled = true;
+    showing.delete(tag);
     const entry = byTag.get(tag);
     if (!entry) return;
     byTag.delete(tag);
@@ -502,6 +541,10 @@ export function createLiveView(options: LiveViewOptions): LiveViewHost {
       entry.watchers.add(watcher);
       try { streamOf(entry); } catch { entry.watchers.delete(watcher); return null; }
       return () => { if (entry.watchers.delete(watcher)) unused(entry); };
+    },
+    shows(tag, shows) {
+      showing.set(tag, shows);
+      byTag.get(tag)?.stream?.refresh?.();
     },
     tracked: () => ({ sessions: byTag.size, opening: [...opening.values()].reduce((n, marks) => n + marks.size, 0) }),
     release,

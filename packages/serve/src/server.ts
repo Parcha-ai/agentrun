@@ -168,6 +168,7 @@ import { usageRoute } from "./routes/usage.js";
 import { heldAccess } from "./runner/login-egress.js";
 import { earlierRuns } from "./earlier-run.js";
 import { earlierFolderKey, folderGoingKey } from "./workspace/earlier-folder-row.js";
+import { runCopies } from "./workspace/run-copies.js";
 import { existingComputerKnown, filesFromRunKnown, noteOwnRunner, sandboxCapabilities, harnessBehind, loginEgressUnkept, mediaRunnersReady, messageCheckKnown, messageFieldsKnown, messageFilesKnown, MESSAGE_FILES_ENV, modelLoginKnown, modelLoginProvidersKnown, offersRunnersRun, operatorSystemKnown, refuseHarnessSharingUser, refuseLoginEgressUnkept, refuseLoginMoveWhileEarlierRunner, refuseRevisionMoveWhileEarlierRunner, revisionMoveKnown, refuseModelLoginWhileEarlierRunner, refuseModelLoginWhileShared, refuseRunKeyWaitWhileEarlierRunner, refuseRunOnePasswordWhileEarlierRunner, refuseRunToolDeniesWhileEarlierRunner, runnersIsolation, runnersRefused, runOnePasswordKnown, runToolDeniesKnown } from "./runner/presence.js";
 import { openRoundsOf } from "./learning-rounds.js";
 import { archiveRun, cancel, cancelStart, type HostDriven, hostDrivenOf, prepareLaunch, raiseBudgets, raiseCap, openRunStatus, refuseOpenRun, refuseReplayedOpenRun, runExists, type StartDeps, type StartedRun, type StartOptions, startRun } from "./runs-over-store.js";
@@ -1220,6 +1221,9 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
       /** A run's start takes `github: "operator"` (githuboperator/1, runner/operator-github.ts): the runner may request a
        *  GitHub installation token from the host. Only on a server with a launch hook, which its answer says (the capabilities route); false here. */
       github_operator: false as boolean,
+      /** A stop its launch hook's host sends with `by_host=true` leaves the run's own wakes (hoststopwakes/1,
+       *  routes/run-commands.ts): only on a server with a launch hook that wakes runs; false here. */
+      host_stop: false as boolean,
       /** A run's start takes `model_access` (modellogin/1, model-access.ts): its model requests go on a model login its host
        *  supplies. Only on a server with a launch hook whose runs are each a user of their own, which its answer says (the
        *  capabilities route); false here. */
@@ -1969,7 +1973,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const resultMode = options.launchHook ? resultGuardFrom(env) : "off";
   const hookSaid = (made: ReturnType<typeof capabilitiesWith>): ReturnType<typeof capabilitiesWith> => ({ ...made,
     result_guard: { mode: resultMode, injection: resultMode === "off" ? "off" : resultInjectionRoute(env) },
-    tools: options.emailHook ? emailHookTools(made.tools) : made.tools, features: { ...made.features, launch_hook: options.launchHook !== undefined, email: { mode: options.emailHook ? "host" : "account" } } });
+    tools: options.emailHook ? emailHookTools(made.tools) : made.tools, features: { ...made.features, launch_hook: options.launchHook !== undefined, host_stop: options.launchHook !== undefined && runWakes(env), email: { mode: options.emailHook ? "host" : "account" } } });
   const compose = (runner: RunnerShell = false) => hookSaid(askNeeds(offeredOnly(capabilitiesWith(env, maxRuns, offers, learning, needs, settings.get(), boxOffers, toolKeys.refused(), runner, isolation, switched))));
   const recompose = () => void (caps = compose());
   // What the offers held now were made from (offersInputs), and the latest probe: one a later probe overtook is dropped.
@@ -3679,9 +3683,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     forgetRun: async (agentId, runId, alone) => {
       await requestEnd(store.settings, runId, "deleted");
       await keepPlace(store, runId);
-      // From here on its folder may be there in part: no start takes its files (earlier-run.ts folderGone).
-      if (alone) await store.settings.put(folderGoingKey(runId), true);
+      // From here on its folder may be there in part: no start takes its files and no import copies them (earlier-run.ts
+      // folderGone). The copies are read after the mark (workspace/run-copies.ts).
+      await store.settings.put(folderGoingKey(runId), true);
       const again = alone ? RUN_AGAIN : AGAIN;
+      let copies: Awaited<ReturnType<typeof runCopies>> = [];
+      await notYetWith(async () => { copies = await runCopies(store.settings, runId); }, undefined, again);
       // Its own folder on a disk its launch named (the caller's disk, which stays): read from its launch record, which goes
       // with the run's rows after this, so a failure or a stop here leaves the record that names the disk for the next
       // DELETE. A run on its agent's own disk: with its agent's delete that disk went whole (removeDisk), its folder with
@@ -3695,9 +3702,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         // With its agent, everything of the agent goes from a workspace's disk one of its runs used, which may be another
         // than the disk of the agent's workspace now. A server not set to delete agents' folders deletes the run's own alone.
         await notYetWith(async () => {
-          if (alone || disk.kind !== "workspace" || !(await archil.removeAgentFolder(agentId, disk))) await archil.removeRunFolder(agentId, runId, disk, disk.kind);
+          if (alone || disk.kind !== "workspace" || !(await archil.removeAgentFolder(agentId, disk))) await archil.removeRunFolder(agentId, runId, disk, disk.kind, !alone);
         }, ["unavailable", "upstream_failed"], again);
       }
+      for (const { place } of copies) await notYetWith(() => archil.removeRunCopy(runId, place), ["unavailable", "upstream_failed"], again);
       // The run's folder (its work and what sits beside it), its scratch and its native context, on this machine, each
       // removed through a held folder (removeFolderHeld): a computer kept for the run may still share work/ and swap a
       // folder in it for a link while this runs, and the removal follows none.
@@ -3713,6 +3721,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // longer there and then the row: removed here, the computer would have nothing left to reach it.
       await forgetSdkInbox(store.settings, runId);
       await forgetRunDisk(store.settings, runId);
+      for (const { key } of copies) await store.settings.remove(key);
       await store.settings.remove(earlierFolderKey(runId));
       await forgetLearningWork(store.settings, runId);
       await forgetKept("run", runId);
@@ -4460,10 +4469,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     changesOf: (id) => servedRunChanges(servedTimelineDeps, store, id, ctx),
     log,
     runCut: (runId) => runCutValues({ serverSecrets, signIns, sealKey }, store, runId),
-    wakes: runWakes(env), teams: runTeams(env),
+    wakes: runWakes(env), hooked: options.launchHook !== undefined, teams: runTeams(env),
   });
   const { listRuns, listAllRuns, standingOf } = runListRoutes({
-    store, ctx, lister, viewDepsFor, serverSecrets, scopeOf, needAgent, linkOrigin, wakes: runWakes(env), teams: runTeams(env),
+    store, ctx, lister, viewDepsFor, serverSecrets, scopeOf, needAgent, linkOrigin, wakes: runWakes(env), hooked: options.launchHook !== undefined, teams: runTeams(env),
     runCut: (runId) => runCutValues({ serverSecrets, signIns, sealKey }, store, runId),
   });
   const computerHttp = computerHttpRoutes({
@@ -4517,7 +4526,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const runCommands = runCommandRoutes({
     store, sealKey, beside, needRun, runStatusState, idempotent, keyedMessage, send,
     apiOnly: () => options.apiOnly,
-    bodyOf, refuseHarness, handedBy, handedLaunchSecrets, byHost, byServerToken, messageSeal,
+    bodyOf, refuseHarness, handedBy, handedLaunchSecrets, byHost, hostStop: options.launchHook !== undefined && runWakes(env), byServerToken, messageSeal,
     revisionMove: async (run, { revision: asked, ...given }) => {
       await refuseRevisionMoveWhileEarlierRunner(store.runners, beside);
       const row = await store.runs.get(run.id);

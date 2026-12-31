@@ -1107,6 +1107,8 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
           if (ended) journal.append(QUESTION_STREAM, ended);
           await bound(children?.syncAll() ?? Promise.resolve());
           children?.flushPending();
+          // The lines written below are each thread's last.
+          children?.close();
           await bound(journal.flush());
           // A host call whose line Codex wrote before the stop, never asked of the host (no intent in the log): the person
           // stopped it. Answered as not run in the thread the next drive resumes, so that drive never runs it (as it runs a

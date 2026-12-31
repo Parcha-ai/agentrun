@@ -491,7 +491,9 @@ export interface ModelPort {
 export type NoteRequest = { inputByProvider?: true; inputTokensMax?: number; inputTokensCached?: number; inputTokensCachedUntil?: number; outputTokensAsked?: number; outputTokensLeast?: number; inputSize?: import("./booking.js").InputSize; conversation?: string; thread?: string; inputTokensCounted?: number; cachedByRecord?: RecordedCache };
 
 /** What a cut answer says when the run's cap limited its output: the cap, and the least cap that sends its request with
- *  all the output it asked (its whole input uncached and that output, beside what the run had spent and held), in USD. */
+ *  all the output it asked (its whole input uncached and that output, beside what the run had spent and held), in USD.
+ *  Where the turn's figure limited it (kernel/cap TurnFigure), both are that figure's, on the turn's own spend: the host
+ *  that gave the figure knows which of the two left less room, and says so in its own words. */
 export type CapCut = { capUsd: number; raiseToUsd: number };
 
 /** A cap's cut figure (CapCut.raiseToUsd) for its step asked again with `tokens` more input than it had (agy keeps the
