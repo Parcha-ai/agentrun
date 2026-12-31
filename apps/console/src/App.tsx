@@ -779,7 +779,7 @@ function ConsolePage({ v2, onSignedOut, demo = false }: ConsoleProps) {
         earlier.version ??= serverVersion.current;
         if (earlier.version === serverVersion.current) return null;
       }
-      const needed = await readNeeded((cursor) => v2.listRunsNeedingPerson(cursor), Date.now());
+      const needed = await readNeeded((cursor, failedSince) => v2.listRunsNeedingPerson(cursor, failedSince), Date.now());
       earlierServer.current = needed ? null : { v2, version: serverVersion.current };
       return needed;
     };

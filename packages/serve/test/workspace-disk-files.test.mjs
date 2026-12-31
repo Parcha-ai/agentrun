@@ -4,10 +4,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { saveArchilSettings } from "../dist/archil-settings.js";
-import { agentInstructionsKey, DESK_SEED } from "../dist/workspace/workspace-disk.js";
+import { launchBody } from "../dist/run-launch.js";
+import { keptKeyOf, leftPaths, unsavedKeepKeyOf } from "../dist/workspace/computer-kept.js";
+import { agentFolderKey, agentInstructionsKey, DESK_SEED } from "../dist/workspace/workspace-disk.js";
 import { archilControlFetch } from "./archil-control-fake.mjs";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 import { serve, withEnv } from "./support.mjs";
+import { serverStoreOnTarget } from "./store-target.mjs";
 
 const KEY = "fake-archil-account-key-0004";
 
@@ -170,6 +173,35 @@ test("a file under desk/ or an agent's folder is deleted (204), then gone; elsew
   assert.match(failed.json.error.message, /desk\/notes\/keep\.md/);
 });
 
+test("a file of an ended run whose sandbox is kept for files not saved: a confirmed change by hand is recorded, and waits (409, retryable) while that sandbox's files are being saved", { timeout: 120_000 }, async (t) => {
+  const env = await setup(t), { store } = env;
+  const agentId = (await env.api("POST", "/agents", { definition: { version: 1, name: "Billing", instructions: "Answer.", skills: [], tools: [] } })).body.agent_id;
+  const made = await env.api("POST", "/workspace/disk"), disk = env.disks.get(made.body.workspace_disk.disk_id);
+  const { currentRevision: revisionId } = await store.agents.get(agentId);
+  await store.runs.create({ id: "run-kept", agentId, revisionId }, { body: launchBody({ input: { content: "Answer." }, title: "Answer", place: { mode: "runner" } }) });
+  const run = await store.runs.get("run-kept"), now = await store.sealedKeys.clock();
+  const kept = { id: "c1", provider: "daytona", kind: "sandbox", name: "n", epoch: 1, started: run.startedAt, until: now + 600_000, folder: "sync" };
+  await store.settings.put(keptKeyOf("run-kept"), kept);
+  await store.settings.put(unsavedKeepKeyOf(agentId, "run-kept"), { id: "c1", epoch: 1 });
+  const file = `${agentInstructionsKey(agentId).replace(/AGENTS\.md$/, "")}runs/run-kept/work/notes.txt`;
+  const url = `/workspace/disk/files/${file}`;
+  assert.equal((await env.raw("PUT", url, "mine\n")).status, 200);
+  assert.deepEqual([...(await leftPaths(store.settings, "run-kept"))], ["notes.txt"]);
+  await store.settings.put(keptKeyOf("run-kept"), { ...kept, taking: now, taker: { by: { runner: "r-1", incarnation: "i-1" }, until: now + 600_000, saving: true } });
+  for (const method of ["PUT", "DELETE"]) {
+    const answer = await env.raw(method, url, method === "PUT" ? "again\n" : undefined);
+    assert.deepEqual([answer.status, answer.json.error.code, answer.json.error.retryable], [409, "home_busy", true], answer.text);
+    assert.match(answer.json.error.message, /being saved right now/);
+    assert.equal(Buffer.from(disk.files.get(file)).toString(), "mine\n", "nothing changed");
+  }
+  assert.equal((await env.raw("PUT", url.replace("notes.txt", "pending.txt"), "wait")).status, 409);
+  assert.deepEqual([...(await leftPaths(store.settings, "run-kept"))], ["notes.txt"], "the refused write did not change the disk");
+  assert.equal((await env.raw("PUT", "/workspace/disk/files/desk/other.md", "x\n")).status, 200, "any other file as ever");
+  await store.settings.put(keptKeyOf("run-kept"), kept);
+  assert.equal((await env.raw("DELETE", url)).status, 204);
+  assert.deepEqual([...(await leftPaths(store.settings, "run-kept"))], ["notes.txt"]);
+});
+
 test("the fake disk enumerates its keys once per listing index generation", async (t) => {
   const disk = new FakeArchilDisk();
   disk.files.set("desk/a.txt", Buffer.from("a"));
@@ -277,4 +309,67 @@ test("DELETE /v2/workspace/disk: 412 while an agent is there, archived or not; u
   env.control.disks.delete = real;
   const removed = await env.api("DELETE", "/workspace/disk");
   assert.deepEqual([removed.status, removed.body], [200, { on: true, workspace_disk: null, removed: { disk_id: diskId } }]);
+});
+
+async function makeAgentFolder(api) {
+  const made = await api("POST", "/agents", { definition: { version: 1, name: "Notes", instructions: "Answer.", skills: [], tools: [] } });
+  assert.equal(made.status, 201);
+  return agentFolderKey(made.body.agent_id);
+}
+
+test("What the server keeps for an agent lies in a folder of its own.", async t => {
+  const { store, raw, api, disks } = await setup(t);
+  const folder = await makeAgentFolder(api);
+  const { disk_id: id } = (await api("POST", "/workspace/disk")).body.workspace_disk;
+  const path = "/workspace/disk/files/" + folder + "/source-snapshots/file";
+  const step = name => store.runs.diskStep(id, "copy", name, 60_000);
+  const refuse = async () => {
+    for (const method of ["PUT", "DELETE"]) {
+      const result = await raw(method, path, method === "PUT" ? "other" : undefined);
+      assert.equal(result.status, 503, result.text);
+      assert.match(result.json.error.message, /try again shortly/i);
+    }
+    assert.equal((await raw("GET", path)).text, "original");
+  };
+  assert.equal((await raw("PUT", path, "original")).status, 200);
+  await step("begin");
+  await refuse();
+  await step("own");
+  await step("switch");
+  await step("release");
+  await refuse();
+  await step("begin");
+  await step("done");
+  assert.equal((await raw("PUT", path, "mine")).status, 200);
+  const { takeServerFiles } = await import("../dist/workspace/server-files.js");
+  assert.equal((await takeServerFiles(store, disks.get(id), 60_000)).done, true);
+  assert.equal((await raw("GET", path)).text, "mine");
+  assert.equal((await raw("DELETE", path)).status, 204);
+});
+
+test("What the server keeps for an agent lies in a folder of its own.", async t => {
+  const { mkdir, readFile, writeFile } = await import("node:fs/promises");
+  const { join } = await import("node:path");
+  const { volumeDisk } = await import("./fixtures/server-files-volume.mjs");
+  const { takeServerFiles } = await import("../dist/workspace/server-files.js");
+  await serverStoreOnTarget();
+  const { api, raw, store, data } = await setup(t);
+  const folder = await makeAgentFolder(api);
+  const { disk_id: id } = (await api("POST", "/workspace/disk")).body.workspace_disk;
+  const volume = join(data, "volume"), path = folder + "/source-snapshots/mine";
+  await mkdir(volume);
+  const disk = volumeDisk(volume, id), exec = disk.exec;
+  disk.exec = async request => {
+    if (request.command.split("\n", 1)[0].includes("'clean'")) {
+      await mkdir(join(volume, path, ".."), { recursive: true });
+      await writeFile(join(volume, path), "mine");
+    }
+    return exec(request);
+  };
+  const result = await takeServerFiles(store, disk, 60_000);
+  assert.equal(result.done, true);
+  assert.deepEqual(result.left, [path]);
+  assert.equal(result.leftCount, 1);
+  assert.equal(await readFile(join(volume, path), "utf8"), "mine");
+  assert.equal((await raw("PUT", "/workspace/disk/files/desk/note", "open")).status, 200);
 });

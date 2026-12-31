@@ -643,3 +643,21 @@ for (const model of [CODE, CLASSIC]) test(`${model}: work given again whose turn
   assert.equal(children(w).length, 2, 'nothing of it runs again by itself');
   await c.close();
 });
+
+test('a sub-agent\'s file is read no more once the last lines of its thread are kept', async () => {
+  const written = [];
+  const lines = ['{"ordinal":1,"type":"event_msg"}'];
+  const machine = { signal: new AbortController().signal };
+  const children = new Children({ main: async () => {}, machine, journal: { append: (_stream, line) => void written.push(line) } });
+  const child = { record: { threadId: 'one', agentPath: '/root/one' }, lines: [], logged: new Set(), entry: { wrote() {} }, tail: { sync: async () => {}, read: () => lines.splice(0), close() {} } };
+  children.known.set('one', child);
+  await children.syncAll();
+  // A read that has begun, and one after it.
+  const begun = children.syncAll();
+  children.close();
+  lines.push('{"ordinal":2,"type":"event_msg"}');
+  await begun;
+  await children.syncAll();
+  children.mirror();
+  assert.deepEqual(written, ['{"ordinal":1,"type":"event_msg"}']);
+});

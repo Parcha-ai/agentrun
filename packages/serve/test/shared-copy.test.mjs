@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
@@ -58,7 +58,7 @@ async function copied(files, { own = false } = {}) {
     set list(list) { list === undefined ? disk.files.delete(LIST) : disk.files.set(LIST, Buffer.from(JSON.stringify(list))); },
   };
   // A claim of the run: what it knows of the last one is on the disk.
-  const claim = async () => (await openRunWorkspace({ mode: 2, ...(own ? {} : { copies: true }), agentId: "acme", runId: RUN, redact: KEEP_FILES, archil: { disk, region: "aws-us-east-1", token: async () => "fake" }, log: () => {} })).workspace.syncStore();
+  const claim = async (serverFiles = false) => (await openRunWorkspace({ mode: 2, ...(own ? {} : { copies: true }), agentId: "acme", runId: RUN, redact: KEEP_FILES, archil: { disk, serverFiles, region: "aws-us-east-1", token: async () => "fake" }, log: () => {} })).workspace.syncStore();
   const store = await claim();
   const run = { root, disk, computer, kept, put, store };
   /** The run in a new computer, the first one gone. */
@@ -79,8 +79,8 @@ async function copied(files, { own = false } = {}) {
     const saved = await run.folder.sync();
     assert.equal(saved.ok, true, JSON.stringify(saved));
   };
-  run.back = async () => {
-    const next = await claim();
+  run.back = async (serverFiles) => {
+    const next = await claim(serverFiles);
     const back = await folderBack(next, computer.client);
     assert.equal(back.whole, true);
     run.folder = back.folder;
@@ -534,4 +534,57 @@ test("the list is written after a save that changed something, and by no other",
   run.write("own.txt", "own");
   await run.save();
   assert.equal(run.disk.files.has(`${AGENT}/runs/r1/copy.json`), true);
+});
+
+test("What the server keeps for an agent lies in a folder of its own.", async t => {
+  const { agentWithRevision, storeOn } = await import("./store-helpers.mjs");
+  const { volumeDisk } = await import("./fixtures/server-files-volume.mjs");
+  const { takeServerFiles, serverFilesOn } = await import("../dist/workspace/server-files.js");
+  const { store, dir } = await storeOn(t);
+  const run = await copied({ tool: "script", gone: "old", missing: "one", unreadable: "two" });
+  const { disk } = run;
+  await agentWithRevision(store, "acme");
+  await store.settings.put("archil.agent.acme", { diskId: disk.id });
+  chmodSync(join(run.root, "tool"), 0o755);
+  symlinkSync("tool", join(run.root, "alias"));
+  await run.save();
+
+  // The object fake mounts subdirectories only. Hand its two records to the whole-volume checkout.
+  const volume = join(dir, "volume"), meta = AGENT + "/agent.sync.json", list = AGENT + "/runs/r1/copy.json";
+  mkdirSync(join(volume, AGENT, "runs/r1"), { recursive: true });
+  for (const name of [meta, list]) writeFileSync(join(volume, name), disk.files.get(name));
+  assert.equal((await takeServerFiles(store, volumeDisk(volume, disk.id), 30_000)).done, true);
+  const switched = await serverFilesOn(store, disk.id);
+  assert.equal(switched, true);
+  for (const name of [meta, list]) {
+    assert.equal(existsSync(join(volume, name)), false);
+    const bytes = readFileSync(join(volume, "server", name));
+    assert.deepEqual(bytes, Buffer.from(disk.files.get(name)));
+    disk.files.delete(name);
+    await disk.putObject("server/" + name, bytes);
+  }
+
+  const calls = disk.calls.length;
+  run.gone("gone");
+  await run.back(switched);
+  assert.equal(run.here("gone"), undefined);
+  assert.equal(run.there("gone"), undefined);
+  assert.equal(statSync(join(run.root, "tool")).mode & 0o777, 0o755);
+  assert.equal(readlinkSync(join(run.root, "alias")), "tool");
+  assert.equal(run.here("alias"), "script");
+  for (const name of [meta, list]) assert.ok(disk.calls.slice(calls).some(c => c.op === "getRange" && c.key === "server/" + name));
+  chmodSync(join(run.root, "tool"), 0o750);
+  await run.save();
+  assert.equal(JSON.parse(Buffer.from(disk.files.get("server/" + meta)).toString()).modes.tool, 0o750);
+  assert.equal(disk.files.has(meta) || disk.files.has(list), false);
+  for (const path of ["missing", "unreadable"]) {
+    // Even a valid list at the old key cannot justify a deletion.
+    disk.files.set(list, disk.files.get("server/" + list));
+    if (path === "missing") disk.files.delete("server/" + list);
+    else disk.files.set("server/" + list, Buffer.from("{"));
+    run.gone(path);
+    await run.back(switched);
+    assert.equal(run.here(path), path === "missing" ? "one" : "two");
+    assert.equal(run.there("tool"), "script");
+  }
 });

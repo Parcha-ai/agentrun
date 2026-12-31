@@ -64,6 +64,7 @@ export function runPart(store: FolderStore, runId: string): FolderStore {
 export interface HadList {
   read(): Promise<unknown>;
   write(list: string): Promise<void>;
+  remove?(): Promise<void>;
 }
 type Listed = { readonly v: 1; readonly known: SyncKnown; readonly files: readonly (readonly [string, Held])[]; readonly dirs: readonly string[]; readonly meta: Had["meta"]; readonly beside?: readonly (readonly [string, string])[] };
 
@@ -109,6 +110,7 @@ async function recorded(folder: FolderSync, { had, list, takes }: Shared): Promi
 
 /** What a store of such a folder has beside its files (FolderStore.shared). */
 export interface Shared {
+  readonly removed?: ReadonlySet<string>;
   /** What the run last had in common with the disk, by the bytes that landed there. */
   readonly had: Had;
   readonly list: HadList;
@@ -159,6 +161,7 @@ export function sharedStore(store: FolderStore, runId: string, { list, own, ...n
   const { putStream } = mine;
   return {
     ...mine,
+    ...(store.removeMeta ? { removeMeta: store.removeMeta.bind(store) } : {}),
     put: (path, body) => (takes(path) ? mine : part).put(path, body),
     ...(putStream === undefined ? {} : { putStream: (path: string, size: number, chunks: AsyncIterable<Uint8Array>) => (takes(path) ? putStream : part.putStream!).call(part, path, size, chunks) }),
     remove: (path, type) => (takes(path) ? mine : part).remove(path, type),
@@ -252,7 +255,7 @@ export async function comeBack(store: FolderStore, shared: Shared, client: Compu
     if (entry.settled !== false || entry.type !== "file" || !one || !mine || !held || disk.get(path)?.version === one.disk.version) continue;
     if ((await folder.sumOf(path, mine, signal)) !== held.sum) known.set(path, { ...one, here: { ...entry, mtimeMs: -1 } });
   }
-  const back = backOf(known, here, disk);
+  const back = backOf(known, here, disk, shared.removed);
   const bring = new Set(back.bring);
   const names = new Set([...here.keys(), ...disk.keys()]);
   const entryOf = new Map(stored.entries.map((entry) => [entry.path, entry]));

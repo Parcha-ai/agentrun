@@ -78,7 +78,7 @@ export function turnPolicy(launch: RunLaunch, revision: unknown): {
   checkRaise: typeof checkRaise;
   park(refusal: { message: string; forGood: boolean; figures?: unknown }, cap: number): ReturnType<typeof parkOf>;
 } {
-  const limit = launch.maxCostUsd === undefined ? "guard" : "user";
+  const limit: "guard" | "user" = launch.maxCostUsd === undefined ? "guard" : "user";
   const ceiling = Math.min(GUARD_USD, (revision as { maxCostUsd?: number }).maxCostUsd ?? GUARD_USD);
   return {
     capUsd: launch.maxCostUsd ?? GUARD_USD,
