@@ -193,11 +193,13 @@ export class Gate {
     return new Promise((landed, failed) => this.#pending.push({ match, expected, landed, failed }));
   }
 
-  /** Every later commit is refused with `error`; a pending expectation fails with it. */
+  /** Every later commit is refused with `error`; a pending expectation fails with it. One that takes a command is still
+   *  staged on its row if a through() lets that row in: a command is taken with its effect or not at all. */
   seal(error: Error): void {
     this.#sealed ??= error;
     seals.add(this.#sealed);
-    for (const pending of this.#pending.splice(0)) pending.failed(error);
+    for (const pending of this.#pending) pending.failed(error);
+    this.#pending = this.#pending.filter(({ expected }) => expected.take?.length);
   }
 
   /** `write`, its commits taken even once the gate is sealed, while `open` holds when each is made (always, by default):
