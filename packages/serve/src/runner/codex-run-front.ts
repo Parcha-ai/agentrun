@@ -690,7 +690,7 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
           ran = true;
           signal.throwIfAborted();
           const done = await shell.run(toRun, { timeoutMs, signal });
-          if (opts.screen === "pi") signal.throwIfAborted();
+          if (opts.screen && SCREENS[opts.screen] === PI_SCREEN) signal.throwIfAborted();
           release = undefined;
           exitCode = done.exitCode;
           output = done.timedOut ? `${done.output}${done.output.endsWith("\n") || !done.output ? "" : "\n"}[timed out after ${Math.round(timeoutMs / 1000)} s]\n` : done.output;
