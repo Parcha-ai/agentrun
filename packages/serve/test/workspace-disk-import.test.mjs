@@ -54,7 +54,8 @@ async function setup(t, { archil = true, deleteAt } = {}) {
     assert.equal(reply.status, 200, reply.text);
     return reply.body.workspace_disk.disk_id;
   };
-  /** An agent (in `workspace`, or none), with one run whose launch named disk `disk`, in workspace `ran` (null: none). */
+  /** An agent (in `workspace`, or none), with one run whose launch named disk `disk`, in workspace `ran` (null: none;
+   *  `{ fetchGroup }`: none, and its start named that account). */
   const agentWithRunOn = async (disk, workspace, ran = workspace ?? W1) => {
     const id = randomUUID(), revisionId = `rev-${randomUUID()}`;
     await server.store.agents.create({ id, name: "Old", ...(workspace === undefined ? {} : { workspace }) }, { id: revisionId, kind: "agentic", body: { version: 1, name: "Old", instructions: "Answer.", skills: [], tools: [] } });
@@ -63,7 +64,7 @@ async function setup(t, { archil = true, deleteAt } = {}) {
   };
   const runOn = async (disk, agentId, revisionId, ran, withheld = false) => {
     const id = `run-${randomUUID()}`;
-    await server.store.runs.create({ id, agentId, revisionId, ...(ran === null ? {} : { workspace: ran }) },
+    await server.store.runs.create({ id, agentId, revisionId, ...(typeof ran === "string" ? { workspace: ran } : ran) },
       { body: { place: { mode: "runner" }, input: { content: "Hi" }, ...(disk ? { archil_disk: { disk_id: disk, kind: "launch", region: REGION } } : {}) } });
     const claim = await server.store.claim(id, "runner", { leaseMs: 60_000 });
     if (withheld === "working") return id;
@@ -1419,6 +1420,82 @@ test("a disk with no owner on record is foreign while one of its runs has no wor
   assert.deepEqual(reply.body.left_out, { foreign_disk: 1, unnamed: 1 }, reply.text);
   assert.equal(reply.body.same, false);
   assert.deepEqual(to.requests, []);
+});
+
+const ACCOUNT = { fetchGroup: W1 };
+for (const [what, given, left] of [
+  ["whose runs name the account is this workspace's", {}, undefined],
+  ["bound to another workspace stays foreign", { bound: W2 }, "foreign_disk"],
+  ["with a run of the agent of another account stops the agent", { own: { fetchGroup: W2 } }, "foreign_run"],
+  ["marked shared stays foreign", { shared: true }, "foreign_disk"],
+  ["with another agent's run of the same account is this workspace's", { others: ACCOUNT }, undefined],
+  ["with another agent's run that names nobody is this workspace's", { others: null }, undefined],
+]) {
+  test(`automatic import: a disk ${what}`, async (t) => {
+    const env = await setup(t);
+    const to = env.disks.get(await env.diskOf(W1));
+    const old = await env.agentWithRunOn(SOURCE, undefined, ACCOUNT);
+    const [run] = await env.runsOf(old);
+    const root = env.source().root, src = join(root, agentFolderKey(old));
+    mkdirSync(join(src, "home"), { recursive: true });
+    writeFileSync(join(src, "home/file"), "mine");
+    if (given.bound || given.shared) await env.store.settings.put(launchDiskKey(SOURCE), given.shared ? { shared: true } : { workspace: given.bound });
+    if (given.own) await env.runOn(SOURCE, old, (await env.store.agents.get(old)).currentRevision, given.own);
+    if ("others" in given) {
+      const other = agentFolderKey(await env.agentWithRunOn(SOURCE, undefined, given.others));
+      mkdirSync(join(root, other, "home"), { recursive: true });
+      writeFileSync(join(root, other, "home/file"), "theirs");
+      symlinkSync(join("../..", other, "home/file"), join(src, "home/link"));
+    }
+    const reply = await env.importInto(W1, { ...automatic, from_agent_id: old, runs: [run], external: { source: "crm", kind: "agent", id: "disk" } });
+    assert.equal(reply.status, 200, reply.text);
+    if (left) {
+      assert.deepEqual(reply.body.left_out, { [left]: 1 }, reply.text);
+      assert.deepEqual(to.requests, []);
+      return;
+    }
+    assert.deepEqual(reply.body.left_out, {}, reply.text);
+    const dest = join(to.root, agentFolderKey(reply.body.agent_id));
+    assert.equal(readFileSync(join(dest, "home/file"), "utf8"), "mine");
+    assert.ok(!reply.text.includes("theirs"));
+    if ("others" in given) {
+      assert.equal(reply.body.counts.link.count, 1);
+      assert.ok(lstatSync(join(dest, "home/link")).isSymbolicLink());
+    }
+  });
+}
+
+test("automatic import: two agents of one disk go each to the workspace its own runs name, and neither answer tells of the other", async (t) => {
+  const env = await setup(t);
+  const agents = [];
+  for (const workspace of [W1, W2]) {
+    const to = env.disks.get(await env.diskOf(workspace));
+    const id = await env.agentWithRunOn(SOURCE, undefined, { fetchGroup: workspace });
+    const [run] = await env.runsOf(id);
+    const src = join(env.source().root, agentFolderKey(id));
+    for (const path of ["home", `runs/${run}/work`]) mkdirSync(join(src, path), { recursive: true });
+    writeFileSync(join(src, "home/file"), workspace);
+    writeFileSync(join(src, `runs/${run}/work/out`), workspace);
+    agents.push({ workspace, to, id, run });
+  }
+  for (const [i, { workspace, to, id, run }] of agents.entries()) {
+    const other = agents[1 - i];
+    const send = (options) => env.importInto(workspace, { ...automatic, from_agent_id: id, runs: [run], external: { source: "crm", kind: "agent", id: `pair-${i}` }, ...options });
+    for (const dry of [true, false]) {
+      const reply = await send({ dry });
+      assert.equal(reply.status, 200, reply.text);
+      assert.deepEqual(reply.body.left_out, {}, reply.text);
+      assert.equal(reply.body.counts.file.count, 2);
+      assert.ok(!reply.text.includes(other.id) && !reply.text.includes(other.run));
+      if (dry) continue;
+      const dest = join(to.root, agentFolderKey(reply.body.agent_id));
+      assert.equal(readFileSync(join(dest, "home/file"), "utf8"), workspace);
+      assert.deepEqual(readdirSync(join(dest, "runs")), [run]);
+    }
+    assert.equal(await env.store.settings.get(launchDiskKey(SOURCE)), undefined);
+    await env.runOn(SOURCE, id, (await env.store.agents.get(id)).currentRevision, null);
+    assert.equal((await send({ dry: true })).body.left_out.foreign_disk, 1);
+  }
 });
 
 const journalLimit = 8 * 1024 * 1024;
