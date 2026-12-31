@@ -45339,7 +45339,7 @@
                               true
                             ],
                             "x-agentrun-serve": "wakeheld/1",
-                            "description": "`true` on a wake whose run was interrupted (the run's `wake_held`): whatever `next_at` says, it opens nothing until a person writes to that run. Absent otherwise."
+                            "description": "`true` on a wake whose run holds it back (the run's `wake_held`): whatever `next_at` says, it opens nothing until a person writes to that run. Absent otherwise."
                           },
                           "last_check": {
                             "oneOf": [
@@ -47913,7 +47913,7 @@
                         true
                       ],
                       "x-agentrun-serve": "wakeheld/1",
-                      "description": "`true` on a wake whose run was interrupted (the run's `wake_held`): whatever `next_at` says, it opens nothing until a person writes to that run. Absent otherwise."
+                      "description": "`true` on a wake whose run holds it back (the run's `wake_held`): whatever `next_at` says, it opens nothing until a person writes to that run. Absent otherwise."
                     },
                     "last_check": {
                       "oneOf": [
@@ -49462,7 +49462,7 @@
                         true
                       ],
                       "x-agentrun-serve": "wakeheld/1",
-                      "description": "`true` on a wake whose run was interrupted (the run's `wake_held`): whatever `next_at` says, it opens nothing until a person writes to that run. Absent otherwise."
+                      "description": "`true` on a wake whose run holds it back (the run's `wake_held`): whatever `next_at` says, it opens nothing until a person writes to that run. Absent otherwise."
                     },
                     "last_check": {
                       "oneOf": [
@@ -52018,7 +52018,7 @@
                         true
                       ],
                       "x-agentrun-serve": "wakeheld/1",
-                      "description": "`true` on a wake whose run was interrupted (the run's `wake_held`): whatever `next_at` says, it opens nothing until a person writes to that run. Absent otherwise."
+                      "description": "`true` on a wake whose run holds it back (the run's `wake_held`): whatever `next_at` says, it opens nothing until a person writes to that run. Absent otherwise."
                     },
                     "last_check": {
                       "oneOf": [
@@ -76019,7 +76019,7 @@
                 "description": "Of the wake that brings a lead its workers' news: the names of the workers whose news it held."
               }
             },
-            "description": "On a completed run, or one its launch hook's host paused or whose model key is spent, whose newest wake came due and opened no turn. Also on one whose newest wake waited for a pull request until its `until` and heard nothing of it: `at` is that time. And, from the archive on, on one whose agent was archived while it slept. Gone once the run goes on, with a person's message or another wake. It may stand beside `wake`, when another one is still to come. Absent when none was missed: one a person removed, turned off, or ended with the run is not. Absent too on a server without AGENTRUN_RUN_WAKES=1.",
+            "description": "On a completed run, or one its launch hook's host paused or whose model key is spent, whose newest wake came due and opened no turn, and on one whose turn broke off by itself where that wake waited longer than it is kept. Also on one whose newest wake waited for a pull request until its `until` and heard nothing of it: `at` is that time. And, from the archive on, on one whose agent was archived while it slept. Gone once the run goes on, with a person's message or another wake. It may stand beside `wake`, when another one is still to come. Absent when none was missed: one a person removed, turned off, or ended with the run is not. Absent too on a server without AGENTRUN_RUN_WAKES=1.",
             "x-agentrun-serve": "runwake/1"
           },
           "wake_held": {
@@ -76028,7 +76028,7 @@
               true
             ],
             "x-agentrun-serve": "wakeheld/1",
-            "description": "`true` on a run whose turn was interrupted (`pending` kind `stopped`, with no `broke_off`, no `reason` and no `pause`), and which no launch hook's host stopped, while a wake it set on itself stands: that wake opens nothing until a person writes to the run. Absent otherwise, also once that wake's time has passed."
+            "description": "`true` on a run whose turn was interrupted or broke off (`pending` kind `stopped`, with no `reason` and no `pause`) while a wake it set on itself stands and may not open it: that wake opens nothing until a person writes to the run. One that comes due meanwhile on a run whose turn broke off by itself waits, and is told after that person's turn. A run that a launch hook's host stopped says it only where its turn had broken off by itself and its wakes could no longer open it. Absent otherwise, also once that wake's time has passed."
           },
           "team": {
             "type": "object",
@@ -78729,7 +78729,7 @@
                 "description": "Of the wake that brings a lead its workers' news: the names of the workers whose news it held."
               }
             },
-            "description": "On a completed run, or one its launch hook's host paused or whose model key is spent, whose newest wake came due and opened no turn. Also on one whose newest wake waited for a pull request until its `until` and heard nothing of it: `at` is that time. And, from the archive on, on one whose agent was archived while it slept. Gone once the run goes on, with a person's message or another wake. It may stand beside `wake`, when another one is still to come. Absent when none was missed: one a person removed, turned off, or ended with the run is not. Absent too on a server without AGENTRUN_RUN_WAKES=1.",
+            "description": "On a completed run, or one its launch hook's host paused or whose model key is spent, whose newest wake came due and opened no turn, and on one whose turn broke off by itself where that wake waited longer than it is kept. Also on one whose newest wake waited for a pull request until its `until` and heard nothing of it: `at` is that time. And, from the archive on, on one whose agent was archived while it slept. Gone once the run goes on, with a person's message or another wake. It may stand beside `wake`, when another one is still to come. Absent when none was missed: one a person removed, turned off, or ended with the run is not. Absent too on a server without AGENTRUN_RUN_WAKES=1.",
             "x-agentrun-serve": "runwake/1"
           },
           "wake_held": {
@@ -78738,7 +78738,7 @@
               true
             ],
             "x-agentrun-serve": "wakeheld/1",
-            "description": "`true` on a run whose turn was interrupted (`pending` kind `stopped`, with no `broke_off`, no `reason` and no `pause`), and which no launch hook's host stopped, while a wake it set on itself stands: that wake opens nothing until a person writes to the run. Absent otherwise, also once that wake's time has passed."
+            "description": "`true` on a run whose turn was interrupted or broke off (`pending` kind `stopped`, with no `reason` and no `pause`) while a wake it set on itself stands and may not open it: that wake opens nothing until a person writes to the run. One that comes due meanwhile on a run whose turn broke off by itself waits, and is told after that person's turn. A run that a launch hook's host stopped says it only where its turn had broken off by itself and its wakes could no longer open it. Absent otherwise, also once that wake's time has passed."
           },
           "team": {
             "type": "object",

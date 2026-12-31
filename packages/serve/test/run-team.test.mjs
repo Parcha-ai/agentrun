@@ -437,6 +437,22 @@ test("a worker its own wakes opened three times with no answer waits for its per
   assert.doesNotMatch(await one.state("a"), /^sleeps/);
 });
 
+test("a held worker's repeating wake waits for its person, and its lead hears of the worker once, however often that wake's time comes", { timeout: 280_000 }, async (t) => {
+  const instructions = `${calls([["wake", { action: "set", reason: "Look again.", in_s: 60 }]])}\nEvery turn so.\nEnd interrupted.`;
+  const one = await teamed(t, { options: { harnessTable: fauxTable(new URL("./fixtures/faux-goes-on.mjs", import.meta.url).pathname) }, agents: { lead: { harness: "claude-agent" }, w2: { harness: "claude-agent", tools: ["wake"], instructions } } });
+  const run = await one.worker("a", "Hello.", { agentId: "w2" });
+  const told = async () => (await one.messages(one.lead)).filter((text) => text.includes(`Run ${run}`)).length;
+  const ends = async () => (await runEntries(one.store(), run)).filter(({ kind }) => kind === "agentrun.end").length;
+  await until(async () => (await one.tick(), (await ends()) > 3 && (await told()) > 0), 180_000, "held, and the lead hears of it");
+  const due = one.clock.now() + 1_000;
+  await one.store().triggers.create({ id: "again", agentId: "w2", name: "again", enabled: true, source: { kind: "schedule", every_s: 60, start_at: new Date(due).toISOString() }, target: wakeTarget(run, { by: "run", reason: "Look again." }), nextAt: due, catchupWindowS: 3600 });
+  const fired = async () => (await one.store().triggers.firings("again")).map(({ status }) => status);
+  await until(async () => (await one.tick(), (await fired()).length > 2), 60_000, "its time comes three times");
+  for (let n = 0; n < 2; n++) await one.tick();
+  assert.deepEqual([[...new Set(await fired())], (await one.store().triggers.get("again")).enabled], [["due"], true], "it waits");
+  assert.deepEqual([await told(), await ends()], [1, 4]);
+});
+
 test("a worker with a model key of its own whose turn broke off is not opened by its wake, which brings none: its lead hears of the stop, once", { timeout: 240_000 }, async (t) => {
   const instructions = `${calls([["wake", { action: "set", reason: "Look again.", in_s: 60 }]])}\nEvery turn so.\nEnd interrupted.`;
   const one = await teamed(t, { options: { harnessTable: fauxTable(new URL("./fixtures/faux-goes-on.mjs", import.meta.url).pathname) }, agents: { lead: { harness: "claude-agent" }, w2: { harness: "claude-agent", tools: ["wake"], instructions } } });

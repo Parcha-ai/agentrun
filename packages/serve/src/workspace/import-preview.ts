@@ -8,6 +8,7 @@ import { combineImportPage, emptyImportPage, importUnknown, withinImportDeadline
 import { importNames } from "./import-command.js";
 import type { ImportSources } from "./import-sources.js";
 import type { FolderStore } from "./synced-folder.js";
+import { serverKey } from "./paths.js";
 import { agentFolderKey } from "./workspace-disk.js";
 
 type Open = { disk: ArchilDisk; serverFiles: boolean };
@@ -141,7 +142,7 @@ async function tree(store: FolderStore, root: string, present: boolean, inferred
   }
   if (after) throw badCursor();
   await flush();
-  if (inferred && !any && !meta) {
+  if (inferred && !any && meta === undefined) {
     folder.count = 0;
     result.left_out.fallback_missing = 1;
   }
@@ -180,11 +181,12 @@ export async function previewImport(job: Preview) {
     try {
       const opened = await withinImportDeadline(deadline, () => job.openDisk(group.diskId, group.region));
       const names = await children(opened.disk, base, deadline);
-      if (!names.size) source.source_absent = true;
+      const records = opened.serverFiles ? await children(opened.disk, serverKey(base, true), deadline) : names;
+      if (!names.size && !records.size) source.source_absent = true;
       sources.push(source);
       const tasks: { path: string; id?: string }[] = [];
       for (const path of ["home", "workspace"]) {
-        if (!names.has(path) && !names.has(path + ".sync.json")) continue;
+        if (!names.has(path) && !records.has(path + ".sync.json")) continue;
         if (roots.has(path)) total.left_out["ambiguous_" + path] = 1;
         roots.add(path);
         if (!part || part === path) tasks.push({ path });
@@ -247,9 +249,13 @@ export async function previewImport(job: Preview) {
         } else if (!reason) {
           const parent = id ? await children(disk, base + "runs/" + id + "/", deadline) : names;
           if (id && !cursor) for (const name of parent) if (name && !importNames.run.includes(name)) count(result.left_out, name);
+          // A zero-byte record reads as undefined. Its listing still identifies an inferred run.
+          const inferred = !!id && group.inferred.has(id);
+          const records = inferred && serverFiles
+            ? await children(disk, serverKey(base + "runs/" + id + "/", true), deadline) : parent;
           const store = archilWorkspace(disk, base + path, { serverFiles }).syncStore();
           await withinImportDeadline(deadline, () => tree(store, path, parent.has(id ? "work" : path),
-            !!id && group.inferred.has(id), cursor, result, walk));
+            inferred && !records.has("sync.json"), cursor, result, walk));
         }
         cursor = "";
         source.parts.push({ part: id ? "run" : path, ...(id ? { run_id: id } : {}), ...result });

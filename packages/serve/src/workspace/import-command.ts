@@ -1,4 +1,4 @@
-// Both passes run with only the source and destination agent folders mounted.
+// Each side mounts its agent folder and, where separate, its record folder.
 // The destination mount is held exclusively for the entire check, copy and read-back.
 import { deflateSync } from "node:zlib";
 import { ARCHIL_TOOL_UID } from "@parcha/agentrun-computer";
@@ -13,12 +13,28 @@ export const importNames = {
 };
 const quoted = (names: string[]) => names.map(name => JSON.stringify(name)).join(", ");
 
-export function importCommand(input: object): string {
+// Omitted means beside the tree, false means separate and absent.
+type Records = { source?: boolean; target?: boolean };
+
+export function importCommand(input: object, records: Records = {}): string {
   const encoded = deflateSync(JSON.stringify(input)).toString("base64");
-  return `env -i PATH=/usr/local/bin:/usr/bin:/bin python3 -I -c ${quote(program)} ${ARCHIL_TOOL_UID} ${encoded} 2>/dev/null`;
+  return `env -i PATH=/usr/local/bin:/usr/bin:/bin python3 -I -c ${quote(program(records))} ${ARCHIL_TOOL_UID} ${encoded} 2>/dev/null`;
 }
 
-const program = String.raw`
+// Keep the ordinary two-mount program byte for byte. Select roots here so
+// every layout uses the same validation, fingerprints, rename and read-back.
+function program({ source, target }: Records) {
+  const src = source === undefined ? "src" : "record_src";
+  const read = source === undefined ? "src" : "(record_src if path == sync else src)";
+  const write = target === undefined ? "dst" : "(record_dst if path == sync else dst)";
+  const missingTarget = target ? " and path != sync" : target === false ? " or path == sync" : "";
+  const roots = [
+    ...(source === undefined ? [] : [`record_src = ${source ? '"/mnt/archil/record_source"' : "None"}`]),
+    ...(target === undefined ? [] : [`record_dst = ${target ? '"/mnt/archil/record_target"' : "None"}`]),
+    ...(source ? ["mounts.append(record_src)"] : []),
+    ...(target ? ["mounts.append(record_dst)"] : []),
+  ];
+  return String.raw`
 import base64, bisect, collections, hashlib, json, os, signal, stat, subprocess, sys, time, zlib
 
 src, dst = "/mnt/archil/source", "/mnt/archil/target"
@@ -75,7 +91,7 @@ def kind(s):
             return name
     return "device"
 
-mounts = [src] if args["sourceOnly"] else [dst] if clean else [src, dst]
+mounts = [src] if args["sourceOnly"] else [dst] if clean else [src, dst]${roots.length ? "\n" + roots.join("\n") : ""}
 if os.geteuid() not in (0, uid) or any(not info(root) or kind(info(root)) != "folder" for root in mounts):
     sys.exit(1)
 
@@ -95,13 +111,13 @@ def parents(root, path, create=False):
 
 if args.get("probe"):
     answer(roots=[root for root in ("home", "workspace")
-                  if info(src + "/" + root) or info(src + "/" + root + ".sync.json")])
+                  if info(src + "/" + root) or ${source === undefined ? "" : "record_src and "}info(${src} + "/" + root + ".sync.json")])
 
 if args.get("inferred"):
     # A run sibling alone is no evidence of a saved work tree.
     if not parents(src, part):
         answer(missing=True)
-    if not info(src + "/" + sync):
+    if ${source === undefined ? "" : "not record_src or not parents(record_src, sync) or "}not info(${src} + "/" + sync):
         tree = info(src + "/" + part)
         if not tree:
             answer(missing=True)
@@ -166,9 +182,9 @@ def inventory():
             a = next(source, None)
 
     # The sidecar is last, outside the tree. A continuation always names a path in the tree.
-    if parents(src, sync):
+    if ${source === undefined ? "" : "record_src and "}parents(${src}, sync):
         try:
-            s = info(src + "/" + sync)
+            s = info(${src} + "/" + sync)
             if s:
                 yield sync, s if kind(s) == "file" else "invalid", False
         except OSError:
@@ -193,11 +209,11 @@ def fingerprint(full, s, source=False, body=None):
     return [k, mode, size, h.hexdigest()]
 
 def target(path):
-    if args["sourceOnly"]:
+    if args["sourceOnly"]${missingTarget}:
         return None
-    if not parents(dst, path):
+    if not parents(${write}, path):
         return ["blocked", 0, 0, ""]
-    full = dst + "/" + path
+    full = ${write} + "/" + path
     s = info(full)
     if path == sync and s and (kind(s) != "file" or s.st_size > args["syncMax"]):
         return ["blocked", 0, 0, ""]
@@ -231,7 +247,7 @@ def sync_body(s, report=False):
     maximum = args["syncMax"]
     if not s or kind(s) != "file" or s.st_size > maximum:
         raise ValueError()
-    with os.fdopen(os.open(src + "/" + sync, os.O_RDONLY | os.O_NOFOLLOW), "rb") as stream:
+    with os.fdopen(os.open(${src} + "/" + sync, os.O_RDONLY | os.O_NOFOLLOW), "rb") as stream:
         raw = stream.read(maximum + 1)
     if len(raw) > maximum:
         raise ValueError()
@@ -276,9 +292,9 @@ def sync_body(s, report=False):
     return body
 
 def install(path, s, wanted, temporary, body):
-    if not parents(dst, path, True):
+    if not parents(${write}, path, True):
         return False
-    source, final = src + "/" + path, dst + "/" + path
+    source, final = ${read} + "/" + path, ${write} + "/" + path
     tmp = os.path.dirname(final) + "/" + temporary
     if info(tmp):
         return False
@@ -303,9 +319,16 @@ def install(path, s, wanted, temporary, body):
 if write and info(dst).st_uid == 0:
     os.chown(dst, uid, uid, follow_symlinks=False)
 if write or clean:
-    for path in cleanup:
-        if parents(dst, path):
-            tmp = dst + "/" + path
+    ${target ? `def staged():
+        for path in cleanup:
+            # A switch moves records only. Check their earlier staging names too.
+            yield dst, path
+            parts = path.split("/")
+            if len(parts) == 1 or (len(parts) == 3 and parts[0] == "runs"):
+                yield record_dst, path
+    for root, path in staged():` : "for path in cleanup:"}
+        if parents(${target ? "root" : "dst"}, path):
+            tmp = ${target ? "root" : "dst"} + "/" + path
             s = info(tmp)
             if s and kind(s) in ("file", "link"):
                 os.unlink(tmp)
@@ -342,7 +365,7 @@ if not apply:
             continue
         try:
             signal.setitimer(signal.ITIMER_REAL, remaining())
-            wanted = fingerprint(src + "/" + path, s, True, sync_body(s) if path == sync else None)
+            wanted = fingerprint(${read} + "/" + path, s, True, sync_body(s) if path == sync else None)
             plan.append([path, identity(wanted), identity(target(path))])
         except TimeoutError:
             if last != cursor:
@@ -371,7 +394,7 @@ def refuse(path, timed_out=False):
 
 # An installed file counts as written once it is read back. The caller keeps both identities of the others.
 def copy(path, s):
-    full = src + "/" + path
+    full = ${read} + "/" + path
     body = sync_body(s, True) if path == sync else None
     wanted = fingerprint(full, s, True, body)
     old = target(path)
@@ -476,3 +499,4 @@ answer(counts=counts, programs=programs, left_out=left, same=not different,
        written=written, unverified=[p for p in installed if p not in written], refused=dict(count=len(refused), paths=list(refused.values())[:20]),
        done=not more, next=last if more else None)
 `;
+}
