@@ -43,7 +43,7 @@ export interface CliRecord {
   /** The turn in flight is over (KINDS.turnEnd): written once its last text is on the record. `unread`: it may have ended
    *  before its model was sent an answer, so no background read of its is kept. `held`: what the run's end goes by beside
    *  the status and the error. */
-  turnEnded(status: "completed" | "failed" | "interrupted", error?: string, unread?: boolean, held?: Pick<TurnRecordData, "keySpent" | "usageStale" | "byPerson">): Promise<readonly string[]>;
+  turnEnded(status: "completed" | "failed" | "interrupted", error?: string, unread?: boolean, held?: Pick<TurnRecordData, "keySpent" | "usageStale" | "byPerson" | "givenBack">): Promise<readonly string[]>;
   /** SessionIO.answerLost. */
   answerLost(callId?: string): void;
   /** SessionIO.cutWords, as the root's entries said it when this record opened (cut-commands.ts). */

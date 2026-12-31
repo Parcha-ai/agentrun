@@ -3,7 +3,7 @@
 // the run's cap limited that answer's output, so the adapter keeps what the runner's cap said of the last answer request
 // it admitted, and a turn that ends cut says it on its turn_end (capCut).
 import { raiseFigure, SPEND_CAP_REACHED } from "../kernel/cap/words.js";
-import type { CapCut, CapCutAgain, ModelPort } from "../types.js";
+import type { CapCut, CapCutAgain, ModelPort, ModelRequest } from "../types.js";
 
 /** A ticket's or a turn entry's `capCut` (ModelTicket.capCut) when it is one: two money figures of 0 or more. */
 export function capCutOf(value: unknown): CapCut | undefined {
@@ -56,12 +56,21 @@ const restRefusal = (error: unknown): boolean => {
  *  (`capCut`) at its end; `reset` at each turn's start. `asked`: every request asked for so far, side calls too.
  *  `rests`: whether the main conversation's last request, a summary of it too, was refused because the run rests: what
  *  its client then says failed is no failure of the provider's. The next one admitted ends that. */
-export function keptCapCuts(hooks: ModelPort): { hooks: ModelPort; capCut: () => CapCut | undefined; asked: () => number; rests: () => boolean; reset: () => void } {
+export function keptCapCuts(hooks: ModelPort, first?: (request: ModelRequest) => Promise<unknown>): { hooks: ModelPort; capCut: () => CapCut | undefined; asked: () => number; rests: () => boolean; reset: () => void } {
   let asked = 0;
   let last: CapCut | undefined;
   let rests = false;
-  const beforeRequest: ModelPort["beforeRequest"] = async (request) => {
+  const beforeRequest: ModelPort["beforeRequest"] = async (whole) => {
     asked += 1;
+    // The messages' words are for `first` alone.
+    const { sentInto: _words, ...request } = whole;
+    // A client that goes while its request waits here takes it back.
+    if (first) await new Promise<void>((resolve, reject) => {
+      const gone = () => reject(request.signal!.reason);
+      if (request.signal?.aborted) return gone();
+      request.signal?.addEventListener("abort", gone, { once: true });
+      first(whole).then(() => resolve(), reject).finally(() => request.signal?.removeEventListener("abort", gone));
+    });
     const main = !request.side && request.host === undefined && request.conversation === undefined;
     let ticket: Awaited<ReturnType<ModelPort["beforeRequest"]>>;
     try {

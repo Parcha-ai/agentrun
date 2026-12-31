@@ -403,6 +403,9 @@ export interface TurnRecordData {
   /** On an `interrupted` turn: a person's stop ended it (a client's Esc, or a stop or cancel of the run), never the
    *  harness on its own. What it had written is told the model with its next message (loop/computer-notes.ts). */
   readonly byPerson?: true;
+  /** The messages in the conversation, by the ids their session holds them under, that no request had carried as a stop
+   *  ended this turn: each is a turn of its own, for a claim that comes after the one that saw the stop too. */
+  readonly givenBack?: readonly string[];
   /** "length" when its adapter's turn_end said the model's output limit cut the turn: kept here as well as on the turn's
    *  last model message, since a turn cut before it said anything has none. Absent otherwise. */
   readonly cut?: "length";
