@@ -551,10 +551,12 @@ export type RunSummary = {
   wake_missed?: {
     at: string;
     reason: string;
+    workers?: Array<string>;
   };
   wake_held?: true;
   team?: {
     workers?: number;
+    waiting?: number;
     lead?: string;
     name?: string;
   };
@@ -1143,10 +1145,12 @@ export type Run = {
   wake_missed?: {
     at: string;
     reason: string;
+    workers?: Array<string>;
   };
   wake_held?: true;
   team?: {
     workers?: number;
+    waiting?: number;
     lead?: string;
     name?: string;
   };

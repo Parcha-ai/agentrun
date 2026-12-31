@@ -2086,9 +2086,11 @@ const WAKE_HELD: Json = { type: "boolean", enum: [true], "x-agentrun-serve": "wa
 const RUN_WAKE_HELD: Json = { ...(WAKE_HELD as object), description: "`true` on a run whose turn was interrupted (`pending` kind `stopped`, with no `broke_off` and no `reason`) while a wake it set on itself stands: that wake opens nothing until a person writes to the run. Absent otherwise, also once that wake's time has passed." };
 /** runwake/1: on Run and on RunSummary alike (run-wake-view.ts). */
 const RUN_WAKE_MISSED: Json = {
-  ...closed({
+  ...closedWith({
     at: { type: "string", format: "date-time", description: "When the wake was due; for one turned off with its agent's archive that had no one time, when that was." },
     reason: { type: "string", description: "Why it did not wake the run: a sentence, or the `code` the launch hook's host refused it with. Cut of every secret." },
+  }, {
+    workers: { type: "array", items: { type: "string" }, minItems: 1, description: "Of the wake that brings a lead its workers' news: the names of the workers whose news it held." },
   }),
   description: "On a completed run whose newest wake came due and opened no turn. Also on one whose newest wake waited for a pull request until its `until` and heard nothing of it: `at` is that time. And, from the archive on, on one whose agent was archived while it slept. Gone once the run goes on, with a person's message or another wake. It may stand beside `wake`, when another one is still to come. Absent when none was missed: one a person removed, turned off, or ended with the run is not. Absent too on a server without AGENTRUN_RUN_WAKES=1.",
   "x-agentrun-serve": "runwake/1",
@@ -2100,6 +2102,7 @@ const RUN_TEAM: Json = {
   minProperties: 1,
   properties: {
     workers: { type: "integer", minimum: 1, description: "On a lead: how many workers it has started that have a run, whether still open or ended. The runs themselves: GET /runs?label=started_by:<run_id>, those of them whose own `team.lead` is this run." },
+    waiting: { type: "integer", minimum: 1, description: "On a lead that is not at work: how many of its workers only their person can move on (a question, an approval, a spend cap, a sign-in). Absent while another of them is at work, starting or asleep on a wake of its own: the team goes on by itself then." },
     lead: { type: "string", description: "On a worker, with `name`: the run that started it." },
     name: { type: "string", description: "On a worker, with `lead`: its name in its lead's team." },
   },

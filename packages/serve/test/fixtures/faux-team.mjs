@@ -1,13 +1,18 @@
 // A model for the team tool's tests. A person's message with a line `Calls <json>`, [tool, args] pairs, is answered by
 // those calls one after another, then "Done."; any other message by "Awake.". "Hold until <file>." in that message: the
 // "Done." waits until the file exists. "Hold second until <file>.": the call after the first does. A line `Tag <word>.` names the run in the log: what each call answered, one JSON
-// line in AGENTRUN_TEST_TEAM_LOG.
+// line in AGENTRUN_TEST_TEAM_LOG. "Say team's text." is answered by the description of its tool team.
 import { appendFileSync, existsSync } from "node:fs";
 import { personOf, personText } from "./faux-model.mjs";
 
 export default async function reply(context, faux) {
   const people = personOf(context);
   const text = personText(people.at(-1));
+  // "Say team's text.": the description of the tool team as this run is offered it.
+  if (/^Say team's text\.$/m.test(text)) {
+    const offered = [...(context.tools ?? []), ...context.messages.flatMap((m) => (m.role === "system" ? (m.toolsAdded ?? []) : []))];
+    return faux.message(offered.findLast((tool) => tool.name === "team").description);
+  }
   const calls = JSON.parse(/^Calls (\[.*\])$/m.exec(text)?.[1] ?? "[]");
   if (!calls.length) return faux.message("Awake.");
   const after = context.messages.slice(context.messages.lastIndexOf(people.at(-1)) + 1);

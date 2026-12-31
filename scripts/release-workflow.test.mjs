@@ -160,7 +160,7 @@ test('a job holding the OIDC token runs every action pinned by commit, and resol
 // beside the other packages under a holding tag nobody installs from, and the next step moves its own tag to it.
 test('the publish job publishes everything, the launcher at next while hosted is below its floor: no job after it publishes to npm, and the fresh install covers every package', async () => {
   const { publish } = jobs;
-  assert.deepEqual(Object.keys(jobs), ['gate', 'verify', 'publish', 'fresh-install', 'pypi-build', 'pypi-smoke', 'pypi', 'pypi-watchdog', 'image', 'image-index', 'image-release', 'box', 'chart', 'chart-public', 'github-release', 'website'], 'the jobs of the release');
+  assert.deepEqual(Object.keys(jobs), ['gate', 'verify', 'publish', 'fresh-install', 'pypi-build', 'pypi-smoke', 'pypi', 'pypi-watchdog', 'image', 'image-index', 'image-release', 'box', 'chart', 'chart-public', 'github-release', 'website', 'second-try'], 'the jobs of the release');
   const writesNpm = Object.keys(jobs).filter(name => (jobs[name].steps ?? []).some(step => /\bnpm (publish|dist-tag)\b/.test(step.run ?? '')));
   assert.deepEqual(writesNpm, ['publish'], 'publish alone writes to npm');
   assert.equal(publish.outputs, undefined, 'publish hands nothing on: nothing is left for a later job');
@@ -416,7 +416,7 @@ test('the Helm chart is packaged from Chart.yaml as it stands and pushed once it
   pinned(read.steps);
   assert.ok(stepAt('chart-public', /^helm show chart "\$CHART\/agentrun" --version "\$\{RELEASE_TAG#v\}"/) >= 0);
   assert.equal(read.env.CHART, chart.env.CHART);
-  for (const name of Object.keys(jobs)) assert.ok(!upstream(name).has('chart-public'), `${name} never waits for the package's visibility`);
+  for (const name of Object.keys(jobs).filter(name => name !== 'second-try')) assert.ok(!upstream(name).has('chart-public'), `${name} never waits for the package's visibility: only the ask for a second try, once all is over`);
 });
 
 test('the chart push is tried again while the registry does not find what it took, and fails after five', () => {
