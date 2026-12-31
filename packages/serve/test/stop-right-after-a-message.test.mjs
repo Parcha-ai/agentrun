@@ -1076,7 +1076,8 @@ for (const name of ["Claude Code", "Codex"]) {
     await pause(1_000);
     assert.equal(await talk.posted(), posted + 1);
     await once2(talk, "say 3");
-    if (name === "Codex") assert.match(await talk.last(), /say 3.*The messages above were stopped before any work on them began.*say 3/);
+    // The next runner hands over a message the lost one had no record of yet as one with the message behind it.
+    if (name === "Codex") assert.match(await talk.last(), /"drop 2".*"say 3".*\(The messages above were stopped before any work on them began\.\).*"say 3"|"drop 2\\n\\nsay 3".*\(The message above was stopped before any work on it began\.\).*"say 3"/);
   });
 }
 
