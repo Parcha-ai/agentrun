@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { fauxTable } from "./fixtures/faux-table.mjs";
 import { until } from "./runner-support.mjs";
 import { agent, follow, serve, withEnv } from "./support.mjs";
@@ -14,6 +15,7 @@ const { dayIn } = await import("../dist/environment.js");
 const { dayToSay, withoutPersonDay, withPersonDay } = await import("../dist/person-day.js");
 const { dayAtStart, dayWithMessage, takeZone } = await import("../dist/person-zone.js");
 const { journalEntries } = await import("../dist/runner/journal-reader.js");
+const { commandRequest } = await import("../dist/runner/loop.js");
 const { sayPersonDay } = await import("../dist/runner/message-files.js");
 const { isUserEntry } = await import("../dist/timeline/index.js");
 const { answersOf } = await import("../dist/run-view.js");
@@ -172,8 +174,9 @@ for (const harness of ["pi", "codex"]) test(`${harness}: words written before mi
   await follow(api, id, ["working"]);
   assert.equal((await api("POST", `/runs/${id}/messages`, { content: "And tomorrow?", time_zone: "UTC" })).status, 202);
   assert.equal((await store.commands(id, 0)).length, 1);
-  // pi takes the words into its turn, and they are taken before midnight; codex leaves them until its turn is over.
-  if (harness === "pi") await until(async () => (await store.commands(id, 0))[0].takenAt !== null, "pi took the words");
+  // pi queues the words behind its turn before midnight, with the day settled; codex leaves them until its turn is over.
+  const [{ id: command }] = await store.commands(id, 0);
+  if (harness === "pi") await until(() => store.readJournal(id).submissionByRequest(ROOT_CONVERSATION_ID, commandRequest(command), BACKGROUND_CONTEXT), "pi has the words", 30_000);
   set(NIGHT + 1_000);
   writeFileSync(wait, "");
   await follow(api, id, ["completed"], { done: (rows) => rows.filter((row) => row.kind === "user_message").length >= 2 });
