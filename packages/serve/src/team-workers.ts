@@ -90,7 +90,10 @@ export async function standing(store: Workers, { row, run, incoming }: Worker, n
   const moment = await momentOverStore(store as Store, run.id);
   if (moment?.awaitingAnswer) return { state: "asks", open: true };
   // At work with no runner on it too: an answered run its runner has still to take waits for nobody.
-  const atWork = (run.state === "running" && run.runner !== null) || (moment?.working === true && !moment.waitsOnPerson);
+  // So does one asleep until a wake of its own (`wakeAt`) with a message written to it: a trigger's or its lead's wakes
+  // no park, but it is read at that wake.
+  const atWork = (run.state === "running" && run.runner !== null) || (moment?.working === true && !moment.waitsOnPerson)
+    || (run.state === "parked" && run.wakeAt !== null && moment?.messageSent === true && !moment.waitsOnPerson);
   return { state: atWork ? "working" : "waits", open: true };
 }
 

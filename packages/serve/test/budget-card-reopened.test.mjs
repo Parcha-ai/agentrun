@@ -277,6 +277,24 @@ test("a raise whose follow-up was never sent, then a higher one: the paused mess
   assert.equal(at.asked().filter((text) => RAISED.test(text)).length, 1);
 });
 
+test("a raise too small whose follow-up was never sent, with a message behind it: the run pauses with the message unread, and a raise that is enough answers it once", { timeout: 200_000 }, async (t) => {
+  const at = await setup(t);
+  const first = await at.paused({ parksAtRaise: true });
+  assert.equal((await at.raise(5.01)).resumed, true);
+  await until(() => first.late(), "the raise recorded");
+  assert.equal((await at.send("behind the raise")).status, 202);
+  const queued = async () => (await at.store.commands(at.runId, 0)).find((row) => row.kind === "steer" && row.body.text === "behind the raise");
+
+  await at.up();
+  await until(async () => (await at.pauses()) === 2 && (await at.store.runs.get(at.runId)).runner === null, "paused anew and let go");
+  assert.equal(at.posts().length, 1, "nothing sent past the cap");
+  assert.deepEqual([(await queued()).takenAt, (await queued()).refused], [null, null], "the message stands, unread");
+
+  await at.raise(30);
+  await at.completed();
+  assert.equal(count(at.asked(), "behind the raise"), 1);
+});
+
 test("an earlier raise's words are not sent again when a later pause is stopped and the run sent a message", { timeout: 200_000 }, async (t) => {
   const at = await setup(t);
   await at.paused();

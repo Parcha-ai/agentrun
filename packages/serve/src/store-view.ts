@@ -895,6 +895,7 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
     ...(!terminal && live && heldForClients(records.entries) ? { held: true } : {}),
     submitted,
     ...(answersSent.calls.size || answersSent.raise ? { answersSent } : {}),
+    ...(untaken.some((command) => command.kind === "steer") ? { messageSent: true as const } : {}),
     updatedAt: iso(updatedAtMs),
     rows,
     ofChild: childRow(records.entries as never),

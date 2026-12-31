@@ -515,6 +515,8 @@ export interface RunView {
    *  `calls`: the calls an approve or a deny names. `raise`: the cap park the run stands at has a raise. An answer taken
    *  is the journal's (`meta.approvals`, the park cleared); a refused one counts as none, and the run waits again. */
   answersSent?: { readonly calls: ReadonlySet<string>; readonly raise: boolean };
+  /** A message is written to it that its runner has neither taken nor refused yet. */
+  messageSent?: true;
   /** Words from the cap park entry, used when `pausedAt` finds no turn refusal. */
   pausedWords?: string;
   /** The cap park the run stands at (activePauseOf), when the store-backed view knows it: the moment's `pause`. */
@@ -790,6 +792,8 @@ export interface RunMoment {
   /** The message "working" predicate: the run's turn is in flight (queued, working-working, or its agent waits on the
    *  person in its browser), so a message steers it or follows it, never answers. */
   readonly working: boolean;
+  /** A message is written to it that no runner has taken or refused yet (RunView.messageSent). */
+  readonly messageSent?: true;
   /** The run is held live between turns: an agentic run, not a pane, that a runner holds now (live) and reads working and
    *  idle (statusOf: every turn over, nothing waited on), and not finishing with a held computer, as a Codex run held for
    *  its attached client is. A message the caller names a steer (expect_mode steer, takesAs) is taken as its next turn in
@@ -890,6 +894,7 @@ export function momentOf(run: RunView, facts: RunFacts, live: boolean, canReadQu
     // The message "working" predicate (runs.ts message): queued, working-working, or its agent waits on the person in its
     // browser (mid-turn, the tool call waiting inside the turn).
     working: status === "queued" || (status === "working" && state === "working") || facts.browserAsk() !== undefined || facts.computerAsk?.() !== undefined,
+    ...(run.messageSent ? { messageSent: true as const } : {}),
     heldIdle: run.kind === "agentic" && !run.pane && (live || run.idlePaused === true) && status === "working" && state === "idle" && !facts.holdFinishing?.(),
     awaitingAnswer: status === "input_required" && state === "waiting",
     ...(asked?.kind === "question" ? { asksSince: asked.asked_at } : {}),
