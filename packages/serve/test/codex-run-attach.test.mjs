@@ -13,7 +13,7 @@ import { text } from "node:stream/consumers";
 import { test } from "node:test";
 import { raw } from "./store-target.mjs";
 import { WebSocket, WebSocketServer } from "ws";
-import { CAP_FINAL } from "@parcha/agentrun-kernel/kernel/cap";
+import { CAP_FINAL, CAP_REFUSAL_CODE, KEY_RAISE_AWAITED } from "@parcha/agentrun-kernel/kernel/cap";
 import { until, codexServe, talked, dial, read, pausedSoon, askedWith, answered, GATEWAY_KEY, IDLE, IDLE_AGAINST } from "./codex-attach-support.mjs";
 import { agent, call, client, cookieOf, follow, scratch, serve, startInProcessRunner, withEnv } from "./support.mjs";
 import { stranger } from "./fixtures/stranger.mjs";
@@ -1818,11 +1818,15 @@ test("a run stopped for good for another reason than its cap is shown to a Codex
   assert.deepEqual(codexCapWords(resumed).result.thread.turns.map((turn) => turn.error.message), [said]);
 });
 
-test("a run waiting for its host to raise its model key is shown as paused at its cap; the same key's stop for good is shown as stopped", async () => {
+test("a run waiting for its host to raise its model key is shown as paused until then, one at its cap as paused at its cap; the same key's stop for good is shown as stopped", async () => {
   const { codexCapWords } = await import("../dist/runner/cap-terminal.js");
-  const shown = (rest) => codexCapWords({ error: { message: `refused before it was sent: The run's budget for model requests ($1) has $0 left, less than one more request on m needs${rest}${CAP_FINAL}` } }).error.message;
-  assert.equal(shown(". It goes on once its host raises the run's budgets."), "Paused at the run's cap.");
-  assert.equal(shown(", and raising the run's cap does not add to it."), "The run stopped before this request was sent.");
+  const shown = (words) => codexCapWords({ error: { message: `refused before it was sent: ${words}${CAP_FINAL}` } }).error.message;
+  const key = "The run's budget for model requests ($1) has $0 left, less than one more request on m needs";
+  const cap = `${CAP_REFUSAL_CODE}Not sent: this run has spent $0.39 of its $0.53 cap, and the next step needs at least $0.51. Raise the cap to at least $0.90 to continue.`;
+  assert.equal(shown(`${key}. ${KEY_RAISE_AWAITED}`), "Paused until its host raises the run's budgets.");
+  assert.equal(shown(cap), "Paused at the run's cap.");
+  assert.equal(shown(`${cap} ${KEY_RAISE_AWAITED}`), "Paused at the run's cap.", "the cap comes first where a refusal holds both");
+  assert.equal(shown(`${key}, and raising the run's cap does not add to it.`), "The run stopped before this request was sent.");
 });
 
 /** The reads a host makes of a paused run, over and over: each says it is paused (the light list from the moment it

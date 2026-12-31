@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { CAP_FINAL } from "@parcha/agentrun-kernel/kernel/cap";
+import { CAP_FINAL, KEY_RAISE_AWAITED } from "@parcha/agentrun-kernel/kernel/cap";
 import { MODEL, scriptedOrigin } from "./conformance-pi-adapter.mjs";
 import { queue, queuedInPi, sleep, STEADY_LEASE, stores, until } from "./runner-support.mjs";
 
@@ -675,6 +675,21 @@ test("a request refused at the run's spend cap reaches a client in plain words, 
   assert.deepEqual(one.frames[0].history.map((message) => message.errorMessage), [CAP_PAUSED, CAP_STOPPED]);
   await root.emit({ entries: [failed(3, room), failed(4, bare)], docs: {} });
   assert.deepEqual(one.events().filter((event) => event.type === "message_end").map((event) => event.message.errorMessage), [CAP_PAUSED, CAP_STOPPED]);
+});
+
+test("a run waiting for its host to raise its model key reaches a client as paused until then, in the history and live", async (t) => {
+  const waits = `400 {"error":{"type":"agentrun_proxy","code":"spend_cap_reached","message":"refused before it was sent: The run's budget for model requests ($1) has $0 left, less than one more request on m needs. ${KEY_RAISE_AWAITED}${CAP_FINAL}"}}`;
+  const failed = (id) => ({ id, kind: "pi.assistant", model: [{ role: "assistant", content: [], stopReason: "error", errorMessage: waits, agentrunRequestOutcome: { kind: "refused", category: "cap" } }] });
+  const said = "Paused until its host raises the run's budgets.";
+  const root = fakeRoot({ store: [failed(1)], first: { entries: [], before: 1, docs: {} } });
+  const hub = await piAttachHub(root, ctx);
+  t.after(() => hub.close());
+  const one = client();
+  hub.attach(one, door());
+  await until(() => one.frames.length === 1, "the history");
+  assert.deepEqual(one.frames[0].history.map((message) => message.errorMessage), [said]);
+  await root.emit({ entries: [failed(2)], docs: {} });
+  assert.deepEqual(one.events().filter((event) => event.type === "message_end").map((event) => event.message.errorMessage), [said]);
 });
 
 test("a run stopped for good for another reason than its cap reaches a client as stopped, never the cap's doing, in the history and live", async (t) => {
