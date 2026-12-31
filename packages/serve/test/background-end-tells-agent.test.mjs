@@ -405,8 +405,8 @@ for (const stops of [false, true]) test(`a later claim takes a lost runner's tur
   }
   await second.loop.command({ id: (await first.store.command("run-1", { kind: "steer", body: { text: "And this.", message_id: "m-1" } })).id, kind: "steer", body: { text: "And this.", message_id: "m-1" } });
   handed.resolve();
-  await until(() => second.sends.length >= 1, "the turn taken up");
-  assert.deepEqual(second.sends[0], { text: "And this.", again: true });
+  await until(() => second.sends.length >= 1, "the turn taken up").then(() => quiet(300));
+  assert.deepEqual(second.sends, [{ text: "And this.", again: true }], "answered once, the answer below the message");
   await second.release();
 });
 

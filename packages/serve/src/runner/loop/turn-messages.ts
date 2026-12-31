@@ -196,6 +196,9 @@ export function createTurnMessages(live: {
   const joining = new Map<string, SteerRecord>();
   const tookNow = (ids: readonly string[]): void => {
     for (const id of ids) {
+      // Its entry is asked for at once: the model's first word can be what says it was taken, and stands below it.
+      const steer = cliSteers.get(id);
+      if (steer) void joining.get(id)?.steered(steer.text, steer.requestId, steer.origin).catch(() => undefined);
       joining.delete(id);
       takenIds.add(id);
       handed.delete(id);
@@ -205,21 +208,18 @@ export function createTurnMessages(live: {
     }
   };
 
-  /** Set until the turn's first request leaves: its session may hold a message in the conversation by then (sessionTook)
-   *  that no request has carried. Such a message is counted as taken once one does (takenAt), so a stop, or a runner lost,
-   *  before it leaves the message's row untaken. */
+  /** Set until the turn's first request leaves: a message its session holds by then (sessionTook) is taken once a request
+   *  carries it (takenAt), so a stop, or a runner lost, before that leaves the message's row untaken. */
   let askedNothing = true;
   /** Whether a request holds the run's own conversation: a side call, the host's own and a CLI's sub-agent's do not. */
   const ofRun = (request: Asked): boolean => !request.side && request.host === undefined && request.paid === undefined && !request.unanswered && (live.cliRecord === undefined || request.conversation === undefined);
   const unasked = new Set<string>();
-  /** The requests to the model so far, and how many there were as each steer was handed over: its harness may write one into
-   *  the conversation of a turn at work before it asks again, and until then the model has not read it. */
+  /** The requests to the model so far, and how many as each steer was handed over: the model reads it with the next one. */
   let requests = 0;
   /** The requests made that have not left yet, each with what the conversation held as it was made: it takes no other. */
   const leaving: { readonly holds: Set<string>; readonly signal: AbortSignal | undefined; left: boolean }[] = [];
   const handedAt = new Map<string, number>();
-  /** The steers handed to the session (steerCli), and those of them, or of its own log, that a turn stopped with no request
-   *  had (stopLeaves): no later word of the session that it has one says that the model does. */
+  /** The steers handed to the session (steerCli); below, those a turn stopped with no request had (stopLeaves). */
   const handed = new Set<string>();
   /** Those that came while the turn waited on its question: an answer is that turn's, and is stopped with it. */
   const answers = new Set<string>();
