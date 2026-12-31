@@ -1019,7 +1019,7 @@ test("syncingClient: a failed save keeps a command call's own answer only for a 
 		const words = `${method} ran, but the run's folder could not be made durable: archil sync exited 1`;
 		assert.deepEqual(await call(), { ok: false, error: { code: "refused", message: words } }, `${method}: not asked, the error alone`);
 		const kept = await call({ keepAnswer: true });
-		assert.deepEqual(kept, { ok: false, error: { code: "refused", message: words, answer: value } }, method);
+		assert.deepEqual(kept, { ok: false, error: { code: "refused", message: words, unlanded: ["archil sync exited 1"], answer: value } }, method);
 		// Printed, as a log or a crash report prints it, the error shows none of the answer it holds.
 		for (const customInspect of [true, false]) assert.match(inspect(kept, { customInspect }), /answer: \[Getter\]/, method);
 		const saved = await archilSyncing(fakeClient({ answer: () => ok(value) })).call(method, params, { keepAnswer: true });
