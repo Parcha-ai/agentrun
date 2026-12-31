@@ -320,7 +320,7 @@ test("a path whose old entry the sink did not remove keeps it: the next sync rem
 	const sync = new FolderSync(scripted(state), sink);
 	assert.deepEqual(await sync.baseline(), { ok: true, value: undefined });
 	state.entries = [link("l", "x")];
-	assert.deepEqual(await sync.sync(), { ok: false, error: { code: "unreachable", message: "1 of the folder's changes did not land, and are sent again at the next sync: l: the store is down" } });
+	assert.deepEqual(await sync.sync(), { ok: false, error: { code: "unreachable", message: "1 of the folder's changes did not land, and are sent again at the next sync: l: the store is down", unlanded: ["l: the store is down"] } });
 	assert.deepEqual(sink.calls, []);
 	refusing.clear();
 	assert.deepEqual(await sync.sync(), { ok: true, value: { put: 0, mkdir: 0, removed: 1, meta: true } });
@@ -337,7 +337,7 @@ test("a new directory none of whose files landed is new again: emptied since, th
 	assert.deepEqual(await sync.baseline(), { ok: true, value: undefined });
 	state.entries = [dir("d"), file("d/f")];
 	state.noTar = true;
-	assert.deepEqual(await sync.sync(), { ok: false, error: { code: "unreachable", message: "1 of the folder's changes did not land, and are sent again at the next sync: d/: the computer is away" } });
+	assert.deepEqual(await sync.sync(), { ok: false, error: { code: "unreachable", message: "1 of the folder's changes did not land, and are sent again at the next sync: d/: the computer is away", unlanded: ["d/: the computer is away"] } });
 	state.entries = [dir("d")];
 	assert.deepEqual(await sync.sync(), { ok: true, value: { put: 0, mkdir: 1, removed: 0, meta: false } });
 	assert.deepEqual(sink.calls, [["mkdir", "d"]]);
@@ -360,10 +360,136 @@ test("a file listed and gone when it is read (another call's temporary file, mov
 	// A not_found for a file still there is no file gone: the sync fails, and sends it again at the next.
 	state.entries = [file("n"), file("u")];
 	state.unseen = ["u"];
-	assert.deepEqual(await sync.sync(), { ok: false, error: { code: "not_found", message: "1 of the folder's changes did not land, and are sent again at the next sync: u: /workspace/u: no such file or directory" } });
+	assert.deepEqual(await sync.sync(), { ok: false, error: { code: "not_found", message: "1 of the folder's changes did not land, and are sent again at the next sync: u: /workspace/u: no such file or directory", unlanded: ["u: /workspace/u: no such file or directory"] } });
 	state.unseen = [];
 	assert.deepEqual(await sync.sync(), { ok: true, value: { put: 1, mkdir: 0, removed: 0, meta: false } });
 	assert.deepEqual(sink.calls, [["put", "n", "A"], ["put", "u", "A"]]);
+});
+
+/**
+ * A computer whose `files` (path to bytes) are read as they are at each call, a file past a chunk as a tar. `before` is
+ * told each call first, so another program's writes and renames fall where a test puts them.
+ */
+const living = (files, before = () => {}) => {
+	const pulls = new Map();
+	const stat = (path) => ({ path, type: "file", size: files.get(path).length, mode: 0o644, mtimeMs: 1 });
+	return {
+		calls: [],
+		async call(method, params) {
+			this.calls.push([method, params.path?.slice("/workspace/".length)]);
+			const refused = before(method, params);
+			if (refused) return refused;
+			if (method === "files.list") return { ok: true, value: { entries: [...files.keys()].sort().map(stat), truncated: false } };
+			if (method === "tar.pull.read") return { ok: true, value: { data: pulls.get(params.id).toString("base64"), eof: true } };
+			if (method === "tar.pull.end") return { ok: true, value: {} };
+			const bytes = files.get(params.path);
+			if (bytes === undefined) return { ok: false, error: { code: "not_found", message: `lstat ${params.path}: no such file or directory` } };
+			if (method === "files.stat") return { ok: true, value: stat(params.path) };
+			if (method === "files.read") return { ok: true, value: { data: bytes.subarray(0, MAX_CHUNK_BYTES).toString("base64"), size: bytes.length, eof: bytes.length <= MAX_CHUNK_BYTES } };
+			if (method !== "tar.pull.begin") return { ok: false, error: { code: "unsupported", message: method } };
+			pulls.set(params.path, tarOf([{ name: params.path.split("/").at(-1), type: "file", mode: 0o644, body: bytes }]));
+			return { ok: true, value: { id: params.path } };
+		},
+		close() {},
+	};
+};
+/** A sink that holds what it was given, by path. */
+const holding = () => {
+	const done = { ok: true, value: undefined };
+	const held = new Map();
+	return { held, put: async (path, body) => (held.set(path, Buffer.from(body)), done), mkdir: async () => done, meta: async () => done, remove: async (path) => (held.delete(path), done) };
+};
+
+test("a program that writes a file and renames it away, over and over, while the folder is saved: the save lands, and the file with the lasting name is there byte for byte", async () => {
+	for (const size of [40, MAX_CHUNK_BYTES + 40]) {
+		const [next, play] = ["/workspace/.git/play-next", "/workspace/.git/play"];
+		const files = new Map();
+		let round = 0;
+		const written = [];
+		const write = () => files.set(next, (written[round] = Buffer.alloc(size + round, `${++round} `)));
+		const rename = () => files.has(next) && (files.set(play, files.get(next)), files.delete(next));
+		// Away at every read of it, and there again at the look after each.
+		const client = living(files, (method, params) => {
+			if (params.path !== next) return;
+			if (method === "files.read" || method === "tar.pull.begin") rename();
+			else if (method === "files.stat") write();
+		});
+		const sink = holding();
+		const sync = new FolderSync(client, sink);
+		assert.equal((await sync.baseline()).ok, true);
+		write();
+		rename();
+		write();
+		const synced = await sync.sync();
+		assert.equal(synced.ok, true, `${size}: ${synced.error?.message}`);
+		// Whole, as it was at one of the renames: another may have come since its read.
+		assert.deepEqual([...sink.held.keys()], [".git/play"]);
+		assert.ok(written.some((bytes) => bytes.equals(sink.held.get(".git/play"))));
+		// At the last save one more listing is made, and what it still can't read is said, never passed over.
+		assert.equal((await sync.sync({ last: true })).error?.changing, true);
+		assert.deepEqual(sink.held.has(".git/play-next"), false);
+		files.delete(next);
+		assert.equal((await sync.sync({ last: true })).ok, true);
+		assert.deepEqual([...sink.held], [[".git/play", files.get(play)]]);
+	}
+});
+
+test("a file that is there as it was listed and that no read finds, one a read is denied, and one whose look after the read fails: each fails the save by name", async () => {
+	for (const [code, look] of [["not_found"], ["denied"], ["unreachable"], ["not_found", "denied"]]) {
+		const files = new Map();
+		const client = living(files, (method, params) => {
+			if (params.path !== "/workspace/u") return;
+			if (method === "files.read") return { ok: false, error: { code, message: "no" } };
+			if (method === "files.stat" && look) return { ok: false, error: { code: look, message: "no look" } };
+		});
+		const sink = holding();
+		const sync = new FolderSync(client, sink);
+		assert.equal((await sync.baseline()).ok, true);
+		files.set("/workspace/u", Buffer.from("u")).set("/workspace/v", Buffer.from("v"));
+		assert.deepEqual(await sync.sync(), { ok: false, error: { code, message: "1 of the folder's changes did not land, and are sent again at the next sync: u: no", unlanded: ["u: no"] } });
+		assert.deepEqual([...sink.held.keys()], ["v"]);
+	}
+});
+
+test("a saved file replaced by a rename while the folder is saved, away when it is read: the copy keeps its old bytes after that save, and has the new ones after the next", async () => {
+	for (const back of [false, true]) {
+		const files = new Map([["/workspace/f", Buffer.from("old")]]);
+		const sink = holding();
+		let away = false;
+		const client = living(files, (method, params) => {
+			if (!away || params.path !== "/workspace/f") return;
+			if (method === "files.read") files.delete("/workspace/f");
+			if (method === "files.stat" && back) files.set("/workspace/f", Buffer.from("newest"));
+		});
+		const sync = new FolderSync(client, sink);
+		assert.equal((await sync.sync()).ok, true);
+		files.set("/workspace/f", Buffer.from("newer"));
+		away = true;
+		assert.equal((await sync.sync()).ok, true);
+		// The computer may be lost here.
+		assert.deepEqual([...sink.held], [["f", Buffer.from("old")]]);
+		away = false;
+		files.set("/workspace/f", Buffer.from("newest"));
+		assert.equal((await sync.sync()).ok, true);
+		assert.deepEqual([...sink.held], [["f", Buffer.from("newest")]]);
+	}
+});
+
+test("a saved file deleted between the listing and its read stays in the copy after that save, and is gone from it after the next listing without it; at the last save that listing is made at once", async () => {
+	for (const last of [false, true]) {
+		const files = new Map([["/workspace/f", Buffer.from("old")], ["/workspace/g", Buffer.from("g")]]);
+		const sink = holding();
+		const client = living(files, (method, params) => {
+			if (method === "files.read" && params.path === "/workspace/f" && sink.held.has("f")) files.delete("/workspace/f");
+		});
+		const sync = new FolderSync(client, sink);
+		assert.equal((await sync.sync()).ok, true);
+		files.set("/workspace/f", Buffer.from("newer"));
+		assert.equal((await sync.sync(last ? { last } : {})).ok, true);
+		assert.deepEqual([...sink.held.keys()].sort(), last ? ["g"] : ["f", "g"]);
+		assert.equal((await sync.sync()).ok, true);
+		assert.deepEqual([...sink.held.keys()], ["g"]);
+	}
 });
 
 test("a new directory whose tar stops where a file under it went since the listing: each listed file is read on its own, the gone one writing nothing", async () => {
@@ -386,7 +512,7 @@ test("a directory read as one tar where one of its files can't be read: that one
 	assert.deepEqual(await sync.baseline(), { ok: true, value: undefined });
 	state.entries = [dir("d"), ...names.map((name) => ({ ...file(name), mtimeMs: 2 }))];
 	state.shut = ["d", "d/c"];
-	assert.deepEqual(await sync.sync(), { ok: false, error: { code: "denied", message: "1 of the folder's changes did not land, and are sent again at the next sync: d/c: open /workspace/d/c: permission denied" } });
+	assert.deepEqual(await sync.sync(), { ok: false, error: { code: "denied", message: "1 of the folder's changes did not land, and are sent again at the next sync: d/c: open /workspace/d/c: permission denied", unlanded: ["d/c: open /workspace/d/c: permission denied"] } });
 	assert.deepEqual(sink.calls, ["d/a", "d/b", "d/d", "d/e"].map((path) => ["put", path, "A"]));
 });
 
@@ -454,7 +580,7 @@ test("a delete the sink refuses holds the meta too: a file still on the sink kee
 	const sync = new FolderSync(scripted(state), sink);
 	assert.deepEqual(await sync.baseline(), { ok: true, value: undefined });
 	state.entries = [];
-	assert.deepEqual(await sync.sync(), { ok: false, error: { code: "unreachable", message: "1 of the folder's changes did not land, and are sent again at the next sync: a: the store is down" } });
+	assert.deepEqual(await sync.sync(), { ok: false, error: { code: "unreachable", message: "1 of the folder's changes did not land, and are sent again at the next sync: a: the store is down", unlanded: ["a: the store is down"] } });
 	assert.deepEqual(sink.calls, []);
 	refusing.clear();
 	assert.deepEqual(await sync.sync(), { ok: true, value: { put: 0, mkdir: 0, removed: 1, meta: true } });
@@ -603,7 +729,7 @@ test("a sink that fails a put: the sync fails in words, deletes and meta wait, a
 	const sync = new FolderSync(client, sink);
 	assert.deepEqual(await sync.baseline(), { ok: true, value: undefined });
 	entries = [{ ...file("b"), mtimeMs: 2 }];
-	assert.deepEqual(await sync.sync(), { ok: false, error: { code: "unreachable", message: "1 of the folder's changes did not land, and are sent again at the next sync: b: the store is down" } });
+	assert.deepEqual(await sync.sync(), { ok: false, error: { code: "unreachable", message: "1 of the folder's changes did not land, and are sent again at the next sync: b: the store is down", unlanded: ["b: the store is down"] } });
 	assert.deepEqual(sink.calls, [], "a is not removed while b has not landed");
 	refuse = false;
 	assert.deepEqual(await sync.sync(), { ok: true, value: { put: 1, mkdir: 0, removed: 1, meta: false } });
@@ -662,7 +788,7 @@ test("a file grown since the listing past the bytes a sync reads fails, kind lim
 		const sync = new FolderSync(client, sink);
 		assert.deepEqual(await sync.baseline(), { ok: true, value: undefined });
 		listed = entries;
-		assert.deepEqual(await sync.sync(), { ok: false, error: { code: "limit", message: `1 of the folder's changes did not land, and are sent again at the next sync: ${words}` } });
+		assert.deepEqual(await sync.sync(), { ok: false, error: { code: "limit", message: `1 of the folder's changes did not land, and are sent again at the next sync: ${words}`, unlanded: [words] } });
 		assert.equal(reads.length, 1, "no read past the header");
 		assert.deepEqual(sink.calls.filter(([method]) => method === "put"), []);
 	}

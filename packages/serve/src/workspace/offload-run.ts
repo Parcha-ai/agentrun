@@ -9,7 +9,7 @@
 import { createHash, type Hash } from "node:crypto";
 import { pipeline, type Transform } from "node:stream";
 import { createGunzip, createGzip, gzipSync } from "node:zlib";
-import { type ComputerClient, MAX_CHUNK_BYTES, PROCESS_LOG_BYTES, pullTarStream, pushTar, type Result, type TarEntry, tarStream, untarPieces, WORK, writeFile } from "@parcha/agentrun-computer";
+import { type ComputerClient, type ComputerError, MAX_CHUNK_BYTES, PROCESS_LOG_BYTES, pullTarStream, pushTar, type Result, type TarEntry, tarStream, untarPieces, WORK, writeFile } from "@parcha/agentrun-computer";
 import { splitAt, tailOf } from "../computer-exec.js";
 import type { OffloadCheck } from "../offload-check.js";
 import { OFFLOAD_DIR, OFFLOAD_FILES, type OffloadAsk } from "../offload-names.js";
@@ -526,9 +526,26 @@ async function bringBack(deps: OffloadRunDeps, client: ComputerClient, there: st
   return back;
 }
 
+/** What the agent is told where a save of the run's folder failed with `error` before its command was started. */
+function unsavedWords({ unlanded }: ComputerError, redact: Redact): string {
+  const which = unlanded?.map((one) => redact(one).replace(/[\p{C}\p{Zl}\p{Zp}]/gu, "?").slice(0, 300)).join("; ");
+  return `Not run: the run's files have to be saved first, and that failed${which ? ` (${which})` : ""}. The command did not run, here or on a second computer. Make the same call again.`;
+}
+
 /** Runs one command on the run's second computer, and lets it go. Never throws; never runs the command twice. */
-export async function offloadRun(deps: OffloadRunDeps, ask: OffloadAsk): Promise<OffloadAnswer> {
-  const { own, root, second, signal } = deps;
+export async function offloadRun(given: OffloadRunDeps, ask: OffloadAsk): Promise<OffloadAnswer> {
+  /** The last save of the run's folder that failed after a step on its own computer: its error's words, and the agent's. */
+  let unsaved: { readonly error: string; readonly words: string } | undefined;
+  const own: ComputerClient = {
+    close: () => given.own.close(),
+    call: async (method, params, options) => {
+      const answer = await given.own.call(method, params, { ...options, keepAnswer: true });
+      if (!answer.ok && "answer" in answer.error) unsaved = { error: answer.error.message, words: unsavedWords(answer.error, given.redact) };
+      return answer;
+    },
+  };
+  const deps = { ...given, own };
+  const { root, second, signal } = deps;
   const there = deps.there ?? `${WORK}/repo`;
   const log = deps.log ?? (() => {});
   const checks = heldChecks(deps.redact, log);
@@ -620,7 +637,7 @@ export async function offloadRun(deps: OffloadRunDeps, ask: OffloadAsk): Promise
     const words = error instanceof Refused ? error.message : "a step failed";
     if (!(error instanceof Refused)) log(`a second computer's command failed: ${error instanceof Error ? error.message : String(error)}`);
     const why = signal?.aborted ? "the call was stopped" : gone?.aborted ? ((gone.reason as Error | undefined)?.message ?? "it was let go") : words;
-    if (!started) return no(`Not run: ${why}.`);
+    if (!started) return no(unsaved && why.includes(unsaved.error) ? unsaved.words : `Not run: ${why}.`);
     if (ended) return no(`The command ended (${ended.code === null ? "stopped" : `exit code ${ended.code}`}), but its results were lost: ${why}. It was not run again.`);
     return no(`The second computer was lost before the command ended: ${why}. What it did is gone, and it was not run again.`);
   } finally {
