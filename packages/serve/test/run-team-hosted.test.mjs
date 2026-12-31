@@ -12,13 +12,14 @@ import { teamCall } from "../dist/runner/team-rows.js";
 import { readLaunchBody } from "../dist/run-launch.js";
 import { knownWorkerLimits, startRowId, TEAM_STOPPED } from "../dist/team.js";
 import { endTeam } from "../dist/team-stop.js";
-import { ensureTeamWake, teamWakeGoesOn, teamWakeId } from "../dist/team-workers.js";
+import { ensureTeamWake, teamWakeGoesOn, teamWakeId, waitingWorkers } from "../dist/team-workers.js";
 import { OFF_BY_PERSON, REMOVED_BY_PERSON, WAKE_RESTS } from "../dist/run-wakes.js";
 import { LAUNCH_HOOK_LATE_START_MS } from "../dist/trigger-launch-hook.js";
 import { Triggers } from "../dist/triggers.js";
 import { isMessageRow } from "../dist/timeline/index.js";
 import { mintSecret } from "../dist/standard-webhooks.js";
 import { openStore } from "../dist/store/index.js";
+import { waitOverLine, workerWaitsLine } from "../dist/wake-run.js";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { raw, serverStoreOnTarget } from "./store-target.mjs";
 import { agent, follow, scratch, serve, startInProcessRunner, withEnv } from "./support.mjs";
@@ -28,8 +29,9 @@ const FAUX_TEAM = new URL("./fixtures/faux-team.mjs", import.meta.url).pathname;
 const answers = (status, body) => (res) => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
 
 /** A server whose starts and messages go to a host that takes them, each through the API, unless `host.no` answers.
- *  `starts`: what the host says with every start it makes. `faux` null: the real models' way, over the env's gateway. */
-async function hosted(t, { env = {}, faux = FAUX_TEAM, tools: its = ["ask_person"], starts = {}, leadCap, leadHeaders = {}, workspace = true, openStore } = {}) {
+ *  `starts`: what the host says with every start it makes. `faux` null: the real models' way, over the env's gateway.
+ *  `more`: tools the lead and its worker have besides; `runKeys`: a start may hand its run their keys. */
+async function hosted(t, { env = {}, faux = FAUX_TEAM, tools: its = ["ask_person"], starts = {}, leadCap, leadHeaders = {}, workspace = true, runKeys, more = [], openStore } = {}) {
   const dir = await scratch(t);
   const log = join(dir, "log.ndjson");
   const sealKey = randomBytes(32);
@@ -59,10 +61,10 @@ async function hosted(t, { env = {}, faux = FAUX_TEAM, tools: its = ["ask_person
   };
   const clock = fakeClock(new Date().toISOString());
   const data = join(dir, "agents");
-  const options = { data, openStore, triggerClock: clock, faux: faux ?? undefined, childRuns: {}, apiOnly: workspace, launchHook: { url: hook.url, secret: mintSecret() }, tokens: [{ id: "host", token }], workspaceTokens: workspace ? ["host"] : [] };
+  const options = { data, openStore, runKeys, triggerClock: clock, faux: faux ?? undefined, childRuns: {}, apiOnly: workspace, launchHook: { url: hook.url, secret: mintSecret() }, tokens: [{ id: "host", token }], workspaceTokens: workspace ? ["host"] : [] };
   let server = await (up = serve(t, options));
   const api = (method, path, body, extra) => server.api(method, path, body, { ...headers, ...extra });
-  for (const [id, tools, agents] of [["w1", its], ["lead", ["team", "wake", "ask_person"], ["w1"]]]) {
+  for (const [id, tools, agents] of [["w1", [...its, ...more]], ["lead", ["team", "wake", "ask_person", ...more], ["w1"]]]) {
     const made = await api("POST", "/agents", agent(id, { tools, ...(agents ? { tool_settings: { team: { agents } } } : {}) }));
     assert.equal(made.status, 201, JSON.stringify(made.body));
   }
@@ -299,27 +301,75 @@ test("the host is handed whose worker a start makes and who wrote a message, the
   assert.ok(at.hook.got.map((one) => one.sent).filter((one) => one.made_by_run).every((one) => one.team === undefined));
 });
 
-test("a team's only worker whose key is spent wakes no lead, though its run is over; once it went on with a new key, its end does, once", { timeout: 300_000 }, async (t) => {
+test("a team's only worker whose key is spent wakes its lead once, by its name and why; once it went on with a new key, its end does, once", { timeout: 300_000 }, async (t) => {
   let refusal;
   const gateway = await startFauxGateway({ text: "Answered.", refuse: () => refusal });
   t.after(() => gateway.close());
   const at = await hosted(t, { faux: null, env: { AGENT_MODEL_BASE_URL: gateway.url, AGENT_MODEL: "gpt-6.1-terra", AGENT_MODEL_PRICE: "1,2" }, starts: { model_key: "not-a-secret-spent", on_model_key_spent: "wait" } });
-  const told = () => at.hook.got.map((one) => one.sent).filter((one) => one.made_by_run && one.run_id === at.lead);
+  // Each firing once: this host brings the lead nothing, so one is handed to it again.
+  const told = () => [...new Map(at.hook.got.map((one) => one.sent).filter((one) => one.made_by_run && one.run_id === at.lead).map((one) => [one.firing_id, one])).values()];
   refusal = { status: 400, type: "budget_exceeded", message: "Budget has been exceeded! Current cost: 1.02, Max budget: 1.0" };
   const worker = await at.worker("a");
   const kind = async () => (await at.api("GET", `/runs/${worker}`)).body.pending?.kind;
   await until(async () => (await kind()) === "model_key_spent", 60_000, "it waits for a key");
   assert.notEqual((await at.store.runs.get(worker)).endedAt, null, "its run is over");
+  await until(async () => (await at.tick(), told().length > 0), 60_000, "the lead hears that it waits");
   for (let n = 0; n < 3; n++) (await sleep(1_000), await at.tick());
-  assert.deepEqual(told(), [], "no turn of the lead's");
+  assert.equal(told().length, 1, "once, though it waits on");
+  assert.ok(told()[0].input.content.includes(workerWaitsLine("a", "model_key_spent")), told()[0].input.content);
+  assert.ok(!told()[0].input.content.includes("Budget"), "none of the provider's words");
   assert.equal((await at.listed("a")).state, "waits", "list says it");
   refusal = undefined;
   const sent = await at.api("POST", `/runs/${worker}/messages`, { content: "Go on.", model_key: "not-a-secret-new" });
   assert.equal(sent.status, 202, JSON.stringify(sent.body));
-  await until(async () => (await at.tick(), told().length > 0), 60_000, "the lead hears of its end");
+  await until(async () => (await at.tick(), told().length > 1), 60_000, "the lead hears of its end");
   for (let n = 0; n < 3; n++) (await sleep(1_000), await at.tick());
-  assert.equal(told().length, 1, "once");
-  assert.ok(told()[0].input.content.includes(`Run ${worker} ended: completed.`) && !told()[0].input.content.includes("waits for its person"), told()[0].input.content);
+  assert.equal(told().length, 2, "once");
+  assert.ok(told()[1].input.content.includes(`Run ${worker} ended: completed.`) && !told()[1].input.content.includes("waits for its person"), told()[1].input.content);
+});
+
+test("a worker's wait that is over by the time its lead's host is asked again is told as over, and no field says that it waits", { timeout: 300_000 }, async (t) => {
+  let refusal;
+  const gateway = await startFauxGateway({ text: "Answered.", refuse: () => refusal });
+  t.after(() => gateway.close());
+  const at = await hosted(t, { faux: null, env: { AGENT_MODEL_BASE_URL: gateway.url, AGENT_MODEL: "gpt-6.1-terra", AGENT_MODEL_PRICE: "1,2" }, starts: { model_key: "not-a-secret-spent", on_model_key_spent: "wait" } });
+  const hands = () => at.hook.got.map((one) => one.sent).filter((one) => one.made_by_run && one.run_id === at.lead);
+  const waits = workerWaitsLine("a", "model_key_spent");
+  refusal = { status: 400, type: "budget_exceeded", message: "Budget has been exceeded! Current cost: 1.02, Max budget: 1.0" };
+  const worker = await at.worker("a");
+  // Its host ended the turn before it ran: the same wait is told under a new firing, which the host can't take yet.
+  at.host.news = answers(409, { code: "wake_unrun", wake: "unrun", retry_after_s: 60 });
+  const [first] = await until(async () => (await at.tick(), hands().length > 0 && hands()), 60_000, "the host is asked to wake the lead");
+  at.host.news = answers(503, {});
+  const next = await until(async () => (await at.tick(), hands().find((one) => one.firing_id !== first.firing_id)), 60_000, "it is asked under a new firing");
+  for (const one of [first, next]) assert.deepEqual([one.news, one.input.content.includes(waits)], [[{ run_id: worker, waits: "model_key_spent" }], true], one.input.content);
+  refusal = undefined;
+  const sent = await at.api("POST", `/runs/${worker}/messages`, { content: "Go on.", model_key: "not-a-secret-new" });
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  await until(async () => (await at.api("GET", `/runs/${worker}`)).body.status === "completed", 60_000, "it went on and ended");
+  const before = hands().length;
+  at.host.news = undefined;
+  const again = await until(async () => (await at.tick(2 * 60_000), hands()[before]), 60_000, "the host is asked again");
+  assert.equal(again.firing_id, next.firing_id, "for the same message");
+  assert.ok(again.input.content.includes(waitOverLine(waits)), again.input.content);
+  assert.ok(!("news" in again), JSON.stringify(again.news));
+});
+
+test("each question of a team whose runs hold keys of their own wakes the lead once, as a question", { timeout: 240_000 }, async (t) => {
+  // A run started with a key keeps it sealed, and what the run says is withheld from a reader without the seal key.
+  const at = await hosted(t, { runKeys: true, more: ["web_search"], starts: { keys: { PARALLEL_API_KEY: "fake-test-key" } } });
+  const ask = `Calls ${JSON.stringify([["ask_person", { question: "Which colour?" }]])}`;
+  const runs = [];
+  for (const name of ["a", "b"]) {
+    const run = await at.worker(name, ask);
+    runs.push(run);
+    await until(async () => (await at.api("GET", `/runs/${run}`)).body.pending?.kind === "question", 60_000, `${name} asks`);
+    await until(async () => (await at.tick(), at.news().includes(`Run ${run} asks a question.`)), 60_000, `the lead hears of ${name}`);
+  }
+  for (const run of runs) assert.notEqual((await at.store.runs.launch(run)).sealed ?? null, null, "it holds a sealed key");
+  assert.equal((await at.store.triggers.firings(teamWakeId(at.lead))).length, 2, "the second question tells nothing of the first");
+  const waits = await waitingWorkers(at.store, at.lead, true);
+  assert.deepEqual(waits.map(({ name, kind }) => [name, kind]), [["a", "question"], ["b", "question"]]);
 });
 
 test("a worker of a lead whose own start turned sub-agents off is started with none, whatever its agent and its host say", { timeout: 200_000 }, async (t) => {
@@ -1054,7 +1104,8 @@ async function writesWhileOneWaits(at, a, stands, goesOn, more = {}) {
   const told = () => at.hook.got.map((one) => one.sent).filter((one) => one.made_by_run && one.run_id === at.lead);
   const wake = () => at.store.triggers.get(teamWakeId(at.lead));
   at.host.news = REST;
-  await follow(at.api, await at.worker("other"), ["completed"], { deadlineMs: 60_000 });
+  const other = await at.worker("other");
+  await follow(at.api, other, ["completed"], { deadlineMs: 60_000 });
   await until(async () => (await at.tick(), (await wake()).disabled?.reason === WAKE_RESTS), 60_000, "the lead's wake rests");
   at.host.news = undefined;
   const before = told().length;
@@ -1064,11 +1115,15 @@ async function writesWhileOneWaits(at, a, stands, goesOn, more = {}) {
   const { enabled, disabled } = await wake();
   assert.deepEqual([enabled, disabled], [stands, null]);
   for (let n = 0; n < 3; n++) (await sleep(1_000), await at.tick());
-  assert.equal(told().length, before, "the wait is no news");
+  // The other's end may be told now: where the wake was put to rest before it, the lead has not heard of it. Its message
+  // says who waits, too: that is no news of the wait.
+  const says = (words) => told().slice(before).filter((one) => one.input.content.includes(words)).length;
+  const waitAlone = () => told().slice(before).map((one) => one.input.content).filter((words) => words.includes("waits for its person") && !words.includes(`Run ${other} ended: completed.`));
+  assert.deepEqual(waitAlone(), [], "the wait is no news");
   await goesOn();
-  await until(async () => (await at.tick(), told().length > before), 60_000, "the lead hears of its end");
+  await until(async () => (await at.tick(), says(`Run ${a} ended: completed.`) > 0), 60_000, "the lead hears of its end");
   for (let n = 0; n < 3; n++) (await sleep(1_000), await at.tick());
-  assert.deepEqual(told().slice(before).map((one) => one.input.content.includes(`Run ${a} ended: completed.`)), [true], "once");
+  assert.deepEqual([says(`Run ${a} ended: completed.`), waitAlone()], [1, []], "once");
 }
 
 test("a lead whose person writes while a worker waits at its cap hears nothing of the wait, and of the worker's end once", { timeout: 300_000 }, async (t) => {

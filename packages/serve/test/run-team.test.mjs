@@ -722,7 +722,8 @@ test("a wake left between the two halves of its lead's stop opens no worker: at 
       return rows;
     } });
     assert.deepEqual(await one.call({ action: "stop", name }, { deps: { store: over(one.store(), { triggers }) } }), { stopped: name });
-    assert.equal(reads, 2);
+    // Twice for the stop itself, once for its answer: which others wait for their person.
+    assert.equal(reads, 3);
   };
   const [a, b] = [await one.worker("a"), await one.worker("b")];
   for (const run of [a, b]) await one.is(run);

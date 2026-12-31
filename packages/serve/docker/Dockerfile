@@ -30,7 +30,8 @@ RUN sh /usr/local/sbin/install-node.sh "$NODE_VERSION" "$NODE_SIGNER" "$NODE_REL
 # a published advisory; 11.21.3 bundles 5.0.12 and 6.29.1. The server's npm installs a harness on first use
 # (src/harness-install.ts), so it stays in the image. Its tarball is pinned by sha256 and bundles every dependency, so the
 # install fetches nothing (--offline).
-ADD --checksum=sha256:ee5fc68e724c4bdba38db9d96d9c661d4e736e4be7001ae44d2fbbaa52159514 https://registry.npmjs.org/npm/-/npm-11.21.3.tgz /tmp/npm.tgz
+COPY packages/serve/docker/fetch-pinned.sh /usr/local/sbin/fetch-pinned.sh
+RUN sh /usr/local/sbin/fetch-pinned.sh https://registry.npmjs.org/npm/-/npm-11.21.3.tgz /tmp/npm.tgz ee5fc68e724c4bdba38db9d96d9c661d4e736e4be7001ae44d2fbbaa52159514
 RUN PATH="/opt/node/bin:$PATH" npm install --global --prefix /opt/node --offline --ignore-scripts --no-audit --no-fund /tmp/npm.tgz >/dev/null \
  && rm /tmp/npm.tgz \
  && [ "$(PATH="/opt/node/bin:$PATH" npm --version)" = 11.21.3 ]
@@ -42,8 +43,12 @@ RUN PATH="/opt/node/bin:$PATH" npm install --global --prefix /opt/node --offline
 # index); the phoned stage takes it from here.
 FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS android
 COPY --from=eclipse-temurin:17.0.21_9-jdk@sha256:5465815640e10433422217335e15a523a3e57021a1f2ae0fc3849380d237979f /opt/java/openjdk /opt/jdk-17
-ADD --checksum=sha256:0988cacad01b38a18a47bac14a0695f246bc76c1b06c0eeb8eb0dc825ab0c8e0 https://dl.google.com/android/repository/platform-35_r02.zip /tmp/platform.zip
-ADD --checksum=sha256:bd3a4966912eb8b30ed0d00b0cda6b6543b949d5ffe00bea54c04c81e1561d88 https://dl.google.com/android/repository/build-tools_r35_linux.zip /tmp/build-tools.zip
+RUN apt-get update -qq \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ca-certificates curl >/dev/null \
+ && rm -rf /var/lib/apt/lists/*
+COPY packages/serve/docker/fetch-pinned.sh /usr/local/sbin/fetch-pinned.sh
+RUN sh /usr/local/sbin/fetch-pinned.sh https://dl.google.com/android/repository/platform-35_r02.zip /tmp/platform.zip 0988cacad01b38a18a47bac14a0695f246bc76c1b06c0eeb8eb0dc825ab0c8e0
+RUN sh /usr/local/sbin/fetch-pinned.sh https://dl.google.com/android/repository/build-tools_r35_linux.zip /tmp/build-tools.zip bd3a4966912eb8b30ed0d00b0cda6b6543b949d5ffe00bea54c04c81e1561d88
 RUN install -d /tmp/x /opt/android-sdk/platforms /opt/android-sdk/build-tools/35.0.0/lib && cd /tmp/x \
  && /opt/jdk-17/bin/jar xf /tmp/platform.zip android-35/android.jar android-35/core-for-system-modules.jar \
  && /opt/jdk-17/bin/jar xf /tmp/build-tools.zip android-15/lib/d8.jar \
@@ -264,6 +269,8 @@ RUN node /tmp/lay/packages/serve/docker/lay-packages.mjs /tmp/packed /src \
       $(node --input-type=module -e 'console.log((await import("/tmp/lay/scripts/pack-packages.mjs")).PACKED_DIRECTORIES.join(" "))') \
  && rm -rf /tmp/packed /tmp/lay
 COPY packages/serve/docker packages/serve/docker
+# The build stages' downloader, which the finished image has no use for.
+RUN rm packages/serve/docker/fetch-pinned.sh
 COPY packages/serve/scripts/dial-conformance.mjs packages/serve/scripts/bake-harnesses.mjs packages/serve/scripts/bundle-runner.mjs packages/serve/scripts/compile-runner.mjs packages/serve/scripts/
 # dial-conformance.mjs, bundle-runner.mjs and compile-runner.mjs ask scripts/is-main.mjs whether they are the command: the one file of the
 # repository's scripts/ the image keeps.
@@ -285,12 +292,12 @@ FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f0
 ARG TARGETARCH
 ARG PLATFORM_TOOLS_ZIP=https://dl.google.com/android/repository/platform-tools_r35.0.2-linux.zip
 ARG PLATFORM_TOOLS_SHA256=acfdcccb123a8718c46c46c059b2f621140194e5ec1ac9d81715be3d6ab6cd0a
+COPY packages/serve/docker/fetch-pinned.sh /usr/local/sbin/fetch-pinned.sh
 RUN install -d /opt/adb \
  && if [ "$TARGETARCH" = amd64 ]; then \
       apt-get update -qq \
       && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ca-certificates curl unzip >/dev/null \
-      && curl -fsSL -o /tmp/platform-tools.zip "$PLATFORM_TOOLS_ZIP" \
-      && echo "$PLATFORM_TOOLS_SHA256  /tmp/platform-tools.zip" | sha256sum -c - \
+      && sh /usr/local/sbin/fetch-pinned.sh "$PLATFORM_TOOLS_ZIP" /tmp/platform-tools.zip "$PLATFORM_TOOLS_SHA256" \
       && unzip -q -j /tmp/platform-tools.zip platform-tools/adb -d /opt/adb \
       && /opt/adb/adb version | grep -q '^Version 35\.0\.2-'; \
     fi
@@ -304,11 +311,11 @@ ARG TARGETARCH
 ARG DOCKER_VERSION=29.10.1
 ARG DOCKER_SHA256_AMD64=061642059fa7f2ed9b2f04a327a951cff4249585cf04b2661c2a6539197c9962
 ARG DOCKER_SHA256_ARM64=a38c8a9ef6d17bce07499bfd3a3688542274769dc3b4f75c06ea2705fe65053e
+COPY packages/serve/docker/fetch-pinned.sh /usr/local/sbin/fetch-pinned.sh
 RUN case "$TARGETARCH" in amd64) a=x86_64 s="$DOCKER_SHA256_AMD64" ;; arm64) a=aarch64 s="$DOCKER_SHA256_ARM64" ;; *) echo "no Docker client for $TARGETARCH" >&2; exit 1 ;; esac \
  && apt-get update -qq \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ca-certificates curl >/dev/null \
- && curl -fsSL -o /tmp/docker.tgz "https://download.docker.com/linux/static/stable/$a/docker-$DOCKER_VERSION.tgz" \
- && echo "$s  /tmp/docker.tgz" | sha256sum -c - \
+ && sh /usr/local/sbin/fetch-pinned.sh "https://download.docker.com/linux/static/stable/$a/docker-$DOCKER_VERSION.tgz" /tmp/docker.tgz "$s" \
  && install -d /opt/docker \
  && tar -xzf /tmp/docker.tgz -C /opt/docker --strip-components=1 docker/docker \
  && /opt/docker/docker --version | grep -qF "Docker version $DOCKER_VERSION, "
@@ -323,16 +330,13 @@ RUN case "$TARGETARCH" in amd64) a=x86_64 s="$DOCKER_SHA256_AMD64" ;; arm64) a=a
 FROM --platform=$BUILDPLATFORM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS ffmpeg
 ARG BUILDARCH
 ARG TARGETARCH
-# Fetched by curl, five tries with a pause: ADD has one, and a connection its server drops fails the whole build.
 RUN apt-get update -qq \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ca-certificates curl >/dev/null \
- && rm -rf /var/lib/apt/lists/* \
- && curl -fsSL --proto '=https' --proto-redir '=https' --retry 4 --retry-delay 5 --retry-all-errors --connect-timeout 30 \
-      -o /tmp/ffmpeg.tar.xz https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz \
- && echo "8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e  /tmp/ffmpeg.tar.xz" | sha256sum -c - \
- && chmod 600 /tmp/ffmpeg.tar.xz
-ADD --checksum=sha256:de68ca43d0c6e09baeb86a38ed5cde86b0a84a21d6babcc569804201dc9df133 https://snapshot.debian.org/archive/debian/20261101T000000Z/pool/main/x/x264/x264_0.165.3223%2Bgit20250910.0480cb0.orig.tar.xz /tmp/x264.tar.xz
-ADD --checksum=sha256:4f11c512053d7bab8d9e9b89bde3575add3e4c50a383b42ef6cb837035fc5a7c https://github.com/madler/zlib/releases/download/v1.4/zlib-1.4.tar.xz /tmp/zlib.tar.xz
+ && rm -rf /var/lib/apt/lists/*
+COPY packages/serve/docker/fetch-pinned.sh /usr/local/sbin/fetch-pinned.sh
+RUN sh /usr/local/sbin/fetch-pinned.sh https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz /tmp/ffmpeg.tar.xz 8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e
+RUN sh /usr/local/sbin/fetch-pinned.sh https://snapshot.debian.org/archive/debian/20261101T000000Z/pool/main/x/x264/x264_0.165.3223%2Bgit20250910.0480cb0.orig.tar.xz /tmp/x264.tar.xz de68ca43d0c6e09baeb86a38ed5cde86b0a84a21d6babcc569804201dc9df133
+RUN sh /usr/local/sbin/fetch-pinned.sh https://github.com/madler/zlib/releases/download/v1.4/zlib-1.4.tar.xz /tmp/zlib.tar.xz 4f11c512053d7bab8d9e9b89bde3575add3e4c50a383b42ef6cb837035fc5a7c
 RUN case "$TARGETARCH" in amd64) t=x86_64-linux-gnu a=x86_64 ;; arm64) t=aarch64-linux-gnu a=aarch64 ;; *) echo "no ffmpeg for $TARGETARCH" >&2; exit 1 ;; esac \
  && cross="" && if [ "$BUILDARCH" != "$TARGETARCH" ]; then cross="gcc-$(echo "$t" | tr _ -) libc6-dev-$TARGETARCH-cross"; fi \
  && apt-get update -qq \
