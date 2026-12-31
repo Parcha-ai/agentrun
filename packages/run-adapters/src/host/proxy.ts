@@ -2498,7 +2498,7 @@ function prepareNote({
   outputTokensAsked: number | undefined;
   outputTokensLeast: number | undefined;
   /** What the request's record would keep of its size and where it was asked (NoteRequest). */
-  recorded: Pick<NoteRequest, "inputSize" | "conversation" | "thread" | "cachedByRecord">;
+  recorded: Pick<NoteRequest, "inputSize" | "inputByProvider" | "conversation" | "thread" | "cachedByRecord">;
   taken: { note?: string };
   say: MeasureLog;
 }) {
@@ -3043,7 +3043,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         policy, hooks, asked, eligible: !route.free && asked === model && host === undefined && answering && !policy.summarises?.(body),
         body, sent, measuring, byteBound, inputTokensMax, inputTokensCached, inputTokensCachedUntil,
         outputTokensAsked, outputTokensLeast, taken, say,
-        recorded: { ...(cachedByRecord === undefined ? {} : { cachedByRecord }), ...(inputSize === undefined ? {} : { inputSize }), ...(conversation === undefined ? {} : { conversation }), ...(billedKey === asked ? {} : { thread: billedKey.slice(asked.length + 1) }) },
+        recorded: { ...(cachedByRecord === undefined ? {} : { cachedByRecord }), ...(counted === undefined ? {} : { inputByProvider: true as const }), ...(inputSize === undefined ? {} : { inputSize }), ...(conversation === undefined ? {} : { conversation }), ...(billedKey === asked ? {} : { thread: billedKey.slice(asked.length + 1) }) },
       });
       if (prepared) ({ body, sent, plainPair, inputTokensMax, inputTokensMaxWithoutNote } = prepared);
       // With a note, its size is the body's as sent; a local count grows by the bytes the note adds to the bound.
@@ -3073,6 +3073,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         ...(cachedByRecord === undefined ? {} : { cachedByRecord }),
         ...(plainPair ? { noted: true as const, ...(inputTokensMaxWithoutNote === undefined ? {} : { inputTokensMaxWithoutNote }) } : {}),
         ...(inputSize === undefined ? {} : { inputSize }),
+        ...(counted === undefined ? {} : { inputByProvider: true as const }),
         ...(plainPair && inputSizeWithoutNote ? { inputSizeWithoutNote } : {}),
         ...(inputMark === undefined ? {} : { inputMark }),
         ...(billedKey === asked ? {} : { thread: billedKey.slice(asked.length + 1) }),

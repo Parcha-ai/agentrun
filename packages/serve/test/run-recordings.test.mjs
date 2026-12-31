@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
+import { recordingsFolder } from "../dist/workspace/paths.js";
 import { follow, runDir, serve, startRun } from "./support.mjs";
 
 const { recordingsOf } = await import("../dist/run-recordings.js");
@@ -217,8 +218,8 @@ test("the run view lists a run's recordings, the files route serves one ranged a
   await follow(api, run_id, ["completed"]);
   assert.deepEqual((await api("GET", `/runs/${run_id}`)).body.recordings, [], "an agent that doesn't record lists none");
   const bytes = fmp4([[1000, 1000], [1000]]);
-  await mkdir(join(runDir(data, run_id), "recordings"));
-  await writeFile(join(runDir(data, run_id), "recordings", `${TAG}.mp4`), bytes);
+  await mkdir(recordingsFolder(data, "plain", run_id), { recursive: true });
+  await writeFile(join(recordingsFolder(data, "plain", run_id), `${TAG}.mp4`), bytes);
   // The agent's own folder of that name, in work/: the path is the run's recordings, so it is neither listed nor served.
   await mkdir(join(runDir(data, run_id), "work", "recordings"));
   await writeFile(join(runDir(data, run_id), "work", "recordings", "mine.txt"), "the agent's");

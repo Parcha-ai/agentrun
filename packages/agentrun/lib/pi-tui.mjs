@@ -7,7 +7,7 @@
 // At each attach (the first, and each again after the connection went) the screen is drawn anew from the history the
 // run sends first, and the live messages after it are drawn on top. A typed line enters the chat only when the run sends it
 // back, as it sends a line from the console, MCP or another terminal: a separate preview shows what is
-// still on its way.
+// still on its way. A history the run could not read is asked for again on a new connection (UNREAD_TRIES).
 //
 // A run paused with nothing to do leaves the TUI open and undialed: Enter wakes it (a message typed is sent once it is
 // back), as a message from elsewhere does. Only that Enter's dial asks the server to wake it.
@@ -30,6 +30,7 @@ export const NOT_OFFERED = "agentrun: the run decides this itself. From this ter
 const TALK_CUT = "agentrun: older parts of this conversation are left out";
 const TALK_UNREAD = "agentrun: the conversation before this question was not read";
 const NOT_SENT = "agentrun: your message was not sent: the run asks you something first. It is back in the editor.";
+const TAKEN_BACK = "Your message was not sent.";
 const COMPLETED_NOTICE = "agentrun: the run has ended. Its conversation is kept; send a message to go on with it.";
 
 /** A call can supply both forms. In a pending question the single string is already a summary of the list. */
@@ -106,10 +107,16 @@ const RUN_DECIDES = new Set(["model", "thinking", "compact", "settings", "scoped
 export const REDIAL = new Set([1001, 1005, 1006, 1011, 1012, 1013, 1014]);
 /** The longest wait between dials while the run's attach closes before it sends a history. */
 const REDIAL_MAX_MS = 5_000;
+/** The dials in a row for a history the run could not read, how long such a connection stays open for the answers to what
+ *  was sent on it, and how it ends then: let go by the TUI, and dialed again as a lost one is (REDIAL). */
+const UNREAD_TRIES = 3;
+const UNREAD_ACK_MS = 5_000;
+const UNREAD_CLOSE = { code: 1012, reason: "" };
 /** How long a kept stop waits for the run's answer before it is given up. */
 const STOP_CHECK_MS = 5_000;
 /** What a message still waiting on the run's answer gets when the connection goes. */
 const LOST = "agentrun: the connection to the run was lost before it answered; it may still have taken this message, so look for its reply before sending it again";
+const HAS_IT = "agentrun: the run has your message.";
 /** The footer of a run paused with nothing to do. */
 const PAUSED_LINK = "paused, press Enter to wake it";
 
@@ -176,8 +183,10 @@ export function commandFor(text, { working = false, followUp = false } = {}) {
   // pi's `!command` runs a command beside pi: here that is the run's sandbox, which takes commands from its agent alone.
   if (trimmed.startsWith("!")) return { refused: NOT_OFFERED };
   const name = /^\/([^\s/]+)(?:\s|$)/.exec(trimmed)?.[1];
-  if (name === "exit") return { local: "quit" };
-  if (COMMANDS.some((command) => command.name === name)) return { local: name };
+  // This terminal's own commands take no words: a line with more on it is a message.
+  const alone = trimmed === `/${name}`;
+  if (alone && name === "exit") return { local: "quit" };
+  if (alone && COMMANDS.some((command) => command.name === name)) return { local: name };
   if (name === "changelog") return { refused: "agentrun pi does not show Pi's changelog." };
   if (NEW_RUN_COMMANDS.has(name)) return { refused: NEW_RUN };
   if (RUN_DECIDES.has(name)) return { refused: NOT_OFFERED };
@@ -541,6 +550,12 @@ export class PiScreen {
      *  messages is drawn. */
     this.lost = undefined;
     this.mine = new Map();
+    /** The messages sent on the socket: `before`, how often its words were drawn when it was sent (Infinity until a
+     *  history is read, if the last one could not be); `ahead`, how many with the same words were still out then, less
+     *  those refused since; `lost`, the warning said when its answer went with the connection. */
+    this.out = [];
+    /** The last history could not be read, so `mine` does not count the earlier messages. */
+    this.unread = false;
     /** The messages sent here whose turn has not been seen to begin, in order; `stopped` once an Esc
      *  was sent for one, `drawn` once the run sent one back. */
     this.unbegun = [];
@@ -563,6 +578,8 @@ export class PiScreen {
      *  question about to be shown. */
     this.promise = [];
     this.gaveBack = false;
+    /** Esc took a waiting message back while no history was drawn: the next one, which clears the chat, says so again. */
+    this.takenBack = false;
     /** Whether the conversation was drawn from the run's timeline. */
     this.talked = false;
     this.n = 0;
@@ -570,7 +587,7 @@ export class PiScreen {
 
     this.editor.onSubmit = (text) => this.submit(text, false);
     this.editor.onAction("app.message.followUp", () => {
-      const text = this.editor.getText();
+      const text = this.editor.getExpandedText();
       this.editor.setText("");
       this.submit(text, true);
     });
@@ -579,7 +596,8 @@ export class PiScreen {
       // still winds down: the run keeps the stop for it. One the turn has read already was stopped with it.
       const turn = this.working && !this.stopped;
       const next = turn ? undefined : this.unbegun.find((one) => !one.stopped && !(this.working && one.drawn));
-      if (this.stopRequest?.kept || (turn ? this.stopRequest : !next)) return;
+      // With neither left to stop, the Esc is the waiting message's.
+      if (this.stopRequest?.kept || (turn ? this.stopRequest : !next)) return this.takeBack();
       const text = next?.text ?? this.lastUser;
       // Keep the target across history(), which replaces both mine and unbegun.
       const copies = (this.mine.get(text) ?? 0) + (next && !next.drawn ? 1 : 0);
@@ -715,8 +733,9 @@ export class PiScreen {
     const request = this.stopRequest;
     request.settled = false;
     const answer = await Promise.race([this.send({ type: "get_state" }), sleep(STOP_CHECK_MS, { late: true }, { ref: false })]);
-    // The connection went: the next history asks anew. Or it was decided meanwhile: a park (pause), a second history's answer.
-    if (answer.disconnected || this.stopRequest !== request || !request.kept) return;
+    // The connection went, or a history on it was not read: the next one asks anew. Or it was decided meanwhile: a park
+    // (pause), a second history's answer.
+    if (answer.disconnected || !this.synced || this.stopRequest !== request || !request.kept) return;
     this.decideStop(request, unread || answer.late === true);
     this.sendQueued();
   }
@@ -751,8 +770,20 @@ export class PiScreen {
 
   /** A line saying a waiting message goes in later, taken back if a question keeps the message here (pause). */
   promised(line) {
+    this.takenBack = false;
     this.say(line);
     this.promise = this.chat.children.slice(-2);
+  }
+
+  /** The message that waits for this connection is not sent: its words go back to the editor, and its line goes. */
+  takeBack() {
+    if (!this.queued) return;
+    const { text } = this.queued;
+    this.queued = undefined;
+    for (const line of this.promise) this.chat.removeChild(line);
+    this.restore(text);
+    this.say(TAKEN_BACK);
+    this.takenBack = !this.synced;
   }
 
   /** Why a message sent by POST did not go in, or is not known to have. */
@@ -762,11 +793,11 @@ export class PiScreen {
   /** A message is kept for the server's wait, said in `line`, until it is sent once more (no `line`). `lost`: an earlier
    *  send of it got no answer, so the run may have it. */
   keep(line, lost) { this.kept = line === undefined ? undefined : lost ? "unsure" : "unsent"; if (line) this.say(line, "warning"); }
-  restore(text) { if (text) this.editor.setText([text, this.editor.getText()].filter(Boolean).join("\n")), this.ui.requestRender(); }
+  restore(text) { if (text) this.editor.setText([text, this.editor.getExpandedText()].filter(Boolean).join("\n")), this.ui.requestRender(); }
 
   /** A refused message's words go back above what was typed meanwhile, and below those refused just before it. */
   giveBack(text) {
-    const now = this.editor.getText();
+    const now = this.editor.getExpandedText();
     const above = this.refused && (now === this.refused || now.startsWith(`${this.refused}\n`)) ? this.refused : "";
     this.refused = above ? `${above}\n${text}` : text;
     this.editor.setText(above ? this.refused + now.slice(above.length) : [text, now].filter(Boolean).join("\n"));
@@ -781,7 +812,10 @@ export class PiScreen {
     // What was said of the last one is over: it is not said again under the next history.
     this.held = this.held.filter((line) => line !== this.saidOf);
     this.lost = undefined;
+    // Sent again by POST: an arrival of these words no longer answers the warning.
+    this.out = this.out.filter((one) => !(one.lost && one.text === text));
     this.sending = text;
+    this.takenBack = false;
     return { text, raw, key, asked, had, park: mode, id, at };
   }
 
@@ -799,13 +833,24 @@ export class PiScreen {
 
   /** The lost message is drawn, once more than before it was sent: its words leave the editor, and are new from here on. */
   seen() {
+    for (const one of this.out.filter((one) => one.lost && this.holds(one))) {
+      this.out.splice(this.out.indexOf(one), 1);
+      const at = this.held.indexOf(one.lost);
+      if (at >= 0) this.held.splice(at, 1);
+      this.say(HAS_IT);
+    }
     if (!this.lost || (this.mine.get(this.lost.text) ?? 0) <= this.lost.had) return;
     const { text } = this.lost;
     this.lost = undefined;
     this.held = this.held.filter((line) => line !== this.saidOf);
     if (this.queued?.text.trim() === text) this.queued = undefined;
-    if (this.editor.getText().trim() === text) this.editor.setText("");
-    this.say("agentrun: the run has your message.");
+    if (this.editor.getExpandedText().trim() === text) this.editor.setText("");
+    this.say(HAS_IT);
+  }
+
+  /** Whether the conversation drawn holds this message of `out`. */
+  holds({ text, before, ahead }) {
+    return (this.mine.get(text) ?? 0) > before + ahead;
   }
 
   /** The link's state: attaching, attached, reconnecting (the run away), or a phase the dial says. */
@@ -830,6 +875,13 @@ export class PiScreen {
   drawStatus() {
     this.status.setText(this.working ? DIM("Working. Esc stops the turn; Enter steers it.") : "");
     this.ui.requestRender();
+  }
+
+  /** The history could not be read and the run is dialed again: the screen stays as it is, and nothing typed is sent
+   *  until the next one. */
+  readAgain() {
+    this.synced = false;
+    this.setLink(this.attached || this.talked ? "reconnecting" : "attaching");
   }
 
   /** The connection went: the editor stays, and nothing is sent until the next history is drawn. */
@@ -960,11 +1012,25 @@ export class PiScreen {
     this.previews.addChild(preview);
     this.ui.requestRender();
     const sent = { text: inert(asked.send.message).trim(), preview };
+    sent.before = this.unread ? Infinity : this.mine.get(sent.text) ?? 0;
+    // An answered message that is drawn is done with, whatever its words: a long connection keeps none of them.
+    this.out = this.out.filter((one) => !((one.lost && one.text === sent.text) || (one.answered && this.holds(one))));
+    sent.ahead = this.out.filter((one) => one.text === sent.text && !this.holds(one)).length;
+    this.out.push(sent);
     this.unbegun.push(sent);
     this.send(asked.send).then((answer) => {
       // Acceptance can precede both the echo and the queue update.
-      if (!answer.error) return;
+      if (!answer.error) return void (sent.answered = true);
       this.previews.removeChild(preview);
+      if (answer.lostAck) {
+        sent.lost = inertPlain(answer.error.message);
+        // The history can be drawn before the loss is told.
+        if (this.synced && this.holds(sent)) return this.seen();
+      } else {
+        // Refused, it will never be drawn: those sent after it wait for one copy less.
+        for (const one of this.out.slice(this.out.indexOf(sent) + 1)) if (one.text === sent.text && one.ahead) one.ahead--;
+        this.out = this.out.filter((one) => one !== sent);
+      }
       if (!answer.disconnected) {
         this.unbegun = this.unbegun.filter((one) => one !== sent);
         if (this.stopRequest?.next === sent) this.stopRequest = undefined;
@@ -1063,7 +1129,10 @@ export class PiScreen {
     this.asks = [];
     this.pending.clear();
     this.tools.clear();
+    // Counted before the chat is cleared: an answered message that is drawn is done with.
+    this.out = this.out.filter((one) => !(one.answered && this.holds(one)));
     this.mine.clear();
+    this.unread = typeof frame.error === "string";
     this.lastUser = undefined;
     this.stopped = false;
     this.previews.clear();
@@ -1096,9 +1165,13 @@ export class PiScreen {
       }));
     }
     this.seen();
+    // A history can hold fewer of the earlier copies (a cut one does); one that could not be read says nothing.
+    if (!this.unread) for (const one of this.out) one.before = Math.min(one.before, this.mine.get(one.text) ?? 0);
     // Its first copy may still be on the way: one more than this history has.
     if (this.lost) this.lost.had = Math.min(this.lost.had, this.mine.get(this.lost.text) ?? 0);
     for (const text of this.held.splice(0)) this.say(text, "error");
+    if (this.takenBack) this.say(TAKEN_BACK);
+    this.takenBack = false;
     this.setLink("attached");
     this.drawStatus();
     if (this.stopRequest?.kept) void this.replayStop(typeof frame.error === "string");
@@ -1249,7 +1322,8 @@ export class PiScreen {
  *
  * `attach({ say, signal })` opens the run's attach WebSocket (`/v2/runs/{run_id}/attach/pi` with the person's key in
  * its header) and resolves it: anything with send, close, readyState and addEventListener, as Node's WebSocket. It is
- * called at the start and again after each close the TUI redials at (REDIAL), and the run sends a fresh history on each.
+ * called at the start, again after each close the TUI redials at (REDIAL) and after a history the run could not read
+ * (UNREAD_TRIES), and the run sends a fresh history on each.
  * It may wait for the run first, saying its phase with `say(phase)` (drawn in the footer), and is called off with
  * `signal` when the TUI ends (a socket it resolves after that is closed). Its throw ends the TUI: it throws at a
  * refused handshake (401, 403) itself, since Node's WebSocket closes a socket refused before it opened with 1006, which
@@ -1300,6 +1374,12 @@ export async function runPiTui({ runId, back, attach, post, terminal = new T.Pro
   let turn = 0;
   /** Whether the read before said completed while a connection stood open. */
   let over = false;
+  /** The dials in a row made for a history the run could not read; a history that was read sets it back. */
+  let tries = 0;
+  /** The open connection: whether it brought a history that was read, and, once one of its could not be, the timer that
+   *  ends the wait for its commands' answers. */
+  let read = false;
+  let unread;
   const pause = (mode = "paused", info = {}) => {
     if (waking || leaving) return;
     if (parked && screen.park?.mode === mode && screen.parkId === (info.id ?? mode) && !info.answer) return;
@@ -1386,8 +1466,20 @@ export async function runPiTui({ runId, back, attach, post, terminal = new T.Pro
     if (typeof frame.ack === "string") {
       const resolve = waiting.get(frame.ack);
       waiting.delete(frame.ack);
-      return void resolve?.(frame);
+      resolve?.(frame);
+      if (unread && !waiting.size) drop?.(UNREAD_CLOSE);
+      return;
     }
+    // About to be let go: nothing else it says is drawn, the next history has it.
+    if (unread) return;
+    if (typeof frame.error === "string" && tries < UNREAD_TRIES) {
+      tries++;
+      screen.readAgain();
+      unread = setTimeout(() => drop?.(UNREAD_CLOSE), UNREAD_ACK_MS);
+      if (!waiting.size) drop?.(UNREAD_CLOSE);
+      return;
+    }
+    if (Array.isArray(frame.history) && typeof frame.error !== "string") (tries = 0), (read = true);
     try {
       screen.frame(frame);
     } catch {
@@ -1429,20 +1521,23 @@ export async function runPiTui({ runId, back, attach, post, terminal = new T.Pro
       }
       turn++;
       socket = ws;
+      read = false;
+      unread = undefined;
       ws.addEventListener("message", (event) => socket === ws && typeof event.data === "string" && onFrame(event.data));
       ws.addEventListener("error", () => {});
       const { code, reason } = await new Promise((resolve) => {
         ws.addEventListener("close", (event) => resolve({ code: event.code, reason: event.reason }));
-        drop = () => resolve(RUN_PAUSED);
+        drop = (how = RUN_PAUSED) => resolve(how);
       });
       drop = undefined;
       socket = undefined;
-      const drew = screen.synced;
+      clearTimeout(unread);
+      const drew = screen.synced || read;
       const paused = !leaving && code === RUN_PAUSED.code && reason === RUN_PAUSED.reason;
       const again = !leaving && REDIAL.has(code);
       // Detached first, so what the waiting messages are told is said again under the next history.
       if (paused && !parked) pause();
-      else if (again) screen.detached("reconnecting");
+      else if (again && !unread) screen.detached("reconnecting");
       for (const resolve of waiting.values()) resolve({ disconnected: true, lostAck: true, error: { message: LOST } });
       waiting.clear();
       if (leaving) return;
@@ -1452,6 +1547,7 @@ export async function runPiTui({ runId, back, attach, post, terminal = new T.Pro
         continue;
       }
       if (!again) return void finished({ closed: { code, reason } });
+      if (unread) ws.close(1000);
       // Again soon after a connection that drew its history; slower each time one closes before it does.
       delay = drew ? redialMs : Math.min(delay * 2, REDIAL_MAX_MS);
       await sleep(delay, undefined, { signal: off.signal }).catch(() => undefined);
@@ -1467,6 +1563,7 @@ export async function runPiTui({ runId, back, attach, post, terminal = new T.Pro
   leaving = true;
   off.abort();
   clearTimeout(opening?.timer);
+  clearTimeout(unread);
   for (const [signal, onSignal] of signals) process.off(signal, onSignal);
   socket?.close(1000);
   await screen.stop();

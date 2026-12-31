@@ -29,6 +29,9 @@ export interface DeviceKindSpec<Asks extends object = object> {
   check(given: Json, asks: Asks): GivenIssue | undefined;
   /** What the agent reads. */
   line(given: Json, asks: Asks): string;
+  /** What the agent reads under an answer that gave nothing of this kind, where words must not count for it: made by the
+   *  server from what the answer carries, never from what it says. */
+  readonly otherwise?: string;
   /** A run it was given to is its people's alone from then on: it is not exported and nothing is learned from it. In words,
    *  what such a run was given. */
   readonly stays?: string;

@@ -171,9 +171,10 @@ esac
   });
 }
 
-test("a claim that finds the run's folders shut by its last slot (a runner that ended before giving them back) takes them back before it lays anything, and the run completes", { timeout: 90_000 }, async (t) => {
+test("a claim that finds the run's folders shut by its last slot (a runner that ended before giving them back) takes them back before it lays anything, and the run completes; its recordings stay the server's", { timeout: 90_000 }, async (t) => {
   const { FAUX, startInProcessRunner } = await import("./support.mjs");
   const { runTops } = await import("../dist/runner/run-child-host.js");
+  const { recordingsFolder } = await import("../dist/workspace/paths.js");
   const dir = scratchDir("runas-resume-");
   const helper = join(dir, "agentrun-runas");
   // The image's helper, stood in for: every call logged; `own runner` reopens what it is given (the server's user owns
@@ -187,6 +188,9 @@ test("a claim that finds the run's folders shut by its last slot (a runner that 
   const [top] = runTops(server.data, "resumed", runId);
   mkdirSync(join(top, "work"), { recursive: true });
   chmodSync(top, 0o000);
+  const recordings = recordingsFolder(server.data, "resumed", runId);
+  mkdirSync(recordings, { recursive: true, mode: 0o700 });
+  writeFileSync(join(recordings, "desktop.mp4"), "a video");
   const lines = [];
   // The runner stopped and the folder opened again here, before serve()'s own teardown (its after-hook runs first).
   const close = await startInProcessRunner(server.data, { faux: FAUX, mcpOwn: server.own, childRuns: { isolation: { kind: "uid", helper, first: 0, slots: 1 }, log: (line) => void lines.push(line) } });
@@ -197,9 +201,13 @@ test("a claim that finds the run's folders shut by its last slot (a runner that 
     await close();
     chmodSync(top, 0o700);
   }
-  const asked = readFileSync(join(dir, "log"), "utf8").trim().split("\n").map((line) => line.split(" ").slice(0, 2).join(" "));
+  const calls = readFileSync(join(dir, "log"), "utf8").trim().split("\n");
+  const asked = calls.map((line) => line.split(" ").slice(0, 2).join(" "));
   assert.deepEqual(asked.slice(0, 4), ["reap 0", "own runner", "own 0", "run 0"], "taken back before the slot is given its folders and run");
   assert.deepEqual(asked.slice(-2), ["reap 0", "own runner"], "given back at the run's end");
+  assert.ok(calls[1].split(" ").includes(recordings), `the recordings are the server's before the run starts: ${calls[1]}`);
+  assert.deepEqual(calls.filter((line) => line.startsWith("own 0 ") && line.includes(join(server.data, "recordings"))), [], "no slot is given the recordings");
+  assert.equal(statSync(join(server.data, "recordings")).mode & 0o077, 0, "nor opened to it");
 });
 
 test("where runs have users of their own, a claude-agent run on AgentRun's own Claude Code login folder with no model_key of its own is claimed and handed to the helper as a run of its slot's user, the login's token in none of its arguments: never refused, never a hang", { timeout: 90_000 }, async (t) => {
