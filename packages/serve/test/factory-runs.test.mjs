@@ -421,7 +421,8 @@ test("needs_person reads one question beside 200 current stops, and rechecks sta
   await keep("stop-1", { kind: "stopped", reason: "login_required" });
   await keep("stop-2", { kind: "stopped", broke_off: true });
   await keep("stop-3", { kind: "stopped" }, clock.now);
-  assert.deepEqual((await store.runs.list({ scope: "needs_person" })).map(row => row.id), ["stop-3", "stop-2", "stop-1", "ask"]);
+  await keep("stop-4", { kind: "stopped", pause: "question", question: "Which file?" });
+  assert.deepEqual((await store.runs.list({ scope: "needs_person" })).map(row => row.id), ["stop-4", "stop-3", "stop-2", "stop-1", "ask"]);
 });
 
 test("needs_person stops after five reads and continues after the last candidate even on empty and short pages", async (t) => {

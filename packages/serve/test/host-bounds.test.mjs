@@ -54,7 +54,8 @@ import { pullSource } from "../dist/wake-pull-request.js";
 import { connectionSource } from "../dist/wake-connection.js";
 import { filePartAnswer, listAnswer, readAnswer } from "../dist/team-answer.js";
 import { TEAM_AGENTS_MAX } from "../dist/team-list.js";
-import { TEAM_MESSAGES_MAX, TEAM_STARTS_MAX } from "../dist/team.js";
+import { TEAM_TOPS } from "../dist/env-switch.js";
+import { teamMessagesMax } from "../dist/team.js";
 import { saved, teamRegistration } from "../dist/team-tool.js";
 import { FILE_LIST_CAP } from "../dist/run-files.js";
 import { calendarError, calendarRegistrations, calendarText } from "../dist/calendar/tools.js";
@@ -151,21 +152,23 @@ test("every host tool's largest result is within the host's result bound, which 
   for (const tail of [Buffer.alloc(24 * 1024, 0xff), Buffer.alloc(24 * 1024, "\n"), Buffer.alloc(24 * 1024, wide)]) keep("offload", offloadText("Exit code 1 after 3600 s.", behind, Array(4).fill(wide.repeat(20 * 200)), { bytes: tail, from: 1 }));
   // team: as many workers, agents, letters and files as there may be, each with the longest name, words and reasons past
   // every cut; a file's part; and the answer of a file that was saved.
+  // The most a server may let a team be (env-switch.ts TEAM_TOPS), and the most messages that goes with.
+  const [crewMost, messagesMost] = [TEAM_TOPS.starts, teamMessagesMax(TEAM_TOPS)];
   const long = "n".repeat(64);
   await mkdir(join(dir, "team-work"));
   const teamWork = localWorkspace(join(dir, "team-work"));
   for (const fill of fills) {
     const words = fill.repeat(60_000);
-    const run = { id: "r".repeat(36), costUsd: 1234.567891, lost: Array.from({ length: TEAM_MESSAGES_MAX }, () => fill.repeat(5_000)), words };
-    const crew = Array.from({ length: TEAM_STARTS_MAX }, () => ({ name: long, agent: "a".repeat(128), state: `ended: ${words}`, run }));
+    const run = { id: "r".repeat(36), costUsd: 1234.567891, lost: Array.from({ length: messagesMost }, () => fill.repeat(5_000)), words };
+    const crew = Array.from({ length: crewMost }, () => ({ name: long, agent: "a".repeat(128), state: `ended: ${words}`, run }));
     const all = listAnswer(crew, Array.from({ length: TEAM_AGENTS_MAX }, () => ({ id: "a".repeat(128), name: words, description: words })));
-    assert.deepEqual([JSON.parse(all).workers.length, JSON.parse(all).you_may_start.length], [TEAM_STARTS_MAX, TEAM_AGENTS_MAX], "nobody is left out of the list");
-    const letters = Array.from({ length: TEAM_MESSAGES_MAX }, (_, i) => `${i}: ${fill.repeat(20_000)}`);
+    assert.deepEqual([JSON.parse(all).workers.length, JSON.parse(all).you_may_start.length], [crewMost, TEAM_AGENTS_MAX], "nobody is left out of the list");
+    const letters = Array.from({ length: messagesMost }, (_, i) => `${i}: ${fill.repeat(20_000)}`);
     const files = Array.from({ length: FILE_LIST_CAP }, () => fill.repeat(1_024));
     const read = readAnswer({ name: long, runId: run.id, state: `ended: ${words}`, words, question: words, letters, files });
     const said = JSON.parse(read);
-    assert.ok(said.letters.length > 0 && said.letters.at(-1).startsWith(`${TEAM_MESSAGES_MAX - 1}: `), "the newest letters are kept");
-    assert.deepEqual([said.letters.length + said.older_letters_left_out, said.files.length + said.files_left_out, typeof said.note], [TEAM_MESSAGES_MAX, FILE_LIST_CAP, "string"], "it says what it leaves out");
+    assert.ok(said.letters.length > 0 && said.letters.at(-1).startsWith(`${messagesMost - 1}: `), "the newest letters are kept");
+    assert.deepEqual([said.letters.length + said.older_letters_left_out, said.files.length + said.files_left_out, typeof said.note], [messagesMost, FILE_LIST_CAP, "string"], "it says what it leaves out");
     const path = "p".repeat(1_024);
     // Every part of a file, read one after another, is the file.
     let text = "";

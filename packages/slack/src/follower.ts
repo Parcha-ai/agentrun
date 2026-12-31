@@ -256,11 +256,13 @@ export class Followers {
     }
     if (view.status !== "input_required") return;
     const pending = view.pending;
-    const key = pending ? `${pending.kind}:${"id" in pending ? pending.id : "asked_at" in pending ? pending.asked_at : "at" in pending ? pending.at : ""}` : `stopped:${view.updated_at}`;
+    // One its host paused at its question asks it still.
+    const asked = pending?.kind === "question" || (pending?.kind === "stopped" && pending.pause === "question") ? pending : undefined;
+    const key = pending ? `${asked ? "question" : pending.kind}:${"id" in pending ? pending.id : "asked_at" in pending ? pending.asked_at : "at" in pending ? pending.at : ""}` : `stopped:${view.updated_at}`;
     if (run.shownWait === key) return;
     run.shownWait = key;
     const open = Actions([LinkButton({ url: this.#link.consoleUrl(run.runId), label: "Open in console" })]);
-    if (pending?.kind === "question") return this.#post(run, `*Question:* ${slackSafe(pending.question)}\nReply in this thread to answer.`);
+    if (asked?.question !== undefined) return this.#post(run, `*Question:* ${slackSafe(asked.question)}\nReply in this thread to answer.`);
     if (pending?.kind === "approval") {
       const what = pending.summary ?? pending.args_preview;
       await run.thread.post(Card({

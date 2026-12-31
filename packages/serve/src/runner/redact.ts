@@ -2,18 +2,18 @@
 // A thrown error's text reaches a run's row and its journal end (runner.ts endRun and a loop it cannot make, the adapter
 // loop's failed end), the runner's events, and the model route's error text that pi records. Each passes through the one
 // function made here, which puts "[redacted]" in place of every secret value the runner holds, in every form a value
-// can take in text (key-refusal.ts redactedAnswer: as written, JSON-escaped, base64, hex and percent-encoded).
+// can take in text (redact/answer.ts redactedAnswer: as written, JSON-escaped, base64, hex and percent-encoded).
 import { isUtf8 } from "node:buffer";
 import { widestForm } from "../held-form.js";
-import { heldNumber, redactedAnswer } from "../key-refusal.js";
+import { heldNumber, redactedAnswer } from "../redact/answer.js";
 import { heldNeedles, MIN_SECRET, redactSecrets, valueMatcher } from "../redact/secrets.js";
 import { cutAt, maybeIn, merged } from "../redact/match.js";
 import { heldSpans } from "../secret-rules.js";
 import { handedSecret, hostSecrets, keptSecrets, offeredHostSecrets, SECRET_NAMES } from "../secrets.js";
-import { planOf } from "../chatgpt-plan.js";
+import { planOf } from "../chatgpt-plan-of.js";
 import type { CutSpan } from "@parcha/agentrun-kernel";
 import { BLOB_RECORD } from "@parcha/agentrun-kernel/kernel";
-import { ClaimRefused } from "./loop-contract.js";
+import { ClaimRefused } from "./claim-refused.js";
 import { ROLLOUT } from "./pane-rollout.js";
 
 /** Text with every secret value the redactor holds cut out. `heldValues()`, when the redactor knows them: every value it
@@ -1042,7 +1042,7 @@ export function coveredAcross<T>(value: T, values: () => readonly string[] | und
 /** Every string inside `value` cut by `cut`: what the run's process writes, as the runner's redactor would cut it in a
  *  loop of its own (rule three: no secret the runner holds is written). `names`: each object's and map's names too (a
  *  model may write a value as a JSON name); two names cut to one are both kept, the later ones numbered. A number that
- *  shows a value `cut` holds (a key of digits alone, quoted as a JSON number: key-refusal.ts heldNumber) is "[redacted]".
+ *  shows a value `cut` holds (a key of digits alone, quoted as a JSON number: redact/answer.ts heldNumber) is "[redacted]".
  *  A value a message says over several text blocks is covered first (coveredAcross). */
 export function cutDeep<T>(value: T, cut: Redact, names = false): T {
   // The values `cut` holds, read once for the whole of `value` at its first number.

@@ -42,6 +42,7 @@ import { type AttachableComputer, attachedWorkspace, checkReadBack, type MountCh
 import { openBeneath } from "./beneath.js";
 import type { GrepJob, GrepRules, GrepText } from "./grep-worker.js";
 import { relativeSegments, skipSegments } from "./paths.js";
+import type { RunPlaces } from "./run-places.js";
 import {
   abortError, EXEC_OUTPUT_MAX, type Entry, type ExecOptions, type ExecResult, GREP_FILE_MAX, GREP_LINE_MAX, GREP_MAX,
   GREP_TIME_MS, type GrepMatch, type GrepOptions, type GrepResult, READ_MAX, type Stat, type Workspace, WorkspaceError,
@@ -105,6 +106,9 @@ export type LocalWorkspaceOptions = {
   /** A test's hook: called each time a folder below the root is held, with its path, before anything is done in it:
    *  where another process's swap of that folder for a link would land. */
   readonly onHeld?: (abs: string) => void | Promise<void>;
+  /** A computer's mount is this folder, which holds the root, in place of the root alone: a run on its agent's one folder
+   *  (run-places.ts), with where its files are in the computer. */
+  readonly mounts?: { readonly folder: string; readonly places: RunPlaces };
   /** A folder above the root (the server's data folder), from which the root is walked to name by name at every use, each
    *  opened through the one before it: a link at any of them, the root's own included, is ESCAPE. Absent: the root's
    *  links are resolved once, as the machine's owner set them up. */
@@ -735,8 +739,14 @@ class LocalWorkspace implements Workspace {
   /** No computer: every background call is refused in words. */
   readonly process = noProcesses;
 
-  /** A bind of the run's folder (its real path) at /workspace: the local Docker computer's mount. */
+  /** A bind of the run's folder (its real path) at /workspace, or of the one that holds it (LocalWorkspaceOptions.mounts):
+   *  the local Docker computer's mount. */
   async mountSpec(): Promise<MountSpec> {
+    // By its real path alone, never opened: a run's process under a user of its own may cross that folder, not list it.
+    if (this.#options.mounts) {
+      const { folder } = this.#options.mounts;
+      return { kind: "bind", path: await realpath(folder).catch((error: unknown) => { throw new WorkspaceError("UNAVAILABLE", `the agent's folder ${folder} is not there`, { cause: error }); }) };
+    }
     const root = await this.#openRoot();
     await root.handle.close();
     return { kind: "bind", path: root.abs };
@@ -744,7 +754,7 @@ class LocalWorkspace implements Workspace {
 
   async attach(computer: AttachableComputer, check: MountCheck): Promise<Workspace> {
     await checkReadBack(computer, await this.mountSpec(), check);
-    return attachedWorkspace(this, computer, { synced: (path, only) => this.#syncUp(path, only) });
+    return attachedWorkspace(this, computer, { synced: (path, only) => this.#syncUp(path, only), ...(this.#options.mounts && !check.sync ? { around: { places: this.#options.mounts.places, durable: false } } : {}) });
   }
 
   /** What a computer changed at `path` in this folder made durable on the host: the entry itself when it is there (a
@@ -775,7 +785,8 @@ class LocalWorkspace implements Workspace {
 }
 
 /** A Workspace on folder `root` of this machine. The folder must be there when it is first used (else UNAVAILABLE).
- *  `options` are a test's: the path-resolving branch forced, and a hook where a swap would land. */
+ *  `options`: what a computer mounts for it (`mounts`); the rest are a test's, the path-resolving branch forced, and a
+ *  hook where a swap would land. */
 export const localWorkspace = (root: string, options: LocalWorkspaceOptions = {}): Workspace => new LocalWorkspace(root, options);
 
 /** A folder held open, as a path a call can take: itself, and entry `name` of it. */

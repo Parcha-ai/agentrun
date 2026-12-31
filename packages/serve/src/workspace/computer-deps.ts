@@ -48,6 +48,7 @@ import { machineEnd, NOT_FOR_RUN } from "../existing-computer-words.js";
 import { computerProviderFactories, computerProviderMakers, type ProviderLoad, providerSecretsOf } from "./computer-providers.js";
 import { besideOffload, offloadComputers, type OffloadComputers, withOffload } from "./offload-computer.js";
 import { filesKeepWords } from "./own-disk.js";
+import type { RunPlaces } from "./run-places.js";
 import { servesOthers, type ServesOthersFacts } from "../serves-others.js";
 import { claimNetwork, NetworkRefused } from "../computer-network.js";
 import { egressUnread, RUN_EGRESS_OPEN } from "../run-egress.js";
@@ -414,8 +415,9 @@ export const computerKeptWords = (kind: KeptKind): string => `The ${kind} is kep
  *  claim's (the adapter loop's computer note), labelled as the server's (SERVER_NOTE_LABEL): a desktop's or a phone's
  *  screen and refs are gone, so it looks again; a sandbox's files and processes are gone, so it checks its files again.
  *  `folder`: how the new one holds the run's folder, where that is known: a sandbox's note then says what is in it, and
- *  of one found on this machine (`found`), which may be older than work done elsewhere since, to check its files. */
-export const computerReplacedNote = (replaced: Replaced): string => {
+ *  of one found on this machine (`found`), which may be older than work done elsewhere since, to check its files.
+ *  `places`: a run on its agent's one folder, where more than the run's own folder is kept. */
+export const computerReplacedNote = (replaced: Replaced, places?: RunPlaces): string => {
   const { kind, folder } = replaced;
   const gone = `${SERVER_NOTE_LABEL}your computer was replaced. The earlier one is gone, with its`;
   if (kind !== "sandbox") return `${gone} screen and refs. Look at the screen again before acting.${folder ? ` ${replaced.unsaved ? KEPT_AS_SAVED : "The run folder is kept."}` : ""}`;
@@ -425,7 +427,7 @@ export const computerReplacedNote = (replaced: Replaced): string => {
       ? "The new one starts with the run folder as it was last saved; anything outside it is gone."
       : replaced.unsaved
         ? `${KEPT_AS_SAVED} Anything outside it is gone. Check its files again before relying on them.`
-        : `The run folder is kept; anything outside it is gone.${replaced.found ? " Check its files again before relying on them." : ""}`;
+        : `${places ? `Everything under ${places.root} is kept` : "The run folder is kept"}; anything outside it is gone.${replaced.found ? " Check its files again before relying on them." : ""}`;
   return `${gone} files and processes. ${left}`;
 };
 

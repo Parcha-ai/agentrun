@@ -471,6 +471,19 @@ test("what stays with a run is asked for only with the word on files where what 
   assert.ok(!("device_answers" in launchBody(await launched({ computer: box }, {}, []))));
 });
 
+test("a run on its agent's one folder is asked for nothing that stays with a run; one that keeps to its own folder is asked as ever", async () => {
+  const oneFileSystem = (takes) => ({ oneFileSystem: { gives: "agent", takes: async () => takes } });
+  // A kind it knows nothing of is not asked for there either.
+  const on = await launched({ computer: { kind: "sandbox", provider: "docker" } }, {}, [...OFFERS, "a_later_kind"], oneFileSystem(true));
+  assert.deepEqual([on.oneFileSystem, on.deviceAnswers], ["agent", ["calendar_entry", "confirm"]]);
+  // With no computer it works in a folder of its own.
+  assert.deepEqual((await launched({ computer: { kind: "none" } }, {}, OFFERS, oneFileSystem(true))).deviceAnswers, OFFERS);
+  for (const given of [oneFileSystem(false), {}]) {
+    const off = await launched({}, {}, OFFERS, given);
+    assert.deepEqual([off.oneFileSystem, off.deviceAnswers], [undefined, OFFERS]);
+  }
+});
+
 test("a run that may hold what stays with it is not moved to a version whose computer outlasts it", async () => {
   const { deps, entry, revision } = agentOf({ computer: box });
   const run = { id: "run-1", epoch: 3, endedAt: 70 };

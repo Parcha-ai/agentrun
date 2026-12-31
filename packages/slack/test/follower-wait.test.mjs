@@ -45,6 +45,12 @@ test("a question is posted after its run read rides out a busy server", async ()
   assert.ok(posted.some((message) => typeof message === "string" && message.startsWith("*Question:* Which region?")), JSON.stringify(posted));
 });
 
+test("a question the run was paused at is posted as the open one is", async () => {
+  const { posted } = await followed([{ ...waiting, pending: { ...waiting.pending, kind: "stopped", pause: "question" } }]);
+  assert.deepEqual(posted.filter((message) => typeof message === "string" && message.startsWith("*Question:*")), (await followed([waiting])).posted.filter((message) => typeof message === "string" && message.startsWith("*Question:*")));
+  assert.ok(posted.some((message) => typeof message === "string" && message.startsWith("*Question:* Which region?")), JSON.stringify(posted));
+});
+
 test("a run read that cannot answer says the run waits, with its console link", async () => {
   const { posted, lines } = await followed([() => new Response(JSON.stringify({ error: { code: "not_found", message: "No such run." } }), { status: 404, headers: { "content-type": "application/json" } })]);
   assert.ok(posted.some((message) => typeof message === "string" && /waits on you/.test(message) && message.includes("https://agentrun.example/#/runs/run_1")), JSON.stringify(posted));

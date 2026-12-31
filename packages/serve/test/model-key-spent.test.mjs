@@ -19,6 +19,7 @@ import { StoreBusy } from "../dist/store/store.js";
 import { ended, entriesOf } from "./learn-support.mjs";
 import { gatewayAnswers } from "./fixtures/faux-carry.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
+import { gate, holds, LOST } from "./held-runner-support.mjs";
 import { onPostgres, serverStoreOnTarget } from "./store-target.mjs";
 import { agent, FAST_BEATS, follow, scratch, serve, withEnv } from "./support.mjs";
 import { hookServer, until } from "./trigger-support.mjs";
@@ -318,6 +319,107 @@ test("a run started to wait asks its person: the answer brings no model_key and 
   assert.equal(done.status, "completed", JSON.stringify(done));
   assert.ok(at.posts().length === 2 && at.posts().every((post) => post.headers.authorization === `Bearer ${KEY_ONE}`), "the run's own key, both turns");
 });
+
+/** Ways to the message that asks the person, each through one request that was refused. `at`: the server and its gateway,
+ *  `start` the run's first request, `rests` its next rest, `say` a message to it, with a new key unless told otherwise. */
+const waited = async ({ at, start, rests }) => {
+  at.state.refusal = SPENT;
+  await start({ on_model_key_spent: "wait" });
+  await rests((run) => run.pending?.kind === "model_key_spent", "waiting on its key");
+  at.state.refusal = undefined;
+};
+const finishes = async ({ rests, say }) => { await say("Go on."); await rests((run) => run.status === "completed", "finished"); };
+const REFUSED_ONCE = {
+  "that waited on its key at its first request, given a new key": waited,
+  "that waited on its key at its first request, given a new key, finished and sent a message": async (run) => { await waited(run); await finishes(run); },
+  "its cap paused at its first request, stopped, sent a message with a new key and raised, finished and sent a message": async (run) => {
+    await run.start({ max_cost_usd: 0.00001, on_model_key_spent: "wait" });
+    await run.rests((now) => now.pending?.kind === "budget", "paused at its cap");
+    assert.equal((await run.call("POST", "/stop", {})).body.stopped, true);
+    await run.rests((now) => now.pending?.kind === "stopped", "stopped");
+    await run.say("Go on.");
+    assert.equal((await run.call("PATCH", "", { max_cost_usd: 3 })).status, 200);
+    await run.rests((now) => now.status === "completed", "finished");
+  },
+  "that waited on its key at a later message, given a new key": async (run) => {
+    await run.start({ on_model_key_spent: "wait" });
+    await run.rests((now) => now.status === "completed", "finished");
+    run.at.state.refusal = SPENT;
+    await run.say("Go on.", { model_key: KEY_ONE });
+    await run.rests((now) => now.pending?.kind === "model_key_spent", "waiting on its key");
+    run.at.state.refusal = undefined;
+  },
+};
+for (const [how, reach] of Object.entries(REFUSED_ONCE)) {
+  test(`pi: a run ${how}, asks its person: the answer alone finishes it, asked and charged once`, { timeout: 200_000 }, async (t) => {
+    // The question comes on the message that says so; each other request is answered in text.
+    const asks = (request) => { const last = JSON.parse(request.raw).input?.at(-1); return last?.role === "user" && JSON.stringify(last).includes("Which bird, ask me."); };
+    const at = await behindGateway(t, "pi", { definition: { tools: ["ask_person"] }, gateway: { call: (request) => (asks(request) ? { name: "ask_person", input: { question: "Which bird?" } } : undefined) } });
+    let runId;
+    const start = async (extra) => { runId = await at.start(extra); };
+    const call = (method, path, body) => at.api(method, `/runs/${runId}${path}`, body);
+    const rests = async (done, what) => {
+      let run;
+      await until(async () => done(run = (await call("GET", "")).body) && (await at.store.runs.get(runId)).runner === null && (await at.store.commands(runId, 0)).every((one) => one.takenAt !== null), 60_000, what);
+      return run;
+    };
+    const say = async (content, more = { model_key: KEY_TWO }) => {
+      const sent = await call("POST", "/messages", { content, ...more });
+      assert.equal(sent.status, 202, JSON.stringify(sent.body));
+    };
+    await reach({ at, start, call, rests, say });
+    await say("Which bird, ask me.");
+    const asking = await rests((run) => run.pending?.kind === "question", "the question");
+    const asked = at.posts().length;
+    await say("A heron.", {});
+    const done = await rests((run) => ["completed", "failed"].includes(run.status), "over");
+    assert.deepEqual([done.status, done.result?.final_answer, at.posts().length], ["completed", "Answered.", asked + 1], JSON.stringify(done));
+    // One answer of the gateway's 10 tokens in and 2 out, at this server's price.
+    assert.equal(Number((done.cost.usd - asking.cost.usd).toFixed(7)), 0.000014);
+  });
+}
+
+for (const wait of [true, false]) {
+  test(`pi: a turn that took a message, its next request refused for a spent key, its runner lost before the run's end is written: the next claim ${wait ? "leaves the run waiting on its key, and the new key finishes it, the message had once" : "ends the run in the gateway's words"}`, { timeout: 200_000 }, async (t) => {
+    const [held, first, timing] = [holds(t), gate(), { ...LOST }];
+    held.after = (writes) => ['"stopReason":"error"', "Budget has been exceeded"].every((part) => JSON.stringify(writes).includes(part));
+    const at = await behindGateway(t, "pi", { definition: { tools: ["write"] }, server: { watchRunnerStore: held.watchRunnerStore, runnerTiming: timing }, gateway: {
+      call: () => (at.posts().length === 1 ? { name: "write", input: { path: "a.md", content: "a" } } : undefined),
+      refuse: () => (at.posts().length === 2 ? SPENT : undefined),
+      wait: () => first.opened,
+    } });
+    const runId = await at.start(wait ? { on_model_key_spent: "wait" } : {});
+    const rests = async (statuses) => {
+      let run;
+      await until(async () => statuses.includes((run = (await at.api("GET", `/runs/${runId}`)).body).status) && (await at.store.runs.get(runId)).runner === null, 90_000, `the run ${statuses}`);
+      return run;
+    };
+    await until(() => at.posts().length === 1, 60_000, "the first request out");
+    const sent = await at.api("POST", `/runs/${runId}/messages`, { content: "Mind the birds.", ...(wait ? { model_key: KEY_ONE } : {}) });
+    assert.deepEqual([sent.status, sent.body.mode], [202, "steer"], JSON.stringify(sent.body));
+    await held.queued.opened;
+    first.open();
+    await held.reached.opened;
+    // The next runner is the server's own too: a build with no release's version takes a new key beside no other.
+    Object.assign(timing, { name: at.beside.runner, incarnation: at.beside.incarnation });
+    await at.crashRunner();
+    held.release();
+    const run = await rests(["input_required", "completed", "failed"]);
+    assert.equal(at.posts().length, 2, "the refused request is not asked again");
+    assert.ok(at.posts()[1].raw.includes("Mind the birds."), "the refused turn had the message");
+    if (!wait) {
+      assert.equal(run.status, "failed", JSON.stringify(run));
+      assert.match(run.error?.message, /Budget has been exceeded/);
+      return;
+    }
+    assert.equal(run.pending?.kind, "model_key_spent", JSON.stringify(run));
+    const more = await at.api("POST", `/runs/${runId}/messages`, { content: "Go on.", model_key: KEY_TWO });
+    assert.equal(more.status, 202, JSON.stringify(more.body));
+    const done = await rests(["completed", "failed"]);
+    assert.deepEqual([done.status, done.result?.final_answer, at.posts().length], ["completed", "Answered.", 3], JSON.stringify(done));
+    assert.equal(at.posts()[2].raw.split("Mind the birds.").length - 1, 1);
+  });
+}
 
 for (const [on, env, asked] of [["a run started to wait", OWN_KEY.env, { on_model_key_spent: "wait" }], ["a server with no key of its own", {}, {}]]) {
   test(`a host's own delivery of a conversation's event without a model_key is still 422 on ${on}`, { timeout: 200_000 }, async (t) => {

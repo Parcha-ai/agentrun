@@ -818,6 +818,81 @@ async function api(argv, env, io) {
   return send(client, { method: verb, path, headers, body, type });
 }
 
+/** A capabilities answer can say no. A failed read leaves the next send free to ask again. */
+function zoneOffer(caps) {
+  if (caps && typeof caps === "object" && !Array.isArray(caps)) return caps.features?.messages?.time_zone === true;
+}
+
+/** One optional read, without the restart waits or error output of an ordinary command. */
+async function offersZone(client, signal) {
+  try {
+    const limit = AbortSignal.timeout(2_000);
+    const response = await client.fetch("/capabilities", { signal: signal ? AbortSignal.any([signal, limit]) : limit });
+    if (response.ok) return zoneOffer(await response.json());
+    await response.body?.cancel();
+  } catch {
+    return undefined;
+  }
+}
+
+function machineZone() {
+  try {
+    const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    if (!zone || !/^[A-Za-z]/.test(zone)) return;
+    // A remote terminal can inherit a server's UTC default. Regional names remain useful even at zero offset.
+    if (/^Etc\//i.test(zone) || /^(?:UTC|UCT|Universal|Zulu|Greenwich|GMT(?:[+-]?\d+)?)$/i.test(zone)) return;
+    new Intl.DateTimeFormat("en", { timeZone: zone });
+    return zone;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Leave explicit fields and machine requests alone. Insert into the original JSON so even large numbers in input
+ *  survive a --body unchanged. The command's retry loops all take the resulting bytes. */
+async function withMachineZone(client, body) {
+  const value = body === undefined ? undefined : jsonOf(body)?.value;
+  if (!value || typeof value !== "object" || Array.isArray(value) || Object.hasOwn(value, "time_zone") || "trigger_firing" in value || value.resolve_only) return body;
+  const zone = machineZone();
+  if (!zone || !(await offersZone(client))) return body;
+  return body.toString().replace(/{/, `{"time_zone":${JSON.stringify(zone)}${Object.keys(value).length ? "," : ""}`);
+}
+
+/** Reuse a terminal's capabilities answer from choosing its agent or from an optional lookup on a write.
+ *  Reconnecting clients can send the same key again after an uncertain response, even through a quiet
+ *  client with no stdin of its own. Only the pending keys need to remember the choice. */
+function terminalRequest() {
+  let offered;
+  async function zoneForSend(client, signal) {
+    const zone = machineZone();
+    if (!zone) return;
+    // Share an in-flight read. Only a real answer, including a negative one, survives the send.
+    const read = offered ??= offersZone(client, signal);
+    const answer = await read;
+    if (offered === read) offered = answer;
+    return answer ? zone : undefined;
+  }
+  const pending = new Map();
+  return async (client, req) => {
+    if (req.method === "GET" && req.path === "/capabilities") {
+      offered = undefined;
+      const result = await request(client, req);
+      if (result.bytes !== undefined) offered = zoneOffer(jsonOf(result.bytes)?.value);
+      return result;
+    }
+    if (req.method !== "POST" || !/^\/(agents\/[^/]+\/runs|runs\/[^/]+\/messages)$/.test(req.path)) return request(client, req);
+    const body = jsonOf(req.body)?.value;
+    // A terminal can open with no words at all.
+    if (!body || body.input?.content === "" || Object.hasOwn(body, "time_zone")) return request(client, req);
+    const key = new Headers(req.headers).get(IDEMPOTENCY_KEY);
+    if (!pending.has(key)) pending.set(key, zoneForSend(client, req.signal));
+    const zone = await pending.get(key);
+    const result = await request(client, zone ? { ...req, body: JSON.stringify({ ...body, time_zone: zone }) } : req);
+    if (result.bytes !== undefined || key === null) pending.delete(key);
+    return result;
+  };
+}
+
 async function command(entry, argv, env, io) {
   const options = { ...GLOBAL };
   for (const f of [...entry.query, ...entry.headers, ...entry.bodyFlags]) options[flag(f.name)] = { type: f.type === "boolean" ? "boolean" : "string" };
@@ -910,6 +985,9 @@ async function command(entry, argv, env, io) {
     const files = await attached(client, body, type, values.attach, seed, path);
     if (files.code !== undefined) return files.code;
     body = files.body;
+  }
+  if (io.stdin?.isTTY && (starting || entry.operationId === "sendMessage") && !headers["AgentRun-Replay-Only"]) {
+    body = await withMachineZone(client, body);
   }
   const req = { method: entry.method, path: `${path}${search}`, headers, body, type, raw: entry.raw };
   if (values.follow) return followTimeline(client, req.path, headers);
@@ -1259,6 +1337,7 @@ async function local(entry, argv, env, io) {
   // starts runs of its own (team run): the same paths, never a copy of them, their words naming that command (`from`).
   const from = { say: `agentrun ${entry.command.join(" ")}`, flags: targetFlags(values) };
   const cli = { fail: (code, message) => new Exit(code, message), baseOf, targetOf, localToken, clientOf, request, privateFile, alive, BAD_HEADER, startAndWait: (client, req, agentId, timeout, waiting) => startAndWait(client, req, agentId, timeout, waiting, from), keyedStart: (client, req) => keyedStart(client, req, from), uploaded };
+  if (io.stdin?.isTTY && ["codex", "claude", "pi", "grok", "muse"].includes(entry.command[0])) cli.request = terminalRequest();
   // How many of `args` came before `--`: a command that passes words on reads those it is to judge itself.
   const dash = argv.indexOf("--");
   const plain = dash < 0 ? args.length : Math.max(0, args.length - (argv.length - dash - 1));

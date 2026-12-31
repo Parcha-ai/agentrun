@@ -13,8 +13,9 @@ import { readFileSync } from "node:fs";
 import { posix } from "node:path";
 import { unanswered } from "./client.js";
 import { WORK } from "./drift.js";
+import { bounded, untilAborted } from "./hosted/process.js";
 import { EPOCH_LABEL, epochOf, RUN_LABEL, runProblem } from "./labels.js";
-import { type MountReadBack, type MountSpec, readBackOf, WORKSPACE } from "./mount.js";
+import { type MountReadBack, type MountSpec, readBackOf, type SharedDisk, checkMount, WORKSPACE } from "./mount.js";
 import type { ComputerClient, DaemonMethod, DaemonMethods } from "./protocol.js";
 import type { ComputerRef, ComputerSpec, Refusal } from "./provider.js";
 import { type ComputerError, type ComputerErrorCode, fail, failAs, noteOf, ok, type Result } from "./result.js";
@@ -49,7 +50,9 @@ export const MOUNT_LABEL = "agentrun.mount";
 export const SYNC_LABELS: Readonly<Record<string, string>> = Object.freeze({ [MOUNT_LABEL]: JSON.stringify({ kind: "sync" }) });
 
 /** A mount as a computer's label records it (MOUNT_LABEL): an Archil mount's source, never the token, or a synced folder. */
-export type RecordedSource = Omit<ArchilMount, "token" | "viewToken"> | { kind: "sync" };
+type FolderMount = Exclude<ArchilMount, SharedDisk>;
+type ArchilSource = SharedDisk | Omit<FolderMount, "token" | "viewToken">;
+export type RecordedSource = ArchilSource | { kind: "sync" };
 
 /**
  * A provider's own root channel into one of its computers: Daytona's toolbox exec, Modal's exec, E2B's commands as
@@ -67,6 +70,15 @@ export interface ArchilRoot {
  * before it answered, and the run's next claim revokes a hold left behind). The computer, by name, and the words.
  */
 export type ProviderNote = (note: { computer: string; note: string }) => void;
+
+// Forward only the fixed helper line, never the rest of its output.
+function reportEnded(output: string, tell?: (note: string) => void): string {
+	const note = "Background programs were ended.";
+	const lines = output.split(/\r?\n/);
+	if (!tell || !lines.includes(note)) return output;
+	try { tell(note); } catch {}
+	return lines.filter(line => line !== note).join("\n");
+}
 
 // The shapes the helper itself checks (box/agentrun-archil), so a spec it would refuse is refused before any vendor call.
 const DISK = /^(?:dsk-[0-9a-f]{16}|[A-Za-z0-9][A-Za-z0-9._@+-]{0,127}\/[A-Za-z0-9][A-Za-z0-9._-]{0,127})$/;
@@ -110,6 +122,11 @@ export function archilRefusals(spec: ComputerSpec): Refusal[] {
 	const text = (value: unknown) => (typeof value === "string" ? value : "");
 	if (!DISK.test(text(mount.disk))) refuse("mount", "mount.disk is a disk id (dsk- and 16 hex digits) or owner/name");
 	if (!REGION.test(text(mount.region))) refuse("mount", "mount.region is a provider, a dash and its region, such as aws-us-east-1");
+	if (mount.shared === true) {
+		found.push(...checkMount(mount, ["archil"]));
+		if (!TOKEN.test(text(mount.token))) refuse("mount", "mount.token is not a disk token");
+		return found;
+	}
 	const folder = FOLDER.exec(text(mount.folder));
 	if (folder === null) refuse("mount", "mount.folder is agents/<agent>/runs/<run>/work or agents/<agent>/workspace, nothing else");
 	// An agent's workspace carries no run: the folder's run is held to the labelled run where it names one.
@@ -119,6 +136,11 @@ export function archilRefusals(spec: ComputerSpec): Refusal[] {
 	// The view at /ws is a workspace disk's: only beside an agent's workspace on it, never a run's folder.
 	if (mount.view === true && folder !== null && folder[2] !== undefined) refuse("mount", `mount.view (the disk's shared folders read-only at ${WORKSPACE_VIEW}) goes only with an agent's workspace, agents/<agent>/workspace`);
 	return found;
+}
+
+/** Pick fields explicitly so no credential ever enters a label or a read-back. */
+function sharedSource({ kind, disk, region, cwd, hidden, readOnly }: SharedDisk): SharedDisk {
+	return { kind, shared: true, disk, region, cwd, ...(hidden && { hidden }), ...(readOnly && { readOnly }) };
 }
 
 /** The shortest run of a token's characters (in any of its forms) that scrub takes out. */
@@ -404,10 +426,12 @@ export function archilEgressOf(text: string): ArchilEgress {
 }
 
 /** The helper's argv for a verb. */
-function helper(verb: "mount" | "revoke" | "serve" | "checkin", mount?: ArchilMount, egress?: ArchilEgress): string[] {
-	if (verb === "mount" || verb === "revoke") {
+function helper(verb: "share" | "mount" | "revoke" | "serve" | "checkin", mount?: ArchilMount, egress?: ArchilEgress): string[] {
+	if (mount) {
 		const way = egress === undefined ? [] : [`egress=${egress.gateway}:${egress.mountLane}:${egress.dataLane}`];
-		return [ARCHIL_HELPER, verb, mount!.disk, mount!.region, mount!.folder, ...way];
+		if (mount.shared) return [ARCHIL_HELPER, "share", mount.disk, mount.region, mount.cwd,
+			...(mount.readOnly ?? []).map(name => `readOnly=${name}`), ...(mount.hidden ?? []).map(name => `hidden=${name}`), ...way];
+		return [ARCHIL_HELPER, verb, mount.disk, mount.region, mount.folder, ...way];
 	}
 	return [ARCHIL_HELPER, verb];
 }
@@ -464,6 +488,9 @@ export interface ArchilForce {
 const HELD_READ_MS = 3_000;
 
 export interface ArchilMountOptions {
+	/** Only for a caller replacing a lost shared mount. Report any background programs ended for it. */
+	remount?: true;
+	onNote?: ProviderNote;
 	root: ArchilRoot;
 	mount: ArchilMount;
 	/** The computer being made, as list() reports it: among releaseOlder's kept, it is no other computer. */
@@ -506,7 +533,7 @@ export interface ArchilMountOptions {
  * gateway, when one is given: the helper sets the relay and its redirect); the tools' network is init's own namespace,
  * loopback alone (computerd init --own-network), so there is no firewall to set here.
  */
-export async function archilMount({ root, mount, self: computer, releaseOlder, timeoutMs, egress, takeOver, forced, holders, deleteHolder, goneWaitMs = FOLDER_GONE_WAIT_MS, otherServerHoldsFolder, signal }: ArchilMountOptions): Promise<Result<void>> {
+export async function archilMount({ root, mount, remount, onNote, self: computer, releaseOlder, timeoutMs, egress, takeOver, forced, holders, deleteHolder, goneWaitMs = FOLDER_GONE_WAIT_MS, otherServerHoldsFolder, signal }: ArchilMountOptions): Promise<Result<void>> {
 	/** What the computer said, with both tokens taken out: the folder's and the view's. */
 	const scrubBoth = (text: string): string => scrub(mount.viewToken ? scrub(text, mount.viewToken) : text, mount.token);
 	const step = async (argv: readonly string[], what: string, stdin?: string) => {
@@ -517,6 +544,11 @@ export async function archilMount({ root, mount, self: computer, releaseOlder, t
 	const failed = (what: string, ran: { exitCode: number; output: string }, code: ComputerErrorCode = "refused") =>
 		fail(code, `archil ${what} in the computer failed (exit ${ran.exitCode}): ${scrubBoth(ran.output)}`);
 
+	if (mount.shared) {
+		const [bad] = checkMount(mount, ["archil"]);
+		if (bad) return fail("refused", bad.message);
+		if (!DISK.test(mount.disk) || !REGION.test(mount.region) || !TOKEN.test(mount.token)) return fail("refused", "invalid shared disk, region or token");
+	}
 	const pre = await step(["sh", "-c", PREFLIGHT, "sh", ARCHIL_HELPER], "preflight");
 	if (!pre.ok) return pre;
 	// No FUSE device: the mount cannot happen whatever else holds, so that is the one reason given.
@@ -524,6 +556,18 @@ export async function archilMount({ root, mount, self: computer, releaseOlder, t
 	const drift = preflightDrift(pre.value.output, helperSha256());
 	if (pre.value.exitCode !== 0 || drift.length > 0) {
 		return fail("refused", `the computer is not as the Archil image makes it: ${drift.length > 0 ? drift.join("; ") : `the preflight exited ${pre.value.exitCode}`}`);
+	}
+	// There is no delegation to take back. Never list, release or revoke another computer.
+	if (mount.shared) {
+		const args = helper("share", mount, egress);
+		if (remount) args.push("restart");
+		const ran = await step(args, "share", `${mount.token}\n`);
+		if (!ran.ok) return ran;
+		if (remount) reportEnded(ran.value.output, note => onNote?.({ computer: computer.name, note }));
+		if (ran.value.exitCode !== 0) return failed("share", ran.value);
+		const served = await viewAndServe();
+		if (!served.ok) await root.run(helper("checkin"), { timeoutMs });
+		return served;
 	}
 	const older = await releaseOlder();
 	if (!older.ok) return failAs(older.error, `the takeover could not release the run's lower epochs, so nothing was revoked or mounted: ${older.error.message}`);
@@ -569,7 +613,7 @@ export async function archilMount({ root, mount, self: computer, releaseOlder, t
 	// An agent's workspace on a workspace disk (view) is never forced: only the server's takeover (a dead box's orphaned
 	// hold, the box confirmed gone) lets a hold go.
 	if (mount.view === true) {
-		const took = await paneMount();
+		const took = await paneMount(mount);
 		if (!took.ok) return took;
 		return viewAndServe();
 	}
@@ -594,7 +638,7 @@ export async function archilMount({ root, mount, self: computer, releaseOlder, t
 	/** A pane's folder on a workspace disk: mounted plainly, once this provider has no other computer that records it; found
 	 *  held, taken over by the server (takeOver) and mounted once more. The provider is asked before the first mount,
 	 *  whatever Archil lists: every other computer that records the folder keeps it. */
-	async function paneMount(): Promise<Result<void>> {
+	async function paneMount(mount: FolderMount): Promise<Result<void>> {
 		let standing = "";
 		// Every state is asked for: a computer still starting or being deleted holds the folder like a running one. One that
 		// ended or failed is deleted first, so its record never keeps the folder; one being deleted is waited for. So is one
@@ -833,6 +877,7 @@ export function syncingClient(client: ComputerClient, once: (asked?: SyncAsked) 
  * its label is as an earlier build wrote it; an agent's workspace adds `place: "workspace"`, so it reads back as itself.
  */
 export function archilLabels(mount: ArchilMount): Record<string, string> {
+	if (mount.shared) return { [MOUNT_LABEL]: JSON.stringify(sharedSource(mount)) };
 	const folder = FOLDER.exec(mount.folder);
 	const place = folder !== null && folder[2] === undefined ? { place: "workspace" } : {};
 	// `view`: the disk's shared folders at /ws too (an agent's workspace on its workspace's disk).
@@ -849,6 +894,12 @@ export function recordedMount(labels: Record<string, string> | undefined): Recor
 	try {
 		const parsed = (JSON.parse(text) ?? {}) as Record<string, unknown>;
 		const { kind, disk, region, agent, place: written, view, ...rest } = parsed;
+		if ("shared" in parsed) {
+			if (kind !== "archil" || parsed.shared !== true || typeof disk !== "string" || !DISK.test(disk) || typeof region !== "string" || !REGION.test(region)) return undefined;
+			if (runProblem(labels?.[RUN_LABEL]) || !epochOf(labels).ok || checkMount({ ...parsed, token: "unused" }, ["archil"]).length) return undefined;
+			if ("token" in parsed) return undefined;
+			return sharedSource(parsed as SharedDisk);
+		}
 		if (kind === "sync") return disk === undefined && region === undefined && agent === undefined && !("place" in parsed) && Object.keys(rest).length === 0 ? { kind } : undefined;
 		// An earlier build's label has no place: a run folder's. A place written is "run" or "workspace", nothing else.
 		const place = "place" in parsed ? written : "run";
@@ -864,26 +915,99 @@ export function recordedMount(labels: Record<string, string> | undefined): Recor
 	}
 }
 
+/** A single disk root and exactly the protected top-level directories recorded for this computer.
+ * The client may print either disk or disk:/ and append the region. A folder is never a disk root. */
+function sharedTable(rows: string[][], mount: SharedDisk): boolean {
+	const wanted = new Map<string, "disk" | "bind" | "cover">([[WORKSPACE, "disk"]]);
+	for (const name of ["repos", ...mount.readOnly ?? []]) wanted.set(`${WORKSPACE}/${name}`, "bind");
+	for (const name of mount.hidden ?? []) wanted.set(`${WORKSPACE}/${name}`, "cover");
+	for (const [source, path = "", type, options = ""] of rows) {
+		if (path !== WORKSPACE && !path.startsWith(WORKSPACE + "/")) continue;
+		const kind = wanted.get(path);
+		const flags = options.split(",");
+		if (!kind || !flags.includes("nosuid") || !flags.includes("nodev") || !flags.includes(kind === "disk" ? "rw" : "ro")) return false;
+		if (kind === "cover") {
+			if (source !== "agentrun-hidden" || type !== "tmpfs" || !flags.includes("mode=700")) return false;
+		} else if (type !== "fuse.archil" || !["", ":", ":/"].some(suffix => source === mount.disk + suffix || source === mount.disk + suffix + `[${mount.region}]`)) return false;
+		wanted.delete(path);
+	}
+	return wanted.size === 0;
+}
+
+/** Read through computerd as the tool user, also on a re-opened connection. Keep the checks outside
+ * syncingClient so even a failed sync or nonzero command cannot mask a disappearing mount. */
+export function sharedCommands(client: ComputerClient, mount: SharedDisk, timeoutMs = 30_000): ComputerClient {
+	const unknown = "It is not known whether the shared disk is mounted.";
+	async function mounted(stop?: AbortSignal): Promise<Result<boolean>> {
+		const signal = bounded(timeoutMs, stop);
+		if (stop?.aborted) return fail("aborted", unknown);
+		const pending = client.call("files.read", { path: "/proc/self/mounts" }, { signal }).catch(() => fail("refused", "The mount table could not be read."));
+		const read = await untilAborted(pending, [signal]);
+		if (!read || signal.aborted) return fail(stop?.aborted ? "aborted" : "timeout", unknown);
+		if (!read.ok) return failAs(read.error, `${unknown} ${read.error.message}`, read.error.code === "stale" ? "refused" : read.error.code);
+		if (!read.value.eof) return fail("limit", "The mount table was incomplete.");
+		return ok(sharedTable(Buffer.from(read.value.data, "base64").toString().split("\n").map(line => line.split(" ")), mount));
+	}
+	return {
+		async call<M extends DaemonMethod>(method: M, params: DaemonMethods[M]["params"], options?: Parameters<ComputerClient["call"]>[2]) {
+			const start = method === "exec.run" || method === "process.start";
+			if (method.startsWith("files.") || method.startsWith("tar.")) {
+				const answer = await client.call(method, params, options);
+				if (answer.ok) return answer;
+				const check = await mounted(options?.signal);
+				if (!check.ok) return check;
+				return check.value ? answer : fail("stale", "The shared disk is not mounted on this computer.");
+			}
+			if (!start && !ENDING.has(method)) return client.call(method, params, options);
+			if (start) {
+				const before = await mounted(options?.signal);
+				if (!before.ok) return failAs(before.error, `${before.error.message} The command did not start.`);
+				if (!before.value) return fail("stale", "The folder is not mounted on this computer. The command did not start.");
+			}
+			const request = start && !("cwd" in params && params.cwd) ? { ...params, cwd: `${WORKSPACE}/${mount.cwd}` } : params;
+			const answer = await client.call(method, request, options);
+			if (answer.ok) {
+				if (method === "process.start") return answer;
+				if (method === "process.read" && !(answer.value as DaemonMethods["process.read"]["result"]).exited) return answer;
+				if (method === "process.wait" && (answer.value as DaemonMethods["process.wait"]["result"]).running) return answer;
+			}
+			// Even a cancelled command may have written files. Give its final read its own bound.
+			const stopped = options?.signal?.aborted || (!answer.ok && (answer.error.code === "aborted" || answer.error.code === "timeout"));
+			const after = await mounted(stopped ? undefined : options?.signal);
+			if (!after.ok) return failAs(after.error, `${unknown} What the command wrote last may be missing.`);
+			if (!after.value) return fail("stale", "The folder is no longer mounted. What the command wrote last may be missing.");
+			return answer;
+		},
+		close: () => client.close(),
+		brought: () => client.brought?.(),
+	};
+}
+
 /**
  * What is mounted at /workspace, read back from the computer's mount table (`mounts`, its /proc/self/mounts): an Archil
  * mount (fuse.archil, source `<disk>:/<folder>`, with `[<region>]` when the client shows it, else the recorded region)
  * under `epoch`, the computer's agentrun.epoch label, exclusive when the resident serve answered (`served`); anything
  * else at /workspace in words; undefined when nothing is mounted there.
  */
-export function archilReadBack({ mounts, epoch, served, recorded }: { mounts: string; epoch: number | undefined; served: boolean; recorded?: Omit<ArchilMount, "token"> }): MountReadBack | undefined {
+export function archilReadBack({ mounts, epoch, served, recorded }: { mounts: string; epoch: number | undefined; served: boolean; recorded?: ArchilSource }): MountReadBack | undefined {
 	const unescape = (field: string) => field.replace(/\\([0-7]{3})/g, (_, octal: string) => String.fromCharCode(Number.parseInt(octal, 8)));
 	const rows = mounts.split("\n").map((line) => line.split(" ").map(unescape));
 	const at = rows.filter(([, mountpoint]) => mountpoint === WORKSPACE).at(-1);
 	if (at === undefined) return undefined;
 	const [source = "", , type = ""] = at;
 	if (type !== "fuse.archil") return { other: `a ${type} mount of ${source} at ${WORKSPACE}, not an Archil mount` };
+	if (recorded?.shared) {
+		if (!sharedTable(rows, recorded)) return { other: "the shared Archil disk or its protections are missing" };
+		return readBackOf({ ...recorded, token: "" }, epoch);
+	}
+	if (/:\/(?:\[[a-z0-9-]+\])?$/.test(source)) return { other: "an Archil disk root without a shared mount label" };
 	const parsed = /^(.+?):\/(.+?)(?:\[([a-z0-9-]+)\])?$/.exec(source);
 	if (parsed === null) return { other: `an Archil mount at ${WORKSPACE} whose source ${source} is not <disk>:/<folder>` };
 	const [, disk = "", folder = "", shown] = parsed;
 	const region = shown ?? recorded?.region;
 	if (region === undefined) return { other: `an Archil mount of ${disk}:/${folder} whose region neither the mount table nor a label shows` };
 	const read = readBackOf({ kind: "archil", disk, region, folder, token: "" }, epoch);
-	if (!("kind" in read) || read.kind !== "archil") return read;
+	if (!("kind" in read) || read.kind !== "archil" || read.shared) return read;
 	// The view at /ws: VIEW's finished tmpfs, its client on this disk, and nothing mounted under it but this disk's shared
 	// folders, read-only. An earlier build's view (the whole disk at /ws) is none.
 	const rootOf = (source: string) => source.replace(/\[[a-z0-9-]+\]$/, "").replace(/:\/?$/, "");
@@ -939,9 +1063,18 @@ const CHECKED_IN = /'checkin' operation failed .*Unexpected error \(30\)/;
  * programs were ended, computerd among them: `programsEnded`), then checkin as root,
  * which takes serve's socket away first. Nothing mounted (the helper's exit 3), or a hold already forced off, is let go
  * already. A failed final sync is said, since writes after the last sync may be lost, and checkin still runs; the caller
- * deletes the computer whatever this answers.
+ * deletes the computer whatever this answers. For shared disks a caller parking the computer passes onNote to hear
+ * when programs ended, and leaves the computer awake if the helper failed.
  */
-export async function archilRelease({ root, client, programsEnded, timeoutMs, signal }: { root: ArchilRoot; client: ComputerClient | undefined; programsEnded?: true; timeoutMs: number; signal?: AbortSignal }): Promise<Result<void>> {
+export async function archilRelease({ root, client, shared, programsEnded, timeoutMs, signal, onNote }: { shared?: true; onNote?: (note: string) => void; root: ArchilRoot; client: ComputerClient | undefined; programsEnded?: true; timeoutMs: number; signal?: AbortSignal }): Promise<Result<void>> {
+	// Shared disks must let programs finish writing before the helper's final sync.
+	if (shared) {
+		const ended = await root.run([...helper("checkin"), "end"], { timeoutMs, ...(signal ? { signal } : {}) });
+		if (!ended.ok) return failAs(ended.error, withoutTokens(ended.error.message));
+		const { exitCode } = ended.value;
+		const output = reportEnded(ended.value.output, onNote);
+		return exitCode === 0 || exitCode === 3 ? ok(undefined) : fail("refused", `shared disk release failed (exit ${exitCode}): ${withoutTokens(output)}`);
+	}
 	let syncWords: string | undefined;
 	const synced = programsEnded
 		? await root.run([ARCHIL_CLIENT, "sync", WORKSPACE], { timeoutMs, ...(signal ? { signal } : {}) })
@@ -990,6 +1123,7 @@ export function mountWords(mount: MountReadBack, hold?: string): string {
 	if ("other" in mount) return mount.other;
 	if (mount.kind === "bind") return `a bind of ${mount.path}`;
 	if (mount.kind === "sync") return `a synced folder, epoch ${mount.epoch}`;
+	if (mount.shared) return `shared archil ${mount.disk} in ${mount.region}, cwd ${mount.cwd}, hidden ${JSON.stringify(mount.hidden ?? [])}, read-only ${JSON.stringify(mount.readOnly ?? [])}, epoch ${mount.epoch}`;
 	return `archil ${mount.disk}:/${mount.folder} in ${mount.region}, ${hold ?? (mount.exclusive ? "exclusive" : "not exclusive")}${mount.view === true ? `, the shared folders read-only at ${WORKSPACE_VIEW}` : ""}, epoch ${mount.epoch}`;
 }
 
@@ -1000,6 +1134,8 @@ function sameMount(read: MountReadBack, expected: MountReadBack): boolean {
 	if (read.kind === "sync") return expected.kind === "sync" && read.epoch === expected.epoch;
 	return (
 		expected.kind === "archil" &&
+		read.shared === expected.shared &&
+		(!read.shared || (expected.shared === true && read.cwd === expected.cwd && JSON.stringify(read.hidden) === JSON.stringify(expected.hidden) && JSON.stringify(read.readOnly) === JSON.stringify(expected.readOnly))) &&
 		read.disk === expected.disk &&
 		read.region === expected.region &&
 		read.folder === expected.folder &&
@@ -1020,7 +1156,8 @@ export function mountDrift(expected: MountReadBack, read: MountReadBack | undefi
  * What a computer holds at /workspace, read back through its computerd, under `epoch`, the computer's label, each call
  * bounded by timeoutMs and the signal: its mount table first. For a recorded synced folder, nothing may be mounted
  * there, and /workspace must be a directory (never a link) of the computer's user, the owner of its home (WORK); else
- * it is one in words. For any other, whether the resident serve answers a sync (an Archil mount's exclusive). A sync
+ * it is one in words. A shared disk is identified by the table alone. A failed save on it is reported separately.
+ * For an exclusive folder, whether the resident serve answers a sync determines its hold. A sync
  * with no answer within the bound says nothing of the hold, so it is never read as one: it fails, code not_ready, unless
  * the mount table alone already shows another mount than the one expected, which is read back as it is.
  */
@@ -1028,7 +1165,7 @@ export async function readMount(
 	client: ComputerClient,
 	{ mount, epoch, expected }: RecordedFolder,
 	{ name, timeoutMs, signal }: { name: string; timeoutMs: number; signal?: AbortSignal },
-): Promise<Result<MountReadBack | undefined>> {
+): Promise<Result<MountReadBack | undefined> & { saveFailed?: true }> {
 	const bounded = () => (signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs));
 	const table = await client.call("files.read", { path: "/proc/self/mounts" }, { signal: bounded() });
 	if (!table.ok) {
@@ -1036,6 +1173,17 @@ export async function readMount(
 		return fail(table.error.code === "aborted" ? "timeout" : table.error.code, `reading the mount table in ${name}: ${table.error.message}`);
 	}
 	const mounts = Buffer.from(table.value.data, "base64").toString("utf8");
+	if (mount?.kind === "archil" && mount.shared) {
+		if (!table.value.eof) return fail("limit", "The mount table was incomplete.");
+		const read = archilReadBack({ mounts, epoch, served: false, recorded: mount });
+		if (mountDrift(expected, read).length) return ok(read);
+		const synced = await client.call("mount.sync", {}, { signal: bounded() });
+		if (signal?.aborted) return fail("aborted", `the sync in ${name} was aborted`);
+		if (synced.ok && synced.value.exitCode === 0) return ok(read);
+		const late = !synced.ok && (synced.error.code === "aborted" || synced.error.code === "timeout");
+		const why = synced.ok ? `archil sync exited ${synced.value.exitCode}` : withoutTokens(synced.error.message);
+		return { ...fail(late ? "not_ready" : "refused", `The shared disk save failed (${why}).`), saveFailed: true };
+	}
 	if (mount?.kind === "sync") {
 		const mounted = archilReadBack({ mounts, epoch, served: false });
 		if (mounted !== undefined) return ok({ other: `${mountWords(mounted)}, where a synced folder has nothing mounted` });

@@ -9,6 +9,7 @@ import { FAL_MODEL_MAX_CHARS, FAL_MODELS_MAX, FAL_PRICE_MAX_USD, FAL_PRICES_ENV,
 import { CACHE_MS as FAL_CATALOG_CACHE_MS, FAL_MEDIA_CATEGORIES, FAL_OFFER_LOOKUPS, QUERY_MAX_CHARS as FAL_QUERY_MAX } from "./fal-catalog.js";
 import { FAL_QUOTE_MAX_BODY, FAL_QUOTE_UNIT_MAX } from "./fal-quote.js";
 import { HOST_LOGIN, HOST_LOGIN_HARNESSES, HOST_LOGIN_PROVIDERS, MODEL_LOGIN_FAILURES, MODEL_LOGIN_STOPS } from "./model-access.js";
+import { PAUSES } from "./host-pause.js";
 import { SEALED_MODEL_LOGIN_MAX } from "./model-login-store.js";
 import { EXISTING_FOLDER_MAX, EXISTING_ID, EXISTING_PROVIDERS } from "./existing-computer-start.js";
 import { ANSWER_BODY_MAX, ANSWERS_MAX, CODE_MAX, MAX_ANSWER_IMAGES, MAX_CALLS, SCRIPT_DEFAULT_MS, SCRIPTS_PER_WORKSPACE, TICK_MS } from "./remote-script.js";
@@ -2015,7 +2016,7 @@ const HELD_GOT = {
   until: { type: ["string", "null"], format: "date-time", description: "When the hold lets the computer go if no call comes first, or its `limits.max_seconds` pass, if that is sooner. Null once it was let go." },
   image:{ ...NULLABLE(closed({ ref: { type: "string", description: "The image name, including a provider default or a snapshot selected by size, or a spec's `from`." }, id: { type: ["string", "null"], description: "The name used at start or, for a spec, the image this computer started from (Modal's `im-` id, the Daytona snapshot's or E2B template's name), null until its start has it. Its own, kept with it: a later build of the same spec for another account, or a rebuild of one the vendor lost, never changes it." } })), description: "The image this computer started from, including an image selected by its provider or size. Null if unknown." },
   ...HELD_HARDWARE,
-  size_file: { type: ["string", "null"], description: "Where on the computer its programs read its size (`/work/.agentrun/size`, in the home its programs' user owns: the size above as JSON), written once, by the first answer that found the computer up (a start's, a retry's under its key, or a GET of a start answered 202), and named by every answer after; commands started with POST /computers/held/{id}/exec, and an exec.run or process.start sent to POST /computers/held/{id}/call, get it as env too (AGENTRUN_CPUS, AGENTRUN_MEMORY_MB, AGENTRUN_DISK_GB, AGENTRUN_SIZE, each where the size says it, under the caller's own env). Read it rather than nproc or free, which can say less inside a sandbox. Null where no size is known, or the computer refused the write." },
+  size_file: { type: ["string", "null"], description: "Where on the computer its programs read its size (`/work/.agentrun/size`, in the home its programs' user owns: the size above as JSON), written once, by the first answer that found the computer up (a start's, a retry's under its key, or a GET of a start answered 202), and named by every answer after; commands started with POST /computers/held/{id}/exec, and an exec.run or process.start sent to POST /computers/held/{id}/call, get it as env too (AGENTRUN_CPUS, AGENTRUN_MEMORY_MB, AGENTRUN_DISK_GB, AGENTRUN_SIZE and OMP_NUM_THREADS (the whole CPUs, at least 1; not where the image spec sets it), each where the size says it, under the caller's own env). Read it rather than nproc or free, which can say less inside a sandbox. Null where no size is known, or the computer refused the write." },
 };
 const HELD_UP = closed({
   id: ref("schemas/Id"), provider: { type: "string" }, kind: HELD_KIND, ...HELD_GOT, ...HELD_JOB,
@@ -2083,7 +2084,7 @@ const RUN_WAKE: Json = {
 };
 /** On Run, RunSummary and Trigger alike (run-wake-view.ts). */
 const WAKE_HELD: Json = { type: "boolean", enum: [true], "x-agentrun-serve": "wakeheld/1" };
-const RUN_WAKE_HELD: Json = { ...(WAKE_HELD as object), description: "`true` on a run whose turn was interrupted (`pending` kind `stopped`, with no `broke_off` and no `reason`) while a wake it set on itself stands: that wake opens nothing until a person writes to the run. Absent otherwise, also once that wake's time has passed." };
+const RUN_WAKE_HELD: Json = { ...(WAKE_HELD as object), description: "`true` on a run whose turn was interrupted (`pending` kind `stopped`, with no `broke_off`, no `reason` and no `pause`) while a wake it set on itself stands: that wake opens nothing until a person writes to the run. Absent otherwise, also once that wake's time has passed." };
 /** runwake/1: on Run and on RunSummary alike (run-wake-view.ts). */
 const RUN_WAKE_MISSED: Json = {
   ...closedWith({
@@ -3303,6 +3304,30 @@ const LIVE_USAGE = closedWith({
   }) },
 }, { claim_epoch: LIVE_REVISION, purged_at: DATE_TIME });
 
+const IMPORT_PAGE = {
+  counts: closed({
+    file: closed({ count: { type: "integer" }, bytes: { type: "integer" } }),
+    folder: closed({ count: { type: "integer" }, bytes: { type: "integer" } }),
+    link: closed({ count: { type: "integer" }, bytes: { type: "integer" } }),
+  }),
+  programs: { type: "integer" }, written: { type: "integer", description: "Files and links copied and read back on this page." },
+  left_out: { type: "object", additionalProperties: { type: "integer" } },
+  same: { type: "boolean", description: "Every source entry on this page is at the destination with the same path, kind, mode, size and SHA-256 of its contents or link text. Entries only the destination has do not change it: extra counts them." },
+  extra: { type: "integer", description: "Entries only the destination has on this page. They are kept." },
+  overlap: closed({ count: { type: "integer" }, same: { type: "boolean" } }, "Entries present on both sides before copying."),
+  different: { type: "array", maxItems: 20, items: { type: "string" } },
+  refused: closed({ count: { type: "integer" }, paths: { type: "array", maxItems: 20, items: { type: "string" } } }),
+  done: { type: "boolean" }, next: { type: ["string", "null"] },
+};
+const IMPORT_PAGE_OPTIONS = {
+  source_absent: { const: true, description: "The source agent folder does not exist on the disk." },
+  closed: { const: true, description: "The journal for this source is closed." },
+  run_reason: closed({
+    kind: { enum: ["for_now", "for_good"] },
+    reason: { enum: ["working", "saving", "unreadable", "removed", "holds_place"] },
+  }, "Why the run part was left out."),
+};
+
 const EXTENSIONS: Record<string, Record<string, Json>> = {
   "/agents/{agent_id}": {
     delete: {
@@ -4063,7 +4088,7 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
   "/computers/held": {
     post: {
       operationId: "startHeldComputer", tags: ["computers"], summary: "Get a computer: a sandbox, desktop or phone from the best provider here, held for you",
-      description: `Starts a computer of \`kind\` and holds it for the caller, who calls it (POST /computers/held/{id}/call) and lets it go (DELETE /computers/held/{id}). Say what it needs, not which vendor: \`needs\` picks only among the providers that give it. \`provider\` absent (or \`auto\`) takes GET /computers/providers' picks in order: when one can't start a computer (at capacity, its start failed, or not up within its start window, ${START_MS / 1000} s by default), its run is let go and the next is tried, up to ${MAX_TRIES}; \`tried\` says what came of each. When a let-go run is not seen to end, the start stops there, 409 computer_cleanup_unconfirmed with its \`id\` and \`tried\`, since it may still bring a computer up: let it go with DELETE. A named provider is tried alone, and refused in words (409 computer_unavailable) when it can't give what is needed. No provider left, or none that gives the needs: 409 computer_unavailable, its details the providers \`skipped\` or \`tried\`. With \`wait\` (default) the answer is 201 once the computer is up; with \`wait: false\` it is 202 at once, with the computer's \`id\` (and Location), and each GET /computers/held/{id} moves the start on and reads where it is. A start can take minutes (${START_MS / 1000} s for each provider tried): a client whose requests time out sooner sends \`wait: false\` and reads it. A start has ${WALK_MS / 1000} s by default, extended for images and longer provider windows: past that no other provider is tried, and one whose computer is not up is let go, 409 computer_unavailable. Two starts sent under one Idempotency-Key at once answer the same computer. The computer is a run of this server's (an inline run with \`hold: true\` and no agent: its \`computer.held.agent\` is false, and POST /runs/{run_id}/start on it is 409 agent_not_runnable), labelled \`agentrun.mcp: computer\`. It holds no run folder on any provider, Docker included: nothing of this server or the run's disk is in it, bytes go in and out through its calls alone, and the run's files are none. It costs what its provider bills while it is held, and no money cap ends it: a body with \`max_cost_usd\` is 422 \`not_allowed\` at it, since a cap stops a run at its next model request and a held computer's run has no agent. \`limits.max_seconds\` bounds its time instead: it is let go that many seconds after its start, whatever runs on it. It is let go on its own once no call came for \`hold_minutes\` (default ${HOLD_MINUTES}), at its \`limits.max_seconds\`, by DELETE /computers/held/{id}, and by the janitor once its run is over. Every answer of it says its \`name\`, \`limits\`, \`expires_at\`, \`age_s\` and \`gpu_seconds\`. A refusal of the run itself (the token) is answered as POST /runs answers it, with no other provider tried. A sandbox's or a desktop's size is a need too: \`needs.size\` names one of a provider's sizes (a pick's \`sizes\`), or \`needs.cpus\` and \`needs.memory_gb\` ask for at least that much, which a provider that sizes each computer as asked gives exactly (beside \`needs.gpu\` too) and one with named sizes gives as the smallest that holds it; a GPU computer whose provider fixes its size has that size; a provider whose sizes can't is skipped saying why, and the answer's \`size\` says what the computer got, \`size_file\` where on it its programs read that (written once, by the first answer that finds it up, a GET of a 202's included), and each command POST /computers/held/{id}/exec starts, and each exec.run or process.start sent to POST /computers/held/{id}/call, gets it as env (AGENTRUN_CPUS, AGENTRUN_MEMORY_MB, AGENTRUN_DISK_GB, AGENTRUN_SIZE). A body field not right is 422 input_invalid naming it (\`needs.gpu\`, say).`,
+      description: `Starts a computer of \`kind\` and holds it for the caller, who calls it (POST /computers/held/{id}/call) and lets it go (DELETE /computers/held/{id}). Say what it needs, not which vendor: \`needs\` picks only among the providers that give it. \`provider\` absent (or \`auto\`) takes GET /computers/providers' picks in order: when one can't start a computer (at capacity, its start failed, or not up within its start window, ${START_MS / 1000} s by default), its run is let go and the next is tried, up to ${MAX_TRIES}; \`tried\` says what came of each. When a let-go run is not seen to end, the start stops there, 409 computer_cleanup_unconfirmed with its \`id\` and \`tried\`, since it may still bring a computer up: let it go with DELETE. A named provider is tried alone, and refused in words (409 computer_unavailable) when it can't give what is needed. No provider left, or none that gives the needs: 409 computer_unavailable, its details the providers \`skipped\` or \`tried\`. With \`wait\` (default) the answer is 201 once the computer is up; with \`wait: false\` it is 202 at once, with the computer's \`id\` (and Location), and each GET /computers/held/{id} moves the start on and reads where it is. A start can take minutes (${START_MS / 1000} s for each provider tried): a client whose requests time out sooner sends \`wait: false\` and reads it. A start has ${WALK_MS / 1000} s by default, extended for images and longer provider windows: past that no other provider is tried, and one whose computer is not up is let go, 409 computer_unavailable. Two starts sent under one Idempotency-Key at once answer the same computer. The computer is a run of this server's (an inline run with \`hold: true\` and no agent: its \`computer.held.agent\` is false, and POST /runs/{run_id}/start on it is 409 agent_not_runnable), labelled \`agentrun.mcp: computer\`. It holds no run folder on any provider, Docker included: nothing of this server or the run's disk is in it, bytes go in and out through its calls alone, and the run's files are none. It costs what its provider bills while it is held, and no money cap ends it: a body with \`max_cost_usd\` is 422 \`not_allowed\` at it, since a cap stops a run at its next model request and a held computer's run has no agent. \`limits.max_seconds\` bounds its time instead: it is let go that many seconds after its start, whatever runs on it. It is let go on its own once no call came for \`hold_minutes\` (default ${HOLD_MINUTES}), at its \`limits.max_seconds\`, by DELETE /computers/held/{id}, and by the janitor once its run is over. Every answer of it says its \`name\`, \`limits\`, \`expires_at\`, \`age_s\` and \`gpu_seconds\`. A refusal of the run itself (the token) is answered as POST /runs answers it, with no other provider tried. A sandbox's or a desktop's size is a need too: \`needs.size\` names one of a provider's sizes (a pick's \`sizes\`), or \`needs.cpus\` and \`needs.memory_gb\` ask for at least that much, which a provider that sizes each computer as asked gives exactly (beside \`needs.gpu\` too) and one with named sizes gives as the smallest that holds it; a GPU computer whose provider fixes its size has that size; a provider whose sizes can't is skipped saying why, and the answer's \`size\` says what the computer got, \`size_file\` where on it its programs read that (written once, by the first answer that finds it up, a GET of a 202's included), and each command POST /computers/held/{id}/exec starts, and each exec.run or process.start sent to POST /computers/held/{id}/call, gets it as env (AGENTRUN_CPUS, AGENTRUN_MEMORY_MB, AGENTRUN_DISK_GB, AGENTRUN_SIZE, OMP_NUM_THREADS). A body field not right is 422 input_invalid naming it (\`needs.gpu\`, say).`,
       parameters: [HELD_KEY],
       requestBody: {
         required: true,
@@ -4448,29 +4473,35 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
   "/workspace/disk/import": {
     post: {
       operationId: "importWorkspaceDiskFolder", tags: ["agents"], summary: "EXPERIMENTAL: copy an agent's folder from another disk onto the workspace's own",
-      description: "Copies the files under `agents/<from_agent_id>/` on disk `from_disk` that are in `home/`, `workspace/` and `runs/<run>/` for each run in `runs` (any depth, names that start with `.` included) to the same paths under the folder of the workspace's agent with external reference `external`; any other file, another run's folder among them, is named in `not_copied`. That agent's id is the one the reference names in this workspace, else one reserved for the reference, which the reference's first run takes. The disk read from is opened to list and read only: nothing on it is written, renamed or deleted. Only this server's own token, sent in a workspace (`AgentRun-Workspace`) and for no person: anything else is 403. Also 403 when `from_disk` is a workspace's own disk, another workspace's agent's own disk or a launch disk another workspace holds, when `from_agent_id` is no agent or another workspace's, when no run of `from_agent_id` ever named `from_disk`, when a run in `runs` is not a run of `from_agent_id`, is another workspace's, or never named `from_disk`, or when any run of `from_agent_id` is another workspace's. A listed key outside the agent's folder, or with an empty, `.` or `..` segment, is not copied. Each file is read once, written whole (one PUT up to 16 MiB, else a multipart upload), then listed and read back: the answer gives its size and etag as the source listed it, the MD5 of the bytes read, and the size, etag and MD5 the destination holds. The server compares nothing: the caller does. A file not copied is named in `not_copied` with why. 404 when the workspace has no disk yet; 412 in Mode 1; 424 when a disk is not reached (what was written is kept: import again).",
-      requestBody: { required: true, content: { "application/json": { schema: { type: "object", additionalProperties: false, required: ["from_disk", "from_agent_id", "runs", "external"], properties: {
-        from_disk: { type: "string", pattern: "^dsk-[0-9a-f]{16}$", description: "The disk the folder is copied from." },
+      description: "Import agent folders between disks in the same region. With from_disk, select one part and close each source separately. Without from_disk, the server groups the listed runs by launch disk, run pin or agent disk, in that order, using the region recorded with each disk. Omit part to copy all selected runs and both shared roots. The sources array gives the disk id and part results. The top level combines the current page. Check left_out for foreign_agent, foreign_run, foreign_disk, no_disk and fallback_missing. Runs with no workspace on record are counted there too and stop nothing by themselves: unnamed for listed runs, unnamed_unlisted for others and unnamed_purged for deleted ones. A close leaves these three out. A home or workspace on multiple disks returns ambiguous_home or ambiguous_workspace in left_out without writing or reserving an agent id. Close once for all discovered sources. Copy home, workspace or one listed run's work folder with modes, times, links and empty folders. The source mount is read-only. Use the same move_id for every part and retry. Return next unchanged as cursor until done, then close the move. A missing source agent folder returns a completed empty page with source_absent true in previews and writes. An existing empty folder omits this field. A missing destination is empty in a preview. A write creates a missing destination and gives a root-owned target folder to the run user. Counts and comparisons cover the current page. Omissions and extra target entries are counted by page. An agent with a live wake has left_out.wake_set. An unavailable run returns same false and run_reason. A file that cannot be copied appears in refused and the page continues. Only an open move can replace its own earlier writes, including saved modes and links. A file whose contents or mode changed at the destination is refused. Closing a move removes the partial files of an interrupted page first, and answers a retryable error while it can't. If a new page would exceed the 8 MiB move record limit, HTTP 412 with error.details.reason import_move_full asks you to close the move and continue with a new move_id and the same cursor. Interrupted pages may retry over the limit. A preview reserves no agent id. A copy uses the workspace agent named by external or reserves its id for the first run. Only this server's own token, sent in a workspace (`AgentRun-Workspace`) and for no person: anything else is 403. With an explicit disk, also 403 when `from_disk` is a workspace's own disk, another workspace's agent's own disk or a launch disk another workspace holds, when `from_agent_id` is no agent or another workspace's, when no run of `from_agent_id` ever named `from_disk`, when a run in `runs` is not a run of `from_agent_id`, is another workspace's, or never named `from_disk`, or when any run of `from_agent_id` is another workspace's. A missing disk returns 404. Unsupported imports return 412. Retry an unknown result with the same move and cursor.",
+      requestBody: { required: true, content: { "application/json": { schema: { type: "object", additionalProperties: false, required: ["from_agent_id", "runs", "external", "move_id"], properties: {
+        from_disk: { type: "string", pattern: "^dsk-[0-9a-f]{16}$", description: "Omit to discover the source disks from the run records." },
         from_region: { type: "string", description: "The region of `from_disk`, one of the Archil regions; this server's own when left out." },
         from_agent_id: { type: "string", description: "The agent of this server whose folder is copied." },
-        runs: { type: "array", minItems: 1, maxItems: 1000, items: { type: "string" }, description: "The runs of `from_agent_id` the caller vouches for as this workspace's (each in this workspace, or in none): only their `runs/<run>/` folders are copied." },
+        runs: { type: "array", minItems: 1, maxItems: 1000, items: { type: "string" }, description: "Runs of the source agent vouched for by the workspace." },
+        move_id: { type: "string", description: "Caller supplied id for the move." },
+        part: { enum: ["home", "workspace", "run"], description: "With an explicit disk, required unless closing the move." },
+        run_id: { type: "string", description: "Only for a run part. Must appear in runs. Omit with automatic discovery to select all listed runs." },
+        cursor: { type: "string", description: "The previous page’s next value for this request." },
+        dry: { type: "boolean", description: "Preview without copying or recording writes." },
+        close: { type: "boolean", description: "Forget the move's journal without copying." },
         external: closed({ source: { type: "string" }, kind: { type: "string" }, id: { type: "string" } }),
       } } } } },
       responses: {
-        "200": json(closed({
+        "200": json(closedWith({
           agent_id: { type: "string", description: "The workspace's agent the folder was copied to." },
           disk_id: { type: "string", description: "The workspace's disk." },
-          files: { type: "array", items: closed({
-            path: { type: "string", description: "From the agent's folder." },
-            size: { type: "integer" },
-            source_etag: { type: ["string", "null"], description: "The etag the source listed, unquoted and lower case." },
-            md5: { type: "string", description: "The MD5 of the bytes read from the source." },
-            written: closed({ size: { type: "integer" }, etag: { type: ["string", "null"] }, md5: { type: "string", description: "The MD5 of the bytes read back from the destination." } }),
-          }) },
-          not_copied: { type: "array", items: closed({ path: { type: "string" }, reason: { type: "string" } }) },
-        }), "What was copied, with what each side holds."),
-        ...errors(400, 401, 403, 404, 412, 429, 500, 503),
-        "424": { description: "`upstream_failed`: a disk was not reached; what was written is kept.", content: { "application/json": { schema: ref("schemas/Error") } } },
+          ...IMPORT_PAGE,
+        }, {
+          ...IMPORT_PAGE_OPTIONS,
+          sources: { type: "array", description: "Only when from_disk is omitted. Each source lists the parts processed on this page.", items: closedWith({
+            disk_id: { type: "string" },
+            parts: { type: "array", items: closedWith({ part: { enum: ["home", "workspace", "run"] }, ...IMPORT_PAGE },
+              { run_id: { type: "string" }, ...IMPORT_PAGE_OPTIONS }) },
+          }, { source_absent: { const: true }, closed: { const: true } }) },
+        }), "The part's comparison, omissions and conflicts."),
+        ...errors(400, 401, 403, 404, 412, 422, 429, 500, 503),
+        "424": { description: "The folder is in use or the import result is unknown. Try the same move and cursor again.", content: { "application/json": { schema: ref("schemas/Error") } } },
       },
       ...ARCHIL_MARK,
     },
@@ -5991,6 +6022,14 @@ const pendingSchema = (listed: boolean): Json => ({
         message: { type: "string", description: "With `reason`: what happened, in words that start with it. Absent on a run whose words are withheld." },
         plan_limit: { ...PLAN_LIMIT, description: `With \`reason\` \`${MODEL_LOGIN_FAILURES.planLimit}\`: the limit that was reached, and when it resets.` },
         by_team: { const: true, description: "The run is a worker of another run, and that run stopped it or was stopped itself. Absent when a person stopped the worker too, and when its turn ended by itself." },
+        pause: { type: "string", description: "The run's host ended the turn and waits for this: `question`, its person's answer, which a message gives as at the open question (`question_asked_at`, `answers`). Nobody stopped the run: its wakes stand, and a lead's workers work on. Its turn has ended, so the keys and sign-ins its launch handed it are gone: the message hands them again, as a follow-up does. An open set. Absent once somebody stops it.", "x-agentrun-serve": "hostpause/1" },
+        question: { type: "string", description: "With `pause` `question`: what the run asked, as `pending` kind `question` says it. Absent on a run whose words are withheld.", "x-agentrun-serve": "hostpause/1" },
+        questions: { ...QUESTIONS, "x-agentrun-serve": "hostpause/1" },
+        ...(listed ? {
+          first_question: { type: "string", maxLength: 2000, description: "The first question without numbering or choice labels.", "x-agentrun-serve": "hostpause/1" },
+          question_count: { type: "integer", minimum: 1, description: "On lists when questions are omitted. Read the run for all questions.", "x-agentrun-serve": "hostpause/1" },
+        } : {}),
+        asked_at: { type: "string", format: "date-time", description: "With `question`: when it was asked.", "x-agentrun-serve": "hostpause/1" },
         broke_off: { const: true, description: "The run's turn broke off by itself, and nobody stopped it. Absent when a person or the run's team stopped it, with `reason`, and where the server doesn't know: a turn that another runner took up." },
       },
       description: "The run's turn was stopped, by a person (POST /runs/{run_id}/stop) or, with `reason`, by its model login, or broke off by itself, with `broke_off` (status input_required, state idle): it waits for a message, which starts its next turn. The run.needs_input webhook names the same kind.",
@@ -6088,6 +6127,10 @@ const LAUNCH_LOST = "server_lost_at_launch";
 const SETUP_LOST = "server_lost_at_setup";
 
 const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
+  // stopwakes/1: a resting run's stop answers `stopped: false` though it took a wake away, so the answer counts them.
+  StopResult: {
+    wakes_ended: { type: "integer", minimum: 1, description: "How many waiting wakes the run had set on itself this stop took away: they will not come. Absent when it took none.", "x-agentrun-serve": "stopwakes/1" },
+  },
   "Features/files": {
     content: {
       type: "boolean",
@@ -6137,7 +6180,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     max_turn_cost_usd: { type: "number", exclusiveMinimum: 0, description: "What the turn this message opens may cost at most, in USD, beside the run's cap (`max_cost_usd`): each step goes out only if it fits both. It counts what the run's cost counts, from this message on: model requests, decisions, priced tool calls, computer time and sub-agents. End-of-turn learning does not pause the turn at its limit, but its cost counts against that limit if the run later opens a turn on its own. Runs this run started as workers have caps of their own and are not counted. At the figure the run waits (`pending.kind` budget, `limit` turn), and the next message goes on. With `answers` it counts from the answer. Turns the run opens by itself (a wake of its own, an ended background command, a worker's news) count to the last figure given. A message without one clears it: the run's cap alone holds. It never raises the cap: a figure above what the cap leaves changes nothing. 422, nothing written: on a run whose turn is at work, a workflow run, a run with no cap, and a run whose spend a budget of its own holds. 503 `unavailable`, retryable, while a runner of an earlier release is there (`features.messages.turn_cost` false).", "x-agentrun-serve": "turncost/1" },
     after_message_id: { type: ["string", "null"], description: "What the sender last read as the run's `after_message_id`: a run that has taken a message since is 409 `raise_superseded`, nothing written, so a message written for one stop never applies to a later one. Null: no message yet. Absent: not checked. A repeat of an accepted message (the same Idempotency-Key and body) is answered as the first time.", "x-agentrun-serve": "lowercap/1" },
     // messagequestion/1: a message that is the answer to one question, or nothing.
-    question_asked_at: { type: "string", minLength: 1, description: "The `asked_at` of the question this message answers, as the run's `pending` (kind `question`) read it: the message is sent only as that answer. While the run waits on another question, or on none (answered meanwhile, by this route or on its page, or it went on), it is 412 `precondition_failed` with `details.reason` `question_not_pending` and `details.question_asked_at` the question it waits on now (null for none), and nothing is written. Checked in the same turn as the message's write on this server, so two answers to one question sent to it at once write one. A client that answers a form for the question sends it, so its answer never lands as a steer or a follow-up. 422 `input_invalid` at `question_asked_at` for a value that is not a non-empty string, or beside `trigger_firing`.", "x-agentrun-serve": "messagequestion/1" },
+    question_asked_at: { type: "string", minLength: 1, description: "The `asked_at` of the question this message answers, as the run's `pending` (kind `question`, or `stopped` with `pause`) read it: the message is sent only as that answer. While the run waits on another question, or on none (answered meanwhile, by this route or on its page, or it went on), it is 412 `precondition_failed` with `details.reason` `question_not_pending` and `details.question_asked_at` the question it waits on now (null for none), and nothing is written. Checked in the same turn as the message's write on this server, so two answers to one question sent to it at once write one. A client that answers a form for the question sends it, so its answer never lands as a steer or a follow-up. 422 `input_invalid` at `question_asked_at` for a value that is not a non-empty string, or beside `trigger_firing`.", "x-agentrun-serve": "messagequestion/1" },
     follow_up_after: { type: "string", description: "With an Idempotency-Key and expect_mode follow_up, reopen only this completed_turn. Never deliver to a later turn.", "x-agentrun-serve": "durablefollowup/1" },
     resolve_only: { const: true, description: "With an Idempotency-Key and expect_mode steer, expect_mode answer with question_asked_at, follow_up_after, or after_message_id (null included), return the original receipt, or refuse and prevent a delayed send under this key. Seven-day recovery requires the corresponding durable_steer, durable_answer, durable_follow_up or durable_after_message capability.", "x-agentrun-serve": "durablesteer/1" },
     expect_mode: { enum: ["steer", "answer", "follow_up"], description: "The mode (`mode` in the answer) the caller sends this message as: it is written only as that. Read again in the same turn as the message's write, a run that would take it otherwise (it ended, or began waiting on a person, since the caller read it) is 412 `precondition_failed` with `details.reason` `mode_not_expected` and `details.mode` the mode it would take now, and nothing is written. A `steer` is taken by any working run (in the turn in flight, or right after it on a harness that takes no message mid-turn, in the same run), and by a run held live between turns (`working`/`idle`: a runner holds it, as it holds a Codex run for its attached client) as its next turn, in the same run. A `steer` or an `answer` is never written as the reopening of a run that ended between that read and its write (the same 412, `details.mode` `follow_up`), and a run that ends with it untaken refuses it rather than open again. A host that bills each turn sends `steer` with a message it holds no turn for, so a run that ended meanwhile is never opened again outside a turn it admitted. The mode is read in the server's write turn, not by the runner: a run whose runner begins waiting on its person after that read and before the row is written may take a `steer` as that wait's answer, as it takes any message then, and still never opens again for it. Beside `trigger_firing` too: a conversation's event sent as a steer never opens a completed run again, read ended or ended before its write. 422 `input_invalid` at `expect_mode` for any other value.", "x-agentrun-serve": "messagemode/1" },
@@ -6529,6 +6572,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       "x-agentrun-serve": "runinput/1",
     },
     file_ids: { type: "array", items: { type: "string" }, description: "On the run read, never a list's: the uploaded files the run was started with (RunCreate `file_ids`), in order; empty for none.", "x-agentrun-serve": "runinput/1" },
+    one_file_system: { type: "string", examples: ["agent", "workspace"], description: "On the run read, never a list's: the run works on its agent's one folder, for its life (experimental, `AGENTRUN_ONE_FILE_SYSTEM`). `agent`: its computer mounts that folder; `workspace`: the disk with every agent's; `unknown`: another version of this server started it with a word this one doesn't know. A client reads a word it doesn't know as `unknown`. Absent: the run works in a folder of its own.", "x-agentrun-serve": "onefilesystem/1" },
     not_exportable: { type: "string", examples: [FILES_INCOMPLETE], description: "Why GET /runs/{run_id}/export answers 409 `not_exportable` for this run, as its `details.reason` says it: `files_incomplete`, it was started with `files_from_run` and does not have all those files, or not yet; any other word, a reason this server no longer gives a new run. Absent for any other run. A client that shares a run, or hands its files on, in another way must do neither with this one, whatever word stands here.", "x-agentrun-serve": "filesfromrun/1" },
     warnings: { type: "array", items: ref("schemas/InputIssue"), description: "On a create's answer alone (POST /agents/{agent_id}/runs, POST /runs), never a read's: what the run's start lacks, the run started all the same. `file_ids` (reason `no_file_tool`): its files are attached, but its agent has no tool that reads files (read, bash), so its model is told their names and can't open them. `files_from_run` (reason `files_may_be_missing`): the earlier run's last files could not all be saved (its `folder_sync_failed`), so files it wrote last may be missing here too.", "x-agentrun-serve": "runwarnings/1" },
     claim: {
@@ -7028,6 +7072,12 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       },
       description: "What this server does with a run's budgets.",
       "x-agentrun-serve": "budgets/1",
+    },
+    runs: {
+      type: "object", additionalProperties: false, required: ["host_pause"],
+      properties: { host_pause: { type: "array", items: { type: "string" }, description: "What this server's host may pause a run for (POST /runs/{run_id}/stop `pause`). An open set: send only what it holds." } },
+      description: "What this server does with a run beyond the contract. Absent on an earlier server, which reads a host's pause as a stop: it puts the run's wakes to rest and ends its workers.",
+      "x-agentrun-serve": "hostpause/1",
     },
     // Its properties its own: an AgentLearning's learning_model shares LEARNING_MODEL's, and learningmodel/2's `kinds`
     // (FIELD_EXTENSIONS) is this one's alone.
@@ -7725,7 +7775,7 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   const summary = (schemas.RunSummary as Json & { properties: Json }).properties;
   const standing = (description: string, schema: Json = { type: "integer", minimum: 0 }): Json => ({ ...schema, description, readOnly: true, "x-agentrun-serve": "agentstanding/1" });
   Object.assign(agentRuns.properties, {
-    asks: standing("Of the runs GET /runs lists for the agent: how many wait for a person's answer to a question (`pending.kind` question). This and the fields after it are as the runs list last showed each run, so one that moved a moment ago may count as before. They are on GET /agents and GET /agents/{agent_id}, not on a write's answer."),
+    asks: standing("Of the runs GET /runs lists for the agent: how many wait for a person's answer to a question (`pending.kind` question, or `stopped` with `pause` `question`). This and the fields after it are as the runs list last showed each run, so one that moved a moment ago may count as before. They are on GET /agents and GET /agents/{agent_id}, not on a write's answer."),
     waiting: standing("How many wait for something else of a person's: an approval, a higher cap, a hand on the browser or computer. A turn a person stopped waits for nobody and is not counted."),
     working: standing("How many are working."),
     queued: standing("How many are queued."),
@@ -7902,10 +7952,10 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   const stop = (doc.paths["/runs/{run_id}/stop"] as Json).post as Json;
   stop.description = `${String(stop.description).trimEnd()}\nHere its status becomes \`input_required\` with state \`idle\` and \`pending\` kind \`stopped\`, in the run's read, in the run list and in its \`run.needs_input\` webhook, until a message starts its next turn.\nA run that waits for a new model key (\`pending\` kind \`model_key_spent\`) has no turn running, yet its stop is kept: it answers \`stopped: true\` and the run reads \`stopped\` until a message starts its next turn.\n`;
   stop.description += once("stop");
-  stop.parameters = [ref("parameters/IdempotencyKey"), lastMessage];
-  stop.responses = { ...(stop.responses as Json), ...errors(409, 412, 422) };
+  stop.parameters = [ref("parameters/IdempotencyKey"), lastMessage, query("pause", "For the server's host alone (a server token that names no caller, `403` otherwise): the turn ends and the run waits for this, one of the capabilities' `runs.host_pause`, any other `422` with nothing stopped. Its wakes stand and its workers work on. `pending` kind `stopped` names it with the question, until the answer starts the run's next turn or somebody stops the run. A run that waits at no question, or whose turns have budgets of their own, is left as it is: `stopped` false.", { type: "string", enum: [...PAUSES] })];
+  stop.responses = { ...(stop.responses as Json), ...errors(403, 409, 412, 422) };
   stop["x-agentrun-options-second"] = optionsSecond;
-  stop["x-agentrun-serve-changed"] = { description: "stoppedpending/1", parameters: "endonce/1", responses: "endonce/1" };
+  stop["x-agentrun-serve-changed"] = { description: "stoppedpending/1", parameters: "hostpause/1", responses: "hostpause/1" };
   changed.push("POST /runs/{run_id}/stop");
   // messagequestion/1: a message sent as the answer to one question (MessageCreate.question_asked_at) is 412 once that
   // question is not the one the run waits on.

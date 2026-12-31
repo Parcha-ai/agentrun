@@ -18,6 +18,7 @@ import { startRowId, TEAM_STOPPED, stoppedByTeam } from "../dist/team.js";
 import { teamWakeId } from "../dist/team-workers.js";
 import { saved } from "../dist/team-tool.js";
 import { localWorkspace } from "../dist/workspace/index.js";
+import { sourceSnapshotsFolder } from "../dist/workspace/paths.js";
 import { isMessageRow } from "../dist/timeline/index.js";
 import { agentOf, box } from "./revision-move-support.mjs";
 import { onPostgres, raw, serverStoreOnTarget } from "./store-target.mjs";
@@ -121,6 +122,130 @@ async function teamed(t, { env = {}, options: more = {}, agents: own = {} } = {}
   };
   return one;
 }
+
+// The server's two numbers: AGENTRUN_TEAM_OPEN and AGENTRUN_TEAM_STARTS.
+
+/** The sha256 of the tool's summary and description under the usual numbers. */
+const USUAL_SUMMARY = "ea84ef1f8e2f450cbdc26a4500e1d7faf329dcf0ed79698516c0c0231ad8e369";
+const USUAL_DESCRIPTION = "1562dd82befd20cf1f6f782cc26bae9e1a70f7180b1147b2241adb8f7fce8254";
+const sha = (text) => createHash("sha256").update(text).digest("hex");
+const set = (open, starts) => ({ AGENTRUN_TEAM_OPEN: open, AGENTRUN_TEAM_STARTS: starts });
+const summaryOf = async (one) => (await one.api("GET", "/capabilities")).body.tools.find((tool) => tool.name === "team").summary;
+/** The description of the tool that run `run`'s model is offered at its next turn. */
+const describedTo = async (one, run = one.lead) => {
+  const wrote = async () => (await runEntries(one.store(), run)).length;
+  const before = await wrote();
+  await one.say("Say team's text.", run);
+  return until(async () => {
+    const { words } = saidIn(await runEntries(one.store(), run));
+    return (await wrote()) > before && words.startsWith("Lead a team") && (await one.api("GET", `/runs/${run}`)).body.status === "completed" && words;
+  }, 60_000, "the description");
+};
+const starts = (one, run = one.lead) => (name) => one.call({ action: "start", agent_id: "w1", name, content: "c" }, { run });
+
+test("a server set to 7 open and 9 starts holds a lead to them, in its refusals and its tool's text, and the lead keeps them when the setting changes", { timeout: 300_000 }, async (t) => {
+  const one = await teamed(t, { env: set("7", "9"), options: { runner: true } });
+  const start = starts(one);
+  const summary = await summaryOf(one);
+  assert.match(summary, /At most 7 at once, 9 in all and 90 messages\.$/);
+  const text = await describedTo(one);
+  assert.match(text, /At most 7 open at once and 9 starts in all\./);
+  // The next starts wait for no runner, so each stays "starting", which is open.
+  await one.restart({ runner: false });
+  for (let n = 1; n <= 7; n++) assert.equal((await start(`n${n}`)).name, `n${n}`);
+  assert.match(await start("n8"), /: 7 workers are open, the most at once: stop one/);
+  // The setting changes while the lead is at work.
+  Object.assign(process.env, set("2", "3"));
+  await one.restart({ runner: true });
+  assert.match(await summaryOf(one), /At most 2 at once, 3 in all and 30 messages\.$/);
+  assert.equal(await describedTo(one), text);
+  for (const name of ["n1", "n2", "n3", "n4", "n5", "n6", "n7"]) await one.call({ action: "stop", name });
+  for (const name of ["n8", "n9"]) assert.equal((await start(name)).name, name);
+  assert.match(await start("n10"), /you have started 9 workers, the most one run may/);
+});
+
+test("with neither setting, or an empty one, the summary and the description are the usual ones byte for byte, and the launch holds no number", { timeout: 240_000 }, async (t) => {
+  for (const given of [undefined, ""]) await t.test(`set to ${JSON.stringify(given) ?? "nothing"}`, async (t) => {
+    const one = await teamed(t, { env: set(given ?? "", given ?? "") });
+    if (given === undefined) for (const name of ["AGENTRUN_TEAM_OPEN", "AGENTRUN_TEAM_STARTS"]) delete process.env[name];
+    assert.equal(sha(await summaryOf(one)), USUAL_SUMMARY);
+    assert.equal(sha(await describedTo(one)), USUAL_DESCRIPTION);
+    assert.ok(!("team_bounds" in (await one.store().runs.launch(one.lead)).body));
+  });
+});
+
+test("a value out of bounds starts the server with the usual number, and one line in its log says so", { timeout: 240_000 }, async (t) => {
+  const written = [];
+  const write = process.stderr.write.bind(process.stderr);
+  t.mock.method(process.stderr, "write", (chunk, ...rest) => (String(chunk).includes("event=team_setting") ? (written.push(String(chunk)), true) : write(chunk, ...rest)));
+  const lines = () => written.splice(0).map((line) => line.replace(/^at=\S+ /, ""));
+  const said = (name, top, usual) => `event=team_setting level=warn setting=${name} min=1 max=${top} using=${usual} reason=invalid meaning="a whole number from 1 to ${top}"\n`;
+  const [open, all] = [said("AGENTRUN_TEAM_OPEN", 30, 5), said("AGENTRUN_TEAM_STARTS", 60, 20)];
+  const one = await teamed(t, { env: set("0", "61") });
+  assert.equal(sha(await summaryOf(one)), USUAL_SUMMARY);
+  await summaryOf(one);
+  assert.equal(sha(await describedTo(one)), USUAL_DESCRIPTION);
+  assert.deepEqual(lines().sort(), [open, all]);
+  for (const [value, wrong] of [["31", [open]], ["2.5", [open, all]], ["many", [open, all]]]) {
+    Object.assign(process.env, set(value, value === "31" ? "31" : value));
+    await one.restart();
+    const summary = await summaryOf(one);
+    assert.match(summary, value === "31" ? /At most 5 at once, 31 in all and 310 messages\.$/ : /At most 5 at once, 20 in all and 200 messages\.$/, value);
+    assert.deepEqual(lines().sort(), wrong, value);
+  }
+  Object.assign(process.env, set("30", "60"));
+  await one.restart();
+  assert.match(await summaryOf(one), /At most 30 at once, 60 in all and 600 messages\.$/);
+  assert.deepEqual(lines(), []);
+});
+
+test("a run whose launch holds no number has 5, 20 and 200 after the setting changes, in its text and its refusals", { timeout: 300_000 }, async (t) => {
+  const one = await teamed(t, { env: set("", "") });
+  const start = starts(one);
+  const asker = await one.worker("asker", calls([["ask_person", { question: "Which?" }]]));
+  await one.is(asker, "input_required");
+  Object.assign(process.env, set("7", "9"));
+  await one.restart();
+  assert.equal(sha(await describedTo(one)), USUAL_DESCRIPTION);
+  await one.restart({ runner: false });
+  for (const name of ["a", "b", "c", "d"]) assert.equal((await start(name)).name, name);
+  assert.match(await start("e"), /: 5 workers are open/);
+  for (const name of ["a", "b", "c", "d"]) await one.call({ action: "stop", name });
+  for (let n = 6; n <= 20; n++) {
+    assert.equal((await start(`n${n}`)).name, `n${n}`);
+    await one.call({ action: "stop", name: `n${n}` });
+  }
+  assert.match(await start("one-more"), /you have started 20 workers/);
+  for (let n = 0; n < 200; n++) assert.deepEqual(await one.call({ action: "message", name: "asker", content: `note ${n}` }), { sent: "asker" });
+  assert.match(await one.call({ action: "message", name: "asker", content: "one more" }), /has sent 200 messages/);
+});
+
+test("with one start allowed a team sends ten messages, a worker's among them, and the eleventh is refused", { timeout: 240_000 }, async (t) => {
+  const one = await teamed(t, { env: set("", "1") });
+  const asker = await one.worker("asker", calls([["ask_person", { question: "Which?" }]]));
+  await one.is(asker, "input_required");
+  assert.match(await one.call({ action: "start", agent_id: "w1", name: "b", content: "c" }), /you have started 1 worker, the most one run may/);
+  for (let n = 0; n < 9; n++) assert.deepEqual(await one.call({ action: "message", name: "asker", content: `note ${n}` }), { sent: "asker" });
+  assert.equal((await one.call({ action: "message", to: "lead", content: "tenth" }, { run: asker })).sent, "lead");
+  assert.match(await one.call({ action: "message", name: "asker", content: "eleventh" }), /has sent 10 messages, the most one may/);
+  assert.match(await one.call({ action: "message", to: "lead", content: "eleventh" }, { run: asker }), /has sent 10 messages/);
+});
+
+test("two starts at the same moment with one place left start one worker, of those open at once and of all starts", { timeout: 240_000 }, async (t) => {
+  const one = await teamed(t, { env: set("2", "3") });
+  const start = starts(one);
+  await one.restart({ runner: false });
+  assert.equal((await start("a")).name, "a");
+  const both = async (names, refusal) => {
+    const said = await Promise.all(names.map(start));
+    assert.equal(said.filter((answer) => answer.run_id === "starting").length, 1, JSON.stringify(said));
+    assert.match(said.find((answer) => typeof answer === "string"), refusal);
+    return said.find((answer) => answer.name).name;
+  };
+  const second = await both(["b", "c"], /2 workers are open/);
+  for (const name of ["a", second]) await one.call({ action: "stop", name });
+  await both(["d", "e"], /you have started 3 workers/);
+});
 
 test("without a launch hook a lead with browser send limits starts nobody", async (t) => {
   const one = await teamed(t);
@@ -564,6 +689,19 @@ test("a lead's message reaches a sleeping and a working worker, and waits while 
   assert.equal((await one.call({ action: "read", name: "asker" })).question, "Which colour?");
   await one.say("blue", asker);
   await heard(asker, "asker");
+});
+
+test("a worker works on its agent's one folder as its lead does, whatever the server is set to when it starts", { timeout: 300_000 }, async (t) => {
+  for (const [first, then] of [["1", "0"], ["0", "1"]]) {
+    const one = await teamed(t, { env: { AGENTRUN_ONE_FILE_SYSTEM: first } });
+    process.env.AGENTRUN_ONE_FILE_SYSTEM = then;
+    await one.restart();
+    const on = async (run) => readLaunchBody((await one.store().runs.launch(run)).body).oneFileSystem === "agent";
+    // An agent that had a synced project once: the copies still lie in its folder, so its runs keep to their own, a worker's too.
+    mkdirSync(sourceSnapshotsFolder(join(one.dir, "agents"), "w2"), { recursive: true });
+    assert.deepEqual([await on(one.lead), await on(await one.worker("a")), await on(await one.start("other"))], [first === "1", first === "1", then === "1"]);
+    assert.equal(await on(await one.worker("synced", "Hello.", { agentId: "w2" })), false);
+  }
 });
 
 test("a person's stop of the lead ends its open workers and its waiting start, a restart too", { timeout: 300_000 }, async (t) => {

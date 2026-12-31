@@ -35,6 +35,7 @@ export type SignInReader = ReturnType<typeof signInReads>;
 import { KINDS, type ChildData } from "./runner/journal-kinds.js";
 import { ENDED_WHILE_WAITING, STOPPED_WHILE_WAITING } from "./refusal-words.js";
 import { micro } from "./micro.js";
+import type { PausedFor } from "./host-pause.js";
 
 export { windDownOf } from "./end-evidence.js";
 
@@ -491,6 +492,8 @@ export type RunViewMeta = {
   stopped_by_team?: true;
   /** Its turn broke off by itself (EndData.byItself), and nobody has stopped the run since. */
   broke_off?: true;
+  /** Its host paused it, for this (host-pause.ts), and nobody has stopped it since. */
+  paused_for?: PausedFor;
 };
 
 /** The run fields the status, pending and moment views read, built from the run's row and journal. */
@@ -661,7 +664,7 @@ export const pausedAt = (run: RunView, { inFlight = true }: { inFlight?: boolean
 /** What a run waits on, as `pending` says it (one field for every kind; a tool call waiting on approval is another):
  *  the question a waiting run asked, read from its last meaningful row (withAsks' waiting row), the same row its
  *  status reads, never from a scan of its timeline. */
-export type Pending = { kind: "question"; question: string; asked_at: string; questions?: Question[]; question_count?: number } | PendingApproval | { kind: "budget"; limit?: "guard" | "user" | "turn" | "run"; cap_usd: number; spent_usd?: number; held_usd?: number; needs_usd?: number; fresh_needs_usd?: number; work_needs_usd?: number; least_cap_usd?: number; suggested_cap_usd?: number; allowance?: BudgetAllowance; said: string; at: string; node?: string | null } | { kind: "browser"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "computer"; computer: "desktop" | "phone"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "stopped"; reason?: string; message?: string; plan_limit?: object; by_team?: true; broke_off?: true } | { kind: "model_key_spent"; said: string; at: string } | null;
+export type Pending = { kind: "question"; question: string; asked_at: string; questions?: Question[]; question_count?: number } | PendingApproval | { kind: "budget"; limit?: "guard" | "user" | "turn" | "run"; cap_usd: number; spent_usd?: number; held_usd?: number; needs_usd?: number; fresh_needs_usd?: number; work_needs_usd?: number; least_cap_usd?: number; suggested_cap_usd?: number; allowance?: BudgetAllowance; said: string; at: string; node?: string | null } | { kind: "browser"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "computer"; computer: "desktop" | "phone"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "stopped"; reason?: string; message?: string; plan_limit?: object; by_team?: true; broke_off?: true; pause?: PausedFor; question?: string; asked_at?: string; questions?: Question[]; question_count?: number } | { kind: "model_key_spent"; said: string; at: string } | null;
 export const pendingOf = (rows: readonly TimelineEvent[], ofChild?: RunView["ofChild"]): Pending => {
   const last = meaningful(rows, ofChild);
   if (last?.kind !== "waiting") return null;
@@ -789,6 +792,8 @@ export interface RunMoment {
   readonly loginStopped?: true;
   /** The run waits since its own model key's budget was spent (`pending` kind model_key_spent). */
   readonly keySpent?: true;
+  /** Its host paused it, for this (host-pause.ts): it waits for its person, with no turn open. */
+  readonly pausedFor?: PausedFor;
   /** What it waits for, in the order the run read picks its card, and the mark of this one wait: the same at every read, a
    *  new one once a person has answered and it waits again. Absent where it waits for nobody. */
   readonly waitsFor?: WaitsFor;
@@ -876,7 +881,9 @@ export function momentOf(run: RunView, facts: RunFacts, live: boolean, canReadQu
   // The question pending shows, in the order the run read picks its card (store-view.ts pending): only when nothing
   // before it (an approval, the cap, a hand-back) is what the run waits on.
   const asks = waiting === undefined && pausedWords === undefined && facts.browserAsk() === undefined && facts.computerAsk?.() === undefined;
-  const asked = status === "input_required" && state === "waiting" && asks ? pendingOf(run.rows, run.ofChild) : null;
+  // One its host paused at its question waits for that answer still.
+  const pausedAsking = stoppedTurn(run, { status, state }) && run.meta.paused_for === "question";
+  const asked = ((status === "input_required" && state === "waiting") || pausedAsking) && asks ? pendingOf(run.rows, run.ofChild) : null;
   const question = canReadQuestion ? asked : null;
   const lastAsk = question?.kind === "question" ? meaningful(run.rows, run.ofChild) : undefined;
   return {
@@ -894,7 +901,7 @@ export function momentOf(run: RunView, facts: RunFacts, live: boolean, canReadQu
     // browser (mid-turn, the tool call waiting inside the turn).
     working: status === "queued" || (status === "working" && state === "working") || facts.browserAsk() !== undefined || facts.computerAsk?.() !== undefined,
     heldIdle: run.kind === "agentic" && !run.pane && (live || run.idlePaused === true) && status === "working" && state === "idle" && !facts.holdFinishing?.(),
-    awaitingAnswer: status === "input_required" && state === "waiting",
+    awaitingAnswer: (status === "input_required" && state === "waiting") || pausedAsking,
     ...(asked?.kind === "question" ? { asksSince: asked.asked_at } : {}),
     ...(question?.kind === "question" ? { questionAskedAt: question.asked_at, questionWords: question.question } : {}),
     ...(question?.kind === "question" && question.questions ? { questions: question.questions } : {}),

@@ -462,6 +462,26 @@ for (const opening of ["the next message", "a delivery", "the run's own turn"]) 
   });
 }
 
+test("pi settles a refused first request and a later turn pause before asking the next message once", { timeout: 300_000 }, async (t) => {
+  const at = await behindGateway(t);
+  const started = await at.api("POST", "/agents/spender/runs", { input: { content: "Remember the word heron." }, model_key: KEY, max_cost_usd: NONE });
+  assert.equal(started.status, 202, JSON.stringify(started.body));
+  const id = started.body.run_id;
+  const first = await at.settle(id);
+  assert.deepEqual([first.pending?.kind, first.pending?.cap_usd, at.posts()], ["budget", NONE, 0]);
+
+  at.state.call = UNKNOWN_TOOL;
+  const raised = await at.raise(id, { max_cost_usd: 5, max_turn_cost_usd: TURN });
+  assert.deepEqual([raised.status, raised.body.resumed], [200, true]);
+  waitsAtTurn(await at.settle(id, () => at.posts() > 0), TURN);
+  assert.equal(at.posts(), 1);
+  const sent = await at.send(id, { content: "Answer with the bird now." });
+  assert.deepEqual([sent.status, sent.body.mode], [202, "follow_up"]);
+  const done = await at.settle(id, () => at.posts() > 1);
+  assert.deepEqual([done.status, done.result?.final_answer, at.posts()], ["completed", "Answered.", 2]);
+  assert.equal(at.gw.requests.filter((r) => r.method === "POST" && r.raw.includes("Answer with the bird now.")).length, 1);
+});
+
 test("a raise at the run's cap keeps the turn's figure and what the turn has spent", { timeout: 300_000 }, async (t) => {
   const at = await behindGateway(t);
   const cap = ONE + TURN;
@@ -811,6 +831,115 @@ test("a wait at the run's cap is opened by no delivery, a figure or not", { time
   const refused = await at.bring(wake, { max_turn_cost_usd: 1 });
   assert.equal(refused.status, 409, JSON.stringify(refused.body));
   assert.equal(at.posts(), 1);
+});
+
+const bird = { name: "ask_person", input: { question: "Which bird?" } };
+const pauseQuestion = (at) => at.api("POST", `/runs/${at.runId}/stop?pause=question`);
+
+async function pausedQuestion(at) {
+  at.state.call = bird;
+  assert.equal((await at.send(at.runId)).status, 202);
+  const asked = await at.settle(at.runId);
+  assert.equal(asked.pending?.kind, "question");
+  const pause = await pauseQuestion(at);
+  assert.deepEqual([pause.status, pause.body.stopped], [200, true]);
+  await until(async () => (await at.store().runs.get(at.runId)).state === "stopped", 60_000, "the host's pause");
+  const { pending } = await at.read(at.runId);
+  assert.deepEqual(pending, { ...asked.pending, kind: "stopped", pause: "question" });
+  return pending;
+}
+
+test("a wake with a figure cannot answer a question the host paused", { timeout: 300_000 }, async (t) => {
+  const at = await asleep(t, { definition: { tools: ["ask_person"] } });
+  const wake = await at.hand();
+  const question = await pausedQuestion(at);
+  const before = await at.store().commands(at.runId, 0);
+  const refused = await at.bring(wake, { max_turn_cost_usd: TURN });
+  assert.equal(refused.status, 409, JSON.stringify(refused.body));
+  assert.deepEqual((await at.read(at.runId)).pending, question);
+  assert.deepEqual(await at.store().commands(at.runId, 0), before);
+  assert.equal(at.posts(), 2);
+  assert.deepEqual((await at.fired(wake.trigger_id)).map((f) => f.state.kind), ["awaiting_host_delivery"]);
+  const answer = await at.send(at.runId, { content: "An egret." });
+  assert.deepEqual([answer.status, answer.body.mode], [202, "answer"]);
+  assert.equal((await at.settle(at.runId)).status, "completed");
+  assert.equal((await at.bring(wake, { max_turn_cost_usd: TURN })).status, 202, "the same firing is still deliverable");
+  assert.equal((await at.settle(at.runId, () => at.posts() === 4)).status, "completed");
+});
+
+test("the answer to a question the host paused opens its own turn with its own figure", { timeout: 300_000 }, async (t) => {
+  const at = await asleep(t, { definition: { tools: ["ask_person"] } });
+  const question = await pausedQuestion(at);
+  at.state.call = UNKNOWN_TOOL;
+  const answer = await at.send(at.runId, { content: "A heron.", question_asked_at: question.asked_at, max_turn_cost_usd: TURN });
+  assert.deepEqual([answer.status, answer.body.mode], [202, "answer"], JSON.stringify(answer.body));
+  const waiting = await at.settle(at.runId);
+  waitsAtTurn(waiting, TURN);
+  assert.ok(waiting.pending.spent_usd >= ONE && waiting.pending.spent_usd < TURN);
+  assert.equal(at.posts(), 3, "only the first request after the answer fit");
+  assert.match(at.gw.requests.at(-1).raw, /A heron\./);
+});
+
+test("the host cannot pause a turn limit as a question", { timeout: 300_000 }, async (t) => {
+  const at = await asleep(t);
+  assert.equal((await at.send(at.runId, { max_turn_cost_usd: NONE })).status, 202);
+  const waiting = await at.settle(at.runId);
+  waitsAtTurn(waiting, NONE);
+  const pause = await pauseQuestion(at);
+  assert.deepEqual([pause.status, pause.body.stopped], [200, false]);
+  assert.deepEqual((await at.read(at.runId)).pending, waiting.pending);
+  assert.ok(!(await at.store().commands(at.runId, 0)).some((row) => row.kind === "stop"));
+  assert.equal(at.posts(), 1);
+});
+
+test("a turn limit then a host pause: only the answer releases the question and its wake", { timeout: 300_000 }, async (t) => {
+  // A stopped run takes no raise. Hold its stop so the raise reaches the store while the pause is visible.
+  const release = Promise.withResolvers();
+  const at = await asleep(t, { definition: { tools: ["ask_person"] }, watchRunnerLoop(loop) {
+    const command = loop.command.bind(loop);
+    loop.command = async (row) => {
+      if (row.kind === "stop") await release.promise;
+      return command(row);
+    };
+  } });
+  const id = at.runId;
+  const first = (await at.read(id)).cost.usd;
+  assert.equal((await at.send(id, { max_turn_cost_usd: NONE })).status, 202);
+  waitsAtTurn(await at.settle(id), NONE);
+  at.state.call = bird;
+  const raise = await at.raise(id, { max_cost_usd: 6, max_turn_cost_usd: 1 });
+  assert.deepEqual([raise.status, raise.body.resumed], [200, true]);
+  const asking = await at.settle(id, () => at.posts() === 2);
+  assert.equal(asking.pending?.kind, "question");
+  try {
+    assert.equal((await pauseQuestion(at)).body.stopped, true);
+    const paused = (await at.read(id)).pending;
+    assert.deepEqual(paused, { ...asking.pending, kind: "stopped", pause: "question" });
+    const later = await at.raise(id, { max_cost_usd: 7 });
+    assert.deepEqual([later.status, later.body.resumed], [200, false]);
+    assert.deepEqual((await at.read(id)).pending, paused, "a raise cannot answer the question");
+  } finally {
+    release.resolve();
+  }
+  await until(async () => (await at.store().runs.get(id)).state === "stopped", 60_000, "the host's pause");
+  await at.wake("between", { due: at.clock.now() + 60_000 });
+  await at.on(at.clock.now() + 60_000);
+  assert.deepEqual((await at.fired("between")).map((f) => f.status), ["due"]);
+  assert.deepEqual([at.hands().length, at.posts()], [0, 2]);
+  assert.equal((await at.read(id)).pending?.pause, "question");
+  const answer = await at.send(id, { content: "An egret.", question_asked_at: asking.pending.asked_at, max_turn_cost_usd: TURN });
+  assert.deepEqual([answer.status, answer.body.mode], [202, "answer"], JSON.stringify(answer.body));
+  const done = await at.settle(id);
+  assert.deepEqual([done.status, at.posts()], ["completed", 3]);
+  const entries = await runEntries(at.store(), id);
+  const figures = entries.filter((e) => e.kind === KINDS.turnFigure).map(({ data }) => [data.usd, Number(data.fromUsd.toFixed(6))]);
+  assert.deepEqual(figures, [[NONE, first], [1, first], [TURN, asking.cost.usd]]);
+  const bills = entries.filter((e) => e.kind === "runner.turn");
+  assert.equal(bills.length, 3);
+  assert.equal(Number(bills.reduce((sum, e) => sum + e.data.bookedUsd, 0).toFixed(6)), done.cost.usd);
+  await at.on(at.clock.now() + LOOK_MS, 1);
+  await at.on(at.clock.now() + LOOK_MS);
+  assert.deepEqual(at.hands().map((h) => h.trigger_id), ["between"]);
 });
 
 test("a delivery with a figure cannot answer a pending approval", { timeout: 300_000 }, async (t) => {

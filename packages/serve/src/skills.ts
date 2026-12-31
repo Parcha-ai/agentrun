@@ -117,8 +117,8 @@ export function splitSkills(skills: readonly SkillFiles[], check: SkillCheck): {
 /** A run's system prompt, and the skills its harness loads itself. With the harness's `check`, the skills it takes are
  *  its own and leave the prompt, and the ones it refuses stay inlined; with none, the skills are as promptOf gives them
  *  (on demand, with `onDemand`). */
-export function systemOf(instructions: string, skillFiles: Iterable<string>, texts: SkillTexts, check?: SkillCheck, { onDemand = false }: { onDemand?: boolean } = {}): { system: string; native: SkillFiles[] } {
-  if (!check) return { system: promptOf(instructions, skillFiles, texts, { onDemand }), native: [] };
+export function systemOf(instructions: string, skillFiles: Iterable<string>, texts: SkillTexts, check?: SkillCheck, { onDemand = false, at }: { onDemand?: boolean; at?: string } = {}): { system: string; native: SkillFiles[] } {
+  if (!check) return { system: promptOf(instructions, skillFiles, texts, { onDemand, ...(at === undefined ? {} : { at }) }), native: [] };
   const { native, inlined } = splitSkills(skillsOf(skillFiles, texts), check);
   return { system: promptWith(instructions, inlined), native };
 }

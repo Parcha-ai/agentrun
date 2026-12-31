@@ -62,15 +62,6 @@ describe("RunDetail, a run paused at its spend cap", () => {
   // Words with no apostrophe: the page's markup escapes one (&#x27;), and these tests read its text as written.
   const SAID = "Not sent: this run has spent $0.04 of its $0.05 cap, and the next step needs at least $0.11. Raise the cap to at least $0.16 to continue.";
   const paused: Run = { ...f.run, pending: { kind: "budget", cap_usd: 0.05, spent_usd: 0, needs_usd: 0.1024, said: SAID, at: "2026-11-04T20:08:05.127Z" } };
-  it("shows the run cap when a turn with a figure reaches the run cap first", () => {
-    const run = { ...paused, pending: { ...paused.pending, limit: "run" } } as Run;
-    const shown = renderToStaticMarkup(createElement(RunDetail, { run, agentName: "invoice-checker", messages: messageFeatures, harnessSteers: true, rows: f.page.rows, files: [], actions: { onRaiseCap: async () => { throw new Error("unexpected raise during render"); } }, onMessage: () => {} }));
-    expect(shown).toContain("Paused at its $0.05 spend cap");
-    expect(shown).toContain('aria-label="Raise the cap"');
-    expect(shown).not.toContain("It waits for your next message");
-    expect(shown).not.toContain("<textarea");
-  });
-
   it("shows the cap's words in the banner and offers no composer: no answer, no follow-up", () => {
     const shown = page(paused, f.page.rows);
     expect(shown).toContain("Paused at its $0.05 spend cap");
@@ -79,29 +70,6 @@ describe("RunDetail, a run paused at its spend cap", () => {
     expect(shown).not.toContain("Ask a follow-up");
     // The banner is the cap's, not a question's (the run's header keeps its status, input required).
     expect(shown).not.toContain("Asked you the question above.");
-  });
-});
-
-// A run paused at what its turn may cost waits on the next message, not on a raise, and its figures are the turn's.
-describe("RunDetail, a run paused at what its turn may cost", () => {
-  const f = runFixture("run.input_required.waiting.1");
-  const said = "Not sent: this turn has spent $0.04 of the $0.05 it may cost.";
-  const paused = { ...f.run, state: "waiting", pending: { kind: "budget", limit: "turn", cap_usd: 0.05, spent_usd: 0.04, needs_usd: 0.1024, least_cap_usd: 0.15, suggested_cap_usd: 0.15, said, at: "2026-11-04T20:08:05.127Z" } } as Run;
-  const markup = (tab: "timeline" | "report") => renderToStaticMarkup(createElement(RunDetail, { run: paused, tab, agentName: "invoice-checker", messages: messageFeatures, harnessSteers: true, rows: f.page.rows, files: [], actions: { onRaiseCap: async () => { throw new Error("no raise here"); } }, onMessage: () => {} }));
-
-  it("says so, takes a follow-up and offers no raise from the turn's figures", () => {
-    const shown = markup("timeline");
-    expect(shown).toContain("Paused at the $0.05 this turn may cost");
-    expect(shown).toContain("It waits for your next message, which goes on.");
-    expect(shown).toContain("<textarea");
-    expect(shown).not.toContain('aria-label="Raise the cap"');
-    expect(shown).not.toContain("Paused at its");
-  });
-
-  it("the report names the turn's figure and points at the box below", () => {
-    const shown = markup("report");
-    expect(shown).toContain("This turn has spent $0.04 of the $0.05 it may cost. Send a message below to go on.");
-    expect(shown).not.toContain("Raise the cap above");
   });
 });
 

@@ -275,8 +275,8 @@ test("tasks/update sends its answer as the answer to its question alone, returns
   const key = `question:${pending.asked_at}`;
   const accept = { [key]: { action: "accept", content: { answer: "eu" } } };
   const refused = (status, error) => () => ({ status, body: { error: { message: "no", retryable: false, ...error } } });
-  const update = (answer) => {
-    const { context, calls } = scripted(waitingOn(pending), answer);
+  const update = (answer, at = pending) => {
+    const { context, calls } = scripted(waitingOn(at), answer);
     return TASKS_EXTENSION.answer("tasks/update", { taskId: "run:run-1", inputResponses: accept }, context, declared()).then((answered) => ({ answered, calls }));
   };
   const sent = await update();
@@ -285,6 +285,11 @@ test("tasks/update sends its answer as the answer to its question alone, returns
   assert.match(sent.calls[0].headers["idempotency-key"], /^mcp-answer-[a-f0-9]{64}$/);
   assert.deepEqual(sent.calls[0].body, { content: "eu", question_asked_at: pending.asked_at });
   assert.deepEqual((await update()).calls, sent.calls);
+  // Paused by its host at that question, it is asked and answered the same.
+  const paused = { ...pending, kind: "stopped", pause: "question" };
+  assert.deepEqual((await update(undefined, paused)).calls, sent.calls);
+  const [open, held] = await Promise.all([pending, paused].map(async (at) => (await TASKS_EXTENSION.answer("tasks/get", { taskId: "run:run-1" }, scripted(waitingOn(at)).context, declared({ elicitation: { form: {} } }))).result));
+  assert.deepEqual([open.status, held], ["input_required", open]);
   const cases = [
     [refused(412, { code: "precondition_failed", details: { reason: "question_not_pending" } }), -32602, 412, "precondition_failed"],
     [refused(409, { code: "budget_reached", message: "The run is paused at its $1.00 cap: raise the cap first." }), -32602, 409, "budget_reached"],
