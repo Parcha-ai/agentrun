@@ -1580,8 +1580,16 @@ export class Triggers {
     if (run?.state !== "parked") return false;
     const { looked } = this.wakesAtPause(runId, run.epoch);
     if (looked.has(key)) return false;
+    let pause: string | undefined;
+    try {
+      pause = await this.deps.turnPauseOf(runId);
+    } catch (error) {
+      // Leave this wake for the next look and keep checking the others.
+      this.deps.say({ condition: "triggers_unreadable", error: String((error as Error)?.message ?? error), level: "error" });
+      return false;
+    }
     looked.add(key);
-    return (await this.deps.turnPauseOf(runId)) !== undefined;
+    return pause !== undefined;
   }
 
   /** `work` on trigger `id` once every edit or removal of it asked before has settled (edits). Neither update nor remove

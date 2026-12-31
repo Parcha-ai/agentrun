@@ -10270,8 +10270,9 @@ ending `:note`, so it is no message) marked `paused` (never an `error` row; it s
 run's history), then a waiting row: "Waiting for you to raise the
 cap", and no more: the words are `pending.said`'s, which a client shows once. The
 webhook's `run.needs_input` says `pending.kind: "budget"`. The run is parked while it waits: no runner holds it,
-so a paused run holds no place, and a server started again reads it paused from its store. A message to a
-paused run is `409 budget_reached` (a run waiting at [what one turn may cost](#what-one-turn-may-cost) takes it); a stop does nothing more, and a cancel ends it `cancelled`. Only a refusal for room
+so a paused run holds no place, and a server started again reads it paused from its store. An ordinary message to a
+run paused at its cap is `409 budget_reached`. A run waiting at [what one turn may cost](#what-one-turn-may-cost)
+takes it. A stop does nothing more, and a cancel ends it `cancelled`. Only a refusal for room
 pauses a run: one no cap fixes (above) ends it `failed`, as does a cost found past the cap after a response.
 
 A paid tool call (monid's run, a search or a fetch through Parallel, browser time) that the cap refuses for room pauses
@@ -10332,14 +10333,14 @@ A wait at the figure is opened by any of these:
 
 - a message, with a figure of its own or without one (the cap alone then holds);
 - a raise of the cap (`PATCH /runs/{run_id}`), that carries a new `max_turn_cost_usd`;
-- a firing's delivery (`trigger_firing`) that carries a figure. One without a figure is `409 budget_reached`, and a wait
-  at the run's cap is opened by no delivery.
+- a firing's delivery (`trigger_firing`) that carries a figure. A delivery without a figure returns `409 not_continuable`.
+  At the run's cap, a delivery with or without a figure returns `409 not_continuable`.
 
 The figure is kept with the message, so a restarted server and a new process hold the turn to the same figure, with the
 same spend counted. A turn the run opens by itself (a wake the run set, a background command that ended, a worker's
 news) counts to the last figure given, with everything spent since. A message that opens a turn
 without a figure ends it, including a plain answer from a person or host while the browser stays open.
-A firing delivered without a figure ends it too, including a conversation event that answers a question.
+A firing that opens a turn without a figure clears the previous figure too, including a conversation event that answers a question.
 
 `422`, nothing written: on a run whose turn is at work (send the figure with the message that opens a turn), on a
 workflow run, on a pane, on a run with no cap, and on a run whose spend a budget of its own holds. The run's own tools

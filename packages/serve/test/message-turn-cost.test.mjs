@@ -15,6 +15,8 @@ import { streamingSandbox } from "./fixtures/streaming-sandbox.mjs";
 import { runFolder } from "../dist/workspace/index.js";
 import { agent, FAST_BEATS, follow, responsesEndpoint, serve, withEnv } from "./support.mjs";
 import { runEntries } from "./goes-on-support.mjs";
+import { Triggers } from "../dist/triggers.js";
+import { mintSecret } from "../dist/standard-webhooks.js";
 import { hostedOn, keep, TAKEN } from "./run-wake-host-support.mjs";
 import { armed, fakeClock, LOOK_MS, until } from "./trigger-support.mjs";
 import { momentOverStore } from "../dist/store-view.js";
@@ -959,7 +961,7 @@ test("a wake delivered with a figure is held to it; at a wait at the figure one 
   // A wake that comes due while the run waits there is handed to the host too.
   const wake = await at.hand();
   const without = await at.bring(wake);
-  assert.equal(without.status, 409, JSON.stringify(without.body));
+  assert.deepEqual([without.status, without.body.error?.code], [409, "not_continuable"], JSON.stringify(without.body));
   waitsAtTurn(await at.read(at.runId), TURN);
   assert.equal(at.posts(), 2);
   const withOne = await at.bring(wake, { max_turn_cost_usd: TURN });
@@ -968,7 +970,7 @@ test("a wake delivered with a figure is held to it; at a wait at the figure one 
   assert.equal(done.status, "completed", JSON.stringify(done));
 });
 
-test("a wake that came due while the turn was at work is handed to the host once the run waits at the turn's figure", { timeout: 300_000 }, async (t) => {
+async function wakeBehindTurn(t) {
   const at = await asleep(t);
   let answer;
   at.state.wait = new Promise((resolve) => (answer = resolve));
@@ -980,6 +982,88 @@ test("a wake that came due while the turn was at work is handed to the host once
   assert.equal(at.hands().length, 0, "a run at work is handed no wake");
   answer();
   waitsAtTurn(await at.settle(at.runId, async () => (await at.read(at.runId)).pending?.kind === "budget"), TURN);
+  return at;
+}
+
+async function lookAtPauses(t, at, fails) {
+  const clock = fakeClock(new Date(at.clock.now() + LOOK_MS).toISOString());
+  const errors = [];
+  const engine = new Triggers({
+    store: at.store(), clock, wakes: true, launchHook: { url: at.hook.url, secret: mintSecret() },
+    settings: () => undefined, targetIssues: async () => [], runOf: async () => null,
+    say: (event) => { if (event.condition === "triggers_unreadable") errors.push([event.error, event.level]); },
+    async turnPauseOf(id) {
+      if (fails(id)) throw new Error("turn pause unreadable");
+      const run = await momentOverStore(at.store(), id);
+      return run.turnPaused ? run.pause : undefined;
+    },
+  });
+  t.after(() => engine.close());
+  await engine.start();
+  return { clock, errors };
+}
+
+test("a wake due during a turn reaches the host on the next look after a failed turn pause read", { timeout: 300_000 }, async (t) => {
+  const at = await wakeBehindTurn(t);
+  let reads = 0;
+  const { clock, errors } = await lookAtPauses(t, at, () => ++reads === 1);
+  assert.deepEqual(errors, [["turn pause unreadable", "error"]]);
+  assert.equal(at.hands().length, 0);
+  clock.to(new Date(clock.timer.at).toISOString());
+  await until(() => at.hands().length === 1, 10_000, "the next look hands the wake to the host");
+  assert.equal(at.hands()[0].trigger_id, "during");
+});
+
+test("an unreadable turn pause lets the next wake reach the host in the same look and its own wake once the read succeeds", { timeout: 300_000 }, async (t) => {
+  const at = await asleep(t);
+  const second = await at.api("POST", "/agents/chat/runs", { input: { content: "Say hello." }, max_cost_usd: 5 });
+  const other = second.body.run_id;
+  assert.equal((await at.settle(other)).status, "completed");
+  const due = at.clock.now() + 60_000;
+  const turns = new Map();
+  for (const id of [at.runId, other]) {
+    const reply = Promise.withResolvers();
+    turns.set(id, reply);
+    at.state.wait = reply.promise;
+    const posts = at.posts();
+    assert.equal((await at.send(id, { max_turn_cost_usd: TURN })).status, 202);
+    await until(() => at.posts() > posts, 60_000, "the turn's request is out");
+  }
+  await at.wake("during", { due });
+  await at.store().triggers.create({
+    id: "other", agentId: "chat", name: "other wake", enabled: true,
+    source: { kind: "schedule", at: new Date(due).toISOString() }, nextAt: due, catchupWindowS: 3_600,
+    target: { kind: "message_run", run_id: other, input: { content: "Wake." }, wake: { by: "run", reason: "Check again." } },
+  });
+  await at.on(due);
+  assert.equal(at.hands().length, 0);
+  for (const [id, reply] of turns) {
+    at.state.call = UNKNOWN_TOOL;
+    reply.resolve();
+    waitsAtTurn(await at.settle(id, async () => (await at.read(id)).pending?.kind === "budget"), TURN);
+  }
+
+  // Let the store choose the order. The first run stays unreadable throughout this look.
+  let first, unreadable = true;
+  const { clock, errors } = await lookAtPauses(t, at, (id) => {
+    first ??= id;
+    return unreadable && id === first;
+  });
+  assert.deepEqual(errors, [["turn pause unreadable", "error"]]);
+  await until(() => at.hands().length === 1, 10_000, "the other wake reaches the host in the same look");
+  const next = first === at.runId ? other : at.runId;
+  assert.equal(at.hands()[0].run_id, next);
+  unreadable = false;
+  clock.to(new Date(clock.timer.at).toISOString());
+  await until(() => at.hands().length === 2, 10_000, "the next look hands the first wake to the host");
+  await until(async () => (await at.fired(at.hands()[1].trigger_id))[0]?.startBy != null, 10_000, "the host took the wake");
+  clock.to(new Date(clock.now() + LOOK_MS).toISOString());
+  await armed(clock, clock.now() + LOOK_MS);
+  assert.deepEqual(at.hands().map((hand) => hand.run_id), [next, first]);
+});
+
+test("a wake that came due while the turn was at work is handed to the host once the run waits at the turn's figure", { timeout: 300_000 }, async (t) => {
+  const at = await wakeBehindTurn(t);
   // The next look at what waits.
   await at.on(at.clock.now() + LOOK_MS, 1);
   const brought = await at.bring(at.hands()[0], { max_turn_cost_usd: TURN });
@@ -1028,8 +1112,10 @@ test("a wait at the run's cap is opened by no delivery, a figure or not", { time
   const wake = await at.hand();
   assert.equal((await at.send(at.runId)).status, 202);
   assert.equal((await at.settle(at.runId, async () => (await at.read(at.runId)).pending?.kind === "budget")).pending?.kind, "budget");
-  const refused = await at.bring(wake, { max_turn_cost_usd: 1 });
-  assert.equal(refused.status, 409, JSON.stringify(refused.body));
+  for (const more of [{ max_turn_cost_usd: 1 }, {}]) {
+    const refused = await at.bring(wake, more);
+    assert.deepEqual([refused.status, refused.body.error?.code], [409, "not_continuable"], JSON.stringify(refused.body));
+  }
   assert.equal(at.posts(), 1);
 });
 
