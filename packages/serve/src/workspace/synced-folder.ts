@@ -342,9 +342,10 @@ export async function holdSynced(store: FolderStore, client: ComputerClient, sto
  * The folder of a kept computer attached again (no manifest), pulled whole through `client`: every file the computer
  * holds put on the store, and what the store holds beyond them removed. `whole` false: some of it did not land, and is
  * sent again at the claim's next sync, as after any sync that failed: the computer still holds it, so it is not let go.
+ * `leftOut`, then: all of it did but what no save can take (lostOf).
  * Throws in words where the computer is gone or the claim's signal cut it. `moved`: told each time it got further.
  */
-export async function pullFolder(store: FolderStore, client: ComputerClient, signal?: AbortSignal, moved?: () => void): Promise<{ readonly folder: FolderSync; readonly whole: boolean }> {
+export async function pullFolder(store: FolderStore, client: ComputerClient, signal?: AbortSignal, moved?: () => void): Promise<{ readonly folder: FolderSync; readonly whole: boolean; readonly leftOut?: LostCopy }> {
   const held: [string, "file" | "dir", number][] = [];
   for await (const entry of store.entries()) {
     held.push([entry.path, entry.type, entry.size]);
@@ -355,7 +356,8 @@ export async function pullFolder(store: FolderStore, client: ComputerClient, sig
   folder.adopt(held, await store.readMeta(signal).then((meta) => meta ?? { modes: {}, links: {} }, () => undefined));
   const pulled = await folder.sync({ ...(signal ? { signal } : {}), ...(moved ? { moved } : {}) });
   if (!pulled.ok && (pulled.error.code === "gone" || signal?.aborted)) throw failedWith(`the run's folder in the kept computer could not be made durable: ${pulled.error.message}`, pulled.error);
-  return { folder, whole: pulled.ok };
+  const lost = pulled.ok ? undefined : lostOf(pulled.error);
+  return { folder, whole: pulled.ok, ...(lost?.leftOut === undefined ? {} : { leftOut: lost }) };
 }
 
 /**
@@ -502,6 +504,29 @@ export function fencedStore(store: FolderStore, holds: () => Promise<boolean>): 
     mkdir: (path) => fenced(() => store.mkdir(path)),
     remove: (path, type) => fenced(() => store.remove(path, type)),
     meta: (meta) => fenced(() => store.meta(meta)),
+  };
+}
+
+/** `store`, on which what a person did stays: the first write or remove at each path of `left` is not sent and answers as if
+ *  it had landed, the path then off `left`, since a later one is of a later change; nor is one at a path over or under one
+ *  of them. */
+export function leavingStore(store: FolderStore, left: Set<string>): FolderStore {
+  const stays = (path: string): boolean => left.delete(path) || [...left].some((one) => one.startsWith(`${path}/`) || path.startsWith(`${one}/`));
+  const { putStream } = store;
+  return {
+    entries: (onPage) => store.entries(onPage),
+    read: (path, size, signal) => store.read(path, size, signal),
+    readMeta: (signal) => store.readMeta(signal),
+    put: async (path, body) => (stays(path) ? ok(undefined) : store.put(path, body)),
+    ...(putStream === undefined ? {} : { putStream: async (path: string, size: number, chunks: AsyncIterable<Uint8Array>) => {
+      if (!stays(path)) return putStream.call(store, path, size, chunks);
+      for await (const _ of chunks);
+      return ok(undefined);
+    } }),
+    mkdir: async (path) => (stays(path) ? ok(undefined) : store.mkdir(path)),
+    // A folder's own record goes though a person's file is under it: that file is an entry of its own.
+    remove: async (path, type) => ((type === "file" ? stays(path) : left.delete(path)) ? ok(undefined) : store.remove(path, type)),
+    meta: (meta) => store.meta(meta),
   };
 }
 
