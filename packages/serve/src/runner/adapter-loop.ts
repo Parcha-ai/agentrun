@@ -1086,6 +1086,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     wakeInbox: () => wakeInbox(),
   });
   const { loopStop, stopping, heldCut, stopAbort, keeps, shutDown, leftForNextClaim } = stopControl;
+  /** Whether a stop or a cancel of the run is what cuts a call now: never a shutdown or a lost claim. */
+  const stopAsked = (): boolean => stopAbort.signal.reason instanceof Interrupted && stopAbort.signal.reason.kind === "command";
   /** An error's text as the run's end, its row or the runner's log may say it: cut of every secret the runner holds
    *  (LoopDeps.redact), since a provider's or a computer's error may echo one. */
   const said = (error: unknown): string => {
@@ -3407,7 +3409,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             .catch((error: unknown) => console.warn(`[runner] what became of a command an earlier runner left was not read: ${said(error)}`));
         }
         // A CLI's run: the loop keeps its visible record (record: "loop"), every call a crash or a fault left open ended.
-        const record = spec.record === "loop" ? await openCliRecord(harness, gate.journal, context, now, spec.cwd, false, spec.facts !== undefined && spec.facts.rerunsStarted !== false, () => deps.redact.heldValues?.() ?? []) : undefined;
+        const record = spec.record === "loop" ? await openCliRecord(harness, gate.journal, context, now, spec.cwd, false, spec.facts !== undefined && spec.facts.rerunsStarted !== false, () => deps.redact.heldValues?.() ?? [], stopAsked) : undefined;
         cliRecord = record;
         // Each tool the session runs on the host, the host's own and any its adapter adds (SessionIO.hostTool: a CLI's
         // read_skill_file), the same way: a CLI's call on its record, so the run's Timeline shows it and its result.
@@ -3865,7 +3867,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // call itself: pi says each one's end, a replay-safe one a crash cut run again first (endsItsCalls).
         const [nestedOn, nestedJournal] = [harness, gate.journal];
         let nestedOpen: Promise<CliRecord> | undefined;
-        const nestedRecord = () => (nestedOpen ??= openCliRecord(nestedOn, nestedJournal, context, now, undefined, true));
+        const nestedRecord = () => (nestedOpen ??= openCliRecord(nestedOn, nestedJournal, context, now, undefined, true, false, undefined, stopAsked));
         const unlessSealed = (error: unknown) => {
           if (!gate?.sealed) throw error;
         };
@@ -4553,7 +4555,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           const call = { callId: WORKFLOW_FIRST_CALL, tool: LEARNED_WORKFLOW_TOOL, args };
           const { job, taken, recorded } = workflowAnswer(first, spec);
           const kept = firstWorkflowIn(await entriesOf(theGate.journal, theRoot.id, context));
-          const rec = record ?? (await openCliRecord(on, theGate.journal, context, now, spec.cwd));
+          const rec = record ?? (await openCliRecord(on, theGate.journal, context, now, spec.cwd, false, false, undefined, stopAsked));
           const ended = rec.endOf(WORKFLOW_FIRST_CALL);
           if (kept?.outcome === "answered") return { outcome: "answered", text: ended?.output ?? "" };
           // Handed back on an earlier claim whose handback never reached the agent (the session is still new): sent now, in
@@ -6284,6 +6286,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     const cutOpen = ends.openCalls();
     const running = ends.cutChildren();
     const cutChildren = [...running, ...atWork.filter(({ id }) => !running.some((child) => child.id === id))];
+    /** A stop or a cancel of the run ends it here, so what this end cuts, it cut. */
+    const cutByAsk = data.state === "stopped" && loopStop.snapshot.reason?.kind === "command";
+    if (cutByAsk) data = { ...data, stopped: true };
     if ((data.brokeOff || data.byItself) && (late?.kind === "command" || pressedNow())) data = { ...data, brokeOff: undefined, byItself: undefined };
     const ended = theGate.expect(writesEntry(KINDS.end), { run, ...(also.length ? { also } : {}), ...(take.length ? { take } : {}) });
     // A seal while the end is committed fails it before it is awaited: handled here, read by the await below.
@@ -6292,8 +6297,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       await on.commit(async (tx) => {
         for (const answer of withdrawn) await tx.appendEntry(conversation.id, { kind: KINDS.answer, data: answer as unknown as JsonValue });
         for (const callId of recordEnds) await tx.appendEntry(ends.conversationOf(callId), { kind: KINDS.callEnd, data: { callId, status: "refused", output: notRun, at: now() } as unknown as JsonValue });
-        for (const callId of cutOpen) await tx.appendEntry(ends.conversationOf(callId), { kind: KINDS.callEnd, data: { callId, status: "interrupted", withRun: true, at: now() } as unknown as JsonValue });
-        for (const facts of cutChildren) await tx.appendEntry(conversation.id, { kind: KINDS.child, data: facts as unknown as JsonValue });
+        for (const callId of cutOpen) await tx.appendEntry(ends.conversationOf(callId), { kind: KINDS.callEnd, data: { callId, status: "interrupted", withRun: true, ...(cutByAsk && ends.startedHere(callId) ? { stopped: true } : {}), at: now() } as unknown as JsonValue });
+        // Only a claim that had its session open saw them at work: else they are what a lost process left.
+        for (const facts of cutChildren) await tx.appendEntry(conversation.id, { kind: KINDS.child, data: { ...facts, ...(cutByAsk && cliRecord ? { stopped: true } : {}) } as unknown as JsonValue });
         // A turn the run ends while it is open (a stop or cancel cut it, or the run failed in it) ends with the run.
         if (cliRecord?.openTurn()) await tx.appendEntry(conversation.id, { kind: KINDS.turnEnd, data: { status: data.state === "failed" ? "failed" : data.state === "stopped" ? "interrupted" : "completed", stop: null, ...(data.state === "stopped" && loopStop.snapshot.reason?.kind === "command" ? { byPerson: true } : {}) } as unknown as JsonValue });
         // A turn the run's end cut before it could end in its error says it here, once.

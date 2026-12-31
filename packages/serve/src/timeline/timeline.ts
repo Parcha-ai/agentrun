@@ -113,6 +113,9 @@ export type TimelineEvent = ResultFields & {
    *  `agentrun.turn.end` or `adapter.turn_end`, never from text appearance), never on a completed turn, a host refusal
    *  (`stop`), or a turn cut at the model's output limit (`result.cut`). */
   interrupted?: true;
+  /** `true` on an `interrupted` `tool_result` row that a stop or a cancel of the run cut. Never on one a lost process, a
+   *  restart or a limit of the run's own cut, nor on a row written before this was kept. */
+  stopped?: true;
   /** On the usage row, the run's cost. On a paid tool's charge row (a `phase` naming the tool), that charge alone. On a
    *  browser call's `tool_use` row, every browser charge booked under that call (BROWSER_CHARGE): its session's time
    *  since its last charge, and its release's when it was the session's last call. `requests` is 0 on all but the usage
@@ -234,6 +237,9 @@ export const CALL_ENDED_WITH_RUN = "agentrun.ended-with-run";
 /** The key a host sets in a tool result's `details` when the call was cut off before it ended (a CLI's call whose record
  *  ends `interrupted`): `{ [CALL_INTERRUPTED]: true }`. pi says it by a diagnostic's code instead (CUT_CODES). */
 export const CALL_INTERRUPTED = "agentrun.interrupted";
+/** The key a host sets beside CALL_INTERRUPTED or CALL_ENDED_WITH_RUN when a stop or a cancel of the run is what cut the
+ *  call: `{ [CALL_STOPPED]: true }`. pi says it by its `aborted` diagnostic instead. */
+export const CALL_STOPPED = "agentrun.stopped";
 /** pi-durable's diagnostic codes of a call cut off before it ended: an abort (a stop, a cancel), or its process gone. */
 const CUT_CODES = new Set<unknown>(["aborted", "interrupted", "abandoned", "restart_limit"]);
 const cutBy = (diagnostics: unknown) => Array.isArray(diagnostics) && diagnostics.some((diagnostic) => CUT_CODES.has(obj(diagnostic)?.code));
@@ -393,6 +399,9 @@ export const TURN_END = "adapter.turn_end";
  *  partial `final_answer` row `interrupted: true` when `status === "interrupted"` with no host refusal (`stop`) and no
  *  output-limit cut (`cut: "length"`). */
 export const LOOP_TURN_END = "agentrun.turn.end";
+/** The run's end (runner/journal-kinds.ts KINDS.end). One a stop or a cancel made (`stopped`) marks `stopped` the calls an
+ *  abort cut since the end before. */
+const RUN_END = "agentrun.end";
 
 /** Requests a run's booking holds beside its entries (a pi run's side requests, which no answer of pi's carries: a learned
  *  workflow's nodes, a request on another model): how many, and their cost's parts as the kernel's CostParts counts them
@@ -1304,6 +1313,7 @@ function createProjector(options: TimelineOptions) {
       tool_status: unended ? null : failedWith(view, outcome) ? "failed" : "success", tool_result_preview: preview ? scrubbedCut(preview, caps.preview) : null,
       tool_result_size_bytes: typeof bytes === "number" ? bytes : utf8Bytes(view.text), round: tool.round, parent_tool_use_id: parent, ...(refused(view) ? { refused: true as const } : {}),
       ...(interrupted ? { interrupted: true as const } : {}),
+      ...(interrupted && obj(view.details)?.[CALL_STOPPED] === true ? { stopped: true as const } : {}),
       ...(lengths ? { tool_result_cut: lengths } : {}),
       ...(options.calls && !options.calls.noOutput ? { tool_result_text: resultText(tool.name, view.text) } : {}),
     });
@@ -1338,6 +1348,9 @@ function createProjector(options: TimelineOptions) {
     row.usage = sum.unpriced ? { usd: null, requests: 0, so_far_usd: known, unpriced: 1 } : { usd: known, requests: 0 };
     return row;
   }
+
+  /** The rows of pi's calls an abort cut since the run's last end (RUN_END). */
+  const abortedRows: TimelineEvent[] = [];
 
   /** A call that spawned a conversation: its rows, and the child's, now name it as their parent. */
   function adopt(conv: number, child: number, callId: string, args: Obj, fallback: string): TimelineEvent[] {
@@ -1551,6 +1564,7 @@ function createProjector(options: TimelineOptions) {
       const [label, seen, told] = nameless ? [nameFor(name, args, UNSAID, UNSAID), UNSAID, UNSAID] : [named, view, shown];
       const preview = view.isError && !refused(view) ? piResultPreview(shown.text, diagnostics) : told.text;
       const row = resultRow(conv, base, { name, callId: id || null, round: call?.round }, label, seen, told, call?.use.parent_tool_use_id, cutBy(diagnostics), preview);
+      if (row.interrupted && abortedCall(entry)) abortedRows.push(row);
       if (!call && id) early.set(`${conv}:${id}`, { row, view, shown });
       add(row);
       if (!view.isError) {
@@ -1573,6 +1587,12 @@ function createProjector(options: TimelineOptions) {
           if (obj(message.details)?.spawnOnly !== true) add(make("subagent_completed", conv, `${conv}:done:${id}`, { summary: `Subagent done: ${doneSaid(view, shown)}`, tool_use_id: id }));
         }
       }
+    } else if (entry.kind === RUN_END) {
+      if (obj(entry.data)?.stopped === true) for (const row of abortedRows) {
+        row.stopped = true;
+        touch(row);
+      }
+      abortedRows.length = 0;
     } else if (entry.kind === "pi.system") {
       if (systems.has(conv)) add(make("phase", conv, base, { summary: "Tools changed" }));
       systems.add(conv);

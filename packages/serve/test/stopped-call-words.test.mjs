@@ -1,6 +1,7 @@
 // A person's stop or cancel while a command runs: the call's stored result says "Stopped before it finished.", never the
 // runner's inner words for its loop (runner/loop.ts Interrupted). Each harness on the adapter contract that takes the
-// host's bash, through the runner, the command a real process behind a fake computer.
+// host's bash, through the runner, the command a real process behind a fake computer. The call's row is marked `stopped`,
+// so a reader tells it from one a runner's shutdown cut.
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -49,16 +50,27 @@ async function running(t, harness, call, tools) {
     const own = await made(claim, run);
     return { ...own, session: { ...own.session, tools: session.tools } };
   };
-  const runner = startRunner({ store: opened.runners[0], createLoop: createAdapterLoop(spec), name: "runner-a", ...STEADY_LEASE, pollMs: 20, commandPollMs: 30 });
-  t.after(() => runner.close().catch(() => {}));
+  const start = (name) => {
+    const runner = startRunner({ store: opened.runners[0], createLoop: createAdapterLoop(spec), name, ...STEADY_LEASE, pollMs: 20, commandPollMs: 30 });
+    t.after(() => runner.close().catch(() => {}));
+    return runner;
+  };
+  const runner = start("runner-a");
   await until(() => session.began(root), "the call at work", 30_000);
-  const results = async () => (await runTimeline(opened.server, "run-1", ctx)).filter((row) => row.kind === "tool_result").map((row) => row.tool_result_preview);
+  const rows = async () => (await runTimeline(opened.server, "run-1", ctx)).filter((row) => row.kind === "tool_result");
+  const results = async () => (await rows()).map((row) => row.tool_result_preview);
+  /** A next runner's claim of the run, to its end. */
+  const goOn = async () => {
+    start("runner-b");
+    await until(async () => (await opened.server.runs.get("run-1")).state === "ended", "the run ended", 30_000);
+    return rows();
+  };
   const stop = async (kind) => {
     await sendCommand(opened.server, "run-1", { kind });
     await until(async () => (await opened.server.runs.get("run-1")).state === "stopped", "the run stopped", 30_000);
     return results();
   };
-  return { runner, stop, results };
+  return { runner, stop, results, rows, goOn };
 }
 
 /** The run's own bash, on a sandbox whose processes are this machine's. */
@@ -105,6 +117,27 @@ for (const harness of ["acp", "claude-agent", "codex"]) {
     const run = await running(t, harness, COMMAND, bash);
     await run.runner.close();
     assert.deepEqual(await run.results(), []);
+  });
+}
+
+const marks = (rows) => rows.map((row) => [row.tool_name, row.tool_status, row.interrupted, row.stopped]);
+const SCRIPT = { call: "codemode", args: { script: "text(await tools.bash({ command: 'touch began; sleep 30' }))" } };
+
+for (const harness of ["acp", "claude-agent", "codex", "pi"]) {
+  test(`${harness}: a stop or a cancel marks the calls it cut stopped`, { timeout: 90_000 }, async (t) => {
+    for (const [kind, call] of [["stop", COMMAND], ["cancel", COMMAND], ["stop", SCRIPT]]) {
+      const run = await running(t, harness, call, bash);
+      await run.stop(kind);
+      const cut = marks(await run.rows());
+      assert.ok(cut.length > 0);
+      assert.deepEqual(cut, cut.map(([tool]) => [tool, "failed", true, true]), `${kind} ${call.call}`);
+    }
+  });
+
+  test(`${harness}: a call a runner's shutdown cut is never marked stopped`, { timeout: 90_000 }, async (t) => {
+    const run = await running(t, harness, COMMAND, bash);
+    await run.runner.close();
+    assert.deepEqual(marks(await run.goOn()), [["bash", "failed", true, undefined]]);
   });
 }
 
