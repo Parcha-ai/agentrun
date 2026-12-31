@@ -29,6 +29,7 @@ export const E2B = defineProvider({
 	unsized: "an E2B sandbox has the size its template was built with, and its create takes no other",
 	// Its create answers the size the vendor runs the computer at (resources), which its time is priced by.
 	sized: true,
+	sharedMount: false,
 	mounts: ["archil"],
 	// None: its programs run in a network of their own, their loopback alone (isolation.ts), and the sandbox is made with
 	// no internet access. Open and a list: the sandbox gets internet access, and its programs' one way out is init's egress

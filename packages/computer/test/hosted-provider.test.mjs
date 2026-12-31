@@ -3632,3 +3632,109 @@ test("a machine create gives up on whose delete does not take is marked left: th
 		}
 	}
 });
+
+test("shared commands on both first and fresh connections check the disk, start in the agent folder and still sync", async () => {
+	const { folder, ...base } = MOUNT;
+	const spec = { ...ARCHIL_SPEC, mount: { ...base, shared: true, cwd: "agents/a1" } };
+	let drop = false;
+	const { provider, fake } = setup({ descriptor: { ...FAKE_DESCRIPTOR, sharedMount: true }, sharedMount: true }, {
+		box: { reached: [] }, onStep(method, machine) { if (drop && method === "exec.run") machine.box.mounted = undefined; },
+	});
+	const ref = made(await create(provider, spec));
+	const m = only(fake);
+	noToken(m.labels, "shared label");
+	const [info] = made(await provider.list(spec.labels));
+	assert.equal(info.mount.shared, true);
+	assert.equal(info.mount.exclusive, false);
+	assert.deepEqual(made(await provider.attach({ id: ref.id })).spec.mount, info.mount);
+	const original = m.box.mounted;
+	m.box.mounted = undefined;
+	assert.equal((await provider.attach({ id: ref.id })).error.code, "stale");
+	m.box.mounted = original;
+	for (const method of ["exec.run", "process.start"]) {
+		const conn = made(await provider.connect(ref));
+		const call = () => conn.client.call(method, { argv: ["pwd"] });
+		const before = fake.syncs.length;
+		made(await call());
+		assert.ok(fake.syncs.length > before);
+		const commands = () => fake.requests.filter(r => r.params.argv?.[0] === "pwd");
+		assert.equal(commands().at(-1).params.cwd, "/workspace/agents/a1");
+		const count = commands().length;
+		for (const mounted of [undefined, { ...original, disk: "other" }]) {
+			m.box.mounted = mounted;
+			const answer = await call();
+			assert.equal(answer.error.code, "stale");
+			assert.match(answer.error.message, /folder is not mounted/);
+			assert.equal(commands().length, count);
+		}
+		m.box.mounted = original;
+		drop = true;
+		const lost = await conn.client.call("exec.run", { argv: ["pwd"] });
+		assert.match(lost.error.message, /may be missing/);
+		drop = false;
+		m.box.mounted = original;
+		await conn.close();
+	}
+	made(await provider.release(ref, "delete"));
+});
+
+test("shared delete and sleep end programs through the helper before the last sync, a busy sleep stays awake", async () => {
+	const { folder, ...base } = MOUNT;
+	const notes = [];
+	let busy = true;
+	const { provider, fake } = setup({ descriptor: { ...FAKE_DESCRIPTOR, sharedMount: true }, sharedMount: true, onNote: n => notes.push(n) }, {
+		box: { reached: [] }, archil: { checkin: () => busy ? { exitCode: 4, output: "busy" } : { exitCode: 0, output: "" } },
+	});
+	const paused = [];
+	fake.host.facts.parks = "pause";
+	Object.assign(fake.host, { pause: async id => paused.push(id), resume: async () => {} });
+	const createShared = () => create(provider, { ...ARCHIL_SPEC, mount: { ...base, shared: true, cwd: "agents/a1" } });
+	const ref = made(await createShared());
+	const before = fake.syncs.length;
+	assert.match((await provider.release(ref, "stop")).error.message, /busy/);
+	assert.ok(notes.some(n => n.note.includes("busy")));
+	assert.deepEqual(paused, []);
+	busy = false;
+	made(await provider.release(ref, "stop"));
+	assert.deepEqual(paused, [ref.id]);
+	made(await provider.release(ref, "delete"));
+	assert.equal(fake.syncs.length, before);
+	assert.deepEqual(fake.rootRuns.filter(r => r.verb === "checkin").map(r => r.argv.slice(1)), Array(3).fill(["checkin", "end"]));
+});
+
+for (const programs of [1, 0]) test(`sleep of a shared computer with ${programs ? "a background program" : "no background programs"} reports exactly what ended`, async () => {
+	const { folder, ...base } = MOUNT;
+	const notes = [];
+	const { provider, fake } = setup({ descriptor: { ...FAKE_DESCRIPTOR, sharedMount: true }, sharedMount: true, onNote: n => notes.push(n) }, {
+		box: { reached: [] }, archil: { checkin: () => ({ exitCode: 0, output: programs ? "Background programs were ended.\n" + TOKEN : "" }) },
+	});
+	fake.host.facts.parks = "pause";
+	Object.assign(fake.host, { pause: async () => {}, resume: async () => {} });
+	const ref = made(await create(provider, { ...ARCHIL_SPEC, mount: { ...base, shared: true, cwd: "agents/a1" } }));
+	notes.length = 0; // Only notes after create and its network probe.
+	made(await provider.release(ref, "stop"));
+	assert.deepEqual(notes, programs ? [{ computer: ref.name, note: "Background programs were ended." }] : []);
+	made(await provider.release(ref, "delete"));
+});
+
+test("a shared computer too busy to sleep keeps its own deadline and tells the caller when it ends", async () => {
+	const { folder, ...base } = MOUNT;
+	const notes = [];
+	const { provider, fake } = setup({ descriptor: { ...FAKE_DESCRIPTOR, sharedMount: true }, sharedMount: true, onNote: n => notes.push(n) }, {
+		facts: { lifetime: "janitor" }, box: { reached: [] }, archil: { checkin: () => ({ exitCode: 4, output: "busy: a tool program is still running" }) },
+	});
+	fake.host.facts.parks = "pause";
+	Object.assign(fake.host, { pause: async () => assert.fail("busy"), resume: async () => {} });
+	const ref = made(await create(provider, { ...ARCHIL_SPEC, mount: { ...base, shared: true, cwd: "agents/a1" } }));
+	notes.length = 0; // Only notes after create and its network probe.
+	const deadline = only(fake).labels[DEADLINE];
+	const result = await provider.release(ref, "stop");
+	assert.match(result.error.message, /busy/);
+	assert.equal(only(fake).init.deadline, deadline);
+	assert.deepEqual(made(await sweep(provider, { now: new Date(Date.parse(deadline) - 1) })), { deleted: [], kept: 1 });
+	assert.equal(fake.live()[0].state, "running");
+	assert.deepEqual(made(await sweep(provider, { now: new Date(deadline) })), { deleted: [ref.name], kept: 0 });
+	await nothingLeft(fake, "deadline");
+	assert.ok(result.error.message.includes(`stays awake until its deadline at ${deadline}`), result.error.message);
+	assert.deepEqual(notes[0], { computer: ref.name, note: result.error.message });
+});
