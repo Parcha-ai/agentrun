@@ -292,6 +292,14 @@ test("a wake its host keeps past its time is said as missed, with why", { timeou
   assert.deepEqual(await shown(at), { ...NONE, missed: WAKE_KEPT_TOO_LONG });
 });
 
+test("a server whose runs set no wakes has no such stop: by_host changes nothing, and it says so", { timeout: 120_000 }, async (t) => {
+  const at = await hosted(t, { wakes: false });
+  await at.wake("w");
+  assert.equal((await at.api("GET", "/capabilities")).body.features.host_stop, false);
+  await stoppedAtWork(t, at);
+  assert.equal(await off(at), RUN_STOPPED);
+});
+
 test("a server without a launch hook has no such stop: by_host changes nothing, and it says so", { timeout: 120_000 }, async (t) => {
   withEnv(t, { AGENTRUN_RUN_WAKES: "1" });
   await serverStoreOnTarget();
@@ -371,6 +379,8 @@ test("a run that waits on its spent key keeps its wake: its host is asked, and i
     await follow(api, run, ["input_required"], { deadlineMs: 60_000 });
     const now = (await api("GET", `/runs/${run}`)).body;
     assert.deepEqual([now.pending?.kind, now.wake?.trigger_id, now.wake_held], ["model_key_spent", id, undefined], JSON.stringify(now));
+    const needs = (await api("GET", "/runs?scope=needs_person")).body.runs.map((one) => [one.run_id, one.wake?.trigger_id]);
+    assert.ok(needs.some(([who, wake]) => who === run && wake === id), `it still needs its person: ${JSON.stringify(needs)}`);
     return { run, due };
   };
   const firing = async (id) => (await store.triggers.firings(id))[0];

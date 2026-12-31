@@ -62,8 +62,8 @@ interface RunCommandDeps<Handed> extends MessageGuards {
   readonly targets: Pick<TriggerTargets, "message">;
   bodyOf(req: IncomingMessage): Promise<Json>;
   byHost(req: IncomingMessage): boolean;
-  /** This server has a launch hook: its host is asked of a wake (triggers.ts). */
-  readonly hooked: boolean;
+  /** This server takes `by_host` (the capability host_stop): it has a launch hook, and its runs set wakes. */
+  readonly hostStop: boolean;
   handedBy(req: IncomingMessage): "token" | "owner";
   handedLaunchSecrets(body: Json, by: "token" | "owner"): { body: Json; handed(workspace?: string | null): Promise<Handed> };
   messageSeal(run: RunMoment, handed: Handed, moved?: ModelKeyTarget, on?: Revision): Promise<LaunchSealed | undefined>;
@@ -124,7 +124,7 @@ function messageBody(runId: string, messageId: string, mode: MessageMode, status
 
 export function runCommandRoutes<Handed extends Parameters<typeof handedSecretValues>[0]>({
   store, beside, needRun, runStatusState, readView, idempotent, keyedMessage, apiOnly, send,
-  bodyOf, refuseHarness, handedBy, handedLaunchSecrets, byHost, hooked, byServerToken, messageSeal, keyMove, signInMove, revisionMove,
+  bodyOf, refuseHarness, handedBy, handedLaunchSecrets, byHost, hostStop, byServerToken, messageSeal, keyMove, signInMove, revisionMove,
   triggers, targets, runWrite, cutHeld, heldValues, serverSecrets, beforeSubmit, env, sealKey, purgeInTurn, checkMessage, messageFilesOn, filesUnchecked, messageFiles, deviceAnswersOn,
 }: RunCommandDeps<Handed>) {
   /** A stop or a cancel, once under its Idempotency-Key. The key's origin is kept on the command itself (sendEnd), so a
@@ -137,7 +137,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     if (pause !== null && !isPause(pause)) throw invalid([{ field: "pause", reason: "invalid", message: `pause is what the run waits for: ${PAUSES.join(", ")}. Nothing was stopped.` }]);
     const target = { ...(lastMessageId === undefined ? {} : { last_message_id: lastMessageId }), ...(kind === "stop" && url.searchParams.get("by_host") === "true" ? { by_host: true } : {}), ...(pause === null ? {} : { pause }) };
     const answer = await idempotent(req, `/runs/${run.id}/${kind}`, target, async (origin) => {
-      const { replayed, ...ended } = await end({ ...(origin ? { key: origin.key } : {}), ...(lastMessageId !== undefined ? { lastMessageId } : {}), ...("by_host" in target && hooked && byHost(req) ? { byHost: true as const } : {}), ...(pause === null ? {} : { pause }) });
+      const { replayed, ...ended } = await end({ ...(origin ? { key: origin.key } : {}), ...(lastMessageId !== undefined ? { lastMessageId } : {}), ...("by_host" in target && hostStop && byHost(req) ? { byHost: true as const } : {}), ...(pause === null ? {} : { pause }) });
       return { ...ended, ...(replayed ? { headers: { "idempotent-replayed": "true" } } : {}) };
     });
     return send(res, answer.status, answer.body, answer.headers);

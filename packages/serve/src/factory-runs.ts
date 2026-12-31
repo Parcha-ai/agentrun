@@ -31,14 +31,16 @@ function cursorOf(text: string | null, filter: Filters): Cursor["before"] | unde
 }
 
 /** A wait in the served summary. A stopped turn needs action only when it broke off or lost its login.
- *  A wake that can still open the run takes precedence over every reason to show it. */
+ *  A wake that can still open the run takes precedence over every reason to show it but a spent model key: that wake opens
+ *  the run only once somebody brought a new one. */
 function needsPerson(run: Record<string, unknown>): boolean {
+  const pending = run.pending as Pending;
+  if (run.status === "input_required" && pending?.kind === "model_key_spent") return true;
   if (run.wake || interrupted(run)) return false;
   if (run.status === "completed") return !!(run.review || run.wake_missed);
   if (run.status === "failed" || run.status === "paused") return true;
   if (run.status !== "input_required") return false;
-  const pending = run.pending as Pending;
-  return run.state === "waiting" || pending?.kind === "model_key_spent" || pending?.kind === "stopped";
+  return run.state === "waiting" || pending?.kind === "stopped";
 }
 
 /** `filter.workspace`: a scoped request's (workspace-scope.ts), its runs alone, selected in the query before the page is

@@ -4512,7 +4512,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const runCommands = runCommandRoutes({
     store, sealKey, beside, needRun, runStatusState, idempotent, keyedMessage, send,
     apiOnly: () => options.apiOnly,
-    bodyOf, refuseHarness, handedBy, handedLaunchSecrets, byHost, hooked: options.launchHook !== undefined, byServerToken, messageSeal,
+    bodyOf, refuseHarness, handedBy, handedLaunchSecrets, byHost, hostStop: options.launchHook !== undefined && runWakes(env), byServerToken, messageSeal,
     revisionMove: async (run, { revision: asked, ...given }) => {
       await refuseRevisionMoveWhileEarlierRunner(store.runners, beside);
       const row = await store.runs.get(run.id);
