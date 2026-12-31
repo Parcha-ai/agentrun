@@ -93,6 +93,22 @@ export interface components {
             resets_at?: string;
           };
           by_team?: true;
+          pause?: string;
+          question?: string;
+          questions?: {
+            question: string;
+            multiSelect: boolean;
+            header?: string;
+            options?: {
+              label: string;
+              description?: string;
+              preview?: string;
+              left_out?: ("description" | "preview")[];
+            }[];
+          }[];
+          first_question?: string;
+          question_count?: number;
+          asked_at?: string;
           broke_off?: true;
         } | {
           kind: "model_key_spent";
@@ -268,6 +284,9 @@ export interface components {
       raises?: boolean;
       tool_providers?: string[];
       allowances: boolean;
+    };
+    runs?: {
+      host_pause: string[];
     };
     learning_model: {
       location: "server" | "native";
@@ -870,6 +889,7 @@ export interface components {
     learning?: "on" | "off";
     caller?: boolean;
     caller_revoke?: boolean;
+    computer_silent?: boolean;
     model_key_spent_wait?: boolean;
     replay_only?: boolean;
     tool_quotas?: boolean;
@@ -1408,10 +1428,12 @@ export interface components {
     wake_missed?: {
       at: string;
       reason: string;
+      workers?: string[];
     };
     wake_held?: true;
     team?: {
       workers?: number;
+      waiting?: number;
       lead?: string;
       name?: string;
     };
@@ -1441,6 +1463,9 @@ export interface components {
       reason: string;
       refused_at: string;
     }[];
+    computer_silent?: {
+      since: string;
+    };
     approvals?: "ask" | "never";
     last_progress_at?: string | null;
     recordings?: {
@@ -1452,6 +1477,7 @@ export interface components {
     }[];
     input?: Record<string, unknown> | null;
     file_ids?: string[];
+    one_file_system?: string;
     not_exportable?: string;
     warnings?: components["InputIssue"][];
     claim?: {
@@ -1587,6 +1613,20 @@ export interface components {
         resets_at?: string;
       };
       by_team?: true;
+      pause?: string;
+      question?: string;
+      questions?: {
+        question: string;
+        multiSelect: boolean;
+        header?: string;
+        options?: {
+          label: string;
+          description?: string;
+          preview?: string;
+          left_out?: ("description" | "preview")[];
+        }[];
+      }[];
+      asked_at?: string;
       broke_off?: true;
     } | {
       kind: "model_key_spent";
@@ -2092,10 +2132,12 @@ export interface components {
     wake_missed?: {
       at: string;
       reason: string;
+      workers?: string[];
     };
     wake_held?: true;
     team?: {
       workers?: number;
+      waiting?: number;
       lead?: string;
       name?: string;
     };
@@ -2329,6 +2371,22 @@ export interface components {
         resets_at?: string;
       };
       by_team?: true;
+      pause?: string;
+      question?: string;
+      questions?: {
+        question: string;
+        multiSelect: boolean;
+        header?: string;
+        options?: {
+          label: string;
+          description?: string;
+          preview?: string;
+          left_out?: ("description" | "preview")[];
+        }[];
+      }[];
+      first_question?: string;
+      question_count?: number;
+      asked_at?: string;
       broke_off?: true;
     } | {
       kind: "model_key_spent";
@@ -2388,6 +2446,7 @@ export interface components {
     stopped: boolean;
     status: components["RunStatus"];
     state: components["RunState"];
+    wakes_ended?: number;
   };
   TimelineEnd: {
     reason: "terminal" | "reconnect";
@@ -6543,10 +6602,16 @@ export interface operations {
   };
   importWorkspaceDiskFolder: {
     body: {
-      from_disk: string;
+      from_disk?: string;
       from_region?: string;
       from_agent_id: string;
       runs: string[];
+      move_id: string;
+      part?: "home" | "workspace" | "run";
+      run_id?: string;
+      cursor?: string;
+      dry?: boolean;
+      close?: boolean;
       external: {
         source: string;
         kind: string;
@@ -6556,20 +6621,86 @@ export interface operations {
     answer: {
       agent_id: string;
       disk_id: string;
-      files: {
-        path: string;
-        size: number;
-        source_etag: string | null;
-        md5: string;
-        written: {
-          size: number;
-          etag: string | null;
-          md5: string;
+      counts: {
+        file: {
+          count: number;
+          bytes: number;
         };
-      }[];
-      not_copied: {
-        path: string;
-        reason: string;
+        folder: {
+          count: number;
+          bytes: number;
+        };
+        link: {
+          count: number;
+          bytes: number;
+        };
+      };
+      programs: number;
+      written: number;
+      left_out: Record<string, number>;
+      same: boolean;
+      extra: number;
+      overlap: {
+        count: number;
+        same: boolean;
+      };
+      different: string[];
+      refused: {
+        count: number;
+        paths: string[];
+      };
+      done: boolean;
+      next: string | null;
+      source_absent?: true;
+      closed?: true;
+      run_reason?: {
+        kind: "for_now" | "for_good";
+        reason: "working" | "saving" | "unreadable" | "removed" | "holds_place";
+      };
+      sources?: {
+        disk_id: string;
+        parts: {
+          part: "home" | "workspace" | "run";
+          counts: {
+            file: {
+              count: number;
+              bytes: number;
+            };
+            folder: {
+              count: number;
+              bytes: number;
+            };
+            link: {
+              count: number;
+              bytes: number;
+            };
+          };
+          programs: number;
+          written: number;
+          left_out: Record<string, number>;
+          same: boolean;
+          extra: number;
+          overlap: {
+            count: number;
+            same: boolean;
+          };
+          different: string[];
+          refused: {
+            count: number;
+            paths: string[];
+          };
+          done: boolean;
+          next: string | null;
+          run_id?: string;
+          source_absent?: true;
+          closed?: true;
+          run_reason?: {
+            kind: "for_now" | "for_good";
+            reason: "working" | "saving" | "unreadable" | "removed" | "holds_place";
+          };
+        }[];
+        source_absent?: true;
+        closed?: true;
       }[];
     };
   };

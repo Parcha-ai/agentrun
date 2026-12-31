@@ -148,7 +148,19 @@ export class ArchilDiskMissing extends Error {
 /** A part of a multipart upload, as the disk took it. */
 export type UploadedPart = { readonly partNumber: number; readonly etag: string };
 
+export type ImportExec = {
+  readonly command: string;
+  readonly disks: {
+    /** Omitted only to remove staging files from the target. */
+    readonly source?: { disk: string; subdirectory: string; readOnly: true };
+    /** Omitted only to read the source when the target folder does not exist. */
+    readonly target?: { disk: string; subdirectory: string; readOnly: false; queueMs: number };
+  };
+};
+
 export interface ArchilDisk {
+  /** A provider that can mount an agent folder from another disk read-only beside this one. */
+  importExec?(request: ImportExec): Promise<ArchilExecAnswer>;
   readonly id: string;
   /** GET `key` with the Range header `range` ("bytes=a-b"): the bytes a to b (fewer at the object's end), with status
    *  206, or 200 when the gateway ignored the range (the bytes before a are dropped as they stream, and none after b
@@ -889,6 +901,11 @@ class SdkArchilDisk implements ArchilDisk {
       disks: { [GREP_MOUNT]: { disk: this.id, subdirectory: request.directory, readOnly: true } },
     }));
     return grepAnswer(exec, answer.stdout, answer.stderr);
+  }
+
+  async importExec({ command, disks }: ImportExec): Promise<ArchilExecAnswer> {
+    const { client } = await this.#sdk();
+    return client.exec({ command, disks, network: DENY_EGRESS });
   }
 
   async exec(request: ArchilExecRequest): Promise<ArchilExecAnswer> {

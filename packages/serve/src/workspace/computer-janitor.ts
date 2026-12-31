@@ -390,7 +390,7 @@ function thisServers(provider: ComputerProvider, store: JanitorDeps["store"], ou
   /** Whether `info` is the machine a stop at the run's cap left for its raise, its keep's time still ahead. */
   const forRaise = async (info: ComputerInfo, run: RunRow): Promise<boolean> => {
     if (!settings) return false;
-    const row = keptOf(await settings.get(keptKeyOf(run.id)).catch(() => undefined));
+    const row = keptOf(await settings.get(keptKeyOf(run.id)));
     if (!row || row.id !== info.ref.id) return false;
     const now = await store.sealedKeys.clock();
     return (await keptPastEnd(settings, run, run.id, row, now)).until > now;

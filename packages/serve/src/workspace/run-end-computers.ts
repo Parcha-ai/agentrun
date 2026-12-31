@@ -320,11 +320,10 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: Pick<Claim, 
     if (agentId === undefined || !(await keptUnsaved(store.settings, { agentId, runId }, kept))) return;
     const note = unsavedKeepKeyOf(agentId, runId);
     log(unsavedKeepOver(runId, kept, "gone", { since: await unsavedSince(store.settings, note, kept), now: await store.sealedKeys.clock().catch(() => Date.now()) }));
-    await dropUnsaved(store.settings, runId, note);
+    await dropUnsaved(store.settings, runId, note, kept);
   };
-  /** The run's kept computer its end leaves (keptPastEnd), its time still ahead, a runner's save out of it under way
-   *  already or not (kept-save.ts). A read that fails leaves nothing: the end goes on as at any stop. */
-  const leftForRaise = async (runId: string, epoch: number): Promise<{ readonly id: string; readonly leftMs: number } | undefined> => {
+  /** An unreadable reservation leaves cleanup to the next sweep. */
+  const leftForRaise = async (runId: string, epoch: number): Promise<{ readonly id: string; readonly leftMs: number } | false | undefined> => {
     try {
       const kept = await readKept(store.settings, runId);
       if (!kept || kept.ending || kept.ended || (kept.taking !== undefined && !savedByRunner(kept)) || kept.epoch > epoch) return undefined;
@@ -332,7 +331,7 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: Pick<Claim, 
       const leftMs = (await keptPastEnd(store.settings, await store.runs.get(runId), runId, kept, now)).until - now;
       return leftMs > 0 ? { id: kept.id, leftMs } : undefined;
     } catch {
-      return undefined;
+      return false;
     }
   };
   /** A purge erases the run's launch, which a run's end picks the provider by. The kept row names its own, so the
@@ -347,14 +346,14 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: Pick<Claim, 
   /** Whether what `run`'s end left is to go before its time: its row reads ending (computer-kept.ts endUnsavedNow), or
    *  nothing keeps it any more (keptPastEnd: a cancel, where it waited at the run's cap). A read that fails says no. */
   const endsNow = async ({ runId, epoch }: Pick<Claim, "runId" | "epoch">, run: RunRow): Promise<boolean> => {
-    const kept = await readKept(store.settings, runId).catch(() => undefined);
+    const kept = await readKept(store.settings, runId);
     if (!kept) return run.outcome === "cancelled";
     if (kept.ended || kept.epoch > epoch) return false;
     return kept.ending === true || ((kept.taking === undefined || savedByRunner(kept)) && !(await keptPastEnd(store.settings, run, runId, kept, await store.sealedKeys.clock())).until);
   };
   /** A cancel, a purge or a delete of a run that is over is written with no runner to end it (store cancelStopped,
-   *  runs.purge), so the run is read until the keep's time, and each that has its computer go ends it at once. A
-   *  follow-up ends the watch: the run is a claim's again. */
+   *  runs.purge), so the run is read until the keep's time, and each ends its computer at once. A follow-up ends the
+   *  watch: the run is a claim's again. */
   const watchForCancel = (claim: Pick<Claim, "runId" | "epoch" | "startedAt">, leftMs: number): void => {
     const last = Date.now() + leftMs;
     const look = async (): Promise<void> => {
@@ -414,6 +413,7 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: Pick<Claim, 
     // it is left for its row's own time (its keeper's end, or a janitor's pass, which marks the row first). A row that
     // could not even be read names no machine, so none of the run's is deleted here, and the janitor's sweep ends them.
     const held = await leftForRaise(runId, epoch);
+    if (held === false) return;
     if (held) watchForCancel({ runId, epoch, startedAt }, held.leftMs);
     // The note names one keep, so one left behind matches no other: a failed remove holds up nothing.
     else await Promise.resolve().then(() => store.settings.remove(capKeepKeyOf(runId))).catch(() => undefined);

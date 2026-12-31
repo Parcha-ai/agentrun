@@ -367,6 +367,39 @@ test("a subagent's rows sit under the call that spawned it", () => {
   ]);
 });
 
+/** The rows of one sub-agent that answered `answer`, asked beside or before its lead goes on. */
+const spawnRows = (answer, details = {}, options) => timelineOf([
+  user("Add them up", 0),
+  assistant([call("sub", "subagent", { task: "Add" })], 1),
+  result("sub", "subagent", answer, 2, { details: { conversationId: 2, ...details } }),
+], options);
+const doneOf = (answer, options) => spawnRows(answer, {}, options).find((row) => row.kind === "subagent_completed").summary;
+
+test("a sub-agent's JSON answer reads as the first line of its `answer` on the done row, fenced or bare", () => {
+  const said = JSON.stringify({ answer: "1500500\nsummed 1 to 1000 and 1001", sources: [] }, null, 2);
+  for (const answer of ['```json\n' + said + '\n```', `~~~\n${said}\n~~~\n`, `\n${said}\n`]) assert.equal(doneOf(answer), "Subagent done: 1500500", answer);
+});
+
+test("a fenced block that is no whole JSON answer reads as the code inside the fence on the done row, never the fence", () => {
+  for (const [answer, shown] of [
+    ['```json\n{\n  "total": 1500500\n}\n```', '{ "total": 1500500 }'],
+    ['```json\n{\n  "answer": "",\n  "total": 2\n}\n```', '{ "answer": "", "total": 2 }'],
+    ['```json\n{\n  "answer": "15005', '{ "answer": "15005'],
+    ['```json\n{"answer": "one"}\n```\nand then some', '{"answer": "one"}'],
+    ['```python\n{"answer": "one"}\n```', '{"answer": "one"}'],
+  ]) assert.equal(doneOf(answer), `Subagent done: ${shown}`, answer);
+});
+
+test("the done row takes links and redacted words out of the answer it found, one JSON escapes hid too", () => {
+  assert.equal(doneOf('{"answer": "see https:\\/\\/example.com/a?token=abc"}'), "Subagent done: see https://example.com/a?token=\u2026");
+  const redact = (words) => words.replaceAll("hunter2", "[redacted]");
+  assert.equal(doneOf('{"answer": "the word is hunter\\u0032"}', { redact }), "Subagent done: the word is [redacted]");
+});
+
+test("a spawn whose child runs beside its lead has no done row", () => {
+  assert.deepEqual(spawnRows('```json\n{"answer": "x"}\n```', { spawnOnly: true }).filter((row) => row.kind.startsWith("subagent_")).map((row) => row.kind), ["subagent_started"]);
+});
+
 test("a user message, a steer after a tool round, a custom input kind with an author", () => {
   const rows = timelineOf([
     user("Check the build", 0),

@@ -35,7 +35,7 @@ import { nativeRoutes } from "./routes/native.js";
 // The /v2 API over the agent store in a data directory: the contract agentrun.v2/0, served on loopback with a bearer
 // token.
 import { createHmac, randomBytes, randomUUID } from "node:crypto";
-import { chmod, mkdir, readFile, realpath, stat, statfs, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, readFile, realpath, stat, statfs, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import proxyaddr from "proxy-addr";
@@ -48,7 +48,7 @@ import { BROWSER_SENDS_NAME, BROWSER_SENDS_NOTE_NAME, type BrowserSendLimits, br
 import { httpListener } from "./http-listener.js";
 import { outOfScope, outsideWorkspace, slotPath, WORKSPACE_HEADER, WORKSPACE_NAME, workspaceNow, workspaceTokensFrom } from "./workspace-scope.js";
 import { mcpView, requestNames } from "./mcp-workspace.js";
-import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, keepsUnsaved, resultGuardFrom, ownedComputersOn, RUN_KEYS_ENV, runWakes, runTeams } from "./env-switch.js";
+import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, keepsUnsaved, resultGuardFrom, oneFileSystemOn, ownedComputersOn, RUN_KEYS_ENV, runWakes, runTeams, teamBoundsFrom } from "./env-switch.js";
 import { teamListOf } from "./team-list.js";
 import { TEAM_TOOL } from "./team.js";
 import { holdBrowserNoPerson } from "./browser-no-person.js";
@@ -171,6 +171,7 @@ import { existingComputerKnown, filesFromRunKnown, noteOwnRunner, sandboxCapabil
 import { openRoundsOf } from "./learning-rounds.js";
 import { archiveRun, cancel, cancelStart, type HostDriven, hostDrivenOf, prepareLaunch, raiseBudgets, raiseCap, openRunStatus, refuseOpenRun, refuseReplayedOpenRun, runExists, type StartDeps, type StartedRun, type StartOptions, startRun } from "./runs-over-store.js";
 import { hostCapIssues, hostCapOf } from "./host-cap.js";
+import { PAUSES } from "./host-pause.js";
 import { capOfBody, ceilingIssues, type KnownProviders, limitsBody, limitsIssues } from "./run-limits.js";
 import { warnSchemaUnread } from "./store-schema-warning.js";
 import { factsOverStore, lookingBackEnd, momentOverStore, summaryOverStore, timelineOverStore, type ViewDeps, statusOverStore, viewOverStore, withheldOverStore } from "./store-view.js";
@@ -342,7 +343,7 @@ import { MAX_FILES_PER_RUN, MAX_UPLOAD_BYTES, Uploads, UPLOADS_DIR, type UploadS
 import { archilUploads, UPLOAD_RETENTION_ENV, uploadRetentionMs } from "./uploads-archil.js";
 import { recordingsOf, recordingsWorkspace } from "./run-recordings.js";
 import { keptRecordingsReader, recordingsOnBoth } from "./recordings-disk.js";
-import { agentRecordingsFolder, recordingsFolder, scratchLeftFolder } from "./workspace/paths.js";
+import { agentRecordingsFolder, recordingsFolder, scratchLeftFolder, sourceSnapshotsFolder } from "./workspace/paths.js";
 import { moveRecordings } from "./workspace/recordings-moved.js";
 import { holdIssues, runComputerRead } from "./computer-held-routes.js";
 import { EXISTING_PROVIDERS, existingComputerBodyIssues, existingComputerTokensFrom, type NamedMachine, notOpenedHere } from "./existing-computer-start.js";
@@ -1262,6 +1263,8 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
       /** A run's start takes `on_model_key_spent: "wait"` (RunCreate): such a run waits, `pending` kind model_key_spent,
        *  when the model gateway refuses its own key for a spent budget. */
       model_key_spent_wait: true,
+      /** GET /runs/{id} says `computer_silent` while a working run's computer gives no sign of life (computersilent/1). */
+      computer_silent: true,
       /** /settings/webhook: one URL POSTed, signed by the Standard Webhooks spec, when a run needs its person and when it
        *  ends (webhooks.ts); its secret kept sealed under the same seal key. */
       // Always sealed: the server starts with its seal key (seal-key.ts bootSealKey), so nothing is kept in the clear.
@@ -1304,6 +1307,8 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
      *  takes `limits.rates` (rates/1, run-limits.ts rateOfLimits), the host's multiplier for each provider's charges, so
      *  its cap and allowances are the host's dollars. */
     budgets: { limits: false, allowances: true, tool_providers: [...TOOL_PROVIDERS], raises: true, cap_pricing: true, ceiling: true, pane_ceiling: true, rates: true, allowances_used: true, host_cap: true, host_cap_with_caller: true },
+    /** What the server's host may pause a run for (host-pause.ts): it sends no other. */
+    runs: { host_pause: [...PAUSES] },
     regions: [{ id: "local", jurisdiction: null, state: "live" }],
     /** This server's own: where its OpenAPI document is, beside this one. */
     links: { openapi: "/v2/openapi.json" },
@@ -2527,7 +2532,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // An unscoped read or start uses the agent's workspace, just as the pane's claim does.
   const workspaceDiskForAgent = async (agentId: string, defaultRegion: string) =>
     workspaceDiskOf(store, workspaceNow() ?? (await store.agents.workspace(agentId)) ?? null, defaultRegion, archilRegions);
-  const archil = createArchilRoutes({ store, sealKey, env: archilEnv, ...(options.archilControl ? { control: options.archilControl } : {}) });
+  const archil = createArchilRoutes({ store, sealKey, signIns: () => signIns, env: archilEnv, ...(options.archilControl ? { control: options.archilControl } : {}) });
   /** Where a run of `revision` has its shell (shellOf): its computer setting as the claim reads it (computer-for-claim.ts
    *  settingOf), else its place's computer, else the place its run would resolve to (fallbackPlace). The agent's tool
    *  list reads it, so a tool of bash's family the run would not have shows unavailable (tool-plane.ts shellUnavailable). */
@@ -2829,6 +2834,13 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     deviceAnswers: deviceOffers,
     subagentsDefault: serverSubagents(env),
     subagentsOffered: (harness) => harnessSubagents(env, harness, factsOf(env, harness)),
+    oneFileSystem: {
+      ...(oneFileSystemOn(env) ? { gives: "agent" as const } : {}),
+      // Not where each run has a uid of its own and its folder is on this machine: the agent's folder is no slot's to
+      // write. Nor where the folder may still hold the copies of a project it was synced with: only one that is not there does not.
+      takes: async (agentId) => !(isolation === "uid" && !(await loadArchilSettings(store, env))) && (await lstat(sourceSnapshotsFolder(data, agentId)).then(() => false, (error: NodeJS.ErrnoException) => error.code === "ENOENT")),
+    },
+    teamBounds: teamBoundsFrom(env),
     project: { ...sourceProjects, place: async given => {
       try { return await sourceProjects.place(given); }
       catch (error) { if (error instanceof SnapshotError) throw new ApiError("agent_not_runnable", error.message); throw error; }
@@ -4452,7 +4464,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const computerHttp = computerHttpRoutes({
     attach, bodyOf, clientOf, authFailed, computersOf, boxesAgain, linkOrigin,
     // It lists by each run's computer: a run whose rows' cut is refused is listed withheld, never the whole list refused.
-    running: (origin) => runningComputers(store, (runId) => runRead(runId, origin, undefined, false), scopeOf()),
+    running: (origin) => runningComputers(store, async (runId) => {
+      // That a computer isn't answering is said on the read of the one run alone.
+      const { computer_silent: _, ...run } = (await runRead(runId, origin, undefined, false)) ?? {};
+      return "run_id" in run ? run : undefined;
+    }, scopeOf()),
   });
   const unseenMcp = (server: string) => typeof workspaceNow() === "string" && !metaPackaged().has(server);
   const validateWorkflow = workflowValidation({

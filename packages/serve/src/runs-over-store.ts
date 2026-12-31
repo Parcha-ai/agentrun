@@ -1,6 +1,8 @@
+import { type TeamBounds, TEAM_USUAL } from "./env-switch.js";
 import { createHash } from "node:crypto";
+import type { Mounts } from "./workspace/run-places.js";
 import { deviceKindsOf } from "./device-answers.js";
-import { LIVE, type Offer, stays } from "./device-kinds/index.js";
+import { forOneFolder, LIVE, type Offer, stays } from "./device-kinds/index.js";
 import { namesPaired } from "./workspace/attached-computers.js";
 import { turnRatesOf } from "./turn-rates.js";
 import { dayAtStart, type Starter } from "./person-zone.js";
@@ -92,7 +94,9 @@ import { paneDiskRefusal } from "./workspace/pane-folder.js";
 import { paneLimitRefusal, paneMaxOf } from "./pane-names.js";
 import { clip } from "@parcha/agentrun-web/server";
 import { plainOtherwise } from "./question-answers.js";
-import { BY_TEAM } from "./team.js";
+import { BY_TEAM, TEAM_TOOL } from "./team.js";
+import { type PausedFor, pausedRun } from "./host-pause.js";
+import { teamListOf } from "./team-list.js";
 import { blankInputIssue, IDEMPOTENCY_TTL_S, inputIssues, isObject, type Json } from "./validate.js";
 import { KEY_BROUGHT } from "./run-wakes.js";
 
@@ -175,40 +179,49 @@ export interface EndRequest {
   /** The run is a worker that its lead stops, or that stops with its lead (team-stop.ts). No request says so. */
   readonly byTeam?: true;
   readonly lastMessageId?: string;
-  /** A cancel after which no computer stays for files the run's last save left: `asked`, its sender said so; `off`, none is
-   *  kept for them here (AGENTRUN_KEEP_UNSAVED_FILES), so one from before that goes with it. */
+  /** Its host pauses the run for this (host-pause.ts): its turn ends, and nobody stopped it. */
+  readonly pause?: PausedFor;
+  /** Release immediately on request or when the server has disabled saving. */
   readonly atOnce?: "asked" | "off";
 }
 
 /** The body of the stop or the cancel that `request` asks for. */
-const endBody = ({ key, byTeam }: EndRequest) => ({ ...(key === undefined ? {} : { key }), ...(byTeam ? BY_TEAM : {}) });
+const endBody = ({ key, byTeam, pause }: EndRequest) => ({ ...(key === undefined ? {} : { key }), ...(byTeam ? BY_TEAM : {}), ...(pause === undefined ? {} : { pause }) });
+
+/** When a stop or a cancel under `key` was written, if a repeat of it is still one: an older one's key asks anew. */
+export function sentUnder(commands: Awaited<ReturnType<RunsStore["commands"]>>, kind: "stop" | "cancel", key: string | undefined, now = Date.now()): { readonly sentAt: number } | undefined {
+  const sent = key === undefined ? undefined : commands.find((command) => command.kind === kind && isObject(command.body) && command.body.key === key && now - command.createdAt <= IDEMPOTENCY_TTL_S * 1000);
+  return sent && { sentAt: sent.createdAt };
+}
 
 /** Writes a stop or a cancel, once for its key and only for the turn its sender saw. `sentAt`: a command of this kind
  *  under the key is in the store already, written then by a try whose answer was lost; a second one would stop whatever turn
- *  runs by then. "final": the run is over, so nothing was written. A newer message than `lastMessageId` is 412, nothing
+ *  runs by then. "final": the run is over, so nothing was written. A newer message is 412 for live turns and explicit immediate cancels, nothing
  *  written. The key is looked up before the run's state, so a retry after the run ended or opened again still finds its
  *  command. Written only while no command it was judged on has a newer one (CommandRaced), else read again. */
-async function sendEnd(store: RunsStore, moment: RunMoment, kind: "stop" | "cancel", request: EndRequest, settings?: Record<string, unknown>, now = Date.now()): Promise<"written" | "final" | "ended" | { readonly sentAt: number }> {
+async function sendEnd(store: RunsStore, moment: RunMoment, kind: "stop" | "cancel", request: EndRequest, settings?: Record<string, unknown>, now = Date.now()): Promise<"written" | "final" | "ended" | "stale" | { readonly sentAt: number }> {
   const { key, lastMessageId } = request;
+  const terminal = moment.terminal || (kind === "cancel" && moment.cancelled);
+  const row = terminal ? await store.runs.get(moment.id) : undefined;
   for (let tries = 1; ; tries++) {
     const commands = key === undefined && lastMessageId === undefined ? [] : await store.commands(moment.id, 0);
     const newest = (of: string): number => commands.findLast((command) => command.kind === of)?.id ?? 0;
-    const sent = key === undefined ? undefined : commands.find((command) => command.kind === kind && isObject(command.body) && command.body.key === key && now - command.createdAt <= IDEMPOTENCY_TTL_S * 1000);
-    if (sent) return { sentAt: sent.createdAt };
-    // A run that reads over takes neither, whichever turn was meant.
-    if (moment.terminal || (kind === "cancel" && moment.cancelled)) {
-      const row = await store.runs.get(moment.id);
-      if (row && FINAL_STATES.includes(row.state)) await store.runs.endKeepReasons(row, kind);
-      return "ended";
-    }
+    const sent = sentUnder(commands, kind, key, now);
+    if (sent) return sent;
     if (lastMessageId !== undefined) {
       // The same message the run read gives as `after_message_id`.
       const held = newestMessageId(commands) ?? NO_MESSAGE;
       if (held !== lastMessageId) {
-        throw new ApiError("precondition_failed", `The run holds a newer message than the one this ${kind} names, so nothing was sent to it. Read the run and send the ${kind} again if it still should end.`, { details: { reason: "newer_message", last_message_id: held } });
+        // A plain request for an older turn has nothing to end, even on a server with saving disabled.
+        if (terminal && request.atOnce !== "asked") return "stale";
+        throw newerMessage(kind, held);
       }
     }
-    const after = [...(key !== undefined ? [{ kind, id: newest(kind) }] : []), ...(lastMessageId !== undefined ? [{ kind: "steer", id: newest("steer") }] : [])];
+    if (terminal) {
+      if (row && FINAL_STATES.includes(row.state)) await store.runs.endKeepReasons(row, kind);
+      return "ended";
+    }
+    const after = [...(key !== undefined ? [{ kind, id: newest(kind) }] : []), ...(lastMessageId !== undefined ? ["steer", "deny"].map(kind => ({ kind, id: newest(kind) })) : [])];
     try {
       await sendCommand(store, moment.id, { kind, body: endBody(request) }, settings || after.length ? { after, ...(settings ? { settings } : {}) } : undefined);
       return "written";
@@ -232,9 +245,14 @@ export async function stop(store: RunsStore, moment: RunMoment, request: EndRequ
     // The newest message before the stop's condition is checked (sendEnd): a later one makes the write below write nothing.
     const after = (await store.commands(moment.id, 0)).findLast((command) => command.kind === "steer")?.id ?? 0;
     const sent = await sendEnd(store, moment, "stop", request);
-    // A run that waits on its spent key, or whose turn broke off, is final, so no command reaches it: the store keeps the
+    // A run that waits on its spent key, whose turn broke off or that its host paused is final, so no command reaches it: the store keeps the
     // stop on it (stopKeyWait), which judges that itself, since the end may have come after `moment` was read.
     if (sent === "final") {
+      // A pause only ends a turn. Asked again of the run it paused, it answers as the first time.
+      if (request.pause !== undefined) {
+        const row = await store.runs.get(moment.id);
+        return { stopped: row !== undefined && pausedRun(row, await store.commands(moment.id, 0)) === request.pause, atRest: true };
+      }
       const kept = await store.runs.stopKeyWait(moment.id, endBody(request), after);
       // A message opened it between the two writes: this stop comes after that message, and ends its turn.
       if (kept === undefined && tries < PAUSE_TRIES) continue;
@@ -253,25 +271,23 @@ export async function stop(store: RunsStore, moment: RunMoment, request: EndRequ
 export async function cancel(store: RunsStore & Pick<Store, "settings">, moment: RunMoment, request: EndRequest = {}): Promise<{ requested: boolean; replayed?: { readonly sentAt: number } }> {
   if (moment.importedSource !== undefined) return { requested: false };
   await refuseSdkStop(store, moment.id);
-  const { atOnce } = request;
-  const over = (state: string): boolean => (FINAL_STATES as readonly string[]).includes(state);
-  const was = atOnce && (await store.runs.get(moment.id));
-  // Only the command that wins the message precondition publishes the marker, in its own transaction.
-  const marker = atOnce === "asked" && was && !over(was.state) ? askAtOnce(was) : undefined;
+  const was = request.atOnce && await store.runs.get(moment.id);
+  const marker = was && !FINAL_STATES.includes(was.state) ? askAtOnce(was) : undefined;
   const sent = await sendEnd(store, moment, "cancel", request, marker);
-  /** What the run's end kept, let go. Only while the run stands at that end, over before and unchanged or ended since, or
-   *  has this cancel to take: a message that opened it again needs the computer for its files, its epoch as it was. */
-  const endKeep = async (): Promise<void> => {
-    const run = was && (await store.runs.get(moment.id));
-    if (!was || !run) return;
-    const stands = over(run.state) && (over(was.state) ? run.epoch === was.epoch : !moment.terminal && run.epoch === was.epoch + 1);
-    if (typeof sent !== "object" && run.startedAt === was.startedAt && (stands || (atOnce === "asked" && sent === "written" && run.epoch === was.epoch))) await endUnsavedNow(store.settings, run);
-  };
+  if (sent === "stale") return { requested: false };
+  if (typeof sent === "object") return { requested: true, replayed: sent };
   // A person's stop that still stands reads idle, not ended, yet its row is final: no command can be written for it, so
   // the cancel ends it in the store itself (cancelStopped). Any other final run was already ended: false.
-  const requested = sent === "final" ? await store.runs.cancelStopped(moment.id) : sent !== "ended";
-  await endKeep();
-  return typeof sent === "object" ? { requested: true, replayed: sent } : { requested };
+  const requested = sent === "final" ? await store.runs.cancelStopped(moment.id, request.lastMessageId).catch(async error => {
+    if (!(error instanceof CapFenced)) throw error;
+    throw newerMessage("cancel", newestMessageId(await store.commands(moment.id, 0)) ?? NO_MESSAGE);
+  }) : sent !== "ended";
+  const run = was && await store.runs.get(moment.id);
+  if (was && run && run.startedAt === was.startedAt) {
+    const stands = FINAL_STATES.includes(run.state) && (FINAL_STATES.includes(was.state) ? run.epoch === was.epoch : !moment.terminal && run.epoch === was.epoch + 1);
+    if (stands || (sent === "written" && run.epoch === was.epoch)) await endUnsavedNow(store.settings, run);
+  }
+  return { requested };
 }
 
 /** Older rows can lack launch metadata. Only that typed absence leaves their controls unchanged; a failed read
@@ -293,7 +309,8 @@ async function refuseSdkStop(store: RunsStore, runId: string): Promise<void> {
 }
 
 /** What `last_message_id` names for a run that has taken no message since its start. */
-const NO_MESSAGE = "none";
+export const NO_MESSAGE = "none";
+const newerMessage = (kind: string, held: string) => new ApiError("precondition_failed", `The run holds a newer message than the one this ${kind} names, so nothing was sent to it. Read the run and send the ${kind} again if it still should end.`, { details: { reason: "newer_message", last_message_id: held } });
 
 /** How many times a keyed pause or resume is read and written when another command of its kind keeps landing between its
  *  read and its write (CommandRaced): each try reads the run's commands again. */
@@ -434,7 +451,7 @@ export async function message(
   await refuseReopen();
   // A message that may not answer a person (a trigger's) is refused while the run waits on one, before anything else, as the
   // old door refused it (WAITING): it never declines a parked approval, nor answers a question or a cap's pause.
-  if (answers === false && moment.waitsOnPerson) throw waitingRefusal();
+  if (answers === false && (moment.waitsOnPerson || moment.pausedFor)) throw waitingRefusal();
   // A conversation's message answers a question alone: refused while the run waits on an approval or its cap.
   if (answers === "question" && moment.waitsOnPerson && !(moment.awaitingAnswer && moment.waitingApprovalId === undefined && !moment.paused)) throw waitingRefusal();
   // A person's message while a tool call waits for approval declines it, with the message as the reason: a deny the run's
@@ -473,9 +490,10 @@ export async function message(
   const messageId = requestId ?? newMessageId();
   // A message sent as a steer or an answer alone (steerOnly) never opens the run again, nor does its row when the run ends
   // with it untaken: the end refuses it (`reopens: false`, refuseLeftovers) where it would open a completed run again.
+  // But one to a run its host paused at its question is its next turn, however far the pause's end is.
   // Its id kept on its row (`message_id`), the one its 202 answers: a steer the run refuses after that 202 (its end, a cancel
   // that wins it) is read back by it (store-view.ts refusedMessagesOf), so its host can say it was never taken.
-  const body: Record<string, unknown> = { text: content + added, message_id: messageId, ...(newKey ? KEY_BROUGHT : {}), ...fileIds, ...(personDay !== undefined ? { person_day: personDay.day, ...(personDay.changed ? { person_day_changed: true } : {}) } : {}), ...(questionAnswers ? { answers: questionAnswers } : {}), ...(added ? { added } : {}), ...(said !== undefined ? { said } : {}), ...(learn === false ? { learn } : {}), ...(answers === false ? { answers: false, ...(midTurn ? { mid_turn: true } : {}) } : {}), ...(origin !== undefined ? { origin } : {}), ...(steerOnly || questionMark !== undefined ? { reopens: false } : {}) };
+  const body: Record<string, unknown> = { text: content + added, message_id: messageId, ...(newKey ? KEY_BROUGHT : {}), ...fileIds, ...(personDay !== undefined ? { person_day: personDay.day, ...(personDay.changed ? { person_day_changed: true } : {}) } : {}), ...(questionAnswers ? { answers: questionAnswers } : {}), ...(added ? { added } : {}), ...(said !== undefined ? { said } : {}), ...(learn === false ? { learn } : {}), ...(answers === false ? { answers: false, ...(midTurn ? { mid_turn: true } : {}) } : {}), ...(origin !== undefined ? { origin } : {}), ...((steerOnly || questionMark !== undefined) && moment.pausedFor === undefined ? { reopens: false } : {}) };
   // A test's seam (ServeOptions.beforeSubmit): every check above read `moment`; the write below is the run's door.
   await beforeSubmit?.(moment.id, content);
   // Refused before its files are kept: a refused message leaves them to retention. Each write below asks again.
@@ -562,7 +580,7 @@ export async function message(
   }
   // Answered as what happened: a steer whose run had ended since `moment` was read opened it again, a follow-up.
   const { skipped, reopened } = await steerOrReopen(store, moment, { kind: "steer", body }, launchSealed, firing, queue, steerOnly, receipt && ((as) => receipt(as ?? mode, messageId)), questionMark, anyMode, afterMessageId, env, refuseReopen, settings, by, unshared && { ...body, text: unshared.content, answers: unshared.answers });
-  return { mode: reopened ? "follow_up" : mode, messageId, ...(skipped !== undefined ? { skipped } : {}) };
+  return { mode: reopened && moment.pausedFor === undefined ? "follow_up" : mode, messageId, ...(skipped !== undefined ? { skipped } : {}) };
 }
 
 /** A turn of the run ended since its move was asked, so nothing was written. `again` asks up to that end: it throws the
@@ -667,18 +685,21 @@ async function steerOrReopen(store: RunsStore, moment: RunMoment, command: Steer
     return await sent();
   } catch (error) {
     if (!(error instanceof RunFinal)) throw error;
-    if (questionMark !== undefined) throw new CommandRaced(moment.id, command.kind);
+    // The answer to the question its host paused the run at opens its next turn, while the run is as it was read.
+    const paused = moment.pausedFor !== undefined;
+    if (questionMark !== undefined && !paused) throw new CommandRaced(moment.id, command.kind);
     // A message sent as a steer alone (expect_mode steer) never opens again a run that ended since it was read.
-    if (steerOnly) throw modeNotExpected("follow_up");
+    if (steerOnly && !paused) throw modeNotExpected("follow_up");
     await refuseNeverFits(store, moment, env);
     await refuseReopen?.();
     try {
-      await store.runs.reopen(moment.id, command, { ...sealedAs("follow_up"), ...(firing ? { firing } : {}) });
+      await store.runs.reopen(moment.id, command, { ...sealedAs(paused ? "answer" : "follow_up"), ...(firing ? { firing } : {}), ...(questionMark === undefined ? {} : { questionMark, by, ...(settings ? { settings, unshared } : {}) }) });
       return { reopened: true };
     } catch (again) {
       if (again instanceof TurnConflict) throw staleTurn();
       if (again instanceof RunKeyNeeded) throw keyNeeded(again);
       if (!(again instanceof RunFinal)) throw again;
+      if (questionMark !== undefined) throw new CommandRaced(moment.id, command.kind);
       // Refused: another message may have opened the run again meanwhile, so the steer is sent once more, to the run now
       // running. Refused that too, the run takes no message.
       try {
@@ -919,6 +940,11 @@ export interface StartDeps {
   /** Whether the server lets a run on this harness start sub-agents of its own (subagents-setting.ts harnessSubagents),
    *  written on each run's launch. */
   readonly subagentsOffered?: (harness: string) => boolean;
+  /** The one file system: `gives`, what a run started here is given of it (env-switch.ts oneFileSystemOn), written on its
+   *  launch; `takes`, whether agent `agentId`'s runs can have it at all, asked for a worker's agent too. */
+  readonly oneFileSystem?: { readonly gives?: Mounts; takes(agentId: string): Promise<boolean> };
+  /** The server's team numbers (env-switch.ts teamBoundsFrom), written on the launch of a run whose agent leads a team. */
+  readonly teamBounds?: TeamBounds;
   /** A new run id; defaults to a UUIDv7. */
   readonly newRunId?: () => string;
   /** newRunId names an id the caller chose (a create's `run_id`), which another start may be asking for at once: the start
@@ -1055,6 +1081,9 @@ export interface StartOptions {
   readonly labels?: Readonly<Record<string, string>>;
   /** A trigger's run whose repository is its revision's `repo`, and never one its first message names: a lead's worker. */
   readonly ownRepo?: boolean;
+  /** What a lead's worker is given of the one file system (RunLaunch's), where its own agent's runs can have it: what its
+   *  lead was, whatever the server is set to since. */
+  readonly oneFileSystem?: Mounts | false;
   /** The run's launch secrets, sealed for its id once it has one (the create body's mcp_auth and model_key, server.ts),
    *  given the launch the start prepared and where its model requests go (run-model-key.ts keyTargetOf), which the sealer
    *  may refuse (a model key where the run's model takes none). */
@@ -1418,7 +1447,7 @@ async function liveOfCli(store: Store, runId: string, cli: string): Promise<Star
   return { ...live, existing: true };
 }
 
-export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry, body: Json, { trigger, origin, from, title, sealed, keys, firing, ownModelKey, learningNeedsCap, fetchGroup, browserSends, person, serverToken, still, labels: own, ownRepo }: StartOptions = {}): Promise<StartedRun> {
+export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry, body: Json, { trigger, origin, from, title, sealed, keys, firing, ownModelKey, learningNeedsCap, fetchGroup, browserSends, person, serverToken, still, labels: own, ownRepo, oneFileSystem }: StartOptions = {}): Promise<StartedRun> {
   if (sourceSyncOf(entry.revision?.body)) {
     // Re-delivery of a firing that already admitted a run is not a new start and needs no new project preparation.
     if (origin) {
@@ -1456,7 +1485,7 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
       return joined;
     }
   }
-  const { launch: prepared, revision } = await prepareLaunch(deps, entry, body, { ...(trigger ? { trigger } : {}), ...(from ? { from } : {}), ...(title !== undefined ? { title } : {}), ...(keys ? { keys } : {}), ...(ownModelKey ? { ownModelKey } : {}), ...(learningNeedsCap ? { learningNeedsCap } : {}), ...(ownRepo ? { ownRepo } : {}) });
+  const { launch: prepared, revision } = await prepareLaunch(deps, entry, body, { ...(trigger ? { trigger } : {}), ...(from ? { from } : {}), ...(title !== undefined ? { title } : {}), ...(keys ? { keys } : {}), ...(ownModelKey ? { ownModelKey } : {}), ...(learningNeedsCap ? { learningNeedsCap } : {}), ...(ownRepo ? { ownRepo } : {}), ...(oneFileSystem !== undefined ? { oneFileSystem } : {}) });
   const launch: RunLaunch = { ...prepared, ...(browserSends ? { browserSends } : {}), ...(ownRepo && prepared.deviceAnswers ? await asLeadIs(store, own?.[STARTED_BY], prepared) : {}), ...dayAtStart(prepared, revision.kind, person) };
   const target = keyTargetOf(launch, revision);
   keyedOrRefused(deps, target, sealed);
@@ -1774,13 +1803,19 @@ async function asLeadIs(store: Store, lead: string | undefined, { deviceAnswers 
   };
 }
 
+/** Whether a run of `revision` leads a team, and `bounds` are not the usual numbers, which no launch needs to say. */
+const leadsOtherThanUsual = (revision: Revision, { open, starts }: TeamBounds): boolean => {
+  const body = revision.body as { tools?: string[]; toolSettings?: unknown };
+  return (open !== TEAM_USUAL.open || starts !== TEAM_USUAL.starts) && body.tools?.includes(TEAM_TOOL) === true && teamListOf(body.toolSettings).length > 0;
+};
+
 /** A run's launch from its create body, with every check the old start made before a run started, in the same order and
  *  words: the body's fields, the revision it pins, the input against its schema, the cap rules, the plane this host
  *  resolves, whether the revision can run here; then its title, plane, model and learning start. Nothing is written: the
  *  caller INSERTs the run with it (startRun; an inline agent's run, which writes its agent and revision in the same
  *  transaction). `revision`: the revision the run starts on, given (an inline agent's, not yet stored), in place of the
  *  one the body pins or the agent's current (deps.pinnedOf). */
-export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Json, { trigger, from, title: given, revision: onRevision, keys, ownModelKey, learningNeedsCap, ownRepo, agentless: internal }: Omit<StartOptions, "origin"> & { readonly revision?: Revision } = {}): Promise<{ launch: RunLaunch; revision: Revision }> {
+export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Json, { trigger, from, title: given, revision: onRevision, keys, ownModelKey, learningNeedsCap, ownRepo, oneFileSystem, agentless: internal }: Omit<StartOptions, "origin"> & { readonly revision?: Revision } = {}): Promise<{ launch: RunLaunch; revision: Revision }> {
   const pinnedOf = onRevision ? async () => ({ revision: onRevision, version: entry.version }) : () => deps.pinnedOf(entry, body);
   const issues = deps.runBodyIssues(body);
   if (issues.length) {
@@ -2047,14 +2082,21 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   // Who it is started for (run-caller.ts): a trigger's run is its trigger's, whoever fired it; any other the request's.
   const startedFor = trigger ? triggerCaller(trigger.id) : callerNow();
   const caller = startedFor !== undefined ? { caller: startedFor } : {};
+  // On its agent's one folder: an agent's run on a computer this server makes. A host's caller may be a stranger to the
+  // agent's workspace, which this server can't tell, so such a run keeps to its own folder. A synced project's run has
+  // copies of its project beside its folder, which no computer is to be given.
+  const folderGiven = oneFileSystem ?? deps.oneFileSystem?.gives;
+  const oneFolder = folderGiven && revision.kind === "agentic" && !native && !internal && !agentless && !mediaProgram && !existing && pane === undefined && !hostScope && !sourceSyncOf(revision.body) && (await deps.oneFileSystem?.takes(entry.agent.id)) ? folderGiven : undefined;
   // Where a person is, a contact, when they are free: where what the run writes may outlast it, for others to read, the
-  // question says so first. On a computer that is a person's own, or that was there before the run, none is asked for.
+  // question says so first. On a computer that is a person's own, or that was there before the run, none is asked for, nor on its agent's one
+  // folder, where the agent's other runs read what it is given. A run with no computer works in a folder of its own.
   const persons = pane !== undefined || existing !== undefined || namesPaired(setting);
   // A run's folder stays on its disk, whatever its computer does; one with none yet is given its agent's at its claim.
   const onDisk = !agentless && (archilDisk !== undefined || await deps.keepsOnDisks?.() === true);
-  const outlasts = persons || onDisk || outlastsRun(rbody as { computer?: unknown });
-  const deviceAnswers = (deps.deviceAnswers ?? []).filter((offer) => !(ownRepo && offer === LIVE) && !(outlasts && stays(offer)));
-  const toldAnswers = outlasts && !persons && filesAreWorkspaces(rbody as { computer?: unknown; place?: unknown }) ? (deps.deviceAnswers ?? []).filter((offer) => stays(offer) && !(ownRepo && offer === LIVE)) : [];
+  const shared = oneFolder !== undefined && setting?.kind !== "none";
+  const outlasts = persons || onDisk || shared || outlastsRun(rbody as { computer?: unknown });
+  const deviceAnswers = (deps.deviceAnswers ?? []).filter((offer) => !(ownRepo && offer === LIVE) && !(outlasts && stays(offer)) && !(shared && !forOneFolder(offer)));
+  const toldAnswers = outlasts && !persons && !shared && filesAreWorkspaces(rbody as { computer?: unknown; place?: unknown }) ? (deps.deviceAnswers ?? []).filter((offer) => stays(offer) && !(ownRepo && offer === LIVE)) : [];
   const launch: RunLaunch = {
     ...(nativeLaunch ? { native: nativeLaunch } : {}),
     ...(turnRates && { turnRates }),
@@ -2090,6 +2132,9 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
     ...(subagentsSettingOf(body.subagents) ? { subagents: subagentsSettingOf(body.subagents)! } : {}),
     ...(deps.subagentsDefault ? { subagentsDefault: deps.subagentsDefault } : {}),
     ...(pane === undefined && deps.subagentsOffered?.(harnessOfBody(revision.body)) ? { subagentsOffered: true as const } : {}),
+    ...(oneFolder ? { oneFileSystem: oneFolder } : {}),
+    // A worker (`ownRepo`) leads nobody.
+    ...(deps.teamBounds && !ownRepo && leadsOtherThanUsual(revision, deps.teamBounds) ? { teamBounds: deps.teamBounds } : {}),
     // How far its host may raise its cap (RunCreate `ceiling_usd`, checked with the body's fields: at or above the cap).
     ...(typeof body.ceiling_usd === "number" ? { ceilingUsd: body.ceiling_usd } : {}),
     // The cap in its host's dollars (RunCreate `host_cap`, checked with the body's fields).

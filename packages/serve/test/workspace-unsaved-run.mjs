@@ -14,6 +14,7 @@ import { putSealedKey } from "../dist/server-keys.js";
 import { sealRunLaunch } from "../dist/store/seal.js";
 import { readKept, sweepKept } from "../dist/workspace/computer-kept.js";
 import { archilWorkspace, computerForClaim, runKey, serverIdOf } from "../dist/workspace/index.js";
+import { openRunWorkspace } from "../dist/workspace/run-workspace.js";
 import { runnerCloseOf } from "../dist/workspace/open-commands.js";
 import { runEndComputers } from "../dist/workspace/run-end-computers.js";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
@@ -38,16 +39,16 @@ const MINUTE = 60_000;
 export const LEASE_MS = 8 * MINUTE;
 
 /** A vendor's account with one kind of sandbox, whose folder is `root`; `calls` holds each create and delete. */
-export function vendor(root, more) {
+export function vendor(root, more, copy = false) {
   const computer = fakeComputer(root, more);
   const held = new Map();
   const calls = [];
-  // The fake has no tar: a push into a new computer is taken as landed, and a new folder is read by this host's.
+  // Extract pushes when testing a shared copy. A new folder is read by this host's tar.
   let tar;
   computer.overrides["tar.pull.begin"] = ({ path }) => ((tar = execFileSync("tar", ["-cf", "-", "-C", join(root, relative("/workspace", path)), "."])), { id: "pull-1" });
   computer.overrides["tar.pull.read"] = () => ({ data: tar.toString("base64"), eof: true });
   computer.overrides["tar.pull.end"] = () => ({});
-  const call = (method, params, options) => (method.startsWith("tar.push.") ? Promise.resolve({ ok: true, value: method === "tar.push.begin" ? { id: "push-1" } : {} }) : computer.client.call(method, params, options));
+  const call = (method, params, options) => (!copy && method.startsWith("tar.push.") ? Promise.resolve({ ok: true, value: method === "tar.push.begin" ? { id: "push-1" } : {} }) : computer.client.call(method, params, options));
   const client = Object.assign(Object.create(computer.client), { call });
   const provider = {
     id: "fake", version: "0", check: () => [],
@@ -78,16 +79,16 @@ const ledgerOf = (admitted) => ({ paid: { admit: async ({ id }) => (admitted.pus
 export const PRICES = { AGENTRUN_COMPUTE_USD_PER_GIB_SECOND_DAYTONA: "0.000002" };
 
 /** What the run's root says of a last save that failed (final-sync.ts), in a commit under `claim`. */
-export async function sayLost(store, claim) {
+export async function sayLost(store, claim, computer = "c1") {
   const journal = store.journal(claim);
   const root = await journal.conversation(1, BACKGROUND_CONTEXT);
-  await commitWrites(journal, [...(root ? [] : [{ type: "conversation", value: { id: 1 } }]), { type: "entry", value: { id: await journal.mintId(), conversationId: 1, kind: FOLDER_SYNC_FAILED, data: lostNote({ code: "failed" }, "daytona", 45_000, (text) => text, "c1") } }], BACKGROUND_CONTEXT);
+  await commitWrites(journal, [...(root ? [] : [{ type: "conversation", value: { id: 1 } }]), { type: "entry", value: { id: await journal.mintId(), conversationId: 1, kind: FOLDER_SYNC_FAILED, data: lostNote({ code: "failed" }, "daytona", 45_000, (text) => text, computer) } }], BACKGROUND_CONTEXT);
 }
 
 /** A run on a synced sandbox over the store, handed `key` for its tools where given, whose disk refuses every write while `disk.away`. `turn(runner)`: a claim of
  *  the run and its computer, with `run` its row's changes; `end(turn, patch)`: its last save, what a run's end does next
  *  where that failed (final-sync.ts, spec-holds.ts), the end's commit, and the runner's work after it. */
-export async function unsavedRun(t, { programs, keepsUnsaved = true, watchMs, prices = PRICES, key, gpu, target, liveUsage, ledger, mount } = {}) {
+export async function unsavedRun(t, { programs, keepsUnsaved = true, watchMs, prices = PRICES, key, gpu, target, liveUsage, ledger, mount, copies } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "agentrun-unsaved-")));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   mkdirSync(join(root, "work"));
@@ -98,8 +99,8 @@ export async function unsavedRun(t, { programs, keepsUnsaved = true, watchMs, pr
     await putSealedKey(store, sealKey, "DAYTONA_ARCHIL_EGRESS", "192.0.2.40:18100:42050");
     await putSealedKey(store, sealKey, "AGENTRUN_DAYTONA_SNAPSHOT", "agentrun-box-archil");
   }
-  const account = vendor(join(root, "work"), programs);
-  const disk = mount ?? new FakeArchilDisk();
+  const account = vendor(join(root, "work"), programs, copies);
+  const disk = mount ?? target?.disk ?? new FakeArchilDisk();
   const put = disk.putObject;
   disk.putObject = async (...args) => {
     if (disk.away) throw new Error("the disk is away");
@@ -113,15 +114,16 @@ export async function unsavedRun(t, { programs, keepsUnsaved = true, watchMs, pr
   const revoked = [];
   const admitted = [];
   const providers = { daytona: () => account.provider };
-  const turn = async (runner, runId = "run-1", agentId = "agent-1") => {
+  const turn = async (runner, runId = "run-1", agentId = "agent-1", keep = keepsUnsaved) => {
     if (!(await store.agents.get(agentId))) await store.agents.create({ id: agentId, name: agentId }, { id: `${agentId}-rev`, kind: "agentic", body: { instructions: "Answer.", computer: { kind: "sandbox", provider: "daytona" } } });
-    if (!(await store.runs.get(runId))) await store.runs.create({ id: runId, agentId, revisionId: `${agentId}-rev` }, { body: launchBody({ input: { content: "Answer." }, title: "Answer", place: { mode: "runner" }, ...(liveUsage ? { hostScope: { source: "fixture", kind: "run", id: runId, version: "1" }, features: { live_usage_v1: true } } : {}) }), ...(key ? { sealed: sealRunLaunch(sealKey, runId, { keys: { TOOL_KEY: key } }) } : {}) });
+    if (!(await store.runs.get(runId))) await store.runs.create({ id: runId, agentId, revisionId: `${agentId}-rev` }, { body: launchBody({ input: { content: "Answer." }, title: "Answer", place: { mode: "runner" }, ...(copies && { oneFileSystem: "agent" }), ...(liveUsage ? { hostScope: { source: "fixture", kind: "run", id: runId, version: "1" }, features: { live_usage_v1: true } } : {}) }), ...(key ? { sealed: sealRunLaunch(sealKey, runId, { keys: { TOOL_KEY: key } }) } : {}) });
     const claim = await store.claim(runId, runner, { leaseMs: LEASE_MS });
     const { startedAt } = await store.runs.get(runId);
     const got = await computerForClaim({ runId, agentId, claim, epoch: claim.epoch, server, startedAt, computer: { kind: "sandbox", provider: "daytona" }, holder: { runner, incarnation: `${runner}-1` } }, store, {
       mode: 2, kinds: KINDS, sealKey, providers, spec: () => ({ image: "agentrun/computer:test", lifetimeMs: MINUTE, network: "none" }),
-      workspace: archilWorkspace(disk, runKey("acme", runId), mount && { region: "aws-us-east-1", mountToken: () => "fake-mount" }),
-      ...(mount && { mountDisk: () => disk.id }), check: { readBackOf, epoch: claim.epoch }, revokeMount: async () => void revoked.push(runId), inheritMount: () => {}, startNow: true, now: () => clock.now, log: (line) => log.push(line), hadComputer: async () => claim.epoch > 1, close: runnerCloseOf(new AbortController().signal), ...(keepsUnsaved ? { keepsUnsaved } : {}),
+      workspace: copies ? (await openRunWorkspace({ mode: 2, copies, agentId, runId, redact: heldRedactorOf([], []), archil: { disk, region: "aws-us-east-1" }, log: line => log.push(line) })).workspace
+        : archilWorkspace(disk, runKey("acme", runId), mount && { region: "aws-us-east-1", mountToken: () => "fake-mount" }),
+      ...(mount && { mountDisk: () => disk.id }), check: { readBackOf, epoch: claim.epoch }, revokeMount: async () => void revoked.push(runId), inheritMount: () => {}, startNow: true, now: () => clock.now, log: (line) => log.push(line), hadComputer: async () => claim.epoch > 1, close: runnerCloseOf(new AbortController().signal), keepsUnsaved: keep,
       ...(prices ? { spec: () => ({ image: "agentrun/computer:test", lifetimeMs: MINUTE, network: "none", cpus: 2, memoryMb: 4096, ...(gpu ? { gpu } : {}) }), compute: { ledger: ledger ?? ledgerOf(admitted), env: prices } } : {}),
     });
     return { claim, got, startedAt };

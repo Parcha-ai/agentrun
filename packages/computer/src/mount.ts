@@ -15,14 +15,31 @@ export function epochProblem(epoch: unknown): string | undefined {
 /** Where the run's folder is mounted in every computer. HOME is elsewhere (a Docker computer's is /work). */
 export const WORKSPACE = "/workspace";
 
+type FolderDisk = { kind: "archil"; shared?: never; disk: string; region: string; folder: string; token: string; view?: boolean; viewToken?: string };
+
+/** Experimental. The caller owns the key. Revocation ends reads and writes within a minute.
+ * End the old computer before starting its replacement. Only an agent folder is a starting directory. */
+export type SharedDisk = {
+	kind: "archil";
+	shared: true;
+	disk: string;
+	region: string;
+	cwd: string;
+	hidden?: readonly string[];
+	readOnly?: readonly string[];
+	folder?: never;
+	view?: never;
+	viewToken?: never;
+};
+
 /**
  * The run's folder, at WORKSPACE. bind: a folder on the provider's host, bound in (the local Docker computer). archil:
- * the run's folder inside an Archil disk in its region, mounted in the computer with the disk's token (a remote
+ * an exclusive folder or a shared disk in its region, mounted in the computer with the disk's token (a remote
  * computer). sync: a plain directory the computer's user owns, with nothing mounted there; the runner holds the folder
  * and keeps a working copy there, pushed at claim and pulled back after every call that may change it, so the computer
  * holds no disk, region or token.
  */
-export type MountSpec = { kind: "bind"; path: string } | { kind: "archil"; disk: string; region: string; folder: string; token: string; view?: boolean; viewToken?: string } | { kind: "sync" };
+export type MountSpec = (SharedDisk & { token: string }) | { kind: "bind"; path: string } | FolderDisk | { kind: "sync" };
 export type MountKind = MountSpec["kind"];
 export const MOUNT_KINDS: readonly MountKind[] = ["bind", "archil", "sync"];
 
@@ -34,8 +51,9 @@ export const MOUNT_KINDS: readonly MountKind[] = ["bind", "archil", "sync"];
  * folder reads back the claim epoch alone, the same label's, as nothing in the computer carries one.
  */
 export type MountReadBack =
+	| (SharedDisk & { exclusive: false; epoch: number })
 	| { kind: "bind"; path: string }
-	| { kind: "archil"; disk: string; region: string; folder: string; exclusive: boolean; epoch: number; view?: boolean }
+	| { kind: "archil"; shared?: never; disk: string; region: string; folder: string; exclusive: boolean; epoch: number; view?: boolean }
 	| { kind: "sync"; epoch: number }
 	| { other: string };
 
@@ -47,7 +65,7 @@ const filled = (value: unknown): value is string => typeof value === "string" &&
 
 /**
  * Mount kinds a provider's computers don't take though a caller would ask for them, each with why, in the one sentence
- * its refusal gives (Daytona's archil: Archil's client hangs on its sandboxes).
+ * its refusal gives.
  */
 export type Unmounted = Readonly<Partial<Record<MountKind, string>>>;
 
@@ -74,7 +92,8 @@ export function checkMount(mount: unknown, declared: readonly MountKind[] | unde
 				: `this provider does not take a mount of kind ${kind as string}; it takes ${takes.join(" or ")}`,
 		);
 	}
-	const extra = Object.keys(given).find((field) => !FIELDS[kind as MountKind].includes(field) && given[field] !== undefined);
+	const fields = kind === "archil" && given.shared === true ? ["kind", "shared", "disk", "region", "token", "cwd", "hidden", "readOnly"] : FIELDS[kind as MountKind];
+	const extra = Object.keys(given).find((field) => !fields.includes(field) && given[field] !== undefined);
 	if (extra !== undefined) return refuse(`mount.${extra} is not a field of ${NAMES[kind as MountKind]} mount`);
 	const found = kind === "bind" ? bindRefusals(given.path) : kind === "archil" ? archilRefusals(given) : [];
 	return found.map((message) => ({ field: "mount", message }));
@@ -97,15 +116,38 @@ function bindRefusals(path: unknown): string[] {
 	return [];
 }
 
+/** Also used for the provider check and for untrusted mount labels. */
+function sharedProblems(mount: Record<string, unknown>): string[] {
+	const found: string[] = [];
+	for (const key of ["folder", "view", "viewToken"]) if (key in mount) found.push(`a shared disk takes no mount.${key}`);
+	if (typeof mount.cwd !== "string" || !/^agents\/[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(mount.cwd)) found.push("mount.cwd must be agents/<agent> for a shared disk");
+	const seen = new Set(["agents", "repos"]);
+	for (const field of ["readOnly", "hidden"]) {
+		const names = mount[field];
+		if (names === undefined) continue;
+		if (!Array.isArray(names)) found.push(`mount.${field} must list top-level names`);
+		else for (const name of names) {
+			if (typeof name !== "string" || !/^\.?[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(name) || seen.has(name)) {
+				found.push(`mount.${field} needs distinct top-level names other than agents and repos`);
+				break;
+			}
+			seen.add(name);
+		}
+	}
+	return found;
+}
+
 /** An Archil mount's refusals, by field: no value is ever in them, since the token may be in any field by mistake. */
-function archilRefusals({ disk, region, folder, token, view, viewToken }: Record<string, unknown>): string[] {
+function archilRefusals(mount: Record<string, unknown>): string[] {
+	const { disk, region, folder, token, view, viewToken } = mount;
 	const found: string[] = [];
 	if (view !== undefined && typeof view !== "boolean") found.push("mount.view is true or false: whether the workspace disk's shared folders are mounted read-only at /ws too");
 	if (!filled(disk)) found.push("mount.disk is required: the Archil disk's name");
 	else if (disk.includes("\0")) found.push(`mount.disk: ${NUL}`);
 	if (!filled(region)) found.push("mount.region is required: the Archil disk's region");
 	else if (region.includes("\0")) found.push(`mount.region: ${NUL}`);
-	if (!filled(folder)) found.push("mount.folder is required: the run's folder inside the disk, relative to its root");
+	if (mount.shared === true) found.push(...sharedProblems(mount));
+	else if (!filled(folder)) found.push("mount.folder is required: the run's folder inside the disk, relative to its root");
 	else if (folder.includes("\0")) found.push(`mount.folder: ${NUL}`);
 	else if (folder.startsWith("/")) found.push("mount.folder must be relative to the disk's root");
 	else if (folder.split("/").includes("..")) found.push('mount.folder must stay inside the disk: no ".." part');
@@ -121,8 +163,8 @@ function archilRefusals({ disk, region, folder, token, view, viewToken }: Record
 }
 
 /**
- * What a provider reads back of a mount it made as asked: its kind and source, never the token. An Archil mount is
- * always exclusive, and it and a synced folder are read back under `epoch`, the computer's claim epoch. With no epoch,
+ * What a provider reads back of a mount it made as asked: its kind and source, never the token. An Archil folder is
+ * exclusive, and it and a synced folder are read back under `epoch`, the computer's claim epoch. With no epoch,
  * or a value that is not one, either is `{ other }` in words: a folder under no claim, which no attach takes, never a
  * guessed epoch. A bind takes none.
  */
@@ -130,6 +172,11 @@ export function readBackOf(mount: MountSpec, epoch?: number): MountReadBack {
 	if (mount.kind === "bind") return { kind: "bind", path: mount.path };
 	const problem = epochProblem(epoch);
 	if (mount.kind === "sync") return problem === undefined ? { kind: "sync", epoch: epoch as number } : { other: `a synced folder with no epoch to read it back under (${problem})` };
+	if (mount.shared) {
+		if (problem !== undefined) return { other: `a shared Archil disk with no epoch (${problem})` };
+		const { kind, disk, region, cwd, hidden, readOnly } = mount;
+		return { kind, shared: true, disk, region, cwd, ...(hidden && { hidden }), ...(readOnly && { readOnly }), exclusive: false, epoch: epoch as number };
+	}
 	if (problem !== undefined) return { other: `an Archil mount of ${mount.disk}:/${mount.folder} with no epoch to read it back under (${problem})` };
 	return { kind: "archil", disk: mount.disk, region: mount.region, folder: mount.folder, exclusive: true, epoch: epoch as number, ...(mount.view === true ? { view: true } : {}) };
 }

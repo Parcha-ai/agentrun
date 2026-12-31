@@ -42,7 +42,8 @@ import type { MountCheck, ReadBackOptions } from "./attach.js";
 import type { AgentComputer, LazySandbox, RunComputer } from "./run-tools.js";
 import { within } from "./computer-reconnect.js";
 import { makeMeta } from "./copy-folder.js";
-import { leavingStore, COPY_SAY_MS, type SyncHow, type CopyLost, emptyMeta, FINAL_SYNC_MS, finalSyncFailedLine, finalSyncWords, folderSaveFailedLine, type FolderStore, earlyAnswers, finalGuarded, type HeldFolder, holdSynced, lostOf, notingStore, type PushFigures, pullFolder, recordMeta, recordMetaOnDisk, recordWords, releaseCopy, savedBeside, type ReleaseCopyBounds, type StoredFolder, storedFolder, syncOf } from "./synced-folder.js";
+import { leavingStore, COPY_SAY_MS, type SyncHow, type CopyLost, emptyMeta, FINAL_SYNC_MS, finalSyncFailedLine, finalSyncWords, folderSaveFailedLine, type FolderStore, earlyAnswers, finalGuarded, type HeldFolder, lostOf, notingStore, type PushFigures, recordMeta, recordMetaOnDisk, recordWords, releaseCopy, savedBeside, type ReleaseCopyBounds, type StoredFolder, storedFolder, syncOf } from "./synced-folder.js";
+import { folderBack, holdFolder } from "./shared-copy.js";
 import { type Workspace, WorkspaceError } from "./workspace.js";
 import { ArchilClaimRefused } from "./archil-claim.js";
 import { openCommands, type OpenCommands, type RunnerClose } from "./open-commands.js";
@@ -764,7 +765,7 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
       const madeInMount = async (own: ComputerClient | undefined): Promise<void> => {
         if (folder !== "archil" || !disk || !metaUnmade || !own) return;
         try {
-          const meta = await disk.readMeta(signal);
+          const meta = await (disk.shared?.own ?? disk).readMeta(signal);
           if (meta) await makeMeta(meta, async (argv) => {
             const ran = await own.call("exec.run", { argv, cwd: WORKSPACE, timeoutMs: 60_000 }, signal ? { signal } : undefined);
             return ran.ok && ran.value.exitCode === 0;
@@ -853,7 +854,7 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
           let pushed: PushFigures | undefined;
           if (again) {
             const left = new Set(again.left);
-            const pulled = await pullFolder(left.size ? leavingStore(noted, left) : noted, own, signal, () => {
+            const pulled = await folderBack(left.size ? leavingStore(noted, left) : noted, own, signal, () => {
               held.moves = (held.moves ?? 0) + 1;
               held.moved?.();
               again.saving?.();
@@ -862,7 +863,7 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
             // One saved beside the turn may have been lost, and another computer hold the folder by now.
             if (!again.beside || held.folder === undefined) Object.assign(held, pulled);
           }
-          else held.folder = await holdSynced(noted, own, stored!, signal, (figures) => (pushed = figures));
+          else held.folder = await holdFolder(noted, own, stored!, signal, (figures) => (pushed = figures));
           mark("computer.folder", at, { vendor: entry.id, ...(pushed ? { files: pushed.files, bytes: pushed.bytes, largest: pushed.largest, disk_ms: pushed.diskMs, computer_ms: pushed.computerMs } : {}) });
         } catch (error) {
           computerGone = (error as { code?: unknown } | null)?.code === "gone";

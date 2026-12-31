@@ -30,7 +30,7 @@ import { messagesBrokenRow, messagesCachedAfter, outputBeganIn, peerModeOf, Prox
 import { wholeMessages } from "@parcha/agentrun-kernel/process";
 import type { CutSpan } from "@parcha/agentrun-kernel";
 import { MCP_SERVER } from "../calls.js";
-import type { AcpProxy } from "../adapter.js";
+import type { AcpProxy, AcpProxySession } from "../adapter.js";
 import { deltaBytesOf, deltaTokensOf, goosePolicy, gooseRoutes, gooseUsage, type GooseProvider } from "./goose-proxy.js";
 import { STEP_CALLS_UNREAD, STEP_FAILED_CODE, failingStep, type StepApi } from "./failing-step.js";
 
@@ -195,6 +195,70 @@ function tellUnread(body: Record<string, unknown>): Record<string, unknown> {
     return { ...message, content: message.content.map((block) => (ours(block) ? { ...block, content: [{ type: "text", text }] } : block)) };
   });
   return told ? { ...body, messages } : body;
+}
+
+/** The most bytes Grok shows of a list before it files the rest. */
+const GROK_LIST_BYTES = 12_000;
+
+/** Every listed tool by name, a line each, with the start of its description as far as those fit. Names come first: a
+ *  tool the model has no name for is one it cannot ask for. Only names that do not fit themselves are counted. */
+function grokToolLines(listing: NonNullable<AcpProxySession["listing"]>, models: AcpProxySession["models"]): string {
+  const rest = (n: number) => `${n} more. Call GetMcpTools with pattern to find them by name.`;
+  const how = "Call GetMcpTools with server and toolName for one tool's full description and input schema.";
+  const size = (line: string) => Buffer.byteLength(line) + 1;
+  const lines = listing.map(({ name }) => name);
+  let bytes = size(how) + lines.reduce((sum, line) => sum + size(line), 0);
+  if (bytes > GROK_LIST_BYTES) {
+    bytes += size(rest(listing.length));
+    while (bytes > GROK_LIST_BYTES && lines.length) bytes -= size(lines.pop()!);
+    return [...lines, rest(listing.length - lines.length), how].join("\n");
+  }
+  for (const [i, { name, description }] of listing.entries()) {
+    // A listed description covers what the run holds.
+    const whole = models.cutRequest ? models.cutRequest(description) : description;
+    const words = /^.{0,120}/u.exec(whole.replace(/\s+/gu, " ").trim())![0];
+    if (!words) continue;
+    const line = `${name} — ${words}`;
+    bytes += size(line) - size(name);
+    if (bytes > GROK_LIST_BYTES) break;
+    lines[i] = line;
+  }
+  return [...lines, how].join("\n");
+}
+
+/** Whether `text` is Grok's list of a server's tools with the rest of it filed: it names the file in a field of its own. */
+function filedList(text: string): boolean {
+  if (!text.includes("/agent-tools/")) return false;
+  try {
+    const list: unknown = JSON.parse(text);
+    return isPlain(list) && list.mode === "server" && typeof list.filePath === "string";
+  } catch {
+    return false;
+  }
+}
+
+/** Pair each filed result with its own call in the preceding assistant message, including on replay. Never open a
+ *  path from the transcript. Inline answers and requests for a tool or pattern keep Grok's result. */
+function inlineLists(body: Record<string, unknown>, server: string, session: AcpProxySession): void {
+  const { listing } = session;
+  if (!listing || !Array.isArray(body.messages)) return;
+  let text: string | undefined;
+  const ids = new Set<string>();
+  for (const message of body.messages as { role: string; content: Record<string, unknown>[] }[]) {
+    if (message.role === "assistant") ids.clear();
+    if (!Array.isArray(message.content)) continue;
+    for (const block of message.content) {
+      if (message.role === "assistant") {
+        const input = block.input;
+        if (block.type === "tool_use" && block.name === "GetMcpTools" && typeof block.id === "string" &&
+            isPlain(input) && input.server === server && input.toolName === undefined && input.pattern === undefined) ids.add(block.id);
+      } else if (block.type === "tool_result" && typeof block.tool_use_id === "string" && ids.delete(block.tool_use_id)) {
+        if (!filedList(textOf(block.content))) continue;
+        text ??= grokToolLines(listing, session.models);
+        block.content = typeof block.content === "string" ? text : [{ type: "text", text }];
+      }
+    }
+  }
 }
 
 /** What an answer may ask Grok to run: CallMcpTool on `server`, for one of `tools`. */
@@ -807,6 +871,7 @@ export function grokProxy(options: GrokProxyOptions): AcpProxy {
           asked = createHash("sha256").update(JSON.stringify([applied.system, applied.messages])).digest("hex");
           if (asked === spent) refuse(400, GROK_SUMMARY_AGAIN);
         }
+        if (applied.tools !== undefined) inlineLists(applied, server, session);
         const words = steps.refused(applied);
         ended = undefined;
         if (words !== undefined) {

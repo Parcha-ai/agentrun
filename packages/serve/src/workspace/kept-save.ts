@@ -1,6 +1,6 @@
 // A runner reserves a kept computer without claiming the run. A message can
 // take it back at any point. Each disk write checks the exact reservation.
-import type { ComputerProvider } from "@parcha/agentrun-computer";
+import type { ComputerClient, ComputerProvider } from "@parcha/agentrun-computer";
 import { wakeOf } from "../run-wakes.js";
 import { logLine } from "../print.js";
 import { lostNote } from "../runner/final-sync.js";
@@ -9,31 +9,26 @@ import { FINAL_STATES, RUNNER_STALE_MS, type RunRow, type Store } from "../store
 import type { CopyLostNote } from "../store/journal/storage.js";
 import { bounded, deleteKept, dropUnsaved, endedOrRevoked, endingSave, endKept, type Kept, KEPT_DELETE_MS, KEPT_METHODS, keptBy, type KeptHolder, type KeptMountRevoke, type KeptSettings, keptPastEnd, leftPaths, readKept, recordedDaemon, savedByRunner, stillKept, takeForSave, type UnsavedNote, unsavedKeepKeyOf, unsavedKeepOver, unsavedRuns, unsavedSealed, unsavedSince, untakeKept } from "./computer-kept.js";
 import { heldFolderStore } from "./held-files.js";
-import { fencedStore, FINAL_SYNC_MS, type FolderStore, leavingStore, pullFolder } from "./synced-folder.js";
-
+import { UnreadableFolderLaunch } from "./server-run-workspace.js";
+import { folderBack } from "./shared-copy.js";
+import { fencedStore, FINAL_SYNC_MS, type FolderStore, leavingStore, quotedName } from "./synced-folder.js";
 export type KeptSaved = "saved" | "not_saved" | "taken_back" | "none";
-
 export interface KeptSaveDeps {
   readonly store: { readonly settings: KeptSettings; readonly triggers?: Pick<Store["triggers"], "list" | "pending" | "wakesAtHost">; readonly runs: Pick<Store["runs"], "get" | "folderSavedAfterEnd" | "endKeptSave">; readonly sealedKeys: Pick<Store["sealedKeys"], "clock">; readonly runners?: Pick<Store["runners"], "live"> };
   readonly providerOf: (id: string, region?: string) => Promise<ComputerProvider | undefined>;
   readonly folderOf: (run: RunRow) => Promise<FolderStore | undefined>;
-  /** The runner's redactor as the run's own claim held it: over what this server keeps secret and what the run was handed
-   *  (`sealed`, computer-kept.ts unsavedSealed); undefined when that can't be read back here. */
+  /** Combine runner secrets and sealed launch values. Refuse a save if either is unreadable. */
   readonly redactFor: (runId: string, sealed: Uint8Array | null) => Promise<Redact | undefined>;
   readonly revokeMount?: KeptMountRevoke;
   readonly deleted?: (provider: string, id: string) => Promise<void>;
   readonly self?: KeptHolder;
   readonly log: (line: string) => void;
 }
-export const SAVE_NOW_MS = 70_000;
-export const SAVE_STILL_MS = 60_000;
-const END_ROOM_MS = 5_000;
-const LOOK_MS = 250;
-
+export const SAVE_NOW_MS = 70_000, SAVE_STILL_MS = 60_000;
+const END_ROOM_MS = 5_000, LOOK_MS = 250;
 export type SaveBounds = { readonly withinMs?: number; readonly stillMs?: number; readonly signal?: AbortSignal; readonly wait?: boolean };
 const gone = (run: RunRow | undefined): run is undefined => !run || run.purgedAt != null;
-const over = (run: RunRow | undefined): run is RunRow => !gone(run) && run!.runner === null && (isFinal(run!) || run!.state === "parked");
-const isFinal = (run: RunRow): boolean => (FINAL_STATES as readonly string[]).includes(run.state);
+const over = (run: RunRow | undefined): run is RunRow => !gone(run) && run.runner === null && (FINAL_STATES.includes(run.state) || run.state === "parked");
 
 /** The trigger can be due before the server has sent its message. A one-shot schedule may
  *  already have advanced to a pending firing, including one waiting at the launch hook. */
@@ -78,8 +73,7 @@ async function saveKept(deps: KeptSaveDeps, runId: string, bounds: Bounds, of: (
     const [run, kept] = await Promise.all([runs.get(runId), readKept(settings, runId)]);
     if (gone(run)) return "none";
     if (!over(run) || (waited && run.epoch !== waited.epoch)) return kept || waited ? "taken_back" : "none";
-    const now = await sealedKeys.clock();
-    const stay = kept && await keptPastEnd(settings, run, runId, kept, now);
+    const now = await sealedKeys.clock(), stay = kept && await keptPastEnd(settings, run, runId, kept, now);
     if (!kept || !stay?.files) {
       if (!waited) return "none";
       // The keep of a run nobody went on with is over: before its time only a save that landed ends it, or a cancel.
@@ -89,7 +83,7 @@ async function saveKept(deps: KeptSaveDeps, runId: string, bounds: Bounds, of: (
     if (kept.folder === "archil" && (await settings.get(unsavedKeepKeyOf(run.agentId, runId)) as UnsavedNote | undefined)?.edited) return "none";
     const left = Math.min(bounds.deadline - Date.now(), stay.files - END_ROOM_MS - now);
     if (left <= 0) return why("time"), "not_saved";
-    if (kept.taking === undefined || (await saverGone(deps, kept))) return saveOut(deps, run, kept, left, bounds, why);
+    if (kept.taking === undefined || (await saverGone(deps, kept))) return saveOut(deps, run, kept, left, stay.files, bounds, why);
     if (!bounds.wait) return why("another_saves"), "not_saved";
     // Another save of it is under way: one is enough, and what came of it is this one's answer too.
     waited = { epoch: run.epoch, until: kept.until };
@@ -97,18 +91,15 @@ async function saveKept(deps: KeptSaveDeps, runId: string, bounds: Bounds, of: (
   }
 }
 
-async function saveOut(deps: KeptSaveDeps, run: RunRow, kept: Kept, withinMs: number, bounds: Bounds, why: (words: string) => void): Promise<KeptSaved> {
-  const { settings, runs, sealedKeys } = deps.store;
-  const { id: runId, agentId, epoch } = run;
+async function saveOut(deps: KeptSaveDeps, run: RunRow, kept: Kept, withinMs: number, filesUntil: number, bounds: Bounds, why: (words: string) => void): Promise<KeptSaved> {
+  const { settings, runs, sealedKeys } = deps.store, { id: runId, agentId, epoch } = run;
   if (kept.runner !== undefined && !keptBy(kept, deps.self)) return why("another_runner"), "not_saved";
   const made = await deps.providerOf(kept.provider, kept.region);
   if (!made) return why("no_provider"), "not_saved";
   const provider = recordedDaemon(made, kept.id, kept.methods === KEPT_METHODS ? kept.daemon : undefined);
-  const until = kept.taker?.until ?? kept.until;
-  const row = await takeForSave(settings, runId, kept, deps.self);
+  const until = kept.taker?.until ?? kept.until, row = await takeForSave(settings, runId, kept, deps.self);
   if (!row) return saveKept(deps, runId, bounds, () => {}, why);
-  const cut = new AbortController();
-  const stopped = (): void => cut.abort(new Error("the save was given up"));
+  const cut = new AbortController(), stopped = (): void => cut.abort(new Error("the save was given up"));
   const timer = setTimeout(stopped, withinMs);
   // A mount's own sync says nothing of how far it is.
   let still: NodeJS.Timeout | undefined;
@@ -130,37 +121,35 @@ async function saveOut(deps: KeptSaveDeps, run: RunRow, kept: Kept, withinMs: nu
     return "not_saved";
   };
   try {
-    const left = await leftPaths(settings, runId);
-    const note = unsavedKeepKeyOf(agentId, runId);
+    const pending: string[] = [], note = unsavedKeepKeyOf(agentId, runId);
+    const left = await leftPaths(settings, runId, { now: await sealedKeys.clock(), until: filesUntil, pending });
     if (kept.folder === "archil" && left.size) {
       // A mount syncs as a whole. Remember the refusal across runners.
       const was = await settings.get(note) as UnsavedNote | undefined;
       const first = was?.id === row.id && was.epoch === row.epoch && !was.edited && await settings.replaceIf(note, was, { ...was, edited: true });
       return await back(first ? "changed_on_disk" : undefined);
     }
-    const out = await copied(deps, run, row, provider, new Set(left), { signal: cut.signal, moved }, (rest) => (open = rest));
+    const disk = kept.folder === "archil" ? undefined : await deps.folderOf(run);
+    if (cut.signal.aborted) return await back(bounds.signal?.aborted ? "handed_on" : "time");
+    if (!disk && kept.folder !== "archil") return await back("no_disk");
+    const out = await copied(deps, run, row, provider, disk, new Set(left), { signal: cut.signal, moved, pending }, (rest) => (open = rest));
     if (typeof out === "string") return await back(bounds.signal?.aborted ? "handed_on" : out);
-    const changed = left.size > 0;
+    const changed = !disk?.shared && left.size > 0, result = changed ? "not_saved" : "saved";
     if (changed) why("changed_on_disk");
-    const result = changed ? "not_saved" : "saved";
-    const noted = !isFinal(run) || changed || (await runs.folderSavedAfterEnd({ runId, epoch: epoch - 1 }, { words: "The run's folder is saved.", computer: kept.id, at: Date.now() }, out));
+    const noted = (changed && !pending.length) || (await runs.folderSavedAfterEnd({ runId, epoch: epoch - 1 }, { words: "The run's folder is saved.", computer: kept.id, at: Date.now(), parked: run.state === "parked" }, out));
     if (!noted) return await back("run_moved_on");
     const said = async (): Promise<void> => {
       deps.log(unsavedKeepOver(runId, kept, changed ? "gone" : "saved", { since: await unsavedSince(settings, note, kept), now: await sealedKeys.clock().catch(() => Date.now()) }));
-      await dropUnsaved(settings, runId, note).catch(() => undefined);
+      await dropUnsaved(settings, runId, note, kept).catch(() => undefined);
     };
     const ending = endingSave(row);
     const completed = await runs.endKeptSave(run, row, ending, { ...row, taking: undefined, taker: undefined, until }, await wakeDue(deps.store, run));
-    if (completed === "waiting") {
-      await said();
-      return result;
-    }
     if (!completed) {
       await untakeKept(settings, runId, row, undefined, until);
       return gone(await runs.get(runId)) ? "none" : "taken_back";
     }
     // Saved, whatever comes of the computer's end: a delete that fails leaves the row ending, for the janitor.
-    const ended = await endKept(settings, runId, ending, () => endedOrRevoked(
+    const ended = completed === "waiting" || await endKept(settings, runId, ending, () => endedOrRevoked(
       () => bounded(KEPT_DELETE_MS, (async () => {
         if (await deleteKept(provider, kept)) await deps.deleted?.(kept.provider, kept.id);
       })()),
@@ -169,8 +158,8 @@ async function saveOut(deps: KeptSaveDeps, run: RunRow, kept: Kept, withinMs: nu
     if (ended === false) return "taken_back";
     if (ended) await said();
     return result;
-  } catch {
-    return await back("failed");
+  } catch (error) {
+    return await back(error instanceof UnreadableFolderLaunch ? "launch_unreadable" : "failed");
   } finally {
     clearTimeout(timer);
     clearTimeout(still);
@@ -178,14 +167,12 @@ async function saveOut(deps: KeptSaveDeps, run: RunRow, kept: Kept, withinMs: nu
   }
 }
 
-async function copied(deps: KeptSaveDeps, run: RunRow, kept: Kept, provider: ComputerProvider, left: Set<string>, { signal, moved }: { readonly signal: AbortSignal; readonly moved: () => void }, late: (rest: Promise<unknown>) => void): Promise<string | CopyLostNote | undefined> {
+async function copied(deps: KeptSaveDeps, run: RunRow, kept: Kept, provider: ComputerProvider, disk: FolderStore | undefined, left: Set<string>, { signal, moved, pending }: { readonly signal: AbortSignal; readonly moved: () => void; readonly pending: string[] }, late: (rest: Promise<unknown>) => void): Promise<string | CopyLostNote | undefined> {
   const { runs, settings } = deps.store;
   const cut = new Promise<"time">((resolve) => (signal.aborted ? resolve("time") : signal.addEventListener("abort", () => resolve("time"), { once: true })));
   const found = await Promise.race([cut, provider.attach({ id: kept.id }, { signal })]);
-  if (found === "time") return "time";
-  if (!found.ok) return "no_computer";
-  const connecting = provider.connect({ id: kept.id, name: kept.name });
-  const connected = await Promise.race([cut, connecting]);
+  if (found === "time" || !found.ok) return found === "time" ? "time" : "no_computer";
+  const connecting = provider.connect({ id: kept.id, name: kept.name }), connected = await Promise.race([cut, connecting]);
   if (connected === "time") {
     void connecting.then((late) => (late.ok ? late.value.close() : undefined)).catch(() => undefined);
     return "time";
@@ -193,12 +180,10 @@ async function copied(deps: KeptSaveDeps, run: RunRow, kept: Kept, provider: Com
   if (!connected.ok) return "no_computer";
   try {
     const { client } = connected.value;
-    if (kept.folder === "archil") {
+    if (!disk) {
       const synced = await client.call("mount.sync", {}, { signal });
       return synced.ok && synced.value.exitCode === 0 ? undefined : signal.aborted ? "time" : "sync_failed";
     }
-    const disk = await deps.folderOf(run);
-    if (!disk) return "no_disk";
     // What the run was handed is cut from its files as in its claim's own saves; not known, nothing is saved.
     const sealed = await unsavedSealed(settings, unsavedKeepKeyOf(run.agentId, run.id));
     const redact = sealed === undefined ? undefined : await deps.redactFor(run.id, sealed);
@@ -218,49 +203,45 @@ async function copied(deps: KeptSaveDeps, run: RunRow, kept: Kept, provider: Com
     const { putStream } = disk;
     const guarded: FolderStore = {
       entries: (page) => disk.entries(page), read: (...args) => disk.read(...args), readMeta: signal => disk.readMeta(signal),
+      ...(disk.shared ? { shared: disk.shared } : {}),
       put: (path, body) => sent(disk.put(path, body), () => disk.remove(path, "file")),
       ...(putStream && { putStream: (path, size, chunks) => sent(putStream.call(disk, path, size, chunks), () => disk.remove(path, "file")) }),
       mkdir: path => sent(disk.mkdir(path), () => disk.remove(path, "dir")),
       remove: (path, type) => disk.remove(path, type),
       meta: meta => sent(disk.meta(meta), async () => disk.removeMeta?.()),
     };
-    const pulling = pullFolder(leavingStore(heldFolderStore(fencedStore(guarded, holds), redact, deps.log), left), client, signal, moved);
+    // Reconciling a shared copy can change the computer too. A new turn may already be working there.
+    const computer: ComputerClient = disk.shared ? {
+      call: async (method, params, options) => {
+        if ((method === "files.move" || method === "files.remove" || method.startsWith("tar.push.")) && !await holds()) throw new Error("The save no longer holds the computer.");
+        return client.call(method, params, options);
+      },
+      close: () => client.close(),
+    } : client;
+    const pulling = folderBack(leavingStore(heldFolderStore(fencedStore(guarded, holds), redact, deps.log), left), computer, signal, moved);
     const pulled = await Promise.race([cut, pulling]);
-    if (pulled === "time") {
-      late(pulling.catch(() => undefined));
-      return "time";
-    }
-    if (pulled.whole) return undefined;
-    if (pulled.leftOut) return lostNote(pulled.leftOut, kept.provider, FINAL_SYNC_MS, redact);
-    return signal.aborted ? "time" : "sync_failed";
+    if (pulled === "time") return late(pulling.catch(() => undefined)), "time";
+    if (!pulled.whole && !pulled.leftOut) return signal.aborted ? "time" : "sync_failed";
+    const omitted = pulled.leftOut && lostNote(pulled.leftOut, kept.provider, FINAL_SYNC_MS, redact);
+    if (disk.shared || !pending.length) return omitted;
+    const words = `The save left ${pending.slice(0, 3).map(path => quotedName(path, "", redact)).join(", ")}${pending.length > 3 ? ` and ${pending.length - 3} more` : ""} untouched while the disk edit was unconfirmed. ${omitted?.words ?? "The rest is saved."}`;
+    return { ...lostNote({ code: "failed" }, kept.provider, FINAL_SYNC_MS, redact, kept.id), words, left_out: pending.length + (omitted?.left_out ?? 0) };
   } catch {
     return signal.aborted ? "time" : "sync_failed";
   } finally {
     await connected.value.close().catch(() => undefined);
   }
 }
-export const SAVES_EVERY_MS = 10_000;
-export const SAVES_AT_ONCE = 2;
-export const SAVE_AGAIN_MS = 30_000;
-export const SAVES_CLOSE_MS = 5_000;
-
-export interface KeptSavesDeps extends KeptSaveDeps {
-  readonly sweep: (runId: string) => Promise<unknown>;
-  readonly everyMs?: number;
-  readonly atOnce?: number;
-  readonly againMs?: number;
-}
+export const SAVES_EVERY_MS = 10_000, SAVES_AT_ONCE = 2, SAVE_AGAIN_MS = 30_000, SAVES_CLOSE_MS = 5_000;
+export interface KeptSavesDeps extends KeptSaveDeps { readonly sweep: (runId: string) => Promise<unknown>; readonly everyMs?: number; readonly atOnce?: number; readonly againMs?: number }
 
 export function startKeptSaves(deps: KeptSavesDeps): { look(): Promise<void>; close(): Promise<void> } {
   const { everyMs = SAVES_EVERY_MS, atOnce = SAVES_AT_ONCE, againMs = SAVE_AGAIN_MS, store: { settings } } = deps;
   const cut = new AbortController(), under = new Map<string, Promise<unknown>>(), again = new Map<string, number>();
   let looking: Promise<void> | undefined;
-  const begin = (runId: string): void => {
-    const saving = saveKeptNow(deps, runId, { withinMs: Number.MAX_SAFE_INTEGER, signal: cut.signal, wait: false })
-      .then((outcome) => void (outcome === "not_saved" && again.set(runId, Date.now() + againMs)))
-      .finally(() => under.delete(runId));
-    under.set(runId, saving);
-  };
+  const begin = (runId: string) => under.set(runId, saveKeptNow(deps, runId, { withinMs: Number.MAX_SAFE_INTEGER, signal: cut.signal, wait: false })
+    .then((outcome) => void (outcome === "not_saved" && again.set(runId, Date.now() + againMs)))
+    .finally(() => under.delete(runId)));
   const pass = async (): Promise<void> => {
     const runs = await unsavedRuns(settings);
     for (const runId of again.keys()) if (!runs.has(runId)) again.delete(runId);
@@ -274,8 +255,7 @@ export function startKeptSaves(deps: KeptSavesDeps): { look(): Promise<void>; cl
   };
   // A look that fails is made again at the next: what is kept stays so in the store.
   const look = (): Promise<void> => (looking ??= pass().catch(() => undefined).finally(() => void (looking = undefined)));
-  const timer = setInterval(() => void look(), everyMs);
-  timer.unref();
+  const timer = setInterval(() => void look(), everyMs).unref();
   return {
     look,
     async close() {

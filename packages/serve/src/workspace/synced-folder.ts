@@ -34,10 +34,13 @@ import { asOwnWords, ownWords, saidAlready } from "./provider-error-words.js";
 import { openStep } from "../open-steps.js";
 import { type StepMarks, stepNow } from "../step-marks.js";
 import type { Behind, LandedOptions } from "./attach.js";
+import type { Shared } from "./shared-copy.js";
 import type { Workspace } from "./workspace.js";
 
-/** A file or a directory of the folder as the store holds it, by its path relative to the folder. */
-export type StoredEntry = { readonly path: string; readonly type: "file" | "dir"; readonly size: number };
+/** A file or a directory of the folder as the store holds it, by its path relative to the folder.
+ *  `mark`: the listing's own word for a file's version, where the store gives one: one that differs is another version, and
+ *  one that is the same proves nothing (a write in place can leave it as it was). */
+export type StoredEntry = { readonly path: string; readonly type: "file" | "dir"; readonly size: number; readonly mark?: string };
 
 /** Where the runner keeps a synced folder: what the delta writes (SyncSink), and what a push and a full pull read. */
 export interface FolderStore extends SyncSink {
@@ -51,6 +54,8 @@ export interface FolderStore extends SyncSink {
   read(path: string, size: number, signal?: AbortSignal): AsyncIterable<Uint8Array>;
   /** The folder's modes and links as last written, or none where none were. `signal` ends the read. */
   readMeta(signal?: AbortSignal): Promise<FolderMeta | undefined>;
+  /** The folder is one that other runs work in too, a part of it copied (shared-copy.ts). A layer over a store hands it on. */
+  readonly shared?: Shared;
 }
 
 /** What the store holds, listed whole and within the caps, and its modes and links. `linkObjects`: links an exec made
@@ -152,6 +157,7 @@ export function notingStore(store: FolderStore, note: (words: string) => void): 
     entries: listed,
     read,
     readMeta: (signal) => store.readMeta(signal),
+    ...(store.shared ? { shared: store.shared } : {}),
   };
 }
 
@@ -299,6 +305,29 @@ function timedPush(store: FolderStore, client: ComputerClient, figures: PushFigu
   };
 }
 
+/** The large files of `stored` put into the computer, BESIDE at once. */
+async function largeInto(folder: FolderSync, store: Pick<FolderStore, "read">, stored: StoredFolder, signal?: AbortSignal): Promise<Result<void>> {
+  const queue = stored.entries.filter(large).sort(byPath);
+  if (queue.length === 0) return ok(undefined);
+  // Their directories first, by one push: two that make the same one at once refuse each other. The last push gives
+  // each its own mode.
+  const dirs = stored.entries.filter((entry) => entry.type === "dir").sort(byPath).map((entry): TarEntry => ({ name: entry.path, type: "dir", mode: DIR_MODE }));
+  const empty = new AbortController();
+  const lanes = Array.from({ length: Math.min(BESIDE, queue.length) }, (_, lane) => (stop: AbortSignal) => largeEntries(store, queue, empty, stored.meta, lane === 0 ? undefined : extraBudget, stop));
+  for (const sources of [[() => (async function* () { yield* dirs; })()], lanes]) {
+    const sent = await folder.pushBeside(sources, signal ? { signal } : {});
+    if (!sent.ok) return sent;
+  }
+  return ok(undefined);
+}
+
+/** `part` of the store's folder put into a computer that holds a copy of it already, over what is at those paths; what the
+ *  sync knows of the folder stays as it was. */
+export async function putInto(folder: FolderSync, store: Pick<FolderStore, "read">, part: StoredFolder, signal?: AbortSignal): Promise<Result<void>> {
+  const sent = await largeInto(folder, store, part, signal);
+  return sent.ok ? folder.pushBeside([(stop) => tarEntries(store, part, syncBudget, stop)], signal ? { signal } : {}) : sent;
+}
+
 /**
  * The stored folder pushed into the computer's empty /workspace through `client` (the computer's own, under no sync),
  * its large files BESIDE at once into their directories, made first, then all else as one streaming tar
@@ -318,18 +347,8 @@ export async function holdSynced(store: FolderStore, client: ComputerClient, sto
   const timed = timedPush(store, client, figures);
   const folder = new FolderSync(fetchTallied(timed.client), store);
   const options = signal ? { signal } : {};
-  const queue = stored.entries.filter(large).sort(byPath);
-  if (queue.length > 0) {
-    // Their directories first, by one push: two that make the same one at once refuse each other. The last push gives
-    // each its own mode.
-    const dirs = stored.entries.filter((entry) => entry.type === "dir").sort(byPath).map((entry): TarEntry => ({ name: entry.path, type: "dir", mode: DIR_MODE }));
-    const empty = new AbortController();
-    const lanes = Array.from({ length: Math.min(BESIDE, queue.length) }, (_, lane) => (stop: AbortSignal) => largeEntries(timed.store, queue, empty, stored.meta, lane === 0 ? undefined : extraBudget, stop));
-    for (const sources of [[() => (async function* () { yield* dirs; })()], lanes]) {
-      const sent = await folder.pushBeside(sources, options);
-      if (!sent.ok) throw failedWith(`the run's folder ${sent.error.message}`, sent.error);
-    }
-  }
+  const sent = await largeInto(folder, timed.store, stored, signal);
+  if (!sent.ok) throw failedWith(`the run's folder ${sent.error.message}`, sent.error);
   // An empty folder is an empty tar, as conformance pushes it.
   const held = await folder.push(tarEntries(timed.store, stored, syncBudget, signal), options);
   if (!held.ok) throw failedWith(`the run's folder ${held.error.message}`, held.error);
@@ -348,7 +367,7 @@ export async function holdSynced(store: FolderStore, client: ComputerClient, sto
  * `leftOut`, then: all of it did but what no save can take (lostOf).
  * Throws in words where the computer is gone or the claim's signal cut it. `moved`: told each time it got further.
  */
-export async function pullFolder(store: FolderStore, client: ComputerClient, signal?: AbortSignal, moved?: () => void): Promise<{ readonly folder: FolderSync; readonly whole: boolean; readonly leftOut?: LostCopy }> {
+export async function pullFolder(store: FolderStore, client: ComputerClient, signal?: AbortSignal, moved?: () => void): Promise<Pulled> {
   const held: [string, "file" | "dir", number][] = [];
   for await (const entry of store.entries()) {
     held.push([entry.path, entry.type, entry.size]);
@@ -357,7 +376,12 @@ export async function pullFolder(store: FolderStore, client: ComputerClient, sig
   const folder = new FolderSync(fetchTallied(client), store);
   // One that can't be read is not known, so it is written only by a sync that leaves nothing out (adopt).
   folder.adopt(held, await store.readMeta(signal).then((meta) => meta ?? { modes: {}, links: {} }, () => undefined));
-  const pulled = await folder.sync({ ...(signal ? { signal } : {}), ...(moved ? { moved } : {}) });
+  return pulledBy(folder, await folder.sync({ ...(signal ? { signal } : {}), ...(moved ? { moved } : {}) }), signal);
+}
+
+/** A computer's folder saved at its attach again, and what its save came to. */
+export type Pulled = { readonly folder: FolderSync; readonly whole: boolean; readonly leftOut?: LostCopy };
+export function pulledBy(folder: FolderSync, pulled: Awaited<ReturnType<FolderSync["sync"]>>, signal?: AbortSignal): Pulled {
   if (!pulled.ok && (pulled.error.code === "gone" || signal?.aborted)) throw failedWith(`the run's folder in the kept computer could not be made durable: ${pulled.error.message}`, pulled.error);
   const lost = pulled.ok ? undefined : lostOf(pulled.error);
   return { folder, whole: pulled.ok, ...(lost?.leftOut === undefined ? {} : { leftOut: lost }) };
@@ -368,7 +392,8 @@ export async function pullFolder(store: FolderStore, client: ComputerClient, sig
  * link a synced claim recorded there would be pushed by a later synced claim over the file the mount wrote at its path
  * (storedFolder). Throws in words where it fails.
  */
-export async function emptyMeta(store: FolderStore): Promise<void> {
+export async function emptyMeta(on: FolderStore): Promise<void> {
+  const store = on.shared?.own ?? on;
   const meta = await store.readMeta();
   if (meta === undefined || (Object.keys(meta.modes).length === 0 && Object.keys(meta.links).length === 0)) return;
   const emptied = await store.meta({ modes: {}, links: {} });
@@ -385,7 +410,7 @@ export async function emptyMeta(store: FolderStore): Promise<void> {
 export async function recordMeta(store: FolderStore, client: ComputerClient): Promise<Result<void>> {
   try {
     let wroteFailed = false;
-    const writing = notingStore(store, () => { wroteFailed = true; });
+    const writing = notingStore(store.shared?.own ?? store, () => { wroteFailed = true; });
     const recorded = await new FolderSync(client, writing).recordMeta({ signal: AbortSignal.timeout(RECORD_MS) });
     return recorded.ok || recorded.error.code !== "limit" || wroteFailed ? recorded : ok(undefined);
   } catch (error) {
@@ -502,6 +527,8 @@ export function fencedStore(store: FolderStore, holds: () => Promise<boolean>): 
     entries: (onPage) => store.entries(onPage),
     read: (path, size, signal) => store.read(path, size, signal),
     readMeta: (signal) => store.readMeta(signal),
+    // The list is the claim's as the folder is.
+    ...(store.shared ? { shared: { ...store.shared, own: fencedStore(store.shared.own, holds), list: { read: store.shared.list.read, write: async (list: string) => (await holds()) ? store.shared!.list.write(list) : undefined } } } : {}),
     put: (path, body) => fenced(() => store.put(path, body)),
     ...(putStream === undefined ? {} : { putStream: (path: string, size: number, chunks: AsyncIterable<Uint8Array>) => fenced(() => putStream.call(store, path, size, chunks)) }),
     mkdir: (path) => fenced(() => store.mkdir(path)),
@@ -514,6 +541,8 @@ export function fencedStore(store: FolderStore, holds: () => Promise<boolean>): 
  *  it had landed, the path then off `left`, since a later one is of a later change; nor is one at a path over or under one
  *  of them. */
 export function leavingStore(store: FolderStore, left: Set<string>): FolderStore {
+  // Run-relative edits cannot mask agent-relative paths. The shared copy reconciles both versions itself.
+  if (store.shared) return store;
   const stays = (path: string): boolean => left.delete(path) || [...left].some((one) => one.startsWith(`${path}/`) || path.startsWith(`${one}/`));
   const { putStream } = store;
   return {
@@ -862,7 +891,7 @@ const NAME_SHOWN = 80;
 /** `path` as a person reads it, `end` after it (a folder's "/"). The whole of it passes `redact` first, as the computer has
  *  it. Then it is quoted, a line break and every other character not seen as it stands written as its escape, and cut short
  *  last, never inside an escape. */
-function quotedName(path: string, end: string, redact: (text: string) => string): string {
+export function quotedName(path: string, end: string, redact: (text: string) => string): string {
   const escaped = (char: string) => JSON.stringify(char).slice(1, -1).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, (one) => Array.from({ length: one.length }, (_, i) => `\\u${one.charCodeAt(i).toString(16).padStart(4, "0")}`).join(""));
   const all = Array.from(`${redact(path)}${end}`, escaped);
   /** As many of `chars`, from the first on, as `room` characters hold. */

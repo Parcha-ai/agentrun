@@ -47,6 +47,8 @@ test('a turn the CLI ended on its own error says nothing of the echo, live or wr
   assert.deepEqual(end && [end.status, end.error], ['failed', TOO_LONG]);
   assert.deepEqual(written, [{ type: 'turn', status: 'failed', error: TOO_LONG }], 'the error once, on the turn; no message');
   assert.deepEqual(live, [], 'nothing on the live stream, which the host journals as the model\'s message');
+  const taken = turn([cli('m1', TOO_LONG), { type: 'command_lifecycle', command_uuid: 'u1', state: 'started' }, failed(TOO_LONG)]);
+  assert.deepEqual([taken.written, taken.live], [written, live], 'the same where the CLI says between the two that it took a message');
 });
 
 test('what was said before the echo stays, live and written; only the echoed block goes', () => {

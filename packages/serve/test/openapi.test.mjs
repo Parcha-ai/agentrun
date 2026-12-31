@@ -391,13 +391,14 @@ test("the contract's operations are as vendored; this server's own are added and
       assert.deepEqual(Object.keys(changes), ["description", "parameters", "responses"]);
       assert.ok(op.description.startsWith(original.description.trimEnd()), "the contract's description comes first");
       // endonce/1: sent once under a key, and refused once a message newer than the one it names has arrived.
-      // cancelatonce/1: a cancel may say that no computer stays for files not saved yet, which the host alone may (403).
-      const cancels = op.operationId === "cancelRun";
-      assert.deepEqual(op.parameters.map((p) => p.$ref ?? p.name), ["#/components/parameters/IdempotencyKey", "last_message_id", ...(cancels ? ["at_once"] : [])]);
-      assert.equal("403" in op.responses, cancels || "403" in original.responses);
+      // hostpause/1: a stop also takes what the server's host pauses the run for.
+      const pauses = op.operationId === "stopRun";
+      const option = pauses ? "pause" : "at_once";
+      assert.deepEqual(op.parameters.map((p) => p.$ref ?? p.name), ["#/components/parameters/IdempotencyKey", "last_message_id", option]);
       assert.ok(op.parameters.every((p) => !p.required), "a call that sends none of them is as it was");
+      assert.ok("403" in op.responses, option);
       const { 403: _403, 409: _409, 412: _412, 422: _422, ...answers } = op.responses;
-      assert.deepEqual(answers, original.responses, "the contract's answers, and the key's and the message's refusals");
+      assert.deepEqual(answers, original.responses, "the contract's answers apart from host, key and message refusals");
       const { description: _a, parameters: _p, responses: _r, "x-agentrun-options-second": _o, ...same } = rest;
       const { description: _b, responses: _s, ...vendoredSame } = original;
       assert.ok(isDeepStrictEqual(same, vendoredSame), `${op.operationId} is the contract's but for these`);

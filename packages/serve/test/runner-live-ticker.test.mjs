@@ -239,3 +239,57 @@ test("a runner that loses its claim writes no more of the run's live view, thoug
   const after = puts.filter((put) => put.runId === "run-1" && put.at > lostAt);
   assert.deepEqual(after, [], `no live row put for the run after its claim was lost: ${after.length} put`);
 });
+
+test("a loop in the runner's own process says on its live row since when its computer isn't answering, and that it answers again", async (t) => {
+  const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
+  const { observed, queue, recorder, STEADY_LEASE, stores } = await import("./runner-support.mjs");
+  const opened = await stores({ runners: 1 });
+  await queue(opened.server, "run-1");
+  let asked = false;
+  let end, run, read;
+  const ended = new Promise((resolve) => (end = resolve));
+  t.after(() => end());
+  // A CLI whose turn ends when the test says so.
+  const adapter = {
+    id: "stand-in-cli",
+    check: () => [],
+    open: async (_spec, io) => ({
+      state: "new",
+      send: async () => {
+        await io.writer.append([{ kind: "stand-in.sent", data: null }]);
+        asked = true;
+      },
+      recover: async () => {},
+      settleOpenTurn: async () => {},
+      turnEnd: async () => {
+        await ended;
+        io.onEvent({ type: "text", delta: "Done." });
+        io.onEvent({ type: "turn_end", status: "completed" });
+        return { status: "completed" };
+      },
+      interrupt: async () => {},
+      close: async () => {},
+    }),
+  };
+  const loops = createAdapterLoop((_claim, given) => {
+    run = given;
+    return {
+      adapter,
+      session: { key: "root", label: "root", system: [], tools: [], context: "fresh" },
+      input: "Answer.",
+      runCap: { capUsd: () => undefined, modelOf: () => undefined },
+      record: "loop",
+      hooks: { beforeIntent: async () => {}, beforeResult: async () => {} },
+    };
+  });
+  const createLoop = (deps) => loops({ ...deps, live: (state) => (read = state) });
+  const runner = startRunner({ store: observed(opened.runners[0], recorder()), createLoop, name: "runner-a", ...STEADY_LEASE, pollMs: 20, commandPollMs: 30 });
+  t.after(() => runner.close());
+  await until(async () => asked, "the CLI was asked", 15_000);
+  run.computerSilent(1_000);
+  assert.equal(read()?.computerSilentSince, 1_000);
+  run.computerSilent(undefined);
+  assert.equal(read()?.computerSilentSince, undefined);
+  end();
+  await until(async () => (await opened.server.runs.get("run-1")).state === "ended", "the run ended", 15_000);
+});
