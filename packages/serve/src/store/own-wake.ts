@@ -32,6 +32,16 @@ export async function opensAt(tx: Tx & { readonly dialect: Dialect }, id: string
   return (await endMarks(tx, runId)).brokeOff === true;
 }
 
+/** Whether run `runId` is held: its last turn broke off by itself and no wake of its own may open it (no `brokeOff` on that
+ *  end), and nobody asked it to stop, cancelled or archived it since. Only a person's message goes on with it, so a wake of
+ *  its own that comes due waits for that turn. */
+export async function heldBackAt(tx: Tx & { readonly dialect: Dialect }, runId: string): Promise<boolean> {
+  const stopped = await tx.get("SELECT 1 AS stopped FROM runs WHERE id = ? AND state = 'stopped' AND outcome = 'stopped' AND archived_at IS NULL", runId);
+  if (!stopped || (await askedToStop(tx, runId))) return false;
+  const { byItself, brokeOff } = await endMarks(tx, runId);
+  return byItself === true && brokeOff !== true;
+}
+
 /** What run `runId`'s newest end says of a turn that nobody stopped (EndData.brokeOff, byItself). */
 export async function endMarks(tx: Pick<Tx, "get"> & { readonly dialect: Dialect }, runId: string): Promise<{ readonly brokeOff?: unknown; readonly byItself?: unknown }> {
   const kind = tx.dialect.jsonText(readableJson(tx.dialect, "record"), ["kind"]);
