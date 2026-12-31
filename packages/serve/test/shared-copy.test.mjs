@@ -3,19 +3,20 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { archilWorkspace } from "../dist/workspace/index.js";
 import { agentKey } from "../dist/workspace/paths.js";
-import { folderBack, holdFolder, partOf, readList, sharedStore } from "../dist/workspace/shared-copy.js";
+import { openRunWorkspace } from "../dist/workspace/run-workspace.js";
+import { folderBack, holdFolder, partOf, readList } from "../dist/workspace/shared-copy.js";
 import { storedFolder } from "../dist/workspace/synced-folder.js";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 
 const AGENT = agentKey("acme");
 const RUN = "r1";
+const KEEP_FILES = Object.defineProperty((text) => text, "heldValues", { value: () => [] });
 const takes = partOf(RUN);
 const dirs = [];
 after(() => { for (const dir of dirs) rmSync(dir, { recursive: true, force: true }); });
@@ -35,18 +36,30 @@ async function copied(files) {
     const ran = spawnSync(argv[0], argv.slice(1), { cwd: computer.plant.at(cwd) });
     return { exitCode: ran.status, stdout: ran.stdout, stderr: ran.stderr, timedOut: false, truncated: false };
   } });
-  const kept = { list: undefined };
-  const list = { read: async () => structuredClone(kept.list), write: async (next) => void (kept.list = structuredClone(next)) };
-  const store = sharedStore(archilWorkspace(disk, AGENT).syncStore(), RUN, { list, isGone: (error) => error.code === "NOT_FOUND" });
+  const { call } = computer.client;
+  // A new folder is pulled as a tar.
+  computer.client.call = async (method, params, options) => {
+    if (method === "tar.pull.begin") return { ok: true, value: { id: params.path } };
+    if (method === "tar.pull.end") return { ok: true, value: {} };
+    if (method !== "tar.pull.read") return call(method, params, options);
+    return { ok: true, value: { data: spawnSync("tar", ["-cf", "-", "-C", root, params.id.slice("/workspace/".length)]).stdout.toString("base64"), eof: true } };
+  };
+  const LIST = `${AGENT}/runs/${RUN}/copy.json`;
+  const kept = {
+    get list() { return JSON.parse(Buffer.from(disk.files.get(LIST)).toString()); },
+    set list(list) { list === undefined ? disk.files.delete(LIST) : disk.files.set(LIST, Buffer.from(JSON.stringify(list))); },
+  };
+  // A claim of the run: what it knows of the last one is on the disk.
+  const claim = async () => (await openRunWorkspace({ mode: 2, copies: true, agentId: "acme", runId: RUN, redact: KEEP_FILES, archil: { disk, region: "aws-us-east-1", token: async () => "fake" }, log: () => {} })).workspace.syncStore();
+  const store = await claim();
   const run = { root, disk, computer, kept, put, store };
   run.folder = await holdFolder(store, computer.client, await storedFolder(store));
   run.save = async () => {
     const saved = await run.folder.sync();
     assert.equal(saved.ok, true, JSON.stringify(saved));
   };
-  // Another claim's: nothing is known but by the list.
   run.back = async () => {
-    const next = sharedStore(archilWorkspace(disk, AGENT).syncStore(), RUN, { list, isGone: (error) => error.code === "NOT_FOUND" });
+    const next = await claim();
     const back = await folderBack(next, computer.client);
     assert.equal(back.whole, true);
     run.folder = back.folder;
@@ -55,7 +68,7 @@ async function copied(files) {
   run.write = (path, body) => computer.plant.file(`/workspace/${path}`, body);
   run.here = (path) => (existsSync(join(root, path)) ? readFileSync(join(root, path), "utf8") : undefined);
   run.there = (path) => { const body = disk.files.get(`${AGENT}/${path}`); return body && Buffer.from(body).toString(); };
-  run.names = () => [...disk.files.keys()].filter((key) => !key.endsWith("/")).map((key) => key.slice(AGENT.length + 1)).sort();
+  run.names = () => [...disk.files.keys()].filter((key) => !key.endsWith("/")).map((key) => key.slice(AGENT.length + 1)).filter((key) => key !== "runs/r1/copy.json" && !key.endsWith("sync.json")).sort();
   return run;
 }
 
@@ -158,4 +171,21 @@ test("a list naming another run's folder, the server's, or a path outside is no 
   assert.notEqual(readList(listOf("d/a.txt"), takes), undefined);
   assert.notEqual(readList(listOf("runs/r1/work/a.txt"), takes), undefined);
   for (const path of ["runs/r2/work/a.txt", "runs/r1/sync.json", "server/a", "source-snapshots/a", "../a", "/a", "a/../../b"]) assert.equal(readList(listOf(path), takes), undefined, path);
+});
+
+test("links and modes: the run's own below its folder are kept with it, the agent's in the agent's record, and another run's stay", async () => {
+  const run = await copied({ "a.txt": "a" });
+  const record = (at) => { const body = run.disk.files.get(at); return body && JSON.parse(Buffer.from(body).toString()); };
+  run.disk.files.set(`${AGENT}.sync.json`, Buffer.from(JSON.stringify({ modes: { "tool.sh": 0o755 }, links: { "theirs": "tool.sh" } })));
+  mkdirSync(join(run.root, "runs/r1/work"), { recursive: true });
+  symlinkSync("a.txt", join(run.root, "mine"));
+  symlinkSync("../../../a.txt", join(run.root, "runs/r1/work/own"));
+  await run.save();
+  assert.deepEqual(record(`${AGENT}.sync.json`).links, { mine: "a.txt", theirs: "tool.sh" });
+  assert.deepEqual(record(`${AGENT}/runs/r1/sync.json`).links, { own: "../../../a.txt" });
+});
+
+test("the disk is asked for the run's part alone: no listing of another run's folder, and a name there that can't be copied stops nobody", async () => {
+  const run = await copied({ "a.txt": "a", "d/b.txt": "b", "runs/r1/work/own.txt": "own", "runs/r2/work/bad\\name": "x" });
+  assert.deepEqual([run.here("a.txt"), run.here("d/b.txt"), run.here("runs/r1/work/own.txt")], ["a", "b", "own"]);
 });

@@ -449,6 +449,6 @@ export function heldFolderStore(store: FolderStore, redact: Redact, said?: (word
     entries: (onPage) => store.entries(onPage),
     read: (path, size, signal) => store.read(path, size, signal),
     readMeta: (signal) => store.readMeta(signal),
-    ...(store.shared ? { shared: store.shared } : {}),
+    ...(store.shared ? { shared: { ...store.shared, own: heldFolderStore(store.shared.own, redact, said) } } : {}),
   };
 }

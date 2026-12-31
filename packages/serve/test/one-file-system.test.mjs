@@ -17,6 +17,7 @@ import { mountedKey, mountsOf, placed, placesEnv, placesOf } from "../dist/works
 import { openRunWorkspace } from "../dist/workspace/run-workspace.js";
 import { answerText } from "../dist/workspace/executors.js";
 import { runHands } from "../dist/workspace/run-tools.js";
+import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 import { runnerGate, verdictOf } from "./gate-support.mjs";
 import { agent, serve, whenFree, withEnv } from "./support.mjs";
 import { firings } from "./trigger-support.mjs";
@@ -162,6 +163,25 @@ for (const how of ["with no computer", "on a copied computer"]) {
   });
 }
 
+test("on an Archil disk a run whose computer copies starts in its agent's folder; one whose computer mounts starts in its own", async () => {
+  const handsWith = async (check, readBack) => {
+    const disk = new FakeArchilDisk();
+    const root = dataDir();
+    mkdirSync(join(root, "runs/r1/work"), { recursive: true });
+    const opened = await openRunWorkspace({ mode: 2, ...mountsOf({ oneFileSystem: "agent" }, true), agentId: "helper", runId: "r1", log: () => {}, redact: Object.assign((words) => words, { heldValues: () => [] }), archil: { disk, region: "aws-us-east-1", token: async () => "fake" } });
+    const computer = realProcesses(fakeComputer(root, { readBack: readBack(await opened.workspace.mountSpec()) }), root);
+    const run = await runHands(opened.workspace, { kind: "sandbox", computer, check: { readBackOf, ...check } }, { mode: 2, context: ctx, places: opened.places });
+    return { run, pwd: answerText(await run.executors.bash({ command: "pwd; echo $AGENTRUN_RUN_FOLDER" }, {})), root };
+  };
+  const copied = await handsWith({ sync: true, epoch: 1 }, () => ({ kind: "sync", epoch: 1 }));
+  assert.equal(copied.run.places?.run, "/workspace/runs/r1/work");
+  assert.ok(copied.pwd.includes("/workspace/runs/r1/work"), copied.pwd);
+  await copied.run.executors.write({ path: "notes.md", content: "x" }, {});
+  assert.equal(readFileSync(join(copied.root, "notes.md"), "utf8"), "x");
+  const mounted = await handsWith({ epoch: 1 }, ({ token: _, ...spec }) => ({ ...spec, epoch: 1, exclusive: true }));
+  assert.equal(mounted.run.places, undefined);
+});
+
 test("a save under the run's inputs is refused by each of its names; a folder called inputs elsewhere is the agent's to write", async () => {
   const places = placesOf("helper", "r1", "workspace");
   const gate = runnerGate({ settings: { web_save: { permission: "allow" } }, harness: "pi", root: "/workspace", places, tools: ["read", "web_save"] });
@@ -188,7 +208,7 @@ test("the launch keeps what the start gave the run to mount, and another word re
   const kept = (oneFileSystem) => readLaunchBody(launchBody({ ...base, oneFileSystem })).oneFileSystem;
   assert.deepEqual([kept("agent"), kept("workspace"), kept(undefined), readLaunchBody({ ...launchBody(base), one_file_system: true }).oneFileSystem], ["agent", "workspace", undefined, undefined]);
   assert.deepEqual([launchBody(base), { ...launchBody(base), one_file_system: "another" }].map((body) => readLaunchBody(body).oneFileSystemUnread), [undefined, true]);
-  assert.deepEqual([mountsOf({ oneFileSystem: "agent" }, false), mountsOf({}, false), mountsOf({ oneFileSystem: "agent" }, true)], [{ mounts: "agent" }, {}, {}], "an Archil box mounts one run's folder alone");
+  assert.deepEqual([mountsOf({ oneFileSystem: "agent" }, false), mountsOf({}, false), mountsOf({}, true), mountsOf({ oneFileSystem: "agent" }, true)], [{ mounts: "agent" }, {}, {}, { copies: true }]);
 });
 
 for (const on of [undefined, "1"]) {

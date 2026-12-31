@@ -103,18 +103,49 @@ export interface Shared {
   /** The paths of the run's part. */
   readonly takes: (path: string) => boolean;
   readonly isGone: (error: unknown) => boolean;
+  /** The run's own folder alone, as a run that shares none has it. */
+  readonly own: FolderStore;
+}
+
+/** `store`, an agent's folder, with the modes and links below `at`, a run's own folder in it, kept where any run's are:
+ *  in the record of `own`, that folder's store. A record that stands as it was read is not written again. */
+export function withOwnMeta(store: FolderStore, own: FolderStore, at: string): FolderStore {
+  const under = `${at}/`;
+  type Meta = Had["meta"];
+  const each = (meta: Meta, of: <T>(record: Readonly<Record<string, T>>) => Record<string, T>): Meta => ({ modes: of(meta.modes), links: of(meta.links) });
+  const pick = (meta: Meta, inside: boolean): Meta => each(meta, (record) => Object.fromEntries(Object.entries(record).filter(([path]) => path.startsWith(under) === inside).map(([path, value]) => [inside ? path.slice(under.length) : path, value])));
+  const words = (meta: Meta | undefined): string => JSON.stringify([meta?.modes ?? {}, meta?.links ?? {}].map((record) => Object.entries(record).sort(([a], [b]) => (a < b ? -1 : 1))));
+  let read: readonly (Meta | undefined)[] = [];
+  return {
+    ...store,
+    readMeta: async (signal) => {
+      const [all, mine] = read = await Promise.all([store.readMeta(signal), own.readMeta(signal)]);
+      if (!all && !mine) return undefined;
+      const rest = pick(all ?? { modes: {}, links: {} }, false);
+      const inside = each(mine ?? { modes: {}, links: {} }, (record) => Object.fromEntries(Object.entries(record).map(([path, value]) => [under + path, value])));
+      return { modes: { ...rest.modes, ...inside.modes }, links: { ...rest.links, ...inside.links } };
+    },
+    meta: async (meta) => {
+      for (const [to, next, was] of [[store, pick(meta, false), read[0]], [own, pick(meta, true), read[1]]] as const) {
+        if (words(next) === words(was)) continue;
+        const wrote = await to.meta(next);
+        if (!wrote.ok) return wrote;
+      }
+      return ok(undefined);
+    },
+  };
 }
 
 /** `store`, an agent's folder on the disk, as run `runId`'s computer keeps a copy of it: its part, and of that the run's
  *  own changes. Every other layer goes over this one, so what is known of a file is what landed. */
-export function sharedStore(store: FolderStore, runId: string, { list, isGone, leftOut }: Pick<Shared, "list" | "isGone"> & { readonly leftOut?: (path: string) => void }): FolderStore & { readonly shared: Shared } {
+export function sharedStore(store: FolderStore, runId: string, { list, isGone, own, leftOut }: Pick<Shared, "list" | "isGone" | "own"> & { readonly leftOut?: (path: string) => void }): FolderStore & { readonly shared: Shared } {
   const part = runPart(store, runId, leftOut);
   const had = nothingHad();
   const empty = async (path: string): Promise<boolean> => {
     for await (const entry of store.entries()) if (entry.path.startsWith(`${path}/`)) return false;
     return true;
   };
-  return { ...ownChangesStore(part, had, { isGone, empty }), shared: { had, list, takes: partOf(runId), isGone } };
+  return { ...ownChangesStore(part, had, { isGone, empty }), shared: { had, list, takes: partOf(runId), isGone, own } };
 }
 
 /** The folder's part copied into a new computer, `stored` as listed: from here on the run's own changes alone are saved. */

@@ -390,7 +390,8 @@ export function pulledBy(folder: FolderSync, pulled: Awaited<ReturnType<FolderSy
  * link a synced claim recorded there would be pushed by a later synced claim over the file the mount wrote at its path
  * (storedFolder). Throws in words where it fails.
  */
-export async function emptyMeta(store: FolderStore): Promise<void> {
+export async function emptyMeta(on: FolderStore): Promise<void> {
+  const store = on.shared?.own ?? on;
   const meta = await store.readMeta();
   if (meta === undefined || (Object.keys(meta.modes).length === 0 && Object.keys(meta.links).length === 0)) return;
   const emptied = await store.meta({ modes: {}, links: {} });
@@ -407,7 +408,7 @@ export async function emptyMeta(store: FolderStore): Promise<void> {
 export async function recordMeta(store: FolderStore, client: ComputerClient): Promise<Result<void>> {
   try {
     let wroteFailed = false;
-    const writing = notingStore(store, () => { wroteFailed = true; });
+    const writing = notingStore(store.shared?.own ?? store, () => { wroteFailed = true; });
     const recorded = await new FolderSync(client, writing).recordMeta({ signal: AbortSignal.timeout(RECORD_MS) });
     return recorded.ok || recorded.error.code !== "limit" || wroteFailed ? recorded : ok(undefined);
   } catch (error) {
@@ -525,7 +526,7 @@ export function fencedStore(store: FolderStore, holds: () => Promise<boolean>): 
     read: (path, size, signal) => store.read(path, size, signal),
     readMeta: (signal) => store.readMeta(signal),
     // The list is the claim's as the folder is.
-    ...(store.shared ? { shared: { ...store.shared, list: { read: store.shared.list.read, write: async (list: unknown) => (await holds()) ? store.shared!.list.write(list) : undefined } } } : {}),
+    ...(store.shared ? { shared: { ...store.shared, own: fencedStore(store.shared.own, holds), list: { read: store.shared.list.read, write: async (list: unknown) => (await holds()) ? store.shared!.list.write(list) : undefined } } } : {}),
     put: (path, body) => fenced(() => store.put(path, body)),
     ...(putStream === undefined ? {} : { putStream: (path: string, size: number, chunks: AsyncIterable<Uint8Array>) => fenced(() => putStream.call(store, path, size, chunks)) }),
     mkdir: (path) => fenced(() => store.mkdir(path)),
