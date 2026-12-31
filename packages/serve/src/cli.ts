@@ -22,7 +22,7 @@ import { crashExit, flushFaults, SENTRY_FLUSH_MS, sentryCheck, sentryOn } from "
 import { type ApiToken, parseTokens } from "./api-token.js";
 import type { LearningMode } from "./learning.js";
 import type { Serve, ServeOptions } from "./server.js";
-import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, DIAL_HANDOVER_ENV, EXISTING_COMPUTER_TOKENS_ENV, KEEP_UNSAVED_ENV, NO_COST_WORDS_ENV, ONE_FILE_SYSTEM_ENV, OWNED_COMPUTERS_ENV, PHONE_CALLS_ENV, pageGuardFrom, resultGuardFrom, RUN_KEYS_ENV, RUN_TEAMS_ENV, RUN_WAKES_ENV, SHARE_HOST_ENV, SHARED_STORE_ENV, switchFrom, WEB_JEV_OFF_ENV, webResultGuardFrom, WORKSPACE_MCP_PUBLIC_HTTPS_ENV } from "./env-switch.js";
+import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, BROWSER_CHILD_TABS_ENV, DIAL_HANDOVER_ENV, EXISTING_COMPUTER_TOKENS_ENV, KEEP_UNSAVED_ENV, NO_COST_WORDS_ENV, ONE_FILE_SYSTEM_ENV, OWNED_COMPUTERS_ENV, PHONE_CALLS_ENV, pageGuardFrom, resultGuardFrom, RUN_KEYS_ENV, RUN_TEAMS_ENV, RUN_WAKES_ENV, SHARE_HOST_ENV, SHARED_STORE_ENV, switchFrom, WEB_JEV_OFF_ENV, webResultGuardFrom, WORKSPACE_MCP_PUBLIC_HTTPS_ENV } from "./env-switch.js";
 import { WORKSPACE_TOKENS_ENV, workspaceTokenIds } from "./workspace-scope.js";
 import { harnessModulesOf, harnessRecipesOf } from "./harness-table.js";
 import { hookOrigin, LAUNCH_HOOK_SECRET_ENV, LAUNCH_HOOK_URL_ENV, type LaunchHook, launchHookFrom } from "./trigger-launch-hook.js";
@@ -769,6 +769,7 @@ if (process.argv[2] === "eval-template") {
     switchFrom(DIAL_HANDOVER_ENV);
     switchFrom(OWNED_COMPUTERS_ENV);
     switchFrom(KEEP_UNSAVED_ENV);
+    switchFrom(BROWSER_CHILD_TABS_ENV);
     switchFrom(ONE_FILE_SYSTEM_ENV);
     pageGuardFrom(process.env);
     resultGuardFrom(process.env);
