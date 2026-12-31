@@ -119,11 +119,14 @@ async function stoppedByPerson({ api, run, row, server, asked }, before, pressed
 for (const apart of [false, true]) {
   const where = apart ? "its runner in a process of its own" : "its runner beside the server";
   test(`Stop pressed at the computer while the run types, ${where}: the run is stopped by a person, with no further model call`, { timeout: 180_000 }, async (t) => {
+    await serverStoreOnTarget();
     const on = await runOnComputer(t, { apart });
     const before = on.asked();
     const pressed = Date.now();
     on.driver.pressStop();
     await stoppedByPerson(on, before, pressed);
+    const at = await pressedAt(on, pressed);
+    assert.deepEqual(await reads(on), [PRESSED(at), PRESSED(at)]);
   });
 }
 
@@ -353,6 +356,7 @@ test("a run with a wake of its own stopped at its computer: the wake is put to r
   ahead();
   await nothingStarts(on, Date.now() + 5_000);
   assert.deepEqual(await reads(on), [PRESSED(at), PRESSED(at)]);
+  assert.deepEqual(woken(on), []);
 });
 
 // The row above is green because nothing starts: the same run with no Stop, its clock put ahead the same way. The wake that
