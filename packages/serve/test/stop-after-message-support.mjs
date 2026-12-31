@@ -282,6 +282,16 @@ export async function stopped(t, talk, name, posted, path = "/stop") {
  *  recorded, and asked again with it at once, and a stop drops it too. */
 export const AS_CODEX = { FAKE_CODEX_MODEL: "responses", FAKE_CODEX_STEER: "next", FAKE_CODEX_CUT: "drop" };
 
+/** The run lost to its runner as an entry like `words` is written to its journal. The claim it had. */
+export const lostAt = async (talk, words) => {
+  const { epoch } = await talk.server.store.runs.get(talk.id);
+  const db = await storeOf(talk.server.data);
+  await onWrite(db, "lose_claim", "INSERT ON pi_entries", `NEW.run_id = '${talk.id}' AND NEW.record LIKE '${words}'`,
+    `UPDATE runs SET runner = NULL, claimed_until = 0, epoch = epoch + 1 WHERE id = NEW.run_id AND epoch = ${epoch}`);
+  await db.close();
+  return epoch;
+};
+
 /** `subject`, its runs in processes of their own, on runners of the test's own: `closes()` closes the first, `next()` starts
  *  another. While `quiet`, a run's process tells its runner no more that its clients have a turn. `runner`: more of each
  *  runner's own options. */
@@ -301,7 +311,8 @@ export const onRunners = (t, subject, more, runner = {}) => {
   });
 };
 
-/** Each request the model had is on the run's journal once, and settled once. */
+/** Each request the model had is on the run's journal once, and settled once. One whose program left while its hold was
+ *  written was never sent: it is settled at nothing. */
 export const settledOnce = async (talk) => {
   const db = await storeOf(talk.server.data);
   const rows = await db.all("SELECT record FROM pi_entries WHERE run_id = ? AND CAST(record AS TEXT) LIKE '%runner.%' ORDER BY id", talk.id);
@@ -309,7 +320,9 @@ export const settledOnce = async (talk) => {
   const entries = rows.map(({ record }) => (typeof record === "string" ? JSON.parse(record) : record));
   const turns = (of) => entries.filter(({ kind }) => kind === of).map(({ data }) => data.turn).sort();
   assert.deepEqual(turns("runner.turn"), turns("runner.request"), "each request is settled once");
-  assert.equal(turns("runner.request").length, await talk.posted(), "each request is held once");
+  const unsent = entries.filter(({ kind, data }) => kind === "runner.turn" && data.rule === "nothing:never_left").map(({ data }) => [data.usd, data.bookedUsd]);
+  assert.deepEqual(unsent, unsent.map(() => [0, 0]), "one never sent is booked at nothing");
+  assert.equal(turns("runner.request").length - unsent.length, await talk.posted(), "each request is held once");
 };
 
 // Claude Code's request waits until the log's write of the message it holds is over.
