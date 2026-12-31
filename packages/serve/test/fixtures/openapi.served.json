@@ -75246,7 +75246,7 @@
               "workspace"
             ],
             "description": "On the run read, never a list's: the run works on its agent's one folder, for its life (experimental, `AGENTRUN_ONE_FILE_SYSTEM`). `agent`: its computer mounts that folder; `workspace`: the disk with every agent's; `unknown`: another version of this server started it with a word this one doesn't know. A client reads a word it doesn't know as `unknown`. Absent: the run works in a folder of its own.",
-            "x-agentrun-serve": "one-file-system/1"
+            "x-agentrun-serve": "onefilesystem/1"
           },
           "not_exportable": {
             "type": "string",
