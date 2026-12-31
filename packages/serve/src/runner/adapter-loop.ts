@@ -116,7 +116,10 @@ type EndCost = Required<Pick<EndData, "costUsd" | "costUpperBound">>;
 export const someoneWrote = (entries: readonly EntryRecord[], joined = false): boolean => {
   const originAt = originMatcher();
   let inputs = 0;
+  // On a CLI's record, a message written while no turn is open begins one of its own (CliRecord.steered).
+  let open = false;
   for (const entry of entries) {
+    if (entry.kind === KINDS.turnStart || entry.kind === KINDS.turnEnd) open = entry.kind === KINDS.turnStart;
     const marked = originAt(entry as unknown as EntryLike);
     const data = entry.data as { role?: unknown; origin?: unknown } | undefined;
     if (entry.kind !== "pi.user" && entry.kind !== KINDS.input && !(entry.kind === KINDS.message && (data?.role === "person" || data?.role === "steer"))) continue;
@@ -124,7 +127,7 @@ export const someoneWrote = (entries: readonly EntryRecord[], joined = false): b
     if (inputs === 1) continue;
     const origin = entry.kind === "pi.user" ? marked : originOf(data?.origin);
     // On pi, an entry the running turn placed is a steer's (journal-reader.ts messagesOf).
-    if (!joined && (entry.kind === "pi.user" ? origin === undefined && entry.byTaskId !== undefined && asksWords(entry) : joinedTurn(entry))) continue;
+    if (!joined && (entry.kind === "pi.user" ? origin === undefined && entry.byTaskId !== undefined && asksWords(entry) : open && joinedTurn(entry))) continue;
     if (origin === undefined || origin.kind === "trigger" || origin.reason === "approval_declined") return true;
   }
   return false;

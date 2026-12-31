@@ -357,8 +357,9 @@ function textOfMessage(entry: { kind: string; data?: unknown }): string {
  *  nests calls, `<callId>/<key>`, or a workflow callback its learned_workflow call): the model made the call it is in. */
 const inAnother = (data: CallStartData | undefined): boolean => data?.parent !== undefined || data?.parentCallId !== undefined || String(data?.callId ?? "").includes("/");
 
-/** Whether person's message `entry` asks for words back: a CLI's own command (`/compact`) shows nothing by design. */
-export const asksWords = (entry: { kind: string; data?: unknown }): boolean => !textOfMessage(entry).trimStart().startsWith("/");
+/** Whether person's message `entry` asks for words back: a CLI's own command (`/compact`) shows nothing by design. A path
+ *  (`/reports/may.md is ready`) is no command: a command's name ends at a space or with the message. */
+export const asksWords = (entry: { kind: string; data?: unknown }): boolean => !/^\s*\/[\w:-]+(?:\s|$)/.test(textOfMessage(entry));
 
 /** A person's message that joined a CLI's turn in flight: what the turn said before it is no answer to it. */
 export const joinedTurn = (entry: { kind: string; data?: unknown }): boolean => {

@@ -59,6 +59,7 @@ test("what a turn said before a person's message joined it is no answer to it; a
   assert.equal(cli(said("Let me"), joins("And the date?"), end()), true);
   assert.equal(cli(said("Let me"), joins("And the date?"), said("Both."), end()), false);
   assert.equal(cli(said("Hello."), joins("/compact"), end()), false);
+  assert.equal(cli(said("Hello."), joins("/reports/may.md is ready; read it"), end()), true);
   assert.equal(cli(said("Hello."), joins("It is time.", { kind: "trigger", trigger_id: "t1" }), end()), false);
 });
 
@@ -68,6 +69,8 @@ test("who wrote in a run: a message that joined a turn opens none, whoever opens
   const first = [person("Go."), turn];
   assert.equal(someoneWrote([...first, joins("And the date?"), end()]), false);
   assert.equal(someoneWrote([...first, joins("/compact"), end()]), true);
+  assert.equal(someoneWrote([...first, joins("/reports/may.md is ready; read it"), end()]), false);
+  assert.equal(someoneWrote([...first, said("Hello."), end(), joins("And the date?"), turn, end()]), true, "it opened a turn of its own");
   assert.equal(someoneWrote([...first, joins("It is time.", wake.data.origin), end()]), true);
   assert.equal(someoneWrote([...first, said("Hello."), end(), person("More."), turn, end()]), true);
   // A run that a person wrote in while it worked and that wakes later, or whose wake a person writes in: the wake may show nothing.
