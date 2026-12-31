@@ -30,7 +30,7 @@ import { AGENT_CREATES, claimCreate, commitReceipt, messageScope, turnScope, typ
 import { CLOSING, isClosing, messageWaits, neverReopens, stopWaits } from "../closing.js";
 import { claimFence, storeNow, type StoreNow } from "../fence.js";
 import { endMarks, heldBackAt, hostSays, opensAt, pauseOpens, wakeNeedsKey } from "../own-wake.js";
-import { pausedFor } from "../../host-pause.js";
+import { byHostAlone, pausedFor, stopsStanding } from "../../host-pause.js";
 import { JOURNAL_FIRST_ID, type JournalLanding, newLanding, RunStorage, writeCopyLostAfterEnd, writeFolderSavedAfterEnd } from "../journal/storage.js";
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
 import { recordCustody, requireTimeSample, dropTimeEvidence } from "../time-evidence.js";
@@ -1319,6 +1319,16 @@ async function waitsOnKey(tx: Pick<StoreConnection, "get">, d: Dialect, runId: s
 /** stopHolds over run `runId`'s commands as `tx` reads them. */
 async function stopHeld(tx: Pick<StoreConnection, "all">, runId: string): Promise<boolean> {
   return stopHolds(await tx.all<{ kind: string; refused: string | null }>("SELECT kind, refused FROM commands WHERE run_id = ? AND kind IN ('stop', 'steer') ORDER BY id", runId));
+}
+
+/** Whether a stop with `body`, sent while one already holds, is kept beside it: it is a person's or the team's, every
+ *  standing stop is the host's alone, and the run is held (own-wake.ts heldBackAt), whose read and wakes those tell apart. */
+async function stopsOverHost(tx: Pick<StoreConnection, "get" | "all"> & { readonly dialect: Dialect }, runId: string, body: unknown): Promise<boolean> {
+  if (byHostAlone(body)) return false;
+  const stops = stopsStanding((await tx.all<CommandRecord>("SELECT * FROM commands WHERE run_id = ? AND kind IN ('stop', 'steer', 'raise') ORDER BY id", runId)).map(commandOf));
+  if (!stops.every((stop) => byHostAlone(stop.body))) return false;
+  const { byItself, brokeOff } = await endMarks(tx, runId);
+  return byItself === true && brokeOff !== true;
 }
 
 /** pausedFor over run `runId`'s commands as `tx` reads them. */
@@ -3206,7 +3216,7 @@ class SqliteStore implements Store, LeaseStore {
           const { brokeOff, byItself } = await endMarks(tx, runId);
           if (brokeOff !== true && byItself !== true && !(await waitsOnKey(tx, d, runId)) && !(await pausedNow(tx, runId))) return false;
           if (await tx.get("SELECT 1 FROM commands WHERE run_id = ? AND kind = 'steer' AND id > ?", runId, after)) return undefined;
-          if (await stopHeld(tx, runId)) return true;
+          if (await stopHeld(tx, runId) && !(await stopsOverHost(tx, runId, body))) return true;
           const written = now();
           await tx.run("INSERT INTO commands (run_id, kind, body, created_at, taken_at, refused) VALUES (?, 'stop', ?, ?, ?, ?)", runId, json(body), written, written, endedReason("stopped"));
           // As cancelStopped's: the row's state does not move, so the change the followers read it again by is written here.

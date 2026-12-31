@@ -120,7 +120,7 @@ import { createHash } from "node:crypto";
 import { type RecordingView, shownRecordings } from "./run-recordings.js";
 import { workflowReport, type WorkflowBody } from "./workflow-run.js";
 import { stoppedAtComputer, stoppedByTeam } from "./team.js";
-import { pausedFor as pausedForOf, stopsStanding } from "./host-pause.js";
+import { byHostAlone, pausedFor as pausedForOf, stopsStanding } from "./host-pause.js";
 import { runArtifactOf, withArtifactFile } from "./run-artifact.js";
 import { learningWorkOf, type OwnLearning } from "./learning-work.js";
 import { readAudits } from "./learn/audit.js";
@@ -934,9 +934,10 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   const end = row.kind === "workflow" || launch?.mediaProgram ? records.entries.findLast((entry) => entry.kind === KINDS.end) : undefined;
   const output = (end?.data as EndData | undefined)?.output ?? null;
   // Why a failed run failed, as the end it is served by kept it: a look-back's kept end (its job's), else its newest end.
-  const servedEnd: Pick<EndData, "state" | "stop" | "outputTokens" | "cause" | "runnerLost" | "modelKeySpent" | "review" | "byItself"> | undefined = lookingBack ?? (records.entries.findLast((entry) => entry.kind === KINDS.end)?.data as EndData | undefined);
-  // Its newest turn broke off by itself, and nobody has asked the run to stop since.
-  if (servedEnd?.byItself === true && stopsStanding(commands).length === 0) meta.broke_off = true;
+  const servedEnd: Pick<EndData, "state" | "stop" | "outputTokens" | "cause" | "runnerLost" | "modelKeySpent" | "review" | "byItself" | "brokeOff"> | undefined = lookingBack ?? (records.entries.findLast((entry) => entry.kind === KINDS.end)?.data as EndData | undefined);
+  // Its newest turn broke off by itself, and nobody has asked the run to stop since. A run no wake of its own may open
+  // (no `brokeOff`) is held for its person, and its host's stop leaves it so (store/own-wake.ts heldBackAt).
+  if (servedEnd?.byItself === true && stopsStanding(commands).every(({ body }) => servedEnd.brokeOff !== true && byHostAlone(body))) meta.broke_off = true;
   // An escalated run's review, as that end kept it (a workflow's escalate node, or an agentic run's x-landed).
   const review = servedEnd?.review;
   const stop = stopEvidenceOf(records.entries, servedEnd, lookingBack !== undefined);
