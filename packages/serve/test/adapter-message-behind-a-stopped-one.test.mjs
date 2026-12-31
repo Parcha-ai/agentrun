@@ -5,6 +5,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { observed, queue, recorder, release, STEADY_LEASE, stores, until } from "./runner-support.mjs";
 import { raw } from "./store-target.mjs";
+import { runUsageOverStore } from "../dist/run-usage.js";
+import { runViewOverStore } from "../dist/store-view.js";
 
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
@@ -84,7 +86,7 @@ test("a message that comes while a stopped message's turn is still ending joins 
 
 /** A run whose session is a stand-in at work on "Go.", ended by the test. `sent`: told as the first turn began; `steered`: a
  *  message was handed over; `marked`: what the session's own record says of a stop, where it keeps one and holds the message. */
-async function atWork(t, { sent = () => {}, steered = () => {}, marked, runCap } = {}) {
+async function atWork(t, { sent = () => {}, steered = () => {}, marked, runCap, spec, asks, sends } = {}) {
   const at = { opened: await stores({ runners: 1 }), seen: [], state: "new" };
   const { seen, opened } = at;
   let here = true;
@@ -95,15 +97,18 @@ async function atWork(t, { sent = () => {}, steered = () => {}, marked, runCap }
       let turn;
       const begins = () => {
         at.state = "running";
-        turn = new Promise((resolve) => (at.end = (status) => (io.onEvent({ type: "turn_end", status }), resolve({ status }))));
+        at.says = (delta) => io.onEvent({ type: "text", delta });
+        turn = new Promise((resolve) => (at.end = (status, how) => (io.onEvent({ type: "turn_end", status, ...how }), resolve({ status }))));
       };
       return {
         get state() { return at.state; },
         async send(text) {
+          await sends?.(seen.length + 1);
           await io.writer.append([{ kind: "stand-in.sent", data: null }]);
           begins();
           seen.push(`turn ${text}`);
           if (seen.length === 1) sent(io);
+          await asks?.(io);
         },
         async steer(text, id) {
           seen.push(`joined ${text}`);
@@ -123,12 +128,13 @@ async function atWork(t, { sent = () => {}, steered = () => {}, marked, runCap }
       };
     },
   };
+  at.leaves = () => (here = false);
   await queue(opened.server, "run-1");
   const createLoop = createAdapterLoop((_claim, run) => {
     at.escape = run.escape;
     return {
       adapter, hooks: { beforeIntent: async () => {}, beforeResult: async () => {} }, record: "loop", input: "Go.", agentId: "agent-1",
-      session: { key: "root", label: "root", system: [], tools: [], context: "fresh" }, ...(runCap ? { runCap } : {}),
+      session: { key: "root", label: "root", system: [], tools: [], context: "fresh" }, ...(runCap ? { runCap } : {}), ...spec,
       attached: { held: () => here, used() {}, idle: () => false, stopped: () => false, begun: () => false },
     };
   });
@@ -238,4 +244,86 @@ test("a stop that is on the record as its turn completes all the same is no stop
   assert.deepEqual(seen, ["turn Go.", "taken up again"]);
   at.state = "idle";
   at.end("completed");
+});
+
+const PRICED = { id: "stand-in-model", api: "anthropic-messages", price: { input: 1, output: 1 }, outputCeiling: 4_096 };
+/** A turn's one request, asked and booked. */
+async function askedOnce({ models }) {
+  const ticket = await models.beforeRequest({ key: "root", label: "root", model: PRICED.id, turn: 1, maxTurns: null, spentUsd: 0, inFlight: [], inputTokensMax: 1_000, outputTokensAsked: 1_000, outputTokensLeast: 1_000 });
+  await models.afterRequest({ input: 1_000, output: 1_000, cacheRead: 0, usd: 0.002 }, ticket);
+}
+/** The run's end, and the requests asked and booked on its record with what they cost, once it has one. */
+const endOf = ({ server }, what) => until(async () => { const run = await server.runs.get("run-1"); return !["queued", "running"].includes(run.state) && run.runner === null && run; }, what, 20_000);
+async function paidOf({ server, file }) {
+  const db = await raw(file);
+  const count = async (kind) => (await db.all(`SELECT record FROM pi_entries WHERE run_id = 'run-1' AND CAST(record AS TEXT) LIKE '%"${kind}"%'`)).length;
+  const requests = [await count("runner.request"), await count("runner.turn")];
+  await db.close();
+  return [...requests, (await runUsageOverStore(server, "run-1")).total?.usd];
+}
+/** "say 3" on a run that ended, answered with one request more. */
+async function goesOn(at) {
+  const { opened, seen } = at;
+  const [asked, [requests]] = [seen.length, await paidOf(opened)];
+  await opened.server.runs.reopen("run-1", { kind: "steer", body: { text: "say 3", message_id: NEXT } });
+  await until(() => seen.length === asked + 1, "the next message", 20_000);
+  assert.match(seen.at(-1), /say 3/);
+  at.says("On say 3: done.");
+  at.state = "idle";
+  at.end("completed");
+  assert.equal((await endOf(opened, "its answer")).state, "ended");
+  assert.deepEqual([seen.length, await paidOf(opened)], [asked + 1, [requests + 1, requests + 1, (requests + 1) * 0.002]]);
+}
+const ENDED_STOPPED = ["stopped", "stopped", "the turn was interrupted"];
+const SCHEMA = { type: "object", required: ["ok"], properties: { ok: { type: "boolean" } } };
+const CUT = { stopReason: "length", outputTokens: 1_024 };
+for (const [what, says, { how, ...spec }, ends] of [
+  ["said nothing", "", {}, "stopped"],
+  ["has its answer", "Done.", {}, "completed"],
+  ["has an answer that misses the output schema", "Done.", { outputSchema: SCHEMA }, "completed"],
+  ["was cut at the model's output limit", "Half", { how: CUT }, "completed"],
+  ["was cut at that limit with nothing said", "", { how: CUT }, "stopped"],
+]) test(`a person's stop as a turn that ${what} completes: the model is asked for nothing more, the run ends ${ends} once its terminal has left, and the next message goes on`, { timeout: 60_000 }, async (t) => {
+  const at = await atWork(t, { spec, asks: askedOnce, runCap: { capUsd: () => 5, modelOf: () => PRICED } });
+  const { seen, opened } = at;
+  await until(async () => (await paidOf(opened))[1] === 1, "the first turn's request booked", 20_000);
+  // The stop is on the record, and the turn completes all the same.
+  await (await at.escape())();
+  if (says) at.says(says);
+  at.state = "idle";
+  at.end("completed", how);
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  assert.deepEqual(seen, ["turn Go."], "its terminal there");
+  at.leaves();
+  const { state, outcome, summary } = await endOf(opened, "the run's end");
+  const { view } = await runViewOverStore(opened.server, "run-1", { origin: "", serverSecrets: () => [], sealKey: undefined });
+  assert.deepEqual([seen, await paidOf(opened)], [["turn Go."], [1, 1, 0.002]], "one request, booked once");
+  if (ends === "stopped") assert.deepEqual([state, outcome, summary, view.status, view.pending?.kind], [...ENDED_STOPPED, "input_required", "stopped"]);
+  else assert.deepEqual([state, view.status, view.result?.final_answer], ["ended", "completed", says]);
+  await goesOn(at);
+});
+
+// What the run asks by itself: to go on after a turn that said nothing, or past the model's output limit.
+for (const [why, says, how] of [["a turn that said nothing", "", {}], ["the output limit", "Half", CUT]]) for (const [where, sent] of [["as the model works on it", true], ["before its program has it", false]]) test(`the run's own request to go on after ${why} is stopped by a person ${where}, and its runner is lost: the next one asks for nothing, the run ends stopped, and the next message goes on`, { timeout: 60_000 }, async (t) => {
+  const kept = Promise.withResolvers();
+  let keeps = !sent;
+  const at = await atWork(t, { asks: askedOnce, runCap: { capUsd: () => 5, modelOf: () => PRICED }, sends: (turn) => (turn === 2 && keeps ? ((keeps = false), kept.resolve(), new Promise(() => {})) : undefined) });
+  const { seen, opened } = at;
+  await until(async () => (await paidOf(opened))[1] === 1, "the first turn's request booked", 20_000);
+  if (says) at.says(says);
+  at.state = "idle";
+  at.end("completed", how);
+  if (sent) await until(async () => (await paidOf(opened))[1] === 2, "the run's own request booked", 20_000);
+  else await kept.promise;
+  await (await at.escape())();
+  if (sent) at.state = "open_turn";
+  const asked = [...seen];
+  await lost(opened);
+  await until(async () => (await opened.server.runs.get("run-1")).epoch >= 3, "the next claim", 40_000);
+  await new Promise((resolve) => setTimeout(resolve, 1_500));
+  at.leaves();
+  const { state, outcome, summary } = await endOf(opened, "the run's end");
+  assert.deepEqual([seen.filter((one) => one.startsWith("turn ")), state, outcome, summary], [asked, ...ENDED_STOPPED]);
+  assert.deepEqual((await paidOf(opened)).slice(0, 2), [asked.length, asked.length], "each request booked once");
+  await goesOn(at);
 });

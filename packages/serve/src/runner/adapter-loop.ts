@@ -4813,7 +4813,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         }
         // CLI follow-ups commit their input and turn start before session.send.
         // Recover the exact saved send before idleTurnOf can close it as empty.
-        if (!served && !followedUp && !firstUnplaced && !pendingLookBack && spec.record === "loop" && session!.state === "idle") {
+        if (!served && !followedUp && !firstUnplaced && !pendingLookBack && spec.record === "loop" && session!.state === "idle" && !heldForClients(foundEntries)) {
           const pending = pendingContinuation(foundEntries as unknown as EntryLike[]);
           if (pending && !windDownOf(foundEntries, capNow()).woundDown && !(await wrapUp()) && !loopStop.snapshot.reason && !deps.signal.aborted) {
             await session!.send(pending.words, { id: pending.id, origin: OUTPUT_CONTINUE });
@@ -5391,14 +5391,14 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             // between a CLI's record and its send) is sent again below, as before: its turn is not one that said nothing.
             const retryUnsent = !outputRetrySent && outputRetryWritten(settledEntries) && !outputRetried(settledEntries);
             const empty = !retryUnsent && !cut && !limitCut && saidNothing(settledEntries, spec.record === "loop");
-            // A turn its terminal stopped (an Esc), read again by the claim that woke the run: never asked for more.
+            // A turn its terminal stopped (an Esc), as it ended or read again by the claim that woke the run: never asked for more.
             const stopped = heldForClients(settledEntries);
             // At its cap: wound down under the cap it has now (its model told to wrap up, or a call refused: the view's
             // stopped_for "budget", windDownOf), or wrapping up as its spend reads now.
             const atCap = (): Promise<boolean> => (windDownOf(settledEntries, capNow()).woundDown ? Promise.resolve(true) : wrapUp().then((words) => words !== undefined));
             // Give a queued user message priority. Only a provider limit can ask for
             // another turn. All requests go through the same spend admission and booking.
-            if (limitCut && !retryUnsent && !stopNow && !deps.signal.aborted) {
+            if (limitCut && !retryUnsent && !stopNow && !stopped && !deps.signal.aborted) {
               const id = nextContinuation(settledEntries);
               if (id && !(await atCap()) && !loopStop.snapshot.reason && !deps.signal.aborted) {
                 turn = sendContinue(id, cli ? deps.redact(answerText()).slice(-1024) : "");
@@ -5420,7 +5420,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             // during its turn) is sent by this claim, under the same request id, so it is written once; one whose turn an
             // earlier claim saw end is had (continueRan, read as this claim found the record), answered or not. A run told to
             // wrap up is not sent it again, whoever wrote in it since: it ends as one that said nothing again.
-            const unsent = !told && !askedAndCut && !continueSent && stopNow === undefined && !deps.signal.aborted && continueWritten(settledEntries) && !continued(settledEntries);
+            const unsent = !told && !askedAndCut && !continueSent && stopNow === undefined && !stopped && !deps.signal.aborted && continueWritten(settledEntries) && !continued(settledEntries);
             if (unsent || answerNow || (silent && !continueSent && !continued(settledEntries))) {
               turn = sendContinue(CONTINUE_REQUEST, "", told);
               continue;
@@ -5506,7 +5506,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               turn = last ? sendAfterTurn(gate, last) : record ? cliSteerAnswered(session!, steeredIn.shift()!) : turnOfRequest(harness, root, steeredIn.shift()!);
               continue;
             }
-            data = cut ? { state: "failed", summary: cut, cause: "limit", stop: CAP_CUT, ...(answerCut?.outputTokens !== undefined ? { outputTokens: answerCut.outputTokens } : {}) } : blankCut ? { state: "failed", summary: cutWords(blankCut), cause: "limit", stop: blankCut.by === "cap" ? CAP_CUT : OUTPUT_LIMIT, ...(blankCut.outputTokens !== undefined ? { outputTokens: blankCut.outputTokens } : {}) } : limitCut ? { state: "ended", stop: OUTPUT_LIMIT, ...(limitCut.outputTokens !== undefined ? { outputTokens: limitCut.outputTokens } : {}) } : silent && !joined ? { state: "failed", summary: NO_ANSWER_WORDS, cause: "no_answer" } : { state: "ended" };
+            data = cut ? { state: "failed", summary: cut, cause: "limit", stop: CAP_CUT, ...(answerCut?.outputTokens !== undefined ? { outputTokens: answerCut.outputTokens } : {}) } : stopped && (empty || blankCut) ? { state: "stopped", outcome: "stopped", summary: "the turn was interrupted" } : blankCut ? { state: "failed", summary: cutWords(blankCut), cause: "limit", stop: blankCut.by === "cap" ? CAP_CUT : OUTPUT_LIMIT, ...(blankCut.outputTokens !== undefined ? { outputTokens: blankCut.outputTokens } : {}) } : limitCut ? { state: "ended", stop: OUTPUT_LIMIT, ...(limitCut.outputTokens !== undefined ? { outputTokens: limitCut.outputTokens } : {}) } : silent && !joined ? { state: "failed", summary: NO_ANSWER_WORDS, cause: "no_answer" } : { state: "ended" };
             noAnswerSaid = blankCut ? undefined : noRoom ? NO_ANSWER_AT_CAP : silent && joined && data.state === "ended" && data.stop === undefined ? NO_ANSWER_TO_MESSAGE : undefined;
           }
           break;
