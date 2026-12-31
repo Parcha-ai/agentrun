@@ -14,7 +14,7 @@ type NoLimit =
   | "approvers" | "documents" | "boxAllow" | "boxAllowSet" | "egress" | "unreadEgress" | "existingComputer"
   | "filesFromRun" | "heldNetwork" | "files" | "filesPlaced" | "sourceProject" | "learning" | "workflowFirst"
   | "replay" | "audit" | "trigger" | "caller" | "inputOrigin" | "followUp" | "archilDisk" | "hold" | "pane"
-  | "paneName" | "paneMcpPin" | "paneDiskRegion" | "personDay" | "oneFileSystem";
+  | "paneName" | "paneMcpPin" | "paneDiskRegion" | "personDay" | "oneFileSystem" | "oneFileSystemUnread";
 
 type Classified<Field extends MustHold | NoLimit> = Field;
 export type TeamLaunchFields = Classified<keyof RunLaunch>;
