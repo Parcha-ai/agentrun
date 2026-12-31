@@ -51,6 +51,7 @@ import { uuidv7 } from "./ids.js";
 import { stands } from "./run-wake-view.js";
 import { wakeOf } from "./run-wakes.js";
 import { runCutValues } from "./run-cut.js";
+import type { SignInReader } from "./run-view.js";
 import { folderGone, filesUnfinished, notAtRest } from "./earlier-run.js";
 import { holdsPlace } from "./given-place.js";
 import { importSources } from "./workspace/import-sources.js";
@@ -141,6 +142,8 @@ export interface ArchilRoutesOptions {
   readonly store: Pick<Store, "settings" | "sealedKeys" | "runs" | "agents" | "commands" | "triggers" | "runOfOrigin" | "readJournal">;
   /** The server's seal key: there is always one (seal-key.ts bootSealKey, at the start). */
   readonly sealKey: Buffer;
+  /** Reads back the sign-ins a run was handed. A run handed one is not importable without it. */
+  readonly signIns?: () => SignInReader;
   /** Another control plane than the region's, and its fetch, another maker of a disk's file API than archilDisk, and
    *  other waits than GONE_MS and ANSWER_MS: a test's fakes. */
   readonly control?: { readonly baseUrl?: string; readonly fetch?: typeof fetch; readonly makeDisk?: (options: ArchilDiskOptions) => ArchilDisk; readonly goneMs?: number; readonly answerMs?: number };
@@ -749,7 +752,7 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
         const launch = readLaunchBody((await store.runs.launch(run)).body);
         if (!launch) return unreadable;
         if (await filesUnfinished(store, run, launch)) return { kind: "for_now", reason: "saving" };
-        const cut = await runCutValues({ serverSecrets: () => [], sealKey }, store, run);
+        const cut = await runCutValues({ serverSecrets: () => [], signIns: options.signIns?.(), sealKey }, store, run);
         if (cut === "unreadable") return unreadable;
       } catch {
         return unreadable;

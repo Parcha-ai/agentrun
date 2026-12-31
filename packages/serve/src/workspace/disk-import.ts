@@ -65,6 +65,8 @@ type Report = {
   overlap: { count: number; same: boolean };
   refused: { count: number; paths: string[] };
   written: string[];
+  /** Installed, but the page ended before the read-back. */
+  unverified: string[];
   done: boolean;
   next: string | null;
 };
@@ -104,12 +106,12 @@ async function withinDeadline<T>(deadline: number, operation: () => Promise<T>):
   }
 }
 
-async function execute(job: Import, deadline: number, step: object, sourceOnly = false) {
+async function execute(job: Import, deadline: number, step: object, only?: "source" | "target") {
   const marker = randomUUID();
   const budget = deadline - Date.now();
   const command = importCommand({
     sync: syncMetaOf(job.part), syncMax: SYNC_META_MAX,
-    marker, part: job.part, cursor: job.cursor, dry: job.dry, sourceOnly, budget, until: deadline - 3000, ...step,
+    marker, part: job.part, cursor: job.cursor, dry: job.dry, sourceOnly: only === "source", budget, until: deadline - 3000, ...step,
   });
   if (!job.disk.importExec) throw unsupported();
   if (Buffer.byteLength(command) >= 80_000) throw unknown();
@@ -119,8 +121,8 @@ async function execute(job: Import, deadline: number, step: object, sourceOnly =
     result = await withinDeadline(deadline, () => job.disk.importExec!({
       command,
       disks: {
-        source: { disk: job.fromDisk, subdirectory: agentFolderKey(job.fromAgent), readOnly: true },
-        ...(sourceOnly ? {} : { target }),
+        ...(only === "target" ? {} : { source: { disk: job.fromDisk, subdirectory: agentFolderKey(job.fromAgent), readOnly: true } }),
+        ...(only === "source" ? {} : { target }),
       },
     }));
   } catch (error) {
@@ -164,6 +166,29 @@ function missingFallback() {
   return page;
 }
 
+/** What the destination can hold at a path whose write was begun and not confirmed: either side of its rename. */
+function eitherSide(known: string | [string, string] | undefined, wanted: string): string | [string, string] {
+  const earlier = Array.isArray(known) ? known[1] : known;
+  const candidate = shortHash(wanted);
+  return earlier && earlier !== candidate ? [earlier, candidate] : candidate;
+}
+
+const stagedAt = (path: string, temporary: string) => path.slice(0, path.lastIndexOf("/") + 1) + temporary;
+
+/** The staging files an interrupted page may have left. The journal alone names them, so they go before it does. */
+async function removeStaged(job: Import, deadline: number, previous: Journal) {
+  const cleanup = new Set(previous.cleanup);
+  for (const [path, [, , temporary]] of Object.entries(previous.pending ?? {})) cleanup.add(stagedAt(path, temporary));
+  if (!cleanup.size) return;
+  try {
+    const reply = await execute({ ...job, part: "home", cursor: "" }, deadline, { clean: true, cleanup: [...cleanup] }, "target");
+    if (reply.cleaned !== true) throw unknown();
+  } catch (error) {
+    // No destination folder holds no staging file.
+    if (!(error instanceof MissingMount)) throw error;
+  }
+}
+
 type PageOptions = { deadline?: number; inferred?: boolean; skipSummary?: boolean };
 
 export async function copyAgentFolder(job: Import, options: PageOptions = {}) {
@@ -172,6 +197,7 @@ export async function copyAgentFolder(job: Import, options: PageOptions = {}) {
   const key = "archil.import-move." + hash(JSON.stringify([workspace, disk.id, agentId, fromDisk, fromAgent, move]));
   const previous = await settings.get(key) as Journal | undefined;
   if (job.close) {
+    if (previous) await removeStaged(job, deadline, previous);
     if (previous && !(await settings.removeIf(key, previous))) throw busy();
     return { ...empty(), closed: true };
   }
@@ -184,11 +210,8 @@ export async function copyAgentFolder(job: Import, options: PageOptions = {}) {
   const cleanup = new Set(previous?.cleanup);
   for (const [path, [wanted, , temp]] of Object.entries(previous?.pending ?? {})) {
     const pathHash = shortHash(path);
-    const known = held[pathHash];
-    const earlier = Array.isArray(known) ? known[1] : known;
-    const candidate = shortHash(wanted);
-    held[pathHash] = earlier && earlier !== candidate ? [earlier, candidate] : candidate;
-    cleanup.add(path.slice(0, path.lastIndexOf("/") + 1) + temp);
+    held[pathHash] = eitherSide(held[pathHash], wanted);
+    cleanup.add(stagedAt(path, temp));
   }
 
   // Try both mounts first. A source-only plan confirms that the missing folder is the target.
@@ -201,7 +224,7 @@ export async function copyAgentFolder(job: Import, options: PageOptions = {}) {
     if (!(error instanceof MissingMount)) throw error;
     missing = true;
     try {
-      inventory = await execute(job, deadline, read, true);
+      inventory = await execute(job, deadline, read, "source");
     } catch (sourceError) {
       if (sourceError instanceof MissingMount) return inferred ? missingFallback() : { ...empty(), source_absent: true };
       throw sourceError;
@@ -244,11 +267,12 @@ export async function copyAgentFolder(job: Import, options: PageOptions = {}) {
 
   // Recheck both identities under the write hold and verify each installed file.
   const step = { allow, cleanup: pending.cleanup, last, more, failed };
-  const report = await execute(job, deadline, step, missing && job.dry) as Report;
-  if (!Array.isArray(report.written) || typeof report.done !== "boolean") throw unknown();
+  const report = await execute(job, deadline, step, missing && job.dry ? "source" : undefined) as Report;
+  if (!Array.isArray(report.written) || !Array.isArray(report.unverified) || typeof report.done !== "boolean") throw unknown();
   if (!job.dry) {
     const saved = { ...held };
     for (const path of report.written) saved[shortHash(path)] = shortHash(allow[path]![0]);
+    for (const path of report.unverified) saved[shortHash(path)] = eitherSide(saved[shortHash(path)], allow[path]![0]);
     if (!await settings.replaceIf(key, pending, { held: saved })) throw busy();
   }
   const { counts, programs, same, different, extra, overlap, refused, written, done, next } = report;
@@ -313,7 +337,7 @@ export async function copyAgentSources(job: Common, { groups, omitted }: ImportS
     sources.push(report);
     let found;
     try {
-      found = await execute(source, deadline, { probe: true }, true);
+      found = await execute(source, deadline, { probe: true }, "source");
     } catch (error) {
       if (!(error instanceof MissingMount)) throw error;
       report.source_absent = true;

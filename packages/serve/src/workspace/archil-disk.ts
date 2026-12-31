@@ -151,7 +151,8 @@ export type UploadedPart = { readonly partNumber: number; readonly etag: string 
 export type ImportExec = {
   readonly command: string;
   readonly disks: {
-    readonly source: { disk: string; subdirectory: string; readOnly: true };
+    /** Omitted only to remove staging files from the target. */
+    readonly source?: { disk: string; subdirectory: string; readOnly: true };
     /** Omitted only to read the source when the target folder does not exist. */
     readonly target?: { disk: string; subdirectory: string; readOnly: false; queueMs: number };
   };

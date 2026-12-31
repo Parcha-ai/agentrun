@@ -2526,7 +2526,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // An unscoped read or start uses the agent's workspace, just as the pane's claim does.
   const workspaceDiskForAgent = async (agentId: string, defaultRegion: string) =>
     workspaceDiskOf(store, workspaceNow() ?? (await store.agents.workspace(agentId)) ?? null, defaultRegion, archilRegions);
-  const archil = createArchilRoutes({ store, sealKey, env: archilEnv, ...(options.archilControl ? { control: options.archilControl } : {}) });
+  const archil = createArchilRoutes({ store, sealKey, signIns: () => signIns, env: archilEnv, ...(options.archilControl ? { control: options.archilControl } : {}) });
   /** Where a run of `revision` has its shell (shellOf): its computer setting as the claim reads it (computer-for-claim.ts
    *  settingOf), else its place's computer, else the place its run would resolve to (fallbackPlace). The agent's tool
    *  list reads it, so a tool of bash's family the run would not have shows unavailable (tool-plane.ts shellUnavailable). */

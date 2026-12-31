@@ -1,6 +1,6 @@
 // Workspace disk import through the operator route and local exec mounts.
 import { join } from "node:path";
-import { readFileSync, readdirSync, existsSync, symlinkSync, readlinkSync, lstatSync, chmodSync, mkdirSync, truncateSync, writeFileSync, utimesSync, statSync } from "node:fs";
+import { readFileSync, readdirSync, existsSync, symlinkSync, readlinkSync, lstatSync, chmodSync, mkdirSync, truncateSync, writeFileSync, utimesSync, statSync, rmSync } from "node:fs";
 import assert from "node:assert/strict";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { test } from "node:test";
@@ -9,6 +9,7 @@ import { archilWorkspace } from "../dist/workspace/archil.js";
 import { holdSynced, pullFolder, storedFolder } from "../dist/workspace/synced-folder.js";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { importAgentKey } from "../dist/workspace/disk-import.js";
+import { pointerHash, saveSignIn } from "../dist/sign-ins-store.js";
 import { agentFolderKey } from "../dist/workspace/workspace-disk.js";
 import { archilControlFetch } from "./archil-control-fake.mjs";
 import { ImportDisk, localOwner } from "./fixtures/import-disk.mjs";
@@ -80,6 +81,8 @@ async function setup(t, { archil = true } = {}) {
   };
   return { ...server, disks, made, send, diskOf, agentWithRunOn, runOn, runsOf, source, importInto };
 }
+
+const modeOf = (path) => (statSync(path).mode & 0o7777).toString(8);
 
 /** The source disk's files and the calls that change a disk, to compare before and after. */
 const snapshot = (disk) => ({ files: [...disk.files.entries()].map(([key, bytes]) => [key, md5(bytes)]).sort(), writes: disk.calls.filter((call) => WRITES.has(call.op)).length });
@@ -541,7 +544,7 @@ test("a cut leaves a journaled temporary file, removed on retry without disturbi
     if (!to.requests.length) return exec(request);
     const [row] = await store.settings.all({ prefix: "archil.import-move." });
     const [digest, old, name] = row.value.pending["home/file"];
-    assert.equal(digest, "file:" + createHash("sha256").update("whole").digest("hex"));
+    assert.equal(digest, "file:" + modeOf(join(src, "home/file")) + ":" + createHash("sha256").update("whole").digest("hex"));
     assert.equal(old, null);
     temporary = "home/" + name;
     put(dest, temporary, "wh");
@@ -1234,6 +1237,144 @@ test("sync metadata edited at the destination is refused even by the original mo
   assert.equal(readFileSync(join(dest, path), "utf8"), edited);
 });
 
+test("a run handed a sign-in is imported once its pointer reads back, and is left out for now while it doesn't", async (t) => {
+  const sealKey = randomBytes(32);
+  withEnv(t, { AGENTRUN_SEAL_KEY: sealKey.toString("base64") });
+  const { src, dest, put, send, reserve, old, store } = await folders(t);
+  await reserve();
+  const { currentRevision } = await store.agents.get(old);
+  const pointer = "context-" + randomBytes(12).toString("hex");
+  const id = `run-${randomUUID()}`;
+  await store.runs.create({ id, agentId: old, revisionId: currentRevision, workspace: W1 },
+    { body: { place: { mode: "runner" }, input: { content: "Browse." }, plane: { browser: "browserbase" }, archil_disk: { disk_id: SOURCE, kind: "launch", region: REGION } } });
+  const claim = await store.claim(id, "runner", { leaseMs: 60_000 });
+  await store.runs.update(claim, { signInHanded: [pointerHash(pointer)] });
+  await store.runs.update(claim, { state: "ended", endedAt: Date.now() });
+  put(src, `runs/${id}/work/out`, "kept");
+  const request = { part: "run", run_id: id };
+  const unread = (await send(request)).body;
+  assert.deepEqual(unread.run_reason, { kind: "for_now", reason: "unreadable" });
+  assert.equal(existsSync(join(dest, "runs")), false);
+  await saveSignIn(store, sealKey, { agentId: old, provider: "browserbase", pointer });
+  const read = await send(request);
+  assert.equal(read.body.run_reason, undefined, read.text);
+  assert.equal(read.body.same, true);
+  assert.equal(readFileSync(join(dest, `runs/${id}/work/out`), "utf8"), "kept");
+});
+
+test("closing an interrupted move removes its partial file first, and is refused while it can't", async (t) => {
+  const { src, dest, put, send, reserve, to, store } = await folders(t);
+  await reserve();
+  put(src, "home/file", "whole");
+  put(dest, "home/.import-keep", "other");
+  const exec = to.importExec.bind(to);
+  const journals = () => store.settings.all({ prefix: "archil.import-move." });
+  const interrupt = async () => {
+    const before = to.requests.length;
+    to.importExec = async (request) => {
+      if (to.requests.length === before) return exec(request);
+      const [row] = await journals();
+      put(dest, "home/" + row.value.pending["home/file"][2], "wh");
+      return { exitCode: 137, stdout: "", stderr: "" };
+    };
+    assert.equal((await send({})).status, 424);
+    assert.equal(readdirSync(join(dest, "home")).length, 2);
+  };
+  await interrupt();
+  to.importExec = async () => { throw new Error("queued for the root delegation"); };
+  const busy = await send({ close: true });
+  assert.equal(busy.status, 424, busy.text);
+  assert.equal((await journals()).length, 1);
+  to.importExec = exec;
+  rmSync(src, { recursive: true });
+  const closed = await send({ close: true });
+  assert.equal(closed.body.closed, true, closed.text);
+  assert.deepEqual(readdirSync(join(dest, "home")), [".import-keep"]);
+  assert.deepEqual(await journals(), []);
+  // Without a destination folder there is nothing to remove.
+  put(src, "home/file", "whole");
+  await interrupt();
+  to.importExec = exec;
+  rmSync(dest, { recursive: true });
+  assert.equal((await send({ close: true })).body.closed, true);
+  assert.deepEqual(await journals(), []);
+});
+
+test("an entry only the destination has is counted and kept, and the source's entries still match", async (t) => {
+  const { src, dest, put, send, reserve } = await folders(t);
+  await reserve();
+  put(src, "home/a", "one");
+  put(dest, "home/own", "two");
+  for (const dry of [false, true]) {
+    const reply = await send({ dry });
+    assert.equal(reply.body.same, true, reply.text);
+    assert.equal(reply.body.extra, 1);
+    assert.deepEqual(reply.body.different, []);
+  }
+  assert.equal(readFileSync(join(dest, "home/own"), "utf8"), "two");
+});
+
+for (const [file, place] of [["home/a", "first"], ["home/b", "last"]]) {
+  test(`the ${place} file installed but not read back in time isn't counted as written, and the move can still replace it`, async (t) => {
+    const { src, dest, put, send, reserve, to } = await folders(t);
+    await reserve();
+    put(src, "home/a", "one");
+    put(src, "home/b", "two");
+    to.beforeRun = (command) => command.replace("import base64,", `import os
+rename, open_file, done = os.replace, os.open, []
+def renamed(a, b):
+    rename(a, b)
+    done.append(b)
+def timed_read(path, *a, **kw):
+    if done and done[-1].endswith("/${file}") and path.endswith("/${file}"):
+        raise TimeoutError()
+    return open_file(path, *a, **kw)
+os.replace, os.open = renamed, timed_read
+import base64,`);
+    const cut = await send({ cursor: file === "home/a" ? "home" : "" });
+    assert.equal(cut.status, 200, cut.text);
+    assert.equal(cut.body.written, 1);
+    assert.equal(cut.body.same && cut.body.done, false);
+    assert.equal(readFileSync(join(dest, file), "utf8"), readFileSync(join(src, file), "utf8"));
+    to.beforeRun = undefined;
+    put(src, file, "three");
+    const next = await send({});
+    assert.equal(next.body.refused.count, 0, next.text);
+    assert.equal(next.body.same, true);
+    assert.equal(next.body.written, 1);
+    assert.equal(readFileSync(join(dest, file), "utf8"), "three");
+  });
+}
+
+test("a mode changed at the destination between two passes is kept, and one changed at the source follows", async (t) => {
+  const { src, dest, put, send, reserve } = await folders(t);
+  await reserve();
+  for (const file of ["home/mine", "home/theirs"]) {
+    put(src, file, "one");
+    chmodSync(join(src, file), 0o644);
+  }
+  assert.equal((await send({})).body.written, 2);
+  chmodSync(join(dest, "home/mine"), 0o600);
+  put(src, "home/mine", "two");
+  chmodSync(join(src, "home/theirs"), 0o755);
+  const reply = await send({});
+  assert.deepEqual(reply.body.refused, { count: 1, paths: ['"home/mine"'] }, reply.text);
+  assert.equal(reply.body.same, false);
+  assert.equal(reply.body.written, 1);
+  assert.equal(modeOf(join(dest, "home/mine")), "600");
+  assert.equal(readFileSync(join(dest, "home/mine"), "utf8"), "one");
+  assert.equal(modeOf(join(dest, "home/theirs")), "755");
+});
+
+test("automatic import counts a listed run with no workspace on record as foreign and reads no disk", async (t) => {
+  const { send, to, old, store, runOn } = await folders(t);
+  const unscoped = await runOn(SOURCE, old, (await store.agents.get(old)).currentRevision, null);
+  const reply = await send({ ...automatic, runs: [unscoped] });
+  assert.deepEqual(reply.body.left_out, { foreign_run: 1 }, reply.text);
+  assert.equal(reply.body.same, false);
+  assert.deepEqual(to.requests, []);
+});
+
 const journalLimit = 8 * 1024 * 1024;
 const journalFile = "home/café";
 async function sizedJournal(t, excess = 0) {
@@ -1243,7 +1384,7 @@ async function sizedJournal(t, excess = 0) {
   env.put(env.src, journalFile, "data");
   const hash = (text) => createHash("sha256").update(text).digest("hex");
   const key = "archil.import-move." + hash(JSON.stringify([W1, env.to.id, agent, SOURCE, env.old, "move"]));
-  const pending = { [journalFile]: ["file:" + hash("data"), null, ".import-" + randomUUID()] };
+  const pending = { [journalFile]: ["file:" + modeOf(join(env.src, journalFile)) + ":" + hash("data"), null, ".import-" + randomUUID()] };
   // Pad an unrelated entry to size the serialized page without materializing a large tree.
   const held = { unrelated: "" };
   const bytes = Buffer.byteLength(JSON.stringify({ held, pending, cleanup: [] }));

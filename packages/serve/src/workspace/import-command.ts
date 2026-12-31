@@ -17,6 +17,7 @@ uid = int(sys.argv[1])
 args = json.loads(zlib.decompress(base64.b64decode(sys.argv[2])))
 part, cursor, sync = args["part"], args["cursor"], args["sync"]
 apply = "allow" in args
+clean = bool(args.get("clean"))
 write = apply and not args["dry"]
 assert not (write and args["sourceOnly"])
 def decode(path):
@@ -65,7 +66,7 @@ def kind(s):
             return name
     return "device"
 
-mounts = [src] if args["sourceOnly"] else [src, dst]
+mounts = [src] if args["sourceOnly"] else [dst] if clean else [src, dst]
 if os.geteuid() not in (0, uid) or any(not info(root) or kind(info(root)) != "folder" for root in mounts):
     sys.exit(1)
 
@@ -194,7 +195,7 @@ def target(path):
     return fingerprint(full, s)
 
 def identity(f):
-    return f[0] + ":" + f[3] if f else None
+    return "%s:%o:%s" % (f[0], f[1], f[3]) if f else None
 
 def metadata(path, s):
     os.chown(path, uid, uid, follow_symlinks=False)
@@ -290,15 +291,17 @@ def install(path, s, wanted, temporary, body):
         if info(tmp):
             os.unlink(tmp)
 
-if write:
-    if info(dst).st_uid == 0:
-        os.chown(dst, uid, uid, follow_symlinks=False)
+if write and info(dst).st_uid == 0:
+    os.chown(dst, uid, uid, follow_symlinks=False)
+if write or clean:
     for path in cleanup:
         if parents(dst, path):
             tmp = dst + "/" + path
             s = info(tmp)
             if s and kind(s) in ("file", "link"):
                 os.unlink(tmp)
+if clean:
+    answer(cleaned=True)
 
 if not apply and not cursor:
     if not args.get("skipSummary"):
@@ -344,7 +347,7 @@ if not apply:
         last = encode(path)
     answer(plan=plan, last=last, more=more, failed=failed, omitted=left)
 
-refused, different, written, folders = {}, {}, [], {}
+refused, different, written, installed, folders = {}, {}, [], [], {}
 programs, extra = 0, 0
 overlap = dict(count=0, same=True)
 limit = decode(args["last"]).split("/") if args["last"] else []
@@ -357,6 +360,7 @@ def refuse(path, timed_out=False):
     refused[path] = message
     different[path] = True
 
+# An installed file counts as written once it is read back. The caller keeps both identities of the others.
 def copy(path, s):
     full = src + "/" + path
     body = sync_body(s, True) if path == sync else None
@@ -386,10 +390,12 @@ def copy(path, s):
             if not install(path, s, wanted, permit[2], body):
                 refuse(path)
                 return
-            written.append(path)
+            installed.append(path)
     current = info(full)
     if fingerprint(full, current, True, sync_body(current) if path == sync else None) != target(path):
         different[path] = True
+    elif path in installed:
+        written.append(path)
 
 for path, s, both in inventory():
     if args["last"] != sync and (path == sync or path.split("/") > limit):
@@ -437,7 +443,7 @@ else:
 
 # A later page can change a parent folder's time.
 if write and cursor:
-    for path in written + list(folders):
+    for path in installed + list(folders):
         parent = os.path.dirname(path)
         if parent.startswith(part) and parent not in folders and parents(src, parent):
             s = info(src + "/" + parent)
@@ -458,6 +464,6 @@ for path in sorted(folders, key=lambda p: p.count("/"), reverse=True):
 
 answer(counts=counts, programs=programs, left_out=left, same=not different,
        extra=extra, overlap=overlap, different=[json.dumps(p) for p in list(different)[:20]],
-       written=written, refused=dict(count=len(refused), paths=list(refused.values())[:20]),
+       written=written, unverified=[p for p in installed if p not in written], refused=dict(count=len(refused), paths=list(refused.values())[:20]),
        done=not more, next=last if more else None)
 `;

@@ -38,14 +38,14 @@ export class ImportDisk extends FakeArchilDisk {
   async importExec(request) {
     this.requests.push(request);
     const { source, target } = request.disks;
-    const old = join(this.disks.get(source.disk).root, source.subdirectory);
+    const old = source && join(this.disks.get(source.disk).root, source.subdirectory);
     const dest = join(this.root, target?.subdirectory ?? "absent");
-    if (!existsSync(old) || (target && !existsSync(dest))) {
+    if ((source && !existsSync(old)) || (target && !existsSync(dest))) {
       throw Object.assign(new Error("the configured subdirectory does not exist"), { status: 400 });
     }
 
     assert.match(request.command, / 2510 [A-Za-z0-9+/=]+ 2>\/dev\/null$/);
-    const command = request.command.replaceAll("/mnt/archil/source", old).replaceAll("/mnt/archil/target", dest)
+    const command = request.command.replaceAll("/mnt/archil/source", old ?? join(this.root, "absent")).replaceAll("/mnt/archil/target", dest)
       .replace(" 2510 ", " " + localOwner + " ");
     const { stdout, stderr, status } = spawnSync("/bin/sh", ["-c", this.beforeRun?.(command) ?? command], { encoding: "utf8", env: {}, timeout: 30_000 });
     return { exitCode: status, stdout, stderr };

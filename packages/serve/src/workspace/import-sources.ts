@@ -34,7 +34,9 @@ export async function importSources(store: Records, workspace: string, agent: st
   const rows = await store.runs.list({ agentId: agent, purged: true });
   const ids = new Set(rows.map(row => row.id));
   let foreign = [...listed].filter(id => !ids.has(id)).length;
-  // Shared roots can contain work from runs outside the requested list.
+  // Shared roots can contain work from runs outside the requested list, so another workspace's run stops the agent.
+  // A listed run with no workspace on record stops it too and is counted, because discovery can't tell whose files it
+  // holds. Only an import that names the disk takes the caller's word for such a run.
   for (const id of ids) {
     const scope = await store.runs.fetchScope(id);
     if ((listed.has(id) || scope) && scope?.name !== workspace) foreign++;
