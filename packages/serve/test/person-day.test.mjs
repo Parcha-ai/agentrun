@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { fauxTable } from "./fixtures/faux-table.mjs";
+import { until } from "./runner-support.mjs";
 import { agent, follow, serve, withEnv } from "./support.mjs";
 
 const { dayIn } = await import("../dist/environment.js");
@@ -171,6 +172,8 @@ for (const harness of ["pi", "codex"]) test(`${harness}: words written before mi
   await follow(api, id, ["working"]);
   assert.equal((await api("POST", `/runs/${id}/messages`, { content: "And tomorrow?", time_zone: "UTC" })).status, 202);
   assert.equal((await store.commands(id, 0)).length, 1);
+  // pi takes the words into its turn, and they are taken before midnight; codex leaves them until its turn is over.
+  if (harness === "pi") await until(async () => (await store.commands(id, 0))[0].takenAt !== null, "pi took the words");
   set(NIGHT + 1_000);
   writeFileSync(wait, "");
   await follow(api, id, ["completed"], { done: (rows) => rows.filter((row) => row.kind === "user_message").length >= 2 });
