@@ -4,12 +4,14 @@
 // claim. The list is the server's own: read back, it is taken whole or not at all, and with none the run deletes nothing.
 import { type ComputerClient, fail, type FileEntry, folderPathProblem, FolderSync, ok, type Result, type SyncKnown, WORKSPACE } from "@parcha/agentrun-computer";
 import { ownWords } from "./provider-error-words.js";
-import { backOf, besideName, type Had, type Held, type Here, nothingHad, type OnDisk, ownChangesStore, sameBytes, type Shared as SharedEntry } from "./own-changes.js";
+import { backOf, besideName, type DiskNow, type Had, type Held, type Here, nothingHad, type OnDisk, ownChangesStore, sameBytes, type Shared as SharedEntry } from "./own-changes.js";
 import { type FolderStore, holdSynced, type Pulled, pulledBy, pullFolder, type PushFigures, putInto, type StoredEntry, type StoredFolder, storedFolder } from "./synced-folder.js";
 
 const RUNS = "runs";
+/** The record of the modes and links of an agent's folder, in that folder: it goes where the folder goes. */
+export const AGENT_META = "agent.sync.json";
 /** What the server keeps in an agent's folder beside the agent's own files: neither copied nor changed by a run. */
-export const SERVERS_NAMES: ReadonlySet<string> = new Set(["source-snapshots", ...["source-snapshots", "learning", "workspace"].flatMap((name) => [`${name}.exec-out`, `${name}.sync.json`])]);
+export const SERVERS_NAMES: ReadonlySet<string> = new Set(["source-snapshots", AGENT_META, ...["source-snapshots", "learning", "workspace"].flatMap((name) => [`${name}.exec-out`, `${name}.sync.json`])]);
 
 /** Whether `path` of its agent's folder is copied for run `runId`: all but the server's own and what is another run's. */
 export const partOf = (runId: string) => (path: string): boolean => {
@@ -22,6 +24,7 @@ export const partOf = (runId: string) => (path: string): boolean => {
  *  makes there is refused, so its save says that the file is kept nowhere. */
 export function runPart(store: FolderStore, runId: string): FolderStore {
   const takes = partOf(runId);
+  const stand = new Set([RUNS, `${RUNS}/${runId}`, `${RUNS}/${runId}/work`]);
   const { putStream } = store;
   const only = async (path: string, write: () => Promise<Result<void>>): Promise<Result<void>> => {
     if (takes(path)) return write();
@@ -44,7 +47,8 @@ export function runPart(store: FolderStore, runId: string): FolderStore {
       return only(path, async () => ok(undefined));
     } }),
     mkdir: (path) => only(path, () => store.mkdir(path)),
-    remove: (path, type) => only(path, () => store.remove(path, type)),
+    // The folders every run's own lies in stand, whatever a run deletes.
+    remove: async (path, type) => (stand.has(path) ? ok(undefined) : only(path, () => store.remove(path, type))),
     // One record for the whole folder: what is not this run's part stays in it.
     meta: async (meta) => {
       const others = (path: string): boolean => !takes(path);
@@ -140,14 +144,20 @@ export function withOwnMeta(store: FolderStore, own: FolderStore, at: string): F
 
 /** `store`, an agent's folder on the disk, as run `runId`'s computer keeps a copy of it: its part, and of that the run's
  *  own changes. Every other layer goes over this one, so what is known of a file is what landed. */
-export function sharedStore(store: FolderStore, runId: string, { list, isGone, own }: Pick<Shared, "list" | "isGone" | "own">): FolderStore & { readonly shared: Shared } {
+export function sharedStore(store: FolderStore, runId: string, { list, own, ...now }: Pick<Shared, "list" | "own"> & DiskNow): FolderStore & { readonly shared: Shared } {
   const part = runPart(store, runId);
   const had = nothingHad();
-  const empty = async (path: string): Promise<boolean> => {
-    for await (const entry of store.entries()) if (entry.path.startsWith(`${path}/`)) return false;
-    return true;
+  const takes = partOf(runId);
+  const mine = ownChangesStore(part, had, now);
+  // Outside the part nothing is asked of the disk either: the part refuses it.
+  const { putStream } = mine;
+  return {
+    ...mine,
+    put: (path, body) => (takes(path) ? mine : part).put(path, body),
+    ...(putStream === undefined ? {} : { putStream: (path: string, size: number, chunks: AsyncIterable<Uint8Array>) => (takes(path) ? putStream : part.putStream!).call(part, path, size, chunks) }),
+    remove: (path, type) => (takes(path) ? mine : part).remove(path, type),
+    shared: { had, list, takes, isGone: now.isGone, own },
   };
-  return { ...ownChangesStore(part, had, { isGone, empty }), shared: { had, list, takes: partOf(runId), isGone, own } };
 }
 
 /** The folder's part copied into a new computer, `stored` as listed: from here on the run's own changes alone are saved. */
@@ -206,6 +216,12 @@ export async function comeBack(store: FolderStore, shared: Shared, client: Compu
     return (await sameBytes(store, entry.path, held, isGone, signal)) === true;
   }
 
+  // A file written again just as it was last listed can look as it did: where the disk's is another now, its bytes tell.
+  for (const [path, entry] of knownHere) {
+    const [one, mine, held] = [known.get(path), here.get(path), before.get(path)];
+    if (entry.settled !== false || entry.type !== "file" || !one || !mine || !held || disk.get(path)?.version === one.disk.version) continue;
+    if ((await folder.sumOf(path, mine, signal)) !== held.sum) known.set(path, { ...one, here: { ...entry, mtimeMs: -1 } });
+  }
   const back = backOf(known, here, disk);
   const call = async (what: string, asked: Promise<Result<unknown>>): Promise<void> => {
     const answer = await asked;

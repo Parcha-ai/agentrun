@@ -1,7 +1,7 @@
 // What a copied computer that comes back brings in, drops and keeps twice (workspace/own-changes.ts), by three listings.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ok } from "@parcha/agentrun-computer";
+import { fail, ok } from "@parcha/agentrun-computer";
 import { backOf, besideName, nothingHad, ownChangesStore } from "../dist/workspace/own-changes.js";
 
 const file = (mtimeMs, size = 1) => ({ type: "file", size, mtimeMs, mode: 0o644 });
@@ -56,7 +56,12 @@ function disk(files, meta = { modes: {}, links: {} }) {
     remove: async (path) => (at.delete(path), ok(undefined)),
     meta: async (next) => ((one.meta = structuredClone(next)), one.beside?.(), ok(undefined)),
   };
-  one.own = (had) => ownChangesStore(one.store, had, { empty: async (path) => ![...at.keys()].some((key) => key.startsWith(`${path}/`)), isGone: (error) => error.message === "gone" });
+  one.own = (had) => ownChangesStore(one.store, had, {
+    look: async (path) => (at.has(path) ? { size: at.get(path).length, mark: one.markOf?.(path) } : undefined),
+    create: async (path, body) => !at.has(path) && (at.set(path, Buffer.from(body)), true),
+    empty: async (path) => ![...at.keys()].some((key) => key.startsWith(`${path}/`)),
+    isGone: (error) => error.message === "gone",
+  });
   one.bytes = () => Object.fromEntries([...at].map(([path, body]) => [path, body.toString()]));
   return one;
 }
@@ -65,7 +70,7 @@ const readAll = async (store, path) => { for await (const _ of store.read(path, 
 test("a file is deleted only while the disk has the bytes the run knew, one rewritten in place at the same size included", async () => {
   const on = disk({ mine: "one", theirs: "one", grown: "one", put: "old" });
   const own = on.own(nothingHad());
-  for (const path of ["mine", "theirs", "grown"]) await readAll(own, path);
+  for (const path of ["mine", "theirs", "grown", "put"]) await readAll(own, path);
   await own.put("put", Buffer.from("new"));
   on.at.set("theirs", Buffer.from("two"));
   on.at.set("grown", Buffer.from("one more"));
@@ -104,4 +109,62 @@ test("of the modes and links only the run's own changes are written, and once mo
   on.beside = () => { on.beside = undefined; on.meta = { modes: { theirs: 0o700 }, links: { old: "a", other: "b" } }; };
   assert.equal((await own.meta({ modes: {}, links: { mine: "c" } })).ok, true);
   assert.deepEqual(on.meta, { modes: { theirs: 0o700 }, links: { mine: "c", other: "b" } });
+});
+
+test("a save over another run's version keeps that one beside it, a new file of the same name too, and the same bytes once", async () => {
+  const on = disk({ "d/both.md": "one", same: "one", gone: "one" });
+  const own = on.own(nothingHad());
+  for (const path of ["d/both.md", "same", "gone"]) await readAll(own, path);
+  on.at.set("d/both.md", Buffer.from("two"));
+  on.at.set("same", Buffer.from("mine"));
+  on.at.delete("gone");
+  on.at.set("new", Buffer.from("theirs"));
+  on.at.set("new-alike", Buffer.from("mine"));
+  for (const path of ["d/both.md", "same", "gone", "new", "new-alike", "alone"]) assert.equal((await own.put(path, Buffer.from("mine"))).ok, true, path);
+  const beside = { "d/both (another run's).md": "two", "new (another run's)": "theirs" };
+  assert.deepEqual(on.bytes(), { "d/both.md": "mine", same: "mine", gone: "mine", new: "mine", "new-alike": "mine", alone: "mine", ...beside });
+  for (let n = 0; n < 10; n++) assert.equal((await own.put("new", Buffer.from(`mine ${n}`))).ok, true);
+  assert.deepEqual(on.bytes(), { "d/both.md": "mine", same: "mine", gone: "mine", new: "mine 9", "new-alike": "mine", alone: "mine", ...beside });
+  on.at.set("new", Buffer.from("theirs again"));
+  await own.put("new", Buffer.from("mine"));
+  assert.equal(on.at.get("new (another run's 2)").toString(), "theirs again");
+});
+
+test("where the other version can't be kept, nothing is saved over it", async () => {
+  const on = disk({ a: "one" });
+  const own = on.own(nothingHad());
+  await readAll(own, "a");
+  on.at.set("a", Buffer.from("two"));
+  const { put } = on.store;
+  on.store.put = async (path, body) => (path === "a" ? put(path, body) : fail("limit", "full"));
+  assert.equal((await own.put("a", Buffer.from("mine"))).error.code, "limit");
+  assert.deepEqual(on.bytes(), { a: "two" });
+});
+
+test("a large file's own later saves read nothing of it, and one another run changed is kept beside it, as one file where both are alike", async () => {
+  const on = disk({});
+  const big = (fill) => Buffer.alloc(300 * 1024, fill);
+  let time = 0;
+  const times = new Map();
+  const { set } = on.at;
+  on.at.set = (path, body) => (times.set(path, ++time), set.call(on.at, path, body));
+  on.markOf = (path) => `m${times.get(path)}`;
+  on.store.putStream = async (path, _size, chunks) => {
+    const parts = [];
+    for await (const chunk of chunks) parts.push(chunk);
+    on.at.set(path, Buffer.concat(parts));
+    return ok(undefined);
+  };
+  const reads = [];
+  const { read } = on.store;
+  on.store.read = (path, size) => (reads.push(path), read(path, size));
+  const own = on.own(nothingHad());
+  const save = async (fill) => assert.equal((await own.putStream("big", 300 * 1024, (async function* () { yield big(fill); })())).ok, true);
+  for (const fill of ["a", "b", "c"]) await save(fill);
+  assert.deepEqual([reads, [...on.at.keys()]], [[], ["big"]]);
+  on.at.set("big", big("x"));
+  await save("d");
+  on.at.set("big", big("e"));
+  await save("e");
+  assert.deepEqual([...on.at].map(([path, body]) => [path, body.toString("utf8", 0, 1)]), [["big", "e"], ["big (another run's)", "x"]]);
 });

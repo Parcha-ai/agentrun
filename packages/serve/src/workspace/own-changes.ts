@@ -3,8 +3,9 @@
 //   known  what this run last had in common with the disk: each path as the computer listed it and as the disk did
 //   here   the computer's copy now
 //   disk   the disk now
-// An entry the run changed is saved, one others changed is brought in, and one that both changed stays twice: the disk's at
-// its path, the run's beside it under a name of its own (besideName).
+// An entry the run changed is saved, one others changed is brought in, and one that both changed stays twice, one of them
+// beside the other under a name of its own (besideName): the run's where its computer comes back, the other's where the run
+// saves over it at work.
 import { createHash } from "node:crypto";
 import { posix } from "node:path";
 import { fail, type FileEntry, type FolderMeta, ok, type Result } from "@parcha/agentrun-computer";
@@ -58,13 +59,14 @@ export function backOf(known: ReadonlyMap<string, Shared>, here: ReadonlyMap<str
   return { bring: bring.sort(), drop: drop.filter((path) => !stays.has(path)).sort((a, b) => depth(b) - depth(a) || (a < b ? -1 : 1)), both: both.sort() };
 }
 
-/** The name the run's own version of `path` gets where another's stands at it: beside it, its ending kept, and free. */
-export function besideName(path: string, taken: (path: string) => boolean): string {
+/** The `n`th name for `whose` version of `path` beside the one that stands at it, its ending kept. */
+const nameBeside = (path: string, whose: string, n: number): string => {
   const { dir, name, ext } = posix.parse(path);
-  for (let n = 1; ; n++) {
-    const at = posix.join(dir, `${name} (this run's${n === 1 ? "" : ` ${n}`})${ext}`);
-    if (!taken(at)) return at;
-  }
+  return posix.join(dir, `${name} (${whose}${n === 1 ? "" : ` ${n}`})${ext}`);
+};
+/** The name the run's own version of `path` gets where another's stands at it: beside it, and free. */
+export function besideName(path: string, taken: (path: string) => boolean): string {
+  for (let n = 1; ; n++) if (!taken(nameBeside(path, "this run's", n))) return nameBeside(path, "this run's", n);
 }
 
 /** One file as this run last had it in common with the disk: its bytes by their sum, and the listing's own words for it
@@ -104,15 +106,29 @@ const withChanges = <T>(on: Readonly<Record<string, T>>, changes: readonly (read
   return Object.fromEntries([...next].sort(([a], [b]) => (a < b ? -1 : 1)));
 };
 
+/** What ownChangesStore asks of the disk beside its FolderStore. */
+export interface DiskNow {
+  /** The file at `path` as a listing has it now, or undefined where none is. */
+  look(path: string): Promise<{ readonly size: number; readonly mark?: string } | undefined>;
+  /** `body` made at `path`; false, and nothing written, where something is. */
+  create(path: string, body: Uint8Array): Promise<boolean>;
+  /** Whether folder `path` holds nothing. */
+  empty(path: string): Promise<boolean>;
+  isGone(error: unknown): boolean;
+}
+
+/** A file up to this size is compared by its bytes, one short read; a larger one by the listing's word where it has one. */
+const READ_TO_COMPARE = 256 * 1024;
+
 /**
- * `store`, a folder others write to as well, as one run's copy is saved to it. A file the run wrote is put, whoever wrote
- * it last. One it deleted is deleted only while the disk still has the bytes this run knew; a folder, only while nothing
+ * `store`, a folder others write to as well, as one run's copy is saved to it. A file the run wrote is put at its path; where
+ * the disk's there is not the one the run last had, that one is kept beside it first. One it deleted is deleted only while the disk still has the bytes this run knew; a folder, only while nothing
  * is in it (`empty`). Of the modes and links, one record for the whole folder, only what this run changed is written into
  * what stands there, and once more where a write beside it took them out again. `had` is kept to each write.
  */
-export function ownChangesStore(store: FolderStore, had: Had, { empty, isGone }: { empty(path: string): Promise<boolean>; isGone(error: unknown): boolean }): FolderStore {
+export function ownChangesStore(store: FolderStore, had: Had, { look, create, empty, isGone }: DiskNow): FolderStore {
   const { putStream } = store;
-  const refused = (error: unknown): Result<void> => fail("refused", error instanceof Error ? error.message : String(error));
+  const refused = (error: unknown): Result<void> => fail((error as { code?: unknown } | null)?.code === "limit" ? "limit" : "refused", error instanceof Error ? error.message : String(error));
   async function* summed(chunks: AsyncIterable<Uint8Array>, told: (held: Held) => void): AsyncGenerator<Uint8Array> {
     const sum = createHash("sha256");
     let size = 0;
@@ -123,19 +139,81 @@ export function ownChangesStore(store: FolderStore, had: Had, { empty, isGone }:
     }
     told({ size, sum: sum.digest("hex") });
   }
+  /** The size of another run's file at `path`, one this run never had or not as it had it; undefined where there is none. */
+  const others = async (path: string): Promise<number | undefined> => {
+    const known = had.files.get(path);
+    if (known !== undefined && known.size <= READ_TO_COMPARE && (await sameBytes(store, path, known, isGone)) !== false) return undefined;
+    const now = await look(path);
+    if (now === undefined) return undefined;
+    if (known === undefined || known.size !== now.size) return now.size;
+    if (known.mark !== undefined && known.mark === now.mark) return undefined;
+    return (await sameBytes(store, path, known, isGone)) === false ? now.size : undefined;
+  };
+  /** The disk's file at `path` kept beside it under a free name, which is taken first by an empty file. One that grows or
+   *  shrinks meanwhile is not kept, and nothing is saved over it. */
+  const keepBeside = async (path: string, size: number): Promise<Held & { readonly at: string }> => {
+    let at: string;
+    for (let n = 1; !(await create((at = nameBeside(path, "another run's", n)), new Uint8Array(0))); n++);
+    let held: Held | undefined;
+    const theirs = summed(store.read(path, size + 1), (all) => (held = all));
+    try {
+      let put: Result<void>;
+      if (putStream) put = await putStream.call(store, at, size, theirs);
+      else {
+        const parts: Uint8Array[] = [];
+        for await (const part of theirs) parts.push(part);
+        put = await store.put(at, Buffer.concat(parts));
+      }
+      if (!put.ok) throw Object.assign(new Error(put.error.message), { code: put.error.code });
+      if (held?.size !== size) throw new Error(`${path} is being written by another run`);
+      return { ...held, at };
+    } catch (error) {
+      await store.remove(at, "file").catch(() => undefined);
+      throw error;
+    }
+  };
+  /** What landed at `path`, kept as had; a large one with the listing's word for it, so the next save need not read it. */
+  const landed = async (path: string, held: Held): Promise<void> => {
+    const now = held.size > READ_TO_COMPARE ? await look(path).catch(() => undefined) : undefined;
+    had.files.set(path, now?.mark !== undefined && now.size === held.size ? { ...held, mark: now.mark } : held);
+  };
   return {
     entries: (onPage) => store.entries(onPage),
     read: (path, size, signal) => summed(store.read(path, size, signal), (held) => void had.files.set(path, held)),
     readMeta: (signal) => store.readMeta(signal),
     put: async (path, body) => {
+      const mine: Held = { size: body.length, sum: sumOf(body) };
+      try {
+        // A file new to the run is made, never put over what is there.
+        if (!had.files.has(path) && (await create(path, body))) return had.files.set(path, mine), ok(undefined);
+        const theirs = await others(path);
+        if (theirs !== undefined) {
+          if (theirs === mine.size && (await sameBytes(store, path, mine, isGone)) === true) return had.files.set(path, mine), ok(undefined);
+          await keepBeside(path, theirs);
+        }
+      } catch (error) {
+        return refused(error);
+      }
       const put = await store.put(path, body);
-      if (put.ok) had.files.set(path, { size: body.length, sum: sumOf(body) });
+      if (put.ok) await landed(path, mine);
       return put;
     },
     ...(putStream === undefined ? {} : { putStream: async (path: string, size: number, chunks: AsyncIterable<Uint8Array>) => {
       let held: Held | undefined;
+      let kept: Awaited<ReturnType<typeof keepBeside>> | undefined;
+      try {
+        const theirs = await others(path);
+        if (theirs !== undefined) kept = await keepBeside(path, theirs);
+      } catch (error) {
+        for await (const _ of chunks);
+        return refused(error);
+      }
       const put = await putStream.call(store, path, size, summed(chunks, (all) => (held = all)));
-      if (put.ok && held) had.files.set(path, held);
+      if (put.ok && held) {
+        // The same bytes from both are one file, known only once they have all come.
+        if (kept?.sum === held.sum) await store.remove(kept.at, "file");
+        await landed(path, held);
+      }
       return put;
     } }),
     mkdir: async (path) => {

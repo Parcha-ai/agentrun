@@ -58,7 +58,7 @@ import { GLOB_MAX, globMatcher } from "./glob.js";
 import { GrepPatternRefused } from "./archil-grep.js";
 import { stderrLog } from "./computer-intervals.js";
 import { relativeSegments, skipSegments } from "./paths.js";
-import { partOf, sharedStore, withOwnMeta } from "./shared-copy.js";
+import { AGENT_META, partOf, sharedStore, withOwnMeta } from "./shared-copy.js";
 import type { RunPlaces } from "./run-places.js";
 import { asOwnWords, CLASS_CODE, isOwnWords, type ProviderErrorClass, providerErrorLine, type ProviderTell } from "./provider-error-words.js";
 import { archilAnswer, archilSaid, markPassing } from "./archil-again.js";
@@ -1066,9 +1066,12 @@ class ArchilWorkspace implements Workspace {
     const agents = new ArchilWorkspace(this.#disk, key, { queueMs: this.#queueMs, tell: this.#tell });
     const at = posix.relative(places.cwd, places.run);
     const list = `${key}/${posix.dirname(at)}/copy.json`;
-    return sharedStore({ ...withOwnMeta(agents.#syncStore(), own, at), entries: (onPage) => agents.#partEntries(at, partOf(runId), onPage) }, runId, {
+    return sharedStore({ ...withOwnMeta(agents.#syncStore(`${key}/${AGENT_META}`), own, at), entries: (onPage) => agents.#partEntries(at, partOf(runId), onPage) }, runId, {
       own,
       isGone: (error) => error instanceof WorkspaceError && error.code === "NOT_FOUND",
+      look: (path) => agents.#nowAt(path),
+      create: (path, body) => agents.#createdAt(path, body),
+      empty: (path) => agents.#isEmpty(path),
       list: {
         read: async () => JSON.parse(Buffer.from((await this.#disk.getRange(list, `bytes=0-${COPY_LIST_MAX - 1}`)).body).toString("utf8")),
         write: async (what) => void (await this.#put(list, () => this.#disk.putObject(list, Buffer.from(what)))),
@@ -1076,8 +1079,44 @@ class ArchilWorkspace implements Workspace {
     });
   }
 
-  #syncStore(): FolderStore {
-    const meta = syncMetaOf(this.#root);
+  /** The file at `path` as the disk lists it now, with the mark a listing of the folder gives it (StoredEntry.mark). */
+  async #nowAt(path: string): Promise<{ readonly size: number; readonly mark?: string } | undefined> {
+    try {
+      const key = this.#key(relativeSegments(path).join("/"));
+      for await (const page of this.#pages(key, false)) {
+        const found = page.objects.find((object) => object.key === key);
+        if (found === undefined) continue;
+        const mark = markOf(found);
+        return { size: found.size, ...(mark === undefined ? {} : { mark }) };
+      }
+      return undefined;
+    } catch (error) {
+      throw this.#failed(error, path, "list");
+    }
+  }
+
+  /** `body` made at `path`; false where something is. */
+  async #createdAt(path: string, body: Uint8Array): Promise<boolean> {
+    try {
+      const key = this.#key(relativeSegments(path).join("/"));
+      return await this.#put(key, () => this.#disk.createObject(key, body));
+    } catch (error) {
+      throw this.#failed(error, path, "put");
+    }
+  }
+
+  /** Whether folder `path` holds nothing: its listing is read as far as the first entry. */
+  async #isEmpty(path: string): Promise<boolean> {
+    try {
+      const at = `${this.#key(relativeSegments(path).join("/"))}/`;
+      for await (const page of this.#pages(at, false)) if (page.commonPrefixes.length > 0 || page.objects.some((object) => object.key !== at)) return false;
+      return true;
+    } catch (error) {
+      throw this.#failed(error, path, "list");
+    }
+  }
+
+  #syncStore(meta = syncMetaOf(this.#root)): FolderStore {
     const wrote = async (path: string, what: string, call: (key: string) => Promise<unknown>): Promise<Result<void>> => {
       try {
         const rel = relativeSegments(path).join("/");
