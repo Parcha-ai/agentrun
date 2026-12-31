@@ -68,6 +68,7 @@ async function copied(files, { own = false } = {}) {
     const next = fakeComputer(at, { deep: true });
     const store = await claim();
     return {
+      root: at,
       folder: await holdFolder(store, next.client, await storedFolder(store)),
       write: (path, body) => next.plant.file(`/workspace/${path}`, body),
       here: (path) => (existsSync(join(at, path)) ? readFileSync(join(at, path), "utf8") : undefined),
@@ -304,6 +305,46 @@ test("a name beside a folder that another file has is not taken", async () => {
   run.write("draft", "a file, changed");
   await run.save();
   assert.deepEqual(run.names().map((path) => [path, run.there(path)]), [["draft (this run's 2)", "a file, changed"], ["draft (this run's 2) (this run's)", "one more"], ["draft (this run's)", "a person's"], ["draft/notes.md", "notes"]]);
+});
+
+test("what was kept beside a name stays beside it when it becomes a folder, or a file", async () => {
+  const run = await copied({ "a.txt": "a" }, { own: true });
+  run.put("draft", "the disk's file");
+  run.write("draft/notes.md", "in a folder");
+  run.put("plans/notes.md", "in the disk's folder");
+  run.write("plans", "a file");
+  await run.save();
+  for (const name of ["draft", "plans"]) rmSync(join(run.root, name), { recursive: true });
+  run.write("draft", "a file now");
+  run.write("plans/notes.md", "in a folder now");
+  await run.save();
+  await run.save();
+  const both = { "a.txt": "a", draft: "the disk's file", "draft (this run's)": "a file now", "plans (this run's)/notes.md": "in a folder now", "plans/notes.md": "in the disk's folder" };
+  const all = () => Object.fromEntries(run.names().map((path) => [path, run.there(path)]));
+  assert.deepEqual(all(), both);
+
+  // Another computer has both, each at its own name, and changes one of them alone.
+  const other = await run.elsewhere();
+  rmSync(join(other.root, "plans (this run's)"), { recursive: true });
+  other.write("plans (this run's)", "a file again");
+  assert.equal((await other.folder.sync()).ok, true);
+  const { "plans (this run's)/notes.md": _, ...rest } = both;
+  assert.deepEqual(all(), { ...rest, "plans (this run's)": "a file again" });
+});
+
+test("a folder whose file could not be deleted yet goes with it at the next save", async () => {
+  const run = await copied({ "a.txt": "a", "draft/notes.md": "notes" }, { own: true });
+  const { disk } = run;
+  const { deleteObject } = disk;
+  disk.deleteObject = async (key, ...rest) => {
+    if (key.endsWith("/draft/notes.md")) throw new FakeDiskError(403, "AccessDenied", "not now");
+    return deleteObject.call(disk, key, ...rest);
+  };
+  rmSync(join(run.root, "draft"), { recursive: true });
+  assert.equal((await run.folder.sync()).ok, false);
+  disk.deleteObject = deleteObject;
+  await run.save();
+  assert.deepEqual([run.names(), disk.dirs.has(`${AGENT}/runs/${RUN}/work/draft`)], [["a.txt"], false]);
 });
 
 test("a folder saved where the disk holds a file of the same name is kept beside that file, whole", async () => {

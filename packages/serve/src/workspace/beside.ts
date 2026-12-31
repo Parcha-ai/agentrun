@@ -42,6 +42,8 @@ export function besideStore(store: FolderStore, beside: () => Beside, { kind, em
     for (const under of beside().keys()) if (inside(under, own)) beside().delete(under);
     beside().set(own, name);
   };
+  /** What the disk still has though its delete was sent: no folder of it is done with. */
+  const left = new Set<string>();
   // One at a time: the files of one folder go beside it together.
   let last: Promise<unknown> = Promise.resolve();
   const inTurn = <T>(run: () => Promise<T>): Promise<T> => {
@@ -88,10 +90,11 @@ export function besideStore(store: FolderStore, beside: () => Beside, { kind, em
     remove: async (path, type) => {
       const at = besideOf(beside(), path);
       const removed = await store.remove(at, type);
-      // A folder that holds what the save knows nothing of stays with it, and holds back nothing else.
-      if (!removed.ok && !(type === "dir" && (await empty(at).catch(() => true)) === false)) return removed;
-      beside().delete(path);
-      return ok(undefined);
+      // A folder that holds what the save knows nothing of stays with it, and holds back nothing else. What was beside its
+      // name stays so: another kind of entry made there later never lands on the disk's own.
+      if (removed.ok || (type === "dir" && ![...left].some((one) => one.startsWith(`${path}/`)) && (await empty(at).catch(() => true)) === false)) return left.delete(path), ok(undefined);
+      left.add(path);
+      return removed;
     },
     meta: (meta) => {
       const placedAll = <T>(record: Readonly<Record<string, T>>): Record<string, T> => Object.fromEntries(Object.entries(record).map(([path, value]) => [besideOf(beside(), path), value]));
