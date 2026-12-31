@@ -23,7 +23,8 @@ import type { AttachableComputer, MountCheck } from "./attach.js";
 import { heldFilesWorkspace } from "./held-files.js";
 import { localWorkspace, makeFolderUnder } from "./local.js";
 import { refuseLinkedFolders } from "./folder-links.js";
-import { agentWorkspaceFolder, agentWorkspaceKey, runFolder, runKey } from "./paths.js";
+import { agentFolder, agentWorkspaceFolder, agentWorkspaceKey, runFolder, runKey } from "./paths.js";
+import { type Mounts, mountedKey, placesOf, type RunPlaces } from "./run-places.js";
 import { type Workspace, WorkspaceError } from "./workspace.js";
 import type { Redact } from "../runner/redact.js";
 
@@ -59,6 +60,9 @@ export type RunWorkspaceOptions = {
   /** EXPERIMENTAL. The agent's workspace is on its workspace's disk (pane-folder.ts): a computer's mount has the disk's desk/
    *  and repos/ read-only at /ws beside it. Mode 2 and `agent` alone. */
   readonly view?: boolean;
+  /** The run works on its agent's one folder (run-launch.ts oneFileSystem): a computer that mounts mounts that one, the
+   *  run's own inside it. */
+  readonly mounts?: Mounts;
 } & (
   | { readonly mode: 1; /** The data directory. */ readonly data: string }
   | {
@@ -77,6 +81,8 @@ export type RunWorkspaceOptions = {
 
 export interface RunWorkspace {
   readonly workspace: Workspace;
+  /** Where the run's files are in a computer that mounts its agent's one folder (RunWorkspaceOptions.mounts). */
+  readonly places?: RunPlaces;
   /** Mode 2: this open made the run's folder (none was there), so nothing is in it yet and placeRunInputs looks for
    *  nothing there. Absent when the folder was there (a resumed or retried claim) and in Mode 1, whose reads are local. */
   readonly rootMade?: true;
@@ -118,7 +124,9 @@ export function openedAtUse(open: () => Promise<RunWorkspace>): { workspace(): P
 
 /** The Workspace of run `runId` of agent `agentId` for this claim: Mode 2's spill folder swept first. */
 export async function openRunWorkspace(options: RunWorkspaceOptions): Promise<RunWorkspace> {
-  const { agentId, runId, log } = options;
+  const { agentId, runId, log, mounts } = options;
+  if (mounts && options.folder === "agent") throw new TypeError("a run on its agent's one folder has a folder of its own in it");
+  const places = mounts && placesOf(agentId, runId, mounts);
   if (options.mode === 1) {
     if (options.view) throw new TypeError("a workspace disk's view is on Archil: Mode 2 alone");
     // The run's folder, made here at the claim (the server's start made it before the per-run process ran): a fresh run has
@@ -126,16 +134,18 @@ export async function openRunWorkspace(options: RunWorkspaceOptions): Promise<Ru
     // it is already there (a resumed claim).
     const folder = options.folder === "agent" ? agentWorkspaceFolder(options.data, agentId) : runFolder(options.data, agentId, runId);
     await refuseLinkedFolders(options.data, folder);
+    // Every workspace's agents are under one folder of this machine, so a computer here is never given more than its agent's.
+    if (mounts === "workspace") throw new TypeError("a folder of this server's own is mounted for one agent alone");
     const found = await lstat(folder).then(() => true, () => false);
     await makeFolderUnder(options.data, folder);
-    return { workspace: localWorkspace(folder, { under: options.data }), ...(found ? { folderFound: true as const } : {}), end: async () => {} };
+    return { workspace: localWorkspace(folder, { under: options.data, ...(places ? { mounts: { folder: agentFolder(options.data, agentId), places } } : {}) }), ...(places ? { places } : {}), ...(found ? { folderFound: true as const } : {}), end: async () => {} };
   }
   const claim = options.archil;
   if (claim === undefined) throw new TypeError("a Mode 2 run's Workspace is opened with its claim's Archil claim (archilClaim)");
   // A run's own process: the folder its runner opened on the disk (archil-claim.ts archilWhereHeld).
   const heldThere = HELD_ARCHIL.get(claim);
   if (heldThere && options.folder === "agent") throw new TypeError("an agent's workspace is opened by its runner, never in a run's own process");
-  if (heldThere) return { workspace: heldThere, end: async () => {} };
+  if (heldThere) return { workspace: heldThere, ...(places ? { places } : {}), end: async () => {} };
   const redact = options.redact;
   if (typeof redact !== "function") throw new TypeError("a Mode 2 run's Workspace is opened with its claim's redactor (redact), so what it writes to the disk is cut of the runner's secrets");
   const say = (message: string): void => {
@@ -145,6 +155,7 @@ export async function openRunWorkspace(options: RunWorkspaceOptions): Promise<Ru
   const workspace = archilWorkspace(claim.disk, options.folder === "agent" ? agentWorkspaceKey(agentId) : runKey(agentId, runId), {
     serverFiles: claim.serverFiles === true,
     ...(options.view ? { view: true } : {}),
+    ...(mounts && places ? { mounts: { key: mountedKey(agentId, mounts), places } } : {}),
     ...(claim.image === undefined ? {} : { image: claim.image }),
     onCleanupFailed: say,
     // Archil's own words, when a call on the run's folder fails, to the runner's log under the run; the run reads serve's.
@@ -175,5 +186,5 @@ export async function openRunWorkspace(options: RunWorkspaceOptions): Promise<Ru
   await swept;
   const cut = heldFilesWorkspace(workspace, redact, undefined, say);
   let ended: Promise<void> | undefined;
-  return { workspace: cut, ...(made ? { rootMade: true as const } : {}), end: () => (ended ??= sweep("end")) };
+  return { workspace: cut, ...(places ? { places } : {}), ...(made ? { rootMade: true as const } : {}), end: () => (ended ??= sweep("end")) };
 }

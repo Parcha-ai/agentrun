@@ -57,6 +57,7 @@ import { GLOB_MAX, globMatcher } from "./glob.js";
 import { GrepPatternRefused } from "./archil-grep.js";
 import { stderrLog } from "./computer-intervals.js";
 import { relativeSegments, serverKey, skipSegments } from "./paths.js";
+import type { RunPlaces } from "./run-places.js";
 import { asOwnWords, CLASS_CODE, isOwnWords, type ProviderErrorClass, providerErrorLine, type ProviderTell } from "./provider-error-words.js";
 import { archilAnswer, archilSaid, markPassing } from "./archil-again.js";
 import type { FolderStore, StoredEntry } from "./synced-folder.js";
@@ -137,6 +138,10 @@ export type ArchilWorkspaceOptions = {
   readonly mountToken?: () => string | Promise<string>;
   /** EXPERIMENTAL. A pane's folder on its workspace disk: a computer's mount has its desk/ and repos/ read-only at /ws too. */
   readonly view?: boolean;
+  /** A computer's mount is this folder of the disk ("" for the whole disk), which holds the root, in place of the root
+   *  alone: a run on its agent's one folder (run-places.ts), with where its files are in the computer. A copied computer
+   *  holds the root alone all the same. */
+  readonly mounts?: { readonly key: string; readonly places: RunPlaces };
   /** The view's own token, asked for when a mount with the view is made: a read-only disk user's (the claim's
    *  viewToken, archil-claim.ts), never mountToken's. A view without it is refused. */
   readonly viewToken?: () => string | Promise<string>;
@@ -258,6 +263,7 @@ class ArchilWorkspace implements Workspace {
   readonly #mountToken: (() => string | Promise<string>) | undefined;
   readonly #view: boolean;
   readonly #viewToken: (() => string | Promise<string>) | undefined;
+  readonly #mounts: ArchilWorkspaceOptions["mounts"];
   readonly #tell: ProviderTell;
   /** The last exec asked for, settled either way: the next exec, and every write, starts after it. */
   #execs: Promise<unknown> = Promise.resolve();
@@ -284,6 +290,7 @@ class ArchilWorkspace implements Workspace {
     this.#mountToken = options.mountToken;
     this.#view = options.view === true;
     this.#viewToken = options.viewToken;
+    this.#mounts = options.mounts;
     this.#tell = options.tell ?? NO_TELL;
   }
 
@@ -1030,7 +1037,7 @@ class ArchilWorkspace implements Workspace {
   #mount(token: string, viewToken: string): MountSpec {
     if (this.#region === undefined || this.#mountToken === undefined) throw new WorkspaceError("REFUSED", NOT_IN_A_COMPUTER);
     if (this.#view && this.#viewToken === undefined) throw new WorkspaceError("REFUSED", "the workspace view mounts with a read-only disk user of its own, and this workspace has none to mint");
-    return { kind: "archil", disk: this.#disk.id, region: this.#region, folder: this.#root, token, ...(this.#view ? { view: true, viewToken } : {}) };
+    return { kind: "archil", disk: this.#disk.id, region: this.#region, folder: this.#mounts?.key ?? this.#root, token, ...(this.#view ? { view: true, viewToken } : {}) };
   }
 
   /** The Archil mount a computer makes of this folder: the disk, its region, the root as the folder, and the token; with
@@ -1049,7 +1056,7 @@ class ArchilWorkspace implements Workspace {
     // the delta here before each answers: nothing more to make durable here. A synced folder's run also waits, before its
     // end or park is written, for the sync behind a command answered early (`behind`); a mount's release makes its own.
     const { runId, log } = this.#tell;
-    return attachedWorkspace(this, computer, { synced: async () => true, late: { log, ...(this.#tell === NO_TELL ? {} : { runId }) }, ...(check.sync ? { copied: { log, ...(this.#tell === NO_TELL ? {} : { runId }), ...(check.behind ? { behind: check.behind } : {}) } } : {}) });
+    return attachedWorkspace(this, computer, { synced: async () => true, late: { log, ...(this.#tell === NO_TELL ? {} : { runId }) }, ...(this.#mounts && !check.sync ? { around: { places: this.#mounts.places, durable: true } } : {}), ...(check.sync ? { copied: { log, ...(this.#tell === NO_TELL ? {} : { runId }), ...(check.behind ? { behind: check.behind } : {}) } } : {}) });
   }
 
   /** The folder as a synced folder's runner keeps it (synced-folder.ts): its files and directories through the file

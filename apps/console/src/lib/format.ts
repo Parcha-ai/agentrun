@@ -234,9 +234,20 @@ export type LinkedFiles = { paths: readonly string[]; from?: string; images?: fa
   /** A run file's URL on its file route (client.ts fileUrl), for the files the Markdown embeds (`![title](path)`): an
    *  image draws from it, a video or a sound plays from it. Absent: an embedded run file opens in the viewer instead. */
   url?: (path: string) => string | undefined;
+  /** The run's id: a file of its own folder in its agent's (`/workspace/runs/<id>/work/x`) is the run file `x`. */
+  run?: string;
   /** The run's main artifact's file, drawn above the report (ArtifactView): the report's own embed of it is left out,
    *  so it is never shown twice. */
   shown?: string };
+
+/** The run file `path`, one under /workspace/, names: itself, or the file of the run's own folder it is. */
+function listed(path: string, { paths, run }: LinkedFiles): string | null {
+  if (paths.includes(path)) return path;
+  const own = `runs/${run}/work/`;
+  const at = run === undefined ? -1 : `/${path}`.indexOf(`/${own}`);
+  const name = path.slice(at + own.length);
+  return at >= 0 && paths.includes(name) ? name : null;
+}
 
 /** A /workspace/ path starts at the run root. Other absolute paths belong to the server. Relative links resolve
  *  from the document folder as in a browser, with each folder name encoded so #, ? and % stay literal. */
@@ -245,8 +256,7 @@ function runFile(href: string, files: LinkedFiles): string | null {
     // Read as written, never through a URL parser, which would collapse ".." and drop a query: it is one of the run's
     // files to the letter, or none.
     try {
-      const path = decodeURIComponent(href.slice(WORKSPACE.length));
-      return files.paths.includes(path) ? path : null;
+      return listed(decodeURIComponent(href.slice(WORKSPACE.length)), files);
     } catch { return null; }
   }
   // A URL with a scheme (https://cdn/images/x.png) is elsewhere, never the run file its path happens to share.
@@ -254,7 +264,7 @@ function runFile(href: string, files: LinkedFiles): string | null {
   const from = files.from ? `${files.from.replace(/\/*$/, "").split("/").map(encodeURIComponent).join("/")}/` : "";
   try {
     const path = decodeURIComponent(new URL(href, `file:///${from}`).pathname.slice(1));
-    return files.paths.includes(path) ? path : null;
+    return listed(path, files);
   } catch { return null; }
 }
 

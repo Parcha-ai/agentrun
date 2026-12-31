@@ -57,6 +57,9 @@ export const agentDirName = (agentId: string): string =>
 /** Agent `agentId`'s folder: `<data>/disk/agents/<agent>`. */
 export const agentFolder = (dataDir: string, agentId: string): string => join(dataDir, DISK_DIR, "agents", agentDirName(agentId));
 
+/** Agent `agentId`'s folder as a key from a disk's root: `agents/<agent>`. */
+export const agentKey = (agentId: string): string => `agents/${agentDirName(agentId)}`;
+
 /** Run `runId`'s folder as a key from a disk's root: `agents/<agent>/runs/<run>/work` (an Archil workspace's root). */
 export const runKey = (agentId: string, runId: string): string => `agents/${agentDirName(agentId)}/runs/${checkId(runId, "run")}/work`;
 
