@@ -925,7 +925,7 @@ test("pi: a message to a run paused with nothing to do, stopped before the model
   await until(async () => (await store.runs.get(talk.id)).state === "parked", "the run paused", 60_000);
   const posted = await talk.posted();
   const db = await raw(join(data, "store.sqlite"));
-  await db.exec(`CREATE TRIGGER lose_claim AFTER INSERT ON pi_entries WHEN NEW.run_id = '${talk.id}' AND json_extract(NEW.record, '$.kind') = 'pi.user' AND NEW.record LIKE '%drop 2%'
+  await db.exec(`CREATE TRIGGER lose_claim AFTER INSERT ON pi_entries WHEN NEW.run_id = '${talk.id}' AND json_extract(NEW.record, '$.kind') = 'runner.request' AND json_extract(NEW.record, '$.data.turn') = 2
     BEGIN INSERT INTO commands (run_id, kind, body, created_at) VALUES (NEW.run_id, 'stop', '{}', ${Date.now()});
     UPDATE runs SET runner = NULL, claimed_until = 0, epoch = epoch + 1 WHERE id = NEW.run_id; END`);
   await db.close();

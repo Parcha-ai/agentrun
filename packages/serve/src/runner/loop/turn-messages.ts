@@ -2,10 +2,11 @@ import type { Context } from "@earendil-works/chord/context";
 import type { Conversation, EntryRecord, Harness, SubmissionRecord } from "@earendil-works/pi-durable";
 import type { AdapterSession, ModelRequest } from "@parcha/agentrun-kernel";
 import { IDLE_PAUSED_WORDS } from "../../idle-pause.js";
+import type { JournalReads } from "../../store/store.js";
 import { HOST_PHASE, type MessageOrigin, REQUEST_STARTED } from "../../timeline/index.js";
 import { durableWait } from "../../workflow/pi-versions.js";
 import { type AnswerData, type AskData, KINDS, type RaiseData } from "../journal-kinds.js";
-import { type JournalReads, journalConversations, journalRecords } from "../journal-reader.js";
+import { journalConversations, journalRecords } from "../journal-reader.js";
 import { commandRequest, type entriesOf, findData, type Gate, settleRace, writesEntry, writesSubmission } from "../loop.js";
 import type { Command, CommandOutcome } from "../loop-contract.js";
 
