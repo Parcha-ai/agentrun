@@ -86,7 +86,7 @@ import { linkBelow, refuseLinkedFolders } from "../workspace/folder-links.js";
 import { mountRefused, openedAtUse, openRunWorkspace } from "../workspace/run-workspace.js";
 import { type ArchilClaim, archilClaim, archilMount, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
 import { agentDirName, COMPUTER_ROOT, recordingsFolder, runFolder, scratchFolder } from "../workspace/paths.js";
-import { mountsOf, placesOf, type RunPlaces } from "../workspace/run-places.js";
+import { mountsOf, placesBy, placesIn, type RunPlaces } from "../workspace/run-places.js";
 import { paneHarnessOf } from "../attach-clis.js";
 import { diskRecordings } from "../recordings-disk.js";
 import { scratchHold } from "../store/scratch-hold.js";
@@ -1369,7 +1369,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
     const made = await archilOf();
     if (!opened) {
       const oneFolder = mountsOf(launch, made !== undefined);
-      runPlaces = oneFolder.mounts && placesOf(run.agentId, claim.runId, oneFolder.mounts);
+      runPlaces = placesBy(run.agentId, claim.runId, oneFolder);
       const at = opened = openedAtUse(async () => {
         const began = stepNow();
         const ws = await (made === undefined
@@ -1992,7 +1992,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       // API, which says in its answer that the file could not be saved. On a machine's own disk the run's own files are
       // there, in either mode.
       const held = (got as { computer?: RunComputer } | undefined)?.computer;
-      filesAt = held && "check" in held && held.check && !held.check.sync ? runPlaces?.run : undefined;
+      filesAt = held && "check" in held && held.check ? placesIn(runPlaces, { check: held.check })?.run : undefined;
       if (mode === 2 || launch.existingComputer) mountedFolder = await attachedIn(workspace,(got as { computer?: RunComputer } | undefined)?.computer, ask.signal instanceof AbortSignal ? ask.signal : undefined).catch((error: unknown) => {
         log(`the run's folder could not be attached for the MCP's files: ${(error as Error)?.message ?? String(error)}`);
         return undefined;

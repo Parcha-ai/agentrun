@@ -55,7 +55,7 @@ export interface DaytonaProviderOptions extends Omit<HostedOptions, "desktop" | 
 	 * The operator's Archil egress relay, `<IPv4 gateway>:<mount lane>:<data lane>` (HostedOptions.archilEgress, checked
 	 * as the adapter checks it): for a self-hosted Daytona target whose sandboxes reach Archil only through it. With it,
 	 * this provider takes an Archil mount (DAYTONA.mountsWith); without it, check() refuses one in DAYTONA_NO_ARCHIL's
-	 * words, since Archil's client hangs on Daytona's hosted cloud. Set it only for such a target.
+	 * words. Set it only for such a target.
 	 */
 	archilEgress?: string;
 	/**

@@ -45,6 +45,10 @@ export function specDiffer(asked: ComputerSpec, have: ComputerSpec, { userOf = (
 	const fields = new Set([...Object.keys(asked), ...Object.keys(have)] as Array<keyof ComputerSpec>);
 	for (const field of fields) {
 		if (field === "lifetimeMs" || field === "labels" || field === "user") continue;
+		if (field === "mount" && (asked.mount?.kind === "archil" || have.mount?.kind === "archil")) {
+			if (!isDeepStrictEqual(asked.mount, have.mount)) differ.push(`mount differs from the Archil mount ${seen}`);
+			continue;
+		}
 		if (!isDeepStrictEqual(asked[field], have[field])) differ.push(`${field}: asked ${show(asked[field])}, ${seen} ${show(have[field])}`);
 	}
 	const [user, held] = [userOf(asked), userOf(have)];

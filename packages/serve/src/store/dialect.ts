@@ -68,9 +68,10 @@ export interface Dialect {
    *  run whose holder is merely writing is read as it is once that write ends, never skipped as held. */
   readonly claimOneLock: string;
   /** After a SELECT of a run row a write depends on (a command's insert, a live or viewer put, a fenced write that keeps
-   *  the epoch: a journal commit, a take, a retry, a pin): hold it shared, so a write that moves the run's epoch (a claim,
-   *  a release, a run's end, each of which takes the row `lockRow(..., "update")`) waits for this one, and this waits for
-   *  one in flight, then reads its outcome. A lease-only renew can take its lock alongside this shared lock. */
+   *  the epoch: a journal commit, a retry, a pin; a take holds it as `lockRow` does): hold it shared, so a write that
+   *  moves the run's epoch (a claim, a release, a run's end, each of which takes the row `lockRow(..., "update")`) waits
+   *  for this one, and this waits for one in flight, then reads its outcome. A lease-only renew can take its lock
+   *  alongside this shared lock. */
   readonly shareLock: string;
   /** Holds the row `table`.`column` = `value` until the transaction ends: a read-modify-write of what hangs off it (a
    *  trigger's firings, an agent's current revision) is not interleaved with another. `"update"`: the run row of a write

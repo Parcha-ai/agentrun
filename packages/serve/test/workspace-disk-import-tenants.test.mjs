@@ -1,7 +1,6 @@
-// POST /v2/workspace/disk/import with the runs the caller lists, against the tenants an old agent's disk can hold: the exact
-// paths copied (home/, workspace/ and the listed runs' folders, nothing by prefix or case), every refusal before the source is
-// listed, the target written or an id reserved, the 422s on `runs`, another workspace's agent's own disk, and runs of no
-// workspace that a backend started for a tenant (their fetch group), which count as that tenant's.
+// Workspace disk import through the operator route and local exec mounts.
+import { join } from "node:path";
+import { readFileSync, readdirSync, existsSync } from "node:fs";
 import assert from "node:assert/strict";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { test } from "node:test";
@@ -9,7 +8,7 @@ import { agentDiskKey, launchDiskHolder, launchDiskKey, saveArchilSettings } fro
 import { importAgentKey } from "../dist/workspace/disk-import.js";
 import { agentFolderKey } from "../dist/workspace/workspace-disk.js";
 import { archilControlFetch } from "./archil-control-fake.mjs";
-import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
+import { ImportDisk } from "./fixtures/import-disk.mjs";
 import { serve, withEnv } from "./support.mjs";
 
 const KEY = "fake-archil-account-key-0007";
@@ -27,7 +26,7 @@ async function setup(t) {
   const control = archilControlFetch({ region: REGION, strict: true });
   const disks = new Map();
   const makeDisk = (options) => {
-    if (!disks.has(options.disk)) disks.set(options.disk, Object.assign(new FakeArchilDisk(), { id: options.disk }));
+    if (!disks.has(options.disk)) disks.set(options.disk, new ImportDisk(t, disks, options.disk));
     return disks.get(options.disk);
   };
   const server = await serve(t, { runner: false, apiOnly: true, tokens: [{ id: "v2", token: SCOPED }], workspaceTokens: ["v2"],
@@ -53,13 +52,14 @@ async function setup(t) {
     for (const run of runs) {
       const runId = run.id ?? `run-${randomUUID()}`;
       await server.store.runs.create({ id: runId, agentId: id, revisionId, ...(run.workspace ? { workspace: run.workspace } : {}), ...(run.fetchGroup ? { fetchGroup: run.fetchGroup } : {}) },
-        { body: { input: { content: "Hi" }, archil_disk: { disk_id: run.disk, kind: "launch", region: REGION } } });
+        { body: { place: { mode: "runner" }, input: { content: "Hi" }, archil_disk: { disk_id: run.disk, kind: "launch", region: REGION } } });
+      await server.store.runs.update(await server.store.claim(runId, "runner", { leaseMs: 60_000 }), { state: "ended", endedAt: Date.now() });
       ids.push(runId);
     }
     return { id, revisionId, runs: ids };
   };
   const source = (id = SOURCE) => makeDisk({ disk: id, region: REGION });
-  const importInto = (workspace, body) => send("POST", "/v2/workspace/disk/import", { workspace, body });
+  const importInto = (workspace, body) => send("POST", "/v2/workspace/disk/import", { workspace, body: { move_id: "move", part: "home", ...body } });
   return { ...server, disks, send, diskOf, agentWith, source, importInto };
 }
 const snapshot = (disk) => ({ files: [...disk.files.entries()].map(([key, bytes]) => [key, md5(bytes)]).sort(), writes: disk.calls.filter((call) => WRITES.has(call.op)).length });
@@ -73,21 +73,26 @@ test("only home/, workspace/ and the exact listed run folders are copied; nothin
   const other = await env.agentWith(W2, [{ disk: "dsk-00000000000000d9", workspace: W2 }]);
   const folder = `${agentFolderKey(A.id)}/`;
   const src = env.source();
-  const want = ["home/ok.txt", "home/.hidden", "workspace/repo/ok.txt", `runs/${base}/work/ok.txt`, `runs/${base}/recordings/r.json`];
-  const left = [`runs/${base}c/work/longer.txt`, `runs/${base.slice(0, -1)}/work/shorter.txt`, `runs/${base.toUpperCase()}/work/upper.txt`,
+  const want = ["home/ok.txt", "home/.hidden", "workspace/repo/ok.txt", `runs/${base}/work/ok.txt`];
+  const left = [`runs/${base}/recordings/r.json`, `runs/${base}c/work/longer.txt`, `runs/${base.slice(0, -1)}/work/shorter.txt`, `runs/${base.toUpperCase()}/work/upper.txt`,
     `RUNS/${base}/work/caps.txt`, `Runs/${base}/work/caps.txt`, "HOME/x.txt", "Workspace/x.txt", "AGENTS.md", "source-snapshots/s.tar", "learning/n.md",
     `runs/%2e%2e/${base}/x.txt`, "homework/x.txt", "runs.txt"];
   for (const path of [...want, ...left]) await put(src, `${folder}${path}`, path);
   await put(src, `${agentFolderKey(other.id)}/home/other-tenant-file.txt`, "W2's\n");
   await put(src, "desk/AGENTS.md", "desk\n");
-  const reply = await env.importInto(W1, { from_disk: SOURCE, from_agent_id: A.id, runs: [base], external: ext("paths") });
-  assert.equal(reply.status, 200, reply.text);
-  assert.deepEqual(reply.body.files.map((f) => f.path).sort(), [...want].sort());
-  assert.deepEqual(reply.body.not_copied.map((f) => f.path).sort(), [...left].sort(), "every other file of the agent's folder, and only those, named");
-  const dest = `${agentFolderKey(reply.body.agent_id)}/`;
-  const written = [...env.disks.get(target).files.keys()].filter((key) => key.startsWith("agents/") && !key.endsWith("/AGENTS.md"));
-  assert.deepEqual(written.sort(), want.map((path) => `${dest}${path}`).sort(), "the destination holds only the wanted files");
-  assert.ok(!JSON.stringify(reply.body).includes(other.id) && !JSON.stringify(reply.body).includes("other-tenant-file"), "no other agent's name in the answer");
+  const body = { from_disk: SOURCE, from_agent_id: A.id, runs: [base], external: ext("paths") };
+  for (const part of ["home", "workspace", "run"]) {
+    const reply = await env.importInto(W1, { ...body, part, ...(part === "run" ? { run_id: base } : {}) });
+    assert.equal(reply.status, 200, reply.text);
+    assert.equal(reply.body.same, true);
+    assert.ok(!reply.text.includes(other.id) && !reply.text.includes("other-tenant-file"));
+    const dest = join(env.disks.get(target).root, agentFolderKey(reply.body.agent_id));
+    const paths = readdirSync(dest, { recursive: true }).filter((path) => path.endsWith(".txt") || path.endsWith(".json") || path.endsWith(".md") || path.endsWith(".tar") || path.endsWith(".hidden"));
+    const taken = want.filter((path) => part === "run" || (!path.startsWith("runs/") && (part === "workspace" || path.startsWith("home/"))));
+    assert.deepEqual(paths.sort(), taken.sort());
+    for (const path of taken) assert.equal(readFileSync(join(dest, path), "utf8"), path);
+    for (const path of left) assert.equal(existsSync(join(dest, path)), false);
+  }
 });
 
 test("another workspace's agent's own disk is refused, for a run in that workspace and for one in none", { timeout: 60_000 }, async (t) => {
@@ -129,7 +134,7 @@ test("listing a run of no workspace that was started for another tenant (fetch g
   assert.equal(reply.status, 403, reply.text.slice(0, 300));
 });
 
-test("not_copied names no run or file of another tenant", { timeout: 60_000 }, async (t) => {
+test("left_out names no run or file of another tenant", { timeout: 60_000 }, async (t) => {
   const env = await setup(t);
   await env.diskOf(W1);
   const shared = await env.agentWith(undefined, [{ disk: SOURCE, fetchGroup: W2 }, { disk: SOURCE, fetchGroup: W1 }]);
@@ -137,7 +142,7 @@ test("not_copied names no run or file of another tenant", { timeout: 60_000 }, a
   await put(env.source(), `${agentFolderKey(shared.id)}/runs/${theirs}/work/their-sheet.xlsx`, "x");
   await put(env.source(), `${agentFolderKey(shared.id)}/runs/${mine}/work/mine.txt`, "mine\n");
   const reply = await env.importInto(W1, { from_disk: SOURCE, from_agent_id: shared.id, runs: [mine], external: ext("names") });
-  assert.ok(reply.status === 403 || !JSON.stringify(reply.body?.not_copied ?? []).includes(theirs), `another tenant's run id reached the caller: ${reply.text.slice(0, 300)}`);
+  assert.ok(reply.status === 403 || !JSON.stringify(reply.body?.left_out ?? []).includes(theirs), `another tenant's run id reached the caller: ${reply.text.slice(0, 300)}`);
   assert.ok(!reply.text.includes("their-sheet"), "another tenant's file name reached the caller");
 });
 
