@@ -15,13 +15,13 @@
 // Mode 1: the run's local folder (runFolder). Its end does nothing here; the tools' end clears what they keep in it.
 // A pane's claim (runner/pane-loop.ts, EXPERIMENTAL) opens its agent's workspace instead (`folder: "agent"`:
 // agentWorkspaceKey, agentWorkspaceFolder): the same steps on that folder, its spill folder beside it.
-import { mkdir } from "node:fs/promises";
+import { lstat } from "node:fs/promises";
 import { type ArchilClaim, HELD_ARCHIL } from "./archil-claim.js";
 import { archilWorkspace } from "./archil.js";
 import { type FirstWrite, firstWriteAgain } from "./archil-again.js";
 import type { AttachableComputer, MountCheck } from "./attach.js";
 import { heldFilesWorkspace } from "./held-files.js";
-import { localWorkspace } from "./local.js";
+import { localWorkspace, makeFolderUnder } from "./local.js";
 import { refuseLinkedFolders } from "./folder-links.js";
 import { agentWorkspaceFolder, agentWorkspaceKey, runFolder, runKey } from "./paths.js";
 import { type Workspace, WorkspaceError } from "./workspace.js";
@@ -126,8 +126,9 @@ export async function openRunWorkspace(options: RunWorkspaceOptions): Promise<Ru
     // it is already there (a resumed claim).
     const folder = options.folder === "agent" ? agentWorkspaceFolder(options.data, agentId) : runFolder(options.data, agentId, runId);
     await refuseLinkedFolders(options.data, folder);
-    const made = await mkdir(folder, { recursive: true, mode: 0o700 });
-    return { workspace: localWorkspace(folder), ...(made === undefined ? { folderFound: true as const } : {}), end: async () => {} };
+    const found = await lstat(folder).then(() => true, () => false);
+    await makeFolderUnder(options.data, folder);
+    return { workspace: localWorkspace(folder, { under: options.data }), ...(found ? { folderFound: true as const } : {}), end: async () => {} };
   }
   const claim = options.archil;
   if (claim === undefined) throw new TypeError("a Mode 2 run's Workspace is opened with its claim's Archil claim (archilClaim)");

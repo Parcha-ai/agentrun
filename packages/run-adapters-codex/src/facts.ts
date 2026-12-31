@@ -31,6 +31,7 @@ export const facts: AdapterFacts = Object.freeze<AdapterFacts>({
   // A `turn/interrupt` while an answer is written leaves none of it in the thread: the next request holds the message
   // before it and then the next one (the pinned binary).
   dropsCutAnswer: true,
+  promptFromSession: true,
   // An answer its output limit cut ends the turn: the harness ends it there, before Codex asks for the answer again.
   recoversCutAnswers: 0,
   // One run's memory, measured with the server's (serve's host.ts): Codex's app-server beside the run's process, which

@@ -419,6 +419,21 @@ test("create: a spec's sizes and user map onto Modal's fields and init's --user"
 	assert.deepEqual([tiny.rec.params().cpu, tiny.rec.params().memoryMiB], [0.125, 64], "the request never above the limit");
 });
 
+test("an image Modal could not build or pull: the failure names it and says that no machine was made; any other failure of the create does not", async () => {
+	const { provider, rec } = setup();
+	const answers = ["Image build for im-1 failed with the exception:\nmanifest unknown", "Image build for im-1 terminated due to external shut-down. Please try again.", "connection reset"];
+	rec.sdk.sandboxes.create = async () => {
+		throw new Error(answers.shift());
+	};
+	const pulled = { ...SPEC, image: "ghcr.io/example/box:1" };
+	const failed = (await create(provider, pulled)).error;
+	assert.deepEqual([failed.code, failed.noImage, failed.left], ["vendor", true, undefined]);
+	assert.match(failed.message, /the image ghcr\.io\/example\/box:1 could not be made: .*manifest unknown/s);
+	assert.equal((await create(provider, pulled)).error.noImage, true);
+	const lost = (await create(provider, pulled)).error;
+	assert.deepEqual([lost.code, "noImage" in lost], ["vendor", false]);
+});
+
 /** The recorder with sandboxes.create answering a running sandbox that keeps its tags, as Modal makes one. */
 function making() {
 	const { rec, provider } = setup();
@@ -441,6 +456,13 @@ test("a Modal computer's size is the limit its create set (Modal reads none back
 	assert.deepEqual(machine.resources, { cpus: 2, memoryMb: 4096 });
 	const sized = await host.create(machineRequest({ cpus: 0.5, memoryMb: 512 }), { timeoutMs: 2_000 });
 	assert.deepEqual((await host.get(sized.id, { timeoutMs: 2_000 })).resources, { cpus: 0.5, memoryMb: 512 }, "a spec's sizes are its limits, and its figures");
+	// The sizes of a run's second computer: each one's whole size as hard limits, over the small request.
+	for (const [cpus, memoryMb] of [[4, 16_384], [8, 32_768], [16, 65_536]]) {
+		const one = await host.create(machineRequest({ cpus, memoryMb }), { timeoutMs: 2_000 });
+		const { cpu, cpuLimit, memoryMiB, memoryLimitMiB } = rec.calls.findLast(([name]) => name === "sandboxes.create")[3];
+		assert.deepEqual([cpu, cpuLimit, memoryMiB, memoryLimitMiB], [0.125, cpus / 2, 128, memoryMb]);
+		assert.deepEqual((await host.get(one.id, { timeoutMs: 2_000 })).resources, { cpus, memoryMb });
+	}
 	// A sandbox this provider did not make (another process's, read by its id) has no size this provider knows: none said.
 	rec.sdk.sandboxes.fromId = async (id) => ({ sandboxId: id, poll: async () => null, getTags: async () => ({ [COMPUTER]: "1" }) });
 	assert.equal(Object.hasOwn(await host.get("sb-elsewhere", { timeoutMs: 2_000 }), "resources"), false, "never guessed");

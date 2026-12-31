@@ -1,6 +1,7 @@
 import { personDayOf } from "./person-day.js";
 import { turnRatesOf, type TurnRates } from "./turn-rates.js";
 import { offersOf } from "./device-answers.js";
+import { stays } from "./device-kinds/index.js";
 import type { Offer } from "./questions.js";
 import { sdkBindingOf, type SdkBinding } from "./sdk/runtimes.js";
 import type { SdkWorkflowTool, SdkWorkflowAdapter } from "./sdk/workflows.js";
@@ -76,8 +77,11 @@ export interface RunLaunch {
   /** What the run's questions may want from the person's device (device-answers.ts), as the server had it at the start:
    *  empty where nothing may be asked for whatever the server offers later, absent where it did not say (offeredTo). */
   readonly deviceAnswers?: readonly Offer[];
-  /** The day it was for the person who started it, where that is not the run's own (person-day.ts). */
+  /** The day it was for the person who started it, where the start named their zone (person-day.ts). */
   readonly personDay?: string;
+  /** The kinds a question of this run may want only with the word that the answer may stay in files, for its files outlast
+   *  it. Apart from deviceAnswers, so what reads a launch and doesn't know this asks for them in words. */
+  readonly toldAnswers?: readonly Offer[];
   /** Pinned for this run. A later startup may have different capabilities. */
   readonly features?: RunFeatures;
   readonly heldUsageDigest?: string;
@@ -149,7 +153,7 @@ export interface RunLaunch {
    *  the wrap-up counts what is left against it (kernel cap capReachOf). A raise's is on its command row (ceilingNowOf).
    *  On a pane this bounds raises of the cap. A raise can tighten the ceiling and omission keeps it. */
   readonly ceilingUsd?: number;
-  /** The cap in its host's dollars (RunCreate `host_cap`), for the team tool's words and sums alone (host-cap.ts moneyOf).
+  /** The cap in its host's dollars (RunCreate `host_cap`), for the team tool and cap refusals (host-cap.ts moneyOf).
    *  A raise's is on its command row. */
   readonly hostCap?: HostCap;
   /** The tool plane as the server resolved it at start (tool-plane.ts). */
@@ -396,6 +400,7 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.features ? { features: launch.features } : {}),
     ...(launch.deviceAnswers ? { device_answers: [...launch.deviceAnswers] } : {}),
     ...(launch.personDay !== undefined ? { person_day: launch.personDay } : {}),
+    ...(launch.toldAnswers?.length ? { device_answers_told: [...launch.toldAnswers] } : {}),
     ...(launch.heldUsageDigest ? { held_usage_digest: launch.heldUsageDigest } : {}),
     ...(launch.initialTurnId ? { turn_id: launch.initialTurnId } : {}),
     ...(launch.turnRates && { turn_rates: launch.turnRates }),
@@ -515,6 +520,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
   if (stored.host_scope !== undefined && !hostScope) return undefined;
   const features = stored.features;
   if (features !== undefined && (!hostScope || !storedFeatures(features))) return undefined;
+  const toldAnswers = offersOf(stored.device_answers_told).filter(stays);
   const deviceAnswers = stored.device_answers === undefined ? undefined : offersOf(stored.device_answers);
   const personDay = personDayOf(stored.person_day);
   const mediaProgram = mediaLaunch(stored.media_program);
@@ -565,6 +571,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(features ? { features } : {}),
     ...(deviceAnswers ? { deviceAnswers } : {}),
     ...(personDay !== undefined ? { personDay } : {}),
+    ...(toldAnswers.length ? { toldAnswers } : {}),
     ...(typeof stored.held_usage_digest === "string" ? { heldUsageDigest: stored.held_usage_digest } : {}),
     ...(mediaProgram ? { mediaProgram } : {}),
     ...(isObject(stored.sdk) && sdkBindingOf(stored.sdk) && typeof stored.sdk.instructions === "string" ? {sdk: stored.sdk as unknown as NonNullable<RunLaunch["sdk"]>} : {}),

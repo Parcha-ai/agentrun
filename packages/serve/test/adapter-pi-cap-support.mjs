@@ -85,15 +85,16 @@ export async function capRun(t, options) {
 export const specCap = (capUsd) => ({ capUsd, park: (refusal) => cap.parkOf(refusal, capUsd) });
 
 /** The data of each root entry of `kind` in run-1's journal, read under a reader's claim at the run's epoch; with no
- *  `kind`, every root entry whole (for the run's Timeline). */
-export async function rootEntries(store, kind) {
+ *  `kind`, every root entry whole (for the run's Timeline). `key`: those of that session's conversation instead. */
+export async function rootEntries(store, kind, key) {
   const { BACKGROUND_CONTEXT: ctx } = await import("@earendil-works/chord/context");
   const { createModels } = await import("@earendil-works/pi-ai/models");
   const { createRegistry, Harness } = await import("@earendil-works/pi-durable");
   const row = await store.runs.get("run-1");
   const harness = await Harness.open(store.journal({ runId: "run-1", runner: "test-reader", epoch: row.epoch, until: 0, from: row.state }), { models: createModels(), registry: createRegistry(), onReport: () => {} }, ctx);
   try {
-    const root = await harness.root(ctx);
+    let root = await harness.root(ctx);
+    if (key !== undefined) root = await harness.conversation((await root.entries({ order: "ascending" }, 500, undefined, ctx)).items.findLast((e) => e.kind === "agentrun.session.key" && e.data.key === key).data.conversation, ctx);
     const out = [];
     for (let cursor; ; ) {
       const page = await root.entries({ order: "ascending" }, 500, cursor, ctx);

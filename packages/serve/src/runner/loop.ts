@@ -20,6 +20,7 @@ import type { KernelHooks, ToolCall } from "./conformance/subject.js";
 import { type CallStartData, type ChildData, KINDS, type TurnRecordData } from "./journal-kinds.js";
 import { type Command, cutAtLimit, cutByCap, type HeldState, type Journal, type LoopDeps } from "./loop-contract.js";
 import { PI_STOP } from "./pi-stop.js";
+import { STOPPED_BEFORE_FINISHED } from "../refusal-words.js";
 import type { Staged } from "../store/store.js";
 
 /** pi's own default restart limit (pi-durable 1.5.0 agent settings). */
@@ -265,6 +266,12 @@ export class Interrupted extends Error {
     super(`the loop stopped (${reason}): it writes nothing more`);
     this.kind = reason;
   }
+}
+/** A call's answer `text` as it is stored and read: where a person's stop or cancel (`reason`, the signal's that cut the
+ *  call) stands in it in the loop's words, said in plain ones; what the call had printed stays. Any other stop's call is
+ *  the next runner's, and its text is left as it is. */
+export function plainStop(text: string, reason: unknown): string {
+  return reason instanceof Interrupted && reason.kind === "command" ? text.replaceAll(reason.message, STOPPED_BEFORE_FINISHED) : text;
 }
 /** The kernel's own fault between a call and its result: the Session restarts, the call before its result. */
 export class KernelFault extends Error {

@@ -12,7 +12,8 @@ import { typeOf } from "../file-types.js";
 import { checkedPath, checkPathLength, checkPlainSegments, checkWriteDepth } from "../home-path.js";
 import { forModel, forModelBlocks } from "../result.js";
 import { hooked } from "../learning-judge.js";
-import { LEAD_SETTLE_MS, needsOwnKey, offReason } from "../run-wakes.js";
+import { LEAD_SETTLE_MS, needsOwnKey, offReason, WAKE_RESTS, wakeOf } from "../run-wakes.js";
+import { endedByPerson } from "../run-wake-view.js";
 import { WAKE_UNDELIVERED } from "../run-wakes-host.js";
 import { momentOverStore } from "../store-view.js";
 import { KINDS } from "./journal-kinds.js";
@@ -30,7 +31,8 @@ import { permissionOf, type PermissionSettings } from "../tool-gate.js";
 import { endWorker, teamRows } from "../team-stop.js";
 import { workerOf } from "../team-proof.js";
 import { isObject, type Json } from "../validate.js";
-import { centsDown, centsUp, moneyOf, type RunMoney } from "../host-cap.js";
+import { centsDown, centsUp, type RunMoney } from "../host-cap.js";
+import { mostOf } from "@parcha/agentrun-kernel/kernel/cap";
 import { readLaunchBody } from "../run-launch.js";
 import { ApiError } from "../errors.js";
 import { storeTurns } from "../store-turn.js";
@@ -40,7 +42,8 @@ import { automatic } from "../workspace/automatic.js";
 import { foldedName } from "../workspace/folded.js";
 import { storeSecrets } from "./store-secrets.js";
 import { FILE_PART, filePartAnswer, type ListedWorker, listAnswer, readAnswer } from "../team-answer.js";
-import { ensureTeamWake, moneyNow, NO_START, standing, teamWake, type Worker, workersOf, yetToFire } from "../team-workers.js";
+import { ensureTeamWake, moneyNow, NO_START, onlyWaiting, standing, teamWake, teamWakeId, type Worker, workersOf, yetToFire } from "../team-workers.js";
+import { workerWaitsLine } from "../wake-run.js";
 
 const NAME = /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$/;
 const NOT_YOURS = "that is not one of your workers.";
@@ -152,9 +155,6 @@ async function startsUsed(store: Store, workers: ReadonlyMap<string, Worker>): P
   for (const { row } of workers.values()) used += row ? Math.max(1, (await store.triggers.firings(row.id)).length + (yetToFire(row) ? 1 : 0)) : 1;
   return used;
 }
-
-/** The most a worker with `money` may spend, a raise that did not say its host's dollars counted in them. */
-const mostOf = ({ most, may }: RunMoney): number | undefined => (most === undefined && may === undefined ? undefined : Math.max(most ?? 0, may ?? 0));
 
 /** What the lead's own cap leaves for a worker to spend, and the books that say why. An open worker counts the most it was
  *  given, a raise of its own included, or what it spent where its last request passed that. */
@@ -452,6 +452,8 @@ async function stoppedSince(store: Store, runId: string): Promise<boolean> {
   let stopped = false;
   for (const row of await store.commands(runId, 0)) {
     if (row.refused !== null) continue;
+    // A message waiting before the team's stop can open the next turn (run-patch.ts refuseLeftovers).
+    if (row.kind === "stop" && isObject(row.body) && row.body.by_team === true && row.body.went_on === true) continue;
     if (row.kind === "stop" || row.kind === "cancel") stopped = true;
     else if (row.kind === "steer" && originOf((row.body as { origin?: unknown } | null)?.origin) === undefined) stopped = false;
   }
@@ -461,12 +463,18 @@ async function stoppedSince(store: Store, runId: string): Promise<boolean> {
 /** `content` to run `to` of the team `lead` leads, from `from` (LEAD or a worker's name): delivered as a trigger's
  *  message, at its next step or as it wakes. The row keeps the words as written; whoever delivers them marks them as
  *  another agent's (triggers.ts inputOf, or the launch hook's host). */
-async function send(deps: TeamDeps, lead: string, sender: string, to: Worker, from: string, content: string, callId: string, now: number): Promise<ToolExecutionResult> {
+async function send(deps: TeamDeps, lead: string, sender: TeamRun, to: Worker, from: string, content: string, callId: string, now: number): Promise<ToolExecutionResult> {
   const run = to.run;
   if (!run) return refuse("it has not started yet: send it once list shows it working.");
-  const id = `trg_${hash("team message", lead, sender, to.name, callId).slice(0, 24)}`;
-  const of = await deps.store.runs.get(lead);
-  if (of) await ensureTeamWake(deps.store, { runId: lead, agentId: of.agentId });
+  const id = `trg_${hash("team message", lead, sender.runId, to.name, callId).slice(0, 24)}`;
+  // Only the lead can resume news after a failed delivery. A person's stop stands even if it lands during this send.
+  const wake = await deps.store.triggers.get(teamWakeId(lead));
+  if (!wake) {
+    if (sender.runId === lead) await ensureTeamWake(deps.store, sender);
+  } else if (!wake.enabled && wakeOf(wake.target)) {
+    const retry = sender.runId === lead && offReason(wake.disabled) === WAKE_RESTS && !endedByPerson(wake);
+    if (wake.disabled === null || retry) await deps.store.triggers.update(wake.id, { enabled: true, disabled: null }, undefined, { ifDisabled: wake.disabled });
+  }
   await dueNow(deps.store, id, run.agentId, "message", { kind: "message_run", run_id: run.id, input: { content }, team: { lead, name: to.name, from } }, now);
   return json({ sent: to.name });
 }
@@ -490,7 +498,7 @@ async function message(deps: TeamDeps, run: TeamRun, me: { readonly lead: string
   if (worker.run && (await stoppedSince(store, worker.run.id))) return refuse(`${worker.name} was stopped: only its person opens it again.`);
   const shut = await mayNotOpen(store, run, me?.lead, worker, workers, now);
   if (shut) return refuse(shut);
-  return send(deps, lead, run.runId, worker, me ? me.name : LEAD, content, call, now);
+  return send(deps, lead, run, worker, me ? me.name : LEAD, content, call, now);
 }
 
 /** `work` with no other start or message of the team run `lead` leads written meanwhile, by the lead or by a worker on
@@ -523,5 +531,7 @@ export async function teamCall(deps: TeamDeps, run: TeamRun, args: Record<string
   if (!worker) return refuse(NOT_YOURS);
   if (action === "read") return read(deps, worker, args, now);
   await endWorker(store, run.runId, worker.name, now, deps.sealKey);
-  return json({ stopped: worker.name });
+  // Its end wakes nobody, so what is left of the team is said here.
+  const waiting = await onlyWaiting(store, run.runId, now, worker.name).catch(() => []);
+  return json({ stopped: worker.name, ...(waiting.length ? { waiting: waiting.map(({ name, kind }) => workerWaitsLine(name, kind)) } : {}) });
 }

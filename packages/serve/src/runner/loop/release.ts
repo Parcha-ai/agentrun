@@ -34,8 +34,8 @@ export function createReleaseWindow(deps: Pick<LoopDeps, "releaseBy" | "releaseB
     };
   } | undefined;
   readonly parked: ParkCause | undefined;
-  /** The loop's first stop was its runner's shutdown: the run goes to another runner's claim, and its release keeps the
-   *  computer for it as a park does (ParkCause "shutdown"). */
+  /** The runner stopped the loop for shutdown or its CLI heard the close first. The release keeps the computer
+   *  for the next claim as a park does (ParkCause "shutdown"). */
   readonly shutDown?: boolean;
   clearParked(): void;
   readonly hostReleased: boolean;

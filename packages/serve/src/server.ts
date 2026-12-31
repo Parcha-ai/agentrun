@@ -342,7 +342,8 @@ import { MAX_FILES_PER_RUN, MAX_UPLOAD_BYTES, Uploads, UPLOADS_DIR, type UploadS
 import { archilUploads, UPLOAD_RETENTION_ENV, uploadRetentionMs } from "./uploads-archil.js";
 import { recordingsOf, recordingsWorkspace } from "./run-recordings.js";
 import { keptRecordingsReader, recordingsOnBoth } from "./recordings-disk.js";
-import { recordingsFolder, scratchLeftFolder } from "./workspace/paths.js";
+import { agentRecordingsFolder, recordingsFolder, scratchLeftFolder } from "./workspace/paths.js";
+import { moveRecordings } from "./workspace/recordings-moved.js";
 import { holdIssues, runComputerRead } from "./computer-held-routes.js";
 import { EXISTING_PROVIDERS, existingComputerBodyIssues, existingComputerTokensFrom, type NamedMachine, notOpenedHere } from "./existing-computer-start.js";
 import { type ExistingMachine, machineOptions } from "./workspace/existing-for-claim.js";
@@ -371,7 +372,7 @@ import { settingOptions } from "./computer-keys.js";
 import { archilAccount, withArchilKey } from "./workspace/archil-key.js";
 import { panePlacementRefusal } from "./workspace/pane-folder.js";
 import { type WorkspaceDisk, workspaceDiskDeletingWords, workspaceDiskOf } from "./workspace/workspace-disk.js";
-import { ARCHIL_SETTINGS_KEY, agentDiskKey, agentDiskRow, placedDiskRegion, runDiskRegion, agentsOnDisk, ARCHIL_COMPUTER_REGION_ENV, ARCHIL_DISK_ID, archilPlacementEnabled, archilProviderSettings, archilRegionsEnabled, archilSettingsFromEnv, ArchilSettingsEnvInvalid, existingMachineRegion, forgetRunDisk, inArchilMode, loadArchilSettings, NO_SHELL_WORDS, noExecRegionOf, runDiskKept, workspaceOfDisk } from "./archil-settings.js";
+import { ARCHIL_SETTINGS_KEY, agentDiskKey, agentDiskRow, placedDiskRegion, runDiskRegion, agentsOnDisk, ARCHIL_COMPUTER_REGION_ENV, ARCHIL_DISK_ID, archilPlacementEnabled, archilProviderSettings, archilRegionsEnabled, archilSettingsFromEnv, ArchilSettingsEnvInvalid, existingMachineRegion, forgetRunDisk, inArchilMode, loadArchilSettings, NO_SHELL_WORDS, noExecRegionOf, runDiskKept, workspaceOfDisk, serverIdOf } from "./archil-settings.js";
 import { forgetLearningWork } from "./learning-work.js";
 import { computerOfPlace, type ComputerKind, type ComputerSetting, type PlaceView, settingOfDefinition } from "./computer-setting.js";
 import { type ComputerRoutes, createComputerRoutes, folderModeOf, hostCommandRefusals } from "./computers.js";
@@ -1659,6 +1660,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // Its wait runs from when the store was held at the earliest, since a store on Postgres may have been waited for first.
   const dataLock = await whileReplaced(() => takeServerLock(data), (error) => error instanceof ServerLockHeldError, Math.max(replacedUntil, Date.now() + START_WAIT_MARGIN_MS), waitingForReplaced);
   stops.push(async () => dataLock.release());
+  // Before any run is claimed: what an earlier version recorded beside its runs' folders goes to the place of its own.
+  await moveRecordings(data, (line) => void process.stderr.write(`agentrun-serve: ${line}\n`));
   // The token, once both locks are held: a start the locks refuse reads, makes and removes nothing in the data root.
   // Given a token list (AGENTRUN_TOKENS), DIR/.token is no token of this server's, as with AGENTRUN_TOKEN.
   const given = options.token !== undefined || (options.tokens?.length ?? 0) > 0;
@@ -2890,6 +2893,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       if (missing) throw new ApiError("agent_not_runnable", missing);
       return disk?.pending ? undefined : disk;
     },
+    keepsOnDisks: async () => (await loadArchilSettings(store, process.env)) !== undefined,
     launchDiskOf: async (agentId, named, paneDisk) => {
       if (named !== undefined) {
         const region = await archil.checkLaunchDisk(named, await launchDiskScope(named, paneDisk));
@@ -2990,6 +2994,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // timeline route keeps its own stub (store-reads journal + SSE) until E2c's timeline lands.
   const runReadsDeps: RunReadsDeps = {
     runWorkspace: (_store, runId) => runWorkspaceOf(runId),
+    log: (line) => void log?.(line),
     // A read of a run whose agent's purge runs (its disk deleted before its tombstone) is 410, as once it is purged.
     gone: (_store, runId) => purgeBegun(store, runId),
     recordings: async (_store, runId) => {
@@ -3598,7 +3603,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
    *  and the next DELETE finishes it. */
   const removeHeld = async (folder: string, again: string): Promise<void> => {
     try {
-      await removeFolderHeld(folder);
+      await removeFolderHeld(folder, data);
     } catch (error) {
       if (!isWorkspaceError(error)) throw error;
       throw new ApiError("unavailable", `A folder of it could not be removed (${error.message.replace(/[.\s]*$/, "")}), a computer still sharing it may be changing it. ${again}`, { retry_after_ms: 5_000 });
@@ -3676,7 +3681,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // The run's folder (its work and what sits beside it), its scratch and its native context, on this machine, each
       // removed through a held folder (removeFolderHeld): a computer kept for the run may still share work/ and swap a
       // folder in it for a link while this runs, and the removal follows none.
-      for (const folder of [dirname(runFolder(data, agentId, runId)), scratchFolder(data, agentId, runId), join(data, "native-context", runId)]) await removeHeld(folder, again);
+      for (const folder of [dirname(runFolder(data, agentId, runId)), recordingsFolder(data, agentId, runId), scratchFolder(data, agentId, runId), join(data, "native-context", runId)]) await removeHeld(folder, again);
       // A workflow run's own folder under this machine's temporary folder (on Archil, with no documents folder: its work
       // folder), when it is this server user's own; a runner's start sweeps one an ended run left (runner/workflow-temp.ts).
       await removeWorkflowTemp(tmpdir(), runId).catch((error: unknown) => {
@@ -3704,6 +3709,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       for (const remove of legacyLearningRemovals(store.settings, agentId)) await remove();
       // The keys naming its runs that asked to learn, its own alone: a dotted id's (`a.b` of `a`) left (agent-run-learning.ts).
       await forgetRunLearning(store.settings, agentId);
+      await removeHeld(agentRecordingsFolder(data, agentId), AGAIN);
       await removeHeld(join(data, "scratch", agentDirName(agentId)), AGAIN);
       await forgetSourceAuthority(store.settings, agentId);
       await forgetKept("agent", agentId);
@@ -5895,6 +5901,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     servesOthers = true;
     await probe("bound");
   }
+  // The id its computers' labels and its disks' names carry (serverIdOf): of a computer in a shared account, the logs say
+  // which server made it.
+  await serverIdOf(store).then((id) => attachLog("server_id", { server: id }), (error: unknown) => attachLog("server_id", { ok: "false", error: error instanceof Error ? error.message : String(error), level: "warn" }));
   attachLog("page_guard_config", caps.page_guard);
   attachLog("result_guard_config", {
     mode: resultMode, harm: options.launchHook ? "yes" : "no", injection: ["direct", "operator_gateway"].includes(caps.result_guard.injection) ? "yes" : "no",

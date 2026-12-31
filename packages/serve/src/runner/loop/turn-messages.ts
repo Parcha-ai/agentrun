@@ -132,8 +132,9 @@ export function writesCliMessage(origin: MessageOrigin | undefined, requestId: s
 
 /** A message sent as a turn of its own once the turn in flight ends (afterTurn). `heldBack`: a client's
  *  stop took it out of pi's queue unread, and what comes after it waits behind it. `answersNothing`: a trigger's, never a
- *  person's answer. No `commandId`: the runner's own text, with no row. `client`: the id its client sent it under. */
-type QueuedMessage = { commandId?: number; text: string; requestId: string; sendId?: string; client?: string; origin?: MessageOrigin; heldBack?: true; answersNothing?: true; takeExpected?: true };
+ *  person's answer. No `commandId`: the runner's own text, with no row. `client`: the id its client sent it under.
+ *  `textNow`: its words as they are handed over, where that hangs on when (sayPersonDay). */
+type QueuedMessage = { commandId?: number; text: string; textNow?: () => string; requestId: string; sendId?: string; client?: string; origin?: MessageOrigin; heldBack?: true; answersNothing?: true; takeExpected?: true };
 
 type SteerRecord = { steered(text: string, requestId: string, origin?: MessageOrigin): Promise<void>; joins?(): void };
 
@@ -494,6 +495,7 @@ export function createTurnMessages(live: {
    *  in its submission's commit. A runner lost before that leaves the row untaken, so the next claim sends it again: a
    *  message may be sent twice after a crash, never lost. Its turn's end is what this gives. */
   const sendAfterTurn = async (theGate: Gate, next: (typeof afterTurn)[number]): Promise<TurnEnd> => {
+    const text = next.textNow?.() ?? next.text;
     // Its intent mark, durable before the send (the flush): a runner lost between the send and the take leaves the mark,
     // and the next claim's send of the same row says it is sent again (CliRecord.sending), never silently paid twice.
     if (live.cliRecord && next.commandId !== undefined) {
@@ -503,13 +505,13 @@ export function createTurnMessages(live: {
     // An adapter keeping its own record: the submission under the id it is sent with, a client's own (sendId) where it has
     // one, so a client's turn on pi takes its row too, never left for the run's end to open the run again with.
     const match = live.cliRecord ? writesCliMessage(next.origin, next.requestId) : writesSubmission(next.sendId ?? next.requestId);
-    if (next.commandId === undefined) await live.cliRecord?.followUp(next.text, next.requestId, next.origin);
+    if (next.commandId === undefined) await live.cliRecord?.followUp(text, next.requestId, next.origin);
     else if (!next.takeExpected) theGate.expect(match, { take: [next.commandId] }).catch(() => undefined);
     // A client's message (sendId, adapter-loop.ts clientIdOf) goes under the client's id, which its turn/start waits on.
-    await live.session!.send(next.text, { id: next.sendId ?? next.requestId, ...(next.origin ? { origin: next.origin } : {}) });
+    await live.session!.send(text, { id: next.sendId ?? next.requestId, ...(next.origin ? { origin: next.origin } : {}) });
     const stopping = live.stopIfStopped(next.client);
     await live.specNow?.hooks?.afterMessageSent?.();
-    if (next.commandId !== undefined) await live.cliRecord?.message(next.text, next.origin, next.commandId, next.requestId);
+    if (next.commandId !== undefined) await live.cliRecord?.message(text, next.origin, next.commandId, next.requestId);
     await stopping?.();
     return live.session!.turnEnd();
   };

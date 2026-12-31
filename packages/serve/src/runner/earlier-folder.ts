@@ -88,9 +88,9 @@ export async function takeEarlierFolder(deps: EarlierFolderDeps, claim: Claim, a
   const uploads = filesToCopy(launch);
   if (uploads.length && before === undefined) {
     const taken = await serverRunWorkspace(store, from.run, there);
-    await copyRunFiles(deps.data, claim.runId, disk ?? localWorkspace(folder), uploads, taken ?? undefined);
+    await copyRunFiles(deps.data, claim.runId, disk ?? localWorkspace(folder, { under: deps.data }), uploads, taken ?? undefined);
   }
-  const to = (disk ? fencedStore(disk.syncStore(), claimHolds((id) => store.runs.get(id), claim)) : localFolderStore(folder)) as FolderTarget;
+  const to = (disk ? fencedStore(disk.syncStore(), claimHolds((id) => store.runs.get(id), claim)) : localFolderStore(folder, deps.data)) as FolderTarget;
   // What the folder held before any copy (the start's uploads): never written over, by this claim or a later one.
   const held = rowOf(before);
   const own: string[] = held ? [...held.own] : [];
@@ -102,7 +102,7 @@ export async function takeEarlierFolder(deps: EarlierFolderDeps, claim: Claim, a
     const row = rowOf(await store.settings.putIfAbsent(key, begun, undefined, claim));
     if (row?.epoch !== claim.epoch) throw gone();
   } else if (!(await store.settings.replaceIf(key, before, begun, claim))) throw gone();
-  if (!disk) await clearLocalCopy(folder, new Set(own));
+  if (!disk) await clearLocalCopy(folder, new Set(own), deps.data);
 
   const source = await runFolderSource(store, from.run, there);
   if (!source) {
