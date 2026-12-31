@@ -22,7 +22,8 @@ import { piShaped, runEntries } from "../store-reads/journal.js";
 import { readRun } from "../store-reads/runs.js";
 import { AgentArchived, AgentDeleting, type AgentRow, type Store, StoreConstraint, StoreLaunchMissing, type TriggerRow } from "../store/index.js";
 import { isFinalRunState } from "../store/run-states.js";
-import { knownWorkerLimits, LEAD, startRowId, TEAM_DIR, TEAM_MESSAGES_MAX, TEAM_OPEN_MAX, TEAM_STARTS_MAX, TEAM_STOPPED, TEAM_TOOL } from "../team.js";
+import { fromAgentMessage, knownWorkerLimits, LEAD, startRowId, TEAM_DIR, TEAM_MESSAGES_MAX, TEAM_OPEN_MAX, TEAM_STARTS_MAX, TEAM_STOPPED, TEAM_TOOL } from "../team.js";
+import { MAX_MESSAGE, messageLength, messageTooLong } from "../message-limit.js";
 import { runRevision } from "../default-tools.js";
 import { teamListOf } from "../team-list.js";
 import { moreThan } from "../team-rights.js";
@@ -249,11 +250,24 @@ async function githubServersOf(store: Store, { body, mcpPin }: { readonly body: 
   return found;
 }
 
+/** Refusal when `content` (with `from`'s sender line, when delivered as a message) exceeds `MAX_MESSAGE`. */
+function contentTooLong(content: string, from?: string): string | undefined {
+  const delivered = from === undefined ? content : fromAgentMessage(from, content);
+  if (!messageTooLong(delivered)) return undefined;
+  const room = MAX_MESSAGE - (messageLength(delivered) - messageLength(content));
+  const limit = from === undefined
+    ? `at most ${MAX_MESSAGE} characters`
+    : `at most ${room} characters (${MAX_MESSAGE} with its sender line)`;
+  return `content is ${messageLength(content)} characters, ${limit}: make it shorter or send it in two messages.`;
+}
+
 async function start(deps: TeamDeps, run: TeamRun, args: Record<string, unknown>, now: number): Promise<ToolExecutionResult> {
   const { store } = deps;
   const { agent_id: agentId, name, content, max_cost_usd: cap } = args;
   if (typeof name !== "string" || !NAME.test(name) || /^(your )?lead$/i.test(name.trim())) return refuse('name is yours for the worker: 1 to 64 letters, digits, spaces and . _ -, and not "lead" or "your lead".');
   if (typeof content !== "string" || !content.trim()) return refuse("content is the task, in words.");
+  const tooLong = contentTooLong(content);
+  if (tooLong) return refuse(tooLong);
   if (cap != null && !(typeof cap === "number" && Number.isFinite(cap) && cap > 0)) return refuse("max_cost_usd is a number above 0.");
   const workers = await workersOf(store, run.runId);
   const known = workers.get(name);
@@ -491,6 +505,8 @@ async function message(deps: TeamDeps, run: TeamRun, me: { readonly lead: string
   const lead = me?.lead ?? run.runId;
   const to = (me ? args.to : args.name) ?? args.name;
   if (typeof content !== "string" || !content.trim()) return refuse("content is what you tell it.");
+  const tooLong = contentTooLong(content, me && to === LEAD ? undefined : me ? me.name : LEAD);
+  if (tooLong) return refuse(tooLong);
   const workers = await workersOf(store, lead);
   if ((await sentIn(store, lead)) >= TEAM_MESSAGES_MAX) return refuse(`this team has sent ${TEAM_MESSAGES_MAX} messages, the most one may.`);
   if (me && to === LEAD) {

@@ -33,9 +33,10 @@ import { runTeams, runWakes } from "../env-switch.js";
 import { givePlace } from "../given-place.js";
 import { dayWithMessage, takeZone } from "../person-zone.js";
 import { ID, isObject, type Json, unknownFields } from "../validate.js";
+import { MAX_MESSAGE, messageTooLong } from "../message-limit.js";
 import { workspaceNow } from "../workspace-scope.js";
 
-export const MAX_MESSAGE = 20_000;
+export { MAX_MESSAGE };
 /** Why MessageCreate's `trigger_firing` is refused from any caller but the launch hook's host (403 forbidden). */
 /** Why an approval's answer with a note is refused on a run that is its host's to drive (answerApproval). */
 const NOTE_REFUSED: Readonly<Record<HostDriven, string>> = {
@@ -280,7 +281,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     const structured = answers !== undefined;
     const given = structured ? answerWords(answers) : body.content;
     if (typeof given !== "string" || (!structured && !/\S/.test(given))) throw invalid([{ field: "content", reason: given === undefined ? "missing" : "wrong_type", message: "content is a non-empty string" }]);
-    if (!structured && given.length > MAX_MESSAGE) throw invalid([{ field: "content", reason: "too_long", message: `content is at most ${MAX_MESSAGE} characters` }]);
+    if (!structured && messageTooLong(given)) throw invalid([{ field: "content", reason: "too_long", message: `content is at most ${MAX_MESSAGE} characters` }]);
     const fileIds = body.file_ids;
     if (fileIds !== undefined && !Array.isArray(fileIds)) throw invalid([{ field: "file_ids", reason: "wrong_type", message: "file_ids is a list of file ids" }]);
     if (fileIds !== undefined && hostFiring) throw invalid([{ field: "file_ids", reason: "not_allowed", message: "A message for a trigger firing carries no files: send it without file_ids." }]);

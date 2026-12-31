@@ -14,7 +14,8 @@ import { saidIn, teamCall } from "../dist/runner/team-rows.js";
 import { sendCommand } from "../dist/runner/commands.js";
 import { WAKE_KEPT_PAST_MS, WAKE_KEPT_TOO_LONG, WAKE_RESTS, wakeTarget } from "../dist/run-wakes.js";
 import { sealRunLaunch } from "../dist/store/seal.js";
-import { startRowId, TEAM_STOPPED, stoppedByTeam } from "../dist/team.js";
+import { fromAgent, startRowId, TEAM_DESCRIPTION, TEAM_STOPPED, stoppedByTeam } from "../dist/team.js";
+import { MAX_MESSAGE } from "../dist/routes/run-commands.js";
 import { teamWakeId } from "../dist/team-workers.js";
 import { saved } from "../dist/team-tool.js";
 import { localWorkspace } from "../dist/workspace/index.js";
@@ -1474,4 +1475,72 @@ test("model downloads let a lead read a worker's OBJ under the worker's cut", { 
   one.end();
   await one.ended();
   assert.equal(await one.read("mesh.obj"), "# [redacted]\nv 1 2 3\n");
+});
+
+test("start delivers content at the limit and refuses one character more without writing rows or counting a start", { timeout: 240_000 }, async (t) => {
+  const one = await teamed(t);
+  const exact = "s".repeat(MAX_MESSAGE);
+  const worker = await one.worker("at-limit", exact);
+  await one.is(worker);
+  const launch = readLaunchBody((await one.store().runs.launch(worker)).body);
+  assert.equal(launch.input.content, exact, "exact-limit start content is delivered");
+
+  const triggersBefore = (await one.store().triggers.all()).length;
+  const workersBefore = (await one.workers()).length;
+  const listedBefore = (await one.call({ action: "list" })).workers.length;
+
+  const over = "s".repeat(MAX_MESSAGE + 1);
+  const refused = await one.call({ action: "start", agent_id: "w1", name: "too-long", content: over });
+  assert.equal(typeof refused, "string", JSON.stringify(refused));
+  assert.match(refused, new RegExp(String(MAX_MESSAGE)));
+  assert.match(refused, new RegExp(String(over.length)));
+  assert.match(refused, /two messages|shorter/i);
+
+  // Untrimmed whitespace and surrogate pairs follow JS .length (UTF-16 code units), matching the message door.
+  assert.equal(typeof (await one.call({ action: "start", agent_id: "w1", name: "spaces", content: ` ${exact}` })), "string");
+  assert.equal(typeof (await one.call({ action: "start", agent_id: "w1", name: "emoji", content: "😀".repeat(MAX_MESSAGE / 2 + 1) })), "string");
+
+  assert.equal((await one.store().triggers.all()).length, triggersBefore, "no trigger row written");
+  assert.equal((await one.workers()).length, workersBefore, "no worker started");
+  assert.equal((await one.call({ action: "list" })).workers.length, listedBefore, "no start counted");
+  assert.ok(!(await one.store().triggers.get(startRowId(one.lead, "too-long"))));
+  assert.equal(TEAM_DESCRIPTION.match(new RegExp(String(MAX_MESSAGE), "g"))?.length, 1, "TEAM_DESCRIPTION names the limit once");
+});
+
+test("message delivers content at the limit with its sender line and refuses one character more without writing rows or counting a message", { timeout: 240_000 }, async (t) => {
+  const one = await teamed(t);
+  const worker = await one.worker("a", "Hello.");
+  await one.is(worker);
+
+  const prefix = `${fromAgent("lead")}\n\n`;
+  const maxContent = MAX_MESSAGE - prefix.length;
+  const exact = "m".repeat(maxContent);
+  assert.deepEqual(await one.call({ action: "message", name: "a", content: exact }), { sent: "a" });
+  const delivered = await until(async () => {
+    await one.tick();
+    return (await one.store().commands(worker, 0)).find((row) => row.kind === "steer" && row.takenAt !== null && row.refused === null);
+  }, 60_000, "exact-limit message delivered");
+  assert.equal(delivered.body.text, `${prefix}${exact}`, "delivered message with sender line matches");
+  assert.equal(delivered.body.text.length, MAX_MESSAGE, "delivered message with sender line is exactly at MAX_MESSAGE");
+
+  const triggersBefore = (await one.store().triggers.all()).length;
+  const commandsBefore = (await one.store().commands(worker, 0)).length;
+
+  const over = "m".repeat(maxContent + 1);
+  const refused = await one.call({ action: "message", name: "a", content: over });
+  assert.equal(typeof refused, "string", JSON.stringify(refused));
+  assert.match(refused, new RegExp(String(MAX_MESSAGE)));
+  assert.match(refused, new RegExp(String(maxContent)));
+  assert.match(refused, new RegExp(String(over.length)));
+  assert.match(refused, /two messages|shorter/i);
+
+  // Untrimmed whitespace and surrogate pairs follow JS .length (UTF-16 code units), matching the message door.
+  assert.equal(typeof (await one.call({ action: "message", name: "a", content: ` ${exact}` })), "string");
+  assert.equal(typeof (await one.call({ action: "message", name: "a", content: "😀".repeat(Math.floor(maxContent / 2) + 1) })), "string");
+  // Worker-to-lead messages also refuse content over MAX_MESSAGE without writing a row.
+  assert.equal(typeof (await one.call({ action: "message", to: "lead", content: "w".repeat(MAX_MESSAGE + 1) }, { run: worker })), "string");
+
+  assert.equal((await one.store().triggers.all()).length, triggersBefore, "no message trigger row written");
+  await one.tick();
+  assert.equal((await one.store().commands(worker, 0)).length, commandsBefore, "no message delivered");
 });
