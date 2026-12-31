@@ -6799,6 +6799,11 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       description: "On the `tool_result` row of a call that was cut off before it ended: the run was stopped or cancelled, or the process running it ended. The call may have done none or part of its work, and it did not fail by itself. Its `summary` ends \"interrupted\", with what it had put out in `tool_result_preview`. Its `tool_status` stays `failed`, or is null on one the run's end closed: a client shows it apart from a call that ran and failed. Never on a call that ended with an error of its own, nor beside `refused`. Also on a `final_answer` row whose turn was stopped while the model was writing, determined from the turn's end record (never from text appearance): `kind` stays `final_answer` and `text` keeps the partial answer whole. Never on an answer finished before Stop arrived, cut at the model's output limit (`result.cut`), or on a host-refused turn. Preserved if a later follow-up turn continues the run. Absent on every other row.",
       "x-agentrun-serve": "interrupted/1",
     },
+    stopped: {
+      const: true,
+      description: "Beside `interrupted` on a `tool_result` row: a stop or a cancel of the run is what cut the call, so a client can say it was stopped. Never on a call that a lost process, a restart or a limit of the run's own cut, or that waited for an approval (`refused`), nor on a row written before this was kept. It does not say who sent the stop, or why: a person, a team's lead, or the server's host, for a limit of the host's own too. Absent on every other row.",
+      "x-agentrun-serve": "stoppedcall/1",
+    },
     reason: {
       enum: [...FAILURE_CAUSES],
       description: "On the `error` row of the turn a coding agent's run failed in (every harness but pi, whose row is its model's own answer): the class of its failure, the one the run's own error carries as `details.reason`, so a client can word the row without reading the harness's own words in it. Absent on every other row, on an error the run went on from, on a run whose error has a code or a reason of its own instead (`moderated`, `spend_cap_reached`, `output_limit`), and on a run an earlier version ended.",
