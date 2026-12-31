@@ -294,23 +294,24 @@ async function lazyAttached(workspace: Workspace, mountedNow: () => { readonly m
     await lazy.starting();
     return (await isMade()) ? ensure() : workspace;
   };
-  const answer = async <T>(call: (process: Processes) => Promise<Result<T>>): Promise<Result<T>> => {
+  const answering = (at: (attached: Workspace) => Workspace) => async <T>(call: (process: Processes) => Promise<Result<T>>): Promise<Result<T>> => {
     let attached: Workspace;
     try {
       attached = await ensure();
     } catch (error) {
       return { ok: false, error: { code: "refused", message: error instanceof Error ? error.message : String(error) } };
     }
-    return call(attached.process);
+    return call(at(attached).process);
   };
-  const process: Processes = {
+  const processesIn = (answer: ReturnType<typeof answering>): Processes => ({
     start: (params) => answer((one) => one.start(params)),
     read: (params) => answer((one) => one.read(params)),
     write: (params) => answer((one) => one.write(params)),
     signal: (params) => answer((one) => one.signal(params)),
     wait: (params) => answer((one) => one.wait(params)),
     list: async (params) => ((await isMade()) ? answer((one) => one.list(params)) : { ok: true, value: { processes: [], truncated: false, next: 0 } }),
-  };
+  });
+  const process = processesIn(answering((attached) => attached));
   // An attached Workspace makes a file without replacing one (attach.ts): `made` always can, `following` where the run's
   // own Workspace can too.
   const through = (at: () => Promise<Workspace>, processes: Processes, inside = false): Workspace => {
@@ -340,7 +341,7 @@ async function lazyAttached(workspace: Workspace, mountedNow: () => { readonly m
       attach: (computer, check) => workspace.attach(computer, check),
       ...(syncStore ? { syncStore } : {}),
       // What the computer mounts around the folder: there once it is made, as the folder is.
-      ...(places && !inside ? { around: { root: through(async () => (await ensure()).around!.root, process, true), cwd: through(async () => (await ensure()).around!.cwd, process, true) } } : {}),
+      ...(places && !inside ? { around: { root: through(async () => (await ensure()).around!.root, processesIn(answering((attached) => attached.around!.root)), true), cwd: through(async () => (await ensure()).around!.cwd, processesIn(answering((attached) => attached.around!.cwd)), true) } } : {}),
     };
   };
   const following: Processes = {
@@ -551,7 +552,8 @@ export async function runHands(workspace: Workspace, claimed: RunComputer | unde
     options.mark?.(mounted === undefined ? "workspace.scratch" : "computer.scratch", at);
   }
   // Under a bash policy (an agent's tool_settings.bash.policy), what the policy adds: git's config locked down.
-  const env = { ...shellEnv({ tmpdir: `${places?.run ?? cwd}/${TMP_DIR}`, ...(mounted === undefined ? { home: cwd } : {}) }), ...(places ? placesEnv(places) : {}), ...policyEnv(options.bashPolicy) };
+  const tmpdir = `${places?.run ?? cwd}/${TMP_DIR}`;
+  const env = { ...shellEnv({ tmpdir, ...(mounted === undefined ? { home: cwd } : {}) }), ...(places ? placesEnv(places) : {}), ...policyEnv(options.bashPolicy) };
   // The folder's other names, on a computer that mounts it: a shell command that takes one in full finds the folder there,
   // as a file tool given one does.
   const link = mounted === undefined ? "" : (options.aliases ?? []).map((alias) => linkScript(alias, cwd)).join("");
@@ -574,7 +576,7 @@ export async function runHands(workspace: Workspace, claimed: RunComputer | unde
   const tools = Object.fromEntries([...fileTools(), bashTool()].map((tool) => [tool.name, tool]));
   const read = mounted === undefined ? tools.read! : readAnywhereInComputer(tools.read!, attached, places ? [places.root, ...(options.aliases ?? [])] : names, env);
   const executor = (tool: typeof read) => piExecutor(tool, fileEnv, options.context);
-  const shellOptions = (at: Workspace) => ({ maxExecS, env, ...(prelude ? { prelude } : {}), ...(link ? { link } : {}), ...network, ...perFolderCommand, ...(mounted === undefined || shell === "none" ? {} : { processes: at.process }) });
+  const shellOptions = (at: Workspace) => ({ maxExecS, env, ...(prelude ? { prelude } : {}), ...(link ? { link } : {}), ...network, ...perFolderCommand, ...(mounted === undefined || shell === "none" ? {} : { processes: at.process, ...(places ? { placesEnv: { TMPDIR: tmpdir, ...placesEnv(places) } } : {}) }) });
   // Mode 1's filing goes to the run's folder here, never through the computer's mount of it. Filing makes no sandbox:
   // the run's folder itself until one is made (lazyAttached's `following`).
   const filed = options.mode === 2 ? (lazy ? agentsShut(lazy.following, options.skills, places?.run) : tooled) : agentsShut(workspace, options.skills, places?.run);

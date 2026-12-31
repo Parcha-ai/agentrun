@@ -2038,13 +2038,14 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   const oneFolder = folderGiven && revision.kind === "agentic" && !native && !internal && !agentless && !mediaProgram && !existing && pane === undefined && !hostScope && !sourceSyncOf(revision.body) && (await deps.oneFileSystem?.takes(entry.agent.id)) ? folderGiven : undefined;
   // Where a person is, a contact, when they are free: where what the run writes may outlast it, for others to read, the
   // question says so first. On a computer that is a person's own, or that was there before the run, none is asked for, nor on its agent's one
-  // folder, where the agent's other runs read what it is given.
+  // folder, where the agent's other runs read what it is given. A run with no computer works in a folder of its own.
   const persons = pane !== undefined || existing !== undefined || namesPaired(setting);
   // A run's folder stays on its disk, whatever its computer does; one with none yet is given its agent's at its claim.
   const onDisk = !agentless && (archilDisk !== undefined || await deps.keepsOnDisks?.() === true);
-  const outlasts = persons || onDisk || oneFolder !== undefined || outlastsRun(rbody as { computer?: unknown });
-  const deviceAnswers = (deps.deviceAnswers ?? []).filter((offer) => !(ownRepo && offer === LIVE) && !(outlasts && stays(offer)) && !(oneFolder && !forOneFolder(offer)));
-  const toldAnswers = outlasts && !persons && !oneFolder && filesAreWorkspaces(rbody as { computer?: unknown; place?: unknown }) ? (deps.deviceAnswers ?? []).filter((offer) => stays(offer) && !(ownRepo && offer === LIVE)) : [];
+  const shared = oneFolder !== undefined && setting?.kind !== "none";
+  const outlasts = persons || onDisk || shared || outlastsRun(rbody as { computer?: unknown });
+  const deviceAnswers = (deps.deviceAnswers ?? []).filter((offer) => !(ownRepo && offer === LIVE) && !(outlasts && stays(offer)) && !(shared && !forOneFolder(offer)));
+  const toldAnswers = outlasts && !persons && !shared && filesAreWorkspaces(rbody as { computer?: unknown; place?: unknown }) ? (deps.deviceAnswers ?? []).filter((offer) => stays(offer) && !(ownRepo && offer === LIVE)) : [];
   const launch: RunLaunch = {
     ...(nativeLaunch ? { native: nativeLaunch } : {}),
     ...(turnRates && { turnRates }),
