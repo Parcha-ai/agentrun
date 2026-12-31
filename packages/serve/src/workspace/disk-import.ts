@@ -321,6 +321,9 @@ function combine(total: ReturnType<typeof empty>, page: Page) {
   total.next = page.next;
 }
 
+// The listing path shares the page format, aggregation and request deadline.
+export { empty as emptyImportPage, combine as combineImportPage, withinDeadline as withinImportDeadline, unknown as importUnknown };
+
 type Common = Omit<Import, "fromDisk" | "part" | "runs" | "runReason">;
 
 export async function copyAgentSources(job: Common, { groups, omitted, noted }: ImportSources, part: string | undefined,

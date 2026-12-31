@@ -1366,6 +1366,7 @@ __all__ = [
     "RunComputerHeld",
     "RunComputerImage",
     "RunComputerSilent",
+    "RunComputerWait",
     "RunCreate",
     "RunCreateArchilDisk",
     "RunCreateComputer",
@@ -1477,6 +1478,7 @@ __all__ = [
     "RunResultCut",
     "RunReview",
     "RunRevisionMovesItem",
+    "RunSaving",
     "RunSdk",
     "RunSdk2",
     "RunSdk2Usage",
@@ -8595,6 +8597,7 @@ class Run(_RunRequired, total=False):
     waiting: RunWaiting
     paid_calls_refused: list[RunPaidCallsRefusedItem]
     after_message_id: str | None
+    saving: RunSaving
     folder_sync_failed: RunFolderSyncFailed
     refused_messages: list[RunRefusedMessagesItem]
     computer_silent: RunComputerSilent
@@ -8603,6 +8606,7 @@ class Run(_RunRequired, total=False):
     recordings: list[RunRecordingsItem]
     input: dict[str, Any] | None
     file_ids: list[str]
+    computer_wait: RunComputerWait
     one_file_system: str
     not_exportable: str
     warnings: list[InputIssue]
@@ -8898,6 +8902,11 @@ class RunPaidCallsRefusedItem(TypedDict):
     calls: int
 
 
+class RunSaving(TypedDict):
+    state: Literal["saving"]
+    since: str
+
+
 class _RunFolderSyncFailedRequired(TypedDict):
     reason: Literal["timeout", "computer_gone", "failed"]
     message: str
@@ -8924,6 +8933,12 @@ class RunRecordingsItem(TypedDict):
     seconds: float
     bytes: int
     finished: bool
+
+
+class RunComputerWait(TypedDict):
+    reason: Literal["capacity", "unreached", "rate_limited"]
+    since: str
+    next_try_at: str
 
 
 class RunClaim(TypedDict):
@@ -12215,6 +12230,7 @@ class TimelineRow(_TimelineRowRequired, total=False):
     paused: Literal[True]
     refused: Literal[True]
     interrupted: Literal[True]
+    stopped: Literal[True]
     reason: Literal["model_error", "harness_error", "harness_install", "harness_signin", "child_exit", "refused", "setup", "protocol", "platform", "limit", "no_answer", "model_not_answering", "workflow_failed", "internal"]
     turn_error: Literal[True]
     phase: Literal["runner_claimed", "model_note", "computer_starting", "computer_ready", "computer_kept", "computer_replaced", "computer_replaced_folder_kept", "computer_held", "computer_replaced_note", "cap_near", "free_limit_near", "browsers_released", "browsers_unreleased", "folder_sync_failed", "folder_sync_landed", "cap_raised", "approval", "handed_back", "output_retry", "continue", "output_continue", "background_ended", "approval_declined"]
@@ -12847,6 +12863,7 @@ class Features(_FeaturesRequired, total=False):
     tool_quotas: bool
     run_tool_denies: bool
     tool_quota_check: bool
+    cancel_at_once: bool
     message_check: bool
     run_onepassword: bool
     empty_run_secrets: bool
@@ -12863,6 +12880,7 @@ class Features(_FeaturesRequired, total=False):
     files_from_run: bool
     existing_computer: bool
     run_files_incomplete: bool
+    computer_wait: bool
     run_mcp_grants: bool
     media_program: bool
     inline_media_program: bool
@@ -17075,7 +17093,7 @@ OPERATIONS: dict[str, Operation] = {
     "bindSourceTool": Operation(method="POST", path="/agents/{agent_id}/source/tools", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "connectNative": Operation(method="POST", path="/native/connect", path_params=(), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "createAgent": Operation(method="POST", path="/agents", path_params=(), multi_segment=(), query=(), headers=("Idempotency-Key",), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
-    "deleteAgent": Operation(method="DELETE", path="/agents/{agent_id}", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="none", secret=False, public_fields=(), tagged=False),
+    "deleteAgent": Operation(method="DELETE", path="/agents/{agent_id}", path_params=("agent_id",), multi_segment=(), query=("copies",), headers=(), body=None, answer="none", secret=False, public_fields=(), tagged=False),
     "deleteAgentArchil": Operation(method="DELETE", path="/agents/{agent_id}/archil", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "disconnectNative": Operation(method="POST", path="/agents/{agent_id}/native/disconnect", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "discoverNative": Operation(method="POST", path="/native/discover", path_params=(), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
@@ -17250,13 +17268,13 @@ OPERATIONS: dict[str, Operation] = {
     "listRollouts": Operation(method="GET", path="/rollouts", path_params=(), multi_segment=(), query=("after", "limit", "agent", "since"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "answerApproval": Operation(method="POST", path="/runs/{run_id}/approvals/{approval_id}", path_params=("run_id", "approval_id"), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="none", secret=False, public_fields=(), tagged=False),
     "archiveRun": Operation(method="POST", path="/runs/{run_id}/archive", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
-    "cancelRun": Operation(method="POST", path="/runs/{run_id}/cancel", path_params=("run_id",), multi_segment=(), query=("last_message_id",), headers=("Idempotency-Key",), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "cancelRun": Operation(method="POST", path="/runs/{run_id}/cancel", path_params=("run_id",), multi_segment=(), query=("last_message_id", "at_once"), headers=("Idempotency-Key",), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getRunChanges": Operation(method="GET", path="/runs/{run_id}/changes", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "callRunComputer": Operation(method="POST", path="/runs/{run_id}/computer/call", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "releaseRunComputer": Operation(method="POST", path="/runs/{run_id}/computer/release", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=False, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "createInlineRun": Operation(method="POST", path="/runs", path_params=(), multi_segment=(), query=(), headers=("Idempotency-Key", "AgentRun-Replay-Only", "AgentRun-Fetch-Group", "AgentRun-Browser-Sends", "AgentRun-Browser-Sends-Note"), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "createRunComputerViewer": Operation(method="POST", path="/runs/{run_id}/computer/viewer", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=False, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
-    "deleteRun": Operation(method="DELETE", path="/runs/{run_id}", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=None, answer="none", secret=False, public_fields=(), tagged=False),
+    "deleteRun": Operation(method="DELETE", path="/runs/{run_id}", path_params=("run_id",), multi_segment=(), query=("copies",), headers=(), body=None, answer="none", secret=False, public_fields=(), tagged=False),
     "endKeptComputer": Operation(method="POST", path="/runs/{run_id}/kept-computer/end", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "getRunExport": Operation(method="GET", path="/runs/{run_id}/export", path_params=("run_id",), multi_segment=(), query=("restore",), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listRunFiles": Operation(method="GET", path="/runs/{run_id}/files", path_params=("run_id",), multi_segment=(), query=("cut",), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
@@ -17352,9 +17370,9 @@ class AgentsResource(Group):
         """Create an agent home (POST /agents)."""
         return self._call("createAgent", (), body, {"Idempotency-Key": idempotency_key}, timeout=timeout)
 
-    def delete_agent(self, agent_id: str, *, timeout: float | None = None) -> None:
+    def delete_agent(self, agent_id: str, *, copies: Literal["delete"] | None = None, timeout: float | None = None) -> None:
         """Delete an agent another system owns, or purge an archived agent made here (DELETE /agents/{agent_id})."""
-        return self._call("deleteAgent", (agent_id,), None, None, timeout=timeout)
+        return self._call("deleteAgent", (agent_id,), None, {"copies": copies}, timeout=timeout)
 
     def delete_agent_archil(self, agent_id: str, *, timeout: float | None = None) -> DeleteAgentArchilResponse:
         """Remove an agent's own Archil disk, and everything on it (DELETE /agents/{agent_id}/archil)."""
@@ -18088,9 +18106,9 @@ class RunsResource(Group):
         """Archive the run: hidden from the lists, kept with its history (POST /runs/{run_id}/archive)."""
         return self._call("archiveRun", (run_id,), None, None, timeout=timeout)
 
-    def cancel(self, run_id: str, *, idempotency_key: str | None = None, last_message_id: str | None = None, timeout: float | None = None) -> CancelRunResponse:
+    def cancel(self, run_id: str, *, idempotency_key: str | None = None, last_message_id: str | None = None, at_once: bool | None = None, timeout: float | None = None) -> CancelRunResponse:
         """End the run (POST /runs/{run_id}/cancel)."""
-        return self._call("cancelRun", (run_id,), None, {"Idempotency-Key": idempotency_key, "last_message_id": last_message_id}, timeout=timeout)
+        return self._call("cancelRun", (run_id,), None, {"Idempotency-Key": idempotency_key, "last_message_id": last_message_id, "at_once": at_once}, timeout=timeout)
 
     def changes(self, run_id: str, *, timeout: float | None = None) -> GetRunChangesResponse:
         """What a run changed in files, step by step (GET /runs/{run_id}/changes)."""
@@ -18112,9 +18130,9 @@ class RunsResource(Group):
         """Mint a link to the run's live view for the backend's user (POST /runs/{run_id}/computer/viewer)."""
         return self._call("createRunComputerViewer", (run_id,), body, None, timeout=timeout)
 
-    def delete(self, run_id: str, *, timeout: float | None = None) -> None:
+    def delete(self, run_id: str, *, copies: Literal["delete"] | None = None, timeout: float | None = None) -> None:
         """Purge a run's content and keep its cost (DELETE /runs/{run_id})."""
-        return self._call("deleteRun", (run_id,), None, None, timeout=timeout)
+        return self._call("deleteRun", (run_id,), None, {"copies": copies}, timeout=timeout)
 
     def end_kept_computer(self, run_id: str, body: EndKeptComputerBody, *, timeout: float | None = None) -> EndKeptComputerResponse:
         """End a kept computer (POST /runs/{run_id}/kept-computer/end)."""

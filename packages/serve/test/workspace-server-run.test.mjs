@@ -199,6 +199,8 @@ test("What the server keeps for an agent lies in a folder of its own.", async t 
   const key = runKey("agent-1", "run-1").replace(/work$/, "sync.json");
   await store.settings.put("archil.server-files." + DISK, { switched: true });
   disk.files.set(key, Buffer.from("old"));
+  await assert.rejects(runFolderStore(store, await store.runs.get("run-1"), options), /could not be determined from its launch/);
+  t.mock.method(store.runs, "launch", async () => ({ body: { input: {}, title: "Test", place: { mode: "runner" } } }));
   const folder = await runFolderStore(store, await store.runs.get("run-1"), options);
   const meta = { modes: { file: 0o755 }, links: {} };
   assert.equal((await folder.meta(meta)).ok, true);

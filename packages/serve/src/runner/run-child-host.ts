@@ -198,6 +198,7 @@ import { servesOthers } from "../serves-others.js";
 import { KNOWS_NOTHING } from "../claude-skill-args.js";
 import { traceFailure } from "./loop-trace.js";
 import { serveFile, servePath } from "../serve-file.js";
+import type { PassingRefusal } from "../computer-capacity.js";
 import { BROWSER_NO_PERSON_KEY } from "../browser-no-person.js";
 
 /** The image's helper that starts a run's process as its slot's uid (packages/serve/runas). */
@@ -1088,6 +1089,8 @@ interface ClaimReads {
   readonly handBack?: () => Promise<void>;
   /** LoopDeps.passOn: told when the run's computer is served another daemon than this runner's. */
   readonly passOn?: () => Promise<boolean>;
+  /** LoopDeps.waitForComputer: told when the run's computer is refused at its first call. */
+  readonly waitForComputer?: () => Promise<boolean>;
   /** ComputerForClaimDeps.onPauseWait, for the run's own computer. */
   readonly onPauseWait?: (waiting: boolean) => void;
   /** ComputerForClaimDeps.onComputerSilent, for the run's own computer. */
@@ -1974,6 +1977,9 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
           ...(computeLedgers ? { compute: { ...computeLedgers, env: deps.env ?? {} } } : {}),
           ...(typeof ask.stopRun === "function" ? { stopRun: async (words: string) => void (await ask.stopRun!(String(words))) } : {}),
           ...(reads.passOn ? { passOn: reads.passOn } : {}),
+          ...(reads.waitForComputer ? { waitForComputer: reads.waitForComputer } : {}),
+          ...(typeof ask.refusedLast === "function" ? { refusedLast: async () => (await ask.refusedLast!()) === true } : {}),
+          ...(typeof ask.onRefused === "function" ? { onRefused: async (words: string, reason: PassingRefusal, calls: readonly string[]) => void (await ask.onRefused!(words, reason, calls)) } : {}),
           ...(reads.onPauseWait ? { onPauseWait: reads.onPauseWait } : {}),
           ...(reads.onComputerSilent ? { onComputerSilent: reads.onComputerSilent } : {}),
           ...(typeof ask.turnedOff === "string" ? { turnedOff: ask.turnedOff } : {}),
@@ -2968,7 +2974,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         // run on a sandbox), the same way (fd 6): the one address its hand-over names.
         const front = runAttachCliOf(launch.harness ?? harnessOfBody(revision.body as { harness?: string }), revision.body, launch.place, launch.existingComputer !== undefined) ? await openRunViewer(deps, claim.runId, log, "attach front") : undefined;
         mark("runner.viewer", at);
-        const heldSide = isolatedHeldFor({ ...deps, env: claimEnv, resultCheck, claimedPlane: capped.plane }, { claim, run: runRow, launch, revision, claimed: gatewayKey ? withGatewayKey(claimed, gatewayKey) : claimed, signal: loopDeps.signal, ...(loopDeps.claimGone ? { claimGone: loopDeps.claimGone } : {}), stopped: AbortSignal.any([loopDeps.signal, personStop.signal]), mailStop, login, ...(onepasswordRead ? { onepassword: onepasswordRead } : {}), ...(loopDeps.incarnation ? { incarnation: loopDeps.incarnation } : {}), ...(loopDeps.handBack ? { handBack: loopDeps.handBack } : {}), ...(loopDeps.passOn ? { passOn: loopDeps.passOn } : {}), onPauseWait: (waiting) => { waitsForPause = waiting; loopDeps.heldForClients?.(handable()); }, onComputerSilent: (since) => { liveSaid.silent(since); loopDeps.live?.(liveSaid.read); }, ...(viewer ? { viewer: viewer.at } : {}), ...(front ? { front: front.at } : {}), ...(isolation.kind === "uid" && slot !== undefined ? { slotUid: slotId(slot) } : {}), archil: archilBegun, ...claimFlushBounds(loopDeps) }, cut, log, bigs);
+        const heldSide = isolatedHeldFor({ ...deps, env: claimEnv, resultCheck, claimedPlane: capped.plane }, { claim, run: runRow, launch, revision, claimed: gatewayKey ? withGatewayKey(claimed, gatewayKey) : claimed, signal: loopDeps.signal, ...(loopDeps.claimGone ? { claimGone: loopDeps.claimGone } : {}), stopped: AbortSignal.any([loopDeps.signal, personStop.signal]), mailStop, login, ...(onepasswordRead ? { onepassword: onepasswordRead } : {}), ...(loopDeps.incarnation ? { incarnation: loopDeps.incarnation } : {}), ...(loopDeps.handBack ? { handBack: loopDeps.handBack } : {}), ...(loopDeps.passOn ? { passOn: loopDeps.passOn } : {}), ...(loopDeps.waitForComputer ? { waitForComputer: loopDeps.waitForComputer } : {}), onPauseWait: (waiting) => { waitsForPause = waiting; loopDeps.heldForClients?.(handable()); }, onComputerSilent: (since) => { liveSaid.silent(since); loopDeps.live?.(liveSaid.read); }, ...(viewer ? { viewer: viewer.at } : {}), ...(front ? { front: front.at } : {}), ...(isolation.kind === "uid" && slot !== undefined ? { slotUid: slotId(slot) } : {}), archil: archilBegun, ...claimFlushBounds(loopDeps) }, cut, log, bigs);
         // A run's end asks for this claim's ledger writes before it reads its late stop (LoopDeps.ledgerSettled), and its
         // end commit asks again (journalTarget): the two waits share one release margin (endLedgerWaits), so a write that
         // outlasted the first gets no second whole margin, and the end's reads between them take none of it.

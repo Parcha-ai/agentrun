@@ -1218,7 +1218,7 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
       }
       // Limited below the output it asked by what was left of the cap (ModelTicket.capCut): an answer cut there was cut by
       // the cap, which a harness that keeps no cut of its own (pi) reads back from here (serve's loop.ts cutOf).
-      if (ticket?.capCut) data.capCut = { capUsd: ticket.capCut.capUsd, raiseToUsd: ticket.capCut.raiseToUsd };
+      if (ticket?.capCut) data.capCut = { capUsd: ticket.capCut.capUsd, raiseToUsd: ticket.capCut.raiseToUsd, ...(ticket.capCut.limit === "turn" ? { limit: ticket.capCut.limit } : {}) };
       // Billed past the bound its hold was priced on: told with its end, for the host's warn line, here or, its write
       // refused, by the next booking that writes it (handoffs). Its booking is as above.
       const holdShort = holdShortOf(usage, flight, hold, plan || free);

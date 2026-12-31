@@ -80,6 +80,9 @@ export interface AgentDeleteHost {
    *  Archil disk stays (a run's purge, or its agent's), so its own folder on that disk is deleted there too; with an
    *  external agent's delete that disk went whole. */
   forgetRun(agentId: string, runId: string, alone: boolean): Promise<void>;
+  /** Asked before anything is deleted, with every run the delete takes: refuses while an import's copy of one stands. The
+   *  copies such a page makes meanwhile are forgetRun's to refuse. Absent: the DELETE said that the copies go too. */
+  refuseCopied?(runIds: readonly string[]): Promise<void>;
   /** Run `runId`'s mark that a claim left something behind (runner/cli-run-spec.ts markLeft), once its purge committed:
    *  until then the run can take a follow-up, whose claim reads it. */
   forgetLeftMark(runId: string): Promise<void>;
@@ -111,6 +114,7 @@ const isFinal = (state: RunState) => (FINAL_STATES as readonly RunState[]).inclu
 /** Deletes agent `agentId` (another system's, as the route checked) in the three steps above. Throws ApiError
  *  runs_in_flight while a run of it is not final by the wait's end, learning_busy while its learning refuses. */
 export async function deleteExternalAgent(host: AgentDeleteHost, agentId: string): Promise<void> {
+  await host.refuseCopied?.((await host.store.runs.every(agentId)).map((run) => run.id));
   // 1. No new run, then none in flight.
   await host.refuse(agentId);
   await stopRuns(host, agentId);
@@ -151,6 +155,7 @@ export async function purgeAgent(host: AgentDeleteHost, agentId: string): Promis
   const ids = new Set(runs.map(run => run.id));
   for (const run of runs) await madeFromAll(host, run.id, ids);
   await checkUsage(host, [...ids]);
+  await host.refuseCopied?.([...ids]);
   // Marked before anything goes, and kept until its tombstone is written: a purge stopped part way leaves the agent
   // refusing an unarchive and every write (server.ts agentWrite) until a DELETE finishes it.
   await host.store.settings.put(purgingKey(agentId), true);
@@ -251,6 +256,7 @@ export async function purgeRun(host: AgentDeleteHost, runId: string): Promise<vo
   const live = await liveOf(host, [run, ...made]);
   if (live.length) throw notFinal(runId, live);
   await checkUsage(host, [runId, ...made.map(one => one.id)]);
+  await host.refuseCopied?.([runId, ...made.map(one => one.id)]);
   await endLearningWork(host, runId);
   for (const one of made) await purgeOneOrRefuse(host, one.agentId, one.id, runId, true);
   await host.at?.("run_made_from_gone", runId);

@@ -1201,6 +1201,10 @@ export type Run = {
     calls: number;
   }>;
   after_message_id?: string | null;
+  saving?: {
+    state: "saving";
+    since: string;
+  };
   folder_sync_failed?: {
     reason: "timeout" | "computer_gone" | "failed";
     message: string;
@@ -1226,6 +1230,11 @@ export type Run = {
   }>;
   input?: Record<string, unknown> | null;
   file_ids?: Array<string>;
+  computer_wait?: {
+    reason: "capacity" | "unreached" | "rate_limited";
+    since: string;
+    next_try_at: string;
+  };
   one_file_system?: string;
   not_exportable?: string;
   warnings?: Array<InputIssue>;
@@ -1989,6 +1998,7 @@ export type TimelineRow = {
   paused?: true;
   refused?: true;
   interrupted?: true;
+  stopped?: true;
   reason?: "model_error" | "harness_error" | "harness_install" | "harness_signin" | "child_exit" | "refused" | "setup" | "protocol" | "platform" | "limit" | "no_answer" | "model_not_answering" | "workflow_failed" | "internal";
   turn_error?: true;
   phase?: "runner_claimed" | "model_note" | "computer_starting" | "computer_ready" | "computer_kept" | "computer_replaced" | "computer_replaced_folder_kept" | "computer_held" | "computer_replaced_note" | "cap_near" | "free_limit_near" | "browsers_released" | "browsers_unreleased" | "folder_sync_failed" | "folder_sync_landed" | "cap_raised" | "approval" | "handed_back" | "output_retry" | "continue" | "output_continue" | "background_ended" | "approval_declined";
@@ -2385,6 +2395,7 @@ export type Features = {
   tool_quotas?: boolean;
   run_tool_denies?: boolean;
   tool_quota_check?: boolean;
+  cancel_at_once?: boolean;
   message_check?: boolean;
   run_onepassword?: boolean;
   empty_run_secrets?: boolean;
@@ -2401,6 +2412,7 @@ export type Features = {
   files_from_run?: boolean;
   existing_computer?: boolean;
   run_files_incomplete?: boolean;
+  computer_wait?: boolean;
   run_mcp_grants?: boolean;
   media_program?: boolean;
   inline_media_program?: boolean;
@@ -2685,6 +2697,9 @@ export interface CreateAgentParams {
 export type CreateAgentResponse = Agent;
 
 /** Delete an agent another system owns, or purge an archived agent made here (DELETE /agents/{agent_id}). */
+export interface DeleteAgentParams {
+  copies?: "delete";
+}
 
 /** Remove an agent's own Archil disk, and everything on it (DELETE /agents/{agent_id}/archil). */
 export type DeleteAgentArchilResponse = {
@@ -7294,6 +7309,7 @@ export type ArchiveRunResponse = Record<string, unknown>;
 /** End the run (POST /runs/{run_id}/cancel). */
 export interface CancelRunParams {
   last_message_id?: string;
+  at_once?: boolean;
   "Idempotency-Key"?: string;
 }
 export type CancelRunResponse = CancelResult;
@@ -7363,6 +7379,9 @@ export type CreateRunComputerViewerResponse = {
 };
 
 /** Purge a run's content and keep its cost (DELETE /runs/{run_id}). */
+export interface DeleteRunParams {
+  copies?: "delete";
+}
 
 /** End a kept computer (POST /runs/{run_id}/kept-computer/end). */
 export type EndKeptComputerBody = {
@@ -10595,7 +10614,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   bindSourceTool: {"method":"POST","path":"/agents/{agent_id}/source/tools","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   connectNative: {"method":"POST","path":"/native/connect","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   createAgent: {"method":"POST","path":"/agents","pathParams":[],"multiSegment":[],"query":[],"headers":["Idempotency-Key"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
-  deleteAgent: {"method":"DELETE","path":"/agents/{agent_id}","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"none","secret":false,"publicFields":[],"tagged":false},
+  deleteAgent: {"method":"DELETE","path":"/agents/{agent_id}","pathParams":["agent_id"],"multiSegment":[],"query":["copies"],"headers":[],"body":null,"answer":"none","secret":false,"publicFields":[],"tagged":false},
   deleteAgentArchil: {"method":"DELETE","path":"/agents/{agent_id}/archil","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   disconnectNative: {"method":"POST","path":"/agents/{agent_id}/native/disconnect","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   discoverNative: {"method":"POST","path":"/native/discover","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -10770,13 +10789,13 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   listRollouts: {"method":"GET","path":"/rollouts","pathParams":[],"multiSegment":[],"query":["after","limit","agent","since"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   answerApproval: {"method":"POST","path":"/runs/{run_id}/approvals/{approval_id}","pathParams":["run_id","approval_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"none","secret":false,"publicFields":[],"tagged":false},
   archiveRun: {"method":"POST","path":"/runs/{run_id}/archive","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
-  cancelRun: {"method":"POST","path":"/runs/{run_id}/cancel","pathParams":["run_id"],"multiSegment":[],"query":["last_message_id"],"headers":["Idempotency-Key"],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  cancelRun: {"method":"POST","path":"/runs/{run_id}/cancel","pathParams":["run_id"],"multiSegment":[],"query":["last_message_id","at_once"],"headers":["Idempotency-Key"],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getRunChanges: {"method":"GET","path":"/runs/{run_id}/changes","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   callRunComputer: {"method":"POST","path":"/runs/{run_id}/computer/call","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   releaseRunComputer: {"method":"POST","path":"/runs/{run_id}/computer/release","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":false,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   createInlineRun: {"method":"POST","path":"/runs","pathParams":[],"multiSegment":[],"query":[],"headers":["Idempotency-Key","AgentRun-Replay-Only","AgentRun-Fetch-Group","AgentRun-Browser-Sends","AgentRun-Browser-Sends-Note"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   createRunComputerViewer: {"method":"POST","path":"/runs/{run_id}/computer/viewer","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":false,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
-  deleteRun: {"method":"DELETE","path":"/runs/{run_id}","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"none","secret":false,"publicFields":[],"tagged":false},
+  deleteRun: {"method":"DELETE","path":"/runs/{run_id}","pathParams":["run_id"],"multiSegment":[],"query":["copies"],"headers":[],"body":null,"answer":"none","secret":false,"publicFields":[],"tagged":false},
   endKeptComputer: {"method":"POST","path":"/runs/{run_id}/kept-computer/end","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getRunExport: {"method":"GET","path":"/runs/{run_id}/export","pathParams":["run_id"],"multiSegment":[],"query":["restore"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listRunFiles: {"method":"GET","path":"/runs/{run_id}/files","pathParams":["run_id"],"multiSegment":[],"query":["cut"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -10871,8 +10890,8 @@ export function resources(call: Call) {
       connectNative: (body: ConnectNativeBody, options?: RequestOptions): Promise<ConnectNativeResponse> => call("connectNative", [], body, undefined, options),
       /** Create an agent home (POST /agents). */
       create: (body: CreateAgentBody, params?: CreateAgentParams, options?: RequestOptions): Promise<CreateAgentResponse> => call("createAgent", [], body, params, options),
-      /** Delete an agent another system owns, or purge an archived agent made here (DELETE /agents/{agent_id}). */
-      deleteAgent: (agentId: string, options?: RequestOptions): Promise<void> => call("deleteAgent", [agentId], undefined, undefined, options),
+      /** Delete an agent another system owns, or purge an archived agent made here (DELETE /agents/{agent_id}). Its second argument may be the options, as it was before it took parameters. */
+      deleteAgent: (agentId: string, params?: DeleteAgentParams | RequestOptions, options?: RequestOptions): Promise<void> => call("deleteAgent", [agentId], undefined, ...paramsOrOptions(params, options, ["copies"])),
       /** Remove an agent's own Archil disk, and everything on it (DELETE /agents/{agent_id}/archil). */
       deleteAgentArchil: (agentId: string, options?: RequestOptions): Promise<DeleteAgentArchilResponse> => call("deleteAgentArchil", [agentId], undefined, undefined, options),
       /** Disconnect future native jobs while retaining source configuration and history (POST /agents/{agent_id}/native/disconnect). */
@@ -11234,7 +11253,7 @@ export function resources(call: Call) {
       /** Archive the run: hidden from the lists, kept with its history (POST /runs/{run_id}/archive). */
       archive: (runId: string, options?: RequestOptions): Promise<ArchiveRunResponse> => call("archiveRun", [runId], undefined, undefined, options),
       /** End the run (POST /runs/{run_id}/cancel). Its second argument may be the options, as it was before it took parameters. */
-      cancel: (runId: string, params?: CancelRunParams | RequestOptions, options?: RequestOptions): Promise<CancelRunResponse> => call("cancelRun", [runId], undefined, ...paramsOrOptions(params, options, ["last_message_id","Idempotency-Key"])),
+      cancel: (runId: string, params?: CancelRunParams | RequestOptions, options?: RequestOptions): Promise<CancelRunResponse> => call("cancelRun", [runId], undefined, ...paramsOrOptions(params, options, ["last_message_id","at_once","Idempotency-Key"])),
       /** What a run changed in files, step by step (GET /runs/{run_id}/changes). */
       changes: (runId: string, options?: RequestOptions): Promise<GetRunChangesResponse> => call("getRunChanges", [runId], undefined, undefined, options),
       /** Send a run's computer one protocol call (POST /runs/{run_id}/computer/call). */
@@ -11245,8 +11264,8 @@ export function resources(call: Call) {
       createInlineRun: (body: CreateInlineRunBody, params?: CreateInlineRunParams, options?: RequestOptions): Promise<CreateInlineRunResponse> => call("createInlineRun", [], body, params, options),
       /** Mint a link to the run's live view for the backend's user (POST /runs/{run_id}/computer/viewer). */
       createRunComputerViewer: (runId: string, body?: CreateRunComputerViewerBody, options?: RequestOptions): Promise<CreateRunComputerViewerResponse> => call("createRunComputerViewer", [runId], body, undefined, options),
-      /** Purge a run's content and keep its cost (DELETE /runs/{run_id}). */
-      delete: (runId: string, options?: RequestOptions): Promise<void> => call("deleteRun", [runId], undefined, undefined, options),
+      /** Purge a run's content and keep its cost (DELETE /runs/{run_id}). Its second argument may be the options, as it was before it took parameters. */
+      delete: (runId: string, params?: DeleteRunParams | RequestOptions, options?: RequestOptions): Promise<void> => call("deleteRun", [runId], undefined, ...paramsOrOptions(params, options, ["copies"])),
       /** End a kept computer (POST /runs/{run_id}/kept-computer/end). */
       endKeptComputer: (runId: string, body: EndKeptComputerBody, options?: RequestOptions): Promise<EndKeptComputerResponse> => call("endKeptComputer", [runId], body, undefined, options),
       /** An ended run as a share bundle, every string cut (GET /runs/{run_id}/export). */

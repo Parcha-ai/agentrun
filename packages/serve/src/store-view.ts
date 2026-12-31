@@ -87,6 +87,7 @@ import { allowancesUsedOf, type BookedSpend, bookedDecisionsOf, bookedSpend, cli
 import { journalEmpty, journalRecords, recordOf, sessionEntriesOf } from "./runner/journal-reader.js";
 import { capNowOf, type EndData, HELD_FOR_CLIENTS, HOLD_TURN, KINDS, loweringOf, paneBudgetNowOf, PANE_TURN, planLimitNowOf, toolCalls } from "./runner/journal-kinds.js";
 import { type FailureCause, isFailureCause } from "./runner/failure-cause.js";
+import { computerWaitOf } from "./runner/computer-journal.js";
 import { agentEntriesOf } from "./runner/loop.js";
 import { builtinHarness } from "./harness-table.js";
 import { wireName } from "./catalog.js";
@@ -113,7 +114,7 @@ import { computerAsk as computerAskOf, COMPUTER_HANDOVER_KIND, holdFinishingIn }
 import { heldIn } from "./computer-held.js";
 import type { PendingAsk } from "./browser-person.js";
 import { approvalsOf, type Approvals } from "./approvals.js";
-import { type Command, FINAL_STATES, type KeptListing, lastMessageId, type RunListing, type RunRow, stopHolds, stoppedByPerson, type Store } from "./store/store.js";
+import { type Command, FINAL_STATES, type KeptListing, lastMessageId, type RunListing, type RunRow, stopHolds, stoppedByPerson, type Store, TOLD_AT_NEXT_OPENING } from "./store/store.js";
 import { LISTING_HELD, LISTING_KEYED } from "./store/schema.js";
 import { createHash } from "node:crypto";
 import { type RecordingView, shownRecordings } from "./run-recordings.js";
@@ -128,6 +129,7 @@ import { factoryChildren, factoryGithub, factoryLastActivity, factoryObservation
 import { ByteLru } from "./byte-lru.js";
 import { endRepairKey, endRepairMarkOf, endRepairStateOf } from "./runner/end-repair.js";
 import { appliedPause, pauseState, type PauseState } from "./run-pause-state.js";
+import { savesSince } from "./workspace/computer-kept.js";
 
 /** What the store-backed view needs beside the store: where its console lives, every secret it never shows (read now, so
  *  one rotated is cut at once), and the agents' saved sign-ins (for the handed-pointer cut). The server passes the same it
@@ -1459,6 +1461,7 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
   // while the run's sign-in can't be read back.
   const ownOutput = row.kind === "workflow" || launch?.mediaProgram ? output : status === "completed" && structured && "value" in structured ? structured.value : null;
   const served = part === "view";
+  const savesFrom = served && run.folderSyncFailed ? await savesSince(store.settings, run.runRow, await store.sealedKeys.clock()) : undefined;
   const servedOutput = served && !unshown && ownOutput !== null && ownOutput !== undefined ? outputOnce(store, runId, ownOutput, values, run.since) : null;
   // A run its cap ended once its cost passed it (spend_cap_reached) keeps the answer it paid for, as main kept it: the
   // response that crossed the cap was answered and billed, so its text is the run's answer, cut as it came. So does a run
@@ -1525,6 +1528,9 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
   // A run looking back reads its job's end, and is settled only once its look-back's end is in.
   const settled = terminal && ended && !run.lookingBack;
 
+  // A run no runner may take yet: its journal says whether it waits for a computer.
+  const waits = served && runRow.state === "running" && runRow.runner === null && runRow.backoffUntil !== null && runRow.backoffUntil > (deps.now ?? Date.now)()
+    ? await computerWaitOf(store.readJournal(runId, SERVED_JOURNAL), runRow.backoffUntil, BACKGROUND_CONTEXT) : undefined;
   const holds = await showsPlace(store, runId, runRow.labels, STAYING.some((kind) => launch?.deviceAnswers?.includes(kind) || launch?.toldAnswers?.includes(kind))) ?? ((await filesUnfinished(store, runId, launch)) ? FILES_INCOMPLETE : undefined);
   return {
     ...(run.cli_learning && !unshown ? {cli_learning:redactedOutput(run.cli_learning,values)}:{}),
@@ -1555,6 +1561,7 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
     // value offers no input back), for a withheld run, and for one whose launch holds no input object.
     input: served && !unshown && isObject(launch?.input) && (await inputWhole(store, runId, launch?.input, values, run.since)) && (await personClean(store, runId, launch?.input, run.since)) ? launch?.input : null,
     file_ids: [...(launch?.files ?? [])],
+    ...(waits ? { computer_wait: waits } : {}),
     ...(launch?.oneFileSystem ? { one_file_system: launch.oneFileSystem } : launch?.oneFileSystemUnread ? { one_file_system: "unknown" as const } : {}),
     ...(holds ? { not_exportable: holds } : {}),
     place: launch?.place ?? { mode: "runner" },
@@ -1580,6 +1587,7 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
     ...budgetStopOf(status, run.windDown),
     // The paid calls it went on without, on a run no raise will come to (paidrefused/1): no wind-down for its cap.
     paid_calls_refused: run.paidCallsRefused,
+    ...(savesFrom === undefined ? {} : { saving: { state: "saving", since: iso(savesFrom) } }),
     // The newest final copy of its folder that did not land (foldersync/1): its status and result stay the run's own.
     ...(run.folderSyncFailed ? { folder_sync_failed: run.folderSyncFailed } : {}),
     // The messages it refused after their 202 said they were written (refusedMessagesOf), on the run read alone: each reason
@@ -1853,7 +1861,7 @@ export const REFUSED_WITHHELD = "The run refused this message before taking it."
 export function refusedMessagesOf(commands: readonly Command[], words: (text: string) => string): RefusedMessage[] {
   const refused: RefusedMessage[] = [];
   for (const command of commands) {
-    if (!isObject(command.body) || command.refused === null) continue;
+    if (!isObject(command.body) || command.refused === null || command.refused === TOLD_AT_NEXT_OPENING) continue;
     if (command.kind !== "steer" && !(command.kind === "deny" && command.body.by === "message")) continue;
     const id = command.body.message_id;
     if (typeof id !== "string" || !id) continue;

@@ -19,7 +19,9 @@
  *   (`FAKE_CODEX_STEER=reject` refuses every steer, as Codex does once a
  *   turn has ended; `FAKE_CODEX_STEER=late` records none before the turn's
  *   end on an error, as Codex does with one taken as its request fails;
- *   `FAKE_CODEX_STEER=lost` takes one and never records it);
+ *   `FAKE_CODEX_STEER=lost` takes one and never records it;
+ *   `FAKE_CODEX_STEER=next` drops the model request that is out for one,
+ *   records it and asks again at once, as Codex does);
  * - `thread/inject_items` appends `response_item` lines;
  * - closing stdin mid-turn writes `turn_aborted`, kills the running command
  *   and exits (its VM, or Codex's own shutdown, would take it).
@@ -294,8 +296,10 @@ let asksNoMore = false;
 
 async function modelTurn(turnId) {
   let retries = 0;
-  for (;;) {
+  for (let first = true; ; first = false) {
     if (asksNoMore) await new Promise(() => {});
+    // A turn's first request holds its own message alone.
+    if (!first) for (const [id, text] of active?.next.splice(0) ?? []) userMessage(turnId, id, text);
     // This request holds every steer recorded so far.
     active?.steers.splice(0);
     const input = thread.lines.filter((l) => l.type === 'response_item').map((l) => l.payload);
@@ -304,17 +308,21 @@ async function modelTurn(turnId) {
     // With `FAKE_CODEX_CUT=drop` a `turn/interrupt` mid-answer drops the request, as Codex does: the turn ends there, and no
     // line of the cut answer is written.
     const cut = new AbortController();
+    const steered = new AbortController();
+    const signal = AbortSignal.any([cut.signal, steered.signal]);
+    if (active) active.askAgain = () => steered.abort();
     if (active && process.env.FAKE_CODEX_CUT === 'drop') active.cut = () => cut.abort();
     const res = await fetch(`${modelBase()}/responses`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', accept: 'text/event-stream', authorization: `Bearer ${modelKey()}`, originator: 'codex_cli_rs', version: '0.160.0', session_id: thread.id },
       body: JSON.stringify({ model: modelId(), input, tools, stream: true, store: false }),
-      signal: cut.signal,
+      signal,
     }).catch((error) => {
-      if (cut.signal.aborted) return undefined;
+      if (signal.aborted) return undefined;
       throw error;
     });
-    if (!res) return INTERRUPTED;
+    if (cut.signal.aborted) return INTERRUPTED;
+    if (!res) continue;
     if (!res.ok || !res.body) throw new Error(`the model answered ${res.status}`);
     if (owed) {
       write('response_item', owed);
@@ -367,9 +375,10 @@ async function modelTurn(turnId) {
       }
     }
     } catch (error) {
-      if (!cut.signal.aborted) throw error;
+      if (!signal.aborted) throw error;
     }
     if (cut.signal.aborted) return INTERRUPTED;
+    if (steered.signal.aborted && !completed) continue;
     if (incomplete || failed !== undefined) {
       // As Codex 0.164 does: an incomplete response is a stream error ("Incomplete response returned, reason: ..."), retried
       // after a backoff up to its stream retries; a turn/interrupt meanwhile ends the turn there, interrupted. The answer's
@@ -413,7 +422,7 @@ async function modelTurn(turnId) {
     write('response_item', { type: 'message', role: 'assistant', content: [{ type: 'output_text', text }] });
     notify('item/completed', { threadId: thread.id, turnId, item: { type: 'agentMessage', id: itemId, text } });
     // As Codex does, a turn whose last answer a steer came beside asks once more, with the steer.
-    if (active?.steers.length && !active.interrupted) continue;
+    if ((active?.steers.length || active?.next.length) && !active.interrupted) continue;
     return text;
   }
 }
@@ -856,7 +865,7 @@ async function handle(m) {
       const turnId = randomUUID();
       // A turn with no input asks the model with the thread as it stands.
       const text = p.input?.length ? p.input.map((i) => i.text ?? '').join('\n') : undefined;
-      active = { id: turnId, steers: [], late: [] };
+      active = { id: turnId, steers: [], late: [], next: [] };
       reply({ turn: { id: turnId, status: 'inProgress', items: [] } });
       return void runTurn(turnId, p.clientUserMessageId, text).catch((err) => {
         // As Codex ends a turn on an error it won't retry (a 4xx from its provider): the error, then the turn, failed.
@@ -874,6 +883,10 @@ async function handle(m) {
       if (!active || p.expectedTurnId !== active.id || process.env.FAKE_CODEX_STEER === 'reject') return fail(-32600, 'no active turn to steer');
       const text = (p.input ?? []).map((i) => i.text ?? '').join('\n');
       if (process.env.FAKE_CODEX_STEER === 'late') active.late.push([p.clientUserMessageId, text]);
+      else if (process.env.FAKE_CODEX_STEER === 'next') {
+        active.next.push([p.clientUserMessageId, text]);
+        active.askAgain?.();
+      }
       else if (process.env.FAKE_CODEX_STEER !== 'lost') {
         userMessage(active.id, p.clientUserMessageId, text);
         active.steers.push(text);

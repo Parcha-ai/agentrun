@@ -1094,7 +1094,7 @@ const capCutAnswer = (words: (cut: CapCut, outputTokens: number | undefined) => 
   const say = (outputTokens: number | undefined) => {
     const asked = cutAsked(cut, streamed, request.body);
     try {
-      request.cutSaid?.({ ...(outputTokens === undefined ? {} : { outputTokens }), capUsd: asked.capUsd, raiseToUsd: asked.raiseToUsd });
+      request.cutSaid?.({ ...(outputTokens === undefined ? {} : { outputTokens }), ...asked });
     } catch {
       /* only the log line: the answer ends in its words */
     }

@@ -85,7 +85,7 @@ async function runOnce(t, text, end, result) {
   // Each message is stamped when it was written (`at`, the loop's clock): checked here, then left out of what is compared.
   const said = records.entries.filter((entry) => entry.kind === "agentrun.message" && entry.data?.role === "model").map((entry) => entry.data);
   for (const message of said) assert.equal(typeof message.at, "number", `the record's message is stamped: ${JSON.stringify(message)}`);
-  return { row, view, said: said.map(({ at: _at, ...rest }) => rest) };
+  return { row, view, entries: records.entries, said: said.map(({ at: _at, ...rest }) => rest) };
 }
 
 test("a CLI turn whose final answer the output limit cut ends the run completed on that answer, saying it was cut", async (t) => {
@@ -191,4 +191,12 @@ test("a natural empty CLI turn after a cut never inherits the prior length stop"
   });
   assert.equal(view.error?.details?.reason, "no_answer", JSON.stringify(view));
   assert.equal(turns, 3, "a cut, one continuation and the existing silent-turn nudge");
+});
+
+test("a CLI journals the turn marker on its cut message and turn end", async (t) => {
+  const capCut = { capUsd: 0.5, raiseToUsd: 1.83, limit: "turn" };
+  const { entries, said } = await runOnce(t, "Partial", { stopReason: "length", outputTokens: 7, capCut });
+  const { KINDS } = await import("../dist/runner/journal-kinds.js");
+  assert.deepEqual(entries.findLast((e) => e.kind === KINDS.turnEnd).data.capCut, capCut);
+  assert.deepEqual(said.at(-1).capCut, capCut);
 });

@@ -4,7 +4,9 @@ import { readFileSync, readdirSync, existsSync, symlinkSync, readlinkSync, lstat
 import assert from "node:assert/strict";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { test } from "node:test";
-import { agentDiskKey, launchDiskKey, runDiskKey, saveArchilSettings } from "../dist/archil-settings.js";
+import { agentDiskKey, launchDiskKey, runDiskKey, saveArchilSettings, workspaceDiskKey, regionS3Url } from "../dist/archil-settings.js";
+import { ArchilDiskMissing } from "../dist/workspace/archil-disk.js";
+import { importCommand } from "../dist/workspace/import-command.js";
 import { archilWorkspace } from "../dist/workspace/archil.js";
 import { holdSynced, pullFolder, storedFolder } from "../dist/workspace/synced-folder.js";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
@@ -27,17 +29,17 @@ const SOURCE = "dsk-00000000000000a1";
 const WRITES = new Set(["putObject", "createObject", "appendObject", "createUpload", "uploadPart", "completeUpload", "abortUpload", "deleteObject", "deleteObjects", "exec"]);
 const md5 = (bytes) => createHash("md5").update(bytes).digest("hex");
 
-async function setup(t, { archil = true } = {}) {
+async function setup(t, { archil = true, deleteAt } = {}) {
   withEnv(t, { ARCHIL_API_KEY: KEY }, ["ARCHIL_API_KEY", "AGENTRUN_ARCHIL_REGION", "AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARCHIL_IMAGE", "AGENTRUN_ARCHIL_PLACEMENT"]);
   const control = archilControlFetch({ region: REGION, strict: true });
   const disks = new Map();
   const made = [];
   const makeDisk = (options) => {
-    made.push({ disk: options.disk, region: options.region });
+    made.push(options);
     if (!disks.has(options.disk)) disks.set(options.disk, new ImportDisk(t, disks, options.disk));
     return disks.get(options.disk);
   };
-  const server = await serve(t, { runner: false, apiOnly: true, tokens: [{ id: "v2", token: SCOPED }, { id: "ops", token: OPERATOR }], workspaceTokens: ["v2"],
+  const server = await serve(t, { runner: false, apiOnly: true, tokens: [{ id: "v2", token: SCOPED }, { id: "ops", token: OPERATOR }], workspaceTokens: ["v2"], ...(deleteAt ? { agentDeleteAt: deleteAt } : {}),
     archilControl: { baseUrl: control.baseUrl, fetch: control.fetch, makeDisk } });
   if (archil) await saveArchilSettings(server.store, { region: REGION, s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" });
   const send = async (method, path, { workspace, token = SCOPED, body, headers = {} } = {}) => {
@@ -355,8 +357,8 @@ test("two workspaces importing one reference at once: one copies, the reservatio
   assert.deepEqual(env.disks.get(into[loser]).requests, []);
 });
 
-async function folders(t, agentId = randomUUID()) {
-  const env = await setup(t);
+async function folders(t, agentId = randomUUID(), options = {}) {
+  const env = await setup(t, options);
   const to = env.disks.get(await env.diskOf(W1));
   const old = await env.agentWithRunOn(SOURCE, undefined);
   const [run] = await env.runsOf(old);
@@ -1507,6 +1509,485 @@ async function splitAgent(t) {
   return { ...env, revision, own, pinned, request: { ...automatic, runs: [run, pinned] } };
 }
 
+test("the import command keeps its exact text", () => {
+  assert.equal(createHash("sha256").update(importCommand({})).digest("hex"), "c6b570f14c0ea33c49975005fa987d64d18703d5ac49d0ef94b291fdfbd23feb");
+});
+
+async function preview(t) {
+  const env = await setup(t);
+  const old = await env.agentWithRunOn(SOURCE, W1);
+  const [run] = await env.runsOf(old);
+  const disk = env.source(), base = agentFolderKey(old) + "/";
+  const put = (path, content = "") => disk.putObject(base + path, Buffer.from(content));
+  const send = (args = {}) => env.importInto(W1, { dry: true, from_disk: SOURCE, from_agent_id: old,
+    external: { source: "crm", kind: "agent", id: "preview" }, ...args });
+  return { ...env, old, run, disk, base, put, send };
+}
+
+test("a preview without a workspace disk lists home, workspace and the selected run without making anything", async (t) => {
+  const { store, disks, disk, run, put, send } = await preview(t);
+  for (const path of ["home/a", "workspace/dir/b", `runs/${run}/work/out`, `runs/${run}x/work/other`]) await put(path, "abc");
+  const settings = await store.settings.all(), before = snapshot(disk);
+  const reply = await send(automatic);
+  assert.equal(reply.status, 200, reply.text);
+  const page = reply.body;
+  assert.deepEqual(page.why, ["no_workspace_disk"]);
+  assert.deepEqual([page.compared, page.same, page.written, page.different], [false, false, 0, []]);
+  assert.deepEqual([page.disk_id, page.agent_id], [null, null]);
+  assert.deepEqual(page.counts.file, { count: 3, bytes: 9 });
+  assert.deepEqual(page.counts.folder, { count: 4, bytes: 0 });
+  assert.deepEqual(page.sources[0].parts.map(p => p.run_id ?? p.part), ["home", "workspace", run]);
+  assert.equal(page.left_out.unlisted, 1);
+  assert.equal(page.left_out.no_link_record, 3);
+  assert.deepEqual(await store.settings.all(), settings);
+  assert.equal(await store.agents.byExternal("crm:agent:preview"), undefined);
+  assert.deepEqual([...disks.keys()], [SOURCE]);
+  assert.deepEqual(snapshot(disk), before);
+  assert.deepEqual(disk.requests, []);
+});
+
+const otherRegion = "aws-us-west-2";
+test("a preview across regions uses the source account and endpoint without exec", async (t) => {
+  withEnv(t, { ARCHIL_API_KEY_AWS_US_WEST_2: KEY + "-other" });
+  const { send, reserve, put, src, to, made, source } = await folders(t, "existing");
+  await reserve();
+  put(src, "home/a", "abc");
+  const reply = await send({ dry: true, from_region: otherRegion });
+  assert.equal(reply.status, 200, reply.text);
+  assert.deepEqual(reply.body.why, ["other_region"]);
+  assert.deepEqual([reply.body.compared, reply.body.disk_id, reply.body.agent_id], [false, to.id, "existing"]);
+  const opened = made.at(-1);
+  assert.equal(opened.region, otherRegion);
+  assert.equal(opened.singleStreamAttempt, true);
+  assert.equal(opened.s3BaseUrl, regionS3Url(otherRegion));
+  assert.ok(opened.key() === KEY + "-other");
+  assert.deepEqual([...to.requests, ...source().requests], []);
+});
+
+for (const reachable of [true, false]) {
+  test(`a preview of two disks in different regions counts ${reachable ? "both disks" : "a disk with no regional key as unreachable"}`, async (t) => {
+    withEnv(t, reachable ? { ARCHIL_API_KEY_AWS_US_WEST_2: KEY + "-other" } : {}, ["ARCHIL_API_KEY_AWS_US_WEST_2"]);
+    const { send, request, put, src, own, run, pinned, store, made, to } = await splitAgent(t);
+    await store.settings.put(runDiskKey(pinned), { diskId: OWN, region: otherRegion });
+    put(src, `runs/${run}/work/a`, "one");
+    put(own, `runs/${pinned}/work/b`, "two");
+    made.length = 0;
+    const reply = await send({ ...request, runs: [pinned, run], dry: true });
+    assert.equal(reply.status, 200, reply.text);
+    assert.deepEqual(made.map(d => d.region), reachable ? [otherRegion, REGION] : [REGION]);
+    assert.equal(reply.body.counts.file.count, reachable ? 2 : 1);
+    assert.equal(reply.body.left_out.not_reachable, reachable ? undefined : 1);
+    assert.ok(!reply.body.source_absent);
+    assert.deepEqual(to.requests, []);
+  });
+}
+
+for (const status of [401, 403, 404, 200]) {
+  test(`a preview counts ${status === 200 ? "an absent folder" : "an unreachable disk on " + status}`, async (t) => {
+    const { disk, send } = await preview(t);
+    if (status !== 200) disk.listPage = async () => {
+      if (status === 404) throw new ArchilDiskMissing(SOURCE, REGION, "gone");
+      throw Object.assign(new Error("private provider details"), { status });
+    };
+    const reply = await send(automatic);
+    assert.equal(reply.status, 200, reply.text);
+    assert.equal(reply.body.left_out.not_reachable, status === 200 ? undefined : 1);
+    assert.equal(reply.body.source_absent, status === 200 ? true : undefined);
+    assert.ok(!reply.text.includes("private provider details"));
+  });
+}
+
+test("a preview counts recorded links and empty files and probes each other zero-byte object once", async (t) => {
+  const { send, put, disk, base } = await preview(t);
+  await put("home.sync.json", JSON.stringify({ links: { recorded: "file", virtual: "é" }, modes: { file: 0o755 } }));
+  await put("home/file", "data");
+  for (const name of ["recorded", "empty", "short", "link", "bad", "changed"]) await put("home/" + name);
+  for (let i = 0; i < 35; i++) await put("home/zero-" + i);
+  // A link answers 501, an empty file 416 or an empty 200, a failed read 500 and a changed file one byte.
+  const seen = [];
+  let pending = 0, peak = 0;
+  disk.getRangeStream = async function* (key, range) {
+    seen.push([key.slice(base.length), range]);
+    peak = Math.max(peak, ++pending);
+    await new Promise(resolve => setImmediate(resolve));
+    pending--;
+    const status = { link: 501, empty: 416, bad: 500 }[key.split("/").at(-1)];
+    if (status) throw Object.assign(new Error("read failed"), { status });
+    if (key.endsWith("/changed")) yield Buffer.from("x");
+  };
+  const reply = await send();
+  assert.equal(reply.status, 200, reply.text);
+  assert.deepEqual(reply.body.counts.link, { count: 2, bytes: 6 });
+  assert.deepEqual(reply.body.counts.file, { count: 38, bytes: 4 });
+  assert.equal(reply.body.programs, 1);
+  assert.deepEqual(reply.body.left_out, { link_unrecorded: 1, unreadable: 2 });
+  assert.ok(peak > 0 && peak <= 32);
+  assert.equal(seen.length, 40);
+  assert.equal(new Set(seen.map(([path]) => path)).size, 40);
+  assert.ok(seen.every(([path, range]) => path !== "home/recorded" && path !== "home/file" && range === "bytes=0-0"));
+});
+
+for (const folder of [false, true]) {
+  test(`a preview counts a listed ${folder ? "folder" : "file"} in place of a stale recorded link`, async (t) => {
+    const { send, put } = await preview(t);
+    await put("home.sync.json", JSON.stringify({ links: { name: "old" } }));
+    await put(folder ? "home/name/child" : "home/name", "hello");
+    const reply = await send();
+    assert.equal(reply.status, 200, reply.text);
+    assert.deepEqual(reply.body.counts.file, { count: 1, bytes: 5 });
+    assert.equal(reply.body.counts.folder.count, folder ? 2 : 1);
+    assert.deepEqual(reply.body.counts.link, { count: 0, bytes: 0 });
+  });
+}
+
+for (const empty of [false, true]) {
+  test(`a preview counts one missing link record for a folder with ${empty ? "empty" : "no"} sync metadata`, async (t) => {
+    const { send, put } = await preview(t);
+    await put("home/a", "a");
+    await put("home/b", "b");
+    if (empty) await put("home.sync.json");
+    const reply = await send();
+    assert.equal(reply.status, 200, reply.text);
+    assert.deepEqual(reply.body.left_out, { no_link_record: 1 });
+    assert.equal(reply.body.counts.file.count, 2);
+  });
+}
+
+function failHomeRecord(t, disk, base) {
+  const read = disk.getRange.bind(disk);
+  return t.mock.method(disk, "getRange", async (key, ...args) => {
+    if (key === base + "home.sync.json") throw Object.assign(new Error("read failed"), { status: 500 });
+    return read(key, ...args);
+  });
+}
+
+for (const failure of ["invalid JSON", "HTTP 500"]) {
+  for (const files of [true, false]) {
+    test(`a preview counts one unreadable sync record on ${failure} ${files ? "with" : "without"} plain files`, async (t) => {
+      const { disk, base, send, put } = await preview(t);
+      await put("home/");
+      if (files) {
+        await put("home/a", "a");
+        await put("home/b", "b");
+      }
+      await put("home.sync.json", failure === "invalid JSON" ? "{" : "{}");
+      if (failure === "HTTP 500") failHomeRecord(t, disk, base);
+      const reply = await send();
+      assert.equal(reply.status, 200, reply.text);
+      assert.deepEqual(reply.body.left_out, { unreadable: 1 });
+      assert.equal(reply.body.counts.folder.count, 1);
+      assert.equal(reply.body.counts.file.count, files ? 2 : 0);
+    });
+  }
+}
+
+for (const both of [false, true]) {
+  test(`a preview counts an unreadable sync record on ${both ? "both pages" : "the second page alone"} before a metadata-only link`, async (t) => {
+    const { disk, base, send, put } = await preview(t);
+    fillEmpty(disk, base + "home/file-", 201);
+    await put("home.sync.json", JSON.stringify({ links: { virtual: "target" } }));
+    let failure = both ? failHomeRecord(t, disk, base) : undefined;
+    const first = await send();
+    assert.equal(first.body.done, false, first.text);
+    assert.equal(first.body.next, "home/file-199");
+    assert.equal(first.body.counts.file.count, 200);
+    assert.equal(first.body.counts.link.count, 0);
+    assert.deepEqual(first.body.left_out, both ? { unreadable: 1 } : {});
+    failure ??= failHomeRecord(t, disk, base);
+    const last = await send({ cursor: first.body.next });
+    assert.equal(last.body.done, true, last.text);
+    assert.equal(last.body.counts.file.count, 1);
+    assert.equal(last.body.counts.link.count, 0);
+    assert.deepEqual(last.body.left_out, { unreadable: 1 });
+    failure.mock.restore();
+    const retry = await send({ cursor: first.body.next });
+    assert.equal(retry.body.done, true, retry.text);
+    assert.deepEqual(retry.body.left_out, {});
+    assert.deepEqual(retry.body.counts.link, { count: 1, bytes: 6 });
+  });
+}
+
+test("a preview leaves out sign-in files before reading any of them", async (t) => {
+  const { send, put, disk, base } = await preview(t);
+  const names = [".codex/auth.json", ".claude/.credentials.json", ".claude.json", ".config/cursor/auth.json", ".model-logins/a"];
+  for (const name of names) await put("home/" + name);
+  await put("home.sync.json", JSON.stringify({ links: { ".claude.json": "x" } }));
+  const reply = await send();
+  assert.equal(reply.status, 200, reply.text);
+  assert.equal(reply.body.counts.file.count + reply.body.counts.link.count, 0);
+  assert.deepEqual(reply.body.left_out, { sign_in: 4, ".model-logins": 1 });
+  assert.ok(!disk.calls.some(c => c.op.startsWith("get") && c.key.startsWith(base + "home/")));
+});
+
+test("two preview pages count every selected entry and omission once across parts", async (t) => {
+  const { send, disk, base, run, store } = await preview(t);
+  disk.pageSize = 37;
+  for (let i = 0; i < 230; i++) disk.files.set(base + "home/file-" + i, Buffer.alloc(i < 207 ? 0 : 10));
+  disk.files.set(base + "workspace/file", Buffer.from("ab"));
+  disk.files.set(base + `runs/${run}/work/out`, Buffer.from("abc"));
+  const before = await store.settings.all();
+  const first = await send(automatic);
+  assert.equal(first.status, 200, first.text);
+  assert.equal(first.body.done, false);
+  assert.match(first.body.next, /^home\//);
+  const last = await send({ ...automatic, cursor: first.body.next });
+  assert.equal(last.body.done, true, last.text);
+  assert.equal(last.body.next, null);
+  const sum = get => get(first.body) + get(last.body);
+  assert.equal(sum(p => p.counts.file.count), 232);
+  assert.equal(sum(p => p.counts.file.bytes), 235);
+  assert.equal(sum(p => p.counts.folder.count), 3);
+  assert.equal(sum(p => p.left_out.no_link_record ?? 0), 3);
+  assert.deepEqual(await store.settings.all(), before);
+  assert.equal((await send({ ...automatic, cursor: "runs/other/work" })).status, 400);
+});
+
+function fillEmpty(disk, prefix, n) {
+  disk.pageSize = 2000;
+  for (let i = 0; i < n; i++) disk.files.set(prefix + String(i).padStart(3, "0"), Buffer.alloc(0));
+}
+
+test("a preview limits only zero-byte reads to 200 per page across parts", async (t) => {
+  const { disk, base, send } = await preview(t);
+  for (let i = 0; i < 1000; i++) disk.files.set(base + "home/file-" + i, Buffer.from("x"));
+  fillEmpty(disk, base + "home/empty-", 10);
+  const single = await send();
+  assert.equal(single.body.done, true, single.text);
+  assert.deepEqual(single.body.counts.file, { count: 1010, bytes: 1000 });
+  disk.files.clear();
+  fillEmpty(disk, base + "home/file-", 150);
+  fillEmpty(disk, base + "workspace/file-", 300);
+  let cursor;
+  for (const [count, next] of [[200, "workspace/file-049"], [200, "workspace/file-249"], [50, null]]) {
+    const reply = await send({ ...automatic, cursor });
+    assert.equal(reply.status, 200, reply.text);
+    assert.deepEqual(reply.body.counts.file, { count, bytes: 0 });
+    assert.equal(reply.body.next, next);
+    assert.equal(reply.body.done, next === null);
+    cursor = next;
+  }
+});
+
+test("a preview finishes the current group of reads and resumes after its last path when time runs out", async (t) => {
+  const { disk, base, send } = await preview(t);
+  for (const part of ["home", "workspace"]) fillEmpty(disk, base + part + "/file-", 32);
+  const now = Date.now, seen = [];
+  let elapsed = 0;
+  t.mock.method(Date, "now", () => now() + elapsed);
+  disk.getRangeStream = async function* (key) {
+    seen.push(key);
+    if (seen.length === 32) elapsed = 111_000;
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  const first = await send(automatic);
+  elapsed = 0;
+  assert.equal(first.body.done, false, first.text);
+  assert.equal(first.body.next, "home/file-031");
+  assert.equal(first.body.counts.file.count, 32);
+  assert.equal(seen.length, 32);
+  const last = await send({ ...automatic, cursor: first.body.next });
+  assert.equal(last.body.done, true, last.text);
+  assert.equal(last.body.counts.file.count, 32);
+  assert.equal(first.body.counts.folder.count + last.body.counts.folder.count, 2);
+  assert.equal(seen.length, 64);
+  assert.deepEqual(new Set(seen), new Set(disk.files.keys()));
+});
+
+function retryablePreview(reply) {
+  assert.deepEqual([reply.status, reply.body.error?.code, reply.body.error?.retryable], [424, "upstream_failed", true], reply.text);
+}
+
+test("a preview retries a page when time runs out before the first new path", async (t) => {
+  const { disk, base, send } = await preview(t);
+  fillEmpty(disk, base + "home/file-", 201);
+  const first = await send(automatic);
+  assert.equal(first.body.done, false, first.text);
+  const now = Date.now, list = disk.listPage.bind(disk);
+  let elapsed = 0;
+  t.mock.method(Date, "now", () => now() + elapsed);
+  disk.listPage = async (...args) => {
+    elapsed = 111_000;
+    return list(...args);
+  };
+  retryablePreview(await send({ ...automatic, cursor: first.body.next }));
+});
+
+async function splitPreview(t) {
+  withEnv(t, { ARCHIL_API_KEY_AWS_US_WEST_2: KEY + "-other" });
+  const env = await splitAgent(t);
+  const { source, old, pinned, store } = env;
+  await store.settings.put(runDiskKey(pinned), { diskId: OWN, region: otherRegion });
+  fillEmpty(source(), agentFolderKey(old) + "/home/f", 220);
+  return env;
+}
+
+for (const [failure, outcome] of [
+  ["later", "counts a later disk that becomes unreachable after the first page"],
+  ["run", "retries a resumed disk that becomes unreachable at a run"],
+  ["cursor", "retries when the disk holding the cursor becomes unreachable"],
+]) {
+  test("a preview " + outcome, async (t) => {
+    const { send, request, source, put, src, own, run } = await splitPreview(t);
+    put(src, `runs/${run}/work/file`, "a");
+    put(own, "workspace/file", "b");
+    const first = await send({ ...request, dry: true });
+    assert.equal(first.body.done, false, first.text);
+    assert.match(first.body.next, /^home\//);
+    const disk = failure === "later" ? source(OWN) : source();
+    const list = disk.listPage.bind(disk);
+    disk.listPage = async (prefix, options) => {
+      if (failure === "run" && !prefix.endsWith(`/runs/${run}/`)) return list(prefix, options);
+      throw Object.assign(new Error("unreachable"), { status: 403 });
+    };
+    const last = await send({ ...request, dry: true, cursor: first.body.next });
+    if (failure !== "later") return retryablePreview(last);
+    assert.equal(last.body.done, true, last.text);
+    assert.equal(last.body.left_out.not_reachable, 1);
+    assert.equal(last.body.counts.file.count, 21);
+    assert.deepEqual(last.body.sources.map(s => s.disk_id), [SOURCE]);
+  });
+}
+
+async function threeDiskPreview(t, lastFiles = 1) {
+  const { store, old, runOn, source, run, base, disk, send } = await preview(t);
+  const revision = (await store.agents.get(old)).currentRevision;
+  const third = "dsk-00000000000000e2";
+  const secondRun = await runOn(OWN, old, revision, W1);
+  const thirdRun = await runOn(third, old, revision, W1);
+  const middle = source(OWN), last = source(third);
+  const part = `runs/${secondRun}/work`;
+  fillEmpty(disk, base + "home/f", 220);
+  middle.files.set(base + part + "/file", Buffer.from("middle"));
+  fillEmpty(last, base + `runs/${thirdRun}/work/f`, lastFiles);
+  const page = cursor => send({ ...automatic, runs: [run, secondRun, thirdRun], cursor });
+  return { page, disk, middle, last, base, part, record: base + `runs/${secondRun}/sync.json` };
+}
+
+function denyRead(t, disk, method, key) {
+  const read = disk[method].bind(disk);
+  return t.mock.method(disk, method, async (path, ...args) => {
+    if (path === key) throw Object.assign(new Error("unreachable"), { status: 403 });
+    return read(path, ...args);
+  });
+}
+
+test("a preview skips an unreachable run list after finding the cursor on an earlier disk", async (t) => {
+  const { page, middle, base } = await threeDiskPreview(t);
+  const first = await page();
+  assert.equal(first.body.next, "home/f199");
+  denyRead(t, middle, "listPage", base + "runs/");
+  const last = await page(first.body.next);
+  assert.equal(last.status, 200, last.text);
+  assert.equal(last.body.done, true);
+  assert.equal(last.body.left_out.not_reachable, 1);
+  assert.deepEqual(last.body.counts.file, { count: 21, bytes: 0 });
+});
+
+test("a preview skips an unreachable disk at the start cursor for its first path", async (t) => {
+  const { page, middle, part, record } = await threeDiskPreview(t);
+  denyRead(t, middle, "getRange", record);
+  const reply = await page("start:" + part);
+  assert.equal(reply.status, 200, reply.text);
+  assert.equal(reply.body.done, true);
+  assert.equal(reply.body.left_out.not_reachable, 1);
+  assert.deepEqual(reply.body.counts.file, { count: 1, bytes: 0 });
+});
+
+test("a preview retries an unreachable cursor disk and skips a later failure after recovery", async (t) => {
+  const { page, disk, middle, base, record } = await threeDiskPreview(t);
+  const first = await page();
+  assert.equal(first.body.next, "home/f199");
+  const missing = denyRead(t, disk, "listPage", base);
+  retryablePreview(await page(first.body.next));
+  missing.mock.restore();
+  const inside = denyRead(t, disk, "getRange", base + "home.sync.json");
+  retryablePreview(await page(first.body.next));
+  inside.mock.restore();
+  denyRead(t, middle, "getRange", record);
+  const retry = await page(first.body.next);
+  assert.equal(retry.status, 200, retry.text);
+  assert.equal(retry.body.left_out.not_reachable, 1);
+  assert.deepEqual(retry.body.counts.file, { count: 21, bytes: 0 });
+});
+
+test("a preview counts an unreachable middle disk once across three pages and reads each other file once", async (t) => {
+  const { page, disk, middle, last, base, record } = await threeDiskPreview(t, 210);
+  middle.files.set(base + "workspace/file", Buffer.from("discard"));
+  const pages = [await page()];
+  assert.equal(pages[0].body.next, "home/f199");
+  denyRead(t, middle, "getRange", record);
+  for (let i = 0; i < 2; i++) {
+    const reply = await page(pages[i].body.next);
+    assert.equal(reply.status, 200, reply.text);
+    pages.push(reply);
+  }
+  assert.deepEqual(pages.map(p => p.body.done), [false, false, true]);
+  assert.deepEqual(pages.map(p => p.body.left_out.not_reachable ?? 0), [0, 1, 0]);
+  assert.deepEqual(pages.map(p => p.body.counts.file.count), [200, 200, 30]);
+  assert.equal(pages.reduce((sum, p) => sum + p.body.counts.file.bytes, 0), 0);
+  assert.equal(pages.reduce((sum, p) => sum + p.body.counts.folder.count, 0), 2);
+  for (const readable of [disk, last]) {
+    const reads = readable.calls.filter(c => c.op === "getRangeStream").map(c => c.key);
+    assert.deepEqual(reads.sort(), [...readable.files.keys()].sort());
+  }
+});
+
+test("a preview spanning two disks counts the second disk's omissions once", async (t) => {
+  const { send, request, put, own } = await splitPreview(t);
+  put(own, "notes", "omitted");
+  put(own, "workspace/file", "one");
+  const first = await send({ ...request, dry: true });
+  assert.equal(first.body.done, false, first.text);
+  const last = await send({ ...request, dry: true, cursor: first.body.next });
+  assert.equal(last.body.done, true, last.text);
+  assert.equal(first.body.counts.file.count + last.body.counts.file.count, 221);
+  assert.equal((first.body.left_out.notes ?? 0) + (last.body.left_out.notes ?? 0), 1);
+});
+
+test("a preview refuses foreign agents, runs and disks and leaves unavailable runs unread", async (t) => {
+  const { send, store, run, made, agentWithRunOn, runsOf } = await preview(t);
+  const other = await agentWithRunOn(OWN, W2);
+  const [foreign] = await runsOf(other);
+  made.length = 0;
+  for (const [args, why] of [[{ from_agent_id: other, from_disk: OWN }, "foreign_agent"], [{ runs: [foreign] }, "foreign_run"], [{}, "foreign_disk"]]) {
+    if (why === "foreign_disk") await store.settings.put(launchDiskKey(SOURCE), { workspace: W2 });
+    assert.equal((await send(args)).status, 403);
+    assert.equal((await send({ ...args, ...automatic })).body.left_out[why], 1);
+  }
+  await store.settings.remove(launchDiskKey(SOURCE));
+  await store.settings.put("run_holds_place:" + run, true);
+  const held = await send({ part: "run", run_id: run });
+  assert.deepEqual(held.body.run_reason, { kind: "for_good", reason: "holds_place" });
+  assert.deepEqual(made, []);
+});
+
+for (const flag of ["pending", "removing"]) {
+  test(`a preview refuses a workspace disk marked ${flag}`, async (t) => {
+    const { store, send } = await preview(t);
+    await store.settings.put(workspaceDiskKey(W1), { diskId: OWN, [flag]: true });
+    const reply = await send();
+    assert.equal(reply.status, flag === "pending" ? 404 : 412);
+    assert.match(reply.body.error.message, flag === "pending" ? /no disk yet/ : /being deleted/);
+  });
+}
+
+test("a write or close still needs a ready workspace disk in the same region", async (t) => {
+  const { send, diskOf } = await preview(t);
+  for (const close of [true, false]) assert.equal((await send({ dry: false, close })).status, 404);
+  await diskOf(W1);
+  for (const close of [true, false]) {
+    const reply = await send({ dry: false, close, from_region: otherRegion });
+    assert.equal(reply.status, 412);
+    assert.equal(reply.body.error.message, "Import requires disks in the same region.");
+  }
+});
+
+test("a same-region preview still requires import exec", async (t) => {
+  const { send, to } = await folders(t);
+  to.importExec = undefined;
+  assert.equal((await send({ dry: true })).status, 412);
+});
+
 test("automatic import groups a person's launch disk and the agent pin and copies each unique root", async (t) => {
   const { send, put, src, own, to, run, pinned, store, request } = await splitAgent(t);
   await store.settings.put(runDiskKey(run), { diskId: OWN, region: "aws-us-west-2" });
@@ -1696,7 +2177,7 @@ async function copied(t) {
     assert.equal(reply.status, 200, reply.text);
     assert.equal(readFileSync(join(dest, `runs/${id}/work/a/out.txt`), "utf8"), id);
   }
-  const remove = (path) => env.call("DELETE", path, { token: OPERATOR });
+  const remove = (path, said = "?copies=delete") => env.call("DELETE", path + said, { token: OPERATOR });
   const again = (reply) => {
     assert.deepEqual([reply.status, reply.body?.error?.code, reply.body?.error?.retryable], [503, "unavailable", true], reply.text);
     assert.match(reply.body.error.message, /send the DELETE again/);
@@ -1721,6 +2202,54 @@ test("a deleted run leaves no copy, and its neighbour's stay", async (t) => {
   assert.deepEqual(later.body.run_reason, { kind: "for_good", reason: "removed" }, later.text);
   noFolder(run);
   assert.deepEqual(await copiesOf(store, run), []);
+});
+
+const refusedFor = (reply, id) => assert.deepEqual([reply.status, reply.body?.error?.code, reply.body?.error?.details], [409, "run_has_copies", { runs: [id] }], reply.text);
+
+for (const whole of [false, true]) {
+  test(`${whole ? "an agent" : "a run"} with a copy is deleted once the DELETE says that the copies go too`, async (t) => {
+    const { old, run, neighbour, store, src, dest, call, remove, noFolder } = await copied(t);
+    const path = whole ? `/v2/agents/${old}` : `/v2/runs/${run}`;
+    if (whole) assert.equal((await call("POST", `/v2/agents/${old}/archive`, { token: OPERATOR })).status, 200);
+    const reply = await remove(path, "");
+    refusedFor(reply, reply.body?.error?.details?.runs?.[0] === neighbour && whole ? neighbour : run);
+    assert.equal((await remove(path, "?copies=keep")).status, 400);
+    for (const id of [run, neighbour]) {
+      for (const root of [src, dest]) assert.equal(readFileSync(join(root, `runs/${id}/work/a/out.txt`), "utf8"), id);
+      assert.equal((await store.runs.get(id)).purgedAt, null);
+      assert.equal((await copiesOf(store, id)).length, 1);
+      assert.equal(await store.settings.get(`run_folder_going:${id}`), undefined);
+    }
+    assert.equal((await store.agents.get(old)).purgedAt, null);
+    const done = await remove(path);
+    assert.equal(done.status, 204, done.text);
+    noFolder(run);
+    assert.equal((await remove(path, "")).status, 204, "deleted before");
+  });
+}
+
+test("a run with no copy is deleted with no word of copies", async (t) => {
+  const { run, src, put, call } = await folders(t);
+  put(src, `runs/${run}/work/a`, "x");
+  assert.equal((await call("DELETE", `/v2/runs/${run}`, { token: OPERATOR })).status, 204);
+  assert.equal(existsSync(join(src, "runs", run)), false);
+});
+
+for (const written of [true, false]) test(`a run ${written ? "copied" : "whose copy began"} after its delete looked keeps its folder and its computer`, async (t) => {
+  const { run, store, src, put, call } = await folders(t, undefined, { deleteAt: async (step, id) => {
+    if (step !== "run_made_from_gone") return;
+    const page = await openCopyPage(store.settings, id, { diskId: SOURCE, region: REGION, agentId: "a" }, Date.now());
+    if (written) await page.over();
+  } });
+  put(src, `runs/${run}/work/a`, "x");
+  const until = Date.now() + 600_000;
+  const kept = { id: `keep_${"c".repeat(26)}`, run, name: "preview", because: "Test the page.", workspace: null, made_at: Date.now(), state: "living", latest: until, paid_to: until, until, computer: "second", provider: "modal" };
+  await store.settings.putIfAbsent(`offload_keep:${run}`, kept);
+  refusedFor(await call("DELETE", `/v2/runs/${run}`, { token: OPERATOR }), run);
+  assert.equal(readFileSync(join(src, `runs/${run}/work/a`), "utf8"), "x");
+  assert.deepEqual(await store.settings.get(`offload_keep:${run}`), kept);
+  assert.equal((await store.runs.get(run)).purgedAt, null);
+  assert.equal(await store.settings.get(`run_folder_going:${run}`), undefined);
 });
 
 for (const again of ["move", "another"]) {
@@ -1872,7 +2401,7 @@ test("a run copied to two disks is deleted from both", async (t) => {
   }
   for (const path of copies) assert.equal(existsSync(join(path, "work/a")), true);
   assert.equal((await copiesOf(env.store, run)).length, 2);
-  const done = await env.send("DELETE", `/v2/runs/${run}`, { token: OPERATOR });
+  const done = await env.send("DELETE", `/v2/runs/${run}?copies=delete`, { token: OPERATOR });
   assert.equal(done.status, 204, done.text);
   for (const path of copies) assert.equal(existsSync(path), false);
   assert.deepEqual(await copiesOf(env.store, run), []);
@@ -1904,7 +2433,7 @@ for (const external of [false, true]) {
     const { listPage } = to;
     to.listPage = async () => { throw new Error("no answer"); };
     for (const { id, run, copy } of agents) {
-      const refused = await send("DELETE", `/v2/agents/${id}`, { token: OPERATOR });
+      const refused = await send("DELETE", `/v2/agents/${id}?copies=delete`, { token: OPERATOR });
       assert.deepEqual([refused.status, refused.body?.error?.code], [503, "unavailable"], refused.text);
       assert.ok(await store.agents.get(id));
       assert.equal((await store.runs.get(run)).purgedAt, null);
@@ -1913,7 +2442,7 @@ for (const external of [false, true]) {
     }
     to.listPage = listPage;
     for (const { id, run, copy } of agents) {
-      const done = await send("DELETE", `/v2/agents/${id}`, { token: OPERATOR });
+      const done = await send("DELETE", `/v2/agents/${id}?copies=delete`, { token: OPERATOR });
       assert.equal(done.status, 204, done.text);
       assert.equal(existsSync(copy), false);
       assert.equal(await store.settings.get(`run_folder_going:${run}`), undefined);

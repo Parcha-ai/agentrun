@@ -31,7 +31,8 @@ export interface RunCapOptions {
   readonly sessions: RunSessions;
   /** The run's cap, read before every check, so a raise holds from the next one. Undefined: no cap. */
   capUsd(): number | undefined;
-  /** What the run's turn may cost beside its cap (BeforeRequestOptions.turnFigure), read before every check. */
+  /** What the run's turn may cost beside its cap (BeforeRequestOptions.turnFigure). The limit that sizes the
+   *  request is kept on its cut, with equal room counting as the turn. */
   turnFigure?(): TurnFigure | undefined;
   /** Read only for a refusal, after admission and any comparison with outstanding holds. */
   refusalMoney?(): Promise<RefusalMoney>;
