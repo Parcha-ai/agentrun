@@ -46,13 +46,13 @@ test("the model's note, each kind and mode, exactly", () => {
   for (const kind of ["desktop", "phone"]) {
     assert.equal(computerReplacedNote({ kind }), screen, `${kind}, Mode 1`);
     for (const folder of ["archil", "sync"]) {
-      assert.equal(computerReplacedNote({ kind, folder }), `${screen} The run folder is kept.`, `${kind}, ${folder}`);
+      assert.equal(computerReplacedNote({ kind, folder }), `${screen} The run folder is kept.${folder === "archil" ? " What a program you had left running wrote last may be missing." : ""}`, `${kind}, ${folder}`);
       assert.match(computerReadyWords({ provider: "E2B", kind, hello: HELLO, replaced: { kind, folder } }), / The run folder is kept\.$/, `${kind}'s row, ${folder}`);
     }
   }
   assert.equal(computerReplacedNote({ kind: "sandbox" }), "AgentRun server note: your computer was replaced. The earlier one is gone, with its files and processes. Check its files again before relying on them.", "sandbox, Mode 1");
   for (const folder of ["bind", "archil"]) {
-    assert.equal(computerReplacedNote({ kind: "sandbox", folder }), "AgentRun server note: your computer was replaced. The earlier one is gone, with its files and processes. The run folder is kept; anything outside it is gone.", `sandbox, ${folder}`);
+    assert.equal(computerReplacedNote({ kind: "sandbox", folder }), "AgentRun server note: your computer was replaced. The earlier one is gone, with its files and processes. The run folder is kept; anything outside it is gone." + (folder === "archil" ? " What a program you had left running wrote last may be missing." : ""), `sandbox, ${folder}`);
   }
   assert.equal(computerReplacedNote({ kind: "sandbox", folder: "bind" }, { root: "/workspace", cwd: "/workspace", run: "/workspace/runs/r/work" }), "AgentRun server note: your computer was replaced. The earlier one is gone, with its files and processes. Everything under /workspace is kept; anything outside it is gone.", "a run on its agent's one folder: more than the run's own is kept");
   assert.equal(computerReplacedNote({ kind: "sandbox", folder: "sync" }), "AgentRun server note: your computer was replaced. The earlier one is gone, with its files and processes. The new one starts with the run folder as it was last saved; anything outside it is gone.", "sandbox, synced");

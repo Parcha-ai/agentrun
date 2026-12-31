@@ -638,7 +638,7 @@ export function syncOf(held: HeldFolder, mark?: StepMarks, runId?: string, faile
           open?.close();
         }
       })
-      .then((synced) => (synced.ok ? ok(undefined) : { ok: false as const, error: { code: synced.error.code, message: synced.error.message, ...(synced.error.unsaved ? { unsaved: synced.error.unsaved } : {}), ...(synced.error.changing ? { changing: true as const } : {}) } }), (error: unknown) => fail("refused", message(error)));
+      .then((synced) => (synced.ok ? ok(undefined) : { ok: false as const, error: { code: synced.error.code, message: synced.error.message, ...(synced.error.unsaved ? { unsaved: synced.error.unsaved } : {}), ...(synced.error.changing ? { changing: true as const } : {}), ...(synced.error.unlanded ? { unlanded: synced.error.unlanded } : {}) } }), (error: unknown) => fail("refused", message(error)));
     before = run;
     // A teller that throws is never the save's failure, nor the run's.
     if (failed) void run.then((synced) => void (synced.ok || failed(String(synced.error.code)))).catch(() => undefined);

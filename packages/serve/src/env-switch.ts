@@ -112,8 +112,11 @@ export const KEEP_UNSAVED_ENV = "AGENTRUN_KEEP_UNSAVED_FILES";
 /** A run works on its agent's one folder (workspace/run-places.ts), read by the server at the run's start. */
 export const ONE_FILE_SYSTEM_ENV = "AGENTRUN_ONE_FILE_SYSTEM";
 
+export const KEEP_ENV = "AGENTRUN_KEEP";
+
 /** What each setting means on, and off where off needs saying: the words a refused value answers. */
 const SWITCHES = {
+  [KEEP_ENV]: ["let a run keep its second computer between commands"],
   AGENTRUN_TOOL_ADMISSION_V1: ["allow tool admission when ready"],
   AGENTRUN_LIVE_USAGE_V1: ["allow live usage when ready"],
   AGENTRUN_TURN_BUDGET_V1: ["allow turn budgets when ready"],

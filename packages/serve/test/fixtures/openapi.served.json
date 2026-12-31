@@ -39,6 +39,9 @@
         "DELETE /caller",
         "GET /capacity",
         "GET /wrapped",
+        "GET /kept-computers",
+        "POST /runs/{run_id}/kept-computer/until",
+        "POST /runs/{run_id}/kept-computer/end",
         "GET /runs/{run_id}/graph",
         "GET /runs/{run_id}/recordings",
         "GET /runs/{run_id}/trace",
@@ -703,6 +706,7 @@
         "DefinitionInput.tool_settings.fal.only_listed",
         "DefinitionInput.tool_settings.team.agents",
         "Run.host_scope",
+        "Run.kept_computer",
         "Run.learning_work.dropped",
         "Run.learning_work.shadow",
         "Agent.runs.asks",
@@ -781,6 +785,7 @@
         "ErrorCode.runs_in_flight",
         "ErrorCode.learning_busy",
         "ErrorCode.agent_not_archived",
+        "ErrorCode.kept_computer_changed",
         "ErrorCode.run_not_final",
         "ErrorCode.run_learning",
         "ErrorCode.not_exportable",
@@ -6490,6 +6495,409 @@
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "x-agentrun-audience": "customer"
+      }
+    },
+    "/kept-computers": {
+      "get": {
+        "x-agentrun-serve": "keep/1",
+        "operationId": "listKeptComputers",
+        "tags": [
+          "computers"
+        ],
+        "summary": "List computers kept between turns",
+        "description": "The workspace's kept computers through ending. Times are UTC milliseconds.",
+        "responses": {
+          "200": {
+            "description": "Kept computers.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kept_computers"
+                  ],
+                  "properties": {
+                    "kept_computers": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "id",
+                          "name",
+                          "because",
+                          "state",
+                          "made_at",
+                          "until",
+                          "cpus",
+                          "memory_mb",
+                          "usd_per_hour",
+                          "run_id"
+                        ],
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "name": {
+                            "type": "string"
+                          },
+                          "because": {
+                            "type": "string"
+                          },
+                          "state": {
+                            "enum": [
+                              "making",
+                              "living",
+                              "ending",
+                              "ended"
+                            ]
+                          },
+                          "made_at": {
+                            "type": "integer"
+                          },
+                          "until": {
+                            "type": "integer"
+                          },
+                          "cpus": {
+                            "type": "integer"
+                          },
+                          "memory_mb": {
+                            "type": "integer"
+                          },
+                          "usd_per_hour": {
+                            "type": [
+                              "number",
+                              "null"
+                            ]
+                          },
+                          "run_id": {
+                            "$ref": "#/components/schemas/Id"
+                          },
+                          "why": {
+                            "enum": [
+                              "agent",
+                              "person",
+                              "time",
+                              "balance",
+                              "limit",
+                              "refused",
+                              "archived",
+                              "deleted",
+                              "lost",
+                              "failed"
+                            ]
+                          },
+                          "ended_at": {
+                            "type": "integer"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "x-agentrun-audience": "customer"
+      }
+    },
+    "/runs/{run_id}/kept-computer/until": {
+      "post": {
+        "x-agentrun-serve": "keep/1",
+        "operationId": "extendKeptComputer",
+        "tags": [
+          "runs"
+        ],
+        "summary": "Extend a kept computer",
+        "description": "Server token alone, without AgentRun-Caller. Move the deadline forward in UTC milliseconds up to 24 hours from creation, subject to the host limit. A stale id or a computer ending or ended gets 409.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/RunId"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "id",
+                  "until"
+                ],
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "until": {
+                    "type": "integer"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Current terms.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "id",
+                    "name",
+                    "because",
+                    "state",
+                    "made_at",
+                    "until",
+                    "cpus",
+                    "memory_mb",
+                    "usd_per_hour"
+                  ],
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "name": {
+                      "type": "string"
+                    },
+                    "because": {
+                      "type": "string"
+                    },
+                    "state": {
+                      "enum": [
+                        "making",
+                        "living",
+                        "ending",
+                        "ended"
+                      ]
+                    },
+                    "made_at": {
+                      "type": "integer"
+                    },
+                    "until": {
+                      "type": "integer"
+                    },
+                    "cpus": {
+                      "type": "integer"
+                    },
+                    "memory_mb": {
+                      "type": "integer"
+                    },
+                    "usd_per_hour": {
+                      "type": [
+                        "number",
+                        "null"
+                      ]
+                    },
+                    "why": {
+                      "enum": [
+                        "agent",
+                        "person",
+                        "time",
+                        "balance",
+                        "limit",
+                        "refused",
+                        "archived",
+                        "deleted",
+                        "lost",
+                        "failed"
+                      ]
+                    },
+                    "ended_at": {
+                      "type": "integer"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "410": {
+            "$ref": "#/components/responses/Gone"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          }
+        },
+        "x-agentrun-audience": "operator"
+      }
+    },
+    "/runs/{run_id}/kept-computer/end": {
+      "post": {
+        "x-agentrun-serve": "keep/1",
+        "operationId": "endKeptComputer",
+        "tags": [
+          "runs"
+        ],
+        "summary": "End a kept computer",
+        "description": "Repeat with the same id to read the end again. A different id gets 409 kept_computer_changed.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/RunId"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "id"
+                ],
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "End requested.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "id",
+                    "name",
+                    "because",
+                    "state",
+                    "made_at",
+                    "until",
+                    "cpus",
+                    "memory_mb",
+                    "usd_per_hour"
+                  ],
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "name": {
+                      "type": "string"
+                    },
+                    "because": {
+                      "type": "string"
+                    },
+                    "state": {
+                      "enum": [
+                        "making",
+                        "living",
+                        "ending",
+                        "ended"
+                      ]
+                    },
+                    "made_at": {
+                      "type": "integer"
+                    },
+                    "until": {
+                      "type": "integer"
+                    },
+                    "cpus": {
+                      "type": "integer"
+                    },
+                    "memory_mb": {
+                      "type": "integer"
+                    },
+                    "usd_per_hour": {
+                      "type": [
+                        "number",
+                        "null"
+                      ]
+                    },
+                    "why": {
+                      "enum": [
+                        "agent",
+                        "person",
+                        "time",
+                        "balance",
+                        "limit",
+                        "refused",
+                        "archived",
+                        "deleted",
+                        "lost",
+                        "failed"
+                      ]
+                    },
+                    "ended_at": {
+                      "type": "integer"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "410": {
+            "$ref": "#/components/responses/Gone"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
           }
         },
         "x-agentrun-audience": "customer"
@@ -66746,6 +67154,7 @@
           "runs_in_flight",
           "learning_busy",
           "agent_not_archived",
+          "kept_computer_changed",
           "run_not_final",
           "run_learning",
           "not_exportable",
@@ -77695,6 +78104,77 @@
             },
             "description": "Original run reference on a trusted server-token read without AgentRun-Caller.",
             "x-agentrun-serve": "hostscope/1"
+          },
+          "kept_computer": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "name",
+              "because",
+              "state",
+              "made_at",
+              "until",
+              "cpus",
+              "memory_mb",
+              "usd_per_hour"
+            ],
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "because": {
+                "type": "string"
+              },
+              "state": {
+                "enum": [
+                  "making",
+                  "living",
+                  "ending",
+                  "ended"
+                ]
+              },
+              "made_at": {
+                "type": "integer"
+              },
+              "until": {
+                "type": "integer"
+              },
+              "cpus": {
+                "type": "integer"
+              },
+              "memory_mb": {
+                "type": "integer"
+              },
+              "usd_per_hour": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "why": {
+                "enum": [
+                  "agent",
+                  "person",
+                  "time",
+                  "balance",
+                  "limit",
+                  "refused",
+                  "archived",
+                  "deleted",
+                  "lost",
+                  "failed"
+                ]
+              },
+              "ended_at": {
+                "type": "integer"
+              }
+            },
+            "x-agentrun-serve": "keep/1",
+            "description": "On a single run read. Absent means none. Times are UTC milliseconds."
           }
         }
       },

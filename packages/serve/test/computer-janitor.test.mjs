@@ -1534,3 +1534,12 @@ test("no credit is read where nobody reads the log, nor of a provider with no ke
   await sweepServerComputers({ store: store(), computers: computers([orgo], {}), now: () => NOW, log: () => {} });
   assert.equal(asked, 0);
 });
+
+test("terminal recovery leaves a kept computer to its row and deletes the run's and the borrowed one", async () => {
+  const account = provider("modal", ["own", "offload", "keep"].map(name => ({
+    name, deadline: new Date(NOW + 60_000),
+    labels: { ...stamped("run-mine", 1, HERE), ...(name === "own" ? {} : { "agentrun.run.role": name }) },
+  })), { lifetime: "vendor", listing: "bulk" });
+  await sweepServerComputers({ store: { ...store(), settings: settingsFor(HERE) }, computers: computers([account], { MODAL_KEY: "k" }), now: () => NOW });
+  assert.deepEqual(account.released.sort(), [["offload", "delete"], ["own", "delete"]]);
+});

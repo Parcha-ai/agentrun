@@ -455,7 +455,7 @@ test("every route, called with no credential, enforces its public, owner, API or
       else if (route.name === "revokeCaller" && headers.cookie) assert.equal(res.status, 403, `${route.method} ${path} with the session: ${res.status} ${res.text}`);
       else if (route.name === "createMediaRun") assert.equal(res.status, 403, "Only a backend in a workspace can start a media program.");
       // Live usage is operator-only. Only the server token reaches the lookup for this missing run.
-      else if (route.name === "getLiveRunUsage") assert.equal(res.status, headers.cookie ? 403 : 404, res.text);
+      else if (route.name === "getLiveRunUsage" || route.name === "extendKeptComputer") assert.equal(res.status, headers.cookie ? 403 : 404, res.text);
       // A fal job's price is the operator's (fal-quote.ts): the server's own token alone, never the console's session.
       else if (route.name === "quoteFalJob" && headers.cookie) assert.equal(res.status, 403, `${route.method} ${path} with the session: ${res.status} ${res.text}`);
       // An import onto a workspace's disk (workspace/disk-import.ts) takes the server's own token in a workspace alone: the

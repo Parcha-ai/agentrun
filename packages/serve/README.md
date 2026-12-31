@@ -5616,6 +5616,69 @@ within the hook's time, is no computer. Once the computer is gone the host is to
 the run is billed for (0 for one made and never reached), left out where that is not final or none was made. A server that was lost tells nothing,
 so count one as taken until `max_seconds` have passed. The command and the names of files are in neither.
 
+#### Keep a second computer between turns
+
+Set both `AGENTRUN_OFFLOAD=1` and `AGENTRUN_KEEP=1` on the server and runners. Both default off.
+The same tool and shell permissions apply to each call. One run can keep one named computer with
+two processors and 4 GiB of memory. It has the run's network restrictions and no run keys or mounted folder.
+The agent reaches it through commands alone.
+
+```json
+{"command":"python3 -m http.server 3000 --bind 127.0.0.1 >server.log 2>&1 &","keep":{"name":"preview","minutes":15,"because":"Check the page."}}
+```
+
+Use the same name to refresh the repository and reset the time within the limits below. Each copy removes
+files left out since the last copy. Unchanged files keep their timestamps. Generated files such as
+dependencies stay. A command runs for up to one hour. Start a server in the background and redirect
+its output so it survives the command and the turn. Stop interrupts the current command. A lost
+command is never replayed.
+To inspect the page on a later turn, save a screenshot and ask for it in `files`.
+Set `PAGE` first, in the same command, to the page's address there: http, localhost and the port the server listens on.
+
+```json
+{"command":"mkdir -p .preview && firefox-esr --no-remote --profile $PWD/.preview --headless --screenshot $PWD/page.png $PAGE","keep":{"name":"preview","minutes":5,"because":"Check the page."},"files":["page.png"]}
+```
+
+The step shows files the runner copied back. To show the picture in the answer, use its returned path
+in Markdown, for example `![The button](offload/2/files/page.png)`. End with `{"end":"preview"}`. Omit `size` with `keep`.
+Use 1–40 lowercase letters, digits or dashes for the name, one sentence of up to 200 characters for
+`because`, and 1–240 whole minutes from the call. The opening note on later turns gives the current
+terms or reports the end once. The provider lifetime is fixed at 24 hours.
+
+Without a launch hook the operator pays and the computer ends by the earlier of the requested time and
+four hours after the last message other than a wake, unless extended by a person. With a launch hook the server and runners use the
+signed requests below. Kept time has no run usage entry. Times are whole UTC milliseconds.
+
+- `computer_keep` carries `kind, event_id, keep_id, run_id, workspace, caller?, call_id, message_id?, wake_id?, name, because, provider,
+  cpus, memory_mb, piece, made_at?, stood_at?, until, alive_at?`. Piece 1 allows one create within 60 seconds.
+  The latest call determines the message id or, for a wake, its trigger id. Both are absent when unknown.
+  Renewals include `stood_at` and `alive_at` from piece 2 on. A retry has a fresh event id and the same
+  keep id and piece. An allow answer gives `verdict, paid_to, latest, usd_per_hour`. A refusal gives
+  `verdict, why, message`. The agent sees “refused by the host” for `refused`, which ends the computer at once.
+  Other renewal refusals retry the same piece each minute until `paid_to`. Without a new allow, the last refusal gives the end reason.
+- `computer_kept_ended` carries `kind, event_id, keep_id, run_id, workspace, stood_at, ended_at, why`.
+  Both times are null if the computer never stood. The server retries each minute until HTTP 200.
+  It retains the acknowledged end for a day or until the run keeps another computer.
+
+The server checks the rows every minute, renewing up to eight at a time before checking providers.
+Archiving a run requests an end. The next pass picks up an archived agent.
+Deletion clears the name and reason immediately. A pending deletion stays visible until confirmed.
+Embedded servers can request cleanup on teardown with `close({ teardown: true })`.
+
+| Request | Answer |
+| --- | --- |
+| `GET /v2/runs/{id}` | `kept_computer` is absent when there is none. Otherwise it has `id, name, because, state, made_at, until, cpus, memory_mb, usd_per_hour, why?, ended_at?`. The hourly price is a number or null. |
+| `GET /v2/kept-computers` | `kept_computers` lists the workspace's rows through `ending`, each with `run_id`. |
+| `POST /v2/runs/{id}/kept-computer/end` | Send `{"id":"..."}`. The answer is 202 with the row, repeatable for that id. A stale id gets 409. |
+
+Only a server token without a delegated caller can send `POST /v2/runs/{id}/kept-computer/until`
+with `{"id":"...","until":1234567890000}`. A stale id or a computer ending or ended gets 409. The answer
+otherwise is 200 with the row. An extension only moves the deadline forward, up to 24 hours from
+creation. It also lifts the local four-hour limit to that time. Later agent requests respect the extension
+and the host's latest limit. The agent can still end the computer by name.
+
+The CLI calls are `agentrun computers kept` and `agentrun runs end-kept-computer RUN_ID --id ID`.
+
 #### Runs that lead a team: `AGENTRUN_RUN_TEAMS=1`
 
 Off by default, and it needs `AGENTRUN_RUN_WAKES=1`: a lead hears of its workers by its wake. A run then starts runs of

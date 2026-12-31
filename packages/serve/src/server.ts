@@ -48,7 +48,7 @@ import { BROWSER_SENDS_NAME, BROWSER_SENDS_NOTE_NAME, type BrowserSendLimits, br
 import { httpListener } from "./http-listener.js";
 import { outOfScope, outsideWorkspace, slotPath, WORKSPACE_HEADER, WORKSPACE_NAME, workspaceNow, workspaceTokensFrom } from "./workspace-scope.js";
 import { mcpView, requestNames } from "./mcp-workspace.js";
-import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, keepsUnsaved, resultGuardFrom, oneFileSystemOn, ownedComputersOn, RUN_KEYS_ENV, runWakes, runTeams, teamBoundsFrom } from "./env-switch.js";
+import { KEEP_ENV, API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, keepsUnsaved, resultGuardFrom, oneFileSystemOn, ownedComputersOn, RUN_KEYS_ENV, runWakes, runTeams, teamBoundsFrom } from "./env-switch.js";
 import { teamListOf } from "./team-list.js";
 import { TEAM_TOOL } from "./team.js";
 import { holdBrowserNoPerson } from "./browser-no-person.js";
@@ -120,14 +120,15 @@ import { callComputer } from "./computer-channel.js";
 import { unavailableHere, workspaceHeldProviders } from "./workspace-held-providers.js";
 import { COMPUTER_LABEL, computerEnd, type ComputersDeps, heldMaxSeconds, runOverIn, startedProcesses, waitForExit } from "./computers-held.js";
 import { valueOf } from "./computer-exec.js";
-import { inlinePath, inProcess, routeCall } from "./in-process.js";
+import { inlinePath, inProcess, MCP_CALL, routeCall } from "./in-process.js";
 import { startMedia } from "./routes/media-start.js";
 import { openapiDocument, servedOpenapi, UNSUPPORTED } from "./openapi.js";
 import { boxAvailability, boxesLine, defaultPlaceOf, NEW_AGENT_TOOLS, newAgentPlace, noBoxReason, noBoxRefusal, type NoExecAsker, type Place, placesOf, resolvePlace, type RunnerShell } from "./place.js";
 import { networkPolicy, savedNetwork } from "./computer-network.js";
 import { boxAllowOf, boxAllowSetIn } from "./box-settings.js";
 import { egressOpenHere, RUN_EGRESS_OPEN, runEgressIssues } from "./run-egress.js";
-import { dockerLimitsOf, listedImagesOf } from "./workspace/computer-deps.js";
+import { extendKept, keptEnd, keptList, requestEnd, startKeepPass, teardownKeeps } from "./workspace/keep-computer.js";
+import { computerDepsFrom, dockerLimitsOf, listedImagesOf } from "./workspace/computer-deps.js";
 import { Owner } from "./owner.js";
 import { ownerRoutes } from "./routes/owner.js";
 import { API_KEY_SETTING, API_KEYS_LIMIT, ApiKeys } from "./api-keys.js";
@@ -842,7 +843,7 @@ export function fauxEnvOf(options: ServeOptions): NodeJS.ProcessEnv {
  *  browser that opens it a console session (page.ts ConsoleSessions). */
 /** `token` is the first of `tokenIds` (the console's session stands for it); `tokenIds` are the ids of every token the
  *  server takes, in order (api-token.ts), never their secrets. */
-export type Serve = { url: string; baseUrl: string; port: number; token: string; tokenIds: readonly string[]; tokenFile: string | null; tokenMade: boolean; setupUrl?: string; setupOpen?: boolean; launchCode?: string; boxesLine: string; close(): Promise<void>;
+export type Serve = { url: string; baseUrl: string; port: number; token: string; tokenIds: readonly string[]; tokenFile: string | null; tokenMade: boolean; setupUrl?: string; setupOpen?: boolean; launchCode?: string; boxesLine: string; close(options?: { teardown?: boolean }): Promise<void>;
   /** With ServeOptions.handoff, the drain before close (handoff.ts HttpDrain.drain): asked once a stop begins, it answers
    *  when the requests this server accepted are answered or at the drain's bound. */
   handOver?(): Promise<void>;
@@ -2355,6 +2356,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   /** In Mode 2, this server's Archil region now where it has no serverless exec (archil-settings.ts noExecRegionOf), read
    *  as the claim reads it (the environment's settings, else the saved ones); else undefined. */
   const noExecNow = async (): Promise<string | undefined> => noExecRegionOf(await loadArchilSettings(store, process.env));
+  const keepComputers = computerDepsFrom({ env, store, data, sealKey: seal.key }).computerDeps;
+  let keptRuns: Set<string> | undefined;
+  const seenKeeps = (ids: string[]) => { keptRuns = new Set(ids); };
+  const keepDeps = { seenKeeps, store, data, computers: keepComputers, env, sealKey: seal.key, now: Date.now, log };
+  const stopKeepPass = startKeepPass(keepDeps);
+  stops.unshift(stopKeepPass);
   /** The registry a run's claim resolves against (claimKinds), as its runner composes it. */
   const claimRegistry = () => claimKinds(options.faux ? { faux: fauxOf() } : {});
   /** A key as the runner reads it: the secrets this process was started with (withSecrets "own"), else the saved one. */
@@ -3673,6 +3680,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       await notYetWith(() => archil.removeAgentDisk({ id: agentId, archived: true, external: true, liveOn: (diskId: string) => liveRunsOnDisk(store.runs, agentId, diskId) }), ["upstream_failed", "precondition_failed", "unavailable"]);
     },
     forgetRun: async (agentId, runId, alone) => {
+      await requestEnd(store.settings, runId, "deleted");
       await keepPlace(store, runId);
       // From here on its folder may be there in part: no start takes its files (earlier-run.ts folderGone).
       if (alone) await store.settings.put(folderGoingKey(runId), true);
@@ -4928,6 +4936,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       throw new ApiError("unauthenticated", "this route needs Authorization: Bearer <the token in the data directory>", {}, { "www-authenticate": "Bearer" });
     }
     // An authenticated person must get the same refusal for every run, before even the workspace lookup.
+    if (found.name === "extendKeptComputer" && (!byHost(req) || MCP_CALL in req)) {
+      throw new ApiError("forbidden", "Extending a kept computer requires a server token without AgentRun-Caller.");
+    }
     if (found.name === "getLiveRunUsage" && !byHost(req)) {
       throw new ApiError("forbidden", "Live usage requires a server token without AgentRun-Caller.");
     }
@@ -5076,8 +5087,20 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         return listRuns(req, res, url, id);
       case "listAllRuns":
         return listAllRuns(req, res, url);
+      case "listKeptComputers":
+        return send(res, 200, { kept_computers: await keptList(store.settings, workspaceNow()) }, { "cache-control": "no-store" });
+      case "extendKeptComputer":
+      case "endKeptComputer": {
+        const extend = found.name === "extendKeptComputer";
+        await needRun(id);
+        const body = await bodyOf(req);
+        if (!isObject(body) || typeof body.id !== "string" || !body.id || Object.keys(body).length !== (extend ? 2 : 1) || (extend && !Number.isSafeInteger(body.until))) throw new ApiError("bad_request", extend ? "Give the kept computer's id and until in UTC milliseconds." : "Give the kept computer's id.");
+        const row = extend ? await extendKept(store.settings, id, body.id, body.until as number) : await keptEnd(store.settings, id, body.id);
+        if (!row) throw new ApiError("kept_computer_changed", "This run no longer keeps that computer.");
+        return send(res, extend ? 200 : 202, row, { "cache-control": "no-store" });
+      }
       case "getRun":
-        return getRun(res, url, id, linkOrigin(req), ended, byHost(req));
+        return getRun(res, url, id, linkOrigin(req), ended, byHost(req), !(MCP_CALL in req) && (env[KEEP_ENV] === "1" || keptRuns?.has(id) !== false));
       case "getTimeline":
         // The router already checked workspace and purge. Check existence before query validation or SSE
         // headers, without decoding a whole journal for a moment the page immediately reads again.
@@ -6043,7 +6066,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const setupUrl = owner && !owner.hasPassword() ? owner.setupLink() : undefined;
   /** The server's stop: once (`close` keeps its promise). */
   let stopped: Promise<void> | undefined;
-  async function stop(): Promise<void> {
+  async function stop(teardown = false): Promise<void> {
     // The server writes rows and a runner (its own process) runs every run, so this stop drains no run process and writes
     // no "stopping" mark for a start to wait on: the store's EXCLUSIVE lock is this server's one-server lock, released as
     // the store closes, and the next server takes it. The deliveries, the import, the installs and the listener stop first;
@@ -6117,6 +6140,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     await refusal.beside?.close();
     // The learning judge's relay ends its pass and cuts the asks in flight (their runners read them unjudged) before the
     // store closes.
+    await stopKeepPass();
+    if (teardown) await teardownKeeps(keepDeps);
     await learningJudgeStop?.();
     // No more tries at the reopened runs' ledger mark: a pass in flight ends before the store closes, and the next start
     // tries again.
@@ -6155,7 +6180,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     ...(fauxGitHub ? { fauxGitHub: { api: fauxGitHub.url, ...(fauxGitHub.web ? { web: fauxGitHub.web } : {}) } } : {}),
     // Once: a second call, at any time, is the first one's promise, so a close repeated after the next server started
     // never writes this data root's record again (the next server's, by then).
-    close: () => (stopped ??= stop()),
+    close: (options) => (stopped ??= stop(options?.teardown)),
     ...(drain && options.handoff ? { handOver: () => drain.drain({ server, store: store.handoff, shared: options.sharedStore === true, settings: options.handoff!, say: (line) => void process.stderr.write(`agentrun-serve: ${line}\n`) }) } : {}),
     // No per-run process drains here: the runner owns a run's turn, so a stop waits on none. A signed-in plan's renewal
     // may be out, which the stop drains before its store closes: its bound holds it (PLAN_STOP_BOUND_MS).

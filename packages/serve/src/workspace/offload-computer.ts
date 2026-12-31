@@ -32,7 +32,7 @@ const memoryMb = (size: OffloadSize): number => size * 4096;
 const billedOf = (asked: { readonly cpus: number; readonly memoryMb: number }, given: ComputerResources = {}): ReturnType<typeof figuresOf> =>
   figuresOf(asked, { cpus: Math.min(given.cpus ?? asked.cpus, asked.cpus), memoryMb: Math.min(given.memoryMb ?? asked.memoryMb, asked.memoryMb) });
 /** The longest its create is waited for; and, from its row's opening, until when one never answered may still land. */
-const OFFLOAD_CREATE_MS = 5 * 60_000;
+export const OFFLOAD_CREATE_MS = 5 * 60_000;
 export const OFFLOAD_LAND_MS = 10 * 60_000;
 /** How long a row may stand open with no sign of its computer: past it none can be alive, so the row is closed, the run's
  *  bill waits for it no longer, and what no claim held of its time is nobody's to pay. */
@@ -42,7 +42,7 @@ export const OFFLOAD_LET_GO_MS = 15_000;
 /** How often a claim looks again for one it or an earlier claim left. */
 const LOOK_AGAIN_MS = 60_000;
 /** The least time between asking for the two lists in a row that must miss a computer whose create was never answered. */
-const MISSED_TWICE_MS = 10_000;
+export const MISSED_TWICE_MS = 10_000;
 /** Of each such row, by its store's rows and its name: when the last list that saw its computer was asked for, and when the
  *  first that missed it since. This process's alone, so another one starts again from its own first list. */
 const looked = new WeakMap<object, Map<string, { readonly seen?: number; readonly missed?: number }>>();
@@ -75,7 +75,7 @@ export function apartFromOffload(provider: ComputerProvider): ComputerProvider {
 }
 
 /** `work`'s answer, or a timeout once `ms` passed (the work goes on unwaited). A throw is an answer too. */
-async function within<T>(ms: number, work: Promise<Result<T>>): Promise<Result<T>> {
+export async function within<T>(ms: number, work: Promise<Result<T>>): Promise<Result<T>> {
   let timer: NodeJS.Timeout | undefined;
   const late = new Promise<Result<T>>((resolve) => (timer = setTimeout(resolve, ms, fail("timeout", `no answer within ${ms / 1000} s`))));
   const said = work.catch((error: unknown): Result<T> => fail("unreachable", error instanceof Error ? error.message : String(error)));
@@ -85,13 +85,13 @@ async function within<T>(ms: number, work: Promise<Result<T>>): Promise<Result<T
 const endBy = (startedAt: number, at: number): number => Math.min(at, startedAt + OFFLOAD_LIFE_MS);
 /** A second computer's delete, always by its id and `labels`: ok is proof that it is gone. The provider's plain release
  *  answers ok where its one look for the computer finds none, and one look can miss a computer that still runs. */
-const deleted = (provider: ComputerProvider, id: string, labels: Record<string, string>): Promise<Result<void>> =>
+export const deleted = (provider: ComputerProvider, id: string, labels: Record<string, string>): Promise<Result<void>> =>
   within(OFFLOAD_LET_GO_MS, provider.releaseById?.(id, labels) ?? Promise.resolve(fail("unsupported", "its provider deletes none by its id")));
 
 type ProviderDeps = { readonly store: Pick<Store, "settings" | "sealedKeys" | "computerLedger">; readonly computers: JanitorDeps["computers"]; readonly env?: NodeJS.ProcessEnv | undefined; readonly sealKey?: Buffer | undefined };
 /** The one it is made on, whichever the run's own computer is on (its descriptor's `secondComputer`), as this
  *  server has it now, its keys kept in `secrets`; its words where it has none. */
-async function offloadProvider(deps: ProviderDeps, secrets: string[], more: { readonly claim?: { runId: string; epoch: number }; readonly boxAllow?: readonly string[] | "none" } = {}): Promise<{ readonly provider: ComputerProvider; readonly entry: ProviderEntry } | string> {
+export async function offloadProvider(deps: ProviderDeps, secrets: string[], more: { readonly claim?: { runId: string; epoch: number }; readonly boxAllow?: readonly string[] | "none" } = {}): Promise<{ readonly provider: ComputerProvider; readonly entry: ProviderEntry } | string> {
   const { computers, store } = deps;
   const entry = computers.kinds.PROVIDERS.find((one) => one.secondComputer === true);
   const make = entry && Object.hasOwn(computers.providers, entry.id) ? computers.providers[entry.id] : undefined;
@@ -232,6 +232,7 @@ export interface OffloadComputer {
   readonly note?: string;
 }
 export interface OffloadComputers {
+  keep: import("./keep-computer.js").TakeKept;
   /** A second computer of `size`, once `check` allows it; its words where there is none to have. One at a time. */
   take(size: OffloadSize, signal?: AbortSignal, check?: OffloadCheck): Promise<{ readonly ok: true; readonly computer: OffloadComputer } | { readonly ok: false; readonly words: string }>;
   /** Lets it go, if there is one (`why`: what its command's answer says). Every call waits for the same end, at most
@@ -449,6 +450,11 @@ export function offloadComputers(launch: ClaimLaunch, store: ClaimStore, deps: C
   return {
     letGo,
     pay,
+    keep: async (request, context, signal) => {
+      const { takeKept } = await import("./keep-computer.js");
+      return takeKept({ ...own, store: store as Store, now, data: context.data }, launch, deps.spec, request, context, signal)
+        .catch(() => ({ ok: false as const, words: "The kept computer could not be reached." }));
+    },
     async take(size, signal, check) {
       if (standing) return { ok: false, words: "The run has a second computer already: one at a time." };
       const one: Standing = { stop: new AbortController(), check, held: 0, end: undefined, over: Promise.resolve() };
