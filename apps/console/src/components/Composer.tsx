@@ -19,8 +19,9 @@ const MODE: Record<MessageMode, { label: string; placeholder: string; does: stri
  *  `asks`: what the run waits on, by name. Words are for what it waited on when they were begun: once that changed, a
  *  first send says so and sends nothing.
  *  `closed`: why the run takes no message from here now, said in the box's place. Words already written stay above it,
- *  to read and copy, and can be sent once the run takes messages again. */
-export function Composer({ mode, onSend, sending: sendingProp, sent, purpose, asks = "", closed }: { asks?: string; closed?: string; mode: MessageMode; onSend?: (text: string) => void | boolean | Promise<void | boolean>; sending?: boolean; sent?: boolean; purpose?: { label: string; placeholder: string; does: string } }) {
+ *  to read and copy, and can be sent once the run takes messages again.
+ *  `quiet`: with nothing written it shows nothing, neither the box nor `closed`. */
+export function Composer({ mode, onSend, sending: sendingProp, sent, purpose, asks = "", closed, quiet }: { asks?: string; closed?: string; quiet?: boolean; mode: MessageMode; onSend?: (text: string) => void | boolean | Promise<void | boolean>; sending?: boolean; sent?: boolean; purpose?: { label: string; placeholder: string; does: string } }) {
   const words = purpose ?? MODE[mode];
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
@@ -42,13 +43,14 @@ export function Composer({ mode, onSend, sending: sendingProp, sent, purpose, as
     setBusy(false);
     if (ok !== false) setText("");
   };
+  if (quiet && !text.trim()) return null;
   if (closed && !text.trim()) return <p className="text-small text-muted-foreground">{closed}</p>;
   return (
     <form className="mx-auto max-w-4xl border bg-card focus-within:border-foreground" onSubmit={(e) => { e.preventDefault(); void send(); }}>
       <Textarea bare id="composer" rows={2} value={text} readOnly={sending || !!closed} aria-busy={sending} onChange={(e) => write(e.target.value)} placeholder={words.placeholder}
         onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); if (!e.repeat) void send(); } }}
         className="block w-full resize-none px-4 pt-3" />
-      {held && <p role="alert" className="px-4 pb-2 text-small text-destructive-text">Not sent: what the run waits on changed while you wrote. Send again if your words still fit.</p>}
+      {held && !closed && <p role="alert" className="px-4 pb-2 text-small text-destructive-text">Not sent: what the run waits on changed while you wrote. Send again if your words still fit.</p>}
       {closed ? <p className="px-4 pb-3 text-small text-muted-foreground">{closed}</p> : <div className="flex items-center justify-between gap-3 px-3 pb-3">
         <span className="min-w-0 text-label text-muted-foreground">
           <label htmlFor="composer" className="font-semibold text-foreground">{words.label}</label> · {sent ? "Sent. It appears on the timeline when the run takes it." : words.does}
