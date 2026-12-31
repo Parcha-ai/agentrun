@@ -20,13 +20,14 @@ import type { ModelKeyTarget } from "../run-model-key.js";
 import { SAID_MAX } from "../learning.js";
 import { type BesideRunner, MESSAGE_FILES_ENV } from "../runner/presence.js";
 import type { RunMoment, State, Status } from "../run-view.js";
-import { approve, archiveRun, cancel, cancelStart, type EndRequest, type HostDriven, hostDrivenOf, type LowerCap, lowerCapOf, message, MESSAGE_MODES, type MessageMode, type MessageUploads, modeNotExpected, modeOf, pause as pauseRunOverStore, refuseSuperseded, resume as resumeRunOverStore, type RunsStore, stop as stopRunOverStore, takesAs } from "../runs-over-store.js";
-import { CommandRaced, type LaunchSealed, type Store } from "../store/index.js";
+import { approve, archiveRun, cancel, cancelStart, type EndRequest, type HostDriven, hostDrivenOf, type LowerCap, lowerCapOf, message, MESSAGE_MODES, type MessageMode, type MessageUploads, modeNotExpected, modeOf, NO_MESSAGE, pause as pauseRunOverStore, refuseSuperseded, resume as resumeRunOverStore, type RunsStore, stop as stopRunOverStore, takesAs, sentUnder } from "../runs-over-store.js";
+import { CommandRaced, lastMessageId as newestMessageId, type LaunchSealed, type Store } from "../store/index.js";
 import { staleTurn } from "../turn-budget.js";
 import { reasoned, type RevisionMove, revisionBodyIssues } from "../run-revision-move.js";
 import type { Revision } from "../agent-rows.js";
 import type { TriggerTargets } from "../trigger-targets.js";
 import type { Triggers } from "../triggers.js";
+import { isPause, PAUSES } from "../host-pause.js";
 import { endTeam } from "../team-stop.js";
 import { RUN_STOPPED, WAKE_ARCHIVED, WAKE_CANCELLED, WAKE_WORDS, wakeOf } from "../run-wakes.js";
 import { runTeams, runWakes } from "../env-switch.js";
@@ -36,6 +37,8 @@ import { ID, isObject, type Json, unknownFields } from "../validate.js";
 import { workspaceNow } from "../workspace-scope.js";
 
 export const MAX_MESSAGE = 20_000;
+/** Whether each turn of a run, by its launch, has a budget of its own. */
+const turnBudgets = ({ body }: { readonly body: unknown }): boolean => (body as { features?: { turn_budget_v1?: boolean } } | null)?.features?.turn_budget_v1 === true;
 /** Why MessageCreate's `trigger_firing` is refused from any caller but the launch hook's host (403 forbidden). */
 /** Why an approval's answer with a note is refused on a run that is its host's to drive (answerApproval). */
 const NOTE_REFUSED: Readonly<Record<HostDriven, string>> = {
@@ -44,6 +47,7 @@ const NOTE_REFUSED: Readonly<Record<HostDriven, string>> = {
 };
 const HOST_FIRING_ONLY = "trigger_firing is taken only from the launch hook's host: a request a server token (AGENTRUN_TOKENS) opened, naming no person (no AgentRun-Caller). A key made in the console, a console or owner session, or a server token sent for a person can't deliver a trigger's message.";
 
+const PAUSE_HOST_ONLY = "pause is taken only from the launch hook's host: a request a server token (AGENTRUN_TOKENS) opened, naming no person (no AgentRun-Caller). Nothing was stopped.";
 const HOST_REVISION_ONLY = "revision and effort are taken only from the launch hook's host: a request a server token (AGENTRUN_TOKENS) opened, naming no person (no AgentRun-Caller). It decides which version of its agent a run goes on with.";
 
 type Answer = { status: number; body: unknown; headers?: Record<string, string> };
@@ -126,10 +130,13 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
   async function endOnce(req: IncomingMessage, res: ServerResponse, url: URL, run: RunMoment, kind: "stop" | "cancel", end: (request: EndRequest) => Promise<Answer & { replayed?: { readonly sentAt: number } }>) {
     const lastMessageId = url.searchParams.get("last_message_id") ?? undefined;
     if (lastMessageId === "") throw invalid([{ field: "last_message_id", reason: "empty", message: "last_message_id is a message's id, or none for a run that has taken no message since its start" }]);
+    const pause = kind === "stop" ? url.searchParams.get("pause") : null;
+    if (pause !== null && !byHost(req)) throw new ApiError("forbidden", PAUSE_HOST_ONLY, { fields: [{ field: "pause", reason: "forbidden", message: PAUSE_HOST_ONLY }] });
+    if (pause !== null && !isPause(pause)) throw invalid([{ field: "pause", reason: "invalid", message: `pause is what the run waits for: ${PAUSES.join(", ")}. Nothing was stopped.` }]);
     // `by_host`, which an earlier version took, changes nothing: named here for a repeat of a stop that had it.
-    const target = { ...(lastMessageId === undefined ? {} : { last_message_id: lastMessageId }), ...(kind === "stop" && url.searchParams.get("by_host") === "true" ? { by_host: true } : {}) };
+    const target = { ...(lastMessageId === undefined ? {} : { last_message_id: lastMessageId }), ...(kind === "stop" && url.searchParams.get("by_host") === "true" ? { by_host: true } : {}), ...(pause === null ? {} : { pause }) };
     const answer = await idempotent(req, `/runs/${run.id}/${kind}`, target, async (origin) => {
-      const { replayed, ...ended } = await end({ ...(origin ? { key: origin.key } : {}), ...(lastMessageId !== undefined ? { lastMessageId } : {}) });
+      const { replayed, ...ended } = await end({ ...(origin ? { key: origin.key } : {}), ...(lastMessageId !== undefined ? { lastMessageId } : {}), ...(pause === null ? {} : { pause }) });
       return { ...ended, ...(replayed ? { headers: { "idempotent-replayed": "true" } } : {}) };
     });
     return send(res, answer.status, answer.body, answer.headers);
@@ -157,8 +164,10 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     }
   }
 
-  /** Ends `run`'s turn and its wakes, for the person who asked. */
+  /** Ends `run`'s turn and its wakes, for the person who asked. A host's pause ends the turn alone: the run goes on later,
+   *  so its wakes stand and its workers work on. */
   async function stopRun(run: RunMoment, request: EndRequest) {
+    if (request.pause !== undefined) return pauseFor(run.id, request);
     let { stopped, replayed } = await stopRunOverStore(store, run, request);
     // The run may be asleep, completed until a wake of its own: a person's stop ends those too. Sent again, it ends the
     // ones a try that broke off left, and none set since.
@@ -167,6 +176,25 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     await endTeam(store, run.id, Date.now(), sealKey, replayed?.sentAt);
     if (!stopped) ({ stopped, replayed } = (await endWoken(run, request, (now, asked) => stopRunOverStore(store, now, asked))) ?? { stopped, replayed });
     return { stopped, replayed };
+  }
+
+  /** A host's pause of a run that waits at its question. One at work, one that waits for anything else and one whose turns
+   *  have budgets of their own (the answer is a new turn, which such a run takes with its own alone) is left as it is:
+   *  nothing stopped. So is one whose answer comes meanwhile: the pause is for the newest message the run held before it
+   *  was read. */
+  async function pauseFor(id: string, request: EndRequest) {
+    const commands = await store.commands(id, 0);
+    const held = newestMessageId(commands) ?? NO_MESSAGE;
+    const replayed = sentUnder(commands, "stop", request.key);
+    if (replayed) return { stopped: true, replayed };
+    const run = await needRun(id);
+    if (run.pausedFor === undefined && (run.questionAskedAt === undefined || turnBudgets(await store.runs.launch(id)))) return { stopped: false };
+    try {
+      return await stopRunOverStore(store, run, { lastMessageId: held, ...request });
+    } catch (error) {
+      if (request.lastMessageId === undefined && error instanceof ApiError && error.code === "precondition_failed") return { stopped: false };
+      throw error;
+    }
   }
 
   /** A Stop pressed at the computer run `id` holds (computer-attach.ts personStopped): the page's own stop, with no request.
@@ -317,8 +345,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
       throw invalid([{ field: "expected_turn_id", reason: "invalid", message: "Send a turn ID with a guarded follow-up." }]);
     }
     if (turn !== undefined) {
-      const { body: launch } = await store.runs.launch(run.id);
-      if (!(launch as { features?: { turn_budget_v1?: boolean } } | null)?.features?.turn_budget_v1) {
+      if (!turnBudgets(await store.runs.launch(run.id))) {
         throw invalid([{ field: "expected_turn_id", reason: "not_allowed", message: "This run does not use turn budgets." }]);
       }
     }

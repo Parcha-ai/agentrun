@@ -6,6 +6,7 @@ import { OFF_BY_PERSON, offReason, WAKE_RESTS, wakeOf, wakeTarget } from "./run-
 import { sleeps } from "./runner/wake-rows.js";
 import { moneyOf, type RunMoney } from "./host-cap.js";
 import { readLaunchBody } from "./run-launch.js";
+import { pausedRun } from "./host-pause.js";
 import { isFinalRunState } from "./store/run-states.js";
 import type { WaitsFor } from "./run-view.js";
 import { type RunRow, type Store, StoreLaunchMissing, type TriggerRow } from "./store/index.js";
@@ -75,6 +76,8 @@ export async function standing(store: Workers, { row, run, incoming }: Worker, n
     return { state: "starting", open: true };
   }
   if (isFinalRunState(run.state)) {
+    // Its host paused it at its question: it asks, as while its turn is open.
+    if (run.state === "stopped" && pausedRun(run, await store.commands(run.id, 0)) === "question") return { state: "asks", open: true };
     // Asleep on a wake of its own, one whose time came and is not told yet too, or on the server's: not ended.
     if (await sleeps(store, run, now)) {
       const next = (await store.triggers.list(run.agentId)).filter((one) => one.enabled && wakeOf(one.target) && (one.target as { run_id?: unknown }).run_id === run.id && one.nextAt !== null).map((one) => one.nextAt!);
@@ -116,11 +119,12 @@ export async function onlyWaiting(store: Workers, lead: string, now: number, but
   const waiting: Waiting[] = [];
   for (const worker of (await workersOf(store, lead)).values()) {
     if (worker.name === but) continue;
-    const { open } = await standing(store, worker, now);
+    const { open, state } = await standing(store, worker, now);
     const { run } = worker;
     const wait = run && (!isFinalRunState(run.state) || run.state === "stopped") ? await waitOf(store, run.id) : undefined;
-    // One whose turn is over is open only as it sleeps, or as a message is on its way to it.
-    if (open && (!wait || isFinalRunState(run!.state))) return [];
+    // One whose turn is over is open only as it sleeps, as a message is on its way to it, or as its host paused it at its
+    // question: that one waits.
+    if (open && (!wait || (isFinalRunState(run!.state) && state !== "asks"))) return [];
     if (wait) waiting.push({ name: worker.name, run: run!.id, ...wait });
   }
   return waiting;
