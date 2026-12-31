@@ -17,6 +17,7 @@ import { mintSecret } from "../dist/standard-webhooks.js";
 import { openStore } from "../dist/store/index.js";
 import { StoreBusy } from "../dist/store/store.js";
 import { ended, entriesOf } from "./learn-support.mjs";
+import { gatewayAnswers } from "./fixtures/faux-carry.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { onPostgres, serverStoreOnTarget } from "./store-target.mjs";
 import { agent, FAST_BEATS, follow, scratch, serve, withEnv } from "./support.mjs";
@@ -162,7 +163,8 @@ const NEEDS_KEY = /spends only its caller's model keys/;
 
 for (const wait of [true, false]) {
   test(`a grade's feedback round, the run started ${wait ? "to wait: the grade is kept and no round opens" : "without the option: the round opens as before"}`, { timeout: 200_000 }, async (t) => {
-    const at = await behindGateway(t, "pi", { ...OWN_KEY, definition: { learning: { draft_after: 1, serve_after: 1 } } });
+    // Merge a valid draft before grading. Leave promotion for later runs so its replay cannot race the request count.
+    const at = await behindGateway(t, "pi", { ...OWN_KEY, gateway: gatewayAnswers, definition: { learning: { draft_after: 1 } } });
     const runId = await at.start(wait ? { on_model_key_spent: "wait" } : {});
     await at.settle(runId);
     await follow(at.api, runId, ["completed"], { done: async () => (await at.api("GET", `/runs/${runId}`)).body.learning?.state === "merged" });

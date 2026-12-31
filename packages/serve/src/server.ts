@@ -1259,6 +1259,8 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
       /** A run's start takes `on_model_key_spent: "wait"` (RunCreate): such a run waits, `pending` kind model_key_spent,
        *  when the model gateway refuses its own key for a spent budget. */
       model_key_spent_wait: true,
+      /** GET /runs/{id} says `computer_silent` while a working run's computer gives no sign of life (computersilent/1). */
+      computer_silent: true,
       /** /settings/webhook: one URL POSTed, signed by the Standard Webhooks spec, when a run needs its person and when it
        *  ends (webhooks.ts); its secret kept sealed under the same seal key. */
       // Always sealed: the server starts with its seal key (seal-key.ts bootSealKey), so nothing is kept in the clear.
@@ -4449,7 +4451,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const computerHttp = computerHttpRoutes({
     attach, bodyOf, clientOf, authFailed, computersOf, boxesAgain, linkOrigin,
     // It lists by each run's computer: a run whose rows' cut is refused is listed withheld, never the whole list refused.
-    running: (origin) => runningComputers(store, (runId) => runRead(runId, origin, undefined, false), scopeOf()),
+    running: (origin) => runningComputers(store, async (runId) => {
+      // That a computer isn't answering is said on the read of the one run alone.
+      const { computer_silent: _, ...run } = (await runRead(runId, origin, undefined, false)) ?? {};
+      return "run_id" in run ? run : undefined;
+    }, scopeOf()),
   });
   const unseenMcp = (server: string) => typeof workspaceNow() === "string" && !metaPackaged().has(server);
   const validateWorkflow = workflowValidation({

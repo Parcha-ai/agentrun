@@ -1262,9 +1262,9 @@ export type FiringChange =
     | { readonly runId?: undefined; readonly startBy: number; readonly startByWas: number; readonly holdsAt?: number }
   ))
   | { readonly status: "started"; readonly runId: string; readonly from?: "due" | "awaiting_host_start" | "skipped" }
-  | { readonly status: "skipped"; readonly reason: string; readonly receipt?: Extract<HostFiringReceipt, { kind: "awaiting_host_delivery" }>; readonly error?: undefined }
+  | { readonly status: "skipped"; readonly reason: string; /** Whose news a team's wake held that ends with no turn: all that is kept of its attrs. */ readonly workers?: readonly string[]; readonly receipt?: Extract<HostFiringReceipt, { kind: "awaiting_host_delivery" }>; readonly error?: undefined }
   | { readonly status: "skipped"; readonly reason: string; readonly receipt: Extract<HostFiringReceipt, { kind: "awaiting_host_start" }>; readonly error: { code: string; message: string } }
-  | { readonly status: "failed"; readonly error: { code: string; message: string }; readonly runId?: string; readonly reason?: string; readonly receipt?: HostFiringReceipt };
+  | { readonly status: "failed"; readonly error: { code: string; message: string }; readonly runId?: string; readonly reason?: string; /** As a skipped one's. */ readonly workers?: readonly string[]; readonly receipt?: HostFiringReceipt };
 /** What a settle does to the firing's trigger besides: `reset` its failure streak (a run started, a message sent), or
  *  count a `failure` toward it, turning it off at `pauseAt` in a row (auto-pause, the firing marked paused). */
 export type FiringStreak = { readonly reset: true } | { readonly failure: true; readonly pauseAt: number };
@@ -1425,6 +1425,9 @@ export interface Triggers {
    *  none. Proven as team-proof.ts workerOf proves one: by the start row the server wrote for that lead and name, which
    *  started that run in the lead's workspace. Never by the lead's wake: its tidying or the run itself may remove that. */
   workersOf(leads: readonly string[]): Promise<Map<string, number>>;
+  /** Those of the runs `leads` with a worker that may wait for its person: its turn was stopped, or it is listed as waiting,
+   *  or has moved since it was listed. One too many at most, never one too few: the caller reads those itself. */
+  mayWait(leads: readonly string[]): Promise<Set<string>>;
   /** Whose worker each of `runs` is and its name there, by its id, by the same proof: `starts` are the ids of the start
    *  rows their labels name. None for a run no such row started, and for one whose lead was purged. */
   leadsOf(runs: readonly string[], starts: readonly string[]): Promise<Map<string, { readonly lead: string; readonly name: string }>>;

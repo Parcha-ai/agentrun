@@ -1069,9 +1069,9 @@ export async function claimsAfterRow(store, runId, rowId, before, beats, polls =
 }
 
 /** Apply timeline pages from `after` the way a client must (drop, then upsert), until the run's status is in `until`: an end
- *  once its page is final, any other status on the first page that leaves no change behind it. `done(rows, page)`: and
- *  until the rows so far say what the case waits on (a run that is not final, such as one paused, may say its status
- *  before every row behind it is written); it reads on, on the same long poll, until they do. */
+ *  once its page is final, any other status on the first page that leaves no change behind it. `done(rows, page)`
+ *  may be async. Keep reading until it returns true, since the status can arrive before the rows or other state
+ *  the case waits for. */
 export async function follow(api, runId, until, { after = 0, deadlineMs = 30_000, done = () => true } = {}) {
   const view = new Map();
   const pages = [];
@@ -1090,10 +1090,11 @@ export async function follow(api, runId, until, { after = 0, deadlineMs = 30_000
     for (const id of page.drop) view.delete(id);
     for (const row of page.rows) view.set(row.id, row);
     after = page.next_after;
-    // A page's status and its rows are read together, so a page with no more to come has every row up to that status. A
-    // second, empty page to confirm it would only return when its long poll runs out.
+    // A page's status and its rows are read together, so a page with no more to come has every row up to that status.
     const settled = ["completed", "failed", "cancelled"].includes(page.status) ? page.final : !page.has_more;
-    if (until.includes(page.status) && settled && done(rowsNow(), page)) break;
+    if (until.includes(page.status) && settled && await done(rowsNow(), page)) break;
+    // A final page answers immediately even with wait_ms. Pause before polling it again.
+    if (page.final) await delay(Math.min(50, Math.max(0, end - Date.now())));
     assert.ok(Date.now() < end, `the run did not reach ${until.join("|")}${until.includes(page.status) && settled ? " with the rows the case waits on" : ""}: last ${page.status}/${page.state}`);
   }
   return { rows: rowsNow(), pages, after, last: pages.at(-1) };

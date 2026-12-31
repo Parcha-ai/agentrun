@@ -1356,6 +1356,7 @@ __all__ = [
     "RunComputerGpu",
     "RunComputerHeld",
     "RunComputerImage",
+    "RunComputerSilent",
     "RunCreate",
     "RunCreateArchilDisk",
     "RunCreateComputer",
@@ -4525,13 +4526,18 @@ class RunSummaryWakePullRequestsItem(TypedDict):
     number: int
 
 
-class RunSummaryWakeMissed(TypedDict):
+class _RunSummaryWakeMissedRequired(TypedDict):
     at: str
     reason: str
 
 
+class RunSummaryWakeMissed(_RunSummaryWakeMissedRequired, total=False):
+    workers: list[str]
+
+
 class RunSummaryTeam(TypedDict, total=False):
     workers: int
+    waiting: int
     lead: str
     name: str
 
@@ -8471,6 +8477,7 @@ class Run(_RunRequired, total=False):
     after_message_id: str | None
     folder_sync_failed: RunFolderSyncFailed
     refused_messages: list[RunRefusedMessagesItem]
+    computer_silent: RunComputerSilent
     approvals: Literal["ask", "never"]
     last_progress_at: str | None
     recordings: list[RunRecordingsItem]
@@ -8744,13 +8751,18 @@ class RunWakePullRequestsItem(TypedDict):
     number: int
 
 
-class RunWakeMissed(TypedDict):
+class _RunWakeMissedRequired(TypedDict):
     at: str
     reason: str
 
 
+class RunWakeMissed(_RunWakeMissedRequired, total=False):
+    workers: list[str]
+
+
 class RunTeam(TypedDict, total=False):
     workers: int
+    waiting: int
     lead: str
     name: str
 
@@ -8778,6 +8790,10 @@ class RunRefusedMessagesItem(TypedDict):
     message_id: str
     reason: str
     refused_at: str
+
+
+class RunComputerSilent(TypedDict):
+    since: str
 
 
 class RunRecordingsItem(TypedDict):
@@ -12637,6 +12653,7 @@ class Features(_FeaturesRequired, total=False):
     learning: Literal["on", "off"]
     caller: bool
     caller_revoke: bool
+    computer_silent: bool
     model_key_spent_wait: bool
     replay_only: bool
     tool_quotas: bool
