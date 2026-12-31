@@ -436,10 +436,6 @@ if (process.argv[2] === "sign-in-harness") {
   process.exit(0);
 }
 
-// A recipe's agent run for real and judged (harness-check.ts): its report written as JSON, its stages and the three facts
-// (resume, tool_gate, billing) printed. 0 when every stage passed, 1 when the recipe was refused, its binary is not the
-// installed and pinned one, or a stage failed, 2 for usage. It spends: four short turns on --model, under --cap.
-// `agentrun harness-check` runs it; its own word is check-harness, as install-harness is `agentrun harness install`'s.
 // SENTRY_DSN checked the way a fault goes (sentry.ts sentryCheck): one test issue, where=check, from this environment.
 // 0 once Sentry took it, 1 when Sentry refused it or did not answer within 2 s, 2 when SENTRY_DSN names no DSN.
 if (process.argv[2] === "sentry-check") {
@@ -459,27 +455,32 @@ if (process.argv[2] === "sentry-check") {
   process.exit(code);
 }
 
-if (process.argv[2] === "check-harness") {
-  const usage = (message: string): never => (console.error(`agentrun-serve check-harness: ${message}\n\n${USAGE}`), process.exit(2));
-  const read = () => {
-    try {
-      return parseArgs({ args: process.argv.slice(3), options: { recipe: { type: "string" }, data: { type: "string" }, model: { type: "string" }, report: { type: "string" }, cap: { type: "string" } } });
-    } catch (error) {
-      return usage((error as Error).message);
-    }
+// A recipe's agent run for real and judged (harness-check.ts): its report written as JSON, its stages and the three facts
+// (resume, tool_gate, billing) printed. 0 when every stage passed, 1 when the recipe was refused, its binary is not the
+// installed and pinned one, or a stage failed, 2 for usage. It spends: four short turns on --model, under --cap.
+// `agentrun harness-check` runs it; its own word is check-harness, as install-harness is `agentrun harness install`'s.
+async function checkHarnessCommand(): Promise<number> {
+  const usage = (message: string): number => {
+    console.error(`agentrun-serve check-harness: ${message}\n\n${USAGE}`);
+    return 2;
   };
-  const { values } = read();
-  if (!values.recipe) usage("--recipe FILE names the recipe to check.");
+  let values;
+  try {
+    ({ values } = parseArgs({ args: process.argv.slice(3), options: { recipe: { type: "string" }, data: { type: "string" }, model: { type: "string" }, report: { type: "string" }, cap: { type: "string" } } }));
+  } catch (error) {
+    return usage((error as Error).message);
+  }
+  if (!values.recipe) return usage("--recipe FILE names the recipe to check.");
   const cap = values.cap === undefined ? undefined : Number(values.cap);
-  if (cap !== undefined && !(Number.isFinite(cap) && cap > 0 && cap <= 5)) usage("--cap is the most the check may spend, in USD, above 0 and at most 5.");
+  if (cap !== undefined && !(Number.isFinite(cap) && cap > 0 && cap <= 5)) return usage("--cap is the most the check may spend, in USD, above 0 and at most 5.");
   const [{ harnessCheck, printedFacts, writeReport }, { withSecrets }] = await Promise.all([import("./harness-check.js"), import("./secrets.js")]);
   const data = resolve(values.data ?? defaultData());
-  const report = await harnessCheck({ recipe: values.recipe!, data, env: withSecrets(process.env), ...(values.model ? { model: values.model } : {}), ...(cap !== undefined ? { capUsd: cap } : {}), say: (line) => console.error(line) });
+  const report = await harnessCheck({ recipe: values.recipe, data, env: withSecrets(process.env), ...(values.model ? { model: values.model } : {}), ...(cap !== undefined ? { capUsd: cap } : {}), say: (line) => console.error(line) });
   const file = resolve(values.report ?? `harness-check-${"id" in report.recipe ? report.recipe.id : "recipe"}.json`);
   await writeReport(file, report);
   for (const line of printedFacts(report)) console.log(line);
   console.log(`report: ${file}`);
-  process.exit(report.ok ? 0 : 1);
+  return report.ok ? 0 : 1;
 }
 
 // A template package folder checked by the one validator the server runs on the packages it ships (templates.ts): what
@@ -594,6 +595,8 @@ if (process.argv[2] === "eval-template") {
     console.error(error.message);
     process.exitCode = 2;
   }
+} else if (process.argv[2] === "check-harness") {
+  process.exitCode = await checkHarnessCommand();
 } else if (process.argv[2] === "migrate") {
   // A full plan can exceed a pipe's buffer. Let stdout drain before exiting.
   const { migrateMain } = await import("./store/migrate-command.js");

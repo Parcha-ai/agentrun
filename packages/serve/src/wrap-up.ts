@@ -17,6 +17,9 @@ import { BUDGET_NOT_A_REASON, centsMoney, leastMoney, money } from "@parcha/agen
  *  stands). */
 export const WRAP_UP_TEXT = `Budget nearly spent: stop calling tools and answer now from what you have. This call was not done. ${BUDGET_NOT_A_REASON}`;
 
+/** The same for a turn's figure (kernel cap TurnFigure): what the turn may cost is nearly taken, the run's cap or not. */
+export const TURN_WRAP_UP_TEXT = `This turn's budget is nearly spent: stop calling tools and answer now from what you have. This call was not done. ${BUDGET_NOT_A_REASON}`;
+
 import { reserveFor, stepAndAnswerFor, wrappingUp, type RequestFigures } from "@parcha/agentrun-kernel/kernel/cap";
 export { reserveFor, stepAndAnswerFor, wrappingUp, type RequestFigures };
 

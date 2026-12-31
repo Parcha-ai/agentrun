@@ -3,7 +3,7 @@
 import { runTeams } from "./env-switch.js";
 import { momentOverStore } from "./store-view.js";
 import { stop } from "./runs-over-store.js";
-import { offReason, WAKE_RESTS, wakeOf } from "./run-wakes.js";
+import { AUTO_PAUSED, offReason, WAKE_RESTS, wakeOf } from "./run-wakes.js";
 import type { Store, TriggerRow } from "./store/index.js";
 import { type Labels, workerOf, type WorkerStore } from "./team-proof.js";
 import { startRowId, TEAM_STOPPED, teamGrant, teamOf, WORKER_LABEL, WORKERS_STOP_WITH_LEAD } from "./team.js";
@@ -14,8 +14,10 @@ import { STARTED_BY } from "./wake-run.js";
  *  person turns off or removes meanwhile keeps that word. */
 async function restWakes(store: Store, agentId: string, runId: string, detail: string, now: number): Promise<void> {
   for (const row of await store.triggers.list(agentId)) {
-    if (!wakeOf(row.target) || (row.target as { run_id?: unknown }).run_id !== runId || row.disabled !== null) continue;
-    await store.triggers.update(row.id, { enabled: false, nextAt: null, disabled: { at: new Date(now).toISOString(), reason: WAKE_RESTS, detail } }, undefined, { ifDisabled: null });
+    // One that failures turned off rests too, so a later message doesn't turn it on over the stop.
+    const paused = offReason(row.disabled) === AUTO_PAUSED;
+    if (!wakeOf(row.target) || (row.target as { run_id?: unknown }).run_id !== runId || (row.disabled !== null && !paused)) continue;
+    await store.triggers.update(row.id, { enabled: false, nextAt: null, ...(paused ? { failuresInARow: 0 } : {}), disabled: { at: new Date(now).toISOString(), reason: WAKE_RESTS, detail } }, undefined, { ifDisabled: row.disabled });
     for (const firing of await store.triggers.pending(row.id)) if (firing.status === "due") await store.triggers.settle(row.id, firing.key, { status: "skipped", reason: detail });
   }
 }

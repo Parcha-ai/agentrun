@@ -51,3 +51,21 @@ export async function codexPromptAtTakeover(root: readonly EntryRecord[], key: s
     return { command, stopped: false, again };
   }
 }
+
+/** The answer of the turn that `root` holds open and an idle session has as over. */
+export async function codexAnswerAtTakeover(root: readonly EntryRecord[], key: string, session: AdapterSession, journal: Gate["journal"], context: Context): Promise<string | undefined> {
+  const log = findData<SessionKeyData>(root, KINDS.sessionKey, (data) => data.key === key);
+  if (session.state !== "idle" || !session.finished || !log) return;
+  // The turn's prompt was submitted after the turn before it ended.
+  const before = Number(root.findLast((entry) => entry.kind === KINDS.turnEnd || entry.kind === KINDS.end)?.id ?? 0);
+  for (let cursor: unknown = undefined; ; ) {
+    const page = await journal.scanEntries({ conversationId: log.conversation as ConversationId, order: "descending" }, 50, cursor as never, context);
+    for (const entry of page.items) {
+      if (Number(entry.id) <= before) return;
+      const data = entry.data as { kind?: string; id?: string };
+      if (entry.kind === "kernel.submission" && data.kind === "prompt") return data.id === undefined ? undefined : session.finished(data.id, { joined: true });
+    }
+    if (page.next === undefined) return;
+    cursor = page.next;
+  }
+}
