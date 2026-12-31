@@ -180,6 +180,9 @@ test("terminal posts omit the zone without an offer or a named zone", async (t) 
 for (const failure of ["slow", null]) {
   test(`one terminal retries a ${failure === "slow" ? "stalled" : "failed"} lookup on the next send and keeps the answer`, { timeout: 6_000 }, async (t) => {
     const m = machine(t);
+    // The stalled lookup holds nothing that keeps Node running until its own time is up.
+    const awake = setInterval(() => {}, 1_000);
+    t.after(() => clearInterval(awake));
     await m.terminal(async ({ post }) => {
       m.offer = failure;
       await post("Today", {}, "one");
