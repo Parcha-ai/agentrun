@@ -101,15 +101,15 @@ const END_AGAIN_MS = 250;
 export const END_READ_MS = 2_000;
 /** The answer of `read(signal)` (GET /runs/{id}) for a run whose session has closed. The server closes the session first
  *  and writes the end, with the messages the run did not take, after: closed as ended (`over`), the run is read again
- *  until it says its end or waits at its cap. One that says neither is taken as last read, END_WRITTEN_MS after the call
- *  at the latest: no read starts later, and one still out then is given up. A server that does not answer the first read
- *  is not asked again. Each read is given END_READ_MS. */
+ *  until it says its end, or waits at its cap or where its host paused it. One that says none of these is taken as last
+ *  read, END_WRITTEN_MS after the call at the latest: no read starts later, and one still out then is given up. A server
+ *  that does not answer the first read is not asked again. Each read is given END_READ_MS. */
 export async function endRead(read, over) {
   const until = Date.now() + END_WRITTEN_MS;
   const left = () => until - Date.now();
   const next = () => read(AbortSignal.timeout(Math.max(1, Math.min(END_READ_MS, left()))));
   let answer = await next();
-  while (over && answer && !endOf(answer) && answer.pending?.kind !== "budget" && left() > END_AGAIN_MS) {
+  while (over && answer && !endOf(answer) && answer.pending?.kind !== "budget" && !questionOf(answer)?.pause && left() > END_AGAIN_MS) {
     await sleep(END_AGAIN_MS);
     answer = (await next()) ?? answer;
   }

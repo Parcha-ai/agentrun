@@ -2451,7 +2451,7 @@ class SqliteStore implements Store, LeaseStore {
               const listing = readableJson(d, "runs.listing");
               const pending = (name: string) => d.jsonText(listing, ["item", "pending", name]);
               const interrupted = `(COALESCE(${pending("kind")}, '') = 'stopped'
-                AND ${pending("reason")} IS NULL AND ${pending("broke_off")} IS NULL)`;
+                AND ${pending("reason")} IS NULL AND ${pending("broke_off")} IS NULL AND ${pending("pause")} IS NULL)`;
               // A failure from before failedSince is left out here, so it takes no place in a page. One whose row holds
               // no end goes by its start, the run's created_at.
               const reviewed = failedSince === undefined ? review : `(${review} AND (state <> 'failed' OR COALESCE(ended_at, started_at) >= ?))`;

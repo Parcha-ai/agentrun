@@ -378,7 +378,8 @@ export function textMessages(onText, { handshake = false, wanted = () => true, l
 /** Whether a close the server sent is one the TUI is to have (the run ended or paused, the attach refused). Any other is
  *  its session going away: a gap (codex-gap.mjs). */
 export const serversClose = (code, reason) => (code === RUN_PAUSED.code && reason === RUN_PAUSED.reason) || REFUSED_CLOSES.has(code);
-const runsEnd = (code, reason) => code === RUN_ENDED.code && reason === RUN_ENDED.reason;
+/** Whether it is the one for the run's end. */
+export const runsEnd = (code, reason) => code === RUN_ENDED.code && reason === RUN_ENDED.reason;
 
 /** A refusal of a redial that no later dial changes: a 4xx but 404 (a session not up yet, or a run that is gone: the
  *  run's read says which), 408 and 429. */
@@ -654,8 +655,9 @@ export const CODEX = {
     const finished = async () => {
       const read = await endRead(async (signal) => (await readRun(signal))?.answer, true).catch(() => undefined);
       const over = endOf(read);
-      // With a message of the TUI's to go on with it, a stopped run too, and one whose end is not read yet.
-      if (over === "completed" || (gaps.stays() && (over === "stopped" || (over === undefined && !atCap(read, runId, ""))))) return true;
+      // One its host paused at its question asks it still. With a message of the TUI's to go on with it, a stopped run
+      // stays too, and one whose end is not read yet.
+      if (over === "completed" || questionOf(read)?.pause || (gaps.stays() && (over === "stopped" || (over === undefined && !atCap(read, runId, ""))))) return true;
       return end(undefined, read), false;
     };
     const gaps = codexGaps({
