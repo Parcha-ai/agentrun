@@ -1579,6 +1579,8 @@ export interface Triggers {
 export interface Runs {
   /** A server-only step on an Archil disk, fenced by its holder and the database clock. */
   diskStep(disk: string, holder: string, step: import("./server-files.js").DiskStep, budget?: number): Promise<import("./server-files.js").DiskState>;
+  /** Check every disk of an import together. A writing page holds them until released or its deadline plus clock skew. */
+  openImportPage(disks: readonly string[], deadline?: number): Promise<() => Promise<void>>;
   diskHeld(runId: string): Promise<boolean>;
   /** Live and archived agents, with their own workspace and whether a launch or claim placed a run on this disk. */
   diskAgents(disk: string): Promise<{ id: string; workspace: string | null; placed: boolean }[]>;

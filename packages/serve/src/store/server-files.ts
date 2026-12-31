@@ -1,7 +1,9 @@
 // The disk is the unit of exclusion. A transaction that admits or claims a run takes the
 // key shared with other runs. Only a disk step takes it exclusively.
 import { ApiError } from "../errors.js";
-import type { Tx } from "./sqlite/connection.js";
+import { randomUUID } from "node:crypto";
+import { CLOCKS_MS } from "../workspace/run-copies.js";
+import type { StoreConnection, Tx } from "./sqlite/connection.js";
 import type { StoreNow } from "./fence.js";
 import { KEPT_PREFIX, RUNNER_STALE_MS, type Settings } from "./store.js";
 import { readableJson } from "./sqlite/run-launch.js";
@@ -110,7 +112,42 @@ export class DiskHoldLost extends Error {
   constructor() { super("The disk hold expired."); }
 }
 
-async function requireIdle(tx: Tx, disk: string): Promise<void> {
+const pagePrefix = (disk: string) => "archil.import-page." + disk + ".";
+
+// The shared locks last through admission. Each writer then has its own expiring
+// row on each disk, so completing one page cannot release another page's hold.
+export async function openImportPage(db: StoreConnection, clock: () => StoreNow, disks: readonly string[], deadline?: number) {
+  const page = randomUUID();
+  const rows: string[] = [];
+  await db.transaction(async tx => {
+    for (const disk of [...new Set(disks)].sort()) {
+      const key = serverFilesKey(disk);
+      await tx.dialect.lockKey(tx, key, "shared");
+      const state = await stateOf(tx, key);
+      if (state.holder && state.until! > await current(tx, clock())) throw new DiskBusy();
+      if (deadline === undefined) continue;
+      const row = pagePrefix(disk) + page;
+      const n = clock();
+      await tx.run(`INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ${n.sql})`,
+        row, JSON.stringify(deadline + CLOCKS_MS), ...n.params);
+      rows.push(row);
+    }
+  });
+  return async () => {
+    if (rows.length) await db.transaction(async tx => {
+      for (const key of rows) await tx.run("DELETE FROM settings WHERE key = ?", key);
+    });
+  };
+}
+
+async function requireIdle(tx: Tx, disk: string, now: number): Promise<void> {
+  const prefix = pagePrefix(disk);
+  const pages = await tx.all<{ key: string; value: string }>(
+    `SELECT key, value FROM settings WHERE substr(key, 1, ${prefix.length}) = ?`, prefix);
+  for (const page of pages) {
+    if (Number(page.value) > now) throw new DiskBusy();
+    await tx.run("DELETE FROM settings WHERE key = ?", page.key);
+  }
   if ((await disksOf(tx)).has(disk)) throw new DiskBusy();
   // A kept computer can outlive the run's rows until the janitor ends it.
   const kept = await tx.all<{ value: string }>(
@@ -132,7 +169,7 @@ export async function diskStep(tx: Tx, clock: () => StoreNow, disk: string, hold
     if (old.done) return old;
     if (old.holder && old.until! > now) throw new DiskBusy();
     if (!Number.isSafeInteger(budget) || budget! <= 0) throw new RangeError("A positive time limit is required.");
-    await requireIdle(tx, disk);
+    await requireIdle(tx, disk, now);
     await requireRunners(tx, clock());
     state.owner ??= holder;
     state.holder = holder;
@@ -142,7 +179,7 @@ export async function diskStep(tx: Tx, clock: () => StoreNow, disk: string, hold
     if (step === "own") state.owned = true;
     if (step === "switch") {
       if (!old.owned) throw new DiskHoldLost();
-      await requireIdle(tx, disk);
+      await requireIdle(tx, disk, now);
       await requireRunners(tx, clock());
       state.switched = true;
     }

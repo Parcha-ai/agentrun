@@ -588,3 +588,10 @@ test("What the server keeps for an agent lies in a folder of its own.", async t 
     assert.equal(run.there("tool"), "script");
   }
 });
+
+test("An import reads and writes a folder's modes and links where the disk keeps them.", async () => {
+  const run = await copied({ "home/file": "work", "home.sync.json": "{}", "home.exec-out/out": "output" });
+  assert.equal(run.here("home/file"), "work");
+  assert.equal(run.here("home.sync.json"), undefined);
+  assert.equal(run.here("home.exec-out/out"), undefined);
+});

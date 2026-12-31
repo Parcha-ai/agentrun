@@ -15,6 +15,7 @@ import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { holdSynced, storedFolder } from "../dist/workspace/synced-folder.js";
 import { copyFolder } from "../dist/workspace/copy-folder.js";
 import { runKey } from "../dist/workspace/paths.js";
+import { SERVER_FILES_FLOOR } from "../dist/runner/presence.js";
 import { diskFilePath } from "../dist/workspace-disk-files.js";
 
 const title = "What the server keeps for an agent lies in a folder of its own.";
@@ -116,7 +117,7 @@ test(title, async t => {
   assert.equal(await store.claim("r", "earlier"), null);
   assert.deepEqual(await store.runs.claimMany("earlier", 3), []);
   assert.equal(await store.claim("r", "unregistered"), null);
-  await store.runners.put({ runner: "current", incarnation: "two", refused: null, version: "0.1.0-beta.1850" });
+  await store.runners.put({ runner: "current", incarnation: "two", refused: null, version: SERVER_FILES_FLOOR });
   assert.ok(await store.claim("r", "current"));
 });
 
@@ -734,4 +735,49 @@ for (const held of [true, false]) test(title, async t => {
   assert.deepEqual(await page(), held ? ["a", "c"] : ["a", "b000"]);
   if (held) await store.settings.remove(key);
   assert.deepEqual(await page(), ["a", "b000"]);
+});
+
+const importTitle = "An import reads and writes a folder's modes and links where the disk keeps them.";
+
+test(importTitle, async t => {
+  const { put, read, absent, take } = await fixture(t);
+  const record = agent + "/home.sync.json";
+  await put(record, JSON.stringify(meta));
+  assert.ok((await take()).done);
+  assert.deepEqual(JSON.parse(await read("server/" + record)), meta);
+  await absent(record);
+});
+
+test(importTitle, async t => {
+  const { store, take } = await fixture(t);
+  await store.runners.put({ runner: "earlier", incarnation: "first", refused: null, version: "0.1.0-beta.1919" });
+  await assert.rejects(take(), /can't serve it/);
+  assert.equal(await store.settings.get(key), undefined);
+});
+
+test(importTitle, async t => {
+  const { store, file, clock } = await fixture(t);
+  const { store: other } = await storeOn(t, { file, clock, role: "runner" });
+  const disks = [diskId, "dsk-2222222222222222"];
+  const begin = id => other.runs.diskStep(id, "switch", "begin", 60_000);
+  const page = () => store.runs.openImportPage(disks, clock.now + 5000);
+  const first = await page();
+  const second = await page();
+  for (const id of disks) await assert.rejects(begin(id), /try again shortly/);
+  await first();
+  await assert.rejects(begin(diskId), /try again shortly/);
+  await second();
+  await begin(disks[1]);
+  await assert.rejects(page(), /try again shortly/);
+  await assert.rejects(store.runs.openImportPage(disks), /try again shortly/);
+  await begin(diskId);
+  for (const id of disks) await store.runs.diskStep(id, "switch", "release");
+  const before = await store.settings.all();
+  await store.runs.openImportPage(disks);
+  assert.deepEqual(await store.settings.all(), before);
+  await page();
+  clock.now += 14_999;
+  await assert.rejects(begin(diskId), /try again shortly/);
+  clock.now++;
+  for (const id of disks) await begin(id);
 });
