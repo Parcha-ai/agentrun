@@ -452,13 +452,14 @@ for (const taken of [true, false]) test(`a message sent while the main thread re
   await a.interrupt();
   await Promise.allSettled([placed, a.turnEnd()]);
   await until(() => w.open === 0, 5_000);
-  const said = w.events.filter((e) => e.type === 'message_taken' && e.ids.includes('late')).length;
-  t.diagnostic(JSON.stringify({ taken, said, main: w.bodies.filter((one) => one.who === ROOT && has(one)).length }));
   w.stopped = true;
   // As the runner goes on after a stop: the stopped turn is settled, then the next message is sent.
   await a.settleOpenTurn();
   await a.send('what now');
   assert.equal((await a.turnEnd()).status, 'completed');
+  // Read once the next turn is over: a message may be said taken after the stop.
+  const said = w.events.filter((e) => e.type === 'message_taken' && e.ids.includes('late')).length;
+  t.diagnostic(JSON.stringify({ taken, said, main: w.bodies.filter((one) => one.who === ROOT && has(one)).length }));
   const next = JSON.stringify(w.bodies.at(-1).body.input).split('hurry').length - 1;
   assert.equal(next, said, 'in the next request exactly when it was said to be taken');
   if (taken) assert.equal(said, 1);
@@ -561,16 +562,19 @@ test('Esc in an attached terminal stops the main thread alone, which takes a mes
   }, { attach: { graceMs: 200 } });
   const a = await w.open_();
   const answers = new Map();
+  const ended = [];
   let n = 0, stops = 0;
-  const tui = a.attach({ send: (m) => answers.get(m.id)?.(m) }, { submit: (text, id) => (text === 'go' ? a.send(text, { id }) : a.steer(text, id)), interrupt: async () => { stops += 1; } });
+  const tui = a.attach({ send: (m) => (m.method === 'turn/completed' && ended.push(m.params.turn.id), answers.get(m.id)?.(m)) }, { submit: (text, id) => (text === 'go' ? a.send(text, { id }) : a.steer(text, id)), interrupt: async () => { stops += 1; } });
   const ask = (method, params = {}) => new Promise((resolve) => (answers.set(++n, resolve), tui.receive({ id: n, method, params })));
   const say = (text) => ask('turn/start', { input: [{ type: 'text', text }] });
   const threadId = (await ask('thread/resume')).result.thread.id;
   const turnId = (await say('go')).result.turn.id;
-  await until(() => w.bodies.filter((b) => b.who === ROOT).length === 2 && w.bodies.some((b) => b.who !== ROOT));
+  // Esc stops the main thread alone once the session knows that a sub-agent works.
+  await until(() => w.bodies.filter((b) => b.who === ROOT).length === 2 && w.bodies.some((b) => b.who !== ROOT) && w.children().get('child_a'));
   assert.deepEqual((await ask('turn/interrupt', { threadId, turnId })).result, {});
+  // The next message is typed once the terminal is told the stopped turn is over.
+  await until(() => ended.includes(turnId));
   await new Promise((r) => setTimeout(r, 500));
-  await until(() => w.children().get('child_a'));
   assert.equal(w.children().get('child_a').state, 'running');
   assert.ok((await say('typed')).result.turn.id, 'the terminal is told its turn started');
   await until(() => w.events.some((e) => e.type === 'text' && e.delta === 'told it'));
@@ -1115,12 +1119,15 @@ test('a main conversation that keeps sending a broken call ends its turn after f
   await failed(5);
   w.waiting = () => session.steer('a waiting message', 'steer-1');
   await session.send('again');
-  await failed(15, 1);
   // On a slow machine Codex can use its last try before it has the waiting message; it then goes to the next turn.
+  await session.turnEnd();
+  const reached = w.bodies.some((one) => said(one) > 0);
+  const tried = reached || w.bodies.length > 10 ? 15 : 10;
+  await failed(tried, 1);
   let first = w.bodies.findIndex((one) => said(one) > 0);
   if (first < 0) {
     await session.send('once more');
-    await failed(20);
+    await failed(tried + 5);
     first = w.bodies.findIndex((one) => said(one) > 0);
   }
   assert.ok(first >= 0, 'the model has the waiting message');
