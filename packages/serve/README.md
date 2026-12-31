@@ -1726,6 +1726,20 @@ Settings → Computers. The kind says what the agent is given, and the provider 
 | `phone` | A rented Android, through the same computer tools | `phone-harness` |
 | `browser` | A hosted browser (the browser tools) | `browserbase`, `kernel` |
 
+A run's commands are told the size of its computer: `AGENTRUN_CPUS`, `AGENTRUN_MEMORY_MB` and `AGENTRUN_DISK_GB`, as a
+held computer's are (those also get `AGENTRUN_SIZE`, a size's name), and `OMP_NUM_THREADS`, the whole CPUs and at least
+1, unless the computer's image, the run or the command sets it; a program started by argv, with no shell, gets it over
+the image's value. GNU `nproc` answers by `OMP_NUM_THREADS`, so `make -j"$(nproc)"` starts as many jobs as the computer
+has CPUs. The figures are what the server recorded when it made the computer: the provider's own figures where its
+answer gives them (`agent37`, `archil`, `daytona`, `e2b`, `fly`, `freestyle`, `groundbox`, `instabox`, `maritime`,
+`modal`, `northflank`, `orgo`, `render`, `smolcloud`, `tensorlake`), else the CPUs and memory asked for (for `docker`,
+the agent's size or `AGENTRUN_BOX_CPUS` and `AGENTRUN_BOX_MEMORY`). A figure that isn't recorded is not set. The server
+reads them once for each computer, at the first command that finds them recorded, and anew for a computer that replaces
+it. A sandbox that starts only when the run first uses it has no recorded size until it is up, so a command that starts
+it has none of them. The agent's own persistent computer, a paired computer, a second computer a command is sent to and
+the terminals of a CLI's pane have none either. Node's `os.availableParallelism()` and `node --test` don't read these
+variables and still count the machine's processors: pass `node --test --test-concurrency="$(nproc)"`.
+
 An agent's computer is not the only way it gets a browser: every agentic run gets the `browser` tool by default,
 beside its computer, a sandbox included, where the server holds a browser key, unless the agent sets `browser` to deny
 ([the browser is on by default](#tools)). An agent whose computer is a browser drives that one. Beside a sandbox, the browser is the tool plane's (Settings → Tools), opened by the runner on the keys the runner holds, never in the box,
