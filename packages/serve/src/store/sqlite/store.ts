@@ -81,7 +81,7 @@ import { computerLeaseWriter, type LeaseStore } from "../computer-leases.js";
 import { createRunIn } from "../run-create.js";
 import { folderUnsavedKey } from "../folder-unsaved-mark.js";
 import { lostStartsKeyOf } from "../lost-starts-key.js";
-import { olderComputerKeyOf } from "../older-computer-key.js";
+import { OLDER_COMPUTER_PREFIX, olderComputerKeyOf } from "../older-computer-key.js";
 import { NEW_RUNNER_PREFIX, newRunnerWait, newRunnerWaitsOver, passedOnKey, passOnToNewRunner, waitForNewRunner } from "../new-runner-wait.js";
 import { activeRun, costAgentic, costPersonStop, followableTurn, idleStoppedTurn, liveRun, NOT_A_LEARNING_RUN, NOT_A_SHADOW_RUN } from "../run-life-sql.js";
 import { personSteer, restoreWorkerStart, teamStarts } from "./team-start.js";
@@ -371,10 +371,12 @@ const claimableIn = (d: Dialect, n: StoreNow, claimer?: string): { sql: string; 
   const held = claimer === undefined ? undefined : drainHeld(d, n, claimer);
   const waited = newRunnerWait(d, n, "backoff_until"), woken = newRunnerWait(d, n, "wake_at");
   const backedOff = `(backoff_until IS NULL OR backoff_until <= ${n.sql} OR ${waited.sql})`;
-  // The pause before a message is tried again (run-patch.ts messageWait) holds back no stop or cancel. One an end was refused
+  // The pause before a message is tried again (run-patch.ts messageWait), or before a run asks again whether its last computer
+  // has ended (workspace/older-computer.ts), holds back no stop or cancel. One an end was refused
   // for (its row has tries) keeps the wait of its own (runner.ts endRefused).
   const stopped = `(EXISTS (SELECT 1 FROM commands WHERE commands.run_id = runs.id AND commands.taken_at IS NULL AND commands.kind IN ('stop', 'cancel') AND commands.tries = 0)
-    AND EXISTS (SELECT 1 FROM commands WHERE commands.run_id = runs.id AND commands.taken_at IS NULL AND commands.kind = 'steer' AND commands.tries > 1))`;
+    AND (EXISTS (SELECT 1 FROM commands WHERE commands.run_id = runs.id AND commands.taken_at IS NULL AND commands.kind = 'steer' AND commands.tries > 1)
+      OR EXISTS (SELECT 1 FROM settings WHERE settings.key = '${OLDER_COMPUTER_PREFIX}' || runs.id)))`;
   return {
     sql: `(state = 'queued'
   OR (state = 'running' AND (runner IS NULL OR claimed_until < ${n.sql}) AND (${backedOff} OR ${stopped})${reopened ? `

@@ -362,6 +362,8 @@ export interface ComputerForClaimDeps {
   /** The run needs its computer at the claim (a held run, whose owner calls it before the agent starts; a checkout made
    *  through it): a sandbox is started then, never at its first call. */
   readonly startNow?: true;
+  /** False for a caller whose failed start is not handed back to be tried again (a pane): it fails as any refused start. */
+  readonly waitsForOlder?: false;
   /** The run is a computer held with no agent (run-launch.ts hold.agent false, POST /v2/computers/held): its computer
    *  holds no run's folder, in either mode, on any provider (resolve-computer.ts resolveComputer noFolder), so nothing of
    *  this machine or the run's disk is mounted in it. */
@@ -3859,7 +3861,7 @@ export async function computerForClaim(
   } catch (error) {
     await startFailed(error);
     const { left, entry } = olderLeft ?? { left: [], entry: "" };
-    if (!store.settings || deps.signal?.aborted || !waitsFor(left, entry)) throw error;
+    if (!store.settings || deps.waitsForOlder === false || deps.signal?.aborted || !waitsFor(left, entry)) throw error;
     const wait = await olderWait(store.settings, { runId: launch.runId, turn: (launch.claim as { turn?: number } | undefined)?.turn, now: now() });
     if (wait.first) deps.onComputerNote?.(OLDER_WAITS_WORDS);
     throw unavailable(wait.words);

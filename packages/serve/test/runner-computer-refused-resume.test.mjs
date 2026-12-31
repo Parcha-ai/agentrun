@@ -117,19 +117,20 @@ async function cutMidTurn(t, { provider = "docker", stuck } = {}) {
   const kinds = provider === "docker" ? KINDS : { ...KINDS, PROVIDERS: KINDS.PROVIDERS.map((one) => (one.id === provider ? { ...docked, id: provider } : one)) };
   const computerDeps = { kinds, ...(provider === "docker" ? {} : { keyTable: { keys: { [provider]: [] }, labels: {} } }), providers: { [provider]: () => docker.provider }, spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }), check: { readBackOf }, log: () => {} };
   const events = [];
-  const start = async (name, fetch) => {
+  const start = async (name, fetch, timing = {}, claimed = {}) => {
     const store = await openSqliteStore({ dataDir: dir, role: "runner" });
     stores.push(store);
     const route = { model: "claude-sonnet-5.5", provider: { api: "anthropic-messages", origin: "https://route.invalid", credential: () => "not-a-secret" }, fetch };
-    const deps = { env: {}, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim: claimComputer, computerDeps };
+    const deps = { env: {}, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim: (of, over, given) => claimComputer(of, over, { ...given, ...claimed }), computerDeps };
     const onEvent = (event) => events.push({ ...event, runner: name });
-    const runner = startRunner({ store, name, ...TIMING, onEvent, createLoop: createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(launch, run, deps, claim)) });
+    const runner = startRunner({ store, name, ...TIMING, ...timing, onEvent, createLoop: createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(launch, run, deps, claim)) });
     runners.push(runner);
     return runner;
   };
   // The first runner's first request asks for a bash, which makes its sandbox; its next is in flight until the stop cuts it.
   let inFlight;
-  const asked = new Promise((resolve) => (inFlight = resolve));
+  let requested = false;
+  const asked = new Promise((resolve) => (inFlight = () => { requested = true; resolve(); }));
   const cuts = [];
   const opening = scriptedOrigin([BASH]);
   let sent = 0;
@@ -144,7 +145,7 @@ async function cutMidTurn(t, { provider = "docker", stuck } = {}) {
     });
   };
   const first = await start("runner-a", hanging);
-  await Promise.race([asked, until(async () => { const row = await server.runs.get(RUN); if (row.state === "failed") throw new Error(row.summary); return false; }, "the request", 60_000)]);
+  await Promise.race([asked, until(async () => { const row = await server.runs.get(RUN); if (row.state === "failed") throw new Error(row.summary); return requested; }, "the request", 60_000)]);
   assert.deepEqual(docker.made, ["c1"], "the first claim made its sandbox");
   const stopping = first.close();
   for (const cut of cuts) cut();
@@ -215,10 +216,10 @@ const heldTime = async (run) => (await run.server.computerIntervals.forRun(RUN))
 /** More tries of the delete than a refused start has. */
 const TRIES = RUN_COMPUTER_REFUSED_RESUMES + 2;
 /** A run whose last computer's delete gets no answer until `docker.stuck` says otherwise, taken up by runner-b. */
-async function waiting(t, { provider = "archil", script = [BASH, BASH, { say: "done" }], asked = [] } = {}) {
+async function waiting(t, { provider = "archil", script = [BASH, BASH, { say: "done" }], asked = [], timing, claimed } = {}) {
   const run = await cutMidTurn(t, { provider, stuck: () => true });
   const before = run.docker.deletes.length;
-  await run.start("runner-b", scriptedOrigin(script, asked));
+  await run.start("runner-b", scriptedOrigin(script, asked), timing, claimed);
   return { ...run, tried: () => run.docker.deletes.length - before };
 }
 
@@ -271,6 +272,26 @@ for (const kind of ["stop", "cancel"])
     assert.equal(await timesSaid(run, STAYS), 0);
     assert.deepEqual(run.docker.made, ["c1"]);
   });
+
+for (const kind of ["stop", "cancel"])
+  test(`a ${kind} sent in a pause between two tries does not wait for the pause to end`, { timeout: 120_000 }, async (t) => {
+    const run = await waiting(t, { timing: { computerBackoffMs: 90_000 } });
+    const paused = await until(async () => { const row = await run.server.runs.get(RUN); return run.released("runner-b").length === 1 && row.runner === null && row; }, "the pause");
+    assert.equal(paused.state, "running");
+    const sent = Date.now();
+    await sendCommand(run.server, RUN, { kind, body: {} });
+    await run.settled("stopped");
+    assert.ok(Date.now() - sent < 30_000, "ended within the pause");
+    assert.deepEqual(run.docker.made, ["c1"]);
+  });
+
+test("a caller whose start is not tried again fails as a refused start does, and keeps no wait", { timeout: 120_000 }, async (t) => {
+  const run = await waiting(t, { claimed: { waitsForOlder: false } });
+  await run.settled("failed");
+  assert.equal(await timesSaid(run, WAITS), 0);
+  assert.equal(await run.server.settings.get(olderComputerKeyOf(RUN)), undefined);
+  assert.deepEqual(run.docker.made, ["c1"]);
+});
 
 test("a run whose last computer is still there after the wait ends, and nothing was started beside it", { timeout: 120_000 }, async (t) => {
   const run = await waiting(t, { script: [BASH, BASH, { say: "done" }] });
