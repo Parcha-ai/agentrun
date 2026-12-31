@@ -703,6 +703,21 @@ test("the only worker's end, which a list alone showed the lead, wakes it once a
   assert.deepEqual([(await one.messages(3)).length, (await one.firings()).length, await one.left()], [3, 1, 0], "once");
 });
 
+test("the only worker's wait is over and its end was shown by a list alone, neither told yet: the lead is woken once, with the end", { timeout: 240_000 }, async (t) => {
+  const one = await reading(t, asking);
+  const worker = await one.worker([list], { tools: ["wake"] });
+  const card = await pendingOf(one, worker);
+  await one.heard(1);
+  await allow(one, worker, card);
+  await one.done(worker);
+  await one.heard(2);
+  await (await one.say([LISTS])).over();
+  const [, , told, ...more] = await one.brought(3);
+  assert.ok(more.length === 0 && told.includes(endOf(worker)) && !told.includes("for its person"), told);
+  await sleep(1_500);
+  assert.equal((await one.messages(3)).length, 3, "once");
+});
+
 for (const action of ["list", "read"]) test(`of two workers, one read as ended by ${action}: one turn of the lead, which names only the one that ends later`, { timeout: 240_000 }, async (t) => {
   const one = await reading(t);
   const hold = join(await scratch(t), "go");

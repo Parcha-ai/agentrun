@@ -1054,7 +1054,9 @@ export class Triggers {
         about.set(firing, run.id);
       }
       let shown = ends.size ? await endsShown(this.store, lead, ends) : new Set<string>();
-      if (shown.size && told.every((firing) => shown.has(about.get(firing) ?? "")) && !(await anyOpen(this.store, lead, this.clock.now()))) shown = await endsShown(this.store, lead, ends, false);
+      // A wait for a person may be over by now, and is then dropped with no turn: it is not counted as news that wakes the lead.
+      const wakes = (firing: FiringRow) => !shown.has(about.get(firing) ?? "") && !(isObject(firing.attrs) && WAIT_ATTR in firing.attrs);
+      if (shown.size && !told.some(wakes) && !(await anyOpen(this.store, lead, this.clock.now()))) shown = await endsShown(this.store, lead, ends, false);
       return [...about].flatMap(([firing, run]) => (shown.has(run) ? [firing] : []));
     } catch (error) {
       this.deps.say({ condition: "triggers_unwritable", run: lead, error: (error as Error).message, level: "warn" });
