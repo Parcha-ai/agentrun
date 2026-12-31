@@ -560,8 +560,8 @@ export class Triggers {
    *  store): the time between two is read, and the message written, with no other wake of the run in between. */
   private readonly waking = new Map<string, Promise<void>>();
   /** Work with no time of its own that this server passed over, by the firing's key (a due firing with no retry time or
-   *  in another server's hand, a failure whose trigger.failed is not queued, a wake at its host): when it looks again, at
-   *  the soonest, BACKOFF_MS[0] after it passed it over. `as` is what it was then (a wake's: its startBy): work that is
+   *  in another server's hand, a failure whose trigger.failed is not queued, a wake at its host, team news that did not fit): when it looks again, at
+   *  the soonest, BACKOFF_MS[0] after it passed it over. `as` is what it was then (a host receipt's: its startBy): work that is
    *  something else by now is passed over anew. Forgotten once the firing is driven or over. */
   private readonly passed = new Map<string, { as: "due" | "failed" | number; at: number }>();
   /** The due firings that wait for a place among those this server drives (DRIVEN_AT_ONCE), oldest first, by key: the
@@ -1411,6 +1411,27 @@ export class Triggers {
       // One its host's start is writing is that start's until it ends, as in arm (startHold arms again if it wrote no run).
       // A wake its host has not delivered in its window is due again, its host asked about it by the same key.
       if (((await this.wakesAtHost())[0]?.startBy ?? Infinity) < now) await this.store.triggers.wakesBack(now);
+      for (const { triggerId, key, startBy } of await this.teamAtHost()) {
+        if (startBy === null || startBy >= now) break;
+        if (this.tooSoon(key, startBy, now)) continue;
+        const trigger = await this.find(triggerId);
+        // A start can write its run before linking the firing. A delivery or a longer start window may also
+        // have replaced the receipt since the scan.
+        if (trigger && offReason(trigger.disabled) !== TEAM_STOPPED &&
+            (await this.store.triggers.firing(triggerId, key))?.startBy === startBy &&
+            (trigger.target.kind !== "start_run" || !(await this.deps.runOf(key)))) {
+          try {
+            await this.teamNews(trigger, key);
+          } catch (error) {
+            if (!(error instanceof ApiError && error.code === "rate_limited")) throw error;
+            // Leave this receipt for another pass. The full wake needs pending() below to make room.
+            this.passOver(key, startBy);
+            continue;
+          }
+        }
+        // Mark only after recording. A crash or another server repeats the same wake key.
+        await this.store.triggers.teamWindowSeen(triggerId, key, startBy);
+      }
       const pending = await this.store.triggers.pending();
       const asleep = await this.asleep(pending);
       for (const firing of pending) {
@@ -1499,7 +1520,7 @@ export class Triggers {
   }
 
   /** Whether firing `key`, `as` it is, was passed over and its time to be looked at again has not come at `now`. */
-  private tooSoon(key: string, as: "due" | "failed", now: number): boolean {
+  private tooSoon(key: string, as: "due" | "failed" | number, now: number): boolean {
     const kept = this.passed.get(key);
     return kept?.as === as && kept.at > now;
   }
@@ -2896,11 +2917,18 @@ export class Triggers {
       // On a server that wakes no run, what has come may be a wake it leaves.
       if (!this.deps.wakes && soonest <= this.clock.now()) soonest = (await this.dueBy(DATE_MAX_MS, 1))[0]?.nextAt ?? Infinity;
       const atHost = await this.wakesAtHost();
+      const team = await this.teamAtHost();
       const pending = await this.store.triggers.pending();
       const asleep = await this.asleep(pending);
       // Read while a tick was at work, or before a later arm: no time is kept or forgotten by what may be old.
       if (turn !== this.arming || this.ticking) return;
       const open = new Set<string>();
+      for (const { key, startBy } of team) {
+        if (startBy === null) continue;
+        open.add(key);
+        const retry = this.passed.get(key);
+        soonest = Math.min(soonest, Math.max(startBy + 1, retry?.as === startBy ? retry.at : 0));
+      }
       for (const f of atHost) {
         open.add(f.key);
         soonest = Math.min(soonest, Math.max(f.startBy! + 1, this.lookAt(f.key, f.startBy!)));
@@ -2946,6 +2974,10 @@ export class Triggers {
   /** The wakes a host took and has not delivered: none on a server that wakes no run, or hands none over. */
   private async wakesAtHost(): Promise<FiringRow[]> {
     return this.deps.wakes && this.deps.launchHook ? this.store.triggers.wakesAtHost() : [];
+  }
+
+  private async teamAtHost(): Promise<FiringRow[]> {
+    return this.deps.wakes && this.deps.launchHook ? this.store.triggers.teamAtHost() : [];
   }
 
   /** The wakes `firings` may be of, on a server that wakes no run. None on one that does. */

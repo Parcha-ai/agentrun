@@ -10,61 +10,20 @@ import { join, relative } from "node:path";
 import { test } from "node:test";
 import { END_LEFT, readBackOf } from "@parcha/agentrun-computer";
 import { bookedIn } from "../dist/paid-calls.js";
-import { launchBody } from "../dist/run-launch.js";
 import { placeMessageFiles } from "../dist/runner/message-files.js";
 import { putSealedKey } from "../dist/server-keys.js";
 import { RunnerClosing } from "../dist/workspace/archil-claim.js";
-import { KEEP_MS, readKept, SAVE_KEPT_MS, sweepKept, UNSAVED_KEEPS, unsavedKeepKeyOf } from "../dist/workspace/computer-kept.js";
+import { KEEP_MS, readKept, SAVE_KEPT_MS, UNSAVED_KEEPS, unsavedKeepKeyOf } from "../dist/workspace/computer-kept.js";
 import { archilWorkspace, attachedWorkspace, computerForClaim, runKey, serverIdOf } from "../dist/workspace/index.js";
 import { runnerCloseOf } from "../dist/workspace/open-commands.js";
-import { runEndComputers } from "../dist/workspace/run-end-computers.js";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 import { queued, storeOn } from "./store-helpers.mjs";
-import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { KINDS } from "./workspace-kinds-fixture.mjs";
+import { besideRun, LEASE_MS, unsavedRun, vendor } from "./workspace-unsaved-run.mjs";
 
 const ROOT = runKey("acme", "r1");
 const FILES = Array.from({ length: 30 }, (_, i) => `f${String(i).padStart(3, "0")}.txt`);
 const MINUTE = 60_000;
-/** Shorter than a keep's 10 minutes: the row still stands when the lease of the runner that is gone has run out. */
-const LEASE_MS = 8 * MINUTE;
-
-/** A vendor's account with one kind of sandbox, whose folder is `root`; `calls` holds each create and delete. */
-function vendor(root, more) {
-  const computer = fakeComputer(root, more);
-  const held = new Map();
-  const calls = [];
-  // The fake has no tar: a push into a new computer is taken as landed, and a new folder is read by this host's.
-  let tar;
-  computer.overrides["tar.pull.begin"] = ({ path }) => ((tar = execFileSync("tar", ["-cf", "-", "-C", join(root, relative("/workspace", path)), "."])), { id: "pull-1" });
-  computer.overrides["tar.pull.read"] = () => ({ data: tar.toString("base64"), eof: true });
-  computer.overrides["tar.pull.end"] = () => ({});
-  const call = (method, params, options) => (method.startsWith("tar.push.") ? Promise.resolve({ ok: true, value: method === "tar.push.begin" ? { id: "push-1" } : {} }) : computer.client.call(method, params, options));
-  const client = Object.assign(Object.create(computer.client), { call });
-  const provider = {
-    id: "fake", version: "0", check: () => [],
-    capabilities: () => ({ lifetime: "janitor", maxLifetimeMs: 86_400_000 }),
-    prepareImage: async () => ({ ok: true, value: "agentrun/computer:prepared" }),
-    list: async () => ({ ok: true, value: [...held].map(([id, { labels }]) => ({ ref: { id, name: id }, labels })) }),
-    async create(spec) {
-      const id = `c${calls.filter(([what]) => what === "create").length + 1}`;
-      calls.push(["create", id]);
-      held.set(id, spec);
-      return { ok: true, value: { id, name: id } };
-    },
-    async connect({ id }) {
-      if (!held.has(id)) return { ok: false, error: { code: "gone", message: `no computer ${id}` } };
-      return { ok: true, value: { client, hello: { version: "0", os: "linux", kind: "linux", arch: "amd64", groups: ["exec", "files", "processes"] }, close: async () => {} } };
-    },
-    attach: async ({ id }) => (held.has(id) ? { ok: true, value: { id, name: id, spec: { image: "i", user: "1000:1000", network: "none" } } } : { ok: false, error: { code: "not_found", message: `no computer ${id}` } }),
-    async release({ id }, how) {
-      if (how === "delete" && held.delete(id)) calls.push(["delete", id]);
-      return { ok: true, value: undefined };
-    },
-  };
-  return { provider, calls, plant: computer.plant };
-}
-
 test("a stopping runner's kept computer, over the store: ended in its last copy, the next claim marks the row saving, moves its end on, saves every file, takes the row off and at its own release deletes the computer once", async (t) => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "agentrun-kept-store-")));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -135,61 +94,6 @@ test("a stopping runner's kept computer, over the store: ended in its last copy,
   assert.equal(await row(), undefined);
 });
 
-/** A run on a synced sandbox over the store, whose disk refuses every write while `disk.away`. `turn(runner)`: a claim of
- *  the run and its computer, with `run` its row's changes; `end(turn, patch)`: its last save, what a run's end does next
- *  where that failed (final-sync.ts, spec-holds.ts), the end's commit, and the runner's work after it. */
-async function unsavedRun(t, { programs, keepsUnsaved = true } = {}) {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "agentrun-unsaved-")));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  mkdirSync(join(root, "work"));
-  const { store, clock } = await storeOn(t);
-  const sealKey = randomBytes(32);
-  await putSealedKey(store, sealKey, "DAYTONA_API_KEY", "fake-test-key");
-  const account = vendor(join(root, "work"), programs);
-  const disk = new FakeArchilDisk();
-  const put = disk.putObject;
-  disk.putObject = async (...args) => {
-    if (disk.away) throw new Error("the disk is away");
-    await disk.held;
-    // One asked before the disk went away, too.
-    if (disk.away) throw new Error("the disk is away");
-    return put.apply(disk, args);
-  };
-  const server = await serverIdOf(store);
-  const log = [];
-  const revoked = [];
-  const providers = { daytona: () => account.provider };
-  const turn = async (runner, runId = "run-1") => {
-    if (!(await store.agents.get("agent-1"))) await store.agents.create({ id: "agent-1", name: "agent-1" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", computer: { kind: "sandbox", provider: "daytona" } } });
-    if (!(await store.runs.get(runId))) await store.runs.create({ id: runId, agentId: "agent-1", revisionId: "rev-1" }, { body: launchBody({ input: { content: "Answer." }, title: "Answer", place: { mode: "runner" } }) });
-    const claim = await store.claim(runId, runner, { leaseMs: LEASE_MS });
-    const { startedAt } = await store.runs.get(runId);
-    const got = await computerForClaim({ runId, agentId: "agent-1", claim, epoch: claim.epoch, server, startedAt, computer: { kind: "sandbox", provider: "daytona" }, holder: { runner, incarnation: `${runner}-1` } }, store, {
-      mode: 2, kinds: KINDS, sealKey, providers, spec: () => ({ image: "agentrun/computer:test", lifetimeMs: MINUTE, network: "none" }),
-      workspace: archilWorkspace(disk, runKey("acme", runId)), check: { readBackOf, epoch: claim.epoch }, revokeMount: async () => void revoked.push(runId), inheritMount: () => {}, startNow: true, now: () => clock.now, log: (line) => log.push(line), hadComputer: async () => claim.epoch > 1, close: runnerCloseOf(new AbortController().signal), ...(keepsUnsaved ? { keepsUnsaved } : {}),
-    });
-    return { claim, got, startedAt };
-  };
-  const ended = runEndComputers({ store, computers: { providers, kinds: KINDS, keyOf: async () => "fake-test-key", launch() {}, launches: () => false }, env: {}, sealKey, log: (line) => log.push(line), timeoutMs: 500, retryMs: 5 });
-  const end = async ({ claim, got, startedAt }, patch = { state: "ended", outcome: "completed" }) => {
-    account.plant.file("/workspace/last.txt", "made up, last\n");
-    const saved = await got.finalSync.sync({ last: true });
-    const kept = saved.ok ? false : (await got.finalSync.keepUnsaved?.()) ?? false;
-    const waiting = (await store.commandsOf([{ runId: claim.runId, after: 0 }])).get(claim.runId) ?? [];
-    await store.runs.update(claim, patch, { take: waiting.map(({ id }) => id) });
-    // As the claim's holder asks them: the release comes after a keep too.
-    await got.parkUnsaved?.();
-    await got.release("ended");
-    await store.release(claim);
-    await ended({ runId: claim.runId, epoch: claim.epoch, startedAt });
-    return kept;
-  };
-  const sweep = () => sweepKept({ settings: store.settings, runs: store.runs, now: clock.now, providerOf: async () => account.provider, log: (line) => log.push(line) });
-  /** The log's lines of the event `name`, each its fields. */
-  const lines = (name) => log.map((line) => Object.fromEntries([...line.matchAll(/([a-z_]+)=(\S+)/g)].map(([, key, value]) => [key, value]))).filter((line) => line.event === name);
-  return { account, clock, disk, end, lines, log, revoked, row: (runId = "run-1") => readKept(store.settings, runId), store, sweep, turn };
-}
-
 const KEPT = "unsaved_files_keep";
 const OVER = "unsaved_files_keep_over";
 
@@ -259,17 +163,6 @@ for (const [why, outcome, given, patch] of [
     assert.equal(await one.store.settings.get(unsavedKeepKeyOf("agent-1", "run-1")), undefined, "and no note of a keep is left");
   });
 
-/** A run kept for its files, its next message's claim begun while the disk answers no write: `land()` lets them through. */
-async function besideRun(t) {
-  const one = await unsavedRun(t);
-  one.disk.away = true;
-  assert.equal(await one.end(await one.turn("runner-a")), true, one.log.join("\n"));
-  one.disk.away = false;
-  let land;
-  one.disk.held = new Promise((resolve) => (land = resolve));
-  await one.store.runs.reopen("run-1", { kind: "steer", body: { text: "go on" } });
-  return { one, next: await one.turn("runner-b"), land };
-}
 const LAST = `${runKey("acme", "run-1")}/last.txt`;
 
 test("a turn in a computer kept for its files begins at once: its first command is answered while they are still being saved, and its end waits for them", async (t) => {

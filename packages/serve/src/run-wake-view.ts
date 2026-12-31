@@ -225,7 +225,7 @@ async function missedWakes(store: Pick<Store, "triggers" | "commands">, rows: re
       endedAt = Math.max(firing.at, ...[restedAt, keptUntil].filter(Number.isFinite));
       reason = firing.reason ?? firing.error?.message ?? "";
     }
-    const said = Math.max(0, ...(await store.commands(runId, 0)).filter((one) => typeof (one.body as { message_id?: unknown } | null)?.message_id === "string" && one.refused === null).map((one) => one.createdAt));
+    const said = (await store.commands(runId, 0)).reduce((last, one) => (typeof (one.body as { message_id?: unknown } | null)?.message_id === "string" && one.refused === null ? Math.max(last, one.createdAt) : last), 0);
     if (said > endedAt) return;
     const workers = [...new Set(lost.filter((one) => one.key === firing?.key || one.at > said).sort((a, b) => a.nominalAt - b.nominalAt).flatMap(workersOf))];
     missed.set(runId, { at: new Date(at).toISOString(), reason: await shownReason(reason, runId, cut), ...(workers.length ? { workers } : {}) });
