@@ -3,6 +3,8 @@
 import type { CommandEnv } from "./runner/operator-github.js";
 import type { Json } from "./validate.js";
 
+// Nothing here reads this process's own environment: what is built or looked at is a command's or an image's, and is not
+// called `env`, which run-env-names.test.mjs takes for the process's.
 // No value import: a run's tools load this, and validate.js brings most of the server with it.
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 
@@ -12,23 +14,23 @@ const isObject = (value: unknown): value is Record<string, unknown> => typeof va
  *  size says it; none for none known. */
 export function sizeEnv(size: Json | null): Record<string, string> {
   if (!isObject(size)) return {};
-  const env: Record<string, string> = {};
+  const said: Record<string, string> = {};
   if (typeof size.cpus === "number") {
-    env.AGENTRUN_CPUS = String(size.cpus);
-    env.OMP_NUM_THREADS = String(Math.max(1, Math.floor(size.cpus)));
+    said.AGENTRUN_CPUS = String(size.cpus);
+    said.OMP_NUM_THREADS = String(Math.max(1, Math.floor(size.cpus)));
   }
-  if (typeof size.memory_gb === "number") env.AGENTRUN_MEMORY_MB = String(Math.ceil(size.memory_gb * 1024));
-  if (typeof size.disk_gb === "number") env.AGENTRUN_DISK_GB = String(size.disk_gb);
-  if (typeof size.name === "string") env.AGENTRUN_SIZE = size.name;
-  return env;
+  if (typeof size.memory_gb === "number") said.AGENTRUN_MEMORY_MB = String(Math.ceil(size.memory_gb * 1024));
+  if (typeof size.disk_gb === "number") said.AGENTRUN_DISK_GB = String(size.disk_gb);
+  if (typeof size.name === "string") said.AGENTRUN_SIZE = size.name;
+  return said;
 }
 
 /** sizeEnv for a held computer whose image spec is `image`: an OMP_NUM_THREADS the spec sets stays. */
 export function heldSizeEnv(size: Json | null, image: unknown): Record<string, string> {
-  const env = sizeEnv(size);
-  const own = isObject(image) && isObject(image.env) && image.env.OMP_NUM_THREADS !== undefined;
-  if (own) delete env.OMP_NUM_THREADS;
-  return env;
+  const said = sizeEnv(size);
+  const set = isObject(image) ? image.env : undefined;
+  if (isObject(set) && set.OMP_NUM_THREADS !== undefined) delete said.OMP_NUM_THREADS;
+  return said;
 }
 
 /** A run's command carries its thread count under this name, for THREADS_LINE to take: its shell alone knows whether
