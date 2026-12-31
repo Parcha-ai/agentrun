@@ -4,6 +4,7 @@
 // answer fails the list only when the walk reaches it.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { packagesLast } from "./fixtures/packages-last.mjs";
 import { LIST_AHEAD, listFiles, SHARED_AHEAD, WALK_DEPTH } from "../dist/run-files.js";
 import { WorkspaceError, isWorkspaceError } from "../dist/workspace/workspace.js";
 
@@ -281,4 +282,16 @@ test("a capped walk over a deep, wide tree asks ahead the folders it reaches nex
   const past = after.seen.calls.filter((dir) => !read.has(dir));
   assert.ok(after.seen.rounds <= Math.ceil(read.size / LIST_AHEAD) + 4, `${after.seen.rounds} rounds for ${read.size} folders read`);
   assert.ok(past.length <= 3 * LIST_AHEAD, `${past.length} listings past where the walk stopped`);
+});
+
+packagesLast((paths, fail) => {
+  const tree = {};
+  for (const path of paths) {
+    const parts = path.split("/");
+    const file = parts.pop();
+    const dir = parts.reduce((node, name) => node[name] ??= {}, tree);
+    dir[file] = 1;
+  }
+  const workspace = fakeWorkspace(tree, { fails: fail ? { node_modules: "UNAVAILABLE" } : {} });
+  return { workspace, calls: () => workspace.seen.calls };
 });

@@ -152,14 +152,14 @@ const PI = { input: { content: "Work." }, title: "t", place: { mode: "runner" },
 const CODEX = { input: { content: "Work." }, title: "t", place: { mode: "runner" }, harness: "codex", model: { provider: "openai", modelId: "gpt-6.1-sol" } };
 const endedRows = (rows) => rows.filter((row) => row.kind === "phase" && ENDED_RE.test(row.summary ?? ""));
 
-async function piRun(t, script, { fetchWrap, commandSeconds } = {}) {
-  const run = await opened(t, { tools: ["bash", "bash_background"] }, { ...PI, command_seconds: commandSeconds });
+async function piRun(t, script, { fetchWrap } = {}) {
+  const run = await opened(t, { tools: ["bash", "bash_background"] }, PI);
   const requests = [];
   const origin = scriptedOrigin(script, requests);
   const fetch = fetchWrap ? fetchWrap(origin, run) : origin;
   const route = { model: "claude-sonnet-5.5", provider: { api: "anthropic-messages", origin: "https://route.invalid", credential: () => "not-a-secret" }, fetch };
   const deps = { env: {}, data: run.dir, journal: (claim) => run.store.journal(claim), store: run.store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim: claimComputer, computerDeps: run.computerDeps };
-  run.runners.push(startRunner({ store: run.store, name: "runner-a", ...TIMING, onEvent: run.onEvent, createLoop: createAdapterLoop((claim, run_) => adapterRunSpecFromLaunch({ ...PI, commandSeconds }, run_, deps, claim)) }));
+  run.runners.push(startRunner({ store: run.store, name: "runner-a", ...TIMING, onEvent: run.onEvent, createLoop: createAdapterLoop((claim, run_) => adapterRunSpecFromLaunch(PI, run_, deps, claim)) }));
   const row = await run.settled();
   const rows = await run.timeline();
   return { ...run, row, rows, view: await run.served() };
@@ -482,24 +482,102 @@ test("child host (pi): capture failing after background commands were ended stil
   assert.deepEqual(Object.keys(receipts[0].checkpoint).sort(), UNCERTAIN_KEYS, "stored checkpoint holds no new field");
 });
 
-test("a completed turn leaves its background command running until its exit", async t => {
-  const run = await piRun(t, [
-    { call: "bash_background", args: { command: "sleep 2 && echo done" } },
-    { say: "working" },
-  ], { commandSeconds: 60 });
-  assert.equal(run.row.state, "ended");
-  assert.equal(answerOf(run.rows), "working");
-  assert.deepEqual(endedRows(run.rows), []);
-  assert.equal(run.docker.held.size, 1);
-  assert.ok(run.view.command_running?.until);
-  assert.equal(run.view.files_writing, true);
-  const { lookCommands } = await import("../dist/workspace/command-watch.js");
-  await until(async () => {
-    await lookCommands(run.store.settings, RUN);
-    return (await run.server.triggers.list("agent-1")).length;
-  }, "the run's wake", 8000);
-  const [wake] = await run.server.triggers.list("agent-1");
-  assert.match(wake.target.wake.reason, /exited with code 0/);
-  assert.equal(run.docker.held.size, 0);
-  assert.equal((await run.served()).command_running, undefined);
+for (const [result, refuse, fail, idle, retry] of [
+  ["takes back the first save warning when the second copy succeeds", false, false, true, true],
+  ["copies only once when no program started", false, false, true],
+  ["keeps a running command", false, false],
+  ["saves a refused command's last write", true, false],
+  ["reports a lost write after a refused keep", true, true],
+]) test("copied folder at the real end " + result, { timeout: 60000 }, async t => {
+  const { vendor } = await import("./workspace-unsaved-run.mjs");
+  const { FakeArchilDisk } = await import("./fixtures/archil-fake.mjs");
+  const { mode2Run, KEY } = await import("./fixtures/mode2-mounted-run.mjs");
+  const { stopCommands } = await import("../dist/workspace/command-watch.js");
+  const disk = new FakeArchilDisk();
+  const launch = { ...PI, command_seconds: 60 };
+  const { deps, scratch } = await mode2Run(t, { disk, synced: true, body: { tools: ["bash_background"] }, launch });
+  const { END_LEFT } = await import("@parcha/agentrun-computer");
+  const box = trackedRealProcesses(vendor(scratch, { exec: ({ argv }) => {
+    // The last writer the daemon stops after the shell handles TERM.
+    if (retry && argv[2] === END_LEFT) disk.putObject = putFile;
+    if (!idle && argv[2] === END_LEFT) {
+      box.plant.file("/workspace/last.txt", "last bytes");
+      if (fail) disk.putObject = async () => { throw new Error("disk unavailable"); };
+    }
+  } }), scratch);
+  const running = async () => (await box.overrides["process.list"]()).processes.filter(p => p.running);
+  const putFile = disk.putObject;
+  const copies = [];
+  let refused, failed;
+  deps.computerForClaim = async (launch, store, given) => {
+    const got = await claimComputer(launch, store, {
+      ...given, log: line => { if (line.includes("step=computer.sync") && line.includes("why=claim")) copies.push(performance.now()); },
+      startNow: true, compute: undefined, providers: { daytona: () => box.provider },
+      kinds: KINDS, check: { readBackOf }, spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60000, network: "none" }),
+    });
+    if (refuse) {
+      const put = store.settings.putIfAbsent.bind(store.settings);
+      store.settings.putIfAbsent = (key, row, ...args) => {
+        if (row?.commands) { refused = performance.now(); throw new Error("keep refused"); }
+        return put(key, row, ...args);
+      };
+    }
+    return got;
+  };
+  const command = "trap 'printf late > final.txt; exit 0' TERM; printf ready > ready.txt; sleep 30";
+  const answer = scriptedOrigin([...(idle ? [] : [{ call: "bash_background", args: { command } }]), { say: "ready" }], []);
+  const fetch = (...args) => {
+    if (retry) {
+      box.plant.file("/workspace/retry.txt", "whole");
+      disk.putObject = async () => { failed = true; throw new Error("disk unavailable"); };
+    }
+    return answer(...args);
+  };
+  deps.routeOf = async () => ({ model: "claude-sonnet-5.5", provider: { api: "anthropic-messages", origin: "https://route.invalid", credential: () => "not-a-secret" }, fetch });
+  const { store } = deps;
+  const released = Promise.withResolvers();
+  const runner = startRunner({ store, name: "runner-a", ...TIMING, onEvent: event => event.type === "released" && released.resolve(),
+    createLoop: createAdapterLoop((claim, run) => adapterRunSpecFromLaunch({ ...PI, commandSeconds: 60 }, run, deps, claim)) });
+  t.after(() => runner.close());
+  await released.promise;
+  const row = await store.runs.get(RUN);
+  const view = await viewOverStore(store, RUN, { origin: "https://run.test", serverSecrets: () => [] });
+  assert.equal(row.state, "ended", row.summary);
+  if (retry) {
+    assert.ok(failed);
+    assert.equal(copies.length, 2);
+    assert.equal(new TextDecoder().decode(disk.files.get(KEY + "/retry.txt")), "whole");
+    assert.equal(view.folder_sync_failed, undefined);
+    assert.deepEqual(box.calls, [["create", "c1"], ["delete", "c1"]]);
+    return;
+  }
+  if (idle) {
+    assert.equal(view.command_running, undefined);
+    assert.deepEqual(box.calls, [["create", "c1"], ["delete", "c1"]]);
+    assert.equal(copies.length, 1);
+    return;
+  }
+  assert.equal(new TextDecoder().decode(disk.files.get(KEY + "/ready.txt")), "ready");
+  if (!refuse) {
+    assert.ok(view.command_running?.until);
+    assert.equal((await running()).length, 1);
+    await stopCommands(store, RUN, "stop");
+  } else {
+    const { releaseBoundMs } = await import("../dist/runner/loop-contract.js");
+    const { COMMANDS_END_MS } = await import("../dist/workspace/open-commands.js");
+    const { FINAL_SYNC_MAX_MS } = await import("../dist/workspace/synced-folder.js");
+    const limit = releaseBoundMs() + 2 * COMMANDS_END_MS + FINAL_SYNC_MAX_MS;
+    const elapsed = copies.at(-1) - refused;
+    t.diagnostic(`Refusal through last copy took ${Math.round(elapsed)} ms under ${limit} ms of computer and copy allowances`);
+    assert.ok(elapsed >= 0 && elapsed <= limit);
+    assert.equal(view.command_running, undefined);
+    assert.equal((await running()).length, 0);
+    assert.equal(new TextDecoder().decode(disk.files.get(KEY + "/final.txt")), "late");
+    if (fail) assert.match(view.folder_sync_failed?.message, /may be missing/);
+    else {
+      assert.equal(new TextDecoder().decode(disk.files.get(KEY + "/last.txt")), "last bytes");
+      assert.equal(view.folder_sync_failed, undefined);
+    }
+  }
+  assert.deepEqual(box.calls, [["create", "c1"], ["delete", "c1"]]);
 });

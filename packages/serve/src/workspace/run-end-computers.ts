@@ -1,4 +1,3 @@
-import { clearReasons } from "./command-watch.js";
 // A run's computers at its end: once the run is over, whatever ended it, no computer any of its claims made is left
 // running. A claim lets go of its own computer at its end, and of every earlier claim's before it makes its own
 // (computer-for-claim.ts releaseOlderClaims). A later claim that ends before that point (its computer refused or its
@@ -61,13 +60,13 @@ import { type ComputerProvider, epochOf, ok, releaseOlder, RUN_START_LABEL, RUN_
 import { archilBoxRegion, archilRegionsEnabled, providerSettingsNow, runDiskKept } from "../archil-settings.js";
 import type { ProviderSettings } from "../computer-keys.js";
 import { readLaunchBody } from "../run-launch.js";
-import { type Claim, type RunRow, type Store, StoreLaunchMissing } from "../store/index.js";
+import { type Claim, FINAL_STATES, type RunRow, type Store, StoreLaunchMissing } from "../store/index.js";
 import { settingOf } from "./computer-for-claim.js";
 import { serverIdOf } from "./agent-computer.js";
 import { ArchilClaimRefused } from "./archil-claim.js";
 import type { ComputerDeps } from "./computer-deps.js";
 import { cleanupProviderOptions, keptMountRevoke, sweepKeptComputers } from "./computer-janitor.js";
-import { capKeepKeyOf, endingKept, finishedKept, forgetEnded, type Kept, type KeptHolder, type KeptMountRevoke, keptPastEnd, keptUnsaved, readKept, unsavedKeepKeyOf, unsavedKeepOver } from "./computer-kept.js";
+import { capKeepKeyOf, dropUnsaved, endingKept, finishedKept, forgetEnded, type Kept, type KeptHolder, type KeptMountRevoke, keptPastEnd, keptUnsaved, readKept, savedByRunner, unsavedKeepKeyOf, unsavedKeepOver, unsavedSince } from "./computer-kept.js";
 import { apartFromOffload, letGoLeft } from "./offload-computer.js";
 import { storeLedger } from "./computer-ledger.js";
 import type { ComputerSetting } from "./resolve-computer.js";
@@ -174,7 +173,7 @@ export interface RunEndComputersDeps {
   readonly mountControl?: { readonly baseUrl?: string; readonly fetch?: typeof fetch };
   /** The run's computers as the runner composed them (computer-deps.ts computerDepsFrom): the registry, the provider
    *  makers, the key reader, and --faux's launch with the providers it takes. */
-  readonly computers: Pick<ComputerDeps, "kinds" | "providers" | "keyOf" | "keyTable" | "settings" | "launch" | "launches">;
+  readonly computers: Pick<ComputerDeps, "kinds" | "providers" | "keyOf" | "keyTable" | "settings" | "launch" | "launches" | "keepsUnsaved">;
   /** Where what was let go, and a provider that failed, are said. */
   readonly log: (line: string) => void;
   /** The bound on every try. Default RUN_END_COMPUTERS_MS. */
@@ -319,21 +318,22 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: Pick<Claim, 
   const unsavedGone = async (runId: string, kept: Kept): Promise<void> => {
     const agentId = (await store.runs.get(runId))?.agentId;
     if (agentId === undefined || !(await keptUnsaved(store.settings, { agentId, runId }, kept))) return;
-    log(unsavedKeepOver(runId, kept, "gone", await store.sealedKeys.clock().catch(() => Date.now())));
-    await clearReasons(store.settings, runId, kept);
-    await store.settings.remove(unsavedKeepKeyOf(agentId, runId));
+    const note = unsavedKeepKeyOf(agentId, runId);
+    log(unsavedKeepOver(runId, kept, "gone", { since: await unsavedSince(store.settings, note, kept), now: await store.sealedKeys.clock().catch(() => Date.now()) }));
+    await dropUnsaved(store.settings, runId, note, kept);
   };
-  /** The run's kept computer its end leaves for its next message (keptPastEnd), its time still ahead. A read that
-   *  fails leaves nothing: the end goes on as at any stop. */
-  const leftForRaise = async (runId: string, epoch: number): Promise<{ readonly id: string; readonly leftMs: number } | undefined> => {
+  /** An unreadable reservation leaves cleanup to the next sweep. */
+  const leftForRaise = async (runId: string, epoch: number): Promise<{ readonly id: string; readonly leftMs: number } | false | undefined> => {
     try {
       const kept = await readKept(store.settings, runId);
-      if (!kept || kept.ending || kept.ended || kept.taking !== undefined || kept.epoch > epoch) return undefined;
-      if (!(await keptPastEnd(store.settings, await store.runs.get(runId), runId, kept))) return undefined;
-      const leftMs = kept.until - (await store.sealedKeys.clock());
+      if (!kept || kept.ending || kept.ended || (kept.taking !== undefined && !savedByRunner(kept)) || kept.epoch > epoch) return undefined;
+      const now = await store.sealedKeys.clock();
+      // Only the watch or its recovery can finish a command, including while a stop is saving.
+      if (kept.commands) return { id: kept.id, leftMs: 0 };
+      const leftMs = (await keptPastEnd(store.settings, await store.runs.get(runId), runId, kept, now)).until - now;
       return leftMs > 0 ? { id: kept.id, leftMs } : undefined;
     } catch {
-      return undefined;
+      return false;
     }
   };
   /** A purge erases the run's launch, which a run's end picks the provider by. The kept row names its own, so the
@@ -345,18 +345,25 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: Pick<Claim, 
     const swept = await sweepKeptComputers({ store, computers, env: deps.env, sealKey: deps.sealKey, ...(self ? { self } : {}), ...(deps.mountControl ? { mountControl: deps.mountControl } : {}), log, leftStart: {}, only: runId }, secrets);
     for (const words of swept?.failed ?? []) log(`run ${runId} is purged, but its kept computer could not be ended, so it is left to the computer janitor: ${redactedProviderText(words, [...secrets])}`);
   };
+  const endsNow = async ({ runId, epoch }: Pick<Claim, "runId" | "epoch">, run: RunRow): Promise<boolean> => {
+    const kept = await readKept(store.settings, runId);
+    if (!kept) return run.outcome === "cancelled";
+    if (kept.ended || kept.epoch > epoch) return false;
+    return kept.ending === true || ((kept.taking === undefined || savedByRunner(kept)) && !(await keptPastEnd(store.settings, run, runId, kept, await store.sealedKeys.clock())).until);
+  };
   /** A cancel, a purge or a delete of a run that is over is written with no runner to end it (store cancelStopped,
    *  runs.purge), so the run is read until the keep's time, and each ends its computer at once. A follow-up ends the
    *  watch: the run is a claim's again. */
   const watchForCancel = (claim: Pick<Claim, "runId" | "epoch" | "startedAt">, leftMs: number): void => {
+    if (leftMs <= 0) return;
     const last = Date.now() + leftMs;
     const look = async (): Promise<void> => {
       const read = await store.runs.get(claim.runId).then((run) => ({ run }), () => undefined);
       if (!read) return next();
       if (!read.run) return void (await endPurged(claim.runId));
-      if ((read.run.state !== "stopped" && read.run.state !== "ended") || read.run.startedAt !== claim.startedAt) return;
+      if (!(FINAL_STATES as readonly string[]).includes(read.run.state) || read.run.startedAt !== claim.startedAt) return;
       if (read.run.purgedAt != null) await endPurged(claim.runId);
-      else if (read.run.outcome === "cancelled") await end(claim);
+      else if (await endsNow(claim, read.run)) await end(claim);
       else next();
     };
     const next = (): void => {
@@ -407,6 +414,7 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: Pick<Claim, 
     // it is left for its row's own time (its keeper's end, or a janitor's pass, which marks the row first). A row that
     // could not even be read names no machine, so none of the run's is deleted here, and the janitor's sweep ends them.
     const held = await leftForRaise(runId, epoch);
+    if (held === false) return;
     if (held) watchForCancel({ runId, epoch, startedAt }, held.leftMs);
     // The note names one keep, so one left behind matches no other: a failed remove holds up nothing.
     else await Promise.resolve().then(() => store.settings.remove(capKeepKeyOf(runId))).catch(() => undefined);
@@ -427,7 +435,7 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: Pick<Claim, 
     const seen = { listed: false };
     let finished = false;
     const mountSecrets = new Set<string>();
-    const revokeMount = deps.env !== undefined ? keptMountRevoke({ settings: store.settings, sealedKeys: store.sealedKeys, env: deps.env, sealKey: deps.sealKey, ...(deps.mountControl ? { mountControl: deps.mountControl } : {}) }, () => store.sealedKeys.clock(), mountSecrets) : undefined;
+    const revokeMount = deps.env !== undefined ? keptMountRevoke({ verify: deps.computers.keepsUnsaved, settings: store.settings, sealedKeys: store.sealedKeys, env: deps.env, sealKey: deps.sealKey, ...(deps.mountControl ? { mountControl: deps.mountControl } : {}) }, () => store.sealedKeys.clock(), mountSecrets) : undefined;
     const revoked: KeptMountRevoke | undefined = revokeMount && (async (id, row) => {
       try {
         await revokeMount(id, row);

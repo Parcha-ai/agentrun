@@ -1,15 +1,16 @@
 // A completed turn leaves its computer under a short lease. Only its runner has the
 // open line and the cut for this turn. A sweeper can finish a lease, never renew it.
+import { commandResultKey, missedCopyKey as missedKey } from "../store/command-keys.js";
 import { createHash, randomUUID } from "node:crypto";
 import type { ComputerClient } from "@parcha/agentrun-computer";
 import { armBackground, lookBackground, type Hands } from "@parcha/agentrun-kernel/kernel";
 import { wakeTarget, wakeOf } from "../run-wakes.js";
-import { RunKeyNeeded, type Claim, type RunRow, type Store } from "../store/store.js";
+import { KEEP_FOR, type KeepReasons as Note, RunKeyNeeded, type Claim, type RunRow, type Store } from "../store/store.js";
 import type { FolderSyncFailed } from "../run-view.js";
 import type { Redact } from "../runner/redact.js";
 import { backgroundAhead, backgroundWords, BACKGROUND_LOOK_MS } from "../runner/loop/background-ended.js";
 import { processesOf } from "./hands.js";
-import { bounded, keptKeyOf, readKept, stillKept, type Kept, type KeptSettings, rowOf, unsavedKeepKeyOf } from "./computer-kept.js";
+import { bounded, dropUnsaved, keptKeyOf, readKept, stillKept, type Kept, type KeptSettings, rowOf, unsavedKeepKeyOf } from "./computer-kept.js";
 
 export const LEASE = BACKGROUND_LOOK_MS * 4;
 const FINISH = 5000;
@@ -18,12 +19,15 @@ export type Commands = {
   items: Program[];
   turn: number;
   owner: string;
-  stop?: "stop" | "cancel";
+  stop?: "stop" | "host" | "cancel";
+  retry?: boolean;
+  saving?: string[];
+  waiting?: number;
   finishing?: string;
+  saved?: boolean;
   told?: string[];
 };
-type Note = { id: string; epoch: number; for: Record<string, number> };
-const reasons = (id: string) => "computer_reasons:" + id;
+const reasons = (id: string) => KEEP_FOR + id;
 const match = (note: Note | undefined, row: Kept) => note?.id === row.id && note.epoch === row.epoch && note.for;
 export async function reasonsFor(settings: Pick<KeptSettings, "get">, id: string, row: Kept) {
   return match(await settings.get(reasons(id)) as Note | undefined, row);
@@ -57,14 +61,17 @@ export async function commandState(settings: Pick<KeptSettings, "get">, id: stri
   const row = await readKept(settings, id);
   const commands = row?.commands;
   if (!row || !commands || row.ending || row.ended || row.taking !== undefined) return;
-  const until = Math.max(...commands.items.map(p => p.until));
-  return { files_writing: true, ...(!commands.finishing && !commands.stop && (!now || await now() < row.until) ? { command_running: { until: new Date(until).toISOString() } } : {}) };
+  const running = commands.items.filter(p => !commands.saving?.includes(programKey(p)));
+  const until = Math.max(...running.map(p => p.until));
+  return { files_writing: true, ...(running.length && !commands.finishing && !commands.stop && (!now || await now() < row.until) ? { command_running: { until: new Date(until).toISOString() } } : {}) };
 }
 
 const programKey = (p: Pick<Program, "id" | "startedAt">) => p.id + "@" + p.startedAt;
 const interrupted = (items: Program[]) => items.map(p => `Background process ${p.id} was cut off.`).join("\n");
 const missing = "Files written since the last save may be missing.";
-const missedKey = (id: string) => "command_copy_missing:" + id;
+export function lostCommands(commands: Commands) {
+  return { commands: commands.items.map(programKey), words: interrupted(commands.items) + " " + missing };
+}
 export async function missedCopy(store: Pick<Store, "runs" | "settings">, id: string): Promise<FolderSyncFailed | undefined> {
   const note = await store.settings.get(missedKey(id)) as { started: number; epoch: number; at: string } | undefined;
   if (!note) return;
@@ -142,11 +149,13 @@ export function carriedCommands(client: ComputerClient, commands: Commands, at: 
 
 type Watch = {
   store: Store; id: string; row: Kept; client: ComputerClient; redact: Redact;
-  save(): Promise<boolean>; close(): Promise<void>; destroy(): Promise<void>;
+  save(began: number): Promise<boolean | "abandoned">;
+  closeBy?: number;
+  cut?: () => void; close(): Promise<void>; destroy(): Promise<void>;
   log?: (line: string) => void;
   timer?: NodeJS.Timeout; work?: Promise<void>;
   requests?: NodeJS.Timeout;
-  stop?: "stop" | "cancel";
+  stop?: Commands["stop"];
 };
 // A colocated server can have a different store handle from its runner.
 // The unique row owner lets a stop find just that local watch.
@@ -193,7 +202,9 @@ export async function closeCommands(settings: object | undefined, by: number) {
 export async function lookCommands(settings: object, id: string, by?: number): Promise<void> {
   const watch = watches.get(settings)?.get(id);
   if (!watch) return;
+  if (by !== undefined) watch.closeBy = Math.min(watch.closeBy ?? Infinity, by);
   if (watch.work) {
+    if (by !== undefined) watch.cut?.();
     await watch.work;
     if (by !== undefined) await lookCommands(settings, id, by);
     return;
@@ -207,21 +218,22 @@ export async function lookCommands(settings: object, id: string, by?: number): P
   return watch.work;
 }
 
-export async function stopCommands(store: Store, id: string, stop: "stop" | "cancel") {
+export async function stopCommands(store: Store, id: string, stop: NonNullable<Commands["stop"]>) {
   const { settings } = store;
   for (;;) {
     const row = await readKept(settings, id);
     if (!row?.commands || row.taking !== undefined || row.ended) return;
     const local = owners.get(row.commands.owner);
     if (local) {
-      if (local.stop !== "cancel") local.stop = stop;
+      local.stop = stopOf(local.stop, stop);
+      if (stop === "cancel") local.cut?.();
       await local.work;
       if (!owners.has(row.commands.owner)) return;
       await lookCommands(local.store.settings, id);
       if (!owners.has(row.commands.owner)) return;
       continue;
     }
-    if (row.commands.stop === "cancel" || row.commands.stop === stop) break;
+    if (stopOf(row.commands.stop, stop) === row.commands.stop) break;
     const next = rowOf({ ...row, commands: { ...row.commands, stop } });
     if (await settings.replaceIf(keptKeyOf(id), row, next)) break;
   }
@@ -236,10 +248,39 @@ async function earlyEnd(store: Store, run: RunRow | undefined) {
   return undefined;
 }
 
-// A mark is an exclusive, expiring right to finish. It survives a crash between
-// the delete and the wake. The same process keys always give the same trigger.
-async function take(store: Store, id: string, row: Kept, now: number) {
-  const next = rowOf({ ...row, until: now + FINISH, commands: { ...row.commands!, finishing: randomUUID() } });
+// A waiting claim and a remote stop can both write while the watch still
+// owns the line. Rebuild the transition on their row, never on a new lease.
+async function changeWatch(store: Store, id: string, row: Kept, now: number,
+  change: (current: Kept, commands: Commands, at: number) => Kept) {
+  const key = keptKeyOf(id);
+  let current = row;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const next = rowOf(change(current, current.commands!, now));
+    if (await store.settings.replaceIf(key, current, next)) return next;
+    const fresh = await readKept(store.settings, id);
+    now = await store.sealedKeys.clock();
+    if (!fresh?.commands || fresh.commands.owner !== row.commands!.owner || fresh.id !== row.id ||
+        fresh.epoch !== row.epoch || fresh.taking !== undefined || fresh.ending || fresh.ended ||
+        fresh.commands.finishing || fresh.until <= now) return;
+    current = fresh;
+  }
+}
+
+function stopOf(a: Commands["stop"], b: Commands["stop"]): Commands["stop"] {
+  if (a === "cancel" || b === "cancel") return "cancel";
+  if (a === "stop" || b === "stop") return "stop";
+  return a ?? b;
+}
+
+// A mark is an exclusive, expiring right to finish. Recovery competes for
+// the exact expired row only. It must never follow a renewed lease.
+async function take(store: Store, id: string, row: Kept, now: number, saved?: boolean, stop?: Commands["stop"]) {
+  const mark = (current: Kept, commands: Commands, at: number) => ({
+    ...current, until: at + FINISH,
+    commands: { ...commands, finishing: randomUUID(), saved: saved ?? commands.saved, stop: stopOf(stop, commands.stop) },
+  });
+  if (saved !== undefined) return changeWatch(store, id, row, now, mark);
+  const next = rowOf(mark(row, row.commands!, now));
   return await store.settings.replaceIf(keptKeyOf(id), row, next) ? next : undefined;
 }
 async function finish(store: Store, id: string, row: Kept, destroy: () => Promise<void>, reason: string, now: number, saved = false) {
@@ -253,34 +294,75 @@ async function finish(store: Store, id: string, row: Kept, destroy: () => Promis
   if (run && !saved && stop !== "cancel" && run.runner === null && run.state === "ended") {
     await settings.put(missedKey(id), { started: run.startedAt, epoch: run.epoch, at: new Date(now).toISOString() });
   }
-  const until = await removeReason(settings, id, row, now, stop, saved);
-  if ((saved || stop === "cancel") && run) {
-    const index = unsavedKeepKeyOf(run.agentId, id);
-    const note = await settings.get(index) as Partial<Kept> | undefined;
-    if (note?.id === row.id && note.epoch === row.epoch) await settings.removeIf(index, note);
+  if (saved && commands.retry && run?.startedAt === row.started) {
+    await store.runs.folderSavedAfterEnd({ runId: id, epoch: commands.turn },
+      { words: "The run's folder is saved.", computer: row.id, at: now });
   }
+  const until = await removeReason(settings, id, row, now, stop === "host" ? "stop" : stop, saved);
+  if (run && (saved || !until)) await dropUnsaved(settings, id, unsavedKeepKeyOf(run.agentId, id), row);
   if (await store.sealedKeys.clock() >= current.until || !await stillKept(settings, id, current)) return;
   if (!until) await destroy();
   const after = await readKept(settings, id);
   if (!after?.commands || after.commands.finishing !== commands.finishing || after.taking !== undefined ||
       await store.sealedKeys.clock() >= after.until) return;
-  if (!stop && !after.commands.stop && run && run.state === "ended" && !await earlyEnd(store, await store.runs.get(id)))
-    await notify(store, run, commands.items.map(programKey), reason, now);
+  const latest = await store.runs.get(id);
+  if (after.commands.stop === "host" && latest && latest.startedAt === row.started) {
+    await settings.put(commandResultKey(id), { started: latest.startedAt, commands: commands.items.map(programKey), words: reason });
+  } else if (!stop && !after.commands.stop && latest && latest.startedAt === row.started && !await earlyEnd(store, latest)) {
+    const keys = commands.items.map(programKey);
+    if (latest.state === "ended" && latest.runner === null) await notify(store, latest, keys, reason, now);
+    else await settings.put(commandResultKey(id), { started: latest.startedAt, commands: keys, words: reason });
+  }
   if (until) await settings.replaceIf(key, after, rowOf({ ...after, until, commands: undefined }));
-  else await settings.removeIf(key, after);
+  else {
+    const ended = rowOf({ ...after, commands: undefined }, "ended");
+    if (await settings.replaceIf(key, after, ended)) await settings.removeIf(key, ended);
+  }
 }
 export async function recoverCommands(store: Store, id: string, row: Kept, now: number, destroy: () => Promise<void>) {
-  if (row.taking !== undefined || row.until > now) return false;
+  if (row.taking !== undefined || (!row.ending && row.until > now)) return false;
   const marked = await take(store, id, row, now);
   if (!marked) return false;
-  await finish(store, id, marked, destroy, interrupted(row.commands!.items) + " " + missing, now);
-  return true;
+  const saved = row.commands?.saved === true;
+  let ended = false;
+  await finish(store, id, marked, async () => { await destroy(); ended = true; }, interrupted(row.commands!.items) + (saved ? "" : " " + missing), now, saved);
+  return ended;
+}
+
+// During the copy a claim can still take the computer. Renew only the
+// watching runner's lease, independently of the copy's progress timer.
+async function copyCommands(w: Watch, began: number) {
+  // A close during either kill has no active copy to cut.
+  const leftMs = () => (w.closeBy ?? Infinity) - Date.now() - 100;
+  if (leftMs() <= 0) return "abandoned" as const;
+  const { store, id } = w;
+  const cut = new Promise<"abandoned">(resolve => { w.cut = () => resolve("abandoned"); });
+  try {
+    const saved = Promise.race([w.save(began).catch(() => false), cut]);
+    for (;;) {
+      const left = leftMs();
+      if (left <= 0) return "abandoned" as const;
+      let timer: NodeJS.Timeout | undefined;
+      const pulse = new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), Math.min(left, BACKGROUND_LOOK_MS)); });
+      const result = await Promise.race([saved, pulse]).finally(() => clearTimeout(timer));
+      const row = await readKept(store.settings, id);
+      const now = await store.sealedKeys.clock();
+      if (!row?.commands?.saving || row.commands.owner !== w.row.commands!.owner || row.taking !== undefined ||
+          row.commands.finishing || row.ending || row.ended || now >= row.until) return;
+      w.row = row;
+      if (row.commands.stop === "cancel") return false;
+      if (result !== undefined) return result;
+      const next = await changeWatch(store, id, row, now, (current, _, at) => ({ ...current, until: at + LEASE }));
+      if (!next) return;
+      w.row = next;
+      if (next.commands!.stop === "cancel") return false;
+    }
+  } finally { w.cut = undefined; }
 }
 
 async function tick(w: Watch, by?: number) {
   const { store, id } = w;
   const { settings } = store;
-  const key = keptKeyOf(id);
   const lost = async () => { drop(w); await w.close(); };
   let row = await readKept(settings, id);
   const now = await store.sealedKeys.clock();
@@ -288,12 +370,13 @@ async function tick(w: Watch, by?: number) {
     row.id !== w.row.id || row.epoch !== w.row.epoch || row.commands.owner !== w.row.commands!.owner || now > row.until) return lost();
   const run = await store.runs.get(id);
   if (run && (run.runner !== null || run.state === "running" || run.state === "queued")) return lost();
-  const stop = w.stop ?? row.commands.stop ?? await earlyEnd(store, run);
+  const early = await earlyEnd(store, run);
   const items = row.commands.items;
   const deadline = Math.min(...items.map(p => p.until));
-  const next = rowOf({ ...row, until: Math.min(deadline, now + LEASE) });
-  if (!await settings.replaceIf(key, row, next)) return lost();
+  const next = await changeWatch(store, id, row, now, (current, _, at) => ({ ...current, until: Math.min(deadline, at + LEASE) }));
+  if (!next) return lost();
   w.row = row = next;
+  let stop = stopOf(early, stopOf(w.stop, next.commands!.stop));
   const line = commandsOn(w.client);
   const hands = { processes: line } as Hands;
   const programs = await listed(line);
@@ -301,58 +384,112 @@ async function tick(w: Watch, by?: number) {
   if (checked > row.until) return lost();
   const live = programs.filter(p => p.running && items.some(item => programKey(item) === programKey(p)));
   // A timer dispatched at the exact deadline usually runs a few milliseconds
-  // late. Take the finishing mark just before it and wait out the remainder.
+  // late. Reserve the save just before it and wait out the remainder.
   const ending = stop || by !== undefined || deadline - checked <= 300;
   if (!ending && live.length === items.length) return schedule(w, Math.min(BACKGROUND_LOOK_MS, deadline - checked - 200));
-  const marked = await take(store, id, row, checked);
+  const marked = await changeWatch(store, id, row, checked, (current, commands, at) => {
+    const request = stopOf(stop, commands.stop);
+    const saving = items.filter(item => request || by !== undefined || (ending && item.until <= deadline) ||
+      !live.some(p => programKey(p) === programKey(item))).map(programKey);
+    return { ...current, until: at + LEASE, commands: { ...commands, saving, stop: request } };
+  });
   if (!marked) return lost();
   w.row = marked;
+  stop = marked.commands!.stop;
+  const saving = new Set(marked.commands!.saving);
+  const killed = live.filter(p => saving.has(programKey(p)));
+  const cut = new Set(killed.map(programKey));
+  const remaining = items.filter(p => !saving.has(programKey(p)));
+  const done = items.filter(p => saving.has(programKey(p)));
   if (!stop && by === undefined && ending && deadline > checked) {
     await new Promise(resolve => setTimeout(resolve, deadline - checked));
-    if (!await stillKept(settings, id, marked)) return lost();
+    const confirmed = await changeWatch(store, id, marked, checked, current => current);
+    if (!confirmed) return lost();
+    w.row = confirmed;
+    stop = confirmed.commands!.stop;
   }
-  const killed = live.filter(p => stop || by !== undefined || (ending && items.some(item => programKey(item) === programKey(p) && item.until <= deadline)));
   const limit = Math.max(1, Math.min(FINISH - 250, (by ?? Infinity) - Date.now() - 100));
-  const settledBy = Date.now() + Math.min(1000, Math.floor(limit / 2));
-  const cut = new Set(killed.map(programKey));
-  const remaining = items.filter(p => !cut.has(programKey(p)) && live.some(q => programKey(p) === programKey(q)));
-  const done = items.filter(p => !remaining.includes(p));
-  if (killed.length) await bounded(limit, (async () => {
-    await Promise.all(killed.map(p => line.signal(p.handle, "KILL")));
-    // The signal's acknowledgement can precede the last write to the log.
-    while ((await listed(line)).some(p => p.running && cut.has(programKey(p)))) {
-      await new Promise(resolve => setTimeout(resolve, 25));
-      if (Date.now() >= settledBy) break;
-    }
-  })());
+  const kill = async (targets: typeof live) => {
+    const keys = new Set(targets.map(programKey));
+    const settledBy = Date.now() + Math.min(1000, Math.floor(limit / 2));
+    await bounded(limit, (async () => {
+      await Promise.all(targets.map(p => line.signal(p.handle, "KILL")));
+      // The signal's acknowledgement can precede the last write to the log.
+      while ((await listed(line)).some(p => p.running && keys.has(programKey(p)))) {
+        await new Promise(resolve => setTimeout(resolve, 25));
+        if (Date.now() >= settledBy) break;
+      }
+    })());
+  };
+  if (killed.length) await kill(killed);
   armBackground(hands);
-  const ends = stop || by !== undefined ? [] : await lookBackground(hands, new Set(row.commands!.told), backgroundAhead(w.redact.heldValues?.() ?? []), now);
-  const said = ends?.filter(end => done.some(p => programKey(p) === end.key)).map(end =>
-    cut.has(end.key) ? { ...end, how: "stopped at its time limit" } : end);
-  const words = said?.length ? backgroundWords(said, w.redact)
+  const told = new Set(row.commands!.told);
+  const exits = async (group: Program[]) => (await lookBackground(hands, told, backgroundAhead(w.redact.heldValues?.() ?? []), now))
+    ?.filter(end => group.some(p => programKey(p) === end.key));
+  const hostWords = async (group: Program[], targets: typeof live) => {
+    for (const p of targets) told.add(programKey(p));
+    const ended = group.filter(p => !told.has(programKey(p)));
+    const own = ended.length ? await exits(ended) : [];
+    return [own?.length ? backgroundWords(own, w.redact) : interrupted(ended),
+      ...targets.map(p => `Background process ${p.id} was stopped by the host.`)].filter(Boolean).join("\n");
+  };
+  const ends = stop || by !== undefined ? [] : await exits(done);
+  const said = ends?.map(end => cut.has(end.key) ? { ...end, how: "stopped at its time limit" } : end);
+  const words = stop === "host" ? await hostWords(done, killed)
+    : said?.length ? backgroundWords(said, w.redact)
     : !stop && by === undefined && cut.size ? done.map(p => `Background process ${p.id} stopped at its time limit.`).join("\n")
     : interrupted(done);
   const beforeSave = await store.sealedKeys.clock();
-  if (beforeSave >= marked.until || !await stillKept(settings, id, marked)) return lost();
-  let saved = false;
-  if ((w.stop ?? stop) !== "cancel") await bounded(Math.max(1, Math.min(limit, marked.until - beforeSave - 150, (by ?? Infinity) - Date.now() - 100)),
-    w.save().then(ok => { saved = ok; })).catch(() => {});
-  if (await store.sealedKeys.clock() >= marked.until) return lost();
-  if (w.stop && !marked.commands?.stop) {
-    const stopped = rowOf({ ...marked, commands: { ...marked.commands!, stop: w.stop } });
-    if (!await settings.replaceIf(key, marked, stopped)) return lost();
-    w.row = stopped;
-  }
-  const reason = words + (saved ? "" : " " + missing);
-  if (remaining.length && run && !w.stop && !stop && by === undefined) {
-    const more = rowOf({ ...row, until: Math.min(now + LEASE, ...remaining.map(p => p.until)),
-      commands: { ...row.commands!, items: remaining, told: [...row.commands!.told ?? [], ...done.map(programKey)] } });
-    if (!await settings.replaceIf(key, marked, more)) return lost();
+  const current = await readKept(settings, id);
+  if (beforeSave >= marked.until || current?.commands?.owner !== marked.commands!.owner ||
+      current.taking !== undefined || !current.commands.saving || current.commands.finishing || current.ending || current.ended) return lost();
+  w.row = current;
+  const began = performance.now();
+  const first = stopOf(w.stop, current.commands.stop) === "cancel" ? false : await copyCommands(w, began);
+  if (first === undefined) return lost();
+  let saved = first === true;
+  let at = await store.sealedKeys.clock();
+  if (at >= w.row.until) return lost();
+  let reason = words + (saved ? "" : " " + missing);
+  const stopped = stopOf(w.stop, w.row.commands?.stop);
+  if (remaining.length && run && !stopped && w.closeBy === undefined) {
+    const more = await changeWatch(store, id, w.row, at, (current, commands, clock) => {
+      // A stop or a waiting replacement needs this computer released.
+      if (commands.stop || commands.waiting !== undefined) return current;
+      return { ...current, until: Math.min(clock + LEASE, ...remaining.map(p => p.until)),
+        commands: { ...commands, saving: undefined, items: remaining, told: [...commands.told ?? [], ...done.map(programKey)] } };
+    });
+    if (!more) return lost();
     w.row = more;
-    if (await stillKept(settings, id, more)) await notify(store, run, done.map(programKey), reason, now);
-    return schedule(w, Math.min(BACKGROUND_LOOK_MS, Math.max(0, more.until - now - 200)));
+    if (!more.commands!.stop && more.commands!.waiting === undefined) {
+      if (await stillKept(settings, id, more)) await notify(store, run, done.map(programKey), reason, at);
+      return schedule(w, Math.min(BACKGROUND_LOOK_MS, Math.max(0, more.until - at - 200)));
+    }
   }
+  if (remaining.length) {
+    // The other command could write to a file already copied. Stop it
+    // before the last pass, sharing the first copy's time allowance.
+    const host = stopOf(w.stop, w.row.commands?.stop) === "host";
+    const targets = host ? (await listed(line)).filter(p => p.running && remaining.some(item => programKey(item) === programKey(p)))
+      : live.filter(p => !cut.has(programKey(p)));
+    if (targets.length) await kill(targets);
+    const rest = host ? await hostWords(remaining, targets) : interrupted(remaining);
+    at = await store.sealedKeys.clock();
+    if (at >= w.row.until) return lost();
+    const last = await changeWatch(store, id, w.row, at, (current, commands) =>
+      ({ ...current, commands: { ...commands, saving: items.map(programKey) } }));
+    if (!last) return lost();
+    w.row = last;
+    const again = first === "abandoned" || stopOf(w.stop, last.commands?.stop) === "cancel" ? false : await copyCommands(w, began);
+    at = await store.sealedKeys.clock();
+    if (again === undefined || at >= w.row.until) return lost();
+    saved = again === true;
+    reason = words + "\n" + rest + (saved ? "" : " " + missing);
+  }
+  const going = await take(store, id, w.row, at, saved, w.stop);
+  if (!going) return lost();
+  w.row = going;
   drop(w);
   await w.close();
-  await finish(store, id, w.row, w.destroy, reason, now, saved);
+  await finish(store, id, going, w.destroy, reason, at, saved);
 }

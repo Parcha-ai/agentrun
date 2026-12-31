@@ -84,6 +84,8 @@ export type PageDriver = BrowserDriver & {
 };
 
 export type ToolCall = { callId: string; conversationId: number; signal: AbortSignal | undefined; label: string; redact: Redact; evidence: EvidenceSink; classifyPage?: Decisions["classifyPage"]; guardRead?: Decisions["guardRead"]; workspace?: DownloadsWorkspace; files?: WorkspaceFiles;
+  /** The sub-agent calling (BrowserExtensionOptions.caller); absent for the lead. */
+  caller?: string;
   /** The browser's driver takes actions only (its factory's own mark): no text the call answers names code, and the driver is given the signal. */
   actionsOnly?: true };
 export type ToolImpl<D extends BrowserDriver = BrowserDriver, A = unknown> = (args: A, port: CustodyPort<D>, call: ToolCall) => Promise<ToolOutput>;
@@ -112,6 +114,7 @@ const DROPPED_FOR_GOOD = "The connection to your browser session dropped and cou
 const HUNG_PAGE = "After a fresh connection to your browser session, the page still did not answer this call: the page itself is stuck, not the browser. Call browser_relaunch for a fresh session (its pages and cookies are gone), then open the page again.";
 const DROPPED_RELEASED = "The connection to your browser session dropped and could not be re-established, so that session was released: a session that stops answering keeps running and billing. Your next browser call opens a fresh one, without the old pages or cookies; browser_relaunch opens it now. Or use web_fetch.";
 const KEPT_FOR_PERSON = "The browser is held for a person, and its connection could not be re-established; it is kept for them. Wait for them to finish, or use web_fetch.";
+const TAB_DROPPED = "Your browser tab stopped answering and was closed; the session is the run's and stays open. Your next browser call opens a new blank tab in it: navigate there again.";
 const RECONNECTED_LATE = browserFailure("browser_unavailable", "The browser reconnected too late for this read. Retry the read on the open session.", { retryable: true });
 const RELAUNCH_NEXT = { action: "browser_relaunch" as const, note: "Call browser_relaunch for a fresh session now, or make your next browser call, which opens one." };
 /** The same remedy for a session custody did not release (a stuck page, or a release that failed): the next ordinary call would use it. */
@@ -332,9 +335,9 @@ async function markdown(html: string, fallback: string, signal: AbortSignal | un
   return { body: read.text + cut, extractor: "readability-md", ext: "md" };
 }
 
-export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: timings = RECONNECT, readDeadlineMs = READ_DEADLINE_MS, pictures }: {
+export function pageTools({ guards = new Map<number | string, RepeatGuard>(), reconnect: timings = RECONNECT, readDeadlineMs = READ_DEADLINE_MS, pictures }: {
   /** Each conversation's repeat guard; a host that owns the conversation's lifecycle passes it to evict one. */
-  guards?: Map<number, RepeatGuard>;
+  guards?: Map<number | string, RepeatGuard>;
   /** The reconnect timings, for tests; hosts keep the defaults. */
   reconnect?: ReconnectTimings;
   /** How long browser_read's markdown has before the browser's own text stands in (default READ_DEADLINE_MS), for tests. */
@@ -343,7 +346,11 @@ export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: 
   pictures?: PictureRule;
 } = {}): Pick<BrowserToolImpls<PageDriver>, "snapshot" | "run" | "screenshot" | "browser_read" | "browser_upload" | "browser_downloads"> {
   const limit = pictures && "maxBytes" in pictures ? pictures : undefined;
-  const guardOf = ({ conversationId, redact, actionsOnly }: ToolCall) => guards.get(conversationId) ?? guards.set(conversationId, createRepeatGuard(redact, actionsOnly)).get(conversationId)!;
+  // What one caller repeated says nothing of another: each sub-agent has a guard of its own.
+  const guardOf = ({ conversationId, caller, redact, actionsOnly }: ToolCall) => {
+    const key = caller === undefined ? conversationId : `${conversationId}\n${caller}`;
+    return guards.get(key) ?? guards.set(key, createRepeatGuard(redact, actionsOnly)).get(key)!;
+  };
 
   async function failureOf(error: unknown, effectful: boolean, port: CustodyPort<PageDriver>, call: ToolCall, action?: string): Promise<BrowserFailure> {
     if (error instanceof BrowserFailureError) return error.failure;
@@ -357,6 +364,11 @@ export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: 
    *  settles it, so a process that dies before pi commits the answer leaves a cut for the resumed run. A fence refusal
    *  before the driver receives a run or upload settles the entry as unsent, even if the driver validated the batch. */
   async function dispatched(tool: string, port: CustodyPort<PageDriver>, call: ToolCall, s: Session, key: string, action: () => Promise<ToolOutput>): Promise<ToolOutput> {
+    const turn = () => journaled(tool, port, call, s, key, action);
+    return port.exclusive ? port.exclusive(turn) : turn();
+  }
+
+  async function journaled(tool: string, port: CustodyPort<PageDriver>, call: ToolCall, s: Session, key: string, action: () => Promise<ToolOutput>): Promise<ToolOutput> {
     await port.dispatching({ callId: call.callId, ...(tool === "browser_upload" ? { tool } : {}), codeSha: key, url: s.record.lastUrl, observed: s.effects?.holding === true, watched: s.effects != null });
     const before = passedThrough(s.driver);
     let notSent = false;
@@ -512,6 +524,7 @@ export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: 
       const left = await port.unreachable().catch(() => null);
       if (left?.reconnected) return fail(RECONNECTED_LATE);
       if (left?.kept) return fail({ ...refused, code: "browser_unavailable", retryable: false, message: KEPT_FOR_PERSON });
+      if (left?.tabClosed) return fail({ ...refused, code: "browser_unavailable", retryable: true, message: TAB_DROPPED });
       return fail({ ...refused, code: "browser_unavailable", retryable: false, message: left?.released ? DROPPED_RELEASED : DROPPED_FOR_GOOD, next: left?.released ? RELAUNCH_NEXT : RELAUNCH_ONLY });
     }
   }

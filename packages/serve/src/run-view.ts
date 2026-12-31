@@ -35,6 +35,7 @@ export type SignInReader = ReturnType<typeof signInReads>;
 import { KINDS, type ChildData } from "./runner/journal-kinds.js";
 import { ENDED_WHILE_WAITING, STOPPED_WHILE_WAITING } from "./refusal-words.js";
 import { micro } from "./micro.js";
+import type { PausedFor } from "./host-pause.js";
 
 export { windDownOf } from "./end-evidence.js";
 
@@ -478,8 +479,12 @@ export type RunViewMeta = {
   stop_ended?: true;
   /** What stopped it is its team alone (team.ts stoppedByTeam). */
   stopped_by_team?: true;
+  /** A Stop pressed at its paired computer stopped it, told then (ms: team.ts stoppedAtComputer). */
+  stopped_at_computer?: number;
   /** Its turn broke off by itself (EndData.byItself), and nobody has stopped the run since. */
   broke_off?: true;
+  /** Its host paused it, for this (host-pause.ts), and nobody has stopped it since. */
+  paused_for?: PausedFor;
 };
 
 /** The run fields the status, pending and moment views read, built from the run's row and journal. */
@@ -511,6 +516,12 @@ export interface RunView {
   ofChild?: (row: TimelineEvent) => boolean;
   turns: Pick<Turns, "end" | "open">;
   approvals?: ReadonlyMap<string, Approval>;
+  /** What a person answered in a command row the run's runner has neither taken nor refused yet: waited on no more.
+   *  `calls`: the calls an approve or a deny names. `raise`: the cap park the run stands at has a raise. An answer taken
+   *  is the journal's (`meta.approvals`, the park cleared); a refused one counts as none, and the run waits again. */
+  answersSent?: { readonly calls: ReadonlySet<string>; readonly raise: boolean };
+  /** A message is written to it that its runner has neither taken nor refused yet. */
+  messageSent?: true;
   /** Words from the cap park entry, used when `pausedAt` finds no turn refusal. */
   pausedWords?: string;
   /** The cap park the run stands at (activePauseOf), when the store-backed view knows it: the moment's `pause`. */
@@ -561,10 +572,15 @@ export const stopped = (run: Pick<RunView, "meta" | "rows">) => run.meta.stopped
 export const stoppedTurn = (run: Pick<RunView, "meta" | "rows">, read: { status: Status; state: State }): boolean =>
   read.status === "input_required" && read.state === "idle" && stopped(run);
 
-/** The tool call that waits for a person's answer: requested in the run's store, not resolved there, not answered. */
-export const waitingApproval = (run: Pick<RunView, "approvals" | "meta">): Approval | undefined => [...(run.approvals?.values() ?? [])].find((a) => !a.resolved && !run.meta.approvals?.[a.id]);
-/** One answered (allow or deny) whose answer the run's process has not acted on yet. */
-export const actingOn = (run: Pick<RunView, "approvals" | "meta">) => [...(run.approvals?.values() ?? [])].some((a) => !a.resolved && run.meta.approvals?.[a.id] && !withdrawn(run.meta.approvals[a.id]));
+/** The tool call that waits for a person's answer: requested in the run's store, not resolved there, and not answered,
+ *  neither in its journal nor by a command its runner has still to take (`answersSent`). */
+export const waitingApproval = (run: Pick<RunView, "approvals" | "meta" | "answersSent">): Approval | undefined => [...(run.approvals?.values() ?? [])].find((a) => !a.resolved && !run.meta.approvals?.[a.id] && !run.answersSent?.calls.has(a.id));
+/** One answered (allow or deny) whose answer the run's process has not acted on yet. A withdrawal in the journal stands
+ *  over an answer still on its way. */
+export const actingOn = (run: Pick<RunView, "approvals" | "meta" | "answersSent">) => [...(run.approvals?.values() ?? [])].some((a) => {
+  const taken = run.meta.approvals?.[a.id];
+  return !a.resolved && (taken ? !withdrawn(taken) : run.answersSent?.calls.has(a.id) === true);
+});
 /** What is shown of a call's arguments: the whole of them redacted with the run's redactor, then cut (previewOf), so
  *  no cut leaves the head of a held key. An ACP agent's call shows the agent's own arguments (acpOwnArgs), never the
  *  gate's wrapper around them, through the same redactor. */
@@ -648,7 +664,7 @@ export const pausedAt = (run: RunView, { inFlight = true }: { inFlight?: boolean
 /** What a run waits on, as `pending` says it (one field for every kind; a tool call waiting on approval is another):
  *  the question a waiting run asked, read from its last meaningful row (withAsks' waiting row), the same row its
  *  status reads, never from a scan of its timeline. */
-export type Pending = { kind: "question"; question: string; asked_at: string; questions?: Question[]; question_count?: number } | PendingApproval | { kind: "budget"; limit?: "guard" | "user"; cap_usd: number; spent_usd?: number; held_usd?: number; needs_usd?: number; fresh_needs_usd?: number; work_needs_usd?: number; least_cap_usd?: number; suggested_cap_usd?: number; allowance?: BudgetAllowance; said: string; at: string; node?: string | null } | { kind: "browser"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "computer"; computer: "desktop" | "phone"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "stopped"; reason?: string; message?: string; plan_limit?: object; by_team?: true; broke_off?: true } | { kind: "model_key_spent"; said: string; at: string } | null;
+export type Pending = { kind: "question"; question: string; asked_at: string; questions?: Question[]; question_count?: number } | PendingApproval | { kind: "budget"; limit?: "guard" | "user"; cap_usd: number; spent_usd?: number; held_usd?: number; needs_usd?: number; fresh_needs_usd?: number; work_needs_usd?: number; least_cap_usd?: number; suggested_cap_usd?: number; allowance?: BudgetAllowance; said: string; at: string; node?: string | null } | { kind: "browser"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "computer"; computer: "desktop" | "phone"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "stopped"; reason?: string; message?: string; plan_limit?: object; by_team?: true; at_computer?: true; at?: string; broke_off?: true; pause?: PausedFor; question?: string; asked_at?: string; questions?: Question[]; question_count?: number } | { kind: "model_key_spent"; said: string; at: string } | null;
 export const pendingOf = (rows: readonly TimelineEvent[], ofChild?: RunView["ofChild"]): Pending => {
   const last = meaningful(rows, ofChild);
   if (last?.kind !== "waiting") return null;
@@ -678,7 +694,7 @@ function summaryOf(approval: Pick<Approval, "tool" | "args_json">, redact: (text
   const summary = summarize(args);
   return summary === undefined ? {} : { summary: redact(summary) };
 }
-export const approvalOf = (run: Pick<RunView, "approvals" | "meta">, redact: (text: string) => string): PendingApproval | undefined => {
+export const approvalOf = (run: Pick<RunView, "approvals" | "meta" | "answersSent">, redact: (text: string) => string): PendingApproval | undefined => {
   const waiting = waitingApproval(run);
   return waiting ? { kind: "approval", id: waiting.id, tool: waiting.tool, call_id: waiting.call_id, args_preview: shownArgs(waiting, redact), ...summaryOf(waiting, redact), ...(waiting.asks_because !== undefined ? { asks_because: redact(waiting.asks_because) } : {}), ...(waiting.child !== undefined ? { child: redact(waiting.child) } : {}), requested_at: waiting.requested_at, ...(waiting.price !== undefined ? { price: waiting.price } : {}), ...(waiting.destructive ? { destructive: true as const } : {}) } : undefined;
 };
@@ -702,7 +718,8 @@ export function statusOf(run: RunView, facts: RunFacts): { status: Status; state
   // runner's claim, queued.
   if (run.pane) return run.pane === "live" ? { status: "working", state: run.paneBusy ? "working" : "idle" } : run.pane === "parked" ? { status: "input_required", state: "idle" } : { status: "queued", state: "working" };
   // A paused workflow finishes what is in flight. A workflow parked at its cap waits for a raise.
-  if (run.kind === "workflow") return facts.budgetWaiting() ? { status: "input_required", state: "waiting" } : facts.paused() ? { status: "paused", state: "idle" } : { status: run.working ? "working" : "queued", state: "working" };
+  const atCap = () => facts.budgetWaiting() && !run.answersSent?.raise;
+  if (run.kind === "workflow") return atCap() ? { status: "input_required", state: "waiting" } : facts.paused() ? { status: "paused", state: "idle" } : { status: run.working ? "working" : "queued", state: "working" };
   // Paused with nothing to do (idle-pause.ts): between turns, as it read held for its clients. Never input_required, which
   // a host reads as a run waiting for input it cannot give; `idle_paused` on the run says no runner holds it. A person's stop
   // of it reads as one from its request on, with no runner there yet to end it.
@@ -719,8 +736,8 @@ export function statusOf(run: RunView, facts: RunFacts): { status: Status; state
     if (waitingApproval(run)) return { status: "input_required", state: "waiting" };
     if (actingOn(run)) return { status: "working", state: "working" };
   }
-  // An active agentrun.budget park makes the run wait for a raise.
-  if (facts.budgetWaiting()) return { status: "input_required", state: "waiting" };
+  // An active agentrun.budget park makes the run wait for a raise, until one is written.
+  if (atCap()) return { status: "input_required", state: "waiting" };
   // Every message's turn is over and the newest one's ended interrupted, with no stop of the person's saying so (the
   // harness ended it on its own): the run waits for the person, as after a stop, never working for good. Not while a
   // runner still holds it: a client's interrupt (an attached TUI's Esc) ends the turn alone, and the loop holds the run
@@ -762,6 +779,8 @@ export interface RunMoment {
   readonly modelLogin?: HostLoginProvider;
   /** It works on a computer that exists already (run.existingComputer): waits for the same. */
   readonly existingComputer?: true;
+  /** This run can open a turn on command exit even with scheduled wakes off. */
+  readonly commandSeconds?: number;
   /** Where an imported run came from (run.imported?.source); absent for a run started here. An imported run takes no act. */
   readonly importedSource?: string;
   /** A cancel is in flight (run.cancel), whether or not its end is written yet. */
@@ -774,12 +793,16 @@ export interface RunMoment {
   readonly loginStopped?: true;
   /** The run waits since its own model key's budget was spent (`pending` kind model_key_spent). */
   readonly keySpent?: true;
+  /** Its host paused it, for this (host-pause.ts): it waits for its person, with no turn open. */
+  readonly pausedFor?: PausedFor;
   /** What it waits for, in the order the run read picks its card, and the mark of this one wait: the same at every read, a
    *  new one once a person has answered and it waits again. Absent where it waits for nobody. */
   readonly waitsFor?: WaitsFor;
   /** The message "working" predicate: the run's turn is in flight (queued, working-working, or its agent waits on the
    *  person in its browser), so a message steers it or follows it, never answers. */
   readonly working: boolean;
+  /** A message is written to it that no runner has taken or refused yet (RunView.messageSent). */
+  readonly messageSent?: true;
   /** The run is held live between turns: an agentic run, not a pane, that a runner holds now (live) and reads working and
    *  idle (statusOf: every turn over, nothing waited on), and not finishing with a held computer, as a Codex run held for
    *  its attached client is. A message the caller names a steer (expect_mode steer, takesAs) is taken as its next turn in
@@ -810,10 +833,10 @@ export interface RunMoment {
   readonly paneCeilingUsd?: number;
   /** The budgets that cap is split into, as they stand (RunViewMeta.limits), or undefined for a run started without. */
   readonly limits?: RunLimits;
-  /** The run is paused at its cap: a message is refused for the same room (raise the cap first). The pause's words, which
-   *  the refusal carries, or undefined when it is not paused. */
+  /** The run is paused at its cap with no raise written: a message is refused for the same room (raise the cap first).
+   *  The pause's words, which the refusal carries; else undefined. */
   readonly pausedWords?: string;
-  /** The run is paused at its cap (pausedAt): raising the cap resumes it. */
+  /** The run is paused at its cap (pausedAt), a raise written and not taken yet too: raising the cap resumes it. */
   readonly paused: boolean;
   /** The cap park it stands at (its agentrun.budget entry's id, activePauseOf), when the store knows it: a raise's answer
    *  names the follow-up message the runner sends for it (raiseFollowUpId). */
@@ -854,12 +877,18 @@ export function momentOf(run: RunView, facts: RunFacts, live: boolean, canReadQu
   const { status, state } = statusOf(run, facts);
   const terminal = isTerminalStatus(status);
   const waiting = waitingApproval(run);
-  const pausedWords = pausedAt(run) ?? run.pausedWords;
+  // The park stands until the runner takes a raise of it (`paused`, which a retry of the raise answers by), but a raise
+  // written is the person's answer: no message is refused for that room, and nobody is waited on. A stopped run is as it was.
+  const park = pausedAt(run) ?? run.pausedWords;
+  const raised = run.answersSent?.raise === true && !stopped(run);
+  const pausedWords = raised ? undefined : park;
   const answered = run.meta.approvals;
   // The question pending shows, in the order the run read picks its card (store-view.ts pending): only when nothing
   // before it (an approval, the cap, a hand-back) is what the run waits on.
-  const asks = waiting === undefined && pausedWords === undefined && facts.browserAsk() === undefined && facts.computerAsk?.() === undefined;
-  const asked = status === "input_required" && state === "waiting" && asks ? pendingOf(run.rows, run.ofChild) : null;
+  const asks = waiting === undefined && park === undefined && facts.browserAsk() === undefined && facts.computerAsk?.() === undefined;
+  // One its host paused at its question waits for that answer still.
+  const pausedAsking = stoppedTurn(run, { status, state }) && run.meta.paused_for === "question";
+  const asked = ((status === "input_required" && state === "waiting") || pausedAsking) && asks ? pendingOf(run.rows, run.ofChild) : null;
   const question = canReadQuestion ? asked : null;
   const lastAsk = question?.kind === "question" ? meaningful(run.rows, run.ofChild) : undefined;
   return {
@@ -876,8 +905,9 @@ export function momentOf(run: RunView, facts: RunFacts, live: boolean, canReadQu
     // The message "working" predicate (runs.ts message): queued, working-working, or its agent waits on the person in its
     // browser (mid-turn, the tool call waiting inside the turn).
     working: status === "queued" || (status === "working" && state === "working") || facts.browserAsk() !== undefined || facts.computerAsk?.() !== undefined,
+    ...(run.messageSent ? { messageSent: true as const } : {}),
     heldIdle: run.kind === "agentic" && !run.pane && (live || run.idlePaused === true) && status === "working" && state === "idle" && !facts.holdFinishing?.(),
-    awaitingAnswer: status === "input_required" && state === "waiting",
+    awaitingAnswer: (status === "input_required" && state === "waiting") || pausedAsking,
     ...(asked?.kind === "question" ? { asksSince: asked.asked_at } : {}),
     ...(question?.kind === "question" ? { questionAskedAt: question.asked_at, questionWords: question.question } : {}),
     ...(question?.kind === "question" && question.questions ? { questions: question.questions } : {}),
@@ -890,12 +920,12 @@ export function momentOf(run: RunView, facts: RunFacts, live: boolean, canReadQu
     ...(run.meta.max_cost_usd !== undefined ? { maxCostUsd: run.meta.max_cost_usd } : {}),
     ...(run.meta.limits !== undefined ? { limits: run.meta.limits } : {}),
     ...(pausedWords !== undefined ? { pausedWords } : {}),
-    paused: pausedWords !== undefined,
-    ...(pausedWords !== undefined && run.pause !== undefined ? { pause: run.pause } : {}),
+    paused: park !== undefined,
+    ...(park !== undefined && run.pause !== undefined ? { pause: run.pause } : {}),
     live,
     // Whether it waits on a person (runs.ts waitsOnPerson): a parked approval, a pause at its cap (read through a message
     // counted but not shown), or a question its turn ended on.
-    waitsOnPerson: run.kind === "agentic" && (waiting !== undefined || pausedAt(run, { inFlight: false }) !== undefined || (status === "input_required" && state === "waiting")),
+    waitsOnPerson: run.kind === "agentic" && (waiting !== undefined || (!raised && pausedAt(run, { inFlight: false }) !== undefined) || (status === "input_required" && state === "waiting")),
     ...(waiting ? { waitingApprovalId: waiting.id } : {}),
     ...(run.approvals ? { approvalIds: new Set(run.approvals.keys()), destructiveIds: new Set([...run.approvals.values()].filter((one) => one.destructive).map((one) => one.id)), approvalCards: new Map([...run.approvals.values()].map((one) => [one.id, cardDigestOf(one)])) } : {}),
     ...(answered ? { answeredApprovals: Object.fromEntries(Object.entries(answered).map(([id, a]) => [id, { decision: a.decision, ...(a.ended ? { ended: true as const } : {}) }])) } : {}),

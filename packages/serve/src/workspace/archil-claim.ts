@@ -27,6 +27,7 @@ import { folderHeld, type FolderTakeover, takeOverFolder } from "./folder-takeov
 import { leaveMountRevoke, leaveMountRevokeAfter } from "./mount-revoke-left.js";
 import { stderrLog } from "./computer-intervals.js";
 import { archilAccount } from "./archil-key.js";
+import { serverFilesOn } from "../store/server-files.js";
 import { type ArchilDisk, type ArchilDiskOptions, type ArchilImage, archilDisk, pinnedImage } from "./archil-disk.js";
 import { type ArchilMountCredentialOptions, type MountCredential, mintMountToken, nicknameOf, removeClaimMountTokens, removeMountToken, removeOlderMountTokens, removeRunMountTokens } from "./archil-mount-credential.js";
 import { COMPUTER_LIFETIME_MS } from "./computer-deps.js";
@@ -87,6 +88,7 @@ export interface ArchilClaimOptions {
 }
 
 export interface ArchilClaim {
+  readonly serverFiles?: boolean;
   /** The claim's disk: its key is this step's, asked for on every call. */
   readonly disk: ArchilDisk;
   /** Whether the disk belongs to the caller, the agent or the workspace. */
@@ -303,6 +305,8 @@ export async function archilClaim(options: ArchilClaimOptions): Promise<ArchilCl
     };
     wait();
     clearInterval(ownWait);
+    // A claim that has ended leaves the row to lapse.
+    if (released || options.signal.aborted) return;
     ownWait = setInterval(wait, olderMs / 3);
     ownWait.unref?.();
   };
@@ -458,6 +462,7 @@ export async function archilClaim(options: ArchilClaimOptions): Promise<ArchilCl
     },
     disk,
     diskKind: chosen.kind,
+    serverFiles: await serverFilesOn(run.store, chosen.diskId),
     region: settings.region,
     ...(regional ? { providerKey: takeOverControl.key } : {}),
     image,

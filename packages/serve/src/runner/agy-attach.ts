@@ -31,6 +31,7 @@
 // its last conversation by it), private to this user (0700). The agent file there and the MCP config in agy's home are
 // written at the start and removed at the stop. The sandbox gets a link at that path to /workspace before each command,
 // so a path under it names the same files there.
+import type { CapCut } from "@parcha/agentrun-kernel";
 import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import type { CapRefusalSaid, ProviderPolicy } from "@parcha/agentrun-kernel/host";
@@ -166,9 +167,10 @@ export function agyCapWords(runId: string, refusal: CapRefusalSaid): string {
  *  cap left, ran out): where the cap stopped it, and the cap that gives the same step twice that output (kernel/cap
  *  port.ts shareRaiseUsd: the step at twice its cut, beside what the run has spent and holds), with the command that
  *  raises it. agy itself would discard the answer, ask again four times, and show "Output retries exhausted". */
-export function agyCapCutWords(runId: string, cut: { capUsd: number; raiseToUsd: number }, outputTokens: number | undefined): string {
+export function agyCapCutWords(runId: string, cut: CapCut, outputTokens: number | undefined): string {
   const at = outputTokens !== undefined && Number.isSafeInteger(outputTokens) && outputTokens > 0 ? ` at ${outputTokens.toLocaleString("en-US")} tokens` : "";
   const raise = cut.raiseToUsd.toFixed(2);
+  if (cut.limit === "turn") return `agentrun: the turn's ${money(cut.capUsd)} limit stopped the model${at}. Send a message with a turn limit of at least $${raise} to finish this step.`;
   return `agentrun: the run's ${money(cut.capUsd)} cap stopped the model${at}, before it finished this step. To finish this step, raise the cap to at least $${raise}.\n\nTo raise it, run \`agentrun runs raise-cap ${runId} --max-cost-usd ${raise}\`, then ask again.`;
 }
 

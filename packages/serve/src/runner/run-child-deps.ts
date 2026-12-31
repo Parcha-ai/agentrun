@@ -242,6 +242,8 @@ export function childDeps(init: ChildInit, store: Store, journal: Journal, held:
       ...(typeof given.onSandbox === "function" ? { onSandbox: given.onSandbox as HeldComputerAsk["onSandbox"] } : {}),
       ...(typeof given.onComputerNote === "function" ? { onComputerNote: given.onComputerNote as HeldComputerAsk["onComputerNote"] } : {}),
       ...(typeof given.onMade === "function" ? { onMade: given.onMade as HeldComputerAsk["onMade"] } : {}),
+      ...(typeof given.refusedLast === "function" ? { refusedLast: given.refusedLast as HeldComputerAsk["refusedLast"] } : {}),
+      ...(typeof given.onRefused === "function" ? { onRefused: given.onRefused as HeldComputerAsk["onRefused"] } : {}),
       ...(typeof given.onSandboxLost === "function" ? { onSandboxLost: given.onSandboxLost as HeldComputerAsk["onSandboxLost"] } : {}),
       ...(given.startNow === true ? { startNow: true as const } : {}),
     };

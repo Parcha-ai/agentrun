@@ -1,15 +1,15 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { unsavedRun } from "./workspace-unsaved-run.mjs";
+import { PRICES, unsavedRun } from "./workspace-unsaved-run.mjs";
 import { heldRedactorOf } from "../dist/runner/redact.js";
-import { standing } from "../dist/team-workers.js";
 
 const id = "run-1", agent = "agent-1", key = "held-in-the-runner-12345";
-async function world(t, { seconds = 1200, count = 1, marker = "agentrun-background", result = "ended", crash, worker, extra = [] } = {}) {
+async function world(t, { metered, shared, id = "run-1", mount, releaseCopy, seconds = 1200, count = 1, marker = "agentrun-background", result = "ended", crash, worker, extra = [] } = {}) {
   const list = Array.from({ length: count }, (_, n) => ({ id: "p" + n, argv: ["bash", "-c", "script", marker, String(n + 1), "report " + key], startedAt: 100 + n, running: true, exitCode: null }));
   const reads = [], signals = [];
   const output = Buffer.from("report " + key + " ready");
-  const programs = { overrides: {
+  const programs = { checkin: mount?.checkin, overrides: {
+    "mount.sync": () => mount.sync(),
     "process.list": () => ({ processes: list, truncated: false, next: 0 }),
     "process.signal": ({ id }) => { signals.push(id); list.find(one => one.id === id).running = false; return {}; },
     "process.read": ({ offset }) => {
@@ -17,19 +17,22 @@ async function world(t, { seconds = 1200, count = 1, marker = "agentrun-backgrou
       return { data: output.subarray(offset).toString("base64"), size: output.length, exited: true };
     },
   } };
-  const one = await unsavedRun(t, { programs, worker, commandSeconds: seconds, redact: heldRedactorOf([], [key]), prices: null });
-  const turn = await one.turn("runner-a");
+  const one = await unsavedRun(t, { programs, shared, mount, releaseCopy, worker, commandSeconds: seconds, redact: heldRedactorOf([], [key]), prices: metered ? PRICES : null });
+  const turn = await one.turn("runner-a", id);
   const { store, clock } = one;
   async function finish({ got, claim }) {
     await got.finalSync.sync({ last: true });
     const kept = result === "ended" && await got.keepCommands?.(extra);
     if (crash) return;
+    await got.settle?.();
     const waiting = (await store.commandsOf([{ runId: id, after: 0 }])).get(id) ?? [];
     await store.runs.update(claim, { state: result, ...(result === "ended" ? { outcome: "completed" } : {}) }, { take: waiting.map(row => row.id) });
     await got.release("ended");
     await store.release(claim);
     return Boolean(kept);
   }
+  if (metered) clock.now += 3000;
+  if (mount?.noDisk) one.disk.id = undefined;
   const kept = await finish(turn);
   const look = async (ms = 5000, by) => {
     clock.now += ms;
@@ -176,41 +179,6 @@ test("a message takes the same computer and never renews the first command's tim
   assert.equal((await one.wakes()).length, 1);
 });
 
-test("a worker stays open while a command runs", async t => {
-  const one = await world(t);
-  const run = await one.store.runs.get(id);
-  assert.equal((await standing(one.store, { run }, one.clock.now)).open, true);
-  one.end();
-  await one.look();
-  assert.equal((await one.wakes()).length, 1);
-});
-
-test("an exit reaches the same run once even when scheduled wakes are off", async t => {
-  const { serve, withEnv, follow } = await import("./support.mjs");
-  const { fakeClock, armed, made, until } = await import("./trigger-support.mjs");
-  const { isMessageRow } = await import("../dist/timeline/index.js");
-  withEnv(t, { AGENTRUN_RUN_WAKES: "0" });
-  const clock = fakeClock("2026-12-01T12:00:00Z");
-  const { api, store } = await serve(t, { triggerClock: clock });
-  await made(api, "chat");
-  const opened = await api("POST", "/agents/chat/runs", { input: { content: "Start." }, max_cost_usd: 1 });
-  const run = opened.body.run_id;
-  await follow(api, run, ["completed"]);
-  const one = await world(t);
-  one.end();
-  await one.look();
-  const [wake] = await one.wakes();
-  const nextAt = clock.now();
-  await store.triggers.create({ id: wake.id, agentId: "chat", name: wake.name, enabled: true,
-    source: { kind: "schedule", at: new Date(nextAt).toISOString() }, target: { ...wake.target, run_id: run }, nextAt, catchupWindowS: 3600 });
-  await armed(clock, nextAt + 75000);
-  clock.to(new Date(nextAt + 75000).toISOString());
-  await until(async () => (await store.commands(run, 0)).length, 8000, "a new message");
-  const { rows } = await follow(api, run, ["completed"], { done: rows => rows.filter(isMessageRow).length >= 2 });
-  assert.equal(rows.filter(isMessageRow).length, 2);
-  assert.match(JSON.stringify(rows.filter(isMessageRow)[1]), /Background process 1 ended/);
-});
-
 test("the last save covers a held value in a late file", async t => {
   const one = await world(t);
   one.account.plant.file("/workspace/report.txt", "result " + key);
@@ -257,7 +225,7 @@ test("while a save is in progress the read says so and a newer claim fences the 
   let claim;
   one.store.settings.get = async name => {
     const row = await get(name);
-    if (row?.commands?.finishing && !claim) {
+    if ((row?.commands?.saving || row?.commands?.finishing) && !claim) {
       claim = true;
       assert.deepEqual(await commandState(one.store.settings, id), { files_writing: true });
       await one.store.runs.reopen(id, { kind: "steer", body: { text: "continue" } });
@@ -319,49 +287,23 @@ test("a command keeps its original deadline during a new claim", async t => {
   await next.got.release();
 });
 
-test("a worker's lead gets its end once, after the turn that the command opens", async t => {
-  const { ensureTeamWake, teamWakeId } = await import("../dist/team-workers.js");
-  const { Triggers } = await import("../dist/triggers.js");
-  const { startRowId } = await import("../dist/team.js");
-  const { fakeClock } = await import("./trigger-support.mjs");
-  const lead = "leader", name = "report", origin = "fir_worker";
-  const one = await world(t, { worker: { labels: { started_by: lead, worker: name }, origin: { key: origin } } });
-  const { store } = one;
-  await store.runs.create({ id: lead, agentId: agent, revisionId: agent + "-rev" }, { body: {} });
-  const now = one.clock.now, clock = fakeClock(new Date(now).toISOString());
-  const start = startRowId(lead, name);
-  await store.triggers.create({ id: start, agentId: agent, name: "start report", enabled: true,
-    source: { kind: "schedule", at: new Date(now).toISOString() }, nextAt: now, catchupWindowS: 3600,
-    target: { kind: "start_run", agent_id: agent, team: { lead, name }, input: { content: "report" } } });
-  await store.triggers.record(start, [{ key: origin, by: "schedule", nominalAt: now, status: "due" }]);
-  await store.triggers.settle(start, origin, { status: "sent", runId: id });
-  await ensureTeamWake(store, { runId: lead, agentId: agent });
-  const triggers = new Triggers({ store, clock, wakes: true, say: () => {} });
-  const report = at => triggers.ranNews({ run_id: id, agent_id: agent, status: "completed" }, new Date(at).toISOString());
-  const sent = () => store.triggers.firings(teamWakeId(lead));
-  await report(now);
-  assert.equal((await sent()).length, 0);
-  one.end();
-  await one.look();
-  const wake = (await one.wakes()).find(row => row.target.wake?.commands);
-  await store.triggers.update(wake.id, { enabled: false, nextAt: null });
-  await report(one.clock.now);
-  await report(one.clock.now);
-  assert.equal((await sent()).length, 1);
-});
-
-test("a failed first save and a live command share a row until the last save succeeds", async t => {
+async function owed(t) {
   const { reasonsFor, lookCommands } = await import("../dist/workspace/command-watch.js");
   const program = { id: "p", startedAt: 42, running: true, argv: ["bash", "-c", "script", "agentrun-background", "1", "report"] };
   const programs = { overrides: {
     "process.list": () => ({ processes: [program], truncated: false, next: 0 }),
+    "process.signal": () => { program.running = false; return {}; },
     "process.read": () => ({ data: "", size: 0, exited: true }),
   } };
-  const one = await unsavedRun(t, { programs, commandSeconds: 90, redact: heldRedactorOf([], []), prices: null });
+  const one = await unsavedRun(t, { programs, key, commandSeconds: 90, redact: heldRedactorOf([], [key]), prices: PRICES });
   const { claim, got } = await one.turn("runner-a");
   one.account.plant.file("/workspace/report.txt", "before");
   one.disk.away = true;
   assert.equal((await got.finalSync.sync({ last: true })).ok, false);
+  const { sayLost } = await import("./workspace-unsaved-run.mjs");
+  const { viewOverStore } = await import("../dist/store-view.js");
+  const view = () => viewOverStore(one.store, id, { origin: "https://run.test", serverSecrets: () => [] });
+  await sayLost(one.store, claim);
   assert.equal(await got.finalSync.keepUnsaved(), true);
   assert.equal(await got.keepCommands([]), true);
   const { settings } = one.store;
@@ -370,25 +312,525 @@ test("a failed first save and a live command share a row until the last save suc
   await one.store.runs.update(claim, { state: "ended", outcome: "completed" });
   await got.parkUnsaved();
   await one.store.release(claim);
+  const { saveKeptNow } = await import("../dist/workspace/kept-save.js");
+  assert.equal(await saveKeptNow(one.saves("runner-a"), id), "none");
+  assert.match((await view()).folder_sync_failed.message, /may be missing/);
   one.disk.away = false;
   one.account.plant.file("/workspace/report.txt", "after");
+  const { unsavedKeepKeyOf, unsavedSealed } = await import("../dist/workspace/computer-kept.js");
+  const sealed = async () => (await unsavedSealed(settings, unsavedKeepKeyOf(agent, id))) !== undefined;
+  assert.ok(await sealed());
+  return { one, program, view, row, sealed, look: () => lookCommands(settings, id) };
+}
+
+test("a failed first save and a live command share a row until the last save succeeds", async t => {
+  const { one, program, view, look } = await owed(t);
   program.running = false;
-  await lookCommands(settings, id);
+  await look();
   assert.equal(one.text("report.txt"), "after");
+  assert.equal((await view()).folder_sync_failed, undefined);
   assert.deepEqual(await one.notes(), []);
   assert.deepEqual(one.account.calls.at(-1), ["delete", "c1"]);
 });
 
-test("files never read complete during the watch or after an interrupted last save", async t => {
-  const { listRunFiles } = await import("../dist/run-reads-over-store.js");
+test("a failed first save and a live command share a row past the lost watch lease", async t => {
+  const { saveKeptNow } = await import("../dist/workspace/kept-save.js");
+  const { one, row, sealed, look } = await owed(t);
+  one.clock.now = row.until + 1;
+  await look();
+  const swept = await one.sweep();
+  const held = await sealed();
+  const result = await saveKeptNow(one.saves("runner-b"), id);
+  assert.deepEqual([held, result, one.text("report.txt")], [true, "saved", "after"]);
+  assert.deepEqual(swept.ended, []);
+  assert.deepEqual(swept.failed, []);
+  const wakes = await one.store.triggers.list(agent);
+  assert.equal(wakes.length, 1);
+  assert.match(wakes[0].target.wake.reason, /process 1.*cut off/);
+  assert.deepEqual(await one.notes(), []);
+  assert.deepEqual(one.account.calls, [["create", "c1"], ["delete", "c1"]]);
+});
+
+async function cancelAtOnce(t, one) {
+  const { storeOn } = await import("./store-helpers.mjs");
+  const { cancel } = await import("../dist/runs-over-store.js");
+  const { stopCommands } = await import("../dist/workspace/command-watch.js?server");
+  const { store } = await storeOn(t, { file: one.file, clock: one.clock, role: "runner" });
+  await cancel(store, { id, terminal: true, commandSeconds: 90 }, { atOnce: "asked" });
+  await stopCommands(store, id, "cancel");
+}
+
+for (const lost of [true, false]) {
+  test("an immediate cancel with files owed and a " + (lost ? "lost" : "remote") + " watcher ends within the lease", async t => {
+    const { one, row, sealed, look, program } = await owed(t);
+    if (lost) {
+      one.account.overrides["process.list"] = () => { throw new Error("runner lost"); };
+      await look();
+    }
+    await cancelAtOnce(t, one);
+    if (lost) one.clock.now = row.until;
+    else await look();
+    const swept = await one.sweep();
+    assert.deepEqual(swept.failed, []);
+    assert.ok(one.clock.now <= row.until);
+    if (!lost) assert.equal(program.running, false);
+    assert.equal(one.text("report.txt"), undefined);
+    assert.deepEqual(await one.store.triggers.list(agent), []);
+    assert.equal(await sealed(), false);
+    assert.deepEqual(await one.notes(), []);
+    assert.deepEqual(one.account.calls, [["create", "c1"], ["delete", "c1"]]);
+  });
+}
+
+for (const source of ["command", "run"]) test("a cancel from the " + source + " ends the keep, also where the provider answers later", async t => {
+  const { sweepKept } = await import("../dist/workspace/computer-kept.js");
+  const { one, row, sealed, look } = await owed(t);
+  one.account.overrides["process.list"] = () => { throw new Error("runner lost"); };
+  await look();
+  const { store, clock } = one;
+  if (source === "command") await cancelAtOnce(t, one);
+  else {
+    await store.runs.reopen(id, { kind: "steer", body: { text: "continue" } });
+    const claim = await store.claim(id, "runner-b", { leaseMs: 60000 });
+    await store.runs.update(claim, { state: "stopped", outcome: "cancelled" });
+    await store.release(claim);
+    assert.equal((await store.runs.get(id)).outcome, "cancelled");
+  }
+  const sweep = () => sweepKept({ store, settings: store.settings, runs: store.runs, now: clock.now, providerOf: async () => undefined });
+  assert.ok(clock.now < row.until);
+  await sweep();
+  const retained = await sealed();
+  clock.now = row.until;
+  const result = await sweep();
+  assert.equal(result.failed.length, 1);
+  assert.deepEqual(result.ended, []);
+  assert.equal((await one.row()).id, row.id);
+  assert.deepEqual([retained, await sealed()], [false, false]);
+  await one.sweep();
+  assert.deepEqual(one.account.calls, [["create", "c1"], ["delete", "c1"]]);
+});
+
+const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+async function message(one) {
+  await one.store.runs.reopen(id, { kind: "steer", body: { text: "go on" } });
+  return one.turn("runner-b");
+}
+
+test("a moving twenty second copy lands before deletion and wakes once", async t => {
   const one = await world(t);
-  const read = () => listRunFiles(one.store, id, { withheld: async () => false, runWorkspace: async () => null });
-  assert.equal((await read()).complete, false);
   one.write();
+  one.end();
+  const put = one.disk.putObject.bind(one.disk);
+  for (let n = 1; n < 40; n++) one.account.plant.file("/workspace/part-" + n, "file " + n);
+  let queue = Promise.resolve(), written = 0;
+  one.disk.putObject = (...args) => queue = queue.then(async () => {
+    await pause(500);
+    one.clock.now += 500;
+    written++;
+    return put(...args);
+  });
+  await one.look();
+  assert.ok(written >= 40);
+  assert.equal(one.text("report.txt"), "last report");
+  one.gone();
+  const wakes = await one.wakes();
+  assert.equal(wakes.length, 1);
+  assert.doesNotMatch(wakes[0].target.wake.reason, /missing/);
+});
+
+test("a stalled command copy gives up at the release copy bound", async t => {
+  const one = await world(t, { releaseCopy: { stillMs: 180, maxMs: 1000 } });
+  one.write();
+  one.end();
+  const gate = Promise.withResolvers();
+  one.disk.held = gate.promise;
+  const began = Date.now();
+  try {
+    await one.look();
+    one.gone();
+    assert.ok(Date.now() - began < 3000);
+    assert.match((await one.wakes())[0].target.wake.reason, /may be missing/);
+  } finally { gate.resolve(); }
+});
+
+test("a runner lost during the copy leaves one interruption and no saved claim", async t => {
+  const one = await world(t);
+  one.end();
+  one.write();
+  const held = Promise.withResolvers(), began = Promise.withResolvers();
+  one.disk.putObject = async () => { began.resolve(); await held.promise; throw new Error("lost"); };
+  const copy = one.look();
+  try {
+    await began.promise;
+    const row = await one.row();
+    assert.equal(row.commands.finishing, undefined);
+    one.clock.now = row.until + 1;
+    await one.sweep();
+    held.resolve();
+    await copy;
+    one.gone();
+    assert.equal(one.text("report.txt"), undefined);
+    const wakes = await one.wakes();
+    assert.equal(wakes.length, 1);
+    assert.match(wakes[0].target.wake.reason, /cut off.*may be missing/s);
+  } finally { held.resolve(); await copy; }
+});
+async function mounted(t, { fail = false, checkin, noDisk } = {}) {
+  const { saveArchilSettings } = await import("../dist/archil-settings.js");
+  const { archilControlFetch } = await import("./archil-control-fake.mjs");
+  const steps = [];
+  const region = "aws-us-east-1";
+  const control = archilControlFetch({ existing: [{ type: "token", nickname: "agentrun:run-1:1", identifier: "fake-user" }],
+    answer: ({ method }) => { steps.push(method); } });
+  const mount = {
+    noDisk,
+    workspace: { region, mountToken: async () => { steps.push("mount"); return "fake-mount"; } },
+    cleanup: () => ({ env: { ARCHIL_API_KEY: "fake-test-key" }, mountControl: { baseUrl: control.baseUrl, fetch: control.fetch } }),
+    sync: () => { steps.push("sync"); return { exitCode: fail && steps.includes("write") ? 1 : 0 }; },
+    checkin: async () => { steps.push("checkin"); await checkin?.(); },
+    revoke: async () => { steps.push("revoke"); },
+  };
+  const one = await world(t, { mount });
+  if (noDisk) return one;
+  await saveArchilSettings(one.store, { region, s3Url: "https://s3.example.com" });
+  assert.equal((await one.row()).folder, "archil");
+  const release = one.account.provider.release;
+  one.account.provider.release = async (...args) => {
+    const done = await release(...args);
+    steps.push("delete");
+    return done;
+  };
+  assert.ok(steps.includes("sync"));
+  steps.length = 0;
+  one.write();
+  steps.push("write");
+  return { ...one, steps };
+}
+
+for (const fail of [false, true]) test("a mounted command syncs late bytes before deletion " + (fail ? "and reports a failed sync" : "and saves them"), async t => {
+  const one = await mounted(t, { fail });
+  one.end();
+  await one.look();
+  one.gone();
+  assert.deepEqual(one.steps.slice(0, 3), ["write", "sync", "checkin"]);
+  assert.ok(one.steps.indexOf("DELETE") > one.steps.indexOf("checkin"), one.steps.join());
+  assert.ok(one.steps.lastIndexOf("GET") > one.steps.indexOf("DELETE"), one.steps.join());
+  assert.equal(one.steps.at(-1), "delete");
+  const [wake] = await one.wakes();
+  assert.equal(wake.target.wake.reason.includes("may be missing"), fail);
+});
+
+test("a mounted command reuses its writer and a new mount waits for checkin, revocation and delete", async t => {
+  const gate = Promise.withResolvers(), began = Promise.withResolvers();
+  const one = await mounted(t, { checkin: () => { began.resolve(); return gate.promise; } });
+  const next = await message(one);
+  assert.deepEqual(one.account.calls, [["create", "c1"]]);
+  assert.equal(one.list[0].running, true);
+  assert.ok(await one.finish(next));
+  one.end();
+  const copy = one.look();
+  try {
+    await began.promise;
+    const turn = message(one);
+    await pause(100);
+    assert.deepEqual(one.account.calls, [["create", "c1"]]);
+    gate.resolve();
+    const last = await turn;
+    await copy;
+    assert.ok(one.steps.indexOf("DELETE") > one.steps.indexOf("checkin"), one.steps.join());
+    assert.ok(one.steps.lastIndexOf("GET") > one.steps.indexOf("DELETE"), one.steps.join());
+    assert.ok(one.steps.indexOf("delete") > one.steps.lastIndexOf("GET"), one.steps.join());
+    assert.ok(one.steps.indexOf("mount") > one.steps.indexOf("delete"), one.steps.join());
+    await last.got.release();
+  } finally { gate.resolve(); }
+});
+test("a message during a mounted save takes the only writer", async t => {
+  const one = await mounted(t);
+  const began = Promise.withResolvers(), gate = Promise.withResolvers();
+  const sync = one.account.overrides["mount.sync"];
+  one.account.overrides["mount.sync"] = async () => {
+    began.resolve();
+    await gate.promise;
+    return sync();
+  };
+  one.end();
+  const copy = one.look();
+  try {
+    await began.promise;
+    const next = await message(one);
+    gate.resolve();
+    await copy;
+    assert.deepEqual(one.account.calls, [["create", "c1"]]);
+    assert.deepEqual(one.revoked, []);
+    assert.deepEqual(await one.wakes(), []);
+    assert.equal(one.steps.includes("mount"), false);
+    await next.got.release();
+  } finally { gate.resolve(); }
+});
+
+test("a successful disk sync with a failed metadata write still warns of missing files", async t => {
+  const one = await mounted(t);
+  one.account.plant.link("/workspace/latest", "report.txt");
   one.disk.away = true;
   one.end();
   await one.look();
-  const after = await read();
-  assert.equal(after.complete, false);
-  assert.match(after.folder_sync_failed.message, /may be missing/);
+  one.gone();
+  assert.equal(one.steps[1], "sync");
+  assert.match((await one.wakes())[0].target.wake.reason, /may be missing/);
 });
+test("a mounted command that cannot be attached ends and loses its credential before a new mount", async t => {
+  const one = await mounted(t);
+  const attach = one.account.provider.attach;
+  one.account.provider.attach = ref => ref.id === "c1" ? { ok: false, error: { code: "refused", message: "not reachable" } } : attach(ref);
+  const next = await message(one);
+  assert.deepEqual(one.account.calls, [["create", "c1"], ["delete", "c1"], ["create", "c2"]]);
+  assert.ok(one.steps.indexOf("DELETE") > one.steps.indexOf("checkin"), one.steps.join());
+  assert.ok(one.steps.lastIndexOf("GET") > one.steps.indexOf("DELETE"), one.steps.join());
+  assert.ok(one.steps.indexOf("delete") > one.steps.lastIndexOf("GET"), one.steps.join());
+  assert.ok(one.steps.indexOf("mount") > one.steps.indexOf("delete"), one.steps.join());
+  await next.got.release();
+});
+
+test("a mounted command without a disk id ends with its turn", async t => {
+  const one = await mounted(t, { noDisk: true });
+  assert.equal(one.kept, false);
+  assert.equal(await one.row(), undefined);
+  one.gone();
+  assert.equal((await one.account.provider.connect({ id: "c1" })).error.code, "gone");
+  assert.deepEqual(await one.wakes(), []);
+});
+
+test("a mounted command records its disk on the original and resumed keep", async t => {
+  const one = await mounted(t);
+  assert.ok(one.disk.id);
+  assert.equal((await one.row()).disk, one.disk.id);
+  const next = await message(one);
+  assert.ok(await one.finish(next));
+  assert.equal((await one.row()).disk, one.disk.id);
+  one.end();
+  await one.look();
+  one.gone();
+  assert.ok(one.steps.lastIndexOf("GET") > one.steps.indexOf("DELETE"));
+});
+
+test("a provider change during a live command warns the next turn about the uncopied folder", async t => {
+  const one = await world(t);
+  one.write();
+  const kept = await one.row();
+  assert.equal(kept.folder, "sync");
+  assert.equal(kept.commands.saving, undefined);
+  await one.store.runs.reopen(id, { kind: "steer", body: { text: "continue" } });
+  const next = await one.turn("runner-b", id, agent, "morph");
+  try {
+    assert.equal(one.text("report.txt"), undefined);
+    assert.match(next.got.missed?.[0]?.words ?? "", /process 1 was cut off.*Files written since the last save may be missing/s);
+    assert.deepEqual(one.account.calls, [["create", "c1"], ["delete", "c1"], ["create", "c2"]]);
+    await one.look();
+    assert.deepEqual(await one.wakes(), []);
+  } finally { await next.got.release(); }
+});
+
+for (const writer of ["a waiting claim", "another server's stop"]) for (const point of ["pulse", "take"]) {
+  test(writer + " between read and write of the save " + point, { timeout: 20000 }, async t => {
+    const { storeOn } = await import("./store-helpers.mjs");
+    const { stopCommands } = await import("../dist/workspace/command-watch.js?server");
+    const one = await world(t);
+    const waiting = writer === "a waiting claim";
+    const other = !waiting && await storeOn(t, { file: one.file, clock: one.clock, role: "runner" });
+    one.write();
+    one.end();
+    const gate = Promise.withResolvers();
+    if (point === "pulse") one.disk.held = gate.promise;
+    const { settings } = one.store;
+    const replace = settings.replaceIf.bind(settings);
+    const marked = Promise.withResolvers();
+    let turn, waitingEpoch, collided = false, retried = false;
+    settings.replaceIf = async (key, was, next, ...args) => {
+      const save = was.commands?.saving && next.commands?.saving;
+      const match = save && (point === "pulse" ? !next.commands.finishing : !!next.commands.finishing);
+      if (next.commands?.waiting && !was.commands?.waiting) {
+        const ok = await replace(key, was, next, ...args);
+        if (ok) {
+          waitingEpoch = next.commands.waiting;
+          marked.resolve();
+        }
+        return ok;
+      }
+      if (match && !collided && !next.commands.stop) {
+        collided = true;
+        if (waiting) {
+          const connect = one.account.provider.connect;
+          one.account.provider.connect = ref => ref.id === "c1" ? { ok: false, error: { code: "gone", message: "unreachable" } } : connect(ref);
+          turn = message(one);
+          await Promise.race([marked.promise, turn]);
+        } else await stopCommands(other.store, id, "stop");
+        const ok = await replace(key, was, next, ...args);
+        gate.resolve();
+        assert.equal(ok, false);
+        return ok;
+      }
+      const ok = await replace(key, was, next, ...args);
+      if (match && ok && (waiting ? waitingEpoch !== undefined && next.commands.waiting === waitingEpoch : next.commands.stop === "stop")) retried = true;
+      return ok;
+    };
+    try {
+      await one.look();
+      assert.ok(collided);
+      assert.ok(retried, "the watcher kept the concurrent mark");
+      assert.equal(one.text("report.txt"), "last report");
+      if (turn) {
+        const next = await turn;
+        assert.equal(waitingEpoch, next.claim.epoch);
+        assert.deepEqual(one.account.calls, [["create", "c1"], ["delete", "c1"], ["create", "c2"]]);
+        assert.equal(next.got.missed.length, 1);
+        assert.doesNotMatch(next.got.missed[0].words, /missing/);
+        await next.got.release();
+      } else one.gone();
+      assert.deepEqual(await one.wakes(), []);
+    } finally {
+      gate.resolve();
+      settings.replaceIf = replace;
+      if (turn && !retried) {
+        one.clock.now += 60000;
+        await one.sweep();
+        await turn.catch(() => {});
+      }
+    }
+  });
+}
+
+for (const point of ["renew", "saving", "more"]) {
+  test("a concurrent stop at " + point + " ends the remaining command without a wake", async t => {
+    const { storeOn } = await import("./store-helpers.mjs");
+    const { stopCommands } = await import("../dist/workspace/command-watch.js?server");
+    const one = await world(t, { count: 2 });
+    one.write();
+    one.list[0].running = false;
+    const other = await storeOn(t, { file: one.file, clock: one.clock, role: "runner" });
+    const { settings } = one.store;
+    const replace = settings.replaceIf.bind(settings);
+    let collided = false;
+    settings.replaceIf = async (key, was, next, ...args) => {
+      if (!collided && next.commands && (point === "renew" || (point === "saving" ? next.commands.saving : next.commands.items.length === 1))) {
+        collided = true;
+        await stopCommands(other.store, id, "stop");
+      }
+      return replace(key, was, next, ...args);
+    };
+    await one.look();
+    assert.ok(collided);
+    assert.deepEqual(one.signals, ["p1"]);
+    one.gone();
+    assert.equal(one.text("report.txt"), "last report");
+    assert.deepEqual(await one.wakes(), []);
+  });
+}
+
+for (const action of ["stop", "waiting claim", "waiting claim without time", "cancel"]) {
+  test(action + " during a copy with a second command writing", { timeout: 10000 }, async t => {
+    const { stopCommands } = await import("../dist/workspace/command-watch.js?server");
+    const late = action.endsWith("without time");
+    const one = await world(t, { count: 2, releaseCopy: { maxMs: late ? 700 : 5000 } });
+    one.write();
+    Object.assign(one.list[0], { running: false, exitCode: 0 });
+    const put = one.disk.putObject.bind(one.disk);
+    const copied = Promise.withResolvers(), go = Promise.withResolvers();
+    one.disk.putObject = async (...args) => {
+      const result = await put(...args);
+      if (one.text("report.txt") === "last report") {
+        copied.resolve();
+        await go.promise;
+      }
+      return result;
+    };
+    const copy = one.look();
+    let turn;
+    try {
+      await copied.promise;
+      one.account.plant.file("/workspace/report.txt", "later bytes from process two");
+      if (action.startsWith("waiting")) {
+        const connect = one.account.provider.connect;
+        one.account.provider.connect = ref => ref.id === "c1" ? { ok: false, error: { code: "gone", message: "unreachable" } } : connect(ref);
+        turn = message(one);
+        for (let i = 0; i < 100 && !(await one.row())?.commands?.waiting; i++) await pause(5);
+        assert.ok((await one.row()).commands.waiting);
+      } else await stopCommands(one.store, id, action);
+      if (!late) go.resolve();
+      await copy;
+      assert.deepEqual(one.signals, ["p1"]);
+      if (turn) {
+        const next = await turn;
+        await next.got.release();
+        const words = next.got.missed[0].words;
+        assert.match(words, /process 2 was cut off/);
+        assert.equal(words.includes("may be missing"), late);
+      } else one.gone();
+      assert.equal(one.text("report.txt"), late || action === "cancel" ? "last report" : "later bytes from process two");
+      assert.deepEqual(await one.wakes(), []);
+    } finally { go.resolve(); }
+  });
+}
+
+for (const second of [false, true]) for (const stalled of [false, true]) {
+  test("close during the " + (second ? "second" : "first") + " kill " + (stalled ? "bounds the copy" : "allows a short copy"), async t => {
+    const { closeCommands } = await import("../dist/workspace/command-watch.js");
+    const one = await world(t, { count: second ? 2 : 1, seconds: 60, releaseCopy: { stillMs: 2200 } });
+    if (second) {
+      one.list[0].running = false;
+      const { stopCommands } = await import("../dist/workspace/command-watch.js?server");
+      const put = one.disk.putObject.bind(one.disk);
+      one.disk.putObject = async (...args) => {
+        one.disk.putObject = put;
+        await stopCommands(one.store, id, "stop");
+        return put(...args);
+      };
+      one.write();
+    } else for (let i = 0; i < 11; i++) await one.look();
+    const signal = one.account.overrides["process.signal"], gate = Promise.withResolvers();
+    let closed, began;
+    one.account.overrides["process.signal"] = args => {
+      began = Date.now();
+      closed = closeCommands(one.store.settings, began + 650);
+      one.account.plant.file("/workspace/closing.txt", "last bytes");
+      if (stalled) one.disk.held = gate.promise;
+      return signal(args);
+    };
+    try {
+      await one.look();
+      await closed;
+      assert.deepEqual(one.signals, [second ? "p1" : "p0"]);
+      assert.ok(Date.now() - began < 1500);
+      one.gone();
+      assert.equal(one.text("closing.txt"), stalled ? undefined : "last bytes");
+      if (second) assert.equal(!!await one.store.settings.get("command_copy_missing:" + id), stalled);
+      else assert.equal((await one.wakes())[0].target.wake.reason.includes("may be missing"), stalled);
+    } finally { gate.resolve(); }
+  });
+}
+
+for (const via of ["local", "remote"]) for (const [first, second] of [["stop", "host"], ["host", "stop"]]) {
+  test(first + " followed by " + via + " " + second + " during the last copy leaves no host notice", async t => {
+    const { stopCommands } = await import("../dist/workspace/command-watch.js");
+    const remote = await import("../dist/workspace/command-watch.js?server");
+    const one = await world(t);
+    one.write();
+    const put = one.disk.putObject.bind(one.disk);
+    let during, later;
+    one.disk.putObject = async (...args) => {
+      one.disk.putObject = put;
+      // A local request waits on this copy itself.
+      if (via === "local") later = stopCommands(one.store, id, second);
+      else await remote.stopCommands(one.store, id, second);
+      during = (await one.row()).commands.stop;
+      return put(...args);
+    };
+    await stopCommands(one.store, id, first);
+    await later;
+    one.gone();
+    assert.equal(one.text("report.txt"), "last report");
+    const next = await message(one);
+    await next.got.release();
+    assert.deepEqual(next.got.missed ?? [], []);
+    assert.equal(during, via === "local" ? first : "stop");
+  });
+}

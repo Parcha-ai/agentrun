@@ -14,6 +14,7 @@ import type { CallOptions, ComputerClient, DaemonMethods, ProcessExit, Result } 
 import { END_LEFT } from "@parcha/agentrun-computer";
 import { paidCallId } from "../paid-calls.js";
 import { RunnerClosing } from "./archil-claim.js";
+import { COMMANDS_END_MS } from "./synced-folder.js";
 
 /** What a claim's computer asks of the runner that holds it. `closing`: the runner itself closes, the claim still its own:
  *  the run goes on at a later claim, on this computer where it is kept. `gone`: aborted once the claim is lost, or the
@@ -26,8 +27,7 @@ export const runnerCloseOf = (signal: AbortSignal | undefined, gone?: AbortSigna
  *  command of the claim's. Every client laid over the computer's hands a call's options on, the run's channel too. */
 export type OwnersOptions = { readonly signal?: AbortSignal; readonly owners?: true };
 
-/** How long a closing runner has to end its claim's commands and see them ended, all of them together, once a claim. */
-export const COMMANDS_END_MS = 5_000;
+export { COMMANDS_END_MS };
 
 /** What became of a command that was running as its runner closed. `ended`: "stopped", this runner ended it; "itself", it
  *  had ended before that, with `exitCode`; absent, nothing said it ended within the time. `ranMs`: from its start until it
@@ -47,6 +47,8 @@ export type LeftEnd = { readonly ended?: "stopped" | "itself"; readonly exitCode
 const START_SLACK_MS = 60_000;
 
 export type OpenCommands = {
+  /** Includes starts that never answered and programs that exited during a copy. */
+  untouched(): boolean;
   /** The computer's client for the run's calls: each command they start noted. Once `end` was asked, it starts nothing. */
   readonly client: ComputerClient;
   /** Ends every command still running, all at once, and answers what became of each, within `COMMANDS_END_MS`. Once a
@@ -83,6 +85,7 @@ export function openCommands(client: ComputerClient, machine: () => string | und
   let ending: Promise<readonly CutCommand[]> | undefined;
   /** Set by `quiet`: nothing is started any more, by its owner neither. */
   let shut = false;
+  let touched = false;
   const refused = (method: string): Result<never> => ({ ok: false, error: { code: "aborted", message: `${method} was not sent: the run's runner is stopping` } });
 
   /** Sends a call the daemon ends when it is cancelled, by its caller's signal or by `cancel`. `over` is told what the
@@ -136,6 +139,7 @@ export function openCommands(client: ComputerClient, machine: () => string | und
     const { owners, ...options } = given ?? {};
     const starts = method === "process.start" || method === "exec.run";
     if (shut && starts) return refused(method);
+    if (starts) touched = true;
     if (owners) return await send(method, params, options);
     if (ending && starts) return refused(method);
     if (method === "process.start") {
@@ -240,6 +244,7 @@ export function openCommands(client: ComputerClient, machine: () => string | und
       for (let from = 0; ; ) {
         const page = await ask("process.list", from === 0 ? {} : { from });
         if (!page) return false;
+        if (page.processes.length) touched = true;
         const ends = await Promise.all(page.processes.filter(({ running: runs }) => runs).map(({ id }) => kill(id)));
         if (ends.some(({ ended }) => ended === undefined)) return false;
         if (!page.truncated) break;
@@ -254,6 +259,7 @@ export function openCommands(client: ComputerClient, machine: () => string | und
   };
 
   return {
+    untouched: () => !touched,
     client: { call: call as ComputerClient["call"], close: () => client.close() },
     end: () => {
       if (ending) return ending;

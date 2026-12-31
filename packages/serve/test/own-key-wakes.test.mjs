@@ -11,7 +11,7 @@ import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { chatgptServer, CHATGPT_ACCESS } from "./host-login-support.mjs";
 import { onPostgres, serverStoreOnTarget } from "./store-target.mjs";
 import { agent, serve, withEnv } from "./support.mjs";
-import { hookServer, until } from "./trigger-support.mjs";
+import { hookServer, quickClock, until } from "./trigger-support.mjs";
 
 const KEYS = { one: `not-a-secret-${"own-key-one"}-5c1e`, two: `not-a-secret-${"own-key-two"}-7a90`, server: `not-a-secret-${"server-key"}-31bd` };
 const NAMES = ["AGENT_MODEL_FAST", "AGENT_MODEL_STRONG", "AGENT_MODEL_GATEWAY_IDS", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENROUTER_API_KEY"];
@@ -19,19 +19,19 @@ const ERASED = "This run has a model key of its own, which its last turn's end e
 const noSetpriv = !existsSync("/usr/bin/setpriv") && "no setpriv here";
 
 /** A server with a model key of its own and a run of `harness`, started with `key` (null: none), its first turn over. */
-async function ranOnce(t, { harness = "pi", key = KEYS.one, hook, up, commands } = {}) {
+async function ranOnce(t, { harness = "pi", key = KEYS.one, hook, up } = {}) {
   await serverStoreOnTarget();
   const gateway = await startFauxGateway({ text: "Answered." });
   t.after(() => gateway.close());
   const model = harness === "claude-agent" ? "claude-sonnet-5-5" : harness === "codex" ? "gpt-5.4-mini" : "openai/gpt-6.3-astra";
-  withEnv(t, { AGENT_MODEL_BASE_URL: gateway.url, AGENT_MODEL: model, AGENT_MODEL_API_KEY: KEYS.server, AGENT_MODEL_PRICE: "1,2", AGENTRUN_RUN_WAKES: commands ? "0" : "1", AGENTRUN_SERVE_HARNESSES: "pi,claude-agent,codex" }, NAMES);
+  withEnv(t, { AGENT_MODEL_BASE_URL: gateway.url, AGENT_MODEL: model, AGENT_MODEL_API_KEY: KEYS.server, AGENT_MODEL_PRICE: "1,2", AGENTRUN_RUN_WAKES: "1", AGENTRUN_SERVE_HARNESSES: "pi,claude-agent,codex" }, NAMES);
   const lines = [];
-  const server = await serve(t, { faux: undefined, childRuns: { log: (line) => void lines.push(line) }, ...(hook ? { launchHook: { url: hook.url, secret: mintSecret() } } : {}) });
+  const server = await serve(t, { faux: undefined, triggerClock: quickClock, childRuns: { log: (line) => void lines.push(line) }, ...(hook ? { launchHook: { url: hook.url, secret: mintSecret() } } : {}) });
   const { api, store } = server;
   up?.(api);
   const made = await api("POST", "/agents", agent("keeper", { harness, max_cost_usd: 5, tools: ["wake"] }));
   assert.equal(made.status, 201, JSON.stringify(made.body));
-  const began = await api("POST", "/agents/keeper/runs", { input: { content: "Keep the price list current." }, ...(commands ? { command_seconds: 60 } : {}), ...(key ? { model_key: key } : {}) });
+  const began = await api("POST", "/agents/keeper/runs", { input: { content: "Keep the price list current." }, ...(key ? { model_key: key } : {}) });
   assert.equal(began.status, 202, JSON.stringify(began.body));
   const run = began.body.run_id;
   /** Whose key each request so far came with. */
@@ -43,13 +43,20 @@ async function ranOnce(t, { harness = "pi", key = KEYS.one, hook, up, commands }
     assert.equal(now.status, "completed", `${JSON.stringify(now.error)}\n${lines.slice(-12).join("\n")}`);
   };
   await turns(0);
+  /** Wake `id`'s next time is now, once that is a later second than each of its firings': a firing is kept by its time to
+   *  the second. */
+  const dueNow = async (id) => {
+    const last = Math.max(...(await store.triggers.firings(id)).map(({ nominalAt }) => nominalAt));
+    await until(() => Date.now() >= Math.floor(last / 1000) * 1000 + 1000, 5_000, `a second past the last firing of ${id}`);
+    await store.triggers.update(id, { nextAt: Date.now() });
+  };
   return {
-    api, store, run, paid, view, turns,
+    api, store, run, paid, view, turns, dueNow,
     say: (body) => api("POST", `/runs/${run}/messages`, { content: "And now?", ...body }),
     /** A wake the run set, due in a moment; with `every_s`, again and again. */
     wake: async (id, every_s) => {
       const at = Date.now() + 500, start = new Date(at).toISOString();
-      await store.triggers.create({ id, agentId: "keeper", name: id, enabled: true, source: { kind: "schedule", ...(every_s ? { every_s, start_at: start } : { at: start }) }, target: wakeTarget(run, { by: "run", reason: "Look again.", ...(commands ? { commands } : {}) }), nextAt: at, catchupWindowS: 3_600 });
+      await store.triggers.create({ id, agentId: "keeper", name: id, enabled: true, source: { kind: "schedule", ...(every_s ? { every_s, start_at: start } : { at: start }) }, target: wakeTarget(run, { by: "run", reason: "Look again." }), nextAt: at, catchupWindowS: 3_600 });
     },
     /** Its first `n` firings, none of them due any more, oldest first. */
     fired: (id, n = 1) => until(async () => {
@@ -75,14 +82,12 @@ for (const harness of ["pi", "claude-agent", "codex"]) {
 test("one that comes again stays on: skipped each time, before a message with a key and after that message's turn", { timeout: 200_000 }, async (t) => {
   const at = await ranOnce(t);
   await at.wake("w", 60);
-  /** Its next time is now. */
-  const now = async () => at.store.triggers.update("w", { nextAt: Date.now() });
   assert.deepEqual((await at.fired("w", 1)).map(({ status }) => status), ["skipped"]);
-  await now();
+  await at.dueNow("w");
   assert.deepEqual((await at.fired("w", 2)).map(({ status }) => status), ["skipped", "skipped"]);
   assert.equal((await at.say({ model_key: KEYS.two })).status, 202);
   await at.turns(1);
-  await now();
+  await at.dueNow("w");
   assert.deepEqual((await at.fired("w", 3)).map(({ reason }) => reason), [ERASED, ERASED, ERASED]);
   assert.equal((await at.store.triggers.get("w")).enabled, true);
   assert.deepEqual([...new Set(at.paid())], ["one", "two"], "never the server's");
@@ -160,7 +165,7 @@ test("a wake its host delivers with no key is skipped alone: the run's wakes sta
     assert.deepEqual([id, enabled, disabled ?? null, nextAt > Date.now()], [id, true, null, true]);
   }
   bring.model_key = KEYS.two;
-  await at.store.triggers.update("w", { nextAt: Date.now() });
+  await at.dueNow("w");
   await until(() => sent.length === 2, 60_000, "the next delivery's answer");
   await at.turns(1);
   assert.deepEqual([sent.map(({ status }) => status), [...new Set(at.paid())]], [[422, 202], ["one", "two"]]);
@@ -197,27 +202,4 @@ test("codex: a run back on its host's model login is opened by a wake that bring
   assert.equal(sent.status, 202);
   await until(() => at.openai.tokens().length > before, 60_000, "the wake's request");
   assert.deepEqual([...new Set(at.openai.tokens().slice(before))].filter((token) => !["a", "b"].includes(token)), [], "on the login alone");
-});
-
-for (const hand of [false, true]) test("a command wake on a run with its own key " + (hand ? "opens on the key brought" : "waits for the next message"), async t => {
-  const host = hand && await keyHost(t);
-  if (host) host.bring.model_key = KEYS.two;
-  const at = await ranOnce(t, { ...(host || {}), commands: ["1@100"] });
-  await at.wake("ended");
-  if (hand) {
-    await at.turns(1);
-    assert.equal(host.sent.length, 1);
-  } else {
-    assert.equal((await at.fired("ended"))[0].reason, ERASED);
-    assert.equal((await at.store.commands(at.run, 0)).length, 0);
-    assert.equal((await at.say({ model_key: KEYS.two })).status, 202);
-    await at.turns(1);
-    assert.equal((await at.say({ model_key: KEYS.two })).status, 202);
-    await at.turns(2);
-    const { journalEntries } = await import("../dist/runner/journal-reader.js");
-    const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
-    const rows = await journalEntries(at.store.readJournal(at.run), BACKGROUND_CONTEXT);
-    assert.equal(rows.filter(r => r.data?.commands?.includes("1@100") && r.data.words.includes("Look again.")).length, 1);
-  }
-  assert.deepEqual([...new Set(at.paid())], ["one", "two"]);
 });

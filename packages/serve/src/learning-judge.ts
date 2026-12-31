@@ -119,7 +119,7 @@ const CATEGORY = /^[a-z0-9_]{1,64}$/;
 /** The most characters of the host's words for a refusal that are kept. */
 export const MAX_HOST_WORDS = 500;
 /** The word the host answers yes with, by the ask's kind. */
-const YES: Readonly<Record<HostQuestion["kind"], string>> = { learning_correction: "keep", learning_workflow: "keep", tool_check: "allow", connector_result: "allow", learning_served: "keep", email_send: "sent", github_token: "token", pull_request: "claimed", connection: "claimed", message_check: "allow", model_login: "envelope", phone_call: "keep", computer_needed: "ready", computer_check: "allow", computer_ended: "allow" };
+const YES: Readonly<Record<HostQuestion["kind"], string>> = { learning_correction: "keep", learning_workflow: "keep", tool_check: "allow", connector_result: "allow", learning_served: "keep", email_send: "sent", github_token: "token", pull_request: "claimed", connection: "claimed", message_check: "allow", model_login: "envelope", phone_call: "keep", computer_needed: "ready", computer_check: "allow", computer_ended: "allow", computer_keep: "allow", computer_kept_ended: "allow" };
 /** The most items one `learning_served` answer is read for. */
 const SERVED_ITEMS_MAX = 256;
 
@@ -178,9 +178,13 @@ export type ComputerCheckQuestion = { readonly kind: "computer_check"; readonly 
 /** That computer is gone: a note, its answer read by nobody. `seconds`: the time of it the run is billed for, as its usage
  *  lines count it, to the nearest whole second; left out where that is not final or not known, and where none was made. */
 export type ComputerEndedQuestion = Pick<ComputerCheckQuestion, "run_id" | "workspace" | "call_id" | "provider"> & { readonly kind: "computer_ended"; readonly seconds?: number };
-/** Any question the host is asked: a learning end's, a tool check's, what a run is about to be given, a send, a run's
- *  GitHub token, or a person's message. */
-export type HostQuestion = PhoneCallQuestion | LearningQuestion | ToolCheckQuestion | ConnectorResultQuestion | ServedQuestion | EmailSendQuestion | GithubTokenQuestion | PullRequestQuestion | ConnectionQuestion | MessageCheckQuestion | ModelLoginQuestion | ComputerNeededQuestion | ComputerCheckQuestion | ComputerEndedQuestion;
+export type KeepTerms = { paid_to: number; latest: number; usd_per_hour: number | string };
+type KeepIdentity = { keep_id: string; run_id: string; workspace: string | null };
+export type KeepQuestion = KeepIdentity & (
+  | { kind: "computer_keep"; caller?: string; message_id?: string; wake_id?: string; call_id: string; name: string; because: string; provider: string; cpus: number; memory_mb: number; piece: number; made_at?: number; stood_at?: number; alive_at?: number; until: number }
+  | { kind: "computer_kept_ended"; stood_at: number | null; ended_at: number | null; why: string }
+);
+export type HostQuestion = KeepQuestion | PhoneCallQuestion | LearningQuestion | ToolCheckQuestion | ConnectorResultQuestion | ServedQuestion | EmailSendQuestion | GithubTokenQuestion | PullRequestQuestion | ConnectionQuestion | MessageCheckQuestion | ModelLoginQuestion | ComputerNeededQuestion | ComputerCheckQuestion | ComputerEndedQuestion;
 /** One ask as it is sent: its question and `event_id`, which is its `webhook-id` too. */
 export type HostAsk = HostQuestion & { readonly event_id: string };
 export type LearningAsk = LearningQuestion & { readonly event_id: string };
@@ -191,7 +195,7 @@ export type EmailSendAsk = EmailSendQuestion & { readonly event_id: string };
  *  `message_id`, the host's, when it gave one); refused (`category`, the host's name for why, when it gave one in CATEGORY's shape; `message`, its words for
  *  it, on one line; `fix`, an `email_send` host's words for what would send it); or unjudged, in words that say why (no
  *  hook, a status, no answer in time). */
-export type HostVerdict = ({ readonly keep: true; /** A phone call's answer, status and body, sealed under the server's seal key (phone-calls.ts). */ readonly sealed_call?: string; readonly items?: readonly ItemVerdict[]; readonly message_id?: string; readonly token?: string; readonly sealed_token?: string; readonly expires_at?: number; readonly login?: SealedLogin } | { readonly refused: true; readonly category?: string; readonly message?: string; readonly fix?: string; readonly result?: ConnectorResultAnswer } | { readonly unjudged: string }) & {
+export type HostVerdict = ({ readonly keep: true; readonly terms?: KeepTerms; /** A phone call's answer, status and body, sealed under the server's seal key (phone-calls.ts). */ readonly sealed_call?: string; readonly items?: readonly ItemVerdict[]; readonly message_id?: string; readonly token?: string; readonly sealed_token?: string; readonly expires_at?: number; readonly login?: SealedLogin } | { readonly refused: true; readonly category?: string; readonly message?: string; readonly fix?: string; readonly result?: ConnectorResultAnswer } | { readonly unjudged: string }) & {
   /** A `message_check` verdict's seal, as the server's relay writes it (message-check.ts sealVerdict): a runner takes
    *  the verdict only when it opens under its seal key, for its ask. */
   readonly seal?: string;
@@ -297,10 +301,20 @@ export function verdictOf(value: unknown): HostVerdict | undefined {
   return read && typeof sealed === "string" ? { ...read, seal: sealed } : read;
 }
 
+function termsOf(value: unknown): KeepTerms | undefined {
+  const terms = value as KeepTerms;
+  if (!Number.isSafeInteger(terms?.paid_to) || !Number.isSafeInteger(terms.latest)) return;
+  const price = terms.usd_per_hour;
+  if (!(typeof price === "number" || (typeof price === "string" && /^\d+(\.\d+)?$/.test(price))) || !Number.isFinite(Number(price)) || Number(price) < 0) return;
+  return { paid_to: terms.paid_to, latest: terms.latest, usd_per_hour: Number(price) };
+}
+
 function verdictRead(value: unknown): HostVerdict | undefined {
   if (typeof value !== "object" || value === null) return undefined;
   const one = value as { keep?: unknown; message_id?: unknown; refused?: unknown; category?: unknown; message?: unknown; fix?: unknown; unjudged?: unknown; items?: unknown; result?: unknown; sealed_token?: unknown; expires_at?: unknown; login?: unknown };
   if (one.keep === true) {
+    const terms = termsOf((one as { terms?: unknown }).terms);
+    if (terms) return { keep: true, terms };
     if (typeof (one as { sealed_call?: unknown }).sealed_call === "string") return { keep: true, sealed_call: (one as { sealed_call: string }).sealed_call };
     // A model login's envelope, as the host sealed it: ciphertext alone, which nothing here opens.
     if (one.login !== undefined) {
@@ -336,6 +350,13 @@ function answerVerdict(text: string, kind: HostQuestion["kind"]): HostVerdict {
     return items ? { keep: true, items } : { unjudged: "the host's answer names no verdicts" };
   }
   const verdict = (body as { verdict?: unknown } | null)?.verdict;
+  if (kind === "computer_keep") {
+    const terms = termsOf(body);
+    if (verdict === "allow" && terms) return { keep: true, terms };
+    const why = (body as { why?: string })?.why;
+    if (verdict === "refuse" && why && ["refused", "time", "limit", "balance"].includes(why)) return { refused: true, category: why };
+    return { unjudged: "missing computer terms" };
+  }
   if (verdict === YES[kind]) return { keep: true };
   if (kind === "computer_needed") return verdict === "waiting" || verdict === "gone" ? { refused: true, category: verdict } : { unjudged: "the host's answer says nothing of the machine" };
   if (kind === "connector_result" && verdict === "refuse") return refusedResult(body as ConnectorResultAnswer);
@@ -391,7 +412,7 @@ const verdictKey = (sealKey: Buffer): Buffer => createHmac("sha256", sealKey).up
  *  its answer is judged as what it became, and its verdict opens for no other. */
 const askDigest = (ask: HostAsk): string => {
   if (ask.kind === "model_login") return createHash("sha256").update(JSON.stringify([ask.event_id, ask.kind, ask.run_id, ask.epoch, ask.turn, ask.provider, ask.connection_id, ask.generation, ask.worker_public_key, ask.refused_fingerprint ?? null])).digest("hex");
-  if (ask.kind === "computer_check") return createHash("sha256").update(canonicalJson(ask)).digest("hex");
+  if (ask.kind === "computer_check" || ask.kind === "computer_keep" || ask.kind === "computer_kept_ended") return createHash("sha256").update(canonicalJson(ask)).digest("hex");
   const one = ask as MessageCheckQuestion & { readonly event_id: string };
   const labels = Object.entries(one.labels ?? {}).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
   return createHash("sha256").update(JSON.stringify([one.event_id, one.run_id, one.agent_id, one.workspace, one.caller, labels, one.source, one.text, one.probe ?? null])).digest("hex");
@@ -401,7 +422,7 @@ const verdictText = (ask: HostAsk, verdict: HostVerdict): string => {
   const { seal: _seal, ...rest } = verdict as HostVerdict & Record<string, unknown>;
   // A model login's verdict nests its envelope: every level's keys sorted, so the seal covers each byte of it. A message
   // check's stays as it was, flat, so a runner and a server a release apart still agree on it.
-  return `${ask.event_id}\n${askDigest(ask)}\n${ask.kind === "model_login" ? canonicalJson(rest) : JSON.stringify(rest, Object.keys(rest).sort())}`;
+  return `${ask.event_id}\n${askDigest(ask)}\n${ask.kind === "model_login" || ask.kind === "computer_keep" ? canonicalJson(rest) : JSON.stringify(rest, Object.keys(rest).sort())}`;
 };
 /** `value` as JSON with every object's keys sorted, at every level. */
 const canonicalJson = (value: unknown): string => {
@@ -411,7 +432,7 @@ const canonicalJson = (value: unknown): string => {
 };
 
 /** The kinds whose verdicts the server seals for a runner (sealVerdict). */
-const SEALED_KINDS: ReadonlySet<HostQuestion["kind"]> = new Set(["message_check", "model_login", "computer_check"]);
+const SEALED_KINDS: ReadonlySet<HostQuestion["kind"]> = new Set(["message_check", "model_login", "computer_check", "computer_keep", "computer_kept_ended"]);
 
 /** `verdict` to ask `ask` as the server writes it for a runner: a `message_check` or `model_login` verdict sealed
  *  (HMAC-SHA256 over its ask's id, its ask's digest and its fields, under a key made from `sealKey`), so a runner takes
@@ -461,9 +482,13 @@ export async function askHost(hook: LaunchHook, ask: HostAsk, until: number, sto
     // bounded body, so the run's failure says the host does not supply model logins, or machines, yet.
     if ((ask.kind === "model_login" || ask.kind === "computer_needed") && res.status === 422) return await unknownKindOf(res);
     // A GitHub token, a claimed wake, a model login and a second computer come on 200 alone (githuboperator/1, modellogin/1); every other kind takes any 2xx.
-    if (res.status < 200 || res.status > 299 || ((ask.kind === "github_token" || ask.kind === "pull_request" || ask.kind === "connection" || ask.kind === "model_login" || ask.kind === "computer_check") && res.status !== 200)) {
+    if (res.status < 200 || res.status > 299 || ((ask.kind === "github_token" || ask.kind === "pull_request" || ask.kind === "connection" || ask.kind === "model_login" || ask.kind === "computer_check" || ask.kind === "computer_keep" || ask.kind === "computer_kept_ended") && res.status !== 200)) {
       await res.body?.cancel().catch(() => undefined);
       return { unjudged: `the host answered ${res.status}` };
+    }
+    if (ask.kind === "computer_kept_ended") {
+      await res.body?.cancel().catch(() => undefined);
+      return { keep: true };
     }
     const text = await boundedText(res);
     if (text === undefined) return { unjudged: `the host answered more than ${ANSWER_MAX_BYTES} bytes` };

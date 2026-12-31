@@ -137,7 +137,7 @@ async function displaySocket(client: ComputerClient): Promise<string | undefined
  * Debian's), computerd, the root helpers an Archil image ships (the helper and the archil client it runs), and, where an
  * image has them, the vendor's agent (E2B's envd) and init's table.
  */
-export const ROOT_RUNS: readonly string[] = ["/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin", DAEMON_IN_COMPUTER, ARCHIL_HELPER, "/usr/bin/archil", "/usr/bin/envd", "/etc/inittab"];
+export const ROOT_RUNS: readonly string[] = ["/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin", DAEMON_IN_COMPUTER, ARCHIL_HELPER, "/usr/bin/archil", "/opt/archil-shared/client", "/opt/archil-shared/usr/bin/archil", "/usr/bin/envd", "/etc/inittab"];
 
 /** Each path given that is there, then every directory above it, each as `writable <path>` or `closed <path>`: `test -w`
  *  as the computer's user, and nothing written. A path on a read-only mount is closed: BusyBox's `test -w` reads the

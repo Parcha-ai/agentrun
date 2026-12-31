@@ -12,12 +12,12 @@ import { typeOf } from "../file-types.js";
 import { checkedPath, checkPathLength, checkPlainSegments, checkWriteDepth } from "../home-path.js";
 import { forModel, forModelBlocks } from "../result.js";
 import { hooked } from "../learning-judge.js";
-import { LEAD_SETTLE_MS, needsOwnKey, offReason, WAKE_RESTS, wakeOf } from "../run-wakes.js";
+import { AUTO_PAUSED, LEAD_SETTLE_MS, needsOwnKey, offReason, WAKE_RESTS, wakeOf } from "../run-wakes.js";
 import { endedByPerson } from "../run-wake-view.js";
 import { WAKE_UNDELIVERED } from "../run-wakes-host.js";
 import { momentOverStore } from "../store-view.js";
 import { KINDS } from "./journal-kinds.js";
-import { type EntryLike, originOf } from "../timeline/index.js";
+import { type EntryLike } from "../timeline/index.js";
 import { piShaped, runEntries } from "../store-reads/journal.js";
 import { readRun } from "../store-reads/runs.js";
 import { AgentArchived, AgentDeleting, type AgentRow, type Store, StoreConstraint, StoreLaunchMissing, type TriggerRow } from "../store/index.js";
@@ -44,7 +44,7 @@ import { automatic } from "../workspace/automatic.js";
 import { foldedName } from "../workspace/folded.js";
 import { storeSecrets } from "./store-secrets.js";
 import { FILE_PART, filePartAnswer, type ListedWorker, listAnswer, readAnswer } from "../team-answer.js";
-import { ensureTeamWake, moneyNow, NO_START, onlyWaiting, standing, teamWake, teamWakeId, type Worker, workersOf, yetToFire } from "../team-workers.js";
+import { ensureTeamWake, moneyNow, NO_START, onlyWaiting, standing, stoppedSince, teamWake, teamWakeId, type Worker, workersOf, yetToFire } from "../team-workers.js";
 import { workerWaitsLine } from "../wake-run.js";
 
 const NAME = /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$/;
@@ -462,19 +462,6 @@ async function tellLead(store: Store, lead: string, runId: string, callId: strin
   return true;
 }
 
-/** Whether run `runId` was stopped and its person has not written to it since. */
-async function stoppedSince(store: Store, runId: string): Promise<boolean> {
-  let stopped = false;
-  for (const row of await store.commands(runId, 0)) {
-    if (row.refused !== null) continue;
-    // A message waiting before the team's stop can open the next turn (run-patch.ts refuseLeftovers).
-    if (row.kind === "stop" && isObject(row.body) && row.body.by_team === true && row.body.went_on === true) continue;
-    if (row.kind === "stop" || row.kind === "cancel") stopped = true;
-    else if (row.kind === "steer" && originOf((row.body as { origin?: unknown } | null)?.origin) === undefined) stopped = false;
-  }
-  return stopped;
-}
-
 /** `content` to run `to` of the team `lead` leads, from `from` (LEAD or a worker's name): delivered as a trigger's
  *  message, at its next step or as it wakes. The row keeps the words as written; whoever delivers them marks them as
  *  another agent's (triggers.ts inputOf, or the launch hook's host). */
@@ -484,7 +471,7 @@ async function send(deps: TeamDeps, lead: string, sender: TeamRun, to: Worker, f
   const id = `trg_${hash("team message", lead, sender.runId, to.name, callId).slice(0, 24)}`;
   // Only the lead can resume news after a failed delivery. A person's stop stands even if it lands during this send.
   const wake = await deps.store.triggers.get(teamWakeId(lead));
-  if (!wake) {
+  if (!wake || offReason(wake.disabled) === AUTO_PAUSED) {
     if (sender.runId === lead) await ensureTeamWake(deps.store, sender);
   } else if (!wake.enabled && wakeOf(wake.target)) {
     const retry = sender.runId === lead && offReason(wake.disabled) === WAKE_RESTS && !endedByPerson(wake);

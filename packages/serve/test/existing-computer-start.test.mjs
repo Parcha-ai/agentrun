@@ -241,26 +241,3 @@ test("a server that lists a token it does not take does not start, nor one whose
     await hosted(t, { env, existingComputerTokens: [] });
   }
 });
-
-test("command_seconds excludes computer.existing on every start, target and message", async t => {
-  const { host } = await hosted(t);
-  const { definition } = mender();
-  assert.equal((await host("POST", "/agents", mender())).status, 201);
-  const path = "/agents/mender/runs";
-  const pair = { computer, command_seconds: 60 };
-  const refused = async (where, body) => {
-    const answer = await host("POST", where, body);
-    assert.equal(answer.status, 422);
-    assert.ok(answer.body.error.fields.some(issue => /command_seconds.*computer\.existing/.test(issue.message)));
-  };
-  await refused(path, { input, ...pair });
-  await refused("/runs", { external: { source: "example", kind: "mender", id: "one", version: "1" }, definition, input, ...pair });
-  await refused("/triggers", { name: "report", source: { kind: "schedule", every_s: 86400 }, target: { kind: "start_run", agent_id: "mender", input, ...pair } });
-  assert.deepEqual((await host("GET", "/triggers")).body.triggers, []);
-  assert.deepEqual((await host("GET", "/runs")).body.runs, []);
-  const run = await host("POST", path, { input, command_seconds: 60 });
-  assert.equal(run.status, 202);
-  await refused(`/runs/${run.body.run_id}/messages`, { ...input, ...pair });
-  assert.equal((await host("GET", "/runs")).body.runs.length, 1);
-  assert.equal((await host("POST", path, { input, computer })).status, 202);
-});

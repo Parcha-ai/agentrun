@@ -138,6 +138,10 @@ describe("steps, each fold with its own call", () => {
     ]);
     expect(s.map((x) => [x.row.summary, x.saved])).toEqual([["Wrote a.md", "a.md"], ["Wrote b.md", "b.md"]]);
   });
+  it("credits a saved file that names its call to that call, whatever came between", () => {
+    const s = steps([r(1, "tool_use", "Built it", "01.000", { tool_name: "offload", tool_use_id: "A" }), r(2, "tool_use", "Wrote b.md", "01.100", { tool_name: "write", tool_use_id: "B" }), r(3, "phase", "Copying", "02.000"), r(4, "phase", "Saved a.png", "02.100", { path: "a.png", tool_use_id: "A" })]);
+    expect(s.map((x) => [x.row.summary, x.saved])).toEqual([["Built it", "a.png"], ["Wrote b.md", undefined], ["Copying", undefined]]);
+  });
   it("hides a question's rows only behind its own waiting row, so a later ask that failed still shows", () => {
     const s = steps([
       r(1, "tool_use", "Asked you: Which currency?", "01.000", { id: "1:16:0", tool_name: "ask_person", tool_use_id: "q1" }),

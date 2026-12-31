@@ -1726,6 +1726,20 @@ Settings → Computers. The kind says what the agent is given, and the provider 
 | `phone` | A rented Android, through the same computer tools | `phone-harness` |
 | `browser` | A hosted browser (the browser tools) | `browserbase`, `kernel` |
 
+A run's commands are told the size of its computer: `AGENTRUN_CPUS`, `AGENTRUN_MEMORY_MB` and `AGENTRUN_DISK_GB`, as a
+held computer's are (those also get `AGENTRUN_SIZE`, a size's name), and `OMP_NUM_THREADS`, the whole CPUs and at least
+1, unless the computer's image, the run or the command sets it; a program started by argv, with no shell, gets it over
+the image's value. GNU `nproc` answers by `OMP_NUM_THREADS`, so `make -j"$(nproc)"` starts as many jobs as the computer
+has CPUs. The figures are what the server recorded when it made the computer: the provider's own figures where its
+answer gives them (`agent37`, `archil`, `daytona`, `e2b`, `fly`, `freestyle`, `groundbox`, `instabox`, `maritime`,
+`modal`, `northflank`, `orgo`, `render`, `smolcloud`, `tensorlake`), else the CPUs and memory asked for (for `docker`,
+the agent's size or `AGENTRUN_BOX_CPUS` and `AGENTRUN_BOX_MEMORY`). A figure that isn't recorded is not set. The server
+reads them once for each computer, at the first command that finds them recorded, and anew for a computer that replaces
+it. A sandbox that starts only when the run first uses it has no recorded size until it is up, so a command that starts
+it has none of them. The agent's own persistent computer, a paired computer, a second computer a command is sent to and
+the terminals of a CLI's pane have none either. Node's `os.availableParallelism()` and `node --test` don't read these
+variables and still count the machine's processors: pass `node --test --test-concurrency="$(nproc)"`.
+
 An agent's computer is not the only way it gets a browser: every agentic run gets the `browser` tool by default,
 beside its computer, a sandbox included, where the server holds a browser key, unless the agent sets `browser` to deny
 ([the browser is on by default](#tools)). An agent whose computer is a browser drives that one. Beside a sandbox, the browser is the tool plane's (Settings → Tools), opened by the runner on the keys the runner holds, never in the box,
@@ -2234,8 +2248,7 @@ passes the binding's conformance cases (below) needs no change here.
   work. E2B's says `prepareImage` as well, and it answers our public box template by name
   (`<publisher>/agentrun-archil-<recipe hash>`, which the release builds and makes public), with no call, so an E2B
   sandbox and desktop are ready once the key works; the desktop mounts the folder too (it has files and exec). Docker's
-  sandbox is refused, since it cannot mount the disk. Daytona's is refused on Daytona's hosted cloud, where Archil's
-  client hangs on its sandboxes. On a self-hosted Daytona target whose sandboxes reach Archil through an Archil egress
+  sandbox is refused, since it cannot mount the disk. Daytona uses a synced folder by default. On a self-hosted Daytona target whose sandboxes reach Archil through an Archil egress
   relay, save the relay's address as `DAYTONA_ARCHIL_EGRESS` (Settings → Computers, beside `DAYTONA_API_KEY`) and name
   a snapshot of `box/Dockerfile` in `AGENTRUN_DAYTONA_SNAPSHOT` (below): the Daytona sandbox then mounts the run's
   folder and is ready. With the relay but no snapshot named, it is refused, saying to name one. A boxd sandbox takes no
@@ -2338,6 +2351,27 @@ without a recorded region, Serve checks the current default as well as the old b
 the new box even when the old account's key is missing.
 Keep the original region's key in its regional environment variable when changing the default or stand-alone
 box region. If that key is missing, cleanup stays pending for a later sweep. A credential also expires at its own TTL.
+
+**Previewing a workspace disk import (experimental).** A preview of an import lists the source where nothing
+can be compared yet. Send `POST /v2/workspace/disk/import` with the server's token and `AgentRun-Workspace`.
+Include `dry: true`, `from_agent_id`, the `runs` you vouch for, the destination agent's `external` reference and
+a `move_id`. Omit `from_disk` to discover the disks and preview home, workspace and the listed runs' work folders.
+With `from_disk`, choose a `part` (`home`, `workspace` or `run` with a listed `run_id`) and give `from_region`
+if the source is outside the default region. Follow `next` as `cursor` until `done`.
+
+When `compared` is false, `why` lists `no_workspace_disk`, `other_region` or both. Serve lists the selected
+source folders without mounting them, making a disk or reserving an agent. Missing destination IDs are null.
+Both `same` flags are false and `written` is zero. A listed folder or nonempty file takes precedence over a recorded
+link. The preview asks for the first byte of each zero-byte file without a link record to distinguish empty
+files from unrecorded links. Check `left_out` for unreachable disks (`not_reachable`) and unrecorded links
+(`link_unrecorded`). A folder with files and missing or empty sync metadata counts once in `no_link_record`.
+The `unreadable` count includes inconclusive file reads and failed reads of sync metadata. The preview
+reads the metadata again on each page, so one folder can contribute to `unreadable` on multiple pages.
+Links stored only in the metadata may be missing from the count when that read fails.
+
+A pending or deleting workspace disk still refuses previews. With both disks in one region, previews still
+require disk exec and compare contents with SHA-256. Copies and closes require a ready workspace disk in
+the same region as the sources.
 
 **Archil disks: one per agent.** In Mode 2 every agent has its own disk. It is made on the agent's first run that uses
 it, in the agent's selected region, named `agentrun-<server id>-i-<agent id>` (an id with
@@ -4187,6 +4221,10 @@ A variable gives the provider's price in US dollars an hour (a contract rate; th
 or a variable that is not a non-negative decimal, has no price: its time is booked as an unknown cost, and under a cap
 every browser call is refused. Under a cap the browser's time is held before it runs (see [Spend cap](#spend-cap)).
 
+Every sub-agent of a Codex or Claude Code run uses the run's one browser session. With `AGENTRUN_BROWSER_CHILD_TABS=1` on
+the runners, each browses in a tab of its own there, which closes when its work is done; unset, they share the one tab.
+Set it on all runners of a store together.
+
 #### The browser's live view
 
 The owner watches a run's browser live from the console, and takes it over: the same view for every vendor (pi-browser's
@@ -5197,7 +5235,7 @@ run is titled from its trigger, `<Source> <name>` and the event when its source 
 pull_request opened"), never from its input; a workflow run's from its agent's name and its input; any other run's
 from its input. `pending.kind` is `question` (an `ask_person`),
 `approval` (a tool call that waits for a person's approval), `stopped` (a stopped turn; `pending.reason` says why when
-the run's model login stopped it and no person did), `budget` (a run paused at its cap) or `browser` (the agent asked
+the run's model login stopped it and no person did, `pending.pause` what its host paused it for), `budget` (a run paused at its cap) or `browser` (the agent asked
 for the owner in its browser). An agent's ask for the owner on its desktop or phone (the run's `pending.kind`
 `computer`) is told as `question`.
 
@@ -5332,7 +5370,8 @@ gets a `trigger.failed` message for it (`data: {trigger_id, name, agent_id, agen
 auto_paused}`, its `webhook-id` made from the firing's key, so a restart never sends it twice). `agent_id` is the agent
 the trigger runs as, which every trigger has: a `start_run` target's agent, or the agent of the run a `message_run`
 target names; `agent_name` is that agent's name as the message is built, or its id when it has none. Five failed firings in a row turn the
-trigger off (`disabled: {reason: "auto_paused"}`); a firing tried again (a busy server) counts once, when it fails,
+trigger off (`disabled: {reason: "auto_paused"}`), but never a wake a run set for itself or a lead's wake for its workers'
+news, which stay on; a firing tried again (a busy server) counts once, when it fails,
 however many tries it took. A firing its host was too busy to take is not counted. A firing that starts its run resets the count, and so does turning
 it on again. Run now (below) works on an auto-paused trigger too, and counts toward the streak like any firing. A trigger whose cron line or zone no longer reads here (after an
 upgrade of the cron library or of the time zone data), or whose `every_s` a hand edit of its row put out of range, is
@@ -5537,6 +5576,13 @@ person's message is the answer. The run doesn't read `input_required` meanwhile,
 no wake set the run waits on its question, and so it does when the model asks and sets its first wake in one answer.
 Approvals, budgets and hand-overs hold a run with or without a wake.
 
+**A held run.** When a turn breaks off by itself and the run's wakes may not open it any more (after three openings with
+no answer, say), only a person goes on with it, and it says `wake_held`. A wake that comes due meanwhile waits, its time
+kept as `due`: after the person's turn the run is woken once, with every time that came, and a repeating wake goes on. It
+is kept as long as any waiting wake, then dropped, and the run says it missed it (`wake_missed`). A run that a person
+stopped or cancelled, or that failed, is not held. A host's stop (`by_host`) leaves a held run held: its host is asked
+about the wake only after the person's turn.
+
 **What ends a wake.** Stopping, cancelling, archiving or deleting the run. After a person removes one, the run sets none
 like it until a person writes to it again.
 
@@ -5603,6 +5649,69 @@ within the hook's time, is no computer. Once the computer is gone the host is to
 the run is billed for (0 for one made and never reached), left out where that is not final or none was made. A server that was lost tells nothing,
 so count one as taken until `max_seconds` have passed. The command and the names of files are in neither.
 
+#### Keep a second computer between turns
+
+Set both `AGENTRUN_OFFLOAD=1` and `AGENTRUN_KEEP=1` on the server and runners. Both default off.
+The same tool and shell permissions apply to each call. One run can keep one named computer with
+two processors and 4 GiB of memory. It has the run's network restrictions and no run keys or mounted folder.
+The agent reaches it through commands alone.
+
+```json
+{"command":"python3 -m http.server 3000 --bind 127.0.0.1 >server.log 2>&1 &","keep":{"name":"preview","minutes":15,"because":"Check the page."}}
+```
+
+Use the same name to refresh the repository and reset the time within the limits below. Each copy removes
+files left out since the last copy. Unchanged files keep their timestamps. Generated files such as
+dependencies stay. A command runs for up to one hour. Start a server in the background and redirect
+its output so it survives the command and the turn. Stop interrupts the current command. A lost
+command is never replayed.
+To inspect the page on a later turn, save a screenshot and ask for it in `files`.
+Set `PAGE` first, in the same command, to the page's address there: http, localhost and the port the server listens on.
+
+```json
+{"command":"mkdir -p .preview && firefox-esr --no-remote --profile $PWD/.preview --headless --screenshot $PWD/page.png $PAGE","keep":{"name":"preview","minutes":5,"because":"Check the page."},"files":["page.png"]}
+```
+
+The step shows files the runner copied back. To show the picture in the answer, use its returned path
+in Markdown, for example `![The button](offload/2/files/page.png)`. End with `{"end":"preview"}`. Omit `size` with `keep`.
+Use 1–40 lowercase letters, digits or dashes for the name, one sentence of up to 200 characters for
+`because`, and 1–240 whole minutes from the call. The opening note on later turns gives the current
+terms or reports the end once. The provider lifetime is fixed at 24 hours.
+
+Without a launch hook the operator pays and the computer ends by the earlier of the requested time and
+four hours after the last message other than a wake, unless extended by a person. With a launch hook the server and runners use the
+signed requests below. Kept time has no run usage entry. Times are whole UTC milliseconds.
+
+- `computer_keep` carries `kind, event_id, keep_id, run_id, workspace, caller?, call_id, message_id?, wake_id?, name, because, provider,
+  cpus, memory_mb, piece, made_at?, stood_at?, until, alive_at?`. Piece 1 allows one create within 60 seconds.
+  The latest call determines the message id or, for a wake, its trigger id. Both are absent when unknown.
+  Renewals include `stood_at` and `alive_at` from piece 2 on. A retry has a fresh event id and the same
+  keep id and piece. An allow answer gives `verdict, paid_to, latest, usd_per_hour`. A refusal gives
+  `verdict, why, message`. The agent sees “refused by the host” for `refused`, which ends the computer at once.
+  Other renewal refusals retry the same piece each minute until `paid_to`. Without a new allow, the last refusal gives the end reason.
+- `computer_kept_ended` carries `kind, event_id, keep_id, run_id, workspace, stood_at, ended_at, why`.
+  Both times are null if the computer never stood. The server retries each minute until HTTP 200.
+  It retains the acknowledged end for a day or until the run keeps another computer.
+
+The server checks the rows every minute, renewing up to eight at a time before checking providers.
+Archiving a run requests an end. The next pass picks up an archived agent.
+Deletion clears the name and reason immediately. A pending deletion stays visible until confirmed.
+Embedded servers can request cleanup on teardown with `close({ teardown: true })`.
+
+| Request | Answer |
+| --- | --- |
+| `GET /v2/runs/{id}` | `kept_computer` is absent when there is none. Otherwise it has `id, name, because, state, made_at, until, cpus, memory_mb, usd_per_hour, why?, ended_at?`. The hourly price is a number or null. |
+| `GET /v2/kept-computers` | `kept_computers` lists the workspace's rows through `ending`, each with `run_id`. |
+| `POST /v2/runs/{id}/kept-computer/end` | Send `{"id":"..."}`. The answer is 202 with the row, repeatable for that id. A stale id gets 409. |
+
+Only a server token without a delegated caller can send `POST /v2/runs/{id}/kept-computer/until`
+with `{"id":"...","until":1234567890000}`. A stale id or a computer ending or ended gets 409. The answer
+otherwise is 200 with the row. An extension only moves the deadline forward, up to 24 hours from
+creation. It also lifts the local four-hour limit to that time. Later agent requests respect the extension
+and the host's latest limit. The agent can still end the computer by name.
+
+The CLI calls are `agentrun computers kept` and `agentrun runs end-kept-computer RUN_ID --id ID`.
+
 #### Runs that lead a team: `AGENTRUN_RUN_TEAMS=1`
 
 Off by default, and it needs `AGENTRUN_RUN_WAKES=1`: a lead hears of its workers by its wake. A run then starts runs of
@@ -5664,7 +5773,8 @@ it started with, in its refusals and in its tool's text: a change of a setting r
 restart, and no runner needs the setting. A runner of an earlier version holds a run to 5, 20 and 200.
 
 A lead with a spend cap gives each worker a cap that fits in what is left of it. A worker may list its team and message it,
-and starts nobody. A person's stop of the lead ends its workers. When a person messages a stopped worker, the lead can
+and starts nobody. A person's stop of the lead ends its workers. A lead that its host has paused keeps them
+(`features.host_stop_team`). When a person messages a stopped worker, the lead can
 message it again. A stopped lead hears only about workers that finish after a person messages the lead again.
 The lead's run says how many workers it started, as `team: {workers}`, and a
 worker's whose it is, as `team: {lead, name}`, on its own read and in the runs lists; a shared run says neither. A lead
@@ -5694,16 +5804,45 @@ runner that token is for, in one step with the run's own record, so two runners 
 Off by default: a run's sandbox goes with the run's end, and where the last save of its folder failed, the run says that
 files may be missing (`folder_sync_failed`).
 
-With the switch on, that sandbox stays for ten minutes instead, after a turn that completed or one a person stopped. The
-run's next message goes on in it at once, and its files are saved while it works; until they are, the run goes on saying
-that files may be missing. The turn's end waits for them as for any save.
+A runner can finish saving a sandbox folder after a turn completes, fails, stops, is cancelled or pauses. The turn settles immediately. Time spent solely on saving is excluded from usage and charges. The single run read shows `saving` until the save ends. A successful save clears `folder_sync_failed`.
 
-- **What it doesn't cover.** A sandbox that does not answer, or whose programs can't all be ended, goes as ever, and so
-  does one no message comes for in the ten minutes. An agent's runs keep three at once at most. A save that left
-  out only what is over the folder's limits, or can't be saved (`left_out` in `folder_sync_failed`), keeps none.
-- **What it costs.** The provider bills the kept time to its account; it is counted to no run.
-- **Turning it on and off.** Set it on every runner. One that is kept when it is turned off is still taken back, or
-  ended at its time.
+- A message or due wake can take the sandbox back. After workspace edits, the runner saves the copy before work starts. While the wake waits, the runner saves once and leaves the sandbox available until its deadline. A wake first due later starts with the saved files in a new sandbox.
+- With the switch on or off, a kept computer with a private copy of the run’s folder makes that folder read-only through the workspace disk API. Retry a write or delete that returns 409 `home_busy` once the run continues or its computer is no longer kept.
+- An edited mount reports `changed_on_disk` once and waits for pickup or expiry without showing `saving`.
+- The server's own token without a caller can request immediate release with `POST /v2/runs/{run_id}/cancel?at_once=true`. Check `features.cancel_at_once` for support.
+- For a copy of the agent's shared folder, the background save and a message taking the sandbox back use the same rules. Only this run's changes are saved. A file removed through the workspace stays removed. When both versions changed, the disk version keeps its name and the run's version is saved beside it.
+- Each agent can keep three sandboxes for saves and each workspace ten, for ten minutes each or two with a GPU or no computer interval. Each runner saves two at a time. Runs with `live_usage_v1` keep none. The sandbox must respond and its programs must end. If its time cannot be priced separately, a failed final save leaves the sandbox for the next message until the deadline. A save with only unsupported or oversized entries left keeps none.
+- The runner logs the decision, each save and the elapsed seconds. Enable runners first and disable servers first. A cancel with the switch off releases an existing keep.
+
+#### Runs that start in their agent's folder: `AGENTRUN_ONE_FILE_SYSTEM=1`
+
+Experimental, and off by default: a run starts in a folder of its own and sees no other.
+
+With the switch on, a new run starts in its agent's folder, which stays between runs and which every run of the agent
+shares. The run keeps a folder of its own inside it, `runs/<run>/work`, for what is only about that run: the files it is
+given, its temporary files and what it hands to a person. `GET /runs/{id}/files`, a share and a delete go by that folder,
+as they do for any run. The agent is told both paths, and its commands have the second as `AGENTRUN_RUN_FOLDER`.
+
+- **What it covers.** Runs whose Docker computer mounts the folder from the server's own disk, and on an Archil disk runs
+  whose computer has a copy of the folder. A run whose computer mounts the Archil disk starts in its own folder as before.
+- **What a copy holds.** The agent's folder and the run's own folder in it, without the folders of the agent's other runs.
+  Only what the run itself changed is written back. A file that the run deleted stays on the disk if another run changed
+  it since. A file that both changed stays twice: when a run at work saves it, the run's stays under its name and the
+  other stands beside it as `name (another run's).md`. When a run comes back to its computer, it gets what others changed,
+  and of a file that both changed its own stands beside the other's as `name (this run's).md`. A file that a run writes in
+  another run's folder there is not saved, and its save says so. The limits of a copied folder
+  (20,000 entries, 2 GB) count for the agent's folder and the run's together.
+- **What it leaves out.** Workflows, terminals, media programs, runs on a computer that is there already, runs of an agent
+  with a synced project, and runs a host starts for a caller of its own (`host_scope`).
+- **What it asks a person's device for.** An entry for their calendar and a yes, and nothing else: what the run writes stays
+  in the folder its agent's other runs read.
+- **Who may share it.** A run started with it can read all of its agent's folder, and the folders of the agent's other
+  runs are in there: those started before the switch too, and those a host starts for a caller of its own. Turn it on only
+  where all of an agent's runs may read each other's files.
+- **No locks.** Two runs that change one file at once don't wait for each other: the last one to write it wins.
+- **Turning it on and off.** Set it on every server once they and every runner run this version. A run keeps what it was
+  started with; a team's worker does as its lead. A run started with it that goes on under an earlier version starts in
+  its own folder there: its agent's files stay, and that run doesn't see them.
 
 #### Conversations: one run per sender thread
 
@@ -6164,7 +6303,7 @@ failed, 2 when nothing ran. The runner, the graders and the report are in
 | `GET /runs/{id}` | The run: its revision, kind, status, state, result, error, `pending` (this server's own, `pending/1`: what a waiting run waits on, by `kind`: `{kind: "question", question, asked_at}` for a question it asked a person (a backend that sets the question a deadline adds `expires_at`; this server sets none); `approval` for a tool call held for a person's approval, with the tool, its arguments and its price; `budget` for a run paused at its cap ([a run paused at its cap](#a-run-paused-at-its-cap)); `{kind: "browser", instruction, completion_condition, asked_at, expires_at}` for its agent's ask for the owner in its browser; or `{kind: "computer", computer: "desktop" \| "phone", instruction, completion_condition, asked_at, expires_at}` for its agent's ask for the owner on its desktop or phone; else null, a stopped turn's included) and cost (`basis` `reported`, `estimate` or `unpriced`, with its model requests' `tokens`: [A run's cost](#a-runs-cost-its-tokens-and-its-basis); $0 before its first model request, a cancelled run's included). |
 | `GET /runs/{id}/timeline` | JSON pages with the change-number cursor (`after`, `next_after`, `reset`, `drop`, `has_more`, `final`, `wait_ms` long poll, and this server's own `limit`, 1 to 500 rows a page, default 500), or server-sent events with `Accept: text/event-stream` (`id` is the cursor, `Last-Event-ID` resumes). Rows sort by `seq`; the usage row (`Cost so far`), the run's running total, is always the last row, and moves to the end when a row comes after it. Beside the rows, `in_flight`: what a live run waits on now, each model request sent and not answered (from its booking's `runner.request`, stamped `at` when it left) and each tool call not returned, from when it was sent; empty once the run is final. A request sent or answered is a change of the page, as a row is. |
 | `POST /runs/{id}/messages` | To an agentic run: `steer` while the agent works, `answer` when it asked the person, `follow_up` after a stop or after it completed: a completed run opens again, the same run on its own session and store, takes a place under `--max-runs` (it waits for one when none is free), and completes again. A failed or cancelled run (but one that failed because it could not have [the computer its start named](#a-run-on-a-computer-that-exists-already)), an archived run and a run of an archived agent are `409 not_continuable` (a run of an agent [being deleted](#deleting-an-agent-another-system-owns), `409 agent_not_runnable`); a workflow run takes none (`501`). The model gets `content`; a host that wraps the person's words in its own text (an earlier report, turn instructions) sends their words alone as `said` (`messagesaid/1`), which the run's [learning](#learning) keeps in place of `content` (at most 4,000 characters, not empty after trimming, else `422 input_invalid` at `said`; `features.messages.said` says a server takes it: true only while every live runner runs a release of 0.1.0-beta.64 or later or a canary of the server's own build, or while none is there, since the runner that ends the run reads it and an earlier one keeps the whole `content`; while such a runner is there, a message with `said` is `503 unavailable`, retryable, nothing written: send it again once every runner has rolled). A host that cannot send `said` (the person's words past 4,000 characters, or not told apart from its own) sends `learn: false` (`messagelearn/1`) instead: the model still gets `content`, and the run's learning keeps nothing of the message, no correction line and no trace; `learn: false` with `said` is `422 input_invalid` `not_allowed` at `learn`; while a runner that does not know `learn` is there (a deploy that rolls the server before its runners: any runner but a release of 0.1.0-beta.70 or later or a canary of the server's own build; a server built from main between releases refuses it until 0.1.0-beta.70), `learn: false` is `503 unavailable`, retryable, nothing written, as that runner would keep the message's content: send it again once every runner has rolled; `features.messages.learn` says a server takes it, by the same rule: false while such a runner is there. A client that answers one question (a form it showed for it) sends that question's `pending.asked_at` as `question_asked_at` (`messagequestion/1`): the message is then that answer or nothing, `412 precondition_failed` with `details.reason` `question_not_pending` once the run waits on another question or none (answered meanwhile, here or in the console), never a steer or a follow-up; it is checked in the message's write turn, so two answers to one question sent to this server at once write one. |
-| `POST /runs/{id}/stop`, `POST /runs/{id}/cancel` | Stop ends an agentic run's turn and leaves the run `input_required` and idle. Cancel ends a run `cancelled` once its process has exited. |
+| `POST /runs/{id}/stop`, `POST /runs/{id}/cancel` | Stop ends an agentic run's turn and leaves the run `input_required` and idle; its wakes rest and its workers end. `?pause=question`, from the server's host alone (a server token that names no caller), ends only the turn of a run that waits at its question: its wakes stand and come after the answer, its workers work on, and `pending` (kind `stopped`) has `pause` and the question, which is answered as an open one; the keys and sign-ins the run's launch handed it end with the turn, so that message hands them again, as a follow-up does. The capabilities' `runs.host_pause` lists what a run may be paused for. Cancel ends a run `cancelled` once its process has exited. |
 | `POST /runs/{id}/archive`, `POST /runs/{id}/unarchive` | [Archiving](#archiving) one run. Answers the run, with `archived_at`. |
 | `GET /runs/{id}/files`, `GET /runs/{id}/files/{path}` | The files under the run's `work/`, raw, one byte range at a time on asking (`Range`, `206`); and its screen recordings under `recordings/` ([A video of each run](#computers)). |
 | `POST /files`, `PUT /files/{id}`, `GET /files`, `GET` and `DELETE /files/{id}` | [Uploads](#uploads): a file sent in one call (`POST /v2/files?path=...`, its bytes the body), or reserved and then sent (`PUT /v2/files/{id}`); the server's uploads listed, read and deleted. |
@@ -7030,6 +7169,19 @@ the last try, the streak stays unchanged and the notice has `auto_paused: false`
 made the firing's, `started`, while its trigger has room for it. A start that lands just as the server records the
 hook's answer keeps the firing `started` with its run: the answer doesn't set it back to `sent`, fail it or count it.
 
+A `503` with a `Retry-After` header, in seconds or as an HTTP-date, asks for a moment. The firing is asked again after
+that time, 5 minutes later at most, and it isn't counted as a try. That holds for an hour from the first such answer for
+the firing, a restart included; after it, the same answer is a failed try as above. A `Retry-After` that can't be read,
+or names no wait (zero, a past date), is as none. Meanwhile the firing reads `due` with `retry_at`, and holds back what
+a firing waiting on a retry does: later firings of its trigger are skipped where the overlap check applies, a
+conversation's later events wait behind it, and it is one of the trigger's firings due. It holds for a message too, a
+run's own wake included, unless the host answers the wake with a `wake` word, which is read as before.
+
+A person who turns the trigger off (`PATCH` with `enabled: false`) while a firing waits this way has nothing start by it:
+at its next turn it is `skipped`, `A person turned it off before it started.`, and the host isn't asked again. Turned on
+again before that turn, it goes on. A trigger the server turned off (after failures, or a one-time schedule that fired)
+keeps its waiting firing.
+
 A host that took a firing and will start no run for it releases it, so the trigger's room is free at once and not at
 `start_by`: `POST /v2/triggers/{trigger_id}/firings/{firing_id}/release` with `error`, its words (1 to 500 characters),
 and optionally `reason`, what ended its job.
@@ -7064,7 +7216,7 @@ opens a completed run again. The firing is the message's key: a second delivery 
 `message_id` (`idempotent-replayed: true`), the request takes no `Idempotency-Key`, `said` or `learn`, and a firing not
 handed for that run is refused with 422 `not_due`. The host can deliver it before it answers or after: a 2xx records
 the firing `sent` to `run_id` with a `start_by` 10 minutes on, until which it takes that one delivery. A 429, a 5xx or
-no answer is a failed try, as for a start. Any other answer is final: the firing is `skipped`, its `reason` the `code`
+no answer is a failed try, as for a start, and a 503 with a `Retry-After` waits as a start's does. Any other answer is final: the firing is `skipped`, its `reason` the `code`
 of the host's JSON answer (`{"code": "blocked"}`), else `hook_failed` and the status. A host that does not know
 `kind: "message"` answers 4xx (`unknown_kind`, say), so the event is skipped and never delivered past it.
 
@@ -7108,8 +7260,12 @@ came due, or a day after its own last time when that is sooner. An answer withou
 trigger's message, and they mean nothing in the answer to any other trigger's firing. A new `firing_id` names the newest
 three before it in `earlier_firing_ids`, oldest first. A wake never lands in a turn under way: its delivery is refused
 with 409 `not_continuable`, `details.reason` `run_working`, no failure is counted, and it is fired again under a new
-`firing_id` once that turn is over. On a server without `AGENTRUN_RUN_WAKES` it is refused with `wakes_off` and stays
+`firing_id` once that turn is over. So is one delivered to a run that is held by then: the new one waits for a person's
+turn, and the host is not asked before it. On a server without `AGENTRUN_RUN_WAKES` it is refused with `wakes_off` and stays
 as it was: the same firing goes in once the setting is on, while its time lasts.
+
+A run that its host has paused keeps the wakes it set. The host pauses one with
+`POST /v2/runs/{run_id}/stop?by_host=true`, on a server whose `features.host_stop` is true.
 
 A lead's wake that tells of its workers has `news` beside its `input`, one entry for each thing its text tells, so a
 host needn't read the text: `{"run_id": "...", "ended": "completed"}` (or `failed`, `cancelled`), with `"capped":
@@ -8671,6 +8827,10 @@ An agent made here is purged the same way once archived: `DELETE /v2/agents/{id}
 description, learning, triggers, saved sign-ins, own computer, disk and folders go, and each of its runs is purged.
 Its row stays as its tombstone (id, archive and purge times): every route of it is `410 purged`, and no list shows it.
 Not archived: `409 agent_not_archived`. A live run of it: `409 run_not_final`. Purging one agent touches no other.
+
+A run whose folder an import copied to another disk keeps that copy on record. The `DELETE` of the run, or of its agent,
+is `409 run_has_copies` until it is sent with `?copies=delete`, which deletes the copy too.
+
 An unarchive or a write to it sent while its `DELETE` runs waits for it, then is `410 purged`; after a purge stopped
 part way, each is `409 agent_not_runnable` until a `DELETE` finishes it.
 
@@ -8769,11 +8929,13 @@ the checks' problems, and the seed and merge revisions. Its changed
 files remain available beside the result. The agent's Learning tab refreshes after returning to the console and
 while visible, without replacing an open edit or review.
 
-The visibility API accepts `scope=active`, `scope=review` and `scope=needs_person` on `GET /v2/runs` and an agent's runs
-route. Use `needs_person` for unarchived runs waiting for input, broken turns, paused workflows, failures, escalations
+The visibility API accepts `scope=active`, `scope=review`, `scope=needs_person` and `scope=wake_missed` on
+`GET /v2/runs` and an agent's runs route. Use `needs_person` for unarchived runs waiting for input, broken turns, paused workflows, failures, escalations
 and completed runs whose latest wake was missed. A person's stop or a wake that can still open the run keeps it out.
 If the server cannot check an individual wake, `wake_unreadable` lists the omitted run IDs. Retry that page.
-The `needs_person` scope checks at most five batches per request. Follow `next_cursor` until it is null, even after
+Use `wake_missed` for the unarchived completed runs that carry `wake_missed`, and no others, newest start first,
+whatever their age. A wake that can still open the run keeps it out.
+The `needs_person` and `wake_missed` scopes check at most five batches per request. Follow `next_cursor` until it is null, even after
 a short or empty page. Cursors are bound to scope, agent, revision, label and `failed_since`.
 With `needs_person`, `failed_since=<RFC 3339 date-time with its zone>` (`runfailedsince/1`) leaves out failed runs that
 ended before that instant (one with no end time: created before it); everything else in the scope stays, whatever its age.
@@ -9702,15 +9864,29 @@ closed on a store fault was handed back for ever, fatal faults too. A hand-back 
 died, `died` is set and `fault` is not. Postgres gets the column from migration `0042_run_attempts_fault.sql`, additive
 in the same way as 0041; a SQLite store gets it at the server's open, and a runner waits for that server.
 
+A turn whose computer its provider will not start just now waits for it. That is a provider at capacity, one not reached
+past the launch's tries, or one that keeps rate-limiting the start. The refusal comes either as the claim starts the
+computer or at the run's first tool call that uses it, and always before anything was sent to the computer. The run is
+handed back as a `retry` cut and is claimable again 30 s later, then 60 s, then 120 s, each up to a quarter longer by
+chance. The timeline line that says so also records the refusal, so the claims after it start the computer before they ask
+the model: a refusal costs no further model request. The turn then goes on from what is written, and the
+call that waited is told that nothing of it was done.
+
+The fourth refused start in a turn ends it. A run that never set a wake on itself fails, `computer_unavailable` in the
+server's words. One that did rests instead: its turn reads as broken off, its wakes stand, and its next wake or message
+opens it. That end is not one of the three wakes in a row that gave no answer. The messages still waiting at it are
+refused, so none of them starts the tries again. A wake of the run's own that waits then, and a team's message, are told
+with the message or wake that opens the run next, and until then the wake's own row says that the run was not told. Of a
+wake that comes by the clock only the newest message is kept, besides one that tells of other wakes too. A message is
+dropped once every wake it tells of was put to rest or removed. A stop or a cancel takes the wait away, so the next claim
+comes at once and ends the turn. While the turn waits, the run's read says so in `computer_wait`.
+
 A claim that resumes a cut turn (a takeover from a lost runner, or a hand-back) of a run that had a sandbox starts the
-sandbox at the claim, not at the run's first tool call that uses it, after letting the earlier claims' machines go. When
-the provider refuses that start, the run is handed back as a `retry` cut with nothing of the turn written on the claim.
-A refusal here means the provider was at capacity, could not be reached past the launch's tries, kept rate-limiting it,
-or refused it for any other reason, its image included. The run is claimable again 30 s later, then 60 s, then 120 s.
-The fourth refused start in a turn ends the run failed, `computer_unavailable` in the server's words, as a first claim's
-refused start ends it. These hand-backs count with a turn's self-closed Sessions, in the store's count of `retry` cuts
-with neither `died` nor `fault`, so no new column is needed. A computer this server can't offer, or one lost past its
-recreates, still ends the run at once. A runner's `computerBackoffMs` option sets the first wait.
+sandbox at the claim too, after letting the earlier claims' machines go. There a start refused for any other reason, its
+image included, waits the same way. On any other claim such a refusal ends the run at once. The hand-backs count with a
+turn's self-closed Sessions, in the store's count of `retry` cuts with neither `died` nor `fault`, so no new column is
+needed. A computer this server can't offer, or one lost past its recreates, ends the run at once. A runner's
+`computerBackoffMs` option sets the first wait.
 
 A turn is the work one claim starts afresh: the run's first, a follow-up's, or a resume after a park. A claim is a redo
 only of the claim it takes over, and only when that claim wrote its row. A runner of an earlier build, running beside

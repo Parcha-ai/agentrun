@@ -54,7 +54,7 @@ export type EarlierFolderDeps = {
 
 /** Puts the folder of the run `launch` names into the claimed run's, once for the run (this module's header). Nothing for
  *  a run started without one. The run's own folder is there already (openRunWorkspace). `archil`: the claim's, in Mode 2. */
-export async function takeEarlierFolder(deps: EarlierFolderDeps, claim: Claim, agentId: string, launch: Pick<RunLaunch, "filesFromRun" | "files" | "filesPlaced">, archil: Pick<ArchilClaim, "disk" | "region"> | undefined, options: { readonly signal?: AbortSignal; readonly pauseMs?: (tries: number) => number } = {}): Promise<void> {
+export async function takeEarlierFolder(deps: EarlierFolderDeps, claim: Claim, agentId: string, launch: Pick<RunLaunch, "filesFromRun" | "files" | "filesPlaced">, archil: Pick<ArchilClaim, "disk" | "region" | "serverFiles"> | undefined, options: { readonly signal?: AbortSignal; readonly pauseMs?: (tries: number) => number } = {}): Promise<void> {
   const from = launch.filesFromRun;
   if (!from) return;
   const { store } = deps;
@@ -82,7 +82,7 @@ export async function takeEarlierFolder(deps: EarlierFolderDeps, claim: Claim, a
   /** How the earlier run's folder is found and read. */
   const there: ServerRunWorkspaceOptions = { data: deps.data, sealKey: deps.sealKey, env: withSecrets(deps.env ?? {}, "own"), log, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) };
   const folder = runFolder(deps.data, agentId, claim.runId);
-  const disk: Workspace & { syncStore(): Parameters<typeof fencedStore>[0] } | undefined = archil && archilWorkspace(archil.disk, runKey(agentId, claim.runId), { region: archil.region, tell: { runId: claim.runId, log } });
+  const disk: Workspace & { syncStore(): Parameters<typeof fencedStore>[0] } | undefined = archil && archilWorkspace(archil.disk, runKey(agentId, claim.runId), { serverFiles: archil.serverFiles === true, region: archil.region, tell: { runId: claim.runId, log } });
   // The start's own uploads first, where its claim places them (uploads.ts placeRunInputs, which then finds inputs/ there):
   // each at a name the earlier run's folder leaves free.
   const uploads = filesToCopy(launch);

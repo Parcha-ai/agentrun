@@ -236,17 +236,13 @@ test("check() refuses in words, field by field, before any request", () => {
 	assert.equal(rec.requests.length, 0, "check makes no request");
 });
 
-// On Daytona's hosted cloud, Archil's client (0.10.1) never answers its own FUSE INIT on its container (Sysbox)
-// sandboxes, on every kernel and mount shape tried (live 11-14). So a provider made with no Archil egress declares no
-// mount, and a create that asks for one is refused up front in one sentence saying why: never a sandbox made and a 120 s
-// timeout. A self-hosted Daytona target whose sandboxes reach Archil through the operator's egress relay mounts it (live
-// 11-14): a provider made with archilEgress takes the mount.
+// A provider made with archilEgress takes the folder mount.
 const ARCHIL_SPEC = {
 	...SPEC,
 	labels: { "agentrun.run": "r1", "agentrun.epoch": "3" },
 	mount: { kind: "archil", disk: "dsk-00000000000baf76", region: "aws-us-east-1", folder: "agents/a1/runs/r1/work", token: "tok-daytona-archil-0123456789abcdef" },
 };
-const NO_ARCHIL = "Archil mounts don't work on Daytona's hosted cloud, where Archil's client hangs on its sandboxes; a self-hosted Daytona target takes one once its operator sets DAYTONA_ARCHIL_EGRESS";
+const NO_ARCHIL = "Daytona uses a synced folder by default. To mount an Archil folder, set DAYTONA_ARCHIL_EGRESS";
 
 test("with no Archil egress (hosted Daytona), an Archil mount is refused up front, in one sentence saying why, and nothing is asked of Daytona", async () => {
 	const { provider, rec } = setup();

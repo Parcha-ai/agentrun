@@ -76,6 +76,7 @@ export type ExecJob = {
   readonly root: string;
   /** Its spill folder on the disk, beside it: the out mount's subdirectory. */
   readonly spill: string;
+  readonly privateSpill?: boolean;
   /** This exec's files' name in the spill folder (spillName()). */
   readonly name: string;
   /** The cwd's segments, below the root, already checked by relativeSegments. */
@@ -153,6 +154,23 @@ export function execLine(job: ExecJob, mark: string): string {
     input = quote(`${SPILL_DIR}/${job.name}.in`);
     lines.push(`[ -f ${input} ] || s nostdin`);
   }
+  // The trusted shell opens stdin and the two drains. The command inherits
+  // Landlock rules granting only directories outside the spill mount. Build
+  // the argument vector without evaluating filenames or following links.
+  if (job.privateSpill) lines.push(
+    `rights=execute,write-file,read-file,read-dir,remove-dir,remove-file,make-char,make-dir,make-reg,make-sock,make-fifo,make-block,make-sym,refer,truncate`,
+    `set -- setpriv --no-new-privs --landlock-access "fs:$rights"`,
+    `below=${quote(SPILL_DIR)}`,
+    `while [ "$below" != "" ]; do`,
+    '  parent=${below%/*}',
+    '  for path in "$parent"/*; do',
+    '    [ "$path" != "$below" ] && [ ! -L "$path" ] && [ -d "$path" ] || continue',
+    '    set -- "$@" --landlock-rule "path-beneath:$rights:$path"',
+    '  done',
+    '  below=$parent',
+    'done',
+    '"$@" -- true 2>/dev/null || s nocover',
+  );
   const path = job.env.PATH;
   lines.push(`( ${path === undefined ? "unset PATH" : `PATH=${quote(path)}`}; command -v -- ${quote(job.argv[0]!)} ) >/dev/null 2>&1 || s noprog`);
   const assignments = Object.entries(job.env).map(([name, value]) => quote(`${name}=${value}`));
@@ -163,7 +181,7 @@ export function execLine(job: ExecJob, mark: string): string {
     `mkfifo "$d/o" "$d/e" 2>/dev/null || s notmp`,
     `{ head -c ${cap} >${out}; cat >/dev/null; } <"$d/o" & r1=$!`,
     `{ head -c ${cap} >${err}; cat >/dev/null; } <"$d/e" & r2=$!`,
-    `LC_ALL=C timeout --verbose -k 1 ${seconds} perl -e '${RUNNER}' "$d/e" "$d/status" env -i -- ${[...assignments, ...job.argv.map(quote)].join(" ")} <${input} >"$d/o" 2>"$d/why" &`,
+    `LC_ALL=C timeout --verbose -k 1 ${seconds} perl -e '${RUNNER}' "$d/e" "$d/status" ${job.privateSpill ? '"$@" -- ' : ""}env -i -- ${[...assignments, ...job.argv.map(quote)].join(" ")} <${input} >"$d/o" 2>"$d/why" &`,
     `p=$!`,
     `wait "$p"; c=$?`,
     `kill -s KILL -- "-$p" 2>/dev/null`,
@@ -180,7 +198,7 @@ export function execLine(job: ExecJob, mark: string): string {
   return lines.join("\n");
 }
 
-type Status = "ran" | "noroot" | "link" | "notdir" | "nocwd" | "nostdin" | "noprog" | "notmp" | "notools";
+type Status = "ran" | "noroot" | "link" | "notdir" | "nocwd" | "nostdin" | "noprog" | "notmp" | "notools" | "nocover";
 
 /** Linux's signal names by number (the container's numbering, whatever this machine's is). */
 const LINUX_SIGNALS: Readonly<Record<number, string>> = {
@@ -197,7 +215,7 @@ export function parseExec(stdout: string, mark: string): { readonly status: Excl
 } | undefined {
   const line = stdout.split("\n").findLast((candidate) => candidate.startsWith(`${mark} `));
   if (line === undefined) return undefined;
-  const head = new RegExp(`^${mark} (ran|noroot|link|notdir|nocwd|nostdin|noprog|notmp|notools)(?: (\\d+) ([01]) (-|\\d+))?$`).exec(line);
+  const head = new RegExp(`^${mark} (ran|noroot|link|notdir|nocwd|nostdin|noprog|notmp|notools|nocover)(?: (\\d+) ([01]) (-|\\d+))?$`).exec(line);
   if (head === null) return undefined;
   const status = head[1] as Status;
   if (status !== "ran") return { status };
@@ -309,6 +327,7 @@ export async function archilExec(disk: ArchilDisk, job: ExecJob): Promise<ExecRe
     case "noroot": throw new WorkspaceError("UNAVAILABLE", `the workspace's folder ${job.root} or its spill folder was not mounted`, { path });
     case "nostdin": throw new WorkspaceError("UNAVAILABLE", "the exec's stdin did not reach the container", { path });
     case "notmp": throw new WorkspaceError("UNAVAILABLE", "the exec's container has no temporary folder", { path });
+    case "nocover": throw new WorkspaceError("UNAVAILABLE", "The command needs setpriv with Landlock support.", { path });
     case "notools": throw new WorkspaceError("UNAVAILABLE", "the exec's image lacks timeout, perl, mkfifo or head", { path });
   }
 }

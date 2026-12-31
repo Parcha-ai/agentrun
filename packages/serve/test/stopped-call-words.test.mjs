@@ -1,6 +1,7 @@
 // A person's stop or cancel while a command runs: the call's stored result says "Stopped before it finished.", never the
 // runner's inner words for its loop (runner/loop.ts Interrupted). Each harness on the adapter contract that takes the
-// host's bash, through the runner, the command a real process behind a fake computer.
+// host's bash, through the runner, the command a real process behind a fake computer. The call's row is marked `stopped`,
+// so a reader tells it from one a runner's shutdown cut.
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -36,29 +37,55 @@ const HARNESSES = {
   pi: (setup) => piAdapterSpec(setup),
 };
 
-/** A run of `harness` whose one call is `call`, begun: `tools` gives its session's host tools from the run's folder. */
-async function running(t, harness, call, tools) {
+/** A run of `harness` whose first call is `call`, begun: `tools` gives its session's host tools from the run's folder.
+ *  `then` are the calls its model makes after it. With `held`, clients are attached to the session, `interrupt` their
+ *  stop of its turn. */
+async function running(t, harness, call, tools, { then = [], held = false } = {}) {
   const root = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "stopped-call-words-"));
   dirs.push(root);
   const opened = await stores({ runners: 1 });
   await queue(opened.server, "run-1");
   const session = await tools(root);
   const suite = { [call.call]: { name: call.call, replaySafe: false, ask: false, run: async () => "" } };
-  const made = HARNESSES[harness]({ script: [call, { say: "done" }], tools: suite, hooks: { beforeIntent: async () => {}, beforeResult: async () => {} } });
+  const made = HARNESSES[harness]({ script: [call, ...then, { say: "done" }], tools: suite, hooks: { beforeIntent: async () => {}, beforeResult: async () => {} } });
+  let attachedTo;
+  let holds = 0;
   const spec = async (claim, run) => {
     const own = await made(claim, run);
-    return { ...own, session: { ...own.session, tools: session.tools } };
+    const open = async (...given) => (attachedTo = await own.adapter.open(...given));
+    return {
+      ...own,
+      session: { ...own.session, tools: session.tools },
+      ...(held ? { adapter: { ...own.adapter, open }, attached: { held: () => true, used: () => void (holds += 1) } } : {}),
+    };
   };
-  const runner = startRunner({ store: opened.runners[0], createLoop: createAdapterLoop(spec), name: "runner-a", ...STEADY_LEASE, pollMs: 20, commandPollMs: 30 });
-  t.after(() => runner.close().catch(() => {}));
+  const start = (name) => {
+    const runner = startRunner({ store: opened.runners[0], createLoop: createAdapterLoop(spec), name, ...STEADY_LEASE, pollMs: 20, commandPollMs: 30 });
+    t.after(() => runner.close().catch(() => {}));
+    return runner;
+  };
+  const runner = start("runner-a");
   await until(() => session.began(root), "the call at work", 30_000);
-  const results = async () => (await runTimeline(opened.server, "run-1", ctx)).filter((row) => row.kind === "tool_result").map((row) => row.tool_result_preview);
+  const rows = async () => (await runTimeline(opened.server, "run-1", ctx)).filter((row) => row.kind === "tool_result");
+  const results = async () => (await rows()).map((row) => row.tool_result_preview);
+  /** A next runner's claim of the run, to its end. */
+  const goOn = async () => {
+    start("runner-b");
+    await until(async () => (await opened.server.runs.get("run-1")).state === "ended", "the run ended", 30_000);
+    return rows();
+  };
   const stop = async (kind) => {
     await sendCommand(opened.server, "run-1", { kind });
     await until(async () => (await opened.server.runs.get("run-1")).state === "stopped", "the run stopped", 30_000);
     return results();
   };
-  return { runner, stop, results };
+  /** A client's stop of the turn under way, resolved once the run holds for its clients. */
+  const interrupt = async () => {
+    await attachedTo.interrupt();
+    await until(() => holds === 1, "the run holds for its clients", 30_000);
+  };
+  const steer = (text) => sendCommand(opened.server, "run-1", { kind: "steer", body: { text } });
+  return { runner, start, stop, results, rows, goOn, interrupt, steer, began: (file) => existsSync(join(root, file)) };
 }
 
 /** The run's own bash, on a sandbox whose processes are this machine's. */
@@ -107,6 +134,49 @@ for (const harness of ["acp", "claude-agent", "codex"]) {
     assert.deepEqual(await run.results(), []);
   });
 }
+
+const marks = (rows) => rows.map((row) => [row.tool_name, row.tool_status, row.interrupted, row.stopped]);
+const SCRIPT = { call: "codemode", args: { script: "text(await tools.bash({ command: 'touch began; sleep 30' }))" } };
+
+for (const harness of ["acp", "claude-agent", "codex", "pi"]) {
+  test(`${harness}: a stop or a cancel marks the calls it cut stopped`, { timeout: 90_000 }, async (t) => {
+    for (const [kind, call] of [["stop", COMMAND], ["cancel", COMMAND], ["stop", SCRIPT]]) {
+      const run = await running(t, harness, call, bash);
+      await run.stop(kind);
+      const cut = marks(await run.rows());
+      assert.ok(cut.length > 0);
+      assert.deepEqual(cut, cut.map(([tool]) => [tool, "failed", true, true]), `${kind} ${call.call}`);
+    }
+  });
+
+  test(`${harness}: a call a runner's shutdown cut is never marked stopped`, { timeout: 90_000 }, async (t) => {
+    const run = await running(t, harness, COMMAND, bash);
+    await run.runner.close();
+    assert.deepEqual(marks(await run.goOn()), [["bash", "failed", true, undefined]]);
+  });
+}
+
+// pi's rows take their mark from the run's end that says a stop ended it: only the calls cut in the stretch of work that
+// end closes, never one cut before the model was asked again.
+const AGAIN = { call: "bash", args: { command: "touch again; sleep 30" } };
+
+test("pi: a call a shutdown cut reads interrupted and a later call a person's stop cut reads stopped", { timeout: 90_000 }, async (t) => {
+  const run = await running(t, "pi", COMMAND, bash, { then: [AGAIN] });
+  await run.runner.close();
+  run.start("runner-b");
+  await until(() => run.began("again"), "the second call at work", 30_000);
+  await run.stop("stop");
+  assert.deepEqual(marks(await run.rows()), [["bash", "failed", true, undefined], ["bash", "failed", true, true]]);
+});
+
+test("pi: a call a client's interrupt cut is not marked by a later stop of the run", { timeout: 90_000 }, async (t) => {
+  const run = await running(t, "pi", COMMAND, bash, { then: [AGAIN], held: true });
+  await run.interrupt();
+  await run.steer("Go on.");
+  await until(() => run.began("again"), "the second call at work", 30_000);
+  await run.stop("stop");
+  assert.deepEqual(marks(await run.rows()), [["bash", "failed", true, undefined], ["bash", "failed", true, true]]);
+});
 
 test("pi: a stop while a bash command runs keeps the output and pi's own words, never the loop's", { timeout: 90_000 }, async (t) => {
   const run = await running(t, "pi", COMMAND, bash);

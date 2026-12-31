@@ -911,8 +911,7 @@ so `capabilities()` and `check()` read it.
 
 - Groundbox takes a synced folder by default. Its optional `GROUNDBOX_ARCHIL_MOUNT` key sets `archilMount`.
   Only `"1"` enables Archil alongside sync. Any other supplied value fails when the provider is made.
-- Daytona declares `unmounted: { archil: "Archil mounts don't work on
-Daytona's hosted cloud, ..." }` and `mountsWith: { archil: "DAYTONA_ARCHIL_EGRESS" }`: a self-hosted Daytona target
+- Daytona defaults to a synced folder and declares `mountsWith: { archil: "DAYTONA_ARCHIL_EGRESS" }`: a self-hosted Daytona target
 whose sandboxes reach Archil through an Archil egress relay takes the mount.
 
 A provider whose computers run computerd with files and exec takes the synced folder (`sync`) with no work of yours:

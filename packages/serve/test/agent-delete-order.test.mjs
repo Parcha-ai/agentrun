@@ -20,7 +20,11 @@ function fakeHost({ runs = { r1: "ended", r2: "working" }, cannot = [], busy = f
     get origin() {
       return this;
     },
-    settings: { all: async ({ prefix }) => {
+    settings: { get: async key => {
+      assert.equal(calls[0], "refuse:a", "block starts before cancelling kept commands");
+      assert.ok([...states.keys()].some(id => key === "computer_kept:" + id));
+      return undefined;
+    }, all: async ({ prefix }) => {
       assert.match(prefix, /^source-sync\.io\.[a-f0-9]{64}\.$/);
       calls.push('source-io');
       return sourceWriting ? [{ key: prefix + 'fixture', value: { kind: 'snapshot' } }] : [];
@@ -88,12 +92,12 @@ test("the delete runs in its order: refuse, cancel each run going and wait for i
     "removeDisk:a",
     "forgetRun:r1",
     "settings.remove:run_holds_place:r1",
-    "settings.remove:run_folder_going:r1",
     "runs.remove:r1",
+    "settings.remove:run_folder_going:r1",
     "forgetRun:r2",
     "settings.remove:run_holds_place:r2",
-    "settings.remove:run_folder_going:r2",
     "runs.remove:r2",
+    "settings.remove:run_folder_going:r2",
     "forgetAgent:a",
     "agents.remove:a",
   ]);

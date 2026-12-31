@@ -2748,6 +2748,21 @@ test("Archil: the mount's label records the folder's agent alone, since agentrun
 	noToken(attached.spec.mount, "the attached spec's mount");
 });
 
+test("an attach that finds everything but the run's folder as it was made says so in a field; one that finds anything else amiss does not", async () => {
+	for (const [change, folderOnly] of [
+		[(m) => (m.box.mounted = undefined), true],
+		[(m) => (m.box.mounted = { ...m.box.mounted, folder: "agents/a1/runs/r2/work" }), true],
+		[(m) => { m.box.mounted = undefined; m.box.uid = 0; }, undefined],
+		[(m) => (m.labels = {}), undefined],
+	]) {
+		const { provider, fake } = setup({}, { box: { reached: [] } });
+		const ref = made(await create(provider, ARCHIL_SPEC));
+		change(only(fake));
+		const { error } = await provider.attach({ id: ref.id });
+		assert.deepEqual([error?.standing, error?.folderOnly], ["other", folderOnly], JSON.stringify(error));
+	}
+});
+
 test("a stopped machine holding a run's folder, on a host that does not park by pause, is refused by attach, never gone: stopped can be paused or asleep there", async () => {
 	const { provider, fake } = setup({}, { box: { reached: [] } });
 	const ref = made(await create(provider, ARCHIL_SPEC));
@@ -3049,6 +3064,21 @@ test("Archil: release lets the folder go (the final sync, then checkin as root),
 	await nothingLeft(fake, "an Archil release");
 	assert.equal(notes.length, 1);
 	assert.match(notes[0].note, /was deleted, and/);
+});
+
+test("a mounted delete waits for its owner after checkin even when checkin failed", async () => {
+	const { provider, fake } = setup({}, { box: { reached: [], accepted: [] }, archil: { checkin: { exitCode: 1, output: "checkin refused" } } });
+	const ref = made(await create(provider, ARCHIL_SPEC));
+	let checked = 0;
+	const afterCheckin = async () => {
+		assert.ok(fake.syncs.length);
+		assert.equal(fake.rootRuns.at(-1).verb, "checkin");
+		assert.deepEqual(fake.live().map(m => m.id), [ref.id]);
+		checked++;
+	};
+	made(await provider.release(ref, "delete", { afterCheckin }));
+	assert.equal(checked, 1);
+	await nothingLeft(fake, "a mounted release");
 });
 
 test("Archil: archilEgress (a documentation address here, RFC 5737) goes to the helper's mount as its last word; unset, the mount names no gateway; a malformed one is refused at construction", async () => {
@@ -3632,3 +3662,206 @@ test("a machine create gives up on whose delete does not take is marked left: th
 		}
 	}
 });
+
+test("shared commands on both first and fresh connections check the disk, start in the agent folder and still sync", async () => {
+	const { folder, ...base } = MOUNT;
+	const spec = { ...ARCHIL_SPEC, mount: { ...base, shared: true, cwd: "agents/a1" } };
+	let drop = false;
+	const { provider, fake } = setup({ descriptor: { ...FAKE_DESCRIPTOR, sharedMount: true }, sharedMount: true }, {
+		box: { reached: [] }, onStep(method, machine) { if (drop && method === "exec.run") machine.box.mounted = undefined; },
+	});
+	const ref = made(await create(provider, spec));
+	const m = only(fake);
+	noToken(m.labels, "shared label");
+	const [info] = made(await provider.list(spec.labels));
+	assert.equal(info.mount.shared, true);
+	assert.equal(info.mount.exclusive, false);
+	assert.deepEqual(made(await provider.attach({ id: ref.id })).spec.mount, info.mount);
+	const original = m.box.mounted;
+	m.box.mounted = undefined;
+	assert.equal((await provider.attach({ id: ref.id })).error.code, "stale");
+	m.box.mounted = original;
+	for (const method of ["exec.run", "process.start"]) {
+		const conn = made(await provider.connect(ref));
+		const call = () => conn.client.call(method, { argv: ["pwd"] });
+		const before = fake.syncs.length;
+		made(await call());
+		assert.ok(fake.syncs.length > before);
+		const commands = () => fake.requests.filter(r => r.params.argv?.[0] === "pwd");
+		assert.equal(commands().at(-1).params.cwd, "/workspace/agents/a1");
+		const count = commands().length;
+		for (const mounted of [undefined, { ...original, disk: "other" }]) {
+			m.box.mounted = mounted;
+			const answer = await call();
+			assert.equal(answer.error.code, "stale");
+			assert.match(answer.error.message, /folder is not mounted/);
+			assert.equal(commands().length, count);
+		}
+		m.box.mounted = original;
+		drop = true;
+		const lost = await conn.client.call("exec.run", { argv: ["pwd"] });
+		assert.match(lost.error.message, /may be missing/);
+		drop = false;
+		m.box.mounted = original;
+		await conn.close();
+	}
+	made(await provider.release(ref, "delete"));
+});
+
+test("on a host that can sleep, shared delete and sleep end programs through the helper before the last sync, a busy sleep stays awake", async () => {
+	const { folder, ...base } = MOUNT;
+	const notes = [];
+	let busy = true;
+	const { provider, fake } = setup({ descriptor: { ...FAKE_DESCRIPTOR, sharedMount: true }, sharedMount: true, onNote: n => notes.push(n) }, {
+		box: { reached: [] }, archil: { checkin: () => busy ? { exitCode: 4, output: "busy" } : { exitCode: 0, output: "" } },
+	});
+	const paused = [];
+	fake.host.facts.parks = "pause";
+	Object.assign(fake.host, { pause: async id => paused.push(id), resume: async () => {} });
+	const createShared = () => create(provider, { ...ARCHIL_SPEC, mount: { ...base, shared: true, cwd: "agents/a1" } });
+	const ref = made(await createShared());
+	const before = fake.syncs.length;
+	assert.match((await provider.release(ref, "stop")).error.message, /busy/);
+	assert.ok(notes.some(n => n.note.includes("busy")));
+	assert.deepEqual(paused, []);
+	busy = false;
+	made(await provider.release(ref, "stop"));
+	assert.deepEqual(paused, [ref.id]);
+	made(await provider.release(ref, "delete"));
+	assert.equal(fake.syncs.length, before);
+	assert.deepEqual(fake.rootRuns.filter(r => r.verb === "checkin").map(r => r.argv.slice(1)), Array(3).fill(["checkin", "end"]));
+});
+
+for (const programs of [1, 0]) test(`on a host that can sleep, sleep of a shared computer with ${programs ? "a background program" : "no background programs"} reports exactly what ended`, async () => {
+	const { folder, ...base } = MOUNT;
+	const notes = [];
+	const { provider, fake } = setup({ descriptor: { ...FAKE_DESCRIPTOR, sharedMount: true }, sharedMount: true, onNote: n => notes.push(n) }, {
+		box: { reached: [] }, archil: { checkin: () => ({ exitCode: 0, output: programs ? "Background programs were ended.\n" + TOKEN : "" }) },
+	});
+	fake.host.facts.parks = "pause";
+	Object.assign(fake.host, { pause: async () => {}, resume: async () => {} });
+	const ref = made(await create(provider, { ...ARCHIL_SPEC, mount: { ...base, shared: true, cwd: "agents/a1" } }));
+	notes.length = 0; // Only notes after create and its network probe.
+	made(await provider.release(ref, "stop"));
+	assert.deepEqual(notes, programs ? [{ computer: ref.name, note: "Background programs were ended." }] : []);
+	made(await provider.release(ref, "delete"));
+});
+
+test("on a host that can sleep, a shared computer too busy to sleep keeps its own deadline and tells the caller when it ends", async (t) => {
+	const { folder, ...base } = MOUNT;
+	const notes = [];
+	const { provider, fake } = setup({ descriptor: { ...FAKE_DESCRIPTOR, sharedMount: true }, sharedMount: true, onNote: n => notes.push(n) }, {
+		facts: { lifetime: "janitor" }, box: { reached: [] }, archil: { checkin: () => ({ exitCode: 4, output: "busy: a tool program is still running" }) },
+	});
+	fake.host.facts.parks = "pause";
+	Object.assign(fake.host, { pause: async () => assert.fail("busy"), resume: async () => {} });
+	const ref = made(await create(provider, { ...ARCHIL_SPEC, mount: { ...base, shared: true, cwd: "agents/a1" } }));
+	notes.length = 0; // Only notes after create and its network probe.
+	const deadline = only(fake).labels[DEADLINE];
+	const result = await provider.release(ref, "stop");
+	assert.match(result.error.message, /busy/);
+	assert.equal(only(fake).init.deadline, deadline);
+	assert.deepEqual(made(await sweep(provider, { now: new Date(Date.parse(deadline) - 1) })), { deleted: [], kept: 1 });
+	assert.equal(fake.live()[0].state, "running");
+	t.mock.timers.enable({ apis: ["Date"], now: Date.parse(deadline) });
+	assert.deepEqual(made(await sweep(provider, { now: new Date(deadline) })), { deleted: [ref.name], kept: 0 });
+	t.mock.timers.reset();
+	await nothingLeft(fake, "deadline");
+	assert.ok(result.error.message.includes(`stays awake until its deadline at ${deadline}`), result.error.message);
+	assert.deepEqual(notes[0], { computer: ref.name, note: result.error.message });
+});
+
+/** A computer on a shared disk, whose last save answers `save()`. */
+async function onShared(save, more = {}) {
+	const { folder, ...base } = MOUNT;
+	const notes = [];
+	const { provider, fake } = setup({ descriptor: { ...FAKE_DESCRIPTOR, sharedMount: true }, sharedMount: true, onNote: n => notes.push(n) }, { box: { reached: [] }, archil: { checkin: () => save() }, ...more });
+	const again = () => provider.create({ ...ARCHIL_SPEC, mount: { ...base, shared: true, cwd: "agents/a1" } }, { requestId: "shared-delete" });
+	const ref = made(await again());
+	notes.length = 0;
+	return { provider, fake, notes, again, ref };
+}
+const SAVED = { exitCode: 0, output: "" };
+const NOT_SAVED = { exitCode: 5, output: "sync failed" };
+
+test("a computer on a shared disk whose last save fails is not deleted: it stands with its request until its deadline, said in words, and the next delete saves first", async () => {
+	let save = NOT_SAVED;
+	const { provider, fake, notes, again, ref } = await onShared(() => save);
+	const deadline = only(fake).labels[DEADLINE];
+	for (let n = 0; n < 2; n++) {
+		const { error } = await provider.release(ref, "delete");
+		assert.equal(error.code, "refused");
+		assert.equal(error.left, true);
+		assert.match(error.message, /was not deleted: files in it are not saved yet .*sync failed/);
+		assert.ok(error.message.includes(`until its deadline at ${deadline}`), error.message);
+		assert.deepEqual(notes.at(-1), { computer: ref.name, note: error.message });
+		assert.deepEqual(fake.live().map(m => m.id), [ref.id]);
+	}
+	assert.equal(made(await again()).id, ref.id, "its request still answers it");
+	assert.equal(made(await provider.attach({ id: ref.id })).id, ref.id);
+	save = SAVED;
+	made(await provider.release(ref, "delete"));
+	await nothingLeft(fake, "saved");
+	assert.equal(fake.rootRuns.filter(r => r.verb === "checkin").length, 3, "one save to a delete");
+});
+
+test("a computer on a shared disk whose last save fails is deleted once its deadline has passed", async (t) => {
+	const { provider, fake, notes, ref } = await onShared(() => NOT_SAVED);
+	t.mock.timers.enable({ apis: ["Date"], now: Date.parse(only(fake).labels[DEADLINE]) });
+	made(await provider.release(ref, "delete"));
+	t.mock.timers.reset();
+	await nothingLeft(fake, "deadline");
+	assert.match(notes.at(-1).note, /was deleted, and .*sync failed/);
+});
+
+test("a computer on a shared disk that stopped running under its last save is deleted", async () => {
+	let fake;
+	const shared = await onShared(() => {
+		only(fake).state = "stopped";
+		return NOT_SAVED;
+	});
+	({ fake } = shared);
+	made(await shared.provider.release(shared.ref, "delete"));
+	await nothingLeft(fake, "stopped");
+});
+
+test("a delete of a computer on a shared disk under a signal that has aborted still saves first", async () => {
+	const { provider, fake, ref } = await onShared(() => SAVED);
+	await provider.release(ref, "delete", { signal: AbortSignal.abort() });
+	assert.equal(fake.rootRuns.filter(r => r.verb === "checkin").length, 1);
+	assert.deepEqual(fake.live(), []);
+});
+
+for (const operation of ["attach", "second create"]) {
+	for (const [what, change, words] of [
+		["sync exits nonzero", { syncExit: 17 }, /archil sync exited 17/i],
+		["sync returns an error", { served: false }, /no Archil sync server/],
+		["the disk is gone", { mounted: undefined, served: false }, /nothing is mounted/],
+		["another folder is read back", { mounted: "another", served: false }, /./],
+	]) test(`shared disk on ${operation} when ${what} leaves the computer and its files in place`, async () => {
+		const { folder, ...base } = MOUNT;
+		const spec = { ...ARCHIL_SPEC, mount: { ...base, shared: true, cwd: "agents/a1" } };
+		const { provider, fake } = setup({ descriptor: { ...FAKE_DESCRIPTOR, sharedMount: true }, sharedMount: true }, { box: { reached: [] } });
+		const again = () => provider.create(spec, { requestId: "shared-save" });
+		const ref = made(await again());
+		const box = only(fake).box;
+		const original = box.mounted;
+		Object.assign(box, change.mounted === "another" ? { ...change, mounted: { ...original, disk: "dsk-other" } } : change);
+		const before = fake.syncs.length;
+		const read = () => operation === "attach" ? provider.attach({ id: ref.id }) : again();
+		const { error } = await read();
+		const gone = "mounted" in change;
+		assert.match(error.message, words);
+		assert.equal(error.code, gone ? "stale" : "refused");
+		assert.equal(error.left, gone ? undefined : true);
+		// Neither says that the computer may be ended for its folder alone.
+		assert.equal(error.folderOnly, undefined);
+		assert.equal(fake.syncs.length - before, gone ? 0 : 1);
+		assert.deepEqual(fake.live().map(m => m.id), [ref.id]);
+		assert.deepEqual(fake.rootRuns.filter(r => r.verb === "checkin"), []);
+		if (!gone) assert.equal(box.mounted, original);
+		Object.assign(box, { mounted: original, served: true, syncExit: 0 });
+		assert.equal(made(await read()).id, ref.id);
+		made(await provider.release(ref, "delete"));
+	});
+}

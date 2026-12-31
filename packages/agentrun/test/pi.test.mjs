@@ -746,6 +746,24 @@ test("a pending question says its words once, sends the typed line as one POST w
   assert.equal((await run.term.screen()).split("8080").length - 1, 1, "answer stands once");
 });
 
+test("a run its host pauses at its question while the TUI is attached: the TUI stays and shows the question, and the next line is its answer", { timeout: 60_000 }, async (t) => {
+  const stand = await standIn(t, {
+    answers: (_n, seen) => (seen.closed && !seen.messages.length ? 404 : undefined),
+    closeWith: { code: 1000, reason: "the run ended" },
+    closeOnce: true,
+    // The first read after the close is older than the pause.
+    reads: (_n, seen) => (seen.closed && !seen.messages.length && (seen.away = (seen.away ?? 0) + 1) > 1
+      ? { run_id: "run-7", status: "input_required", pending: { kind: "stopped", pause: "question", question: "Which port?", asked_at: "2026-12-28T00:00:00Z" } } : undefined),
+  });
+  const run = pi(t, ["--run", "run-7", "--base-url", stand.base]);
+  await until(async () => run.over() || (await run.term.screen()).replace(/\s+/g, " ").includes("agentrun: the run asks you: Which port? Your next message here is the answer."), "the question notice");
+  assert.equal(run.over(), false, run.err());
+  run.term.type("8080");
+  run.term.type("\r");
+  await until(() => run.over() || stand.seen.messages.length === 1, "the answer sent");
+  assert.equal(stand.seen.messages[0]?.body.content, "8080", run.err());
+});
+
 test("a question answered elsewhere while text stands in the editor rejoins with nothing sent and the text kept", { timeout: 60_000 }, async (t) => {
   const stand = await standIn(t, {
     answers: () => (stand.run.pending ? 404 : undefined),

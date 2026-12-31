@@ -147,7 +147,8 @@ async function open(t, harness, { placed, rest }) {
   return { server, llm, letGo, answer, rests, look, placedOnRecord, handed: () => handed, sentAtStop: () => sentAtStop, send: (text, id, more = {}) => sendCommand(server, RUN, { kind: "steer", body: { text, message_id: id, ...more } }) };
 }
 
-for (const harness of Object.keys(PROGRAMS)) describe(`${harness}: the loop still has a message`, { concurrency: 2 }, () => {
+// Each row has its own store, folder and model, and mostly waits on the runner's clocks: five run at a time.
+for (const harness of Object.keys(PROGRAMS)) describe(`${harness}: the loop still has a message`, { concurrency: 5 }, () => {
   for (const kind of ["stop", "cancel"]) for (const placed of [true, false]) for (const behind of [false, true]) {
     test(`${kind}, the message ${placed ? "placed" : "not placed yet"}${behind ? ", another behind it" : ""}: the run ends, and what comes of the message later changes nothing`, { timeout: 90_000 }, async (t) => {
       const run = await open(t, harness, { placed });

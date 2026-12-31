@@ -18,7 +18,7 @@ import type { CutSpan } from '@parcha/agentrun-kernel';
 import type { Drive } from '@parcha/agentrun-kernel/kernel';
 import type { DriveContext, HostTool } from './host/kernel.js';
 import { type ExtrasBridge, type MachineTail, Mutex, NativeJournal, recoveryNote, type ResultBudget, resumeUnstartedCalls, type SessionMachine, stoppedCalls, toolBridges, toolKey } from './host/process.js';
-import { callIdOf, endsTurn, isRolloutPath, isSessionMeta, parseLine, rolloutPathIn, rolloutStream, rolloutText, summarizeRollout, THREAD_STREAM, type ThreadRecord } from './rollout.js';
+import { callIdOf, endsTurn, isRolloutPath, isSessionMeta, parseLine, RolloutMirror, rolloutPathIn, rolloutStream, rolloutText, summarizeRollout, THREAD_STREAM, type ThreadRecord } from './rollout.js';
 import { completedNested, NESTED_CALL, type NestedTie, parkedKey } from './scripts.js';
 import { danglingCalls, itemLine, lostTokenCount, nextRolloutOrdinal, settleCall } from './transcript.js';
 
@@ -56,6 +56,7 @@ export interface Child {
   readonly entry: CallLine;
   readonly code: ReturnType<typeof codeMode>;
   tail?: MachineTail;
+  mirror?: RolloutMirror;
 }
 
 export interface ChildrenDeps {
@@ -513,6 +514,10 @@ export class Children {
       this.sayState(id, 'running');
       this.deps.changed();
     } else if (n.method === 'turn/completed') {
+      void this.after(id, async (child) => {
+        await this.synced(child);
+        child.mirror?.flush();
+      });
       this.turns.delete(id);
       this.given.delete(id);
       // An interrupted one has no answer, and wakes nothing.
@@ -560,15 +565,19 @@ export class Children {
 
   private read(child: Child): void {
     if (!child.tail) return;
-    for (const line of child.tail.read()) {
-      if (!line) continue;
+    child.mirror ??= new RolloutMirror((line) => {
       child.lines.push(line);
       this.readLine(line, child.record.threadId);
       this.deps.journal.append(rolloutStream(child.record.threadId), line);
       const callId = callIdOf(line);
       if (callId) child.logged.add(callId);
       child.entry.wrote(line);
-    }
+    });
+    child.mirror.push(child.tail.read());
+  }
+
+  flushPending(): void {
+    for (const child of this.known.values()) child.mirror?.flush();
   }
 
   private async synced(child: Child): Promise<void> {
@@ -645,8 +654,12 @@ export class Children {
     for (const child of this.known.values()) child.code.turnEnded();
   }
 
+  /** No sub-agent's file is read from here on: what the log holds of each is what its next runner goes on from. */
   close(): void {
-    for (const child of this.known.values()) child.tail?.close();
+    for (const child of this.known.values()) {
+      child.tail?.close();
+      child.tail = undefined;
+    }
   }
 }
 

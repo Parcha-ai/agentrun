@@ -5,7 +5,7 @@ import { type Answer, type Offer, type Question, asCalled, questionsOf, withoutS
 import { sandboxEvent, type SandboxEvent } from "./sandbox.js";
 import { legacyCapRefusal, proxyAnswerOf, requestOutcomeOf } from "./legacy-cap-refusal.js";
 import { BROWSER_OPENERS, BROWSER_STEPS, callFailed, endsTurn, failedWith, inputPreview, isCatalogTool, labelOf, outcomeOf, resultFieldsOf, type ResultFields, runningLabelOf, refusedLabel, savedPaths, saysFailure, type LabelFn, type ToolResultView } from "./labels.js";
-import { cut, firstLine, firstSentence, json, obj, saidSummary, scrubbedCut, scrubUrls, str, utf8Bytes, type Obj } from "./util.js";
+import { answerField, cut, firstLine, firstSentence, json, obj, saidSummary, scrubbedCut, scrubUrls, str, utf8Bytes, type Obj } from "./util.js";
 import { BESIDE_SUFFIX, COMPUTER_NOTE, isMessageRow, isPersonShellRow, NOTE_SUFFIX, originMatcher, SERVER_REASONS, TRIGGER_LABELS, type TriggerSource } from "./origin.js";
 import type { ComputerCallRow } from "./computer.js";
 import { type FailureCause, isFailureCause } from "../runner/failure-cause.js";
@@ -113,6 +113,9 @@ export type TimelineEvent = ResultFields & {
    *  `agentrun.turn.end` or `adapter.turn_end`, never from text appearance), never on a completed turn, a host refusal
    *  (`stop`), or a turn cut at the model's output limit (`result.cut`). */
   interrupted?: true;
+  /** `true` on an `interrupted` `tool_result` row that a stop or a cancel of the run cut. Never on one a lost process, a
+   *  restart or a limit of the run's own cut, nor on a row written before this was kept. */
+  stopped?: true;
   /** On the usage row, the run's cost. On a paid tool's charge row (a `phase` naming the tool), that charge alone. On a
    *  browser call's `tool_use` row, every browser charge booked under that call (BROWSER_CHARGE): its session's time
    *  since its last charge, and its release's when it was the session's last call. `requests` is 0 on all but the usage
@@ -234,6 +237,9 @@ export const CALL_ENDED_WITH_RUN = "agentrun.ended-with-run";
 /** The key a host sets in a tool result's `details` when the call was cut off before it ended (a CLI's call whose record
  *  ends `interrupted`): `{ [CALL_INTERRUPTED]: true }`. pi says it by a diagnostic's code instead (CUT_CODES). */
 export const CALL_INTERRUPTED = "agentrun.interrupted";
+/** The key a host sets beside CALL_INTERRUPTED or CALL_ENDED_WITH_RUN when a stop or a cancel of the run is what cut the
+ *  call: `{ [CALL_STOPPED]: true }`. pi says it by its `aborted` diagnostic instead. */
+export const CALL_STOPPED = "agentrun.stopped";
 /** pi-durable's diagnostic codes of a call cut off before it ended: an abort (a stop, a cancel), or its process gone. */
 const CUT_CODES = new Set<unknown>(["aborted", "interrupted", "abandoned", "restart_limit"]);
 const cutBy = (diagnostics: unknown) => Array.isArray(diagnostics) && diagnostics.some((diagnostic) => CUT_CODES.has(obj(diagnostic)?.code));
@@ -393,6 +399,9 @@ export const TURN_END = "adapter.turn_end";
  *  partial `final_answer` row `interrupted: true` when `status === "interrupted"` with no host refusal (`stop`) and no
  *  output-limit cut (`cut: "length"`). */
 export const LOOP_TURN_END = "agentrun.turn.end";
+/** The run's end (runner/journal-kinds.ts KINDS.end). One a stop or a cancel made (`stopped`) marks `stopped` the calls an
+ *  abort cut since the end before. */
+const RUN_END = "agentrun.end";
 
 /** Requests a run's booking holds beside its entries (a pi run's side requests, which no answer of pi's carries: a learned
  *  workflow's nodes, a request on another model): how many, and their cost's parts as the kernel's CostParts counts them
@@ -1183,6 +1192,14 @@ function createProjector(options: TimelineOptions) {
   const shownOf = (tool: string, view: ToolResultView): ToolResultView =>
     withheld(tool, view.text) ? { ...view, text: "[redacted]", details: redactValue(view.details) }
     : options.redact ? { ...view, text: view.text ? options.redact(view.text) : view.text, details: redactValue(view.details) } : view;
+  /** What a finished sub-agent's row says of its reply: its `answer` where it is one (answerField), else its first words
+   *  (saidSummary). The answer is taken from the whole reply as it came (`view`), since a host's `redact` may clip what it
+   *  returns (`shown`) and a clipped reply no longer parses; it is then redacted itself, which also reads what JSON escapes
+   *  hid. A reply withheld whole stays so. */
+  const doneSaid = (view: ToolResultView, shown: ToolResultView): string => {
+    const answer = shown.text === "[redacted]" ? undefined : answerField(view.text);
+    return scrubUrls(answer === undefined ? redactText(saidSummary(shown.text)) : firstLine(redactText(answer)));
+  };
   /** Whether a call of `tool`'s output is withheld whole before any row shows it: a web call's output, read as it came
    *  through `holds` (TimelineOptions.holds, web-calls.ts webHeld). */
   const withheld = (tool: string, text: string): boolean => (options.holds && text && isWebCall(tool) ? (options.webHolds?.(tool, text) ?? webHeld(tool, text, options.holds)) : false);
@@ -1296,6 +1313,7 @@ function createProjector(options: TimelineOptions) {
       tool_status: unended ? null : failedWith(view, outcome) ? "failed" : "success", tool_result_preview: preview ? scrubbedCut(preview, caps.preview) : null,
       tool_result_size_bytes: typeof bytes === "number" ? bytes : utf8Bytes(view.text), round: tool.round, parent_tool_use_id: parent, ...(refused(view) ? { refused: true as const } : {}),
       ...(interrupted ? { interrupted: true as const } : {}),
+      ...(interrupted && obj(view.details)?.[CALL_STOPPED] === true ? { stopped: true as const } : {}),
       ...(lengths ? { tool_result_cut: lengths } : {}),
       ...(options.calls && !options.calls.noOutput ? { tool_result_text: resultText(tool.name, view.text) } : {}),
     });
@@ -1331,6 +1349,10 @@ function createProjector(options: TimelineOptions) {
     return row;
   }
 
+  /** The rows of pi's calls an abort cut since its model was last asked (REQUEST_STARTED) or the run last ended
+   *  (RUN_END): the ones the next end may mark. */
+  const abortedRows: TimelineEvent[] = [];
+
   /** A call that spawned a conversation: its rows, and the child's, now name it as their parent. */
   function adopt(conv: number, child: number, callId: string, args: Obj, fallback: string): TimelineEvent[] {
     if (children.has(child) || child === conv) return [];
@@ -1361,6 +1383,10 @@ function createProjector(options: TimelineOptions) {
     const add = (row: TimelineEvent) => { rows.push(row); out.push(row); };
     const touch = (row: TimelineEvent) => { if (!out.includes(row)) out.push(row); };
 
+    // A run that asks its model is at work again: what was cut before is not this stretch's end to mark. Not at the row
+    // naming a claim's runner, nor at RUN_RESUMED: a runner that takes its own run back writes neither. A claim that
+    // only writes the end of a waiting stop asks nothing, so what that stop cut keeps its mark.
+    if (entry.kind === REQUEST_STARTED && !isSide(entry)) abortedRows.length = 0;
     // The wrap-up's refusal of a call, kept for the run's view: its result row is the call's own.
     if (entry.kind === CAP_REFUSED) return out;
     // A paid call the run went on without, kept for the run's view: its result row is the call's own.
@@ -1543,6 +1569,7 @@ function createProjector(options: TimelineOptions) {
       const [label, seen, told] = nameless ? [nameFor(name, args, UNSAID, UNSAID), UNSAID, UNSAID] : [named, view, shown];
       const preview = view.isError && !refused(view) ? piResultPreview(shown.text, diagnostics) : told.text;
       const row = resultRow(conv, base, { name, callId: id || null, round: call?.round }, label, seen, told, call?.use.parent_tool_use_id, cutBy(diagnostics), preview);
+      if (row.interrupted && abortedCall(entry)) abortedRows.push(row);
       if (!call && id) early.set(`${conv}:${id}`, { row, view, shown });
       add(row);
       if (!view.isError) {
@@ -1562,9 +1589,15 @@ function createProjector(options: TimelineOptions) {
           for (const row of adopt(conv, child, id, args, named)) touch(row);
           // A call answered as its child started (`details.spawnOnly`: a spawn whose child runs beside its parent) says
           // nothing of the child's end: no completion here.
-          if (obj(message.details)?.spawnOnly !== true) add(make("subagent_completed", conv, `${conv}:done:${id}`, { summary: `Subagent done: ${scrubUrls(firstLine(shown.text))}`, tool_use_id: id }));
+          if (obj(message.details)?.spawnOnly !== true) add(make("subagent_completed", conv, `${conv}:done:${id}`, { summary: `Subagent done: ${doneSaid(view, shown)}`, tool_use_id: id }));
         }
       }
+    } else if (entry.kind === RUN_END) {
+      if (obj(entry.data)?.stopped === true) for (const row of abortedRows) {
+        row.stopped = true;
+        touch(row);
+      }
+      abortedRows.length = 0;
     } else if (entry.kind === "pi.system") {
       if (systems.has(conv)) add(make("phase", conv, base, { summary: "Tools changed" }));
       systems.add(conv);
@@ -1574,10 +1607,13 @@ function createProjector(options: TimelineOptions) {
     } else if (entry.kind === "pi.compaction") {
       add(make("phase", conv, base, { summary: "Summarized older context", text: redactText(textOf(message)) || null }));
     } else if (entry.kind === HOST_PHASE) {
-      // A step the host stamped (`at`, ms) shows at that time: written as it happened, it can sit after a message whose time
-      // is earlier (a model request's start), and the time of the log before it would not be its own.
+      // Stamp a phase with the host's time even if the next model request already began.
       const at = obj(entry.data)?.at;
       if (typeof at === "number" && Math.abs(at) <= 8.64e15) stamp = at;
+      if (obj(entry.data)?.offloadSaved) savedPaths("offload", {}, { text: "", details: entry.data, isError: false }).forEach((saved, i) => {
+        const path = options.path ? options.path(saved) : saved;
+        add(make("phase", conv, base + ":saved:" + i, { summary: "Saved " + path, path, tool_use_id: str(obj(entry.data)?.callId) }));
+      });
       const summary = str(obj(entry.data)?.summary);
       // A step can carry a harness's own words (a notice): redacted as an answer is, before the first line is taken of it.
       // A step that is a turn's error says so: a reader of `error` rows alone would pass it by.

@@ -1810,10 +1810,8 @@ calls: 91-129 ms in the 11 starts under 300 ms, 150-214 ms in the 9 over it. A r
 landed 5 of its 20 on one runner whose calls all took longer (the exec call
 423-463 ms, after the create 805-945 ms); the other 15 gave 181-473 ms.
 
-On Daytona's hosted cloud, a Daytona computer takes no mount of the run's folder: Archil's client hangs on its
-sandboxes (its FUSE session never answers a `statx` of the mountpoint), so a provider made without `archilEgress`
-declares `capabilities().mount` `[]`, and `check()` refuses an Archil mount up front, code `refused`, in the
-descriptor's `unmounted.archil` words, before anything is asked of Daytona.
+By default Daytona uses a synced folder. Without `archilEgress`, `check()` refuses an exclusive Archil folder
+before contacting Daytona. Whole disks have a separate experimental opt-in (see [the box image](box/README.md)).
 
 A self-hosted Daytona target whose sandboxes reach Archil through an Archil egress relay does mount it (a run there
 completed in Mode 2 on 11-14). Give that relay as `archilEgress` (`DAYTONA_ARCHIL_EGRESS` in Settings,

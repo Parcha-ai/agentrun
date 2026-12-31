@@ -398,8 +398,9 @@ export interface AttachRoutesOptions {
   readonly onSocket?: (computer: string, ws: WebSocket) => void;
   /** On the server: stops `run` as a person's Stop on its page does, for the person who pressed Stop at the paired
    *  computer it holds (ATTACH_CLOSE.stopped). `held` false: its runner went, and it had not taken the computer again, so
-   *  it is stopped only while at work. Tried again when it throws (STOP_TRIES). */
-  readonly onPersonStop?: (run: string, held: boolean) => Promise<unknown>;
+   *  it is stopped only while at work. `pressedAt`: the person pressed it there, told then (ms); absent for a computer
+   *  removed from its account. Tried again when it throws (STOP_TRIES). */
+  readonly onPersonStop?: (run: string, held: boolean, pressedAt?: number) => Promise<unknown>;
   /** A runner in a process of its own (dial-relay.ts): the tokens it mints name it and this incarnation, and the socket
    *  takes a machine's token only where its row names both. */
   readonly owner?: { readonly runner: string; readonly incarnation: string };
@@ -1157,7 +1158,7 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
     const claimed = hub.claimed(row.id)?.[RUN_LABEL];
     const pressed = now();
     kept(row.id, (async () => {
-      const run = await stopRunOf(row.id, claimed, async () => (settings === undefined ? EMPTY_ROUTE : (await seeRoute(settings, row.id)).route), pressed);
+      const run = await stopRunOf(row.id, claimed, async () => (settings === undefined ? EMPTY_ROUTE : (await seeRoute(settings, row.id)).route), pressed, pressed);
       if (run === null) return;
       log("computer_stopped_by_person", { computer: row.id, ...(run !== undefined ? { run } : {}) });
       if (run === undefined || settings === undefined) return;
@@ -1177,7 +1178,7 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
   /** Stops the run that has computer `id`: `claimed`, the one that holds it in this hub, else the one its route names, read
    *  by `routed`, or named until lately (droppedRunOf, as of `at`). Its id; undefined where no run has it; null where the
    *  stop could not be written after STOP_TRIES. */
-  async function stopRunOf(id: string, claimed: string | undefined, routed: () => Promise<Route>, at: number): Promise<string | undefined | null> {
+  async function stopRunOf(id: string, claimed: string | undefined, routed: () => Promise<Route>, at: number, pressedAt?: number): Promise<string | undefined | null> {
     let run = claimed;
     let held = true;
     for (let tried = 1; ; tried++) {
@@ -1187,7 +1188,7 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
           held = route.runner !== null;
           run = (held ? route.run : droppedRunOf(route, at)) ?? undefined;
         }
-        if (run !== undefined) await options.onPersonStop!(run, held);
+        if (run !== undefined) await options.onPersonStop!(run, held, pressedAt);
         return run;
       } catch (error) {
         const last = tried === STOP_TRIES;
