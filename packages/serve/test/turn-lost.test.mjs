@@ -14,7 +14,8 @@ import { endCostOf, openRequestsOf, runCostOf } from "../dist/runner/metrics.js"
 import { stopMarkerOf } from "../dist/webhooks.js";
 import { runCommandRoutes } from "../dist/routes/run-commands.js";
 import { refuseUnlessAllowed } from "../dist/message-check.js";
-import { stop, cancel } from "../dist/runs-over-store.js";
+import { WITHDRAWN_BY_STOP } from "../dist/store/store.js";
+import { stop, cancel, message as submit } from "../dist/runs-over-store.js";
 import { sampleTime } from "../dist/usage-sampler.js";
 import { endingDeletes, intervalWrites } from "../dist/workspace/computer-intervals.js";
 import { Triggers } from "../dist/triggers.js";
@@ -292,12 +293,50 @@ for (const fail of ["scanEntries", "commit"]) test(`a failed ${fail} gives nothi
   assert.equal((await lost(all.server)).length, 1);
 });
 
+// Use the message writer behind expect_mode so ordinary and restricted steers
+// have the same ids and flags as messages accepted by the server.
+async function sendWhileWorking(server, id, steerOnly, text = id) {
+  const sent = await submit(server, { id: run, agentId: "agent-1", kind: "agentic", working: true, steers: true }, text, { requestId: id, steerOnly });
+  assert.deepEqual(sent, { mode: "steer", messageId: id });
+  const row = (await server.commands(run, 0)).find(c => c.body.message_id === id);
+  assert.equal(row.body.reopens === false, steerOnly);
+  return row;
+}
+
+async function refusedOnce(server) {
+  const read = await view(server);
+  assert.deepEqual(read.refused_messages.map(m => [m.message_id, m.reason]), [["restricted", WITHDRAWN_BY_STOP]]);
+  assert.deepEqual(read.lost_turns.map(m => m.turn_message_id), ["old"]);
+  return read.refused_messages;
+}
+
+for (const placed of [false, true]) test(`a steer-only message is refused beside an ordinary message, taken ${placed}`, async () => {
+  const all = await ready();
+  const { server } = all;
+  const opener = await server.runs.reopen(run, message("old"));
+  const by = await claim(server);
+  const restricted = await sendWhileWorking(server, "restricted", true);
+  const rows = [["agentrun.message", { role: "person", text: "old", requestId: "agentrun:command:" + opener.id }]];
+  if (placed) rows.push(["agentrun.message", { role: "steer", text: "restricted", requestId: "agentrun:command:" + restricted.id }]);
+  await write(server, by, rows, { take: placed ? [opener, restricted] : [opener] });
+  await sendWhileWorking(server, "new", false);
+  assert.equal((await guard(all)).state, "running");
+  await refusedOnce(server);
+  assert.deepEqual((await server.commands(run, 0)).filter(c => c.takenAt === null).map(c => c.body.message_id), ["new"]);
+});
+
 const harnesses = ["pi", "Codex", "Claude Code"];
 const cases = harnesses.flatMap(harness => ["uncapped", "before placement", "after result", "queued steer", "twice unread"].map(step => [harness, step]));
+for (const harness of ["pi", "Codex"]) {
+  for (const step of ["steer only", "steer and ordinary", "steer after takeover loss"]) cases.push([harness, step]);
+}
 cases.push(["pi", "turn budget"], ["pi", "cap"]);
 for (const [harness, step] of cases) test(`${harness} answers only the next message (${step})`, async () => {
   const twice = step === "twice unread";
-  const steer = twice || step === "queued steer";
+  const restricted = step.startsWith("steer ");
+  const mixed = step === "steer and ordinary";
+  const retry = step === "steer after takeover loss";
+  const steer = twice || step === "queued steer" || mixed;
   const before = step === "before placement";
   const afterResult = step === "after result";
   let answered = false;
@@ -342,25 +381,41 @@ for (const [harness, step] of cases) test(`${harness} answers only the next mess
     else await until(() => calls, "the call began", 20000);
     if (twice) {
       const text = harness === "Claude Code" ? "Follow the script." : "middle";
-      const middle = await server.command(run, { kind: "steer", body: { text, message_id: "middle", reopens: false } });
+      const middle = await sendWhileWorking(server, "middle", false, text);
       if (harness === "pi") await queuedInPi(server, middle.id, "first unread steer", 20000);
       else await until(() => queued === 1, "first unread steer", 20000);
     }
-    if (steer) {
-      const next = await server.command(run, { kind: "steer", body: { text: "new", message_id: "new", reopens: false } });
+    if (restricted || steer) {
+      const next = await sendWhileWorking(server, restricted ? "restricted" : "new", restricted);
       if (harness === "pi") await queuedInPi(server, next.id, "pi queued the steer behind the call", 20000);
       else await until(() => queued === (twice ? 2 : 1), "the session holds the steer", 20000);
+      if (mixed) await sendWhileWorking(server, "new", false);
     }
   } finally {
     first.kill();
     gone.dead = true;
   }
-  const end = await guard(all);
+  if (retry) {
+    // The runner writing the end loses its lease just before its commit.
+    const failed = await guard(all, beforeEndCommit(() => lapse(all)));
+    assert.equal(failed.state, "running");
+    assert.deepEqual((await view(server)).refused_messages, []);
+    assert.deepEqual(await lost(server), []);
+  }
+  const end = await guard(all, undefined, retry ? 1 : 3);
   assert.equal(end.state, steer ? "running" : "stopped");
+  const refused = restricted && await refusedOnce(server);
   assert.equal(openRequestsOf((await record(server)).entries), 0);
   const booked = before ? 1 : afterResult ? 3 : 2;
   assert.equal((await ends(server)).at(-1).costUsd, booked * price());
   assert.equal((await lost(server))[0].turn_message_id, harness === "Claude Code" ? "Follow the script." : "old");
+  if (restricted && !mixed) {
+    assert.equal(await claim(server), null);
+    assert.equal(requests.length, booked);
+    assert.equal(end.costUsd, booked * price());
+    assert.deepEqual(await refusedOnce(server), refused);
+    return;
+  }
   if (!steer) await server.runs.reopen(run, message("new"));
   if (twice) {
     const waiting = async () => (await server.commands(run, 0)).filter(c => c.takenAt === null);
@@ -398,6 +453,10 @@ for (const [harness, step] of cases) test(`${harness} answers only the next mess
     } else {
       const last = JSON.stringify(requests.at(-1).messages ?? requests.at(-1).input);
       assert.equal(last.match(/\bnew\b/g)?.length, 1, last);
+      if (mixed) {
+        assert.doesNotMatch(last, /\brestricted\b/);
+        assert.deepEqual(await refusedOnce(server), refused);
+      }
       if (!before && !afterResult) assert.match(last, /interrupted|aborted|may have/i);
     }
     if (twice) {

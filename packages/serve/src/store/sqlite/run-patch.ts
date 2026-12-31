@@ -444,17 +444,20 @@ export async function refuseLeftovers(tx: Pick<SqliteExecutor, "run" | "get" | "
       return;
     }
   }
-  // A message that opens no run again (`reopens: false`) and that the stop left unread is said as one a stop withdrew.
-  if (state === "stopped") {
-    const body = readableJson(dialect, "commands.body");
-    await tx.run(`UPDATE commands SET taken_at = ?, refused = ?, ${settledBody(dialect)} WHERE run_id = ? AND taken_at IS NULL AND kind = 'steer'
-      AND NOT (${dialect.jsonNotFalse(body, ["reopens"])}) AND ${dialect.jsonText(body, ["origin"])} IS NULL AND ${dialect.jsonText(body, ["feedback"])} IS NULL`, now, WITHDRAWN_BY_STOP, runId);
-  }
+  if (state === "stopped") await refuseTurnOnly(tx, runId, now, dialect);
   await tx.run(`UPDATE commands SET taken_at = ?, refused = ?, ${settledBody(dialect)} WHERE run_id = ? AND taken_at IS NULL`, now, endedReason(state), runId);
   await tx.run(...forgetsRead(runId));
   // The run is over: the secrets its launch held for its life go with this same commit. A message that opens it again
   // hands its own (runs.reopen).
   await eraseLaunchSecrets(tx, runId, census);
+}
+
+/** The stopped turn left these messages unread. A person's message is
+ *  withdrawn, a trigger's keeps the ordinary end reason. */
+export async function refuseTurnOnly(tx: Pick<SqliteExecutor, "run">, runId: string, now: number, dialect: Dialect): Promise<void> {
+  await tx.run(`UPDATE commands SET taken_at = ?, refused = CASE WHEN ${personsMessage(dialect)} THEN ? ELSE ? END, ${settledBody(dialect)}
+    WHERE run_id = ? AND taken_at IS NULL AND kind = 'steer' AND NOT (${opensRun(dialect)})`,
+    now, WITHDRAWN_BY_STOP, endedReason("stopped"), runId);
 }
 
 /** The messages no one took before a person's cancel ended the run, refused in the words of one it took and never answered
