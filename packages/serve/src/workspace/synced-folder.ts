@@ -813,6 +813,8 @@ export function earlyAnswers(sync: (asked?: SyncAsked) => Promise<Result<void>>,
  *  an MCP job's hold, a browser's release) keep their room. A sync still running then is left; the release lets the
  *  computer go. A park's keep bounds its own sync by it too (computer-for-claim.ts keepRow). */
 export const FINAL_SYNC_MS = 15_000;
+/** How long a closing runner has to end its claim's commands and see them ended, all of them together, once a claim. */
+export const COMMANDS_END_MS = 5_000;
 /** The most a last copy waits while it keeps moving, so an end is never held without a limit. What it takes past FINAL_SYNC_MS
  *  comes from one allowance a claim, which its copy before a look-back and its final one share. It is more than a folder
  *  of 1,500 small files took, and a stopped run still ends within a minute of its agent's last work. The release's bound,

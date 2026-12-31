@@ -6,9 +6,7 @@ import { SAVES_AT_ONCE, startKeptSaves } from "../dist/workspace/kept-save.js";
 import { unlandedOf } from "../dist/timeline/index.js";
 import { holding, unsavedRun, scheduleWake } from "./workspace-unsaved-run.mjs";
 const { cancel } = await import("../dist/runs-over-store.js");
-const SAVED = "unsaved_files_save", OVER = "unsaved_files_keep_over", KEPT = "unsaved_files_keep";
-const GONE = [["create", "c1"], ["delete", "c1"]];
-const SAID = { said: true }, over = { id: "run-1", terminal: true };
+const SAVED = "unsaved_files_save", OVER = "unsaved_files_keep_over", KEPT = "unsaved_files_keep", GONE = [["create", "c1"], ["delete", "c1"]], SAID = { said: true }, over = { id: "run-1", terminal: true };
 const until = (check, why) => typeof why === "function" ? waitFor(check, "save", 5000, why) : waitFor(check, why);
 const sum = stretches => stretches.reduce((all, [from, to]) => all + to - from, 0);
 async function kept(t, { patch, files = {}, ...options } = {}) {
@@ -262,8 +260,7 @@ test("a refused at_once after a newer message leaves the sandbox for a failed fi
   assert.deepEqual([await one.end(turn, undefined, SAID), (await one.row()).id], [true, "c1"]);
 });
 for (const when of ["before", "during", "after", "before but delayed beyond"]) test(`a scheduled wake due ${when} the save gets the right sandbox and files`, async (t) => {
-  const one = await kept(t), due = when !== "after", deadline = (await one.row()).until;
-  const nextAt = one.clock.now + (when.startsWith("before") ? 0 : 1000), puts = t.mock.method(one.disk, "putObject").mock;
+  const one = await kept(t), due = when !== "after", deadline = (await one.row()).until, nextAt = one.clock.now + (when.startsWith("before") ? 0 : 1000), puts = t.mock.method(one.disk, "putObject").mock;
   await scheduleWake(one.store, nextAt, "agent-1");
   const { land, saves } = await heldRunnerOf(t, one);
   await until(async () => (await one.row())?.taker?.saving || one.lines(SAVED).length, "save never started");

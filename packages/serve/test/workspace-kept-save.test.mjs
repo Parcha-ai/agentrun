@@ -119,8 +119,7 @@ test("what a person changed, added or removed on the disk since the run's end st
   assert.deepEqual([await one.save(), one.lines("unsaved_files_save").map(({ why }) => why)], ["none", ["changed_on_disk"]]);
 });
 test("a message before the save preserves files edited on disk", async (t) => {
-  const one = await edits(t, true);
-  const next = await one.pickup({ edited: true, reopen: true });
+  const one = await edits(t, true), next = await one.pickup({ edited: true, reopen: true });
   assert.deepEqual(["changed.txt", "added.txt", "removed.txt"].map((path) => one.text(path)), ["a person's\n", "a person's too\n", undefined]);
   const { client } = next.got.computer.computer;
   assert.equal((await client.call("files.write", { path: "/workspace/changed.txt", data: Buffer.from("written in the next turn\n").toString("base64") })).ok, true);
@@ -549,8 +548,7 @@ for (const switched of [false, true]) for (const [owner, path, how] of [
     account.plant.file("/workspace/" + name, "landed");
     chmodSync(account.plant.at("/workspace/" + name), 0o755);
   }
-  const at = name => (switched && name.endsWith(".json") ? "server/" : "") + AGENT + name, put = disk.putObject.bind(disk);
-  const sync = at("runs/run-1/sync.json"), copy = at("runs/run-1/copy.json");
+  const at = name => (switched && name.endsWith(".json") ? "server/" : "") + AGENT + name, put = disk.putObject.bind(disk), sync = at("runs/run-1/sync.json"), copy = at("runs/run-1/copy.json");
   disk.files.set(sync, Buffer.from('{"modes":{},"links":{}}'));
   let landed;
   t.mock.method(disk, "putObject", async (key, bytes) => {
@@ -572,8 +570,7 @@ for (const switched of [false, true]) for (const [owner, path, how] of [
   }
 });
 test("a refused list cleanup cannot block undoing a late run file", async t => {
-  const path = "runs/run-1/work/plan.txt", one = await sharedKeep(t, { [path]: "before" }), { disk, store } = one;
-  const put = disk.putObject.bind(disk), remove = disk.deleteObject.bind(disk);
+  const path = "runs/run-1/work/plan.txt", one = await sharedKeep(t, { [path]: "before" }), { disk, store } = one, put = disk.putObject.bind(disk), remove = disk.deleteObject.bind(disk);
   one.account.plant.file("/workspace/" + path, "landed");
   let file, refused = false;
   t.mock.method(disk, "putObject", async (key, bytes) => {
