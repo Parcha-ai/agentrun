@@ -83,7 +83,7 @@ describe('a script written while another runs', { concurrency: 4 }, () => {
       const calls = ['slow first', 'charge first', 'bash second', 'charge second', 'lookup second'];
       assert.deepEqual(w.ran.toSorted(), calls.toSorted(), 'each call once: the held script made none');
       assert.deepEqual(w.gated.toSorted(), calls.toSorted(), 'nor was any of its calls asked about');
-      assert.deepEqual(w.logs.filter((line) => /two scripts are live|declined/.test(line)), []);
+      assert.deepEqual(w.logs.filter((line) => /cannot be told among the live ones|declined/.test(line)), []);
       assert.ok(!JSON.stringify(w.seen[2].input.find((item) => item.call_id === 'call_b')).includes('second'), 'Codex never had the script');
       for (let n = 1; n < w.seen.length; n++) assert.equal(w.repeats(n), 1, `request ${n + 1} opens with all of request ${n}`);
       assert.equal(w.booked, w.seen.length, 'each request is booked');

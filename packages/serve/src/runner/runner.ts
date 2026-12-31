@@ -45,6 +45,8 @@ import { Unanswered } from "../store/postgres/connection.js";
 import { isFinalRunState } from "../store/run-states.js";
 import { markStoreFault, storeFault, type StoreFaultKind } from "../store/fault.js";
 import { FOLDER_SYNC_FAILED } from "../timeline/index.js";
+import { olderWaits } from "../computer-lost.js";
+import { olderPause } from "../workspace/older-computer.js";
 import { closedForGood, COMPUTER_REFUSED_BACKOFF_MS, RUN_COMPUTER_REFUSED_RESUMES, RUN_SELF_CLOSE_RESUMES, RUN_STORE_FAULT_RESUMES, RunDeaths, storeFailedForGood, storeRefused, turnCount } from "./run-death.js";
 import { clearWaitEnded, waitForBrowserWait } from "../browser-wait-ended.js";
 import { clearBrowserHeld } from "../browser-hold.js";
@@ -572,6 +574,8 @@ interface Held {
   /** Its loop's end was a resumed claim's computer refused its start, handed back to try again (computerRefusedBack): its
    *  release waits this long before the run is claimable again. */
   computerBackoffMs?: number;
+  /** Its loop's end was the wait for an earlier claim's computer to end: how long until the next try (olderPause). */
+  olderPauseMs?: number;
   /** Its claim is handed back for this runner's own cause, with no stop asked of its loop: a read with no room for its
    *  answer (ReadsBusy, under READS_BUSY_TRIES), or a run its loop handed back before its harness started (LoopEnd
    *  `unstarted`: no free slot). Cut drain, so it never counts as a Session that closed itself (Claim.selfCloses). */
@@ -1944,6 +1948,14 @@ export function startRunner(options: RunnerOptions): Runner {
       return { end, threw };
     }
     if (shutdown.killed || held.fence.state.lost || (held.fence.state.stopping && held.computerRefused === undefined)) return { end: { state: "interrupted" }, threw };
+    // The computer of an earlier claim has not ended (workspace/older-computer.ts): a wait, never a refused start, so it is
+    // cut drain and counts for nothing. Its own time ends it.
+    if (held.olderPauseMs !== undefined) {
+      emit({ type: "error", runId: claim.runId, step: "older computer", message: `handed back to wait ${Math.round(held.olderPauseMs / 1000)} s for the computer of an earlier claim to end` });
+      held.computerBackoffMs = held.olderPauseMs;
+      held.givenBack = true;
+      return { end, threw };
+    }
     const count = turnCount(claim.selfCloses, computerRefusals.died(claim.runId));
     if (count <= RUN_COMPUTER_REFUSED_RESUMES && !held.passedOnBefore) {
       // Spread by chance, so that runs refused in one second don't all ask again in one.
@@ -2079,7 +2091,7 @@ export function startRunner(options: RunnerOptions): Runner {
       // with neither a death nor a store fault is a Session that closed itself alone, which the turn's next claim counts
       // (selfClosed).
       const died = end.state === "interrupted" ? end.died : undefined;
-      const cut = end.state !== "interrupted" ? undefined : died !== undefined || held.computerBackoffMs !== undefined ? "retry" as const : closedItself ? (held.givenBack ? "drain" as const : "retry" as const) : held.fence.state.stoppedFor === "shutdown" ? "drain" as const : undefined;
+      const cut = end.state !== "interrupted" ? undefined : died !== undefined || (held.computerBackoffMs !== undefined && held.olderPauseMs === undefined) ? "retry" as const : closedItself ? (held.givenBack ? "drain" as const : "retry" as const) : held.fence.state.stoppedFor === "shutdown" ? "drain" as const : undefined;
       if (end.state === "parked") {
         // Renewal replaces held.claim. The binding registered its queue with the object passed to loop.start.
         const wait = waitForBrowserWait(loopClaim, releaseBoundMs(cleanupMs, releaseMarginMs));
@@ -2401,6 +2413,7 @@ export function startRunner(options: RunnerOptions): Runner {
       // comes, a runner's close after it included.
       if (!threw && end.state === "interrupted" && end.byStop === true && (await closesUnder(held))) end = { state: "interrupted" };
       ({ end, threw } = storeFaulted(held, end, threw));
+      if (end.state === "interrupted" && olderWaits(end.computerRefused)) held.olderPauseMs = await olderPause(store.settings, { runId: claim.runId, turn: claim.turn, now: now() }, computerBackoffMs);
       ({ end, threw } = computerRefusedBack(held, end, threw));
       ({ end, threw } = selfClosed(held, end, threw));
       // Finish the first observation under this claim before giving it back.

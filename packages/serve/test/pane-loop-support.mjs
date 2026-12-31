@@ -88,7 +88,7 @@ export const storeTest = nodeTest;
 function localSandbox({ releaseWaits, intervals, metered = false, every, copyLost } = {}) {
   const procs = new Map();
   let next = 0;
-  const made = { count: 0, releasing: 0, released: 0, started: [], startNow: [], workspaces: [], settings: [], lost: [], last: [] };
+  const made = { count: 0, releasing: 0, released: 0, started: [], startNow: [], waitsForOlder: [], workspaces: [], settings: [], lost: [], last: [] };
   const client = {
     async call(method, params) {
       if (method === "process.start") {
@@ -121,6 +121,7 @@ function localSandbox({ releaseWaits, intervals, metered = false, every, copyLos
     // How the pane asked for it: a sandbox not started now is made at the run's first tool call of it
     // (computer-for-claim.ts lazyLaunch), and a pane's commands come from its Codex session, never from a tool call.
     made.startNow.push(deps.startNow === true);
+    made.waitsForOlder.push(deps.waitsForOlder);
     // The folder the sandbox mounts.
     made.workspaces.push(localFolderOf(deps.workspace));
     // The provider settings it was made with (Archil's region among them in Mode 2).

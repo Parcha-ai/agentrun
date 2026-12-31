@@ -83,7 +83,7 @@ test("a script that yielded stays live until the wait that finishes its cell; it
 test("two scripts live at once (a cell still running, and a new exec the model wrote): a nested call is ambiguous until one finishes", () => {
   const { scripts, logged } = read(exec('call_a'), execYielded('call_a'));
   // The model wrote exec B anyway; the proxy saw it, and its line is not in the log yet.
-  assert.deepEqual(scripts.tie('call_b', (id) => logged.has(id)), { kind: 'ambiguous', live: ['call_a', 'call_b'] });
+  assert.deepEqual(scripts.tie('call_b', (id) => logged.has(id)), { kind: 'ambiguous', live: ['call_a', 'call_b'], open: ['1'] });
   // Its line lands: still two.
   scripts.note(exec('call_b'));
   logged.add('call_b');
@@ -125,7 +125,7 @@ test("a script that yielded under an earlier Codex is not live once restored, it
 test("an answer the proxy could not watch to its end counts as a script of its own, never in the log: a nested call is held, or ambiguous, and never falls back to the exec before", () => {
   const { scripts, logged } = read(exec('call_a'), execDone('call_a'), exec('call_b'));
   // B is open and its line is durable; the answer after it was lost.
-  assert.deepEqual(scripts.tie(UNWATCHED, (id) => logged.has(id)), { kind: 'ambiguous', live: ['call_b', UNWATCHED] });
+  assert.deepEqual(scripts.tie(UNWATCHED, (id) => logged.has(id)), { kind: 'ambiguous', live: ['call_b', UNWATCHED], open: [] });
   const alone = read(exec('call_a'), execDone('call_a'));
   assert.deepEqual(alone.tie(UNWATCHED), { kind: 'held', exec: UNWATCHED }, 'held for a line that never comes');
   // The next answer is watched cleanly (nothing announced): the lost one no longer counts.

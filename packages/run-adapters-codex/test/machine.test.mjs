@@ -84,6 +84,26 @@ async function machineAt(t, dir, confine) {
   return { machine, run };
 }
 
+test("a line of Codex's cell log longer than the stderr tail, come in two pieces, is dropped whole and never said; any other long line stays", async (t) => {
+  const machine = await localMachine({ dir: scratch(), proxy: { hooks, tools: [] } })({ ctx: { runId: 'r1' }, model: gatewayHandler(route) });
+  t.after(() => machine.close());
+  /** What a child that writes `first`, then a moment later `second`, is heard to have said. */
+  const said = async (first, second) => {
+    const child = await machine.spawn({ command: process.execPath, args: ['-e', `process.stderr.write(${JSON.stringify(first)}); setTimeout(() => process.stderr.write(${JSON.stringify(second)}), 300)`] });
+    await child.exited;
+    return child.stderrTail();
+  };
+  const long = 'x'.repeat(10_000);
+  const call = 'exec-00000000-0000-4000-8000-000000000001';
+  const cellLine = `2026-12-01T08:00:00.000000Z  INFO codex_otel.trace_safe: event.name="codex.tool_call_received" call_id="${call}" tool_name="lookup" tool_source="code_mode" cell.id="7" extra="${long}`;
+  assert.equal(await said(cellLine, `${long} end-of-the-cell-line"\nthread main panicked\n`), 'thread main panicked\n');
+  assert.equal(machine.cellOf(call), '7', 'the cell its start names is still read');
+  // With no end of its own when the child goes, too.
+  assert.equal(await said(cellLine, `${long} and no newline`), '');
+  const other = await said(`thread main panicked: ${long}`, `${long} the-end\nand then\n`);
+  assert.ok(other.endsWith('x the-end\nand then\n'), JSON.stringify(other.slice(-40)));
+});
+
 test("a session's git never finds a repository above the session, in a parent the model could write", async (t) => {
   const parent = mkdtempSync(join(ROOT, 'ceiling-'));
   execFileSync('git', ['init', '-q', parent]);

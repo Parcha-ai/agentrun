@@ -2041,7 +2041,7 @@ export interface components {
     runs: components["RunSummary"][];
     next_cursor: string | null;
     wake_unreadable?: components["Id"][];
-    scope?: "active" | "review" | "needs_person";
+    scope?: "active" | "review" | "needs_person" | "wake_missed";
     observed_at?: string;
     working?: {
       run_id: string;
