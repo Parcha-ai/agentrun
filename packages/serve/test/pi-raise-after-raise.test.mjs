@@ -2,18 +2,23 @@
 // answer, raises beside it, a later message, a wake. A claim goes by the newest message's turn. A raise at rest changes the
 // cap alone: what the run waits for stands and the model is asked nothing. No key, no network.
 import assert from "node:assert/strict";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
 import { sendCommand } from "../dist/runner/commands.js";
 import { KINDS } from "../dist/runner/journal-kinds.js";
 import { fauxTable } from "./fixtures/faux-table.mjs";
 import { runEntries } from "./goes-on-support.mjs";
-import { agent, serve, withEnv } from "./support.mjs";
+import { agent, scratch, serve, withEnv } from "./support.mjs";
 import { armed, fakeClock, until } from "./trigger-support.mjs";
 
 const FAUX = new URL("./fixtures/faux-wake-ask-priced.mjs", import.meta.url).pathname;
 const FAUX_WEB = new URL("./fixtures/faux-gate-web.mjs", import.meta.url).pathname;
 const ask = (question = "Which region?") => ["ask_person", { question }];
 const write = (path) => ["write", { path, content: `The text of ${path}.` }];
+// Costs enough that no request fits after it under a cap of LITTLE, which has room for one.
+const LONG = ["write", { path: "long.md", content: "A line of text. ".repeat(100) }];
+const LITTLE = 0.11;
 const FETCH = ["web_fetch", { url: "http://public.example/" }];
 const WAKE = ["wake", { action: "set", reason: "Look again.", in_s: 60 }];
 const LOST = { leaseMs: 6_000, renewEveryMs: 500, stopMarginMs: 1_000 };
@@ -50,15 +55,16 @@ function holds(t) {
   return held;
 }
 
-/** A run whose first request its cap refused, raised, and then in `status` as its follow-up's turn, the first of `turns`,
- *  leaves it. */
-async function raisedOnce(t, turns, { harness, status = "input_required", ...options } = {}) {
+/** A run whose first request its cap refused, raised to `to`, and then in `status` as its follow-up's turn, the first of
+ *  `turns`, leaves it. With `first`, the calls its first turn makes under `cap`, which refuses a later request of that turn;
+ *  `meanwhile` acts on the run once it is made. */
+async function raisedOnce(t, turns, { harness, status = "input_required", cap = 0.05, to = 3, first = [], meanwhile, again = false, ...options } = {}) {
   const server = await serve(t, { faux: FAUX, fauxWeb: FAUX_WEB, accounts: true, openSetup: true, ...options });
   const { api, store } = server;
-  const words = `Turns ${JSON.stringify(harness ? turns : [[], ...turns])}`;
+  const words = `Turns ${JSON.stringify(harness ? turns : [first, ...turns])}`;
   const made = await api("POST", "/agents", agent("asker", { instructions: words, tools: ["ask_person", "web_fetch", "wake", "write"], ...(harness ? { harness } : {}), tool_settings: { web_fetch: { permission: "ask" } } }));
   assert.equal(made.status, 201, JSON.stringify(made.body));
-  const run = await api("POST", "/agents/asker/runs", { input: { content: words }, max_cost_usd: 0.05 });
+  const run = await api("POST", "/agents/asker/runs", { input: { content: words }, max_cost_usd: cap });
   assert.equal(run.status, 202, JSON.stringify(run.body));
   const id = run.body.run_id;
   const read = async () => (await api("GET", `/runs/${id}`)).body;
@@ -109,10 +115,20 @@ async function raisedOnce(t, turns, { harness, status = "input_required", ...opt
     assert.deepEqual(await standing(), before);
     assert.equal((await read()).cost.cap_usd, usd);
   };
+  const messages = async () => (await runEntries(store, id)).filter((entry) => entry.kind === "pi.user").map((entry) => JSON.stringify(entry));
+  /** The sum of the run's booked requests, how many went out, and what the run reads as spent. */
+  const booked = async () => {
+    const entries = await runEntries(store, id);
+    const turns = entries.filter((entry) => entry.kind === "runner.turn");
+    const sum = turns.reduce((total, entry) => total + entry.data.bookedUsd, 0);
+    return { sent: entries.filter((entry) => entry.kind === "runner.request").length, booked: turns.length, sum: Number(sum.toFixed(6)), spent: (await read()).cost.usd };
+  };
+  const self = { ...server, id, read, rests, asks, raise, says, answers, texts, wakes, files, ended, raisesAlone, messages, booked };
+  await meanwhile?.(self);
   await rests((now) => now.pending?.kind === "budget", "paused at its cap");
-  assert.equal((await raise(3)).resumed, true);
-  await rests((now) => now.status === status && now.pending?.kind !== "budget", "at rest after the raise");
-  return { ...server, id, read, asks, raise, says, answers, texts, wakes, files, ended, raisesAlone };
+  assert.equal((await raise(to)).resumed, true);
+  await rests((now) => now.status === status && (again ? now.pending?.kind === "budget" && now.cost.cap_usd === to && now.cost.usd > 0 : now.pending?.kind !== "budget"), "at rest after the raise");
+  return self;
 }
 
 test("a raised pi run that rests on a question: each further raise leaves the question and its files, and each answer runs once", { timeout: 180_000 }, async (t) => {
@@ -191,6 +207,58 @@ test("a raised pi run with a wake set: a further raise at its approval leaves th
   const [status, answer, , , charged] = await run.ended();
   assert.deepEqual([status, answer, charged], ["completed", "Turn 3 over.", 0.0003], "one turn, one request");
   assert.equal((await run.read()).wake, undefined);
+});
+
+for (const together of [false, true]) {
+  test(`a raised pi run that rests on an approval, raised again${together ? ", that raise and the yes read by one claim" : ", then given the yes"}: the call runs once and the run finishes`, { timeout: 180_000 }, async (t) => {
+    const log = join(await scratch(t), "calls");
+    withEnv(t, { FAUX_WEB_LOG: log });
+    const held = holds(t);
+    const run = await raisedOnce(t, [[FETCH]], { watchRunnerStore: held.watchRunnerStore });
+    const { pending } = await run.read();
+    assert.equal(pending.kind, "approval", JSON.stringify(pending));
+    if (together) { held.claims = gate(); await run.raise(5); } else await run.raisesAlone(5);
+    assert.equal(existsSync(log), false, "no call before the yes");
+    await sendCommand(run.store, run.id, { kind: "approve", body: { approval: pending.id } });
+    held.release();
+    assert.deepEqual(await run.ended(), ["completed", "Turn 2 over.", 2, 2, 0.0003]);
+    assert.deepEqual(readFileSync(log, "utf8").trim().split("\n"), ["http://public.example/"]);
+    assert.equal((await run.texts()).filter(([, kind]) => kind === "tool_use").length, 1);
+  });
+}
+
+for (const asked of [false, true]) {
+  test(`a pi run sent a message while its first request is out, that turn then refused at its cap, raised${asked ? ", asks its question and is answered" : ""}: the model has each message once, and the run finishes`, { timeout: 180_000 }, async (t) => {
+    const hold = join(await scratch(t), "hold");
+    withEnv(t, { FAUX_HOLD: hold });
+    const run = await raisedOnce(t, [[], asked ? [ask()] : []], { cap: LITTLE, first: [LONG], status: asked ? "input_required" : "completed", meanwhile: async (made) => {
+      await until(() => existsSync(`${hold}.waiting`), 60_000, "the first request out");
+      await made.says("Mind the birds.", "steer");
+      writeFileSync(hold, "");
+    } });
+    if (asked) await run.answers();
+    const [status, answer, messages] = await run.ended();
+    assert.deepEqual([status, answer, messages], ["completed", asked ? "Turn 4 over." : "Turn 3 over.", asked ? 4 : 3]);
+    assert.equal((await run.messages()).filter((text) => text.includes("Mind the birds.")).length, 1);
+    const kinds = (await runEntries(run.store, run.id)).filter((entry) => entry.kind === KINDS.budget || JSON.stringify(entry).includes("Mind the birds.") && entry.kind === "pi.user").map((entry) => entry.kind);
+    assert.deepEqual(kinds, ["pi.user", KINDS.budget], "taken by the turn the cap refused");
+    const { sent, booked, sum, spent } = await run.booked();
+    assert.deepEqual([sent, booked, spent], [asked ? 3 : 2, asked ? 3 : 2, sum]);
+  });
+}
+
+test("a raised pi run that its cap stops again, raised again: it goes on, the first raise said once, each request made and charged once, under the last cap", { timeout: 180_000 }, async (t) => {
+  const run = await raisedOnce(t, [[LONG], [ask()]], { to: LITTLE, again: true });
+  assert.ok((await run.read()).cost.usd <= LITTLE);
+  assert.equal((await run.raise(3)).resumed, true);
+  await run.asks();
+  await run.answers();
+  assert.deepEqual((await run.ended()).slice(0, 3), ["completed", "Turn 4 over.", 4]);
+  const messages = await run.messages();
+  for (const cap of ["$0.11", "$3"]) assert.equal(messages.filter((text) => text.includes(`raised to ${cap}`)).length, 1, `${cap}: ${messages}`);
+  const { sent, booked, sum, spent } = await run.booked();
+  assert.deepEqual([sent, booked, spent], [3, 3, sum]);
+  assert.ok(spent < 3);
 });
 
 test("a raised pi run that finished with a wake set, whose wake asks a question, the answer alone: the run finishes again, that turn made and charged once", { timeout: 240_000 }, async (t) => {
