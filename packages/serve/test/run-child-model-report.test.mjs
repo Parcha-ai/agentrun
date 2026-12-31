@@ -9,6 +9,7 @@ import { journalTarget } from "../dist/runner/run-child-host.js";
 import { ClaimLost } from "../dist/runner/runner.js";
 import { runCostOf } from "../dist/runner/metrics.js";
 import { STEADY_LEASE, until } from "./runner-support.mjs";
+import { serverStoreOnTarget } from "./store-target.mjs";
 import { agent, scratch, serve, whenFree } from "./support.mjs";
 
 test("a child adapter's fenced answer survives its process and the next runner books it once", { timeout: 90000 }, async t => {
@@ -35,6 +36,7 @@ test("a child adapter's fenced answer survives its process and the next runner b
       return journal;
     };
   };
+  await serverStoreOnTarget();
   const { api, store } = await serve(t, {
     faux: new URL("./fixtures/faux-workflow-priced.mjs", import.meta.url).pathname,
     childRuns: {}, watchRunnerStore, watchRunnerLoop: child => { loop = child; },
@@ -104,6 +106,7 @@ async function takeOver(t, { child = true, die = false, repeat = false } = {}) {
     }
   `);
   let first, loop, finished;
+  await serverStoreOnTarget();
   const { api, store } = await serve(t, {
     faux,
     ...(child && { childRuns: {} }),
