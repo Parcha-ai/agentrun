@@ -648,6 +648,7 @@
         "Features.files_from_run",
         "Features.existing_computer",
         "Features.run_files_incomplete",
+        "Features.computer_rest",
         "Features.computer_wait",
         "Features.run_mcp_grants",
         "Features.media_program",
@@ -69403,6 +69404,11 @@
             "description": "Whether a run read's `not_exportable` says `files_incomplete` (Run `not_exportable`). Absent on an earlier server, whose run read says nothing of it.",
             "x-agentrun-serve": "filesfromrun/1"
           },
+          "computer_rest": {
+            "type": "boolean",
+            "description": "Whether a run that has already worked rests where its computer could not be started: it reads `pending` kind `stopped` with `computer_unavailable`, and its next message goes on in the same folder. Absent on an earlier server, where such a run fails.",
+            "x-agentrun-serve": "computerrest/1"
+          },
           "computer_wait": {
             "type": "boolean",
             "description": "Whether a run read says while its turn waits for a computer that was refused (Run `computer_wait`). Absent on an earlier server, whose run fails then.",
@@ -72259,7 +72265,7 @@
                               },
                               "message": {
                                 "type": "string",
-                                "description": "With `reason`: what happened, in words that start with it. Absent on a run whose words are withheld."
+                                "description": "With `reason`: what happened, in words that start with it. With `computer_unavailable`: what happened. Absent on a run whose words are withheld."
                               },
                               "plan_limit": {
                                 "type": "object",
@@ -72392,6 +72398,32 @@
                               "broke_off": {
                                 "const": true,
                                 "description": "The run's turn broke off by itself, and nobody stopped it. Absent when a person or the run's team stopped it, with `reason`, and where the server doesn't know: a turn that another runner took up."
+                              },
+                              "computer_unavailable": {
+                                "type": "object",
+                                "required": [
+                                  "reason"
+                                ],
+                                "properties": {
+                                  "reason": {
+                                    "type": "string",
+                                    "description": "`capacity`, `unreached`, `rate_limited`, `start_refused` or `start_failed`. An open set."
+                                  },
+                                  "provider": {
+                                    "type": "string",
+                                    "description": "With `rate_limited`: the provider whose rate limit it was."
+                                  },
+                                  "status": {
+                                    "type": "integer",
+                                    "description": "With `rate_limited`: 429."
+                                  },
+                                  "spec": {
+                                    "const": true,
+                                    "description": "With `start_refused`: the provider refused the size or the image asked for."
+                                  }
+                                },
+                                "description": "With `broke_off`: the turn's computer could not be started, and why, as a failed run's `error.details` says it.",
+                                "x-agentrun-serve": "computerrest/1"
                               }
                             },
                             "description": "The run's turn was stopped, by a person (POST /runs/{run_id}/stop) or, with `reason`, by its model login, or broke off by itself, with `broke_off` (status input_required, state idle): it waits for a message, which starts its next turn. The run.needs_input webhook names the same kind.",
@@ -76330,7 +76362,7 @@
                 "description": "When it is asked for again, at the earliest."
               }
             },
-            "description": "On the run read alone, never a list's: the run's turn waits for a computer its provider would not start just now. The run reads `working` and nobody has anything to do: it goes on where it was once it has one. It is asked for three times more, after about 30, 60 and 120 seconds. Then the run fails, or, where it has set a wake on itself, rests until that wake or a message. Absent at any other time.",
+            "description": "On the run read alone, never a list's: the run's turn waits for a computer its provider would not start just now. The run reads `working` and nobody has anything to do: it goes on where it was once it has one. It is asked for three times more, after about 30, 60 and 120 seconds. Then the run fails, or, where it has worked in its folder before or has set a wake on itself, rests until a message or that wake. Absent at any other time.",
             "x-agentrun-serve": "computerwait/1"
           },
           "one_file_system": {
@@ -77169,7 +77201,7 @@
                   },
                   "message": {
                     "type": "string",
-                    "description": "With `reason`: what happened, in words that start with it. Absent on a run whose words are withheld."
+                    "description": "With `reason`: what happened, in words that start with it. With `computer_unavailable`: what happened. Absent on a run whose words are withheld."
                   },
                   "plan_limit": {
                     "type": "object",
@@ -77290,6 +77322,32 @@
                   "broke_off": {
                     "const": true,
                     "description": "The run's turn broke off by itself, and nobody stopped it. Absent when a person or the run's team stopped it, with `reason`, and where the server doesn't know: a turn that another runner took up."
+                  },
+                  "computer_unavailable": {
+                    "type": "object",
+                    "required": [
+                      "reason"
+                    ],
+                    "properties": {
+                      "reason": {
+                        "type": "string",
+                        "description": "`capacity`, `unreached`, `rate_limited`, `start_refused` or `start_failed`. An open set."
+                      },
+                      "provider": {
+                        "type": "string",
+                        "description": "With `rate_limited`: the provider whose rate limit it was."
+                      },
+                      "status": {
+                        "type": "integer",
+                        "description": "With `rate_limited`: 429."
+                      },
+                      "spec": {
+                        "const": true,
+                        "description": "With `start_refused`: the provider refused the size or the image asked for."
+                      }
+                    },
+                    "description": "With `broke_off`: the turn's computer could not be started, and why, as a failed run's `error.details` says it.",
+                    "x-agentrun-serve": "computerrest/1"
                   }
                 },
                 "description": "The run's turn was stopped, by a person (POST /runs/{run_id}/stop) or, with `reason`, by its model login, or broke off by itself, with `broke_off` (status input_required, state idle): it waits for a message, which starts its next turn. The run.needs_input webhook names the same kind.",
@@ -80169,7 +80227,7 @@
                   },
                   "message": {
                     "type": "string",
-                    "description": "With `reason`: what happened, in words that start with it. Absent on a run whose words are withheld."
+                    "description": "With `reason`: what happened, in words that start with it. With `computer_unavailable`: what happened. Absent on a run whose words are withheld."
                   },
                   "plan_limit": {
                     "type": "object",
@@ -80302,6 +80360,32 @@
                   "broke_off": {
                     "const": true,
                     "description": "The run's turn broke off by itself, and nobody stopped it. Absent when a person or the run's team stopped it, with `reason`, and where the server doesn't know: a turn that another runner took up."
+                  },
+                  "computer_unavailable": {
+                    "type": "object",
+                    "required": [
+                      "reason"
+                    ],
+                    "properties": {
+                      "reason": {
+                        "type": "string",
+                        "description": "`capacity`, `unreached`, `rate_limited`, `start_refused` or `start_failed`. An open set."
+                      },
+                      "provider": {
+                        "type": "string",
+                        "description": "With `rate_limited`: the provider whose rate limit it was."
+                      },
+                      "status": {
+                        "type": "integer",
+                        "description": "With `rate_limited`: 429."
+                      },
+                      "spec": {
+                        "const": true,
+                        "description": "With `start_refused`: the provider refused the size or the image asked for."
+                      }
+                    },
+                    "description": "With `broke_off`: the turn's computer could not be started, and why, as a failed run's `error.details` says it.",
+                    "x-agentrun-serve": "computerrest/1"
                   }
                 },
                 "description": "The run's turn was stopped, by a person (POST /runs/{run_id}/stop) or, with `reason`, by its model login, or broke off by itself, with `broke_off` (status input_required, state idle): it waits for a message, which starts its next turn. The run.needs_input webhook names the same kind.",

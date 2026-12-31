@@ -40,7 +40,7 @@ import { raiseFollowUpId, windDownOf } from "../run-view.js";
 import { saysCause } from "../end-evidence.js";
 import { type PassingRefusal, passingRefusal } from "../computer-capacity.js";
 import { olderStaysEndMessage, olderWaits } from "../computer-lost.js";
-import { computerStartRefused, errorOfRow } from "../run-failure.js";
+import { computerNotStarted, computerStartRefused, errorOfRow } from "../run-failure.js";
 import { RUN_COMPUTER_REFUSED_RESUMES } from "./run-death.js";
 import { raisedAllowancesOf, runLimitsOf, type RunLimits } from "../run-limits.js";
 import { claimAbsorbed } from "../absorbed.js";
@@ -187,7 +187,7 @@ import type { ScriptComputer } from "../workspace/run-tools.js";
 import { journalSessions } from "./sessions.js";
 import { saidInMoney } from "../host-cap.js";
 import { SERVER_NOTE_LABEL, allowanceRefusal, allowanceRoomOf, CAP_TOLERANCE, capReachOf, centsMoney, DECISION_SESSION, EndReports, FIT_TOLERANCE, freeLimitNearest, freeRequestsIn, freeWrapUpDue, freeWrapUpWords, localRequestsIn, noteFor, OVER_CAP_END, overCapEnd, overCapOf, paidRefusal, type PricedRequest, requestFigures, roomLeftUsd, runCap, SPEND_CAP_REACHED, typicalCost, typicalForWork, workNeedsFor, wrapUpWords, type RunCap, type RunCapOptions, type RunDecisions, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
-import { everLed, everWoke, goesOnAfter, mayOpenAgain, pauseTakesWakes, startsTurn, wokenInVain } from "../going-on.js";
+import { everLed, everWoke, goesOnAfter, mayOpenAgain, pauseTakesWakes, startsTurn, wokenInVain, workedBefore } from "../going-on.js";
 import { PORT_PROVIDER, portModels, type PortModels, refusedForItsWindow, tierProvider } from "../port-models.js";
 
 /** The run's cap's config, as its spec gives it: the kernel runCap's options but its sessions (the loop's own), and
@@ -222,7 +222,7 @@ import { LEARNED_CARD_FIELDS, LEARNED_WORKFLOW_TOOL, learnedCardCovers, learnedC
 import { failedRecord, LEARNED_ALLOWED, LEARNED_NODES, learnedCallRan, refusedRecord } from "../learned-nodes.js";
 import { warnHoldShort, warnNoUsage } from "../print.js";
 import { stepNow } from "../step-marks.js";
-import { type FeedbackData, feedbackOf, pendingFeedbackOf } from "./feedback-round.js";
+import { type FeedbackData, feedbackOf, jobEndOpen, pendingFeedbackOf } from "./feedback-round.js";
 import { servedAnswerOf, servedAnswerText, WORKFLOW_FIRST, WORKFLOW_FIRST_CALL, type WorkflowFirst, type WorkflowFirstData, type WorkflowRevise } from "./workflow-first.js";
 import type { Withheld } from "./learning-served.js";
 import { unsentWhile } from "./unsent-models.js";
@@ -2271,9 +2271,25 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
 
   /** Whether the turn's tries for a refused computer are used up before this claim (runner.ts computerRefusedBack). */
   const triesUsed = (claim: Claim): boolean => (claim.selfCloses ?? 0) >= RUN_COMPUTER_REFUSED_RESUMES;
-  /** The end of a turn whose computer was refused past those tries, in a run that wakes itself. */
+  /** Whether a run whose computer could not be started, in `words`, rests: it has worked in its folder before, or it wakes
+   *  itself and the refusal passes. */
+  const restsWithout = (words: string, entries: Awaited<ReturnType<typeof entriesOf>>): boolean =>
+    workedBefore(entries) ? computerNotStarted(words) || olderStaysEndMessage(words) !== undefined
+      : everWoke(entries) && (passingRefusal(words) !== undefined || olderStaysEndMessage(words) !== undefined);
+  /** The end of a turn that rests so. */
   const noComputerEnd = (summary: string, entries: Awaited<ReturnType<typeof entriesOf>>): EndData =>
     ({ ...leftToWakes({ state: "stopped", outcome: "stopped", summary }, entries), byItself: true, noComputer: true });
+
+  /** Whether pi's open turn in `conversation` is cut in its own record, before a session is there to go on with it: within
+   *  STOPPED_TURN_CUT_MS, and not once the claim is over. */
+  const cutInTime = async (conversation: Conversation): Promise<boolean> => {
+    let bound: NodeJS.Timeout | undefined;
+    const late = new Promise<false>((resolve) => (bound = setTimeout(() => resolve(false), STOPPED_TURN_CUT_MS)));
+    const gone = new Promise<false>((resolve) => (deps.signal.aborted ? resolve(false) : deps.signal.addEventListener("abort", () => resolve(false), { once: true })));
+    const cut = await Promise.race([conversation.abort(context).then(() => true, () => false), late, gone]);
+    clearTimeout(bound);
+    return cut;
+  };
 
   async function run(claim: Claim): Promise<LoopEnd> {
     const claimedAt = Date.now();
@@ -2617,15 +2633,27 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // So too, whatever woke the run, while the computer of an earlier claim has not ended (computer-lost.ts
           // olderWaits): the run waits for it.
           const waits = olderWaits(said(error));
-          // Past the time of that wait, or the tries for a refused one, a run that wakes itself rests, and its next wake
-          // asks again.
-          const over = passing !== undefined ? triesUsed(claim) : olderStaysEndMessage(said(error)) !== undefined;
+          const triedAgain = passing !== undefined || (claim.from === "running" && computerStartRefused(said(error)));
+          // Past the time of that wait, or the tries for a refused one, a run that worked before or wakes itself rests, and
+          // its next message or wake asks again.
+          const over = triedAgain ? triesUsed(claim) : !waits;
           if (over && !stopReason && !gate.sealed && !deps.signal.aborted) {
             await Promise.all([...opening.phaseWrites]);
             const entries = await entriesOf(gate.journal, ROOT_CONVERSATION_ID, context);
-            if (everWoke(entries)) return await writeEnd(harness, await harness.root(context), gate, noComputerEnd(said(error), entries), []);
+            // A turn whose end was kept for its learning has ended: that end stands, at its time, and the learning is left.
+            // pi's open request of it is cut first: the next message's claim would go on with it.
+            if (jobEndOpen(entries)) {
+              const root = await harness.root(context);
+              if (reflectionOpen((await harness.inspect(context)).submissions) && !(await cutInTime(root))) {
+                await interrupted("the learning its end leaves could not be cut");
+                return { state: "interrupted", uncut: true };
+              }
+              const { end, failedWith, endedAt } = await jobEndKept(gate.journal, root.id, context);
+              return await writeEnd(harness, root, gate, end, [], [], failedWith, endedAt);
+            }
+            if (restsWithout(said(error), entries)) return await writeEnd(harness, await harness.root(context), gate, noComputerEnd(said(error), entries), []);
           }
-          if (!stopReason && !gate.sealed && !deps.signal.aborted && (waits || passing !== undefined || (claim.from === "running" && computerStartRefused(said(error))))) {
+          if (!stopReason && !gate.sealed && !deps.signal.aborted && (waits || triedAgain)) {
             await Promise.all([...opening.phaseWrites]);
             await interrupted(waits ? "its last computer has not ended yet" : "its computer could not be started");
             return { state: "interrupted", computerRefused: said(error) };
@@ -4188,11 +4216,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             // pi's open turn is cut in its own record first, as a stop of its session cuts it: left there, the next message's
             // claim would go on with it (Reopened, below). The session's tools and models are not there yet, so nothing of
             // the turn can run meanwhile. Not cut in time, the end is not written over it: a later claim cuts it.
-            let bound: NodeJS.Timeout | undefined;
-            const late = new Promise<false>((resolve) => (bound = setTimeout(() => resolve(false), STOPPED_TURN_CUT_MS)));
-            const isCut = await Promise.race([stopped.abort(context).then(() => true, () => false), late, gone.then(() => false)]);
-            clearTimeout(bound);
-            if (!isCut) {
+            if (!(await cutInTime(stopped))) {
               const end = await interrupted("the turn its stop ends could not be cut");
               return deps.signal.aborted ? end : { state: "interrupted", uncut: true };
             }
@@ -5144,7 +5168,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           }
           if (cutOff) data = { state: "failed", summary: `a tool call faulted on every restart: ${cutOff}`, cause: "internal" };
           else if (over) data = { state: "failed", summary: over, cause: "limit" };
-          else if (stoppedBy && passingRefusal(stoppedBy.refuse) !== undefined && everWoke(settledEntries)) data = noComputerEnd(stoppedBy.refuse, settledEntries);
+          else if (stoppedBy && restsWithout(stoppedBy.refuse, settledEntries)) data = noComputerEnd(stoppedBy.refuse, settledEntries);
           else if (stoppedBy) data = { state: "failed", summary: stoppedBy.refuse, cause: stoppedBy.ends === "platform" ? "platform" : "refused" };
           else if (keyRefused && !refused && !loopStop.snapshot.reason) {
             // The turn is over and the run is not, as after a person's stop: the next message, with its new key, goes on.

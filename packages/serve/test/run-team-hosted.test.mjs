@@ -20,6 +20,7 @@ import { isMessageRow } from "../dist/timeline/index.js";
 import { mintSecret } from "../dist/standard-webhooks.js";
 import { openStore } from "../dist/store/index.js";
 import { waitOverLine, workerWaitsLine } from "../dist/wake-run.js";
+import { fakeDesktopProvider } from "./computer-live-support.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { raw, serverStoreOnTarget } from "./store-target.mjs";
 import { agent, follow, scratch, serve, startInProcessRunner, withEnv } from "./support.mjs";
@@ -30,8 +31,9 @@ const answers = (status, body) => (res) => res.writeHead(status, { "content-type
 
 /** A server whose starts and messages go to a host that takes them, each through the API, unless `host.no` answers.
  *  `starts`: what the host says with every start it makes. `faux` null: the real models' way, over the env's gateway.
- *  `more`: tools the lead and its worker have besides; `runKeys`: a start may hand its run their keys. */
-async function hosted(t, { env = {}, faux = FAUX_TEAM, tools: its = ["ask_person"], starts = {}, leadCap, leadHeaders = {}, workspace = true, runKeys, more = [], openStore } = {}) {
+ *  `more`: tools the lead and its worker have besides; `runKeys`: a start may hand its run their keys. `computer`: both
+ *  agents' own; `serves`: more of the server's options. */
+async function hosted(t, { env = {}, faux = FAUX_TEAM, tools: its = ["ask_person"], starts = {}, leadCap, leadHeaders = {}, workspace = true, runKeys, more = [], openStore, computer, serves = {} } = {}) {
   const dir = await scratch(t);
   const log = join(dir, "log.ndjson");
   const sealKey = randomBytes(32);
@@ -61,11 +63,11 @@ async function hosted(t, { env = {}, faux = FAUX_TEAM, tools: its = ["ask_person
   };
   const clock = fakeClock(new Date().toISOString());
   const data = join(dir, "agents");
-  const options = { data, openStore, runKeys, triggerClock: clock, faux: faux ?? undefined, childRuns: {}, apiOnly: workspace, launchHook: { url: hook.url, secret: mintSecret() }, tokens: [{ id: "host", token }], workspaceTokens: workspace ? ["host"] : [] };
+  const options = { data, openStore, runKeys, triggerClock: clock, faux: faux ?? undefined, childRuns: {}, apiOnly: workspace, launchHook: { url: hook.url, secret: mintSecret() }, tokens: [{ id: "host", token }], workspaceTokens: workspace ? ["host"] : [], ...serves };
   let server = await (up = serve(t, options));
   const api = (method, path, body, extra) => server.api(method, path, body, { ...headers, ...extra });
   for (const [id, tools, agents] of [["w1", [...its, ...more]], ["lead", ["team", "wake", "ask_person", ...more], ["w1"]]]) {
-    const made = await api("POST", "/agents", agent(id, { tools, ...(agents ? { tool_settings: { team: { agents } } } : {}) }));
+    const made = await api("POST", "/agents", agent(id, { tools, ...(computer ? { computer } : {}), ...(agents ? { tool_settings: { team: { agents } } } : {}) }));
     assert.equal(made.status, 201, JSON.stringify(made.body));
   }
   const run = await api("POST", "/agents/lead/runs", { input: { content: "Calls []" }, ...starts, max_cost_usd: leadCap }, leadHeaders);
@@ -480,6 +482,40 @@ test("a refused start tried again counts as open and against the cap before it i
   await at.tick(LAUNCH_HOOK_LATE_START_MS + 60_000);
   assert.match((await at.listed("a")).state, /^ended: did not start: its host took it/);
   assert.equal((await start("b", 6)).name, "b");
+});
+
+for (const stopped of [false, true]) test(`a lead's message to a worker that rests for want of a computer ${stopped ? "and that a person stopped as it waited opens nothing" : "opens it through its host, once, and is read once"}`, { timeout: 240_000 }, async (t) => {
+  const provider = await fakeDesktopProvider({ resources: { cpus: 2, memoryMb: 4096 } }).load();
+  let none;
+  const create = async (spec, context) => (none && context.requestId.includes(none) ? { ok: false, error: { code: "limit", message: "none free" } } : await provider.create(spec, context));
+  const at = await hosted(t, { computer: { kind: "desktop", provider: "e2b" }, env: { E2B_API_KEY: "fake-test-key" }, serves: { computers: { load: async () => ({ ...provider, create }) }, runnerTiming: { computerBackoffMs: stopped ? 60_000 : 5 } } });
+  const work = `Calls ${JSON.stringify([["team", { action: "list" }]])}`;
+  const a = await at.worker("a", work);
+  await follow(at.api, a, ["completed"], { deadlineMs: 60_000 });
+  const page = async () => (await at.api("GET", `/runs/${a}`)).body;
+  const write = async (words, n) => {
+    await at.call({ action: "message", name: "a", content: `${words} ${work}` });
+    await until(async () => (await at.tick(), at.sent("message").length === n), 60_000, `handed ${n}`);
+    await Promise.all(at.host.asks);
+  };
+  none = a;
+  await write("Once more.", 1);
+  if (stopped) {
+    await until(async () => (await page()).computer_wait, 60_000, "it waits for its computer");
+    assert.equal((await at.api("POST", `/runs/${a}/stop`)).body.stopped, true);
+  }
+  await until(async () => (await at.store.runs.get(a)).state === "stopped", 90_000, "it rests");
+  assert.deepEqual((await page()).pending.computer_unavailable, stopped ? undefined : { reason: "capacity" });
+  none = undefined;
+  const times = async (words) => (await at.told(a)).join("\n").split(words).length - 1;
+  if (stopped) {
+    assert.equal(await at.call({ action: "message", name: "a", content: `And again. ${work}` }), "team: a was stopped: only its person opens it again.");
+    await at.tick();
+    return assert.deepEqual([at.sent("message").length, (await at.store.runs.get(a)).state, await times("And again.")], [1, "stopped", 0]);
+  }
+  await write("And again.", 2);
+  await follow(at.api, a, ["completed"], { deadlineMs: 90_000 });
+  assert.deepEqual([at.host.taken.map(([, status]) => status), await times("Once more."), await times("And again.")], [[202, 202, 202], 1, 1]);
 });
 
 test("a message to a worker that asks its person is held by the host's word and handed again", { timeout: 200_000 }, async (t) => {

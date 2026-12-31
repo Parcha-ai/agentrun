@@ -38,6 +38,12 @@ export const everWoke = (entries: readonly Row[]): boolean => [...toolCalls(entr
  *  (team-workers.ts teamWake). */
 export const everLed = (entries: readonly Row[]): boolean => [...toolCalls(entries, TEAM_TOOL).args.values()].some((args) => isObject(args) && args.action === "start");
 
+/** Whether an earlier turn of the run ended after it had a computer, so that its folder holds what that turn left. */
+export function workedBefore(entries: readonly Row[]): boolean {
+  const made = entries.findIndex(({ kind }) => kind === KINDS.computerMade);
+  return made >= 0 && entries.slice(made + 1).some(({ kind }) => kind === KINDS.end);
+}
+
 /** A provider's words that a budget, a credit or a quota is used up, whatever status they come with. */
 const USED_UP = /\b(?:budget|credits?|quota|billing|insufficient[_ ](?:funds|balance|quota)|spend(?:ing)? limit|usage limit)\b/i;
 /** Never "connection refused": the network's words. */

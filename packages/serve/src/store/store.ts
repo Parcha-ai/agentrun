@@ -1503,7 +1503,7 @@ export interface Triggers {
   teamAtHost(): Promise<FiringRow[]>;
   /** The lead's news was recorded or suppressed. Leave the host's receipt intact. */
   teamWindowSeen(triggerId: string, key: string, startBy: number): Promise<void>;
-  /** Whether the wake `id` may open run `runId` at an end that broke off, or as it is paused idle (own-wake.ts opensAt): the opening write asks again. */
+  /** Whether the wake `id`, or the lead's message, may open run `runId` at an end that broke off, or a wake as it is paused idle (own-wake.ts opensAt): the opening write asks again. */
   opensEnd(id: string, runId: string): Promise<boolean>;
   /** Whether run `runId`, stopped by its host or by its spent model key and by no person, leaves to its host whether a wake
    *  of its own goes on with it (own-wake.ts hostSays). */

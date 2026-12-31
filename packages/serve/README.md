@@ -9863,9 +9863,10 @@ chance. The timeline line that says so also records the refusal, so the claims a
 the model: a refusal costs no further model request. The turn then goes on from what is written, and the
 call that waited is told that nothing of it was done.
 
-The fourth refused start in a turn ends it. A run that never set a wake on itself fails, `computer_unavailable` in the
-server's words. One that did rests instead: its turn reads as broken off, its wakes stand, and its next wake or message
-opens it. That end is not one of the three wakes in a row that gave no answer. The messages still waiting at it are
+The fourth refused start in a turn ends it. A run that has not worked on a computer before and never set a wake on itself
+fails, `computer_unavailable` in the server's words. Any other rests instead: its turn reads as broken off, with
+`computer_unavailable` in its `pending`, its wakes stand, and its next wake or message opens it, in the same folder. A run
+that has worked before rests as well where its computer's start is refused for good, or its folder can't be reached for it. That end is not one of the three wakes in a row that gave no answer. The messages still waiting at it are
 refused, so none of them starts the tries again. A wake of the run's own that waits then, and a team's message, are told
 with the message or wake that opens the run next, and until then the wake's own row says that the run was not told. Of a
 wake that comes by the clock only the newest message is kept, besides one that tells of other wakes too. A message is

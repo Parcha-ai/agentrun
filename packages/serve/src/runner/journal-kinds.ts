@@ -631,7 +631,7 @@ export interface EndData {
   /** On a stopped end: the turn broke off by itself, or reached its model login's plan limit, seen by the claim that ran it,
    *  and nobody stopped it: a wake the run set on itself may open it (store/own-wake.ts opensAt). Absent: not known, so none. */
   readonly brokeOff?: true;
-  /** With `brokeOff`: the turn ended as its computer was refused, past its tries. It is no wake that got no answer. */
+  /** On a stopped end: the turn ended as its computer could not be started, past its tries. It is no wake that got no answer. */
   readonly noComputer?: true;
   /** On a stopped end: the turn broke off by itself, seen by the claim that ran it, and nobody stopped it, whether or not a wake
    *  may open it (`brokeOff`): what the run's read says (store-view.ts). Absent: not known. */

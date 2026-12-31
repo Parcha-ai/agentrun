@@ -1209,6 +1209,8 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
       run_files_incomplete: true,
       /** The run read says while the run's turn waits for a computer its provider refused (`computer_wait`). */
       computer_wait: true,
+      /** A run that has already worked rests where its computer could not be started (`pending` `computer_unavailable`). */
+      computer_rest: true,
       run_mcp_grants: true,
       media_program: false,
       inline_media_program: false,
