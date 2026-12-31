@@ -387,6 +387,8 @@ for (const harness of ["goose", "cursor"]) {
  *  browser computer's, which nothing of such a run may reach. */
 async function planeRun(t, harness, table, tools, instructions = undefined) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-browser-plane-"));
+  // The first ending given, so the last to run: the run's browser writes its log there until the run has ended.
+  endsWith(t, () => rmSync(dir, { recursive: true, force: true }));
   const log = join(dir, "browser.jsonl");
   writeFileSync(log, "");
   const prior = process.env.FAUX_BROWSER_LOG;
@@ -394,8 +396,6 @@ async function planeRun(t, harness, table, tools, instructions = undefined) {
   t.after(() => (prior === undefined ? delete process.env.FAUX_BROWSER_LOG : (process.env.FAUX_BROWSER_LOG = prior)));
   const page = await fakeAxPage();
   t.after(() => page.close());
-  // The first ending given, so the last to run: the run's browser writes its log there until the run has ended.
-  endsWith(t, () => rmSync(dir, { recursive: true, force: true }));
   const record = { created: [], released: [], connects: 0 };
   const claim = await cliClaim(t, harness, `${page.url}?${SIGNED}`, record, tools, instructions, table, {
     computer: null, plane: { browser: "kernel" }, keys: { KERNEL_API_KEY: fake("kernel") }, env: { [FAUX_ENV]: FAUX_MODEL, [FAUX_BROWSER_ENV]: FAUX_BROWSER },
