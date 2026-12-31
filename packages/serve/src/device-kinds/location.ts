@@ -4,6 +4,8 @@ import { type DeviceKindSpec, isTime, unknownField } from "./kind.js";
 
 /** The tool that reads the newest place while it is shared (live-place-tool.ts). */
 export const LIVE_TOOL = "person_location";
+/** The longest one call of it waits. */
+export const WAIT_MOST_S = 60;
 const ACCURACY_MAX = 10_000_000;
 const ROUNDED_M = 1000;
 const AHEAD_MS = 120_000;
@@ -58,9 +60,8 @@ export const location: DeviceKindSpec<{ exact?: true; live?: true }> = {
     return finer && { field: finer, reason: "not_allowed" };
   },
   line: (given, asked) => {
-    const { latitude, longitude, accuracy_m, at } = given as Place;
-    // Rounded numbers are never better than their rounding, whatever the device said of its own.
-    const within = Math.round(rounded(latitude) && rounded(longitude) ? Math.max(accuracy_m, ROUNDED_M) : accuracy_m);
+    const { latitude, longitude, at } = given as Place;
+    const within = Math.round(withinOf(given));
     const age = Date.now() - Date.parse(at);
     return `where they were at ${at}: latitude ${latitude}, longitude ${longitude}, within about ${within} m`
       + (given.live === true && age > OLD_MS ? `. It is their last known place, from ${ago(age)}, so they may be elsewhere now` : "")
@@ -68,6 +69,9 @@ export const location: DeviceKindSpec<{ exact?: true; live?: true }> = {
   },
   stays: "where a person is",
 };
+
+/** Within how many metres a place is. Rounded numbers are never better than their rounding, whatever the device said of its own. */
+export const withinOf = (given: Record<string, unknown>): number => (isExact(given) ? (given.accuracy_m as number) : Math.max(given.accuracy_m as number, ROUNDED_M));
 
 /** Whether a place's numbers are finer than about a kilometre. */
 export const isExact = (given: Record<string, unknown>): boolean => !rounded(given.latitude as number) || !rounded(given.longitude as number);
