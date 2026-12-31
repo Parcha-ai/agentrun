@@ -59,7 +59,7 @@ interface RunCommandDeps<Handed> extends MessageGuards {
   serverSecrets(): readonly string[];
   readonly keyedMessage: ReturnType<typeof createIdempotency>["keyedMessage"];
   apiOnly(): boolean | undefined;
-  readonly triggers: Pick<Triggers, "handedMessage" | "restWakes" | "leadGoesOn">;
+  readonly triggers: Pick<Triggers, "handedMessage" | "restWakes" | "personWrote">;
   readonly targets: Pick<TriggerTargets, "message">;
   bodyOf(req: IncomingMessage): Promise<Json>;
   byHost(req: IncomingMessage): boolean;
@@ -522,7 +522,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
       });
       const { mode, messageId, acknowledgement } = await write(1);
       // Written, and by a person: a trigger's or a wake's went its own way above.
-      if (runTeams(env)) await triggers.leadGoesOn(run.id);
+      await triggers.personWrote(run.agentId, run.id, runTeams(env));
       return acknowledgement ?? acknowledge(mode, messageId, snapshot ?? await runStatusState(run.id));
     }, turn === undefined ? undefined : "message").catch((error: unknown) => { throw versioned ? reasoned(error) : error; });
     return send(res, answer.status, answer.body, answer.headers);
