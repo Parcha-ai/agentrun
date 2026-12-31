@@ -700,8 +700,7 @@ for (const [name, subject] of Object.entries(HELPED)) {
   });
 }
 
-/** The run lost to its runner while its turn works, and the next runner held where its session is open, its terminals are
- *  back and nothing drives the turn yet: `go` lets it on. */
+/** The run lost to its runner as its turn works, the next one held with its session open and nothing driving it: `go`. */
 async function takenOver(t, { server: { store, data }, id }) {
   const { epoch } = await store.runs.get(id);
   const [held, go] = [Promise.withResolvers(), Promise.withResolvers()];
@@ -728,13 +727,15 @@ async function takenOver(t, { server: { store, data }, id }) {
 }
 
 for (const [name, subject] of Object.entries(SUBJECTS)) {
-  test(`${name}: a turn that works as its run is lost goes on with the next runner when nobody stops it`, { timeout: 300_000, skip: subject.skip }, async (t) => {
+  for (const says of [undefined, "say 7"]) test(`${name}: a turn that works as its run is lost goes on with the next runner when nobody stops it${says ? ", with a message sent meanwhile" : ""}`, { timeout: 300_000, skip: subject.skip }, async (t) => {
     const talk = await talking(t, subject);
     await talk.begins("drop 2");
     const posted = await talk.posted();
     const go = await takenOver(t, talk);
+    if (says) assert.equal((await talk.api("POST", "/messages", { content: says }).finally(() => pause(1_500))).status, 202);
     go();
     await until(async () => (await talk.posted()) > posted, "the model asked again", 60_000);
+    if (says) await talk.answered(says).then(() => once2(talk, says));
   });
 
   test(`${name}: a stop from the run's page while the next runner takes its turn up ends that turn, and the message after it is answered`, { timeout: 300_000, skip: subject.skip }, async (t) => {

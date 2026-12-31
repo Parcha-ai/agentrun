@@ -283,8 +283,7 @@ export function createTurnMessages(live: {
     tookNow(ids.filter((id) => !stoppedWith.has(id)));
     return left;
   };
-  /** What a stop now would give back: with no request of the turn yet, what its session has or was handed and nobody but a
-   *  person wrote, as far as this claim knows (TurnRecordData.givenBack). */
+  /** What a stop now would give back (TurnRecordData.givenBack): a person's messages that no request of the turn had. */
   const stopLeaves = (always = false): readonly string[] => {
     const others = (id: string): boolean => {
       const steer = cliSteers.get(id);
