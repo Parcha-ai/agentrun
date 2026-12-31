@@ -2,7 +2,9 @@
 // is copied (runPart), the copy begun in a new computer (copyIn), gone on with in one the run comes back to (comeBack),
 // and the list of what the run last had in common with the disk, kept after every save so that it is at hand at the next
 // claim. The list is the server's own: read back, it is taken whole or not at all, and with none the run deletes nothing.
+import { posix } from "node:path";
 import { type ComputerClient, fail, type FileEntry, folderPathProblem, FolderSync, ok, type Result, type SyncKnown, WORKSPACE } from "@parcha/agentrun-computer";
+import { besideOf, besideStore } from "./beside.js";
 import { ownWords } from "./provider-error-words.js";
 import { backOf, besideName, type DiskNow, type Had, type Held, type Here, nothingHad, type OnDisk, ownChangesStore, sameBytes, type Shared as SharedEntry } from "./own-changes.js";
 import { type FolderStore, holdSynced, type Pulled, pulledBy, pullFolder, type PushFigures, putInto, type StoredEntry, type StoredFolder, storedFolder } from "./synced-folder.js";
@@ -64,7 +66,7 @@ export interface HadList {
   write(list: string): Promise<void>;
   remove?(): Promise<void>;
 }
-type Listed = { readonly v: 1; readonly known: SyncKnown; readonly files: readonly (readonly [string, Held])[]; readonly dirs: readonly string[]; readonly meta: Had["meta"] };
+type Listed = { readonly v: 1; readonly known: SyncKnown; readonly files: readonly (readonly [string, Held])[]; readonly dirs: readonly string[]; readonly meta: Had["meta"]; readonly beside?: readonly (readonly [string, string])[] };
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 const isCount = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value >= 0;
@@ -77,9 +79,10 @@ export function readList(value: unknown, takes: (path: string) => boolean): { re
   const at = (path: unknown): path is string => typeof path === "string" && folderPathProblem(path) === undefined && takes(path);
   const entries = value.known.entries.every((one: unknown) => Array.isArray(one) && at(one[0]) && isRecord(one[1]) && ["file", "dir", "symlink"].includes(one[1].type as string) && isCount(one[1].size) && isCount(one[1].mtimeMs) && isCount(one[1].mode) && (one[1].target === undefined || typeof one[1].target === "string"));
   const files = value.files.every((one: unknown) => Array.isArray(one) && at(one[0]) && isRecord(one[1]) && isCount(one[1].size) && typeof one[1].sum === "string" && (one[1].mark === undefined || typeof one[1].mark === "string"));
-  if (!entries || !files || !value.dirs.every(at) || !Object.entries(modes).every(([path, mode]) => at(path) && isCount(mode)) || !Object.entries(links).every(([path, target]) => at(path) && typeof target === "string")) return undefined;
+  const beside = value.beside === undefined || (Array.isArray(value.beside) && value.beside.every((one: unknown) => Array.isArray(one) && at(one[0]) && at(one[1])));
+  if (!entries || !files || !beside || !value.dirs.every(at) || !Object.entries(modes).every(([path, mode]) => at(path) && isCount(mode)) || !Object.entries(links).every(([path, target]) => at(path) && typeof target === "string")) return undefined;
   const list = value as unknown as Listed;
-  return { known: list.known, had: { files: new Map(list.files), dirs: new Set(list.dirs), meta: list.meta } };
+  return { known: list.known, had: { files: new Map(list.files), dirs: new Set(list.dirs), meta: list.meta, beside: new Map(list.beside) } };
 }
 
 const said = (what: string, error: { readonly code?: string; readonly message: string }): Error => Object.assign(ownWords(`the agent's folder ${what}: ${error.message}`), error.code ? { code: error.code } : {});
@@ -92,7 +95,7 @@ async function recorded(folder: FolderSync, { had, list, takes }: Shared): Promi
     const known = folder.known();
     const ours = <T>(record: Readonly<Record<string, T>>): Record<string, T> => Object.fromEntries(Object.entries(record).filter(([path]) => takes(path)));
     // A link or a mode at a name outside the run's part is saved nowhere, so it is no part of what the disk has.
-    const now = JSON.stringify({ v: 1, known: { ...known, entries: known.entries.filter(([path]) => takes(path)) }, files: [...had.files], dirs: [...had.dirs], meta: { modes: ours(had.meta.modes), links: ours(had.meta.links) } } satisfies Listed);
+    const now = JSON.stringify({ v: 1, known: { ...known, entries: known.entries.filter(([path]) => takes(path)) }, files: [...had.files], dirs: [...had.dirs], meta: { modes: ours(had.meta.modes), links: ours(had.meta.links) }, ...(had.beside.size > 0 ? { beside: [...had.beside] } : {}) } satisfies Listed);
     if (now !== stands) await list.write(now).then(() => (stands = now), () => undefined);
   };
   const sync = folder.sync.bind(folder);
@@ -107,7 +110,6 @@ async function recorded(folder: FolderSync, { had, list, takes }: Shared): Promi
 
 /** What a store of such a folder has beside its files (FolderStore.shared). */
 export interface Shared {
-  readonly removed?: ReadonlySet<string>;
   /** What the run last had in common with the disk, by the bytes that landed there. */
   readonly had: Had;
   readonly list: HadList;
@@ -153,7 +155,7 @@ export function sharedStore(store: FolderStore, runId: string, { list, own, ...n
   const part = runPart(store, runId);
   const had = nothingHad();
   const takes = partOf(runId);
-  const mine = ownChangesStore(part, had, now);
+  const mine = besideStore(ownChangesStore(part, had, now), () => had.beside, now);
   // Outside the part nothing is asked of the disk either: the part refuses it.
   const { putStream } = mine;
   return {
@@ -186,22 +188,47 @@ const marked = (had: Had, entries: readonly StoredEntry[]): void => {
 /**
  * The copy in a computer the run comes back to. What others changed since and the run did not is brought in, what they
  * deleted goes, and a file both changed stays twice: the disk's at its path, the run's beside it. Then the run's own
- * changes are saved. With no list to read, every path both hold is compared by its bytes, and nothing is deleted.
+ * changes are saved. What was saved beside its name (beside.ts) gets the name it has on the disk first. With no list to
+ * read, every path both hold is compared by its bytes, and nothing is deleted.
  */
-export async function comeBack(store: FolderStore, shared: Shared, client: ComputerClient, options: { readonly signal?: AbortSignal; readonly moved?: () => void } = {}): Promise<Pulled> {
-  const { signal } = options;
+export async function folderBack(store: FolderStore, client: ComputerClient, signal?: AbortSignal, moved?: () => void, removed?: ReadonlySet<string>): Promise<Pulled> {
+  const { shared } = store;
+  if (!shared) return pullFolder(store, client, signal, moved);
   const { had, list, takes, isGone } = shared;
   const context = signal ? { signal } : {};
   const was = readList(await list.read().catch(() => undefined), takes);
   Object.assign(had, was?.had ?? nothingHad());
   const folder = new FolderSync(client, store);
   const stored = await storedFolder(store, undefined, signal);
-  const before = new Map(had.files);
   const listed = await folder.listing(context);
   if (!listed.ok) throw said("in the computer could not be listed", listed.error);
-  const here = listed.value;
-
-  const knownHere = new Map(was?.known.entries ?? []);
+  const inside = (path: string): string => `${WORKSPACE}/${path}`;
+  const call = async (what: string, asked: Promise<Result<unknown>>): Promise<void> => {
+    const answer = await asked;
+    if (!answer.ok && answer.error.code !== "not_found") throw said(what, answer.error);
+  };
+  // The latest first: one set beside a name that another of the run's was kept at leaves that name free. One in a folder
+  // that lies beside its name goes with the folder.
+  const { beside } = had;
+  for (const [path, at] of [...beside].reverse()) {
+    if (besideOf(beside, posix.dirname(path)) !== posix.dirname(path)) beside.delete(path);
+    else if (listed.value.has(path)) {
+      if (listed.value.has(at) && !beside.has(at)) beside.delete(path);
+      else await call("could not keep the run's own file beside another's", client.call("files.move", { from: inside(path), to: inside(at) }, context));
+    }
+  }
+  const atNames = <T>(entries: Iterable<readonly [string, T]>): Map<string, T> => {
+    const now = new Map<string, T>();
+    const [stay, go] = [[] as [string, T][], [] as [string, T][]];
+    for (const [path, one] of entries) (besideOf(beside, path) === path ? stay : go).push([besideOf(beside, path), one]);
+    for (const [path, one] of [...go, ...stay]) now.set(path, one);
+    return now;
+  };
+  const here = atNames(listed.value);
+  had.files = atNames(had.files);
+  const before = new Map(had.files);
+  const knownHere = atNames(was?.known.entries ?? []);
+  beside.clear();
   const known = new Map<string, SharedEntry>();
   const disk = new Map<string, OnDisk>();
   const mode = (meta: Had["meta"], path: string): string => String(Object.hasOwn(meta.modes, path) ? meta.modes[path] : "");
@@ -228,12 +255,7 @@ export async function comeBack(store: FolderStore, shared: Shared, client: Compu
     if (entry.settled !== false || entry.type !== "file" || !one || !mine || !held || disk.get(path)?.version === one.disk.version) continue;
     if ((await folder.sumOf(path, mine, signal)) !== held.sum) known.set(path, { ...one, here: { ...entry, mtimeMs: -1 } });
   }
-  const back = backOf(known, here, disk, shared.removed);
-  const call = async (what: string, asked: Promise<Result<unknown>>): Promise<void> => {
-    const answer = await asked;
-    if (!answer.ok && answer.error.code !== "not_found") throw said(what, answer.error);
-  };
-  const inside = (path: string): string => `${WORKSPACE}/${path}`;
+  const back = backOf(known, here, disk, removed);
   const bring = new Set(back.bring);
   const names = new Set([...here.keys(), ...disk.keys()]);
   const entryOf = new Map(stored.entries.map((entry) => [entry.path, entry]));
@@ -293,13 +315,9 @@ export async function comeBack(store: FolderStore, shared: Shared, client: Compu
   had.meta = stored.meta;
   folder.resume({ entries: [...entries] });
   await recorded(folder, shared);
-  return pulledBy(folder, await folder.sync(options), signal);
+  return pulledBy(folder, await folder.sync({ ...context, ...(moved ? { moved } : {}) }), signal);
 }
 
 /** `stored`, as it was listed, in a new computer: the run's own folder whole, or its part of its agent's. */
 export const holdFolder = (store: FolderStore, client: ComputerClient, stored: StoredFolder, signal?: AbortSignal, told?: (figures: PushFigures) => void): Promise<FolderSync> =>
   store.shared ? copyIn(store, store.shared, client, stored, signal, told) : holdSynced(store, client, stored, signal, told);
-
-/** The folder in a computer attached again: the run's own pulled whole, or its part of its agent's come back to. */
-export const folderBack = (store: FolderStore, client: ComputerClient, signal?: AbortSignal, moved?: () => void): Promise<Pulled> =>
-  store.shared ? comeBack(store, store.shared, client, { ...(signal ? { signal } : {}), ...(moved ? { moved } : {}) }) : pullFolder(store, client, signal, moved);

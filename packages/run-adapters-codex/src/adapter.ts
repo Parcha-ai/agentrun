@@ -15,7 +15,7 @@ import { join } from "node:path";
 import { HOST_RESULT_MAX_CHARS, READ_SKILL_FILE, hostedTool, readSkillFileTool, skillProblems, toolArgumentProblems, startsOver, TURN_UNANSWERED, type HostSkill } from "@parcha/agentrun-kernel";
 import type { AdapterEvent, AdapterSession, AgentAdapter, CapCut, ChildEvent, GateCall, HostTool, PlanLimit, SessionIO, SessionSpec, TurnStatus } from "@parcha/agentrun-kernel";
 import { abortedOutcome, createSessionController, openDrive, Restart, SessionHalt, type Drive } from "@parcha/agentrun-kernel/kernel";
-import { holdsSubmission, pendingSubmissions, stoppedLine, stoppedUnread } from "@parcha/agentrun-kernel/kernel";
+import { holdsSubmission, pendingSubmissions, stoppedUnread } from "@parcha/agentrun-kernel/kernel";
 import { bridgeTool, eachResultBudget, journalRecords, NativeJournal, recoveryNote, settleTurn, settleUnread, stoppedOpen, transcriptOf, TurnBudget, withdrawStopped } from "@parcha/agentrun-kernel/process";
 import { codexOffered, codexToolSchemaProblems, describedDescription, needsArgumentCheck } from "./schema.js";
 import { markParked, NESTED_CALL } from "./scripts.js";
@@ -721,14 +721,6 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         const rollout = await resumedRollout(new NativeJournal(drive), spec);
         return owedSubmissions(folded, [id], summarizeRollout(rollout)).length > 0;
       };
-      // A message sent again that Codex has from a stopped turn, with nothing of its model's after it: the line for that copy.
-      const stoppedCopy = async (id: string): Promise<string> => {
-        const rollout = drive.state().placed.has(id) ? await resumedRollout(new NativeJournal(drive), spec) : [];
-        const copy = (line: string) => (line.includes('"type":"UserMessage"') ? /"client_id":"([^"]*)"/.exec(line)?.[1] : undefined);
-        const at = rollout.findLastIndex((line) => `:${copy(line)}:`.replaceAll(",", ":").includes(`:${id}:`)); // A recovery's turn names each message it carries.
-        if (at < 0 || rollout.slice(at).some((line) => line.includes('"type":"response_item"') && !/"role":"(?:user|developer)"/.test(line))) return "";
-        return `${stoppedLine(rollout.slice(at).filter((line) => copy(line) !== undefined).length)}\n\n`;
-      };
       return {
         get state() { return session.state; },
         get turning() { return session.phase === 'turning' && hub?.ended !== true; },
@@ -747,7 +739,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
             const placed = kept !== undefined && drive.state().submissions.some((s) => s.id === kept);
             const misread = kept !== undefined && !RUNNER_ID.test(kept) && RUNNER_ID.test(`${kept}:`);
             const id = kept === undefined || (placed && misread) ? randomUUID() : placed ? `${kept}:${randomUUID()}` : kept;
-            await drive.submit({ id, kind: "prompt", text: (sent?.id ? await stoppedCopy(sent.id) : "") + text });
+            await drive.submit({ id, kind: "prompt", text });
             void run();
           });
         },
@@ -806,6 +798,15 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           return placedWithoutReceipt(id);
         },
         resendsOnRecovery: placedWithoutReceipt,
+        async finished(id) {
+          if (!between() || session.state !== "idle") return undefined;
+          // The turn's own end first: one that was cut or failed has no whole answer, whatever Codex wrote of it.
+          const end = turnsIn(drive).at(-1)?.data as { status?: TurnStatus; stopReason?: string } | undefined;
+          if (end?.status !== "completed" || end.stopReason !== undefined) return undefined;
+          const { idle, lastTurn, lastTurnClientIds, dangling, lastAgentMessage } = summarizeRollout(await resumedRollout(new NativeJournal(drive), spec));
+          const alone = lastTurnClientIds.size === 1 && lastTurnClientIds.has(id);
+          return idle && lastTurn === "completed" && alone && dangling.length === 0 && lastAgentMessage?.trim() ? lastAgentMessage : undefined;
+        },
         async recover() {
           if (session.state !== "open_turn") throw new Error("agentrun-harness-codex: there is no turn to recover");
           // Another stop, while the drive opens again, stops this turn too.
@@ -839,7 +840,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
             const unsent = owedSubmissions(folded, recoveryNote(folded)?.turn.placed ?? [], summarizeRollout(rollout)).map((s) => s.id);
             // Before the turn's end: lost in between, the turn is still open, and the next settle answers what is left.
             if (options.stopped) await answerStoppedCalls(drive, rollout);
-            await settleTurn(drive, { unsent, ...(options.opening === undefined ? {} : { host: options.opening }), ...(options.givenBack ? { givenBack: options.givenBack } : {}) });
+            await settleTurn(drive, { unsent, ...(options.stopped ? { stopped: true } : {}), ...(options.opening === undefined ? {} : { host: options.opening }), ...(options.givenBack ? { givenBack: options.givenBack } : {}) });
             session.settled();
             // Its input is carried into the next message, under that message's id: no client's turn starts under its own. A
             // client whose send is still queued (not yet in the log) waits on.

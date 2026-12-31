@@ -1095,6 +1095,7 @@ class ArchilWorkspace implements Workspace {
       look: (path) => agents.#nowAt(path),
       create: (path, body) => agents.#createdAt(path, body),
       empty: (path) => agents.#isEmpty(path),
+      kind: (path) => agents.#kindAt(path),
       list: {
         read: async () => JSON.parse(Buffer.from((await this.#disk.getRange(list, `bytes=0-${COPY_LIST_MAX - 1}`)).body).toString("utf8")),
         write: async (what) => void (await this.#put(list, () => this.#disk.putObject(list, Buffer.from(what)))),

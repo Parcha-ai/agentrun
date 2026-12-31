@@ -5,7 +5,7 @@ import { readLaunchBody } from "../run-launch.js";
 import { StoreLaunchMissing, type Store } from "../store/index.js";
 
 type Records = Pick<Store, "settings" | "runs" | "agents">;
-export type ImportSource = { diskId: string; runs: string[]; inferred: Set<string> };
+export type ImportSource = { diskId: string; region: string; runs: string[]; inferred: Set<string> };
 /** `omitted`: what the import leaves out. `noted`: what it counts and goes on with. */
 export type ImportSources = { groups: ImportSource[]; omitted: Record<string, number>; noted?: Record<string, number> };
 
@@ -27,7 +27,7 @@ async function belongs(store: Records, disk: string, workspace: string, agent: s
 }
 
 export async function importSources(store: Records, workspace: string, agent: string, listed: Set<string>,
-    defaultRegion: string, targetRegion: string, placement: boolean): Promise<ImportSources> {
+    defaultRegion: string, targetRegion: string | undefined, placement: boolean): Promise<ImportSources> {
   const omitted: Record<string, number> = {};
   const blocked = (name: string, count: number) => ({ groups: [], omitted: { [name]: count } });
   const owner = await store.agents.workspace(agent);
@@ -52,15 +52,15 @@ export async function importSources(store: Records, workspace: string, agent: st
 
   const stored = await agentDiskOf(store, agent, defaultRegion, placement);
   const candidates = new Map<string, ImportSource>();
-  const regions = new Set<string>();
+  let conflictingRegion = false;
   function include(diskId: string, region: string, run?: string, inferred = false) {
-    const group = candidates.get(diskId) ?? { diskId, runs: [], inferred: new Set<string>() };
+    const group = candidates.get(diskId) ?? { diskId, region, runs: [], inferred: new Set<string>() };
     if (run && listed.has(run)) {
       group.runs.push(run);
       if (inferred) group.inferred.add(run);
     }
     candidates.set(diskId, group);
-    regions.add(region);
+    if (group.region !== region) conflictingRegion = true;
   }
   // Visit the named runs in request order. Other runs and the current agent
   // disk participate only in the search for home and workspace.
@@ -81,6 +81,7 @@ export async function importSources(store: Records, workspace: string, agent: st
     }
   }
   if (omitted.foreign_disk) return { groups: [], omitted, noted };
-  if ([...regions].some(region => region !== targetRegion)) throw new ApiError("precondition_failed", "Import requires disks in the same region.");
+  // A listing still needs one unambiguous account per disk.
+  if (conflictingRegion || (targetRegion && [...candidates.values()].some(group => group.region !== targetRegion))) throw new ApiError("precondition_failed", "Import requires disks in the same region.");
   return { groups: [...candidates.values()], omitted, noted };
 }

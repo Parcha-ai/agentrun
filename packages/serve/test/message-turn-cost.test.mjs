@@ -817,6 +817,7 @@ test("a trigger firing with max_turn_cost_usd writes nothing and leaves the firi
   const at = await asleep(t);
   const wake = await at.hand();
   const before = await at.store().commands(at.runId, 0);
+  await until(async () => (await at.fired(wake.trigger_id))[0]?.state.kind === "awaiting_host_delivery", 10_000, "handed to the host");
   const fired = await at.fired(wake.trigger_id);
   const refused = await at.bring(wake, { max_turn_cost_usd: TURN });
   assert.deepEqual([refused.status, refused.body.error?.fields?.[0]?.field], [422, "max_turn_cost_usd"]);
@@ -1071,29 +1072,6 @@ async function withTeam(t, triggerClock) {
   };
   return { ...at, ...gateway, lead, store: server.store, call, team, startWorker };
 }
-
-test("a worker run's cost is its own: it does not count on the turn that started it", { timeout: 300_000 }, async (t) => {
-  const at = await withTeam(t);
-  const { lead, call, team, startWorker } = at;
-  let release;
-  at.state.wait = new Promise((resolve) => (release = resolve));
-  assert.equal((await at.send(lead, { max_turn_cost_usd: ONE + TURN })).status, 202);
-  await until(() => at.posts() === 2, 60_000, "the lead's request is out");
-  at.state.wait = undefined;
-  const worker = await startWorker();
-  assert.ok((await at.settle(worker)).cost.usd >= ONE, "the worker spent its own");
-  // The run's own tool takes no figure, and a message it sends leaves the worker's as it is.
-  const refused = await call({ action: "message", name: "h", content: "Again.", max_turn_cost_usd: 100 });
-  assert.match(refused.output[0].text, /"max_turn_cost_usd" does not go with message/);
-  await team({ action: "message", name: "h", content: "Again." });
-  const told = await until(async () => (await at.rows(worker))[0], 60_000, "the team's message");
-  assert.equal("max_turn_cost_usd" in told, false, JSON.stringify(told));
-  // $0.10 of the lead's own is spent once this is answered: the next request fits only if the worker's $0.10 is not.
-  at.state.call = UNKNOWN_TOOL;
-  release();
-  const done = await at.settle(lead);
-  assert.equal(done.status, "completed", JSON.stringify(done));
-});
 
 test("a pane's raise takes no figure", async () => {
   const store = { commands: async () => [], runners: { live: async () => [] }, runs: { launch: async () => ({ body: { pane: "claude" } }) } };

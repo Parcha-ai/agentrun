@@ -4,6 +4,15 @@ import { deflateSync } from "node:zlib";
 import { ARCHIL_TOOL_UID } from "@parcha/agentrun-computer";
 import { quote } from "./archil-exec.js";
 
+// The mounted copy and the file API preview select the same names.
+export const importNames = {
+  logins: ["home/.codex/auth.json", "home/.claude/.credentials.json", "home/.claude.json", "home/.config/cursor/auth.json"],
+  privateFolder: "home/.model-logins",
+  agent: ["home", "workspace", "runs", "home.sync.json", "workspace.sync.json"],
+  run: ["work", "sync.json"],
+};
+const quoted = (names: string[]) => names.map(name => JSON.stringify(name)).join(", ");
+
 export function importCommand(input: object): string {
   const encoded = deflateSync(JSON.stringify(input)).toString("base64");
   return `env -i PATH=/usr/local/bin:/usr/bin:/bin python3 -I -c ${quote(program)} ${ARCHIL_TOOL_UID} ${encoded} 2>/dev/null`;
@@ -105,8 +114,8 @@ def names(path):
     s = info(path)
     return sorted(os.listdir(path)) if s and kind(s) == "folder" else []
 
-logins = {"home/.codex/auth.json", "home/.claude/.credentials.json",
-          "home/.claude.json", "home/.config/cursor/auth.json"}
+logins = {${quoted(importNames.logins.slice(0, 2))},
+          ${quoted(importNames.logins.slice(2))}}
 
 def walk(root, path, source_side):
     parts = path.split("/")
@@ -117,7 +126,7 @@ def walk(root, path, source_side):
         if parts > after:
             yield path, "invalid"
         return
-    if source_side and (path in logins or path == "home/.model-logins"):
+    if source_side and (path in logins or path == "${importNames.privateFolder}"):
         if parts > after:
             yield path, "sign_in" if path in logins else ".model-logins"
         return
@@ -241,7 +250,7 @@ def sync_body(s, report=False):
         kept = {}
         for name, value in values.items():
             path = part + "/" + name
-            if path in logins or path == "home/.model-logins" or path.startswith("home/.model-logins/"):
+            if path in logins or path == "${importNames.privateFolder}" or path.startswith("${importNames.privateFolder}/"):
                 changed = True
                 continue
             valid = valid_name(name, links)
@@ -306,7 +315,7 @@ if clean:
 if not apply and not cursor:
     if not args.get("skipSummary"):
         for name in names(src):
-            if name not in ("home", "workspace", "runs", "home.sync.json", "workspace.sync.json"):
+            if name not in (${quoted(importNames.agent)}):
                 left[encode(name)] += 1
         listed = set(args["runs"])
         for run in names(src + "/runs"):
@@ -314,7 +323,7 @@ if not apply and not cursor:
                 left["unlisted"] += 1
     if part.startswith("runs/") and parents(src, part):
         for name in names(src + "/" + os.path.dirname(part)):
-            if name not in ("work", "sync.json"):
+            if name not in (${quoted(importNames.run)}):
                 left[encode(name)] += 1
 
 # Budget the uncompressed JSON of the write command, including prior temporary

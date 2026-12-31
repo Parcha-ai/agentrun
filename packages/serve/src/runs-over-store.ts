@@ -470,13 +470,14 @@ export async function message(
   const opensTurnPause = moment.turnPaused === true && (answers === true || turnCost !== undefined);
   // What the row says the turn may cost: the message's figure; null where the run is held to one and this message, from
   // outside, opens a turn without one. Absent: the figure stays as it is.
-  const figure = turnCost ?? (!own && !moment.working && (await heldToFigure(store, moment.id)) ? null : undefined);
+  const plain = turnCost === undefined && !own;
+  const figure = turnCost ?? (plain && !moment.working && (await heldToFigure(store, moment.id)) ? null : undefined);
   const costs = figure === undefined ? {} : { [TURN_FIGURE_FIELD]: figure };
   // A successful reopen opens its own turn atomically. On every other path the store checks the pause
   // at the write, even for a message that saw the run at work and brought no clear.
-  const clear = own || turnCost !== undefined ? {} : {
+  const clear = !plain ? {} : {
     plainMessage: true as const,
-    ...(figure === null && moment.heldIdle ? { clearTurnAfter: moment.lastCommandId } : {}),
+    ...(figure === null ? { clearTurnAfter: moment.lastCommandId } : {}),
   };
   // Asked before anything is written here, and again before a reopen: the run may have ended or begun to wait since `moment`
   // was read.

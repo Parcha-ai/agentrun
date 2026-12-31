@@ -56,6 +56,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { type ComputerProvider, connectOf, DAEMON_METHODS, type MountKind, type ProviderEntry } from "@parcha/agentrun-computer";
 import { type Claim, FINAL_STATES, KEPT_PREFIX, UNSAVED_PREFIX, besideNoteOf, atOnceKey, KEEP_FOR, KEEP_END, SAVE_TIME, type SaveTime, type KeepReasons, remaining, RUNNER_STALE_MS, type Runners, type RunRow, type Settings, type Store } from "../store/store.js";
 import type { DialHandover } from "../dial-handover.js";
+import { readLaunchBody } from "../run-launch.js";
 import { logLine } from "../print.js";
 import { type KeptEndDecision, keptEvents } from "./run-computer-event.js";
 
@@ -241,26 +242,28 @@ export async function dropUnsaved(settings: Pick<KeptSettings, "all" | "get" | "
   for (const { key, value } of beside) await settings.removeIf(key, value);
 }
 const EDIT_MS = 60_000;
-export async function leftPaths(settings: Pick<KeptSettings, "all">, runId: string, mode?: "pickup" | { now: number; until: number; pending: string[] }, removed?: Set<string>): Promise<ReadonlySet<string>> {
+export async function leftPaths(settings: Pick<KeptSettings, "all">, runId: string, mode?: "pickup" | { now: number; until: number }, removed?: Set<string>): Promise<ReadonlySet<string>> {
   const rows = await settings.all({ prefix: `${besideNoteOf(runId)}${LEFT}` });
   return new Set(rows.flatMap(({ value, updatedAt }) => {
     if (typeof value === "string") return [value];
     const { path, deleted } = value as { path: string; deleted?: boolean };
-    if (deleted === true) {
-      removed?.add(`runs/${runId}/work/${path}`);
-      return [path];
-    }
-    if (!mode) return [];
-    if (mode === "pickup") return [path];
-    if (updatedAt + EDIT_MS > mode.now && mode.until - mode.now > EDIT_MS) throw new Error("Disk edit pending");
-    mode.pending.push(path);
+    if (deleted === true) removed?.add(`runs/${runId}/work/${path}`);
+    else if (!mode) return [];
+    else if (mode !== "pickup" && updatedAt + EDIT_MS > mode.now && mode.until - mode.now > EDIT_MS) throw new Error("Disk edit pending");
     return [path];
   }));
 }
 /** Reserve before touching the disk. Only the matching acknowledgement can publish a path or roll it back. */
-export async function leftToPerson(settings: Pick<Settings, "get" | "replaceManyIf" | "replaceIf" | "removeIf">, run: Pick<RunRow, "agentId" | "runner">, runId: string, path: string) {
-  const key = keptKeyOf(runId), was = await settings.get(key), kept = keptOf(was);
-  if (!kept || kept.ending || kept.ended || !(await keptUnsaved(settings, { agentId: run.agentId, runId }, kept))) return "free";
+export async function leftToPerson({ settings, runs, sealedKeys }: Pick<Store, "settings" | "runs" | "sealedKeys">, run: RunRow, path: string) {
+  const runId = run.id, key = keptKeyOf(runId), was = await settings.get(key), kept = keptOf(was);
+  if (!kept || kept.ending || kept.ended || kept.started !== run.startedAt) return "free";
+  // Pickup pulls a private copy whole, even when the last save succeeded.
+  if (kept.folder === "sync") {
+    if (kept.taking === undefined && kept.until <= await sealedKeys.clock()) return "free";
+    const launch = await runs.launch(runId).then(row => readLaunchBody(row.body)).catch(() => undefined);
+    if (!launch?.oneFileSystem) return "kept";
+  }
+  if (!await keptUnsaved(settings, { agentId: run.agentId, runId }, kept)) return "free";
   if (kept.taker?.saving && run.runner === null) return "saving";
   const edit = besideNoteOf(runId) + LEFT + createHash("sha256").update(path).digest("hex"), prior = await settings.get(edit);
   const pending = { path, id: randomUUID() };
