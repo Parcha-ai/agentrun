@@ -1220,6 +1220,9 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
       /** A run's start takes `github: "operator"` (githuboperator/1, runner/operator-github.ts): the runner may request a
        *  GitHub installation token from the host. Only on a server with a launch hook, which its answer says (the capabilities route); false here. */
       github_operator: false as boolean,
+      /** A stop its launch hook's host sends with `by_host=true` leaves the run's own wakes (hoststopwakes/1,
+       *  routes/run-commands.ts): only on a server with a launch hook that wakes runs; false here. */
+      host_stop: false as boolean,
       /** A run's start takes `model_access` (modellogin/1, model-access.ts): its model requests go on a model login its host
        *  supplies. Only on a server with a launch hook whose runs are each a user of their own, which its answer says (the
        *  capabilities route); false here. */
@@ -1969,7 +1972,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const resultMode = options.launchHook ? resultGuardFrom(env) : "off";
   const hookSaid = (made: ReturnType<typeof capabilitiesWith>): ReturnType<typeof capabilitiesWith> => ({ ...made,
     result_guard: { mode: resultMode, injection: resultMode === "off" ? "off" : resultInjectionRoute(env) },
-    tools: options.emailHook ? emailHookTools(made.tools) : made.tools, features: { ...made.features, launch_hook: options.launchHook !== undefined, email: { mode: options.emailHook ? "host" : "account" } } });
+    tools: options.emailHook ? emailHookTools(made.tools) : made.tools, features: { ...made.features, launch_hook: options.launchHook !== undefined, host_stop: options.launchHook !== undefined && runWakes(env), email: { mode: options.emailHook ? "host" : "account" } } });
   const compose = (runner: RunnerShell = false) => hookSaid(askNeeds(offeredOnly(capabilitiesWith(env, maxRuns, offers, learning, needs, settings.get(), boxOffers, toolKeys.refused(), runner, isolation, switched))));
   const recompose = () => void (caps = compose());
   // What the offers held now were made from (offersInputs), and the latest probe: one a later probe overtook is dropped.
@@ -4460,10 +4463,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     changesOf: (id) => servedRunChanges(servedTimelineDeps, store, id, ctx),
     log,
     runCut: (runId) => runCutValues({ serverSecrets, signIns, sealKey }, store, runId),
-    wakes: runWakes(env), teams: runTeams(env),
+    wakes: runWakes(env), hooked: options.launchHook !== undefined, teams: runTeams(env),
   });
   const { listRuns, listAllRuns, standingOf } = runListRoutes({
-    store, ctx, lister, viewDepsFor, serverSecrets, scopeOf, needAgent, linkOrigin, wakes: runWakes(env), teams: runTeams(env),
+    store, ctx, lister, viewDepsFor, serverSecrets, scopeOf, needAgent, linkOrigin, wakes: runWakes(env), hooked: options.launchHook !== undefined, teams: runTeams(env),
     runCut: (runId) => runCutValues({ serverSecrets, signIns, sealKey }, store, runId),
   });
   const computerHttp = computerHttpRoutes({
@@ -4517,7 +4520,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const runCommands = runCommandRoutes({
     store, sealKey, beside, needRun, runStatusState, idempotent, keyedMessage, send,
     apiOnly: () => options.apiOnly,
-    bodyOf, refuseHarness, handedBy, handedLaunchSecrets, byHost, byServerToken, messageSeal,
+    bodyOf, refuseHarness, handedBy, handedLaunchSecrets, byHost, hostStop: options.launchHook !== undefined && runWakes(env), byServerToken, messageSeal,
     revisionMove: async (run, { revision: asked, ...given }) => {
       await refuseRevisionMoveWhileEarlierRunner(store.runners, beside);
       const row = await store.runs.get(run.id);

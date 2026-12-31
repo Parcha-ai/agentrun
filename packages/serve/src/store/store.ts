@@ -1492,6 +1492,9 @@ export interface Triggers {
   teamWindowSeen(triggerId: string, key: string, startBy: number): Promise<void>;
   /** Whether the wake `id` may open run `runId` at an end that broke off, or as it is paused idle (own-wake.ts opensAt): the opening write asks again. */
   opensEnd(id: string, runId: string): Promise<boolean>;
+  /** Whether run `runId`, stopped by its host or by its spent model key and by no person, leaves to its host whether a wake
+   *  of its own goes on with it (own-wake.ts hostSays). */
+  hostSays(runId: string): Promise<boolean>;
   /** Those whose window ended before `now`, due again under their own key, in one write: their host is asked again, and may
    *  still deliver them. */
   wakesBack(now: number): Promise<void>;
