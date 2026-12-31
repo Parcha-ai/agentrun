@@ -1005,6 +1005,8 @@ test("a lead names every worker whose news no turn heard since the last message:
   await at.end("d");
   await until(async () => (await at.tick(), at.handed("d") > 0), 60_000, "the host takes it");
   await at.end("e");
+  // News that comes once the wake rests is nobody's: the last one's is here before the run refuses the one before it.
+  await until(async () => (await at.store.triggers.firings(teamWakeId(at.lead))).length === 5, 60_000, "the last one's news");
   const { trigger_id, firing_id, input } = at.hook.got.map((one) => one.sent).findLast((one) => one.made_by_run && one.run_id === at.lead);
   const brought = await at.api("POST", `/runs/${at.lead}/messages`, { content: input.content, revision: "none", trigger_firing: { trigger_id, firing_id } });
   assert.ok(brought.status >= 400 && brought.status < 500, JSON.stringify(brought));
