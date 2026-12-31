@@ -57,16 +57,17 @@ test("the newest wake whose time came speaks for the run", async () => {
   assert.equal(await missed([refused, wake("x", [["sent", DUE + HOUR]])], [DUE + HOUR + 1]), undefined, "one that was told");
 });
 
-test("a team's wake names the workers whose news it held, each once, with those told with it", async () => {
+test("a team's wake alone names the workers whose news it held", async () => {
   const id = teamWakeId("run-1");
   const held = (of) => {
-    const one = wake(of, [["skipped", DUE + 2, wakeToldWith(`${of}-1`)], ["skipped", DUE + 3, NO], ["skipped", DUE, wakeToldWith(`${of}-1`)], ["skipped", DUE + 1, wakeToldWith(`${of}-1`)], ["skipped", DUE - DAY, wakeToldWith("another")]], rests(DUE + 4, NO));
-    for (const [n, worker] of ["b", "c", "a", "a", "before"].entries()) one.firings[n].attrs = { worker };
+    const one = wake(of, [["skipped", DUE, NO], ["skipped", DUE - DAY, NO]], rests(DUE + 1, NO));
+    one.firings[0].attrs = { workers: ["a", "b"] };
+    one.firings[1].attrs = { workers: ["before"] };
     return one;
   };
-  assert.deepEqual(await missed([held(id)]), { at: iso(DUE + 3), reason: NO, workers: ["a", "b", "c"] });
+  assert.deepEqual(await missed([held(id)]), { at: iso(DUE), reason: NO, workers: ["a", "b"] });
   assert.equal(await missed([held(id)], [DUE + 5]), undefined, "gone once the lead goes on");
-  assert.deepEqual(await missed([held("w")]), { at: iso(DUE + 3), reason: NO }, "an event at another wake names nobody, whatever it says");
+  assert.deepEqual(await missed([held("w")]), { at: iso(DUE), reason: NO }, "an event at another wake names nobody, whatever it says");
 });
 
 test("what ended for another reason than its own is passed over", async () => {

@@ -52,7 +52,7 @@ import type { RunCut } from "./run-cut.js";
 import { earlierFirings, hostKeptUntil, spentBefore, WAKE_AT_HOST, WAKE_HOST_KEPT_MS, WAKE_HOST_WAITS, WAKE_MAYBE_MISSED, WAKE_SPENT, WAKE_SPENT_GOES_ON, WAKE_SPENT_RESTS, WAKE_UNDELIVERED } from "./run-wakes-host.js";
 import { CONNECTION_GATHER_MS, connection, type ConnectionEvent, connectionOf, connectionTold, gatherMs, heard } from "./wake-connection.js";
 import { type HandedEvent, handedNews, newsTold, samePull, type WatchedPull } from "./wake-pull-request.js";
-import { isWaitsLine, newsAttrs, newsAsTold, NOT_DELIVERED, NOT_STARTED, RUN, runNewsLine, WAIT_ATTR, waitOverLine, wakesLead, watchedRun, workerWaitsLine, workerWaitsNews } from "./wake-run.js";
+import { isWaitsLine, newsAttrs, newsAsTold, NOT_DELIVERED, NOT_STARTED, RUN, runNewsLine, WAIT_ATTR, waitOverLine, wakesLead, watchedRun, workersIn, workerWaitsLine, workerWaitsNews } from "./wake-run.js";
 import { newestRootEntryOf } from "./runner/journal-reader.js";
 import { type EndData, KINDS } from "./runner/journal-kinds.js";
 import { sleeps, wakeStands } from "./runner/wake-rows.js";
@@ -1255,20 +1255,22 @@ export class Triggers {
     return undefined;
   }
 
-  /** Trigger `id`'s firings still due, and a wake's at its host, skipped as `reason` says. */
-  private async dropDue(id: string, reason: string): Promise<void> {
+  /** Trigger `id`'s firings still due, and a wake's at its host, skipped as `reason` says; a team's wake keeps whose news
+   *  they held, and `held` before them. */
+  private async dropDue(id: string, reason: string, held: readonly FiringRow[] = []): Promise<void> {
     for (const { triggerId, key, state } of await this.wakesAtHost()) {
       if (triggerId === id && state.kind === "awaiting_host_delivery") await this.store.triggers.settle(id, key, { status: "skipped", reason, receipt: state });
     }
-    for (const firing of await this.store.triggers.pending(id)) {
-      if (firing.status === "due") await this.store.triggers.settle(id, firing.key, { status: "skipped", reason });
-    }
+    const due = (await this.store.triggers.pending(id)).filter((firing) => firing.status === "due");
+    const whose = workersIn([...held, ...due]);
+    for (const { key } of due) await this.store.triggers.settle(id, key, { status: "skipped", reason, ...whose });
   }
 
   /** The wakes of run `runId` put to rest, in words: a person stopped, cancelled or archived it. The run sets new ones once
    *  it goes on with a person's message. `setBy`: only those set by then. A team's wake that rests already rests anew, so a
-   *  message written just before does not turn it on over this (teamWakeGoesOn). */
-  async restWakes(agentId: string, runId: string, detail: string, setBy = Infinity): Promise<void> {
+   *  message written just before does not turn it on over this (teamWakeGoesOn). `held`: the firing that ended just before
+   *  with the same words. */
+  async restWakes(agentId: string, runId: string, detail: string, setBy = Infinity, held: readonly FiringRow[] = []): Promise<void> {
     let rested = false;
     const ends = (row: TriggerRow) => row.disabled === null || (row.id === teamWakeId(runId) && offReason(row.disabled) === WAKE_RESTS);
     for (const read of await this.store.triggers.list(agentId)) {
@@ -1276,7 +1278,7 @@ export class Triggers {
       // Over the row as it was read: one a person turned off or removed meanwhile keeps that word.
       for (let row: TriggerRow | undefined = read; row && ends(row); row = await this.store.triggers.get(read.id)) {
         if (!(await this.store.triggers.update(row.id, { enabled: false, nextAt: null, disabled: { at: iso(this.clock.now()), reason: WAKE_RESTS, detail } }, undefined, { ifDisabled: row.disabled }))) continue;
-        await this.dropDue(row.id, detail);
+        await this.dropDue(row.id, detail, held);
         rested ||= row.disabled === null;
         break;
       }
@@ -1967,7 +1969,8 @@ export class Triggers {
       return this.deps.launchHook ? hostKeptUntil(wake, f.nominalAt) : lastOf(wake) + WAKE_KEPT_PAST_MS;
     };
     const settle = async (firings: readonly FiringRow[], reason: string) => {
-      for (const f of firings) await this.store.triggers.settle(f.triggerId, f.key, { status: "skipped", reason });
+      const whose = workersIn(firings);
+      for (const f of firings) await this.store.triggers.settle(f.triggerId, f.key, { status: "skipped", reason, ...whose });
     };
     // The run's last wake may be over with that, however it is: the run that waits for it is told, once no other stands.
     const skip = async (firings: readonly FiringRow[], reason: string) => {
@@ -2279,6 +2282,7 @@ export class Triggers {
       }
       await this.failed(triggerId, key, errorOf(error), {
         reason: failedReason(error),
+        ...workersIn([firing]),
         hostBusy: error instanceof HookFailed && error.failure === 429,
       });
     } catch (failure) {
@@ -2548,10 +2552,11 @@ export class Triggers {
     if (row && wakeOf(row.target)) {
       if (!isFinalRunState((await this.store.runs.get(runId))?.state ?? "ended")) return;
       const detail = typeof why === "string" ? why : why.message;
-      await this.store.triggers.settle(triggerId, firing.key, { status: "skipped", reason: detail, receipt });
       // One that came without the model key its run needs is skipped alone, as on a server with no host: the next may bring it.
-      if (why instanceof ApiError && why.code === "model_key_required") return this.sleptOut(row.agentId, runId);
-      return this.restWakes(row.agentId, runId, detail);
+      const alone = why instanceof ApiError && why.code === "model_key_required";
+      const due = alone ? [] : (await this.store.triggers.pending(triggerId)).filter((f) => f.status === "due" && f.key !== firing.key);
+      await this.store.triggers.settle(triggerId, firing.key, { status: "skipped", reason: detail, ...workersIn([firing, ...due]), receipt });
+      return alone ? this.sleptOut(row.agentId, runId) : this.restWakes(row.agentId, runId, detail, undefined, [firing]);
     }
     if (conversation !== undefined || typeof why === "string") await this.store.triggers.settle(triggerId, firing.key, { status: "skipped", reason: typeof why === "string" ? why : why.message, receipt });
     else await this.failed(triggerId, firing.key, errorOf(why), { runId, receipt });
@@ -2782,11 +2787,12 @@ export class Triggers {
   private async failed(triggerId: string, key: string, error: { code: string; message: string }, options: {
     runId?: string | undefined;
     reason?: string | undefined;
+    workers?: readonly string[] | undefined;
     receipt?: Extract<FiringChange, { status: "failed" }>["receipt"];
     hostBusy?: boolean;
   }): Promise<FiringRow | undefined> {
-    const { runId, reason, receipt, hostBusy } = options;
-    const settled = await this.store.triggers.settle(triggerId, key, { status: "failed", error, ...(runId ? { runId } : {}), ...(reason ? { reason } : {}), receipt }, hostBusy ? undefined : { failure: true, pauseAt: FAILURES_TO_PAUSE });
+    const { runId, reason, workers, receipt, hostBusy } = options;
+    const settled = await this.store.triggers.settle(triggerId, key, { status: "failed", error, ...(runId ? { runId } : {}), ...(reason ? { reason } : {}), ...(workers ? { workers } : {}), receipt }, hostBusy ? undefined : { failure: true, pauseAt: FAILURES_TO_PAUSE });
     if (!settled) return undefined;
     await this.notifyFailed(triggerId, key);
     const of = await this.store.triggers.get(triggerId);
