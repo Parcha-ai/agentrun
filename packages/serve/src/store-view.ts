@@ -127,6 +127,7 @@ import { factoryChildren, factoryGithub, factoryLastActivity, factoryObservation
 import { ByteLru } from "./byte-lru.js";
 import { endRepairKey, endRepairMarkOf, endRepairStateOf } from "./runner/end-repair.js";
 import { appliedPause, pauseState, type PauseState } from "./run-pause-state.js";
+import { savesSince } from "./workspace/computer-kept.js";
 
 /** What the store-backed view needs beside the store: where its console lives, every secret it never shows (read now, so
  *  one rotated is cut at once), and the agents' saved sign-ins (for the handed-pointer cut). The server passes the same it
@@ -1437,6 +1438,7 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
   // while the run's sign-in can't be read back.
   const ownOutput = row.kind === "workflow" || launch?.mediaProgram ? output : status === "completed" && structured && "value" in structured ? structured.value : null;
   const served = part === "view";
+  const savesFrom = served && run.folderSyncFailed ? await savesSince(store.settings, run.runRow, await store.sealedKeys.clock()) : undefined;
   const servedOutput = served && !unshown && ownOutput !== null && ownOutput !== undefined ? outputOnce(store, runId, ownOutput, values, run.since) : null;
   // A run its cap ended once its cost passed it (spend_cap_reached) keeps the answer it paid for, as main kept it: the
   // response that crossed the cap was answered and billed, so its text is the run's answer, cut as it came. So does a run
@@ -1557,6 +1559,8 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
     ...budgetStopOf(status, run.windDown),
     // The paid calls it went on without, on a run no raise will come to (paidrefused/1): no wind-down for its cap.
     paid_calls_refused: run.paidCallsRefused,
+    // Its files are still being saved though its turn is over (runsaving/1): the run read alone.
+    ...(savesFrom === undefined ? {} : { saving: { state: "saving", since: iso(savesFrom) } }),
     // The newest final copy of its folder that did not land (foldersync/1): its status and result stay the run's own.
     ...(run.folderSyncFailed ? { folder_sync_failed: run.folderSyncFailed } : {}),
     // The messages it refused after their 202 said they were written (refusedMessagesOf), on the run read alone: each reason

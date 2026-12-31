@@ -27,6 +27,12 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { lostNote } from "../dist/runner/final-sync.js";
 import { FOLDER_SYNC_FAILED } from "../dist/timeline/index.js";
 
+export function holding(t, one) {
+  const { promise, resolve } = Promise.withResolvers();
+  one.disk.held = promise;
+  t.after(() => resolve());
+  return resolve;
+}
 const MINUTE = 60_000;
 /** Shorter than a keep's 10 minutes: the row still stands when the lease of the runner that is gone has run out. */
 export const LEASE_MS = 8 * MINUTE;
@@ -64,7 +70,7 @@ export function vendor(root, more) {
       return { ok: true, value: undefined };
     },
   };
-  return { provider, calls, plant: computer.plant };
+  return { provider, calls, plant: computer.plant, overrides: computer.overrides };
 }
 
 /** A ledger that takes every booking, and a price for one of the sandbox's resources. */
@@ -72,7 +78,7 @@ const ledgerOf = (admitted) => ({ paid: { admit: async ({ id }) => (admitted.pus
 export const PRICES = { AGENTRUN_COMPUTE_USD_PER_GIB_SECOND_DAYTONA: "0.000002" };
 
 /** What the run's root says of a last save that failed (final-sync.ts), in a commit under `claim`. */
-async function sayLost(store, claim) {
+export async function sayLost(store, claim) {
   const journal = store.journal(claim);
   const root = await journal.conversation(1, BACKGROUND_CONTEXT);
   await commitWrites(journal, [...(root ? [] : [{ type: "conversation", value: { id: 1 } }]), { type: "entry", value: { id: await journal.mintId(), conversationId: 1, kind: FOLDER_SYNC_FAILED, data: lostNote({ code: "failed" }, "daytona", 45_000, (text) => text, "c1") } }], BACKGROUND_CONTEXT);
@@ -81,15 +87,19 @@ async function sayLost(store, claim) {
 /** A run on a synced sandbox over the store, handed `key` for its tools where given, whose disk refuses every write while `disk.away`. `turn(runner)`: a claim of
  *  the run and its computer, with `run` its row's changes; `end(turn, patch)`: its last save, what a run's end does next
  *  where that failed (final-sync.ts, spec-holds.ts), the end's commit, and the runner's work after it. */
-export async function unsavedRun(t, { programs, keepsUnsaved = true, watchMs, prices = PRICES, key, gpu } = {}) {
+export async function unsavedRun(t, { programs, keepsUnsaved = true, watchMs, prices = PRICES, key, gpu, target, liveUsage, ledger, mount } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "agentrun-unsaved-")));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   mkdirSync(join(root, "work"));
-  const { store, clock } = await storeOn(t);
+  const { store, clock } = target ?? await storeOn(t);
   const sealKey = randomBytes(32);
   await putSealedKey(store, sealKey, "DAYTONA_API_KEY", "fake-test-key");
+  if (mount) {
+    await putSealedKey(store, sealKey, "DAYTONA_ARCHIL_EGRESS", "192.0.2.40:18100:42050");
+    await putSealedKey(store, sealKey, "AGENTRUN_DAYTONA_SNAPSHOT", "agentrun-box-archil");
+  }
   const account = vendor(join(root, "work"), programs);
-  const disk = new FakeArchilDisk();
+  const disk = mount ?? new FakeArchilDisk();
   const put = disk.putObject;
   disk.putObject = async (...args) => {
     if (disk.away) throw new Error("the disk is away");
@@ -105,13 +115,14 @@ export async function unsavedRun(t, { programs, keepsUnsaved = true, watchMs, pr
   const providers = { daytona: () => account.provider };
   const turn = async (runner, runId = "run-1", agentId = "agent-1") => {
     if (!(await store.agents.get(agentId))) await store.agents.create({ id: agentId, name: agentId }, { id: `${agentId}-rev`, kind: "agentic", body: { instructions: "Answer.", computer: { kind: "sandbox", provider: "daytona" } } });
-    if (!(await store.runs.get(runId))) await store.runs.create({ id: runId, agentId, revisionId: `${agentId}-rev` }, { body: launchBody({ input: { content: "Answer." }, title: "Answer", place: { mode: "runner" } }), ...(key ? { sealed: sealRunLaunch(sealKey, runId, { keys: { TOOL_KEY: key } }) } : {}) });
+    if (!(await store.runs.get(runId))) await store.runs.create({ id: runId, agentId, revisionId: `${agentId}-rev` }, { body: launchBody({ input: { content: "Answer." }, title: "Answer", place: { mode: "runner" }, ...(liveUsage ? { hostScope: { source: "fixture", kind: "run", id: runId, version: "1" }, features: { live_usage_v1: true } } : {}) }), ...(key ? { sealed: sealRunLaunch(sealKey, runId, { keys: { TOOL_KEY: key } }) } : {}) });
     const claim = await store.claim(runId, runner, { leaseMs: LEASE_MS });
     const { startedAt } = await store.runs.get(runId);
     const got = await computerForClaim({ runId, agentId, claim, epoch: claim.epoch, server, startedAt, computer: { kind: "sandbox", provider: "daytona" }, holder: { runner, incarnation: `${runner}-1` } }, store, {
       mode: 2, kinds: KINDS, sealKey, providers, spec: () => ({ image: "agentrun/computer:test", lifetimeMs: MINUTE, network: "none" }),
-      workspace: archilWorkspace(disk, runKey("acme", runId)), check: { readBackOf, epoch: claim.epoch }, revokeMount: async () => void revoked.push(runId), inheritMount: () => {}, startNow: true, now: () => clock.now, log: (line) => log.push(line), hadComputer: async () => claim.epoch > 1, close: runnerCloseOf(new AbortController().signal), ...(keepsUnsaved ? { keepsUnsaved } : {}),
-      ...(prices ? { spec: () => ({ image: "agentrun/computer:test", lifetimeMs: MINUTE, network: "none", cpus: 2, memoryMb: 4096, ...(gpu ? { gpu } : {}) }), compute: { ledger: ledgerOf(admitted), env: prices } } : {}),
+      workspace: archilWorkspace(disk, runKey("acme", runId), mount && { region: "aws-us-east-1", mountToken: () => "fake-mount" }),
+      ...(mount && { mountDisk: () => disk.id }), check: { readBackOf, epoch: claim.epoch }, revokeMount: async () => void revoked.push(runId), inheritMount: () => {}, startNow: true, now: () => clock.now, log: (line) => log.push(line), hadComputer: async () => claim.epoch > 1, close: runnerCloseOf(new AbortController().signal), ...(keepsUnsaved ? { keepsUnsaved } : {}),
+      ...(prices ? { spec: () => ({ image: "agentrun/computer:test", lifetimeMs: MINUTE, network: "none", cpus: 2, memoryMb: 4096, ...(gpu ? { gpu } : {}) }), compute: { ledger: ledger ?? ledgerOf(admitted), env: prices } } : {}),
     });
     return { claim, got, startedAt };
   };

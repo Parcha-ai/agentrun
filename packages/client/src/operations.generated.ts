@@ -1161,6 +1161,10 @@ export type Run = {
     calls: number;
   }>;
   after_message_id?: string | null;
+  saving?: {
+    state: "saving";
+    since: string;
+  };
   folder_sync_failed?: {
     reason: "timeout" | "computer_gone" | "failed";
     message: string;
@@ -2307,6 +2311,7 @@ export type Features = {
   tool_quotas?: boolean;
   run_tool_denies?: boolean;
   tool_quota_check?: boolean;
+  cancel_at_once?: boolean;
   message_check?: boolean;
   run_onepassword?: boolean;
   empty_run_secrets?: boolean;
@@ -7196,6 +7201,7 @@ export type ArchiveRunResponse = Record<string, unknown>;
 /** End the run (POST /runs/{run_id}/cancel). */
 export interface CancelRunParams {
   last_message_id?: string;
+  at_once?: boolean;
   "Idempotency-Key"?: string;
 }
 export type CancelRunResponse = CancelResult;
@@ -10651,7 +10657,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   listRollouts: {"method":"GET","path":"/rollouts","pathParams":[],"multiSegment":[],"query":["after","limit","agent","since"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   answerApproval: {"method":"POST","path":"/runs/{run_id}/approvals/{approval_id}","pathParams":["run_id","approval_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"none","secret":false,"publicFields":[],"tagged":false},
   archiveRun: {"method":"POST","path":"/runs/{run_id}/archive","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
-  cancelRun: {"method":"POST","path":"/runs/{run_id}/cancel","pathParams":["run_id"],"multiSegment":[],"query":["last_message_id"],"headers":["Idempotency-Key"],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  cancelRun: {"method":"POST","path":"/runs/{run_id}/cancel","pathParams":["run_id"],"multiSegment":[],"query":["last_message_id","at_once"],"headers":["Idempotency-Key"],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getRunChanges: {"method":"GET","path":"/runs/{run_id}/changes","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   callRunComputer: {"method":"POST","path":"/runs/{run_id}/computer/call","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   releaseRunComputer: {"method":"POST","path":"/runs/{run_id}/computer/release","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":false,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -11112,7 +11118,7 @@ export function resources(call: Call) {
       /** Archive the run: hidden from the lists, kept with its history (POST /runs/{run_id}/archive). */
       archive: (runId: string, options?: RequestOptions): Promise<ArchiveRunResponse> => call("archiveRun", [runId], undefined, undefined, options),
       /** End the run (POST /runs/{run_id}/cancel). Its second argument may be the options, as it was before it took parameters. */
-      cancel: (runId: string, params?: CancelRunParams | RequestOptions, options?: RequestOptions): Promise<CancelRunResponse> => call("cancelRun", [runId], undefined, ...paramsOrOptions(params, options, ["last_message_id","Idempotency-Key"])),
+      cancel: (runId: string, params?: CancelRunParams | RequestOptions, options?: RequestOptions): Promise<CancelRunResponse> => call("cancelRun", [runId], undefined, ...paramsOrOptions(params, options, ["last_message_id","at_once","Idempotency-Key"])),
       /** What a run changed in files, step by step (GET /runs/{run_id}/changes). */
       changes: (runId: string, options?: RequestOptions): Promise<GetRunChangesResponse> => call("getRunChanges", [runId], undefined, undefined, options),
       /** Send a run's computer one protocol call (POST /runs/{run_id}/computer/call). */

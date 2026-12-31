@@ -1784,6 +1784,9 @@ export interface Runs {
   /** Takes that back on ended run `claim.runId`'s root, its folder saved since out of the same computer,
    *  by the same rule. `left`: what no save can take of it stays said. False: nothing is written. */
   folderSavedAfterEnd(claim: Pick<Claim, "runId" | "epoch">, note: FolderSavedNote, left?: CopyLostNote): Promise<boolean>;
+  /** End the save's exact take only if no message or new claim has opened the run since. */
+  endKeptSave(run: RunRow, was: unknown, ending: unknown, waiting: unknown, wake: boolean): Promise<"ended" | "waiting" | false>;
+  endKeepReasons(run: RunRow, why: KeepEnd): Promise<void>;
   /** Ended runs, not imported, whose stored cost is unknown (null, no bound), by id after `after`, at most `limit`: what
    *  the server's start sweep reads to heal (cost-heal.ts). Left out are those the heal's rule refuses by what the store
    *  holds alone: a person's stop of an agentic run, a native run, a run with no booked answer (sqlite/store.ts says
@@ -2588,6 +2591,13 @@ export const DRAIN_HAND_BACK_HELD_MS = 120_000;
  *  refusing runner would make the answer wait the whole keep for nothing, and its row is given back marked ending, so it
  *  still ends its machine. */
 export const KEPT_PREFIX = "computer_kept:";
+export const KEEP_FOR = "computer_keep_for:", KEEP_END = "computer_keep_end:", SAVE_TIME = "computer_save_time:";
+export type KeepReasons = { id: string; epoch: number; for: Record<string, number> };
+export type KeepEnd = "stop" | "cancel";
+export type SaveTime = { id: string; provider: string; since: number; resumed?: number };
+export const remaining = (note: KeepReasons, at: number, early: boolean) =>
+  Object.fromEntries(Object.entries(note.for).filter(([name, until]) => (!early || name === "files") && Number.isSafeInteger(until) && until > at));
+export const UNSAVED_PREFIX = "computer_unsaved_keep:";
 
 /** Every runner's word that it is there (runner/presence.ts). */
 export interface Runners {

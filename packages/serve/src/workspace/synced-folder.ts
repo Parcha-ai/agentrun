@@ -41,6 +41,8 @@ export type StoredEntry = { readonly path: string; readonly type: "file" | "dir"
 
 /** Where the runner keeps a synced folder: what the delta writes (SyncSink), and what a push and a full pull read. */
 export interface FolderStore extends SyncSink {
+  /** Remove a metadata write that landed after the run was removed. */
+  removeMeta?(): Promise<void>;
   /** Every file and directory of the folder, each once, by path relative to it (one that is no relative path throws).
    *  `onPage`: told each page of the store's listing read, where it lists in pages (storedFolder's mark). */
   entries(onPage?: () => void): AsyncIterable<StoredEntry>;

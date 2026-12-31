@@ -1,0 +1,8 @@
+---
+packages: @parcha/agentrun-serve
+kind: feature
+---
+With `AGENTRUN_KEEP_UNSAVED_FILES=1` (off by default), a runner can finish saving a sandbox folder after the turn settles. The run shows `saving` during this time. Time spent solely on saving is excluded from run usage and charges.
+- A new message or due wake can take the sandbox back. While a due wake waits, the folder is saved once and the sandbox stays available until its deadline.
+- A copied folder saves around workspace edits. An edited mount waits for pickup or expiry. Both report `changed_on_disk` once.
+- Sandboxes stay for up to ten minutes, or two with a GPU. The host can request immediate release with `POST /v2/runs/{run_id}/cancel?at_once=true`. Runs with `live_usage_v1` keep none for saving.

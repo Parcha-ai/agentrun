@@ -87,6 +87,7 @@ import { callerNow, triggerCaller } from "./run-caller.js";
 import type { PlaceOptions } from "./uploads-archil.js";
 import { workspaceNow } from "./workspace-scope.js";
 import type { WorkspaceDisk } from "./workspace/workspace-disk.js";
+import { askAtOnce, endUnsavedNow } from "./workspace/computer-kept.js";
 import { paneDiskRefusal } from "./workspace/pane-folder.js";
 import { paneLimitRefusal, paneMaxOf } from "./pane-names.js";
 import { clip } from "@parcha/agentrun-web/server";
@@ -174,6 +175,9 @@ export interface EndRequest {
   /** The run is a worker that its lead stops, or that stops with its lead (team-stop.ts). No request says so. */
   readonly byTeam?: true;
   readonly lastMessageId?: string;
+  /** A cancel after which no computer stays for files the run's last save left: `asked`, its sender said so; `off`, none is
+   *  kept for them here (AGENTRUN_KEEP_UNSAVED_FILES), so one from before that goes with it. */
+  readonly atOnce?: "asked" | "off";
 }
 
 /** The body of the stop or the cancel that `request` asks for. */
@@ -184,7 +188,7 @@ const endBody = ({ key, byTeam }: EndRequest) => ({ ...(key === undefined ? {} :
  *  runs by then. "final": the run is over, so nothing was written. A newer message than `lastMessageId` is 412, nothing
  *  written. The key is looked up before the run's state, so a retry after the run ended or opened again still finds its
  *  command. Written only while no command it was judged on has a newer one (CommandRaced), else read again. */
-async function sendEnd(store: RunsStore, moment: RunMoment, kind: "stop" | "cancel", request: EndRequest, now = Date.now()): Promise<"written" | "final" | "ended" | { readonly sentAt: number }> {
+async function sendEnd(store: RunsStore, moment: RunMoment, kind: "stop" | "cancel", request: EndRequest, settings?: Record<string, unknown>, now = Date.now()): Promise<"written" | "final" | "ended" | { readonly sentAt: number }> {
   const { key, lastMessageId } = request;
   for (let tries = 1; ; tries++) {
     const commands = key === undefined && lastMessageId === undefined ? [] : await store.commands(moment.id, 0);
@@ -192,7 +196,11 @@ async function sendEnd(store: RunsStore, moment: RunMoment, kind: "stop" | "canc
     const sent = key === undefined ? undefined : commands.find((command) => command.kind === kind && isObject(command.body) && command.body.key === key && now - command.createdAt <= IDEMPOTENCY_TTL_S * 1000);
     if (sent) return { sentAt: sent.createdAt };
     // A run that reads over takes neither, whichever turn was meant.
-    if (moment.terminal || (kind === "cancel" && moment.cancelled)) return "ended";
+    if (moment.terminal || (kind === "cancel" && moment.cancelled)) {
+      const row = await store.runs.get(moment.id);
+      if (row && FINAL_STATES.includes(row.state)) await store.runs.endKeepReasons(row, kind);
+      return "ended";
+    }
     if (lastMessageId !== undefined) {
       // The same message the run read gives as `after_message_id`.
       const held = newestMessageId(commands) ?? NO_MESSAGE;
@@ -202,7 +210,7 @@ async function sendEnd(store: RunsStore, moment: RunMoment, kind: "stop" | "canc
     }
     const after = [...(key !== undefined ? [{ kind, id: newest(kind) }] : []), ...(lastMessageId !== undefined ? [{ kind: "steer", id: newest("steer") }] : [])];
     try {
-      await sendCommand(store, moment.id, { kind, body: endBody(request) }, after.length ? { after } : undefined);
+      await sendCommand(store, moment.id, { kind, body: endBody(request) }, settings || after.length ? { after, ...(settings ? { settings } : {}) } : undefined);
       return "written";
     } catch (error) {
       if (error instanceof RunFinal) return "final";
@@ -240,15 +248,30 @@ export async function stop(store: RunsStore, moment: RunMoment, request: EndRequ
  *  the turn in flight and cancelling a tool call waiting for approval). Returns whether a cancel was requested — the old
  *  cancel's checks and their result, verbatim: an imported run, or one already ended or ending, has none to cancel (false,
  *  nothing written). A run's first end is its last, so a cancel that races the end is the runner's to drop. `request`: its
- *  key and the message it was sent after (sendEnd). */
-export async function cancel(store: RunsStore, moment: RunMoment, request: EndRequest = {}): Promise<{ requested: boolean; replayed?: { readonly sentAt: number } }> {
+ *  key and the message it was sent after (sendEnd). A computer kept for files its last save left stays until they are
+ *  saved, a cancel or not, unless this one has it go too (`atOnce`), sent to a run already over among them. */
+export async function cancel(store: RunsStore & Pick<Store, "settings">, moment: RunMoment, request: EndRequest = {}): Promise<{ requested: boolean; replayed?: { readonly sentAt: number } }> {
   if (moment.importedSource !== undefined) return { requested: false };
   await refuseSdkStop(store, moment.id);
-  const sent = await sendEnd(store, moment, "cancel", request);
+  const { atOnce } = request;
+  const over = (state: string): boolean => (FINAL_STATES as readonly string[]).includes(state);
+  const was = atOnce && (await store.runs.get(moment.id));
+  // Only the command that wins the message precondition publishes the marker, in its own transaction.
+  const marker = atOnce === "asked" && was && !over(was.state) ? askAtOnce(was) : undefined;
+  const sent = await sendEnd(store, moment, "cancel", request, marker);
+  /** What the run's end kept, let go. Only while the run stands at that end, over before and unchanged or ended since, or
+   *  has this cancel to take: a message that opened it again needs the computer for its files, its epoch as it was. */
+  const endKeep = async (): Promise<void> => {
+    const run = was && (await store.runs.get(moment.id));
+    if (!was || !run) return;
+    const stands = over(run.state) && (over(was.state) ? run.epoch === was.epoch : !moment.terminal && run.epoch === was.epoch + 1);
+    if (typeof sent !== "object" && run.startedAt === was.startedAt && (stands || (atOnce === "asked" && sent === "written" && run.epoch === was.epoch))) await endUnsavedNow(store.settings, run);
+  };
   // A person's stop that still stands reads idle, not ended, yet its row is final: no command can be written for it, so
   // the cancel ends it in the store itself (cancelStopped). Any other final run was already ended: false.
-  if (sent === "final") return { requested: await store.runs.cancelStopped(moment.id) };
-  return typeof sent === "object" ? { requested: true, replayed: sent } : { requested: sent !== "ended" };
+  const requested = sent === "final" ? await store.runs.cancelStopped(moment.id) : sent !== "ended";
+  await endKeep();
+  return typeof sent === "object" ? { requested: true, replayed: sent } : { requested };
 }
 
 /** Older rows can lack launch metadata. Only that typed absence leaves their controls unchanged; a failed read

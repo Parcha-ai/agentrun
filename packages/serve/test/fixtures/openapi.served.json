@@ -452,6 +452,7 @@
         "Run.waiting",
         "Run.paid_calls_refused",
         "Run.after_message_id",
+        "Run.saving",
         "Run.folder_sync_failed",
         "Run.refused_messages",
         "Run.approvals",
@@ -620,6 +621,7 @@
         "Features.tool_quotas",
         "Features.run_tool_denies",
         "Features.tool_quota_check",
+        "Features.cancel_at_once",
         "Features.message_check",
         "Features.run_onepassword",
         "Features.empty_run_secrets",
@@ -2418,6 +2420,9 @@
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
           },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
           "404": {
             "$ref": "#/components/responses/NotFound"
           },
@@ -2459,13 +2464,22 @@
               "type": "string",
               "minLength": 1
             }
+          },
+          {
+            "name": "at_once",
+            "in": "query",
+            "required": false,
+            "description": "Set `true` to release the sandbox immediately, including after the run ends. With `features.cancel_at_once` enabled, a plain cancel lets a runner finish saving files for up to ten minutes. Only the server's own token sent without a caller can request immediate release. Other callers receive `403 forbidden`.",
+            "schema": {
+              "type": "boolean"
+            }
           }
         ],
         "x-agentrun-options-second": "It shipped as (run_id, options) before it took an Idempotency-Key: a call written that way still passes its options.",
         "x-agentrun-serve-changed": {
           "description": "turnend/1",
-          "parameters": "endonce/1",
-          "responses": "endonce/1"
+          "parameters": "cancelatonce/1",
+          "responses": "cancelatonce/1"
         },
         "x-agentrun-audience": "customer"
       }
@@ -68407,6 +68421,11 @@
             "description": "Whether a tool quota takes `check: true` (RunCreate `tool_quotas[i].check`): each call it covers put to the launch hook's host before it runs. True only on a server with a launch hook. Absent on an earlier server, which refuses the field (422).",
             "x-agentrun-serve": "toolquotacheck/1"
           },
+          "cancel_at_once": {
+            "type": "boolean",
+            "description": "Whether a cancelled run's sandbox stays until its files are saved where its last save failed (AGENTRUN_KEEP_UNSAVED_FILES=1), and POST /runs/{run_id}/cancel takes `at_once`, which has it go at once. False, or absent on an earlier server: a cancel always has it go.",
+            "x-agentrun-serve": "cancelatonce/1"
+          },
           "message_check": {
             "type": "boolean",
             "description": "Whether a person's message is put to the launch hook's host before it is written (AGENTRUN_MESSAGE_CHECK=1 with the launch hook): each turn a Codex, Claude Code, Grok Build, Muse Code or pi client sends on a run's session (GET /v2/runs/{run_id}/attach/codex, /attach/claude, /attach/pi), and each POST /runs/{run_id}/messages a console key or session sends; never one a server token sends. The host's refusal is 403 `message_refused` in its words; no answer in 10 s, a 4xx or 5xx, or one that is no verdict is 503 `unavailable` (`details.reason` `message_check_unanswered`): nothing is written either way. On a server with a launch hook, a person a server token names (AgentRun-Caller) whose AgentRun-Caller-Role is not `owner` or `staff` (none counts as a member) attaches only while this is true and the host allows a probe for that person: 403 while it is false or the host refuses them, 503 while it does not answer. False on a server without it, where messages are written as they always were. Absent on an earlier server, which doesn't say.",
@@ -75095,6 +75114,27 @@
             ],
             "description": "The `message_id` of the newest message that continued or joined the run, null while its start alone has opened its turns. Send it back as `after_message_id` with a message or a raise of the cap, so one written for an earlier turn is refused.",
             "x-agentrun-serve": "lowercap/1"
+          },
+          "saving": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "state",
+              "since"
+            ],
+            "properties": {
+              "state": {
+                "const": "saving",
+                "description": "`saving`: files are still being copied out of the run's sandbox."
+              },
+              "since": {
+                "type": "string",
+                "format": "date-time",
+                "description": "Since when."
+              }
+            },
+            "description": "The run read includes this field while a runner can still save the folder from a kept sandbox. Lists omit it. The run's status, result and cost stay unchanged.",
+            "x-agentrun-serve": "runsaving/1"
           },
           "folder_sync_failed": {
             "type": "object",

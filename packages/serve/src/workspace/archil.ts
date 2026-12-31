@@ -1125,6 +1125,7 @@ class ArchilWorkspace implements Workspace {
       },
       mkdir: (path) => wrote(path, "mkdir", (key) => this.#disk.putObject(`${key}/`, new Uint8Array(0))),
       remove: (path, type) => wrote(path, "remove", (key) => this.#disk.deleteObject(type === "dir" ? `${key}/` : key)),
+      removeMeta: async () => { await this.#disk.deleteObject(meta); },
       meta: async (folder) => {
         try {
           await this.#put(meta, () => this.#disk.putObject(meta, Buffer.from(JSON.stringify(folder))));

@@ -5678,16 +5678,13 @@ runner that token is for, in one step with the run's own record, so two runners 
 Off by default: a run's sandbox goes with the run's end, and where the last save of its folder failed, the run says that
 files may be missing (`folder_sync_failed`).
 
-With the switch on, that sandbox stays for ten minutes instead, after a turn that completed or one a person stopped. The
-run's next message goes on in it at once, and its files are saved while it works; until they are, the run goes on saying
-that files may be missing. The turn's end waits for them as for any save.
+A runner can finish saving a sandbox folder after a turn completes, fails, stops, is cancelled or pauses. The turn settles immediately. Time spent solely on saving is excluded from usage and charges. The single run read shows `saving` until the save ends. A successful save clears `folder_sync_failed`.
 
-- **What it doesn't cover.** A sandbox that does not answer, or whose programs can't all be ended, goes as ever, and so
-  does one no message comes for in the ten minutes. An agent's runs keep three at once at most. A save that left
-  out only what is over the folder's limits, or can't be saved (`left_out` in `folder_sync_failed`), keeps none.
-- **What it costs.** The provider bills the kept time to its account; it is counted to no run.
-- **Turning it on and off.** Set it on every runner. One that is kept when it is turned off is still taken back, or
-  ended at its time.
+- A message can take the sandbox back immediately. A due wake can also take it back. While the wake waits, the runner saves once and leaves the sandbox available until its deadline. A wake first due later starts with the saved files in a new sandbox.
+- Workspace disk edits take precedence. A copied folder saves the other files. An edited mount stays unsynced until pickup or expiry. Both report `changed_on_disk` once. Retry a disk edit that returns 409 `home_busy` after the save.
+- The server's own token without a caller can request immediate release with `POST /v2/runs/{run_id}/cancel?at_once=true`. Check `features.cancel_at_once` for support.
+- Each agent can keep three sandboxes for saves and each workspace ten, for ten minutes each or two with a GPU. Each runner saves two at a time. Runs with `live_usage_v1` keep none. The sandbox must respond, its programs must end and its time must be measurable separately. A save with only unsupported or oversized entries left keeps none.
+- The runner logs the decision, each save and the elapsed seconds. Enable runners first and disable servers first. A cancel with the switch off releases an existing keep.
 
 #### Conversations: one run per sender thread
 
