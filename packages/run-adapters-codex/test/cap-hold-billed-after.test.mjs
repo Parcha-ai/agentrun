@@ -240,9 +240,12 @@ test("a refused step says what it needs by itself, and a cap with twice that fre
   assert.ok(request.inputTokensMax < 272_000 && careful > 272_000, "the two counts are on either side of the price's threshold");
   assert.equal(first.inputTokensMax, careful, 'a new run is held at its own count');
   assert.ok(first.outputTokensLeast > request.outputTokensLeast, 'and at an answer whose reasoning it has not seen');
-  const alone = pricingOf(TIERED.price)(careful, first.outputTokensLeast);
+  // The reasoning its last answer sealed counts at that answer's output, by itself too; a run without that answer counts its bytes.
+  const answered = usageOf(answerOf(5, 200_000, 0)).output;
+  const sealed = STEPS[4].item.encrypted_content.length;
   const spent = 1;
-  for (const [name, asked] of [['held by the records', request], ['held at its own count', first]]) {
+  for (const [name, asked, input] of [['held by the records', request, careful - (sealed - answered)], ['held at its own count', first, careful]]) {
+    const alone = pricingOf(TIERED.price)(input, first.outputTokensLeast);
     const refused = await verdict(spent, spent + 0.01, asked.inputTokensMax, asked);
     assert.ok('refuse' in refused, name);
     const { needsUsd, freshNeedsUsd } = refused.figures;

@@ -16,6 +16,7 @@ import { codexAdapter } from '@parcha/agentrun-harness-codex';
 import { findCodex } from '../dist/binary.js';
 import { NO_APPLY_PATCH } from '../dist/catalog.js';
 import { verifyCodexBinary } from '../dist/verify.js';
+import { spawn } from './children-world.mjs';
 import { CLASSIC_MODEL } from './offer.mjs';
 
 const binary = verifyCodexBinary(findCodex());
@@ -45,18 +46,19 @@ const WRITE = {
 
 const files = (dir) => readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? files(join(dir, e.name)) : [join(dir, e.name)]));
 
-/** One turn of a session with the host's write tool on `model`, whose model only answers "done": the first request Codex
+/** One turn of a session with the host's write tool on `model`, optionally spawning a helper: the first request Codex
  *  sent it, the session's config.toml, and the tools Codex built for the model, from its rollout (the proxy drops some). */
-async function firstRequest(model, cwd) {
+async function firstRequest(model, cwd, { system = [SYSTEM], subagents = false } = {}) {
   const dir = mkdtempSync(join(ROOT, 'run-'));
   const seen = [];
   const fetch = async (_url, init) => {
     seen.push(JSON.parse(init.body));
-    return new Response(sse(seen.length, [say(seen.length)]), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    const item = subagents && seen.length === 1 ? { ...spawn('helper'), id: 'fc_1', call_id: 'call_1' } : say(seen.length);
+    return new Response(sse(seen.length, [item]), { status: 200, headers: { 'content-type': 'text/event-stream' } });
   };
   const sessionsDir = join(dir, 'sessions');
-  const codex = codexAdapter({ model, provider: { origin: 'https://provider.invalid', credential: () => 'provider-secret' }, sessionsDir, fetch });
-  const spec = { key: 'step:context', label: 'planets', system: [SYSTEM], tools: [WRITE], context: 'fresh' };
+  const codex = codexAdapter({ model, provider: { origin: 'https://provider.invalid', credential: () => 'provider-secret' }, sessionsDir, fetch, ...(subagents ? { subagents: {} } : {}) });
+  const spec = { key: 'step:context', label: 'planets', system, tools: [WRITE], context: 'fresh' };
   const store = memorySessionStore();
   const session = await codex.open(spec, { writer: await store.open(spec.key), models: MODELS, signal: new AbortController().signal, onEvent: () => {}, ...(cwd ? { cwd } : {}) });
   await session.send(PROMPT);
@@ -68,7 +70,7 @@ async function firstRequest(model, cwd) {
   const rollout = all.filter((f) => /rollout-[^/]*\.jsonl$/.test(f)).flatMap((f) => readFileSync(f, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line)));
   assert.ok(rollout.length, 'the session has a rollout');
   const built = rollout.filter((line) => line.type === 'response_item' && line.payload?.type === 'additional_tools').flatMap((line) => line.payload.tools.map((t) => t.name));
-  return { request: seen[0], config, built, rollout };
+  return { request: seen[0], seen, config, built, rollout };
 }
 
 /** The text of every message the request carries, by role, with the request's own instructions as `instructions`. */
@@ -159,3 +161,23 @@ test("in the host's workspace (io.cwd): Codex works there, keeps nothing of its 
   assert.ok(!JSON.stringify(request).includes(CANARY), "a file in the workspace never reaches the model as instructions");
   assert.deepEqual(readdirSync(work), ['AGENTS.md'], 'Codex wrote nothing there');
 });
+
+const form = 'End your final answer with exactly one ```json block that matches this JSON Schema:\n\n```json\n{\n  "type": "number"\n}\n```';
+const scope = "Only the lead must use the following format for the run's final answer. If you are a sub-agent, answer your lead in plain words.";
+const limit = 'Read at most two files.';
+
+for (const [name, subagents, section, expected] of [
+  ['the lead keeps the final answer format and a sub-agent is told to reply in plain words', true, form, scope + '\n\n' + form],
+  ['a solo thread receives the exact final answer format', false, form, form],
+  ['a quoted example stays verbatim when the run has no answer format', true, 'Example:\n' + form, 'Example:\n' + form],
+]) {
+  test(name, { skip, timeout: 60_000 }, async () => {
+    const { request, seen } = await firstRequest(CLASSIC_MODEL, undefined, { system: [SYSTEM, section, limit], subagents });
+    const child = seen.find((body) => body.input.some((item) => item.type === 'agent_message' && item.recipient === '/root/helper'));
+    if (subagents) assert.ok(child, 'the helper asked the model');
+    for (const body of subagents ? [request, child] : [request]) {
+      const host = messages(body).find(({ role, text }) => role === 'developer' && text.includes(SYSTEM));
+      assert.equal(host?.text, [SYSTEM, expected, limit, NO_APPLY_PATCH].join('\n\n'));
+    }
+  });
+}

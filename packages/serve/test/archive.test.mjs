@@ -91,3 +91,122 @@ test("archiving deletes nothing: an agent made here not archived is not purged (
     routes: ["POST /agents/{id}/archive", "POST /agents/{id}/unarchive", "POST /runs/{id}/archive", "POST /runs/{id}/unarchive"],
   });
 });
+
+test("single-run reads and archive/unarchive responses say archived_with (run, agent, both, or absent), while run lists and MCP runs_get omit it", async (t) => {
+  const { api, kept, old } = await two(t);
+  const mcpGet = async (runId) => {
+    const reply = await api("POST", "/mcp", {
+      jsonrpc: "2.0", id: 1, method: "tools/call",
+      params: { name: "runs_get", arguments: { run_id: runId } },
+    });
+    assert.equal(reply.status, 200, JSON.stringify(reply.body));
+    const structured = reply.body.result.structuredContent;
+    const text = JSON.parse(reply.body.result.content[0].text);
+    return { structured, text };
+  };
+
+  // Neither archived: archived_at is null and archived_with is absent.
+  const unarchived = await api("GET", `/runs/${kept}`);
+  assert.equal(unarchived.status, 200);
+  assert.equal(unarchived.body.archived_at, null);
+  assert.equal("archived_with" in unarchived.body, false);
+
+  // Run archived alone -> archived_with: "run" on POST /archive and GET /runs/{id}.
+  const runArch = await api("POST", `/runs/${kept}/archive`);
+  assert.equal(runArch.status, 200);
+  assert.match(runArch.body.archived_at, /^\d{4}-\d\d-\d\dT/);
+  assert.equal(runArch.body.archived_with, "run");
+  const runRead = await api("GET", `/runs/${kept}`);
+  assert.deepEqual([runRead.body.archived_at, runRead.body.archived_with], [runArch.body.archived_at, "run"]);
+
+  // Agent archived alone -> archived_with: "agent" on GET /runs/{id}.
+  const agentArch = await api("POST", "/agents/old/archive");
+  assert.equal(agentArch.status, 200);
+  const agentOnlyRead = await api("GET", `/runs/${old}`);
+  assert.deepEqual([agentOnlyRead.body.archived_at, agentOnlyRead.body.archived_with], [agentArch.body.archived_at, "agent"]);
+
+  // Both archived -> archived_with: "both" on POST /archive and GET /runs/{id}.
+  const bothArch = await api("POST", `/runs/${old}/archive`);
+  assert.equal(bothArch.status, 200);
+  assert.match(bothArch.body.archived_at, /^\d{4}-\d\d-\d\dT/);
+  assert.equal(bothArch.body.archived_with, "both");
+  const bothRead = await api("GET", `/runs/${old}`);
+  assert.deepEqual([bothRead.body.archived_at, bothRead.body.archived_with], [bothArch.body.archived_at, "both"]);
+
+  // Run lists omit archived_with for run, agent, and both, while keeping archived_at.
+  const allArchived = (await api("GET", "/runs?archived=true")).body.runs;
+  assert.equal(allArchived.length, 2);
+  for (const item of allArchived) {
+    assert.match(item.archived_at, /^\d{4}-\d\d-\d\dT/);
+    assert.equal("archived_with" in item, false, `GET /runs?archived=true leaked archived_with on ${item.run_id}`);
+  }
+  const agentArchivedList = (await api("GET", "/agents/old/runs?archived=true")).body.runs;
+  assert.equal(agentArchivedList.length, 1);
+  assert.equal("archived_with" in agentArchivedList[0], false, "GET /agents/{id}/runs?archived=true leaked archived_with");
+
+  // MCP runs_get omits archived_with for run and both, while keeping archived_at.
+  for (const [id, expectedAt] of [[kept, runArch.body.archived_at], [old, bothArch.body.archived_at]]) {
+    const { structured, text } = await mcpGet(id);
+    assert.equal(structured.archived_at, expectedAt);
+    assert.equal("archived_with" in structured, false, `runs_get structuredContent leaked archived_with on ${id}`);
+    assert.equal("archived_with" in text, false, `runs_get text leaked archived_with on ${id}`);
+  }
+
+  // Unarchive run while agent is still archived -> POST /runs/{id}/unarchive says archived_with: "agent".
+  const unarchRunOfBoth = await api("POST", `/runs/${old}/unarchive`);
+  assert.equal(unarchRunOfBoth.status, 200);
+  assert.deepEqual([unarchRunOfBoth.body.archived_at, unarchRunOfBoth.body.archived_with], [agentArch.body.archived_at, "agent"]);
+  const { structured: agentOnlyMcp } = await mcpGet(old);
+  assert.equal("archived_with" in agentOnlyMcp, false, "runs_get leaked archived_with when agent alone archived");
+
+  // Archive run again -> both; then unarchive agent -> archived_with: "run".
+  const bothAgain = await api("POST", `/runs/${old}/archive`);
+  assert.equal(bothAgain.body.archived_with, "both");
+  assert.equal((await api("POST", "/agents/old/unarchive")).status, 200);
+  const runLeftRead = await api("GET", `/runs/${old}`);
+  assert.deepEqual([runLeftRead.body.archived_at, runLeftRead.body.archived_with], [bothAgain.body.archived_at, "run"]);
+
+  // Unarchive run too -> archived_at: null and archived_with absent on both POST /unarchive and GET /runs/{id}.
+  const back = await api("POST", `/runs/${old}/unarchive`);
+  assert.equal(back.status, 200);
+  assert.equal(back.body.archived_at, null);
+  assert.equal("archived_with" in back.body, false);
+  const finalRead = await api("GET", `/runs/${old}`);
+  assert.equal(finalRead.body.archived_at, null);
+  assert.equal("archived_with" in finalRead.body, false);
+});
+
+test("opening an archived run by a message keeps its existing refusal wording and details for run, agent, and both", async (t) => {
+  const { api, kept, old } = await two(t);
+  assert.equal((await api("POST", `/runs/${kept}/archive`)).status, 200);
+  const runRefused = await api("POST", `/runs/${kept}/messages`, { content: "hi" });
+  assert.deepEqual([runRefused.status, runRefused.body.error.code], [409, "not_continuable"]);
+  assert.deepEqual(runRefused.body.error.details, { reason: "archived", archived: "run" });
+  assert.equal(runRefused.body.error.message, `This run is archived, so it takes no message: unarchive it (POST /runs/${kept}/unarchive) to go on, or start a new run of the agent.`);
+
+  assert.equal((await api("POST", "/agents/old/archive")).status, 200);
+  const agentRefused = await api("POST", `/runs/${old}/messages`, { content: "hi" });
+  assert.deepEqual([agentRefused.status, agentRefused.body.error.code], [409, "not_continuable"]);
+  assert.deepEqual(agentRefused.body.error.details, { reason: "archived", archived: "agent" });
+  assert.equal(agentRefused.body.error.message, "This run's agent is archived, so it takes no message: unarchive the agent (POST /agents/old/unarchive) to go on, or start a new run of the agent.");
+
+  assert.equal((await api("POST", `/runs/${old}/archive`)).status, 200);
+  const bothRefused = await api("POST", `/runs/${old}/messages`, { content: "hi" });
+  assert.deepEqual([bothRefused.status, bothRefused.body.error.code], [409, "not_continuable"]);
+  assert.deepEqual(bothRefused.body.error.details, { reason: "archived", archived: "agent" });
+  assert.equal(bothRefused.body.error.message, "This run's agent is archived, so it takes no message: unarchive the agent (POST /agents/old/unarchive) to go on, or start a new run of the agent.");
+});
+
+test("openapi marks Run.archived_with with archivedwith/1 and keeps it off RunSummary", async (t) => {
+  const { api } = await serve(t);
+  const doc = (await api("GET", "/openapi.json")).body;
+  const runSchema = doc.components.schemas.Run;
+  const field = runSchema.properties.archived_with;
+  assert.equal(field?.type, "string");
+  assert.deepEqual(field?.enum, ["run", "agent", "both"]);
+  assert.equal(field?.["x-agentrun-serve"], "archivedwith/1");
+  assert.match(field?.description ?? "", /agent/i);
+  assert.match(field?.description ?? "", /both/i);
+  assert.equal(runSchema.required.includes("archived_with"), false);
+  assert.equal("archived_with" in doc.components.schemas.RunSummary.properties, false);
+});

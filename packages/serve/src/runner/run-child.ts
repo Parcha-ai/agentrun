@@ -158,7 +158,7 @@ const loopCall = async (method: string, args: unknown[]): Promise<unknown> => {
       const launch = init.read && readLaunchBody(init.read.launchBody);
       if (!launch || launch.modelAccess) carried = () => own.redact.carried(init.claim.runId);
       const journal = remoteJournal(init.claim);
-      const deps = childDeps(init, store, journal, held, channel, carried);
+      const deps = childDeps(init, store, journal, held, channel, carried, own.redact);
       // The process's start to its first line (step-marks.ts), ended when its imports were: posted to its runner's log.
       const importedAt = Math.round(performance.timeOrigin + importedMs);
       deps.log?.(stepLine(init.claim.runId, "child.import", importedAt - Math.round(performance.timeOrigin), {}, importedAt));

@@ -3066,6 +3066,21 @@ test("Archil: release lets the folder go (the final sync, then checkin as root),
 	assert.match(notes[0].note, /was deleted, and/);
 });
 
+test("a mounted delete waits for its owner after checkin even when checkin failed", async () => {
+	const { provider, fake } = setup({}, { box: { reached: [], accepted: [] }, archil: { checkin: { exitCode: 1, output: "checkin refused" } } });
+	const ref = made(await create(provider, ARCHIL_SPEC));
+	let checked = 0;
+	const afterCheckin = async () => {
+		assert.ok(fake.syncs.length);
+		assert.equal(fake.rootRuns.at(-1).verb, "checkin");
+		assert.deepEqual(fake.live().map(m => m.id), [ref.id]);
+		checked++;
+	};
+	made(await provider.release(ref, "delete", { afterCheckin }));
+	assert.equal(checked, 1);
+	await nothingLeft(fake, "a mounted release");
+});
+
 test("Archil: archilEgress (a documentation address here, RFC 5737) goes to the helper's mount as its last word; unset, the mount names no gateway; a malformed one is refused at construction", async () => {
 	const { provider, fake } = setup({ archilEgress: "192.0.2.40:18100:42050" }, { box: { reached: [] } });
 	made(await create(provider, ARCHIL_SPEC));

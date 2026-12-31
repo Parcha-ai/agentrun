@@ -1,3 +1,4 @@
+import { commandWake } from "./workspace/command-watch.js";
 // The trigger target policy (what a trigger may start or message, and in what words it is refused), over the one store. It
 // was inline in the server's trigger wiring (the Triggers deps: targetIssues, start, message, statusOf, runOf); here it is
 // rewritten against the run write half (runs-over-store: startRun, message) and the run readers (store-reads: runOfOrigin,
@@ -376,6 +377,8 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
         requestId: key,
         ...(handed?.sealed ? { launchSealed: handed.sealed } : {}),
         ...(handed?.newKey ? { newKey: handed.newKey } : {}),
+        // A wake and a team's message are the run's own: without a figure they leave the turn's as it is.
+        ...(wake || midTurn ? { own: true as const } : {}),
         ...(move ? { relaunch: move.relaunch, revision: move.revision } : {}),
         ...(deps.beforeSubmit ? { beforeSubmit: deps.beforeSubmit } : {}),
         // A completed run opens again with it, and one its host paused with its conversation's event (`firing`); a run
@@ -531,7 +534,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
       // message goes as it does with wakes off, since the host in front of this server decides on each turn.
       const team = teamOf(target) !== undefined;
       if (await workerStopped(target)) return { skipped: WORKER_STOPPED };
-      if (conversation !== undefined || (runWakes(deps.env) && (options?.wake !== undefined || team || !deps.hooked))) {
+      if (conversation !== undefined || (options?.wake && (options.handed || commandWake(target))) || (runWakes(deps.env) && (options?.wake !== undefined || team || !deps.hooked))) {
         const said = await openingMessage(run, input, key, from, bound, conversation, options?.handed, expected, options?.wake, options?.move, team ? true : undefined);
         // A stop that came while it was written may have read the worker as ended: it is asked again, now that it is not.
         const opened = !said && (await workerStopped(target)) ? await deps.momentOf(run.id) : undefined;
@@ -554,6 +557,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
           origin: from,
           requestId: key,
           ...(options?.handed?.newKey ? { newKey: options.handed.newKey } : {}),
+          ...(team ? { own: true as const } : {}),
           ...(deps.beforeSubmit ? { beforeSubmit: deps.beforeSubmit } : {}),
           // A delivery sent as a steer never opens a run that ended before its write.
           ...(expected === "steer" || expected === "answer" ? { steerOnly: true } : {}),

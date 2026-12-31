@@ -71,7 +71,7 @@ export const refusalMoney = (launch: Parameters<typeof moneyOf>[0], store: Pick<
       commands = await store.commands(runId, 0);
     } catch {
       // A raise may have introduced host dollars. Keep the refusal and its figures, but quote no amounts.
-      return { host: true, rate: 1 };
+      return { host: true, rate: 1, unavailable: true };
     }
     return moneyOf(launch, commands);
   };
