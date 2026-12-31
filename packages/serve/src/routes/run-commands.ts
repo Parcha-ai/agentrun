@@ -166,8 +166,8 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
   }
 
   /** Ends `run`'s turn and its wakes, for the person who asked. A host's pause ends the turn alone: the run goes on later,
-   *  so its wakes stand and its workers work on. Its host's stop (`byHost`) leaves the wakes: each asks the host as it
-   *  comes due. */
+   *  so its wakes stand and its workers work on. Its host's stop (`byHost`) leaves both: each wake asks the host as it
+   *  comes due, and what its team sends waits (triggers.ts). */
   async function stopRun(run: RunMoment, request: EndRequest) {
     if (request.pause !== undefined) return { ...(await pauseFor(run.id, request)), wakesEnded: 0 };
     let { stopped, replayed } = await stopRunOverStore(store, run, request);
@@ -175,7 +175,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     // ones a try that broke off left, and none set since.
     const wakesEnded = request.byHost ? 0 : await triggers.restWakes(run.agentId, run.id, RUN_STOPPED, replayed?.sentAt);
     // A lead's workers end with it (team-stop.ts).
-    await endTeam(store, run.id, Date.now(), sealKey, replayed?.sentAt);
+    if (!request.byHost) await endTeam(store, run.id, Date.now(), sealKey, replayed?.sentAt);
     if (!stopped) ({ stopped, replayed } = (await endWoken(run, request, (now, asked) => stopRunOverStore(store, now, asked))) ?? { stopped, replayed });
     return { stopped, replayed, wakesEnded };
   }

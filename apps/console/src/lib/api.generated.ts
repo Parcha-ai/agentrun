@@ -899,6 +899,7 @@ export interface components {
     run_onepassword?: boolean;
     empty_run_secrets?: boolean;
     host_stop?: boolean;
+    host_stop_team?: boolean;
     github_operator?: boolean;
     model_login?: boolean;
     model_login_move?: boolean;

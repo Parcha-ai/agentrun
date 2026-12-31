@@ -632,6 +632,7 @@
         "Features.run_onepassword",
         "Features.empty_run_secrets",
         "Features.host_stop",
+        "Features.host_stop_team",
         "Features.github_operator",
         "Features.model_login",
         "Features.model_login_move",
@@ -69243,6 +69244,11 @@
             "type": "boolean",
             "description": "Whether POST /runs/{run_id}/stop takes `by_host=true` from the launch hook's host: the run's own wakes stay set, and the host is asked of each as it comes due. True only on a server with a launch hook and AGENTRUN_RUN_WAKES=1. Absent on an earlier server, where every stop ends them.",
             "x-agentrun-serve": "hoststopwakes/1"
+          },
+          "host_stop_team": {
+            "type": "boolean",
+            "description": "Whether POST /runs/{run_id}/stop with `by_host=true` leaves a lead's workers too: a start or a message its team still has on the way waits until the lead goes on. True only where `host_stop` is. Absent on an earlier server, where every stop of a lead ends its workers.",
+            "x-agentrun-serve": "hoststopteam/1"
           },
           "github_operator": {
             "type": "boolean",

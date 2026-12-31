@@ -12843,6 +12843,7 @@ class Features(_FeaturesRequired, total=False):
     run_onepassword: bool
     empty_run_secrets: bool
     host_stop: bool
+    host_stop_team: bool
     github_operator: bool
     model_login: bool
     model_login_move: bool
