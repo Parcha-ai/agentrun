@@ -774,7 +774,10 @@ const PLAIN = { history: fixture("history.jsonl"), open: false };
 const TAKES = { ...PLAIN, again: true };
 const LOST = /lost before it answered; it may still have taken this message/;
 const typedTurn = (content, uuid = "0a0a0a0a-1111-4222-8333-444444444444") => ({ type: "user", uuid, message: { role: "user", content } });
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+/** No less than `ms` by the clock: a timer may go off a millisecond before that, and the rows below compare with it. */
+const sleep = async (ms) => {
+  for (const end = Date.now() + ms, left = () => end - Date.now(); left() > 0; ) await new Promise((resolve) => setTimeout(resolve, left()));
+};
 /** A shim with its turn `content` sent and not yet answered. */
 async function inFlight(t, { history = TAKES, content = "in flight", ...options } = {}) {
   const hub = standIn(history);
