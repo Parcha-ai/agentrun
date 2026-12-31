@@ -194,7 +194,9 @@ function dispatchLoop(deps: DispatchDeps, loopDeps: LoopDeps): Loop {
     const why = (command: Command) => {
       const error = errors.get(command);
       const text = (error as Error)?.message ?? String(error);
-      return loopDeps.redact(text);
+      // Where it was thrown: these are often faults of the loop's own, whose message names no place.
+      const place = /^\s*at .+$/m.exec((error as Error)?.stack ?? "")?.[0].trim();
+      return loopDeps.redact(place ? `${text}, ${place}` : text);
     };
     const messages: Command[] = [];
     const others: Command[] = [];
