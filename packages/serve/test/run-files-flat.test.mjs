@@ -309,7 +309,7 @@ test("a list of a run's files logs what it cost: its pages and time, no path", a
   const disk = diskOf(["out/real.txt"]);
   const lines = [];
   const deps = { withheld: async () => false, runWorkspace: async () => readOnlyWorkspace(archilWorkspace(disk, ROOT)), gone: async () => false, log: (line) => lines.push(line) };
-  const { files } = await listRunFiles({ runs: { get: async () => ({}) } }, "r1", deps);
+  const { files } = await listRunFiles({ runs: { get: async () => ({}) }, settings: { get: async () => undefined } }, "r1", deps);
   assert.equal(files.length, 1);
   assert.equal(lines.length, 1);
   assert.match(lines[0], /^at=\S+ event=run_files_list run=r1 pages=1 ms=\d+$/);

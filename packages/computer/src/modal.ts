@@ -375,7 +375,13 @@ class ModalHost implements MachineHost {
 		// cache it leaves in its HOME would lie in the computer's home as root's, where the computer's user can't write.
 		// Init's HOME is its script's (./hosted/scripts.ts), whatever the image says.
 		const image = base.dockerfileCommands(["ENV HOME=/root", `WORKDIR ${WORK}`, "ENTRYPOINT []"]);
-		const sandbox = await this.#sdk.sandboxes.create((await this.#theApp(true)) as App, image, params);
+		const app = (await this.#theApp(true)) as App;
+		const sandbox = await this.#sdk.sandboxes.create(app, image, params).catch((error: unknown) => {
+			// The SDK builds the image, its pull included, before it asks for the sandbox, and says a build that failed by these
+			// words alone (modal@0.11.1 dist/index.js Image.build).
+			const said = error instanceof Error ? error.message : "";
+			throw said.startsWith("Image build for ") ? new HostError("vendor", `the image ${req.image} could not be made: ${said}`, undefined, false, true) : error;
+		});
 		this.#sandboxes.set(sandbox.sandboxId, sandbox);
 		this.#sizes.set(sandbox.sandboxId, sizeOf(params));
 		return { id: sandbox.sandboxId };

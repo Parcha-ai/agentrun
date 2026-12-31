@@ -73,7 +73,7 @@ import type { Claim, Store } from "./store/store.js";
 import { type RunSignIn, runSignIn, verifyRunSignIn } from "./sign-ins-store.js";
 import { held } from "./runner/held.js";
 import { browserNoPerson, NO_PERSON_WORDS } from "./browser-no-person.js";
-import { LIVE } from "./device-kinds/index.js";
+import { LIVE, TOLD } from "./device-kinds/index.js";
 import { askedWords, askParametersWith, type Offer, prepareAsk, questionsOf, unaskable } from "./questions.js";
 
 export const ASK_TOOL = "ask_person";
@@ -97,10 +97,13 @@ const ASK_ONCE = "Nobody was asked: this run can't follow where the person is. A
 
 const asksLive = (input: unknown, kinds: readonly Offer[]): boolean =>
   questionsOf({ questions: (input as { questions?: unknown } | null)?.questions }, undefined, [...kinds, LIVE]).some((q) => q.live);
-const askTool = (kinds: readonly Offer[], once = false) => defineTool({
+const askTool = (offers: readonly Offer[], once = false) => {
+  // The agent writes `wants` alone: what the person is told beside it is the server's to say, where it serves the question.
+  const kinds = offers.filter((offer) => offer !== TOLD);
+  return defineTool({
   name: ASK_TOOL,
   description: "Ask the person who started this run when you need a decision or information you cannot get yourself. Supply question or questions. Use short, distinct labels and explain each choice. Do not list Other, the person can always write their own words. Use previews only for things to compare in a single choice. Call it alone. It ends your turn and the reply comes as the next message.",
-  parameters: askParametersWith(kinds) as unknown as TSchema,
+  parameters: askParametersWith(offers) as unknown as TSchema,
   // Pi hands execute the repaired arguments alone. A throw here is the call's failure, in its words.
   prepareArguments: (input: unknown) => {
     if (once && asksLive(input, kinds)) throw new Error(ASK_ONCE);
@@ -124,7 +127,8 @@ const askTool = (kinds: readonly Offer[], once = false) => defineTool({
     }
     return forModel(asked(question), { details: { question }, control: { terminate: true } });
   },
-});
+  });
+};
 export const askPerson = askTool([]);
 /** ask_person, on a run whose questions may want `offers` from the person's device: the one tool where there are none.
  *  `follows` false: its launch may offer to follow the person, and here nobody could read where they are (a harness that

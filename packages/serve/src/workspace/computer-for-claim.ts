@@ -482,7 +482,8 @@ export interface ClaimComputer {
    *  computer is none a provider made here (none, a browser, a paired computer, --faux's), and opens none. The port
    *  closes with the computer. */
   port?(port: number, signal?: AbortSignal): Promise<Result<PortOpen>>;
-  release(why?: ViewEnd): Promise<void>;
+  /** `beforeLetGo`: as park's, for a caller that ran that step already, where the computer may not be kept. */
+  release(why?: ViewEnd, beforeLetGo?: BeforeLetGo): Promise<void>;
   /** The claim's release at the run's park, for `cause`: a computer it `keeps` is kept for KEEP_MS (computer-kept.ts),
    *  its live view closed with the park's cause and the keep's time (ParkedEnd) and its hold ended, but the machine left
    *  running and its mount credential left in place, and true is answered; any other is released as `release` does, once
@@ -511,10 +512,11 @@ export interface ClaimComputer {
 }
 
 /** What a park or a leave that keeps nothing runs while the computer still answers, before it is let go: the run's
- *  tools' end and checkout removal (spec-holds.ts), which reject past BEFORE_LET_GO_MS (loop-contract.ts), or a little
- *  before the close's releaseBy, so the folder's last save, the delete and the booking still have their time. It answers
- *  what it found of the computer (LetGoFound), and a rejection of its own holds that as `found`. Not run where another
- *  release is letting the computer go already, nor where the run's next claim has it. */
+ *  tools' end and checkout removal (spec-holds.ts; a `release` given one already ran it), which reject past
+ *  BEFORE_LET_GO_MS (loop-contract.ts), or a little before the close's releaseBy, so the folder's last save, the delete
+ *  and the booking still have their time. It answers what it found of the computer (LetGoFound), and a rejection of its
+ *  own holds that as `found`. Not run where another release is letting the computer go already, nor where the run's next
+ *  claim has it. */
 export type BeforeLetGo = () => Promise<LetGoFound | void>;
 
 /** What that step found of the computer, for the sign of life its release asks it for to book its time (silentFor).
@@ -1049,7 +1051,7 @@ export function claimBrowser(provider: ComputerProvider, spec: ComputerSpec, ser
 /** A run's computer of `provider` the claim holds, connected: its groups from its hello, its read-back the provider's
  *  own, its connection's `close` (a park keeps the machine), and its release, which deletes it. */
 type EndInterval = (confirm?: () => void) => Promise<void>;
-type ProviderComputer = LaunchedComputer & { readonly line: Omit<Line, "client" | "close">; readonly lost?: () => boolean; readonly untold?: () => readonly Untold[]; readonly keep?: () => void; release: EndInterval; readonly client: ComputerClient; readBack(options?: ReadBackOptions): Promise<Result<MountReadBack>>; machine: string; hello: ComputerSaid["hello"]; watch?: WatchOf; ref: { readonly id: string; readonly name: string }; stands?(signal?: AbortSignal): Promise<ComputerError | undefined>; close(): Promise<void> };
+type ProviderComputer = LaunchedComputer & { readonly line: Omit<Line, "client" | "close">; readonly lost?: () => boolean; readonly untold?: () => readonly Untold[]; readonly keep?: (nextHasIt?: true) => void; release: EndInterval; readonly client: ComputerClient; readBack(options?: ReadBackOptions): Promise<Result<MountReadBack>>; machine: string; hello: ComputerSaid["hello"]; watch?: WatchOf; ref: { readonly id: string; readonly name: string }; stands?(signal?: AbortSignal): Promise<ComputerError | undefined>; close(): Promise<void> };
 
 /** What the next claim is handed with a computer this one keeps: who is still to be told of a loss before it. */
 const stillUntold = ({ untold }: ProviderComputer): Pick<Kept, "untold"> => {
@@ -1875,8 +1877,11 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
   /** The claim keeps its computer for a later one, or closed its line: a dead connection is its own doing from here, or
    *  the next claim's to find. Nothing waits for the computer, calls it lost or deletes it. */
   let kept = false;
-  const keep = (): void => {
+  /** The run's next claim has it already (leftToNext): nothing is asked of it, not even whether it answers. */
+  let theirs = false;
+  const keep = (nextHasIt?: true): void => {
     kept = true;
+    if (nextHasIt) theirs = true;
     askNoMore();
     cut?.stop.abort();
   };
@@ -1957,6 +1962,8 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
     if (letGoAlive.has(held)) return 0;
     if (lost.has(held) || cutOf(held)) return since();
     if (since() < FRESH_MS) return 0;
+    // One the next claim has isn't asked: its time runs to now, as where it answers.
+    if (theirs) return 0;
     const { silent, askMs } = renewal.letGoFound();
     if (silent) return since();
     const turn = line.turn();
@@ -3803,13 +3810,14 @@ export async function computerForClaim(
   /** Why the park's keep's own copy of the folder did not land (keepRow), once it did not. */
   let lostAtKeep: LostCopy | undefined;
   /** This claim's end where the run's next claim has its computer already (keepWithdrawn): the live view, the hold and the
-   *  connection end and the time is booked, and the machine, its mount credential and its folder are left as they are. */
+   *  connection end and the time is booked, and the machine, its mount credential and its folder are left as they are.
+   *  Nothing is asked of the machine from here. */
   const leftToNext = async (why: ViewEnd): Promise<void> => {
     folderHeld.cut?.abort(new Error("the run's computer is its next claim's"));
     await Promise.all(recordings.map((one) => one.stop(typeof why === "object" ? "parked" : why)));
     await Promise.resolve(view?.close(why)).catch(() => undefined);
     endHold();
-    keepable?.computer.keep?.();
+    keepable?.computer.keep?.(true);
     await Promise.resolve(keepable?.computer.close()).catch(() => undefined);
     await meter?.stopAll();
     await Promise.all(recordings.map((one) => one.kept()));
@@ -3860,7 +3868,7 @@ export async function computerForClaim(
         await Promise.all(recordings.map((one) => one.kept()));
       }
     });
-  const release = (why: ViewEnd = "released"): Promise<void> => letGo(why);
+  const release = (why: ViewEnd = "released", beforeLetGo?: BeforeLetGo): Promise<void> => letGo(why, beforeLetGo);
   // A park keeps the desktop, phone or sandbox this claim made or took back, while the claim still holds it (park(): one its
   // release already let go is not). A sandbox made at the run's first call of it is keepable once made: before, a park
   // keeps nothing, and the run's next claim starts its sandbox at its first call again. One that was lost, or is not this

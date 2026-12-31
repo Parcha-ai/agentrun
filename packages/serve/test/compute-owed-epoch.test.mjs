@@ -341,3 +341,50 @@ test("an end with no loop gives back a computer hold its process left open when 
     assert.equal(cost.costUpperBound, false);
   }
 });
+
+for (const cause of ["crash", "drain"]) for (const owes of [true, false]) {
+  test(`two ${cause} takeovers on one computer when the old claim ${owes ? "writes its owed time" : "disappears without writing"}`, async t => {
+    const clock = { at: T0 };
+    const { store } = await storeOn(t, { clock: { get now() { return clock.at; } } });
+    await queued(store);
+    const intervals = store.computerIntervals;
+    await intervals.opened({ runId: "run-1", provider: "daytona", providerId: "sb-1", kind: "linux", ...FIGURES, startedAt: T0 });
+    const lines = [];
+    const refs = [];
+    let booked = 0;
+    for (let i = 0; i < 3; i++) {
+      const claim = await store.claim("run-1", `runner-${i}`, { leaseMs: 305_000 });
+      assert.deepEqual([claim.turn, claim.attempt], [1, i + 1]);
+      const { ledger, admitted } = ledgerOf();
+      const sweep = () => bookOwed({ ledger, intervals, runId: "run-1", log: line => lines.push(line) });
+      await sweep();
+      await sweep();
+      assert.deepEqual(await intervals.owedForRun("run-1"), []);
+      if (i && owes) booked += 10_000;
+      const { meter, tick } = meterOn(store, ledger, clock, lines);
+      await meter.start("daytona", "sb-1", FIGURES);
+      clock.at += STRETCH_MS;
+      tick();
+      booked += STRETCH_MS;
+      await until(async () => (await rowOf(store)).bookedMs === booked, "the settled stretch");
+      if (i < 2) {
+        // The lease expires between ticks. Only a surviving meter can leave the last ten seconds owed.
+        if (cause === "drain") await store.runAttempts.drained([claim]);
+        clock.at += 10_000;
+        if (owes) {
+          ledger.paid = ledgerOf({ fenced: true }).ledger.paid;
+          await meter.stopAll();
+        }
+        assert.deepEqual((await intervals.owedForRun("run-1")).map(r => [r.from, r.to]),
+          owes ? [[clock.at - 10_000, clock.at]] : []);
+      } else await meter.stopAll();
+      refs.push(...admitted.filter(step => step.ref).map(step => step.ref));
+    }
+    const seconds = owes ? [[0, 300], [300, 310], [310, 610], [610, 620], [620, 920]] : [[0, 300], [310, 610], [620, 920]];
+    assert.deepEqual(refs.sort(), seconds.flatMap(([from, to]) =>
+      ["vcpu", "memory"].map(tag => ref(tag, T0 + from * 1000, T0 + to * 1000))).sort());
+    assert.equal(lines.filter(line => line.includes("compute_owed_booked")).length, owes ? 2 : 0);
+    assert.equal((await rowOf(store)).bookedMs, owes ? 920_000 : 900_000);
+    assert.deepEqual((await store.runAttempts.forRun("run-1")).map(row => row.cause), [null, cause, cause]);
+  });
+}

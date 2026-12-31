@@ -1,11 +1,13 @@
-import { ASKS, type Asks, asksOf, DEVICE_KINDS, type DeviceKind, type Given, kindSpec, LIVE, type Offer } from "./device-kinds/index.js";
+import { ASKS, type Asks, asksOf, DEVICE_KINDS, type DeviceKind, type Given, IN_FILES, kindSpec, LIVE, type Offer, stays, TOLD } from "./device-kinds/index.js";
 import { invisible } from "./device-kinds/kind.js";
 import { visibleQuestionPlaces } from "./timeline/question-places.js";
 
 export { DEVICE_KINDS, type DeviceKind, type Given, type Offer } from "./device-kinds/index.js";
-export type Answer = { question: number; picked?: string[]; given?: Given; text?: string; note?: string };
+export type Answer = { question: number; picked?: string[]; given?: Given; told?: typeof IN_FILES; text?: string; note?: string };
 export type Choice = { label: string; description?: string; preview?: string; left_out?: ("description" | "preview")[] };
-export type Question = { question: string; header?: string; multiSelect: boolean; options?: Choice[]; wants?: DeviceKind } & Asks;
+export type Question = { question: string; header?: string; multiSelect: boolean; options?: Choice[]; wants?: DeviceKind; wants_told?: DeviceKind; stays?: typeof IN_FILES } & Asks;
+/** What a question wants from the person's device, whether or not it says that the answer may stay in files. */
+export const wantedOf = (q: Question): DeviceKind | undefined => q.wants ?? q.wants_told;
 
 const string = { type: "string" };
 export const askParameters = {
@@ -35,6 +37,7 @@ export function askParametersWith(kinds: readonly Offer[]) {
   const says = [
     "What the person can hand over from their device as the answer, never beside options.",
     ...on.map((kind) => kindSpec(kind).tool),
+    ...(kinds.includes(TOLD) ? [`Before they answer one that wants ${on.filter(stays).join(" or ")} they read that the answer may stay in this workspace's files, for its people and agents to use later. If they ask, say the same.`] : []),
     "They may answer in words, or say no.",
   ];
   properties.wants = { type: "string", enum: on, description: says.join(" ") };
@@ -115,15 +118,17 @@ const SERVER_LINES: ReadonlySet<string> = new Set(ranked.map(reason => SERVER + 
 export const ANSWERED = "The person answered the agent's questions:";
 
 /** A message as a person's row shows it: an answer to questions without the server's lines to the agent. */
-export const withoutServerLines = (text: string) => text.startsWith(ANSWERED) && text.includes("\n" + SERVER)
-  ? text.split("\n").filter(part => !SERVER_LINES.has(part)).join("\n") : text;
+export const withoutServerLines = (text: string) => text.startsWith(ANSWERED)
+  ? withoutOtherwise(text.split("\n").filter(part => !SERVER_LINES.has(part)).join("\n")) : text;
 
 /** The questions that lost a `wants`. Kept beside them and never on them, so no document or row says it. `whole`: what
  *  was wanted is of a kind that is `whole`, so cutting the question short is a reason too. */
-const lost = new WeakMap<Question, { reason: Reason; whole: boolean }>();
+const lost = new WeakMap<Question, { reason: Reason; whole: boolean; otherwise?: string }>();
 function lose(q: Question, reason: Reason, kind?: DeviceKind) {
   const before = lost.get(q);
+  const otherwise = before?.otherwise ?? (kind && kindSpec(kind).otherwise);
   lost.set(q, {
+    ...(otherwise && { otherwise }),
     reason: before && ranked.indexOf(before.reason) < ranked.indexOf(reason) ? before.reason : reason,
     whole: !!before?.whole || (!!kind && !!kindSpec(kind).whole),
   });
@@ -135,6 +140,23 @@ export function serverLine(q: Question): string | undefined {
   return why && SERVER + REASONS[why.reason];
 }
 
+/** What the agent reads under an answer to `q` in words, where words don't count for what it asked for: also where that
+ *  was dropped, as the person then has no other way to answer. */
+export const otherwiseOf = (q: Question): string | undefined => (q.wants ? kindSpec(q.wants).otherwise : undefined) ?? lost.get(q)?.otherwise;
+
+/** How the names of a message's files begin, after its words (runner/message-files.ts). */
+const FILES_AFTER = /^\n\nFiles (?:for this message|attached to this run)/;
+
+/** A message as its writer wrote it: without those lines of the server's. Only where the server writes one: a line of its own in the
+ *  text that hands on answers, whose words are all quoted there, and else once, as the last paragraph before the names of files. */
+export const withoutOtherwise = (text: string): string => DEVICE_KINDS.reduce((left, kind) => {
+  const { otherwise } = kindSpec(kind);
+  if (!otherwise) return left;
+  if (left.startsWith(ANSWERED)) return left.split("\n").filter(part => part !== otherwise).join("\n");
+  const at = left.lastIndexOf(`\n\n${otherwise}`), after = left.slice(at + 2 + otherwise.length);
+  return at >= 0 && (after === "" || FILES_AFTER.test(after)) ? left.slice(0, at) + after : left;
+}, text);
+
 /** Copies for a later fit to cut, each still knowing what it lost. */
 export const copyQuestions = (questions: readonly Question[]) => questions.map(q => {
   const copy = structuredClone(q), why = lost.get(q);
@@ -145,8 +167,10 @@ export const copyQuestions = (questions: readonly Question[]) => questions.map(q
 /** From here on it asks for nothing from the device, and is answered in words. `reason`: why, for one that asked for
  *  something or had lost it already. */
 function inWords(q: Question, reason: Reason) {
-  if (q.wants || lost.has(q)) lose(q, reason, q.wants);
+  if (wantedOf(q) || lost.has(q)) lose(q, reason, wantedOf(q));
   delete q.wants;
+  delete q.wants_told;
+  delete q.stays;
   for (const field of ASKS) delete q[field];
 }
 
@@ -170,7 +194,7 @@ export function questionsOf(args: Fields, redact: (s: string) => string = s => s
     const text = apart(item.question, redact, false, again);
     if (!text.trim()) continue;
     const question = redact(text);
-    const wanted = item.wants !== LIVE && kinds.includes(item.wants as DeviceKind) ? item.wants as DeviceKind : undefined;
+    const wanted = (DEVICE_KINDS as readonly unknown[]).includes(item.wants) && kinds.includes(item.wants as DeviceKind) ? item.wants as DeviceKind : undefined;
     if (questions.length === 4) {
       const last = questions[3]!;
       last.question = clip(last.question + "\n" + question, 2000);
@@ -192,7 +216,7 @@ export function questionsOf(args: Fields, redact: (s: string) => string = s => s
       if (why) lose(q, why, wanted);
       else {
         const read = asksOf(wanted, item, kinds, redact);
-        if (read) Object.assign(q, { wants: wanted }, read);
+        if (read) Object.assign(q, kinds.includes(TOLD) && stays(wanted) ? { wants_told: wanted, stays: IN_FILES } : { wants: wanted }, read);
       }
     }
     questions.push(q);
@@ -205,7 +229,7 @@ export function questionsOf(args: Fields, redact: (s: string) => string = s => s
 export function unaskable(args: unknown, kinds: readonly Offer[]): string | undefined {
   const list = record(args) && Array.isArray(args.questions) ? args.questions : [];
   for (const item of list) {
-    if (!record(item) || item.wants === LIVE || !kinds.includes(item.wants as DeviceKind)) continue;
+    if (!record(item) || !(DEVICE_KINDS as readonly unknown[]).includes(item.wants) || !kinds.includes(item.wants as DeviceKind)) continue;
     const [q] = questionsOf({ questions: [item] }, undefined, kinds), { asks } = kindSpec(item.wants as DeviceKind), needs = asks?.needs;
     if (q && !q.options && needs && !asks!.read(item, words => words)) return `Nobody was asked: ${needs} Ask again with that, or in words without wants.`;
   }
@@ -232,12 +256,13 @@ export function prepareAsk(input: unknown, kinds: readonly Offer[] = []) {
   return { ...plain, questions: asCalled(questions) };
 }
 
-/** Without what the server adds for the person's device: that is no argument of the agent's. */
+/** As the agent called it: without what the server adds for the person's device, and with the `wants` it wrote. */
 export function asCalled(questions: readonly Question[]): Question[] {
-  return questions.map(question => {
-    const asks = question.wants && kindSpec(question.wants).asks;
+  return questions.map(({ stays: _, wants_told, ...question }) => {
+    const wants = question.wants ?? wants_told, asks = wants && kindSpec(wants).asks;
     const added = asks ? Object.keys(asks.served).filter(field => !(field in asks.tool)) : [];
-    return added.length ? Object.fromEntries(Object.entries(question).filter(([field]) => !added.includes(field))) as unknown as Question : question;
+    const own = added.length ? Object.fromEntries(Object.entries(question).filter(([field]) => !added.includes(field))) as unknown as Question : question;
+    return wants_told ? { ...own, wants: wants_told } : own;
   });
 }
 
@@ -275,7 +300,8 @@ export function fitQuestions(questions: Question[]) {
   for (const q of back) {
     const n = length(q.question);
     q.question = clip(q.question, Math.max(1, n - (size - max)));
-    if (q.wants ? kindSpec(q.wants).whole : lost.get(q)?.whole) inWords(q, "long");
+    const wanted = wantedOf(q);
+    if (wanted ? kindSpec(wanted).whole : lost.get(q)?.whole) inWords(q, "long");
     size -= n - length(q.question);
     if (size <= max) return;
   }

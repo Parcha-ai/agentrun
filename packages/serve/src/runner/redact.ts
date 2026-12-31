@@ -820,7 +820,7 @@ export function headsOf(value: string): Int32Array {
 }
 
 /** How many letters of `value`'s head, all of it never, `text` ends in: the most there are. */
-function endsBegun(text: string, value: string): number {
+export function endsBegun(text: string, value: string): number {
   const heads = headsOf(value);
   let stands = 0;
   for (let at = Math.max(0, text.length - value.length + 1); at < text.length; at++) {

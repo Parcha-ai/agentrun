@@ -419,6 +419,21 @@ test("create: a spec's sizes and user map onto Modal's fields and init's --user"
 	assert.deepEqual([tiny.rec.params().cpu, tiny.rec.params().memoryMiB], [0.125, 64], "the request never above the limit");
 });
 
+test("an image Modal could not build or pull: the failure names it and says that no machine was made; any other failure of the create does not", async () => {
+	const { provider, rec } = setup();
+	const answers = ["Image build for im-1 failed with the exception:\nmanifest unknown", "Image build for im-1 terminated due to external shut-down. Please try again.", "connection reset"];
+	rec.sdk.sandboxes.create = async () => {
+		throw new Error(answers.shift());
+	};
+	const pulled = { ...SPEC, image: "ghcr.io/example/box:1" };
+	const failed = (await create(provider, pulled)).error;
+	assert.deepEqual([failed.code, failed.noImage, failed.left], ["vendor", true, undefined]);
+	assert.match(failed.message, /the image ghcr\.io\/example\/box:1 could not be made: .*manifest unknown/s);
+	assert.equal((await create(provider, pulled)).error.noImage, true);
+	const lost = (await create(provider, pulled)).error;
+	assert.deepEqual([lost.code, "noImage" in lost], ["vendor", false]);
+});
+
 /** The recorder with sandboxes.create answering a running sandbox that keeps its tags, as Modal makes one. */
 function making() {
 	const { rec, provider } = setup();

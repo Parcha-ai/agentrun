@@ -73,11 +73,13 @@ function standInScript(script) {
   // The CLI consumes four cut steps on its own. The runner's follow-up sees the rest.
   const follow = cutTurn && script.length > 4 ? `cut ${JSON.stringify(script.slice(4).map((step) => ({ text: step.say, cut: step.cut })))}` : undefined;
   const isInput = (text) => text === INPUT || text.endsWith(`\n\n${INPUT}`);
+  // A message's own words, without a note the harness put before them.
+  const words = (text) => text.split("</system-reminder>\n\n").at(-1);
   return {
     // The input, alone or after a note the harness put before it (as the CLI is handed it).
     script: (text) => (!isInput(text) ? follow : cutTurn ?? (first && "call" in first ? `call ${first.call} ${JSON.stringify(first.args ?? {})}` : undefined)),
     reply: ({ result, steers }) =>
-      next && "sayLastSteer" in next ? (steers.at(-1) ?? "") : next && "sayLastResult" in next ? result : next && "say" in next ? next.say : "",
+      next && "sayLastSteer" in next ? words(steers.at(-1) ?? "") : next && "sayLastResult" in next ? result : next && "say" in next ? next.say : "",
   };
 }
 
