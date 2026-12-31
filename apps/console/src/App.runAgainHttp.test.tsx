@@ -2,7 +2,7 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { App } from "./App";
 import { ANALYTICS } from "@/components/AgentAnalytics.sample";
 
@@ -95,6 +95,9 @@ describe("App Run again over HTTP", () => {
   });
 
   it.each([["a person's task", undefined, true], ["a race's judge", { role: "judge" }, false]] as const)("starts %s again with the person's time zone: only where a person wrote it", async (_, labels, zoned) => {
+    const options = Intl.DateTimeFormat().resolvedOptions();
+    const zone = vi.spyOn(Intl.DateTimeFormat.prototype, "resolvedOptions").mockReturnValue({ ...options, timeZone: "Europe/London" });
+    onTestFinished(() => { zone.mockRestore(); });
     const app = await open({ content: "What happens today?" }, "agentic", { labels, zones: true });
     await act(async () => app.again().click());
     await wait(() => app.starts().length > 0, "the App sends a new start");
