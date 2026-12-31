@@ -852,7 +852,7 @@ function ConsolePage({ v2, onSignedOut, demo = false }: ConsoleProps) {
         if ("refusal" in start) throw new Error(start.refusal);
         const key = againKeys.get(r.run_id) ?? uuid();
         againKeys.set(r.run_id, key);
-        await v2.startRun(r.agent_id, start.body, key);
+        await v2.startRun(r.agent_id, start.body, key, "generated");
         started.push(r.run_id);
       }
       later(); return { started, problem: null };
