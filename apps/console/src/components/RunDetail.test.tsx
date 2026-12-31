@@ -446,9 +446,11 @@ describe("RunDetail, a run that spends only its caller's model keys", () => {
       expect([box()?.value, box()?.readOnly, send()]).toEqual([WRITTEN, true, undefined]);
       expect(times(said(), NOT_NOW)).toBe(1);
       expect(said()).not.toContain(NO_MORE);
-      show({ ...wakes, archived_at: "2026-11-05T09:00:00Z" });
+      // Archived, it is served without its wake.
+      show({ ...failed, archived_at: "2026-11-05T09:00:00Z" });
       expect(times(said(), ARCHIVED)).toBe(1);
       expect(said()).not.toContain(NOT_NOW);
+      expect(said()).not.toContain(NO_MORE);
       show(atWork);
       act(() => send()!.click());
       expect(sent).toEqual([WRITTEN]);

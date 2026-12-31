@@ -137,8 +137,10 @@ const NO_MORE = "This run takes no more messages.", NOT_NOW = "It takes no messa
  *  isn't over. */
 function closedWords(run: Run, cause: RunView["cause"]): string {
   const goesOn = run.status === "failed" && cause === "goes_on";
-  if (run.status === "cancelled" || (run.status === "failed" && !goesOn)) return NO_MORE;
+  if (run.status === "cancelled") return NO_MORE;
+  // An archived run shows no wake, so whether a failed one would go on is not known here.
   if (run.archived_at) return ARCHIVED;
+  if (run.status === "failed" && !goesOn) return NO_MORE;
   if (run.pending?.kind === "budget") return "It takes a message again once its cap is raised.";
   return runEnded(run.status) && !goesOn ? NO_MORE : NOT_NOW;
 }
