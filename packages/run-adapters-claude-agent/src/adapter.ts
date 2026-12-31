@@ -927,7 +927,7 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
           const unsent = lostPrompts(folded, recoveryNote(folded)?.turn.placed ?? [], transcript);
           // Before the turn's end: lost in between, the turn is still open, and the next settle answers what is left.
           if (options.stopped) await answerStopped(transcript);
-          await settleTurn(drive, { unsent, ...(options.opening === undefined ? {} : { host: options.opening }) });
+          await settleTurn(drive, { unsent, ...(options.opening === undefined ? {} : { host: options.opening, ...(options.stopped && { keepSteers: false }) }) });
           session.settled();
         },
         async stopCalls() {

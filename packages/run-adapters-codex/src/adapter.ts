@@ -809,7 +809,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           const unsent = owedSubmissions(folded, recoveryNote(folded)?.turn.placed ?? [], summarizeRollout(rollout)).map((s) => s.id);
           // Before the turn's end: lost in between, the turn is still open, and the next settle answers what is left.
           if (options.stopped) await answerStoppedCalls(drive, rollout);
-          await settleTurn(drive, { unsent, ...(options.opening === undefined ? {} : { host: options.opening }) });
+          await settleTurn(drive, { unsent, ...(options.opening === undefined ? {} : { host: options.opening, ...(options.stopped && { keepSteers: false }) }) });
           session.settled();
           // Its input is carried into the next message, under that message's id: no client's turn starts under its own. A
           // client whose send is still queued (not yet in the log) waits on.

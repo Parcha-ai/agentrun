@@ -1432,6 +1432,7 @@ __all__ = [
     "RunListWorkingItemSpendTimeLinesItem",
     "RunListWorkingItemSpendTools",
     "RunListWorkingItemSpendToolsLinesItem",
+    "RunLostTurnsItem",
     "RunModelPayer",
     "RunModelPayerMoved",
     "RunModelPayerMovesItem",
@@ -8470,6 +8471,7 @@ class Run(_RunRequired, total=False):
     paid_calls_refused: list[RunPaidCallsRefusedItem]
     after_message_id: str | None
     folder_sync_failed: RunFolderSyncFailed
+    lost_turns: list[RunLostTurnsItem]
     refused_messages: list[RunRefusedMessagesItem]
     approvals: Literal["ask", "never"]
     last_progress_at: str | None
@@ -8772,6 +8774,12 @@ class _RunFolderSyncFailedRequired(TypedDict):
 
 class RunFolderSyncFailed(_RunFolderSyncFailedRequired, total=False):
     left_out: int
+
+
+class RunLostTurnsItem(TypedDict):
+    id: str
+    turn_message_id: str | None
+    at: str
 
 
 class RunRefusedMessagesItem(TypedDict):
@@ -12011,7 +12019,7 @@ class TimelineRow(_TimelineRowRequired, total=False):
     interrupted: Literal[True]
     reason: Literal["model_error", "harness_error", "harness_install", "harness_signin", "child_exit", "refused", "setup", "protocol", "platform", "limit", "no_answer", "model_not_answering", "workflow_failed", "internal"]
     turn_error: Literal[True]
-    phase: Literal["runner_claimed", "model_note", "computer_starting", "computer_ready", "computer_kept", "computer_replaced", "computer_replaced_folder_kept", "computer_held", "computer_replaced_note", "cap_near", "free_limit_near", "browsers_released", "browsers_unreleased", "folder_sync_failed", "folder_sync_landed", "cap_raised", "approval", "handed_back", "output_retry", "continue", "output_continue", "background_ended", "approval_declined"]
+    phase: Literal["runner_claimed", "turn_lost", "model_note", "computer_starting", "computer_ready", "computer_kept", "computer_replaced", "computer_replaced_folder_kept", "computer_held", "computer_replaced_note", "cap_near", "free_limit_near", "browsers_released", "browsers_unreleased", "folder_sync_failed", "folder_sync_landed", "cap_raised", "approval", "handed_back", "output_retry", "continue", "output_continue", "background_ended", "approval_declined"]
     origin: Literal["server", "trigger"]
     source: Literal["user_shell"]
     trigger: TimelineRowTrigger
@@ -12658,6 +12666,7 @@ class Features(_FeaturesRequired, total=False):
     inline_media_program: bool
     subagents: FeaturesSubagents
     caller_run_id: bool
+    lost_turns: bool
     workspace_disk_learns: bool
     run_learning: bool
     browser_live: FeaturesBrowserLive

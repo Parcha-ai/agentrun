@@ -1167,6 +1167,11 @@ export type Run = {
     at: string | null;
     left_out?: number;
   };
+  lost_turns?: Array<{
+    id: string;
+    turn_message_id: string | null;
+    at: string;
+  }>;
   refused_messages?: Array<{
     message_id: string;
     reason: string;
@@ -1917,7 +1922,7 @@ export type TimelineRow = {
   interrupted?: true;
   reason?: "model_error" | "harness_error" | "harness_install" | "harness_signin" | "child_exit" | "refused" | "setup" | "protocol" | "platform" | "limit" | "no_answer" | "model_not_answering" | "workflow_failed" | "internal";
   turn_error?: true;
-  phase?: "runner_claimed" | "model_note" | "computer_starting" | "computer_ready" | "computer_kept" | "computer_replaced" | "computer_replaced_folder_kept" | "computer_held" | "computer_replaced_note" | "cap_near" | "free_limit_near" | "browsers_released" | "browsers_unreleased" | "folder_sync_failed" | "folder_sync_landed" | "cap_raised" | "approval" | "handed_back" | "output_retry" | "continue" | "output_continue" | "background_ended" | "approval_declined";
+  phase?: "runner_claimed" | "turn_lost" | "model_note" | "computer_starting" | "computer_ready" | "computer_kept" | "computer_replaced" | "computer_replaced_folder_kept" | "computer_held" | "computer_replaced_note" | "cap_near" | "free_limit_near" | "browsers_released" | "browsers_unreleased" | "folder_sync_failed" | "folder_sync_landed" | "cap_raised" | "approval" | "handed_back" | "output_retry" | "continue" | "output_continue" | "background_ended" | "approval_declined";
   origin?: "server" | "trigger";
   source?: "user_shell";
   trigger?: {
@@ -2336,6 +2341,7 @@ export type Features = {
     harnesses: Array<string>;
   };
   caller_run_id?: boolean;
+  lost_turns?: boolean;
   workspace_disk_learns?: boolean;
   run_learning?: boolean;
   browser_live?: {

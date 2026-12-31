@@ -48,12 +48,32 @@ export function pauseTakesWakes(entries: readonly Row[]): boolean {
 const OPENED_IN_VAIN_MAX = 3;
 /** The summary of the end after those, `summary` the turn's own. */
 export const wokenInVain = (summary: string): string => `${summary.replace(/\.$/, "")}. It woke three times and gave no answer, so it waits for you.`;
-/** Whether a wake may open the run after one more turn that broke off: not once OPENED_IN_VAIN_MAX did in a row, since the
- *  person's newest word or the last turn that ended well. */
-export function mayOpenAgain(entries: readonly Row[]): boolean {
+/** Count only since the person's newest word or the last turn that ended well. */
+function sinceAnswer(entries: readonly Row[]): readonly Row[] {
   const well = entries.findLastIndex(({ kind, data }) => (kind === KINDS.turnEnd && (data as { status?: unknown }).status === "completed") || (kind === KINDS.end && (data as unknown as EndData).state === "ended"));
-  const from = Math.max(well, lastPersonsWord(entries));
-  return entries.slice(from + 1).filter(({ kind, data }) => kind === KINDS.end && (data as unknown as EndData).brokeOff === true).length < OPENED_IN_VAIN_MAX;
+  return entries.slice(Math.max(well, lastPersonsWord(entries)) + 1);
+}
+
+/** A second adjacent loss waits for a person even when a worker or a trigger wrote in between. */
+function wakeLimit(entries: readonly Row[], lost: boolean) {
+  const ends = sinceAnswer(entries).filter(entry => entry.kind === KINDS.end).map(entry => entry.data as EndData);
+  if (lost && ends.at(-1)?.runnerLost) return "lost";
+  if (ends.filter(end => end.brokeOff).length >= OPENED_IN_VAIN_MAX) return "unanswered";
+  return undefined;
+}
+
+export function mayOpenAgain(entries: readonly Row[], lost = false): boolean {
+  return wakeLimit(entries, lost) === undefined;
+}
+
+/** Whether the run's own wakes may open this end, and why they may not. */
+export function leftToWakes(end: EndData, entries: readonly Row[]): EndData {
+  if (!everWoke(entries)) return end;
+  switch (wakeLimit(entries, end.runnerLost === true)) {
+    case "lost": return { ...end, summary: `${end.summary} Two turns in a row lost their runners, so the run will wait for your message before it wakes again.` };
+    case "unanswered": return { ...end, summary: wokenInVain(end.summary ?? "") };
+    default: return { ...end, brokeOff: true };
+  }
 }
 
 /** Whether a run goes on after a turn that failed so. THE LIST, and nothing else: the model gave no answer, its service did
