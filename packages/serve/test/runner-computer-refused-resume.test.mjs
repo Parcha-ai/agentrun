@@ -532,6 +532,33 @@ test("a run whose last computer is still there after the wait ends, and nothing 
   assert.deepEqual(run.docker.made, ["c1"], "nothing is started beside it");
 });
 
+test("a run that wakes itself rests once its last computer is still there after the wait, and its next wake goes on in one new computer", { timeout: 120_000 }, async (t) => {
+  withEnv(t, { AGENTRUN_RUN_WAKES: "1" });
+  t.after(() => setHeld(undefined));
+  const run = await sandboxRun(t, {}, {}, ["bash", "wake"], { provider: "archil", stuck: () => true });
+  const requests = [];
+  const WAKE = { call: "wake", args: { action: "set", reason: "Look again.", in_s: 3_600 } };
+  const origin = scriptedOrigin([WAKE, BASH, { say: "looked" }, { say: "looked again" }], requests);
+  await run.start("runner-b", (url, init) => {
+    setHeld(requests.length === 0 ? { wakeCall: async () => ({ content: [{ type: "text", text: "Set." }] }) } : undefined);
+    return origin(url, init);
+  });
+  await run.settled("ended");
+  const [sent, key] = [requests.length, olderComputerKeyOf(RUN)];
+  await wake(run, 1);
+  const kept = await until(() => run.server.settings.get(key), "the wait is kept");
+  await run.server.settings.put(key, { ...kept, since: kept.since - OLDER_WAIT_MS });
+  await run.settled("stopped");
+  const rests = await served(run);
+  assert.deepEqual([rests.status, rests.pending], ["input_required", { kind: "stopped", broke_off: true }], JSON.stringify(rests.error));
+  assert.deepEqual([run.docker.made, requests.length], [["c1"], sent], "nothing is started beside it, and no model is asked");
+  run.docker.stuck = () => false;
+  await wake(run, 2);
+  await run.settled("ended");
+  assert.equal((await served(run)).status, "completed");
+  assert.equal(JSON.stringify(requests.at(-1).messages).split("Wake 2.").length - 1, 1, "the wake is told once");
+});
+
 test("a turn that waited and got its computer waits anew for that one, with the whole time", { timeout: 120_000 }, async (t) => {
   const run = await cutMidTurn(t, { provider: "archil", stuck: () => true });
   const key = olderComputerKeyOf(RUN);
