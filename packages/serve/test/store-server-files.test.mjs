@@ -750,7 +750,7 @@ test(importTitle, async t => {
 
 test(importTitle, async t => {
   const { store, take } = await fixture(t);
-  await store.runners.put({ runner: "earlier", incarnation: "first", refused: null, version: "0.1.0-beta.1919" });
+  await store.runners.put({ runner: "earlier", incarnation: "first", refused: null, version: "0.1.0-beta.1849" });
   await assert.rejects(take(), /can't serve it/);
   assert.equal(await store.settings.get(key), undefined);
 });
