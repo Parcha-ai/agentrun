@@ -68,7 +68,7 @@ import { type RecordInput, type Recording, type RecordWatch, startRecording } fr
 import { computerOfPlace, type ComputerSetting as RevisionComputer, type PlaceView } from "../computer-setting.js";
 import { KEY_TABLE, type KeyTable, type ProviderSettings, providerOptions, settingOptions } from "../computer-keys.js";
 import { capacityEndMessage, createRefusal, NO_SCREEN_LEFT_WORDS, NO_SCREEN_WORDS, startRefusedEnd, startRefusedEndMessage, unreachedEndMessage } from "../computer-capacity.js";
-import { backLookAgainWords, CONNECTION_BACK, connectionCutWords, connectionLostWords, cutInCallWords, FILES_MAY_MISS, FOLDER_UNREAD_WORDS, FOREIGN_MOUNTED_WORDS, FOREIGN_STAYS_WORDS, FOREIGN_WORDS, gaveUpWords, keptWords, LOST_ONE_STAYS_LONG_WORDS, LOST_ONE_STAYS_WORDS, LOST_RECREATES, lostBeforeCallWords, lostEnd, lostInCallWords, lostRecreatedWords, noneInPlaceWords, noNewOneWords, OLDER_WAITS_WORDS, RESTARTED_WORDS, UNASKED_LOSS_WORDS, waitingWords, unansweredInCallWords } from "../computer-lost.js";
+import { backLookAgainWords, CONNECTION_BACK, connectionCutWords, connectionLostWords, cutInCallWords, FILES_MAY_MISS, FOLDER_UNREAD_WORDS, FOREIGN_MOUNTED_WORDS, FOREIGN_STAYS_WORDS, FOREIGN_WORDS, gaveUpWords, keptWords, LOST_ONE_STAYS_LONG_WORDS, LOST_ONE_STAYS_WORDS, LOST_ONE_UNSAVED_LONG_WORDS, LOST_ONE_UNSAVED_WORDS, LOST_RECREATES, lostBeforeCallWords, lostEnd, lostInCallWords, lostRecreatedWords, noneInPlaceWords, noNewOneWords, OLDER_UNSAVED_WORDS, OLDER_WAITS_WORDS, RESTARTED_WORDS, UNASKED_LOSS_WORDS, UNSAVED_MOUNTED_WORDS, UNSAVED_STAYS_WORDS, waitingWords, unansweredInCallWords } from "../computer-lost.js";
 import { missingNeeds, needsNoSandboxWords, needsWords } from "../computer-needs.js";
 import { answerRead, callConversation, callExecution, inToolCall, paidCallId, stopRun } from "../paid-calls.js";
 import { archilBoxRegion, archilRegionsEnabled } from "../archil-settings.js";
@@ -703,7 +703,10 @@ async function releaseOlderClaims(given: ComputerProvider, claim: ClaimIdentity,
   const older = await releaseOlder(letting, claim.runId, claim.epoch, { labels, leaveParking: true, leaveStarting: true, ...(signal ? { signal } : {}) });
   if (!older.ok) {
     if (older.error.undeleted) ending?.undeleted?.(older.error.undeleted, ending.entry);
-    throw failed(older.error);
+    const why = failed(older.error);
+    if (!older.error.undeleted?.some((one) => one.left)) throw why;
+    (ending?.log ?? stderrLog)(`run ${claim.runId}: ${redactedProviderText(why)}`);
+    throw ownWords(OLDER_UNSAVED_WORDS);
   }
   for (const ref of older.value.parking ?? []) stderrLog(`run ${claim.runId}'s computer ${ref.name} is still being paused, so this claim goes on without it and leaves it for the janitor`);
   if (older.value.parking?.length) ending?.pausing?.();
@@ -1803,6 +1806,8 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
   const unfreed = new Set<ProviderComputer>();
   /** Those whose provider's delete answered ok, whether or not their interval's end could be written. */
   const deleted = new WeakSet<ProviderComputer>();
+  /** Those whose provider kept them from their delete, as files in them are not saved yet (ComputerError.left). */
+  const holding = new WeakSet<ProviderComputer>();
   const lettingGo = new WeakMap<ProviderComputer, Promise<boolean>>();
   /** `gone` let go: whether its delete answered ok and its interval ended. One delete at a time. */
   const letGoOf = (gone: ProviderComputer, asked?: true): Promise<boolean> => {
@@ -1818,7 +1823,7 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
         // An overlapping release can still win the race to end the interval. Publish the receipt only after the delete,
         // meter stop and store write have finished.
         let ended = false;
-        await gone.release(() => { ended = true; }).then(() => void deleted.add(gone), () => undefined);
+        await gone.release(() => { ended = true; }).then(() => void deleted.add(gone), (error: unknown) => void ((error as ComputerError).left && holding.add(gone)));
         if (ended) unfreed.delete(gone);
         else unfreed.add(gone);
         lettingGo.delete(gone);
@@ -1856,8 +1861,9 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
     const words = lossWords.get(held) ?? ofLoss(renewal.words(why));
     return renewal.may() ? { code: "gone", message: missing(lostInCallWords(renewal.replaces, stays(held))) } : { code: why.code, message: words };
   };
-  /** Whether `held` was left to whoever has it now with the run's folder mounted in it: none starts in its place. */
-  const stays = (held: ProviderComputer): boolean => renewal.mounts && foreign.has(held);
+  /** Why `held` was left standing with the run's folder mounted in it, so that none starts in its place: whoever has it
+   *  now, or files in it that are not saved. undefined for any other. */
+  const stays = (held: ProviderComputer): string | undefined => (!renewal.mounts || !foreign.has(held) ? undefined : unsaved.has(held) ? UNSAVED_STAYS_WORDS : FOREIGN_STAYS_WORDS);
   /** `words`, with what a loss may miss of the run's folder. */
   const missing = (words: string): string => (renewal.copies ? `${words} ${FILES_MAY_MISS}` : words);
   const cutError = (): ComputerError => ({ code: "gone", message: cutInCallWords(renewal.replaces) });
@@ -1867,7 +1873,7 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
    *  end, at once. The provider's words go to the runner's log once, here (renewal.said); every answer is serve's. */
   const lose = async (held: ProviderComputer, why: ComputerError, end: Ended & { readonly is: "lost" | "foreign" }): Promise<void> => {
     // Read before anything waits: from here every other call sees the loss.
-    const told = end.is === "foreign" ? (renewal.mounts ? FOREIGN_MOUNTED_WORDS : FOREIGN_WORDS) : end.error.folderOnly ? FOLDER_UNREAD_WORDS : end.gaveUp ? gaveUpWords(renewal.bounds.withinMs) : end.error.code === "stale" ? RESTARTED_WORDS : undefined;
+    const told = end.is === "foreign" && unsaved.has(held) ? UNSAVED_MOUNTED_WORDS : end.is === "foreign" ? (renewal.mounts ? FOREIGN_MOUNTED_WORDS : FOREIGN_WORDS) : end.error.folderOnly ? FOLDER_UNREAD_WORDS : end.gaveUp ? gaveUpWords(renewal.bounds.withinMs) : end.error.code === "stale" ? RESTARTED_WORDS : undefined;
     // Lost over lines nobody asked for: no new one, and the run goes on without a computer.
     const refused = why.unasked === true || end.error.unasked === true || held.line.over();
     const own = refused ? UNASKED_LOSS_WORDS : told === undefined ? undefined : ofLoss(told);
@@ -1898,19 +1904,24 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
   };
   const lost = new WeakSet<ProviderComputer>();
   const foreign = new WeakSet<ProviderComputer>();
+  /** Those a try of the wait for them found unable to save the run's folder (ComputerError.left), until one is back: this
+   *  claim ends none of them. */
+  const unsaved = new WeakSet<ProviderComputer>();
   /** Those whose folder alone did not read back at a try to reach them again, until one is back. */
   const unread = new WeakSet<ProviderComputer>();
   /** Told each answer of a try to reach `held` again. */
   const answeredTry = (held: ProviderComputer, tried: Tried, ms: number): void => {
+    if (tried.is === "back") unsaved.delete(held);
     if (tried.is === "back") unread.delete(held);
     else if (tried.error.folderOnly) unread.add(held);
     renewal.asked(held, tried, ms);
   };
-  /** Whether `held` is not this claim's to end. One whose folder alone did not read back is ended by the claim that made
-   *  or took it, and by no other: a later claim of the run may have mounted the folder in it anew. */
+  /** Whether `held` is not this claim's to end. One that could not save is left to the next claim, whose delete saves
+   *  first. One whose folder alone did not read back is ended by the claim that made or took it, and by no other: a later
+   *  claim of the run may have mounted the folder in it anew. */
   const leftToOthers = async (held: ProviderComputer): Promise<boolean> => {
     if (!foreign.has(held) && unread.has(held) && !(await renewal.holds())) foreign.add(held);
-    return foreign.has(held);
+    return foreign.has(held) || unsaved.has(held);
   };
   /** Those whose wait ended without the connection back: never shown to be the machine they were. */
   const unproven = new WeakSet<ProviderComputer>();
@@ -1989,8 +2000,10 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
       const refused = held.line.over();
       const found: Ended = why.goneReason === "provider_deleted" || refused
         ? { is: "lost", error: why }
-        : await comeBack(held.line, { bounds, signal: stop.signal, resume: (signal) => renewal.provider.attach({ id: held.ref.id }, { signal }), asked: (tried, ms) => answeredTry(held, tried, ms), renewed: (how, ms) => renewal.renewed(held, how, ms) });
+        : await comeBack(held.line, { bounds, signal: stop.signal, resume: (signal) => renewal.provider.attach({ id: held.ref.id }, { signal }), asked: (tried, ms) => { if (tried.is !== "back" && tried.error.left) unsaved.add(held); answeredTry(held, tried, ms); }, renewed: (how, ms) => renewal.renewed(held, how, ms) });
       clearTimeout(noted);
+      // Told what became of it: it ended, its folder is not mounted in it any more, or it is another's.
+      if ((found.is === "lost" || found.is === "foreign") && !found.gaveUp) unsaved.delete(held);
       // Also where the wait was stopped: the release that stopped it deletes no other's.
       const theirsNow = found.is !== "back" && !kept && (await leftToOthers(held));
       const end: Ended = found.is === "lost" && theirsNow ? { is: "foreign", error: found.error } : found;
@@ -2226,7 +2239,9 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
     stayed.set(gone, { since, calls: calls + 1 });
     await inTime(new Promise<never>(() => {}), pausesMs[Math.min(calls, pausesMs.length - 1)]);
     if (!claimOver()) await inTime(letGoAside(gone));
-    return performance.now() - since < longMs ? LOST_ONE_STAYS_WORDS : LOST_ONE_STAYS_LONG_WORDS;
+    const long = performance.now() - since >= longMs;
+    if (holding.has(gone)) return long ? LOST_ONE_UNSAVED_LONG_WORDS : LOST_ONE_UNSAVED_WORDS;
+    return long ? LOST_ONE_STAYS_LONG_WORDS : LOST_ONE_STAYS_WORDS;
   };
   /** A new one in place of the lost one, or why the run has none now. */
   const renew = async (why: ComputerError, gone: ProviderComputer): Promise<ComputerError | undefined> => {
@@ -2239,9 +2254,9 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
     // One whose delete failed is tried again before another is made beside it.
     else await inTime(Promise.all([...unfreed].map((one) => letGoOf(one))));
     if (renewal.mounts && (!deleted.has(gone) || claimOver())) {
-      const stays = foreign.has(gone) ? FOREIGN_STAYS_WORDS : await stayedOut(gone, from, inTime);
+      const waited = stays(gone) === undefined ? await stayedOut(gone, from, inTime) : "";
       // Nothing is started for a call whose wait ended with the claim, whether or not the lost one ended with it.
-      if (!deleted.has(gone) || claimOver()) return { code: "gone", message: noneInPlaceWords(foreign.has(gone) ? FOREIGN_STAYS_WORDS : stays) };
+      if (!deleted.has(gone) || claimOver()) return { code: "gone", message: noneInPlaceWords(stays(gone) ?? waited) };
     }
     let fresh: ProviderComputer;
     try {
