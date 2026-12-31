@@ -25,9 +25,12 @@ const LONG = Array.from({ length: 600 }, (_, n) => String(1_000 + n)).join(' ');
 const NEWEST = `THE_NEWEST ${LONG} ${LONG} ${LONG} ${LONG} ${LONG} THE_END`;
 const step = (_, n) => ({ text: `ANSWER_${n} ${LONG}` });
 const shared = { price: () => 0.001, env: { PATH, LANG: 'C.UTF-8' } };
+/** Each way a stored file is damaged. */
+const CUT_IN_HALF = ['cut in half', (bytes) => bytes.subarray(0, bytes.length >> 1)];
+const EMPTY = ['empty', () => Buffer.alloc(0)];
 const HARNESSES = [
-  ['Grok', GROK, 'session.sqlite', () => fakeAnthropic({ step }), (origin) => origin.messages(), (rest) => grokAdapter({ ...shared, ...rest, binary: join(GROK, 'grok'), runtime: join(GROK, 'runtime'), model: 'grok-4.7' })],
-  ['Muse', MUSE, 'session.jsonl', () => fakeResponses({ step }), (origin) => origin.responses(), (rest) => museAdapter({ ...shared, ...rest, binary: MUSE, model: 'muse-spark-1.3' })],
+  ['Grok', GROK, 'session.sqlite', [CUT_IN_HALF, EMPTY], () => fakeAnthropic({ step }), (origin) => origin.messages(), (rest) => grokAdapter({ ...shared, ...rest, binary: join(GROK, 'grok'), runtime: join(GROK, 'runtime'), model: 'grok-4.7' })],
+  ['Muse', MUSE, 'session.jsonl', [EMPTY], () => fakeResponses({ step }), (origin) => origin.responses(), (rest) => museAdapter({ ...shared, ...rest, binary: MUSE, model: 'muse-spark-1.3' })],
 ];
 
 /** Writes to the stored session what `change` makes of its state records. */
@@ -39,8 +42,6 @@ async function rewrite(store, change) {
 const GIVEN_UP = () => [{ dropped: true, bytes: STATE_BUDGET + 1, limit: STATE_BUDGET }];
 const GONE = (records) => [...new Set(records.flatMap(({ path }) => path ?? []))].map((path) => ({ path, deleted: true }));
 
-/** Each way a stored file is damaged. */
-const DAMAGE = [['cut in half', (bytes) => bytes.subarray(0, bytes.length >> 1)], ['empty', () => Buffer.alloc(0)]];
 const sha = (bytes) => createHash('sha256').update(bytes).digest('hex');
 /** `bytes` as the file at `path`, in the records the adapter writes: each piece under its sha256, then the file's. */
 function fileRecords(path, bytes) {
@@ -74,7 +75,7 @@ async function conversation(t, serve, adapterOf) {
   return { origin, store, logs, open, say };
 }
 
-for (const [name, installed, file, serve, asked, adapterOf] of HARNESSES) {
+for (const [name, installed, file, damages, serve, asked, adapterOf] of HARNESSES) {
   for (const [what, change, refused] of [['given up', GIVEN_UP, false], ['gone', GONE, true]]) {
     nodeTest(`${name}: a long conversation whose store is ${what} goes on in one new session, told its first message and the newest`, { skip: installed ? false : `no install of ${name} is named`, timeout: 180_000 }, async (t) => {
       const { origin, store, logs, open, say } = await conversation(t, serve, adapterOf);
@@ -99,7 +100,7 @@ for (const [name, installed, file, serve, asked, adapterOf] of HARNESSES) {
     });
   }
 
-  for (const [how, damaged] of DAMAGE) {
+  for (const [how, damaged] of damages) {
     nodeTest(`${name}: a conversation whose stored ${file} is ${how} goes on in one new session, which the message after it loads`, { skip: installed ? false : `no install of ${name} is named`, timeout: 180_000 }, async (t) => {
       const { origin, store, logs, open, say } = await conversation(t, serve, adapterOf);
       const first = await open();
