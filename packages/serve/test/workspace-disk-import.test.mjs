@@ -1445,7 +1445,8 @@ for (const [what, given, left] of [
       const other = agentFolderKey(await env.agentWithRunOn(SOURCE, undefined, given.others));
       mkdirSync(join(root, other, "home"), { recursive: true });
       writeFileSync(join(root, other, "home/file"), "theirs");
-      symlinkSync(join("../..", other, "home/file"), join(src, "home/link"));
+      symlinkSync(join("../../..", other, "home/file"), join(src, "home/link"));
+      assert.equal(readFileSync(join(src, "home/link"), "utf8"), "theirs");
     }
     const reply = await env.importInto(W1, { ...automatic, from_agent_id: old, runs: [run], external: { source: "crm", kind: "agent", id: "disk" } });
     assert.equal(reply.status, 200, reply.text);
