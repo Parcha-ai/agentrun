@@ -63,8 +63,9 @@ export interface CliRecord {
   /** A message that opened a finished run again (a reopen's follow-up, request id `requestId`): its own person entry, or
    *  input entry with its origin when someone other than the person wrote it, carrying the request id, once per request
    *  id (a claim taken over after it was written writes none). Its commit is the one the follow-up's command row is taken
-   *  in, as pi's submission is. */
-  followUp(text: string, requestId: string, origin?: MessageOrigin): Promise<void>;
+   *  in, as pi's submission is. `answer`: its turn completed with this answer before its runner was lost, so the turn's
+   *  start, its answer and its end are in that same commit. */
+  followUp(text: string, requestId: string, origin?: MessageOrigin, answer?: string): Promise<void>;
   /** A message the run took after its first input (one a CLI harness could not take mid-turn, sent as a turn of its own
    *  once the turn in flight ended): the person's message, or, with `origin`, the host's input entry naming who wrote it.
    *  Written every time, never once for the run as the first input is, with its request id when it has one. */
@@ -184,14 +185,18 @@ export async function openCliRecord(harness: Harness, journal: Gate["journal"], 
     await harness.commit((tx) => tx.appendEntry(at, { kind, data: { ...data, at: now() } as unknown as JsonValue }), context);
   };
   /** A message that starts a turn: its entry and the turn's start (KINDS.turnStart), one commit, so the turn is open from
-   *  the commit that holds its message. `entry` is the whole message entry when it is the host's input (with its origin). */
-  const startsTurn = async (message: { kind: string; data: CallStartData | CallEndData | MessageData } | { entry: Record<string, unknown> }): Promise<void> => {
+   *  the commit that holds its message. `entry` is the whole message entry when it is the host's input (with its origin).
+   *  `answer`: the turn completed with it already, and is over in that commit too. */
+  const startsTurn = async (message: { kind: string; data: CallStartData | CallEndData | MessageData } | { entry: Record<string, unknown> }, answer?: string): Promise<void> => {
     cutError = undefined;
     await harness.commit(async (tx) => {
       await tx.appendEntry(root.id, ("entry" in message ? message.entry : { kind: message.kind, data: { ...message.data, at: now() } as unknown as JsonValue }) as never);
       await tx.appendEntry(root.id, { kind: KINDS.turnStart, data: { at: now() } as unknown as JsonValue });
+      if (answer === undefined) return;
+      await tx.appendEntry(root.id, { kind: KINDS.message, data: { role: "model", text: answer, at: now() } as unknown as JsonValue });
+      await tx.appendEntry(root.id, { kind: KINDS.turnEnd, data: { status: "completed", stop: null } satisfies TurnRecordData as unknown as JsonValue });
     }, context);
-    turnsOpen += 1;
+    if (answer === undefined) turnsOpen += 1;
     lastAsked = undefined;
   };
   // Each call started on the record: whether it has its end; and each end, by call id.
@@ -443,11 +448,11 @@ export async function openCliRecord(harness: Harness, journal: Gate["journal"], 
         lastAsked = undefined;
         personWritten = true;
       }),
-    followUp: (input, requestId, origin) =>
+    followUp: (input, requestId, origin, answer) =>
       inTurn(async () => {
         if (followUps.has(requestId)) return;
-        if (origin) await startsTurn({ entry: { kind: KINDS.input, data: { origin, requestId } as unknown as JsonValue, model: [{ role: "user", content: input, timestamp: now() }] } });
-        else await startsTurn({ kind: KINDS.message, data: { role: "person", text: input, requestId } as MessageData });
+        if (origin) await startsTurn({ entry: { kind: KINDS.input, data: { origin, requestId } as unknown as JsonValue, model: [{ role: "user", content: input, timestamp: now() }] } }, answer);
+        else await startsTurn({ kind: KINDS.message, data: { role: "person", text: input, requestId } as MessageData }, answer);
         followUps.add(requestId);
         personWritten = true;
       }),

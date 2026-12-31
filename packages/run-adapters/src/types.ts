@@ -820,6 +820,10 @@ export interface AdapterSession {
   /** Whether recovering the open turn will carry a previously placed message again. A pending message
    *  awaits its first delivery. Absent when the session cannot tell. */
   resendsOnRecovery?(id: string): Promise<boolean>;
+  /** The answer of the session's last turn, where that turn was the message of this id alone, the program's history has the
+   *  message, and the turn completed with an answer. Undefined where any of that is missing. Absent when the session
+   *  cannot tell. */
+  finished?(id: string): Promise<string | undefined>;
   /** The session's own model route, for a request the host sends beside the harness's own (a learned workflow's model
    *  node): its model proxy's address with a side key minted for `label` (ModelProxy.sideKey), the model its policy
    *  takes and the API it speaks. Undefined while no proxy is up (no turn has attached one yet). Every model request of

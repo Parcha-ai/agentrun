@@ -806,6 +806,15 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           return placedWithoutReceipt(id);
         },
         resendsOnRecovery: placedWithoutReceipt,
+        async finished(id) {
+          if (!between() || session.state !== "idle") return undefined;
+          // The turn's own end first: one that was cut or failed has no whole answer, whatever Codex wrote of it.
+          const end = turnsIn(drive).at(-1)?.data as { status?: TurnStatus; stopReason?: string } | undefined;
+          if (end?.status !== "completed" || end.stopReason !== undefined) return undefined;
+          const { idle, lastTurn, lastTurnClientIds, dangling, lastAgentMessage } = summarizeRollout(await resumedRollout(new NativeJournal(drive), spec));
+          const alone = lastTurnClientIds.size === 1 && lastTurnClientIds.has(id);
+          return idle && lastTurn === "completed" && alone && dangling.length === 0 && lastAgentMessage?.trim() ? lastAgentMessage : undefined;
+        },
         async recover() {
           if (session.state !== "open_turn") throw new Error("agentrun-harness-codex: there is no turn to recover");
           // Another stop, while the drive opens again, stops this turn too.
