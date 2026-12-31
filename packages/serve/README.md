@@ -5703,7 +5703,8 @@ as they do for any run. The agent is told both paths, and its commands have the 
 - **What a copy holds.** The agent's folder and the run's own folder in it, without the folders of the agent's other runs.
   Only what the run itself changed is written back. A file that the run deleted stays on the disk if another run changed
   it since. When a run comes back to its computer, it gets what others changed; a file that both changed stays under its
-  name as the other left it, and the run's own stands beside it as `name (this run's).md`. The limits of a copied folder
+  name as the other left it, and the run's own stands beside it as `name (this run's).md`. A file that a run writes in
+  another run's folder there is not saved, and its save says so. The limits of a copied folder
   (20,000 entries, 2 GB) count for the agent's folder and the run's together.
 - **What it leaves out.** Workflows, terminals, media programs, runs on a computer that is there already, runs of an agent
   with a synced project, and runs a host starts for a caller of its own (`host_scope`).
