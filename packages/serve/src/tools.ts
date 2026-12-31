@@ -27,7 +27,7 @@ import { pathToFileURL } from "node:url";
 import { defineExtension, defineTask, defineTool, type Extension, GenerationTask, type Harness, hook, hookTask, ROOT_CONVERSATION_ID, ToolResultEntry, type ToolRegistration, type Tx } from "@earendil-works/pi-durable";
 import type { Revision } from "./agent-rows.js";
 import { registerTurnEnding, webCut } from "./timeline/index.js";
-import { isWorkspaceError, localWorkspace, workspaceErrorWords, type Workspace } from "./workspace/index.js";
+import { isWorkspaceError, localWorkspace, toldPath, workspaceErrorWords, type Workspace } from "./workspace/index.js";
 import type { PlaneBrowsers } from "./runner/plane-browser.js";
 import type { ClaimBrowser } from "./workspace/resolve-computer.js";
 import { HTML_READ_CHARS, PAGE_MAX_BYTES, TEXT_CAP } from "@parcha/agentrun-web/server";
@@ -496,6 +496,7 @@ export const downloadsInto = (work: Workspace): DownloadsWorkspace | undefined =
     write: (path, data) => work.write(path, data),
     writeNew,
     remove: (path, options) => work.remove(path, options),
+    ...(work.at === undefined ? {} : { at: work.at }),
   };
 };
 
@@ -504,10 +505,12 @@ export const downloadsInto = (work: Workspace): DownloadsWorkspace | undefined =
  *  folder is ever read; a file must be a regular one of at most `maxBytes`. `mime` names its media type by its name.
  *  `write` is where a browser screenshot's save_as goes: the Workspace's own write, the one the agent's write tool makes
  *  (pi-env.ts writeFile), refusing a path that would leave the folder as that tool is refused, its folders made and a
- *  file already there replaced. */
+ *  file already there replaced. Where the model reaches the Workspace by an absolute path (Workspace.at), a file is
+ *  chosen by that path too, and a saved one is told by it. */
 export const uploadsFrom = (work: Workspace, maxBytes: number, mime: (name: string) => string) => ({
-  async resolve(rel: string): Promise<{ bytes: Uint8Array; name: string; mime: string } | { refused: string }> {
-    if (typeof rel !== "string" || !rel.trim()) return { refused: "path must name a file in the workspace" };
+  async resolve(given: string): Promise<{ bytes: Uint8Array; name: string; mime: string } | { refused: string }> {
+    if (typeof given !== "string" || !given.trim()) return { refused: "path must name a file in the workspace" };
+    const rel = work.at !== undefined && given.startsWith(`${work.at}/`) ? given.slice(work.at.length + 1) : given;
     const refusal = (error: unknown) => (isWorkspaceError(error, "ESCAPE") ? `${rel} resolves outside the workspace` : isWorkspaceError(error, "NOT_FOUND") ? `no file at ${rel} in the workspace` : `${rel} cannot be opened`);
     try {
       const info = await work.stat(rel);
@@ -528,7 +531,7 @@ export const uploadsFrom = (work: Workspace, maxBytes: number, mime: (name: stri
     if (typeof rel !== "string" || !rel.trim()) return { refused: "path must name a file in the workspace" };
     try {
       await work.write(rel, bytes);
-      return { path: rel };
+      return { path: toldPath(work, rel) };
     } catch (error) {
       // A refusal's own words name the path relative to the folder; an unavailable folder's may name it on this machine.
       const said = isWorkspaceError(error, "REFUSED") || isWorkspaceError(error, "EXISTS") || isWorkspaceError(error, "NOT_FOUND") ? `: ${(error as Error).message}` : "";
