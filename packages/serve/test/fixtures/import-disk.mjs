@@ -31,6 +31,7 @@ export class ImportDisk extends FakeArchilDisk {
     if (!key.endsWith("/")) return super.createObject(key, body);
     const path = join(this.root, key);
     if (existsSync(path)) return false;
+    if (!existsSync(dirname(path))) throw Object.assign(new Error("NoSuchKey"), { status: 404 });
     await this.putObject(key, body);
     return true;
   }
