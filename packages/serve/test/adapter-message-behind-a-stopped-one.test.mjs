@@ -254,21 +254,25 @@ async function askedOnce({ models }) {
 }
 /** The run's end, and the requests asked and booked on its record with what they cost, once it has one. */
 const endOf = ({ server }, what) => until(async () => { const run = await server.runs.get("run-1"); return !["queued", "running"].includes(run.state) && run.runner === null && run; }, what, 20_000);
-async function paidOf({ server, file }) {
-  const db = await raw(file);
-  const count = async (kind) => (await db.all(`SELECT record FROM pi_entries WHERE run_id = 'run-1' AND CAST(record AS TEXT) LIKE '%"${kind}"%'`)).length;
-  const requests = [await count("runner.request"), await count("runner.turn")];
-  await db.close();
-  return [...requests, (await runUsageOverStore(server, "run-1")).total?.usd];
+async function paidOf(opened) {
+  return [await countOf(opened, "runner.request"), await countOf(opened, "runner.turn"), (await runUsageOverStore(opened.server, "run-1")).total?.usd];
 }
+async function countOf({ file }, kind) {
+  const db = await raw(file);
+  const { length } = await db.all(`SELECT record FROM pi_entries WHERE run_id = 'run-1' AND CAST(record AS TEXT) LIKE '%"${kind}"%'`);
+  await db.close();
+  return length;
+}
+/** The start of the run's turn number `turn` is on its record: from here on an answer, or a stop, is that turn's. */
+const begun = (opened, turn) => until(async () => (await countOf(opened, "agentrun.turn.start")) === turn, `the start of turn ${turn} on the record`, 20_000);
 /** "say 3" on a run that ended, answered with one request more. */
 async function goesOn(at) {
   const { opened, seen } = at;
-  const [asked, [requests]] = [seen.length, await paidOf(opened)];
+  const [asked, turns, [requests]] = [seen.length, await countOf(opened, "agentrun.turn.start"), await paidOf(opened)];
   await opened.server.runs.reopen("run-1", { kind: "steer", body: { text: "say 3", message_id: NEXT } });
-  await until(() => seen.length === asked + 1, "the next message", 20_000);
+  await begun(opened, turns + 1);
   assert.match(seen.at(-1), /say 3/);
-  at.says("On say 3: done.");
+  at.says('On say 3: done.\n```json\n{"ok": true}\n```');
   at.state = "idle";
   at.end("completed");
   assert.equal((await endOf(opened, "its answer")).state, "ended");
@@ -286,7 +290,7 @@ for (const [what, says, { how, ...spec }, ends] of [
 ]) test(`a person's stop as a turn that ${what} completes: the model is asked for nothing more, the run ends ${ends} once its terminal has left, and the next message goes on`, { timeout: 60_000 }, async (t) => {
   const at = await atWork(t, { spec, asks: askedOnce, runCap: { capUsd: () => 5, modelOf: () => PRICED } });
   const { seen, opened } = at;
-  await until(async () => (await paidOf(opened))[1] === 1, "the first turn's request booked", 20_000);
+  await begun(opened, 1);
   // The stop is on the record, and the turn completes all the same.
   await (await at.escape())();
   if (says) at.says(says);
@@ -309,11 +313,11 @@ for (const [why, says, how] of [["a turn that said nothing", "", {}], ["the outp
   let keeps = !sent;
   const at = await atWork(t, { asks: askedOnce, runCap: { capUsd: () => 5, modelOf: () => PRICED }, sends: (turn) => (turn === 2 && keeps ? ((keeps = false), kept.resolve(), new Promise(() => {})) : undefined) });
   const { seen, opened } = at;
-  await until(async () => (await paidOf(opened))[1] === 1, "the first turn's request booked", 20_000);
+  await begun(opened, 1);
   if (says) at.says(says);
   at.state = "idle";
   at.end("completed", how);
-  if (sent) await until(async () => (await paidOf(opened))[1] === 2, "the run's own request booked", 20_000);
+  if (sent) await begun(opened, 2);
   else await kept.promise;
   await (await at.escape())();
   if (sent) at.state = "open_turn";
