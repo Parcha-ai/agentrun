@@ -111,15 +111,16 @@ test("a file that both changed within one turn stays twice, and the run's own la
   run.write("plan.md", "plan by this run");
   run.write("new.md", "new by this run");
   await run.save();
-  for (const n of [1, 2, 3]) {
+  // Each of another length: two of one length within one millisecond are one file to a listing.
+  for (const n of ["1", "22", "333"]) {
     run.write("plan.md", `plan by this run, ${n}`);
     await run.save();
   }
   assert.deepEqual(run.names(), ["new (another run's).md", "new.md", "plan (another run's).md", "plan.md"]);
-  assert.deepEqual(["new (another run's).md", "new.md", "plan (another run's).md", "plan.md"].map(run.there), ["new by another", "new by this run", "plan by another", "plan by this run, 3"]);
+  assert.deepEqual(["new (another run's).md", "new.md", "plan (another run's).md", "plan.md"].map(run.there), ["new by another", "new by this run", "plan by another", "plan by this run, 333"]);
   await run.back();
   assert.equal(run.here("plan (another run's).md"), "plan by another");
-  assert.equal(run.here("plan.md"), "plan by this run, 3");
+  assert.equal(run.here("plan.md"), "plan by this run, 333");
 });
 
 test("a run that deletes everything takes no other run's file, nor the folders the runs' own lie in", async () => {
