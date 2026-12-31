@@ -1478,6 +1478,7 @@ test("an end given up after the person wrote during its tries is told with the n
   assert.equal((await wakeFailed(at)).length, 0);
   assert.equal(await at.write(), 202);
   await lost(at, 1);
+  assert.deepEqual([(await missedOf(at))?.reason, await at.missed()], [UNTOLD_END, ["a"]]);
   at.host.news = undefined;
   await at.end("b");
   const sent = await brought(at, at.runs.b);

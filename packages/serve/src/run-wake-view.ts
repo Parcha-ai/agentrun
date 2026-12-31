@@ -238,17 +238,17 @@ async function missedWakes(store: WakesRead, rows: readonly TriggerRow[], waitin
     const commands = await store.commands(runId, 0);
     if (firing) {
       if (!noTurn(firing)) return;
-      // No row keeps when it ended: its trigger says when it was put to rest, its own bound when it was given up.
-      // An agent's archive put none of these to rest.
+      // News of a team keeps when it was given up. Of any other, its trigger says when it was put to rest, its own bound when
+      // it was given up. An agent's archive put none of these to rest.
       const restedAt = agentArchived(row) ? NaN : Date.parse(String((row.disabled as { at?: unknown } | null)?.at));
       const kept = hostKeptUntil(wakeOf(row.target)!, firing.nominalAt);
       const keptUntil = firing.reason === WAKE_KEPT_TOO_LONG ? Math.min((await wakeEnds([kept], Date.now(), async () => commands))(kept), Date.now()) : NaN;
-      endedAt = Math.max(firing.at, ...[restedAt, keptUntil].filter(Number.isFinite));
+      endedAt = Math.max(overAt(firing), ...[restedAt, keptUntil].filter(Number.isFinite));
       reason = firing.reason ?? firing.error?.message ?? "";
     }
     const said = lastSaid(commands);
     if (said > endedAt) return;
-    const unheard = lost.filter((one) => one.key === firing?.key || one.at > said);
+    const unheard = lost.filter((one) => one.key === firing?.key || overAt(one) > said);
     const workers = [...new Set(unheard.sort((a, b) => a.nominalAt - b.nominalAt || a.at - b.at).flatMap(workersOf))];
     if (firing && reason.startsWith(HOOK_FAILED)) reason = row.id !== teamWakeId(runId) ? UNTOLD_OWN : (await lostEnds(store, runId, firings, unheard)).length ? UNTOLD_END : UNTOLD_NEWS;
     missed.set(runId, { at: new Date(at).toISOString(), reason: await shownReason(reason, runId, cut), ...(workers.length ? { workers } : {}) });
