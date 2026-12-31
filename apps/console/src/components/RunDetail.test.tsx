@@ -2,6 +2,7 @@ import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
+import { turnPause } from "@/fixtures/turnPause";
 import { RunDetail } from "./RunDetail";
 import { messageFeatures, runFixture } from "@/fixtures";
 import type { Run } from "@/lib/v2";
@@ -71,6 +72,12 @@ describe("RunDetail, a run paused at its spend cap", () => {
     expect(shown).not.toContain("<textarea");
   });
 
+  it("keeps the run cap sentence when archived", () => {
+    const shown = page({ ...paused, archived_at: "2026-11-05T09:00:00Z" }, f.page.rows);
+    expect(shown).toContain(SAID);
+    expect(shown).toContain("Paused at its $0.05 spend cap");
+  });
+
   it("shows the cap's words in the banner and offers no composer: no answer, no follow-up", () => {
     const shown = page(paused, f.page.rows);
     expect(shown).toContain("Paused at its $0.05 spend cap");
@@ -85,33 +92,42 @@ describe("RunDetail, a run paused at its spend cap", () => {
 // A run paused at what its turn may cost waits on the next message, not on a raise, and its figures are the turn's.
 describe("RunDetail, a run paused at what its turn may cost", () => {
   const f = runFixture("run.input_required.waiting.1");
-  const said = "Not sent: this turn has spent $0.04 of the $0.05 it may cost.";
-  const paused = { ...f.run, state: "waiting", pending: { kind: "budget", limit: "turn", cap_usd: 0.05, spent_usd: 0.04, needs_usd: 0.1024, least_cap_usd: 0.15, suggested_cap_usd: 0.15, said, at: "2026-11-04T20:08:05.127Z" } } as Run;
-  const markup = (tab: "timeline" | "report") => renderToStaticMarkup(createElement(RunDetail, { run: paused, tab, agentName: "invoice-checker", messages: messageFeatures, harnessSteers: true, rows: f.page.rows, files: [], actions: { onRaiseCap: async () => { throw new Error("no raise here"); } }, onMessage: () => {} }));
+  const paused: Run = { ...f.run, state: "waiting", pending: { ...turnPause, suggested_cap_usd: 0.15 } };
+  const markup = (tab: "timeline" | "report", run = paused, messages = messageFeatures) =>
+    renderToStaticMarkup(createElement(RunDetail, { run, tab, agentName: "invoice-checker", messages, harnessSteers: true, rows: f.page.rows, files: [], actions: { onRaiseCap: async () => { throw new Error("no raise here"); } }, onMessage: () => {} }));
 
   it("says so, takes a follow-up and offers no raise from the turn's figures", () => {
     const shown = markup("timeline");
     expect(shown).toContain("Paused at the $0.05 this turn may cost");
+    expect(shown).toContain(turnPause.said);
     expect(shown).toContain("It waits for your next message, which goes on.");
     expect(shown).toContain("<textarea");
     expect(shown).not.toContain('aria-label="Raise the cap"');
     expect(shown).not.toContain("Paused at its");
   });
 
-  it("shows the archive notice once and keeps both sets of amounts without inviting a message", () => {
-    const run = { ...paused, archived_at: "2026-11-05T09:00:00Z" };
-    const shown = renderToStaticMarkup(createElement(RunDetail, { run, tab: "report", agentName: "invoice-checker", messages: messageFeatures, harnessSteers: true, rows: f.page.rows, files: [], actions: {}, onMessage: () => {} }));
-    expect(times(shown, "It is archived and takes no message.")).toBe(1);
+  it.each([
+    ["timeline", "archived"],
+    ["report", "archived"],
+    ["timeline", "without follow-ups"],
+    ["report", "without follow-ups"],
+  ] as const)("keeps the amounts on %s without inviting a message when %s", (tab, reason) => {
+    const archived = reason === "archived";
+    const shown = archived
+      ? markup(tab, { ...paused, archived_at: "2026-11-05T09:00:00Z" })
+      : markup(tab, paused, { ...messageFeatures, follow_up: false });
+    expect(times(shown, "It is archived and takes no message.")).toBe(archived ? 1 : 0);
     expect(shown).toContain("Paused at the $0.05 this turn may cost");
-    expect(shown).toContain(said);
-    expect(shown).toContain("This turn has spent $0.04 of the $0.05 it may cost.");
+    if (tab === "report") expect(shown).toContain("This turn has spent $0.04 of the $0.05 it may cost.");
     expect(shown).not.toContain("<textarea");
-    expect.soft(shown).not.toContain("It waits for your next message");
-    expect.soft(shown).not.toContain("Send a message below to go on.");
+    expect(shown).not.toContain("It waits for your next message");
+    expect(shown).not.toContain("Send a message");
+    expect(shown).not.toContain("Not sent: this turn");
   });
 
   it("the report names the turn's figure and points at the box below", () => {
     const shown = markup("report");
+    expect(shown).toContain(turnPause.said);
     expect(shown).toContain("This turn has spent $0.04 of the $0.05 it may cost. Send a message below to go on.");
     expect(shown).not.toContain("Raise the cap above");
   });
@@ -468,7 +484,7 @@ describe("RunDetail, a run that spends only its caller's model keys", () => {
     writing(({ show, box, write, said, tab }) => {
       show(atWork);
       write(WRITTEN);
-      show({ ...atCap, state: "waiting", pending: { ...atCap.pending, limit } } as Run, { messages: { ...messageFeatures, follow_up: false } });
+      show({ ...atCap, state: "waiting", pending: limit === "turn" ? turnPause : { ...atCap.pending, limit } } as Run, { messages: { ...messageFeatures, follow_up: false } });
       tab("Report");
       expect(box()?.readOnly).toBe(true);
       expect(times(said(), limit === "turn" ? NOT_NOW : RAISE)).toBe(1);

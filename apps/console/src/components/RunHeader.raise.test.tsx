@@ -1,6 +1,7 @@
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it } from "vitest";
+import { turnPause } from "@/fixtures/turnPause";
 import { RunHeader } from "./RunHeader";
 import type { RaiseAnswer, Run } from "@/lib/v2";
 
@@ -34,7 +35,7 @@ describe("RunHeader's Raise the cap", () => {
     [undefined, "Raise the cap and continue"],
   ] as const)("labels the open form for a budget pause with limit %s", (limit, label) => {
     const paused = run({ status: "input_required", state: "waiting",
-      pending: { kind: "budget", ...(limit && { limit }), cap_usd: limit === "turn" ? 1 : 10, said: "Not sent.", at: "2026-11-05T00:00:05Z" } });
+      pending: limit === "turn" ? turnPause : { kind: "budget", ...(limit && { limit }), cap_usd: 10, said: "Not sent.", at: "2026-11-05T00:00:05Z" } });
     const t = mount(paused, async () => { throw new Error("unexpected raise"); });
     act(() => t.button("Raise the cap")!.click());
     expect(t.host.querySelector('form button[type="submit"]')?.textContent).toBe(label);

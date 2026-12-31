@@ -288,12 +288,12 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
     graded(answer);
     return answer;
   });
+  const waitsFor = run.status !== "input_required" || run.pending?.kind === "stopped" ? undefined : atTurnFigure(budget) ? "message" : run.pending?.kind;
   // The run's screen, one tab for every kind of computer: while GET /computer has one (not `off`), or the run read names
   // the run's computer (a sandbox's too, or one the live view has no answer for yet).
   // The run can still open its computer while it is queued or working, waits on its question with its process held, or is
   // a paused workflow (a pause blocks new work; its session can stay open). It is read until the run is over (completed,
   // failed, cancelled): an ended run has nothing to watch.
-  const waitsFor = run.status !== "input_required" || run.pending?.kind === "stopped" ? undefined : atTurnFigure(budget) ? "message" : run.pending?.kind;
   const screenOpens = view.live || (run.status === "input_required" && run.state === "waiting") || run.status === "paused";
   const machine = run.computer;
   // A queued run's claim is starting its turn (and its desktop or phone), and a desktop or phone kept at a park (its
@@ -470,7 +470,7 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
           {tab === "report" && view.final && !rootAnswer(run, rows)?.trim() && !run.result?.output && run.status !== "failed" && run.status !== "cancelled" && !run.review && (
             <p className="font-mono text-body text-muted-foreground">{NO_ANSWER}{view.canMessage ? " Send a follow-up below to ask for one." : ""}</p>
           )}
-          {tab === "timeline" && <Timeline rows={learningSteps(rows, run.learning)} live={view.live} liveNote={paneTimelineLive(run)} ended={runEnded(run.status)} asking={approvalRow ? [approvalRow.id] : view.needsYou && !budget ? askedRows : undefined} waitingOn={run.status === "input_required" ? run.pending?.kind : undefined} files={files} onOpen={show} fileUrl={fileUrl} runId={run.run_id} />}
+          {tab === "timeline" && <Timeline rows={learningSteps(rows, run.learning)} live={view.live} liveNote={paneTimelineLive(run)} ended={runEnded(run.status)} asking={approvalRow ? [approvalRow.id] : view.needsYou && !budget ? askedRows : undefined} waitingOn={waitsFor} files={files} onOpen={show} fileUrl={fileUrl} runId={run.run_id} />}
           {(tab === "report" || tab === "timeline") && <RunGrade run={run} graded={runGrade} onGrade={grade} onOpenTimeline={tab === "timeline" ? undefined : () => setTab("timeline")} />}
           {(tab === "report" || tab === "timeline") && <RunReceipt run={run} agentName={agentName} readUsage={readUsage} readTrace={readTrace} freeRequests={freeRequests} />}
           {(tab === "report" || tab === "timeline") && <RunUsed used={learning?.used ?? null} agentId={run.agent_id} />}

@@ -1,6 +1,7 @@
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { turnPause } from "@/fixtures/turnPause";
 import { RunDetail } from "./RunDetail";
 import { keptUntilOf, useRunScreen, type ScreenView } from "./RunScreen";
 import { messageFeatures, runFixture } from "@/fixtures";
@@ -501,7 +502,7 @@ describe("the Screen tab for every kind, and the agent's ask", () => {
     const timestamp = "2026-11-05T09:10:00Z";
     const at = new Date("2026-11-05T09:20:00Z").toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
     const rows = [{ kind: "phase", summary: "The desktop is kept for 10 minutes while you decide.", timestamp }] as TimelineRow[];
-    const run = { ...desktop, status: "input_required", state: "waiting", pending: { kind: "budget", limit, at: timestamp, said: "Not sent." } } as Run;
+    const run = { ...desktop, status: "input_required", state: "waiting", pending: limit === "turn" ? { ...turnPause, at: timestamp } : { kind: "budget", limit, at: timestamp, said: "Not sent." } } as Run;
     const p = await screen(async () => ({ state: "none", kind: "desktop", hold: "agent", session: "closed" }), run, { tab: "screen", rows });
     expect(p.panel()!.textContent).toContain(`${words} The desktop is kept until ${at}.`);
   });
