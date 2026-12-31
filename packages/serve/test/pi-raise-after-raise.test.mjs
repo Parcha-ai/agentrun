@@ -9,6 +9,8 @@ import { sendCommand } from "../dist/runner/commands.js";
 import { KINDS } from "../dist/runner/journal-kinds.js";
 import { fauxTable } from "./fixtures/faux-table.mjs";
 import { runEntries } from "./goes-on-support.mjs";
+import { gate, holds, LOST } from "./held-runner-support.mjs";
+import { serverStoreOnTarget } from "./store-target.mjs";
 import { agent, scratch, serve, withEnv } from "./support.mjs";
 import { armed, fakeClock, until } from "./trigger-support.mjs";
 
@@ -21,44 +23,12 @@ const LONG = ["write", { path: "long.md", content: "A line of text. ".repeat(100
 const LITTLE = 0.11;
 const FETCH = ["web_fetch", { url: "http://public.example/" }];
 const WAKE = ["wake", { action: "set", reason: "Look again.", in_s: 60 }];
-const LOST = { leaseMs: 6_000, renewEveryMs: 500, stopMarginMs: 1_000 };
-const gate = () => { let open; const opened = new Promise((resolve) => (open = resolve)); return { opened, open }; };
-
-/** Holds on a run's runners: while `claims` is set, a claim waits for it before it reaches the store; from the first commit
- *  that `after` picks on, the first runner's later commits wait, and `reached` says one does, until `release()`. */
-function holds(t) {
-  const held = { claims: undefined, after: undefined, reached: gate(), rest: gate() };
-  held.release = () => { held.claims?.open(); held.claims = undefined; held.after = undefined; held.rest.open(); };
-  t.after(held.release);
-  let runners = 0, landed = false;
-  held.watchRunnerStore = (store) => {
-    for (const [on, key] of [[store.runs, "claimMany"], [store, "claim"]]) {
-      const own = on[key].bind(on);
-      on[key] = async (...args) => { await held.claims?.opened; return own(...args); };
-    }
-    if (runners++ > 0) return;
-    const journal = store.journal.bind(store);
-    store.journal = (...claim) => new Proxy(journal(...claim), {
-      get(target, key) {
-        const value = Reflect.get(target, key, target);
-        if (typeof value !== "function") return value;
-        if (key !== "commit") return value.bind(target);
-        return async (...args) => {
-          if (landed) { held.reached.open(); await held.rest.opened; }
-          const result = await value.apply(target, args);
-          landed ||= held.after?.(args[0].flat()) === true;
-          return result;
-        };
-      },
-    });
-  };
-  return held;
-}
 
 /** A run whose first request its cap refused, raised to `to`, and then in `status` as its follow-up's turn, the first of
  *  `turns`, leaves it. With `first`, the calls its first turn makes under `cap`, which refuses a later request of that turn;
  *  `meanwhile` acts on the run once it is made. */
 async function raisedOnce(t, turns, { harness, status = "input_required", cap = 0.05, to = 3, first = [], meanwhile, again = false, ...options } = {}) {
+  await serverStoreOnTarget();
   const server = await serve(t, { faux: FAUX, fauxWeb: FAUX_WEB, accounts: true, openSetup: true, ...options });
   const { api, store } = server;
   const words = `Turns ${JSON.stringify(harness ? turns : [first, ...turns])}`;
